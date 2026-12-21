@@ -230,14 +230,14 @@ async fn lint() {
     );
     let driver = GoLintDriver::new().with_default_runner(Some(RUNNER.to_string()));
     // `hash` and `raw_def` moved with `GO_LINT_FORMAT_VERSION` 2, when the cfg
-    // `GoVersion` became the module's language (`lang`).
+    // `GoVersion` became the module's language (`lang`), then 3 (report v2).
     assert_eq!(
         pin(&driver, spec).await,
         golden(
-            "fae162b69d7761ce",
+            "7342784660b5488c",
             17711523505509082636,
             1760905735178133697,
-            11873931889542068434
+            16937819337159378528
         )
     );
 }
