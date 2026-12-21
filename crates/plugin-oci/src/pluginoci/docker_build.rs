@@ -862,6 +862,7 @@ impl ManagedDriver for Driver {
         // not have to also list it in `context` and spell the path it lands at.
         if let Some(r#ref) = dockerfile_ref {
             inputs.push(Input {
+                dep_name: String::new(),
                 r#ref,
                 mode: InputMode::Standard,
                 origin: InputOrigin::Unspecified,
@@ -878,6 +879,7 @@ impl ManagedDriver for Driver {
         if platforms.is_empty() {
             let probe = super::platform::addr_for(builder.as_deref());
             inputs.push(Input {
+                dep_name: String::new(),
                 r#ref: TargetAddr::parse(&probe, &pkg)
                     .with_context(|| format!("parse builder-platform probe addr {probe:?}"))?,
                 mode: InputMode::Standard,
@@ -903,6 +905,7 @@ impl ManagedDriver for Driver {
                     let r#ref = TargetAddr::parse(r, &pkg)?;
                     addrs.push(r#ref.to_string());
                     inputs.push(Input {
+                        dep_name: String::new(),
                         r#ref,
                         mode: InputMode::Standard,
                         origin: InputOrigin::Unspecified,
@@ -936,6 +939,7 @@ impl ManagedDriver for Driver {
                 let r#ref = TargetAddr::parse(r, &pkg)?;
                 addrs.push(r#ref.to_string());
                 inputs.push(Input {
+                    dep_name: String::new(),
                     r#ref,
                     mode: InputMode::Standard,
                     origin: InputOrigin::Unspecified,
@@ -968,6 +972,7 @@ impl ManagedDriver for Driver {
             let r#ref = TargetAddr::parse(image, &pkg)?;
             bases.push((name.clone(), r#ref.to_string()));
             inputs.push(Input {
+                dep_name: String::new(),
                 r#ref,
                 mode: InputMode::Standard,
                 origin: InputOrigin::Unspecified,

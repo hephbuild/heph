@@ -530,7 +530,9 @@ fn prepare_reply(
 /// have had, without a second cancellation path to keep in sync.
 async fn run_prepare(bytes: Vec<u8>) -> anyhow::Result<hexecrunner::PrepareOutcome> {
     let req = hexecrunner::wire::PrepareRequest::decode(&bytes)?;
-    let addr = hmodel::htaddr::parse_addr(&req.addr)
+    // A target ref, not a bare address: since ABI 0.26.1 the string may carry
+    // the `|group` the target declared, which the host then refuses (D3).
+    let addr = hplugin::driver::TargetAddr::parse(&req.addr, &hmodel::htpkg::PkgBuf::from(""))
         .map_err(|e| anyhow::anyhow!("exec-runner seam: bad runner address {:?}: {e}", req.addr))?;
     let ctoken = hcore::hasync::StdCancellationToken::new();
     hexecrunner::prepare_for_plugin(&req.request_id, &addr, req.rewrite, req.tty, &ctoken).await
@@ -1370,7 +1372,7 @@ mod tests {
                     self.answer(Arc::new(EResult {
                         artifacts: vec![Arc::new(PathContent("/cache/out".into()))],
                         support_artifacts: Vec::new(),
-                        artifacts_meta: Vec::new(),
+                        artifacts_meta: Default::default(),
                     }))
                 })
             }
@@ -1477,7 +1479,7 @@ mod tests {
             env: Vec::new(),
             cwd: "/".into(),
         };
-        let addr = dep("runner");
+        let addr = hplugin::driver::TargetAddr::from(dep("runner"));
         // No runner host owns this request: what the host's own prepare
         // fails with, computed here to compare the reply against.
         let expected = futures::executor::block_on(hexecrunner::prepare_for_plugin(

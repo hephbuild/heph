@@ -801,3 +801,75 @@ target(name = "consumer", driver = "bash", run = "ls bin > $OUT", out = "r.txt",
     );
     Ok(())
 }
+
+/// A relocating group over one group of a multi-group dep (`:bin|x`) is a
+/// real target keyed on that selection: an edit to `bin`'s other group leaves
+/// the group's key, and its consumer's, unchanged; an edit to `x` moves both
+/// and reruns the consumer.
+#[tokio::test]
+async fn relocating_group_dep_group_scoped() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let runs = ws.dir.path().join("consumer-runs");
+    ws.write_file("reloc/x.src", "x1");
+    ws.write_file("reloc/y.src", "y1");
+    ws.write_build_file(
+        PKG,
+        &format!(
+            r#"
+target(name = "bin", driver = "bash", out = {{"x": "out/x.txt", "y": "out/y.txt"}},
+       deps = {{"x": [file("x.src")], "y": [file("y.src")]}},
+       run = "mkdir -p out; cat $SRC_X > $OUT_X; cat $SRC_Y > $OUT_Y")
+target(name = "dist", driver = "group", deps = ["//reloc:bin|x"],
+       strip_prefix = "reloc/out", prefix = "lib")
+target(name = "consumer", driver = "bash", out = "result.txt",
+       deps = {{"dist": ["//reloc:dist"]}},
+       run = "echo >> {runs}; cat $SRC_DIST > $OUT")
+"#,
+            runs = runs.display(),
+        ),
+    );
+    let count = || std::fs::read_to_string(&runs).map_or(0, |s| s.lines().count());
+    // One `heph run` each: a fresh engine sees the edited sources.
+    let build = async || {
+        let engine = ws.reopen()?;
+        let rs = engine.new_state();
+        let addr = parse_addr("//reloc:consumer")?;
+        let r = std::sync::Arc::clone(&engine)
+            .result_addr(
+                rs.clone(),
+                &addr,
+                heph::engine::OutputMatcher::All,
+                &heph::engine::ResultOptions::default(),
+            )
+            .await?;
+        let out = common::artifact_string(&r);
+        let consumer = engine.clone().meta(rs.clone(), &addr).await?.hashin;
+        let dist = engine
+            .clone()
+            .meta(rs, &parse_addr("//reloc:dist")?)
+            .await?
+            .hashin;
+        anyhow::Ok((out, consumer, dist))
+    };
+
+    let (out, first, dist_first) = build().await?;
+    assert_eq!((out.as_str(), count()), ("x1", 1));
+
+    // The consumer would stay cached on the relocated bytes alone; the
+    // group's own key is what k2 scopes to `x`.
+    ws.write_file("reloc/y.src", "y2");
+    let (_, second, dist_second) = build().await?;
+    assert_eq!(
+        dist_second, dist_first,
+        "the group selected x: y is off its key"
+    );
+    assert_eq!(second, first);
+    assert_eq!(count(), 1, "the consumer stays cached");
+
+    ws.write_file("reloc/x.src", "x2");
+    let (out, third, dist_third) = build().await?;
+    assert_ne!(dist_third, dist_first, "x is keyed");
+    assert_ne!(third, first);
+    assert_eq!((out.as_str(), count()), ("x2", 2));
+    Ok(())
+}

@@ -891,7 +891,8 @@ impl Engine {
         runner_addr: Option<&Addr>,
         cancel: Arc<StdCancellationToken>,
     ) -> anyhow::Result<LoginWait> {
-        let runner_ref = match runner_addr {
+        let runner_target = runner_addr.map(|a| crate::engine::driver::TargetAddr::from(a.clone()));
+        let runner_ref = match &runner_target {
             Some(a) => hexecrunner::RunnerRef::target(rs.request_id(), a),
             None => hexecrunner::RunnerRef::local(),
         };

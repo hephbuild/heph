@@ -459,6 +459,7 @@ pub fn inputs_for_labelled(refs: &[DeferredRef], via: Option<&Addr>) -> Vec<Inpu
                 annotations.insert(DEFERRED_SRC_ANNOTATION.to_string(), String::new());
             }
             out.push(Input {
+                dep_name: String::new(),
                 r#ref: p.addr.clone(),
                 mode: InputMode::Standard,
                 origin_id: origin_id_for(r, p, via),
@@ -699,7 +700,9 @@ impl Engine {
 
     /// The contents of a producer's single output, read at most once per content.
     ///
-    /// Keyed on the producer's `hashin` and memoized on the engine, following
+    /// Keyed on what the read reads ([`read_key`](Self::read_key): the
+    /// producer's `hashin`, or a group's selected members') and memoized on
+    /// the engine, following
     /// `execrunner_host`'s rule: *cache the derived value, never the resolution*.
     /// The shape this feature invites is fan-out — one `//infra:registry`, every
     /// image target — and `result_addr` memoizes the *build* but not the artifact
@@ -712,15 +715,7 @@ impl Engine {
         rs: &Arc<RequestState>,
         addr: &TargetAddr,
     ) -> anyhow::Result<String> {
-        // The producer's own `hashin` identifies its content: two consumers of one
-        // producer share a key, and a producer whose inputs moved does not.
-        let meta = Arc::clone(self).meta(rs.clone(), &addr.r#ref).await?;
-        // The producer's `hashin` plus the group, because `|out` and `|meta` on
-        // one producer are two different values.
-        let key = match &addr.output {
-            Some(g) => format!("{}|{g}", meta.hashin),
-            None => meta.hashin,
-        };
+        let key = Arc::clone(self).read_key(rs, addr).await?;
         // Only a value is kept: a failed or cancelled read is this request's,
         // and the next request on this engine reads again. Within the request,
         // the producer's own result stays memoized, so its other consumers do
@@ -752,6 +747,86 @@ impl Engine {
         value.map_err(hcore::hmemoizer::unwrap_arc_err)
     }
 
+    /// The memo key of a read of `addr`: what identifies the bytes it reads.
+    ///
+    /// A producer's own `hashin` identifies its content: two consumers of one
+    /// producer share a key, and a producer whose inputs moved does not. The
+    /// group follows it, because `|out` and `|meta` on one producer are two
+    /// different values.
+    ///
+    /// A transparent group has no content of its own, and its `hashin` is
+    /// every member's: computing it would build every member, while the read
+    /// ([`result_for`](Self::result_for), the transparent merge) builds only
+    /// those the selection takes. So the key is the members [`select`] takes,
+    /// as a dep `addr` takes them (D13, K4), each by its own key and in order,
+    /// behind `addr` itself so a group's read never shares a cell, nor an
+    /// error naming it, with another producer's.
+    ///
+    /// [`select`]: crate::engine::group_select::select
+    async fn read_key(
+        self: Arc<Self>,
+        rs: &Arc<RequestState>,
+        addr: &TargetAddr,
+    ) -> anyhow::Result<String> {
+        let def = Arc::clone(&self).get_def(rs.clone(), &addr.r#ref).await?;
+        if !def.target_def.transparent {
+            let mut key = self.meta(rs.clone(), &addr.r#ref).await?.hashin;
+            push_group(&mut key, addr);
+            return Ok(key);
+        }
+        let mut key = addr.to_string();
+        let mut visited = rustc_hash::FxHashSet::default();
+        self.push_selected_keys(rs.clone(), addr, def, &mut visited, &mut key)
+            .await?;
+        Ok(key)
+    }
+
+    /// Appends, to `key`, `\0` and the key of each member of the transparent
+    /// `group` (whose def is `def`) its reference `r` selects, a nested group's
+    /// members in its place. `\0` is in no `hashin`, group name or address, so
+    /// the members' keys stay apart.
+    #[async_recursion::async_recursion]
+    async fn push_selected_keys(
+        self: Arc<Self>,
+        rs: Arc<RequestState>,
+        r: &TargetAddr,
+        def: Arc<crate::engine::result::ExtendedTargetDef>,
+        visited: &mut rustc_hash::FxHashSet<Addr>,
+        key: &mut String,
+    ) -> anyhow::Result<()> {
+        use crate::engine::group_select::{GroupSelectionRefused, select};
+
+        // A pass-through cycle is refused where the consumer's own inputs
+        // expand, before anything reads; this keeps the walk finite anyway.
+        if !visited.insert(r.r#ref.clone()) {
+            anyhow::bail!("circular group dependency at '{}'", r.r#ref.format());
+        }
+        let selection =
+            select(&def.target_def, &crate::engine::meta::matcher_for(r)).map_err(|refusal| {
+                GroupSelectionRefused {
+                    consumer: None,
+                    input: r.clone(),
+                    refusal,
+                }
+            })?;
+        for member in selection.iter() {
+            let member = &member.r#ref;
+            let member_def = Arc::clone(&self).get_def(rs.clone(), &member.r#ref).await?;
+            if member_def.target_def.transparent {
+                Arc::clone(&self)
+                    .push_selected_keys(rs.clone(), member, member_def, visited, key)
+                    .await?;
+                continue;
+            }
+            let meta = Arc::clone(&self).meta(rs.clone(), &member.r#ref).await?;
+            key.push('\0');
+            key.push_str(&meta.hashin);
+            push_group(key, member);
+        }
+        visited.remove(&r.r#ref);
+        Ok(())
+    }
+
     /// The contents of a producer's single output.
     ///
     /// Read through `walk`, not `reader`: an artifact is a packed stream, so
@@ -765,19 +840,10 @@ impl Engine {
     ) -> anyhow::Result<String> {
         use hcore::hartifactcontent::WalkEntryKind;
 
+        // `|group` narrows a multi-output producer exactly as it does on a dep,
+        // so a value can be read from a target that also emits something else.
         let res = Arc::clone(self)
-            .result_addr(
-                rs.clone(),
-                &addr.r#ref,
-                // `|group` narrows a multi-output producer exactly as it does on
-                // a dep, so a value can be read from a target that also emits
-                // something else.
-                match &addr.output {
-                    Some(g) => crate::engine::OutputMatcher::Exact(vec![g.clone()]),
-                    None => crate::engine::OutputMatcher::All,
-                },
-                &crate::engine::ResultOptions::default(),
-            )
+            .result_for(rs.clone(), addr, &crate::engine::ResultOptions::default())
             .await?;
 
         // Counted before anything is read. A reference pointed at an ordinary
@@ -850,6 +916,15 @@ impl Engine {
             );
         }
         Ok(text.to_string())
+    }
+}
+
+/// Appends `|group` to a read's key when `r` selects one: `|out` and `|meta`
+/// on one producer are two different values.
+fn push_group(key: &mut String, r: &TargetAddr) {
+    if let Some(g) = &r.output {
+        key.push('|');
+        key.push_str(g);
     }
 }
 
@@ -1254,6 +1329,7 @@ mod tests {
 
     fn origin_input(origin_id: &str, origin: InputOrigin) -> Input {
         Input {
+            dep_name: String::new(),
             r#ref: TargetAddr::parse("//p:dep", &pkg()).expect("addr"),
             mode: InputMode::Standard,
             origin_id: origin_id.to_owned(),

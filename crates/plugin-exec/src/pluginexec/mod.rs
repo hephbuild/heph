@@ -315,6 +315,7 @@ pub(crate) fn build_dep_inputs(
             out.push((
                 k.clone(),
                 Input {
+                    dep_name: String::new(),
                     r#ref: TargetAddr::parse(&v, pkg)?,
                     mode: InputMode::Standard,
                     origin_id: format!("{}|{}|{}", origin_prefix, k, i),
@@ -340,6 +341,7 @@ pub(crate) fn build_tool_inputs(
             out.push((
                 k.clone(),
                 Input {
+                    dep_name: String::new(),
                     r#ref: TargetAddr::parse(&v, pkg)?,
                     mode: InputMode::Tool,
                     origin_id: format!("tool|{}|{}", k, i),
@@ -402,6 +404,7 @@ pub(crate) fn fold_transitive_inputs(
 ) {
     for tool in &sandbox.tools {
         let input = Input {
+            dep_name: String::new(),
             r#ref: tool.r#ref.clone(),
             mode: InputMode::Tool,
             origin_id: tool.id.clone(),
@@ -420,6 +423,7 @@ pub(crate) fn fold_transitive_inputs(
     }
     for dep in &sandbox.deps {
         let input = Input {
+            dep_name: String::new(),
             r#ref: dep.r#ref.clone(),
             mode: InputMode::Standard,
             origin_id: dep.id.clone(),
@@ -1852,6 +1856,7 @@ impl hdriver_support::driver_managed::ManagedDriver for Driver {
         // sandbox. `runtime: false` also keeps `collect_transitive_deps` from
         // merging the runner target's own tools/deps/env into every consumer.
         let runner_input = runner.as_ref().map(|target| Input {
+            dep_name: String::new(),
             r#ref: target.clone(),
             mode: InputMode::Standard,
             origin_id: "runner".to_string(),
@@ -2738,7 +2743,8 @@ impl Driver {
         // The runner was resolved at parse and is already a hashed input, so
         // the host's lookup here is a memoizer hit.
         let runner_ref = match &def.runner {
-            Some(target) => RunnerRef::target(rreq.request_id, &target.r#ref),
+            // Whole, `|group` included: the host refuses one (D3).
+            Some(target) => RunnerRef::target(rreq.request_id, target),
             None => RunnerRef::local(),
         };
         // Formatted only on the error path. The spawn error stays a typed
@@ -6716,6 +6722,7 @@ bash apply_transitive: fe449c83c9d9db5e
                     "libs".to_string(),
                     (0..N)
                         .map(|i| Input {
+                            dep_name: String::new(),
                             r#ref: hplugin::driver::TargetAddr::default(),
                             origin: InputOrigin::Unspecified,
                             mode: InputMode::Standard,
@@ -6794,6 +6801,7 @@ bash apply_transitive: fe449c83c9d9db5e
                 dep_group_inputs: BTreeMap::from([(
                     String::new(),
                     vec![Input {
+                        dep_name: String::new(),
                         r#ref: hplugin::driver::TargetAddr::default(),
                         origin: InputOrigin::Unspecified,
                         mode: InputMode::Standard,
@@ -6854,6 +6862,7 @@ bash apply_transitive: fe449c83c9d9db5e
                 tool_group_inputs: BTreeMap::from([(
                     group.to_string(),
                     vec![Input {
+                        dep_name: String::new(),
                         r#ref: tool,
                         origin: InputOrigin::Unspecified,
                         mode: InputMode::Tool,
@@ -7007,6 +7016,7 @@ bash apply_transitive: fe449c83c9d9db5e
                 tool_group_inputs: BTreeMap::from([(
                     "".to_string(),
                     vec![Input {
+                        dep_name: String::new(),
                         r#ref: hplugin::driver::TargetAddr::default(),
                         origin: InputOrigin::Unspecified,
                         mode: InputMode::Tool,
@@ -7136,6 +7146,7 @@ bash apply_transitive: fe449c83c9d9db5e
                 tool_group_inputs: BTreeMap::from([(
                     "".to_string(),
                     vec![Input {
+                        dep_name: String::new(),
                         r#ref: hplugin::driver::TargetAddr::default(),
                         origin: InputOrigin::Unspecified,
                         mode: InputMode::Tool,
@@ -7338,6 +7349,7 @@ bash apply_transitive: fe449c83c9d9db5e
                     "".to_string(),
                     vec![
                         Input {
+                            dep_name: String::new(),
                             r#ref: hplugin::driver::TargetAddr::default(),
                             origin: InputOrigin::Unspecified,
                             mode: InputMode::Tool,
@@ -7347,6 +7359,7 @@ bash apply_transitive: fe449c83c9d9db5e
                             runtime: true,
                         },
                         Input {
+                            dep_name: String::new(),
                             r#ref: hplugin::driver::TargetAddr::default(),
                             origin: InputOrigin::Unspecified,
                             mode: InputMode::Tool,
@@ -7415,6 +7428,7 @@ bash apply_transitive: fe449c83c9d9db5e
                     (
                         "g1".to_string(),
                         vec![Input {
+                            dep_name: String::new(),
                             r#ref: hplugin::driver::TargetAddr::default(),
                             origin: InputOrigin::Unspecified,
                             mode: InputMode::Tool,
@@ -7427,6 +7441,7 @@ bash apply_transitive: fe449c83c9d9db5e
                     (
                         "g2".to_string(),
                         vec![Input {
+                            dep_name: String::new(),
                             r#ref: hplugin::driver::TargetAddr::default(),
                             origin: InputOrigin::Unspecified,
                             mode: InputMode::Tool,
@@ -8014,6 +8029,7 @@ bash apply_transitive: fe449c83c9d9db5e
                 tool_group_inputs: BTreeMap::from([(
                     "".to_string(),
                     vec![Input {
+                        dep_name: String::new(),
                         r#ref: hplugin::driver::TargetAddr::default(),
                         origin: InputOrigin::Unspecified,
                         mode: InputMode::Tool,

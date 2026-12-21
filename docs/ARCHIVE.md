@@ -380,20 +380,18 @@ the same code, so such a change is also a `COREUTILS_VERSION` decision
 ## Cache keys
 
 Both drivers cache by default. A target's key covers its own options (above)
-and the **path and bytes** of every output of its deps, so a changed archive,
-a changed dep file or a renamed one moves it. Three caveats, all in the
-engine, not here:
+and the **path and bytes** of the outputs it takes from its deps, so a
+changed archive, a changed dep file or a renamed one moves it. A dep picked
+by `|group` contributes that group (and its support files) under the group's
+name, so a change to another group of the dep does not rerun the target,
+and a dep moving files between groups does
+([CACHE_KEYS.md](CACHE_KEYS.md)). Two caveats, both in the engine, not here:
 
-- **Over-hashing.** A dep contributes every output group's content, not only
-  the `|group` it was picked by: a change to another group of the dep reruns
-  the target, needlessly but never wrongly.
-- **`|group` is not bound.** The key holds the dep's output contents without
-  the group names. If a dep swaps which files belong to groups `x` and `y`,
-  the combined content is unchanged, so `deps = [":a|x"]` keeps its key and
-  serves the archive built from the old `x`. Until the engine records the
-  group name alongside each output (a change that moves every key, tracked
-  separately), a dep reshuffling its groups needs a clean rebuild of its
-  consumers.
+- **Filters over-hash.** `[filters]` are part of the key, but the content is
+  read at artifact granularity: an edit to a file of the selected group that
+  the filter leaves out still reruns the target, needlessly but never
+  wrongly. `heph inspect hashin --inputs` reports such an input with
+  `filters_ignored_by_content`.
 - **Case and Unicode normalization on macOS.** Two deps staging names that
   differ only by case (`A.txt`, `a.txt`) or by Unicode normalization (NFC
   vs NFD) collapse into one file in the sandbox on macOS's default

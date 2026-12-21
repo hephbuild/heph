@@ -48,6 +48,7 @@ pub(crate) fn parse_runner(
         )
     })?;
     let input = Input {
+        dep_name: String::new(),
         r#ref: target.clone(),
         mode: InputMode::Standard,
         origin_id: RUNNER_ORIGIN.to_string(),
@@ -102,7 +103,8 @@ pub(crate) fn runner_ref<'a>(
     runner: Option<&'a TargetAddr>,
 ) -> hexecrunner::RunnerRef<'a> {
     match runner {
-        Some(t) => hexecrunner::RunnerRef::target(request_id, &t.r#ref),
+        // Whole, `|group` included: the host refuses one (D3).
+        Some(t) => hexecrunner::RunnerRef::target(request_id, t),
         None => hexecrunner::RunnerRef::local(),
     }
 }

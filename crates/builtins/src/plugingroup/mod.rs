@@ -54,7 +54,11 @@ pub const DRIVER_NAME: &str = "group";
 #[derive(Spec)]
 struct GroupSpec {
     /// Target addresses this group aggregates; the group re-exports their outputs.
-    deps: Vec<String>,
+    /// A list, or a dict naming them (`{"lib": [...], "data": [...]}`) so a
+    /// consumer takes one name's deps with `:group|lib`. A name with no deps is
+    /// declared and selects nothing. Named deps need a group that sets none of
+    /// `include`/`exclude`/`strip_prefix`/`prefix`/`rename`.
+    deps: std::collections::HashMap<String, Vec<String>>,
     /// Glob patterns an output path must match to be re-exported, written the way
     /// the producing package declares them (`**/*.so`). Empty re-exports everything.
     include: Vec<String>,
@@ -104,6 +108,92 @@ impl GroupSpec {
     }
 }
 
+/// A group's deps in the order it emits them: by name, then by position. A
+/// list is parsed under the empty name, so an unnamed group is the one entry
+/// `""` and keeps its list order.
+#[derive(Debug)]
+struct GroupDeps {
+    by_name: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+/// What a dep name may not contain: it is written after `|` in a consumer's
+/// reference, so it must parse back as that selector alone.
+fn unselectable(c: char) -> bool {
+    matches!(c, '|' | '[' | ']' | ':' | '/') || c.is_whitespace()
+}
+
+impl GroupDeps {
+    fn new(deps: std::collections::HashMap<String, Vec<String>>) -> anyhow::Result<Self> {
+        // Sorted here, never in map order: the names reach the def hash and
+        // the order inputs are emitted in.
+        let by_name: std::collections::BTreeMap<String, Vec<String>> = deps.into_iter().collect();
+        if by_name.len() > 1 && by_name.contains_key("") {
+            let named: Vec<&str> = by_name
+                .keys()
+                .filter(|k| !k.is_empty())
+                .map(String::as_str)
+                .collect();
+            anyhow::bail!(
+                "`deps` mixes unnamed deps (the \"\" key) with named ones [{}]: name every dep, \
+                 or use a list",
+                named.join(", ")
+            );
+        }
+        for name in by_name.keys() {
+            if name.contains(unselectable) {
+                anyhow::bail!(
+                    "dep name {name:?} cannot be selected as `|{name}`: a name may not contain \
+                     `|`, `[`, `]`, `:`, `/` or whitespace"
+                );
+            }
+        }
+        Ok(Self { by_name })
+    }
+
+    /// Whether the deps carry names: anything but a list (`""` alone, or none).
+    fn named(&self) -> bool {
+        !self.by_name.is_empty() && !self.by_name.contains_key("")
+    }
+
+    /// The first name, in name order, whose list is empty. A group's names
+    /// are its inputs' names, so one with no deps would name nothing `|x`
+    /// could select. The list form (`""`) may be empty.
+    fn empty_name(&self) -> Option<&str> {
+        self.by_name
+            .iter()
+            .find(|(name, deps)| !name.is_empty() && deps.is_empty())
+            .map(|(name, _)| name.as_str())
+    }
+
+    /// `(name, dep)` in emitted order.
+    fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.by_name
+            .iter()
+            .flat_map(|(name, deps)| deps.iter().map(move |d| (name.as_str(), d.as_str())))
+    }
+
+    /// Folds the names into the def hash, only for a named group, so an
+    /// unnamed group's digest stays what it was before names existed. Every
+    /// length is written, so `{"a":[x,y],"b":[z]}` and `{"a":[x],"b":[y,z]}`
+    /// differ.
+    fn hash_names(&self, h: &mut Xxh3) {
+        if !self.named() {
+            return;
+        }
+        let len = |n: usize| (n as u64).to_le_bytes();
+        h.update(b"\0group-names-v1\0");
+        for (name, deps) in &self.by_name {
+            h.update(&len(name.len()));
+            h.update(name.as_bytes());
+            h.update(&len(deps.len()));
+            for d in deps {
+                h.update(&len(d.len()));
+                h.update(d.as_bytes());
+            }
+        }
+    }
+}
+
 #[derive(serde::Serialize)]
 struct GroupDef {
     transform: PathTransform,
@@ -142,13 +232,32 @@ impl hplugin::driver::Driver for Driver {
     ) -> anyhow::Result<ParseResponse> {
         let spec = GroupSpec::from(&req.target_spec.config).context("parse group config")?;
         let transform = spec.transform().context("group config")?;
-        let deps = spec.deps;
+        let deps = GroupDeps::new(spec.deps).context("group config: `deps`")?;
+        let relocating = !transform.is_identity();
+        let named = deps.named();
+        if let Some(name) = deps.empty_name() {
+            anyhow::bail!(
+                "{}: deps[{name:?}] is empty; a named dep list needs at least one dep (drop the \
+                 name)",
+                req.target_spec.addr.format()
+            );
+        }
+        if named && relocating {
+            // A relocating group is a real target with one output group; one
+            // output group per name is a separate change.
+            anyhow::bail!(
+                "{}: named deps are not supported on a group that sets \
+                 include/exclude/strip_prefix/prefix/rename. Use an unnamed list, or split it \
+                 into two groups.",
+                req.target_spec.addr.format()
+            );
+        }
 
         let pkg = req.target_spec.addr.package.clone();
         let inputs = deps
             .iter()
             .enumerate()
-            .map(|(i, addr_str)| -> anyhow::Result<Input> {
+            .map(|(i, (name, addr_str))| -> anyhow::Result<Input> {
                 let r#ref = TargetAddr::parse(addr_str, &pkg)
                     .with_context(|| format!("parsing group dep '{addr_str}'"))?;
                 Ok(Input {
@@ -159,15 +268,17 @@ impl hplugin::driver::Driver for Driver {
                     hashed: true,
                     runtime: true,
                     origin: InputOrigin::Deps,
+                    dep_name: name.to_owned(),
                 })
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
 
         let mut h = Xxh3::new();
         h.update(req.target_spec.addr.format().as_bytes());
-        for d in &deps {
+        for (_, d) in deps.iter() {
             h.update(d.as_bytes());
         }
+        deps.hash_names(&mut h);
         // Folded into the def hash, which is folded into every consumer's
         // `hashin`. This is what makes changing a `prefix` invalidate the
         // targets that depend on this group — nothing else would, because a
@@ -175,7 +286,6 @@ impl hplugin::driver::Driver for Driver {
         // the digest of an ordinary aggregate group is byte-identical to what
         // it was before transforms existed, and no cached revision is
         // invalidated by this feature landing.
-        let relocating = !transform.is_identity();
         if relocating {
             use std::hash::Hash as _;
             h.update(b"\0group-transform-v1\0");
@@ -441,7 +551,15 @@ mod tests {
         }
         let str_or_list =
             ParamType::union(vec![ParamType::String, ParamType::list(ParamType::String)]);
-        assert_eq!(by_name["deps"].ty, str_or_list);
+        // A list (or one string), or a dict naming the deps (D13).
+        assert_eq!(
+            by_name["deps"].ty,
+            ParamType::union(vec![
+                ParamType::String,
+                ParamType::list(ParamType::String),
+                ParamType::map(str_or_list.clone()),
+            ])
+        );
         assert_eq!(by_name["include"].ty, str_or_list);
         assert_eq!(by_name["strip_prefix"].ty, ParamType::String);
     }
@@ -587,6 +705,217 @@ mod tests {
             def.hash, expected,
             "an aggregate group's def hash must not move when transforms exist"
         );
+    }
+
+    /// `{name: [addr]}` as a config value.
+    fn named_deps(entries: &[(&str, &[&str])]) -> Value {
+        Value::Map(
+            entries
+                .iter()
+                .map(|(name, addrs)| ((*name).to_string(), deps_value(addrs)))
+                .collect(),
+        )
+    }
+
+    async fn try_parse(config: &[(&str, Value)]) -> anyhow::Result<TargetDef> {
+        let config = config
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), v.clone()))
+            .collect();
+        Ok(Driver
+            .parse(make_parse_req("//pkg:g", config), &ctoken())
+            .await?
+            .target_def)
+    }
+
+    async fn parse_deps(deps: Value) -> anyhow::Result<TargetDef> {
+        try_parse(&[("deps", deps)]).await
+    }
+
+    /// `(addr, origin_id, dep_name)` of each input, in emitted order.
+    fn shape(def: &TargetDef) -> Vec<(String, String, String)> {
+        def.inputs
+            .iter()
+            .map(|i| (i.r#ref.to_string(), i.origin_id.clone(), i.dep_name.clone()))
+            .collect()
+    }
+
+    /// The def hash of an unnamed group as origin/master computed it (the
+    /// address, then each dep's bytes in list order), pinned as a literal.
+    const UNNAMED_AB_HASH: &str = "7ea4b57bb85cec31";
+
+    /// D13: a dict naming deps alongside the empty name (the list form) is
+    /// refused, naming the names; a named group's inputs carry their names
+    /// in name order.
+    #[tokio::test]
+    async fn group_mixed_named_unnamed_refused() {
+        let err = parse_deps(named_deps(&[("", &["//pkg:a"]), ("lib", &["//pkg:b"])]))
+            .await
+            .err()
+            .expect("mixing the list form with names is refused");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("mixes unnamed deps"), "{msg}");
+        assert!(msg.contains("[lib]"), "{msg}");
+
+        let def = parse_deps(named_deps(&[
+            ("lib", &["//pkg:b", "//pkg:a|y"]),
+            ("data", &["//pkg:c"]),
+        ]))
+        .await
+        .expect("named");
+        assert!(def.transparent);
+        assert_eq!(
+            shape(&def),
+            [
+                ("//pkg:c".into(), "group:0".into(), "data".into()),
+                ("//pkg:b".into(), "group:1".into(), "lib".into()),
+                ("//pkg:a|y".into(), "group:2".into(), "lib".into()),
+            ],
+            "sorted by name, then position; ids over the emitted order"
+        );
+    }
+
+    /// A name with no deps is refused at parse, with the pinned text naming
+    /// the target and the name (the first, in name order): a group's names
+    /// are its inputs' names, so it would name nothing. The list form may
+    /// be empty, as `{"": []}` too.
+    #[tokio::test]
+    async fn group_empty_named_dep_list_refused() {
+        let err = parse_deps(named_deps(&[("lib", &["//pkg:a"]), ("y", &[]), ("x", &[])]))
+            .await
+            .err()
+            .expect("an empty name is refused");
+        assert_eq!(
+            format!("{err}"),
+            r#"//pkg:g: deps["x"] is empty; a named dep list needs at least one dep (drop the name)"#
+        );
+        for empty in [deps_value(&[]), named_deps(&[("", &[])])] {
+            let def = parse_deps(empty).await.expect("an empty list");
+            assert!(def.inputs.is_empty());
+        }
+    }
+
+    /// `{"": [...]}` alone *is* the list form: same def hash, same inputs,
+    /// origin ids included, and no names declared.
+    #[tokio::test]
+    async fn group_single_empty_name_equals_list() {
+        let list = parse_deps(deps_value(&["//pkg:a", "//pkg:b"]))
+            .await
+            .expect("list");
+        let dict = parse_deps(named_deps(&[("", &["//pkg:a", "//pkg:b"])]))
+            .await
+            .expect("{\"\": [...]}");
+        assert_eq!(dict.hash, list.hash);
+        assert_eq!(String::from_utf8_lossy(&list.hash), UNNAMED_AB_HASH);
+        assert_eq!(shape(&dict), shape(&list));
+        assert_eq!(
+            shape(&list),
+            [
+                ("//pkg:a".into(), "group:0".into(), String::new()),
+                ("//pkg:b".into(), "group:1".into(), String::new()),
+            ]
+        );
+        let empty = parse_deps(named_deps(&[])).await.expect("{}");
+        assert!(empty.inputs.is_empty());
+    }
+
+    /// A name is written after `|` in a consumer's reference, so one that
+    /// could not parse back as that selector is refused at parse.
+    #[tokio::test]
+    async fn group_names_unselectable_refused() {
+        for bad in ["a|b", "a[b", "a]", "p:x", "a/b", "a b", "a\tb", "\n"] {
+            let err = parse_deps(named_deps(&[(bad, &["//pkg:a"])]))
+                .await
+                .err()
+                .expect(bad);
+            let msg = format!("{err:#}");
+            assert!(msg.contains("cannot be selected"), "{bad:?}: {msg}");
+        }
+        for good in ["lib", "x-y_z.1", "été"] {
+            parse_deps(named_deps(&[(good, &["//pkg:a"])]))
+                .await
+                .unwrap_or_else(|e| panic!("{good:?}: {e:#}"));
+        }
+    }
+
+    /// Named deps on a group that relocates are refused at parse, with the
+    /// pinned text; the same deps as a list are fine.
+    #[tokio::test]
+    async fn relocating_group_named_deps_refused() {
+        let named = named_deps(&[("lib", &["//pkg:a"])]);
+        for (key, value) in [
+            ("include", deps_value(&["*.so"])),
+            ("exclude", deps_value(&["*.a"])),
+            ("strip_prefix", Value::String("build".into())),
+            ("prefix", Value::String("lib".into())),
+            ("rename", Value::String("bin/x".into())),
+        ] {
+            let err = try_parse(&[("deps", named.clone()), (key, value.clone())])
+                .await
+                .err()
+                .expect(key);
+            assert_eq!(
+                format!("{err}"),
+                "//pkg:g: named deps are not supported on a group that sets \
+                 include/exclude/strip_prefix/prefix/rename. Use an unnamed list, or split it \
+                 into two groups.",
+                "{key}"
+            );
+            try_parse(&[("deps", deps_value(&["//pkg:a"])), (key, value)])
+                .await
+                .unwrap_or_else(|e| panic!("{key} with a list: {e:#}"));
+        }
+    }
+
+    /// The names reach the def hash in sorted order whatever the map order,
+    /// with every length written, and an unnamed group's hash is what it was.
+    #[tokio::test]
+    async fn group_def_hash_names_sorted_and_stable() {
+        let entries: &[(&str, &[&str])] = &[
+            ("a", &["//pkg:x"]),
+            ("b", &["//pkg:y"]),
+            ("c", &["//pkg:w"]),
+            ("d", &["//pkg:z"]),
+        ];
+        let first = parse_deps(named_deps(entries)).await.expect("named").hash;
+        // Every `HashMap` (the config's and the spec's) is seeded afresh, so
+        // each parse iterates the names in its own order.
+        for _ in 0..32 {
+            let again = parse_deps(named_deps(entries)).await.expect("named").hash;
+            assert_eq!(again, first, "the hash follows map order");
+        }
+        let first = parse_deps(named_deps(&[("a", &["//pkg:x"]), ("b", &["//pkg:y"])]))
+            .await
+            .expect("named")
+            .hash;
+        // Same names, same deps in the same order: only the split differs,
+        // which the lengths keep apart.
+        let split = |a: &[&str], b: &[&str]| named_deps(&[("a", a), ("b", b)]);
+        let left = parse_deps(split(&["//pkg:x", "//pkg:y"], &["//pkg:z"]))
+            .await
+            .expect("named")
+            .hash;
+        let right = parse_deps(split(&["//pkg:x"], &["//pkg:y", "//pkg:z"]))
+            .await
+            .expect("named")
+            .hash;
+        assert_ne!(left, right, "which name a dep is under is in the hash");
+        let renamed = parse_deps(named_deps(&[("a", &["//pkg:x"]), ("c", &["//pkg:y"])]))
+            .await
+            .expect("named")
+            .hash;
+        assert_ne!(renamed, first, "a name is in the hash");
+        let unnamed = parse_deps(deps_value(&["//pkg:x", "//pkg:y"]))
+            .await
+            .expect("list")
+            .hash;
+        assert_ne!(unnamed, first, "names move the hash off the list's");
+
+        let unnamed_ab = parse_deps(deps_value(&["//pkg:a", "//pkg:b"]))
+            .await
+            .expect("list")
+            .hash;
+        assert_eq!(String::from_utf8_lossy(&unnamed_ab), UNNAMED_AB_HASH);
     }
 
     /// A relocating group that declares no `cpu` advertises 0 CPU (D3);

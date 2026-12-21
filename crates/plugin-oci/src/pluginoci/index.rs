@@ -254,6 +254,7 @@ impl ManagedDriver for Driver {
             super::pin_archive_group(&mut r#ref, image)?;
             images.push(r#ref.to_string());
             inputs.push(Input {
+                dep_name: String::new(),
                 r#ref,
                 mode: InputMode::Standard,
                 origin: InputOrigin::Unspecified,

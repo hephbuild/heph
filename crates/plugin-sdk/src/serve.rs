@@ -7375,7 +7375,7 @@ mod tests {
                         Err(GetError::NotFound) => Ok(Arc::new(hplugin::eresult::EResult {
                             artifacts: vec![],
                             support_artifacts: vec![],
-                            artifacts_meta: vec![],
+                            artifacts_meta: Default::default(),
                         })),
                         Ok(_) => anyhow::bail!("dep get unexpectedly found a spec"),
                         Err(GetError::Other(e)) => Err(e.context("nested dep get")),

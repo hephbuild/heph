@@ -80,6 +80,8 @@ mod glob_metachar_package;
 mod go_format_glob;
 mod group;
 mod group_relocate;
+mod group_scoped_keys;
+mod group_selection;
 mod home_dir;
 mod host_paths;
 mod http_fetch;

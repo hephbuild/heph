@@ -59,6 +59,7 @@ pub use file_targets::{
     Skipped,
 };
 pub use file_view::FileView;
+pub mod key_record;
 pub mod params;
 pub use discovery::{Discovery, Gaps};
 pub use hplugin::error::FamilyUnbound;
@@ -67,9 +68,11 @@ pub mod lsp;
 pub use lsp::EngineLsp;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fault_provider;
+mod group_select;
 mod result;
 #[cfg(any(test, feature = "test-support"))]
 pub mod sign_in_fixture;
+mod transparent_merge;
 pub use credential::{Acquired, CredentialTeardown, ResolvedCredential, WalkStep};
 pub use credential_store::{CredentialStore, Material};
 pub use cwd::get_cwp;

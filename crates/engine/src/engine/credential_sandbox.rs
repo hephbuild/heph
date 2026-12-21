@@ -878,7 +878,7 @@ mod tests {
             result: Arc::new(EResult {
                 artifacts,
                 support_artifacts: support,
-                artifacts_meta: Vec::new(),
+                artifacts_meta: Arc::from([]),
             }),
         }
     }
