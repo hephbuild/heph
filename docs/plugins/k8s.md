@@ -25,7 +25,7 @@ It is not built into heph. `<version>` is a heph release, and the
 release publishes beside the manifest. A local build is named with `path:` to
 its manifest instead of `url:`.
 
-`heph tool plugins` lists it once it loads, with `heph.k8s.exec_credential`,
+`heph tool plugin list` lists it once it loads, with `heph.k8s.exec_credential`,
 and `heph inspect functions` prints the function's documentation. A GKE or EKS
 workspace that never calls `heph.k8s.*` needs the `gcp` or `aws` plugin
 instead, not this one (see [GKE and EKS use no function](#gke-and-eks-use-no-function)).

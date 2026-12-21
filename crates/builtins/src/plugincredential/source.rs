@@ -63,7 +63,7 @@ impl<'a> Declared<'a> {
         let kind = kinds.iter().find(|k| k.name == name).ok_or_else(|| {
             anyhow::anyhow!(
                 "unknown material kind {name:?} — a source's `kind` is one of {} (a plugin \
-                 declares its own kinds: add its entry to `plugins:`; `heph tool plugins` lists \
+                 declares its own kinds: add its entry to `plugins:`; `heph tool plugin list` lists \
                  the configured plugins)",
                 text_kinds(kinds)
             )
@@ -430,7 +430,7 @@ fn unknown_ci_detector(name: &str, detectors: &[CiDetector]) -> String {
     };
     format!(
         "no registered CI detector `{name}` (registered: {known}); a plugin registers one, and \
-         `heph tool plugins` lists the configured plugins"
+         `heph tool plugin list` lists the configured plugins"
     )
 }
 
@@ -2429,7 +2429,7 @@ mod tests {
         );
         // A kind of an unconfigured plugin's: the remedy is its entry.
         assert!(
-            unknown.contains("`plugins:`") && unknown.contains("`heph tool plugins`"),
+            unknown.contains("`plugins:`") && unknown.contains("`heph tool plugin list`"),
             "{unknown}"
         );
         assert!(exec("files", None).contains("yields fields"));

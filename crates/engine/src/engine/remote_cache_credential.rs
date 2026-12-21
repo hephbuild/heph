@@ -93,7 +93,7 @@ impl std::fmt::Display for UnregisteredCacheKind {
             f,
             "remote cache `{}` takes `{}` credential material, a kind no configured plugin \
              registers: add the plugin that declares it to `plugins:` in `.hephconfig` \
-             (`heph tool plugins` lists what each configured plugin provides)",
+             (`heph tool plugin list` lists what each configured plugin provides)",
             self.cache, self.kind
         )
     }

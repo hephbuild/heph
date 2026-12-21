@@ -42,7 +42,7 @@ use std::collections::BTreeMap;
 /// encoding**, which is why it is a presenter in the plugin that owns the
 /// format rather than something an author hand-rolls. The auth plugin knows
 /// none of them: `presenter` names the component (`<plugin>` or
-/// `<plugin>.<name>`, as `heph tool plugins` lists it), and the rest of the
+/// `<plugin>.<name>`, as `heph tool plugin list` lists it), and the rest of the
 /// dict is opaque here — it goes to that presenter as its config, which the
 /// presenter checks at parse.
 ///
@@ -325,7 +325,7 @@ fn parse_helper(v: &Value) -> anyhow::Result<Option<Helper>> {
     let name_it = || {
         format!(
             "name the presenter component: `helper = {{\"{HELPER_PRESENTER_KEY}\": \
-             \"<plugin>.<name>\", …}}`; `heph tool plugins` lists them"
+             \"<plugin>.<name>\", …}}`; `heph tool plugin list` lists them"
         )
     };
     let h = match v {
@@ -724,7 +724,7 @@ mod tests {
             let msg = format!("{err:#}");
             assert!(msg.contains(want), "{what}: {msg}");
             if what != "a deferred one" && what != "a list" {
-                assert!(msg.contains("`heph tool plugins`"), "{what}: {msg}");
+                assert!(msg.contains("`heph tool plugin list`"), "{what}: {msg}");
             }
         }
     }
