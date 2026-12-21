@@ -117,6 +117,7 @@ use them in a real setup:
 | `k8s` | `heph-k8s-plugin` | the `k8s.kubernetes` presenter; `heph.k8s.exec_credential` | [docs/plugins/k8s.md](plugins/k8s.md) |
 | `oci` | `heph-oci-plugin` | the `oci.docker` presenter; `heph.oci.docker`; the registry drivers' credentials | [docs/plugins/oci.md](plugins/oci.md) |
 | `gh` | `heph-gh-plugin` | the `gh.git` presenter; `heph.gh.cli_token`, `job_token`, `actions_id_token`, `present`, `git`; the `gh.actions` CI detector and identity-token provider | [docs/plugins/gh.md](plugins/gh.md) |
+| `azure` | `heph-azure-plugin` | `heph.azure.workload` (no presenter: it presents through `auth`'s template presenter); the `az://` cache backend | [docs/plugins/azure.md](plugins/azure.md) |
 
 Each needs its entry in `plugins:` in `.hephconfig` (see "What to list in
 `plugins:`").
@@ -129,6 +130,10 @@ that plugin's entry in `plugins:`:
   the vendor's plugin. The old `heph.auth.*` name has no forward and fails as
   an unknown function; "Presenters", under "Sources and presenters are plugin
   components", maps each old name to the new one.
+- An `s3://`, `gs://` or `az://` cache in `caches:` needs the `aws`, `gcp` or
+  `azure` plugin: heph serves no object store's scheme itself. Without it,
+  every command that uses the cache refuses to start (see "Who serves a
+  cache's scheme").
 
 ## What an author writes
 
@@ -607,6 +612,7 @@ than read as "not given".
 | `k8s` | [`exec_credential`](plugins/k8s.md#credentials), and why GKE and EKS need none |
 | `oci` | [`docker`](plugins/oci.md#credentials) |
 | `gh` | [`cli_token`, `job_token`, `actions_id_token`, `present`, `git`](plugins/gh.md#credentials) |
+| `azure` | [`workload`](plugins/azure.md#credentials): an identity token as a `0600` file named by `AZURE_FEDERATED_TOKEN_FILE`, beside `AZURE_CLIENT_ID` and `AZURE_TENANT_ID` |
 
 **`heph.auth.oidc(provider, …)` names its provider.** There is no default and
 no detection: the provider is a reference, named the way every plugin
@@ -1200,10 +1206,12 @@ calling an old name fails as an unknown function
 | `heph.auth.github` | `heph.gh.present` |
 | `heph.auth.git` | `heph.gh.git` |
 | `heph.auth.docker` | `heph.oci.docker` |
+| `heph.auth.azure_workload` | `heph.azure.workload` |
 
 Signatures and returned presentations are unchanged, so a credential's key
-does not move. `heph.auth.azure_workload` stays in `auth` until an `azure`
-plugin exists.
+does not move. `heph.azure.workload` presents through `auth`'s template
+presenter (the `azure` plugin has none of its own), but it is the `azure`
+plugin's function, so it needs that plugin configured all the same.
 
 **A presenter checks its own config.** `check` runs on each presentation's
 slice of a declaration when the credential is parsed, before anything is
@@ -1238,7 +1246,7 @@ entry. Everything else does, and the entry is the plugin's cdylib manifest
 
 | You write | Needs the entry for |
 |---|---|
-| `heph.auth.exec`, `file`, `env`, `passthrough`, `oidc("auth.generic")`, `http`, `socket`, `literal`; `heph.auth.netrc`, `azure_workload`, an `env`/`files` presentation | nothing (builtin `auth`) |
+| `heph.auth.exec`, `file`, `env`, `passthrough`, `oidc("auth.generic")`, `http`, `socket`, `literal`; `heph.auth.netrc`, an `env`/`files` presentation | nothing (builtin `auth`) |
 | `heph.<plugin>.<fn>(...)` | `<plugin>` |
 | a `helper` naming `"<plugin>"` or `"<plugin>.<local>"` | `<plugin>` |
 | `when = "ci:<plugin>.<name>"` | `<plugin>` |
@@ -1530,7 +1538,7 @@ re-runs `max_age_local` targets early, once.
 ## Remote caches
 
 A remote cache can name a credential. Its material then signs every request
-the cache's client makes, in place of the environment:
+the cache's client makes:
 
 ```yaml
 # .hephconfig
@@ -1543,6 +1551,141 @@ caches:
 `credential` is the absolute address of an `auth.credential` target; a
 malformed address fails config load, like a bad `uri`. A profile can set or
 change it like any other cache field.
+
+**A cloud cache is signed by its credential or not at all.** A cache on a
+plugin's scheme (`gs://`, `s3://`, the Azure schemes) with no `credential:`
+sends its requests unsigned. heph reads no ambient identity for it: no
+Application Default Credentials or metadata server, no `~/.aws` profile, web
+identity or instance role, no `az login` or managed identity, and no
+`GOOGLE_*`, `AWS_*` or `AZURE_*` variable that would sign. A public bucket
+still reads. A private one refuses the first request, and the cache is off
+for the rest of the run with a warning that ends:
+
+```
+The cache has no `credential:`, so its requests are unsigned: to sign them, name an `auth.credential` target with `bearer` material as `credential:` under the cache in .hephconfig
+```
+<!-- tested: crates/engine/src/engine/remote_cache.rs::an_unsigned_plugin_refusal_names_credential_and_the_kinds -->
+
+The kinds it names are the ones the cache's backend accepts (see "Which
+material fits which cache", below).
+Each plugin's page has a laptop and a CI credential for its caches.
+
+### Who serves a cache's scheme
+
+heph serves `file://`, `memory://`, `http://` and `https://` itself; no
+plugin may claim one of them. Any other scheme is served by whichever plugin
+registers it: a plugin listed in `plugins:` declares the URI schemes its cache
+backend serves, and each scheme belongs to one plugin (two plugins declaring
+the same scheme is an error naming both). heph links no object store of its
+own. `heph tool plugins` lists the configured plugins and the schemes each
+one's backends serve (`--json`: `cache_backends[].schemes`).
+
+The plugins heph releases that serve a scheme, each page with the cache's
+`.hephconfig` entry, the environment its backend reads and a credential that
+signs it:
+
+| `uri` scheme | Plugin | Page |
+|---|---|---|
+| `s3://`, `s3a://` (S3, or any S3-compatible store through `endpoint`) | `aws` | [Remote cache](plugins/aws.md#remote-cache) |
+| `gs://` | `gcp` | [Remote cache](plugins/gcp.md#remote-cache) |
+| `az://`, `adl://`, `azure://`, `abfs://`, `abfss://` | `azure` | [Remote cache](plugins/azure.md#remote-cache) |
+
+A workspace with such a cache adds the plugin's manifest to `plugins:`:
+
+```yaml
+plugins:
+  - url: https://github.com/hephbuild/heph-artifacts-v1/releases/download/<version>/heph-aws-plugin.json
+caches:
+  shared:
+    uri: s3://bucket/prefix
+```
+
+**Options are the plugin's.** A cache's `endpoint` and `region` keys are
+handed to its backend as options of those names, unread by heph; the backend
+says what they mean, and one that takes neither refuses the cache rather than
+ignore them (`` `endpoint` is not a setting of the backend that serves …: it
+takes none ``). heph's own schemes take neither.
+
+**A plugin may claim its store's `https://` hosts.** A backend declares the
+host suffixes its store answers on, the patterns of the store's hosts under
+each, and how a URI on one is written on its scheme. A host is claimed only
+when one of those patterns matches it: another service under the same suffix
+(an API gateway or a load balancer under `amazonaws.com`) stays a plain HTTP
+cache. With that plugin configured, a cache on a claimed host is refused
+when the engine starts, since a plain HTTP cache would reach it without
+signing, and the error gives the rewritten URI:
+
+```
+remote cache uri https://<bucket>.s3.<region>.amazonaws.com/<path> is a cloud object store's own host over https://, which a plain HTTP cache would reach without signing: write it as `s3://<bucket>/<path>`, which the cache backend `aws.s3` serves (`heph tool plugins` lists the schemes each configured plugin serves; see "Who serves a cache's scheme" in docs/CREDENTIALS.md)
+```
+<!-- tested: crates/e2e/tests/e2e/cache_backend_plugin.rs::a_cloud_store_host_behind_https_is_refused_by_its_plugin -->
+
+Without the plugin, the same URI is a plain HTTP cache, sent unsigned. A
+401 or 403 on an `https://` cache with no `credential:` turns it off for the
+run with a warning that adds: if the host is a cloud object store, write the
+URI on the scheme its plugin serves and add that plugin to `plugins:`. Each
+plugin's page lists the hosts it claims, and `heph tool plugins` shows them
+under each configured backend: one `https` line per suffix, with the
+patterns of the hosts under it that are claimed (`--json`:
+`cache_backends[].https_hosts[]`, each `{suffix, hosts}`).
+
+The caches are built once every plugin has registered. A cache whose scheme
+no configured plugin serves stops the command when the engine starts, with no
+flag to skip it; remove the cache from `caches:` to build without it:
+
+```
+remote cache `shared` uses the scheme `s3://`, which no configured plugin provides: add the plugin that provides `s3://` to `plugins:` in `.hephconfig` (its environment variables are read by that plugin once it is configured), or remove the cache `shared` from `caches:` (`heph tool plugins` lists what each configured plugin provides; see "Who serves a cache's scheme" in docs/CREDENTIALS.md)
+```
+
+The commands that use no remote cache leave such a cache out with a warning
+instead, and keep every other cache: `heph query`, every `heph auth` command,
+`heph inspect labels`, `path`, `revdeps`, `file` and `failure`, `heph log`,
+`heph tool plugins` and `heph tool build-lsp`. Every other command that builds
+an engine refuses to start (`heph validate` included). `heph validate --json`
+reports the refusal typed: one problem with `check` `config`, about
+`.hephconfig`, whose `add_cache_plugin` hint is the remedy (`docs/JSON_OUTPUT.md`).
+Every other command's `--json` prints nothing for it. This leniency covers a
+missing plugin only: a cache URI that does not parse, or a cloud host over
+`https://` (above), stops every one of them. The warning:
+
+```
+remote cache `shared` (s3://) skipped: no configured plugin provides s3://
+```
+
+**The plugin opens its store at the cache's first use.** Startup only maps
+each cache to its plugin. The backend reads the cache's URI, `endpoint`,
+`region` and environment when the first remote lookup or write reaches the
+cache, so a configuration the plugin rejects (a malformed bucket, a bad
+region, a signing setting in heph's namespaces on a cache with no
+`credential:`) disables that cache
+with a warning at that point, and the build goes on without it, as a failed
+credential does (below). The command does not fail, and a command that never
+touches the cache never sees the problem.
+
+**The environment a backend reads.** heph hands each backend its own
+environment, and the plugin reads from it where the store is and how to
+reach it (a bucket, an endpoint, a region, HTTP client options), never who
+signs; heph's core reads none of it. A cache whose ambient environment
+belongs to something else (the build's own cloud project or account) can
+take its settings from heph's namespaces instead, read by the plugin too: the
+one its backend declares for every cache of its scheme (`HEPH_<KIND>_*`, e.g.
+`HEPH_S3_*`), and `HEPH_CACHE_<NAME>_*` (whose prefix the host hands the
+plugin) for one cache alone. The most specific namespace that sets anything
+configures the store alone. Without the plugin configured, none of them is
+read. The core caches read `HEPH_HTTP_*` and `HEPH_CACHE_<NAME>_*` themselves.
+Each plugin's page names its variables.
+
+A setting that would choose who signs is never read from any of them. In
+the ambient environment (`GOOGLE_APPLICATION_CREDENTIALS`,
+`AWS_ACCESS_KEY_ID`, `AZURE_STORAGE_ACCOUNT_KEY`) it is ignored. In heph's
+namespaces (`HEPH_GCS_BEARER_TOKEN`, `HEPH_S3_ACCESS_KEY_ID`,
+`HEPH_CACHE_<NAME>_SERVICE_ACCOUNT`) it was set for heph on purpose, so on a
+cache with no `credential:` it is refused: the cache is off from its first
+use, with a warning naming the variable (`` `HEPH_GCS_BEARER_TOKEN` would
+choose who signs this cache's requests, and heph does not read it: only the
+credential the cache names (`credential:`) signs them. Unset it ``). On a
+cache with a `credential:` it is ignored.
+<!-- tested: crates/cache-objstore/src/env.rs::an_ambient_signing_setting_is_dropped, crates/cache-objstore/src/env.rs::a_heph_signing_setting_is_refused_without_a_credential -->
 
 **The fetch is lazy.** Nothing is acquired at startup. The credential is
 fetched at the first remote lookup of a target that missed locally, before
@@ -1609,26 +1752,32 @@ edges, and a second fetch finds the material the first one stored, so the
 credential's command still runs once. A cancelled walk or fetch is not
 remembered, and the next lookup walks or fetches again.
 
-**Which material fits which cache.** The cache's scheme decides which
+**Which material fits which cache.** The backend that serves the cache's
+scheme declares which
 [material kinds](#material-kinds-what-a-source-yields-meets-what-a-presenter-reads)
-its client takes, the same kinds a presenter accepts. A presenter is checked
-against its sources when the declaration is parsed. A cache's scheme lives in
-the config, not in the declaration, so a cache is checked at its first fetch,
-against the material the credential acquired, and on every refresh. The
-fields are read by name, a kind's canonical spelling first:
+it takes, the same kinds a presenter accepts: a plugin backend in its
+declaration, beside its schemes, and heph for the schemes it serves itself.
+A presenter is checked against its sources when the declaration is parsed. A
+cache's scheme lives in the config, not in the declaration, so a cache is
+checked at its first fetch, against the material the credential acquired, and
+on every refresh. The fields are read by name, a kind's canonical spelling
+first. What the shipped backends declare:
 
-| `uri` scheme | Takes | Fields |
-|---|---|---|
-| `s3://`, `s3a://` | aws | `access_key_id` and `secret_access_key` (or `AccessKeyId`, `SecretAccessKey`), optional `session_token` (`SessionToken`) |
-| `gs://` | bearer | `token` |
-| `az://`, `adl://`, `azure://`, `abfs://`, `abfss://` | bearer | `token` |
-| `http://`, `https://` | bearer or basic | `token`, else `username` and `password` |
-| `file://`, `memory://`, any other | nothing | refused: this kind of cache takes no credential |
+| `uri` scheme | Declared by | Takes | Fields |
+|---|---|---|---|
+| `s3://`, `s3a://` | `aws` plugin | aws | `access_key_id` and `secret_access_key` (or `AccessKeyId`, `SecretAccessKey`), optional `session_token` (`SessionToken`) |
+| `gs://` | `gcp` plugin | bearer | `token` |
+| `az://`, `adl://`, `azure://`, `abfs://`, `abfss://` | `azure` plugin | bearer | `token` |
+| `http://`, `https://` | heph | bearer or basic | `token`, else `username` and `password` |
+| `file://`, `memory://` | heph | nothing | refused: this kind of cache takes no credential |
 
-With `credential:` set, the client reads no credential from the environment:
-neither the ambient one (`AWS_ACCESS_KEY_ID`, Application Default
-Credentials) nor heph's `HEPH_<KIND>_*` and `HEPH_CACHE_<NAME>_*` namespaces.
-`endpoint` and `region` still apply.
+A plugin backend that declares no kind takes no credential either, and a
+credential on its cache is refused the same way.
+
+With `credential:` set, the credential is the client's only identity: a
+signing setting in the environment, in heph's `HEPH_<KIND>_*` and
+`HEPH_CACHE_<NAME>_*` namespaces included, is ignored. `endpoint` and
+`region` still apply.
 
 **A credentialed cache is never latency-probed.** A probe would have to fetch
 the credential, or would fail without it. The caches without a credential are
@@ -1745,6 +1894,261 @@ cache "shared": acquired lazily, at the cache's first remote lookup`; its
 `--json` gains `caches: [{name, state, phase, reason, remedy}]`, `state` being
 `not_bootstrapped`, `fetching`, `enabled` or `disabled`. `explain` runs no
 build, so it always reports `not_bootstrapped`.
+
+### Migrating a cloud cache from ambient credentials
+
+A `gs://`, `s3://` or Azure cache used to sign with whatever identity the
+machine had: a gcloud or `az` login, an `~/.aws` profile, the identity a CI
+login action left in the job, an instance role. It now signs only with its
+`credential:`. Without one its requests go out unsigned, and a private
+bucket turns the cache off with the `has no credential:` warning above.
+
+The smallest change keeps that identity. Declare a credential whose one
+source asks the cloud's CLI for a token, the way the old backend asked the
+environment, and name it under the cache. You take over nothing: the same
+login signs, on a laptop and in CI, and is now named in the config.
+
+Before:
+
+```yaml
+# .hephconfig
+caches:
+  shared:
+    uri: gs://acme-heph-cache/main
+```
+
+After:
+
+```yaml
+# .hephconfig
+caches:
+  shared:
+    uri: gs://acme-heph-cache/main
+    credential: //auth:cache
+```
+
+with `//auth:cache` one of the targets below. The cloud's plugin is already
+in `plugins:`, since it serves the scheme.
+
+Adding `credential:` changes no target's cache key: nothing about a
+credential reaches a key, so what the cache already holds is still a hit.
+
+| Cache | Source | Laptop sign-in | GitHub Actions | Kind |
+|---|---|---|---|---|
+| `gs://` | `heph.gcp.access_token`, gcloud's login | `gcloud auth login` | `google-github-actions/auth`, then `gcloud auth login --cred-file` | `bearer` |
+| `s3://` | `aws configure export-credentials`; in CI, `heph.auth.env` | the `[default]` profile, `aws sso login` | `aws-actions/configure-aws-credentials`, keys renamed in the step | `aws` |
+| Azure | `az account get-access-token` | `az login` | `azure/login` | `bearer` |
+
+#### Google Cloud Storage
+
+```python
+# //auth/BUILD
+target(
+    name    = "cache",
+    driver  = "auth.credential",
+    sources = [heph.gcp.access_token(tools = "//@heph/bin:gcloud")],
+    present = heph.gcp.token_env(),
+)
+```
+
+`//@heph/bin:gcloud` is the `gcloud` on heph's `PATH`, unpinned. The source
+reads gcloud's user login (`gcloud auth login`), and `heph auth login
+//auth:cache` runs that login. Its token's expiry comes from gcloud
+(`config-helper`), so heph fetches a new one before it ends; see
+[`heph.gcp.access_token`](plugins/gcp.md#hephgcpaccess_token). `present` is
+there because a credential must present something; the cache reads the
+material, not the presentation.
+
+On GitHub Actions, `google-github-actions/auth` writes a credentials file and
+sets `GOOGLE_APPLICATION_CREDENTIALS` and
+`CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE` to it. The source sees neither
+variable (see "What the command sees", below). One more step logs gcloud in
+with that file, under `HOME`, where the source's gcloud finds it:
+
+```yaml
+permissions:
+  id-token: write
+  contents: read
+steps:
+  - uses: actions/checkout@v4
+  - uses: google-github-actions/auth@v2
+    with:
+      workload_identity_provider: projects/123456789012/locations/global/workloadIdentityPools/ci/providers/github
+      service_account: heph-cache@acme.iam.gserviceaccount.com
+  - run: gcloud auth login --cred-file="$GOOGLE_APPLICATION_CREDENTIALS"
+  - run: heph run //app:build
+```
+
+A laptop that only ever ran `gcloud auth application-default login` (the
+remedy the old warning printed) can keep that login instead:
+
+```python
+heph.auth.exec(
+    ["gcloud", "auth", "application-default", "print-access-token"],
+    kind  = "bearer",
+    ttl   = "5m",
+    login = [["gcloud", "auth", "application-default", "login"]],
+)
+```
+
+It prints a bare token and no expiry, so `ttl` is a guess; `5m` is the safe
+one, for the reason given under `config_helper = False` on the gcp page.
+
+On a self-hosted runner on Google Cloud, the instance's service account
+answers on the metadata server, with no CLI. Put this source first; on any
+other machine its probe finds no host and skips it:
+
+```python
+heph.auth.http("http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
+    headers = {"Metadata-Flavor": "Google"},
+    fields  = {"token": "access_token"}, expires = "expires_in",
+    probe   = "connect")
+```
+
+#### Amazon S3
+
+```python
+# //auth/BUILD
+target(
+    name    = "cache",
+    driver  = "auth.credential",
+    sources = [
+        # CI: the keys the login action exported, renamed in the step that
+        # runs heph (below). Skipped wherever the three are not set.
+        heph.auth.env(["ACCESS_KEY_ID", "SECRET_ACCESS_KEY", "SESSION_TOKEN"], kind = "aws"),
+        # Elsewhere: whatever the host's aws CLI resolves under HOME, or
+        # the instance role.
+        heph.auth.exec(
+            ["aws", "configure", "export-credentials", "--format", "process"],
+            fields  = {"access_key_id": "AccessKeyId", "secret_access_key": "SecretAccessKey",
+                       "session_token": "SessionToken"},
+            expires = "Expiration",
+            kind    = "aws",
+            login   = [["aws", "sso", "login"]],   # for an SSO profile
+        ),
+    ],
+    present = heph.aws.process(),
+)
+```
+
+The `exec` source asks the CLI for the session it would use itself: the
+`[default]` profile in `~/.aws` (an SSO login, a role it assumes, a key
+pair), or the EC2 instance role. Its expiry is the CLI's `Expiration`.
+
+- A profile chosen by `AWS_PROFILE` in your shell is not seen. Name it in
+  the command (`"--profile", "dev"`) or in `env = {"AWS_PROFILE": "dev"}`,
+  or use `heph.aws.sso_profile`.
+- A long-lived key pair in `~/.aws/credentials` has no session token, so
+  the CLI prints no `SessionToken` and the source fails naming the missing
+  key. Drop the `session_token` line for such a key.
+
+`aws-actions/configure-aws-credentials` exports `AWS_ACCESS_KEY_ID`,
+`AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN` into the job. No source
+sees them, and an `env` source would read `AWS_ACCESS_KEY_ID` as the field
+`aws_access_key_id`, which is not an `aws` field. Rename them where heph
+runs:
+
+```yaml
+permissions:
+  id-token: write
+  contents: read
+steps:
+  - uses: actions/checkout@v4
+  - uses: aws-actions/configure-aws-credentials@v4
+    with:
+      role-to-assume: arn:aws:iam::111111111111:role/heph-cache
+      aws-region: eu-west-1
+  - run: |
+      export ACCESS_KEY_ID="$AWS_ACCESS_KEY_ID" \
+             SECRET_ACCESS_KEY="$AWS_SECRET_ACCESS_KEY" \
+             SESSION_TOKEN="$AWS_SESSION_TOKEN"
+      heph run //app:build
+```
+
+An `env` source reports no expiry. When the action's session ends (an hour
+by default), S3 refuses the next request and the cache is off for the rest
+of that run.
+
+#### Azure Blob Storage
+
+```python
+# //auth/BUILD
+target(
+    name    = "cache",
+    driver  = "auth.credential",
+    sources = [
+        heph.auth.exec(
+            ["az", "account", "get-access-token", "--resource", "https://storage.azure.com/",
+             "--query", "{token: accessToken, expires: to_string(expires_on)}", "--output", "json"],
+            fields  = {"token": "token"},
+            expires = "expires",
+            kind    = "bearer",
+            login   = [["az", "login"]],
+        ),
+    ],
+    present = {"env": {"AZURE_STORAGE_TOKEN": "${token}"}},
+)
+```
+
+The command prints a Blob Storage token for the account `az` is logged in
+as, and its expiry (Azure CLI 2.54 or later; see
+[An Azure access token as a source](plugins/azure.md#an-azure-access-token-as-a-source)).
+`azure/login` runs `az login` on the runner, which keeps the session under
+`~/.azure`, so the same source works in CI with no other step. A
+self-hosted machine with a managed identity runs `az login --identity` once.
+
+#### What the command sees
+
+A source with no `tools` runs the CLI that heph's `PATH` finds, as the old
+backend used whatever was installed. `heph auth explain //auth:cache` says
+so: `exec(aws) from host PATH`. Add `tools` later to pin the CLI (see
+[`exec` with `tools`](#exec-with-tools)).
+
+Its environment is not heph's. It gets `PATH`, `HOME`, `TMPDIR`, `LANG`,
+`LC_ALL` and `TERM`, then the source's own `env` (see
+[The security boundary](#the-security-boundary)). So:
+
+- A login kept under `HOME` is found: `~/.config/gcloud`, `~/.aws`,
+  `~/.azure`.
+- A login or setting held in a variable is not: `AWS_PROFILE`,
+  `AWS_ACCESS_KEY_ID`, `CLOUDSDK_CONFIG`, `CLOUDSDK_CORE_ACCOUNT`,
+  `GOOGLE_APPLICATION_CREDENTIALS`, `AZURE_CONFIG_DIR`. Name a fixed value
+  in the source's `env` (`${workspace}` is the workspace root), as in
+  `env = {"CLOUDSDK_CONFIG": "${workspace}/.gcloud"}`. An `env` value cannot
+  copy a host variable. A secret a CI job holds in a variable is read with
+  an `env` source instead, as the S3 example does.
+
+A source with no `tools`, `runner` or `credentials` is run again in place
+when its material lapses during a run, so a token's hour does not bound a
+long build. One with `tools`, like the gcp example, is too once this process
+has run it; see "Lapsed material is refreshed in place", above.
+
+A job with no login at all, such as a pull request from a fork, cannot
+acquire the credential. Its cache is off for that run and the build goes on
+without it.
+
+#### When it still fails
+
+The warning says which step failed:
+
+- `` The cache has no `credential:`, so its requests are unsigned ``: the
+  cache entry heph used has no `credential:` line. A profile can change a
+  cache entry, so check the one in use.
+- `credential //auth:cache could not be acquired (…)`: the source failed,
+  usually an expired or missing login. Run `heph auth login //auth:cache`,
+  which runs the source's `login`, or sign in with the CLI as before.
+- `credential //auth:cache does not fit the cache: …`: the source yields
+  another kind (an `id_token`, or `bearer` for an S3 cache). Use the source
+  for that cache above.
+- `` authentication failed (…) … To sign in again, run `heph auth login //auth:cache` ``:
+  the store refused the signed request. The identity lacks a role on the
+  bucket (for writes too, unless the cache has `write: false`), or its token
+  expired.
+
+`(HEPH_LOG=debug shows the full error)` at the end of a warning means the
+reason was cut to one line; `HEPH_LOG=debug` prints the whole error.
+`heph auth explain //auth:cache` prints the chain: which source applied
+here, why the others were skipped, and the caches that name the credential.
 
 ## Drivers that read a presentation in-process
 

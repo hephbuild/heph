@@ -1,5 +1,6 @@
-//! The gcp plugin's credential presenter: GCP executable-sourced
-//! external-account credentials.
+//! The gcp plugin: a credential presenter for GCP executable-sourced
+//! external-account credentials, and the `gs://` remote cache backend
+//! ([`cache_backends`]).
 //!
 //! A credential presents it with `helper = {"presenter": "gcp", ...}`; the
 //! rest of that dict is this presenter's config, which it checks itself. A
@@ -7,6 +8,10 @@
 //! naming the component. (`heph.gcp.workload_identity(...)` is the
 //! file-sourced form of the same document, a template presentation that needs
 //! no presenter.)
+
+mod backend;
+
+pub use backend::{GCS_ENV_PREFIX, GcsBackend, build, cache_backends};
 
 use hplugin::credential::kit::{
     accepts, decode_config, exact, helper_call, helper_fields, json_line, no_deferred, path_string,

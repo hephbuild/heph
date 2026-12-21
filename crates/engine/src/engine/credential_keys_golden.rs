@@ -278,14 +278,6 @@ const GOLDEN_PRODUCER_WITH_CREDENTIAL: &str = "ad9ba7f9dbfac655";
 #[test]
 fn golden_keys_for_every_preset_and_kind() {
     let presets: Vec<(&str, Value)> = vec![
-        (
-            "azure_workload",
-            call(
-                "azure_workload",
-                vec![],
-                &[("client_id", s("cid")), ("tenant_id", s("tid"))],
-            ),
-        ),
         ("netrc", call("netrc", vec![list(&["example.com"])], &[])),
         (
             "kubernetes_template",
@@ -554,7 +546,6 @@ const GOLDEN_SOURCES: &[(&str, &str)] = &[
 // The vendor plugins' rows are pinned in
 // `crates/e2e/tests/e2e/credential_vendor_keys.rs`.
 const GOLDEN_PRESETS: &[(&str, &str)] = &[
-    ("azure_workload", "3a2adb4a93104190"),
     ("netrc", "f1105a47eb7da1ec"),
     ("kubernetes_template", "b914030c56d3d630"),
     ("template", "7a170d1f65a9017b"),

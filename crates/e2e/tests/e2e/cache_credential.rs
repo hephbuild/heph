@@ -433,7 +433,7 @@ impl Captured {
 /// Run `fut` with a thread-local `warn` subscriber capturing into the
 /// returned buffer. The callers run on a current-thread runtime, so every
 /// task the run spawns is polled on this thread.
-async fn capture_warnings<F: std::future::Future>(fut: F) -> (F::Output, String) {
+pub(crate) async fn capture_warnings<F: std::future::Future>(fut: F) -> (F::Output, String) {
     let log = Captured::default();
     let writer = log.clone();
     let out = {

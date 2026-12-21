@@ -22,9 +22,13 @@ use hplugin::credential::{
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+pub mod backend;
 pub mod functions;
 
-/// This plugin's name: its presenter is the component `aws`.
+pub use backend::cache_backends;
+
+/// This plugin's name: its presenter is the component `aws`, its `s3://`
+/// cache backend `aws.s3`.
 pub const PLUGIN: &str = "aws";
 
 /// Every presenter this plugin provides.
@@ -65,10 +69,12 @@ const AWS_KEYS: &[&str] = &[
 ];
 
 // The material spellings accepted, first present wins: `AccessKeyId` from
-// the AWS CLI, `access_key_id` from a `fields` map an author wrote.
-const AWS_ACCESS_KEY_ID: &[&str] = &["access_key_id", "AccessKeyId"];
-const AWS_SECRET_ACCESS_KEY: &[&str] = &["secret_access_key", "SecretAccessKey"];
-const AWS_SESSION_TOKEN: &[&str] = &["session_token", "SessionToken"];
+// the AWS CLI, `access_key_id` from a `fields` map an author wrote. The `aws`
+// kind declares the same spellings as aliases, so the presenter, the cache
+// backend and the host's kind check accept the same material.
+pub(crate) const AWS_ACCESS_KEY_ID: &[&str] = &["access_key_id", "AccessKeyId"];
+pub(crate) const AWS_SECRET_ACCESS_KEY: &[&str] = &["secret_access_key", "SecretAccessKey"];
+pub(crate) const AWS_SESSION_TOKEN: &[&str] = &["session_token", "SessionToken"];
 
 /// The helper fields this presenter reads (the auth plugin's `helper`
 /// presentation, minus its `presenter`). An unknown key is refused.
@@ -262,11 +268,21 @@ impl CredentialPresenter for Aws {
                 accepts("session_token", AWS_SESSION_TOKEN, false),
             ],
             responds: true,
-            kinds: vec![MaterialKindDecl::new(
-                AWS_KIND,
-                &["access_key_id", "secret_access_key"],
-                &["session_token"],
-            )],
+            // STS answers in PascalCase (`AccessKeyId`, …): the host's kind
+            // check accepts material spelled either way, as this plugin reads it.
+            kinds: vec![
+                [AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN]
+                    .into_iter()
+                    .filter_map(<[&str]>::split_first)
+                    .fold(
+                        MaterialKindDecl::new(
+                            AWS_KIND,
+                            &["access_key_id", "secret_access_key"],
+                            &["session_token"],
+                        ),
+                        |kind, (field, aliases)| kind.with_aliases(field, aliases),
+                    ),
+            ],
             content_selectors: strings(AWS_CONTENT_SELECTORS),
             // A target reaches whichever profile the winning source
             // presented, so every source presents the same ones.

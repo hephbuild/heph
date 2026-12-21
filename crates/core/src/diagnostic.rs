@@ -327,6 +327,10 @@ pub enum HintKind {
     /// The invocation ID is held by another live process: pick a fresh one
     /// (or stop the holder).
     FreshInvocationId,
+    /// A configured remote cache's scheme is one no configured plugin
+    /// provides: add the plugin that provides it to `plugins:`, or remove
+    /// the cache.
+    AddCachePlugin,
     /// Anything else.
     #[serde(other)]
     Other,
@@ -342,6 +346,7 @@ impl HintKind {
             Self::SeeLog => "see_log",
             Self::CredentialSource => "credential_source",
             Self::FreshInvocationId => "fresh_invocation_id",
+            Self::AddCachePlugin => "add_cache_plugin",
             Self::Other => "other",
         }
     }
@@ -356,6 +361,7 @@ impl HintKind {
             "see_log" => Self::SeeLog,
             "credential_source" => Self::CredentialSource,
             "fresh_invocation_id" => Self::FreshInvocationId,
+            "add_cache_plugin" => Self::AddCachePlugin,
             _ => Self::Other,
         }
     }
@@ -819,13 +825,14 @@ mod tests {
     /// stages; a name no kind writes (a newer peer's) reads as `Other`.
     #[test]
     fn every_hint_kind_spelling() {
-        const ROWS: [(HintKind, &str); 7] = [
+        const ROWS: [(HintKind, &str); 8] = [
             (HintKind::DidYouMean, "did_you_mean"),
             (HintKind::ValidValues, "valid_values"),
             (HintKind::DeclareTool, "declare_tool"),
             (HintKind::SeeLog, "see_log"),
             (HintKind::CredentialSource, "credential_source"),
             (HintKind::FreshInvocationId, "fresh_invocation_id"),
+            (HintKind::AddCachePlugin, "add_cache_plugin"),
             (HintKind::Other, "other"),
         ];
         for (kind, name) in ROWS {
@@ -836,6 +843,7 @@ mod tests {
                 | HintKind::SeeLog
                 | HintKind::CredentialSource
                 | HintKind::FreshInvocationId
+                | HintKind::AddCachePlugin
                 | HintKind::Other => {}
             }
             assert_eq!(kind.as_str(), name);

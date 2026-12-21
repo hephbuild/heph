@@ -1861,9 +1861,10 @@ target(name = "b", driver = "auth.credential",
     Ok(())
 }
 
-/// The `azure_workload` preset is Azure's federated credential: the token as
-/// a `0600` file named by `AZURE_FEDERATED_TOKEN_FILE`, with the client and
-/// tenant ids the author passed, verbatim, beside it.
+/// `heph.azure.workload` is Azure's federated credential: the token as a
+/// `0600` file named by `AZURE_FEDERATED_TOKEN_FILE`, with the client and
+/// tenant ids the author passed, verbatim, beside it. The azure plugin's
+/// function, called through the stable ABI as its cdylib hands it over.
 #[tokio::test]
 async fn azure_workload_presents_token_file_and_ids() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -1873,7 +1874,7 @@ async fn azure_workload_presents_token_file_and_ids() -> anyhow::Result<()> {
 target(name = "t", driver = "auth.credential",
        sources = [heph.auth.exec(["sh", "-c", "printf '{\"t\":\"jwt-material\"}'"],
            fields = {"id_token": "t"})],
-       present = heph.auth.azure_workload(client_id = "client-123", tenant_id = "tenant-456"))
+       present = heph.azure.workload(client_id = "client-123", tenant_id = "tenant-456"))
 "#,
     );
     ws.write_build_file(
@@ -6071,5 +6072,137 @@ target(name = "kc", driver = "auth.credential", sources = ["//auth:mint"],
         "the producer runs again under the second job's identity"
     );
     assert!(first.env_derived, "what its dep used was env material");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Backend environment namespaces (stage 5, D23)
+// ---------------------------------------------------------------------------
+
+/// An engine over `root` with one read-write cache, `uri` at `endpoint`, and
+/// the `aws` plugin's backends when `aws`. Its caches are finished, as a
+/// command does when it starts.
+fn engine_with_cache(
+    root: &std::path::Path,
+    uri: String,
+    endpoint: Option<String>,
+    aws: bool,
+) -> anyhow::Result<Arc<heph::engine::Engine>> {
+    let mut engine = heph::engine::Engine::new(heph::engine::Config {
+        remote_caches: vec![heph::engine::RemoteCacheDef {
+            name: "shared".to_owned(),
+            uri,
+            read: true,
+            write: true,
+            concurrency: 4,
+            endpoint,
+            region: None,
+            credential: None,
+        }],
+        remote_cache_allow_http: true,
+        ..heph::engine::Config::for_tests(root)
+    })?;
+    let at = root.to_path_buf();
+    engine.register_provider(move |init| common::buildfile_provider(at, init))?;
+    engine.register_managed_driver(|_| {
+        Box::new(heph::pluginexec::Driver::new_bash().with_host_path())
+    })?;
+    if aws {
+        engine.register_plugin(hplugin_aws::PLUGIN, |_| {
+            Ok(heph::engine::PluginParts::default()
+                .with_cache_backends(hplugin_aws::cache_backends()))
+        })?;
+    }
+    engine.finish_remote_caches(heph::engine::MissingBackend::Fail)?;
+    Ok(Arc::new(engine))
+}
+
+/// D23: `HEPH_S3_*` is the `aws` plugin's namespace, read by its backend from
+/// the environment the host hands it, and by nothing in core. With the plugin
+/// configured, an `s3://` cache that names no credential is refused from its
+/// first use when the namespace holds a key (only `credential:` signs), and
+/// otherwise reads the namespace's location settings and sends unsigned
+/// requests. Without the plugin the cache is refused at start (core does not
+/// serve `s3://` from those variables); and a core `http://` cache never signs
+/// with them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn env_namespaces_are_read_by_the_plugin_not_core() -> anyhow::Result<()> {
+    let _region = EnvVar::set("HEPH_S3_REGION", "us-east-1");
+    let root = tempfile::tempdir()?;
+    std::fs::create_dir_all(root.path().join("pkg"))?;
+    std::fs::write(
+        root.path().join("pkg").join("BUILD"),
+        r#"target(name = "t", driver = "bash", run = "echo t > $OUT", out = "out.txt")"#,
+    )?;
+    let local_cache = heph::engine::HomeDir::for_tests(root.path()).join("cache");
+
+    // The plugin reads the namespace: a key there, on a cache with no
+    // credential, is refused before any request is sent.
+    {
+        let _key = EnvVar::set("HEPH_S3_ACCESS_KEY_ID", "AKIDHEPHNAMESPACE");
+        let _secret = EnvVar::set("HEPH_S3_SECRET_ACCESS_KEY", "namespaced-secret");
+        let (port, seen) = empty_cache_server()?;
+        let engine = engine_with_cache(
+            root.path(),
+            "s3://bucket/heph".to_owned(),
+            Some(format!("http://127.0.0.1:{port}")),
+            true,
+        )?;
+        common::run_drain(&engine, "//pkg:t").await;
+        drop(engine);
+        let seen = seen.lock().expect("seen").clone();
+        assert!(
+            seen.is_empty(),
+            "a cache refused for its HEPH_S3_ key still sent requests: {seen:?}"
+        );
+    }
+
+    // Without the key, the plugin still reads the namespace's location
+    // settings, and its requests are unsigned.
+    std::fs::remove_dir_all(&local_cache)?;
+    let (port, seen) = empty_cache_server()?;
+    let engine = engine_with_cache(
+        root.path(),
+        "s3://bucket/heph".to_owned(),
+        Some(format!("http://127.0.0.1:{port}")),
+        true,
+    )?;
+    common::run_drain(&engine, "//pkg:t").await;
+    drop(engine);
+    let seen = seen.lock().expect("seen").clone();
+    assert!(!seen.is_empty(), "the s3 cache was never read");
+    assert!(
+        seen.iter().all(Option::is_none),
+        "a cache with no credential signed: {seen:?}"
+    );
+
+    // Core reads none of it: without the plugin, `s3://` is refused.
+    let _key = EnvVar::set("HEPH_S3_ACCESS_KEY_ID", "AKIDHEPHNAMESPACE");
+    let _secret = EnvVar::set("HEPH_S3_SECRET_ACCESS_KEY", "namespaced-secret");
+    let err = engine_with_cache(root.path(), "s3://bucket/heph".to_owned(), None, false)
+        .err()
+        .context("no plugin provides s3://")?;
+    let missing = err
+        .chain()
+        .find_map(|e| e.downcast_ref::<heph::engine::MissingCacheBackend>())
+        .context("typed MissingCacheBackend")?;
+    assert_eq!(missing.scheme, "s3");
+
+    // Nor does core's own backend sign with it.
+    std::fs::remove_dir_all(&local_cache)?;
+    let (port, seen) = empty_cache_server()?;
+    let engine = engine_with_cache(
+        root.path(),
+        format!("http://127.0.0.1:{port}/cache"),
+        None,
+        false,
+    )?;
+    common::run_drain(&engine, "//pkg:t").await;
+    let seen = seen.lock().expect("seen").clone();
+    assert!(!seen.is_empty(), "the http cache was never read");
+    assert!(
+        seen.iter().all(Option::is_none),
+        "core signed with the aws namespace: {seen:?}"
+    );
     Ok(())
 }

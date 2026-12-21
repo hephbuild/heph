@@ -33,7 +33,7 @@ mod schema;
 mod unknown;
 
 pub use config_yaml::*;
-pub use home_dir::{DEFAULT_HOME_DIR, HEPH_DIR_PREFIX, HomeDir, normalize};
+pub use home_dir::{DEFAULT_HOME_DIR, HEPH_DIR_PREFIX, HomeDir, NonUtf8HomeDir, normalize};
 pub use options::{Options, decode_opt, deny_unknown};
 pub use root::{get_cwd, get_root};
 pub use schema::config_json_schema;

@@ -12,18 +12,20 @@
 //! mismatch included, disables only this cache for the run and the build goes
 //! on (I12). A cancelled fetch leaves the cache as it found it (D30).
 //!
-//! What maps a credential's material onto a cache client, the one place that
-//! knows the field names of each material kind, is the backends' half:
-//! [`super::remote_cache_credential`].
+//! The kinds a cache's material must be are its backend's declaration
+//! (`BackendDecl::accepts`); the check against them is
+//! [`super::remote_cache_credential`]'s.
 
 use crate::engine::Engine;
-use crate::engine::credential::{Acquired, Chain, CredentialCell};
+use crate::engine::credential::{Acquired, Chain, CredentialCell, Material};
 use crate::engine::credential_refresh::Clock;
 use crate::engine::credential_store::{CredentialStore, store_stamp};
 use crate::engine::driver::targetdef::InputOrigin;
 use crate::engine::error::CycleError;
 use crate::engine::live_credential::{Held, Refresher, Remembered, SharedRefresh, refresh_shared};
-use crate::engine::remote_cache_credential::{ClientMaterial, client_material};
+use crate::engine::remote_cache_credential::{
+    Accepts, KindMismatch, UnregisteredCacheKind, fit_kind,
+};
 use crate::engine::request_state::RequestState;
 use anyhow::Context as _;
 use hbuiltins::plugincredential::{DRIVER_NAME, parse_declaration};
@@ -31,6 +33,7 @@ use hcore::events::BuildEventKind;
 pub use hcore::events::CacheDisablePhase;
 use hcore::hasync::StdCancellationToken;
 use hmodel::htaddr::Addr;
+use hplugin::credential::source::MaterialKindDecl;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -170,10 +173,17 @@ impl std::error::Error for CacheCredentialSkip {}
 /// Whether `e` is, anywhere in its chain, an operation a credentialed cache
 /// skipped. An `io::Error` built around another error (object_store's
 /// `BufWriter` reports a failed upload that way) hides it from `source()`, so
-/// it is unwrapped by hand, as `is_auth_failure` does.
+/// it is unwrapped by hand, as `is_auth_failure` does. A plugin backend's
+/// failure carries the skip as its kind ([`FailureKind::Skip`]): the skip's
+/// own type does not cross the seam.
+///
+/// [`FailureKind::Skip`]: hplugin::cache_backend::FailureKind::Skip
 pub(crate) fn is_credential_skip(e: &anyhow::Error) -> bool {
+    use hplugin::cache_backend::{BackendFailure, FailureKind};
     fn link(e: &(dyn std::error::Error + 'static)) -> bool {
         e.is::<CacheCredentialSkip>()
+            || e.downcast_ref::<BackendFailure>()
+                .is_some_and(|f| f.kind() == FailureKind::Skip)
             || e.downcast_ref::<std::io::Error>()
                 .and_then(std::io::Error::get_ref)
                 .is_some_and(|inner| {
@@ -210,7 +220,10 @@ pub(crate) const LAPSE_LOCK_WAIT: Duration = Duration::from_secs(20);
 pub(crate) struct CacheCredentialCell {
     pub(super) cache: String,
     pub(super) credential: Addr,
-    backend_kind: &'static str,
+    /// The material kinds the cache's backend accepts, in its order of
+    /// preference (its declaration's `accepts`), resolved against the
+    /// registered kinds.
+    accepts: Accepts,
     /// `heph auth login <credential>`, for the warnings.
     remedy: String,
     state: parking_lot::Mutex<CellState>,
@@ -309,11 +322,11 @@ impl std::fmt::Debug for CacheCredentialCell {
 }
 
 impl CacheCredentialCell {
-    pub(crate) fn new(cache: &str, credential: &Addr, backend_kind: &'static str) -> Arc<Self> {
+    pub(crate) fn new(cache: &str, credential: &Addr, accepts: Accepts) -> Arc<Self> {
         Arc::new(Self {
             cache: cache.to_owned(),
             credential: credential.clone(),
-            backend_kind,
+            accepts,
             remedy: format!("heph auth login {}", credential.format()),
             state: parking_lot::Mutex::new(CellState {
                 state: CacheCredentialState::NotBootstrapped,
@@ -329,11 +342,39 @@ impl CacheCredentialCell {
         })
     }
 
-    /// The cell for `def`, when it names a credential.
-    pub(crate) fn for_def(def: &crate::engine::RemoteCacheDef) -> Option<Arc<Self>> {
-        def.credential
-            .as_ref()
-            .map(|addr| Self::new(&def.name, addr, def.backend_kind()))
+    /// The cell for `def`, when it names a credential; `accepts` is what its
+    /// backend declares, by kind name, and `kinds` every registered kind.
+    /// Refused when an accepted kind is registered by no plugin: dropped, the
+    /// cache would turn away every credential with a mismatch that names no
+    /// cause.
+    pub(crate) fn for_def<S: AsRef<str>>(
+        def: &crate::engine::RemoteCacheDef,
+        accepts: &[S],
+        kinds: &[MaterialKindDecl],
+    ) -> Result<Option<Arc<Self>>, UnregisteredCacheKind> {
+        let Some(addr) = def.credential.as_ref() else {
+            return Ok(None);
+        };
+        let accepts = Accepts::resolve(accepts, kinds);
+        if let Some(kind) = accepts.unregistered() {
+            return Err(UnregisteredCacheKind {
+                cache: def.name.clone(),
+                kind: kind.to_owned(),
+            });
+        }
+        Ok(Some(Self::new(&def.name, addr, accepts)))
+    }
+
+    /// What the cache's backend accepts.
+    pub(crate) fn accepts(&self) -> &Accepts {
+        &self.accepts
+    }
+
+    /// `acquired`'s material, held, when it is a kind the cache's backend
+    /// accepts (I14).
+    fn admit(&self, acquired: &Acquired) -> Result<Held, KindMismatch> {
+        fit_kind(&self.accepts, &acquired.material)?;
+        Ok(Held::of(acquired))
     }
 
     /// The sign-in command, for an auth failure after the cache was enabled.
@@ -425,13 +466,30 @@ impl CacheCredentialCell {
     /// An enabled cell holding a bearer that never lapses.
     #[cfg(test)]
     pub(crate) fn enabled_for_tests(cache: &str, credential: &Addr) -> Arc<Self> {
-        let cell = Self::new(cache, credential, "http");
+        let cell = Self::new(cache, credential, Accepts::http_for_tests());
         cell.enabled.store(true, Ordering::Release);
         cell.state.lock().state = CacheCredentialState::Enabled;
         *cell.material.write() = Some(Arc::new(Held {
-            client: Arc::new(ClientMaterial::Bearer("T".into())),
+            fitted: Arc::new(Material {
+                fields: [("token".to_owned(), "T".to_owned())].into(),
+                ..Material::default()
+            }),
             expires_at: None,
             acquired_at: SystemTime::now(),
+            key: "k".into(),
+        }));
+        cell
+    }
+
+    /// An enabled cell whose bearer has lapsed, with nothing to refresh it:
+    /// each operation skips (`LapsedUnderLock`).
+    #[cfg(test)]
+    pub(crate) fn lapsed_for_tests(cache: &str, credential: &Addr) -> Arc<Self> {
+        let cell = Self::enabled_for_tests(cache, credential);
+        *cell.material.write() = Some(Arc::new(Held {
+            fitted: Arc::new(Material::default()),
+            expires_at: Some(1),
+            acquired_at: SystemTime::UNIX_EPOCH,
             key: "k".into(),
         }));
         cell
@@ -465,12 +523,12 @@ impl CacheCredentialCell {
     }
 
     /// The current material, if it is still usable at `now`.
-    fn usable(&self, now: SystemTime) -> Option<Arc<ClientMaterial>> {
+    fn usable(&self, now: SystemTime) -> Option<Arc<Material>> {
         self.material
             .read()
             .as_ref()
             .filter(|held| held.usable_at(now))
-            .map(|held| Arc::clone(&held.client))
+            .map(|held| Arc::clone(&held.fitted))
     }
 
     /// The material for one operation of the cache's client.
@@ -488,7 +546,7 @@ impl CacheCredentialCell {
     /// material within `W` (`credential_busy`; it detaches and the flight
     /// publishes for a later operation), or when the refresh failed: that
     /// disables the cache until the cell forgets the failure (D37).
-    pub(super) async fn material_for_op(&self) -> object_store::Result<Arc<ClientMaterial>> {
+    pub(super) async fn material_for_op(&self) -> object_store::Result<Arc<Material>> {
         if let Some(client) = self.usable(SystemTime::now()) {
             return Ok(client);
         }
@@ -517,31 +575,28 @@ impl CacheCredentialCell {
         )
         .await;
         match refreshed {
-            SharedRefresh::Acquired(acquired) => {
-                match client_material(self.backend_kind, &acquired.material) {
-                    Ok(client) => {
-                        let held = Held::of(client, &acquired);
-                        let client = Arc::clone(&held.client);
-                        // Only into a cell still enabled: one another
-                        // operation disabled or handed back stays so.
-                        let st = self.state.lock();
-                        if st.state != CacheCredentialState::Enabled {
-                            drop(st);
-                            return Err(self.skip(self.not_enabled()));
-                        }
-                        *self.material.write() = Some(Arc::new(held));
-                        Ok(client)
+            SharedRefresh::Acquired(acquired) => match self.admit(&acquired) {
+                Ok(held) => {
+                    let fitted = Arc::clone(&held.fitted);
+                    // Only into a cell still enabled: one another operation
+                    // disabled or handed back stays so.
+                    let st = self.state.lock();
+                    if st.state != CacheCredentialState::Enabled {
+                        drop(st);
+                        return Err(self.skip(self.not_enabled()));
                     }
-                    Err(mismatch) => {
-                        self.disable_enabled(
-                            CacheDisablePhase::Kind,
-                            format!("does not fit the cache: {mismatch}"),
-                            None,
-                        );
-                        Err(self.skip(CacheSkipReason::Disabled))
-                    }
+                    *self.material.write() = Some(Arc::new(held));
+                    Ok(fitted)
                 }
-            }
+                Err(mismatch) => {
+                    self.disable_enabled(
+                        CacheDisablePhase::Kind,
+                        format!("does not fit the cache: {mismatch}"),
+                        None,
+                    );
+                    Err(self.skip(CacheSkipReason::Disabled))
+                }
+            },
             SharedRefresh::CannotRefresh(why) => {
                 tracing::debug!(
                     cache = %self.cache,
@@ -747,6 +802,19 @@ impl FetchClaim {
         let mut st = self.cell.state.lock();
         if st.state == CacheCredentialState::Fetching {
             self.cell.disable_locked(&mut st, phase, reason, failure);
+        }
+    }
+
+    /// Settle the cell on a first fetch's material: enabled when it is a
+    /// kind the backend accepts, disabled for the run otherwise.
+    fn settle(self, acquired: &Acquired, refresh: Option<Arc<CacheRefresh>>) {
+        match self.cell.admit(acquired) {
+            Ok(held) => self.enable(held, refresh),
+            Err(mismatch) => self.disable(
+                CacheDisablePhase::Kind,
+                format!("does not fit the cache: {mismatch}"),
+                None,
+            ),
         }
     }
 }
@@ -1282,14 +1350,11 @@ impl Engine {
     /// store as it stands (D37).
     async fn first_fetch(self: &Arc<Self>, rs: &Arc<RequestState>, credential: &Addr) {
         let request = rs.request_id();
-        let claims: Vec<(Arc<CacheCredentialCell>, FetchClaim)> = self
+        let claims: Vec<FetchClaim> = self
             .remote_caches
             .credential_cells()
             .filter(|c| c.credential == *credential)
-            .filter_map(|c| {
-                c.claim(request, &self.home)
-                    .map(|claim| (Arc::clone(c), claim))
-            })
+            .filter_map(|c| c.claim(request, &self.home))
             .collect();
         if claims.is_empty() {
             return;
@@ -1315,16 +1380,9 @@ impl Engine {
             }),
             Err(_) => None,
         };
-        for (cell, claim) in claims {
+        for claim in claims {
             match &fetched {
-                Ok(acquired) => match client_material(cell.backend_kind, &acquired.material) {
-                    Ok(client) => claim.enable(Held::of(client, acquired), refresh.clone()),
-                    Err(mismatch) => claim.disable(
-                        CacheDisablePhase::Kind,
-                        format!("does not fit the cache: {mismatch}"),
-                        None,
-                    ),
-                },
+                Ok(acquired) => claim.settle(acquired, refresh.clone()),
                 // Cancelled: the claim's drop puts the cell back, and nothing
                 // is remembered as a failure (D30).
                 Err(e)
@@ -1337,7 +1395,7 @@ impl Engine {
                 // claim's drop puts the cell back, nothing is remembered, and
                 // the lookup (or upload) skips as a member of the set would.
                 Err(e) if hcore::hmemoizer::find::<CycleError>(e).is_some() => {
-                    cell.count_skip(CacheSkipReason::Closure);
+                    claim.cell.count_skip(CacheSkipReason::Closure);
                     tracing::debug!(credential = %credential, error = %e, "cache credential fetch reached its requester");
                 }
                 Err(e) => {
@@ -1707,6 +1765,11 @@ mod tests {
         matches!(v, Verdict::Skip(r) if *r == reason)
     }
 
+    /// A cell over core's `http(s)://` backend.
+    fn http_cell(credential: &Addr) -> Arc<CacheCredentialCell> {
+        CacheCredentialCell::new("main", credential, Accepts::http_for_tests())
+    }
+
     /// D36: the first lookup claims the walk; a later one during it waits,
     /// unless it was built under the walk (it skips, and joins the set) or
     /// has waited already; a target outside the set fetches, one inside
@@ -1998,7 +2061,7 @@ mod tests {
     #[test]
     fn a_dropped_claim_leaves_the_cell_unbootstrapped_and_a_settled_one_sticks() {
         let addr = hmodel::htaddr::parse_addr("//auth:cache").expect("addr");
-        let cell = CacheCredentialCell::new("main", &addr, "http");
+        let cell = http_cell(&addr);
         let home = hcore::fsutil::tempdir().expect("home");
         let claim = cell.claim("r1", home.path()).expect("first claim");
         // Another request fetches on its own edges rather than wait (D34).
@@ -2014,7 +2077,7 @@ mod tests {
         let second = cell.claim("r2", home.path()).expect("claim");
         first.enable(
             Held {
-                client: Arc::new(ClientMaterial::Bearer("t".into())),
+                fitted: Arc::new(material(&[("token", "t")])),
                 expires_at: None,
                 acquired_at: SystemTime::now(),
                 key: "k".into(),
@@ -2035,7 +2098,7 @@ mod tests {
             "an enabled cache is not fetched again"
         );
 
-        let cell = CacheCredentialCell::new("main", &addr, "http");
+        let cell = http_cell(&addr);
 
         cell.claim("r1", home.path()).expect("claim again").disable(
             CacheDisablePhase::Kind,
@@ -2064,7 +2127,7 @@ mod tests {
     #[test]
     fn a_turn_off_is_reported_once() {
         let addr = hmodel::htaddr::parse_addr("//auth:cache").expect("addr");
-        let cell = CacheCredentialCell::new("main", &addr, "http");
+        let cell = http_cell(&addr);
         let home = hcore::fsutil::tempdir().expect("home");
         assert!(cell.take_disable_report().is_none(), "not disabled");
         cell.claim("r1", home.path()).expect("claim").disable(
@@ -2114,7 +2177,7 @@ mod tests {
     #[test]
     fn a_remembered_failure_is_fetched_again_only_after_the_store_changed() {
         let addr = hmodel::htaddr::parse_addr("//auth:cache").expect("addr");
-        let cell = CacheCredentialCell::new("main", &addr, "http");
+        let cell = http_cell(&addr);
         let home = hcore::fsutil::tempdir().expect("home");
         let failed_in = |request: &str| {
             Rearm::Acquire(Remembered {
@@ -2213,9 +2276,8 @@ mod tests {
             key: &str,
             run: FakeRun,
         ) -> Arc<CacheCredentialCell> {
-            let cache = CacheCredentialCell::new("main", &addr("//auth:c"), "http");
+            let cache = http_cell(&addr("//auth:c"));
             let lapsed = acquired("old", key, 1);
-            let client = client_material("http", &lapsed.material).expect("bearer");
             let refresh = CacheRefresh::new(
                 Arc::clone(cell),
                 Refresher::fake(env_def(), 0, run),
@@ -2226,7 +2288,7 @@ mod tests {
             cache
                 .claim("r1", home)
                 .expect("claim")
-                .enable(Held::of(client, &lapsed), Some(Arc::new(refresh)));
+                .settle(&lapsed, Some(Arc::new(refresh)));
             cache
         }
 
@@ -2289,7 +2351,7 @@ mod tests {
                     .expect("no deadlock");
             let client = op.expect("join").expect("the cache refreshed");
             assert!(
-                matches!(&*client, ClientMaterial::Bearer(t) if t == "new-1"),
+                client.fields.get("token").map(String::as_str) == Some("new-1"),
                 "the cache took the shared run's material"
             );
             let material = helper.expect("join").expect("the helper refreshed");
@@ -2392,7 +2454,7 @@ mod tests {
     #[tokio::test]
     async fn a_lapse_with_no_refresher_skips_and_unfetches() {
         let addr = hmodel::htaddr::parse_addr("//auth:cache").expect("addr");
-        let cell = CacheCredentialCell::new("main", &addr, "http");
+        let cell = http_cell(&addr);
         let home = hcore::fsutil::tempdir().expect("home");
         let lapsed = Acquired {
             material: Material {
@@ -2408,10 +2470,9 @@ mod tests {
             env_derived: false,
             kept: None,
         };
-        let client = client_material("http", &lapsed.material).expect("bearer");
         cell.claim("r1", home.path())
             .expect("claim")
-            .enable(Held::of(client, &lapsed), None);
+            .settle(&lapsed, None);
         assert!(cell.enabled());
 
         let err = cell.material_for_op().await.expect_err("lapsed");
@@ -2429,7 +2490,7 @@ mod tests {
     #[test]
     fn a_skip_is_found_through_the_clients_wrappers() {
         let addr = hmodel::htaddr::parse_addr("//auth:cache").expect("addr");
-        let cell = CacheCredentialCell::new("main", &addr, "http");
+        let cell = http_cell(&addr);
         let generic = || cell.skip(CacheSkipReason::CredentialBusy);
         assert!(is_credential_skip(
             &anyhow::Error::new(generic()).context("read manifest")
@@ -2442,5 +2503,110 @@ mod tests {
         ));
         assert!(!is_credential_skip(&anyhow::anyhow!("connection refused")));
         assert_eq!(cell.skip_count(CacheSkipReason::CredentialBusy), 3);
+    }
+
+    /// I14, host side: a cache's cell takes what its scheme's backend
+    /// declares it accepts (a plugin's `accepts`, core's own for http), and
+    /// material of another kind disables the cache at bootstrap, phase
+    /// `Kind`. One row per scheme, each with a misfit and a fit.
+    #[test]
+    fn a_cache_kind_must_fit_its_scheme() {
+        use crate::engine::cache_backend_registry::tests::DeclOnly;
+        use crate::engine::cache_backend_registry::{CacheBackendRegistry, MissingBackend};
+        use crate::engine::{RemoteCacheDef, RemoteCacheSet};
+
+        // The kinds the host would hold: auth's, and a key pair a vendor
+        // plugin declares.
+        let kinds = [
+            MaterialKindDecl::new("bearer", &["token"], &[]),
+            MaterialKindDecl::new("basic", &["username", "password"], &[]),
+            MaterialKindDecl::new(
+                "aws",
+                &["access_key_id", "secret_access_key"],
+                &["session_token"],
+            ),
+        ];
+        let mut cache_backends = CacheBackendRegistry::default();
+        for (plugin, schemes, accepts) in [
+            ("aws", &["s3", "s3a"][..], vec!["aws".to_owned()]),
+            ("gcp", &["gs"][..], vec!["bearer".to_owned()]),
+            ("azure", &["az", "abfss"][..], vec!["bearer".to_owned()]),
+        ] {
+            let prepared = cache_backends
+                .prepare(
+                    plugin,
+                    vec![Arc::new(DeclOnly {
+                        name: "store",
+                        schemes: schemes.iter().map(|s| (*s).to_owned()).collect(),
+                        accepts,
+                    })],
+                    |local| Ok(format!("{plugin}.{local}")),
+                )
+                .expect("prepare");
+            cache_backends.insert(prepared);
+        }
+
+        let aws = material(&[("access_key_id", "A"), ("secret_access_key", "S")]);
+        let bearer = material(&[("token", "T")]);
+        let basic = material(&[("username", "u"), ("password", "p")]);
+        let rows: &[(&str, &Material, bool)] = &[
+            ("s3://bucket/x", &bearer, false),
+            ("s3://bucket/x", &aws, true),
+            ("s3a://bucket/x", &basic, false),
+            ("s3a://bucket/x", &aws, true),
+            ("gs://bucket/x", &aws, false),
+            ("gs://bucket/x", &bearer, true),
+            ("az://container/x", &basic, false),
+            ("az://container/x", &bearer, true),
+            ("abfss://fs@acct.dfs.core.windows.net/x", &aws, false),
+            ("abfss://fs@acct.dfs.core.windows.net/x", &bearer, true),
+            ("https://cache.example.com/x", &aws, false),
+            ("https://cache.example.com/x", &bearer, true),
+            ("https://cache.example.com/x", &basic, true),
+        ];
+        let credential = addr("//auth:cache");
+        for (uri, material, fits) in rows {
+            let home = hcore::fsutil::tempdir().expect("home");
+            let set = RemoteCacheSet::build(
+                &[RemoteCacheDef {
+                    name: "main".into(),
+                    uri: (*uri).to_owned(),
+                    read: true,
+                    write: true,
+                    concurrency: hconfig::DEFAULT_CACHE_CONCURRENCY,
+                    endpoint: None,
+                    region: None,
+                    credential: Some(credential.clone()),
+                }],
+                home.path().to_path_buf(),
+                false,
+                &cache_backends,
+                &kinds,
+                MissingBackend::Fail,
+            )
+            .unwrap_or_else(|e| panic!("build {uri}: {e:#}"));
+            let cell = set.credential_cells().next().expect("a credential cell");
+            let acquired = Acquired {
+                material: (*material).clone(),
+                source: "exec(sh)".into(),
+                source_index: 0,
+                acquired_at: SystemTime::now(),
+                key: "k".into(),
+                flight_key: "k".into(),
+                from_disk: false,
+                kept: None,
+                env_derived: false,
+            };
+            cell.claim("r1", home.path())
+                .expect("claim")
+                .settle(&acquired, None);
+            match (cell.state(), fits) {
+                (CacheCredentialState::Enabled, true) => {}
+                (CacheCredentialState::Disabled { phase, .. }, false) => {
+                    assert_eq!(phase, CacheDisablePhase::Kind, "{uri} with {material:?}");
+                }
+                (state, _) => panic!("{uri} with {material:?}: {state:?}"),
+            }
+        }
     }
 }

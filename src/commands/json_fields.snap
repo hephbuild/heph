@@ -170,6 +170,7 @@ inspect failure	fixes_not_written.cause	string	free	default
 inspect failure	fixes_not_written.detail	[string]?	free	default
 inspect failure	hashin	string?	free	default
 inspect failure	hints	[object]	free	default
+inspect failure	hints[].kind	"add_cache_plugin"	free	default
 inspect failure	hints[].kind	"credential_source"	free	default
 inspect failure	hints[].kind	"declare_tool"	free	default
 inspect failure	hints[].kind	"did_you_mean"	free	default
@@ -408,6 +409,7 @@ run	family_unbound.missing	[string]	free	default
 run	file	string?	free	default
 run	hashin	string?	built	opt-in
 run	hints	[object]	free	default
+run	hints[].kind	"add_cache_plugin"	free	default
 run	hints[].kind	"credential_source"	free	default
 run	hints[].kind	"declare_tool"	free	default
 run	hints[].kind	"did_you_mean"	free	default
@@ -705,13 +707,21 @@ tool gc	run_log_dirs_removed	number	free	default
 tool gc	scratch_bytes_removed	number?	free	default
 tool gc	scratch_caches_removed	number?	free	default
 tool gc	stage_entries_removed	number	free	default
+tool plugins	cache_backends	[object]	free	default
+tool plugins	cache_backends[].https_hosts	[object]	free	default
+tool plugins	cache_backends[].https_hosts[].hosts	[string]	free	default
+tool plugins	cache_backends[].https_hosts[].suffix	string	free	default
+tool plugins	cache_backends[].name	string	free	default
+tool plugins	cache_backends[].schemes	[string]	free	default
 tool plugins	drivers	[string]	free	default
 tool plugins	functions	[string]	free	default
 tool plugins	hooks	number	free	default
 tool plugins	name	string	free	default
+tool plugins	presenters	[string]	free	default
 tool plugins	provider	string?	free	default
 tool plugins	runners	[string]	free	default
 tool plugins	source	string	free	default
+tool plugins	sources	[string]	free	default
 tool resolve-plugins	drivers	[string]	free	default
 tool resolve-plugins	providers	[string]	free	default
 tool scratch head	addr	string	free	default
@@ -793,6 +803,7 @@ validate	problems[].addr	string?	free	default
 validate	problems[].boundary	string?	free	default
 validate	problems[].causes	[string]	free	default
 validate	problems[].check	"codegen_overlap"	free	default
+validate	problems[].check	"config"	free	default
 validate	problems[].check	"gitignore"	free	default
 validate	problems[].check	"link"	free	default
 validate	problems[].check	"listed_facts"	free	default
@@ -801,6 +812,7 @@ validate	problems[].check	string	free	default
 validate	problems[].error	string	free	default
 validate	problems[].file	string?	free	default
 validate	problems[].hints	[object]	free	default
+validate	problems[].hints[].kind	"add_cache_plugin"	free	default
 validate	problems[].hints[].kind	"credential_source"	free	default
 validate	problems[].hints[].kind	"declare_tool"	free	default
 validate	problems[].hints[].kind	"did_you_mean"	free	default

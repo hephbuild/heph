@@ -502,7 +502,8 @@ impl SeekableDecoder {
         })
     }
 
-    fn decoded_len(&self) -> u64 {
+    /// The decoded size the seek table accounts for, read at open.
+    pub(crate) fn decoded_len(&self) -> u64 {
         self.decoded.last().copied().unwrap_or_default()
     }
 

@@ -12,7 +12,7 @@
 //!
 //! What it scans: the non-test code of [`GENERIC`], with the lexer
 //! `plugin_agnostic_gate` uses (comments may use a vendor as an example; test
-//! code may name one as a fixture), except the builtin auth plugin. Four
+//! code may name one as a fixture), except the builtin auth plugin. Six
 //! checks:
 //!
 //!   - no identifier segment (`MaterialKind::Aws`, `own_netrc`, `AmazonS3`)
@@ -28,7 +28,15 @@
 //!   - no line of the auth plugin's sources ([`AUTH_PLUGIN`]), its comments
 //!     and test code included, names a vendor
 //!     ([`auth_plugin_names_no_vendor_anywhere`]): it is where a vendor's
-//!     source would land first, so it does not even keep one as an example.
+//!     source would land first, so it does not even keep one as an example;
+//!   - no dependency table or `[features]` of a [`GENERIC`] crate's
+//!     `Cargo.toml` names a vendor crate or feature
+//!     ([`generic_crates_depend_on_no_vendor`]);
+//!   - no description in the `.hephconfig` schema names a vendor, unless
+//!     [`ALLOWED_SCHEMA`] lists it ([`config_schema_names_no_vendor`]).
+//!
+//! The only exemptions are the generic formats and standards (`netrc`,
+//! `oidc`) and version control (`git`), each with its reason.
 //!
 //! Short words (`s3`, `az`, `r2`, `gh`, `sts`, `sso`, `oci`) are matched like
 //! every word: as a whole identifier segment or a whole word of a literal,
@@ -57,15 +65,9 @@ const GENERIC: &[&str] = &[
     "crates/config",
     "crates/builtins",
     "crates/fetch",
+    "crates/cache-objstore",
     "",
 ];
-
-/// Files outside this gate for now, each with the stage that brings it in.
-const NOT_YET: &[(&str, &str)] = &[(
-    "crates/engine/src/engine/remote_cache",
-    "remote cache backends leave core in cred/5, which extends this gate to \
-     remote_cache*.rs",
-)];
 
 /// Vendors, vendor products and the kinds named after them (compared in lower
 /// case, as whole words or identifier segments).
@@ -128,9 +130,6 @@ const VCS: &str = "VCS, not a credential vendor";
 const LOG_TARGET: &str = "a dependency's tracing target in the log filter, not a vendor dispatch";
 /// OpenID Connect is a standard; `oidc` is the auth plugin's generic source.
 const OIDC: &str = "OIDC: a standard, the auth plugin's generic source";
-/// `heph.auth.azure_workload`, the last vendor preset in `heph.auth`: it has
-/// no plugin to move to until plugin-azure exists.
-const CRED5_AZURE: &str = "moves to plugin-azure in cred/5";
 
 /// Mentions that stay, by file and word: `(file, word, mentions, reason)`.
 ///
@@ -184,7 +183,7 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
     (
         "crates/builtins/src/plugincredential/functions.rs",
         "oidc",
-        20,
+        19,
         OIDC,
     ),
     (
@@ -198,13 +197,6 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
         "oidc",
         18,
         OIDC,
-    ),
-    // `heph.auth.azure_workload` and its text.
-    (
-        "crates/builtins/src/plugincredential/functions.rs",
-        "azure",
-        11,
-        CRED5_AZURE,
     ),
 ];
 
@@ -413,9 +405,6 @@ fn generic_crates_name_no_vendor() {
     let mut scanned = 0;
     for (rel, file) in &found {
         let rel_s = rel.to_string_lossy().replace('\\', "/");
-        if NOT_YET.iter().any(|(p, _)| rel_s.starts_with(p)) {
-            continue;
-        }
         scanned += 1;
         let mut check = |n: usize, what: &str, text: &str| {
             for w in named_words(text) {
@@ -563,7 +552,6 @@ const ALLOWED_SURFACE: &[(&str, &str, &str)] = &[
     ("presenter `netrc`", "netrc", NETRC),
     ("function `oidc`", "oidc", OIDC),
     ("source `oidc`", "oidc", OIDC),
-    ("function `azure_workload`", "azure", CRED5_AZURE),
 ];
 
 /// What the auth plugin registers, by name: its functions and their
@@ -635,17 +623,6 @@ const AUTH_PLUGIN: &str = "crates/builtins/src/plugincredential";
 /// by [`ALLOWED`].
 const AUTH_STANDARDS: &[&str] = &["oidc", "netrc", "git"];
 
-/// Whether `file` may name `word` anywhere until cred/5: the last vendor
-/// preset, `heph.auth.azure_workload`, still lives in the auth plugin, and
-/// its docs and tests name what it presets. It is the word [`ALLOWED`] pins
-/// in that file for [`CRED5_AZURE`], so it goes when cred/5 moves the
-/// preset to plugin-azure.
-fn until_cred5(file: &str, word: &str) -> bool {
-    ALLOWED
-        .iter()
-        .any(|(f, w, _, r)| *f == file && *w == word && *r == CRED5_AZURE)
-}
-
 /// The auth plugin is generic: a vendor is a plugin that registers a source
 /// or a presenter with it. Its comments and tests say "a CI provider" or
 /// "a plugin's source" rather than name one, so nothing there reads as a
@@ -668,7 +645,7 @@ fn auth_plugin_names_no_vendor_anywhere() {
         let text = std::fs::read_to_string(path).expect("read source");
         for (i, line) in text.lines().enumerate() {
             for w in named_words(line) {
-                if !AUTH_STANDARDS.contains(&w) && !until_cred5(&rel, w) {
+                if !AUTH_STANDARDS.contains(&w) {
                     offenders.push(format!("{rel}:{}: names `{w}`: {}", i + 1, line.trim()));
                 }
             }
@@ -681,6 +658,187 @@ fn auth_plugin_names_no_vendor_anywhere() {
         offenders.join("\n  ")
     );
 }
+
+/// Whether a `Cargo.toml` table header (without its brackets) is one of the
+/// package's own dependency tables or its `[features]`: `dependencies`,
+/// `dev-dependencies`, `build-dependencies`, their `target.'cfg(..)'.` forms
+/// and their `.<name>` sub-tables. The root's `[workspace.dependencies]` is
+/// the workspace's table, not the root package's.
+fn dependency_table(header: &str) -> bool {
+    if header == "features" {
+        return true;
+    }
+    if header.starts_with("workspace") {
+        return false;
+    }
+    // A `target.'cfg(..)'` key may hold dots: drop its quoted part first.
+    let unquoted: String = header.split('\'').step_by(2).collect();
+    unquoted.split('.').any(|seg| {
+        matches!(
+            seg,
+            "dependencies" | "dev-dependencies" | "build-dependencies"
+        )
+    })
+}
+
+/// `line` without its `#` comment (a `#` inside a string stays).
+fn strip_toml_comment(line: &str) -> &str {
+    let mut quote = None;
+    for (i, c) in line.char_indices() {
+        match (quote, c) {
+            (None, '"' | '\'') => quote = Some(c),
+            (Some(q), _) if c == q => quote = None,
+            (None, '#') => return line.get(..i).unwrap_or(line),
+            _ => {}
+        }
+    }
+    line
+}
+
+/// Each line of `manifest` inside a dependency table or `[features]` that
+/// names a vendor word, as `(line, table, word)`. Every key and value counts:
+/// a dependency's name, its `package`, its `path`, the features it turns on,
+/// a feature's name and what it enables (`object_store/aws`).
+fn vendor_dependency_lines(manifest: &str) -> (usize, Vec<(usize, String, &'static str)>) {
+    let mut table = String::new();
+    let mut lines_read = 0;
+    let mut hits = Vec::new();
+    for (n, raw) in manifest.lines().enumerate() {
+        let line = strip_toml_comment(raw).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(h) = line.strip_prefix('[') {
+            table = h.trim_matches(|c| c == '[' || c == ']').trim().to_owned();
+            continue;
+        }
+        if !dependency_table(&table) {
+            continue;
+        }
+        lines_read += 1;
+        for w in named_words(line) {
+            hits.push((n + 1, table.clone(), w));
+        }
+    }
+    (lines_read, hits)
+}
+
+/// G10: a generic crate's own dependencies and features name no vendor
+/// crate or feature: no `plugin-aws`, no `aws-sdk-*`, `google-cloud-*` or
+/// `azure_*`, no `object_store/aws`. A generic crate that links a vendor's
+/// code knows that vendor, whatever its source text says. Its tests count
+/// too (`[dev-dependencies]`): a generic crate's tests run on a fixture
+/// component, and a vendor's behaviour is tested in its plugin or in
+/// `crates/e2e`, which is not generic.
+#[test]
+fn generic_crates_depend_on_no_vendor() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut offenders = Vec::new();
+    for krate in GENERIC {
+        let path = root.join(krate).join("Cargo.toml");
+        let manifest = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
+        let (read, hits) = vendor_dependency_lines(&manifest);
+        assert!(
+            read > 0,
+            "no dependency or feature line read in {} — the manifest moved or \
+             this parser no longer finds its tables",
+            path.display()
+        );
+        let shown = if krate.is_empty() { "." } else { krate };
+        for (n, table, w) in hits {
+            offenders.push(format!("{shown}/Cargo.toml:{n}: [{table}] names `{w}`"));
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "the generic crates must depend on no vendor crate or feature. These \
+         do:\n  {}\n\nA vendor's dependency belongs to its plugin crate; a \
+         generic crate's test uses a fixture, and a vendor's behaviour is \
+         tested in its plugin or in crates/e2e.",
+        offenders.join("\n  ")
+    );
+}
+
+/// Every `description` in a JSON Schema, with where it is.
+fn schema_descriptions(v: &serde_json::Value, at: &str, out: &mut Vec<(String, String)>) {
+    match v {
+        serde_json::Value::Object(map) => {
+            for (k, child) in map {
+                let here = format!("{at}/{k}");
+                if k == "description"
+                    && let serde_json::Value::String(text) = child
+                {
+                    out.push((here, text.clone()));
+                } else {
+                    schema_descriptions(child, &here, out);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for (i, child) in items.iter().enumerate() {
+                schema_descriptions(child, &format!("{at}/{i}"), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// G10: the `.hephconfig` schema `heph tool config-schema` prints (the one an
+/// editor completes from) names no vendor in its text. A key a vendor's
+/// plugin reads (`endpoint`, `region`) is described by what it is for, and
+/// the plugin's page says what its own backend makes of it.
+#[test]
+fn config_schema_names_no_vendor() {
+    let schema = heph::engine::config_yaml::config_json_schema();
+    let mut descriptions = Vec::new();
+    schema_descriptions(&schema, "#", &mut descriptions);
+    assert!(
+        descriptions.len() > 20,
+        "read only {} descriptions — the schema's shape changed",
+        descriptions.len()
+    );
+    let mut offenders = Vec::new();
+    let mut used = Vec::new();
+    for (at, text) in &descriptions {
+        for w in named_words(text) {
+            if ALLOWED_SCHEMA.iter().any(|(p, a, _)| p == at && *a == w) {
+                used.push((at.as_str(), w));
+            } else {
+                offenders.push(format!("{at} names `{w}`: {text:?}"));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "the config schema must name no vendor. These descriptions do:\n  {}",
+        offenders.join("\n  ")
+    );
+    for (at, word, reason) in ALLOWED_SCHEMA {
+        assert!(
+            !reason.trim().is_empty(),
+            "`{word}` at {at} is allowed without a reason"
+        );
+        assert!(
+            used.iter().any(|(p, w)| p == at && w == word),
+            "`{word}` at {at} is allowed but the schema no longer names it \
+             there — drop it from ALLOWED_SCHEMA"
+        );
+    }
+}
+
+/// Schema descriptions that may name a word, by where they are in the
+/// schema: `(pointer, word, reason)`.
+const ALLOWED_SCHEMA: &[(&str, &str, &str)] = &[
+    // The `.git` directory every walk skips.
+    ("#/$defs/FsConfig/properties/skip/description", "git", VCS),
+    // `${git:branch}`, the scratch lineage.
+    (
+        "#/$defs/ScratchConfig/properties/scope/description",
+        "git",
+        VCS,
+    ),
+];
 
 /// The matching itself: what it must find, and what it must leave alone.
 #[test]
@@ -705,6 +863,32 @@ fn vendor_words_and_imports_are_found() {
     // Longer words that merely contain one are not it.
     assert!(named_words("gitignore digital awsome s3cr3t lazy ghost").is_empty());
     assert!(named_words("env file exec").is_empty());
+
+    // The manifest reader: every dependency table and `[features]`, a
+    // multi-line feature list, a `target.'cfg(..)'` table, an inline table's
+    // `package`; never a comment, the workspace's table or `[package]`.
+    let manifest = "[package]\nname = \"gcp-free\"\n\
+         [workspace.dependencies]\naws-config = \"1\"\n\
+         [dependencies]\n# plugin-aws would be wrong here\nanyhow = \"1\"\n\
+         store = { package = \"object_store\", features = [\"azure\"] }\n\
+         [target.'cfg(target_os = \"macos\")'.dev-dependencies]\nhplugin-gh = { path = \"../plugin-gh\" }\n\
+         [features]\ncloud = [\n  \"store/aws\",\n]\n\
+         [lints]\ns3 = 1\n";
+    let (read, hits) = vendor_dependency_lines(manifest);
+    assert_eq!(read, 6, "{hits:?}");
+    let got: Vec<(usize, &str, &str)> = hits.iter().map(|(n, t, w)| (*n, t.as_str(), *w)).collect();
+    assert_eq!(
+        got,
+        [
+            (8, "dependencies", "azure"),
+            (
+                10,
+                "target.'cfg(target_os = \"macos\")'.dev-dependencies",
+                "gh"
+            ),
+            (13, "features", "aws"),
+        ]
+    );
 
     let s = scan(
         "use hbuiltins::plugincredential::{\n    CredentialDef, Presentation,\n    \

@@ -17,8 +17,8 @@
 //! two new problems: an unbounded set of mutable objects, and no way to relate the
 //! heads that a cross-branch restore has to compare.
 //!
-//! **And the store could not maintain one safely anyway.** [`RemoteCacheBackend`]
-//! has `open_read`, `open_write`, `exists` and `list_names` — no compare-and-swap
+//! **And the store could not maintain one safely anyway.** A cache backend
+//! can get, put, check and list objects — no compare-and-swap
 //! and no delete. So even for a single branch, two jobs finishing together race,
 //! and the *loser* can be the one that finishes last: a job that started from an
 //! older cache would overwrite the pointer with older content. "Latest" would mean
@@ -43,14 +43,12 @@
 //! parent it was last seeded from, and `heph tool scratch push` is the commit.
 
 use crate::engine::Engine;
-use crate::engine::remote_cache::{RemoteCacheBackend, SNAPSHOT_STREAM_BUF, ScratchSource};
+use crate::engine::remote_cache::{SNAPSHOT_STREAM_BUF, ScratchSource, TempBlob};
 use crate::engine::scratch_store::head_meta_path;
 use anyhow::Context as _;
 use borsh::{BorshDeserialize, BorshSerialize};
 use futures::StreamExt as _;
-use std::io::Seek as _;
 use std::path::Path;
-use tokio::io::{AsyncSeekExt as _, AsyncWriteExt as _};
 
 /// Key-layout version. Bumping it makes every older entry invisible rather than
 /// misread, which is the right failure for a cache.
@@ -186,9 +184,10 @@ fn pack<W: std::io::Write>(dir: &Path, out: W) -> anyhow::Result<(Digesting<W>, 
     Ok((enc.finish().context("finish scratch gzip")?, bytes))
 }
 
-/// A snapshot packed into an anonymous temp file, rewound to its start.
+/// A snapshot packed into a temp blob under `remote-tmp`, which the upload
+/// reads by path; removed when this drops.
 struct Packed {
-    file: std::fs::File,
+    archive: TempBlob,
     /// Content hash of the archive, as the key and meta spell it.
     hash: String,
     /// Compressed size: what the upload moves.
@@ -197,20 +196,27 @@ struct Packed {
     bytes: u64,
 }
 
-/// Pack `dir` into a temp file beside it, hashing the archive on the way out.
-fn pack_to_temp(dir: &Path) -> anyhow::Result<Packed> {
-    let out = std::io::BufWriter::with_capacity(SNAPSHOT_STREAM_BUF, temp_file_beside(dir)?);
+/// Pack `dir` into a temp blob under `tmp_dir` (the engine's `remote-tmp`),
+/// hashing the archive on the way out.
+fn pack_to_temp(dir: &Path, tmp_dir: &Path) -> anyhow::Result<Packed> {
+    // The guard exists before the file does, so an error past this point
+    // unlinks whatever was written.
+    let archive = TempBlob::new(tmp_dir);
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(archive.path())
+        .with_context(|| format!("create scratch snapshot temp file {:?}", archive.path()))?;
+    let out = std::io::BufWriter::with_capacity(SNAPSHOT_STREAM_BUF, file);
     let (digest, bytes) = pack(dir, out)?;
     let hash = digest.hash();
-    let mut file = digest
+    digest
         .inner
         .into_inner()
         .map_err(std::io::IntoInnerError::into_error)
         .context("flush scratch snapshot temp file")?;
-    file.seek(std::io::SeekFrom::Start(0))
-        .context("rewind scratch snapshot temp file")?;
     Ok(Packed {
-        file,
+        archive,
         hash,
         len: digest.len,
         bytes,
@@ -220,52 +226,38 @@ fn pack_to_temp(dir: &Path) -> anyhow::Result<Packed> {
 /// Download `key` from `source` and unpack it into `dir`: the bytes
 /// downloaded.
 ///
-/// The archive goes to a temp file beside `dir` first and is unpacked only once
-/// the download completed, so a transfer that dies part way leaves `dir`
-/// exactly as it was.
-async fn pull_snapshot(source: &ScratchSource<'_>, key: &str, dir: &Path) -> anyhow::Result<u64> {
-    let mut dest = tokio::io::BufWriter::with_capacity(
-        SNAPSHOT_STREAM_BUF,
-        tokio::fs::File::from_std(temp_file_beside(dir)?),
-    );
+/// The archive goes to a temp blob under `tmp_dir` (the engine's `remote-tmp`)
+/// first and is unpacked only once the download completed, so a transfer that
+/// dies part way leaves `dir` exactly as it was.
+///
+/// Under `remote-tmp` rather than beside `dir`, because a process killed
+/// mid-transfer leaves a whole compressed cache behind, and only that
+/// directory is swept by age. Its filesystem does not matter: the archive is
+/// read from where it landed, never renamed into `dir`.
+async fn pull_snapshot(
+    source: &ScratchSource<'_>,
+    key: &str,
+    dir: &Path,
+    tmp_dir: &Path,
+) -> anyhow::Result<u64> {
+    let temp = TempBlob::new(tmp_dir);
     let n = source
-        .read_snapshot_into(key, &mut dest)
+        .read_snapshot_into(key, temp.path())
         .await
         .with_context(|| format!("read scratch snapshot {key}"))?
         .ok_or_else(|| anyhow::anyhow!("scratch snapshot {key} vanished"))?;
-    dest.flush()
-        .await
-        .with_context(|| format!("write scratch snapshot {key} locally"))?;
-    let mut file = dest.into_inner().into_std().await;
 
     let dir = dir.to_path_buf();
     hcore::blocking::run(move || {
-        file.seek(std::io::SeekFrom::Start(0))
-            .context("rewind scratch snapshot temp file")
-            .and_then(|_| unpack(file, &dir))
+        // Opened by path: the backend wrote the path, whatever handle it used.
+        std::fs::File::open(temp.path())
+            .with_context(|| format!("open scratch snapshot temp file {:?}", temp.path()))
+            .and_then(|file| unpack(file, &dir))
             .map_err(std::io::Error::other)
     })
     .await
     .context("unpack scratch snapshot")?;
     Ok(n)
-}
-
-/// An anonymous temp file next to `dir`, never inside it.
-///
-/// Beside the directory rather than in memory, because a snapshot is a whole
-/// compressed cache; and beside it rather than in it, so neither a pack nor a
-/// failed download ever touches the tree itself. Anonymous, so a process that
-/// dies mid-transfer leaves nothing behind.
-fn temp_file_beside(dir: &Path) -> anyhow::Result<std::fs::File> {
-    match dir.parent() {
-        Some(parent) => {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("create scratch lineage dir {parent:?}"))?;
-            tempfile::tempfile_in(parent)
-                .with_context(|| format!("create scratch snapshot temp file in {parent:?}"))
-        }
-        None => tempfile::tempfile().context("create scratch snapshot temp file"),
-    }
 }
 
 /// Recursively append `dir`'s contents to `tar` under `rel`.
@@ -384,7 +376,8 @@ impl Engine {
             .find(|s| s.name() == head.cache)
             .ok_or_else(|| anyhow::anyhow!("remote cache `{}` is gone or paused", head.cache))?;
 
-        pull_snapshot(source, &format!("{}.tar.gz", head.stem), dir).await
+        let tmp_dir = self.remote_tmp_dir().await?;
+        pull_snapshot(source, &format!("{}.tar.gz", head.stem), dir, tmp_dir).await
     }
 
     /// Publish `dir` as the next generation of `scope`'s lineage.
@@ -406,12 +399,14 @@ impl Engine {
         }
 
         let d = dir.to_path_buf();
+        let tmp_dir = self.remote_tmp_dir().await?.to_path_buf();
         let Packed {
-            file,
+            archive,
             hash,
             len: blob_len,
             bytes,
-        } = hcore::blocking::run(move || pack_to_temp(&d).map_err(std::io::Error::other)).await?;
+        } = hcore::blocking::run(move || pack_to_temp(&d, &tmp_dir).map_err(std::io::Error::other))
+            .await?;
 
         // `parent + 1` within this scope. A first publish — or one whose parent
         // came from another lineage — starts this scope at 0, because a
@@ -446,45 +441,24 @@ impl Engine {
         };
         let meta_bytes = borsh::to_vec(&meta).context("encode scratch snapshot meta")?;
 
-        let mut blob = tokio::io::BufReader::with_capacity(
-            SNAPSHOT_STREAM_BUF,
-            tokio::fs::File::from_std(file),
-        );
         for (name, backend) in &backends {
             // Payload first, meta last. A reader only ever discovers an entry via
             // its meta, so a half-finished publish is invisible rather than a
             // head pointing at bytes that are not there yet.
-            blob.seek(std::io::SeekFrom::Start(0))
-                .await
-                .context("rewind scratch snapshot temp file")?;
-            write_all(backend.as_ref(), &format!("{stem}.tar.gz"), &mut blob)
+            backend
+                .put_from_file(&format!("{stem}.tar.gz"), archive.path())
                 .await
                 .with_context(|| format!("upload scratch snapshot to `{name}`"))?;
-            write_all(
-                backend.as_ref(),
-                &format!("{stem}.meta"),
-                &mut meta_bytes.as_slice(),
-            )
-            .await
-            .with_context(|| format!("upload scratch meta to `{name}`"))?;
+            backend
+                .write_small(&format!("{stem}.meta"), &meta_bytes)
+                .await
+                .with_context(|| format!("upload scratch meta to `{name}`"))?;
         }
         // Recorded locally so the next publish knows its parent, and so an
         // unchanged re-publish is recognized above.
         write_local_meta(&self.home, slot, scope, &meta);
         Ok((generation, blob_len))
     }
-}
-
-/// Stream `src` to `key` on `backend`, whole.
-async fn write_all(
-    backend: &dyn RemoteCacheBackend,
-    key: &str,
-    src: &mut (impl tokio::io::AsyncBufRead + Unpin + ?Sized),
-) -> anyhow::Result<()> {
-    let mut w = backend.open_write(key).await?;
-    tokio::io::copy_buf(src, &mut w).await?;
-    tokio::io::AsyncWriteExt::shutdown(&mut w).await?;
-    Ok(())
 }
 
 /// The best head in one lineage across every source, by [`better`].
@@ -711,18 +685,77 @@ mod tests {
         );
         assert_eq!(digest.len, digest.inner.len() as u64);
 
-        let mut packed = pack_to_temp(&src).expect("pack to temp");
+        let remote_tmp = tmp.path().join("remote-tmp");
+        std::fs::create_dir_all(&remote_tmp).expect("mkdir remote-tmp");
+        let packed = pack_to_temp(&src, &remote_tmp).expect("pack to temp");
         assert_eq!(packed.hash, digest.hash(), "same tree, same archive");
         assert_eq!(packed.len, digest.len);
-        let mut on_disk = Vec::new();
-        std::io::Read::read_to_end(&mut packed.file, &mut on_disk).expect("read temp");
+        let path = packed.archive.path().to_path_buf();
+        assert_eq!(
+            path.parent(),
+            Some(remote_tmp.as_path()),
+            "under remote-tmp"
+        );
+        let on_disk = std::fs::read(&path).expect("read temp");
         assert_eq!(on_disk, digest.inner, "the temp file holds the archive");
+        drop(packed);
+        assert_eq!(
+            std::fs::read_dir(&remote_tmp)
+                .expect("ls remote-tmp")
+                .count(),
+            0,
+            "the temp file goes with the guard",
+        );
         assert_eq!(
             std::fs::read_dir(tmp.path().join("lineage"))
                 .expect("ls lineage")
                 .count(),
             1,
-            "the temp file is anonymous: nothing but `head` in the lineage",
+            "nothing but `head` in the lineage",
+        );
+    }
+
+    /// A heph killed between packing a snapshot and finishing its upload never
+    /// drops the guard, and leaves a whole compressed cache behind. It lands
+    /// under `remote-tmp`, where the age-gated sweep reclaims it like any blob
+    /// temp; beside the lineage dir, nothing ever would.
+    #[test]
+    fn an_abandoned_snapshot_temp_is_reclaimed_by_the_remote_tmp_sweep() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let src = tmp.path().join("lineage").join("head");
+        std::fs::create_dir_all(&src).expect("mkdir");
+        std::fs::write(src.join("f"), b"cache contents").expect("write");
+        let remote_tmp = tmp.path().join("remote-tmp");
+        std::fs::create_dir_all(&remote_tmp).expect("mkdir remote-tmp");
+
+        // The kill: no destructor runs.
+        let packed =
+            std::mem::ManuallyDrop::new(pack_to_temp(&src, &remote_tmp).expect("pack to temp"));
+        let path = packed.archive.path().to_path_buf();
+        assert!(path.exists(), "the killed run left its archive behind");
+
+        // A live run's temp is left alone...
+        crate::engine::remote_cache::sweep_abandoned_temps(&remote_tmp);
+        assert!(path.exists(), "a fresh snapshot temp may be live");
+
+        // ...and one past the sweep age is reclaimed.
+        let when = std::time::SystemTime::now()
+            - crate::engine::remote_cache::TEMP_SWEEP_AGE
+            - std::time::Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .expect("open abandoned temp")
+            .set_times(std::fs::FileTimes::new().set_modified(when))
+            .expect("backdate abandoned temp");
+        crate::engine::remote_cache::sweep_abandoned_temps(&remote_tmp);
+        assert!(!path.exists(), "an abandoned snapshot temp is reclaimed");
+        assert_eq!(
+            std::fs::read_dir(tmp.path().join("lineage"))
+                .expect("ls lineage")
+                .count(),
+            1,
+            "and none was ever written beside `head`",
         );
     }
 
@@ -747,7 +780,7 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl RemoteCacheBackend for OneObject {
+    impl crate::engine::remote_cache::stub::StreamStub for OneObject {
         async fn open_read(
             &self,
             _key: &str,
@@ -785,7 +818,7 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl RemoteCacheBackend for Lineage {
+    impl crate::engine::remote_cache::stub::StreamStub for Lineage {
         async fn open_read(
             &self,
             key: &str,
@@ -908,8 +941,12 @@ mod tests {
         );
         let sources = set.scratch_sources().await;
         let dir = tmp.path().join("lineage").join("head");
+        // A tree of its own, unrelated to `dir`'s: the archive is unpacked from
+        // where it landed and never renamed into `dir`, so `remote-tmp` may be
+        // on another filesystem than the scratch store.
+        let remote_tmp = tempfile::tempdir().expect("remote-tmp");
 
-        let n = pull_snapshot(&sources[0], "k.tar.gz", &dir)
+        let n = pull_snapshot(&sources[0], "k.tar.gz", &dir, remote_tmp.path())
             .await
             .expect("pull");
         assert_eq!(n, len, "reports the bytes downloaded");
@@ -923,6 +960,13 @@ mod tests {
                 .count(),
             1,
             "no temp file is left beside `head`",
+        );
+        assert_eq!(
+            std::fs::read_dir(remote_tmp.path())
+                .expect("ls remote-tmp")
+                .count(),
+            0,
+            "the downloaded archive is unlinked once unpacked",
         );
     }
 
@@ -945,8 +989,10 @@ mod tests {
         let dir = lineage.join("head");
         std::fs::create_dir_all(&dir).expect("mkdir");
         std::fs::write(dir.join("old"), b"was here").expect("write");
+        let remote_tmp = tmp.path().join("remote-tmp");
+        std::fs::create_dir_all(&remote_tmp).expect("mkdir remote-tmp");
 
-        let err = pull_snapshot(&sources[0], "k.tar.gz", &dir)
+        let err = pull_snapshot(&sources[0], "k.tar.gz", &dir, &remote_tmp)
             .await
             .expect_err("the body fails half way");
         assert!(format!("{err:#}").contains("connection reset"), "{err:#}");
@@ -961,6 +1007,13 @@ mod tests {
             std::fs::read_dir(&lineage).expect("ls lineage").count(),
             1,
             "no temp file is left beside `head`",
+        );
+        assert_eq!(
+            std::fs::read_dir(&remote_tmp)
+                .expect("ls remote-tmp")
+                .count(),
+            0,
+            "the partial download is unlinked",
         );
     }
 

@@ -888,10 +888,13 @@ fn signal_after_the_tool_exits_cancels_the_uploads() -> anyhow::Result<()> {
     for (name, sig) in [("INT", libc::SIGINT), ("TERM", SIGTERM)] {
         let remote = StallingRemote::start()?;
         let ws = Workspace::new()?;
+        // `s3://` is served by the `aws` cdylib's backend, so the workspace
+        // configures it, as a real one must.
         ws.config(&format!(
-            "{}caches:\n  stall:\n    uri: s3://bucket/p\n    endpoint: http://127.0.0.1:{}\n    \
+            "{}{}caches:\n  stall:\n    uri: s3://bucket/p\n    endpoint: http://127.0.0.1:{}\n    \
              region: us-east-1\n    read: false\n    write: true\n",
             common::BASE_CONFIG,
+            dist.plugin_entry(ws.root(), "aws")?,
             remote.port
         ))?;
         ws.write(
@@ -906,8 +909,6 @@ target(name = "tool", driver = "bash", entrypoint = True, deps = {"d": ":dep"},
         let mut child = ws
             .cmd(&dist, &["run", "//app:tool"])
             .env("HEPH_E2E_RAN", &ran)
-            .env("AWS_ACCESS_KEY_ID", "heph-e2e")
-            .env("AWS_SECRET_ACCESS_KEY", "heph-e2e")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

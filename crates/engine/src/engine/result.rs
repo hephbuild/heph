@@ -10757,7 +10757,7 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl crate::engine::remote_cache::RemoteCacheBackend for EvictedBlobBackend {
+    impl crate::engine::remote_cache::stub::StreamStub for EvictedBlobBackend {
         async fn open_read(
             &self,
             key: &str,
@@ -10834,7 +10834,7 @@ mod tests {
         let home = engine.home.to_path_buf();
         Arc::get_mut(&mut engine)
             .expect("engine must not be shared yet")
-            .remote_caches = crate::engine::RemoteCacheSet::with_backend(
+            .remote_caches = crate::engine::RemoteCacheSet::backend_slot(
             Arc::new(EvictedBlobBackend {
                 root: remote.path().to_path_buf(),
             }),
@@ -10999,7 +10999,7 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl crate::engine::remote_cache::RemoteCacheBackend for CountingRemoteBackend {
+    impl crate::engine::remote_cache::stub::StreamStub for CountingRemoteBackend {
         async fn open_read(
             &self,
             key: &str,
@@ -11063,7 +11063,7 @@ mod tests {
         let home = engine.home.to_path_buf();
         Arc::get_mut(&mut engine)
             .expect("engine must not be shared yet")
-            .remote_caches = crate::engine::RemoteCacheSet::with_backend(backend, home);
+            .remote_caches = crate::engine::RemoteCacheSet::backend_slot(backend, home);
         engine
     }
 
@@ -14688,7 +14688,7 @@ mod tests {
             let home = engine.home.to_path_buf();
             Arc::get_mut(&mut engine)
                 .expect("engine must not be shared yet")
-                .remote_caches = crate::engine::RemoteCacheSet::with_backend(
+                .remote_caches = crate::engine::RemoteCacheSet::backend_slot(
                 Arc::new(EvictedBlobBackend {
                     root: remote.path().to_path_buf(),
                 }),
@@ -14835,7 +14835,7 @@ mod tests {
     struct ErroringRemoteBackend;
 
     #[async_trait::async_trait]
-    impl crate::engine::remote_cache::RemoteCacheBackend for ErroringRemoteBackend {
+    impl crate::engine::remote_cache::stub::StreamStub for ErroringRemoteBackend {
         async fn open_read(
             &self,
             key: &str,
@@ -14871,7 +14871,7 @@ mod tests {
         Arc::get_mut(&mut engine)
             .expect("engine must not be shared yet")
             .remote_caches =
-            crate::engine::RemoteCacheSet::with_backend(Arc::new(ErroringRemoteBackend), home);
+            crate::engine::RemoteCacheSet::backend_slot(Arc::new(ErroringRemoteBackend), home);
         let addr = hmodel::htaddr::parse_addr("//pkg:a")?;
 
         let (res, events) = resolve_collecting_events(&engine, &addr).await;
