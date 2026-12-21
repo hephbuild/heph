@@ -430,7 +430,7 @@ fn fix_selects_the_same_code_as_lint() {
 /// `cargo fmt --check` must cover every member too.
 ///
 /// The fourth selection axis, and the last one still hand-maintained: the fmt
-/// pass takes an explicit 34-entry `-p` list (`qualityCrates` in `devenv.nix`)
+/// pass takes an explicit `-p` list (`qualityCrateNames` in `devenv.nix`)
 /// rather than `--all`. Add a member and forget the `-p`, and `lint` reports
 /// green on an unformatted crate forever — the same silent hole as a member
 /// that never gets clippy'd, one tool over.
@@ -441,18 +441,30 @@ fn the_fmt_pass_covers_every_workspace_member() {
     let members = workspace_members(&manifest);
     let devenv = std::fs::read_to_string(root.join("devenv.nix")).expect("read devenv.nix");
 
-    // Scoped to the `qualityCrates = "…"` value, not searched across the whole
-    // file: `scripts.tst.exec` also carries `-p plugin-stabby` and `-p
+    // Scoped to the `qualityCrateNames = [ … ];` list, not searched across the
+    // whole file: `scripts.tst.exec` also carries `-p plugin-stabby` and `-p
     // plugin-sdk`, so a whole-file search stays green when either is deleted
-    // from `qualityCrates` — satisfied by the `tst` line while `cargo fmt
-    // --check` quietly stops looking at the crate.
+    // from the list — satisfied by the `tst` line while `cargo fmt --check`
+    // quietly stops looking at the crate.
+    assert!(
+        devenv.contains(
+            "qualityCrates = lib.concatMapStringsSep \" \" (c: \"-p ${c}\") qualityCrateNames;"
+        ),
+        "`qualityCrates` is no longer derived from `qualityCrateNames`, so the \
+         list checked below is not what `cargo fmt` selects"
+    );
     let (_, after) = devenv
-        .split_once("qualityCrates = \"")
-        .expect("devenv.nix defines qualityCrates");
+        .split_once("qualityCrateNames = [")
+        .expect("devenv.nix defines qualityCrateNames");
     let (quality_crates, _) = after
-        .split_once('"')
-        .expect("the qualityCrates string is closed");
-    let selected: Vec<&str> = quality_crates.split_whitespace().collect();
+        .split_once("];")
+        .expect("the qualityCrateNames list is closed");
+    let selected: Vec<&str> = quality_crates
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| line.trim_matches('"'))
+        .collect();
 
     // The package name is the last path component for every member here; the
     // root package (`heph`) is not in `members` and is listed separately.
@@ -465,7 +477,7 @@ fn the_fmt_pass_covers_every_workspace_member() {
 
     assert!(
         missing.is_empty(),
-        "these workspace members are not in `qualityCrates`, so `cargo fmt \
+        "these workspace members are not in `qualityCrateNames`, so `cargo fmt \
          --check` never looks at them and `lint` reports green on unformatted \
          code: {missing:?}"
     );

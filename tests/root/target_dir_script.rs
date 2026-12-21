@@ -39,9 +39,21 @@ pub(crate) fn scripts(devenv: &str) -> Vec<(String, String)> {
     out
 }
 
+/// The body of `installPlugin`, the generator every `install-<p>-plugin`
+/// script comes from.
+fn install_plugin(devenv: &str) -> (String, String) {
+    let (_, after) = devenv
+        .split_once("installPlugin = p: ''")
+        .expect("devenv.nix defines installPlugin as a '' string");
+    let (body, _) = after.split_once("'';").expect("installPlugin is closed");
+    ("installPlugin".to_string(), body.to_string())
+}
+
 #[test]
 fn a_script_that_builds_reads_the_target_dir_it_built() {
-    let scripts = scripts(&devenv());
+    let devenv = devenv();
+    let mut scripts = scripts(&devenv);
+    scripts.push(install_plugin(&devenv));
     let mut checked = Vec::new();
     for (name, body) in &scripts {
         if !body.contains("cargo build") || !body.contains("target-dir") {
@@ -59,7 +71,7 @@ fn a_script_that_builds_reads_the_target_dir_it_built() {
         checked.push(name.as_str());
     }
     // Not vacuous: the scripts this exists for were found and checked.
-    for want in ["e2e", "install-go-plugin", "install-release-build"] {
+    for want in ["e2e", "installPlugin", "install-release-build"] {
         assert!(checked.contains(&want), "{want} not checked: {checked:?}");
     }
 }
