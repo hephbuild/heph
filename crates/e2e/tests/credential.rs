@@ -21,6 +21,7 @@ mod common;
 
 use anyhow::Context as _;
 use common::Workspace;
+use heph::engine::credential::StoreLookup;
 use std::sync::Arc;
 
 /// `EResult` has no `Debug`, so `expect_err` will not compile. Unwrap the error
@@ -7431,7 +7432,10 @@ async fn stored_key_predicts_the_entry_a_pass_env_value_filed() -> anyhow::Resul
         Some(filed)
     );
     assert!(
-        engine.stored_hit(&rs, &addr, source).await?.is_some(),
+        matches!(
+            engine.stored_hit(&rs, &addr, source).await?,
+            StoreLookup::Hit(_)
+        ),
         "status and explain find a's entry"
     );
 
@@ -7441,7 +7445,76 @@ async fn stored_key_predicts_the_entry_a_pass_env_value_filed() -> anyhow::Resul
         Some(filed),
         "the prediction moves with the value"
     );
-    assert!(engine.stored_hit(&rs, &addr, source).await?.is_none());
+    let found = engine.stored_hit(&rs, &addr, source).await?;
+    assert!(matches!(found, StoreLookup::Nothing), "{found:?}");
+    Ok(())
+}
+
+/// A credential derived from one whose source has `pass_env` is predicted
+/// as acquiring it keys it: the parent's key, folded into the child's,
+/// carries what the parent passes from this environment. So `status` and
+/// `explain` find the child's entry under the value it was filed under, and
+/// under another value never report it as the one a run would be handed.
+#[tokio::test]
+async fn stored_hit_follows_a_parent_pass_env_value() -> anyhow::Result<()> {
+    const VAR: &str = "HEPH_E2E_PASS_PARENT";
+    let ws = Workspace::new();
+    let counter = ws.dir.path().join("runs");
+    let child_runs = ws.dir.path().join("child-runs");
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"{parent}
+target(name = "c", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c",
+           "echo x >> '{cc}'; printf '{{\"token\":\"child\"}}'"],
+           fields = {{"token": "token"}}, credentials = [":p"])],
+       ttl = "10m",
+       present = {{"env": {{"CRED_OUT": "${{token}}"}}}})
+"#,
+            parent = echoing_credential(
+                "p",
+                &counter,
+                VAR,
+                r#", pass_env = ["HEPH_E2E_PASS_PARENT"]"#,
+            ),
+            cc = child_runs.display(),
+        ),
+    );
+    ws.write_build_file("app", &out_consumer("a", "//auth:c"));
+    let _a = EnvVar::set(VAR, "a");
+    assert_eq!(run_fresh(&ws, "//app:a").await?, "child");
+    let filed = store_keys_of(&ws, "//auth:c")?;
+    let [filed] = filed.as_slice() else {
+        anyhow::bail!("one entry for //auth:c, got {filed:?}");
+    };
+
+    let engine = ws.reopen()?;
+    let addr = heph::htaddr::parse_addr("//auth:c")?;
+    let parent = heph::htaddr::parse_addr("//auth:p")?;
+    let spec = ws.get_spec("//auth:c").await?;
+    let def = hbuiltins::plugincredential::parse_declaration(&spec)?;
+    let source = def.sources.first().context("a declaration with a source")?;
+    let rs = engine.new_state();
+    assert_eq!(
+        engine.stored_key(&rs, &addr, source).await?.as_ref(),
+        Some(filed),
+        "the child's key folds in the parent's, pass-env parent included"
+    );
+    let found = engine.stored_hit(&rs, &addr, source).await?;
+    assert!(matches!(found, StoreLookup::Hit(_)), "{found:?}");
+
+    let _b = EnvVar::set(VAR, "b");
+    assert_ne!(
+        engine.stored_key(&rs, &addr, source).await?.as_ref(),
+        Some(filed),
+        "the parent's value moves the child's key"
+    );
+    let found = engine.stored_hit(&rs, &addr, source).await?;
+    let StoreLookup::DependsOn { parents } = &found else {
+        anyhow::bail!("a's entry is not the one a run under b is handed: {found:?}");
+    };
+    assert_eq!(parents, &[parent]);
     Ok(())
 }
 
