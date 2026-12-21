@@ -3812,12 +3812,12 @@ mod tests {
         // A signing setting refused at open, as the kit types it: the
         // variable, then the same hint.
         let refused = BackendFailure::auth(anyhow::Error::new(cache_objstore::SigningSetting {
-            variable: "HEPH_GCS_SERVICE_ACCOUNT_KEY".to_owned(),
+            variable: "HEPH_OBJSTORE_KEY_FILE".to_owned(),
         }))
-        .context("open the cache backend `gcs` of plugin \"gcp\"");
+        .context("open the cache backend `objstore` of plugin \"fixture\"");
         let msg = auth_warning("master", &refused, None, &one);
         assert!(
-            msg.contains("`HEPH_GCS_SERVICE_ACCOUNT_KEY` would choose who signs"),
+            msg.contains("`HEPH_OBJSTORE_KEY_FILE` would choose who signs"),
             "{msg}"
         );
         assert!(!msg.contains('…'), "{msg}");
