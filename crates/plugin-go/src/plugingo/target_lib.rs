@@ -1,5 +1,6 @@
 use crate::plugingo::driver_compile::{CompileParams, build_compile_spec};
 use crate::plugingo::factors::Factors;
+use crate::plugingo::pkg_analysis::GoModule;
 use crate::plugingo::target_std::archive_filename;
 use hmodel::htaddr::Addr;
 use hplugin::provider::TargetSpec;
@@ -23,6 +24,7 @@ pub fn build_spec(
     src_addrs: &[String],
     go_version: &str,
     go_module: &str,
+    module: Option<&GoModule>,
     golist_addr: Option<&Addr>,
     embed_file_addrs: &[String],
     embed_src_addrs: &[String],
@@ -42,6 +44,7 @@ pub fn build_spec(
         factors,
         go_version,
         go_module,
+        module,
         transitive_libs,
         src_addrs,
         s_files: &[],
@@ -107,6 +110,7 @@ mod tests {
             &src_addrs(),
             V,
             "",
+            None,
             golist,
             embed_files,
             embed_src,

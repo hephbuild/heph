@@ -293,6 +293,9 @@ pub fn collect_cross_pkg_asm_headers(
     out.into_iter().collect()
 }
 
+/// Borsh-encoded inside `GoPackage` in `package.bin`: a field change MUST bump
+/// `GO_GOLIST_FORMAT_VERSION` (driver_golist.rs).
+/// `test_go_package_borsh_layout_is_frozen` guards this.
 #[derive(Debug, Clone, Serialize, Deserialize, BorshSerialize, BorshDeserialize)]
 pub struct GoModule {
     #[serde(rename = "Path")]
@@ -301,6 +304,11 @@ pub struct GoModule {
     pub version: Option<String>,
     #[serde(rename = "Dir")]
     pub dir: Option<String>,
+    /// The module's `go` line (`1.21`, `1.21.3`), as `go list` reports it.
+    /// Absent when `go.mod` has none. What `-lang` and the vet cfg's
+    /// `GoVersion` derive from (`driver_compile::lang_flag`).
+    #[serde(rename = "GoVersion", default)]
+    pub go_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, BorshSerialize, BorshDeserialize)]
@@ -1104,6 +1112,69 @@ example.com/a v1.3.0 h1:ddd=
         assert_eq!(
             got, golden,
             "PackageAddrs borsh layout changed — bump GO_GOLIST_FORMAT_VERSION in driver_golist.rs"
+        );
+    }
+
+    /// `package.bin` is a borsh `GoPackage`, `GoModule` nested in it: as with
+    /// `PackageAddrs`, a field change breaks decode of cached `_golist`
+    /// artifacts. If this fails, bump `GO_GOLIST_FORMAT_VERSION`
+    /// (driver_golist.rs) and re-pin.
+    #[test]
+    fn test_go_package_borsh_layout_is_frozen() {
+        let x = || "x".to_string();
+        let pkg = GoPackage {
+            import_path: x(),
+            dir: Some(x()),
+            name: Some(x()),
+            go_files: vec![x()],
+            s_files: vec![x()],
+            h_files: vec![x()],
+            test_go_files: vec![x()],
+            xtest_go_files: vec![x()],
+            embed_patterns: vec![x()],
+            embed_files: vec![x()],
+            test_embed_patterns: vec![x()],
+            test_embed_files: vec![x()],
+            xtest_embed_patterns: vec![x()],
+            xtest_embed_files: vec![x()],
+            imports: vec![x()],
+            test_imports: vec![x()],
+            xtest_imports: vec![x()],
+            standard: true,
+            module: Some(GoModule {
+                path: x(),
+                version: Some(x()),
+                dir: Some(x()),
+                go_version: Some(x()),
+            }),
+            match_: vec![x()],
+            incomplete: true,
+            error: Some(GoPackageError { err: x() }),
+        };
+        // String: u32 len + b"x". Option: tag 1 + value. Vec: u32 len=1 + string.
+        let string: &[u8] = &[0x01, 0x00, 0x00, 0x00, 0x78];
+        let some: Vec<u8> = [&[0x01][..], string].concat();
+        let vec: Vec<u8> = [&[0x01, 0x00, 0x00, 0x00][..], string].concat();
+        let mut golden: Vec<u8> = Vec::new();
+        golden.extend_from_slice(string); // import_path
+        golden.extend_from_slice(&some); // dir
+        golden.extend_from_slice(&some); // name
+        for _ in 0..14 {
+            golden.extend_from_slice(&vec); // go_files ..= xtest_imports
+        }
+        golden.push(0x01); // standard
+        golden.push(0x01); // module: Some
+        golden.extend_from_slice(string); // module.path
+        for _ in 0..3 {
+            golden.extend_from_slice(&some); // module.version, .dir, .go_version
+        }
+        golden.extend_from_slice(&vec); // match_
+        golden.push(0x01); // incomplete
+        golden.extend_from_slice(&some); // error
+        let got = encode_go_package(&pkg).expect("encode");
+        assert_eq!(
+            got, golden,
+            "GoPackage/GoModule borsh layout changed — bump GO_GOLIST_FORMAT_VERSION in driver_golist.rs"
         );
     }
 }

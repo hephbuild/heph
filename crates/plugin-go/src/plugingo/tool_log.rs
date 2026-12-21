@@ -137,6 +137,28 @@ impl<'io> ToolLog<'io> {
             Self::OwnFile(path) => ProcessFailed::from_output(path, output),
         }
     }
+
+    /// [`failed`](Self::failed), with `$ <command>` written to the log first,
+    /// so the log says what was run as well as what it printed.
+    pub(crate) async fn failed_running(&mut self, command: &str, output: &Output) -> anyhow::Error {
+        let line = format!("$ {command}\n");
+        match self {
+            Self::Captured(log) => log.write(StreamId::Stderr, line.as_bytes()).await,
+            Self::OwnFile(path) => {
+                use std::io::Write as _;
+                // Best effort: the streams still reach the log without it.
+                if let Err(e) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&*path)
+                    .and_then(|mut f| f.write_all(line.as_bytes()))
+                {
+                    tracing::debug!(path = %path.display(), error = %e, "writing the command line to the log");
+                }
+            }
+        }
+        self.failed(output).await
+    }
 }
 
 #[cfg(test)]
