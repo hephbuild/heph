@@ -17,7 +17,8 @@ A user installs either kind the same way: one `plugins:` entry in
 `path:`. The manifest names the hosts; the user never does.
 
 In this version a Starlark plugin contributes **functions only**. Providers,
-drivers, hooks and runners come from native plugins.
+drivers, hooks, runners, credential presenters and sources, and remote cache
+backends come from native plugins.
 
 Where the code lives:
 
@@ -69,7 +70,7 @@ one zip per platform from its upstream release.
   "manifest": 1,
   "name": "go",
   "version": "0.42.0",
-  "host": { "name": "core.native", "requires": "0.25.0" },
+  "host": { "name": "core.native", "requires": "0.27.0" },
   "entries": { "providers": "lib", "drivers": "lib", "functions": "lib" },
   "assets": {
     "lib": [
@@ -101,7 +102,7 @@ one zip per platform from its upstream release.
 | `name` | The plugin's `heph.<name>` namespace | `[a-z_][a-z0-9_]*`, unique across every plugin. `core`, `plugin` and `heph` are reserved, as is every builtin's name. |
 | `version` | The plugin's own version | Shown in messages and `heph tool plugin list`. Never hashed. |
 | `host` | The plugin's default host, `{ "name", "requires" }` | Runs every entry written as a plain path. Required when an entry is a plain path; refused when no entry uses it. |
-| `entries` | Which plugin path serves each component kind, and on which host: `providers`, `drivers`, `functions`, `hooks`, `runners` | At least one. A plain path runs on the default `host`; an object `{ "host": {…}, "path": "…" }` runs on its own host. |
+| `entries` | Which plugin path serves each component kind, and on which host: `providers`, `drivers`, `functions`, `hooks`, `runners`, `presenters` and `sources` (credentials, see [CREDENTIALS.md](CREDENTIALS.md)), `cache_backends` (remote cache backends) | At least one. A plain path runs on the default `host`; an object `{ "host": {…}, "path": "…" }` runs on its own host. |
 | `assets` | The files the plugin ships: asset name → variants | At most 1,000. See [Assets](#assets). |
 
 The parse is strict: an unknown field at any level, a key given twice in
@@ -119,7 +120,7 @@ format; the host checks it before any asset is fetched.
 
 | Host | Owner | `requires` | Kinds it runs |
 | --- | --- | --- | --- |
-| `core.native` | The engine | The plugin's ABI version, a string such as `"0.25.0"`, checked with the same rule as the library's own ABI symbol, which still has the final say at `dlopen` | Every kind |
+| `core.native` | The engine | The plugin's ABI version, a string such as `"0.27.0"`, checked with the same rule as the library's own ABI symbol, which still has the final say at `dlopen` | Every kind |
 | `buildfile.starlark` | The builtin `buildfile` plugin | An integer API level, today `1`. A level-N host runs every plugin of level N or lower unchanged | `functions` |
 
 Every entry a plugin runs on `core.native` names the same file: one library
@@ -137,7 +138,7 @@ Starlark functions that declare targets on it:
   "manifest": 1,
   "name": "proto",
   "version": "1.2.0",
-  "host": { "name": "core.native", "requires": "0.25.0" },
+  "host": { "name": "core.native", "requires": "0.27.0" },
   "entries": {
     "drivers": "lib",
     "functions": { "host": { "name": "buildfile.starlark", "requires": 1 }, "path": "star/functions.star" }
@@ -180,7 +181,7 @@ The rules:
   (`buildfile.starlark` before `core.native`), and the first failure stops the
   plugin: a broken Starlark module fails before any `dlopen`.
 
-Each host writes `requires` in its own format, so `"0.25.0"` and `1` sit side
+Each host writes `requires` in its own format, so `"0.27.0"` and `1` sit side
 by side.
 
 ## Assets
@@ -692,7 +693,8 @@ failure, so it exits non-zero after printing it.
 
 `heph tool plugins` is removed, with no alias: use `heph tool plugin list`.
 Its `--json` keeps the old keys with their meaning (`name`, `source`,
-`provider`, `drivers`, `functions`, `runners`, `hooks`) and adds `version`,
+`provider`, `drivers`, `functions`, `runners`, `hooks`, `cache_backends`,
+`presenters`, `sources`) and adds `version`,
 `hosts` (`{name, requires, provides}`, sorted by name; `requires` is in its
 host's format, so read it by `name`), `manifest`, `assets`
 (`{name, startup, fetched, url, platform}`) and `local`. See
@@ -813,7 +815,7 @@ plugin manifest <src> has no format version: it was published for an older heph;
 - Use a release of each plugin published for this heph, and reinstall it with
   `heph tool plugin add <manifest-url>`, which writes the new checksum. A
   `url:` entry without `checksum:` is refused.
-- A cdylib must be rebuilt against this heph's plugin ABI (0.25.0) and its
+- A cdylib must be rebuilt against this heph's plugin ABI (0.27.0) and its
   manifest regenerated with `tools/pluginmanifest`.
 - The old `compressed` alternates are gone: each variant has one `encoding`.
 - `heph tool plugins` is now `heph tool plugin list`.

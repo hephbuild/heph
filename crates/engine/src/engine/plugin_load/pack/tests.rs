@@ -119,6 +119,55 @@ fn pack_publishes_dot_without_manifest_or_output() {
     assert_eq!(entries, ["src/functions.star"]);
 }
 
+/// A native plugin whose `entries` name every credential and cache kind
+/// (`presenters`, `sources`, `cache_backends`) publishes them as written,
+/// and the published manifest parses back with each kind on its host.
+#[test]
+fn pack_keeps_credential_and_cache_entries() {
+    let dir = hcore::fsutil::tempdir().expect("tempdir");
+    let root = dir.path().join("p");
+    std::fs::create_dir_all(&root).expect("mkdir");
+    std::fs::write(root.join("libp.so"), b"not a library").expect("write lib");
+    std::fs::write(
+        root.join("plugin.json"),
+        r#"{"manifest": 1, "name": "p", "version": "1.0.0",
+            "host": {"name": "core.native", "requires": "0.27.0"},
+            "entries": {"cache_backends": "lib", "presenters": "lib",
+                        "sources": "lib", "drivers": "lib"},
+            "assets": {"lib": [{"local": "libp.so"}]}}"#,
+    )
+    .expect("write manifest");
+    let packed = pack(&root.join("plugin.json"), &opts(&root)).expect("packs");
+    let text = std::fs::read_to_string(&packed.manifest).expect("read");
+    let doc: Value = serde_json::from_str(&text).expect("json");
+    assert_eq!(
+        doc["entries"],
+        serde_json::json!({"cache_backends": "lib", "presenters": "lib",
+                           "sources": "lib", "drivers": "lib"})
+    );
+    let parsed = manifest::parse_manifest_bytes(
+        text.as_bytes(),
+        &packed.manifest.display().to_string(),
+        ManifestOrigin::Path,
+    )
+    .expect("the published manifest parses");
+    let mut kinds: Vec<(&str, &str)> = parsed
+        .entries
+        .iter()
+        .map(|e| (e.kind.key(), e.host.name.as_str()))
+        .collect();
+    kinds.sort_unstable();
+    assert_eq!(
+        kinds,
+        [
+            ("cache_backends", "core.native"),
+            ("drivers", "core.native"),
+            ("presenters", "core.native"),
+            ("sources", "core.native"),
+        ]
+    );
+}
+
 /// Two outputs with one file name are refused, naming both assets.
 #[test]
 fn pack_refuses_output_collision() {
