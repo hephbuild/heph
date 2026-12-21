@@ -375,6 +375,34 @@ impl RegisteredPresenter {
         }
         guarded(component, || self.presenter.respond(req))
     }
+
+    /// Judge one request to its listener before any material is fetched for
+    /// it: guarded `admit`, refused up front for a presenter whose
+    /// declaration has no listener.
+    pub fn admit(
+        &self,
+        req: &hplugin::credential::ServeRequest,
+    ) -> anyhow::Result<hplugin::credential::Admission> {
+        let component = self.component.as_str();
+        if self.decl.listener.is_none() {
+            anyhow::bail!("presenter `{component}` serves no listener");
+        }
+        guarded(component, || self.presenter.admit(req))
+    }
+
+    /// Answer one request to its listener that `admit` admitted: guarded
+    /// `serve`, refused up front for a presenter whose declaration has no
+    /// listener.
+    pub fn serve(
+        &self,
+        req: &hplugin::credential::ServeRequest,
+    ) -> anyhow::Result<hplugin::credential::ServeResponse> {
+        let component = self.component.as_str();
+        if self.decl.listener.is_none() {
+            anyhow::bail!("presenter `{component}` serves no listener");
+        }
+        guarded(component, || self.presenter.serve(req))
+    }
 }
 
 /// Every presenter the registered plugins provide, by component, and the

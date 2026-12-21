@@ -26,10 +26,16 @@
 //! so a reused pid is never hit. The waiter thread reaps the killed child, so
 //! nothing is left behind as a zombie either.
 //!
-//! There is deliberately no timeout: a `docker run` may pull its image, which
-//! legitimately takes minutes. A deadline belongs to a caller whose call is
-//! meant to be quick, and goes in the waiter loop, where the time is measured
-//! on a thread that can sleep.
+//! # Deadline
+//!
+//! [`docker_output`] has none: a `docker run` may pull its image, which
+//! legitimately takes minutes. A caller whose call is meant to be quick (a
+//! `docker info`) passes one to [`docker_output_within`]. It is measured on a
+//! thread of its own, which no runtime timer is needed for, and races the
+//! answer and the cancellation as a third arm: a client that hangs keeps its
+//! stdout open, so the waiter thread cannot be the one to notice. When it
+//! passes, the client is killed as on a cancel, and the call fails with
+//! [`DeadlineExceeded`].
 
 use anyhow::Context as _;
 use futures::future::Either;
@@ -61,6 +67,44 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
+    docker_output_within(docker, args, ctoken, None).await
+}
+
+/// A `docker` call that had not answered when its deadline passed; the client
+/// was killed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DeadlineExceeded(pub(crate) Duration);
+
+impl std::fmt::Display for DeadlineExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "did not answer within {}", human(self.0))
+    }
+}
+
+impl std::error::Error for DeadlineExceeded {}
+
+/// `10s`, or `200ms` for a deadline that is not whole seconds.
+pub(crate) fn human(d: Duration) -> String {
+    if d.subsec_nanos() == 0 {
+        format!("{}s", d.as_secs())
+    } else {
+        format!("{}ms", d.as_millis())
+    }
+}
+
+/// [`docker_output`], and with a `deadline` the call also fails with
+/// [`DeadlineExceeded`] once that long has passed without an answer, killing
+/// the client (see the module docs).
+pub(crate) async fn docker_output_within<I, S>(
+    docker: &str,
+    args: I,
+    ctoken: &(dyn Cancellable + Send + Sync),
+    deadline: Option<Duration>,
+) -> anyhow::Result<Output>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
     if ctoken.is_cancelled() {
         return Err(anyhow::Error::new(hplugin::error::CancelledError));
     }
@@ -86,8 +130,12 @@ where
             drop(tx.send(wait(&waited, stdout, stderr)));
         })
         .context("start the thread that waits for `docker`")?;
+    // Held to the end of the call: its drop wakes and ends the deadline thread.
+    let (_stop_clock, deadline_passed) = deadline_arm(deadline)?;
+    let deadline_passed = std::pin::pin!(deadline_passed);
+    let stopped = futures::future::select(ctoken.cancelled(), deadline_passed);
 
-    match futures::future::select(rx, ctoken.cancelled()).await {
+    match futures::future::select(rx, stopped).await {
         Either::Left((answer, _)) => {
             child.disarm();
             answer
@@ -95,8 +143,50 @@ where
                 .with_context(|| format!("wait for `{docker}`"))
         }
         // `child` drops here and kills the client.
-        Either::Right(((), _)) => Err(anyhow::Error::new(hplugin::error::CancelledError)),
+        Either::Right((Either::Left(((), _)), _)) => {
+            Err(anyhow::Error::new(hplugin::error::CancelledError))
+        }
+        Either::Right((Either::Right((after, _)), _)) => {
+            Err(anyhow::Error::new(DeadlineExceeded(after)).context(format!("`{docker}`")))
+        }
     }
+}
+
+/// A future that resolves to `deadline` once it has passed, measured on a
+/// thread of its own (a cdylib has no runtime timer), with the sender whose
+/// drop ends that thread at once. Without a deadline, a future that never
+/// resolves and no thread.
+fn deadline_arm(
+    deadline: Option<Duration>,
+) -> anyhow::Result<(
+    Option<std::sync::mpsc::Sender<()>>,
+    impl std::future::Future<Output = Duration>,
+)> {
+    let Some(deadline) = deadline else {
+        return Ok((None, Either::Left(futures::future::pending())));
+    };
+    let (stop, stopped) = std::sync::mpsc::channel::<()>();
+    let (fire, fired) = tokio::sync::oneshot::channel::<()>();
+    std::thread::Builder::new()
+        .name("oci-docker-deadline".into())
+        .spawn(move || {
+            // Disconnected is the call ending first: nothing to fire.
+            if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(deadline)
+            {
+                // Err is the call already over: nobody is listening.
+                let _ignored = fire.send(());
+            }
+        })
+        .context("start the thread that times `docker`")?;
+    let passed = async move {
+        match fired.await {
+            Ok(()) => deadline,
+            // The thread ended without firing: the call is over, or the
+            // thread died; either way the deadline never passes.
+            Err(_closed) => futures::future::pending().await,
+        }
+    };
+    Ok((Some(stop), Either::Right(passed)))
 }
 
 /// Drain the child's output and reap it.

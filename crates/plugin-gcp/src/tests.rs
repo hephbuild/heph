@@ -31,8 +31,8 @@ fn the_declaration_and_a_render_pass_the_host_check() {
         "impersonate": "sa@p.iam.gserviceaccount.com",
     });
     let m = material(&[("id_token", "j")], None);
-    for p in presenters() {
-        assert_eq!(p.name(), PLUGIN, "the plugin's unnamed component");
+    // `gcp.adc` has its own (`adc_tests.rs`).
+    for p in presenters().into_iter().filter(|p| p.name() == PLUGIN) {
         let decl = p.declaration();
         let res = Reservations::of([(PLUGIN, &decl)]).expect("reservations");
         hplugin::credential::check_declaration(PLUGIN, &decl, &res).expect("declaration");

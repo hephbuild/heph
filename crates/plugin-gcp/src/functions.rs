@@ -78,18 +78,38 @@ pub fn functions(plugin: &str) -> Vec<PluginFnDef> {
         pure_fn(
             plugin,
             "token_env",
-            vec![],
+            vec![Param::optional("adc", ParamType::Bool, Value::Bool(true))],
             presentation_ty(),
             "Present an OAuth access token (kind `bearer`, as `heph.gcp.access_token` yields) \
-             the way gcloud and Terraform read one: the token in a 0600 file named by \
-             `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE` (gcloud's `auth/access_token_file`, so gcloud, \
-             and `gke-gcloud-auth-plugin` through it, use the token), and in \
-             `GOOGLE_OAUTH_ACCESS_TOKEN` (Terraform's google provider). The file is rewritten \
-             ahead of the token's expiry for as long as the run lasts, and gcloud re-reads \
-             it; the variable is a snapshot, handed over once, so Terraform keeps the token \
-             it started with. It is exactly the template presentation written out in \
-             docs/plugins/gcp.md.",
-            |_, _| Ok(token_env()),
+             to gcloud, Terraform and every Google client library. The token is in a 0600 \
+             file named by `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE` (gcloud's \
+             `auth/access_token_file`, so gcloud, and `gke-gcloud-auth-plugin` through it, \
+             use the token), rewritten ahead of the token's expiry for as long as the run \
+             lasts; gcloud re-reads it. By default (`adc = True`) heph also hands the token \
+             to Application Default Credentials (presenter `gcp.adc`): every Google client \
+             library, Terraform's google provider and `gke-gcloud-auth-plugin \
+             --use_application_default_credentials`. `GOOGLE_APPLICATION_CREDENTIALS` names \
+             an authorized-user document whose refresh goes to a token endpoint heph serves \
+             on 127.0.0.1, on a port picked per run, for as long as the run lasts, with a \
+             per-run secret only that 0600 document holds. It comes first in ADC's search, \
+             ahead of a developer's own application_default_credentials.json, and a lapsed \
+             token is refreshed when asked for. `GOOGLE_OAUTH_ACCESS_TOKEN` is presented \
+             empty, with Terraform's other credential variables (`GOOGLE_CREDENTIALS`, \
+             `GOOGLE_CLOUD_KEYFILE_JSON`, `GCLOUD_KEYFILE_JSON`), so Terraform uses ADC and \
+             renews mid-apply; code that read that variable should read the token file. A \
+             target or `pass_env` that sets `GOOGLE_APPLICATION_CREDENTIALS` or one of those \
+             is refused; a runner's own environment is overridden. A client that only knows \
+             the GCE metadata server is not served. Set the project in the target's own \
+             `env` (`GOOGLE_CLOUD_PROJECT`, `CLOUDSDK_CORE_PROJECT`). `adc = False` serves \
+             nothing: the token file, and the token in `GOOGLE_OAUTH_ACCESS_TOKEN`, a \
+             snapshot handed over once (Terraform keeps the token it started with), exactly \
+             the template presentation written out in docs/plugins/gcp.md. Pass it when the \
+             consumer runs in a container, which cannot reach the host's 127.0.0.1 (but \
+             under Linux `--network=host`), or uses a client library too old for the \
+             `external_account_authorized_user` document (Go `golang.org/x/oauth2` before \
+             v0.13.0). Client libraries ignore `GOOGLE_OAUTH_ACCESS_TOKEN`: under \
+             `adc = False` they fall to the developer's own ADC.",
+            token_env,
         ),
         pure_fn(
             plugin,
@@ -174,19 +194,42 @@ fn external_account(audience: &str, impersonate: Option<&str>) -> String {
     doc.to_string()
 }
 
-/// `heph.gcp.token_env()`: the access token as a file gcloud reads and a
-/// variable Terraform reads. A template presentation, so the `auth` plugin
-/// renders it and the kind check reads `${token}` off it: a bearer passes, an
-/// `id_token` or an `aws` key does not (I14).
+/// `heph.gcp.token_env()`: the access token as a file gcloud reads, and,
+/// by default, to Application Default Credentials through `<plugin>.adc`.
+/// The template part is rendered by the `auth` plugin and the kind check
+/// reads `${token}` off it: a bearer passes, an `id_token` or an `aws` key
+/// does not (I14).
 ///
 /// The file is rewritten before the token expires, for as long as the run
 /// lasts (refresh ahead, `docs/CREDENTIALS.md`): gcloud re-reads it, so a
-/// rollout that outlives the hour-long token keeps working. The variable is
-/// a snapshot, handed over once: Terraform's google provider keeps the token
-/// it started with.
-fn token_env() -> Value {
+/// rollout that outlives the hour-long token keeps working.
+///
+/// `adc` (default true) adds a helper through `<plugin>.adc` (the configured
+/// plugin name's), and leaves `GOOGLE_OAUTH_ACCESS_TOKEN` out of the
+/// template (the helper presents it empty, with Terraform's other credential
+/// variables, `adc::TERRAFORM_ENV`): the google provider prefers that
+/// variable over Application Default Credentials, and it never renews, so
+/// with it set a long apply dies with the token although heph's token
+/// endpoint could have renewed it. The value depends only on the resolved
+/// flag, never on whether it was written, so `token_env()` and
+/// `token_env(adc = True)` are one presentation with one resolution key.
+///
+/// `adc = False` is the template alone, the token file and the variable (a
+/// snapshot, handed over once: Terraform keeps the token it started with),
+/// byte for byte the value `token_env()` was before ADC was its default, so
+/// its resolution key is that one's.
+fn token_env(plugin: &str, args: &FnArgs) -> anyhow::Result<Value> {
+    // Filled with the declared default when not written.
+    let adc = !matches!(args.named.get("adc"), Some(Value::Bool(false)));
     let s = |v: String| Value::String(v);
-    Value::Map(HashMap::from([
+    let mut env = HashMap::from([(
+        TOKEN_FILE_ENV.to_string(),
+        s(format!("${{file:{TOKEN_FILE}}}")),
+    )]);
+    if !adc {
+        env.insert(TOKEN_ENV.to_string(), s("${token}".to_string()));
+    }
+    let mut out = HashMap::from([
         (
             "files".to_string(),
             Value::Map(HashMap::from([(
@@ -194,17 +237,18 @@ fn token_env() -> Value {
                 s("${token}".to_string()),
             )])),
         ),
-        (
-            "env".to_string(),
-            Value::Map(HashMap::from([
-                (TOKEN_ENV.to_string(), s("${token}".to_string())),
-                (
-                    TOKEN_FILE_ENV.to_string(),
-                    s(format!("${{file:{TOKEN_FILE}}}")),
-                ),
-            ])),
-        ),
-    ]))
+        ("env".to_string(), Value::Map(env)),
+    ]);
+    if adc {
+        out.insert(
+            "helper".to_string(),
+            Value::Map(HashMap::from([(
+                "presenter".to_string(),
+                s(format!("{plugin}.{}", crate::adc::NAME)),
+            )])),
+        );
+    }
+    Ok(Value::Map(out))
 }
 
 fn access_token_def(plugin: &str) -> PluginFnDef {

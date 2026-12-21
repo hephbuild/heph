@@ -404,10 +404,10 @@ target(name = "t", driver = "auth.credential", sources = ["//auth:fetch"],
         .collect();
     assert_eq!(
         keys.len(),
-        23,
+        24,
         "addr, file, slot, stage, message, location, hints, causes, truncated, \
          message_is_end, message_without_end, boundary, credential_walk, \
-         credential_refresh, hashin, \
+         client_unreachable, credential_refresh, hashin, \
          failed_at, log, log_lines, log_replaced, out, not_kept, fixes, \
          fixes_not_written: {json}"
     );
@@ -416,6 +416,8 @@ target(name = "t", driver = "auth.credential", sources = ["//auth:fetch"],
     assert_eq!(json["message_is_end"], true, "{json}");
     assert!(json["message_without_end"].is_null(), "{json}");
     assert_eq!(json["file"], serde_json::Value::Null, "{json}");
+    // A run that reached its command was refused by no route check.
+    assert!(json["client_unreachable"].is_null(), "{json}");
     assert!(json["fixes"].is_null(), "{json}");
     assert!(json["not_kept"].is_null(), "{json}");
     assert!(json["fixes_not_written"].is_null(), "{json}");

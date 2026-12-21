@@ -87,6 +87,16 @@ inspect deps	ref	string	free	default
 inspect failure	addr	string?	free	default
 inspect failure	boundary	string?	free	default
 inspect failure	causes	[string]	free	default
+inspect failure	client_unreachable	object?	free	default
+inspect failure	client_unreachable.component	string	free	default
+inspect failure	client_unreachable.credential	string	free	default
+inspect failure	client_unreachable.endpoint	string	free	default
+inspect failure	client_unreachable.kind	"helper_socket"	free	default
+inspect failure	client_unreachable.kind	"loopback"	free	default
+inspect failure	client_unreachable.kind	"unknown"	free	default
+inspect failure	client_unreachable.kind	string	free	default
+inspect failure	client_unreachable.reason	string	free	default
+inspect failure	client_unreachable.runner	string	free	default
 inspect failure	credential_refresh	[object]	free	default
 inspect failure	credential_refresh[].acquired_at	number?	free	default
 inspect failure	credential_refresh[].attempt	number	free	default
@@ -315,6 +325,16 @@ run	cache	"none"	free	default
 run	cache	"remote"	free	default
 run	cache	string?	free	default
 run	causes	[string]	free	default
+run	client_unreachable	object?	free	default
+run	client_unreachable.component	string	free	default
+run	client_unreachable.credential	string	free	default
+run	client_unreachable.endpoint	string	free	default
+run	client_unreachable.kind	"helper_socket"	free	default
+run	client_unreachable.kind	"loopback"	free	default
+run	client_unreachable.kind	"unknown"	free	default
+run	client_unreachable.kind	string	free	default
+run	client_unreachable.reason	string	free	default
+run	client_unreachable.runner	string	free	default
 run	credential_refresh	[object]	free	default
 run	credential_refresh[].acquired_at	number?	free	default
 run	credential_refresh[].attempt	number	free	default

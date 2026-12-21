@@ -241,7 +241,8 @@ skipped in silence.
 
 ## History of breaks
 
-- **0.26.0** (break, layout) — remote cache backends.
+- **0.26.0** (break, layout) — remote cache backends, and a presenter's
+  HTTP listener.
   `PluginComponents` gains `cache_backends` (`NamedBackend`: a
   `StableCacheBackend` under its local name). Three frozen methods, each a
   dispatch on a method id: `call`, synchronous, for `BACKEND_DECLARATION`
@@ -272,6 +273,37 @@ skipped in silence.
   A presenter's `MaterialKindDecl` gains `aliases` (other spellings of a
   field, by its canonical name; absent reads as none), which the host's
   kind check and every reader of the field honour.
+  In the same version (it was never released apart): `PresenterDecl` gains
+  `listener` (`ListenerDecl`: the request `headers` the host forwards, by
+  name, whether it forwards the `body`, at most 64 KiB, and an
+  `unreachable_hint` the host appends to its warning for a consumer that
+  runs through a runner; left out of the JSON when unset, absent reads as
+  none). For each credential presented
+  through such a presenter as a helper, the host binds `127.0.0.1` on a
+  kernel-picked port for the run's life and hands `present` a
+  `ListenerHandle` in `PresentRequest.listener` (the address and a secret
+  minted per listener; absent reads as none, and a presenter that declares
+  a listener refuses then); each request goes first to the presenter method
+  `PRESENTER_ADMIT` (8): a `ServeRequest` with no material (method, path,
+  query, the declared headers, the body when declared, the listener's
+  secret, the presenter's config) answered by an `Admission` (`"admit"`, or
+  `{"refuse": ServeResponse}`, written back without fetching any material);
+  an error, a guest SDK that predates the method included, is a 500 with
+  nothing fetched. Only an admitted request goes to `PRESENTER_SERVE` (7):
+  the same `ServeRequest` with the current material or why there is none,
+  answered by a `ServeResponse` (status, headers, body). Method ids and
+  serde-default fields, not a layout of their own.
+  `StableRunner` gains `route_to_client` (async, after
+  `pins_presented_files`; asked per run, at run time): how a process inside
+  a target run through the runner reaches an endpoint heph serves on this
+  host (a listener on its loopback, the helper socket). The request is an
+  encoded `hexecrunner::wire::RouteRequest` (the runner's addr, fingerprint,
+  config, and the endpoint: a tag byte, then its fields), the reply an
+  encoded `ClientRoute` (`direct`, or `unreachable` with the runner's
+  reason). An endpoint or reply tag a side does not know, a truncated
+  frame, or a guest that does not answer reads as unreachable, and the host
+  refuses the run before its command starts. A layout change of the
+  runner's vtable.
   Every request and reply struct
   (`OpenRequest`, `BackendDecl`, the `wire` structs) reads a missing field
   as its default, so a field added in a patch decodes at both ends.

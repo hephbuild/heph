@@ -18,8 +18,9 @@
 use crate::abi::{DynRunner, StableRunnerDyn};
 use crate::seam::panic_text;
 use hexecrunner::SpecRewrite;
+use hexecrunner::client::{ClientEndpoint, ClientRoute};
 use hexecrunner::registry::{ExecRunner, RunnerCtx};
-use hexecrunner::wire::{RunnerReply, RunnerRequest};
+use hexecrunner::wire::{RouteRequest, RunnerReply, RunnerRequest, decode_route};
 use stabby::vec::Vec as SVec;
 
 /// A cdylib's runner, seen by the host registry as any other `ExecRunner`.
@@ -67,6 +68,40 @@ impl ExecRunner for PluginRunner {
 
     fn pins_presented_files(&self) -> bool {
         self.pins_presented_files
+    }
+
+    /// Asked across the seam on every call: the answer is per run, from
+    /// where the plugin's runner puts the target. An answer that cannot be
+    /// read is no route. The run's cancel stops the question as it stops
+    /// [`prepare`](Self::prepare): by dropping the plugin's future, and the
+    /// answer is then no route, which the engine reads as the stop.
+    async fn route_to_client(&self, ctx: &RunnerCtx<'_>, endpoint: &ClientEndpoint) -> ClientRoute {
+        let req = RouteRequest {
+            addr: ctx.addr.to_string(),
+            fingerprint: ctx.fingerprint.to_string(),
+            config_json: ctx.config.to_string(),
+            endpoint: endpoint.clone(),
+        };
+        let asked = self
+            .runner
+            .route_to_client(SVec::from(req.encode().as_slice()));
+        let reply =
+            match futures::future::select(std::pin::pin!(asked), ctx.ctoken.cancelled()).await {
+                futures::future::Either::Left((reply, _)) => reply,
+                futures::future::Either::Right(((), _)) => {
+                    return ClientRoute::unreachable(format!(
+                        "the run was cancelled while the exec runner `{}` was asked how its \
+                         target reaches this host",
+                        self.name
+                    ));
+                }
+            };
+        decode_route(&reply).unwrap_or_else(|e| {
+            ClientRoute::unreachable(format!(
+                "the exec runner `{}` answered in a form heph cannot read ({e:#})",
+                self.name
+            ))
+        })
     }
 
     async fn prepare(
@@ -134,8 +169,9 @@ mod tests {
     use crate::abi::StableRunner;
     use crate::vtable::dynify;
     use hexecrunner::SpecRewrite;
+    use hexecrunner::client::{ClientEndpoint, ClientRoute};
     use hexecrunner::registry::{ExecRunner, RunnerCtx};
-    use hexecrunner::wire::RunnerReply;
+    use hexecrunner::wire::{RouteRequest, RunnerReply, encode_route};
     use stabby::future::DynFutureUnsync as DynFuture;
     use stabby::vec::Vec as SVec;
 
@@ -152,6 +188,10 @@ mod tests {
         }
         extern "C" fn pins_presented_files(&self) -> bool {
             true
+        }
+        extern "C" fn route_to_client<'a>(&'a self, _req: SVec<u8>) -> DynFuture<'a, SVec<u8>> {
+            let bytes = SVec::from(encode_route(&ClientRoute::Direct).as_slice());
+            dynify(stabby::boxed::Box::new(async move { bytes }))
         }
         extern "C" fn shutdown(&self) {}
     }
@@ -170,6 +210,38 @@ mod tests {
         extern "C" fn pins_presented_files(&self) -> bool {
             self.0
         }
+        extern "C" fn route_to_client<'a>(&'a self, _req: SVec<u8>) -> DynFuture<'a, SVec<u8>> {
+            let bytes = SVec::from(encode_route(&ClientRoute::Direct).as_slice());
+            dynify(stabby::boxed::Box::new(async move { bytes }))
+        }
+        extern "C" fn shutdown(&self) {}
+    }
+
+    /// A plugin runner that answers every `route_to_client` with `reply`'s
+    /// bytes, and keeps the question it was asked.
+    struct Routes {
+        reply: Vec<u8>,
+        asked: std::sync::Mutex<Option<RouteRequest>>,
+    }
+
+    impl StableRunner for Routes {
+        extern "C" fn prepare<'a>(&'a self, _req: SVec<u8>) -> DynFuture<'a, SVec<u8>> {
+            let bytes = SVec::from(RunnerReply::Ok(rewrite()).encode().as_slice());
+            dynify(stabby::boxed::Box::new(async move { bytes }))
+        }
+        extern "C" fn supplies_environment(&self) -> bool {
+            true
+        }
+        extern "C" fn pins_presented_files(&self) -> bool {
+            true
+        }
+        extern "C" fn route_to_client<'a>(&'a self, req: SVec<u8>) -> DynFuture<'a, SVec<u8>> {
+            if let Ok(mut asked) = self.asked.lock() {
+                *asked = RouteRequest::decode(&req).ok();
+            }
+            let bytes = SVec::from(self.reply.as_slice());
+            dynify(stabby::boxed::Box::new(async move { bytes }))
+        }
         extern "C" fn shutdown(&self) {}
     }
 
@@ -181,6 +253,107 @@ mod tests {
             let runner = PluginRunner::new("r".into(), dynify(stabby::boxed::Box::new(Pins(pins))));
             assert_eq!(runner.pins_presented_files(), pins);
         }
+    }
+
+    /// A plugin runner is asked the question as the host has it — its
+    /// address, fingerprint, config and the endpoint — and its answer reaches
+    /// the registry as it gave it, either way. An answer the host cannot read
+    /// is no route, naming the runner: a plugin never reads as reachable by
+    /// accident.
+    #[test]
+    fn a_plugin_runners_route_answer_crosses_the_seam() {
+        let endpoint = ClientEndpoint::Loopback("127.0.0.1:4242".parse().expect("addr"));
+        let config = serde_json::json!({"image": "x"});
+        let ctoken = hcore::hasync::StdCancellationToken::new();
+        let ctx = RunnerCtx {
+            addr: "//tools:runner",
+            fingerprint: "f",
+            config: &config,
+            ctoken: &ctoken,
+            tty: false,
+        };
+        let unreachable = ClientRoute::unreachable("its own network");
+        for (reply, want) in [
+            (
+                encode_route(&ClientRoute::Direct),
+                Some(ClientRoute::Direct),
+            ),
+            (encode_route(&unreachable), Some(unreachable.clone())),
+            (vec![9], None),
+            (Vec::new(), None),
+        ] {
+            let routes = Routes {
+                reply,
+                asked: std::sync::Mutex::new(None),
+            };
+            let runner = PluginRunner::new("r".into(), dynify(stabby::boxed::Box::new(routes)));
+            let got = futures::executor::block_on(runner.route_to_client(&ctx, &endpoint));
+            match want {
+                Some(want) => assert_eq!(got, want),
+                None => match got {
+                    ClientRoute::Unreachable { reason } => {
+                        assert!(reason.contains("`r`"), "{reason}");
+                    }
+                    other => panic!("an unreadable answer is no route: {other:?}"),
+                },
+            }
+        }
+    }
+
+    /// The question a plugin runner is handed is the host's, field for field.
+    #[test]
+    fn a_plugin_runner_is_asked_the_hosts_question() {
+        let routes = std::sync::Arc::new(Routes {
+            reply: encode_route(&ClientRoute::Direct),
+            asked: std::sync::Mutex::new(None),
+        });
+        struct Shared(std::sync::Arc<Routes>);
+        impl StableRunner for Shared {
+            extern "C" fn prepare<'a>(&'a self, req: SVec<u8>) -> DynFuture<'a, SVec<u8>> {
+                self.0.prepare(req)
+            }
+            extern "C" fn supplies_environment(&self) -> bool {
+                true
+            }
+            extern "C" fn pins_presented_files(&self) -> bool {
+                true
+            }
+            extern "C" fn route_to_client<'a>(&'a self, req: SVec<u8>) -> DynFuture<'a, SVec<u8>> {
+                self.0.route_to_client(req)
+            }
+            extern "C" fn shutdown(&self) {}
+        }
+        let runner = PluginRunner::new(
+            "r".into(),
+            dynify(stabby::boxed::Box::new(Shared(std::sync::Arc::clone(
+                &routes,
+            )))),
+        );
+        let endpoint = ClientEndpoint::HelperSocket {
+            path: "/run/heph/c.sock".into(),
+            command: "/opt/heph".into(),
+        };
+        let config = serde_json::json!({"image": "x"});
+        let ctoken = hcore::hasync::StdCancellationToken::new();
+        let ctx = RunnerCtx {
+            addr: "//tools:runner",
+            fingerprint: "f",
+            config: &config,
+            ctoken: &ctoken,
+            tty: false,
+        };
+        let got = futures::executor::block_on(runner.route_to_client(&ctx, &endpoint));
+        assert_eq!(got, ClientRoute::Direct);
+        let asked = routes.asked.lock().expect("lock").clone().expect("asked");
+        assert_eq!(
+            asked,
+            RouteRequest {
+                addr: "//tools:runner".to_string(),
+                fingerprint: "f".to_string(),
+                config_json: config.to_string(),
+                endpoint,
+            }
+        );
     }
 
     fn rewrite() -> SpecRewrite {
@@ -276,7 +449,47 @@ mod tests {
         extern "C" fn pins_presented_files(&self) -> bool {
             false
         }
+        extern "C" fn route_to_client<'a>(&'a self, _req: SVec<u8>) -> DynFuture<'a, SVec<u8>> {
+            let held = OnDrop(self.0.clone());
+            dynify(stabby::boxed::Box::new(async move {
+                let _held = held;
+                futures::future::pending::<SVec<u8>>().await
+            }))
+        }
         extern "C" fn shutdown(&self) {}
+    }
+
+    /// The run's cancel stops the route question as it stops `prepare`: the
+    /// plugin's future is dropped (a `docker info` whose daemon hangs is
+    /// killed with it) and the answer is no route, which the engine reads as
+    /// the stop because its token is cancelled.
+    #[test]
+    fn a_cancelled_run_drops_the_plugin_runners_route_question() {
+        let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let runner = PluginRunner::new(
+            "r".into(),
+            dynify(stabby::boxed::Box::new(Hangs(dropped.clone()))),
+        );
+        let config = serde_json::Value::Null;
+        let ctoken = hcore::hasync::StdCancellationToken::new();
+        let ctx = RunnerCtx {
+            addr: "//tools:runner",
+            fingerprint: "f",
+            config: &config,
+            ctoken: &ctoken,
+            tty: false,
+        };
+        let endpoint = ClientEndpoint::Loopback("127.0.0.1:4242".parse().expect("addr"));
+        let mut asked = std::pin::pin!(runner.route_to_client(&ctx, &endpoint));
+        assert!(
+            futures::executor::block_on(futures::future::poll_immediate(asked.as_mut())).is_none()
+        );
+        ctoken.cancel();
+        match futures::executor::block_on(asked) {
+            ClientRoute::Unreachable { reason } => assert!(reason.contains("`r`"), "{reason}"),
+            other => panic!("a cancelled question is no route: {other:?}"),
+        }
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     /// The run's cancel reaches a plugin runner as the drop of its future —

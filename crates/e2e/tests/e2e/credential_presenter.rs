@@ -79,6 +79,7 @@ fn request(dir: &Path, rendered: &serde_json::Value) -> PresentRequest {
         dir: dir.to_path_buf(),
         files: BTreeMap::new(),
         helper: None,
+        listener: None,
     }
 }
 
@@ -445,5 +446,525 @@ target(name = "a", driver = "bash", out = "o.txt", cache = False,
     let msg = format!("{e:#}");
     assert!(msg.contains("`auth.nope`"), "{msg}");
     assert!(!marker.exists(), "nothing acquired");
+    Ok(())
+}
+
+/// A presenter declaring a listener that fails to present, quoting the
+/// listener's secret in its error, and keeps the secret for the test.
+struct Leaky {
+    secret: Arc<std::sync::OnceLock<String>>,
+}
+
+impl CredentialPresenter for Leaky {
+    fn name(&self) -> &str {
+        "leaky"
+    }
+
+    fn declaration(&self) -> PresenterDecl {
+        PresenterDecl {
+            listener: Some(hplugin::credential::ListenerDecl::default()),
+            ..PresenterDecl::default()
+        }
+    }
+
+    fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered> {
+        let secret = req
+            .listener
+            .as_ref()
+            .map(|l| l.secret.clone())
+            .unwrap_or_default();
+        // The first presentation's: a later one fails the same way.
+        drop(self.secret.set(secret.clone()));
+        anyhow::bail!("leaky cannot present with {secret}")
+    }
+}
+
+/// The listener's secret is scrubbed out of the consumer's failure like the
+/// material (I7), from the moment the listener is opened: a presenter that
+/// fails quoting it leaves it in neither `run --json` nor `inspect failure
+/// --json`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_listeners_secret_is_scrubbed_from_the_consumers_failure() -> anyhow::Result<()> {
+    let secret = Arc::new(std::sync::OnceLock::new());
+    let ws = htestkit::WorkspaceBuilder::new()?
+        .with_provider(|init| crate::common::buildfile_provider(init.root.to_path_buf(), init))
+        .with_managed_driver(Box::new(heph::pluginexec::Driver::new_bash()))
+        .with_plugin(PLUGIN, {
+            let secret = Arc::clone(&secret);
+            move |_| {
+                Ok(
+                    heph::engine::PluginParts::default().with_presenters(vec![Arc::new(Leaky {
+                        secret: Arc::clone(&secret),
+                    })]),
+                )
+            }
+        })
+        .build()?;
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"target(name = "t", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf '{{\"token\":\"leaky-material\"}}'"],
+           fields = {{"token": "token"}})],
+       present = {{"helper": {{"presenter": "{PLUGIN}.leaky"}}}})"#
+        ),
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "a", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:t"], run = ["true > o.txt"])"#,
+    );
+    let addr = heph::htaddr::parse_addr("//app:a")?;
+    let m = heph::htmatcher::Matcher::Addr(addr.clone());
+    let run = crate::run_json::run_json(&ws.engine, &m, &["--json"], None).await;
+    assert!(run.res.is_err(), "//app:a must fail");
+    ws.engine.failure_slots().writes_drained().await;
+    let secret = secret.get().cloned().expect("presented");
+    assert!(secret.len() >= 32, "{secret}");
+    let entries = serde_json::to_string(&run.entries)?;
+    assert!(
+        entries.contains("leaky cannot present with [redacted]"),
+        "the failure, its secret scrubbed: {entries}"
+    );
+    for (what, text) in [
+        ("run --json", entries.clone()),
+        ("the report", run.report.clone()),
+        (
+            "inspect failure --json",
+            crate::failure_secrets::inspect_json(&ws.engine, "//app:a")?,
+        ),
+    ] {
+        assert!(!text.contains(&secret), "{what} holds the secret:\n{text}");
+    }
+    Ok(())
+}
+
+// -- a listener under a runner ------------------------------------------------
+
+/// The remedy [`Listening`] declares, which the refusal ends with.
+const HINT: &str = "present it without the listener";
+
+/// A presenter that declares a listener, with a remedy, and renders nothing.
+struct Listening;
+
+impl CredentialPresenter for Listening {
+    fn name(&self) -> &str {
+        "listening"
+    }
+
+    fn declaration(&self) -> PresenterDecl {
+        PresenterDecl {
+            listener: Some(hplugin::credential::ListenerDecl {
+                unreachable_hint: HINT.to_string(),
+                ..hplugin::credential::ListenerDecl::default()
+            }),
+            ..PresenterDecl::default()
+        }
+    }
+
+    fn present(&self, _req: &PresentRequest) -> anyhow::Result<Rendered> {
+        Ok(Rendered::default())
+    }
+}
+
+/// A helper presenter: it answers on the helper socket, and hands the target
+/// the helper's argv in `HEPH_E2E_HELPER` when its config says `"hand":
+/// true` — as a kubeconfig's `exec` does — and nothing otherwise, as an AWS
+/// web identity registers a helper it never names.
+struct Calling;
+
+impl CredentialPresenter for Calling {
+    fn name(&self) -> &str {
+        "calling"
+    }
+
+    fn declaration(&self) -> PresenterDecl {
+        PresenterDecl {
+            env: vec![EnvName::Exact("HEPH_E2E_HELPER".to_string())],
+            responds: true,
+            ..PresenterDecl::default()
+        }
+    }
+
+    fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered> {
+        let mut out = Rendered::default();
+        if req.config.get("hand").and_then(serde_json::Value::as_bool) == Some(true)
+            && let Some(helper) = &req.helper
+        {
+            out.env.insert(
+                "HEPH_E2E_HELPER".to_string(),
+                format!("{} {}", helper.command.display(), helper.args.join(" ")),
+            );
+        }
+        Ok(out)
+    }
+
+    fn respond(&self, _req: &hplugin::credential::RespondRequest) -> anyhow::Result<Vec<u8>> {
+        Ok(b"{}".to_vec())
+    }
+}
+
+/// An exec runner that runs the target here and answers the route question
+/// from a switch the test flips: [`ClientRoute::Direct`] when it is on.
+///
+/// [`ClientRoute::Direct`]: hexecrunner::client::ClientRoute::Direct
+struct Switched(Arc<std::sync::atomic::AtomicBool>);
+
+#[async_trait::async_trait]
+impl hexecrunner::registry::ExecRunner for Switched {
+    fn name(&self) -> &str {
+        "switched"
+    }
+
+    async fn prepare(
+        &self,
+        _ctx: &hexecrunner::registry::RunnerCtx<'_>,
+        rewrite: hexecrunner::SpecRewrite,
+    ) -> anyhow::Result<hexecrunner::SpecRewrite> {
+        Ok(rewrite)
+    }
+
+    async fn route_to_client(
+        &self,
+        _ctx: &hexecrunner::registry::RunnerCtx<'_>,
+        _endpoint: &hexecrunner::client::ClientEndpoint,
+    ) -> hexecrunner::client::ClientRoute {
+        if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+            hexecrunner::client::ClientRoute::Direct
+        } else {
+            hexecrunner::client::ClientRoute::unreachable("switched off")
+        }
+    }
+}
+
+/// A `docker` stub for the oci runner: `info` reports a daemon named
+/// `daemon` (`$(uname -n)` is this host's), `exec` runs the target's command
+/// here with its `-w`/`-e`, and anything else (`image inspect`, `run -d`,
+/// `inspect`) prints a digest.
+fn docker_stub(dir: &Path, daemon: &str) -> anyhow::Result<std::path::PathBuf> {
+    let docker = dir.join("docker");
+    let script = format!(
+        r#"#!/bin/sh
+case "$1" in
+info) echo "{{\"Name\":\"{daemon}\",\"SecurityOptions\":[\"name=seccomp,profile=builtin\"]}}" ;;
+exec)
+  shift
+  cwd=.
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -i|-t) shift ;;
+      -w) cwd="$2"; shift 2 ;;
+      -e) export "$2"; shift 2 ;;
+      *) break ;;
+    esac
+  done
+  shift
+  cd "$cwd" && exec "$@" ;;
+*) echo sha256:stub ;;
+esac
+"#
+    );
+    hcore::fsutil::write_executable(&docker, script.as_bytes())?;
+    Ok(docker)
+}
+
+/// A workspace whose credentials present through a listener ([`Listening`],
+/// `//auth:listen`), a helper the rendering hands the target
+/// (`//auth:helper`) and a helper it does not (`//auth:silent`). Runner
+/// targets: `//xr:wrap` (builtin, here), `//xr:switched` ([`Switched`],
+/// crossing the plugin seam, on when `on` is), and oci runners on the
+/// container's own network (`//xr:oci`) and the host's (`//xr:oci_host`),
+/// whose `docker` stub names its daemon `daemon`. A consumer
+/// `//app:<credential>_<runner>` per pair used below, and one with no runner.
+fn listener_workspace(
+    daemon: &str,
+    on: Arc<std::sync::atomic::AtomicBool>,
+) -> anyhow::Result<(htestkit::Workspace, tempfile::TempDir)> {
+    let bin = tempfile::tempdir()?;
+    let docker = docker_stub(bin.path(), daemon)?
+        .to_string_lossy()
+        .into_owned();
+    let ws = htestkit::WorkspaceBuilder::new()?
+        .with_provider(|init| crate::common::buildfile_provider(init.root.to_path_buf(), init))
+        .with_managed_driver(Box::new(
+            heph::pluginexec::Driver::new_bash().with_host_path(),
+        ))
+        .with_plugin(PLUGIN, move |_| {
+            let mut parts = heph::engine::PluginParts::default()
+                .with_presenters(vec![Arc::new(Listening), Arc::new(Calling)]);
+            // As the host holds a cdylib's runner: exported through the SDK
+            // and wrapped by the host, so its answer crosses the seam.
+            parts
+                .runners
+                .push(Arc::new(hplugin_stabby::runner::PluginRunner::new(
+                    "switched".to_string(),
+                    hplugin_sdk::stabby::make_dyn_runner(Arc::new(Switched(Arc::clone(&on)))),
+                )));
+            Ok(parts)
+        })
+        // The runner is what the oci cdylib hands the host; in process it
+        // joins the plugin's parts.
+        .with_plugin("oci", move |init| {
+            let mut parts = heph::engine::PluginParts::default().with_managed_driver(Box::new(
+                hplugin_oci::pluginoci::runner::Driver::new(init.home.to_path_buf())
+                    .with_docker_bin(docker.clone()),
+            ));
+            parts.runners.push(Arc::new(
+                hplugin_oci::pluginoci::exec_runner::OciRunner::new(),
+            ));
+            Ok(parts)
+        })
+        .build()?;
+    let credential = |name: &str, present: &str| {
+        format!(
+            r#"target(name = "{name}", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf '{{\"token\":\"t-{name}\"}}'"],
+           fields = {{"token": "token"}})],
+       present = {present})
+"#
+        )
+    };
+    ws.write_build_file(
+        "auth",
+        &[
+            credential(
+                "listen",
+                &format!(r#"{{"helper": {{"presenter": "{PLUGIN}.listening"}}}}"#),
+            ),
+            credential(
+                "helper",
+                &format!(r#"{{"helper": {{"presenter": "{PLUGIN}.calling", "hand": True}}}}"#),
+            ),
+            credential(
+                "silent",
+                &format!(r#"{{"helper": {{"presenter": "{PLUGIN}.calling"}}}}"#),
+            ),
+        ]
+        .concat(),
+    );
+    let json_runner = |name: &str, runner: &str| {
+        format!(
+            r#"target(name = "{name}", driver = "bash", out = "runner.json", run = """cat > $OUT <<'JSON'
+{{"version": 1, "fingerprint": "fp-{name}", "runner": "{runner}", "config": {{}}}}
+JSON""")
+"#
+        )
+    };
+    ws.write_build_file(
+        "xr",
+        &[
+            json_runner("wrap", "wrap"),
+            json_runner("switched", "switched"),
+            r#"target(name = "oci", driver = "oci.runner", image = "img")
+target(name = "oci_host", driver = "oci.runner", image = "img", run_args = ["--network=host"])
+"#
+            .to_string(),
+        ]
+        .concat(),
+    );
+    let consumer = |cred: &str, runner: &str| {
+        let (name, runner) = if runner.is_empty() {
+            (format!("{cred}_none"), String::new())
+        } else {
+            (
+                format!("{cred}_{runner}"),
+                format!(r#"runner = "//xr:{runner}","#),
+            )
+        };
+        format!(
+            r#"target(name = "{name}", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:{cred}"], {runner} run = ["true > o.txt"])
+"#
+        )
+    };
+    let mut app = String::new();
+    for cred in ["listen", "helper", "silent"] {
+        for runner in ["", "wrap", "switched", "oci", "oci_host"] {
+            app.push_str(&consumer(cred, runner));
+        }
+    }
+    ws.write_build_file("app", &app);
+    Ok((ws, bin))
+}
+
+/// The refusal a run through a runner with no route to the client ends in,
+/// as its failure record carries it, and the record's message.
+async fn refused(
+    ws: &htestkit::Workspace,
+    addr: &str,
+) -> anyhow::Result<(
+    hcore::failure::ClientUnreachableData,
+    hcore::failure::FailureRecord,
+)> {
+    let rs = ws.engine.new_state();
+    let res = Arc::clone(&ws.engine)
+        .result_addr(
+            rs.clone(),
+            &heph::htaddr::parse_addr(addr)?,
+            heph::engine::OutputMatcher::All,
+            &heph::engine::ResultOptions::default(),
+        )
+        .await;
+    anyhow::ensure!(res.is_err(), "{addr} must be refused");
+    let failures = rs.take_failures();
+    let [failure] = failures.as_slice() else {
+        anyhow::bail!("{addr}: one failure, got {}", failures.len());
+    };
+    anyhow::ensure!(failure.addr.format() == addr, "{addr}: {:?}", failure.addr);
+    let record = failure.record.as_ref().clone();
+    let refusal = record
+        .client_unreachable
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("{addr}: a typed refusal: {record:?}"))?;
+    Ok((refusal, record))
+}
+
+/// `heph run <addr> --json`'s record of a refused run, and `heph inspect
+/// failure <addr> --json`'s view of its slot.
+async fn refusal_json(
+    ws: &htestkit::Workspace,
+    addr: &str,
+) -> anyhow::Result<(serde_json::Value, serde_json::Value)> {
+    let at = heph::htaddr::parse_addr(addr)?;
+    let m = heph::htmatcher::Matcher::Addr(at.clone());
+    let run = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        crate::run_json::run_json(&ws.engine, &m, &["--json"], None),
+    )
+    .await?;
+    anyhow::ensure!(run.res.is_err(), "{addr} must be refused");
+    ws.engine.failure_slots().writes_drained().await;
+    let entry = run.entry(addr).clone();
+    anyhow::ensure!(
+        entry.get("outcome").and_then(serde_json::Value::as_str) == Some("failed"),
+        "{entry}"
+    );
+    let view = heph::commands::inspect::failure::inspect_view(&ws.engine, &at)?
+        .ok_or_else(|| anyhow::anyhow!("{addr}: no failure slot"))?;
+    Ok((entry, serde_json::to_value(&view)?))
+}
+
+/// A run whose process has to reach the client (a listener, a helper its
+/// rendering hands it) runs here, and through a runner that says the target
+/// reaches this host (`wrap`; an oci container on the host network of a
+/// daemon on this host). Through an oci container on its own network, or on
+/// the host network of a daemon elsewhere (`docker-desktop`), it is refused
+/// before its command starts, naming the target, the credential, the
+/// presenter, the runner, the runner's reason and the presenter's remedy.
+/// The helper socket is never reachable from a container; a helper the
+/// rendering never names asks nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_with_no_route_to_the_client_is_refused() -> anyhow::Result<()> {
+    let on = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (ws, _bin) = listener_workspace("$(uname -n)", Arc::clone(&on))?;
+    for runs in [
+        "//app:listen_none",
+        "//app:listen_wrap",
+        "//app:listen_oci_host",
+        "//app:helper_none",
+        "//app:helper_wrap",
+        "//app:silent_oci",
+    ] {
+        ws.run(runs)
+            .await
+            .map_err(|e| anyhow::anyhow!("{runs} runs: {e:#}"))?;
+    }
+
+    let (r, rec) = refused(&ws, "//app:listen_oci").await?;
+    assert_eq!(r.credential, "//auth:listen");
+    assert_eq!(r.component, format!("{PLUGIN}.listening"));
+    assert_eq!(r.runner, "//xr:oci");
+    assert_eq!(
+        r.kind,
+        hcore::failure::ClientUnreachableData::LOOPBACK,
+        "{r:?}"
+    );
+    assert!(r.endpoint.starts_with("127.0.0.1:"), "{r:?}");
+    assert!(r.reason.contains("a network of its own"), "{}", r.reason);
+    // Refused before the command started, with the presenter's remedy.
+    assert_eq!(rec.failed_in, hcore::events::FailedIn::BeforeRun, "{rec:?}");
+    assert!(rec.exit.is_none(), "{rec:?}");
+    let msg = &rec.diagnostic.message;
+    for needle in ["//app:listen_oci cannot run", "the runner //xr:oci", HINT] {
+        assert!(msg.contains(needle), "{needle:?} in {msg}");
+    }
+
+    // `run --json` and `inspect failure --json` carry the refusal typed,
+    // the same object in both, and never the credential's material.
+    let (run, inspect) = refusal_json(&ws, "//app:listen_oci").await?;
+    let typed = &run["client_unreachable"];
+    assert_eq!(typed["credential"], "//auth:listen", "{run}");
+    assert_eq!(typed["component"], format!("{PLUGIN}.listening"), "{run}");
+    assert_eq!(typed["kind"], "loopback", "{run}");
+    // Each run listens on a port of its own.
+    let endpoint = typed["endpoint"].as_str().unwrap_or_default();
+    assert!(endpoint.starts_with("127.0.0.1:"), "{run}");
+    assert_eq!(typed["runner"], "//xr:oci", "{run}");
+    assert_eq!(typed["reason"], r.reason.as_str(), "{run}");
+    assert_eq!(
+        inspect["client_unreachable"], *typed,
+        "inspect and run agree"
+    );
+    for json in [&run, &inspect] {
+        assert!(!json.to_string().contains("t-listen"), "material in {json}");
+    }
+
+    let (r, _) = refused(&ws, "//app:helper_oci_host").await?;
+    let (run, inspect) = refusal_json(&ws, "//app:helper_oci_host").await?;
+    assert_eq!(run["client_unreachable"]["kind"], "helper_socket", "{run}");
+    assert_eq!(inspect["client_unreachable"], run["client_unreachable"]);
+    assert_eq!(r.credential, "//auth:helper");
+    assert_eq!(r.component, format!("{PLUGIN}.calling"));
+    assert_eq!(
+        r.kind,
+        hcore::failure::ClientUnreachableData::HELPER_SOCKET,
+        "{r:?}"
+    );
+    assert!(r.reason.contains("helper socket"), "{}", r.reason);
+
+    // Across the plugin seam, the runner's own words.
+    on.store(false, std::sync::atomic::Ordering::SeqCst);
+    let (r, _) = refused(&ws, "//app:listen_switched").await?;
+    assert_eq!(r.reason, "switched off");
+    Ok(())
+}
+
+/// A daemon that does not run on this host (Docker Desktop's VM) gives a
+/// host-network container the VM's loopback: the run is refused, naming
+/// the daemon.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_host_network_container_on_a_daemon_elsewhere_is_refused() -> anyhow::Result<()> {
+    let on = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (ws, _bin) = listener_workspace("docker-desktop", on)?;
+    let (r, _) = refused(&ws, "//app:listen_oci_host").await?;
+    assert_eq!(r.runner, "//xr:oci_host");
+    assert!(r.reason.contains("`docker-desktop`"), "{}", r.reason);
+    Ok(())
+}
+
+/// The route is the runner's answer at run time, and reaches no key: the
+/// runner's and the consumer's `hashin` are the same whichever way it is
+/// answered, and a refused run cached nothing, so the next run, answered
+/// the other way, runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_route_moves_no_cache_key() -> anyhow::Result<()> {
+    let on = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (ws, _bin) = listener_workspace("$(uname -n)", Arc::clone(&on))?;
+    let keys = || async {
+        let mut keys = Vec::new();
+        for addr in ["//xr:switched", "//app:listen_switched"] {
+            let meta = Arc::clone(&ws.engine)
+                .meta(ws.engine.new_state(), &heph::htaddr::parse_addr(addr)?)
+                .await?;
+            keys.push(meta.hashin.clone());
+        }
+        anyhow::Ok(keys)
+    };
+    let refused_keys = keys().await?;
+    refused(&ws, "//app:listen_switched").await?;
+    assert_eq!(keys().await?, refused_keys, "after the refusal");
+    on.store(true, std::sync::atomic::Ordering::SeqCst);
+    ws.run("//app:listen_switched").await?;
+    assert_eq!(keys().await?, refused_keys, "answered the other way");
     Ok(())
 }

@@ -222,8 +222,9 @@ The laptop half does not call back, but its token file is rewritten ahead of
 the token's expiry for as long as the run lasts (see
 [`heph.gcp.token_env`](gcp.md#hephgcptoken_env)). When kubectl's token lapses,
 `gke-gcloud-auth-plugin` asks gcloud again, and gcloud reads the rewritten
-file. Only `GOOGLE_OAUTH_ACCESS_TOKEN` stays the token the target started
-with. The tests cover the pieces apart (gcloud reading the rewritten file
+file. `GOOGLE_OAUTH_ACCESS_TOKEN` is presented empty; under
+`token_env(adc = False)` it is the token the target started with, and stays
+it. The tests cover the pieces apart (gcloud reading the rewritten file
 mid-run; the plugin reading the presented file once), not a rollout that
 outlives a token through the real plugin. A runner that pins the file stops
 the rewrite (see [Refresh ahead](../CREDENTIALS.md#refresh-ahead-files-rewritten-before-they-expire)).
@@ -245,7 +246,11 @@ fakes, not the vendors' binaries):
   consumer carries `gcloud` as a tool too, and gcloud finds the presented
   external account through `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE`. The plugin
   reads `CLOUDSDK_CONFIG` and `CLOUDSDK_ACTIVE_CONFIG_NAME` itself, but not
-  `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE`.
+  `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE`. With
+  `--use_application_default_credentials` on a laptop, `heph.gcp.token_env()`
+  (whose default is `adc = True`) is enough: ADC finds heph's document
+  first and needs no gcloud (see
+  [Laptop: Application Default Credentials](gcp.md#laptop-application-default-credentials)).
 - Its token cache, `gke_gcloud_auth_plugin_cache`, is written beside the
   kubeconfig, best effort: a directory it cannot write is ignored, so the
   plugin needs no writable `HOME` for it. Whether gcloud itself needs one in a
@@ -257,7 +262,8 @@ fakes, not the vendors' binaries):
 CLIs and the shipped `gcp` and `aws` plugins: the plugin's second call, made
 after the first material lapsed, gets the material of the CLI's second run, in
 the kept sandbox. It also runs the laptop GKE path, `heph.gcp.access_token`
-with `heph.gcp.token_env()`, where a fake gcloud honours
+with `heph.gcp.token_env(adc = False)` (the default's token file, without
+its endpoint), where a fake gcloud honours
 `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE` as the real one's `auth/access_token_file`
 does.
 

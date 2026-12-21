@@ -298,8 +298,10 @@ impl Engine {
                 // creates the directory); a plain one (`fs`, `template`, …)
                 // runs with none, and its failure box has no sandbox to name.
                 let managed = driver.managed;
-                let ran = self
-                    .run_in_sandbox(
+                // Boxed: inlined, the run's future pushes this scope's past
+                // `large_futures`, and one allocation per run is nothing
+                // next to the sandbox it prepares.
+                let ran = Box::pin(self.run_in_sandbox(
                         &rs,
                         addr,
                         SandboxLease::per_addr(&sandbox_teardown),
@@ -320,7 +322,7 @@ impl Engine {
                             log: live.as_ref().map(|(log, _)| Arc::clone(log)),
                             stop: stop.clone(),
                         },
-                    )
+                    ))
                     .await;
                 // The outer `Err` is heph's own failure around the run: the
                 // stale removal, the credentials' presentation, the wrapper.
@@ -845,6 +847,15 @@ impl Engine {
                 log.as_ref(),
                 target.timeout.map(hplugin::driver::Timeout::duration),
             )
+            .await
+            .stage(Boundary::Credentials, addr)?;
+        // Before the command starts: an endpoint the run's process has to
+        // reach on this host, through a runner that says it cannot, refuses
+        // the run here rather than leaving the tool to report only that it
+        // found nothing there.
+        // Boxed: it reads the runner's result, whose future would otherwise
+        // be inlined into every run's.
+        Box::pin(self.refuse_unreachable_client(rs, addr, &target, &credential_teardown))
             .await
             .stage(Boundary::Credentials, addr)?;
         // The log's needles, set before the run so its first byte is
@@ -1521,6 +1532,74 @@ struct Admitted {
     queued_ms: u64,
 }
 
+impl Engine {
+    /// Refuse a run whose credentials are presented through an endpoint on
+    /// this host (a listener, or the helper socket a rendering hands the
+    /// target) that the run's process cannot reach, before its command
+    /// starts: the tool would otherwise report only that it found nothing
+    /// there. The error ([`ClientUnreachable`]) names the target, the
+    /// credential and its presenter, the endpoint, the runner, the runner's
+    /// reason and the presenter's remedy.
+    ///
+    /// Where the process runs is known only to whatever runs it, so the
+    /// run's runner is asked, at run time (`ExecRunner::route_to_client`):
+    /// a container's answer depends on its daemon. A run with no runner
+    /// input runs here and reaches every endpoint. Nothing is resolved and
+    /// nothing asked for a run with no endpoint, and nothing here reaches a
+    /// hash or is cached: the answer is the runner's, per run.
+    ///
+    /// [`ClientUnreachable`]: crate::engine::credential::ClientUnreachable
+    async fn refuse_unreachable_client(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        addr: &Addr,
+        target: &crate::engine::driver::targetdef::TargetDef,
+        teardown: &crate::engine::credential::CredentialTeardown,
+    ) -> anyhow::Result<()> {
+        use crate::engine::driver::targetdef::InputOrigin;
+        use hexecrunner::client::ClientRoute;
+        let needs = teardown.client_endpoints();
+        if needs.is_empty() {
+            return Ok(());
+        }
+        for runner in target
+            .inputs
+            .iter()
+            .filter(|i| i.origin == InputOrigin::Runner)
+        {
+            let runner = &runner.r#ref.r#ref;
+            for need in &needs {
+                let reason = match self
+                    .runner_route_to_client(rs, runner, &need.endpoint)
+                    .await
+                {
+                    ClientRoute::Direct => continue,
+                    ClientRoute::Unreachable { reason } => reason,
+                    // An answer this heph does not know is no route it can
+                    // set up.
+                    _ => "the runner answered with a route this heph does not know".to_string(),
+                };
+                // A stop while the runner was asked (its runner.json read, a
+                // daemon queried) is the stop, not a refusal to record.
+                if rs.ctoken().is_cancelled() {
+                    return Err(hplugin::error::CancelledError.into());
+                }
+                return Err(crate::engine::credential::ClientUnreachable {
+                    target: addr.clone(),
+                    credential: need.credential.clone(),
+                    component: need.component.to_string(),
+                    endpoint: need.endpoint.clone(),
+                    runner: runner.clone(),
+                    reason,
+                    hint: need.hint.to_string(),
+                }
+                .into());
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Everything [`Engine::run_in_sandbox`] needs besides the lease.
 pub(crate) struct SandboxRun {
     pub driver: Arc<crate::engine::engine::Driver>,
@@ -2155,5 +2234,38 @@ mod tests {
             heard,
             "the run was never told to stop: it held its caller's stack"
         );
+    }
+
+    /// The refusal names the target, the credential, its presenter, the
+    /// endpoint, the runner and its reason, with the presenter's own remedy
+    /// after them, and nothing after them when the presenter declared none.
+    #[test]
+    fn an_unreachable_client_names_the_runner_and_the_presenters_remedy() {
+        let parse = |s| hmodel::htaddr::parse_addr(s).expect("addr");
+        let refusal = |hint: &str| crate::engine::credential::ClientUnreachable {
+            target: parse("//app:a"),
+            credential: parse("//auth:c"),
+            component: "p.listening".to_string(),
+            endpoint: hexecrunner::client::ClientEndpoint::Loopback(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                1,
+            ))),
+            runner: parse("//r:r"),
+            reason: "the container has a network of its own".to_string(),
+            hint: hint.to_string(),
+        };
+        let bare = refusal("").to_string();
+        for needle in [
+            "//app:a cannot run",
+            "credential //auth:c",
+            "`p.listening`",
+            "127.0.0.1:1",
+            "the runner //r:r",
+            "the container has a network of its own",
+        ] {
+            assert!(bare.contains(needle), "{needle:?} in {bare}");
+        }
+        let hinted = refusal("present it without the listener").to_string();
+        assert_eq!(hinted, format!("{bare}. present it without the listener"));
     }
 }

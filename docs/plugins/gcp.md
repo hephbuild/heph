@@ -81,7 +81,8 @@ Other ways:
 
 | Presentation | Environment | Files (`0600`, gone with the sandbox) |
 |---|---|---|
-| `heph.gcp.token_env()` | `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE`, `GOOGLE_OAUTH_ACCESS_TOKEN` | `access-token`, the bare access token, rewritten ahead of expiry |
+| `heph.gcp.token_env()` (`adc = True`, the default) | `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE`; `GOOGLE_APPLICATION_CREDENTIALS`, naming the authorized-user document; `GOOGLE_OAUTH_ACCESS_TOKEN`, `GOOGLE_CREDENTIALS`, `GOOGLE_CLOUD_KEYFILE_JSON` and `GCLOUD_KEYFILE_JSON`, empty | `access-token`, the bare access token, rewritten ahead of expiry; `gcp-adc-endpoint.json`, the document, whose `token_url` is `http://127.0.0.1:<port>/token` of the token endpoint heph serves for the run |
+| `heph.gcp.token_env(adc = False)` | `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE`, `GOOGLE_OAUTH_ACCESS_TOKEN` | `access-token`, as above |
 | `heph.gcp.workload_identity(audience, impersonate)` | `GOOGLE_APPLICATION_CREDENTIALS`, `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE`, both naming the document | `token`, the OIDC subject token; `adc`, an `external_account` document whose `credential_source.file` is `token` |
 | `{"helper": {"presenter": "gcp", "audience": …, "impersonate": …}}` | the same two, plus `GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES=1` | `gcp-adc.json`, an `external_account` document whose `credential_source.executable` runs `heph __auth-helper gcp`, so the SDK asks for a fresh subject token whenever it needs one |
 
@@ -100,8 +101,9 @@ is refused when it loads). Set them in the consumer's `env`, where they are
 hashed, or pass `--project`.
 
 A process has one application default credential, so a target holds at most
-one credential presenting it (`workload_identity` or the `gcp` helper): two
-are refused when the target is parsed, naming both.
+one credential presenting it (`workload_identity`, the `gcp` helper, or
+`token_env()` without `adc = False`): two are refused when the target is
+parsed, naming both.
 <!-- tested: crates/e2e/tests/e2e/credential_claims.rs::two_gcp_credentials_on_one_target_are_refused_naming_both -->
 
 ## Credentials
@@ -225,15 +227,17 @@ given, and only `env` values substitute `${workspace}`.
 
 ### `heph.gcp.token_env`
 
-**`heph.gcp.token_env()`** is a presentation, not a source: put it in
-`present`. It hands an OAuth access token (kind `bearer`, what
-`heph.gcp.access_token` yields) to the tools that read one as such:
+**`heph.gcp.token_env(adc = True)`** is a presentation, not a source: put it
+in `present`. It hands an OAuth access token (kind `bearer`, what
+`heph.gcp.access_token` yields) to gcloud, to Terraform and to every Google
+client library. `adc = True` is the default, so `token_env()` is this
+presentation:
 
 ```python
 {
-    "files": {"access-token": "${token}"},
-    "env":   {"CLOUDSDK_AUTH_ACCESS_TOKEN_FILE": "${file:access-token}",
-              "GOOGLE_OAUTH_ACCESS_TOKEN":       "${token}"},
+    "files":  {"access-token": "${token}"},
+    "env":    {"CLOUDSDK_AUTH_ACCESS_TOKEN_FILE": "${file:access-token}"},
+    "helper": {"presenter": "gcp.adc"},
 }
 ```
 
@@ -243,26 +247,91 @@ given, and only `env` values substitute `${workspace}`.
   ignores the active account. So `gcloud` itself, and every tool that asks
   gcloud for its token (`gke-gcloud-auth-plugin` by default, see
   [GKE and EKS use no function](k8s.md#gke-and-eks-use-no-function)), runs as
-  the credential.
-- `GOOGLE_OAUTH_ACCESS_TOKEN` is the Terraform (and OpenTofu) google
-  provider's `access_token`, which it prefers to `credentials`. The Google
-  client libraries' Application Default Credentials do not read it.
+  the credential. The file is written when the target starts, from material
+  at least the skew margin (`min(60s, lifetime/2)`) from its end, then
+  rewritten ahead of expiry (see
+  [Refresh ahead](../CREDENTIALS.md#refresh-ahead-files-rewritten-before-they-expire)),
+  so a `gcloud` command started late in a long run reads a live token.
+- The `gcp.adc` helper hands the token to Application Default Credentials
+  through a token endpoint heph serves for the run's length (see
+  [Laptop: Application Default Credentials](#laptop-application-default-credentials)):
+  `GOOGLE_APPLICATION_CREDENTIALS` names a document whose refresh goes to it.
+  It comes first in ADC's search, ahead of the developer's own
+  `application_default_credentials.json`, and a token that lapses mid-run is
+  refreshed when the library asks.
 
 It reads `${token}` and nothing else, so a source that yields an `id_token`
 or an `aws` key pair is refused by kind (I14).
 
-**The variable is a snapshot; the file is not.** Both are written when the
-target starts, from material at least the skew margin (`min(60s,
-lifetime/2)`) from its end. The file is then rewritten ahead of expiry (see
-[Refresh ahead](../CREDENTIALS.md#refresh-ahead-files-rewritten-before-they-expire)),
-so a `gcloud` command started late in a long run reads a live token. The
-variable is handed over once: the Terraform google provider reads it when it
-starts and says it cannot renew these tokens. A gcloud token lives an hour and
-`config-helper` can hand back one minted up to an hour ago, so a Terraform
-apply can get anywhere from about a minute to an hour. One that runs past it
-fails with an expired token. For that, use a presentation that calls back (see
-[GKE and EKS use no function](k8s.md#gke-and-eks-use-no-function)), or the CI
-path.
+ADC is the default because the Google client libraries ignore
+`GOOGLE_OAUTH_ACCESS_TOKEN`. Under a presentation that sets only that
+variable, a library in the target falls to ADC's own search and silently runs
+as the developer's `application_default_credentials.json`, not as the
+credential.
+
+**`GOOGLE_OAUTH_ACCESS_TOKEN` is presented empty.** It is the Terraform (and
+OpenTofu) google provider's `access_token`, which the provider prefers over
+ADC, and it is a snapshot that never renews: with it set, a laptop apply would
+still die when its token expires, although heph's token endpoint could have
+renewed it. Without it, the provider falls back to ADC, finds heph's document,
+and renews mid-apply. The provider reads three more variables before ADC, each a
+credential document: `GOOGLE_CREDENTIALS`, `GOOGLE_CLOUD_KEYFILE_JSON` and
+`GCLOUD_KEYFILE_JSON`. The helper presents all four empty, which the provider
+takes as unset, so a value the target would inherit through its `env`,
+`pass_env`, `runtime_pass_env` or a producer's `transitive` env clashes with
+the presented one and is refused, rather than silently outranking heph.
+`GOOGLE_IMPERSONATE_SERVICE_ACCOUNT` is not presented: impersonating another
+service account on top of the identity heph presents is the target's own
+choice, set in its `env`. Code in the target that read
+`GOOGLE_OAUTH_ACCESS_TOKEN` directly sees an empty value: have it read the
+file `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE` names, which stays fresh, or use ADC.
+
+`CLOUDSDK_AUTH_ACCESS_TOKEN_FILE` stays. gcloud prefers it over anything ADC
+finds, but it is a file heph rewrites ahead of expiry and gcloud re-reads, so
+it renews; and no client library or Terraform reads it.
+
+Written by hand, the helper is `{"presenter": "gcp.adc"}` and takes no
+setting; any other key is refused when the credential is parsed.
+<!-- tested: crates/e2e/tests/e2e/credential_vendor_functions.rs::gcp_adc_hand_written_helper_serves_the_token -->
+
+**`heph.gcp.token_env(adc = False)`** serves nothing. It is the template
+alone, the token file and the variable:
+
+```python
+{
+    "files": {"access-token": "${token}"},
+    "env":   {"CLOUDSDK_AUTH_ACCESS_TOKEN_FILE": "${file:access-token}",
+              "GOOGLE_OAUTH_ACCESS_TOKEN":       "${token}"},
+}
+```
+
+Pass it when the consumer cannot use the token endpoint:
+
+- **It runs in a container.** A container with a network of its own has its
+  own `127.0.0.1` and cannot reach the endpoint on the host's. Host
+  networking on a daemon that runs on this host (`--network=host` on Linux)
+  shares the host's loopback; nothing else does. heph refuses a run whose
+  runner says it cannot reach the listener (the `oci` container runner,
+  unless both hold; not devenv's), and names `adc = False`.
+- **Its client library predates `external_account_authorized_user`**
+  (2023): Go's `golang.org/x/oauth2` before v0.13.0 refuses the document.
+  The [table](#laptop-application-default-credentials) has the versions.
+
+What it gives up: the variable is a snapshot, handed over once. The Terraform
+google provider reads it when it starts and says it cannot renew these
+tokens. A gcloud token lives an hour and `config-helper` can hand back one
+minted up to 45 minutes ago, so a Terraform apply can get anywhere from 15
+minutes to an hour, and one that runs past it fails with an expired token. A
+client library ignores the variable and falls to the developer's own ADC
+(unset on CI). The file renews as above. `token_env(adc = False)` is byte for
+byte what `token_env()` was before ADC became its default, so its resolution
+key is that one's; the default's moved once, and a credential that presented
+it is acquired again on its next run.
+
+An API that bills a quota project to a user token may answer 403 where the
+developer's own ADC file, which often carries `quota_project_id`, worked. The
+document carries none: the billing project is the target's choice, not the
+credential's. Set `GOOGLE_CLOUD_QUOTA_PROJECT` in the target's `env`.
 
 ### `heph.gcp.workload_identity`
 
@@ -287,6 +356,7 @@ and a credential that pairs it with a `gcp` presentation is refused by kind.
 | Presenter | How it is presented | Wire shape |
 |---|---|---|
 | `gcp` | an `external_account` file whose `credential_source.executable` names the helper, plus `GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES=1` | JSON on stdout: `version`, `success`, `token_type`, the token, `expiration_time` |
+| `gcp.adc` | `GOOGLE_APPLICATION_CREDENTIALS`, naming `gcp-adc-endpoint.json`, an `external_account_authorized_user` document whose `token_url` is `/token` on a listener heph opens on `127.0.0.1` for the run, and whose `refresh_token` is the run's secret; Terraform's four credential variables, empty | `POST /token` answers a refresh carrying the run's secret: `access_token`, `expires_in`, `token_type: Bearer`. Every other path is a 404 |
 
 The `gcp` variable is not optional decoration — no Google SDK will run an
 executable credential source without it, and forgetting it by hand produces an
@@ -304,7 +374,7 @@ page.
 
 ### One credential: `gcloud auth login` on a laptop, workload identity on GitHub Actions
 
-<!-- tested: the laptop half, crates/e2e/tests/e2e/credential_vendor_functions.rs::gcp_token_env_presents_the_token_file_and_the_variable; the kind pairing, crates/e2e/tests/e2e/credential_kinds.rs::vendor_kind_matching. The two-source chain against Google is untested. -->
+<!-- tested: the laptop half, crates/e2e/tests/e2e/credential_vendor_functions.rs::gcp_token_env_with_adc_serves_the_token; the kind pairing, crates/e2e/tests/e2e/credential_kinds.rs::vendor_kind_matching. The two-source chain against Google is untested. -->
 ```python
 # //auth/BUILD
 PROVIDER = "projects/123456789012/locations/global/workloadIdentityPools/ci/providers/github"
@@ -338,10 +408,14 @@ federated principal directly, but Cloud Run, kubectl from inside GKE and HCP
 Terraform need a service account.
 
 The sources present differently. That is allowed (the CI half writes an
-`external_account` document, the laptop half an access token), but a
-consumer must read the credential the way both present it: gcloud reads
-either, Terraform's google provider reads either, and a Google client library
-reads only the CI half (see [Client libraries](#client-libraries-application-default-credentials)).
+`external_account` document, the laptop half an access token), and a
+consumer must read the credential the way both present it. gcloud,
+Terraform's google provider and a Google client library read both halves:
+`heph.gcp.token_env()` defaults to `adc = True`, so the laptop half is
+Application Default Credentials too, a `GOOGLE_APPLICATION_CREDENTIALS`
+document refreshed from a token endpoint heph serves for the run (see
+[`heph.gcp.token_env`](#hephgcptoken_env) and
+[Client libraries](#client-libraries-application-default-credentials)).
 
 Signing in on a laptop:
 
@@ -402,7 +476,7 @@ heph.gh.actions_id_token(
 
 ### gcloud and Terraform as the consumer
 
-<!-- tested (gcloud re-reading the refreshed token file mid-run, and the variable staying a snapshot): crates/e2e/tests/e2e/credential_refresh_ahead.rs::token_env_file_is_refreshed_ahead_during_a_long_run -->
+<!-- tested (gcloud re-reading the refreshed token file mid-run, and, under `adc = False`, the variable staying a snapshot): crates/e2e/tests/e2e/credential_refresh_ahead.rs::token_env_file_is_refreshed_ahead_during_a_long_run -->
 ```python
 # //deploy/BUILD
 target(
@@ -430,10 +504,12 @@ target(
 gcloud runs as the credential on both halves: on a laptop through
 `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE`, which it re-reads, so a long `gcloud`
 command started late in the run gets a live token; on Actions through
-`CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE`. Terraform's google provider reads
-`GOOGLE_OAUTH_ACCESS_TOKEN` on a laptop, once, when it starts: an apply that
-outlives that token fails with an expired token (see
-[`heph.gcp.token_env`](#hephgcptoken_env)). On Actions it reads the
+`CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE`. On a laptop, Terraform's google
+provider finds `GOOGLE_OAUTH_ACCESS_TOKEN` empty, so it falls back to
+Application Default Credentials, reaches heph's token endpoint and renews
+mid-apply. Under `token_env(adc = False)` it reads that variable instead,
+once, when it starts, and an apply that outlives that token fails with an
+expired token (see [`heph.gcp.token_env`](#hephgcptoken_env)). On Actions it reads the
 `external_account` document through `GOOGLE_APPLICATION_CREDENTIALS` and
 renews on its own. `//tools:terraform` is declared like the gcloud tool
 (`pkgs.terraform`, or `pkgs.opentofu` with `programs = ["tofu"]`).
@@ -445,7 +521,7 @@ in `KUBECONFIG`, whose user runs `gke-gcloud-auth-plugin`. It holds the
 cluster's endpoint and CA but no secret, so it is an ordinary output (see
 [GKE and EKS use no function](k8s.md#gke-and-eks-use-no-function)):
 
-<!-- tested (the laptop half: gke-gcloud-auth-plugin asking gcloud, which reads the presented token file): crates/bin-e2e/tests/credential_vendor.rs::gke_option_b_with_access_token_and_token_env -->
+<!-- tested (the laptop half, under `adc = False`, whose token file is the default's: gke-gcloud-auth-plugin asking gcloud, which reads the presented token file): crates/bin-e2e/tests/credential_vendor.rs::gke_option_b_with_access_token_and_token_env -->
 ```python
 # //k8s/prod/BUILD
 target(
@@ -501,15 +577,138 @@ target(
 )
 ```
 
-On a laptop, `heph.gcp.token_env()` sets nothing ADC reads: ADC does not
-read `GOOGLE_OAUTH_ACCESS_TOKEN`, and the developer's
-`~/.config/gcloud/application_default_credentials.json` is not the
-credential heph acquired. Code that runs on a laptop takes the token
-explicitly when `GOOGLE_APPLICATION_CREDENTIALS` is unset, for example in Go
-`option.WithTokenSource(oauth2.StaticTokenSource(&oauth2.Token{AccessToken:
-os.Getenv("GOOGLE_OAUTH_ACCESS_TOKEN")}))`, or in Python
-`google.oauth2.credentials.Credentials(token=os.environ["GOOGLE_OAUTH_ACCESS_TOKEN"])`.
-Such a token does not renew.
+### Laptop: Application Default Credentials
+
+No ADC file type holds a bare access token, so on a laptop a presentation of
+one (`token_env(adc = False)`) sets nothing ADC reads. ADC (every Google client library,
+Terraform's google provider, `gke-gcloud-auth-plugin
+--use_application_default_credentials`) takes the first credential it finds,
+in this order:
+
+1. the file `GOOGLE_APPLICATION_CREDENTIALS` names;
+2. the well-known file, `~/.config/gcloud/application_default_credentials.json`,
+   which `gcloud auth application-default login` writes. Leaving `HOME`
+   unset does not hide it: Go falls back to the passwd entry's home
+   (`user.Current()`), and Python's `expanduser` and Java's `user.home` do
+   the same;
+3. the GCE metadata server.
+
+Passing `~/.config/gcloud` through with `heph.auth.passthrough` would hand
+the developer's refresh token to every target, and with no presentation in
+the first place the library silently runs as the developer's own login.
+`heph.gcp.token_env()` puts heph first in that order:
+
+<!-- tested: crates/e2e/tests/e2e/credential_vendor_functions.rs::gcp_token_env_with_adc_serves_the_token -->
+```python
+# //auth/BUILD
+target(
+    name    = "gcp",
+    driver  = "auth.credential",
+    sources = [
+        heph.gcp.access_token(
+            tools   = "//tools:gcloud",
+            present = heph.gcp.token_env(),
+        ),
+    ],
+)
+
+# //itest/BUILD
+target(
+    name        = "bucket-itest",
+    driver      = "bash",
+    credentials = ["//auth:gcp"],
+    tools       = ["//tools:go"],
+    # The project is content: no credential carries it.
+    env         = {"GOOGLE_CLOUD_PROJECT": "acme-staging"},
+    run         = "go test ./itest/...",
+    cache       = False,
+)
+```
+
+For the run's length heph serves a token endpoint on `127.0.0.1`, on a port
+the kernel picks, and presents `GOOGLE_APPLICATION_CREDENTIALS`, naming a
+`0600` `external_account_authorized_user` document:
+`{"type": "external_account_authorized_user", "client_id": "heph",
+"client_secret": "heph-listener", "refresh_token": "<secret>", "token_url":
+"http://127.0.0.1:<port>/token"}`. A library refreshes it by POSTing
+`grant_type=refresh_token&refresh_token=<secret>` to the endpoint, which
+answers the access token and its remaining life. The `<secret>` is minted for
+this run's listener; a request without it gets a 401, judged before heph
+fetches the token, so it makes the run refresh nothing. The endpoint answers
+`POST /token` and nothing else: every other path is a 404. A client that only
+knows the GCE metadata server (`GCE_METADATA_HOST`) is not supported.
+
+**Why heph is first.** The document is source 1 of ADC's order, so a
+developer's own `application_default_credentials.json` (source 2) is never
+read, and the run is the credential the chain declared, on every laptop
+alike, whether or not its owner once ran `gcloud auth application-default
+login`. A `GOOGLE_APPLICATION_CREDENTIALS` the target's `env`, `pass_env`,
+`runtime_pass_env` or a producer's `transitive` env would set clashes with
+the presented one and is refused, naming the variable, instead of silently
+winning. One in a runner's declared environment is overridden: the target's
+presented variables are laid over it, so heph's wins. What heph cannot see is
+a runner whose own program sets the variable again after heph hands over the
+environment: a `wrap` runner over `nix develop` or `devenv shell` whose shell
+defines it, or a container whose entrypoint exports it. Such a runner is
+fingerprinted, so every machine runs the same way, but as the runner's
+identity, not the declared one; keep `GOOGLE_APPLICATION_CREDENTIALS` out of
+it.
+
+Each token request is answered from the credential's current material. When
+the token has lapsed, heph re-runs the source first, as the helper socket
+does, so a long test or apply renews. No refresh token or other long-lived
+secret reaches the target. gcloud itself keeps reading the token file.
+
+Every library reads that document and accepts a plain-http loopback
+`token_url`; none validates it (read from each library's source):
+
+| Library | Since | Fields it requires | Refresh request | Response read |
+|---|---|---|---|---|
+| Go `golang.org/x/oauth2/google` | v0.13.0 (Terraform's provider pins v0.38.0) | `client_id`, `client_secret`, `refresh_token`, `token_url`, all non-empty | `POST` form `grant_type=refresh_token&refresh_token=…`, client id and secret as HTTP Basic | `access_token`, `expires_in` (a missing one expires at once), optional `refresh_token` |
+| Go `cloud.google.com/go/auth` | (Terraform's provider pins v0.24.1) | the same four | the same | the same |
+| Python `google-auth` | | the same four, to refresh | the same, Basic auth when `client_id` is set | `access_token`, `expires_in` (required), optional `refresh_token` |
+| Java `google-auth-library` | | the same four, non-blank | the same | `access_token` and `expires_in` required, optional `refresh_token` |
+| Node `google-auth-library` | | none checked up front | the same, Basic auth when both are present | `access_token`, `expires_in`, optional `refresh_token` |
+
+None requires `universe_domain` (it defaults to `googleapis.com`) or sends a
+`scope`: the token answered is used as it is. Leave
+`GOOGLE_AUTH_TRUST_BOUNDARY_ENABLED` unset, or Python looks up a trust
+boundary the document has no audience for.
+
+The project id is not answered: it selects which project's data a tool
+reads, so it is content, never part of a credential (see
+[the contract](../CREDENTIALS.md#the-contract)). Set the project in the
+target's own `env`: `GOOGLE_CLOUD_PROJECT` for the client libraries and
+Terraform, `CLOUDSDK_CORE_PROJECT` for gcloud. A library that needs a project
+and finds none says so.
+
+**Who can read the token while the run lasts.** The token endpoint answers
+only a request carrying the secret, and the secret is only in the presented
+document, a `0600` file. A local process that cannot read that file cannot
+get the token from the endpoint. What can read it: the target, and anything
+it runs or hands the document to; and, since the file is the user's, another
+process of the same user. The helper socket checks the caller's uid; a TCP
+port cannot, so the secret is the whole check. It is checked before heph
+fetches the token: a request without the secret never starts a refresh of
+the credential, and is answered at once. Any local process can still
+hold the listener's 32 connections to deny the run its token. The host
+refuses a request whose `Host` is not `127.0.0.1:<port>`, so a web page that
+rebinds its own name to 127.0.0.1 is refused too. The port is closed when
+the run ends, is cancelled or times out.
+
+**Containers.** A target in a container with a network of its own cannot
+reach the host's `127.0.0.1`, so the listener does not work there, as a
+helper presentation does not. Before the command starts, heph asks the
+target's runner whether its process reaches the listener, and **refuses the
+run** when it says no, naming the credential, the address, the runner and
+its reason, then the remedy: present a container's credential with
+`token_env(adc = False)`, which serves nothing (see
+[`heph.gcp.token_env`](#hephgcptoken_env)). An `oci.runner` reaches it only
+when its `run_args` give the container the host's network
+(`run_args = ["--network=host"]`) and its Docker daemon runs on this host,
+rootful: a Linux host's own daemon, not Docker Desktop's (its host network
+is its VM's), nor a rootless one. devenv's runner, and a target with no
+runner, reach it. See [docs/EXEC_RUNNERS.md](../EXEC_RUNNERS.md#the-builtin-runners).
 
 ## Remote cache
 
@@ -705,10 +904,63 @@ command sees and how to read the warning when it still fails are in
   unknown argument named in the error: `access_token` takes `tools`, `bin`,
   `ttl`, `login`, `env`, `when`, `credentials`, `present` and `hint`.
   <!-- tested: crates/plugin-gcp/src/functions/tests.rs::bad_arguments_are_refused_naming_the_function -->
-- An expired token mid-run on a laptop, from Terraform or a client library
-  given `GOOGLE_OAUTH_ACCESS_TOKEN`: the variable is a snapshot. gcloud and
-  `gke-gcloud-auth-plugin` read the refreshed file instead; for anything
-  else, run it on the CI path or keep the run under the token's hour.
+- An expired token mid-run on a laptop, from Terraform given
+  `GOOGLE_OAUTH_ACCESS_TOKEN`: the credential is presented with
+  `token_env(adc = False)`, whose variable is a snapshot. gcloud and
+  `gke-gcloud-auth-plugin` read the refreshed file instead. For Terraform,
+  drop `adc = False` unless the target runs in a container: the default
+  leaves the variable empty, so it renews through ADC.
+- A client library runs as the developer's own login (or, on CI, finds no
+  credentials) under `token_env(adc = False)`: the libraries ignore
+  `GOOGLE_OAUTH_ACCESS_TOKEN` and fall to ADC's own search. Drop
+  `adc = False`.
+- A library asking for a project: no credential carries one. Set
+  `GOOGLE_CLOUD_PROJECT` (or `CLOUDSDK_CORE_PROJECT` for gcloud) in the
+  target's `env`.
+- `unsupported credential type external_account_authorized_user` (or the
+  like) from a client: the library predates the document (Go
+  `golang.org/x/oauth2` before v0.13.0). Upgrade it, or present with
+  `token_env(adc = False)`.
+- A client says it found no credentials (`could not find default
+  credentials`, `DefaultCredentialsError`) under `token_env()`.
+  Check, in order:
+  1. Inside the target, `echo $GOOGLE_APPLICATION_CREDENTIALS`: set? If not,
+     the credential was presented with `adc = False`, or not through
+     `token_env` at all; `heph auth explain //auth:gcp`. A client that only
+     knows the GCE metadata server, not ADC's file, is not supported.
+  2. Does the target run under a runner? A run whose runner says its
+     process cannot reach the listener (a container with a network of its
+     own) is refused before it starts, naming the credential, the address,
+     the runner's reason and `adc = False`: present its credential with
+     `token_env(adc = False)`. A runner that enters a container through
+     `wrap` or `session` is opaque to heph, which lets the run through; the
+     client then finds nothing at the address.
+  3. `HEPH_LOG=info,engine::engine::credential_listener=debug` on heph logs
+     each request the listener answered
+     (credential, method, path, status): none means the client never reached
+     it. A `403` naming a `Host` means the client addressed it by another
+     name; a `404`, that it asked another path than `/token`; a `401` on
+     `/token`, a `refresh_token` that is not this run's (a document copied
+     from another run).
+  4. A tool that reads `~/.config/gcloud/application_default_credentials.json`
+     itself, not through ADC, gets the developer's own login, not the
+     credential heph acquired. `gcloud auth application-default revoke`
+     removes that file.
+  <!-- tested: crates/engine/src/engine/credential_listener_tests.rs::listener_refuses_a_request_naming_another_host -->
+- `GOOGLE_APPLICATION_CREDENTIALS` presented `but this target already sets
+  it` under `token_env()`: the target's `env`, `pass_env` or
+  `runtime_pass_env` names another ADC file, which would outrank heph's. Drop
+  it. The same for `GOOGLE_OAUTH_ACCESS_TOKEN`, `GOOGLE_CREDENTIALS`,
+  `GOOGLE_CLOUD_KEYFILE_JSON` and `GCLOUD_KEYFILE_JSON`, which Terraform
+  reads before ADC (a shell that exports `$(gcloud auth print-access-token)`
+  and a target with `runtime_pass_env = ["*"]`, say).
+  <!-- tested: crates/e2e/tests/e2e/credential_vendor_functions.rs::gcp_adc_refuses_an_inherited_terraform_token -->
+  <!-- tested: crates/e2e/tests/e2e/credential_vendor_functions.rs::gcp_adc_refuses_a_target_setting_the_adc_variable -->
+- `heph could not get the access token: …` in a 503 from the token endpoint:
+  the token had lapsed and its source failed to refresh it. The rest of the
+  message is that failure, for example a gcloud login to renew with `heph
+  auth login`.
+  <!-- tested: crates/plugin-gcp/src/adc_tests.rs::a_failed_refresh_is_a_503_naming_the_reason -->
 - On Actions, a missing `id-token: write` leaves the OIDC source
   inapplicable (its hint is ``add `permissions: { id-token: write }` to the
   job``), so the chain falls to the laptop source, which then fails running

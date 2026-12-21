@@ -10,7 +10,7 @@
 //! spec's `a_mid_run_helper_refresh_works` row ("the GKE and EKS step 6
 //! case"): each test below makes two calls, the second after the first
 //! material has lapsed. The last test is GKE on a laptop through
-//! `heph.gcp.token_env()`, which calls nothing back: one call, inside the
+//! `heph.gcp.token_env(adc = False)`, which calls nothing back: one call, inside the
 //! token's life. That file's refresh ahead is
 //! `crates/e2e/tests/e2e/credential_refresh_ahead.rs`'s.
 //!
@@ -324,7 +324,8 @@ esac
 }
 
 /// O12, option B for GKE on a laptop: `heph.gcp.access_token` over a fake
-/// gcloud (`config config-helper`), presented with `heph.gcp.token_env()`. The
+/// gcloud (`config config-helper`), presented with
+/// `heph.gcp.token_env(adc = False)`, which serves nothing. The
 /// consumer carries gcloud and `gke-gcloud-auth-plugin` as tools; the fake
 /// plugin asks gcloud for the token, as the real one does by default, and the
 /// fake gcloud honours `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE` as the real one's
@@ -369,7 +370,8 @@ printf '{"apiVersion":"client.authentication.k8s.io/v1beta1","kind":"ExecCredent
     f.ws.write(
         "auth/BUILD",
         r#"target(name = "cred", driver = "auth.credential",
-       sources = [heph.gcp.access_token(tools = "//tools:gcloud", present = heph.gcp.token_env())])
+       sources = [heph.gcp.access_token(tools = "//tools:gcloud",
+                                         present = heph.gcp.token_env(adc = False))])
 "#,
     )
     .expect("write auth BUILD");
