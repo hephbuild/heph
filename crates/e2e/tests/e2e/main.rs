@@ -109,6 +109,7 @@ mod option_values;
 mod origin_id_keys;
 mod output_links;
 mod plugin_buildfile;
+mod plugin_cli;
 mod plugin_files;
 mod plugin_fn_declarations;
 mod plugin_functions;

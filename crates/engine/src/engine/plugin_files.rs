@@ -271,7 +271,7 @@ impl PluginFiles {
         let _first = self.store.set(store);
     }
 
-    fn get(&self, name: &str) -> Option<Arc<LoadedPlugin>> {
+    pub(crate) fn get(&self, name: &str) -> Option<Arc<LoadedPlugin>> {
         self.plugins.read().ok()?.get(name).cloned()
     }
 
@@ -308,6 +308,12 @@ impl PluginFiles {
         out.sort();
         out.dedup();
         out
+    }
+
+    /// The plugin store the load used; `None` before any manifest plugin
+    /// was loaded.
+    pub(crate) fn store(&self) -> Option<&Store> {
+        self.store.get()
     }
 
     #[cfg(any(test, feature = "test-support"))]
