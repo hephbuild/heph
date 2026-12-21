@@ -71,6 +71,7 @@ fn def_of(kind: SourceKind, present: Option<Presentation>) -> CredentialDef {
 fn env_def() -> CredentialDef {
     def_of(
         SourceKind::Env {
+            fields: Default::default(),
             names: vec!["X".to_string()],
             yields: None,
         },
@@ -165,6 +166,7 @@ async fn present(engine: &Arc<Engine>, logs_dir: &std::path::Path, held: &Acquir
         addr: addr("c"),
         def: def_of(
             SourceKind::Env {
+                fields: Default::default(),
                 names: vec!["X".to_string()],
                 yields: None,
             },

@@ -83,6 +83,7 @@ fn cred(name: &str, present: Presentation) -> ResolvedCredential {
         def: CredentialDef {
             sources: vec![SourceDecl {
                 kind: SourceKind::Env {
+                    fields: Default::default(),
                     names: vec!["X".to_string()],
                     yields: None,
                 },

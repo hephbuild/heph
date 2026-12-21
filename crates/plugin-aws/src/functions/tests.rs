@@ -51,9 +51,62 @@ fn sso_profile_expands_to_the_documented_exec_source() -> anyhow::Result<()> {
             "yields": "aws",
             "login": [["aws", "sso", "login", "--profile", "main"]],
             "tools": ["//tools:aws"],
+            "pass_env": ["AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE"],
             "present": {"helper": {"presenter": "aws", "profile": "main"}},
         })
     );
+    Ok(())
+}
+
+/// `pass_env` defaults to the variables that choose the CLI's files (not
+/// `AWS_PROFILE`, which `--profile` overrides, and no secret). A list
+/// replaces the default rather than adding to it, sorted as `heph.auth.exec`
+/// sorts it; `[]` passes none and writes nothing; a name that is not a
+/// variable, `PATH` or a duplicate is refused, naming the function.
+/// `ecr_login` passes none by default: its identity is its `credentials`'.
+#[test]
+fn pass_env_defaults_to_the_config_selecting_variables() -> anyhow::Result<()> {
+    let base = [("profile", s("main")), ("tools", s("//tools:aws"))];
+    let with = |pass: Value| {
+        let mut args = base.to_vec();
+        args.push(("pass_env", pass));
+        expand("sso_profile", &args)
+    };
+    assert_eq!(
+        expand("sso_profile", &base)?["pass_env"],
+        json!(SSO_PROFILE_PASS_ENV)
+    );
+    assert_eq!(
+        with(Value::List(vec![s("AWS_PROFILE"), s("AWS_CONFIG_FILE")]))?["pass_env"],
+        json!(["AWS_CONFIG_FILE", "AWS_PROFILE"])
+    );
+    assert_eq!(with(s("AWS_PROFILE"))?["pass_env"], json!(["AWS_PROFILE"]));
+    let none = with(Value::List(vec![]))?;
+    assert!(none.get("pass_env").is_none(), "{none}");
+    for (bad, says) in [
+        ("AWS_*", "not a variable name"),
+        ("PATH", "may not pass `PATH`"),
+    ] {
+        let err = with(Value::List(vec![s(bad)])).expect_err(bad);
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("heph.aws.sso_profile") && msg.contains(says),
+            "{bad}: {msg}"
+        );
+    }
+    let twice = with(Value::List(vec![s("AWS_PROFILE"), s("AWS_PROFILE")])).expect_err("twice");
+    assert!(format!("{twice:#}").contains("twice"), "{twice:#}");
+
+    let ecr = expand("ecr_login", &[("tools", s("//tools:aws"))])?;
+    assert!(ecr.get("pass_env").is_none(), "{ecr}");
+    let ecr = expand(
+        "ecr_login",
+        &[
+            ("tools", s("//tools:aws")),
+            ("pass_env", Value::List(vec![s("AWS_REGION")])),
+        ],
+    )?;
+    assert_eq!(ecr["pass_env"], json!(["AWS_REGION"]));
     Ok(())
 }
 
@@ -95,13 +148,15 @@ fn sso_profile_passes_bin_ttl_and_the_common_fields_through() -> anyhow::Result<
 /// `login` and `env` are written only when set: a call without them gives
 /// the declaration, byte for byte, that it gave before they existed, and so
 /// every existing credential's resolution key stays put. One `tools` string
-/// and a list of that one target are the same declaration.
+/// and a list of that one target are the same declaration. (It moved once,
+/// on purpose, when the default `pass_env` was added.)
 #[test]
 fn sso_profile_without_login_env_is_byte_identical() -> anyhow::Result<()> {
     const PINNED: &str = concat!(
         r#"{"expires":"Expiration","fields":{"access_key_id":"AccessKeyId","#,
         r#""secret_access_key":"SecretAccessKey","session_token":"SessionToken"},"#,
         r#""kind":"exec","login":[["aws","sso","login","--profile","main"]],"#,
+        r#""pass_env":["AWS_CONFIG_FILE","AWS_SHARED_CREDENTIALS_FILE"],"#,
         r#""present":{"helper":{"presenter":"aws","profile":"main"}},"#,
         r#""run":["aws","configure","export-credentials","--profile","main","--format","process"],"#,
         r#""tools":["//tools:aws"],"yields":"aws"}"#,

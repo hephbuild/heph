@@ -12,11 +12,25 @@
 use hcore::htvalue::Value;
 use hcore::htvalue::signature::{Param, ParamType};
 use hplugin::credential::declare::{
-    ExecSource, common_params, exec_source_ty, login_ty, opt_argvs, opt_str_map, opt_string,
-    presentation_ty, presentation_ty_with, pure_fn, req_string, req_strings, strs,
+    ExecSource, common_params, exec_source_ty, login_ty, opt_argvs, opt_pass_env, opt_str_map,
+    opt_string, pass_env_param, presentation_ty, presentation_ty_with, pure_fn, req_string,
+    req_strings, strs,
 };
 use hplugin::credential::helper_dict_ty;
 use hplugin::function::{FnArgs, PluginFnDef};
+
+/// `sso_profile`'s default `pass_env`: the variables that choose which files
+/// the CLI reads the profile from. `AWS_PROFILE` is left out: the command
+/// names its profile (`--profile`), which wins over the variable, so it
+/// would key the stored session on a value that does not change it. No
+/// variable holding a key or token (`AWS_ACCESS_KEY_ID`, …) is passed.
+pub const SSO_PROFILE_PASS_ENV: [&str; 2] = ["AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE"];
+
+/// `ecr_login`'s default `pass_env`: none. Its identity is the credential it
+/// names in `credentials`, whose `aws` presentation sets `AWS_CONFIG_FILE`
+/// and `AWS_PROFILE` for the command; a host value passed for either would
+/// clash with it, which heph refuses.
+pub const ECR_LOGIN_PASS_ENV: [&str; 0] = [];
 
 /// What a function presenting through the `aws` presenter returns.
 fn aws_presentation_ty() -> ParamType {
@@ -43,6 +57,7 @@ pub fn functions(plugin: &str) -> Vec<PluginFnDef> {
                 Param::optional("ttl", ParamType::String, Value::Null()),
                 Param::optional("login", login_ty(), Value::Null()),
                 Param::optional("env", ParamType::map(ParamType::String), Value::Null()),
+                pass_env_param(&SSO_PROFILE_PASS_ENV),
             ]),
             exec_source_ty(),
             "A source over an AWS SSO (IAM Identity Center) profile: runs `<bin> configure \
@@ -56,7 +71,12 @@ pub fn functions(plugin: &str) -> Vec<PluginFnDef> {
              `tools`. `env` sets variables for the command and its login, as \
              `heph.auth.exec`'s `env` does (`${workspace}` is the workspace root): \
              `{\"AWS_CONFIG_FILE\": \"${workspace}/tools/aws/config\"}` reads a config the \
-             repository commits. Presented by default as \
+             repository commits. `pass_env` names host variables handed to the command and \
+             keyed into the stored session, as `heph.auth.exec`'s `pass_env` does: by \
+             default `AWS_CONFIG_FILE` and `AWS_SHARED_CREDENTIALS_FILE`, so the files your \
+             shell selects are the ones read (`AWS_PROFILE` is not: `--profile` wins). A \
+             list replaces the default, `[]` passes none; `env` wins a name both set. \
+             Presented by default as \
              `heph.aws.process(profile = <profile>)`; `present` replaces that. `bin` \
              (default `aws`) is the CLI's file name in the tools; `ttl` bounds material that \
              reports no expiry. It is exactly the `heph.auth.exec(...)` written out in \
@@ -105,6 +125,7 @@ pub fn functions(plugin: &str) -> Vec<PluginFnDef> {
                 Param::optional("registry", ParamType::String, Value::Null()),
                 Param::optional("bin", ParamType::String, Value::String(BIN.to_string())),
                 Param::optional("ttl", ParamType::String, Value::String(ECR_TTL.to_string())),
+                pass_env_param(&ECR_LOGIN_PASS_ENV),
             ]),
             exec_source_ty(),
             "A source over Amazon ECR's registry password: runs `<bin> ecr get-login-password` \
@@ -114,7 +135,10 @@ pub fn functions(plugin: &str) -> Vec<PluginFnDef> {
              (`<account>.dkr.ecr.<region>.amazonaws.com`), it passes `--region <region>`. \
              Give the AWS identity it runs as with `credentials = [<aws credential>]`, and \
              present it with `heph.oci.docker([...])` on the credential. `ttl` (default `11h`) \
-             re-acquires before the 12-hour token ends. It is exactly the \
+             re-acquires before the 12-hour token ends. `pass_env` (default `[]`: the \
+             identity is the one `credentials` presents, and a host `AWS_CONFIG_FILE` or \
+             `AWS_PROFILE` would clash with it) names host variables handed to the command, \
+             as `heph.auth.exec`'s `pass_env` does. It is exactly the \
              `heph.auth.exec(...)` written out in docs/plugins/aws.md.",
             ecr_login,
         ),
@@ -259,6 +283,7 @@ fn sso_profile(plugin: &str, args: &FnArgs) -> anyhow::Result<Value> {
     let ttl = opt_string(args, &func, "ttl")?;
     let login = opt_argvs(args, &func, "login")?;
     let env = opt_str_map(args, &func, "env")?;
+    let pass_env = opt_pass_env(args, &func)?;
     let mut source = ExecSource::new([
         bin.as_str(),
         "configure",
@@ -280,6 +305,7 @@ fn sso_profile(plugin: &str, args: &FnArgs) -> anyhow::Result<Value> {
     source = source
         .tools(tools)
         .env(env)
+        .pass_env(pass_env)
         .ttl(ttl)
         .common(args)
         .present_unless_set(aws_process(&profile));
@@ -394,6 +420,7 @@ fn ecr_login(plugin: &str, args: &FnArgs) -> anyhow::Result<Value> {
     let tools = req_strings(args, &func, "tools")?;
     let bin = req_string(args, &func, "bin")?;
     let ttl = opt_string(args, &func, "ttl")?;
+    let pass_env = opt_pass_env(args, &func)?;
     let mut run = vec![bin, "ecr".to_string(), "get-login-password".to_string()];
     if let Some(registry) = opt_string(args, &func, "registry")? {
         let region = ecr_region(&registry).ok_or_else(|| {
@@ -408,6 +435,7 @@ fn ecr_login(plugin: &str, args: &FnArgs) -> anyhow::Result<Value> {
         .literal("username", "AWS")
         .kind("basic")
         .tools(tools)
+        .pass_env(pass_env)
         .ttl(ttl)
         .common(args);
     Ok(source.build())

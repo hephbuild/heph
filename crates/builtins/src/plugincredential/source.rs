@@ -16,6 +16,7 @@
 use super::present::{Presentation, str_map, string, strings};
 use hcore::htvalue::Value;
 use hplugin::credential::CiDetector;
+use hplugin::credential::declare::validate_pass_env;
 use hplugin::credential::source::{FieldMap, FieldRef, MaterialKindDecl};
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -192,6 +193,43 @@ pub fn env_fields(names: &[String], declared: Option<Declared<'_>>) -> anyhow::R
         (false, 1) => declared_raw_field(kind, &[]).map(|f| vec![f.to_string()]),
         (false, _) => declared_fields_cover(kind, &named).map(|()| lowered),
     }
+}
+
+/// Each variable an env source reads, with the material field it lands in:
+/// `fields` as written, which must name every field a declared kind requires
+/// ([`declared_fields_cover`]), or else `names` through [`env_fields`].
+pub fn env_field_pairs(
+    names: &[String],
+    fields: &BTreeMap<String, String>,
+    declared: Option<Declared<'_>>,
+) -> anyhow::Result<Vec<(String, String)>> {
+    if fields.is_empty() {
+        let lands = env_fields(names, declared)?;
+        return Ok(names.iter().cloned().zip(lands).collect());
+    }
+    if let Some(kind) = declared {
+        let named: Vec<&str> = fields.keys().map(String::as_str).collect();
+        declared_fields_cover(kind, &named)?;
+    }
+    Ok(fields
+        .iter()
+        .map(|(field, var)| (var.clone(), field.clone()))
+        .collect())
+}
+
+/// The variables an env source reads: its `names`, or its `fields`' variables
+/// in field order, each once.
+pub fn env_vars<'a>(names: &'a [String], fields: &'a BTreeMap<String, String>) -> Vec<&'a str> {
+    if !names.is_empty() {
+        return names.iter().map(String::as_str).collect();
+    }
+    let mut vars: Vec<&str> = Vec::with_capacity(fields.len());
+    for v in fields.values() {
+        if !vars.contains(&v.as_str()) {
+            vars.push(v);
+        }
+    }
+    vars
 }
 
 /// A declared material kind's name. Which kinds exist is the registry's: the
@@ -411,8 +449,19 @@ pub fn check_when(when: &When, detectors: &[CiDetector]) -> anyhow::Result<()> {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub enum SourceKind {
     /// Host environment variables. Probes that each is set.
+    ///
+    /// Named one of two ways, never both: `names`, each landing in the field
+    /// [`env_fields`] picks (its name lowercased), or `fields`, material
+    /// field → variable, for a variable whose name is not the field's.
     Env {
+        /// Left out of the serialization when empty (a `fields` source), so
+        /// a `names` source keeps the resolution key it always had.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
         names: Vec<String>,
+        /// Material field → host variable. Sorted by field, so a map's
+        /// iteration order never reaches the key; left out of it when empty.
+        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+        fields: BTreeMap<String, String>,
         /// The material kind it declares (D4), as [`SourceKind::Exec`]'s;
         /// one variable then lands in the kind's field ([`env_fields`]).
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -478,6 +527,18 @@ pub enum SourceKind {
         /// existed.
         #[serde(skip_serializing_if = "BTreeMap::is_empty")]
         env: BTreeMap<String, String>,
+        /// Host variables passed to the command, as set where heph acquires,
+        /// over the acquire allowlist and under `env`, which wins a name: how
+        /// a source picks up a login a variable selects (a profile, a config
+        /// directory). Exact names, sorted, each `[A-Za-z_][A-Za-z0-9_]*`.
+        ///
+        /// The names are part of the declaration; the values reach the
+        /// resolution key as a digest keyed with the home's secret
+        /// ([`SourceDecl::pass_env_digest`]), so material acquired under one
+        /// value is never served under another. Never a target's key. Left
+        /// out of the serialization when empty, as `env` is.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        pass_env: Vec<String>,
         /// How long the command may run before it is stopped and the source
         /// fails as timed out: [`EXEC_DEFAULT_TIMEOUT`] unless the source sets
         /// `timeout`. How long to wait does not decide which material the
@@ -1000,6 +1061,34 @@ impl SourceDecl {
         }
     }
 
+    /// A digest of the host values its `pass_env` hands the command, or
+    /// `None` for a source that passes none: what the host folds, keyed with
+    /// the home's secret, into the resolution key (as `pass-env:<keyed>`),
+    /// so a stored entry is served only under the values it was acquired
+    /// with. `host` is how the command's values are read
+    /// ([`SourceContext::env`]: unset and empty are one).
+    ///
+    /// [`SourceContext::env`]: hplugin::credential::source::SourceContext::env
+    pub fn pass_env_digest(&self, host: impl Fn(&str) -> Option<String>) -> Option<String> {
+        let SourceKind::Exec { pass_env, env, .. } = &self.kind else {
+            return None;
+        };
+        if pass_env.is_empty() {
+            return None;
+        }
+        Some(pass_env_digest(&passed_env(pass_env, env, host)))
+    }
+
+    /// Whether `name` reaches its command through `pass_env`: named there and
+    /// not set by its own `env`, which wins a name. So a conflict on `name`
+    /// can say which of the two put it in the command's environment.
+    pub fn passes_env(&self, name: &str) -> bool {
+        let SourceKind::Exec { pass_env, env, .. } = &self.kind else {
+            return false;
+        };
+        !env.contains_key(name) && pass_env.iter().any(|n| n == name)
+    }
+
     /// Its command's argv with `${workspace}` rendered, when that changes it:
     /// `None` for a source whose `run` is passed as written (no `tools`, or
     /// no token). See [`render_exec_run`].
@@ -1016,7 +1105,9 @@ impl SourceDecl {
     /// A one-line label for `heph auth status` / `heph auth explain`.
     pub fn label(&self) -> String {
         match &self.kind {
-            SourceKind::Env { names, .. } => format!("env({})", names.join(",")),
+            SourceKind::Env { names, fields, .. } => {
+                format!("env({})", env_vars(names, fields).join(","))
+            }
             SourceKind::File { path, .. } => format!("file({path})"),
             SourceKind::Exec { run, tools, .. } => {
                 let program = run.first().map(String::as_str).unwrap_or("");
@@ -1070,9 +1161,9 @@ impl SourceDecl {
     /// `login` only then, never for a program that is not there.
     pub fn default_hint(&self, sign_in_repairs: bool) -> String {
         match &self.kind {
-            SourceKind::Env { names, .. } => format!(
+            SourceKind::Env { names, fields, .. } => format!(
                 "set {} in this environment, or add it to the job's secrets",
-                names.join(", ")
+                env_vars(names, fields).join(", ")
             ),
             SourceKind::File { path, .. } => {
                 format!("create {path}, or sign in with the tool that writes it")
@@ -1269,13 +1360,22 @@ impl SourceDecl {
         };
         let kind = match inline_kind {
             InlineKind::Env => {
-                let names = strings(
-                    m.get("names").ok_or_else(|| {
-                        anyhow::anyhow!("an `env` credential source needs `names`")
-                    })?,
-                    "names",
-                )?;
-                if names.is_empty() {
+                let names = m.get("names").map(|v| strings(v, "names")).transpose()?;
+                let fields = match (names.is_some(), m.contains_key("fields")) {
+                    (true, true) => anyhow::bail!(
+                        "an `env` credential source names its variables either as a list \
+                         (each lands in its own name, lowercased) or as `fields` (material \
+                         field → variable), not both"
+                    ),
+                    (false, false) => anyhow::bail!(
+                        "an `env` credential source needs `names`, or `fields` mapping each \
+                         material field to a variable"
+                    ),
+                    (true, false) => BTreeMap::new(),
+                    (false, true) => env_field_map(&fields)?,
+                };
+                let names = names.unwrap_or_default();
+                if names.is_empty() && fields.is_empty() {
                     anyhow::bail!("an `env` credential source needs at least one name");
                 }
                 reject(
@@ -1287,11 +1387,16 @@ impl SourceDecl {
                         "present",
                         "hint",
                         "names",
+                        "fields",
                         "yields",
                     ],
                     "env",
                 )?;
-                SourceKind::Env { names, yields }
+                SourceKind::Env {
+                    names,
+                    fields,
+                    yields,
+                }
             }
             InlineKind::File => {
                 let path = string(
@@ -1349,6 +1454,13 @@ impl SourceDecl {
                     .transpose()?
                     .unwrap_or_default();
                 validate_exec_env(&env)?;
+                let pass_env = m
+                    .get("pass_env")
+                    .map(|v| strings(v, "pass_env"))
+                    .transpose()?
+                    .map(validate_pass_env)
+                    .transpose()?
+                    .unwrap_or_default();
                 let timeout = match m.get("timeout") {
                     None => EXEC_DEFAULT_TIMEOUT,
                     Some(v) => {
@@ -1381,6 +1493,7 @@ impl SourceDecl {
                         "runner",
                         "tools",
                         "env",
+                        "pass_env",
                         "timeout",
                         "yields",
                         "ttl",
@@ -1399,6 +1512,7 @@ impl SourceDecl {
                     runner: runner.filter(|r| r != "local"),
                     tools,
                     env,
+                    pass_env,
                     timeout,
                     yields,
                     ttl,
@@ -1633,6 +1747,31 @@ fn validate_exec_env(env: &BTreeMap<String, String>) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// An `env` source's `fields`: material field → host variable. A literal is
+/// refused: a fixed value is not read from the environment, and an `env`
+/// source with one is an `exec` or `file` source's job.
+fn env_field_map(fields: &FieldMap) -> anyhow::Result<BTreeMap<String, String>> {
+    if fields.is_empty() {
+        anyhow::bail!("an `env` credential source's `fields` must name at least one variable");
+    }
+    fields
+        .iter()
+        .map(|(field, r)| match r {
+            FieldRef::Path(var) if !var.is_empty() && !var.contains(['=', '\0']) => {
+                Ok((field.clone(), var.clone()))
+            }
+            FieldRef::Path(var) => anyhow::bail!(
+                "an `env` credential source's field `{field}` names {var:?}, which is not a \
+                 variable name"
+            ),
+            FieldRef::Literal { .. } => anyhow::bail!(
+                "an `env` credential source's field `{field}` is a literal: its `fields` name \
+                 host variables"
+            ),
+        })
+        .collect()
+}
+
 /// Check an `exec` source with `tools`'s `run` arguments on the declaration.
 ///
 /// Its command runs in its kept sandbox, not in the workspace, so a
@@ -1687,6 +1826,43 @@ pub fn render_exec_env(
             Ok((name.clone(), rendered))
         })
         .collect()
+}
+
+/// Each `pass_env` name the source's own `env` does not set, with its host
+/// value (`None` when unset): what the command is handed, in `pass_env`'s
+/// (sorted) order. A name `env` sets is `env`'s, and its host value reaches
+/// neither the command nor the key.
+pub(crate) fn passed_env(
+    pass_env: &[String],
+    env: &BTreeMap<String, String>,
+    host: impl Fn(&str) -> Option<String>,
+) -> Vec<(String, Option<String>)> {
+    pass_env
+        .iter()
+        .filter(|n| !env.contains_key(n.as_str()))
+        .map(|n| (n.clone(), host(n)))
+        .collect()
+}
+
+/// A digest of [`passed_env`]: each name, then its value or the mark of an
+/// unset one, each part length-prefixed so no two lists share one.
+fn pass_env_digest(passed: &[(String, Option<String>)]) -> String {
+    let mut h = xxhash_rust::xxh3::Xxh3::new();
+    let mut put = |b: &[u8]| {
+        h.update(&u64::try_from(b.len()).unwrap_or(u64::MAX).to_le_bytes());
+        h.update(b);
+    };
+    for (name, value) in passed {
+        put(name.as_bytes());
+        match value {
+            Some(v) => {
+                put(b"=");
+                put(v.as_bytes());
+            }
+            None => put(b"unset"),
+        }
+    }
+    format!("{:032x}", h.digest128())
 }
 
 /// An `exec` source's `run` as its command gets it: with `tools`, every
@@ -2311,6 +2487,174 @@ mod tests {
         }
     }
 
+    /// `fields` lands each variable in the field it is mapped to, and with a
+    /// declared kind must name every field the kind requires: the error
+    /// names the one it misses.
+    #[test]
+    fn env_field_pairs_map_variables_and_name_a_missing_required_field() {
+        let kinds = test_kinds();
+        let basic = || Declared::find(Some("basic"), &kinds).expect("known");
+        let fields = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(f, v)| ((*f).to_string(), (*v).to_string()))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let both = fields(&[("username", "CI_LOGIN"), ("password", "CI_SECRET")]);
+        assert_eq!(
+            env_field_pairs(&[], &both, basic()).expect("covers basic"),
+            [
+                ("CI_SECRET".to_string(), "password".to_string()),
+                ("CI_LOGIN".to_string(), "username".to_string()),
+            ]
+        );
+        let err = format!(
+            "{:#}",
+            env_field_pairs(&[], &fields(&[("username", "CI_LOGIN")]), basic())
+                .expect_err("no password")
+        );
+        assert!(err.contains("names no password"), "{err}");
+        // Undeclared, any field goes.
+        assert_eq!(
+            env_field_pairs(&[], &fields(&[("anything", "X")]), None).expect("undeclared"),
+            [("X".to_string(), "anything".to_string())]
+        );
+    }
+
+    /// An `env` source takes its variables as `names` or as `fields`: both,
+    /// or neither, is refused; a literal or an empty variable in `fields` is
+    /// not a variable.
+    #[test]
+    fn an_env_source_takes_names_or_fields_never_both() {
+        let env = |extra: &[(&str, Value)]| {
+            let mut m = vec![("kind", s("env"))];
+            m.extend(extra.iter().cloned());
+            SourceDecl::parse(&map(&m))
+        };
+        let fields = map(&[("username", s("CI_LOGIN"))]);
+        let err = format!(
+            "{:#}",
+            env(&[("names", list(&["A"])), ("fields", fields.clone())]).expect_err("both")
+        );
+        assert!(err.contains("not both"), "{err}");
+        let err = format!("{:#}", env(&[]).expect_err("neither"));
+        assert!(err.contains("needs `names`, or `fields`"), "{err}");
+
+        let d = env(&[("fields", fields)]).expect("fields alone");
+        let SourceKind::Env { names, fields, .. } = &d.kind else {
+            panic!("expected env")
+        };
+        assert!(names.is_empty());
+        assert_eq!(fields.get("username").map(String::as_str), Some("CI_LOGIN"));
+
+        for (bad, wants) in [
+            (map(&[("username", s(""))]), "not a variable name"),
+            (map(&[("username", s("A=B"))]), "not a variable name"),
+            (
+                map(&[("username", map(&[(LITERAL_KEY, s("me"))]))]),
+                "is a literal",
+            ),
+            (map(&[]), "at least one variable"),
+        ] {
+            let err = format!("{:#}", env(&[("fields", bad)]).expect_err("refused"));
+            assert!(err.contains(wants), "{err}");
+        }
+    }
+
+    fn exec_passing(pass_env: &[&str]) -> anyhow::Result<SourceDecl> {
+        SourceDecl::parse(&map(&[
+            ("kind", s("exec")),
+            ("run", list(&["cloud"])),
+            ("pass_env", list(pass_env)),
+        ]))
+    }
+
+    /// `pass_env` takes exact variable names, sorted; a pattern, an empty
+    /// name, a duplicate and `PATH` are refused.
+    #[test]
+    fn pass_env_takes_sorted_exact_names() {
+        let d = exec_passing(&["TOOL_CONFIG_DIR", "CLOUD_PROFILE", "_X1"]).expect("names");
+        let SourceKind::Exec { pass_env, .. } = &d.kind else {
+            panic!("expected exec")
+        };
+        assert_eq!(pass_env, &["CLOUD_PROFILE", "TOOL_CONFIG_DIR", "_X1"]);
+
+        for (names, wants) in [
+            (&["CLOUD_*"][..], "not a variable name"),
+            (&["1ABC"][..], "not a variable name"),
+            (&[""][..], "not a variable name"),
+            (&["A-B"][..], "not a variable name"),
+            (
+                &["CLOUD_PROFILE", "CLOUD_PROFILE"][..],
+                "`CLOUD_PROFILE` twice",
+            ),
+            (&["PATH"][..], "may not pass `PATH`"),
+        ] {
+            let err = format!("{:#}", exec_passing(names).expect_err("refused"));
+            assert!(err.contains(wants), "{names:?}: {err}");
+        }
+    }
+
+    /// `pass_env_digest`: `None` without `pass_env`; set and unset differ, as
+    /// two values do; a name the source's `env` sets is `env`'s, so its host
+    /// value moves nothing.
+    #[test]
+    fn pass_env_digest_holds_set_and_unset_values_env_does_not_override() {
+        let host = |pairs: &'static [(&'static str, &'static str)]| {
+            move |n: &str| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == n)
+                    .map(|(_, v)| (*v).to_string())
+            }
+        };
+        assert_eq!(
+            exec_passing(&[])
+                .expect("parse")
+                .pass_env_digest(host(&[("CLOUD_PROFILE", "a")])),
+            None
+        );
+        let d = exec_passing(&["CLOUD_PROFILE"]).expect("parse");
+        let a = d.pass_env_digest(host(&[("CLOUD_PROFILE", "a")]));
+        let b = d.pass_env_digest(host(&[("CLOUD_PROFILE", "b")]));
+        let unset = d.pass_env_digest(host(&[]));
+        assert!(a.is_some() && unset.is_some());
+        assert_ne!(a, b);
+        assert_ne!(a, unset);
+        assert_eq!(
+            a,
+            d.pass_env_digest(host(&[("CLOUD_PROFILE", "a"), ("OTHER", "x")]))
+        );
+
+        let overridden = SourceDecl::parse(&map(&[
+            ("kind", s("exec")),
+            ("run", list(&["cloud"])),
+            ("pass_env", list(&["CLOUD_PROFILE", "TOOL_CONFIG_DIR"])),
+            ("env", map(&[("CLOUD_PROFILE", s("fixed"))])),
+        ]))
+        .expect("parse");
+        assert_eq!(
+            overridden.pass_env_digest(host(&[("CLOUD_PROFILE", "a")])),
+            overridden.pass_env_digest(host(&[("CLOUD_PROFILE", "b")])),
+            "`env` wins CLOUD_PROFILE: its host value is not passed"
+        );
+        assert!(!overridden.passes_env("CLOUD_PROFILE"));
+        assert!(overridden.passes_env("TOOL_CONFIG_DIR"));
+        assert!(!overridden.passes_env("OTHER"));
+    }
+
+    /// An empty `pass_env` keeps the key a source without it always had.
+    #[test]
+    fn an_empty_pass_env_keeps_the_resolution_key() {
+        let plain = SourceDecl::parse(&map(&[("kind", s("exec")), ("run", list(&["cloud"]))]))
+            .expect("parse");
+        let empty = exec_passing(&[]).expect("parse");
+        assert_eq!(
+            serde_json::to_string(&plain).expect("ser"),
+            serde_json::to_string(&empty).expect("ser")
+        );
+    }
+
     /// D4: a source with no declared kind is typed from its fields as
     /// before: a raw text is `value`, a JSON map its keys, an env variable
     /// its name lowercased — none of them refused for being no kind.
@@ -2774,6 +3118,7 @@ mod tests {
         let kinds = [
             SourceKind::Env {
                 names: vec!["A".to_string()],
+                fields: BTreeMap::new(),
                 yields: None,
             },
             SourceKind::File {
@@ -2791,6 +3136,7 @@ mod tests {
                 runner: None,
                 tools: vec![],
                 env: BTreeMap::new(),
+                pass_env: vec![],
                 timeout: EXEC_DEFAULT_TIMEOUT,
                 yields: None,
                 ttl: None,
@@ -2836,6 +3182,7 @@ mod tests {
                 runner: runner.map(str::to_string),
                 tools: vec![],
                 env: BTreeMap::new(),
+                pass_env: vec![],
                 timeout: EXEC_DEFAULT_TIMEOUT,
                 yields: None,
                 ttl: None,
@@ -2876,6 +3223,7 @@ mod tests {
                 runner: None,
                 tools: vec![],
                 env: BTreeMap::new(),
+                pass_env: vec![],
                 timeout: EXEC_DEFAULT_TIMEOUT,
                 yields: None,
                 ttl: None,

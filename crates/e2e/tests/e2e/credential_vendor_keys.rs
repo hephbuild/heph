@@ -346,6 +346,10 @@ fn vendor_functions_key_as_the_hand_written_exec() {
                     ),
                     ("tools", list(&["//tools:aws"])),
                     (
+                        "pass_env",
+                        list(&hplugin_aws::functions::SSO_PROFILE_PASS_ENV),
+                    ),
+                    (
                         "present",
                         call_fn("aws", "process", vec![], &[("profile", s("main"))]),
                     ),
@@ -391,6 +395,10 @@ fn vendor_functions_key_as_the_hand_written_exec() {
                     ("kind", s("aws")),
                     ("login", Value::List(vec![list(&["sso-setup", "dev"])])),
                     ("tools", list(&["//tools:aws", "//tools:sso_setup"])),
+                    (
+                        "pass_env",
+                        list(&hplugin_aws::functions::SSO_PROFILE_PASS_ENV),
+                    ),
                     (
                         "env",
                         map(&[("AWS_CONFIG_FILE", s("${workspace}/tools/aws/config"))]),
@@ -458,6 +466,7 @@ fn vendor_functions_key_as_the_hand_written_exec() {
                         Value::List(vec![list(&["gcloud", "auth", "login"])]),
                     ),
                     ("tools", list(&["//tools:gcloud"])),
+                    ("pass_env", list(&hplugin_gcp::functions::PASS_ENV)),
                 ],
             ),
         ),
@@ -494,6 +503,7 @@ fn vendor_functions_key_as_the_hand_written_exec() {
                         Value::List(vec![list(&["gcloud", "auth", "login", "--no-browser"])]),
                     ),
                     ("tools", list(&["//tools:gcloud"])),
+                    ("pass_env", list(&hplugin_gcp::functions::PASS_ENV)),
                     (
                         "env",
                         map(&[("CLOUDSDK_CONFIG", s("${workspace}/.gcloud"))]),
@@ -522,6 +532,7 @@ fn vendor_functions_key_as_the_hand_written_exec() {
                         Value::List(vec![list(&["gcloud", "auth", "login"])]),
                     ),
                     ("tools", list(&["//tools:gcloud"])),
+                    ("pass_env", list(&hplugin_gcp::functions::PASS_ENV)),
                 ],
             ),
         ),
@@ -676,16 +687,21 @@ const GOLDEN_VENDOR_PRESENTATIONS: &[(&str, &str)] = &[
     // 383780d271338e6a before. Every credential over that source is
     // acquired again on its next run, which costs a gcloud call. Unreleased,
     // so nobody re-acquires anything they had.
-    ("gcp_token_env", "a4364d6e0d4a33e2"),
-    ("gcp_token_env_adc_on", "a4364d6e0d4a33e2"),
-    ("gcp_token_env_adc_by_hand", "a4364d6e0d4a33e2"),
+    //
+    // All six moved once more when `heph.gcp.access_token` gained its
+    // default `pass_env` (the CLOUDSDK_* variables selecting gcloud's
+    // configuration), which is part of the declaration: a4364d6e0d4a33e2,
+    // 2c376af1dd5b8b60 and abeafbaf59364f76 before. Again unreleased.
+    ("gcp_token_env", "5779105594536ac9"),
+    ("gcp_token_env_adc_on", "5779105594536ac9"),
+    ("gcp_token_env_adc_by_hand", "5779105594536ac9"),
     // Captured when `heph.gcp.token_env` was added (stage 4, U6), as its
     // default: the opt-out is byte for byte the presentation it was.
-    ("gcp_token_env_adc_off", "2c376af1dd5b8b60"),
-    ("gcp_token_env_adc_off_by_hand", "2c376af1dd5b8b60"),
+    ("gcp_token_env_adc_off", "f48be85c0a6c0d40"),
+    ("gcp_token_env_adc_off_by_hand", "f48be85c0a6c0d40"),
     // Captured when the `config_helper = False` opt-out was added, presenting
     // what was then `token_env()`'s default and is now `adc = False`.
-    ("gcp_token_env_print_access_token", "abeafbaf59364f76"),
+    ("gcp_token_env_print_access_token", "278bb4b79fef5dcc"),
 ];
 
 // Captured at 432ef87b4, before the presenter seam: the vendor row of the

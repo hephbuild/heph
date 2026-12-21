@@ -111,7 +111,8 @@ parsed, naming both.
 ### `heph.gcp.access_token`
 
 **`heph.gcp.access_token(tools, bin = "gcloud", ttl = None, login = None,
-env = None, config_helper = True)`**: gcloud's own
+env = None, config_helper = True, pass_env = ["CLOUDSDK_ACTIVE_CONFIG_NAME",
+"CLOUDSDK_CONFIG", "CLOUDSDK_CORE_ACCOUNT"])`**: gcloud's own
 login as a bearer token. It reads `gcloud config config-helper --format=json
 --min-expiry=15m` rather than `gcloud auth print-access-token`, which prints a
 cached token with no expiry. gcloud hands back a cached token, so a fixed age
@@ -139,6 +140,8 @@ heph.auth.exec(
     ttl     = "45m",
     login   = [["gcloud", "auth", "login"]],
     tools   = ["//tools:gcloud"],
+    pass_env = ["CLOUDSDK_ACTIVE_CONFIG_NAME", "CLOUDSDK_CONFIG",
+                "CLOUDSDK_CORE_ACCOUNT"],
 )
 ```
 
@@ -167,6 +170,8 @@ heph.auth.exec(
     ttl   = "5m",
     login = [["gcloud", "auth", "login"]],
     tools = ["//tools:gcloud"],
+    pass_env = ["CLOUDSDK_ACTIVE_CONFIG_NAME", "CLOUDSDK_CONFIG",
+                "CLOUDSDK_CORE_ACCOUNT"],
 )
 ```
 
@@ -181,9 +186,10 @@ ahead) while a run lasts. The flag is part of the declaration, so switching
 it re-acquires the credential once.
 <!-- tested: crates/e2e/tests/e2e/credential_vendor_functions.rs::gcp_access_token_without_config_helper_reads_print_access_token -->
 
-Two optional arguments go straight to that exec, for a sign-in that is not
-`gcloud auth login` into the user's own `~/.config/gcloud`. Each is written
-only when it is set, so a call without them expands, and keys, as above.
+Three optional arguments go straight to that exec, for a sign-in that is not
+`gcloud auth login` into the user's own `~/.config/gcloud`. `login` and `env`
+are written only when they are set, so a call without them expands, and
+keys, as above.
 
 - **`login`** replaces the default login. It takes what `heph.auth.exec`'s
   `login` takes: one argv, or a list of argvs that `heph auth login` runs in
@@ -191,6 +197,19 @@ only when it is set, so a call without them expands, and keys, as above.
 - **`env`** sets variables for the command and its `login`, as
   `heph.auth.exec`'s `env` does. `${workspace}` in a value is the workspace
   root. `PATH` is refused.
+- **`pass_env`** hands host variables to the command by name, as
+  `heph.auth.exec`'s `pass_env` does. The default is the three that choose
+  which gcloud configuration and account the command reads:
+  `CLOUDSDK_CONFIG` (the configuration directory),
+  `CLOUDSDK_ACTIVE_CONFIG_NAME` (a named configuration in it) and
+  `CLOUDSDK_CORE_ACCOUNT` (one of its accounts). So the login your shell
+  selects is the one heph reads, and their values key the stored token: a
+  token fetched under one configuration is never served under another.
+  `CLOUDSDK_CORE_PROJECT` is left out (a token belongs to an account, not a
+  project), and so is every variable that holds or names a token. A list
+  replaces the default, and `pass_env = []` passes none. `env` wins a name
+  both set.
+  <!-- tested: crates/e2e/tests/credential.rs::{gcp_access_token_passes_the_hosts_gcloud_config_by_default, gcp_access_token_with_an_empty_pass_env_passes_nothing} -->
 
 gcloud keeps its logins and its active account in its configuration
 directory. `CLOUDSDK_CONFIG` moves that directory, so a workspace can keep
@@ -847,15 +866,16 @@ re-run in place.
 A `gs://` cache that signed with the machine's own login (Application
 Default Credentials, gcloud, the metadata server) now goes out unsigned. To
 keep signing with the login each machine already has, name a credential
-that asks gcloud for it:
+that asks gcloud for it, in the configuration your shell's variables select:
 
 ```python
 # //auth/BUILD
 target(
     name    = "cache",
     driver  = "auth.credential",
-    sources = [heph.gcp.access_token(tools = "//@heph/bin:gcloud")],
-    present = heph.gcp.token_env(),
+    sources = [
+        heph.gcp.access_token(tools = "//@heph/bin:gcloud", present = heph.gcp.token_env()),
+    ],
 )
 ```
 
@@ -867,11 +887,16 @@ caches:
     credential: //auth:cache
 ```
 
-`//@heph/bin:gcloud` is the `gcloud` on heph's `PATH`. On a laptop the
-source reads `gcloud auth login`. On GitHub Actions, after
-`google-github-actions/auth`, a step runs `gcloud auth login
---cred-file="$GOOGLE_APPLICATION_CREDENTIALS"`: the source does not see the
-variables the action sets, only what gcloud keeps under `HOME`. A laptop
+`//@heph/bin:gcloud`, heph's host-binary target, runs the `gcloud` on heph's
+`PATH`. On a laptop the source reads `gcloud auth login`, in the
+configuration and account `CLOUDSDK_CONFIG`, `CLOUDSDK_ACTIVE_CONFIG_NAME`
+and `CLOUDSDK_CORE_ACCOUNT` select when they are set: `access_token` passes
+them by default (its `pass_env`). Their values key the stored token, so
+switching configuration fetches a fresh one. On GitHub
+Actions, after `google-github-actions/auth`, a step runs `gcloud auth login
+--cred-file="$GOOGLE_APPLICATION_CREDENTIALS"`: the source passes neither
+variable the action sets, and gcloud's own login does not read
+`GOOGLE_APPLICATION_CREDENTIALS`. A laptop
 with only an ADC login, a self-hosted runner on Google Cloud, what the
 command sees and how to read the warning when it still fails are in
 [Migrating a cloud cache from ambient credentials](../CREDENTIALS.md#migrating-a-cloud-cache-from-ambient-credentials).

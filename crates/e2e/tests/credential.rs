@@ -21,6 +21,7 @@ mod common;
 
 use anyhow::Context as _;
 use common::Workspace;
+use heph::engine::credential::StoreLookup;
 use std::sync::Arc;
 
 /// `EResult` has no `Debug`, so `expect_err` will not compile. Unwrap the error
@@ -1679,6 +1680,70 @@ async fn gh_cli_token_has_no_expiry_and_stays_off_disk() -> anyhow::Result<()> {
             f.display()
         );
     }
+    Ok(())
+}
+
+/// Held by every test that sets `CLOUDSDK_CONFIG`: on threads of one
+/// process, one test's value would be another's.
+static GCLOUD_CONFIG: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// A fake `gcloud` at `//tools:gcloud` that answers the config helper with
+/// its own `$CLOUDSDK_CONFIG` as the access token, and a credential
+/// `//auth:t` over `heph.gcp.access_token` from it, with `extra` appended to
+/// the call. `//app:a` prints the presented token.
+fn write_gcloud_echoing_its_config(ws: &Workspace, extra: &str) {
+    ws.write_file(
+        "tools/gcloud.sh",
+        "#!/bin/sh\n\
+         if [ \"$*\" != 'config config-helper --format=json --min-expiry=15m' ]; then\n\
+         echo \"unexpected argv: $*\" >&2; exit 3; fi\n\
+         printf '{\"credential\":{\"access_token\":\"%s\",\
+         \"token_expiry\":\"2099-01-01T00:00:00Z\"}}' \"$CLOUDSDK_CONFIG\"\n",
+    );
+    ws.write_build_file(
+        "tools",
+        r#"target(name = "gcloud", driver = "bash", out = "gcloud",
+       deps = {"s": "//@heph/fs:file@f=tools/gcloud.sh"},
+       run = "cp $SRC_S $OUT && chmod +x $OUT")"#,
+    );
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"target(name = "t", driver = "auth.credential",
+       sources = [heph.gcp.access_token(tools = "//tools:gcloud",
+                                        present = {{"env": {{"T": "${{token}}"}}}}{extra})])"#
+        ),
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "a", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:t"], run = ["printf '%s' \"$T\" > o.txt"])"#,
+    );
+}
+
+/// `heph.gcp.access_token` with no `pass_env` hands gcloud the host's
+/// `CLOUDSDK_CONFIG` by default, so the configuration the user's shell
+/// selects is the one the command reads.
+#[tokio::test]
+async fn gcp_access_token_passes_the_hosts_gcloud_config_by_default() -> anyhow::Result<()> {
+    const DIR: &str = "/heph-e2e/selected-gcloud-config";
+    let _lock = GCLOUD_CONFIG.lock().await;
+    let _guard = EnvVar::set("CLOUDSDK_CONFIG", DIR);
+    let ws = Workspace::new();
+    write_gcloud_echoing_its_config(&ws, "");
+    assert_eq!(common::artifact_string(&*ws.run("//app:a").await?), DIR);
+    Ok(())
+}
+
+/// `pass_env = []` opts out: the host's `CLOUDSDK_CONFIG` never reaches
+/// gcloud, so the fake echoes an empty one as the token.
+#[tokio::test]
+async fn gcp_access_token_with_an_empty_pass_env_passes_nothing() -> anyhow::Result<()> {
+    let _lock = GCLOUD_CONFIG.lock().await;
+    let _guard = EnvVar::set("CLOUDSDK_CONFIG", "/heph-e2e/selected-gcloud-config");
+    let ws = Workspace::new();
+    write_gcloud_echoing_its_config(&ws, ", pass_env = []");
+    assert_eq!(common::artifact_string(&*ws.run("//app:a").await?), "");
     Ok(())
 }
 
@@ -7215,6 +7280,398 @@ async fn env_namespaces_are_read_by_the_plugin_not_core() -> anyhow::Result<()> 
     assert!(
         seen.iter().all(Option::is_none),
         "core signed with the aws namespace: {seen:?}"
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// `pass_env` on an exec source, and an env source's `fields`
+// ---------------------------------------------------------------------------
+
+/// A credential `name` whose exec source counts its runs in `counter` and
+/// yields the value of the host variable `var` as its command sees it
+/// (`unset` when it does not), presented as `CRED_OUT`. `extra` is spliced into
+/// the `heph.auth.exec` call (`pass_env = [...]`, `env = {...}`). The `ttl`
+/// makes the store file what it acquires.
+fn echoing_credential(name: &str, counter: &std::path::Path, var: &str, extra: &str) -> String {
+    format!(
+        r#"target(name = "{name}", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c",
+           "echo x >> '{c}'; printf '{{\"token\":\"%s\"}}' \"${{{var}:-unset}}\""],
+           fields = {{"token": "token"}}{extra})],
+       ttl = "10m",
+       present = {{"env": {{"CRED_OUT": "${{token}}"}}}})
+"#,
+        c = counter.display()
+    )
+}
+
+/// A consumer `name` writing what credential `cred` presents as `CRED_OUT`.
+fn out_consumer(name: &str, cred: &str) -> String {
+    format!(
+        r#"target(name = "{name}", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["{cred}"], run = ["printf '%s' \"$CRED_OUT\" > o.txt"])
+"#
+    )
+}
+
+/// `addr`'s output, run on a new engine over `ws`'s home: the next `heph`
+/// invocation, whose process tier starts empty, so a credential it does not
+/// acquire came from the store on disk.
+async fn run_fresh(ws: &Workspace, addr: &str) -> anyhow::Result<String> {
+    let engine = ws.reopen()?;
+    let addr = heph::htaddr::parse_addr(addr)?;
+    let res = Arc::clone(&engine)
+        .result_addr(
+            engine.new_state(),
+            &addr,
+            heph::engine::OutputMatcher::All,
+            &heph::engine::ResultOptions::default(),
+        )
+        .await?;
+    Ok(common::artifact_string(&res))
+}
+
+fn runs_in(counter: &std::path::Path) -> usize {
+    std::fs::read_to_string(counter)
+        .unwrap_or_default()
+        .lines()
+        .count()
+}
+
+/// The command sees a variable `pass_env` names, as set where heph runs; the
+/// same command without `pass_env` does not, since the acquire allowlist does
+/// not carry it.
+#[tokio::test]
+async fn pass_env_hands_the_command_the_named_host_variable() -> anyhow::Result<()> {
+    let _var = EnvVar::set("HEPH_E2E_PASS_SEES", "profile-a");
+    let ws = Workspace::new();
+    let (with, without) = (ws.dir.path().join("with"), ws.dir.path().join("without"));
+    ws.write_build_file(
+        "auth",
+        &format!(
+            "{}{}",
+            echoing_credential(
+                "with",
+                &with,
+                "HEPH_E2E_PASS_SEES",
+                r#", pass_env = ["HEPH_E2E_PASS_SEES"]"#
+            ),
+            echoing_credential("without", &without, "HEPH_E2E_PASS_SEES", ""),
+        ),
+    );
+    ws.write_build_file(
+        "app",
+        &format!(
+            "{}{}",
+            out_consumer("with", "//auth:with"),
+            out_consumer("without", "//auth:without")
+        ),
+    );
+    assert_eq!(
+        common::artifact_string(&*ws.run("//app:with").await?),
+        "profile-a"
+    );
+    assert_eq!(
+        common::artifact_string(&*ws.run("//app:without").await?),
+        "unset",
+        "a variable `pass_env` does not name stays off the command"
+    );
+    Ok(())
+}
+
+/// The source's own `env` wins a name `pass_env` also passes: what the author
+/// wrote is what the command gets.
+#[tokio::test]
+async fn explicit_env_beats_pass_env_on_one_name() -> anyhow::Result<()> {
+    let _var = EnvVar::set("HEPH_E2E_PASS_WINS", "from-the-host");
+    let ws = Workspace::new();
+    let counter = ws.dir.path().join("runs");
+    ws.write_build_file(
+        "auth",
+        &echoing_credential(
+            "p",
+            &counter,
+            "HEPH_E2E_PASS_WINS",
+            r#", pass_env = ["HEPH_E2E_PASS_WINS"], env = {"HEPH_E2E_PASS_WINS": "declared"}"#,
+        ),
+    );
+    ws.write_build_file("app", &out_consumer("a", "//auth:p"));
+    assert_eq!(
+        common::artifact_string(&*ws.run("//app:a").await?),
+        "declared"
+    );
+    Ok(())
+}
+
+/// The values `pass_env` passes select the store entry: material acquired
+/// under one value is never served under another, switching back to a value
+/// reuses its entry, and unset is a value of its own.
+#[tokio::test]
+async fn pass_env_values_select_the_stored_entry() -> anyhow::Result<()> {
+    const VAR: &str = "HEPH_E2E_PASS_KEY";
+    let ws = Workspace::new();
+    let counter = ws.dir.path().join("runs");
+    ws.write_build_file(
+        "auth",
+        &echoing_credential("p", &counter, VAR, r#", pass_env = ["HEPH_E2E_PASS_KEY"]"#),
+    );
+    ws.write_build_file("app", &out_consumer("a", "//auth:p"));
+
+    let a = EnvVar::set(VAR, "a");
+    assert_eq!(run_fresh(&ws, "//app:a").await?, "a");
+    assert_eq!(runs_in(&counter), 1);
+    drop(a);
+
+    let b = EnvVar::set(VAR, "b");
+    assert_eq!(
+        run_fresh(&ws, "//app:a").await?,
+        "b",
+        "a's entry is not served under b"
+    );
+    assert_eq!(runs_in(&counter), 2, "b acquires afresh");
+    drop(b);
+
+    let a = EnvVar::set(VAR, "a");
+    assert_eq!(run_fresh(&ws, "//app:a").await?, "a");
+    assert_eq!(
+        runs_in(&counter),
+        2,
+        "back on a, a's stored entry is reused"
+    );
+    drop(a);
+
+    let unset = EnvVar::unset(VAR);
+    assert_eq!(run_fresh(&ws, "//app:a").await?, "unset");
+    assert_eq!(runs_in(&counter), 3, "unset is not a's nor b's");
+    drop(unset);
+
+    assert_eq!(
+        store_keys_of(&ws, "//auth:p")?.len(),
+        3,
+        "one entry per value: a, b and unset"
+    );
+    Ok(())
+}
+
+/// `stored_key` (what `heph auth status` and `explain` read the store with)
+/// folds in what `pass_env` passes from this environment, as acquisition
+/// does: it predicts the key a's entry is filed under, finds it, and moves
+/// with the value.
+#[tokio::test]
+async fn stored_key_predicts_the_entry_a_pass_env_value_filed() -> anyhow::Result<()> {
+    const VAR: &str = "HEPH_E2E_PASS_PREDICT";
+    let ws = Workspace::new();
+    let counter = ws.dir.path().join("runs");
+    ws.write_build_file(
+        "auth",
+        &echoing_credential(
+            "p",
+            &counter,
+            VAR,
+            r#", pass_env = ["HEPH_E2E_PASS_PREDICT"]"#,
+        ),
+    );
+    ws.write_build_file("app", &out_consumer("a", "//auth:p"));
+    let _a = EnvVar::set(VAR, "a");
+    run_fresh(&ws, "//app:a").await?;
+    let filed = store_keys_of(&ws, "//auth:p")?;
+    let [filed] = filed.as_slice() else {
+        anyhow::bail!("one entry for //auth:p, got {filed:?}");
+    };
+    assert_ne!(
+        *filed,
+        first_source_key(&ws, "//auth:p", &[]).await?,
+        "the entry is filed under the pass-env parent, not the bare root key"
+    );
+
+    let engine = ws.reopen()?;
+    let addr = heph::htaddr::parse_addr("//auth:p")?;
+    let spec = ws.get_spec("//auth:p").await?;
+    let def = hbuiltins::plugincredential::parse_declaration(&spec)?;
+    let source = def.sources.first().context("a declaration with a source")?;
+    let rs = engine.new_state();
+    assert_eq!(
+        engine.stored_key(&rs, &addr, source).await?.as_ref(),
+        Some(filed)
+    );
+    assert!(
+        matches!(
+            engine.stored_hit(&rs, &addr, source).await?,
+            StoreLookup::Hit(_)
+        ),
+        "status and explain find a's entry"
+    );
+
+    let _b = EnvVar::set(VAR, "b");
+    assert_ne!(
+        engine.stored_key(&rs, &addr, source).await?.as_ref(),
+        Some(filed),
+        "the prediction moves with the value"
+    );
+    let found = engine.stored_hit(&rs, &addr, source).await?;
+    assert!(matches!(found, StoreLookup::Nothing), "{found:?}");
+    Ok(())
+}
+
+/// A credential derived from one whose source has `pass_env` is predicted
+/// as acquiring it keys it: the parent's key, folded into the child's,
+/// carries what the parent passes from this environment. So `status` and
+/// `explain` find the child's entry under the value it was filed under, and
+/// under another value never report it as the one a run would be handed.
+#[tokio::test]
+async fn stored_hit_follows_a_parent_pass_env_value() -> anyhow::Result<()> {
+    const VAR: &str = "HEPH_E2E_PASS_PARENT";
+    let ws = Workspace::new();
+    let counter = ws.dir.path().join("runs");
+    let child_runs = ws.dir.path().join("child-runs");
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"{parent}
+target(name = "c", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c",
+           "echo x >> '{cc}'; printf '{{\"token\":\"child\"}}'"],
+           fields = {{"token": "token"}}, credentials = [":p"])],
+       ttl = "10m",
+       present = {{"env": {{"CRED_OUT": "${{token}}"}}}})
+"#,
+            parent = echoing_credential(
+                "p",
+                &counter,
+                VAR,
+                r#", pass_env = ["HEPH_E2E_PASS_PARENT"]"#,
+            ),
+            cc = child_runs.display(),
+        ),
+    );
+    ws.write_build_file("app", &out_consumer("a", "//auth:c"));
+    let _a = EnvVar::set(VAR, "a");
+    assert_eq!(run_fresh(&ws, "//app:a").await?, "child");
+    let filed = store_keys_of(&ws, "//auth:c")?;
+    let [filed] = filed.as_slice() else {
+        anyhow::bail!("one entry for //auth:c, got {filed:?}");
+    };
+
+    let engine = ws.reopen()?;
+    let addr = heph::htaddr::parse_addr("//auth:c")?;
+    let parent = heph::htaddr::parse_addr("//auth:p")?;
+    let spec = ws.get_spec("//auth:c").await?;
+    let def = hbuiltins::plugincredential::parse_declaration(&spec)?;
+    let source = def.sources.first().context("a declaration with a source")?;
+    let rs = engine.new_state();
+    assert_eq!(
+        engine.stored_key(&rs, &addr, source).await?.as_ref(),
+        Some(filed),
+        "the child's key folds in the parent's, pass-env parent included"
+    );
+    let found = engine.stored_hit(&rs, &addr, source).await?;
+    assert!(matches!(found, StoreLookup::Hit(_)), "{found:?}");
+
+    let _b = EnvVar::set(VAR, "b");
+    assert_ne!(
+        engine.stored_key(&rs, &addr, source).await?.as_ref(),
+        Some(filed),
+        "the parent's value moves the child's key"
+    );
+    let found = engine.stored_hit(&rs, &addr, source).await?;
+    let StoreLookup::DependsOn { parents } = &found else {
+        anyhow::bail!("a's entry is not the one a run under b is handed: {found:?}");
+    };
+    assert_eq!(parents, &[parent]);
+    Ok(())
+}
+
+/// What `pass_env` passes reaches the credential store's key and no target's:
+/// a consumer's def hash and input hash stay put when the value changes.
+#[tokio::test]
+async fn a_pass_env_value_moves_no_consumer_key() -> anyhow::Result<()> {
+    const VAR: &str = "HEPH_E2E_PASS_HASH";
+    let ws = Workspace::new();
+    let counter = ws.dir.path().join("runs");
+    ws.write_build_file(
+        "auth",
+        &echoing_credential("p", &counter, VAR, r#", pass_env = ["HEPH_E2E_PASS_HASH"]"#),
+    );
+    ws.write_build_file("app", &out_consumer("a", "//auth:p"));
+
+    let a = EnvVar::set(VAR, "a");
+    let engine = ws.reopen()?;
+    let (def_a, hashin_a) = (
+        def_hash(&engine, "//app:a").await?,
+        hashin(&engine, "//app:a").await?,
+    );
+    drop(a);
+    let _b = EnvVar::set(VAR, "b");
+    let engine = ws.reopen()?;
+    assert_eq!(def_a, def_hash(&engine, "//app:a").await?);
+    assert_eq!(hashin_a, hashin(&engine, "//app:a").await?);
+    Ok(())
+}
+
+/// `heph.auth.env(fields = ...)` reads each material field from the variable
+/// it maps it to, for variables not named after the field, and fills the
+/// declared kind's fields.
+#[tokio::test]
+async fn env_fields_land_each_variable_in_its_mapped_field() -> anyhow::Result<()> {
+    let _login = EnvVar::set("HEPH_E2E_FIELDS_LOGIN", "user-1");
+    let _secret = EnvVar::set("HEPH_E2E_FIELDS_SECRET", "secret-1");
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "auth",
+        r#"target(name = "b", driver = "auth.credential",
+       sources = [heph.auth.env(fields = {"username": "HEPH_E2E_FIELDS_LOGIN",
+                                          "password": "HEPH_E2E_FIELDS_SECRET"},
+                                kind = "basic")],
+       present = {"env": {"U": "${username}", "P": "${password}"}})"#,
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "a", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:b"], run = ["printf '%s:%s' \"$U\" \"$P\" > o.txt"])"#,
+    );
+    assert_eq!(
+        common::artifact_string(&*ws.run("//app:a").await?),
+        "user-1:secret-1"
+    );
+    Ok(())
+}
+
+/// A credential presented to the command setting a variable `pass_env` also
+/// passes is refused, naming `pass_env` as the other side, not the source's
+/// `env`, which does not mention it.
+#[tokio::test]
+async fn a_presented_variable_colliding_with_pass_env_names_pass_env() -> anyhow::Result<()> {
+    let _var = EnvVar::set("HEPH_E2E_PASS_CLASH", "from-the-host");
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "auth",
+        r#"
+target(name = "inner", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf '{\"t\":\"presented\"}'"],
+           fields = {"token": "t"})],
+       present = {"env": {"HEPH_E2E_PASS_CLASH": "${token}"}})
+target(name = "t", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf '{\"t\":\"x\"}'"],
+           fields = {"token": "t"},
+           pass_env = ["HEPH_E2E_PASS_CLASH"],
+           credentials = ["//auth:inner"])],
+       present = {"env": {"CFG": "${token}"}})
+"#,
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "a", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:t"], run = ["true > o.txt"])"#,
+    );
+    let err = expect_err(ws.run("//app:a").await, "pass_env collides");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains(
+            "credential //auth:inner presents `HEPH_E2E_PASS_CLASH`, but this source's \
+             `pass_env` passes it from the host"
+        ),
+        "{msg}"
     );
     Ok(())
 }

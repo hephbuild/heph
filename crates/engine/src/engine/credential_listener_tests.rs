@@ -64,6 +64,7 @@ fn def() -> CredentialDef {
     CredentialDef {
         sources: vec![SourceDecl {
             kind: SourceKind::Env {
+                fields: Default::default(),
                 names: vec!["X".to_string()],
                 yields: None,
             },
