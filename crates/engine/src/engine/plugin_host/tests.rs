@@ -110,10 +110,72 @@ pub(crate) fn parts(kinds: &[ComponentKind], drops: Option<&Arc<AtomicUsize>>) -
                     .expect("provider"),
                 ));
             }
+            ComponentKind::Presenters => {
+                parts = parts.with_presenters(vec![Arc::new(NullPresenter)]);
+            }
+            ComponentKind::Sources => parts = parts.with_sources(vec![Arc::new(NullSource)]),
+            ComponentKind::CacheBackends => {
+                parts = parts.with_cache_backends(vec![Arc::new(
+                    crate::engine::cache_backend_registry::tests::DeclOnly {
+                        name: "b",
+                        schemes: vec!["fake".to_owned()],
+                        accepts: Vec::new(),
+                    },
+                )]);
+            }
             other => panic!("no fake for {other}"),
         }
     }
     parts
+}
+
+/// A presenter that renders nothing.
+struct NullPresenter;
+
+impl hplugin::credential::CredentialPresenter for NullPresenter {
+    fn name(&self) -> &str {
+        "p"
+    }
+    fn declaration(&self) -> hplugin::credential::PresenterDecl {
+        hplugin::credential::PresenterDecl::default()
+    }
+    fn present(
+        &self,
+        _: &hplugin::credential::PresentRequest,
+    ) -> anyhow::Result<hplugin::credential::Rendered> {
+        Ok(hplugin::credential::Rendered::default())
+    }
+}
+
+/// A source that never applies.
+struct NullSource;
+
+#[async_trait::async_trait]
+impl hplugin::credential::source::CredentialSource for NullSource {
+    fn name(&self) -> &str {
+        "s"
+    }
+    fn yields(
+        &self,
+        _: &serde_json::Value,
+        _: &[hplugin::credential::source::MaterialKindDecl],
+    ) -> anyhow::Result<hplugin::credential::source::Yield> {
+        Ok(hplugin::credential::source::Yield::Deferred)
+    }
+    async fn probe(
+        &self,
+        _: &dyn hplugin::credential::source::SourceContext,
+        _: &serde_json::Value,
+    ) -> anyhow::Result<hplugin::credential::source::ProbeOutcome> {
+        anyhow::bail!("never probed")
+    }
+    async fn acquire(
+        &self,
+        _: &dyn hplugin::credential::source::SourceContext,
+        _: &serde_json::Value,
+    ) -> anyhow::Result<hplugin::credential::source::Acquired> {
+        anyhow::bail!("never acquired")
+    }
 }
 
 /// What one `instantiate` received.
@@ -467,6 +529,100 @@ fn returned_parts_exact_both_ways() {
     assert_eq!(
         err,
         pre("entries.functions runs on a.s, which returned none")
+    );
+    assert!(!f.registered("x"));
+}
+
+/// The credential and cache-backend kinds are held to their entries exactly
+/// as the others: returned and unlisted is refused, listed and not returned
+/// is refused, listed and returned loads.
+#[test]
+fn returned_parts_exact_both_ways_credential_and_cache_kinds() {
+    use ComponentKind::{CacheBackends, Presenters, Sources};
+    for kind in [Presenters, Sources, CacheBackends] {
+        let both: &'static [ComponentKind] = match kind {
+            Presenters => &[Functions, Presenters],
+            Sources => &[Functions, Sources],
+            _ => &[Functions, CacheBackends],
+        };
+
+        // Returns `kind` for entries listing only functions.
+        let mut f = fixture(vec![("a", "s", FakeHost::new("a.s", both, returns(both)))]);
+        let (err, _) = f.load_err(vec![manifest(
+            "x",
+            Some("a.s"),
+            json!({"functions": "lib"}),
+        )]);
+        assert_eq!(
+            err,
+            format!(
+                "plugin \"x\" (host a.s, manifest {SRC}) returned {}, which none of its entries \
+                 on a.s lists",
+                kind.key()
+            )
+        );
+        assert!(!f.registered("x"));
+
+        // Returns no `kind` for entries listing it.
+        let mut f = fixture(vec![(
+            "a",
+            "s",
+            FakeHost::new("a.s", both, returns(&[Functions])),
+        )]);
+        let mut entries = json!({"functions": "lib"});
+        entries[kind.key()] = json!("lib");
+        let (err, _) = f.load_err(vec![manifest("x", Some("a.s"), entries.clone())]);
+        assert_eq!(
+            err,
+            pre(&format!(
+                "entries.{} runs on a.s, which returned none",
+                kind.key()
+            ))
+        );
+        assert!(!f.registered("x"));
+
+        // Listed and returned: loads.
+        let mut f = fixture(vec![("a", "s", FakeHost::echo("a.s", both))]);
+        f.load(
+            vec![manifest("x", Some("a.s"), entries)],
+            &CountingFetch::default(),
+        )
+        .unwrap_or_else(|e| panic!("{}: {e:#}", kind.key()));
+        assert!(f.registered("x"), "{}", kind.key());
+    }
+}
+
+/// A library returning only a credential declaration has nothing an
+/// `entries` key lists: it is refused by name, not as a missing entry.
+#[test]
+fn credential_declaration_alone_refused() {
+    let decl_only: Returns = Box::new(|_: &HostedSource| {
+        let mut p = PluginParts::default();
+        p.credential_decl
+            .ci_detectors
+            .push(hplugin::credential::CiDetector {
+                name: "ci".to_owned(),
+                env: "CI".to_owned(),
+                value: None,
+            });
+        Ok(p)
+    });
+    let mut f = fixture(vec![(
+        "a",
+        "s",
+        FakeHost::new("a.s", &[Functions], decl_only),
+    )]);
+    let (err, _) = f.load_err(vec![manifest(
+        "x",
+        Some("a.s"),
+        json!({"functions": "lib"}),
+    )]);
+    assert_eq!(
+        err,
+        format!(
+            "plugin \"x\" (host a.s, manifest {SRC}) returned only a credential declaration; a \
+             declaration rides with a component its entries list, and the plugin returned none"
+        )
     );
     assert!(!f.registered("x"));
 }
