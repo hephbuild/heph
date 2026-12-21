@@ -486,7 +486,7 @@ fn asm_base_args(
 
 /// cmd/go's `gover.DefaultGoModVersion`: the language of a module whose
 /// `go.mod` has no `go` line.
-const DEFAULT_GO_MOD_VERSION: &str = "1.16";
+pub(crate) const DEFAULT_GO_MOD_VERSION: &str = "1.16";
 
 /// `-lang`'s value for a package whose module's `go` line is
 /// `module_go_version` (D1): `None` (no module: std, GOPATH) gives no flag, an

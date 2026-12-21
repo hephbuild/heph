@@ -2812,9 +2812,12 @@ impl ProviderInner {
                         // As `_lint-analyze` would type-check it, were it linted.
                         let go_mod = self.load_go_mod(&module_root).map_err(GetError::Other)?;
                         let lang = go_mod.go_version.clone().unwrap_or_else(|| {
-                            crate::plugingo::driver_lint::GOLANGCI_DEFAULT_GO_VERSION.to_string()
+                            crate::plugingo::driver_compile::DEFAULT_GO_MOD_VERSION.to_string()
                         });
-                        (module_path.as_str(), lang, go_mod.toolchain.clone())
+                        let run_go = self
+                            .golangci_run_go(&module_root)
+                            .map_err(GetError::Other)?;
+                        (module_path.as_str(), lang, Some(run_go))
                     }
                     // golangci-lint type-checks a dependency at its module's
                     // `go` directive (go/packages' `Module.GoVersion`), and the
@@ -6212,6 +6215,25 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             provider_get(&p, make_addr("lib", "_lint-facts")).await,
             Err(GetError::NotFound)
         ));
+    }
+
+    /// A module with no `go` line: its unlinted package's facts are
+    /// type-checked at cmd/go's default language, as its compile and its lint
+    /// are, while `run.go` is golangci-lint's own default.
+    #[tokio::test]
+    async fn test_lint_facts_first_party_without_go_line() {
+        require_go!();
+        let sandbox = copy_fixture("with_dep");
+        let go_mod = std::fs::read_to_string(sandbox.path().join("go.mod")).expect("read go.mod");
+        let module = go_mod.lines().next().expect("module line");
+        std::fs::write(sandbox.path().join("go.mod"), format!("{module}\n")).expect("write go.mod");
+        let p = provider_with_govet(sandbox.path().to_path_buf(), GOVET_SOURCE_ADDR);
+        let spec = provider_get(&p, make_addr("lib", "_lint-facts"))
+            .await
+            .unwrap()
+            .target_spec;
+        assert_eq!(config_str(&spec, "lang_version"), "1.16");
+        assert_eq!(config_str(&spec, "run_go"), "go1.22");
     }
 
     /// Which target an import's facts come from, by kind of package (D12).

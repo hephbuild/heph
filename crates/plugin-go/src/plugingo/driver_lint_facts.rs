@@ -90,11 +90,10 @@ struct GoLintFactsSpec {
     goarch: String,
     /// The language version the package is type-checked at (cfg
     /// `GoVersion`, without the `go` prefix). Empty: the toolchain's own, as
-    /// for the standard library and for third-party modules, which heph
-    /// compiles without `-lang`.
+    /// golangci-lint type-checks a dependency whose go.mod has no `go` line.
     lang_version: String,
-    /// go.mod's `toolchain` name as written, empty without one (heph-govet's
-    /// `-heph-run-go`).
+    /// golangci-lint's `run.go` for a first-party module (heph-govet's
+    /// `-heph-run-go`), empty for a third-party one.
     run_go: String,
     /// Variant build tags.
     build_tags: Vec<String>,
