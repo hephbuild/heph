@@ -180,6 +180,12 @@ async fn load_and_evaluate(spec: PluginSpec, load: &PluginLoad) -> anyhow::Resul
         remote_cache_writes: false,
     };
     engine.register_plugins_with(&[buildfile, spec], load)?;
+    // The check reads and writes no remote cache, and its workspace
+    // configures none: tolerate a missing backend as every command that
+    // uses no cache does (D23).
+    engine
+        .finish_remote_caches(crate::engine::MissingBackend::Skip)
+        .context("building the check's remote caches")?;
     let engine = Arc::new(engine);
     let registry = engine.function_registry();
     let schemas: hplugin::driver::DriverSchemas = engine
