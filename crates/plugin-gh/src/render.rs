@@ -557,6 +557,9 @@ fn push_scratch(b: &mut Budgeted, t: &Tally) {
             fmt_duration(total_ms)
         ));
     }
+    // A table ends only at a blank line: without it the line after the last
+    // row (the live comment's progress bar) renders as one more row.
+    b.push("\n");
 }
 
 fn push_lock_waits(b: &mut Budgeted, t: &Tally, ctx: &RenderCtx<'_>) {
@@ -1766,6 +1769,48 @@ mod tests {
             out.contains("Scratch contention") && out.contains("| `//build:gocache` | 1 |"),
             "the contention table must render: {out}",
         );
+        assert_tables_closed(&out);
+    }
+
+    /// Every markdown table is followed by a blank line. A table ends only at
+    /// one, so whatever line comes next otherwise renders as an extra row.
+    fn assert_tables_closed(md: &str) {
+        let lines: Vec<&str> = md.lines().collect();
+        for (i, line) in lines.iter().enumerate() {
+            let next = lines.get(i.saturating_add(1)).copied().unwrap_or("");
+            assert!(
+                !line.starts_with('|') || next.is_empty() || next.starts_with('|'),
+                "the line after a table row would render as a row: {next:?}\n{md}",
+            );
+        }
+    }
+
+    /// In the live comment the progress bar comes right after the contention
+    /// table; it must not render as a row of it.
+    #[test]
+    fn the_live_contention_table_does_not_swallow_the_progress_bar() {
+        let mut t = build(2, 0, 0);
+        t.apply(&ev(
+            0,
+            BuildEventKind::ScratchLockWaitStart {
+                addr: "//a:z".into(),
+                scratch: "//build:gocache".into(),
+                access: "exclusive".into(),
+                holder_pid: None,
+            },
+        ));
+        t.apply(&ev(
+            9_000,
+            BuildEventKind::ScratchLockWaitEnd {
+                addr: "//a:z".into(),
+                scratch: "//build:gocache".into(),
+            },
+        ));
+
+        let out = render_live(&t, &ctx("Build", 60_000), 100_000);
+        assert!(out.contains("| `//build:gocache` | 1 |"), "{out}");
+        assert!(out.contains("workers busy"), "{out}");
+        assert_tables_closed(&out);
     }
 
     /// A run with no contention says nothing about scratch at all.
