@@ -1599,9 +1599,9 @@ jobs:
   # partitions weigh every test the same, and one test here takes 15 minutes
   # while most take one or two. `slice:k/3` dealt the tests round-robin, so the
   # shards ran 76, 79 and 102 CPU-minutes (run 50488472820). By binary, from
-  # runs 50918348293 and 50918349389: lint 75, build plus toolchain plus race
-  # 80, the rest 79. Lint has dropped since: its tests share one compiled std
-  # and lint one variant. The last shard runs every binary the others do not name,
+  # run 51038963486: lint 11, toolchain 15, race 14, toolchain_remote 12 and
+  # codegen 13 make 65; build is 81; the rest is 75, attached 36 of it.
+  # The last shard runs every binary the others do not name,
   # so a new binary always runs somewhere (and lengthens that shard), and
   # `go_e2e_count` checks the shards between them ran the whole archive. Retune
   # from the shards' test times (each `PASS [ Ns]` line) when one nears the
@@ -1625,11 +1625,11 @@ jobs:
         shard: [1, 2, 3]
         include:
           - shard: 1
-            filter: "binary_id(plugingo-e2e::lint)"
+            filter: "binary_id(plugingo-e2e::lint) | binary_id(plugingo-e2e::toolchain) | binary_id(plugingo-e2e::race) | binary_id(plugingo-e2e::toolchain_remote) | binary_id(plugingo-e2e::codegen)"
           - shard: 2
-            filter: "binary_id(plugingo-e2e::build) | binary_id(plugingo-e2e::toolchain) | binary_id(plugingo-e2e::race)"
+            filter: "binary_id(plugingo-e2e::build)"
           - shard: 3
-            filter: "not (binary_id(plugingo-e2e::lint) | binary_id(plugingo-e2e::build) | binary_id(plugingo-e2e::toolchain) | binary_id(plugingo-e2e::race))"
+            filter: "not (binary_id(plugingo-e2e::lint) | binary_id(plugingo-e2e::toolchain) | binary_id(plugingo-e2e::race) | binary_id(plugingo-e2e::toolchain_remote) | binary_id(plugingo-e2e::codegen) | binary_id(plugingo-e2e::build))"
     steps:
       - name: Download repo
         uses: actions/download-artifact@v8
