@@ -788,8 +788,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "bytes",
+ "core",
  "enclose",
  "futures",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "object_store",
  "plugin",
  "reqwest",
@@ -797,6 +802,8 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

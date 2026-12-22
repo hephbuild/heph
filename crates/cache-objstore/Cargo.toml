@@ -17,6 +17,8 @@ async-trait = "0.1.92"
 enclose = "1"
 futures = "0.3.34"
 hplugin = { package = "plugin", path = "../plugin" }
+# `HttpInfo`, which reqwest leaves on each response: the connection it came on.
+hyper-util = { version = "0.1.21", default-features = false, features = ["client-legacy"] }
 # `http` (the store and the client seam every networked store shares) and no
 # other store: core links this crate for its own `http(s)://`, `file://` and
 # `memory://` caches, and a cache backend plugin depends on object_store itself
@@ -30,7 +32,14 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls", "h
 rustls = { version = "0.23", features = ["ring"] }
 tokio = { version = "1.54.1", features = ["fs", "io-util", "time"] }
 tokio-util = { version = "0.7.20", features = ["io"] }
+tracing = "0.1"
 
 [dev-dependencies]
+bytes = "1"
+hcore = { package = "core", path = "../core" }
+http-body-util = "0.1"
+hyper = { version = "1.12", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
 tempfile = "3.27"
-tokio = { version = "1.54.1", features = ["fs", "io-util", "time", "rt", "macros", "test-util"] }
+tokio = { version = "1.54.1", features = ["fs", "io-util", "time", "rt", "macros", "net", "sync", "test-util"] }
+tracing-subscriber = "0.3"

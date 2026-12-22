@@ -17,7 +17,8 @@ use crate::options::Options;
 /// blobs to a crawl (and a few stalled reads could pin all 10 permits and starve
 /// the rest). It only exists to stop a runaway from opening unbounded
 /// connections; since a store on HTTP/2 goes through the `NegotiatingConnector` (many
-/// streams over few connections), a high ceiling is safe. The Go (v0) cache had
+/// streams over ten connections, each taking 100 requests at a time on the large
+/// stores), a high ceiling is safe. The Go (v0) cache had
 /// no such store-level cap at all.
 pub const DEFAULT_CACHE_CONCURRENCY: usize = 256;
 
