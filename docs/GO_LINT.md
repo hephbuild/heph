@@ -15,6 +15,12 @@ heph-govet runs golangci-lint v2.14.0's own linters, config loader and result
 processors, one package per process, so a package's findings are the ones
 `golangci-lint run` reports for it.
 
+One known difference: packages exchange their types through files that hold an
+untyped float constant to 512 bits, so a constant expression over another
+package's constant that is an integer only in exact arithmetic
+(`const N uint = lib.C*25 - 1` with `const C = 0.04`) fails the analysis as
+"truncated". Compute it in the constant's own package.
+
 A race build (`race=1`, what `test_race` and `xtest_race` build) has no lint:
 golangci-lint lints only the ordinary build, so a lint target addressed with
 `race=1` is not found.

@@ -38,7 +38,9 @@ import (
 
 	"golang.org/x/sys/unix"
 	"golang.org/x/tools/go/analysis/unitchecker"
+	"golang.org/x/tools/go/packages"
 
+	"github.com/golangci/golangci-lint/v2/pkg/goutil"
 	"github.com/golangci/golangci-lint/v2/pkg/result"
 )
 
@@ -69,6 +71,7 @@ type hephOptions struct {
 	cgoEnabled   string // -heph-cgo-enabled: 0 | 1
 	goexperiment string // -heph-goexperiment
 	runGo        string // -heph-run-go: go.mod's `toolchain` (e.g. go1.24.3); `run.go` over the cfg's GoVersion
+	factsOnly    bool   // -heph-facts-only=1: write facts, no report, no config (D12, facts.go)
 }
 
 // parseHephArgs splits heph-govet's own `-heph-<name>=<value>` flags (and
@@ -109,6 +112,11 @@ func parseHephArgs(args []string) (hephOptions, []string, error) {
 			opts.cgoEnabled = value
 		case "heph-goexperiment":
 			opts.goexperiment = value
+		case "heph-facts-only":
+			if value != "0" && value != "1" {
+				return opts, nil, fmt.Errorf("-heph-facts-only=%q: want 0 or 1", value)
+			}
+			opts.factsOnly = value == "1"
 		case "heph-run-go":
 			if value == "" {
 				return opts, nil, fmt.Errorf("-heph-run-go is empty: give go.mod's toolchain (go1.24.3) or leave the flag out")
@@ -181,6 +189,11 @@ func main() {
 		runFormat(os.Args[2:])
 		return
 	}
+	// The standard library's facts, every package in one run. See stdfacts.go.
+	if len(os.Args) > 1 && os.Args[1] == "-std-facts" {
+		runStdFacts(os.Args[2:])
+		return
+	}
 	// gosec resolves a name shared by two imports in map order: refuse to
 	// run if the hook that gives each import its own name did not take
 	// (D59, gosec_imports.go).
@@ -192,6 +205,9 @@ func main() {
 	if err != nil {
 		fatal(err.Error())
 	}
+	// The environment heph gave is read once, by this process, before the
+	// reset: whatever a package read from it at init (go/build.Default) is
+	// what it holds here too, and the analysis below runs under the reset.
 	resetEnv(opts)
 	if opts.root != "" {
 		// Before anything in golangci-lint reads the working directory.
@@ -207,13 +223,18 @@ func main() {
 		fatal(err.Error())
 	}
 
-	if len(rest) == 0 || !strings.HasSuffix(rest[len(rest)-1], ".cfg") {
+	// unitchecker is run in this process (analyzeUnit), with no flags of its own.
+	if len(rest) != 1 || !strings.HasSuffix(rest[0], ".cfg") {
 		fatal("usage: heph-govet [-heph-<flag>=<value>…] <unitchecker.cfg>")
 	}
-	cfgPath := rest[len(rest)-1]
+	cfgPath := rest[0]
 	unit, err := readUnitConfig(cfgPath)
 	if err != nil {
 		fatal(err.Error())
+	}
+
+	if opts.factsOnly {
+		os.Exit(runFactsOnly(unit, opts, cfgPath))
 	}
 
 	cfgLog := newRecLog("golangci-lint config")
@@ -245,11 +266,46 @@ func main() {
 
 	// unitchecker reads every direct import's types from its vetx file; give the
 	// imports heph has no facts for (stdlib, unlinted modules) one. See vetx.go.
-	if rest[len(rest)-1], err = withVetxForEveryImport(cfgPath); err != nil {
+	run, err := withVetxForEveryImport(cfgPath, "")
+	if err != nil {
 		fatal(err.Error())
 	}
-	os.Args = append([]string{os.Args[0]}, rest...)
-	unitchecker.Main(emit)
+	os.Exit(analyzeUnit(cfgPath, run, emit))
+}
+
+// factsOnlyGoVersion is `run.go` for a facts-only run of a package whose cfg
+// carries no GoVersion (the standard library, type-checked at heph-govet's
+// own Go version; see runFactsOnly): golangci-lint's own fallback, so the
+// loader never runs `go env`.
+const factsOnlyGoVersion = "go1.22"
+
+// runFactsOnly is the `_lint-facts` run (D12): golangci-lint's default config,
+// no `.golangci.yml` read, the fact producers alone, facts to cfg.VetxOutput
+// and nothing on stdout. It returns the exit code.
+func runFactsOnly(unit *unitchecker.Config, opts hephOptions, cfgPath string) int {
+	runGo := cmpOr(opts.runGo, cmpOr(unit.GoVersion, factsOnlyGoVersion))
+	files := unit.GoFiles
+	stub := []*packages.Package{{ID: unitID(unit), PkgPath: unit.ImportPath, GoFiles: files, CompiledGoFiles: files}}
+	analyzers, err := factsOnlyAnalyzers(unitStub{modulePath: unit.ModulePath, pkgs: stub}, runGo)
+	if err != nil {
+		fatal(err.Error())
+	}
+	// A package with no GoVersion (the standard library) is type-checked at
+	// heph-govet's own Go version, as golangci-lint's loader does for a
+	// package outside any module (goutil.CleanRuntimeVersion). The version is
+	// recorded in facts (the inline analyzer's callee version), so an empty
+	// one would make a std function inlinable into any file.
+	goVersion, err := goutil.CleanRuntimeVersion()
+	if err != nil {
+		fatal(err.Error())
+	}
+	run, err := withVetxForEveryImport(cfgPath, goVersion)
+	if err != nil {
+		fatal(err.Error())
+	}
+	// The producers are silent and print their own errors (silence), so one
+	// root after them all is enough: it renames the files for the export.
+	return analyzeUnit(cfgPath, run, trimAnalyzer(opts.root, analyzers))
 }
 
 // readUnitConfig decodes the unitchecker cfg heph wrote.

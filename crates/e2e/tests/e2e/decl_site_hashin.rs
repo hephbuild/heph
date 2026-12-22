@@ -57,6 +57,14 @@ fn fixture(driver: &str) -> Option<&'static str> {
             r#"import_path = "example.com/x", module_path = "example.com", "#,
             r#"goos = "linux", goarch = "amd64", go_version = "1.22.0""#
         ),
+        "go.lint_facts" => concat!(
+            r#"import_path = "example.com/x", "#,
+            r#"goos = "linux", goarch = "amd64""#
+        ),
+        "go.lint_std_facts" => concat!(
+            r#"goos = "linux", goarch = "amd64", go_version = "1.22.0", "#,
+            r#"deps = {"govet_tool": "//base:txt"}"#
+        ),
         "go.toolchain" => concat!(
             r#"version = "1.22.0", goos = "linux", goarch = "amd64", "#,
             r#"sha256 = "0000000000000000000000000000000000000000000000000000000000000000""#

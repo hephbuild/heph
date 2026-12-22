@@ -6,6 +6,7 @@
 mod common;
 
 use common::require_go;
+use hcore::events::CacheOutcomeKind;
 use plugin_go::plugingo;
 
 // These lint with heph-govet built from this tree: they test the driver and the
@@ -706,6 +707,379 @@ provider_state(
 }
 
 // ---------------------------------------------------------------------------
+// Facts everywhere (D12): every package a linted unit imports, std and
+// third-party included, contributes its facts through a `_lint-facts` target;
+// the whole standard library through one, `@heph/go/std:_lint-facts`.
+// ---------------------------------------------------------------------------
+
+/// Builds `addr` in one request; every target's cache outcome in that request,
+/// by address.
+async fn cache_outcomes(
+    ws: &htestkit::Workspace,
+    addr: &str,
+) -> anyhow::Result<Vec<(String, CacheOutcomeKind)>> {
+    use heph::engine::event::BuildEventKind;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let rs = ws.engine.new_state_with_events(false, Some(tx));
+    let parsed = heph::htaddr::parse_addr(addr)?;
+    let result = std::sync::Arc::clone(&ws.engine)
+        .result_addr(
+            std::sync::Arc::clone(&rs),
+            &parsed,
+            heph::engine::OutputMatcher::All,
+            &heph::engine::ResultOptions::default(),
+        )
+        .await;
+    drop(result?);
+    let bg = rs.bg_pending();
+    drop(rs);
+    // Sandbox cleanup: ~10ms alone, but up to 40s when `cargo test` runs this
+    // file's rows as threads of one process, each removing cold sandboxes.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while bg.load(std::sync::atomic::Ordering::Acquire) > 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "background work never drained"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let mut out = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        if let BuildEventKind::CacheOutcome { addr, outcome, .. } = ev.kind {
+            out.push((addr, outcome));
+        }
+    }
+    Ok(out)
+}
+
+/// The `_lint-facts` entries of `outcomes`, sorted by address.
+fn lint_facts_outcomes(outcomes: &[(String, CacheOutcomeKind)]) -> Vec<(String, CacheOutcomeKind)> {
+    let mut facts: Vec<_> = outcomes
+        .iter()
+        .filter(|(a, _)| a.contains(":_lint-facts"))
+        .cloned()
+        .collect();
+    facts.sort_by(|a, b| a.0.cmp(&b.0));
+    facts
+}
+
+/// D12: SA1019 on a deprecated standard function needs `io/ioutil`'s
+/// `deprecated` facts, which only the std facts target
+/// (`@heph/go/std:_lint-facts`) provides: with the
+/// types-only stub the finding is silently missing. golangci reports it
+/// (`go 1.21` is past the deprecation in 1.16).
+#[tokio::test]
+async fn lint_reports_a_deprecated_std_function_through_std_facts() -> anyhow::Result<()> {
+    require_go!();
+    let ws = common::make_workspace_tree_govet(common::fixture("with_dep")?)?;
+    ws.write_file(
+        "lib/lib.go",
+        "package lib\n\nimport (\n\t\"io\"\n\t\"io/ioutil\"\n)\n\n\
+         func Read(r io.Reader) ([]byte, error) {\n\treturn ioutil.ReadAll(r)\n}\n",
+    );
+
+    let report = lint_report(&*ws.run("//lib:_lint-analyze@v=host").await?);
+    assert!(
+        report.contains("SA1019: ") && report.contains("ioutil.ReadAll"),
+        "staticcheck reports the deprecated std function: {report}"
+    );
+    Ok(())
+}
+
+/// The `with_dep` module (`cmd` imports `lib`), requiring github.com/pkg/errors.
+fn workspace_with_pkg_errors() -> anyhow::Result<htestkit::Workspace> {
+    let ws = common::make_workspace_tree_govet(common::fixture("with_dep")?)?;
+    ws.write_file(
+        "go.mod",
+        "module example.com/with_dep\n\ngo 1.21\n\nrequire github.com/pkg/errors v0.9.1\n",
+    );
+    ws.write_file(
+        "go.sum",
+        "github.com/pkg/errors v0.9.1 h1:FEBLx1zS214owpjy7qsBeixbURkuhQAwrK5UwLGTwt4=\n\
+         github.com/pkg/errors v0.9.1/go.mod h1:bwawxfHBFNV+L2hUp1rHADufV3IMtnDRdf1r5NINEl0=\n",
+    );
+    Ok(ws)
+}
+
+/// Linting a package compiles none of its first- or third-party imports: an
+/// import's facts file has its types. Only the standard library's archives are
+/// built.
+#[tokio::test]
+async fn lint_compiles_only_the_standard_library() -> anyhow::Result<()> {
+    require_go!();
+    let ws = workspace_with_pkg_errors()?;
+    ws.write_file(
+        "lib/lib.go",
+        "package lib\n\nimport \"github.com/pkg/errors\"\n\n\
+         func Greet(name string) string {\n\treturn errors.New(name).Error()\n}\n",
+    );
+
+    let outcomes = cache_outcomes(&ws, "//cmd:_lint-analyze@v=host").await?;
+    let ran = |what: &str| outcomes.iter().any(|(a, _)| a.contains(what));
+    assert!(
+        ran("//lib:_lint-analyze@") && ran("github.com/pkg/errors") && ran(":_lint-facts@"),
+        "both imports are analyzed: {outcomes:#?}"
+    );
+    let compiled: Vec<_> = outcomes
+        .iter()
+        .filter(|(a, _)| a.contains(":build_") && !a.starts_with("//@heph/go/std/"))
+        .collect();
+    assert!(compiled.is_empty(), "compiled for a lint: {compiled:#?}");
+    Ok(())
+}
+
+/// D12: a printf wrapper in a third-party module. `errors.Errorf` forwards its
+/// format to `fmt.Sprintf`, which `printf` records as a fact on the module's
+/// `_lint-facts`; the caller's `%d` fed a string is then a finding, as in
+/// golangci-lint.
+#[tokio::test]
+async fn lint_reports_a_third_party_printf_wrapper_through_its_facts() -> anyhow::Result<()> {
+    require_go!();
+    let ws = workspace_with_pkg_errors()?;
+    ws.write_file(
+        "lib/lib.go",
+        "package lib\n\nimport \"github.com/pkg/errors\"\n\n\
+         func Fail() error {\n\treturn errors.Errorf(\"%d\", \"x\")\n}\n",
+    );
+
+    let report = lint_report(&*ws.run("//lib:_lint-analyze@v=host").await?);
+    assert!(
+        report.contains("\"govet\"") && report.contains("errors.Errorf format %d has arg"),
+        "printf knows `errors.Errorf` from the module's facts: {report}"
+    );
+    Ok(())
+}
+
+/// A15: no `_lint-facts` key holds the config. A warm second run runs nothing;
+/// after a `.golangci.yml` edit the analyses re-run and every `_lint-facts`
+/// is still a cache hit.
+#[tokio::test]
+async fn lint_facts_are_cache_hits_across_a_config_edit() -> anyhow::Result<()> {
+    require_go!();
+    let ws = common::make_workspace_tree_govet(common::fixture("with_dep")?)?;
+    let target = "//cmd:_lint-analyze@v=host";
+
+    let cold = cache_outcomes(&ws, target).await?;
+    let cold_facts = lint_facts_outcomes(&cold);
+    assert!(
+        cold_facts
+            .iter()
+            .any(|(a, _)| a.starts_with("//@heph/go/std:_lint-facts@")),
+        "cmd imports fmt, whose facts come from the std facts target: {cold:#?}"
+    );
+
+    let warm = cache_outcomes(&ws, target).await?;
+    assert!(
+        warm.iter().all(|(_, o)| *o == CacheOutcomeKind::LocalHit),
+        "a warm second run runs nothing: {warm:#?}"
+    );
+
+    ws.write_file(
+        ".golangci.yml",
+        "version: \"2\"\nlinters:\n  default: standard\n  enable: [misspell]\n",
+    );
+    let edited = cache_outcomes(&ws, target).await?;
+    let want = heph::htaddr::parse_addr(target)?.format();
+    assert!(
+        edited
+            .iter()
+            .any(|(a, o)| *a == want && *o == CacheOutcomeKind::Miss),
+        "the config edit re-runs the analysis: {edited:#?}"
+    );
+    let facts = lint_facts_outcomes(&edited);
+    assert_eq!(
+        facts.iter().map(|(a, _)| a).collect::<Vec<_>>(),
+        cold_facts.iter().map(|(a, _)| a).collect::<Vec<_>>(),
+        "the same `_lint-facts` feed the analysis"
+    );
+    assert!(
+        facts.iter().all(|(_, o)| *o == CacheOutcomeKind::LocalHit),
+        "the config is not a `_lint-facts` input: {facts:#?}"
+    );
+    Ok(())
+}
+
+/// Facts are an input of every importer's key, so the same package must give
+/// the same `lint.facts` bytes wherever its sandbox is: two workspaces, each
+/// cold, agree on every std, third-party and first-party facts file. Neither
+/// the sandbox path, the GOROOT nor any map's iteration order may reach them.
+#[tokio::test]
+async fn lint_facts_bytes_do_not_depend_on_the_sandbox() -> anyhow::Result<()> {
+    require_go!();
+    let workspace = || -> anyhow::Result<htestkit::Workspace> {
+        let ws = common::make_workspace_tree_govet(common::fixture("with_dep")?)?;
+        ws.write_file(
+            "go.mod",
+            "module example.com/with_dep\n\ngo 1.21\n\nrequire github.com/pkg/errors v0.9.1\n",
+        );
+        ws.write_file(
+            "go.sum",
+            "github.com/pkg/errors v0.9.1 h1:FEBLx1zS214owpjy7qsBeixbURkuhQAwrK5UwLGTwt4=\n\
+             github.com/pkg/errors v0.9.1/go.mod h1:bwawxfHBFNV+L2hUp1rHADufV3IMtnDRdf1r5NINEl0=\n",
+        );
+        ws.write_file(
+            "lib/lib.go",
+            "package lib\n\nimport (\n\t\"fmt\"\n\n\t\"github.com/pkg/errors\"\n)\n\n\
+             func Greet(name string) string {\n\treturn fmt.Sprintf(\"hello, %s\", name)\n}\n\n\
+             func Fail() error {\n\treturn errors.New(\"x\")\n}\n",
+        );
+        Ok(ws)
+    };
+    let (a, b) = (workspace()?, workspace()?);
+    let target = "//cmd:_lint-analyze@v=host";
+    let facts = lint_facts_outcomes(&cache_outcomes(&a, target).await?);
+    cache_outcomes(&b, target).await?;
+    assert!(
+        facts
+            .iter()
+            .any(|(f, _)| f.contains("github.com/pkg/errors")),
+        "the third-party module has a `_lint-facts`: {facts:#?}"
+    );
+    assert!(
+        facts
+            .iter()
+            .any(|(f, _)| f.starts_with("//@heph/go/std:_lint-facts@")),
+        "the std facts target is compared too: {facts:#?}"
+    );
+
+    // The host GOROOT is the same in both workspaces, so equality alone would
+    // not catch it: it must be absent.
+    let goroot = std::process::Command::new("go")
+        .args(["env", "GOROOT"])
+        .output()?
+        .stdout;
+    let goroot = String::from_utf8(goroot)?.trim().to_string();
+    let home = a.engine.home.to_string_lossy().into_owned();
+    let mut differ = Vec::new();
+    let mut absolute = Vec::new();
+    for addr in facts
+        .iter()
+        .map(|(f, _)| f.as_str())
+        .chain(["//lib:_lint-analyze@v=host"])
+    {
+        let in_a = facts_bytes(&*a.run(addr).await?);
+        let in_b = facts_bytes(&*b.run(addr).await?);
+        assert!(!in_a.is_empty(), "{addr} holds no facts file");
+        if in_a != in_b {
+            differ.push(addr);
+        }
+        let contains = |needle: &str| {
+            in_a.iter()
+                .any(|(_, bytes)| bytes.windows(needle.len()).any(|w| w == needle.as_bytes()))
+        };
+        if contains(&goroot) || contains(&home) {
+            absolute.push(addr);
+        }
+    }
+    assert!(
+        differ.is_empty(),
+        "facts differ between sandboxes: {differ:#?}"
+    );
+    assert!(
+        absolute.is_empty(),
+        "facts name {goroot} or {home}: {absolute:#?}"
+    );
+    Ok(())
+}
+
+/// Every facts file a result holds (a unit's `lint.facts`, the std facts
+/// target's `std-facts/<import path>.facts`), with its bytes, by path.
+fn facts_bytes(result: &heph::engine::EResult) -> Vec<(String, Vec<u8>)> {
+    use heph::hartifactcontent::WalkEntryKind;
+    let mut out = Vec::new();
+    for artifact in &result.artifacts {
+        for entry in artifact.walk().expect("walk artifacts") {
+            let entry = entry.expect("artifact entry");
+            let path = entry.path.to_string_lossy().into_owned();
+            if let (true, WalkEntryKind::File { mut data, .. }) =
+                (path.ends_with(".facts"), entry.kind)
+            {
+                let mut bytes = Vec::new();
+                std::io::Read::read_to_end(&mut data, &mut bytes).expect("read facts");
+                out.push((path, bytes));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// The std facts target lists std with the staged toolchain's `go list` and
+/// reads `<goroot>/src/<import_path>/<file>`: under the pinned SDK that GOROOT
+/// is the staged toolchain tool, so its `src/` must be staged with it
+/// (`support_files`). It builds no std archive.
+#[tokio::test]
+async fn lint_facts_of_std_read_the_pinned_sdks_sources() -> anyhow::Result<()> {
+    require_go!();
+    let ws = common::make_workspace_hermetic_tree_govet(common::fixture("with_dep")?)?;
+
+    let outcomes = cache_outcomes(&ws, "//@heph/go/std:_lint-facts@v=host,vp=\"\"").await?;
+    let archives: Vec<_> = outcomes
+        .iter()
+        .filter(|(a, _)| a.contains(":build_lib") || a.contains(":install"))
+        .collect();
+    assert!(archives.is_empty(), "no std archive: {archives:#?}");
+    let result = ws.run("//@heph/go/std:_lint-facts@v=host,vp=\"\"").await?;
+    let paths = common::artifact_paths(&result);
+    for ip in ["unicode/utf8", "fmt", "net/http"] {
+        let want = std::path::Path::new("@heph/go/std/std-facts").join(format!("{ip}.facts"));
+        assert!(
+            paths.iter().any(|p| p.ends_with(&want)),
+            "{ip}'s facts come from the SDK's sources, got {} paths, e.g. {:?}",
+            paths.len(),
+            paths.first()
+        );
+    }
+    Ok(())
+}
+
+/// One std facts target per variant: an importer of `net/http` (about 180 std
+/// packages deep) gets exactly one `@heph/go/std:_lint-facts`, no per-package
+/// std `_lint-facts`, and no std `build_lib` beyond its own direct import. The
+/// per-package wiring built ~560 more targets for this.
+#[tokio::test]
+async fn lint_creates_one_std_facts_target() -> anyhow::Result<()> {
+    require_go!();
+    let ws = common::make_workspace_tree_govet(common::fixture("with_dep")?)?;
+    ws.write_file(
+        "lib/lib.go",
+        "package lib\n\nimport \"net/http\"\n\n\
+         // Get gets url.\n\
+         func Get(url string) (*http.Response, error) { return http.Get(url) }\n",
+    );
+
+    let outcomes = cache_outcomes(&ws, "//lib:_lint-analyze@v=host").await?;
+    let std_facts: Vec<_> = outcomes
+        .iter()
+        .filter(|(a, _)| a.starts_with("//@heph/go/std:_lint-facts@"))
+        .collect();
+    assert_eq!(std_facts.len(), 1, "one std facts target: {std_facts:#?}");
+    let per_package: Vec<_> = outcomes
+        .iter()
+        .filter(|(a, _)| a.starts_with("//@heph/go/std/") && a.contains(":_lint-facts"))
+        .collect();
+    assert!(
+        per_package.is_empty(),
+        "no per-package std facts: {} of them, e.g. {:?}",
+        per_package.len(),
+        per_package.first()
+    );
+    let std_libs: Vec<_> = outcomes
+        .iter()
+        .filter(|(a, _)| a.starts_with("//@heph/go/std/") && a.contains(":build_lib"))
+        .map(|(a, _)| a.as_str())
+        .collect();
+    assert!(
+        std_libs
+            .iter()
+            .all(|a| a.starts_with("//@heph/go/std/net/http:build_lib@")),
+        "only the analyzed package's direct std import compiles: {} std build_lib, {std_libs:#?}",
+        std_libs.len()
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // `format` reads its sources through an fs glob (`format_sources_pattern`).
 // These run the tree's heph-govet: no download, and the driver and the tool
 // they test are the ones that ship together.
@@ -941,5 +1315,43 @@ async fn go_format_escapes_glob_metachars_in_pkg() -> anyhow::Result<()> {
     assert_eq!(roundtrip, glob, "the addr must survive format/parse");
     let result = ws.run_addr(roundtrip).await?;
     assert_eq!(paths_of(&result), vec![format!("{pkg}/a.go")]);
+    Ok(())
+}
+
+/// Valid code that asserts an interface with an unexported method to its
+/// concrete type lints clean, though a package between the two defines a type
+/// on that interface. x/tools v0.50.0 writes `expr`'s types with `isType`
+/// belonging to `expr`, and `app` then failed with "impossible type assertion"
+/// (tools/heph-govet/internal/iexport).
+#[tokio::test]
+async fn lint_accepts_an_assertion_past_a_type_defined_on_the_interface() -> anyhow::Result<()> {
+    require_go!();
+    let dir = hcore::fsutil::tempdir()?;
+    let ws = common::make_workspace_tree_govet(dir)?;
+    ws.write_file("go.mod", "module example.com/min\n\ngo 1.24\n");
+    ws.write_file(".golangci.yaml", "version: \"2\"\n");
+    ws.write_file(
+        "types/types.go",
+        "// Package types declares a sealed interface.\npackage types\n\n\
+         // Type is implemented in this package only.\ntype Type interface{ isType() }\n\n\
+         // Struct is a Type.\ntype Struct struct{}\n\nfunc (*Struct) isType() {}\n\n\
+         // New returns a Struct.\nfunc New() Type { return &Struct{} }\n",
+    );
+    ws.write_file(
+        "expr/expr.go",
+        "// Package expr defines a type on types.Type.\npackage expr\n\n\
+         import \"example.com/min/types\"\n\n\
+         // Null shares types.Type's interface.\ntype Null types.Type\n\n\
+         // Use takes the original.\nfunc Use(types.Type) {}\n",
+    );
+    ws.write_file(
+        "app/app.go",
+        "// Package app asserts a types.Type to its concrete type.\npackage app\n\n\
+         import (\n\t\"example.com/min/expr\"\n\t\"example.com/min/types\"\n)\n\n\
+         // Get returns the concrete struct.\nfunc Get() *types.Struct {\n\
+         \tt := types.New()\n\texpr.Use(t)\n\treturn t.(*types.Struct)\n}\n",
+    );
+
+    ws.run("//app:lint-check").await?;
     Ok(())
 }

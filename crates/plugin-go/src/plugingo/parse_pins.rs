@@ -17,6 +17,8 @@ use super::driver_download::GoDownloadDriver;
 use super::driver_format::GoFormatDriver;
 use super::driver_golist::GoGolistDriver;
 use super::driver_lint::{GoLintDriver, GoLintFixDriver, GoLintGateDriver};
+use super::driver_lint_facts::GoLintFactsDriver;
+use super::driver_lint_std_facts::GoLintStdFactsDriver;
 use super::driver_testmain::GoTestmainDriver;
 use super::toolchain::{GoToolchainDriver, HostPlatform};
 use hcore::htvalue::Value;
@@ -217,12 +219,14 @@ async fn lint() {
             ("go_version", s("1.26.4")),
             ("module_go_version", s("1.21.3")),
             ("import_paths", list(&["fmt"])),
+            ("std_facts_imports", list(&["fmt"])),
             (
                 "deps",
                 groups(&[
                     ("", &["//app/lib:a.go"]),
                     ("govet_tool", &["//@heph/go/govet:govet"]),
                     ("lib", &["//app/dep:build_lib"]),
+                    ("std_facts", &["//@heph/go/std:_lint-facts|facts"]),
                 ]),
             ),
             ("out", groups(&[("", &["lint-report.json"])])),
@@ -234,10 +238,81 @@ async fn lint() {
     assert_eq!(
         pin(&driver, spec).await,
         golden(
-            "7342784660b5488c",
-            17711523505509082636,
+            "187ed45e8dbf3d14",
+            16675999465236129799,
             1760905735178133697,
-            16937819337159378528
+            15502539197344700114
+        )
+    );
+}
+
+/// A third-party package's facts: its sources, a third-party import's facts
+/// and the std facts directory.
+#[tokio::test]
+async fn lint_facts() {
+    let spec = spec(
+        "go_lint_facts",
+        &[
+            ("import_path", s("example.com/dep")),
+            ("module_path", s("example.com/dep")),
+            ("goos", s("linux")),
+            ("goarch", s("amd64")),
+            ("lang_version", s("1.22")),
+            ("import_paths", list(&["example.com/other", "io"])),
+            ("std_facts_imports", list(&["io"])),
+            (
+                "deps",
+                groups(&[
+                    ("", &["//@heph/go/thirdparty/dep:a.go"]),
+                    ("govet_tool", &["//@heph/go/govet:govet"]),
+                    ("lib_io", &["//@heph/go/std/io:build_lib"]),
+                    (
+                        "facts_example_com_other",
+                        &["//@heph/go/thirdparty/other:_lint-facts|facts"],
+                    ),
+                    ("std_facts", &["//@heph/go/std:_lint-facts|facts"]),
+                ]),
+            ),
+            ("out", groups(&[("facts", &["lint.facts"])])),
+        ],
+    );
+    let driver = GoLintFactsDriver::new().with_default_runner(Some(RUNNER.to_string()));
+    assert_eq!(
+        pin(&driver, spec).await,
+        golden(
+            "29ff301c5f5c804c",
+            7238797024172024311,
+            13400901634279069699,
+            2567582979433793028
+        )
+    );
+}
+
+/// The standard library's facts: the toolchain and heph-govet only.
+#[tokio::test]
+async fn lint_std_facts() {
+    let spec = spec(
+        "go_lint_std_facts",
+        &[
+            ("goos", s("linux")),
+            ("goarch", s("amd64")),
+            ("go_version", s("1.26.4")),
+            (
+                "deps",
+                groups(&[("govet_tool", &["//@heph/go/govet:govet"])]),
+            ),
+        ],
+    );
+    let driver = GoLintStdFactsDriver::new()
+        .with_default_runner(Some(RUNNER.to_string()))
+        .with_host(HOST);
+    assert_eq!(
+        pin(&driver, spec).await,
+        golden(
+            "7da65d82dac49af0",
+            15119662138548630288,
+            14731874694752946588,
+            10815478826754342418
         )
     );
 }
