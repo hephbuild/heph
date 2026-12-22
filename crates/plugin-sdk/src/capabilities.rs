@@ -3,14 +3,18 @@
 //! Per-plugin state: a cdylib links its own copy of the SDK, so this static is
 //! this plugin's alone. It is written once, by [`create_config_from_bytes`] in
 //! the plugin's `heph_plugin_create`, before the host makes any other call, and
-//! read on every `parse`. Until it is written, every capability is "no" — the
-//! same answer an older host gives by never sending the bits.
+//! read on every `parse` and `states_at` callback. Until it is written, every
+//! capability is "no" — the same answer an older host gives by never sending
+//! the bits.
 
 use plugin_abi::convert::{self, CreateConfig, HostCapabilities};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// [`HostCapabilities::entrypoints`] as the host reported it.
 static HOST_ENTRYPOINTS: AtomicBool = AtomicBool::new(false);
+
+/// [`HostCapabilities::states_at`] as the host reported it.
+static HOST_STATES_AT: AtomicBool = AtomicBool::new(false);
 
 /// Decode the config the host hands `heph_plugin_create`, and record its host
 /// capabilities for this plugin. `root`, `home` and `name` are required; the
@@ -25,16 +29,20 @@ pub fn create_config_from_bytes(bytes: &[u8]) -> anyhow::Result<CreateConfig> {
 
 fn record(caps: HostCapabilities) {
     // Release pairs with the Acquire in `host_capabilities`: the host may run
-    // the first `parse` on another thread than the one that ran create.
+    // the first `parse` on another thread than the one that ran create. Each
+    // bit stands alone, so nothing needs the two to be read as one.
     HOST_ENTRYPOINTS.store(caps.entrypoints, Ordering::Release);
+    HOST_STATES_AT.store(caps.states_at, Ordering::Release);
 }
 
 /// The capabilities the host reported at create; none before create.
 pub fn host_capabilities() -> HostCapabilities {
-    HostCapabilities::default().with_entrypoints(HOST_ENTRYPOINTS.load(Ordering::Acquire))
+    HostCapabilities::default()
+        .with_entrypoints(HOST_ENTRYPOINTS.load(Ordering::Acquire))
+        .with_states_at(HOST_STATES_AT.load(Ordering::Acquire))
 }
 
-/// Held by every test that writes [`HOST_ENTRYPOINTS`]: each
+/// Held by every test that writes the recorded capabilities: each
 /// [`create_config_from_bytes`] does, `create_entry`'s included. libtest runs
 /// a binary's tests as threads of one process, so without it another test's
 /// write could land between one test's write and its read.
@@ -43,6 +51,16 @@ pub(crate) fn host_capabilities_test_lock() -> std::sync::MutexGuard<'static, ()
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOCK.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Runs `f` as a plugin whose host reported `caps`, under
+/// [`host_capabilities_test_lock`]. Every test that writes the capabilities
+/// sets its own first, so what this leaves behind reaches none of them.
+#[cfg(test)]
+pub(crate) fn on_a_host_with<T>(caps: HostCapabilities, f: impl FnOnce() -> T) -> T {
+    let _global = host_capabilities_test_lock();
+    record(caps);
+    f()
 }
 
 /// Refuse to declare an entrypoint on a host that does not honour one.
@@ -109,19 +127,23 @@ mod tests {
         check_def(HostCapabilities::current(), &def(true)).expect("new host");
     }
 
-    /// The bit is read from the create config, and nothing is assumed before it.
+    /// The bits are read from the create config, each as itself.
     #[test]
     fn create_records_the_host_capabilities() {
         use buffa::Message as _;
         let _global = host_capabilities_test_lock();
-        let new_host = CreateConfig::new("/ws", "/ws/.heph", "p", Default::default());
-        let old_host = new_host
-            .clone()
-            .with_host_capabilities(HostCapabilities::default());
-        for (cfg, want) in [(&old_host, false), (&new_host, true)] {
-            let bytes = convert::create_config_to_pb(cfg).encode_to_vec();
+        let none = HostCapabilities::default();
+        for caps in [
+            none,
+            none.with_entrypoints(true),
+            none.with_states_at(true),
+            HostCapabilities::current(),
+        ] {
+            let cfg = CreateConfig::new("/ws", "/ws/.heph", "p", Default::default())
+                .with_host_capabilities(caps);
+            let bytes = convert::create_config_to_pb(&cfg).encode_to_vec();
             create_config_from_bytes(&bytes).expect("decode");
-            assert_eq!(host_capabilities().entrypoints, want);
+            assert_eq!(host_capabilities(), caps);
         }
     }
 }

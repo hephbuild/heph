@@ -16,6 +16,7 @@ use hmodel::htpkg::PkgBuf;
 use hplugin::function::{FnArgs, FnCallContext, FunctionSlot};
 use hplugin::provider::ProviderExecutor;
 use plugin_abi::pb::frame::Body;
+use plugin_abi::states_prefix::{self, StatesPrefix};
 use plugin_abi::{convert, error_body, pb};
 use stabby::future::DynFutureUnsync as DynFuture;
 use stabby::string::String as SString;
@@ -692,10 +693,26 @@ impl StableExecutor for HostExecutor {
     }
 
     extern "C" fn states_under<'a>(&'a self, prefix: SString) -> DynFuture<'a, StatesOutcome> {
-        let pkg = PkgBuf::from(prefix.to_string());
+        // Decoded before `run`, whose panic text quotes the call's name and
+        // key: they are the request's, never the raw prefix.
+        let (at, pkg) = match states_prefix::decode(&prefix) {
+            Ok(StatesPrefix::Under(pkg)) => (false, PkgBuf::from(pkg)),
+            Ok(StatesPrefix::At(pkg)) => (true, PkgBuf::from(pkg)),
+            Err(e) => {
+                let failed = states_failed(callback_error(&e));
+                return dynify(stabby::boxed::Box::new(std::future::ready(failed)));
+            }
+        };
+        let method = if at { "states_at" } else { "states_under" };
+        let key = pkg.clone();
         let inner = Arc::clone(&self.inner);
         let fut = async move {
-            match inner.states_under(&pkg).await {
+            let answer = if at {
+                inner.states_at(&pkg).await
+            } else {
+                inner.states_under(&pkg).await
+            };
+            match answer {
                 Ok(states) => StatesOutcome {
                     ok: true,
                     error: SVec::new(),
@@ -708,8 +725,8 @@ impl StableExecutor for HostExecutor {
             }
         };
         dynify(stabby::boxed::Box::new(self.seam.run(
-            "states_under",
-            prefix,
+            method,
+            key,
             fut,
             |m| states_failed(SVec::from(text_error_bytes(m).as_slice())),
         )))
@@ -1208,6 +1225,80 @@ mod tests {
 
         let got = rt.block_on(seam.run("result", addr, async { boom() }, |m| m));
         assert_eq!(got, expected);
+    }
+
+    /// A `states_under` prefix in the reserved space is a request, by its exact
+    /// bytes: `states_at` runs that method, under its own name and the package
+    /// in a panic's text, and one this host does not know is an error, with
+    /// nothing asked of the engine.
+    #[test]
+    fn a_reserved_states_under_prefix_is_a_request() {
+        use crate::abi::{StableExecutorDyn, StatesOutcome};
+        use futures::future::BoxFuture;
+        use hmodel::htaddr::Addr;
+        use hmodel::htpkg::PkgBuf;
+        use hplugin::provider::{ProviderExecutor, State};
+        use std::sync::Arc;
+
+        /// Panics in either states method, so its error names what ran.
+        struct Panics;
+        impl ProviderExecutor for Panics {
+            fn result<'a>(
+                &'a self,
+                _addr: &'a Addr,
+            ) -> BoxFuture<'a, anyhow::Result<Arc<hplugin::eresult::EResult>>> {
+                Box::pin(async { anyhow::bail!("unused") })
+            }
+            fn query<'a>(
+                &'a self,
+                _m: &'a hmodel::htmatcher::Matcher,
+                _s: &'a [String],
+            ) -> BoxFuture<'a, anyhow::Result<Vec<Addr>>> {
+                Box::pin(async { anyhow::bail!("unused") })
+            }
+            fn states_under<'a>(
+                &'a self,
+                prefix: &'a PkgBuf,
+            ) -> BoxFuture<'a, anyhow::Result<Vec<State>>> {
+                Box::pin(async move { panic!("ran under {prefix}") })
+            }
+            fn states_at<'a>(
+                &'a self,
+                pkg: &'a PkgBuf,
+            ) -> BoxFuture<'a, anyhow::Result<Vec<State>>> {
+                Box::pin(async move { panic!("ran at {pkg}") })
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .expect("runtime");
+        let exec = super::HostExecutor::wrap(Arc::new(Panics), rt.handle().clone());
+        let error = |prefix: &str| {
+            let StatesOutcome { ok, error, states } =
+                rt.block_on(async { exec.states_under(prefix.into()).await });
+            assert!(!ok && states.is_empty(), "{prefix:?} must fail");
+            format!("{:#}", rebuilt(&error))
+        };
+
+        assert_eq!(
+            error("\0states_at\0a/b"),
+            "host callback states_at(a/b) panicked: ran at a/b"
+        );
+        assert_eq!(
+            error("a/b"),
+            "host callback states_under(a/b) panicked: ran under a/b"
+        );
+        for unknown in ["\0", "\0a/b", "\0states_above\0a/b", "\0states_at\0a\0b"] {
+            let err = error(unknown);
+            assert!(
+                err.starts_with(&format!(
+                    "unknown request {unknown:?} in a states_under prefix"
+                )),
+                "{err:?}"
+            );
+        }
     }
 
     /// Each stable string, in order.

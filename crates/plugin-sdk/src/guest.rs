@@ -9,12 +9,13 @@ use hmodel::htaddr::Addr;
 use hmodel::htmatcher::Matcher;
 use hmodel::htpkg::PkgBuf;
 use hplugin::eresult::{ArtifactMeta, EResult};
-use hplugin::provider::{ProviderExecutor, State};
+use hplugin::provider::{ProviderExecutor, State, states_declared_at};
 use hplugin_stabby::abi::{
     DynArtifact, DynExecutor, DynRead, NoteDepOutcome, QueryOutcome, ResultOutcome, StableAddr,
     StableArtifactContentDyn, StableExecutorDyn, StableReadDyn, StatesOutcome,
 };
 use hplugin_stabby::seam::encode_svec;
+use plugin_abi::states_prefix;
 use std::io::Read;
 use std::sync::Arc;
 
@@ -42,10 +43,33 @@ impl GuestExecutor {
     fn failed(&self, callback: &str, through: Option<&Addr>, error: &[u8]) -> anyhow::Error {
         callback_failed(callback, self.plugin.as_deref(), through, error)
     }
+
+    /// The host's answer to `prefix` through the `states_under` slot, which
+    /// `callback` names: a package path, or a request [`states_prefix`]
+    /// encoded.
+    async fn states(&self, callback: &str, prefix: &str) -> Result<Vec<State>> {
+        let StatesOutcome { ok, error, states } = self.exec.states_under(prefix.into()).await;
+        if !ok {
+            return Err(self.failed(callback, None, &error));
+        }
+        let mut out = Vec::with_capacity(states.len());
+        for b in states.iter() {
+            let pb = plugin_abi::decode::<plugin_abi::pb::State>(&b[..])
+                .with_context(|| format!("decoding pb::State from host {callback} callback"))?;
+            out.push(
+                plugin_abi::convert::state_from_pb(pb).with_context(|| {
+                    format!("decoding a state from the host {callback} callback")
+                })?,
+            );
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
 mod callback_errors;
+#[cfg(test)]
+mod states_at;
 
 /// What a host callback's error hint says, so a plugin's error that is really
 /// the host's reads as one.
@@ -205,21 +229,30 @@ impl ProviderExecutor for GuestExecutor {
 
     fn states_under<'a>(&'a self, prefix: &'a PkgBuf) -> BoxFuture<'a, Result<Vec<State>>> {
         Box::pin(async move {
-            let StatesOutcome { ok, error, states } =
-                self.exec.states_under(prefix.as_str().into()).await;
-            if !ok {
-                return Err(self.failed("states_under", None, &error));
+            // `prefix` can be a user's text (an address argument), which must
+            // not get to pick another kind of request. No package is under it.
+            if states_prefix::is_reserved(prefix.as_str()) {
+                return Ok(Vec::new());
             }
-            let mut out = Vec::with_capacity(states.len());
-            for b in states.iter() {
-                let pb = plugin_abi::decode::<plugin_abi::pb::State>(&b[..])
-                    .context("decoding pb::State from host states_under callback")?;
-                out.push(
-                    plugin_abi::convert::state_from_pb(pb)
-                        .context("decoding a state from the host states_under callback")?,
-                );
+            self.states("states_under", prefix.as_str()).await
+        })
+    }
+
+    fn states_at<'a>(&'a self, pkg: &'a PkgBuf) -> BoxFuture<'a, Result<Vec<State>>> {
+        Box::pin(async move {
+            if crate::capabilities::host_capabilities().states_at {
+                return match states_prefix::encode_states_at(pkg.as_str()) {
+                    Some(request) => self.states("states_at", &request).await,
+                    None => Ok(Vec::new()),
+                };
             }
-            Ok(out)
+            // No package has a NUL in its path, so there is nothing to ask.
+            if pkg.as_str().contains('\0') {
+                return Ok(Vec::new());
+            }
+            // The trait's default: a host that did not announce `states_at`
+            // would read the request as a package path nothing is under.
+            Ok(states_declared_at(self.states_under(pkg).await?, pkg))
         })
     }
 }
