@@ -2156,9 +2156,10 @@ pub(crate) enum PkgEval {
     /// joined another's in-flight evaluation, or raced one that re-evaluated,
     /// can see the package fail and then succeed — never succeed and then
     /// fail, because only `Failed` is ever evicted. That is safe only because
-    /// a failed package never reaches a key: the engine's `states_under` and
-    /// query are all-or-nothing. A path that tolerated a failed package could
-    /// hash two views of it in one request.
+    /// a failed package never reaches a key: the engine's `states_under`,
+    /// `states_at` and query are all-or-nothing, any probe error failing the
+    /// call. A path that tolerated a failed package could hash two views of it
+    /// in one request.
     Failed {
         request_id: Arc<str>,
         err: Arc<anyhow::Error>,

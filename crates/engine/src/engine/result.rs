@@ -129,7 +129,8 @@ pub(crate) struct EngineProviderExecutor {
     skipping_rs: std::sync::OnceLock<Arc<RequestState>>,
     /// True for an executor constructed via [`Self::for_list`] — i.e. one handed
     /// to `Provider::list` by a discovery walk's per-package fan-out. Only
-    /// `query()` checks it; `result`/`note_dep`/`states_under` work regardless.
+    /// `query()` checks it; `result`/`note_dep`/`states_under`/`states_at` work
+    /// regardless.
     ///
     /// Carried on the instance rather than in a tokio task-local deliberately:
     /// a task-local is scoped to one poll chain, so a provider that moves the
@@ -358,6 +359,39 @@ impl ProviderExecutor for EngineProviderExecutor {
                 .await
                 .map_err(unwrap_arc_err)?;
             Ok(states.as_ref().clone())
+        })
+    }
+
+    fn states_at<'a>(
+        &'a self,
+        pkg: &'a PkgBuf,
+    ) -> futures::future::BoxFuture<'a, anyhow::Result<Vec<State>>> {
+        Box::pin(async move {
+            let engine = self
+                .engine
+                .upgrade()
+                .ok_or_else(|| anyhow::anyhow!("engine dropped"))?;
+            // `states_under` probes only what the package walk listed. This
+            // probes the package it is given, as a `get` in it would, so what
+            // must not reach a provider is refused here: a path that is not a
+            // package's (`..`, a leading `/`), which a provider would join onto
+            // the root, and one `fs.skip` excludes.
+            if !engine.may_probe_package(pkg)? {
+                return Ok(Vec::new());
+            }
+            let rs = self.rs();
+            // As `probe_segments`: a probe may evaluate the package, which
+            // reads the function registry and the codegen index.
+            engine.seal_functions();
+            engine.open_codegen_index(rs).await?;
+            // Each probe is memoized per request, so this needs no cell of its
+            // own. Registers no DepDag edge: states are config, not a dep.
+            let mut acc = Vec::new();
+            for provider in &engine.providers {
+                let states = Engine::probe_one(rs, provider, pkg).await?;
+                acc.extend(states.iter().filter(|s| s.package == *pkg).cloned());
+            }
+            Ok(acc)
         })
     }
 
@@ -9741,6 +9775,166 @@ mod tests {
 
     fn states_under_of(engine: &SArc<Engine>, rs: &SArc<RequestState>) -> EngineProviderExecutor {
         EngineProviderExecutor::new(SArc::downgrade(engine), SArc::clone(rs))
+    }
+
+    /// An engine over `faults`' providers, registered in that order, each
+    /// listing the packages `listed`, with `skip` as its `fs.skip`.
+    fn faulty_engine(
+        skip: &[&str],
+        listed: &[&str],
+        faults: Vec<crate::engine::fault_provider::Faults>,
+    ) -> anyhow::Result<(SArc<Engine>, hcore::fsutil::TempDir)> {
+        let root = hcore::fsutil::tempdir()?;
+        let mut engine = Engine::new(Config {
+            fs_skip: skip.iter().map(|s| (*s).to_string()).collect(),
+            ..Config::for_tests(root.path())
+        })?;
+        for f in faults {
+            let targets = listed
+                .iter()
+                .map(|p| hbuiltins::pluginstatictarget::Target {
+                    addr: format!("//{p}:t"),
+                    driver: "bash".to_string(),
+                    ..Default::default()
+                })
+                .collect();
+            let provider = crate::engine::fault_provider::FaultProvider::new(targets, f)?;
+            engine.register_provider(move |_| Box::new(provider))?;
+        }
+        Ok((SArc::new(engine), root))
+    }
+
+    /// A provider named `name` declaring one state in each of `pkgs`, whose
+    /// `k` is its position there: a package named twice declares two.
+    fn declares(name: &'static str, pkgs: &[&str]) -> crate::engine::fault_provider::Faults {
+        crate::engine::fault_provider::Faults {
+            name: Some(name),
+            states: (0u64..)
+                .zip(pkgs)
+                .map(|(i, p)| {
+                    let k = hcore::htvalue::Value::Uint(i);
+                    let state = std::collections::HashMap::from([("k".to_string(), k)]);
+                    ((*p).to_string(), state)
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    async fn declared_at(
+        engine: &SArc<Engine>,
+        pkg: &str,
+    ) -> anyhow::Result<Vec<(String, String)>> {
+        Ok(states_under_of(engine, &engine.new_state())
+            .states_at(&PkgBuf::from(pkg))
+            .await?
+            .into_iter()
+            .map(|s| (s.provider, s.package.into_string()))
+            .collect())
+    }
+
+    /// `states_at(pkg)` probes `pkg` alone: its parent and its child both fail
+    /// to probe, and neither fails the call. The states come in
+    /// provider-registration order, here not the alphabetical one.
+    #[tokio::test]
+    async fn states_at_probes_only_the_package_in_registration_order() -> anyhow::Result<()> {
+        let mut zeta = declares("zeta", &["foo"]);
+        zeta.fail_probe = vec![String::new(), "foo/deep".to_string()];
+        let (engine, _root) = faulty_engine(
+            &[],
+            &["", "foo", "foo/deep", "bar"],
+            vec![zeta, declares("alpha", &["foo", "bar"])],
+        )?;
+
+        let at_foo = |p: &str| (p.to_string(), "foo".to_string());
+        assert_eq!(
+            declared_at(&engine, "foo").await?,
+            [at_foo("zeta"), at_foo("alpha")]
+        );
+        // The package's own failure is still one.
+        let err = declared_at(&engine, "foo/deep").await.expect_err("broken");
+        assert!(
+            format!("{err:#}").contains("probing package `//foo/deep`"),
+            "{err:#}"
+        );
+        Ok(())
+    }
+
+    /// `states_at(p)` is `states_under(p)` kept to `p`, value for value and in
+    /// the same order: providers in registration order, each one's states in
+    /// declaration order.
+    #[tokio::test]
+    async fn states_at_equals_states_under_kept_to_the_package() -> anyhow::Result<()> {
+        let declared = ["foo", "foo/child", "foo"];
+        let (engine, _root) = faulty_engine(
+            &[],
+            &["foo", "foo/child"],
+            vec![declares("zeta", &declared), declares("alpha", &declared)],
+        )?;
+        let rs = engine.new_state();
+        let exec = states_under_of(&engine, &rs);
+        let foo = PkgBuf::from("foo");
+        let seen = |states: Vec<State>| -> Vec<_> {
+            states
+                .into_iter()
+                .map(|s| (s.provider, s.package, s.state))
+                .collect()
+        };
+
+        let under = seen(exec.states_under(&foo).await?);
+        assert_eq!(under.len(), 6, "the child's are under it: {under:?}");
+        let kept: Vec<_> = under.into_iter().filter(|(_, p, _)| *p == foo).collect();
+        let order: Vec<_> = kept
+            .iter()
+            .map(|(provider, _, state)| (provider.as_str(), state.get("k").cloned()))
+            .collect();
+        let k = |i| Some(hcore::htvalue::Value::Uint(i));
+        assert_eq!(
+            order,
+            [
+                ("zeta", k(0)),
+                ("zeta", k(2)),
+                ("alpha", k(0)),
+                ("alpha", k(2))
+            ]
+        );
+
+        // From a request of its own, so no probe is answered by the walk's.
+        let rs = engine.new_state();
+        let at = seen(states_under_of(&engine, &rs).states_at(&foo).await?);
+        assert_eq!(at, kept);
+        Ok(())
+    }
+
+    /// Two kinds of package declare nothing, though a provider probed for one
+    /// would answer: one `fs.skip` excludes, by directory or by glob, and a
+    /// path that is not a package's, which a provider would join onto the root
+    /// and leave the workspace. Any other is probed, listed by a walk or not.
+    #[tokio::test]
+    async fn states_at_answers_nothing_for_a_skipped_or_malformed_package() -> anyhow::Result<()> {
+        let refused = [
+            "skipped",
+            "skipped/below",
+            "a/node_modules/b",
+            "/foo",
+            "../foo",
+            "foo/",
+            "foo/../foo",
+        ];
+        let mut pkgs = refused.to_vec();
+        pkgs.extend(["foo", "", "unlisted"]);
+        let (engine, _root) = faulty_engine(
+            &["skipped", "**/node_modules/**"],
+            &["", "foo"],
+            vec![declares("faulty", &pkgs)],
+        )?;
+        for pkg in refused {
+            assert_eq!(declared_at(&engine, pkg).await?, [], "{pkg:?}");
+        }
+        for pkg in ["foo", "", "unlisted"] {
+            assert_eq!(declared_at(&engine, pkg).await?.len(), 1, "{pkg:?}");
+        }
+        Ok(())
     }
 
     /// Invariant 1: `states_under` never reads listed facts — lying facts give
