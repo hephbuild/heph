@@ -331,6 +331,16 @@ jobs:
         run: go test -race ./...
         background: true
 
+      # `tools/cla` runs from `cla.yml`, always from the default branch, so a
+      # change to it is tested only here before it lands.
+      - name: Test cla
+        working-directory: tools/cla
+        env:
+          CGO_ENABLED: "1"
+          GOFLAGS: "-buildvcs=false"
+        run: go test -race ./...
+        background: true
+
       - name: Build linux/amd64
         working-directory: tools/heph-govet
         env:

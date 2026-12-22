@@ -35,7 +35,7 @@ static NOTE_INHERITED_SIGPIPE: extern "C" fn() = {
 
 #[derive(Parser)]
 #[command(name = "heph")]
-#[command(about = "An efficient build system", long_about = None)]
+#[command(about = "The runtime for your repo", long_about = None)]
 struct Cli {
     #[command(flatten)]
     global: GlobalOptions,

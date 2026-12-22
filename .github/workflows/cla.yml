@@ -1,0 +1,77 @@
+name: CLA
+
+# Holds a pull request until everyone who wrote it has accepted CLA.md.
+#
+# `tools/cla` posts the verdict as the commit status "CLA" on the PR's head;
+# who must accept, and how, is in its doc comment. A status rather than this
+# job's own result: a comment can be what accepts, and an `issue_comment` run
+# belongs to the default branch, so its result never shows on the PR.
+#
+# `pull_request_target` and `issue_comment` run this file from the default
+# branch with a token that can write statuses, on a fork's PR too. So nothing
+# here may check out or run the PR's code: the checkout is the default branch's
+# `tools/cla`, and the PR reaches the program only through the API.
+#
+# `workflow_dispatch` checks one PR, or every open one: for PRs opened before
+# this workflow existed, or a check that failed on an API error.
+
+on:
+  pull_request_target:
+    types: [opened, reopened, edited, synchronize]
+  issue_comment:
+    types: [created, edited, deleted]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "PR number (empty: every open PR)"
+        required: false
+
+permissions:
+  contents: read
+  pull-requests: read
+  statuses: write
+
+# Each run reads the PR afresh, so only the latest one matters.
+concurrency:
+  group: cla-${{ github.event.pull_request.number || github.event.issue.number || inputs.pr || 'all' }}-${{ github.event_name == 'issue_comment' && !contains(github.event.comment.body, 'heph CLA') && !contains(github.event.changes.body.from, 'heph CLA') && github.run_id || 'check' }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Check
+    # A comment that never mentioned the CLA changes nothing and takes no runner.
+    if: >-
+      github.event_name != 'issue_comment' ||
+      (github.event.issue.pull_request && github.event.issue.state == 'open' &&
+       (contains(github.event.comment.body, 'heph CLA') ||
+        contains(github.event.changes.body.from, 'heph CLA')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout the default branch
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: tools/cla
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tools/cla/go.mod
+          # Standard library only: no go.sum, nothing to cache.
+          cache: false
+
+      - name: Check who accepted the CLA
+        working-directory: tools/cla
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number || inputs.pr }}
+          # The maintainers, space-separated: they never tick or comment. The
+          # exemption skips the check, not the grant. Before adding anyone but
+          # the licensor (raphaelvigee), have them accept the CLA once, or
+          # their code can't be relicensed.
+          CLA_EXEMPT: raphaelvigee
+          # Accounts that are a tool, not a person.
+          CLA_TOOLS: claude
+        run: go run .

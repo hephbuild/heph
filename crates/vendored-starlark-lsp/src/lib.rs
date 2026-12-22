@@ -13,6 +13,8 @@
  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
  * See the License for the specific language governing permissions and
  * limitations under the License.
+ *
+ * Modified by heph: see NOTICE.
  */
 
 //! The analysis modules of `starlark_lsp` 0.14.2, vendored into heph and owned

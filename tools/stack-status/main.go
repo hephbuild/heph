@@ -66,6 +66,11 @@ func main() {
 // maxDepth bounds the walk down a stack, so a cycle of bases cannot spin.
 const maxDepth = 64
 
+// claContext is the one required check that is not a job of the CI run:
+// tools/cla posts it on every PR, middle layers included, about that PR's own
+// authors. The top's says nothing about a layer's.
+const claContext = "CLA"
+
 // errNothing ends a mirror that has nothing to vouch with or for.
 type errNothing string
 
@@ -129,6 +134,9 @@ func doMirror(ctx context.Context, gh *github, runID, defaultBranch string, out 
 	}
 	statuses := make([]status, 0, len(contexts))
 	for _, c := range contexts {
+		if c == claContext {
+			continue
+		}
 		j, ok := jobs[c]
 		if !ok {
 			return errNothing(fmt.Sprintf("run %s of #%d has no %q job: it did not build, so it vouches for nothing.", runID, top.Number, c))

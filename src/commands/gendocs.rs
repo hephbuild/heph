@@ -17,7 +17,7 @@ pub fn execute(_args: &GenDocsArgs) -> anyhow::Result<()> {
 /// generator (and its tests) can introspect the live CLI without depending on the
 /// `Cli` struct that lives in the binary crate's `main.rs`.
 pub fn cli_command() -> clap::Command {
-    let cmd = clap::Command::new(BIN).about("An efficient build system");
+    let cmd = clap::Command::new(BIN).about("The runtime for your repo");
     let cmd = GlobalOptions::augment_args(cmd);
     Commands::augment_subcommands(cmd)
 }
