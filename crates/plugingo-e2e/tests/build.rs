@@ -674,8 +674,9 @@ async fn package_selection_over_a_library_drops_declined_variants() -> anyhow::R
 
     require_go!();
     // The selection builds `//lib`'s lint targets too, which need the govet
-    // built from this tree (see `make_workspace_tree_govet`).
-    let ws = common::make_workspace_tree_govet(fixture("with_dep")?)?;
+    // built from this tree (see `make_workspace_tree_govet`). Cold: seeding a
+    // shared std for this one test would cost more than building it once.
+    let ws = common::make_workspace_tree_govet_cold(fixture("with_dep")?)?;
     let lib = Matcher::Package(PkgBuf::from("lib"));
 
     // Not vacuous: the listing holds a `build` that does not resolve.

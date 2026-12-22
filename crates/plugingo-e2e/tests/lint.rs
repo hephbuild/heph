@@ -5,7 +5,7 @@
 
 mod common;
 
-use common::require_go;
+use common::{cache_outcomes, require_go};
 use hcore::events::CacheOutcomeKind;
 use plugin_go::plugingo;
 
@@ -58,7 +58,7 @@ async fn test_lint_consumes_a_deps_empty_facts() -> anyhow::Result<()> {
 #[tokio::test]
 async fn test_lint_package_importing_unsafe() -> anyhow::Result<()> {
     require_go!();
-    let ws = common::make_workspace_tree_govet(common::fixture("lint_unsafe")?)?;
+    let ws = common::make_workspace_tree_govet_cold(common::fixture("lint_unsafe")?)?;
 
     let result = ws.run("//mem:_lint-analyze@v=host").await?;
 
@@ -569,10 +569,14 @@ async fn lint_external_test_package_sees_export_test() -> anyhow::Result<()> {
 
 /// A10: a config naming no linters runs golangci-lint's `standard` set, so
 /// errcheck, ineffassign and unused report beside govet and staticcheck.
+///
+/// The one gate that lints every variant: the other workspaces declare `host`
+/// only, so this is what covers linting std imports in a cross-compiled and a
+/// pie build. A variant that fails to analyze fails the gate without findings.
 #[tokio::test]
 async fn lint_empty_config_runs_standard() -> anyhow::Result<()> {
     require_go!();
-    let ws = common::make_workspace_tree_govet(common::fixture("with_dep")?)?;
+    let ws = common::make_workspace_tree_govet_all_variants(common::fixture("with_dep")?)?;
     ws.write_file(
         "lib/std.go",
         "package lib\n\nimport \"os\"\n\nfunc helper() {}\n\n// Remove removes p.\n\
@@ -587,6 +591,23 @@ async fn lint_empty_config_runs_standard() -> anyhow::Result<()> {
         "lib/std.go:10:2: ineffectual assignment to n (ineffassign)",
     ] {
         assert!(msg.contains(want), "missing {want:?}: {msg}");
+    }
+
+    let gate = heph::htaddr::parse_addr("//lib:lint-check")?;
+    let def = ws
+        .engine
+        .clone()
+        .get_def(ws.engine.new_state(), &gate)
+        .await?;
+    let inputs: Vec<String> = def
+        .target_def
+        .inputs
+        .iter()
+        .map(|i| i.r#ref.r#ref.format())
+        .collect();
+    for v in ["host", "linux_amd64", "linux_amd64_pie"] {
+        let want = format!("//lib:_lint-analyze@v={v},vp=\"\"");
+        assert!(inputs.contains(&want), "{want} not in {inputs:?}");
     }
     Ok(())
 }
@@ -749,8 +770,8 @@ async fn lint_runner_environment_changes_no_finding() -> anyhow::Result<()> {
 
 /// A13's control, apart from [`lint_runner_environment_changes_no_finding`]:
 /// the check the knob turns on below Go 1.24 does report at Go 1.24. A test
-/// of its own because every workspace compiles std, and a third workspace in
-/// that test put it over CI's 10-minute limit.
+/// of its own: that one's workspace under a runner compiles its own std, and
+/// a third workspace beside it once put it over CI's 10-minute limit.
 #[tokio::test]
 async fn lint_usetesting_reports_at_go_1_24() -> anyhow::Result<()> {
     require_go!();
@@ -836,7 +857,8 @@ async fn lint_gci_localmodule_gets_the_module_path() -> anyhow::Result<()> {
 #[tokio::test]
 async fn lint_build_constrained_file_is_linted_in_its_variant_only() -> anyhow::Result<()> {
     require_go!();
-    let ws = common::make_workspace_tree_govet(common::fixture("with_dep")?)?;
+    // Cold: nothing here needs std (see below).
+    let ws = common::make_workspace_tree_govet_cold(common::fixture("with_dep")?)?;
     ws.write_build_file(
         "lib",
         r#"
@@ -886,44 +908,28 @@ provider_state(
 // the whole standard library through one, `@heph/go/std:_lint-facts`.
 // ---------------------------------------------------------------------------
 
-/// Builds `addr` in one request; every target's cache outcome in that request,
-/// by address.
-async fn cache_outcomes(
-    ws: &htestkit::Workspace,
-    addr: &str,
-) -> anyhow::Result<Vec<(String, CacheOutcomeKind)>> {
-    use heph::engine::event::BuildEventKind;
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let rs = ws.engine.new_state_with_events(false, Some(tx));
-    let parsed = heph::htaddr::parse_addr(addr)?;
-    let result = std::sync::Arc::clone(&ws.engine)
-        .result_addr(
-            std::sync::Arc::clone(&rs),
-            &parsed,
-            heph::engine::OutputMatcher::All,
-            &heph::engine::ResultOptions::default(),
-        )
-        .await;
-    drop(result?);
-    let bg = rs.bg_pending();
-    drop(rs);
-    // Sandbox cleanup: ~10ms alone, but up to 40s when `cargo test` runs this
-    // file's rows as threads of one process, each removing cold sandboxes.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-    while bg.load(std::sync::atomic::Ordering::Acquire) > 0 {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "background work never drained"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+/// The shared std (`common::shared_std`) is what keeps this suite cheap. Were
+/// it to stop matching, every test would still pass, each building std again:
+/// a lint must find both std targets in it.
+#[tokio::test]
+async fn lint_takes_std_from_the_shared_cache() -> anyhow::Result<()> {
+    require_go!();
+    let ws = common::make_workspace_tree_govet(common::fixture("with_dep")?)?;
+
+    let outcomes = cache_outcomes(&ws, "//lib:_lint-analyze@v=host").await?;
+    for addr in [
+        common::shared_std::STD_INSTALL,
+        common::shared_std::STD_FACTS,
+    ] {
+        let want = heph::htaddr::parse_addr(addr)?.format();
+        let got: Vec<_> = outcomes
+            .iter()
+            .filter(|(a, _)| *a == want)
+            .map(|(_, o)| *o)
+            .collect();
+        assert_eq!(got, [CacheOutcomeKind::RemoteHit], "{want}: {outcomes:#?}");
     }
-    let mut out = Vec::new();
-    while let Ok(ev) = rx.try_recv() {
-        if let BuildEventKind::CacheOutcome { addr, outcome, .. } = ev.kind {
-            out.push((addr, outcome));
-        }
-    }
-    Ok(out)
+    Ok(())
 }
 
 /// The `_lint-facts` entries of `outcomes`, sorted by address.
@@ -1081,7 +1087,8 @@ async fn lint_facts_are_cache_hits_across_a_config_edit() -> anyhow::Result<()> 
 async fn lint_facts_bytes_do_not_depend_on_the_sandbox() -> anyhow::Result<()> {
     require_go!();
     let workspace = || -> anyhow::Result<htestkit::Workspace> {
-        let ws = common::make_workspace_tree_govet(common::fixture("with_dep")?)?;
+        // Cold: with a shared std both would read the same std facts file.
+        let ws = common::make_workspace_tree_govet_cold(common::fixture("with_dep")?)?;
         ws.write_file(
             "go.mod",
             "module example.com/with_dep\n\ngo 1.21\n\nrequire github.com/pkg/errors v0.9.1\n",
@@ -1468,7 +1475,7 @@ const GENERATED: &str = "package lib\n\nconst  Gen   =  1\n";
 /// `with_dep`, plus an unformatted source in `lib` and, in that same package,
 /// a `copy` generator writing `lib/gen.go` back into the tree.
 fn format_workspace() -> anyhow::Result<htestkit::Workspace> {
-    let ws = common::make_workspace_tree_govet(common::fixture("with_dep")?)?;
+    let ws = common::make_workspace_tree_govet_cold(common::fixture("with_dep")?)?;
     ws.write_file("lib/two.go", UNFORMATTED);
     ws.write_build_file(
         "lib",
@@ -1576,7 +1583,7 @@ async fn go_format_skips_generated_go_files() -> anyhow::Result<()> {
 #[tokio::test]
 async fn go_format_of_only_generated_files_runs_nothing() -> anyhow::Result<()> {
     require_go!();
-    let ws = common::make_workspace_tree_govet(common::fixture("with_dep")?)?;
+    let ws = common::make_workspace_tree_govet_cold(common::fixture("with_dep")?)?;
     ws.write_build_file(
         "genonly",
         r#"
@@ -1677,7 +1684,7 @@ async fn go_format_fixpoint_pairs_glob_input_with_glob_output() -> anyhow::Resul
 /// `format_sources_pattern_escapes_the_package`.
 #[tokio::test]
 async fn go_format_escapes_glob_metachars_in_pkg() -> anyhow::Result<()> {
-    let ws = common::make_workspace_tree_govet(common::fixture("with_dep")?)?;
+    let ws = common::make_workspace_tree_govet_cold(common::fixture("with_dep")?)?;
     let pkg = "odd/we[i]rd{x}<y>";
     ws.write_file(&format!("{pkg}/a.go"), "package odd\n");
     ws.write_file(&format!("{pkg}/notes.txt"), "not go\n");

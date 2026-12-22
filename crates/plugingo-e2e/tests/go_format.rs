@@ -70,7 +70,7 @@ async fn failure_writes_back_formatted_siblings() -> anyhow::Result<()> {
     std::fs::write(lib.join("z_bad.go"), BROKEN)?;
     let kept = age(&lib.join("lib.go"))?;
     let lib_go = std::fs::read_to_string(lib.join("lib.go"))?;
-    let ws = common::make_workspace_tree_govet(dir)?;
+    let ws = common::make_workspace_tree_govet_cold(dir)?;
 
     let (error, failures) = resolve_failing(&ws, "//lib:format").await?;
 
@@ -145,7 +145,7 @@ async fn format_runs_gci_and_golines_from_the_config() -> anyhow::Result<()> {
     std::fs::write(&main, MAIN_UNGROUPED)?;
     let long = dir.path().join("lib/long.go");
     std::fs::write(&long, LONG)?;
-    let ws = common::make_workspace_tree_govet(dir)?;
+    let ws = common::make_workspace_tree_govet_cold(dir)?;
 
     let (error, _) = resolve_failing(&ws, "//cmd:format-check").await?;
     assert!(
@@ -174,7 +174,7 @@ async fn check_never_writes() -> anyhow::Result<()> {
     let a = dir.path().join("lib/a.go");
     std::fs::write(&a, UNFORMATTED)?;
     let kept = age(&a)?;
-    let ws = common::make_workspace_tree_govet(dir)?;
+    let ws = common::make_workspace_tree_govet_cold(dir)?;
 
     let (error, failures) = resolve_failing(&ws, "//lib:format-check").await?;
 
