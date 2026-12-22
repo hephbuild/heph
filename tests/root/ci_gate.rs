@@ -1722,3 +1722,113 @@ fn master_always_builds_heph_bench() {
         "perfbench and BUILD_BENCH key on the same label"
     );
 }
+
+fn workflow_script(name: &str) -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(".github/workflows")
+        .join(name)
+}
+
+/// The groups `govet-race-test.sh` splits heph-govet's tests into leave none
+/// out: the last one runs what the named ones do not, by the same patterns.
+#[test]
+fn heph_govet_race_groups_leave_no_test_out() {
+    let script =
+        std::fs::read_to_string(workflow_script("govet-race-test.sh")).expect("read the script");
+    let runs: Vec<&str> = script
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("go test "))
+        .collect();
+    let (rest, named): (Vec<&str>, Vec<&str>) = runs.iter().partition(|l| l.contains(" -skip "));
+    assert_eq!(rest.len(), 1, "one group takes the rest: {runs:?}");
+    let groups: Vec<&str> = named
+        .iter()
+        .map(|l| {
+            l.split_once("-run \"")
+                .and_then(|(_, r)| r.split_once('"'))
+                .map(|(pattern, _)| pattern)
+                .expect("every other group is a quoted `-run`")
+        })
+        .collect();
+    assert!(!groups.is_empty(), "no named group: {runs:?}");
+    let skip = format!("-skip \"{}\" ./...", groups.join("|"));
+    assert!(
+        rest.iter().all(|l| l.contains(&skip)),
+        "the last group must be `{skip}`, or a test runs in no group: {rest:?}"
+    );
+}
+
+/// `content-mtimes.sh` gives the same content the same mtimes whatever they
+/// were, and a changed file moves its own and every directory's above it.
+#[test]
+fn content_mtimes_follow_content_alone() {
+    let repo = tempfile::tempdir().expect("tempdir");
+    let root = repo.path();
+    let run = |program: &str, args: &[&str]| {
+        let out = std::process::Command::new(program)
+            .args(args)
+            .current_dir(root)
+            .output()
+            .expect("spawn");
+        assert!(
+            out.status.success(),
+            "{program} {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let commit = || {
+        run("git", &["add", "-A"]);
+        run(
+            "git",
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "c",
+            ],
+        );
+    };
+    let script = workflow_script("content-mtimes.sh");
+    let script = script.to_str().expect("utf-8 path");
+    let paths = ["m", "m/a.txt", "m/sub", "m/sub/b.txt"];
+    let stamp = || {
+        // Through bash: a CI test job's tree comes from an artifact, which
+        // does not keep the executable bit.
+        run("bash", &[script, "m"]);
+        paths.map(|p| {
+            std::fs::metadata(root.join(p))
+                .and_then(|m| m.modified())
+                .expect("mtime")
+        })
+    };
+
+    run("git", &["init", "-q"]);
+    std::fs::create_dir_all(root.join("m/sub")).expect("mkdir");
+    std::fs::write(root.join("m/a.txt"), "a").expect("write");
+    std::fs::write(root.join("m/sub/b.txt"), "b").expect("write");
+    commit();
+    let first = stamp();
+
+    for p in paths {
+        run("touch", &[p]);
+    }
+    assert_eq!(stamp(), first, "the same content, stamped again");
+
+    // The same size, which is all else `go test` looks at.
+    std::fs::write(root.join("m/sub/b.txt"), "c").expect("write");
+    commit();
+    let changed = stamp();
+    let moved: Vec<&str> = paths
+        .iter()
+        .zip(first.iter().zip(&changed))
+        .filter(|(_, (a, b))| a != b)
+        .map(|(p, _)| *p)
+        .collect();
+    assert_eq!(moved, ["m", "m/sub", "m/sub/b.txt"]);
+}
