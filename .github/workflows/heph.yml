@@ -1318,8 +1318,9 @@ jobs:
     name: Test ${{ matrix.os }}/${{ matrix.arch }}
     runs-on: ${{ matrix.runs-on }}
     # darwin is the slow one: a runner that runs the engine unit tests ~10x
-    # slower than linux/amd64.
-    timeout-minutes: ${{ matrix.os == 'darwin' && 60 || 45 }}
+    # slower than linux/amd64. It takes 47 to 54 minutes, and 60 cut a run
+    # with no failure whose change recompiled most crates (run 51050587420).
+    timeout-minutes: ${{ matrix.os == 'darwin' && 75 || 45 }}
     needs: gen
     strategy:
       fail-fast: false
