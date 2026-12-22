@@ -184,9 +184,20 @@ fn sdk_checksums_for(gotool: &str) -> std::collections::HashMap<String, String> 
         .collect()
 }
 
+/// Which Go build variants [`VariantInjector`] declares.
+#[derive(Debug, Clone, Copy)]
+enum Variants {
+    /// `host` only. A gate (`lint-check`) runs once per declared variant, and
+    /// each variant compiles its own std, so a lint workspace declares one.
+    Host,
+    /// `host`, `linux_amd64` and `linux_amd64_pie`.
+    All,
+}
+
 /// A minimal provider that injects the Go build *variants* every e2e workspace
 /// needs, without editing each fixture's BUILD file. Its `probe` returns, for the
-/// root package, a `provider="go"` state declaring three variants:
+/// root package, a `provider="go"` state declaring, of these, the ones its
+/// [`Variants`] names:
 ///   - `host`: the build host's own GOOS/GOARCH (the default the suite uses),
 ///   - `linux_amd64`: pinned linux/amd64 (for the build-tag cross-compile tests),
 ///   - `linux_amd64_pie`: as `linux_amd64`, but `buildmode = "pie"`.
@@ -196,10 +207,10 @@ fn sdk_checksums_for(gotool: &str) -> std::collections::HashMap<String, String> 
 /// (`PT_INTERP` or not) has no Mach-O equivalent.
 ///
 /// Every other endpoint is empty — targets/packages come from the real providers.
-struct VariantInjector;
+struct VariantInjector(Variants);
 
 impl VariantInjector {
-    fn variants_state() -> hplugin::provider::State {
+    fn variants_state(&self) -> hplugin::provider::State {
         use hcore::htvalue::Value;
         let variant = |goos: &str, goarch: &str| {
             Value::Map(std::collections::HashMap::from([
@@ -207,23 +218,31 @@ impl VariantInjector {
                 ("goarch".to_string(), Value::String(goarch.to_string())),
             ]))
         };
-        let linux_amd64_pie = Value::Map(std::collections::HashMap::from([
-            ("goos".to_string(), Value::String("linux".to_string())),
-            ("goarch".to_string(), Value::String("amd64".to_string())),
-            ("buildmode".to_string(), Value::String("pie".to_string())),
-        ]));
-        let variants = Value::Map(std::collections::HashMap::from([
-            (
-                "host".to_string(),
-                variant(hcore::htplatform::os(), hcore::htplatform::arch()),
-            ),
-            ("linux_amd64".to_string(), variant("linux", "amd64")),
-            ("linux_amd64_pie".to_string(), linux_amd64_pie),
-        ]));
+        let mut variants = std::collections::HashMap::from([(
+            "host".to_string(),
+            variant(hcore::htplatform::os(), hcore::htplatform::arch()),
+        )]);
+        match self.0 {
+            Variants::Host => {}
+            Variants::All => {
+                let linux_amd64_pie = Value::Map(std::collections::HashMap::from([
+                    ("goos".to_string(), Value::String("linux".to_string())),
+                    ("goarch".to_string(), Value::String("amd64".to_string())),
+                    ("buildmode".to_string(), Value::String("pie".to_string())),
+                ]));
+                variants.extend([
+                    ("linux_amd64".to_string(), variant("linux", "amd64")),
+                    ("linux_amd64_pie".to_string(), linux_amd64_pie),
+                ]);
+            }
+        }
         hplugin::provider::State {
             package: hmodel::htpkg::PkgBuf::from(""),
             provider: "go".to_string(),
-            state: std::collections::HashMap::from([("variants".to_string(), variants)]),
+            state: std::collections::HashMap::from([(
+                "variants".to_string(),
+                Value::Map(variants),
+            )]),
         }
     }
 }
@@ -282,7 +301,7 @@ impl hplugin::provider::Provider for VariantInjector {
     ) -> futures::future::BoxFuture<'a, anyhow::Result<hplugin::provider::ProbeResponse>> {
         Box::pin(async move {
             let states = if req.package.as_str().is_empty() {
-                vec![Self::variants_state()]
+                vec![self.variants_state()]
             } else {
                 vec![]
             };
@@ -312,8 +331,20 @@ pub fn make_workspace_host(dir: TempDir) -> anyhow::Result<Workspace> {
 /// than the pinned [`GOVET_RELEASE`]. A test of what the lint driver and the
 /// tool do together uses this: against the release it tests the driver against
 /// a binary that no longer matches it.
+///
+/// It declares the `host` variant only (see [`Variants::Host`]).
 pub fn make_workspace_tree_govet(dir: TempDir) -> anyhow::Result<Workspace> {
-    make_workspace_ordered_runner(dir, false, true, &[], HOST_GO, None, Govet::Tree)
+    make_workspace_ordered_runner(dir, false, true, &[], HOST_GO, None, Tools::TREE_GOVET)
+}
+
+/// [`make_workspace_tree_govet`] declaring every variant, for the one gate test
+/// that lints a cross-compiled and a pie build: each compiles its own std.
+pub fn make_workspace_tree_govet_all_variants(dir: TempDir) -> anyhow::Result<Workspace> {
+    let tools = Tools {
+        variants: Variants::All,
+        ..Tools::TREE_GOVET
+    };
+    make_workspace_ordered_runner(dir, false, true, &[], HOST_GO, None, tools)
 }
 
 /// Build the workspace against the pinned **hermetic** Go SDK ([`HERMETIC_GO`]) —
@@ -328,7 +359,7 @@ pub fn make_workspace_hermetic(dir: TempDir) -> anyhow::Result<Workspace> {
 /// [`make_workspace_tree_govet`]). As expensive as the hermetic workspace:
 /// only for a lint test that must prove the pinned SDK's path.
 pub fn make_workspace_hermetic_tree_govet(dir: TempDir) -> anyhow::Result<Workspace> {
-    make_workspace_ordered_runner(dir, false, true, &[], HERMETIC_GO, None, Govet::Tree)
+    make_workspace_ordered_runner(dir, false, true, &[], HERMETIC_GO, None, Tools::TREE_GOVET)
 }
 
 /// A published heph release, the `govet` option of a workspace that never lints:
@@ -456,7 +487,15 @@ fn build_tree_govet() -> anyhow::Result<String> {
 /// Host toolchain (`gotool = "host"`), with every Go tool defaulting to the
 /// exec runner at `runner`. See [`make_workspace_ordered_runner`].
 pub fn make_workspace_host_under_runner(dir: TempDir, runner: &str) -> anyhow::Result<Workspace> {
-    make_workspace_ordered_runner(dir, true, true, &[], HOST_GO, Some(runner), Govet::Release)
+    make_workspace_ordered_runner(
+        dir,
+        true,
+        true,
+        &[],
+        HOST_GO,
+        Some(runner),
+        Tools::RELEASE_GOVET,
+    )
 }
 
 /// [`make_workspace_host_under_runner`], linting with the tree's heph-govet
@@ -465,7 +504,15 @@ pub fn make_workspace_tree_govet_under_runner(
     dir: TempDir,
     runner: &str,
 ) -> anyhow::Result<Workspace> {
-    make_workspace_ordered_runner(dir, true, true, &[], HOST_GO, Some(runner), Govet::Tree)
+    make_workspace_ordered_runner(
+        dir,
+        true,
+        true,
+        &[],
+        HOST_GO,
+        Some(runner),
+        Tools::TREE_GOVET,
+    )
 }
 
 pub fn make_workspace_fs_skip(dir: TempDir, skip: &[&str]) -> anyhow::Result<Workspace> {
@@ -501,7 +548,7 @@ fn make_workspace_ordered(
         fs_skip,
         gotool,
         None,
-        Govet::Release,
+        Tools::RELEASE_GOVET,
     )
 }
 
@@ -518,7 +565,7 @@ fn make_workspace_ordered_runner(
     fs_skip: &[&str],
     gotool: &str,
     runner: Option<&str>,
-    govet: Govet,
+    tools: Tools,
 ) -> anyhow::Result<Workspace> {
     workspace_builder(
         dir,
@@ -527,14 +574,14 @@ fn make_workspace_ordered_runner(
         fs_skip,
         gotool,
         runner,
-        Tools { govet, dlv: false },
+        tools,
     )?
     .build()
     .context("build plugingo workspace")
 }
 
-/// The tools a workspace's go plugin is configured with, besides the
-/// toolchain and the runner.
+/// What a workspace's go plugin is configured with, besides the toolchain and
+/// the runner.
 #[derive(Debug, Clone, Copy)]
 struct Tools {
     /// Which heph-govet lints.
@@ -542,6 +589,23 @@ struct Tools {
     /// Whether the go plugin's `dlv` option is set, to [`HOST_DLV`]. Unset
     /// otherwise.
     dlv: bool,
+    /// The variants every package builds for.
+    variants: Variants,
+}
+
+impl Tools {
+    /// For a workspace that does not lint.
+    const RELEASE_GOVET: Self = Self {
+        govet: Govet::Release,
+        dlv: false,
+        variants: Variants::All,
+    };
+    /// For a workspace that lints.
+    const TREE_GOVET: Self = Self {
+        govet: Govet::Tree,
+        dlv: false,
+        variants: Variants::Host,
+    };
 }
 
 /// The delve a debug workspace runs: as a real workspace would name the host's
@@ -562,8 +626,8 @@ fn dlv_bin_path() -> anyhow::Result<String> {
 /// as a workspace that debugs its tests configures it.
 pub fn make_workspace_with_dlv(dir: TempDir) -> anyhow::Result<Workspace> {
     let tools = Tools {
-        govet: Govet::Release,
         dlv: true,
+        ..Tools::RELEASE_GOVET
     };
     workspace_builder(dir, false, true, &[], HOST_GO, None, tools)?
         .build()
@@ -576,11 +640,7 @@ pub fn make_workspace_with_parallelism(
     dir: TempDir,
     parallelism: usize,
 ) -> anyhow::Result<Workspace> {
-    let tools = Tools {
-        govet: Govet::Release,
-        dlv: false,
-    };
-    workspace_builder(dir, false, true, &[], HOST_GO, None, tools)?
+    workspace_builder(dir, false, true, &[], HOST_GO, None, Tools::RELEASE_GOVET)?
         .with_parallelism(parallelism)
         .build()
         .context("build plugingo workspace")
@@ -596,7 +656,11 @@ fn workspace_builder(
     runner: Option<&str>,
     tools: Tools,
 ) -> anyhow::Result<WorkspaceBuilder> {
-    let Tools { govet, dlv } = tools;
+    let Tools {
+        govet,
+        dlv,
+        variants,
+    } = tools;
     let dlv_bin = dlv.then(dlv_bin_path).transpose()?;
     let dlv = dlv.then(|| HOST_DLV.to_string());
     // Built here, not by a target: the sandbox has no HOME, so no GOCACHE, and a
@@ -617,9 +681,9 @@ fn workspace_builder(
     // `fs` is auto-registered by `Engine::new`.
     let mut b = WorkspaceBuilder::from_dir(dir).with_fs_skip(fs_skip.iter().copied());
 
-    // Inject the Go build variants (`host`, `linux_amd64`) every fixture builds
-    // against, so targets resolve `@v=…` without each BUILD declaring them.
-    b = b.with_provider(|_| Box::new(VariantInjector));
+    // Inject the Go build variants every fixture builds against, so targets
+    // resolve `@v=…` without each BUILD declaring them.
+    b = b.with_provider(move |_| Box::new(VariantInjector(variants)));
 
     // The `go` plugin: its provider and its nine drivers, named `go` and
     // `go.<local>` exactly as the cdylib's are.

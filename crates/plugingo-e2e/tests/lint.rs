@@ -569,10 +569,14 @@ async fn lint_external_test_package_sees_export_test() -> anyhow::Result<()> {
 
 /// A10: a config naming no linters runs golangci-lint's `standard` set, so
 /// errcheck, ineffassign and unused report beside govet and staticcheck.
+///
+/// The one gate that lints every variant: the other workspaces declare `host`
+/// only, so this is what covers linting std imports in a cross-compiled and a
+/// pie build. A variant that fails to analyze fails the gate without findings.
 #[tokio::test]
 async fn lint_empty_config_runs_standard() -> anyhow::Result<()> {
     require_go!();
-    let ws = common::make_workspace_tree_govet(common::fixture("with_dep")?)?;
+    let ws = common::make_workspace_tree_govet_all_variants(common::fixture("with_dep")?)?;
     ws.write_file(
         "lib/std.go",
         "package lib\n\nimport \"os\"\n\nfunc helper() {}\n\n// Remove removes p.\n\
@@ -587,6 +591,23 @@ async fn lint_empty_config_runs_standard() -> anyhow::Result<()> {
         "lib/std.go:10:2: ineffectual assignment to n (ineffassign)",
     ] {
         assert!(msg.contains(want), "missing {want:?}: {msg}");
+    }
+
+    let gate = heph::htaddr::parse_addr("//lib:lint-check")?;
+    let def = ws
+        .engine
+        .clone()
+        .get_def(ws.engine.new_state(), &gate)
+        .await?;
+    let inputs: Vec<String> = def
+        .target_def
+        .inputs
+        .iter()
+        .map(|i| i.r#ref.r#ref.format())
+        .collect();
+    for v in ["host", "linux_amd64", "linux_amd64_pie"] {
+        let want = format!("//lib:_lint-analyze@v={v},vp=\"\"");
+        assert!(inputs.contains(&want), "{want} not in {inputs:?}");
     }
     Ok(())
 }
