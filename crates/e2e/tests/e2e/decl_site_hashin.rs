@@ -81,6 +81,7 @@ fn fixture(driver: &str) -> Option<&'static str> {
         "go.host_toolchain" => r#"goos = "linux", goarch = "amd64""#,
         "go.toolchain_probe" => r#"tool = "//base:txt", runner = "local""#,
         "go.format" | "go.format_check" | "go.lint_fix" | "go.lint_gate" => "",
+        "go.lint_inspect" => r#"module_path = "example.com", run_go = "go1.22""#,
         "group" => r#"deps = ["//base:txt"]"#,
         "hostbin" => "",
         "http_fetch" => r#"url = "https://example.com/x""#,

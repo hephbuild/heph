@@ -79,6 +79,7 @@ type hephOptions struct {
 	goroot       string // -heph-goroot: the staged Go toolchain (D15, staging.go)
 	gomod        string // -heph-gomod: the module's staged go.mod; its directory is -heph-module-dir's
 	gotmp        string // -heph-gotmp: a sandbox directory for the toolchain's caches
+	module       string // -heph-module: the module path, for -explain (a lint run reads the cfg's)
 }
 
 // parseHephArgs splits heph-govet's own `-heph-<name>=<value>` flags (and
@@ -140,6 +141,8 @@ func parseHephArgs(args []string) (hephOptions, []string, error) {
 			opts.gomod = value
 		case "heph-gotmp":
 			opts.gotmp = value
+		case "heph-module":
+			opts.module = value
 		default:
 			return opts, nil, fmt.Errorf("unknown flag -%s", name)
 		}
@@ -225,6 +228,11 @@ func main() {
 	// The standard library's facts, every package in one run. See stdfacts.go.
 	if len(os.Args) > 1 && os.Args[1] == "-std-facts" {
 		runStdFacts(os.Args[2:])
+		return
+	}
+	// What a config enables and suppresses (explain.go), for the inspect target.
+	if len(os.Args) > 1 && os.Args[1] == "-explain" {
+		runExplain(os.Args[2:])
 		return
 	}
 	// gosec resolves a name shared by two imports in map order: refuse to
