@@ -2,7 +2,7 @@
   <a href="https://hephbuild.github.io">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg">
-      <img src="docs/assets/banner-light.svg" alt="heph: Build once. Trust the cache." width="100%">
+      <img src="docs/assets/banner-light.svg" alt="heph: The runtime for your repo." width="100%">
     </picture>
   </a>
 </p>
@@ -20,12 +20,18 @@
   <a href="LICENSE.md"><img src="https://img.shields.io/badge/license-PolyForm%20Shield%201.0.0-2d5bff" alt="License: PolyForm Shield 1.0.0"></a>
 </p>
 
-**heph is a build system and task runner for repositories of any language.** You
-describe targets and what they depend on. heph hashes each target's inputs, runs
-what changed in a sandbox, in parallel, and takes everything else from the cache.
+Your repo gets run in three places now: your laptop, CI and your agents. Each has
+its own tools at its own versions, and they drift apart.
+
+**heph is the runtime for your repo.** The repo pins its toolchain, and heph brings
+those exact versions to every command, whatever the machine has installed. Switch
+branch and the tools switch too. It also caches results and shares them, so nothing
+runs twice for no reason.
+
+It works for any command, so you can start with your one slowest check.
 
 > [!WARNING]
-> heph v1 is in alpha and under heavy development. Expect breaking changes.
+> heph is alpha: expect breaking changes. Signed results are still to come.
 
 ## Install
 
@@ -77,13 +83,16 @@ rebuilds only what depends on it.
 
 ## Why heph
 
-- **A cache keyed on inputs.** A target's sources, dependencies, tools and
-  definition make up its key. If none of them changed, it doesn't run.
-- **Sandboxed targets.** Each target runs in its own directory, with only the
-  inputs and tools it declared. A forgotten dependency fails the build rather than
-  quietly producing a stale result.
-- **One cache for the whole team.** Share results between laptops and CI through
+- **Tools pinned in the repo.** Take them from Nix, a devenv shell, a pinned Go SDK
+  or a downloaded release. A target sees the tools it declared, not whatever is on
+  the machine's `PATH`.
+- **Nothing runs twice for no reason.** A target's sources, dependencies, tools and
+  definition make up its cache key. If none of them changed, it doesn't run.
+- **One cache for everyone.** Share results between laptops, CI and agents through
   S3, Google Cloud Storage, Azure or plain HTTP.
+- **Sandboxed targets.** Each target runs in its own directory, holding only the
+  files it declared, so most forgotten dependencies fail right away. It isn't a
+  security boundary: a command can still read a file by its absolute path.
 - **The same commands on Linux and macOS.** heph ships 64 POSIX utilities, so `cp`
   or `install` in a target doesn't depend on the host's version.
 - **BUILD files you can program.** They are written in Starlark, a small
