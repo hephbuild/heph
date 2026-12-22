@@ -52,5 +52,8 @@ own changes in them:
 - `crates/vendored-starlark-lsp`: Apache-2.0, from
   [starlark-rust](https://github.com/facebook/starlark-rust). Its `NOTICE` lists
   what heph changed.
+- `tools/heph-govet`: GPL-3.0-only, because it links
+  [golangci-lint](https://github.com/golangci/golangci-lint). It is a separate
+  program that heph runs. Its `THIRD_PARTY_NOTICES` lists every module it links.
 
 heph's dependencies keep their own licenses.
