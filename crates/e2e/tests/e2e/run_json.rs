@@ -385,7 +385,13 @@ async fn run_json_entries_remote_hit() {
     let root = tempfile::tempdir().expect("root tempdir");
     let remote = tempfile::tempdir().expect("remote tempdir");
     let remote_uri = format!("file://{}", remote.path().display());
-    write_pkg(root.path(), "p", BUILD);
+    // Over 1 MiB: smaller outputs are downloaded by the presence probe itself,
+    // under its one span (`a_small_hits_outputs_come_in_one_remote_read`).
+    write_pkg(
+        root.path(),
+        "p",
+        r#"target(name = "ok", driver = "bash", run = "head -c 5000000 /dev/zero > $OUT", out = "ok.txt")"#,
+    );
 
     let seeder = build_engine(root.path(), &remote_uri);
     let seeded = run_json(&seeder, &addr("//p:ok"), &["--json"], None).await;
@@ -441,6 +447,40 @@ async fn run_json_entries_remote_hit() {
         "`outputs` pulls the hit's blobs: {:?}",
         pulled.events
     );
+}
+
+/// A hit whose small outputs are all read is one remote read, not a check and
+/// then a pull.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_small_hits_outputs_come_in_one_remote_read() {
+    let root = tempfile::tempdir().expect("root tempdir");
+    let remote = tempfile::tempdir().expect("remote tempdir");
+    let remote_uri = format!("file://{}", remote.path().display());
+    write_pkg(root.path(), "p", BUILD);
+    let seeder = build_engine(root.path(), &remote_uri);
+    let seeded = run_json(&seeder, &addr("//p:ok"), &["--json"], None).await;
+    assert!(seeded.res.is_ok(), "{:?}", seeded.res);
+    drop(seeder);
+    std::fs::remove_dir_all(HomeDir::for_tests(root.path()).join("cache")).expect("rm local cache");
+
+    let engine = build_engine(root.path(), &remote_uri);
+    let pulled = run_json(&engine, &addr("//p:ok"), &["--fields", "+outputs"], None).await;
+    assert!(pulled.res.is_ok(), "{:?}", pulled.res);
+    let e = pulled.entry("//p:ok");
+    assert_eq!(e["cache"], "remote", "{e}");
+    assert!(
+        e["outputs"].as_array().is_some_and(|o| !o.is_empty()),
+        "{e}"
+    );
+    let reads = pulled
+        .events
+        .iter()
+        .filter(|e| {
+            matches!(&e.kind,
+                BuildEventKind::RemoteCacheReadStart { addr } if addr == "//p:ok")
+        })
+        .count();
+    assert_eq!(reads, 1, "{:?}", pulled.events);
 }
 
 /// Ctrl-C: the running target's entry says `cancelled`, and the list is left
