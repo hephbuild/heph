@@ -203,20 +203,13 @@ async fn lint_default_all_reports_gosec_and_forbidigo() -> anyhow::Result<()> {
     require_go!();
     let ws = common::make_workspace_tree_govet(common::fixture("with_dep")?)?;
     ws.write_file("cmd/main.go", T10_MAIN);
-    // `all`, minus the linters heph-govet cannot run yet. Each fails the
-    // analyze outright rather than changing the findings:
-    // - contextcheck is refused until its findings are known to match
-    //   golangci's, which analyzes every loaded package at once (O18);
-    // - depguard (its default `$gostd` rule) and gocritic (its embedded
-    //   ruleguard rules type-check against `fmt`) read GOROOT, which the
-    //   sandbox does not give a `-trimpath` heph-govet (layer 3, D15);
-    // - gomodguard and gomodguard_v2 read `go.mod`, which is not staged, and
-    //   gomoddirectives runs `go list -m` (layer 3, D15).
+    // `all`, minus contextcheck: heph-govet refuses it until its findings
+    // are known to match golangci's, which analyzes every loaded package at
+    // once (O18, D24). The toolchain and go.mod linters run on what the
+    // provider stages (D15).
     ws.write_file(
         ".golangci.yml",
-        "version: \"2\"\nlinters:\n  default: all\n  disable:\n    - contextcheck\n\
-         \x20   - depguard\n    - gocritic\n    - gomodguard\n    - gomodguard_v2\n\
-         \x20   - gomoddirectives\n",
+        "version: \"2\"\nlinters:\n  default: all\n  disable:\n    - contextcheck\n",
     );
 
     let Err(err) = ws.run("//cmd:lint-check").await else {
@@ -1075,6 +1068,207 @@ async fn lint_creates_one_std_facts_target() -> anyhow::Result<()> {
             .all(|a| a.starts_with("//@heph/go/std/net/http:build_lib@")),
         "only the analyzed package's direct std import compiles: {} std build_lib, {std_libs:#?}",
         std_libs.len()
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Toolchain and named files (D15, D16, D18, A14): what the config makes an
+// analyze target stage, and what heph refuses to lint.
+// ---------------------------------------------------------------------------
+
+/// The analyze target `cache_outcomes` reports for `target`.
+async fn analyze_outcome(
+    ws: &htestkit::Workspace,
+    target: &str,
+) -> anyhow::Result<CacheOutcomeKind> {
+    let want = heph::htaddr::parse_addr(target)?.format();
+    let outcomes = cache_outcomes(ws, target).await?;
+    outcomes
+        .iter()
+        .find(|(a, _)| *a == want)
+        .map(|(_, o)| *o)
+        .ok_or_else(|| anyhow::anyhow!("no cache outcome for {want}: {outcomes:#?}"))
+}
+
+/// A ruleguard rule file (its build tag keeps it out of the package).
+const RULE_FILE: &str = "//go:build ruleguard\n\npackage gorules\n\n\
+     import \"github.com/quasilyte/go-ruleguard/dsl\"\n\n\
+     func noPrintln(m dsl.Matcher) {\n\tm.Match(`fmt.Println($*_)`).Report(`no Println`)\n}\n";
+
+/// `with_dep` with a local `replace` and a config naming a file of each D18
+/// kind: ruleguard rules, goheader's template, and (gomodguard_v2) the
+/// replaced module's go.mod. gomodguard_v2 is a D15 trigger, so the toolchain
+/// and go.mod are staged too.
+fn staged_files_workspace() -> anyhow::Result<htestkit::Workspace> {
+    let ws = common::make_workspace_tree_govet(common::fixture("with_dep")?)?;
+    ws.write_file(
+        "go.mod",
+        "module example.com/with_dep\n\ngo 1.21\n\nreplace example.com/x => ./x\n",
+    );
+    ws.write_file("x/go.mod", "module example.com/x\n\ngo 1.21\n");
+    ws.write_file("rules/rules.go", RULE_FILE);
+    ws.write_file("header.txt", "Copyright Acme");
+    ws.write_file(
+        ".golangci.yml",
+        "version: \"2\"\nlinters:\n  default: none\n  enable: [gocritic, goheader, gomodguard_v2]\n\
+         \x20 settings:\n    gocritic:\n      enabled-checks: [ruleguard]\n      settings:\n\
+         \x20       ruleguard:\n          rules: rules/*.go\n    goheader:\n      template-path: header.txt\n",
+    );
+    Ok(ws)
+}
+
+/// D15, D18: each file the config makes the analysis read is a hashed input:
+/// editing go.mod, a ruleguard rule file, goheader's template or a replaced
+/// module's go.mod re-runs it. A warm run before each edit runs nothing.
+#[tokio::test]
+async fn lint_each_staged_file_kind_moves_the_analyze_key() -> anyhow::Result<()> {
+    require_go!();
+    let ws = staged_files_workspace()?;
+    let target = "//cmd:_lint-analyze@v=host";
+
+    let report = lint_report(&*ws.run(target).await?);
+    assert!(
+        report.contains("ruleguard: no Println") && report.contains("goheader"),
+        "the rule file and the template reach heph-govet: {report}"
+    );
+    let rules = RULE_FILE.replace("no Println", "no fmt.Println");
+    for (file, edited) in [
+        (
+            "go.mod",
+            "module example.com/with_dep\n\ngo 1.21\n\nreplace example.com/x => ./x\n\n// edited\n",
+        ),
+        ("rules/rules.go", rules.as_str()),
+        ("header.txt", "Copyright Acme Corp"),
+        ("x/go.mod", "module example.com/x\n\ngo 1.21\n\n// edited\n"),
+    ] {
+        assert_eq!(
+            analyze_outcome(&ws, target).await?,
+            CacheOutcomeKind::LocalHit,
+            "warm before editing {file}"
+        );
+        ws.write_file(file, edited);
+        assert_eq!(
+            analyze_outcome(&ws, target).await?,
+            CacheOutcomeKind::Miss,
+            "editing {file} re-runs the analysis"
+        );
+    }
+    Ok(())
+}
+
+/// D15: a config that enables no toolchain linter stages neither the
+/// toolchain nor go.mod, so a go.mod edit that changes nothing else keeps the
+/// analysis cached; once a trigger linter is enabled, the same edit re-runs it.
+#[tokio::test]
+async fn lint_config_without_a_trigger_linter_keeps_its_key() -> anyhow::Result<()> {
+    require_go!();
+    let ws = common::make_workspace_tree_govet(common::fixture("with_dep")?)?;
+    let target = "//cmd:_lint-analyze@v=host";
+    let go_mod = |n: u32| format!("module example.com/with_dep\n\ngo 1.21\n\n// edit {n}\n");
+
+    analyze_outcome(&ws, target).await?;
+    ws.write_file("go.mod", &go_mod(1));
+    assert_eq!(
+        analyze_outcome(&ws, target).await?,
+        CacheOutcomeKind::LocalHit,
+        "`default: standard` reads no go.mod"
+    );
+
+    ws.write_file(".golangci.yml", &only_linters("gomoddirectives", true));
+    analyze_outcome(&ws, target).await?;
+    ws.write_file("go.mod", &go_mod(2));
+    assert_eq!(
+        analyze_outcome(&ws, target).await?,
+        CacheOutcomeKind::Miss,
+        "gomoddirectives reads go.mod"
+    );
+    Ok(())
+}
+
+/// D15 (the provider's trigger match): each linter that reads the toolchain or
+/// go.mod, and `default: fast`, runs. heph-govet refuses (exit 2) a trigger
+/// linter the provider did not stage the toolchain for, so a run that
+/// succeeds is a match. `default: all` is T10.
+#[tokio::test]
+async fn lint_provider_stages_the_toolchain_for_each_trigger() -> anyhow::Result<()> {
+    require_go!();
+    let ws = common::make_workspace_tree_govet(common::fixture("with_dep")?)?;
+    let mut configs: Vec<String> = [
+        "depguard",
+        "gocritic",
+        "gomoddirectives",
+        "gomodguard",
+        "gomodguard_v2",
+        "revive",
+    ]
+    .iter()
+    .map(|l| only_linters(l, true))
+    .collect();
+    configs.push("version: \"2\"\nlinters:\n  default: fast\n".to_string());
+    for config in configs {
+        ws.write_file(".golangci.yml", &config);
+        if let Err(err) = ws.run("//cmd:_lint-analyze@v=host").await {
+            panic!("{config}: {err:#}");
+        }
+    }
+    Ok(())
+}
+
+/// D16, D18, A14 end to end. A config-named file outside the workspace is
+/// refused by the provider, before anything runs; a goheader year token and a
+/// rule bundle import by heph-govet, failing the analysis with the reason.
+#[tokio::test]
+async fn lint_refusals_end_to_end() -> anyhow::Result<()> {
+    require_go!();
+    let ws = staged_files_workspace()?;
+    let target = "//cmd:_lint-analyze@v=host";
+    let refusal = |config: String| {
+        let ws = &ws;
+        async move {
+            ws.write_file(".golangci.yml", &config);
+            match ws.run(target).await {
+                Ok(_) => panic!("{config}: the analysis must be refused"),
+                Err(err) => format!("{err:#}"),
+            }
+        }
+    };
+    let gocritic = |rules: &str| {
+        format!(
+            "version: \"2\"\nlinters:\n  default: none\n  enable: [gocritic]\n  settings:\n\
+             \x20   gocritic:\n      enabled-checks: [ruleguard]\n      settings:\n\
+             \x20       ruleguard:\n          rules: '{rules}'\n"
+        )
+    };
+
+    // D18: by `..`, and by an absolute path.
+    let msg = refusal(gocritic("../outside/*.go")).await;
+    assert!(msg.contains("is outside the workspace"), "{msg}");
+    let msg = refusal(gocritic("/etc/*.go")).await;
+    assert!(msg.contains("is an absolute path"), "{msg}");
+
+    // D16: a year go-header fills in from the clock.
+    let msg = refusal(
+        "version: \"2\"\nlinters:\n  default: none\n  enable: [goheader]\n  settings:\n\
+         \x20   goheader:\n      template: 'Copyright {{ YEAR }} Acme'\n"
+            .to_string(),
+    )
+    .await;
+    assert!(
+        msg.contains("uses `{{ YEAR }}` without defining it"),
+        "{msg}"
+    );
+
+    // A14: a rule bundle, which ruleguard would load from the module cache.
+    let bundle = RULE_FILE.replace(
+        "import \"github.com/quasilyte/go-ruleguard/dsl\"",
+        "import (\n\t\"github.com/quasilyte/go-ruleguard/dsl\"\n\tbundle \"github.com/quasilyte/ruleguard-rules-test\"\n)",
+    ) + "\nfunc init() { dsl.ImportRules(\"\", bundle.Bundle) }\n";
+    ws.write_file("rules/rules.go", &bundle);
+    let msg = refusal(gocritic("rules/*.go")).await;
+    assert!(
+        msg.contains("rule bundles are not supported") && msg.contains("ruleguard-rules-test"),
+        "{msg}"
     );
     Ok(())
 }

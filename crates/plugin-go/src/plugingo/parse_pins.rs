@@ -212,6 +212,7 @@ async fn lint() {
         &[
             ("import_path", s("example.com/app/lib")),
             ("module_path", s("example.com/app")),
+            ("module_dir", s("app")),
             ("variant", s("test")),
             ("cgo_enabled", Value::Bool(true)),
             ("goos", s("linux")),
@@ -233,15 +234,14 @@ async fn lint() {
         ],
     );
     let driver = GoLintDriver::new().with_default_runner(Some(RUNNER.to_string()));
-    // `hash` and `raw_def` moved with `GO_LINT_FORMAT_VERSION` 2, when the cfg
-    // `GoVersion` became the module's language (`lang`), then 3 (report v2).
+    // Moved with `GO_LINT_FORMAT_VERSION` 5 (`module_dir`, -heph-module-dir).
     assert_eq!(
         pin(&driver, spec).await,
         golden(
-            "187ed45e8dbf3d14",
+            "2788e645b4eefd22",
             16675999465236129799,
             1760905735178133697,
-            15502539197344700114
+            12540567007242450015
         )
     );
 }

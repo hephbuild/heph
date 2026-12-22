@@ -178,7 +178,9 @@ func TestSilentFallbackWarningIsFatal(t *testing.T) {
 	}
 	lc.cfg.Linters.Default = config.GroupNone
 	lc.cfg.Linters.Enable = []string{"gomodguard"}
-	_, err = newPlan(lc, &unitchecker.Config{ImportPath: "example.com/p", GoVersion: unitGoVersion}, hephOptions{variant: "plain"})
+	// Staged as far as D15's guard can tell, so setup is what fails.
+	opts := hephOptions{variant: "plain", goroot: t.TempDir(), gomod: "go.mod"}
+	_, err = newPlan(lc, &unitchecker.Config{ImportPath: "example.com/p", GoVersion: unitGoVersion}, opts)
 	if err == nil || !strings.Contains(err.Error(), "gomodguard") {
 		t.Fatalf("gomodguard with no go.mod must fail setup naming it, got %v", err)
 	}

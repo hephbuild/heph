@@ -18,6 +18,7 @@ mod gen_testmain;
 pub mod gocache;
 mod govet;
 mod host_toolchain;
+mod lint_staging;
 mod listed;
 mod module_fetch;
 #[cfg(test)]
