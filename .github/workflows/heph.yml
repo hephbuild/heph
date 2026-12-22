@@ -1582,20 +1582,25 @@ jobs:
   # Each shard runs whole test binaries, chosen by test time: nextest's
   # partitions weigh every test the same, and one test here takes 15 minutes
   # while most take one or two. `slice:k/3` dealt the tests round-robin, so the
-  # shards ran 76, 79 and 102 CPU-minutes (run 50488472820), and the last ran
-  # 26 of its 30 minutes. By binary, from the same run: lint 86, build plus
-  # toolchain 84, the rest 88. The last shard runs every binary the others do
-  # not name, so a new binary always runs somewhere, and `go_e2e_count` checks
-  # the shards between them ran the whole archive. Retune from the shards' test
-  # times (each `PASS [ Ns]` line) when one nears the timeout. The matrix list,
-  # the filters and the `/N` must agree, which `tests/root/ci_gate.rs` checks.
+  # shards ran 76, 79 and 102 CPU-minutes (run 50488472820). By binary, from
+  # runs 50918348293 and 50918349389: lint 75, build plus toolchain plus race
+  # 80, the rest 79. The last shard runs every binary the others do not name,
+  # so a new binary always runs somewhere (and lengthens that shard), and
+  # `go_e2e_count` checks the shards between them ran the whole archive. Retune
+  # from the shards' test times (each `PASS [ Ns]` line) when one nears the
+  # timeout. The matrix list, the filters and the `/N` must agree, which
+  # `tests/root/ci_gate.rs` checks. The master ruleset requires each shard's
+  # check by name, so another shard needs the ruleset changed with it.
   #
   # Each shard enters the same devenv as the build job: the archived test
   # binaries' ELF interpreter is a nix store path, and the tests need its Go.
   go_e2e:
     name: Go E2E ${{ matrix.shard }}/3
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # About 22 minutes on a usual runner. One runner took 1.7 times another's
+    # time for the same tests, so 30 cut shards that were passing. A hung test
+    # is killed by nextest's own timeout, long before this.
+    timeout-minutes: 45
     needs: [gen, go_e2e_build]
     strategy:
       fail-fast: false
@@ -1605,9 +1610,9 @@ jobs:
           - shard: 1
             filter: "binary_id(plugingo-e2e::lint)"
           - shard: 2
-            filter: "binary_id(plugingo-e2e::build) | binary_id(plugingo-e2e::toolchain)"
+            filter: "binary_id(plugingo-e2e::build) | binary_id(plugingo-e2e::toolchain) | binary_id(plugingo-e2e::race)"
           - shard: 3
-            filter: "not (binary_id(plugingo-e2e::lint) | binary_id(plugingo-e2e::build) | binary_id(plugingo-e2e::toolchain))"
+            filter: "not (binary_id(plugingo-e2e::lint) | binary_id(plugingo-e2e::build) | binary_id(plugingo-e2e::toolchain) | binary_id(plugingo-e2e::race))"
     steps:
       - name: Download repo
         uses: actions/download-artifact@v8
