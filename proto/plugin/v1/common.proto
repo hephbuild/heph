@@ -60,6 +60,12 @@ message HostCapabilities {
   // RunOptions and relays signals to its run. A plugin on a host without it
   // must refuse to declare an entrypoint rather than have it built and cached.
   bool entrypoints = 1;
+  // The host answers a states_at request (since 0.26.2): a states_under call
+  // whose prefix is "\0states_at\0" followed by a package path, for the states
+  // that package itself declares, not its subtree's. A plugin on a host without
+  // it must not send one (such a host answers it with an empty success): it
+  // calls states_under with the package path and keeps that package's states.
+  bool states_at = 2;
 }
 
 // The host's log filter, handed to a plugin (`heph_plugin_set_log_filter`) so it

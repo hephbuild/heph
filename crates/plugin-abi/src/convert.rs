@@ -598,16 +598,27 @@ pub struct HostCapabilities {
     /// The host honours `TargetDef.entrypoint` (since 0.17.1): it never caches
     /// such a def, sends its run `RunOptions` and relays signals to it.
     pub entrypoints: bool,
+    /// The host answers a [`states_at` request](crate::states_prefix) (since
+    /// 0.26.2). Without it the request would come back as an empty success.
+    pub states_at: bool,
 }
 
 impl HostCapabilities {
     /// Everything this build of the host supports.
     pub fn current() -> Self {
-        Self { entrypoints: true }
+        Self {
+            entrypoints: true,
+            states_at: true,
+        }
     }
 
     pub fn with_entrypoints(mut self, on: bool) -> Self {
         self.entrypoints = on;
+        self
+    }
+
+    pub fn with_states_at(mut self, on: bool) -> Self {
+        self.states_at = on;
         self
     }
 }
@@ -620,6 +631,7 @@ pub fn create_config_to_pb(c: &CreateConfig) -> pb::CreateConfig {
         name: Some(c.name.clone()),
         host_capabilities: pb::HostCapabilities {
             entrypoints: Some(c.host_capabilities.entrypoints),
+            states_at: Some(c.host_capabilities.states_at),
             ..Default::default()
         }
         .into(),
@@ -643,6 +655,7 @@ pub fn create_config_from_bytes(bytes: &[u8]) -> anyhow::Result<CreateConfig> {
             .into_option()
             .map(|h| HostCapabilities {
                 entrypoints: h.entrypoints.unwrap_or_default(),
+                states_at: h.states_at.unwrap_or_default(),
             })
             .unwrap_or_default(),
     })
@@ -3915,6 +3928,38 @@ mod tests {
                 .expect("decode")
                 .host_capabilities
                 .entrypoints
+        );
+    }
+
+    /// Each capability bit crosses as itself, and one the host never sent (a
+    /// 0.17.1–0.26.1 host sends `entrypoints` alone) decodes to "no".
+    #[test]
+    fn create_config_carries_the_states_at_bit_on_its_own() {
+        let cfg = CreateConfig::new("/ws", "/ws/.heph", "go", BTreeMap::new());
+        assert!(cfg.host_capabilities.states_at, "this host has the bit");
+        let none = HostCapabilities::default();
+        for caps in [
+            none,
+            none.with_entrypoints(true),
+            none.with_states_at(true),
+            HostCapabilities::current(),
+        ] {
+            let sent = create_config_to_pb(&cfg.clone().with_host_capabilities(caps));
+            let got = create_config_from_bytes(&sent.encode_to_vec()).expect("decode");
+            assert_eq!(got.host_capabilities, caps);
+        }
+
+        let mut older = create_config_to_pb(&cfg);
+        older.host_capabilities = pb::HostCapabilities {
+            entrypoints: Some(true),
+            ..Default::default()
+        }
+        .into();
+        assert_eq!(
+            create_config_from_bytes(&older.encode_to_vec())
+                .expect("decode")
+                .host_capabilities,
+            none.with_entrypoints(true)
         );
     }
 

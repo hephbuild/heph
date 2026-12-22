@@ -32,6 +32,24 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// the new `x.y.0`. The 0.14.0 and 0.15.0 entries below predate it — they were
 /// additive minors, and there was no version check to read them.
 ///
+/// 0.26.2 (additive, a patch): `ProviderExecutor::states_at`, the states one
+/// package declares, crosses the seam. `StableExecutor` is unchanged: a
+/// `states_under` call whose prefix is `"\0states_at\0"` followed by the
+/// package path asks for that package only, not its subtree, and registers no
+/// dep edge, like `states_under` ([`states_prefix`]). The host announces that
+/// it answers one with `HostCapabilities.states_at` (2; absent reads as no),
+/// and a guest sends one only then: an older host would take it for a package
+/// path and answer an empty success. Any other prefix starting with a NUL is
+/// an error on the host, and a guest never forwards one as a package path. An
+/// old plugin on a new host, and a new plugin on an old one, keep the
+/// `states_under` walk of the whole subtree: the right answer, still slow and
+/// still failing on an unrelated broken file below the package. Both new: a
+/// `states_at` call evaluates one package. `MIN_PLUGIN_ABI` stays, no plugin
+/// must be rebuilt; to get the fast path one must be rebuilt and call
+/// `states_at`, and an executor of its own that wraps the guest's must forward
+/// it, or it silently gets the subtree walk. The encoding is wire-only and
+/// frozen: stabby's check cannot see it.
+///
 /// 0.26.1 (additive, a patch): a runner ref keeps its `|group`. The
 /// exec-runner seam's `PrepareRequest.addr` is the runner ref as the target
 /// declared it, which may now carry `|group`; the host decodes it as a
@@ -531,7 +549,7 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// 0.3.0: `PluginComponents` gained a `hooks` field (a layout change to the
 /// create-entry struct) for the Hook plugin kind — a hard break, so every plugin
 /// must be rebuilt against this ABI.
-pub const ABI_SEMVER: &str = "0.26.1";
+pub const ABI_SEMVER: &str = "0.26.2";
 
 /// The start of the ABI lane this host loads: a plugin is accepted iff its
 /// version matches the caret requirement `^MIN_PLUGIN_ABI` — pre-1.0, one
@@ -548,7 +566,7 @@ pub const MIN_PLUGIN_ABI: &str = "0.26.0";
 
 /// [`ABI_SEMVER`], NUL-terminated: what a plugin's `heph_plugin_abi_semver`
 /// entry returns a pointer to. Bumped with it; a test holds the two equal.
-pub const ABI_SEMVER_C: &std::ffi::CStr = c"0.26.1";
+pub const ABI_SEMVER_C: &std::ffi::CStr = c"0.26.2";
 
 /// The prefix of every `ManagedRunRequest.cancel_key`. A plugin sees cancels
 /// for request ids and for run keys through the one `cancel` entry; one with
@@ -599,6 +617,7 @@ pub fn error_body(message: String) -> pb::frame::Body {
 
 #[cfg(feature = "convert")]
 pub mod convert;
+pub mod states_prefix;
 
 #[cfg(test)]
 mod tests {

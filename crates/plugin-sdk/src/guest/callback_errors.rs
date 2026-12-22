@@ -20,10 +20,11 @@ use hplugin::provider::{
     ProviderExecutor, State,
 };
 use hplugin_stabby::load_stable::StableRemoteProvider;
+use plugin_abi::convert::HostCapabilities;
 use std::sync::Arc;
 
 /// Every executor callback the guest wraps.
-const CALLBACKS: [&str; 4] = ["note_dep", "result", "query", "states_under"];
+const CALLBACKS: [&str; 5] = ["note_dep", "result", "query", "states_under", "states_at"];
 
 fn dep() -> Addr {
     Addr::new(PkgBuf::from("dep"), "x".to_string(), Default::default())
@@ -49,6 +50,9 @@ impl ProviderExecutor for FailingExec {
     fn states_under<'a>(&'a self, _prefix: &'a PkgBuf) -> BoxFuture<'a, Result<Vec<State>>> {
         Box::pin(async move { Err((self.0)()) })
     }
+    fn states_at<'a>(&'a self, _pkg: &'a PkgBuf) -> BoxFuture<'a, Result<Vec<State>>> {
+        Box::pin(async move { Err((self.0)()) })
+    }
 }
 
 /// A provider whose `list` of package `<callback>` calls that callback and
@@ -71,6 +75,7 @@ impl Provider for CallsBack {
                 "note_dep" => exec.note_dep(&dep()).await.err(),
                 "result" => exec.result(&dep()).await.err(),
                 "query" => exec.query(&Matcher::Label("x".into()), &[]).await.err(),
+                "states_at" => exec.states_at(&PkgBuf::from("dep")).await.err(),
                 _ => exec.states_under(&PkgBuf::from("dep")).await.err(),
             };
             let e = failed.unwrap_or_else(|| anyhow::anyhow!("the callback did not fail"));
@@ -101,8 +106,15 @@ impl Provider for CallsBack {
 }
 
 /// The host's error for listing package `callback` of the plugin `cb` over a
-/// host executor that fails with `host`.
+/// host executor that fails with `host`, on a host announcing every capability:
+/// without `states_at`'s, that callback is a `states_under` one.
 fn list_error(callback: &str, host: fn() -> anyhow::Error) -> anyhow::Error {
+    crate::capabilities::on_a_host_with(HostCapabilities::current(), || {
+        list_error_of_host(callback, host)
+    })
+}
+
+fn list_error_of_host(callback: &str, host: fn() -> anyhow::Error) -> anyhow::Error {
     let provider = StableRemoteProvider::new(
         crate::serve::make_dyn_plugin_provider("cb", Arc::new(CallsBack)),
         "cb",
@@ -286,8 +298,8 @@ fn callback_cycle_keeps_the_hosts_chain() {
 /// A host ring is held to a wire path's bounds on the guest too
 /// (`cycle_path_from_pb`'s): one with a control character in an address, or
 /// over the address cap, is not kept. `note_dep` and `result` then name the
-/// address they asked about; `query` and `states_under` asked about none, so
-/// their cycle names no path. Either way the host's context stays and the
+/// address they asked about; the others asked about none, so their cycle names
+/// no path. Either way the host's context stays and the
 /// cycle is said once.
 #[test]
 fn callback_cycle_ring_out_of_bounds_is_not_kept() {

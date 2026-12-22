@@ -913,6 +913,56 @@ fn shipped_go_cdylib_list_calls_back_states_under_across_the_seam() {
     );
 }
 
+/// `states_at` across a REAL cdylib: a std target is built with the variant its
+/// `vp` package declares, read from that package's BUILD file alone, so a
+/// broken one below it does not fail it. The plugin asks for one package only
+/// when the host's create config announced it can, a bit no in-process test
+/// sends through a real create: without it the plugin asks for the subtree, and
+/// this fails with the broken file's error.
+#[test]
+fn shipped_go_cdylib_reads_a_pinned_variant_beside_a_broken_build_file() {
+    let dist = Dist::locate();
+    let ws = Workspace::new().expect("workspace");
+    let entry = dist.plugin_entry(ws.root(), "go").expect("go manifest");
+    ws.config(&format!(
+        "{BASE_CONFIG}{entry}    options:\n      gotool: \"host\"\n"
+    ))
+    .expect("write config");
+    ws.write("big/go.mod", "module example.com/big\n\ngo 1.21\n")
+        .expect("write go.mod");
+    ws.write(
+        "big/BUILD",
+        "provider_state(\n    provider = \"go\",\n    variants = {\"cross\": {\"goos\": \"linux\", \"goarch\": \"amd64\"}},\n)\n",
+    )
+    .expect("write BUILD");
+    ws.write("big/unrelated/BUILD", "fail(\"unrelated package\")\n")
+        .expect("write broken BUILD");
+
+    let spec = |addr: &str| ws.run(&dist, &["inspect", "spec", addr]).expect("run");
+
+    // The control: that BUILD file does fail whatever evaluates it.
+    let out = spec("//big/unrelated:x");
+    assert!(!out.status.success(), "{}", describe(&out));
+    assert!(
+        describe(&out).contains("unrelated package"),
+        "{}",
+        describe(&out)
+    );
+
+    let out = spec("//@heph/go/std/errors:build_lib@v=cross,vp=big");
+    assert!(out.status.success(), "{}", describe(&out));
+
+    // The variant did come from `big`: a name it does not declare is the error
+    // that says so.
+    let out = spec("//@heph/go/std/errors:build_lib@v=nope,vp=big");
+    assert!(!out.status.success(), "{}", describe(&out));
+    assert!(
+        describe(&out).contains("`nope` is not declared at package `big`"),
+        "{}",
+        describe(&out)
+    );
+}
+
 /// Listed facts cross the REAL cdylib seam: the go plugin's `list` carries
 /// each entry's driver, and the host decides `driver(...)` from it without a
 /// single `get`. `get` of any go target runs `_golist`, which needs `go`; the

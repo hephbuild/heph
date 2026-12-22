@@ -6037,6 +6037,12 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         ) -> BoxFuture<'a, anyhow::Result<Vec<State>>> {
             self.inner.states_under(prefix)
         }
+        fn states_at<'a>(
+            &'a self,
+            pkg: &'a hmodel::htpkg::PkgBuf,
+        ) -> BoxFuture<'a, anyhow::Result<Vec<State>>> {
+            self.inner.states_at(pkg)
+        }
         fn query<'a>(
             &'a self,
             m: &'a hmodel::htmatcher::Matcher,

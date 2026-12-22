@@ -394,11 +394,45 @@ pub trait ProviderExecutor: Send + Sync {
     ) -> BoxFuture<'a, anyhow::Result<Vec<State>>> {
         Box::pin(async move { Ok(Vec::new()) })
     }
+
+    /// Fetch the provider states `pkg` itself declares (all providers, in
+    /// registration order): neither its ancestry nor its subtree.
+    ///
+    /// A path that is not a normalized package path (a leading `/`, a `..`, an
+    /// empty segment), or that `fs.skip` excludes, declares none. Any other is
+    /// probed as a `get` in it would probe it, whether or not a package walk
+    /// lists it: one behind a symlinked directory, or one only a provider's own
+    /// `skip` option excludes, still answers. One that does not exist declares
+    /// none.
+    ///
+    /// The one to call when the declaring package is known: nothing below
+    /// `pkg` is evaluated, so the call costs one package whatever the size of
+    /// the subtree, and a broken package below `pkg` does not fail it. Like
+    /// [`states_under`](Self::states_under), it registers no `DepDag` edge.
+    ///
+    /// Default filters [`states_under`](Self::states_under), at the price of
+    /// the subtree. It answers for the packages a walk lists, and may also
+    /// answer for one `fs.skip` excludes: the two can differ on whether a
+    /// package declares anything, never on what it declares. An executor that
+    /// wraps another one must forward this method, or it silently pays that
+    /// price.
+    fn states_at<'a>(&'a self, pkg: &'a PkgBuf) -> BoxFuture<'a, anyhow::Result<Vec<State>>> {
+        Box::pin(async move { Ok(states_declared_at(self.states_under(pkg).await?, pkg)) })
+    }
+}
+
+/// The ones of `states` that `pkg` itself declares, in the same order: what
+/// makes a [`states_under`](ProviderExecutor::states_under) answer a
+/// [`states_at`](ProviderExecutor::states_at) one.
+pub fn states_declared_at(mut states: Vec<State>, pkg: &PkgBuf) -> Vec<State> {
+    states.retain(|s| s.package == *pkg);
+    states
 }
 
 /// A [`ProviderExecutor`] that resolves nothing — for call sites that build a
 /// [`ListRequest`] outside the engine (LSP, tests) where no real callback surface
-/// exists. `result`/`query` error if reached; `note_dep`/`states_under` are no-ops.
+/// exists. `result`/`query` error if reached; `note_dep`/`states_under`/`states_at`
+/// are no-ops.
 #[derive(Debug, Default)]
 pub struct NoopExecutor;
 

@@ -12,6 +12,7 @@ use crate::engine::result_lock::ResultLock;
 use crate::engine::{driver, provider};
 use anyhow::Context;
 use hlock::hlock::{FLock, FWriteGuard, Lock};
+use hmodel::htpkg::{PkgBuf, join_rel_checked_pkg};
 use hplugin::function::{FunctionRegistry, FunctionSlot, PluginFnDef};
 use hsandboxfuse as sandboxfuse;
 use std::collections::HashMap;
@@ -87,6 +88,30 @@ pub(crate) fn is_skip_glob(entry: &str) -> bool {
 /// as the bare form.
 pub(crate) fn normalize_skip(entry: &str) -> &str {
     entry.strip_prefix("./").unwrap_or(entry)
+}
+
+/// What [`Engine::skip_dirs`] answers, readable before the engine exists.
+fn skip_dirs(cfg: &Config, home: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![home.to_path_buf()];
+    dirs.extend(
+        cfg.fs_skip
+            .iter()
+            .filter(|e| !is_skip_glob(e))
+            .map(|rel| cfg.root.join(normalize_skip(rel))),
+    );
+    dirs
+}
+
+/// What [`Engine::skip_globs`] answers, readable before the engine exists.
+fn skip_globs(cfg: &Config) -> Vec<String> {
+    std::iter::once(hwalk::GIT_SKIP_GLOB.to_string())
+        .chain(
+            cfg.fs_skip
+                .iter()
+                .filter(|e| is_skip_glob(e))
+                .map(|e| normalize_skip(e).to_string()),
+        )
+        .collect()
 }
 
 /// One driver a plugin ships: a plain [`SDKDriver`], or a [`SDKManagedDriver`]
@@ -309,6 +334,9 @@ pub struct Engine {
     pub(crate) codegen_index: Arc<hwalk::codegen_index::CodegenIndex>,
     /// Set once the opening step has run: [`Engine::open_codegen_index`].
     pub(crate) codegen_index_opened: tokio::sync::OnceCell<()>,
+    /// The engine-wide skip set ([`Engine::skip_dirs`], [`Engine::skip_globs`]),
+    /// shared with the `fs` plugin. Its matchers compile on first use.
+    ignore: Arc<hwalk::Ignore>,
     /// The one way this engine's commands read the provenance xattr an older
     /// heph stamped: [`Engine::xattr_probe`].
     pub(crate) xattr_probe: Arc<dyn hwalk::codegen_index::import::XattrProbe>,
@@ -1144,6 +1172,15 @@ impl Engine {
             "Engine::new must run inside a tokio runtime (request memoizers spawn on it)",
         )?;
 
+        // One `Ignore`, shared by the engine and the `fs` plugin. A bad
+        // `fs.skip` glob surfaces as an error here, worded as the `fs`
+        // plugin's: that is the config section to fix. The matchers compile on
+        // first use, so a run that never needs them never compiles them.
+        let ignore = Arc::new(
+            hwalk::Ignore::new(&skip_dirs(&cfg, &home), &skip_globs(&cfg))
+                .context("constructing plugin \"fs\"")?,
+        );
+
         let mut engine = Engine {
             cfg: cfg.clone(),
             home: home.clone(),
@@ -1161,6 +1198,7 @@ impl Engine {
             walker,
             codegen_index,
             codegen_index_opened: tokio::sync::OnceCell::new(),
+            ignore,
             xattr_probe: Arc::new(hwalk::codegen_index::import::RealXattr),
             codegen_locks,
             codegen_no_section_hint_printed: std::sync::atomic::AtomicBool::new(false),
@@ -1281,22 +1319,16 @@ impl Engine {
         })?;
 
         // The `fs` provider, driver and `heph.fs.*` functions are always-on
-        // built-ins. Each builds its `Ignore` from the same `PluginInit` (home +
-        // `fs.skip` dirs/globs) the engine hands every plugin, so every fs glob
-        // walk prunes the same paths. A bad `fs.skip` glob surfaces as an error
-        // here.
-        //
-        // One `Ignore`, shared: the driver and the functions were each handed a
-        // separately built copy of the same set. Its matchers compile on first
-        // use, so a run that never walks through `fs` never compiles them.
+        // built-ins. All walk with the engine's own `Ignore` (home + `fs.skip`
+        // dirs/globs), so every fs glob walk prunes the same paths.
         //
         // Both read generated files through the engine's codegen index and
         // report what it excluded to the request that read them.
         let codegen_report: Arc<dyn hbuiltins::pluginfs::CodegenReport> = Arc::new(
             crate::engine::request_state::EngineCodegenReport::new(Arc::clone(&engine.requests)),
         );
+        let ignore = Arc::clone(&engine.ignore);
         engine.register_plugin("fs", |init| {
-            let ignore = Arc::new(hwalk::Ignore::new(&init.skip_dirs, &init.skip_globs)?);
             let codegen = hbuiltins::pluginfs::FsCodegen::new(
                 Arc::clone(&init.codegen_index),
                 codegen_report,
@@ -1309,7 +1341,7 @@ impl Engine {
                     &codegen,
                 ))
                 .with_driver(Box::new(
-                    hbuiltins::pluginfs::Driver::new(Arc::clone(&ignore), init.walker.clone())
+                    hbuiltins::pluginfs::Driver::new(ignore, init.walker.clone())
                         .with_codegen(codegen),
                 )))
         })?;
@@ -1946,15 +1978,7 @@ impl Engine {
     }
 
     pub fn skip_dirs(&self) -> Vec<PathBuf> {
-        let mut dirs = vec![self.home.to_path_buf()];
-        dirs.extend(
-            self.cfg
-                .fs_skip
-                .iter()
-                .filter(|e| !is_skip_glob(e))
-                .map(|rel| self.cfg.root.join(normalize_skip(rel))),
-        );
-        dirs
+        skip_dirs(&self.cfg, &self.home)
     }
 
     /// Exclude globs every tree-walking plugin honors: the always-on `.git`
@@ -1962,15 +1986,24 @@ impl Engine {
     /// plus the glob `fs.skip` entries (e.g. `**/node_modules/**`). All are
     /// root-relative.
     pub fn skip_globs(&self) -> Vec<String> {
-        std::iter::once(hwalk::GIT_SKIP_GLOB.to_string())
-            .chain(
-                self.cfg
-                    .fs_skip
-                    .iter()
-                    .filter(|e| is_skip_glob(e))
-                    .map(|e| normalize_skip(e).to_string()),
-            )
-            .collect()
+        skip_globs(&self.cfg)
+    }
+
+    /// Whether a caller that goes to one package without a walk may probe
+    /// `pkg`: a normalized package path (no leading `/`, no `.` or `..`, no
+    /// empty segment) that `fs.skip` and the engine's own exclusions
+    /// ([`ignore`](Self::ignore)) leave in. It does not say a walk would list
+    /// `pkg`: a symlinked directory and a package only a provider's own `skip`
+    /// option excludes both pass, as they do for a `get`. Nor that `pkg`
+    /// exists: probing one that does not answers no states.
+    pub(crate) fn may_probe_package(&self, pkg: &PkgBuf) -> anyhow::Result<bool> {
+        let path = pkg.as_str();
+        if !join_rel_checked_pkg("", path).is_ok_and(|p| p == path) {
+            return Ok(false);
+        }
+        Ok(!self
+            .ignore
+            .try_prunes_package(&self.cfg.root, Path::new(path))?)
     }
 
     /// Instantiate one built-in plugin by name (a `plugins: - { builtin: <name> }`
@@ -2097,6 +2130,25 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(engine.home.join(".gitignore")).expect("read"),
             "custom\n"
+        );
+    }
+
+    /// A `fs.skip` glob that does not parse fails the engine's construction,
+    /// naming the section and the pattern.
+    #[test]
+    fn a_malformed_fs_skip_glob_fails_construction() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _rt = crate::engine::test_rt_enter();
+        let err = Engine::new(Config {
+            fs_skip: vec!["a/**b".to_string()],
+            ..Config::for_tests(dir.path())
+        })
+        .err()
+        .expect("must be rejected");
+        let text = format!("{err:#}");
+        assert!(
+            text.starts_with("constructing plugin \"fs\": invalid ignore pattern 'a/**b'"),
+            "{text}"
         );
     }
 

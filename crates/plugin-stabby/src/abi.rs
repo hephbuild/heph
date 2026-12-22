@@ -167,7 +167,9 @@ pub trait StableExecutor {
         extra_skip: SVec<SString>,
     ) -> DynFuture<'a, QueryOutcome>;
     /// Fetch provider states for every package at or under `prefix` — the
-    /// downward subtree (config lookup; no dep edge). `prefix` is a package path.
+    /// downward subtree (config lookup; no dep edge). `prefix` is a package path,
+    /// or, if it starts with a NUL, a request encoded by
+    /// `plugin_abi::states_prefix` (since 0.26.2).
     extern "C" fn states_under<'a>(&'a self, prefix: SString) -> DynFuture<'a, StatesOutcome>;
 }
 

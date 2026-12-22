@@ -119,6 +119,12 @@ anything `get_stabbied` would reject:
   translation of its own filter into one: it must never send a narrower filter
   than it applies (`hostlog::plain_directives`, and the test beside it that
   checks it against `EnvFilter`).
+- Change the `states_at` request (`plugin_abi::states_prefix`): the marker
+  bytes `\0states_at\0`, what follows them, what the host answers, or the rule
+  that a `states_under` prefix starting with a NUL is never a package path. It
+  is a string in, so like the two shapes above nothing rejects a mismatch — the
+  other side would report a package that declares nothing. Another marker is
+  additive, under a `HostCapabilities` bit of its own.
 - Change the `stabby` dependency to a release that changes stabby's own ABI, in
   any crate that links the boundary (`plugin-stabby`, `plugin-sdk`,
   `plugin-go-cdylib`). stabby's major version is its ABI (72.x is `abi=2.0.0`),
@@ -241,6 +247,37 @@ skipped in silence.
 
 ## History of breaks
 
+- **0.26.2** (additive patch) — `ProviderExecutor::states_at`, the states one
+  package declares, crosses the seam. A plugin that knows the declaring package
+  had only `states_under` to ask with, which evaluates every BUILD file below it
+  and fails on a broken one.
+  - **The request.** `StableExecutor` is unchanged. A `states_under` call whose
+    `prefix` is the 11 bytes `\0states_at\0` (`00 73 74 61 74 65 73 5f 61 74 00`)
+    followed by the package path, in UTF-8 and with no NUL in it (nothing for the
+    root package), asks for the states of that package only: neither its subtree
+    nor its ancestry. Like `states_under`, it registers no dep edge.
+    `plugin_abi::states_prefix` is the one encoder and decoder.
+  - **The capability.** The host announces that it answers one:
+    `HostCapabilities.states_at` (2; absent reads as no). A plugin sends the
+    request only then, since an older host takes it for a package path and
+    answers an empty success.
+  - **The reserved space.** Every prefix starting with a NUL is reserved: the
+    host answers one it does not know with an error, never an empty success. A
+    plugin's own `states_under` never forwards one, and `states_at` never
+    encodes a package holding a NUL: both answer no states. A package's text can
+    be a user's (a Go `vp=` argument), which must not pick the request.
+  - **Pairings.** Old plugin, new host: the plugin sends `states_under` with the
+    package, as before. New plugin, old host: no capability, so the plugin calls
+    `states_under` and keeps that package's states. Both give the right answer
+    but still evaluate the whole subtree, and still fail on an unrelated broken
+    file in it. Both new: a `states_at` call evaluates that one package.
+  - `MIN_PLUGIN_ABI` stays 0.26.0 and no plugin must be rebuilt. To get the fast
+    path a plugin must be rebuilt **and** call `states_at`: a `states_under` call
+    still walks the subtree. A plugin's own `ProviderExecutor` that wraps the
+    guest's must forward `states_at`, or it silently gets the trait's default,
+    the subtree walk.
+  - The encoding is **frozen** and wire-only: stabby's structural check cannot
+    see it (it is listed with the other such shapes above).
 - **0.26.1** (additive patch) — a runner ref keeps its `|group`. The
   exec-runner seam's `PrepareRequest.addr` is the runner ref as the target
   declared it and may now carry `|group`; the host decodes it as a target
