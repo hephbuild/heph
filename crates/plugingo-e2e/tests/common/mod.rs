@@ -24,6 +24,8 @@ use hcore::fsutil::TempDir;
 
 pub use htestkit::{artifact_bytes, artifact_paths, artifact_string};
 
+pub mod shared_std;
+
 macro_rules! require_go {
     () => {
         if !crate::common::go_available() {
@@ -98,6 +100,46 @@ pub fn testdata(name: &str) -> PathBuf {
 
 pub fn fixture(name: &str) -> anyhow::Result<TempDir> {
     copy_dir_to_tempdir(&testdata(name))
+}
+
+/// Builds `addr` in one request; every target's cache outcome in that request,
+/// by address.
+pub async fn cache_outcomes(
+    ws: &Workspace,
+    addr: &str,
+) -> anyhow::Result<Vec<(String, hcore::events::CacheOutcomeKind)>> {
+    use heph::engine::event::BuildEventKind;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let rs = ws.engine.new_state_with_events(false, Some(tx));
+    let parsed = heph::htaddr::parse_addr(addr)?;
+    let result = std::sync::Arc::clone(&ws.engine)
+        .result_addr(
+            std::sync::Arc::clone(&rs),
+            &parsed,
+            heph::engine::OutputMatcher::All,
+            &heph::engine::ResultOptions::default(),
+        )
+        .await;
+    drop(result?);
+    let bg = rs.bg_pending();
+    drop(rs);
+    // Sandbox cleanup: ~10ms alone, but up to 40s when `cargo test` runs a
+    // file's rows as threads of one process, each removing cold sandboxes.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while bg.load(std::sync::atomic::Ordering::Acquire) > 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "background work never drained"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let mut out = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        if let BuildEventKind::CacheOutcome { addr, outcome, .. } = ev.kind {
+            out.push((addr, outcome));
+        }
+    }
+    Ok(out)
 }
 
 /// Absolute path to the host C compiler, or `None` if there isn't one.
@@ -332,16 +374,30 @@ pub fn make_workspace_host(dir: TempDir) -> anyhow::Result<Workspace> {
 /// tool do together uses this: against the release it tests the driver against
 /// a binary that no longer matches it.
 ///
-/// It declares the `host` variant only (see [`Variants::Host`]).
+/// It declares the `host` variant only (see [`Variants::Host`]), and its std
+/// comes from the cache lint tests share (see [`shared_std`]). A test that
+/// needs no std, or needs its own, uses [`make_workspace_tree_govet_cold`].
 pub fn make_workspace_tree_govet(dir: TempDir) -> anyhow::Result<Workspace> {
+    let tools = Tools {
+        shared_std: true,
+        ..Tools::TREE_GOVET
+    };
+    make_workspace_ordered_runner(dir, false, true, &[], HOST_GO, None, tools)
+}
+
+/// [`make_workspace_tree_govet`] sharing nothing: for a test about computing
+/// std's facts afresh, and for one that never needs std, which would otherwise
+/// wait for the shared cache to be seeded.
+pub fn make_workspace_tree_govet_cold(dir: TempDir) -> anyhow::Result<Workspace> {
     make_workspace_ordered_runner(dir, false, true, &[], HOST_GO, None, Tools::TREE_GOVET)
 }
 
 /// [`make_workspace_tree_govet`] declaring every variant, for the one gate test
-/// that lints a cross-compiled and a pie build: each compiles its own std.
+/// that lints a cross-compiled and a pie build: only `host`'s std is shared.
 pub fn make_workspace_tree_govet_all_variants(dir: TempDir) -> anyhow::Result<Workspace> {
     let tools = Tools {
         variants: Variants::All,
+        shared_std: true,
         ..Tools::TREE_GOVET
     };
     make_workspace_ordered_runner(dir, false, true, &[], HOST_GO, None, tools)
@@ -433,6 +489,24 @@ fn prebuilt_tree_govet(path: PathBuf) -> anyhow::Result<String> {
         .map_err(|p| anyhow::anyhow!("{TREE_GOVET_ENV}={} is not UTF-8", p.display()))
 }
 
+/// `CARGO_TARGET_TMPDIR`, created: a directory every test process of this
+/// checkout shares.
+fn target_tmpdir() -> anyhow::Result<PathBuf> {
+    // Runtime first, as `testdata` does.
+    let dir = std::env::var_os("CARGO_TARGET_TMPDIR")
+        .map_or_else(|| PathBuf::from(env!("CARGO_TARGET_TMPDIR")), PathBuf::from);
+    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    Ok(dir)
+}
+
+/// Waits for the lock on the file at `path`, held until the file drops.
+fn lock_file(path: &std::path::Path) -> anyhow::Result<std::fs::File> {
+    let lock = std::fs::File::create(path).with_context(|| format!("create {}", path.display()))?;
+    lock.lock()
+        .with_context(|| format!("lock {}", path.display()))?;
+    Ok(lock)
+}
+
 /// Builds `tools/heph-govet` into the shared `CARGO_TARGET_TMPDIR`.
 ///
 /// Test processes running at once (nextest runs one per test) take a lock
@@ -450,15 +524,9 @@ fn build_tree_govet() -> anyhow::Result<String> {
     let src = std::env::var_os("CARGO_MANIFEST_DIR")
         .map_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")), PathBuf::from)
         .join("../../tools/heph-govet");
-    let dir = std::env::var_os("CARGO_TARGET_TMPDIR")
-        .map_or_else(|| PathBuf::from(env!("CARGO_TARGET_TMPDIR")), PathBuf::from);
-    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
-    let lock_path = dir.join("heph-govet.lock");
-    let lock = std::fs::File::create(&lock_path)
-        .with_context(|| format!("create {}", lock_path.display()))?;
-    // Released when `lock` drops, at the end of this function.
-    lock.lock()
-        .with_context(|| format!("lock {}", lock_path.display()))?;
+    let dir = target_tmpdir()?;
+    // Released when it drops, at the end of this function.
+    let _lock = lock_file(&dir.join("heph-govet.lock"))?;
     let tmp = dir.join(format!("heph-govet.{}", std::process::id()));
     let out = std::process::Command::new("go")
         .args(["build", "-trimpath", "-o"])
@@ -591,6 +659,8 @@ struct Tools {
     dlv: bool,
     /// The variants every package builds for.
     variants: Variants,
+    /// Whether std comes from the cache lint tests share ([`shared_std`]).
+    shared_std: bool,
 }
 
 impl Tools {
@@ -599,12 +669,14 @@ impl Tools {
         govet: Govet::Release,
         dlv: false,
         variants: Variants::All,
+        shared_std: false,
     };
-    /// For a workspace that lints.
+    /// For a workspace that lints, with an empty cache.
     const TREE_GOVET: Self = Self {
         govet: Govet::Tree,
         dlv: false,
         variants: Variants::Host,
+        shared_std: false,
     };
 }
 
@@ -660,6 +732,7 @@ fn workspace_builder(
         govet,
         dlv,
         variants,
+        shared_std,
     } = tools;
     let dlv_bin = dlv.then(dlv_bin_path).transpose()?;
     let dlv = dlv.then(|| HOST_DLV.to_string());
@@ -680,6 +753,9 @@ fn workspace_builder(
     let cc_bin = cc_bin_path();
     // `fs` is auto-registered by `Engine::new`.
     let mut b = WorkspaceBuilder::from_dir(dir).with_fs_skip(fs_skip.iter().copied());
+    if shared_std {
+        b = b.with_remote_caches(vec![shared_std::read_only()?]);
+    }
 
     // Inject the Go build variants every fixture builds against, so targets
     // resolve `@v=…` without each BUILD declaring them.
