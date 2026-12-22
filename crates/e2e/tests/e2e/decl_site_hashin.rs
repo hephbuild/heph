@@ -49,8 +49,12 @@ fn fixture(driver: &str) -> Option<&'static str> {
             r#"p_flag = "x", out_file = "x.a", "#,
             r#"goos = "linux", goarch = "amd64", go_version = "1.22.0""#
         ),
-        "go.golist" | "go.lint" => concat!(
+        "go.golist" => concat!(
             r#"import_path = "example.com/x", "#,
+            r#"goos = "linux", goarch = "amd64", go_version = "1.22.0""#
+        ),
+        "go.lint" => concat!(
+            r#"import_path = "example.com/x", module_path = "example.com", "#,
             r#"goos = "linux", goarch = "amd64", go_version = "1.22.0""#
         ),
         "go.toolchain" => concat!(

@@ -398,6 +398,41 @@ jobs:
             echo "sha256_${name#heph-govet_}=$sha" >> $GITHUB_OUTPUT
           done
 
+      # heph-govet links golangci-lint and is GPL-3.0-only
+      # (tools/heph-govet/README.md): its license, the notices of every module
+      # it links, the source it was built from and a note naming it travel
+      # with the binaries as `heph-govet_LICENSE`,
+      # `heph-govet_THIRD_PARTY_NOTICES`, `heph-govet_source.tar.gz` and
+      # `heph-govet_SOURCE`. The `dist/heph-govet_*` globs below and in
+      # `manifests` publish them.
+      # The tarball is the source that is always reachable: a pull request
+      # builds its merge commit (`GITHUB_SHA`), which GitHub may drop, so the
+      # commit link is a convenience, not the source offer. It is the checked
+      # out tree of tools/heph-govet (a standalone module) with a fixed mtime,
+      # root owner, git's tree order and no gzip timestamp, so the same tree
+      # gives the same bytes.
+      - name: Stage license and notices
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          cp tools/heph-govet/LICENSE dist/heph-govet_LICENSE
+          cp tools/heph-govet/THIRD_PARTY_NOTICES dist/heph-govet_THIRD_PARTY_NOTICES
+          git archive --format=tar --prefix=heph-govet/ --mtime='1970-01-01 00:00:00 +0000' HEAD:tools/heph-govet \
+            | gzip -9n > dist/heph-govet_source.tar.gz
+          {
+            echo "heph-govet is licensed under GPL-3.0-only (heph-govet_LICENSE)."
+            echo "The complete source these binaries were built from is"
+            echo "heph-govet_source.tar.gz, published beside them (tools/heph-govet"
+            echo "at $GITHUB_SHA)."
+            echo "Build: cd heph-govet && CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags='-s -w' ."
+            echo "Browse it at https://github.com/$GITHUB_REPOSITORY/tree/$GITHUB_SHA/tools/heph-govet"
+            if [ -n "$PR_HEAD" ]; then
+              echo "(the merge of pull request head $PR_HEAD, $GITHUB_REF;"
+              echo "that commit may not stay reachable, the tarball does)"
+            fi
+          } > dist/heph-govet_SOURCE
+
       # The `manifests` job downloads this artifact and publishes the binaries
       # as `heph-govet_<os>_<arch>` release assets — the URL the go plugin
       # fetches them from (`crates/plugin-go/src/plugingo/govet.rs`). The
@@ -1477,11 +1512,26 @@ jobs:
           echo "plugingo-e2e: $total tests"
           echo "total=$total" >> "$GITHUB_OUTPUT"
 
+      # The tree's heph-govet, built once for every shard: the suite's lint
+      # tests run it (`HEPH_E2E_TREE_GOVET`, `crates/plugingo-e2e/tests/common`),
+      # and it links golangci-lint, whose cold build in every test process
+      # that lints cost each shard minutes. Same command as the suite's own
+      # build, under the same devenv Go the shards test with. It rides in the
+      # archive's artifact, whose name no `heph*` release pattern matches.
+      - name: Build heph-govet for the shards
+        shell: devenv shell bash -- -e {0}
+        working-directory: tools/heph-govet
+        env:
+          CGO_ENABLED: "0"
+        run: go build -trimpath -o "$GITHUB_WORKSPACE/go-e2e-govet" .
+
       - name: Upload archive
         uses: actions/upload-artifact@v7
         with:
           name: go-e2e-archive
-          path: go-e2e.tar.zst
+          path: |
+            go-e2e.tar.zst
+            go-e2e-govet
           retention-days: 1
           # Already zstd-compressed.
           compression-level: 0
@@ -1529,22 +1579,40 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  # `--partition slice:k/N`, not `count:`: `count:` splits per binary, so every
-  # one-test binary lands on shard 1; `slice:` deals tests out round-robin
-  # across all binaries. N is tuned from the shards' timings; the matrix list
-  # and the `/N` below must agree, which `tests/root/ci_gate.rs` checks.
+  # Each shard runs whole test binaries, chosen by test time: nextest's
+  # partitions weigh every test the same, and one test here takes 15 minutes
+  # while most take one or two. `slice:k/3` dealt the tests round-robin, so the
+  # shards ran 76, 79 and 102 CPU-minutes (run 50488472820). By binary, from
+  # runs 50918348293 and 50918349389: lint 75, build plus toolchain plus race
+  # 80, the rest 79. The last shard runs every binary the others do not name,
+  # so a new binary always runs somewhere (and lengthens that shard), and
+  # `go_e2e_count` checks the shards between them ran the whole archive. Retune
+  # from the shards' test times (each `PASS [ Ns]` line) when one nears the
+  # timeout. The matrix list, the filters and the `/N` must agree, which
+  # `tests/root/ci_gate.rs` checks. The master ruleset requires each shard's
+  # check by name, so another shard needs the ruleset changed with it.
   #
   # Each shard enters the same devenv as the build job: the archived test
   # binaries' ELF interpreter is a nix store path, and the tests need its Go.
   go_e2e:
     name: Go E2E ${{ matrix.shard }}/3
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # About 22 minutes on a usual runner. One runner took 1.7 times another's
+    # time for the same tests, so 30 cut shards that were passing. A hung test
+    # is killed by nextest's own timeout, long before this.
+    timeout-minutes: 45
     needs: [gen, go_e2e_build]
     strategy:
       fail-fast: false
       matrix:
         shard: [1, 2, 3]
+        include:
+          - shard: 1
+            filter: "binary_id(plugingo-e2e::lint)"
+          - shard: 2
+            filter: "binary_id(plugingo-e2e::build) | binary_id(plugingo-e2e::toolchain) | binary_id(plugingo-e2e::race)"
+          - shard: 3
+            filter: "not (binary_id(plugingo-e2e::lint) | binary_id(plugingo-e2e::build) | binary_id(plugingo-e2e::toolchain) | binary_id(plugingo-e2e::race))"
     steps:
       - name: Download repo
         uses: actions/download-artifact@v8
@@ -1566,11 +1634,15 @@ jobs:
         env:
           RUST_BACKTRACE: "1"
           SHARD: ${{ matrix.shard }}
+          FILTER: ${{ matrix.filter }}
         run: |
           set -euo pipefail
-          echo "plugingo-e2e, partition slice:$SHARD/3"
+          # Built by `go_e2e_build`; an artifact keeps no file mode.
+          chmod +x go-e2e-govet
+          export HEPH_E2E_TREE_GOVET="$PWD/go-e2e-govet"
+          echo "plugingo-e2e shard $SHARD/3: $FILTER"
           cargo nextest run --archive-file go-e2e.tar.zst --workspace-remap . \
-            --partition "slice:$SHARD/3" --no-fail-fast --no-tests=fail --color never 2>&1 | tee nextest.log
+            -E "$FILTER" --no-fail-fast --no-tests=fail --color never 2>&1 | tee nextest.log
           # nextest's summary line: `N tests run: N passed, M skipped`.
           ran=$(grep -oE '[0-9]+ tests? run:' nextest.log | tail -n 1 | grep -oE '^[0-9]+' || true)
           if [ -z "$ran" ]; then
@@ -1585,8 +1657,9 @@ jobs:
         if: failure()
         env:
           SHARD: ${{ matrix.shard }}
+          FILTER: ${{ matrix.filter }}
         run: |
-          echo "::error title=go_e2e shard $SHARD::Rerun this shard locally with: cargo nextest run -p plugingo-e2e --partition slice:$SHARD/3 (or pass the failing test's name as a filter: cargo nextest run -p plugingo-e2e <name>)"
+          echo "::error title=go_e2e shard $SHARD::Rerun this shard locally with: cargo nextest run -p plugingo-e2e -E '$FILTER' (or pass the failing test's name as a filter: cargo nextest run -p plugingo-e2e <name>)"
 
       - name: Upload count
         uses: actions/upload-artifact@v7
