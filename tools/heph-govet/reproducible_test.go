@@ -10,6 +10,7 @@ import (
 	"go/build"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -301,6 +302,24 @@ func TestFailedRunWritesNoFacts(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestNoResultKeepsNoTypes: a run with no result has no package to export, and
+// its facts file is refused rather than kept with unitchecker's own types.
+func TestNoResultKeepsNoTypes(t *testing.T) {
+	fset := token.NewFileSet()
+	pkg := types.NewPackage("example.com/p", "p")
+	raw, err := encodeVetx(fset, pkg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := canonicalVetx(raw, fset, analyzedPackage(nil)); err == nil {
+		t.Errorf("a run with no result gives a %d-byte facts file", len(got))
+	}
+	got, err := canonicalVetx(raw, fset, analyzedPackage([]unitcheckerResult{{pkg: pkg}}))
+	if err != nil || !bytes.Equal(got, raw) {
+		t.Errorf("a run with one gives %q (error %v), want %q", got, err, raw)
 	}
 }
 

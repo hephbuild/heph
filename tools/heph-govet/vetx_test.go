@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -26,6 +27,122 @@ func TestMain(m *testing.M) {
 	cleanupOracle()
 	cleanupStdFacts()
 	os.Exit(code)
+}
+
+// typesProgram is three packages, example.com/min/{types,expr,app}, each
+// importing the ones before it. All are valid Go. app type-checks only if the
+// facts files of the other two hold their types as declared.
+type typesProgram struct {
+	name             string
+	types, expr, app string
+}
+
+// typesPrograms are what x/tools v0.50.0's exporter gets wrong (the package
+// doc of internal/iexport).
+var typesPrograms = []typesProgram{
+	{
+		name:  "unexported method of a shared interface",
+		types: "package types\n\ntype Type interface{ isType() }\n\ntype Struct struct{}\n\nfunc (*Struct) isType() {}\n\nfunc New() Type { return &Struct{} }\n",
+		expr:  "package expr\n\nimport \"example.com/min/types\"\n\ntype Null types.Type\n\nfunc Use(types.Type) {}\n",
+		app: "package app\n\nimport (\n\t\"example.com/min/expr\"\n\t\"example.com/min/types\"\n)\n\n" +
+			"func Get() *types.Struct {\n\tt := types.New()\n\texpr.Use(t)\n\treturn t.(*types.Struct)\n}\n",
+	},
+	{
+		// Read from an archive, Null has an interface of its own, so only a use
+		// of Null itself shows that its method's package is wrong.
+		name:  "unexported method of the defined type",
+		types: "package types\n\ntype Type interface{ isType() }\n\ntype Struct struct{}\n\nfunc (*Struct) isType() {}\n",
+		expr:  "package expr\n\nimport \"example.com/min/types\"\n\ntype Null types.Type\n",
+		app: "package app\n\nimport (\n\t\"example.com/min/expr\"\n\t\"example.com/min/types\"\n)\n\n" +
+			"var Null expr.Null = &types.Struct{}\n",
+	},
+	{
+		// A map literal's constant keys must differ: app compiles only if both
+		// constants are negative.
+		name:  "sign of an untyped constant",
+		types: "package types\n\nconst Low = -0.1\n",
+		expr:  "package expr\n\nimport \"example.com/min/types\"\n\nconst Third = -1.0 / 3\n\nfunc Low() float64 { return types.Low }\n",
+		app: "package app\n\nimport (\n\t\"example.com/min/expr\"\n\t\"example.com/min/types\"\n)\n\n" +
+			"var Negative = map[bool]float64{false: expr.Low(), types.Low < 0 && expr.Third < 0: types.Low}\n",
+	},
+}
+
+// sources is each package's import path and source, imports first.
+func (p typesProgram) sources() [][2]string {
+	return [][2]string{
+		{"example.com/min/types", p.types},
+		{"example.com/min/expr", p.expr},
+		{"example.com/min/app", p.app},
+	}
+}
+
+// TestImportedTypesAreAsDeclared: app is linted against types and expr as
+// every writer of a types section gives them: their own lint run, their
+// facts-only run, or a stand-in made from their archives.
+// TestStdFactsTypesAreAsDeclared covers `-std-facts`.
+func TestImportedTypesAreAsDeclared(t *testing.T) {
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("no go on PATH")
+	}
+	standard := cfgBody("version: \"2\"\n")
+	for _, p := range typesPrograms {
+		for _, w := range []struct {
+			name     string
+			archives bool // app's imports have an archive and no facts
+			config   *string
+			args     []string
+		}{
+			{name: "lint", config: standard},
+			{name: "facts-only", args: []string{"-heph-facts-only=1"}},
+			{name: "archives", archives: true, config: standard},
+		} {
+			t.Run(p.name+"/"+w.name, func(t *testing.T) {
+				root := t.TempDir()
+				srcs := p.sources()
+				vetx, archives := map[string]string{}, map[string]string{}
+				minUnit := func(src [2]string) unit {
+					return unit{module: "example.com/min", importPath: src[0],
+						files:    map[string]string{"p.go": src[1]},
+						extra:    map[string]string{"example.com/min/go.mod": "module example.com/min\n\ngo 1.24\n"},
+						packages: maps.Clone(archives), vetx: maps.Clone(vetx)}
+				}
+				for _, src := range srcs[:2] {
+					u := minUnit(src)
+					// An import with facts is read from them, never from its archive.
+					archives[src[0]] = filepath.Join(root, "unused.a")
+					if w.archives {
+						writeUnit(t, root, u)
+						archives[src[0]] = exportOf(t, filepath.Join(root, src[0]))
+						continue
+					}
+					u.config, u.args = w.config, w.args
+					r := lintUnitIn(t, root, u)
+					if r.code != 0 {
+						t.Fatalf("%s: exit %d\n%s", src[0], r.code, r.stderr)
+					}
+					vetx[src[0]] = r.vetxOut
+				}
+				app := minUnit(srcs[2])
+				app.config = standard
+				if got := lintUnitIn(t, root, app).mustReport(t).all(); len(got) > 0 {
+					t.Errorf("findings in valid code: %+v", got)
+				}
+			})
+		}
+	}
+}
+
+// exportOf compiles the package in dir and returns its export data.
+func exportOf(t *testing.T, dir string) string {
+	t.Helper()
+	cmd := exec.Command("go", "list", "-export", "-f", "{{.Export}}", ".")
+	cmd.Dir = dir
+	cmd.Env = goEnv()
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("go list -export in %s: %v", dir, err)
+	}
+	return strings.TrimSpace(string(out))
 }
 
 // stdExports maps each package in the closure of pkgs to its compiled export data,

@@ -1317,3 +1317,41 @@ async fn go_format_escapes_glob_metachars_in_pkg() -> anyhow::Result<()> {
     assert_eq!(paths_of(&result), vec![format!("{pkg}/a.go")]);
     Ok(())
 }
+
+/// Valid code that asserts an interface with an unexported method to its
+/// concrete type lints clean, though a package between the two defines a type
+/// on that interface. x/tools v0.50.0 writes `expr`'s types with `isType`
+/// belonging to `expr`, and `app` then failed with "impossible type assertion"
+/// (tools/heph-govet/internal/iexport).
+#[tokio::test]
+async fn lint_accepts_an_assertion_past_a_type_defined_on_the_interface() -> anyhow::Result<()> {
+    require_go!();
+    let dir = hcore::fsutil::tempdir()?;
+    let ws = common::make_workspace_tree_govet(dir)?;
+    ws.write_file("go.mod", "module example.com/min\n\ngo 1.24\n");
+    ws.write_file(".golangci.yaml", "version: \"2\"\n");
+    ws.write_file(
+        "types/types.go",
+        "// Package types declares a sealed interface.\npackage types\n\n\
+         // Type is implemented in this package only.\ntype Type interface{ isType() }\n\n\
+         // Struct is a Type.\ntype Struct struct{}\n\nfunc (*Struct) isType() {}\n\n\
+         // New returns a Struct.\nfunc New() Type { return &Struct{} }\n",
+    );
+    ws.write_file(
+        "expr/expr.go",
+        "// Package expr defines a type on types.Type.\npackage expr\n\n\
+         import \"example.com/min/types\"\n\n\
+         // Null shares types.Type's interface.\ntype Null types.Type\n\n\
+         // Use takes the original.\nfunc Use(types.Type) {}\n",
+    );
+    ws.write_file(
+        "app/app.go",
+        "// Package app asserts a types.Type to its concrete type.\npackage app\n\n\
+         import (\n\t\"example.com/min/expr\"\n\t\"example.com/min/types\"\n)\n\n\
+         // Get returns the concrete struct.\nfunc Get() *types.Struct {\n\
+         \tt := types.New()\n\texpr.Use(t)\n\treturn t.(*types.Struct)\n}\n",
+    );
+
+    ws.run("//app:lint-check").await?;
+    Ok(())
+}

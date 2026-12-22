@@ -388,6 +388,37 @@ func TestStdFactsFeedConsumerSA1019(t *testing.T) {
 	}
 }
 
+// TestStdFactsTypesAreAsDeclared: the last package of each of typesPrograms
+// type-checks only if the mode wrote the other two's types as declared.
+func TestStdFactsTypesAreAsDeclared(t *testing.T) {
+	for _, p := range typesPrograms {
+		t.Run(p.name, func(t *testing.T) {
+			dir := t.TempDir()
+			goroot := filepath.Join(dir, "go")
+			var listed []stdListed
+			var imports []string
+			for _, src := range p.sources() {
+				pkgDir := filepath.Join(goroot, "src", filepath.FromSlash(src[0]))
+				if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(pkgDir, "p.go"), []byte(src[1]), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				listed = append(listed, stdListed{ImportPath: src[0], Dir: pkgDir, GoFiles: []string{"p.go"}, Imports: slices.Clone(imports)})
+				imports = append(imports, src[0])
+			}
+			listing := filepath.Join(dir, "std.json")
+			writeListing(t, listing, listed)
+			out := filepath.Join(dir, "out")
+			mustStdFacts(t, []string{"PATH=", "GOROOT=" + goroot}, listing, out)
+			if got := factsFiles(t, out); len(got) != len(listed) {
+				t.Errorf("wrote %d files for %d packages", len(got), len(listed))
+			}
+		})
+	}
+}
+
 // TestStdFactsEmptyPath (I5): the run needs no tool and no environment beyond
 // GOROOT: PATH empty, no HOME, no GOCACHE.
 func TestStdFactsEmptyPath(t *testing.T) {
@@ -429,6 +460,9 @@ func TestStdFactsRejects(t *testing.T) {
 	}{
 		{name: "type error", listed: []stdListed{a, bad, c}, code: 1, stderr: "-std-facts: bad: ",
 			written: []string{"a.facts"}, unwritten: []string{"c.facts"}},
+		{name: "nothing listed", code: 2, stderr: "has no package with Go files"},
+		{name: "only packages with no Go files", listed: []stdListed{{ImportPath: "unsafe", GoFiles: []string{"unsafe.go"}}, {ImportPath: "a"}},
+			code: 2, stderr: "has no package with Go files"},
 		{name: "missing import", listed: []stdListed{bad}, code: 2, stderr: "bad imports a, which the listing has no Go files for"},
 		{name: "listed error", listed: []stdListed{a, {ImportPath: "bad", GoFiles: []string{"b.go"}, Imports: []string{"a"}, Error: &struct{ Err string }{"broken"}}},
 			code: 2, stderr: "listing: bad: broken"},

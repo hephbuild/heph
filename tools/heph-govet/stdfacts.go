@@ -11,10 +11,11 @@ package main
 // Each package's file is the one the facts-only run writes for it, byte for
 // byte: the same producers (factsOnlyAnalyzers, built once), the same cfg
 // (GoVersion is heph-govet's own, run.go factsOnlyGoVersion), the same trim
-// (trimAnalyzer, which names the files `$GOROOT/...`) and the same canonical
-// facts section (canonicalVetx). unitchecker reads every import's types from
-// its facts file (x/tools v0.50), so a package needs nothing but its sources
-// and its imports' files in the output directory: no compiled archive.
+// (trimAnalyzer, which names the files `$GOROOT/...`) and the same types and
+// canonical facts sections (canonicalVetx). unitchecker reads every import's
+// types from its facts file (x/tools v0.50), so a package needs nothing but
+// its sources and its imports' files in the output directory: no compiled
+// archive.
 //
 // unitchecker.Run exits the process. Its per-package worker, the unexported
 // `run`, does not, so this file links to it (unitcheckerRun), which every
@@ -184,6 +185,10 @@ func readStdListing(path, goroot string) ([]*stdUnit, error) {
 		byPath[p.ImportPath] = u
 		listed = append(listed, u)
 	}
+	// No facts at all would be cached as the standard library's.
+	if len(listed) == 0 {
+		return nil, fmt.Errorf("listing %s has no package with Go files", path)
+	}
 	for _, u := range listed {
 		for _, imp := range u.Imports {
 			if imp == "unsafe" || imp == "C" {
@@ -336,7 +341,8 @@ func writeStdUnitFacts(u *stdUnit, outdir, goVersion string, analyzers []*analys
 		PackageVetx: vetx,
 		VetxOutput:  out,
 	}
-	results, err := unitcheckerRun(token.NewFileSet(), cfg, analyzers)
+	fset := token.NewFileSet()
+	results, err := unitcheckerRun(fset, cfg, analyzers)
 	if err != nil {
 		return err
 	}
@@ -345,15 +351,10 @@ func writeStdUnitFacts(u *stdUnit, outdir, goVersion string, analyzers []*analys
 			return fmt.Errorf("%s: %w", r.a.Name, r.err)
 		}
 	}
-	data, err := os.ReadFile(out)
-	if err != nil {
-		return fmt.Errorf("read facts file: %w", err)
-	}
-	if err := canonicalVetx(data); err != nil {
-		return fmt.Errorf("canonicalize facts file %s: %w", out, err)
-	}
-	if err := os.WriteFile(out, data, 0o644); err != nil {
-		return fmt.Errorf("write facts file: %w", err)
+	if err := writeCanonicalVetx(out, out, fset, analyzedPackage(results)); err != nil {
+		// What is there is unitchecker's own file, with its types section.
+		_ = os.Remove(out)
+		return err
 	}
 	return nil
 }

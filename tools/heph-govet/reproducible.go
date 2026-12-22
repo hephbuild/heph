@@ -1,6 +1,7 @@
 package main
 
-// Reproducible facts files.
+// Reproducible facts files, with the right types: unitchecker's own types
+// section is replaced too (canonicalVetx; internal/iexport says why).
 //
 // heph caches each lint target's facts file (cfg.VetxOutput) and keys the
 // package's dependents on its bytes, so the same inputs must write the same
@@ -11,8 +12,8 @@ package main
 //     the name of its source file: the absolute path the cfg gave, inside the
 //     sandbox. trimFileNames renames this package's files to their path
 //     relative to -heph-root (or under $GOROOT) once every analyzer has run,
-//     before unitchecker exports the types, so only the export sees the new
-//     names: the lint report, built earlier, keeps the real paths.
+//     before the types are exported (canonicalVetx), so only the export sees
+//     the new names: the lint report, built earlier, keeps the real paths.
 //   - The facts section is gob, which writes a map's entries in map iteration
 //     order. unitchecker.Main writes the file and exits in one call, so
 //     heph-govet does not call it: analyzeUnit runs unitchecker's per-package
@@ -57,9 +58,9 @@ import (
 // no flags, so Main's flag handling is left out.
 //
 // The facts file is written aside, beside the cfg, and only a successful
-// run's is put in canonical form at cfg.VetxOutput: a run that fails leaves
-// no facts file for heph to cache (unitchecker writes it even when an
-// analyzer failed).
+// run's reaches cfg.VetxOutput, in canonical form (canonicalVetx): a run that
+// fails leaves no facts file for heph to cache (unitchecker writes it even
+// when an analyzer failed).
 func analyzeUnit(cfgPath string, cfg *unitchecker.Config, analyzers ...*analysis.Analyzer) int {
 	// What Main sets: a log line from unitchecker or an analyzer is
 	// "heph-govet: <message>", with no timestamp.
@@ -68,9 +69,11 @@ func analyzeUnit(cfgPath string, cfg *unitchecker.Config, analyzers ...*analysis
 	if err := analysis.Validate(analyzers); err != nil {
 		fatal(err.Error())
 	}
+	fset := token.NewFileSet()
 	out := cfg.VetxOutput
 	if out == "" {
-		return unitcheckerExit(cfg, analyzers)
+		_, code := unitcheckerExit(fset, cfg, analyzers)
+		return code
 	}
 	dir := filepath.Join(filepath.Dir(cfgPath), synthDir)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -81,17 +84,13 @@ func analyzeUnit(cfgPath string, cfg *unitchecker.Config, analyzers ...*analysis
 		fatal(fmt.Sprintf("remove stale %s: %v", raw, err))
 	}
 	cfg.VetxOutput = raw
-	code := unitcheckerExit(cfg, analyzers)
+	pkg, code := unitcheckerExit(fset, cfg, analyzers)
 	if code == 0 {
-		data, err := os.ReadFile(raw)
-		if err != nil {
-			fatal(fmt.Sprintf("read facts file: %v", err))
-		}
-		if err := canonicalVetx(data); err != nil {
-			fatal(fmt.Sprintf("canonicalize facts file %s: %v", raw, err))
-		}
-		if err := os.WriteFile(out, data, 0o666); err != nil {
-			fatal(fmt.Sprintf("write facts file: %v", err))
+		if err := writeCanonicalVetx(raw, out, fset, pkg); err != nil {
+			// The exit code already fails the target; out must not hold an
+			// earlier file either (see below).
+			_ = os.Remove(out)
+			fatal(err.Error())
 		}
 	} else if err := os.Remove(out); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		// Only after the run: out can be where an import's facts are staged
@@ -106,19 +105,20 @@ func analyzeUnit(cfgPath string, cfg *unitchecker.Config, analyzers ...*analysis
 }
 
 // unitcheckerExit is unitchecker.Run's analysis and exit code, without the
-// exit: unitcheckerRun, then the errors and diagnostics Run prints (plain
-// text, heph-govet passes no -json), each making the code 1.
-func unitcheckerExit(cfg *unitchecker.Config, analyzers []*analysis.Analyzer) int {
+// exit: unitcheckerRun over fset, then the errors and diagnostics Run prints
+// (plain text, heph-govet passes no -json), each making the code 1. The
+// package is the one the run type-checked (analyzedPackage), nil if it failed
+// to load.
+func unitcheckerExit(fset *token.FileSet, cfg *unitchecker.Config, analyzers []*analysis.Analyzer) (*types.Package, int) {
 	if len(cfg.GoFiles) == 0 {
 		// The go command disallows packages with no files (Run's readConfig).
 		log.Printf("package has no files: %s", cfg.ImportPath)
-		return 1
+		return nil, 1
 	}
-	fset := token.NewFileSet()
 	results, err := unitcheckerRun(fset, cfg, analyzers)
 	if err != nil {
 		if cfg.VetxOnly {
-			return 1
+			return nil, 1
 		}
 		// Known diagnostic error types print without the log prefix
 		// (go.dev/issue/34142).
@@ -128,11 +128,12 @@ func unitcheckerExit(cfg *unitchecker.Config, analyzers []*analysis.Analyzer) in
 		default:
 			log.Print(err)
 		}
-		return 1
+		return nil, 1
 	}
+	pkg := analyzedPackage(results)
 	// In VetxOnly mode the analysis is run only for facts.
 	if cfg.VetxOnly {
-		return 0
+		return pkg, 0
 	}
 	code := 0
 	for _, r := range results {
@@ -147,21 +148,57 @@ func unitcheckerExit(cfg *unitchecker.Config, analyzers []*analysis.Analyzer) in
 			code = 1
 		}
 	}
-	return code
+	return pkg, code
 }
 
-// canonicalVetx puts the facts section of a vetx file (vetx.go's layout) in
-// canonical order, in place.
-func canonicalVetx(data []byte) error {
-	if len(data) < 12 || string(data[:4]) != vetxMagic {
-		return errors.New("not a vetx file")
+// analyzedPackage is the package a run type-checked, nil if it has no result:
+// unitchecker returns the package with each root analyzer's result only.
+func analyzedPackage(results []unitcheckerResult) *types.Package {
+	if len(results) == 0 {
+		return nil
 	}
-	typesLen := uint64(binary.LittleEndian.Uint32(data[4:8]))
-	factsLen := uint64(binary.LittleEndian.Uint32(data[8:12]))
-	if 12+typesLen+factsLen != uint64(len(data)) {
-		return fmt.Errorf("vetx header claims 12+%d+%d bytes, file has %d", typesLen, factsLen, len(data))
+	return results[0].pkg
+}
+
+// writeCanonicalVetx writes the facts file to keep at out: canonicalVetx of the
+// one unitchecker wrote at raw, which may be out itself.
+func writeCanonicalVetx(raw, out string, fset *token.FileSet, pkg *types.Package) error {
+	data, err := os.ReadFile(raw)
+	if err != nil {
+		return fmt.Errorf("read facts file: %w", err)
 	}
-	return canonicalGob(data[12+typesLen:])
+	data, err = canonicalVetx(data, fset, pkg)
+	if err != nil {
+		return fmt.Errorf("canonicalize facts file %s: %w", raw, err)
+	}
+	if err := os.WriteFile(out, data, 0o666); err != nil {
+		return fmt.Errorf("write facts file: %w", err)
+	}
+	return nil
+}
+
+// canonicalVetx returns the facts file to keep for raw, the one unitchecker
+// wrote for pkg in a run over fset: raw's facts section in canonical order
+// (which raw is overwritten with), and pkg's types exported again by
+// encodeVetx in place of raw's. A nil pkg is an error: raw's own types section
+// is never kept.
+func canonicalVetx(raw []byte, fset *token.FileSet, pkg *types.Package) ([]byte, error) {
+	if pkg == nil {
+		return nil, errors.New("the run returned no package to export the types of")
+	}
+	if len(raw) < vetxHeaderLen || string(raw[:4]) != vetxMagic {
+		return nil, errors.New("not a vetx file")
+	}
+	typesLen := uint64(binary.LittleEndian.Uint32(raw[4:8]))
+	factsLen := uint64(binary.LittleEndian.Uint32(raw[8:12]))
+	if vetxHeaderLen+typesLen+factsLen != uint64(len(raw)) {
+		return nil, fmt.Errorf("vetx header claims %d+%d+%d bytes, file has %d", vetxHeaderLen, typesLen, factsLen, len(raw))
+	}
+	facts := raw[vetxHeaderLen+typesLen:]
+	if err := canonicalGob(facts); err != nil {
+		return nil, err
+	}
+	return encodeVetx(fset, pkg, facts)
 }
 
 // fixGobTypeIDs has gob number, in order, every type that encoding a value of
@@ -244,10 +281,10 @@ func trimAnalyzer(root string, reqs []*analysis.Analyzer) *analysis.Analyzer {
 
 // trimFileNames replaces, in fset, the token.File of each of files with one
 // whose positions name trimmedName of the file instead (line directives
-// included, each name trimmed the same way), so the export data unitchecker
-// writes next carries no sandbox path. Lines and columns are unchanged. It
-// must run after every analyzer: a diagnostic's position is reported with the
-// name its file has then.
+// included, each name trimmed the same way), so the export data written next
+// carries no sandbox path. Lines and columns are unchanged. It must run after
+// every analyzer: a diagnostic's position is reported with the name its file
+// has then.
 func trimFileNames(fset *token.FileSet, files []*ast.File, root string) error {
 	goroot := build.Default.GOROOT
 	trim := func(name string) string { return trimmedName(name, root, goroot) }

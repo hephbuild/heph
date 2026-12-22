@@ -30,16 +30,19 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 
 	"golang.org/x/tools/go/analysis/unitchecker"
-	"golang.org/x/tools/go/gcexportdata"
+
+	"github.com/heph/tools/heph-govet/internal/iexport"
 )
 
 // vetxMagic and the layout below mirror unitchecker's (unexported) vetx format:
 // "vetx", little-endian uint32 lengths of the types and facts sections, then the
-// sections themselves. Types are indexed export data (gcimporter.IExportData).
-const vetxMagic = "vetx"
+// sections themselves. Types are indexed export data (iexport.IExportData).
+const (
+	vetxMagic     = "vetx"
+	vetxHeaderLen = 12
+)
 
 // synthDir is the directory, beside the cfg, that holds the synthesized files.
 const synthDir = "heph-govet-vetx"
@@ -138,22 +141,29 @@ func importsWithoutVetx(cfg *unitchecker.Config) ([]string, error) {
 // writeTypesOnlyVetx writes pkg's types as a vetx file with an empty facts
 // section, which unitchecker decodes as "no facts".
 func writeTypesOnlyVetx(fset *token.FileSet, pkg *types.Package, filename string) error {
-	var exp bytes.Buffer
-	if err := gcexportdata.Write(&exp, fset, pkg); err != nil {
-		return fmt.Errorf("export types: %w", err)
+	data, err := encodeVetx(fset, pkg, nil)
+	if err != nil {
+		return err
 	}
-	// gcexportdata.Write is "i" + IExportData; a vetx file holds the latter.
-	typesData, ok := strings.CutPrefix(exp.String(), "i")
-	if !ok {
-		return fmt.Errorf("unexpected export data header %q", exp.Bytes()[:min(exp.Len(), 1)])
-	}
+	return os.WriteFile(filename, data, 0o644)
+}
+
+// encodeVetx returns a vetx file of pkg's types, positions from fset, and of
+// facts, an encoded facts section. Every facts file heph-govet writes comes
+// from here: the types are internal/iexport's, because the exporter of the
+// x/tools heph-govet is pinned to writes some of them wrong.
+func encodeVetx(fset *token.FileSet, pkg *types.Package, facts []byte) ([]byte, error) {
 	var buf bytes.Buffer
-	buf.Grow(12 + len(typesData))
 	buf.WriteString(vetxMagic)
 	var lens [8]byte
-	binary.LittleEndian.PutUint32(lens[0:4], uint32(len(typesData)))
-	binary.LittleEndian.PutUint32(lens[4:8], 0) // no facts
-	buf.Write(lens[:])
-	buf.WriteString(typesData)
-	return os.WriteFile(filename, buf.Bytes(), 0o644)
+	buf.Write(lens[:]) // set below
+	if err := iexport.IExportData(&buf, fset, pkg); err != nil {
+		return nil, fmt.Errorf("export types: %w", err)
+	}
+	typesLen := buf.Len() - vetxHeaderLen
+	buf.Write(facts)
+	data := buf.Bytes()
+	binary.LittleEndian.PutUint32(data[4:8], uint32(typesLen))
+	binary.LittleEndian.PutUint32(data[8:12], uint32(len(facts)))
+	return data, nil
 }
