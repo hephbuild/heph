@@ -344,8 +344,9 @@ pub fn resolve_ancestry(
     }
 }
 
-/// Resolve a **library** target's variant against a module universe: the exact
-/// `(name, vp)` entry. `universe` comes from [`build_universe`].
+/// Resolve a **library** target's variant: the exact `(name, vp)` entry.
+/// `universe` comes from [`build_universe`], over the module's states or `vp`'s
+/// alone.
 pub fn resolve_in_universe(
     vref: &VariantRef,
     universe: &[(VariantRef, Factors)],
@@ -366,7 +367,8 @@ pub fn resolve_in_universe(
 /// Resolve the variant for any variant-parameterized target address.
 ///
 /// - **library / dependency** address (`v` + `vp`): exact `(name, vp)` lookup in
-///   the module universe (fetched via `executor.states_under(module_root)`).
+///   what `vp` itself declares (its state in `req_states`, else fetched via
+///   `executor.states_at(vp)`). Nothing else in the module is read.
 /// - **binary / entry** address (`v` only): closest-ancestor lookup, module-bounded.
 /// - no `v`: hard error — there is no implicit default variant.
 ///
@@ -434,11 +436,13 @@ pub async fn resolve(
             {
                 return Ok(apply_coordinate((f, vref)));
             }
-            // Otherwise fetch `vp`'s own declaration directly. `states_under(vp)`
-            // includes `vp`'s package (siblings of the target are reachable this
-            // way, which ancestry-only `req_states` cannot supply).
+            // Otherwise fetch `vp`'s own declaration: a sibling of the target, or
+            // any user package for std, is outside `req_states`. `states_at`,
+            // not `states_under`: every Go target depends on std, so a subtree
+            // walk here evaluated each BUILD file below `vp` on every run, and
+            // failed on a broken one.
             let vp_states = executor
-                .states_under(&PkgBuf::from(vp.as_str()))
+                .states_at(&PkgBuf::from(vp.as_str()))
                 .await
                 .with_context(|| format!("fetching variant declaration at `{vp}`"))?;
             let universe = build_universe(&vp_states)?;
@@ -861,10 +865,90 @@ mod tests {
         }
     }
 
+    /// An executor over a workspace where a package below `at` is broken, so
+    /// every `states_under` fails, and `at` alone declares `states`.
+    struct BrokenSubtree {
+        at: &'static str,
+        states: Vec<State>,
+    }
+
+    impl ProviderExecutor for BrokenSubtree {
+        fn result<'a>(
+            &'a self,
+            _addr: &'a Addr,
+        ) -> futures::future::BoxFuture<'a, anyhow::Result<std::sync::Arc<hplugin::eresult::EResult>>>
+        {
+            unimplemented!("variant resolution must not resolve a result")
+        }
+        fn query<'a>(
+            &'a self,
+            _m: &'a hmodel::htmatcher::Matcher,
+            _skip: &'a [String],
+        ) -> futures::future::BoxFuture<'a, anyhow::Result<Vec<Addr>>> {
+            unimplemented!("variant resolution must not query")
+        }
+        fn states_under<'a>(
+            &'a self,
+            prefix: &'a PkgBuf,
+        ) -> futures::future::BoxFuture<'a, anyhow::Result<Vec<State>>> {
+            Box::pin(async move { bail!("evaluated the subtree of `{prefix}`") })
+        }
+        fn states_at<'a>(
+            &'a self,
+            pkg: &'a PkgBuf,
+        ) -> futures::future::BoxFuture<'a, anyhow::Result<Vec<State>>> {
+            let states = if pkg.as_str() == self.at {
+                self.states.clone()
+            } else {
+                Vec::new()
+            };
+            Box::pin(async move { Ok(states) })
+        }
+    }
+
+    /// A `vp` outside the target's ancestry reads that package's declaration
+    /// and nothing below it: std, whose ancestry holds no user package, and a
+    /// library pinned to a sibling.
+    #[tokio::test]
+    async fn resolve_reads_the_declaring_package_not_its_subtree() {
+        for (pkg, module_root, vp) in [
+            ("@heph/go/std/errors", "", "big"),
+            ("app/lib", "app", "app/cmd"),
+        ] {
+            let exec = BrokenSubtree {
+                at: vp,
+                states: vec![go_state(vp, &[("release", linux_amd64())])],
+            };
+            let addr = |name: &str| {
+                Addr::new(
+                    PkgBuf::from(pkg),
+                    "build_lib".to_string(),
+                    VariantRef::new(name, vp).to_args(),
+                )
+            };
+            let (f, vref) = resolve(&addr("release"), &[], module_root, &exec, true)
+                .await
+                .unwrap_or_else(|e| panic!("{pkg} with vp={vp}: {e:#}"));
+            assert_eq!((f.goos.as_str(), f.goarch.as_str()), ("linux", "amd64"));
+            assert_eq!(vref.pkg, vp);
+
+            // Undeclared there is still the error that names the package.
+            let err = resolve(&addr("other"), &[], module_root, &exec, true)
+                .await
+                .expect_err("undeclared");
+            assert!(
+                err.to_string()
+                    .contains(&format!("`other` is not declared at package `{vp}`")),
+                "{err:#}"
+            );
+        }
+    }
+
     // The load-bearing case: `release` is declared ONLY at sibling `//app/cmd`.
     // A library `//app/lib`'s dep addr is pinned `vp=app/cmd`. Its own ancestry
-    // (module root `app`) does NOT contain it, so resolution must fetch the module
-    // universe via `states_under(app)` and find the sibling's declaration.
+    // (module root `app`) does NOT contain it, so resolution must fetch the
+    // sibling's own declaration. `UniverseExec` answers `states_under` only, so
+    // this also covers an executor on `states_at`'s default.
     #[tokio::test]
     async fn resolve_library_finds_sibling_variant_via_universe() {
         let lib_ancestry: Vec<State> = vec![]; // //app/lib sees no variant of its own

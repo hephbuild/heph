@@ -424,12 +424,77 @@ async fn debug_tree_test_binary_keeps_dwarf_under_a_stripping_variant() -> anyho
     Ok(())
 }
 
+/// std is built with the variant its `vp` declares, and reads that package's
+/// BUILD file alone: a broken one elsewhere in the module does not fail it. Spec
+/// only, so nothing compiles.
+#[tokio::test]
+async fn test_std_resolves_beside_a_broken_build_file() -> anyhow::Result<()> {
+    require_go!();
+    let dir = hcore::fsutil::tempdir()?;
+    for (path, content) in [
+        ("big/go.mod", "module example.com/big\n\ngo 1.24\n"),
+        (
+            "big/BUILD",
+            "provider_state(provider = \"go\", variants = {\"cross\": {\"goos\": \"linux\", \"goarch\": \"amd64\"}})\n",
+        ),
+        (
+            "big/unrelated/broken/BUILD",
+            "fail(\"unrelated package\")\n",
+        ),
+    ] {
+        let file = dir.path().join(path);
+        std::fs::create_dir_all(file.parent().expect("parent"))?;
+        std::fs::write(file, content)?;
+    }
+    let ws = make_workspace(dir)?;
+    let spec = |addr: &'static str| {
+        let engine = std::sync::Arc::clone(&ws.engine);
+        async move {
+            let rs = engine.new_state();
+            engine.get_spec(rs, &heph::htaddr::parse_addr(addr)?).await
+        }
+    };
+    spec("//@heph/go/std/errors:build_lib@v=cross,vp=big").await?;
+
+    // The declaration is still read from `big`: a name it does not declare is
+    // the error that says so.
+    let err = spec("//@heph/go/std/errors:build_lib@v=nope,vp=big")
+        .await
+        .err()
+        .expect("undeclared");
+    assert!(
+        format!("{err:#}").contains("`nope` is not declared at package `big`"),
+        "{err:#}"
+    );
+
+    // So is a `vp` that is no directory at all.
+    let err = spec("//@heph/go/std/errors:build_lib@v=cross,vp=big/missing")
+        .await
+        .err()
+        .expect("no such package");
+    assert!(
+        format!("{err:#}").contains("`cross` is not declared at package `big/missing`"),
+        "{err:#}"
+    );
+
+    // A `vp` whose own BUILD file is broken fails with that file's error: "not
+    // declared" would send the user to the wrong fix.
+    let err = spec("//@heph/go/std/errors:build_lib@v=cross,vp=big/unrelated/broken")
+        .await
+        .err()
+        .expect("broken package");
+    let text = format!("{err:#}");
+    assert!(text.contains("unrelated package"), "{text}");
+    assert!(!text.contains("not declared"), "{text}");
+    Ok(())
+}
+
 /// End-to-end proof of the cross-subtree variant universe: the `release` variant
 /// is declared ONLY at `//cmd` (via its BUILD `provider_state`). Building
 /// `//cmd:build@v=release` threads `vp=cmd` onto the `//lib` dependency, whose own
 /// ancestry does not contain `release` (cmd is a sibling of lib). Resolving it
-/// therefore exercises the real engine `states_under` path — the module universe
-/// — not the ancestry fast path. A green build means the whole cross-subtree
+/// therefore exercises the real engine `states_at` path — `cmd`'s own
+/// declaration — not the ancestry fast path. A green build means the whole cross-subtree
 /// resolution works through the actual engine, not just a mocked executor.
 #[tokio::test]
 async fn test_variant_declared_at_sibling_resolves_via_universe() -> anyhow::Result<()> {
