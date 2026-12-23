@@ -1,6 +1,6 @@
 use crate::engine::Engine;
 use crate::engine::discovery::{Discovery, InProvider};
-use crate::engine::driver::targetdef::{Input, TargetDef};
+use crate::engine::driver::targetdef::{DependentsKey, Input, TargetDef};
 use crate::engine::driver::{ApplyTransitiveRequest, ParseRequest, outputartifact};
 use crate::engine::error::{
     CancelledError, Culprit, CycleError, FileEvalFailed, HashUnknownError, InputDefFailed,
@@ -2089,33 +2089,52 @@ impl StaleReason {
 ///
 /// The log names each output group and kind whose entries moved (D8): what
 /// a dependent's key reads, so what makes it rebuild.
+///
+/// The dependents of a "hashin" target do not rebuild: it is a warning then,
+/// and no event says they do (H5).
 fn report_stale_rebuild(
     rs: &RequestState,
-    addr: String,
+    target: &TargetDef,
     path: &str,
     old: &Manifest,
     new: &[ArtifactMeta],
 ) {
-    let was: Vec<ArtifactMeta> = old
-        .artifacts
-        .iter()
-        .filter_map(|a| a.r#type.meta(a.hashout.clone(), a.group.clone()))
-        .collect();
-    let changed = crate::engine::key_record::changed_groups(&was, new);
-    if changed.is_empty() {
+    let Some(changed) = changed_outputs(old, new) else {
         return;
+    };
+    let addr = target.addr.format();
+    match target.dependents_key() {
+        DependentsKey::Hashin => tracing::warn!(
+            addr = %addr,
+            path,
+            changed = %changed,
+            "rebuilt a stale cache entry and its output changed, but its dependents keep their \
+             results: `cache.remote = \"hashin\"` keys them on its inputs, not on its output"
+        ),
+        DependentsKey::Hashout => {
+            tracing::info!(
+                addr = %addr,
+                path,
+                changed = %changed,
+                "rebuilt a stale cache entry and its output changed: its dependents rebuild too"
+            );
+            rs.emit(crate::engine::event::BuildEventKind::StaleOutputChanged { addr });
+        }
+    }
+}
+
+/// The groups and kinds whose entries differ between the revision `old` and a
+/// re-run's `new`, as `output|lib, support|lib`; `None` when none does.
+fn changed_outputs(old: &Manifest, new: &[ArtifactMeta]) -> Option<String> {
+    let changed = crate::engine::key_record::changed_groups(&old.artifacts_meta(), new);
+    if changed.is_empty() {
+        return None;
     }
     let changed: Vec<String> = changed
         .iter()
         .map(|(group, kind)| format!("{}|{group}", kind.name()))
         .collect();
-    tracing::info!(
-        addr = %addr,
-        path,
-        changed = %changed.join(", "),
-        "rebuilt a stale cache entry and its output changed: its dependents rebuild too"
-    );
-    rs.emit(crate::engine::event::BuildEventKind::StaleOutputChanged { addr });
+    Some(changed.join(", "))
 }
 
 /// Output-independent result of the per-addr lock dance, single-flighted by
@@ -6042,11 +6061,38 @@ impl Engine {
                     .await?,
                 )
             };
+            // The entry a durable re-run of a "hashin" target is about to
+            // replace, read under the write lock: its dependents are not
+            // keyed on its output, so nothing else would say that it moved
+            // (H5). Only a warning rests on it, so an entry that cannot be
+            // read compares with nothing rather than failing the run.
+            let old = if durable && def.target.dependents_key() == DependentsKey::Hashin {
+                self.read_manifest_blocking(ctoken, addr, hashin)
+                    .await
+                    .unwrap_or_else(|e| {
+                        tracing::debug!(
+                            addr = %addr,
+                            error = %format!("{e:#}"),
+                            "could not read the entry a re-run replaces"
+                        );
+                        None
+                    })
+            } else {
+                None
+            };
             let executed = Arc::new(
                 self.clone()
                     .execute_and_cache_inner(rs.clone(), opts)
                     .await?,
             );
+            if let Some(changed) = old.and_then(|old| changed_outputs(&old, &executed.meta)) {
+                tracing::warn!(
+                    addr = %addr,
+                    changed = %changed,
+                    "ran again and its output changed, but its dependents keep their results: \
+                     `cache.remote = \"hashin\"` keys them on its inputs, not on its output"
+                );
+            }
             let (guard, handed) = match write {
                 Some(write) if durable => {
                     // Same gap-free hand-off as the miss path below.
@@ -6396,7 +6442,7 @@ impl Engine {
                             // now and then (live state); only a gone host
                             // path's is reported (I5).
                             if let Some((StaleReason::HostPathGone { path }, old)) = &stale {
-                                report_stale_rebuild(&rs, addr_s, path, old, &executed.meta);
+                                report_stale_rebuild(&rs, &def.target, path, old, &executed.meta);
                             }
                             (Some(Arc::new(executed)), None, known_remote(None), None)
                         }
@@ -16848,6 +16894,72 @@ mod tests {
             // The re-run overwrote the entry, and its path exists again: a hit.
             run_host_path_target(&engine, engine.new_state(), &addr).await?;
             assert_eq!(count.load(Ordering::SeqCst), 2, "the rewritten entry hits");
+        }
+        Ok(())
+    }
+
+    /// H5: a "hashin" target that runs again, forced or because a host path is
+    /// gone, and whose output changed warns once that its dependents keep
+    /// their results; nothing says that they rebuild. Unchanged, or in the
+    /// default mode when forced, it says nothing.
+    #[tokio::test]
+    async fn a_hashin_rerun_whose_output_changed_warns() -> anyhow::Result<()> {
+        const KEPT: &str = "its dependents keep their results";
+        for (forced, hashin, vary_hashout) in [
+            (true, true, true),
+            (true, true, false),
+            (true, false, true),
+            (false, true, true),
+            (false, true, false),
+        ] {
+            let case = format!("forced={forced} hashin={hashin} vary={vary_hashout}");
+            let store = tempdir()?;
+            let path = store.path().join("x");
+            let count = SArc::new(AtomicUsize::new(0));
+            let mut driver = HostPathDriver::new(count.clone(), vec![path.clone()]);
+            driver.vary_hashout = vary_hashout;
+            driver.create = true;
+            if hashin {
+                driver.cache.dependents_key = DependentsKey::Hashin;
+            }
+            let (engine, _home, addr) = host_path_engine(driver)?;
+            let opts = ResultOptions {
+                force: forced,
+                ..Default::default()
+            };
+
+            // The first run replaces nothing.
+            let run = |rs| {
+                engine
+                    .clone()
+                    .result_addr(rs, &addr, OutputMatcher::All, &opts)
+            };
+            let warn = tracing_subscriber::filter::LevelFilter::WARN;
+            let (res, log) = capture_logs(warn, run(engine.new_state())).await;
+            drop(res.with_context(|| case.clone())?);
+            assert!(!log.contains(KEPT), "{case}: the first run: {log}");
+            if !forced {
+                std::fs::remove_file(&path)?;
+            }
+
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let rs = engine.new_state_with_events(true, Some(tx));
+            let (res, log) = capture_logs(warn, run(rs.clone())).await;
+            drop(res.with_context(|| case.clone())?);
+            drop(rs);
+            assert_eq!(count.load(Ordering::SeqCst), 2, "{case}: it ran again");
+            let warned = usize::from(hashin && vary_hashout);
+            assert_eq!(log.matches(KEPT).count(), warned, "{case}: {log}");
+            if warned == 1 {
+                assert!(log.contains("addr=//pkg:a"), "{case}: {log}");
+                assert!(log.contains("changed=output|main"), "{case}: {log}");
+            }
+            while let Ok(ev) = rx.try_recv() {
+                assert!(
+                    !matches!(ev.kind, BuildEventKind::StaleOutputChanged { .. }),
+                    "{case}: an event says its dependents rebuild"
+                );
+            }
         }
         Ok(())
     }
