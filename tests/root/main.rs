@@ -40,6 +40,7 @@ mod feature_unification;
 mod gc_cli;
 mod gen_script;
 mod incomplete_cli;
+mod input_slot_gate;
 mod inspect_file_cli;
 mod json_cli;
 mod json_out_cli;

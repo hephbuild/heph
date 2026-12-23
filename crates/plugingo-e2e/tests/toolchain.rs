@@ -533,6 +533,44 @@ async fn launcher_probe_ignores_a_newer_go_mod() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `go.golist` writes the address of each file's producer into
+/// `package_addrs.bin`, so its key holds the address of a source that comes
+/// through a group, which the target itself does not name: renaming the
+/// member moves the key, though it still writes the same file.
+#[tokio::test]
+async fn golist_key_holds_the_address_of_a_group_member() -> anyhow::Result<()> {
+    require_go!();
+    let key = async |member: &str| -> anyhow::Result<String> {
+        let dir = hcore::fsutil::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        write_build(&root, "tools", &launcher_target("go", "/unused", None))?;
+        write_build(
+            &root,
+            "lib",
+            &format!(
+                "target(name = {member}, driver = \"bash\", out = \"lib.go\", \
+                 run = \"echo package lib > $OUT\")\n\
+                 target(name = \"G\", driver = \"group\", deps = [{dep}])\n\
+                 target(name = \"list\", driver = \"go.golist\", import_path = \"example.com/lib\", \
+                 goos = {goos}, goarch = {goarch}, go_version = {go}, firstparty = True, \
+                 deps = {{\"srcfiles\": [\":G\"]}}, \
+                 out = {{\"pkg\": [\"package.bin\"], \"addrs\": [\"package_addrs.bin\"]}})\n",
+                member = star(member),
+                dep = star(&format!(":{member}")),
+                goos = star(hcore::htplatform::os()),
+                goarch = star(hcore::htplatform::arch()),
+                go = star(TOOLS_GO),
+            ),
+        )?;
+        let ws = make_workspace_with_gotool(dir, TOOLS_GO)?;
+        hashin(&ws, "//lib:list").await
+    };
+    let first = key("src").await?;
+    assert_eq!(key("src").await?, first, "the same workspace, the same key");
+    assert_ne!(key("renamed").await?, first, "the member's address moved");
+    Ok(())
+}
+
 /// Two toolchains in one request: two launchers, each `go` in its own package
 /// (one local name), naming two GOROOTs. Each consumer runs its own `go` with
 /// its own probe's GOROOT, and their cache keys differ.
