@@ -6,18 +6,22 @@ use hdriver_support::driver_managed::{ManagedDriver, ManagedRunRequest, ManagedR
 use hdriver_support::run_log::{RunLog, exit_failure, output_logging_stderr};
 use hmodel::htpkg::PkgBuf;
 use hplugin::driver::targetdef::path::{CodegenMode, Content, Path as TPath};
-use hplugin::driver::targetdef::{CacheConfig, Input, InputMode, InputOrigin, Output, TargetDef};
+use hplugin::driver::targetdef::{
+    CacheConfig, DependentsKey, Input, InputMode, InputOrigin, Output, TargetDef,
+};
 use hplugin::driver::{
     ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, HostPath,
     ParseRequest, ParseResponse, TargetAddr,
 };
-use hplugin::htspec::Spec;
-use hproc::proc_exec;
+use hplugin::htspec::{RemoteCache, Spec, SpecStruct, parse_cache_history};
+use hproc::proc_exec::{self, StreamId};
 use std::ffi::OsString;
 use std::hash::{Hash, Hasher};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use xxhash_rust::xxh3::Xxh3Default;
+
+mod pin;
 
 pub const DRIVER_NAME: &str = "nix";
 
@@ -34,7 +38,23 @@ pub const DRIVER_NAME: &str = "nix";
 /// wrapper checks its program exists before exec'ing it, exiting 127 with a
 /// `heph run --force` hint when it does not. A v2 entry declares nothing and
 /// would never be checked, so it is rebuilt once.
-const DRIVER_FORMAT_VERSION: u32 = 3;
+///
+/// v4: a target whose refs are locked is evaluated with [`PURE_EVAL_FLAGS`].
+/// `format_version_pins_the_bytes` fails on a change that needs a bump.
+const DRIVER_FORMAT_VERSION: u32 = 4;
+
+/// Passed to every nix command of a target whose refs are locked: a `nix.conf`
+/// could otherwise turn pure evaluation off, or give the evaluation builtins
+/// that read the host, and the output would not follow from the config.
+const PURE_EVAL_FLAGS: &[&str] = &[
+    "--pure-eval",
+    "--option",
+    "allow-unsafe-native-code-during-evaluation",
+    "false",
+    "--option",
+    "plugin-files",
+    "",
+];
 
 const NIX_TOOL_ADDR: &str = "//@heph/bin:nix";
 
@@ -56,15 +76,37 @@ struct NixDef {
     /// sorted at parse time so hash is order-independent
     programs: Vec<String>,
     system: String,
+    allow_import_from_derivation: bool,
+}
+
+impl NixDef {
+    /// Why the output is not decided by this config alone; `None` when every
+    /// ref in it is locked to a commit.
+    fn unlocked_reason(&self) -> Option<String> {
+        pin::unlocked_reason(&self.nixpkgs, &self.packages, &self.system)
+    }
+
+    /// What every nix command that evaluates gets, after its subcommand.
+    fn eval_flags(&self) -> Vec<&'static str> {
+        let mut flags = Vec::new();
+        if self.unlocked_reason().is_none() {
+            flags.extend_from_slice(PURE_EVAL_FLAGS);
+        }
+        if !self.allow_import_from_derivation {
+            flags.extend(["--option", "allow-import-from-derivation", "false"]);
+        }
+        flags
+    }
 }
 
 /// Hashes the `nixpkgs` ref as written, not the commit it resolves to. An
 /// unlocked ref (`nixos-unstable`) is therefore resolved again on every run:
 /// the first, one after cache eviction, `--force`, and every stale-miss
-/// re-run. That is sound — a nix target keeps `cache.remote` off, and its
-/// dependents fold its hashout, so a newer resolution rebuilds them rather
-/// than serving stale output — but not reproducible: pin the commit in the
-/// ref to keep nixpkgs fixed.
+/// re-run. That is sound, since the dependents of such a target always fold
+/// its hashout, so a newer resolution rebuilds them rather than serving stale
+/// output, but not reproducible. A ref locked to a commit resolves to one
+/// nixpkgs everywhere, and only there may dependents be keyed on the `hashin`
+/// ([`NixCache`]).
 impl Hash for NixDef {
     fn hash<H: Hasher>(&self, state: &mut H) {
         DRIVER_FORMAT_VERSION.hash(state);
@@ -72,7 +114,73 @@ impl Hash for NixDef {
         self.packages.hash(state);
         self.programs.hash(state);
         self.system.hash(state);
+        if !self.allow_import_from_derivation {
+            "allow_import_from_derivation=false".hash(state);
+        }
     }
+}
+
+/// The `cache` of a `nix` target. Narrower than the shared `cache` attribute:
+/// the files hold paths of this machine's nix store, so they never go to the
+/// remote cache, and the local cache is always on.
+#[derive(Debug, SpecStruct)]
+struct NixCache {
+    /// What dependents are keyed on. `"hashin"`: this target's inputs, so a
+    /// machine whose dependents are cached never runs nix; the default when
+    /// every ref is locked to a commit, and refused otherwise. `False`: the
+    /// output, so nix runs on every machine that needs a dependent's key.
+    /// `True` is refused: the files only work on this machine.
+    remote: Option<RemoteCache>,
+    /// How many cache revisions to retain. Default 1.
+    #[spec(default = 1u32, parse = parse_cache_history)]
+    history: u32,
+}
+
+/// The target's [`CacheConfig`], given why its refs are `unlocked` (`None`
+/// when they are not).
+fn cache_config(
+    cache: Option<NixCache>,
+    nixpkgs: &str,
+    unlocked: Option<&str>,
+) -> anyhow::Result<CacheConfig> {
+    let (remote, history) = cache.map_or((None, 1), |c| (c.remote, c.history));
+    let dependents_key = match (remote, unlocked) {
+        (Some(RemoteCache::Files), _) => anyhow::bail!(
+            "`cache.remote = True` cannot go on a nix target: its files hold paths of this \
+             machine's nix store. Use \"hashin\" or False, or drop `remote`"
+        ),
+        (Some(RemoteCache::Hashin), Some(reason)) => anyhow::bail!(
+            "`cache.remote = \"hashin\"` needs every ref locked to a commit, and {reason}, so the \
+             output could change with nothing telling the dependents. Pin it, as in \
+             `nixpkgs = \"{}\"` (`nix flake metadata` prints the commit), and take packages from \
+             `pkgs` only; or drop `remote`",
+            pin::pinned_form(nixpkgs)
+        ),
+        (Some(RemoteCache::Off), _) | (None, Some(_)) => DependentsKey::Hashout,
+        (Some(RemoteCache::Hashin) | None, None) => DependentsKey::Hashin,
+    };
+    Ok(CacheConfig {
+        history,
+        dependents_key,
+        ..CacheConfig::on(false)
+    })
+}
+
+/// The line an unlocked target writes to its own log, once nix resolved its
+/// `nixpkgs` to `locked`: it answers "why does nix still run here".
+fn unlocked_note(reason: &str, nixpkgs: &str, locked: &str) -> String {
+    let fix = if pin::is_commit_locked(nixpkgs) {
+        "take packages from `pkgs` only to avoid it".to_owned()
+    } else {
+        match pin::pinned_ref(locked) {
+            Some(pinned) => format!("to pin what this run used: nixpkgs = \"{pinned}\""),
+            None => format!(
+                "pin a commit to avoid it: nixpkgs = \"{}\"",
+                pin::pinned_form(nixpkgs)
+            ),
+        }
+    };
+    format!("nix runs on every machine that uses this target, because {reason}; {fix}\n")
 }
 
 /// Config for a `nix` target. `#[derive(Spec)]` provides the parser and the LSP
@@ -80,7 +188,9 @@ impl Hash for NixDef {
 /// non-emptiness is checked in `parse` (a present empty list is still invalid).
 #[derive(Spec)]
 struct NixSpec {
-    /// nixpkgs reference (required).
+    /// nixpkgs flake reference (required). Pin a full commit, as in
+    /// `github:NixOS/nixpkgs/<commit>`: every machine then builds the same
+    /// packages, and dependents can be remote hits without nix running.
     #[spec(required)]
     nixpkgs: String,
     /// Nix packages to provide (required, non-empty).
@@ -92,6 +202,13 @@ struct NixSpec {
     /// Nix system (e.g. `aarch64-darwin`); defaults to the host.
     #[spec(ty = ParamType::String)]
     system: Option<String>,
+    /// Whether evaluating the packages may build a derivation and read its
+    /// output. Default true; `False` makes nix refuse it.
+    #[spec(default = true)]
+    allow_import_from_derivation: bool,
+    /// `{"remote": "hashin" | False, "history": int}`: what dependents are
+    /// keyed on, and how many revisions to keep. Never hashed.
+    cache: Option<NixCache>,
     /// What the target reserves from the resource pools while it runs, e.g.
     /// `{"cpu": 2}`. Defaults to 1 cpu. Never hashed.
     resources: hplugin::driver::Resources,
@@ -152,16 +269,9 @@ fn passthrough_nix_env() -> Vec<(OsString, OsString)> {
     out
 }
 
-/// Resolve a (possibly mutable) flake URL to its locked form via
-/// `nix flake metadata --json`. Output `.url` is the immutable URL containing
-/// the resolved rev / narHash, suitable for `getFlake` in pure-eval mode.
-async fn lock_flake_url(
-    nix_bin: &str,
-    url: &str,
-    log: Option<&mut RunLog<'_>>,
-    ctoken: &(dyn Cancellable + Send + Sync),
-) -> anyhow::Result<String> {
-    let args: Vec<OsString> = [
+/// `nix flake metadata` for `url`.
+fn metadata_args(url: &str, eval_flags: &[&str]) -> Vec<OsString> {
+    [
         "--extra-experimental-features",
         "nix-command flakes",
         "flake",
@@ -169,11 +279,45 @@ async fn lock_flake_url(
         "--json",
         "--no-update-lock-file",
         "--no-write-lock-file",
-        url,
     ]
     .iter()
+    .chain(eval_flags)
+    .chain(&[url])
     .map(OsString::from)
-    .collect();
+    .collect()
+}
+
+/// `nix build` for `expr`, its result linked at `out_link`.
+fn build_args(expr: &str, out_link: &Path, eval_flags: &[&str]) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec![
+        "--extra-experimental-features".into(),
+        "nix-command flakes".into(),
+        "build".into(),
+        "--expr".into(),
+        expr.into(),
+        "--out-link".into(),
+        out_link.into(),
+        "--print-out-paths".into(),
+        // jvns: skip lock-file churn when iterating locally.
+        "--no-update-lock-file".into(),
+        "--no-write-lock-file".into(),
+        // Deliberately NOT `--impure`: disables the flake eval cache.
+    ];
+    args.extend(eval_flags.iter().map(OsString::from));
+    args
+}
+
+/// Resolve a (possibly mutable) flake URL to its locked form via
+/// `nix flake metadata --json`. Output `.url` is the immutable URL containing
+/// the resolved rev / narHash, suitable for `getFlake` in pure-eval mode.
+async fn lock_flake_url(
+    nix_bin: &str,
+    url: &str,
+    eval_flags: &[&str],
+    log: Option<&mut RunLog<'_>>,
+    ctoken: &(dyn Cancellable + Send + Sync),
+) -> anyhow::Result<String> {
+    let args = metadata_args(url, eval_flags);
 
     // setsid=false: nix is a single-process invocation; the supervisor's
     // direct-pid kill is sufficient on hard-shutdown.
@@ -316,6 +460,16 @@ impl ManagedDriver for Driver {
         packages.sort();
         programs.sort();
 
+        let def = NixDef {
+            nixpkgs: spec.nixpkgs,
+            packages,
+            programs,
+            system,
+            allow_import_from_derivation: spec.allow_import_from_derivation,
+        };
+        let unlocked = def.unlocked_reason();
+        let cache = cache_config(spec.cache, &def.nixpkgs, unlocked.as_deref())?;
+
         let nix_tool = Input {
             dep_name: String::new(),
             r#ref: TargetAddr::parse(NIX_TOOL_ADDR, &PkgBuf::from(""))
@@ -327,7 +481,10 @@ impl ManagedDriver for Driver {
                 "unpack_root".to_string(),
                 "tools".to_string(),
             )]),
-            hashed: true,
+            // Its output is the path of this machine's nix. A locked target's
+            // output does not depend on it, and its key is to be the same on
+            // every machine.
+            hashed: unlocked.is_some(),
             runtime: true,
         };
 
@@ -337,7 +494,8 @@ impl ManagedDriver for Driver {
         // one FilePath across the selected output groups — so consumers must
         // pick a specific program via `tools = ["//pkg:env|<program>"]`.
         let pkg = req.target_spec.addr.package.as_str();
-        let outputs: Vec<Output> = programs
+        let outputs: Vec<Output> = def
+            .programs
             .iter()
             .map(|p| {
                 let path = if pkg.is_empty() {
@@ -356,13 +514,6 @@ impl ManagedDriver for Driver {
             })
             .collect();
 
-        let def = NixDef {
-            nixpkgs: spec.nixpkgs,
-            packages,
-            programs,
-            system,
-        };
-
         let hash = {
             let mut h = Xxh3Default::new();
             def.hash(&mut h);
@@ -377,9 +528,7 @@ impl ManagedDriver for Driver {
                 raw_def: Arc::new(def),
                 inputs: vec![nix_tool],
                 outputs,
-                // The wrapper points at host-local /nix/store paths; remote
-                // consumers would not have those paths realized.
-                cache: CacheConfig::on(false),
+                cache,
                 hash,
                 resources: spec.resources,
                 ..Default::default()
@@ -451,28 +600,19 @@ impl ManagedDriver for Driver {
         // eval cache (the single biggest avoidable eval cost — jvns).
         // `nix flake metadata --json <url>` resolves to an immutable URL
         // (containing rev / narHash) which `getFlake` accepts in pure mode.
-        let locked_flake_url = lock_flake_url(&nix_bin, &def.nixpkgs, log.as_mut(), ctoken)
-            .await
-            .with_context(|| format!("lock flake url {}", def.nixpkgs))?;
+        let eval_flags = def.eval_flags();
+        let locked_flake_url =
+            lock_flake_url(&nix_bin, &def.nixpkgs, &eval_flags, log.as_mut(), ctoken)
+                .await
+                .with_context(|| format!("lock flake url {}", def.nixpkgs))?;
+        if let (Some(reason), Some(log)) = (def.unlocked_reason(), log.as_mut()) {
+            let note = unlocked_note(&reason, &def.nixpkgs, &locked_flake_url);
+            log.write(StreamId::Stderr, note.as_bytes()).await;
+        }
 
         let env_name = sanitize_env_name(&addr_str);
         let expr = build_nix_expr(&locked_flake_url, &def.system, &def.packages, &env_name);
-
-        let args: Vec<OsString> = [
-            OsString::from("--extra-experimental-features"),
-            OsString::from("nix-command flakes"),
-            OsString::from("build"),
-            OsString::from("--expr"),
-            OsString::from(&expr),
-            OsString::from("--out-link"),
-            gcroot_path.clone().into_os_string(),
-            OsString::from("--print-out-paths"),
-            // jvns: skip lock-file churn when iterating locally.
-            OsString::from("--no-update-lock-file"),
-            OsString::from("--no-write-lock-file"),
-            // Deliberately NOT `--impure`: disables the flake eval cache.
-        ]
-        .to_vec();
+        let args = build_args(&expr, &gcroot_path, &eval_flags);
 
         // setsid=false: see comment in lock_flake_url for the rationale.
         let spec = proc_exec::Spec {
@@ -898,6 +1038,10 @@ mod fake {
     pub(super) const STORE_TOKEN: &str = "STORE-PATH-MARKER";
     pub(super) const REF: &str = "github:o/r/main";
     pub(super) const LOCKED: &str = "github:o/r/STORE-PATH-MARKER-locked";
+    /// What the driver itself logs for [`REF`], a branch.
+    pub(super) const NOTE: &str = "nix runs on every machine that uses this target, because \
+        `nixpkgs = \"github:o/r/main\"` does not name one full commit; \
+        pin a commit to avoid it: nixpkgs = \"github:o/r/<40-digit commit>\"\n";
 
     pub(super) struct Fake {
         pub(super) dir: tempfile::TempDir,
@@ -1080,7 +1224,7 @@ mod fake {
 /// metadata, a store path) is data and never the log.
 #[cfg(test)]
 mod log_tests {
-    use super::fake::{Fake, STORE_TOKEN, run};
+    use super::fake::{Fake, NOTE, STORE_TOKEN, run};
     use hplugin::error::ProcessFailed;
 
     /// Under `log_capture` the flake lock's and the build's progress reach the
@@ -1092,7 +1236,7 @@ mod log_tests {
         let (res, out, err) = run(&fake, true).await;
         let res = res.expect("run");
         assert!(res.artifacts.is_empty(), "no Log artifact crosses");
-        assert_eq!(err, "fetching flake\nbuilding env\n");
+        assert_eq!(err, format!("fetching flake\n{NOTE}building env\n"));
         assert_eq!(out, "", "nix's stdout is data, never the log");
         assert!(!err.contains(STORE_TOKEN), "{err}");
         let wrapper = std::fs::read_to_string(fake.sandbox().join("ws/pkg/bin/rg"))
@@ -1127,7 +1271,7 @@ mod log_tests {
         assert!(!msg.contains("builder for env failed"), "{msg}");
         assert_eq!(
             err,
-            "fetching flake\nbuilding env\nerror: builder for env failed\n"
+            format!("fetching flake\n{NOTE}building env\nerror: builder for env failed\n")
         );
         assert_eq!(out, "");
 
@@ -1233,5 +1377,309 @@ mod host_path_tests {
                  or: heph run --force //pkg:t\n"
             )
         );
+    }
+}
+
+/// What a ref locked to a commit changes: the cache default, the key, the
+/// flags nix gets and the log. None of it needs nix.
+#[cfg(test)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "tests assert inside `anyhow::Result` bodies so setup failures carry context"
+)]
+mod locked_tests {
+    use super::fake::{Fake, REF, run_def};
+    use super::*;
+    use hcore::hasync::StdCancellationToken;
+    use hcore::htvalue::Value;
+    use hmodel::htaddr::parse_addr;
+    use hplugin::provider::TargetSpec;
+    use std::collections::HashMap;
+
+    const REV: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    fn pinned() -> Value {
+        Value::String(format!("github:NixOS/nixpkgs/{REV}"))
+    }
+
+    fn cache(entries: &[(&str, Value)]) -> (&'static str, Value) {
+        let map = entries
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), v.clone()))
+            .collect();
+        ("cache", Value::Map(map))
+    }
+
+    fn list(items: &[&str]) -> Value {
+        Value::List(items.iter().map(|s| Value::String((*s).into())).collect())
+    }
+
+    /// Parses a target over the pinned nixpkgs, `with` set over its config.
+    async fn parse(with: &[(&str, Value)]) -> anyhow::Result<TargetDef> {
+        let mut config = HashMap::from([
+            ("nixpkgs".to_owned(), pinned()),
+            ("packages".to_owned(), list(&["pkgs.ripgrep"])),
+            ("programs".to_owned(), list(&["rg"])),
+            ("system".to_owned(), Value::String("x86_64-linux".into())),
+        ]);
+        config.extend(with.iter().map(|(k, v)| ((*k).to_owned(), v.clone())));
+        let req = ParseRequest {
+            request_id: "test".to_string(),
+            target_spec: Arc::new(TargetSpec {
+                addr: parse_addr("//pkg:t")?,
+                driver: DRIVER_NAME.to_string(),
+                config,
+                ..Default::default()
+            }),
+        };
+        Ok(Driver::new(PathBuf::from("/nonexistent"))
+            .parse(req, &StdCancellationToken::new())
+            .await?
+            .target_def)
+    }
+
+    fn unlocked() -> (&'static str, Value) {
+        ("nixpkgs", Value::String(REF.to_owned()))
+    }
+
+    /// I6, I7: only a locked target keys its dependents on its `hashin` and
+    /// leaves the path of nix out of its own key; both still stage nix.
+    #[tokio::test]
+    async fn parse_locked_and_unlocked() -> anyhow::Result<()> {
+        let foreign = list(&["(builtins.getFlake \"github:o/r/main\").x"]);
+        for (with, locked) in [
+            (vec![], true),
+            (vec![unlocked()], false),
+            (vec![("packages", foreign)], false),
+        ] {
+            let def = parse(&with).await?;
+            let want = if locked {
+                DependentsKey::Hashin
+            } else {
+                DependentsKey::Hashout
+            };
+            assert_eq!(def.cache.dependents_key, want, "{with:?}");
+            let [nix] = def.inputs.as_slice() else {
+                panic!("one input, got {}", def.inputs.len())
+            };
+            assert_eq!((nix.hashed, nix.runtime), (!locked, true), "{with:?}");
+        }
+        Ok(())
+    }
+
+    /// Every accepted `cache`, and the files stay off the remote in all.
+    #[tokio::test]
+    async fn nix_cache_values() -> anyhow::Result<()> {
+        let remote = |v: Value| cache(&[("remote", v)]);
+        let hashin = || Value::String("hashin".to_owned());
+        let history = || cache(&[("history", Value::Int(3))]);
+        for (with, key, revisions) in [
+            (vec![], DependentsKey::Hashin, 1),
+            (vec![remote(hashin())], DependentsKey::Hashin, 1),
+            (vec![remote(Value::Bool(false))], DependentsKey::Hashout, 1),
+            (vec![history()], DependentsKey::Hashin, 3),
+            (vec![unlocked()], DependentsKey::Hashout, 1),
+            (vec![unlocked(), history()], DependentsKey::Hashout, 3),
+            (
+                vec![unlocked(), remote(Value::Bool(false))],
+                DependentsKey::Hashout,
+                1,
+            ),
+        ] {
+            let got = parse(&with).await?.cache;
+            assert!(got.enabled && !got.remote_enabled, "{with:?}");
+            assert_eq!(
+                (got.dependents_key, got.history),
+                (key, revisions),
+                "{with:?}"
+            );
+        }
+        for (with, needle) in [
+            (vec![remote(Value::Bool(true))], "this machine's nix store"),
+            (
+                vec![unlocked(), remote(Value::Bool(true))],
+                "this machine's nix store",
+            ),
+            (
+                vec![unlocked(), remote(hashin())],
+                "nixpkgs = \"github:o/r/<40-digit commit>\"",
+            ),
+            (
+                vec![remote(Value::String("hashout".to_owned()))],
+                "not supported yet",
+            ),
+            (vec![cache(&[("history", Value::Int(0))])], "history"),
+            (vec![cache(&[("enabled", Value::Bool(false))])], "enabled"),
+            (
+                vec![cache(&[("max_age_local", Value::String("1h".to_owned()))])],
+                "max_age_local",
+            ),
+            (vec![("cache", Value::Bool(false))], "cache"),
+        ] {
+            let Err(e) = parse(&with).await else {
+                panic!("accepted: {with:?}")
+            };
+            let msg = format!("{e:#}");
+            assert!(msg.contains(needle), "{with:?}: {msg}");
+        }
+        Ok(())
+    }
+
+    /// Whatever can change the output moves the key; what only says how to
+    /// cache it does not.
+    #[tokio::test]
+    async fn nix_config_moves_the_hashin() -> anyhow::Result<()> {
+        let base = parse(&[]).await?.hash;
+        let other_commit = format!("github:NixOS/nixpkgs/{}", REV.replace('0', "9"));
+        for with in [
+            ("nixpkgs", Value::String(other_commit)),
+            ("packages", list(&["pkgs.fd"])),
+            ("programs", list(&["fd"])),
+            ("system", Value::String("aarch64-darwin".into())),
+            ("allow_import_from_derivation", Value::Bool(false)),
+        ] {
+            assert_ne!(
+                parse(std::slice::from_ref(&with)).await?.hash,
+                base,
+                "{with:?}"
+            );
+        }
+        for with in [
+            ("allow_import_from_derivation", Value::Bool(true)),
+            cache(&[("remote", Value::Bool(false)), ("history", Value::Int(2))]),
+        ] {
+            assert_eq!(
+                parse(std::slice::from_ref(&with)).await?.hash,
+                base,
+                "{with:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// D4: bytes of a wrapper and arguments of a build, beside the version
+    /// that invalidates them. If this fails, bump `DRIVER_FORMAT_VERSION` and
+    /// update it here: machines on two heph versions share dependents'
+    /// results, and the version is all that keeps their keys apart.
+    #[tokio::test]
+    async fn format_version_pins_the_bytes() -> anyhow::Result<()> {
+        let wrapper = wrapper_script("/nix/store/abc-env/bin/rg", "//pkg:t");
+        let def = parse(&[]).await?;
+        let flags = def.def::<NixDef>().eval_flags();
+        let expr = build_nix_expr("URL", "SYSTEM", &["pkgs.ripgrep".to_owned()], "NAME");
+        let build = build_args(&expr, Path::new("LINK"), &flags);
+        assert_eq!(DRIVER_FORMAT_VERSION, 4);
+        assert_eq!(
+            wrapper,
+            "#!/bin/sh\n\
+             [ -e '/nix/store/abc-env/bin/rg' ] || { printf '%s\\n' \
+             '/nix/store/abc-env/bin/rg missing (its nix store path was collected); \
+             re-run to rebuild it, or: heph run --force //pkg:t' >&2; exit 127; }\n\
+             exec '/nix/store/abc-env/bin/rg' \"$@\"\n"
+        );
+        assert_eq!(
+            build,
+            [
+                "--extra-experimental-features",
+                "nix-command flakes",
+                "build",
+                "--expr",
+                "let flake = builtins.getFlake \"URL\"; pkgs = flake.legacyPackages.\"SYSTEM\"; \
+                 in pkgs.buildEnv { name = \"NAME\"; paths = [ pkgs.ripgrep ]; }",
+                "--out-link",
+                "LINK",
+                "--print-out-paths",
+                "--no-update-lock-file",
+                "--no-write-lock-file",
+                "--pure-eval",
+                "--option",
+                "allow-unsafe-native-code-during-evaluation",
+                "false",
+                "--option",
+                "plugin-files",
+                "",
+            ]
+        );
+        Ok(())
+    }
+
+    /// D11, D12: both nix commands of a locked target evaluate purely, an
+    /// unlocked one keeps the flags it had, and refusing import-from-derivation
+    /// applies to either.
+    #[tokio::test]
+    async fn eval_flags_reach_every_nix_command() -> anyhow::Result<()> {
+        const PURE: &str = "--pure-eval --option allow-unsafe-native-code-during-evaluation false \
+                            --option plugin-files ";
+        const NO_IFD: &str = "--option allow-import-from-derivation false";
+        let no_ifd = || ("allow_import_from_derivation", Value::Bool(false));
+        for (with, pure, refuses_ifd) in [
+            (vec![], true, false),
+            (vec![no_ifd()], true, true),
+            (vec![unlocked()], false, false),
+            (vec![unlocked(), no_ifd()], false, true),
+        ] {
+            let fake = Fake::new();
+            let def = parse(&with).await?;
+            let (res, _, _) = run_def(&fake, &def, false, &StdCancellationToken::new()).await;
+            res?;
+            let calls = std::fs::read_to_string(fake.dir.path().join("calls"))?;
+            assert_eq!(calls.lines().count(), 2, "{calls}");
+            for call in calls.lines() {
+                assert_eq!(call.contains(PURE), pure, "{with:?}: {call}");
+                assert_eq!(call.contains(NO_IFD), refuses_ifd, "{with:?}: {call}");
+            }
+        }
+        Ok(())
+    }
+
+    /// D10: the log of an unlocked target says why nix runs and what to write
+    /// instead; a locked one says nothing.
+    #[tokio::test]
+    async fn an_unlocked_ref_says_so() -> anyhow::Result<()> {
+        let foreign = list(&["(builtins.getFlake \"github:o/r/main\").x"]);
+        let tarball = "https://h/x.tar.gz";
+        for (with, resolved, want) in [
+            (vec![], format!("github:NixOS/nixpkgs/{REV}"), None),
+            (
+                vec![unlocked()],
+                format!("github:o/r/{REV}?narHash=sha256-a%3D"),
+                Some(format!(
+                    "`nixpkgs = \"github:o/r/main\"` does not name one full commit; \
+                     to pin what this run used: nixpkgs = \"github:o/r/{REV}\"\n"
+                )),
+            ),
+            (
+                vec![("nixpkgs", Value::String(tarball.to_owned()))],
+                format!("{tarball}?narHash=sha256-a%3D"),
+                Some(
+                    "pin a commit to avoid it: nixpkgs = \
+                     \"github:NixOS/nixpkgs/<40-digit commit>\"\n"
+                        .to_owned(),
+                ),
+            ),
+            (
+                vec![("packages", foreign)],
+                format!("github:NixOS/nixpkgs/{REV}"),
+                Some("take packages from `pkgs` only to avoid it\n".to_owned()),
+            ),
+        ] {
+            let fake = Fake::new();
+            fake.set_meta(&format!("{{\"url\":\"{resolved}\"}}"));
+            let def = parse(&with).await?;
+            let (res, _, log) = run_def(&fake, &def, true, &StdCancellationToken::new()).await;
+            res?;
+            let note = log
+                .strip_prefix("fetching flake\n")
+                .and_then(|l| l.strip_suffix("building env\n"))
+                .unwrap_or_else(|| panic!("nix's own output is kept: {log}"));
+            match want {
+                None => assert_eq!(note, "", "{with:?}"),
+                Some(want) => {
+                    assert!(note.ends_with(&want), "{with:?}: {note}");
+                    assert_eq!(note.lines().count(), 1, "{note}");
+                }
+            }
+        }
+        Ok(())
     }
 }
