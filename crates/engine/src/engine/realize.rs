@@ -19,7 +19,6 @@ impl RequestState {
     /// Whether some target of `set` has yet to be realized by this request.
     /// Free for an empty set, which is every set of a workspace with no
     /// `"hashin"` target.
-    #[inline]
     pub(crate) fn unrealized(&self, set: &[Addr]) -> bool {
         if set.is_empty() {
             return false;
@@ -50,6 +49,14 @@ impl Engine {
         let runs = todo.into_iter().map(|addr| {
             let (engine, rs, opts) = (Arc::clone(self), Arc::clone(rs), &opts);
             async move {
+                // The one place that says why it runs: what needs it can be
+                // far above it, over targets that were all cached.
+                tracing::debug!(
+                    addr = %addr,
+                    needed_by = rs.parent().map(tracing::field::display),
+                    "resolving a target that dependents were keyed on without running it, \
+                     before its files are used"
+                );
                 engine
                     .result_addr(Arc::clone(&rs), addr, OutputMatcher::None, opts)
                     .await?;

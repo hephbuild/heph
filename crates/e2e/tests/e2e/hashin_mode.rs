@@ -16,6 +16,7 @@
 
 use crate::common::drain;
 use crate::host_paths::{Knobs, engine, write_pkg};
+use anyhow::Context as _;
 use heph::engine::{Engine, OutputMatcher, ResultOptions};
 use heph::htaddr::parse_addr;
 use std::path::Path;
@@ -178,6 +179,24 @@ target(name = "fetch_hash", driver = "bash", hash_deps = ["//pkg:mid"], cache = 
        run = "test -e @STORE@/path || exit 7; printf '{\"token\":\"t\"}' > $OUT_CREDENTIAL")
 target(name = "cred_hash", driver = "auth.credential", sources = ["//pkg:fetch_hash"], ttl = "1h",
        present = {"env": {"T": "${token}"}})
+target(name = "cli_tool", driver = "bash", out = "cli_tool", transitive = {"tools": ["//pkg:support"]},
+       run = """cat > $OUT <<'EOF'
+#!/bin/sh
+test -e @STORE@/path || exit 7
+echo '{"t":"t"}'
+EOF
+chmod +x $OUT""")
+target(name = "cli_dep", driver = "bash", out = "cli_dep", transitive = {"deps": ["//pkg:support"]},
+       run = """cat > $OUT <<'EOF'
+#!/bin/sh
+test -e @STORE@/path || exit 7
+echo '{"t":"t"}'
+EOF
+chmod +x $OUT""")
+target(name = "cred_tool", driver = "auth.credential", ttl = "1h", present = {"env": {"T": "${token}"}},
+       sources = [heph.auth.exec(["cli_tool"], fields = {"token": "t"}, tools = ["//pkg:cli_tool"])])
+target(name = "cred_dep", driver = "auth.credential", ttl = "1h", present = {"env": {"T": "${token}"}},
+       sources = [heph.auth.exec(["cli_dep"], fields = {"token": "t"}, tools = ["//pkg:cli_dep"])])
 target(name = "copied", driver = "bash", deps = {"in": ["//pkg:hp"]}, out = "gen.txt",
        codegen = "copy", run = "echo generated > $OUT")
 target(name = "upper", driver = "bash", deps = {"in": ["//pkg:hp"], "src": [file("src.txt")]},
@@ -508,22 +527,65 @@ async fn a_dep_staged_for_support_files_alone_is_realized() -> anyhow::Result<()
 /// only hashes it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_credential_producer_realizes_before_it_runs() -> anyhow::Result<()> {
-    use heph::engine::credential::Chain;
     for cred in ["//pkg:cred", "//pkg:cred_hash"] {
-        let fleet = Fleet::new()?;
-        let cold = fleet.cold("x", &["//pkg:mid"]).await?;
-        let rs = cold.engine.new_state();
-        let (addr, chain) = (parse_addr(cred)?, Chain::root());
-        let got = tokio::time::timeout(
-            std::time::Duration::from_secs(60),
-            cold.engine.acquire_credential(&rs, &addr, &chain),
-        )
-        .await?
-        .map_err(|e| e.context(cred))?;
-        drain(rs).await;
-        assert_eq!(got.material.fields["token"], "t", "{cred}");
-        assert_eq!(cold.runs(), 1, "{cred}");
+        acquires_realized(cred, &["//pkg:mid"]).await?;
     }
+    Ok(())
+}
+
+/// Acquires `cred` on a cold machine whose remote holds `cached`: its command
+/// finds the store path, so `hp` ran before it.
+async fn acquires_realized(cred: &str, cached: &[&str]) -> anyhow::Result<()> {
+    use heph::engine::credential::Chain;
+    let fleet = Fleet::new()?;
+    let cold = fleet.cold("x", cached).await?;
+    let rs = cold.engine.new_state();
+    let (addr, chain) = (parse_addr(cred)?, Chain::root());
+    let got = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        cold.engine.acquire_credential(&rs, &addr, &chain),
+    )
+    .await?
+    .map_err(|e| e.context(cred.to_owned()))?;
+    drain(rs).await;
+    let token = got.material.fields.get("token").context("no token")?;
+    assert_eq!(token, "t", "{cred}");
+    assert_eq!(cold.runs(), 1, "{cred}");
+    Ok(())
+}
+
+/// H3: a cached target of support files alone, which a credential's tool hands
+/// down to its command as a tool or as a runtime dep. It selects no output, so
+/// its result realizes nothing; what stages it for the command does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_credentials_support_only_tool_or_dep_is_realized() -> anyhow::Result<()> {
+    for kind in ["tool", "dep"] {
+        let tool = format!("//pkg:cli_{kind}");
+        let cached = [tool.as_str(), "//pkg:support"];
+        acquires_realized(&format!("//pkg:cred_{kind}"), &cached).await?;
+    }
+    Ok(())
+}
+
+/// The debug log says why a "hashin" target runs: which target needs it, here
+/// one that only reads it through a cached dep.
+#[tokio::test]
+async fn realizing_says_which_target_needs_it() -> anyhow::Result<()> {
+    let fleet = Fleet::new()?;
+    let cold = fleet.cold("x", &["//pkg:mid"]).await?;
+    let debug = tracing_subscriber::filter::LevelFilter::DEBUG;
+    let run = cold.files("//pkg:test", ResultOptions::default());
+    let (res, log) = crate::codegen_index_write::capture_logs(debug, run).await;
+    assert_eq!(res?, Ok(()));
+    let why: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("keyed on without running it"))
+        .collect();
+    let [line] = why.as_slice() else {
+        panic!("want one line, got {why:?}")
+    };
+    assert!(line.contains("addr=//pkg:hp"), "{line}");
+    assert!(line.contains("needed_by=//pkg:test"), "{line}");
     Ok(())
 }
 

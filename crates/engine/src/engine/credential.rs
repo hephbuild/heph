@@ -2076,13 +2076,29 @@ impl Engine {
             Some(o) => crate::engine::result::OutputMatcher::Exact(vec![o.clone()]),
             None => crate::engine::result::OutputMatcher::All,
         };
+        let opts = crate::engine::result::ResultOptions::default();
+        let result = Arc::clone(self)
+            .result_addr(rs.clone(), &ta.r#ref, outputs.clone(), &opts)
+            .await?;
+        // A result with outputs realized its own set (H3). One with support
+        // files alone looks there like a caller that wants only hashes, so it
+        // is done here, as `inputs_result_exec` does for a target.
+        if !rs
+            .data
+            .hashin_dep_keyed
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(result);
+        }
+        let set = Arc::clone(self).meta(rs.clone(), &ta.r#ref).await?.realize;
+        if !rs.unrealized(&set) {
+            return Ok(result);
+        }
+        // No read of the tool held while others build.
+        drop(result);
+        self.realize(rs, &set).await?;
         Arc::clone(self)
-            .result_addr(
-                rs.clone(),
-                &ta.r#ref,
-                outputs,
-                &crate::engine::result::ResultOptions::default(),
-            )
+            .result_addr(rs.clone(), &ta.r#ref, outputs, &opts)
             .await
     }
 
