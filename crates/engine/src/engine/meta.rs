@@ -472,6 +472,15 @@ fn write_record<'a>(
     Ok(())
 }
 
+/// `input`'s key record over its dep's `meta`, as a `hashin` holds it
+/// ([`write_record`]), for a key made elsewhere that must tell apart what a
+/// `hashin` does: the credential key of a producer.
+pub(crate) fn key_record(input: KeyInput<'_>, meta: &[ArtifactMeta]) -> anyhow::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    write_record(&mut buf, &mut RecordScratch::default(), input, meta)?;
+    Ok(buf)
+}
+
 /// A slot's option and name, and what the run sees of the address `r` names.
 fn put_slot(buf: &mut Vec<u8>, slot: &InputSlot, r: &TargetAddr) {
     put_bytes(buf, slot.option.as_bytes());
@@ -603,10 +612,7 @@ mod tests {
 
     /// The bytes of one key record.
     fn record(input: KeyInput<'_>, res: &EResult) -> Vec<u8> {
-        let mut buf = Vec::new();
-        let mut scratch = RecordScratch::default();
-        write_record(&mut buf, &mut scratch, input, &res.artifacts_meta).expect("record");
-        buf
+        key_record(input, &res.artifacts_meta).expect("record")
     }
 
     /// Golden freeze of a record's bytes in each form. A change moves every
