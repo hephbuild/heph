@@ -127,7 +127,10 @@ impl Row {
             return None;
         }
         let probe = toolchain + 1;
-        row.config["toolchain_probe"] = json!(format!("${{runtime_read:${probe}}}"));
+        row.config.as_object_mut()?.insert(
+            "toolchain_probe".to_string(),
+            json!(format!("${{runtime_read:${probe}}}")),
+        );
         row.unkeyed.push(probe);
         row.swaps.extend([(0, toolchain), (toolchain, probe)]);
         Some(row)
