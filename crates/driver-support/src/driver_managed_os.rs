@@ -5,36 +5,59 @@ use crate::driver_managed::{
 };
 use anyhow::Context;
 use hcore::hasync::Cancellable;
+use hplugin::driver::targetdef::Input;
 use hplugin::driver::{RunInput, RunRequest, RunResponse, inputartifact};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// Puts each run of adjacent inputs linked as subtrees in an order that follows
-/// their content instead of the target's lists.
+/// Puts each run of adjacent inputs linked as subtrees in an order that is a
+/// function of the target's cache key. `declared` are the target's inputs.
 ///
 /// Such an input is listed by the directories it could link whole, and that
 /// depends on what was linked before it: of two inputs sharing a directory, the
-/// first lists the directory and the second its own files. Declaration order
-/// would so reach `$SRC` while no cache key holds it; the hashouts are in the
-/// key. Unhashed inputs stay last: what they link must not change what a hashed
-/// one lists.
-fn order_subtree_links(inputs: &mut [RunInput], unhashed: &HashSet<&str>) {
+/// first lists the directory and the second its own files. So, in this order:
+///
+/// - the inputs whose order the key holds (an ordered slot, or none stated),
+///   as the target declared them: the driver reads their files in that order;
+/// - those of unordered slots, by content: their declared order would reach
+///   `$SRC` while no key holds it, and their hashouts and filters are in it;
+/// - the unhashed ones: what they link must not change what a hashed one lists.
+fn order_subtree_links(inputs: &mut [RunInput], declared: &[Input]) {
     let subtree = |i: &RunInput| {
         crate::stage::is_read_only(&i.annotations)
             && (matches!(i.artifact.r#type, inputartifact::Type::Support)
                 || !crate::stage::is_per_file(&i.annotations))
     };
+    // `(unhashed, unordered)` by origin id, built for the first run that needs it.
+    let mut places: Option<HashMap<&str, (bool, bool)>> = None;
     for run in inputs.chunk_by_mut(|a, b| subtree(a) == subtree(b)) {
         if run.len() > 1 && run.first().is_some_and(subtree) {
-            // An input whose hashout cannot be read fails its own staging.
+            let places = places.get_or_insert_with(|| {
+                declared
+                    .iter()
+                    .map(|i| {
+                        let unordered = i.slot.as_ref().is_some_and(|s| !s.ordered);
+                        (i.origin_id.as_str(), (!i.hashed, unordered))
+                    })
+                    .collect()
+            });
+            // Stable, so equal keys keep the declared order.
             run.sort_by_cached_key(|i| {
-                (
-                    unhashed.contains(i.origin_id.as_str()),
-                    i.artifact.content.hashout().unwrap_or_default(),
-                    i.filters.clone(),
-                )
+                let place = places
+                    .get(i.origin_id.as_str())
+                    .copied()
+                    .unwrap_or_default();
+                let content = place.1.then(|| {
+                    let mut filters = i.filters.clone();
+                    // Sorted, as in the key.
+                    filters.sort_unstable();
+                    // An input whose hashout cannot be read fails its own staging.
+                    let hashout = i.artifact.content.hashout().unwrap_or_default();
+                    (hashout, filters)
+                });
+                (place, content)
             });
         }
     }
@@ -100,18 +123,11 @@ impl ManagedDriverOs {
         // The list the last staged input appended to, still open: a
         // multi-output tool's inputs are adjacent and share one.
         let mut open_list: Option<crate::stage::ListFile> = None;
-        let unhashed: HashSet<&str> = req
-            .target
-            .inputs
-            .iter()
-            .filter(|i| !i.hashed)
-            .map(|i| i.origin_id.as_str())
-            .collect();
         for (unpack_root, mut group) in groups {
             fs::create_dir_all(&unpack_root)
                 .with_context(|| format!("create unpack root {:?}", unpack_root))?;
             if self.stage_dir.is_some() {
-                order_subtree_links(&mut group, &unhashed);
+                order_subtree_links(&mut group, &req.target.inputs);
             }
             for input in group {
                 let list_path = lists.path_for(&input)?;
@@ -269,7 +285,7 @@ mod tests {
     use async_trait::async_trait;
     use hcore::hasync::StdCancellationToken;
     use hplugin::driver::inputartifact::{InputArtifact, Type};
-    use hplugin::driver::targetdef::{Input, InputMode, InputOrigin, InputSlot, TargetDef};
+    use hplugin::driver::targetdef::{InputMode, InputOrigin, InputSlot, TargetDef};
     use hplugin::driver::{
         ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse,
         ParseRequest, ParseResponse, RunInput,
@@ -656,6 +672,73 @@ mod tests {
             assert_eq!(listed(&inputs).await?, ["sdk", "sdk/a"], "{inputs:?}");
         }
         Ok(())
+    }
+
+    /// The order the read-only inputs `(id, slot, hashed, filters)` are linked
+    /// in, by id. The hashout is the id without its last character.
+    fn linked(inputs: &[(&str, Option<InputSlot>, bool, &[&str])]) -> Vec<String> {
+        let (mut run, declared): (Vec<RunInput>, Vec<Input>) = inputs
+            .iter()
+            .map(|(id, slot, hashed, filters)| {
+                let mut input = read_only_input();
+                let hashout = id.split_at(id.len() - 1).0;
+                input.artifact.content = crate::stage::tests::content(hashout, &[]);
+                input.origin_id = (*id).to_string();
+                input.filters = filters.iter().map(|f| (*f).to_string()).collect();
+                let mut declared = Input::standard(
+                    hplugin::driver::TargetAddr {
+                        r#ref: input.source_addr.clone(),
+                        output: None,
+                        filters: input.filters.clone(),
+                    },
+                    InputMode::Standard,
+                    (*id).to_string(),
+                    BTreeMap::new(),
+                );
+                declared.slot = slot.clone();
+                declared.hashed = *hashed;
+                (input, declared)
+            })
+            .unzip();
+        order_subtree_links(&mut run, &declared);
+        run.into_iter().map(|i| i.origin_id).collect()
+    }
+
+    /// Only the inputs of an unordered slot are put in another order: one
+    /// whose position the key holds keeps the order the driver reads its files
+    /// in, the one FUSE serves them in too.
+    #[test]
+    fn only_unordered_slots_are_linked_by_content() {
+        let ordered = || Some(InputSlot::ordered("layers", ""));
+        let unordered = || Some(InputSlot::unordered("deps", ""));
+        for slot in [ordered(), None] {
+            assert_eq!(
+                linked(&[
+                    ("h2.", unordered(), true, &[]),
+                    ("h9.", slot.clone(), true, &[]),
+                    ("h1.", unordered(), true, &[]),
+                    ("h3.", slot.clone(), true, &[]),
+                    ("h0.", slot, false, &[]),
+                ]),
+                ["h9.", "h3.", "h1.", "h2.", "h0."]
+            );
+        }
+    }
+
+    /// Two inputs of one content are told apart by their filters, sorted as
+    /// the key sorts them: respelling a filter list must not change the order.
+    #[test]
+    fn equal_content_is_ordered_by_sorted_filters() {
+        let slot = || Some(InputSlot::unordered("deps", ""));
+        for respelled in [["a", "z"], ["z", "a"]] {
+            assert_eq!(
+                linked(&[
+                    ("h_m", slot(), true, &["m"]),
+                    ("h_a", slot(), true, &respelled),
+                ]),
+                ["h_a", "h_m"]
+            );
+        }
     }
 
     /// R29, for every driver: an entrypoint's read-only input is linked from
