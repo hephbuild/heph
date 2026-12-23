@@ -16,10 +16,10 @@
 //!
 //! # Hashing
 //!
-//! [`ViewContent::hashout`] is derived from `(source hashout, transform)`
-//! rather than read off the rewritten bytes. That is sound because the
-//! transform is a pure function of the path set: identical source content plus
-//! an identical transform can only produce identical output. It is also what
+//! [`ViewContent::hashout`] is derived from `(source hashout, path mapping)`
+//! rather than read off the rewritten bytes. That is sound because the mapping
+//! is all a view adds: identical source content with every path sent to an
+//! identical place can only produce identical output. It is also what
 //! keeps the view free — computing a true content hash would mean reading every
 //! byte, which is the copy we are trying to avoid.
 //!
@@ -42,8 +42,8 @@ use super::{Content, WalkEntry, WalkEntryKind};
 /// Field order below is also the order the rules apply, and the docs on
 /// [`PathTransform::resolve`] spell out the interactions. The type derives
 /// `Hash` over the *pattern strings* (not compiled globs) so a driver can fold
-/// it straight into its target-def hash — which is what makes a changed
-/// transform invalidate consumers' cache keys.
+/// it straight into its target-def hash. A consumer's cache key moves with the
+/// paths a transform gives, through [`ViewContent::hashout`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct PathTransform {
     /// Glob patterns a path must match to be kept. Empty keeps everything.
@@ -702,23 +702,22 @@ impl Content for ViewContent {
         })))
     }
 
-    /// Derived from the source hashout and the transform — see the module docs
-    /// for why that is sound and why it is not the rewritten bytes' hash.
+    /// Derived from the source hashout and the [`mapping`](Self::mapping) — see
+    /// the module docs for why that is sound and why it is not the rewritten
+    /// bytes' hash.
     ///
-    /// It deliberately does *not* fold in the [`RenamePlan`], even though the
-    /// plan can in principle shift without this source changing: a `rename` key
-    /// binds to the best-tier match across every dep, so a *sibling* dep gaining
-    /// or losing a better match rebinds it. That is covered, one level up. The
-    /// plan is a function of the transform and the full path set, and any change
-    /// to a sibling's paths changes that sibling's own hashout (paths are part
-    /// of its content hash) — or, if the sibling appeared or vanished entirely,
-    /// changes the group's `deps` and so its def hash. Either way the consumer's
-    /// `hashin` moves, because it folds in every dep hashout. Hashing the plan
-    /// here would add nothing and would make two artifacts' identities depend on
-    /// each other.
+    /// The mapping, not what it was resolved from. The transform alone misses
+    /// two things that decide a path: the package its patterns match relative
+    /// to, and the [`RenamePlan`], which a sibling's package can shift while
+    /// every hashout stays. And a consumer sees only the paths, so a dep that
+    /// moves to another package, or a pattern spelled another way, moves its
+    /// key only when a path moves.
+    ///
+    /// Resolving lists the source's paths, which a view built by
+    /// [`with_source_paths`](Self::with_source_paths) has already done. One
+    /// that rewrites nothing is not resolved at all: its paths are the
+    /// source's, and the source's hashout holds those.
     fn hashout(&self) -> anyhow::Result<String> {
-        use std::hash::Hash as _;
-
         let source = self
             .source
             .hashout()
@@ -731,11 +730,18 @@ impl Content for ViewContent {
             return Ok(String::new());
         }
         let mut h = xxhash_rust::xxh3::Xxh3::new();
-        h.update(b"heph-view-v1\0");
+        h.update(b"heph-view-v2\0");
         h.update(source.as_bytes());
         h.update(&[0]);
-        let mut fold = FoldHasher(&mut h);
-        self.transform.hash(&mut fold);
+        if !(self.transform.is_identity() && self.plan.is_empty()) {
+            for (src, dst) in self.mapping()?.pairs() {
+                for path in [src, dst] {
+                    let path = path.as_os_str().as_encoded_bytes();
+                    h.update(&(path.len() as u64).to_le_bytes());
+                    h.update(path);
+                }
+            }
+        }
         Ok(format!("{:x}", h.digest()))
     }
 
@@ -839,20 +845,6 @@ impl std::io::Read for ViewTarReader {
             }
         }
         Ok(n)
-    }
-}
-
-/// Adapts `std::hash::Hasher` onto xxh3 so [`PathTransform`]'s derived `Hash`
-/// can fold into the same digest as the literal writes around it.
-struct FoldHasher<'a>(&'a mut xxhash_rust::xxh3::Xxh3);
-
-impl std::hash::Hasher for FoldHasher<'_> {
-    fn write(&mut self, bytes: &[u8]) {
-        self.0.update(bytes);
-    }
-
-    fn finish(&self) -> u64 {
-        self.0.digest()
     }
 }
 
@@ -1505,6 +1497,82 @@ mod tests {
         assert_ne!(a, b, "transform must be part of the view's identity");
         assert_eq!(a, c, "same transform must be stable across constructions");
         assert_ne!(a, "sourcehash", "view must not inherit the source hashout");
+    }
+
+    /// Two spellings of one move, and a package that decides no path, are one
+    /// view: a consumer sees the paths only.
+    #[test]
+    fn view_hashout_is_of_the_paths_not_of_what_gave_them() {
+        let hashout = |strip: &str, pkg: &str| {
+            ViewContent::new(
+                source(&[("app/out/x", "data")]),
+                PathTransform {
+                    strip_prefix: Some(strip.into()),
+                    ..transform()
+                },
+                Some(pkg.into()),
+                RenamePlan::default(),
+            )
+            .hashout()
+            .unwrap()
+        };
+        let full = hashout("app/out", "app");
+        assert_eq!(full, hashout("out", "app"), "another spelling");
+        assert_eq!(full, hashout("app/out", "elsewhere"), "another package");
+        assert_ne!(full, hashout("out", "elsewhere"), "`out` strips nothing");
+    }
+
+    /// The rename binds to the one survivor across every dep, so the package
+    /// of a sibling can rename or drop a file of this view.
+    #[test]
+    fn view_hashout_changes_with_a_siblings_package() {
+        let t = PathTransform {
+            include: vec!["f".into()],
+            rename: Rename::Sole("out".into()),
+            ..transform()
+        };
+        let view = |sibling: &str| {
+            let own = src(Some("x"), &["x/y/f"]);
+            let sibling = src(Some(sibling), &["x/y/f", "x/z/f"]);
+            let plan = t.plan(&[own.clone(), sibling]).unwrap();
+            ViewContent::with_source_paths(source(&[("x/y/f", "data")]), t.clone(), plan, own)
+                .unwrap()
+        };
+        let (renamed, dropped) = (view("x/y"), view("x/z"));
+        assert_eq!(renamed.entry_paths().unwrap(), [p("out")]);
+        assert!(dropped.entry_paths().unwrap().is_empty());
+        assert_ne!(renamed.hashout().unwrap(), dropped.hashout().unwrap());
+    }
+
+    /// A view that rewrites nothing answers without listing its source, which
+    /// for a cached artifact is a scan of the whole archive.
+    #[test]
+    fn view_hashout_of_an_identity_lists_no_path() {
+        struct Unlistable;
+        impl Content for Unlistable {
+            fn reader(&self) -> anyhow::Result<Box<dyn std::io::Read>> {
+                anyhow::bail!("not used")
+            }
+            fn walk(
+                &self,
+            ) -> anyhow::Result<Box<dyn Iterator<Item = anyhow::Result<WalkEntry>> + '_>>
+            {
+                anyhow::bail!("walked")
+            }
+            fn hashout(&self) -> anyhow::Result<String> {
+                Ok("sourcehash".to_string())
+            }
+            fn entry_paths(&self) -> anyhow::Result<Vec<PathBuf>> {
+                anyhow::bail!("listed")
+            }
+        }
+        let view = ViewContent::new(
+            Arc::new(Unlistable),
+            transform(),
+            Some("app".into()),
+            RenamePlan::default(),
+        );
+        assert!(!view.hashout().unwrap().is_empty());
     }
 
     #[test]

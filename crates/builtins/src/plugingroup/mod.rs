@@ -289,13 +289,9 @@ impl hplugin::driver::Driver for Driver {
             h.update(d.as_bytes());
         }
         deps.hash_names(&mut h);
-        // Folded into the def hash, which is folded into every consumer's
-        // `hashin`. This is what makes changing a `prefix` invalidate the
-        // targets that depend on this group — nothing else would, because a
-        // transform changes no dep's hashout. Written only when non-identity so
-        // the digest of an ordinary aggregate group is byte-identical to what
-        // it was before transforms existed, and no cached revision is
-        // invalidated by this feature landing.
+        // A transform changes no dep's hashout, so the group's own key moves
+        // with it only through here. (Its consumers' keys move through the
+        // views' hashouts, when it gives another path.)
         if relocating {
             use std::hash::Hash as _;
             h.update(b"\0group-transform-v1\0");

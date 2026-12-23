@@ -419,3 +419,53 @@ async fn relocating_groups_of_one_content_are_read_apart() {
         .expect("build :use");
     assert_eq!(read.0, "xy");
 }
+
+/// What `:show` prints of a relocating group of `//x:g`, then of `//x/y:g`,
+/// and the key of `:show` in both. The two re-export the same `x/f` and
+/// `x/y/f`, so only the package of the group's dep differs.
+async fn moved_to_another_package(transform: &str) -> anyhow::Result<[(String, String); 2]> {
+    let reexport = "target(name = \"g\", driver = \"group\", deps = [\"//:both\"], \
+                    include = [\"**/f\"])\n";
+    let text = |dep: &str| {
+        format!(
+            "target(name = \"t\", driver = \"group\", deps = [\"{dep}\"], {transform})\n\
+             target(name = \"show\", driver = \"bash\", out = \"o.out\", deps = [\":t\"], \
+             run = \"cat $SRC > $OUT\")\n"
+        )
+    };
+    let ws = workspace("p", &text("//x:g"));
+    rewrite_build(
+        &ws,
+        "",
+        "target(name = \"both\", driver = \"bash\", out = [\"x/f\", \"x/y/f\"], \
+         run = \"mkdir -p x/y; printf x > x/f; printf y > x/y/f\")\n",
+    );
+    rewrite_build(&ws, "x", reexport);
+    rewrite_build(&ws, "x/y", reexport);
+    let first = build(&ws, "//p:show").await?;
+    rewrite_build(&ws, "p", &text("//x/y:g"));
+    let second = build(&ws, "//p:show").await?;
+    Ok([(first.out, first.hashin), (second.out, second.hashin)])
+}
+
+/// The group's patterns match relative to its dep's package, so moving the dep
+/// can select another file of the same content.
+#[tokio::test]
+async fn moving_a_relocated_dep_moves_the_consumers_key_with_the_paths() -> anyhow::Result<()> {
+    let [x, y] = moved_to_another_package("include = [\"f\"]").await?;
+    assert_eq!([x.0.as_str(), y.0.as_str()], ["x", "y"]);
+    assert_ne!(x.1, y.1, "the key must move");
+    Ok(())
+}
+
+/// Where the paths come out the same the consumer cannot see the move, even
+/// under a transform that could have shown it.
+#[tokio::test]
+async fn moving_a_relocated_dep_keeps_the_consumers_key_with_the_paths() -> anyhow::Result<()> {
+    for transform in ["prefix = \"lib\"", "include = [\"**/f\"]"] {
+        let [x, y] = moved_to_another_package(transform).await?;
+        assert_eq!([x.0.as_str(), y.0.as_str()], ["xy", "xy"], "{transform}");
+        assert_eq!(x.1, y.1, "{transform}: the key must stay");
+    }
+    Ok(())
+}
