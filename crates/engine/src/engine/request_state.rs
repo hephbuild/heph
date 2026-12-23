@@ -886,6 +886,10 @@ pub struct RequestStateData {
         Result<Arc<crate::engine::result::MemoResult>, ArcErr>,
     >,
     pub(crate) mem_execute_cache: Memoizer<(AddrKey, String), ExecuteCacheResult>,
+    /// The approval of a run that needs one, keyed as the run. Apart from
+    /// `mem_execute_cache` because that one computes again after a query's
+    /// cycle ([`RequestState::memoized`]), and nobody is asked twice.
+    pub(crate) mem_approval: Memoizer<(AddrKey, String), Result<(), ArcErr>>,
     /// Single-flights the per-addr result-LOCK + cache-fetch/execute, keyed by
     /// `Addr` ALONE (not `is_top`/`outputs`). The `(outputs, is_top)`
     /// `mem_result` cells all await this, share its one riding read guard (held
@@ -1357,6 +1361,40 @@ struct Crumb {
     parent: Option<Arc<Crumb>>,
 }
 
+/// One query's look at one candidate ([`RequestState::speculative`]), and the
+/// look it was made under. Told apart by address.
+#[derive(Debug)]
+struct Speculation {
+    parent: Option<Arc<Speculation>>,
+}
+
+/// Rides a [`CycleError`] out of a memo cell computed under a speculative
+/// state: the cycle may be closed by the look itself, which is no dependency,
+/// so it holds for that look and nobody else ([`RequestState::memoized`]).
+/// `None`: computed under no look, whatever an inner mark says. Prints
+/// nothing: it is not a cause.
+#[derive(Debug)]
+struct FoundUnder(Option<Arc<Speculation>>);
+
+/// Mark `e`, what a memo cell computed under `look` failed with, if it is a
+/// cycle. The outermost mark is then always the cell's own; an error no look
+/// touched is left as it is.
+fn mark_cycle(e: anyhow::Error, look: Option<Arc<Speculation>>) -> anyhow::Error {
+    use hcore::hmemoizer::find;
+    if find::<CycleError>(&e).is_none() || (look.is_none() && find::<FoundUnder>(&e).is_none()) {
+        return e;
+    }
+    e.context(FoundUnder(look))
+}
+
+impl std::fmt::Display for FoundUnder {
+    fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        Ok(())
+    }
+}
+
+impl std::error::Error for FoundUnder {}
+
 /// The targets `--force` / `--no-scratch` reach on a selector run: every target
 /// the run's selector matches, in a package the run's walk enumerates.
 ///
@@ -1485,7 +1523,7 @@ pub struct RequestState {
     ///
     /// [`speculative`]: RequestState::speculative
     crumbs: Option<Arc<Crumb>>,
-    /// When `true`, this subtree is a *speculative* inspection — a query
+    /// When set, this subtree is a *speculative* inspection — a query
     /// resolving a candidate's spec/def only to evaluate its matcher, not as a
     /// real dependency. [`track_dep`] then checks the breadcrumb for ancestor
     /// reentry (so the query can skip cycle-inducing candidates) but does **not**
@@ -1493,7 +1531,7 @@ pub struct RequestState {
     /// phantom dependency and close a false cycle later.
     ///
     /// [`track_dep`]: RequestState::track_dep
-    speculative: bool,
+    speculative: Option<Arc<Speculation>>,
     /// Set under a target being *built* from a speculative state (a provider
     /// asked for it through its executor), with a credentialed cache: its
     /// waits are real, but [`track_dep`] records no edge for them, so it
@@ -1615,7 +1653,7 @@ impl WeakRequestState {
             data: self.data.upgrade()?,
             skip_providers: Arc::clone(&self.skip_providers),
             crumbs: None,
-            speculative: false,
+            speculative: None,
             speculative_build: false,
             closure_walks: self.closure_walks.clone(),
             fetch: None,
@@ -2524,7 +2562,7 @@ impl RequestState {
     pub(crate) fn for_build(&self, target: Addr, credentialed: bool) -> Arc<RequestState> {
         self.child(
             target,
-            self.speculative_build || (self.speculative && credentialed),
+            self.speculative_build || (self.speculative.is_some() && credentialed),
         )
     }
 
@@ -2537,7 +2575,7 @@ impl RequestState {
             data: Arc::clone(&self.data),
             skip_providers: Arc::clone(&self.skip_providers),
             crumbs,
-            speculative: self.speculative,
+            speculative: self.speculative.clone(),
             speculative_build,
             closure_walks: self.closure_walks.clone(),
             fetch: self.fetch.clone(),
@@ -2553,7 +2591,7 @@ impl RequestState {
             data: Arc::clone(&self.data),
             skip_providers: Arc::clone(&self.skip_providers),
             crumbs: self.crumbs.clone(),
-            speculative: self.speculative,
+            speculative: self.speculative.clone(),
             speculative_build: self.speculative_build,
             closure_walks: self.closure_walks.clone(),
             fetch: Some(Arc::new(crate::engine::event::FetchScope {
@@ -2613,7 +2651,7 @@ impl RequestState {
             data: Arc::clone(&self.data),
             skip_providers: Arc::new(set),
             crumbs: self.crumbs.clone(),
-            speculative: self.speculative,
+            speculative: self.speculative.clone(),
             speculative_build: self.speculative_build,
             closure_walks: self.closure_walks.clone(),
             fetch: self.fetch.clone(),
@@ -2635,7 +2673,9 @@ impl RequestState {
             data: Arc::clone(&self.data),
             skip_providers: Arc::clone(&self.skip_providers),
             crumbs: self.crumbs.clone(),
-            speculative: true,
+            speculative: Some(Arc::new(Speculation {
+                parent: self.speculative.clone(),
+            })),
             speculative_build: false,
             closure_walks: self.closure_walks.clone(),
             fetch: self.fetch.clone(),
@@ -2668,6 +2708,67 @@ impl RequestState {
         self.data.dep_dag.lock().listen(addr)
     }
 
+    /// [`Memoizer::once`] on one of the request's tables whose computation
+    /// resolves targets under this state.
+    ///
+    /// The tables are keyed by addr and shared by every chain of the request,
+    /// but a cycle a query's look met may exist for that look only: the edge
+    /// from the query to its candidate is none of the graph's. So a cycle
+    /// found under a look this state is not part of is not its answer, and it
+    /// computes its own. That ends: a cell this call creates runs under this
+    /// very state.
+    pub(crate) async fn memoized<K, T, F, Fut>(
+        &self,
+        memo: &Memoizer<K, Result<T, ArcErr>>,
+        key: K,
+        compute: impl Fn() -> F,
+    ) -> Result<T, ArcErr>
+    where
+        K: std::hash::Hash + Eq + Send + Sync + 'static + std::fmt::Debug + Clone,
+        T: Clone + Send + Sync + 'static,
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = anyhow::Result<T>> + Send + 'static,
+    {
+        // The common case, answered without the box below or a copy of the key.
+        if let Some(Ok(v)) = memo.peek(&key) {
+            return Ok(v);
+        }
+        loop {
+            let (look, compute) = (self.speculative.clone(), compute());
+            // Both futures are boxed for their size: this one is held by every
+            // caller up the stack, and the computation's first poll runs on
+            // its caller's.
+            let res = Box::pin(memo.once(key.clone(), move || {
+                let fut = Box::pin(compute());
+                async move { fut.await.map_err(|e| mark_cycle(e, look)) }
+            }))
+            .await;
+            match &res {
+                Err(e) if self.is_others_cycle(e) => {
+                    // Only this error: another caller may have recomputed.
+                    memo.evict_if(&key, |v| matches!(v, Err(cached) if Arc::ptr_eq(cached, e)));
+                }
+                _ => return res,
+            }
+        }
+    }
+
+    /// Whether `e` is a cycle found under a look this state is not part of.
+    /// The outermost mark is the look the cell itself was computed under.
+    fn is_others_cycle(&self, e: &anyhow::Error) -> bool {
+        let Some(FoundUnder(Some(found))) = hcore::hmemoizer::find::<FoundUnder>(e) else {
+            return false;
+        };
+        let mut mine = self.speculative.as_ref();
+        while let Some(look) = mine {
+            if Arc::ptr_eq(look, found) {
+                return false;
+            }
+            mine = look.parent.as_ref();
+        }
+        true
+    }
+
     /// Record that the current `parent` depends on `addr`, returning a
     /// [`CycleError`] if that closes a cycle.
     ///
@@ -2679,7 +2780,7 @@ impl RequestState {
     /// rejected candidate never pollutes it. Under a target being built from a
     /// speculative state, `addr` is recorded as a graph root (no edge).
     pub fn track_dep(&self, addr: &Addr) -> Result<(), CycleError> {
-        if self.speculative {
+        if self.speculative.is_some() {
             let mut cur = self.crumbs.as_deref();
             let mut back: Vec<&Addr> = Vec::new();
             while let Some(crumb) = cur {
@@ -2773,7 +2874,7 @@ impl Drop for RequestState {
         // Only speculative states counted up, so only they count down. A
         // non-speculative state pays one predictable branch here; there is no
         // atomic on that path.
-        if self.speculative {
+        if self.speculative.is_some() {
             self.data.speculative_live.fetch_sub(1, Ordering::AcqRel);
         }
     }
@@ -3128,6 +3229,7 @@ impl Engine {
             dep_dag: Mutex::new(DepDag::new()),
             speculative_live: std::sync::atomic::AtomicUsize::new(0),
             mem_execute_cache: Memoizer::with_tag_task("execute_cache", self.runtime.clone()),
+            mem_approval: Memoizer::with_tag_task("approval", self.runtime.clone()),
             mem_locked_result: Memoizer::with_tag_task("locked_result", self.runtime.clone()),
             mem_codegen_tree: Memoizer::with_tag_task("codegen_tree", self.runtime.clone()),
             mem_credential_sandbox: Memoizer::with_tag_task(
@@ -3192,7 +3294,7 @@ impl Engine {
             data: Arc::clone(&data),
             skip_providers: Arc::new(HashSet::new()),
             crumbs: None,
-            speculative: false,
+            speculative: None,
             speculative_build: false,
             closure_walks: None,
             fetch: None,
@@ -3696,6 +3798,193 @@ mod tests {
         Ok(())
     }
 
+    fn cycle() -> anyhow::Error {
+        CycleError {
+            path: vec![addr("a"), addr("b"), addr("a")],
+        }
+        .into()
+    }
+
+    /// One memo cell asked for through [`RequestState::memoized`], and how
+    /// many times it was computed.
+    struct Cell {
+        memo: Memoizer<&'static str, Result<(), ArcErr>>,
+        runs: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Cell {
+        fn new() -> Self {
+            Self {
+                memo: Memoizer::with_tag_task("test", tokio::runtime::Handle::current()),
+                runs: Arc::default(),
+            }
+        }
+
+        fn runs(&self) -> usize {
+            self.runs.load(Ordering::SeqCst)
+        }
+
+        /// Ask under `rs`, with a computation that ends in `found`'s error
+        /// once it returns. Bounded: asking again and again is a failure.
+        async fn ask<Fut>(
+            &self,
+            rs: &RequestState,
+            found: impl Fn() -> Fut + Clone + Send + 'static,
+        ) -> Result<(), ArcErr>
+        where
+            Fut: Future<Output = anyhow::Result<()>> + Send + 'static,
+        {
+            let asked = rs.memoized(&self.memo, "cell", || {
+                let (runs, found) = (Arc::clone(&self.runs), found.clone());
+                move || async move {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    found().await
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(20), Box::pin(asked))
+                .await
+                .expect("computes for ever")
+        }
+
+        async fn ask_cyclic(&self, rs: &RequestState) -> bool {
+            let res = self.ask(rs, || async { Err(cycle()) }).await;
+            res.is_err_and(|e| hcore::hmemoizer::find::<CycleError>(&e).is_some())
+        }
+    }
+
+    /// A cycle found under a look holds for the looks made inside it, and for
+    /// no one else: not a look beside it, nor the look around it.
+    #[tokio::test]
+    async fn a_looks_cycle_is_the_answer_of_the_looks_inside_it_only() -> anyhow::Result<()> {
+        let (_dir, engine) = test_engine()?;
+        let root = engine.new_state();
+        let outer = root.speculative();
+        // States forked from a look are still that look's.
+        let inner = outer.with_parent(addr("t")).speculative();
+        let beside = root.speculative();
+
+        let cell = Cell::new();
+        assert!(cell.ask_cyclic(&outer).await);
+        assert!(cell.ask_cyclic(&outer.with_parent(addr("t"))).await);
+        assert!(cell.ask_cyclic(&inner).await);
+        assert_eq!(cell.runs(), 1, "the outer look's cycle is the inner's");
+        assert!(cell.ask_cyclic(&beside).await);
+        assert_eq!(cell.runs(), 2, "and not the one's beside it");
+
+        let cell = Cell::new();
+        assert!(cell.ask_cyclic(&inner).await);
+        assert!(cell.ask_cyclic(&outer).await);
+        assert_eq!(cell.runs(), 2, "the inner look's cycle is not the outer's");
+
+        // Computed anew with a value, which is then everybody's.
+        cell.ask(&root, || async { Ok(()) })
+            .await
+            .map_err(hcore::hmemoizer::unwrap_arc_err)?;
+        assert!(!cell.ask_cyclic(&beside).await);
+        assert_eq!(cell.runs(), 3);
+        Ok(())
+    }
+
+    /// A cell computed under no look that fails with a cycle found under one
+    /// has its own mark on top: its answer is everybody's.
+    #[tokio::test]
+    async fn the_mark_of_the_cell_itself_counts_not_one_inside_it() -> anyhow::Result<()> {
+        let (_dir, engine) = test_engine()?;
+        let root = engine.new_state();
+        let (look, other) = (root.speculative(), root.speculative());
+
+        let under_look = || mark_cycle(cycle(), look.speculative.clone());
+        assert!(!look.is_others_cycle(&under_look()));
+        assert!(root.is_others_cycle(&under_look()));
+        assert!(other.is_others_cycle(&under_look()));
+
+        let under_none = mark_cycle(under_look(), None);
+        for rs in [&root, &look, &other] {
+            assert!(!rs.is_others_cycle(&under_none));
+        }
+        // And a look's over another's: the outer mark decides.
+        let under_other = mark_cycle(under_look(), other.speculative.clone());
+        assert!(!other.is_others_cycle(&under_other));
+        assert!(look.is_others_cycle(&under_other));
+
+        // Nothing but a cycle is marked, nor a cycle no look touched.
+        let marked = |e: &anyhow::Error| hcore::hmemoizer::find::<FoundUnder>(e).is_some();
+        assert!(marked(&under_look()));
+        assert!(!marked(&mark_cycle(cycle(), None)));
+        let failed = mark_cycle(anyhow::anyhow!("failed"), look.speculative.clone());
+        assert!(!marked(&failed));
+
+        // The same through the cells.
+        let (outside, inside) = (Cell::new(), Arc::new(Cell::new()));
+        let through_look = {
+            let (inside, look) = (Arc::clone(&inside), Arc::clone(&look));
+            move || {
+                let (inside, look) = (Arc::clone(&inside), Arc::clone(&look));
+                async move {
+                    inside
+                        .ask(&look, || async { Err(cycle()) })
+                        .await
+                        .map_err(hcore::hmemoizer::unwrap_arc_err)
+                }
+            }
+        };
+        assert!(outside.ask(&root, through_look).await.is_err());
+        assert!(outside.ask_cyclic(&other).await);
+        assert_eq!(outside.runs(), 1);
+        Ok(())
+    }
+
+    /// A caller that joined a look's cell before it failed computes its own
+    /// answer, as one that finds the failure does.
+    #[tokio::test]
+    async fn a_caller_that_joined_a_looks_cell_computes_its_own() -> anyhow::Result<()> {
+        let (_dir, engine) = test_engine()?;
+        let root = engine.new_state();
+        let look = root.speculative();
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let cell = Cell::new();
+
+        let held = {
+            let gate = Arc::clone(&gate);
+            move || {
+                let gate = Arc::clone(&gate);
+                async move {
+                    drop(gate.acquire().await?);
+                    Err(cycle())
+                }
+            }
+        };
+        let mut looking = Box::pin(cell.ask(&look, held));
+        assert!(futures::poll!(looking.as_mut()).is_pending());
+        let mut joined = Box::pin(cell.ask(&root, || async { Ok(()) }));
+        assert!(futures::poll!(joined.as_mut()).is_pending());
+        assert_eq!(cell.runs(), 1, "one cell, joined");
+
+        gate.add_permits(1);
+        let (looked, joined) = tokio::join!(looking, joined);
+        assert!(looked.is_err(), "the look's answer is its cycle");
+        joined.map_err(hcore::hmemoizer::unwrap_arc_err)?;
+        assert_eq!(cell.runs(), 2);
+        Ok(())
+    }
+
+    /// A cycle of the graph itself is found again by the caller's own
+    /// computation, returned after that one, and kept for the request.
+    #[tokio::test]
+    async fn a_genuine_cycle_is_returned_after_one_more_computation() -> anyhow::Result<()> {
+        let (_dir, engine) = test_engine()?;
+        let root = engine.new_state();
+        let look = root.speculative();
+        let cell = Cell::new();
+        assert!(cell.ask_cyclic(&look).await);
+        assert!(cell.ask_cyclic(&root).await);
+        assert_eq!(cell.runs(), 2);
+        assert!(cell.ask_cyclic(&root).await);
+        assert!(cell.ask_cyclic(&look).await);
+        assert_eq!(cell.runs(), 2, "found under no look: everybody's");
+        Ok(())
+    }
+
     /// A walk's state is the request's own but for the providers its starter
     /// skipped, and takes no part in the count of speculative states.
     #[test]
@@ -3712,7 +4001,7 @@ mod tests {
         let live = root.speculative_live();
         let walk = weak.upgrade().ok_or_else(|| anyhow::anyhow!("gone"))?;
         assert_eq!(*walk.skip_providers, HashSet::from(["p".to_string()]));
-        assert!(!walk.speculative && !walk.speculative_build);
+        assert!(walk.speculative.is_none() && !walk.speculative_build);
         assert!(walk.fetch_scope().is_none());
         assert!(walk.parent().is_none());
         assert!(walk.under_closure_walk(&credential));

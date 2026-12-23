@@ -1110,6 +1110,7 @@ dependencies = [
  "rustc-hash",
  "serde",
  "serde_json",
+ "slab",
  "stacker",
  "strsim 0.11.1",
  "tar",

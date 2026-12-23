@@ -138,6 +138,11 @@ pub(crate) struct EngineProviderExecutor {
     /// ABI seam, where the guest cannot see host task-locals at all) would
     /// silently escape the guard. The instance flag survives any spawn.
     for_provider_list: bool,
+    /// The computation this executor was made in. A callback made on a task of
+    /// the provider's own, which works for no computation, is made for it:
+    /// what the callback waits on, that computation waits on. Carried here
+    /// for the same reason as `for_provider_list`.
+    wait: hcore::hmemoizer::WaitCtx,
 }
 
 impl EngineProviderExecutor {
@@ -152,6 +157,7 @@ impl EngineProviderExecutor {
             skip: None,
             skipping_rs: std::sync::OnceLock::new(),
             for_provider_list: false,
+            wait: hcore::hmemoizer::WaitCtx::current(),
         }
     }
 
@@ -169,6 +175,7 @@ impl EngineProviderExecutor {
             skip: Some(provider),
             skipping_rs: std::sync::OnceLock::new(),
             for_provider_list: false,
+            wait: hcore::hmemoizer::WaitCtx::current(),
         }
     }
 
@@ -203,6 +210,7 @@ impl EngineProviderExecutor {
             skip: None,
             skipping_rs: std::sync::OnceLock::new(),
             for_provider_list: true,
+            wait: hcore::hmemoizer::WaitCtx::current(),
         }
     }
 }
@@ -212,7 +220,7 @@ impl ProviderExecutor for EngineProviderExecutor {
         &'a self,
         addr: &'a Addr,
     ) -> futures::future::BoxFuture<'a, anyhow::Result<Arc<EResult>>> {
-        Box::pin(async move {
+        Box::pin(self.wait.clone().scope_if_none(async move {
             let engine = self
                 .engine
                 .upgrade()
@@ -232,7 +240,7 @@ impl ProviderExecutor for EngineProviderExecutor {
                     &ResultOptions::default(),
                 )
                 .await
-        })
+        }))
     }
 
     fn note_dep<'a>(
@@ -248,7 +256,7 @@ impl ProviderExecutor for EngineProviderExecutor {
         &'a self,
         prefix: &'a PkgBuf,
     ) -> futures::future::BoxFuture<'a, anyhow::Result<Vec<State>>> {
-        Box::pin(async move {
+        Box::pin(self.wait.clone().scope_if_none(async move {
             let engine = self
                 .engine
                 .upgrade()
@@ -362,14 +370,14 @@ impl ProviderExecutor for EngineProviderExecutor {
                 .await
                 .map_err(unwrap_arc_err)?;
             Ok(states.as_ref().clone())
-        })
+        }))
     }
 
     fn states_at<'a>(
         &'a self,
         pkg: &'a PkgBuf,
     ) -> futures::future::BoxFuture<'a, anyhow::Result<Vec<State>>> {
-        Box::pin(async move {
+        Box::pin(self.wait.clone().scope_if_none(async move {
             let engine = self
                 .engine
                 .upgrade()
@@ -395,7 +403,7 @@ impl ProviderExecutor for EngineProviderExecutor {
                 acc.extend(states.iter().filter(|s| s.package == *pkg).cloned());
             }
             Ok(acc)
-        })
+        }))
     }
 
     fn query<'a>(
@@ -403,7 +411,7 @@ impl ProviderExecutor for EngineProviderExecutor {
         m: &'a Matcher,
         extra_skip: &'a [String],
     ) -> futures::future::BoxFuture<'a, anyhow::Result<Vec<Addr>>> {
-        Box::pin(async move {
+        Box::pin(self.wait.clone().scope_if_none(async move {
             // See `EngineProviderExecutor::for_list`: a provider calling back into
             // `query()` from its own `list()` would nest a K-wide walk under an
             // already-running one. Fail loudly here rather than let it silently
@@ -446,9 +454,9 @@ impl ProviderExecutor for EngineProviderExecutor {
             // The short version: the `MatchShrug` arm runs on a *speculative*
             // `RequestState` whose cycle detection is a per-chain breadcrumb walk
             // that bypasses the shared `DepDag`, so two concurrent chains are
-            // mutually invisible — which decides by race both which provider wins
-            // a shared `mem_spec` cell (and so `hashin`, which folds
-            // `def.driver`) and whether a two-chain cycle is reported or hangs.
+            // mutually invisible — which decides by race which provider wins a
+            // shared `mem_spec` cell (and so `hashin`, which folds
+            // `def.driver`).
             // Serial *within this walk* is structural: the arm is in the consumer
             // below, so the fan-out is not polled while it awaits. Across walks it
             // is not guaranteed — see the note in `Engine::query`.
@@ -641,7 +649,40 @@ impl ProviderExecutor for EngineProviderExecutor {
             }
 
             Ok(result)
-        })
+        }))
+    }
+}
+
+/// Resolve `addr` only to look at it, for a query: `resolve` is its spec's or
+/// its def's resolution on a [speculative](RequestState::speculative) state.
+///
+/// The breadcrumbs of that state catch a candidate that leads back to the
+/// query on its own chain. They cannot see one another chain of the request
+/// is already resolving, and which waits for the query there: this look and
+/// that resolution would wait on each other forever. The look is then given
+/// up, with the [`CycleError`] the breadcrumbs would have reported, and the
+/// query skips the candidate as it does for a cycle it meets on its own.
+///
+/// The answer can still depend on which chain came first:
+///
+/// - A query that meets the cycle on its own does so inside one provider's
+///   `get`, and asks the next provider that could resolve the candidate. A
+///   look given up asks nobody else.
+/// - With two looks in one cycle, or cycles that share a look, timing decides
+///   which cycles come to exist, and so which candidates are skipped.
+///
+/// A cycle with no look in it is not broken.
+pub(crate) async fn look_at<T>(
+    addr: &Addr,
+    resolve: impl Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    let rank = enclose!((addr) move || addr.format());
+    match hcore::hmemoizer::look(rank, resolve).await {
+        Ok(res) => res,
+        Err(hcore::hmemoizer::WaitCycle) => {
+            tracing::debug!(addr = %addr.format(), "query candidate waits on the query: skipped");
+            Err(CycleError::through(addr.clone()).into())
+        }
     }
 }
 
@@ -661,7 +702,7 @@ async fn resolved_match(
     addr: &Addr,
 ) -> anyhow::Result<bool> {
     let spec_rs = rs.speculative();
-    let spec = match Arc::clone(engine).get_spec(spec_rs.clone(), addr).await {
+    let spec = match look_at(addr, Arc::clone(engine).get_spec(spec_rs.clone(), addr)).await {
         Ok(spec) => spec,
         Err(e) if downcast_chain_ref::<TargetNotFoundError>(&e).is_some() => return Ok(false),
         // Its target refuses its args: never there either (`skip_unresolvable`).
@@ -689,7 +730,7 @@ async fn resolved_match(
         // `Engine::query`.
         MatchResult::MatchShrug if family => Ok(true),
         MatchResult::MatchShrug => {
-            let def = match Arc::clone(engine).get_def(spec_rs, addr).await {
+            let def = match look_at(addr, Arc::clone(engine).get_def(spec_rs, addr)).await {
                 Ok(def) => def,
                 // Same as for the spec: a cycle back to the caller is no dep.
                 Err(e) if downcast_chain_ref::<CycleError>(&e).is_some() => return Ok(false),
@@ -734,7 +775,7 @@ pub(crate) fn program_outputs<'a>(
 }
 
 async fn spec_is_family(engine: &Arc<Engine>, rs: &RequestState, addr: &Addr) -> bool {
-    match Arc::clone(engine).get_spec(rs.speculative(), addr).await {
+    match look_at(addr, Arc::clone(engine).get_spec(rs.speculative(), addr)).await {
         Ok(spec) => spec
             .meta
             .as_deref()
@@ -3990,11 +4031,8 @@ impl Engine {
         // ran under, passed beside the memoized value rather than inside it.
         let handoff = Handoff::default();
         let res = rs
-            .data
-            .mem_result
-            .once(
-                key,
-                enclose!((self => engine, rs, addr, outputs, handoff) move || async move {
+            .memoized(&rs.data.mem_result, key, || {
+                enclose!((self => engine, rs, addr, outputs, handoff, opts) move || async move {
                     match engine.inner_result_addr(rs.clone(), &addr, outputs, &opts).await {
                         Ok((v, read)) => {
                             *handoff.lock() = read;
@@ -4002,8 +4040,8 @@ impl Engine {
                         }
                         Err(e) => Err(classify_failure(&rs, &addr, e)),
                     }
-                }),
-            )
+                })
+            })
             .await
             .map_err(unwrap_arc_err);
 
@@ -5655,12 +5693,13 @@ impl Engine {
         let no_scratch = opts.no_scratch;
         let reads = reads.to_vec();
 
+        // Computed again only after a query's cycle, which failed the first
+        // attempt before it built anything: `handoff` is then still empty.
         let resolution = rs
-            .data
-            .mem_locked_result
-            .once(
-                AddrKey(addr),
-                enclose!((self => engine, rs, handoff) move || async move {
+            .memoized(&rs.data.mem_locked_result, AddrKey(addr.clone()), || {
+                enclose!((
+                    self => engine, rs, handoff, hashin, spec, def_owned, interactive, reads
+                ) move || async move {
                     // The shared cell is addr-keyed and output/is_top-agnostic: it
                     // decides build-vs-hit and nothing else. The codegen write-back
                     // and fixpoint storage are not here (they hang off
@@ -5680,8 +5719,8 @@ impl Engine {
                         engine.resolve_locked_inner(rs, &reads, &opts).await?;
                     *handoff.lock() = read;
                     anyhow::Ok(resolution)
-                }),
-            )
+                })
+            })
             .await
             .map_err(unwrap_arc_err)?;
         let handed = handoff.lock().take();
@@ -7009,263 +7048,271 @@ impl Engine {
         let no_scratch = opts.no_scratch;
         let key = (AddrKey(addr.clone()), hashin.clone());
 
-        rs.data
-            .mem_execute_cache
-            .once(
-                key,
-                enclose!((self => engine, rs) move || async move {
-                    // Approval gate: an `approval`-required target pauses here for
-                    // an explicit user decision (interactive Y/N, stdin prompt, or
-                    // `--auto-approve`). Single-flighted by this memoizer cell, so
-                    // a target prompts at most once per request. Runs before the
-                    // execute semaphore is acquired, so a waiting prompt holds no
-                    // worker permit.
-                    engine
-                        .gate_approval(&rs, &spec, &def)
-                        .await
-                        .with_context(|| format!("approval {addr}"))?;
-                    hcore::hmemoizer::set_phase("execute_cache:engine_execute");
-                    // `_execute_guard` is held to the end of this closure, past
-                    // `cache_locally`, which reads the outputs out of the sandbox
-                    // — and `_live_log` too, since it reads the run's live log,
-                    // which is unlinked once the entry holds it.
-                    let crate::engine::execute::Executed {
-                        artifacts,
+        // Computed again only after a query's cycle. That is met while the
+        // target's inputs are resolved, never once its driver was called, so
+        // the target still runs once.
+        rs.memoized(&rs.data.mem_execute_cache, key, || {
+            enclose!((self => engine, rs, addr, spec, def, hashin, interactive) move || async move {
+                // Approval gate: an `approval`-required target pauses here for
+                // an explicit user decision (interactive Y/N, stdin prompt, or
+                // `--auto-approve`). In a cell of its own, so a target prompts
+                // at most once per request even when this one is computed
+                // again. Runs before the execute semaphore is acquired, so a
+                // waiting prompt holds no worker permit.
+                if spec.approval.required {
+                    rs.memoized(
+                        &rs.data.mem_approval,
+                        (AddrKey(addr.clone()), hashin.clone()),
+                        || enclose!((engine, rs, spec, def) move || async move {
+                            engine.gate_approval(&rs, &spec, &def).await
+                        }),
+                    )
+                    .await
+                    .map_err(unwrap_arc_err)
+                    .with_context(|| format!("approval {addr}"))?;
+                }
+                hcore::hmemoizer::set_phase("execute_cache:engine_execute");
+                // `_execute_guard` is held to the end of this closure, past
+                // `cache_locally`, which reads the outputs out of the sandbox
+                // — and `_live_log` too, since it reads the run's live log,
+                // which is unlinked once the entry holds it.
+                let crate::engine::execute::Executed {
+                    artifacts,
+                    host_paths,
+                    teardown: sandbox_teardown,
+                    sandbox_guards,
+                    execute_guard: _execute_guard,
+                    live_log: _live_log,
+                    streamed,
+                    credentials: _,
+                } = engine
+                    .clone()
+                    .execute(
+                        rs.clone(),
+                        &addr,
+                        &spec,
+                        &def,
+                        &hashin,
+                        interactive,
+                        crate::engine::execute::ExecuteFlags {
+                            shell,
+                            no_scratch,
+                            outputs_are_material: false,
+                            stop: None,
+                        },
+                    )
+                    .await
+                    .stage(Boundary::Execute, &addr)?;
+
+                let checked = match artifacts
+                    .iter()
+                    .filter(|a| ManifestArtifactType::from(&a.r#type).reaches_dependents())
+                    .filter_map(|a| {
+                        let hashout = match a.hashout() {
+                            Ok(hashout) => hashout,
+                            Err(e) => return Some(Err(e)),
+                        };
+                        ManifestArtifactType::from(&a.r#type)
+                            .meta(hashout, a.group.clone())
+                            .map(Ok)
+                    })
+                    .collect::<anyhow::Result<Arc<[_]>>>()
+                    .with_context(|| format!("read artifact metas for {addr}"))
+                {
+                    // A run that writes no durable entry (caching off, a
+                    // shell) has nowhere to keep its host paths: ignored.
+                    Ok(metas) if use_tmp_cache => Ok((metas, Vec::new())),
+                    // I6 and I8, before anything is written: a refused
+                    // list leaves no manifest behind.
+                    Ok(metas) => crate::engine::host_paths::checked_for_entry(
+                        &addr,
+                        def.target.cache.remote(),
                         host_paths,
-                        teardown: sandbox_teardown,
-                        sandbox_guards,
-                        execute_guard: _execute_guard,
-                        live_log: _live_log,
-                        streamed,
-                        credentials: _,
-                    } = engine
-                        .clone()
-                        .execute(
-                            rs.clone(),
-                            &addr,
-                            &spec,
-                            &def,
-                            &hashin,
-                            interactive,
-                            crate::engine::execute::ExecuteFlags {
-                                shell,
-                                no_scratch,
-                                outputs_are_material: false,
-                                stop: None,
-                            },
-                        )
-                        .await
-                        .stage(Boundary::Execute, &addr)?;
-
-                    let checked = match artifacts
-                        .iter()
-                        .filter(|a| ManifestArtifactType::from(&a.r#type).reaches_dependents())
-                        .filter_map(|a| {
-                            let hashout = match a.hashout() {
-                                Ok(hashout) => hashout,
-                                Err(e) => return Some(Err(e)),
-                            };
-                            ManifestArtifactType::from(&a.r#type)
-                                .meta(hashout, a.group.clone())
-                                .map(Ok)
-                        })
-                        .collect::<anyhow::Result<Arc<[_]>>>()
-                        .with_context(|| format!("read artifact metas for {addr}"))
-                    {
-                        // A run that writes no durable entry (caching off, a
-                        // shell) has nowhere to keep its host paths: ignored.
-                        Ok(metas) if use_tmp_cache => Ok((metas, Vec::new())),
-                        // I6 and I8, before anything is written: a refused
-                        // list leaves no manifest behind.
-                        Ok(metas) => crate::engine::host_paths::checked_for_entry(
-                            &addr,
-                            def.target.cache.remote(),
-                            host_paths,
-                        )
-                        .await
-                        .map(|host_paths| (metas, host_paths)),
-                        Err(err) => Err(err),
-                    };
-                    let (artifacts_meta, host_paths) = match checked {
-                        Ok(checked) => checked,
-                        Err(err) => {
-                            // A target failure, like any `Err` leaving the
-                            // execute: nothing reads the sandbox past this
-                            // point, so it is removed, its slot guards first
-                            // as on the completion path below; under
-                            // `--keep-failed-sandboxes` it stays on disk for
-                            // a post-mortem of the artifacts it failed to
-                            // hash, or of the host paths it declared. A bare
-                            // `?` here would fall into the drop path, which
-                            // reclaims — that path must mean cancellation
-                            // only.
-                            drop(sandbox_guards);
-                            let fate = if engine.cfg.keep_failed_sandboxes {
-                                let kept = engine.sandbox_on_disk(sandbox_teardown.dir());
-                                sandbox_teardown.leave_for_diagnostics();
-                                hplugin::error::SandboxFate::Kept(kept)
-                            } else {
-                                let upper = engine.fuse_upper(sandbox_teardown.dir());
-                                sandbox_teardown.reclaim(upper);
-                                hplugin::error::SandboxFate::Removed
-                            };
-                            // No slot is filled for a failure past the run;
-                            // the box learns the sandbox's fate from an empty
-                            // one, for a run that had a tree.
-                            let managed = engine
-                                .drivers_by_name
-                                .get(&spec.driver)
-                                .is_some_and(|d| d.managed);
-                            let slot = crate::engine::failure_slot::FailureSlot::default()
-                                .with_sandbox(managed.then_some(fate))
-                                .with_streamed(streamed)
-                                .after_run();
-                            return Err(err.context(slot));
-                        }
-                    };
-
-                    hcore::hmemoizer::set_phase("execute_cache:cache_locally");
-
-                    // Partition produced outputs. A zero-copy passthrough (an
-                    // uncached source file flagged by its producer — e.g.
-                    // `@heph/fs:file`) skips the local cache entirely and is
-                    // carried as its raw `OutputArtifact`, so the cache-write
-                    // hot path does no file read, tar, or copy. Everything else
-                    // is packed/stored by `cache_locally`. Order is irrelevant —
-                    // `build_eresult` filters by (group, type), not position —
-                    // so the two sets are simply concatenated below.
-                    let mut passthrough: Vec<ResultArtifact> = Vec::new();
-                    let mut to_cache: Vec<outputartifact::OutputArtifact> = Vec::new();
-                    for artifact in artifacts {
-                        if is_passthrough(use_tmp_cache, &artifact.content) {
-                            passthrough.push(ResultArtifact::passthrough(artifact));
+                    )
+                    .await
+                    .map(|host_paths| (metas, host_paths)),
+                    Err(err) => Err(err),
+                };
+                let (artifacts_meta, host_paths) = match checked {
+                    Ok(checked) => checked,
+                    Err(err) => {
+                        // A target failure, like any `Err` leaving the
+                        // execute: nothing reads the sandbox past this
+                        // point, so it is removed, its slot guards first
+                        // as on the completion path below; under
+                        // `--keep-failed-sandboxes` it stays on disk for
+                        // a post-mortem of the artifacts it failed to
+                        // hash, or of the host paths it declared. A bare
+                        // `?` here would fall into the drop path, which
+                        // reclaims — that path must mean cancellation
+                        // only.
+                        drop(sandbox_guards);
+                        let fate = if engine.cfg.keep_failed_sandboxes {
+                            let kept = engine.sandbox_on_disk(sandbox_teardown.dir());
+                            sandbox_teardown.leave_for_diagnostics();
+                            hplugin::error::SandboxFate::Kept(kept)
                         } else {
-                            to_cache.push(artifact);
-                        }
+                            let upper = engine.fuse_upper(sandbox_teardown.dir());
+                            sandbox_teardown.reclaim(upper);
+                            hplugin::error::SandboxFate::Removed
+                        };
+                        // No slot is filled for a failure past the run;
+                        // the box learns the sandbox's fate from an empty
+                        // one, for a run that had a tree.
+                        let managed = engine
+                            .drivers_by_name
+                            .get(&spec.driver)
+                            .is_some_and(|d| d.managed);
+                        let slot = crate::engine::failure_slot::FailureSlot::default()
+                            .with_sandbox(managed.then_some(fate))
+                            .with_streamed(streamed)
+                            .after_run();
+                        return Err(err.context(slot));
                     }
+                };
 
-                    // Run `cache_locally` (and emit a LocalCacheWrite span)
-                    // whenever the target is genuinely cacheable — even with
-                    // zero outputs. Writing an empty manifest is what lets a
-                    // no-output gate/check target (e.g. `go_lint_gate`,
-                    // `go_format_check`) register a cache HIT on re-run; the
-                    // read side already treats an empty-artifact manifest as a
-                    // hit. Skip only the tmp/all-passthrough path
-                    // (`use_tmp_cache`), which persists nothing.
-                    let cached = if to_cache.is_empty() && use_tmp_cache {
-                        Ok(Vec::new())
+                hcore::hmemoizer::set_phase("execute_cache:cache_locally");
+
+                // Partition produced outputs. A zero-copy passthrough (an
+                // uncached source file flagged by its producer — e.g.
+                // `@heph/fs:file`) skips the local cache entirely and is
+                // carried as its raw `OutputArtifact`, so the cache-write
+                // hot path does no file read, tar, or copy. Everything else
+                // is packed/stored by `cache_locally`. Order is irrelevant —
+                // `build_eresult` filters by (group, type), not position —
+                // so the two sets are simply concatenated below.
+                let mut passthrough: Vec<ResultArtifact> = Vec::new();
+                let mut to_cache: Vec<outputartifact::OutputArtifact> = Vec::new();
+                for artifact in artifacts {
+                    if is_passthrough(use_tmp_cache, &artifact.content) {
+                        passthrough.push(ResultArtifact::passthrough(artifact));
                     } else {
-                        let write_addr = addr.format();
-                        crate::engine::event::emit_scope(
-                            &rs,
-                            crate::engine::event::BuildEventKind::LocalCacheWriteStart {
-                                addr: write_addr.clone(),
-                            },
-                            move |error| {
-                                crate::engine::event::BuildEventKind::LocalCacheWriteEnd {
-                                    addr: write_addr,
-                                    error: error.map(crate::engine::event::ErrorDetail::into_message),
-                                }
-                            },
-                            engine.cache_locally_with_host_paths(
-                                rs.ctoken(),
-                                &addr,
-                                &hashin,
-                                to_cache,
-                                &host_paths,
-                                use_tmp_cache,
-                            ),
-                        )
-                        .await
-                    };
+                        to_cache.push(artifact);
+                    }
+                }
 
-                    let out = cached
-                        .map(move |cached| {
-                            let mut produced = passthrough;
-                            produced
-                                .extend(cached.into_iter().map(ResultArtifact::from_cache));
-                            ExecutedArtifacts {
-                                cached: produced,
-                                meta: artifacts_meta,
-                                streamed,
+                // Run `cache_locally` (and emit a LocalCacheWrite span)
+                // whenever the target is genuinely cacheable — even with
+                // zero outputs. Writing an empty manifest is what lets a
+                // no-output gate/check target (e.g. `go_lint_gate`,
+                // `go_format_check`) register a cache HIT on re-run; the
+                // read side already treats an empty-artifact manifest as a
+                // hit. Skip only the tmp/all-passthrough path
+                // (`use_tmp_cache`), which persists nothing.
+                let cached = if to_cache.is_empty() && use_tmp_cache {
+                    Ok(Vec::new())
+                } else {
+                    let write_addr = addr.format();
+                    crate::engine::event::emit_scope(
+                        &rs,
+                        crate::engine::event::BuildEventKind::LocalCacheWriteStart {
+                            addr: write_addr.clone(),
+                        },
+                        move |error| {
+                            crate::engine::event::BuildEventKind::LocalCacheWriteEnd {
+                                addr: write_addr,
+                                error: error.map(crate::engine::event::ErrorDetail::into_message),
                             }
-                        })
-                        .with_context(|| format!("cache_locally {addr}"))
-                        // A store that failed after a run that streamed: the
-                        // failure says it streamed (D6.1c). A marker, not an
-                        // empty slot: a slot would make the failure "kept",
-                        // so a store failing under a cancel would be a stop
-                        // or a failure depending on whether a TTY was attached.
-                        .map_err(|e| {
-                            crate::engine::failure_slot::RunStreamed::mark(e, streamed)
-                        });
+                        },
+                        engine.cache_locally_with_host_paths(
+                            rs.ctoken(),
+                            &addr,
+                            &hashin,
+                            to_cache,
+                            &host_paths,
+                            use_tmp_cache,
+                        ),
+                    )
+                    .await
+                };
 
-                    // Remote push: fire-and-forget on a background task (tracked
-                    // by `bg_pending`, so the CLI/TUI stays open until it drains).
-                    // Cacheable revisions only — tmp/uncacheable are never shared.
-                    // `remote_enabled` gates it too: a target whose output embeds
-                    // host-local paths (nix wrappers) must never be uploaded, or
-                    // another machine pulls a wrapper pointing at a store path it
-                    // doesn't have.
-                    if out.is_ok() && !use_tmp_cache && def.target.cache.remote() {
-                        engine.spawn_remote_upload(&rs, addr.clone(), hashin.clone());
-                    }
+                let out = cached
+                    .map(move |cached| {
+                        let mut produced = passthrough;
+                        produced
+                            .extend(cached.into_iter().map(ResultArtifact::from_cache));
+                        ExecutedArtifacts {
+                            cached: produced,
+                            meta: artifacts_meta,
+                            streamed,
+                        }
+                    })
+                    .with_context(|| format!("cache_locally {addr}"))
+                    // A store that failed after a run that streamed: the
+                    // failure says it streamed (D6.1c). A marker, not an
+                    // empty slot: a slot would make the failure "kept",
+                    // so a store failing under a cancel would be a stop
+                    // or a failure depending on whether a TTY was attached.
+                    .map_err(|e| {
+                        crate::engine::failure_slot::RunStreamed::mark(e, streamed)
+                    });
 
-                    // Post-write GC: record that this target's stale revisions
-                    // are due a trim, skipping uncacheable/tmp entries which are
-                    // ephemeral and would be dropped anyway.
-                    //
-                    // Recorded, not run: the trim needs the target lock, and
-                    // this request is the builder holding it right here, so its
-                    // `try_lock_target` could never succeed — exactly how
-                    // `cache.history` came to be unenforced during a run.
-                    // `RequestState::defer_trim` submits it later, onto the
-                    // bookkeeping lane and still fire-and-forget.
-                    if out.is_ok() && !use_tmp_cache {
-                        rs.defer_trim(&addr, def.target.cache.history, hashin);
-                    }
+                // Remote push: fire-and-forget on a background task (tracked
+                // by `bg_pending`, so the CLI/TUI stays open until it drains).
+                // Cacheable revisions only — tmp/uncacheable are never shared.
+                // `remote_enabled` gates it too: a target whose output embeds
+                // host-local paths (nix wrappers) must never be uploaded, or
+                // another machine pulls a wrapper pointing at a store path it
+                // doesn't have.
+                if out.is_ok() && !use_tmp_cache && def.target.cache.remote() {
+                    engine.spawn_remote_upload(&rs, addr.clone(), hashin.clone());
+                }
 
-                    // Completion path of the sandbox teardown. The teardown is
-                    // an RAII guard armed in `Engine::execute` when the path
-                    // was claimed, and every exit resolves it exactly once,
-                    // three ways:
-                    //
-                    // * Reaching this line enqueues the bridge-owned cleanup
-                    //   closure, generation-guarded. That includes a *failed
-                    //   cache write* (`out` is `Err` here after a successful
-                    //   run) — deliberately, matching the old `defer!`: the
-                    //   run itself succeeded, so there is no process log tail
-                    //   riding on this sandbox's survival.
-                    // * A *failing target* never gets here: the run error in
-                    //   `Engine::execute` (once its failure slot is filled)
-                    //   and the `artifacts_meta` error above both `reclaim`
-                    //   the sandbox, or, under `--keep-failed-sandboxes`,
-                    //   resolve as `leave_for_diagnostics` and keep it on
-                    //   disk until the addr's next run.
-                    // * A bare drop — cancellation or an unwind, and only
-                    //   those — enqueues a generation-checked reclaim.
-                    //
-                    // The old `defer!` here also enqueued at drop time in this
-                    // window, but *unguarded*: with cancellation now routine
-                    // (cancel-on-abandonment), that handed the cleaner a
-                    // `remove_dir_all` at an arbitrarily later time, racing the
-                    // next execute of the same addr as it recreates this very
-                    // directory. The generation check is what makes drop-time
-                    // teardown safe in every ordering.
-                    //
-                    // Runs after `cache_locally`, which reads from the sandbox
-                    // (`project_sandbox_cleanup_ordering`). SlotGuards drop
-                    // first, having lived across that read; the bridge closure
-                    // knows whether to rm the plain dir or the FUSE upper.
-                    drop(sandbox_guards);
-                    sandbox_teardown.complete(format!("{addr}"));
+                // Post-write GC: record that this target's stale revisions
+                // are due a trim, skipping uncacheable/tmp entries which are
+                // ephemeral and would be dropped anyway.
+                //
+                // Recorded, not run: the trim needs the target lock, and
+                // this request is the builder holding it right here, so its
+                // `try_lock_target` could never succeed — exactly how
+                // `cache.history` came to be unenforced during a run.
+                // `RequestState::defer_trim` submits it later, onto the
+                // bookkeeping lane and still fire-and-forget.
+                if out.is_ok() && !use_tmp_cache {
+                    rs.defer_trim(&addr, def.target.cache.history, hashin);
+                }
 
-                    hcore::hmemoizer::clear_phase();
-                    out
-                }),
-            )
-            .await
-            .map_err(unwrap_arc_err)
+                // Completion path of the sandbox teardown. The teardown is
+                // an RAII guard armed in `Engine::execute` when the path
+                // was claimed, and every exit resolves it exactly once,
+                // three ways:
+                //
+                // * Reaching this line enqueues the bridge-owned cleanup
+                //   closure, generation-guarded. That includes a *failed
+                //   cache write* (`out` is `Err` here after a successful
+                //   run) — deliberately, matching the old `defer!`: the
+                //   run itself succeeded, so there is no process log tail
+                //   riding on this sandbox's survival.
+                // * A *failing target* never gets here: the run error in
+                //   `Engine::execute` (once its failure slot is filled)
+                //   and the `artifacts_meta` error above both `reclaim`
+                //   the sandbox, or, under `--keep-failed-sandboxes`,
+                //   resolve as `leave_for_diagnostics` and keep it on
+                //   disk until the addr's next run.
+                // * A bare drop — cancellation or an unwind, and only
+                //   those — enqueues a generation-checked reclaim.
+                //
+                // The old `defer!` here also enqueued at drop time in this
+                // window, but *unguarded*: with cancellation now routine
+                // (cancel-on-abandonment), that handed the cleaner a
+                // `remove_dir_all` at an arbitrarily later time, racing the
+                // next execute of the same addr as it recreates this very
+                // directory. The generation check is what makes drop-time
+                // teardown safe in every ordering.
+                //
+                // Runs after `cache_locally`, which reads from the sandbox
+                // (`project_sandbox_cleanup_ordering`). SlotGuards drop
+                // first, having lived across that read; the bridge closure
+                // knows whether to rm the plain dir or the FUSE upper.
+                drop(sandbox_guards);
+                sandbox_teardown.complete(format!("{addr}"));
+
+                hcore::hmemoizer::clear_phase();
+                out
+            })
+        })
+        .await
+        .map_err(unwrap_arc_err)
     }
 
     /// Refuse to write an in_place target's tree back when the sources moved
@@ -7891,16 +7938,13 @@ impl Engine {
         rs: Arc<RequestState>,
         addr: &Addr,
     ) -> anyhow::Result<Arc<ExtendedTargetDef>> {
-        rs.data
-            .mem_def
-            .once(
-                AddrKey(addr.clone()),
-                enclose!((self => engine, rs, addr) move || async move {
-                    engine.get_def_inner(rs, &addr, true).await.stage(Boundary::GetDef, &addr)
-                }),
-            )
-            .await
-            .map_err(unwrap_arc_err)
+        rs.memoized(&rs.data.mem_def, AddrKey(addr.clone()), || {
+            enclose!((self => engine, rs, addr) move || async move {
+                engine.get_def_inner(rs, &addr, true).await.stage(Boundary::GetDef, &addr)
+            })
+        })
+        .await
+        .map_err(unwrap_arc_err)
     }
 
     pub async fn get_direct_def(
@@ -8304,27 +8348,24 @@ impl Engine {
         rs: Arc<RequestState>,
         addr: &Addr,
     ) -> anyhow::Result<Arc<EngineTargetSpec>> {
-        rs.data
-            .mem_spec
-            .once(
-                AddrKey(addr.clone()),
-                enclose!((self => engine, rs, addr) move || async move {
-                    engine.get_spec_inner(&rs, &addr).await
-                }),
-            )
-            .await
-            .map_err(|arc| {
-                // Preserve typed errors so callers can downcast_ref to them even when
-                // the Arc is shared across concurrent memoizer waiters.
-                // Reconstruct TargetNotFoundError here (rather than via the chain wrapper)
-                // because callers in deeper code use `e.downcast_ref::<TargetNotFoundError>()`
-                // at the top level.
-                if arc.downcast_ref::<TargetNotFoundError>().is_some() {
-                    TargetNotFoundError { addr: addr.clone() }.into()
-                } else {
-                    unwrap_arc_err(arc)
-                }
+        rs.memoized(&rs.data.mem_spec, AddrKey(addr.clone()), || {
+            enclose!((self => engine, rs, addr) move || async move {
+                engine.get_spec_inner(&rs, &addr).await
             })
+        })
+        .await
+        .map_err(|arc| {
+            // Preserve typed errors so callers can downcast_ref to them even when
+            // the Arc is shared across concurrent memoizer waiters.
+            // Reconstruct TargetNotFoundError here (rather than via the chain wrapper)
+            // because callers in deeper code use `e.downcast_ref::<TargetNotFoundError>()`
+            // at the top level.
+            if arc.downcast_ref::<TargetNotFoundError>().is_some() {
+                TargetNotFoundError { addr: addr.clone() }.into()
+            } else {
+                unwrap_arc_err(arc)
+            }
+        })
     }
 
     /// Probe every registered provider for every parent package of `pkg`, accumulating

@@ -21,10 +21,11 @@ use anyhow::Context as _;
 use futures::future::BoxFuture;
 use hbuiltins::pluginstatictarget;
 use hcore::hasync::Cancellable;
+use hcore::hmemoizer::{Memoizer, unwrap_arc_err};
 use hmodel::htaddr::Addr;
 use hmodel::htpkg::PkgBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 /// How a [`FaultProvider`] misbehaves. Everything defaults to healthy.
@@ -46,6 +47,13 @@ pub struct Faults {
     /// `get` of `.0` builds `.1` through the executor first, failing if that
     /// does: the go provider's `_golist`.
     pub builds: Vec<(Addr, Addr)>,
+    /// `builds` calls the executor from a bare `tokio::spawn`, which inherits
+    /// no task-local: a provider with tasks of its own.
+    pub builds_on_own_task: bool,
+    /// `get` of each of `.0` builds `.1` first, all through one memo cell of
+    /// the provider's own, which calls the executor of whichever `get` came
+    /// first: the go provider's closure of a package's imports.
+    pub shared_build: Option<(Vec<Addr>, Addr)>,
     /// `get` of `.0` notes a dependency on `.1` through the executor, building
     /// nothing: a provider that already has what it derives from `.1`.
     pub notes: Vec<(Addr, Addr)>,
@@ -169,6 +177,9 @@ pub struct FaultProvider {
     list_packages_calls: Arc<AtomicUsize>,
     list_calls: Arc<AtomicUsize>,
     gets: Arc<GetLog>,
+    /// The cell behind [`Faults::shared_build`]. Created by the first `get`
+    /// that needs it: a memoizer wants a runtime, and `new` may have none.
+    shared_build: OnceLock<Memoizer<Addr, Result<(), Arc<anyhow::Error>>>>,
 }
 
 /// What reached `get`, readable after the provider is handed to the engine.
@@ -217,6 +228,7 @@ impl FaultProvider {
             list_packages_calls: Arc::new(AtomicUsize::new(0)),
             list_calls: Arc::new(AtomicUsize::new(0)),
             gets: Arc::default(),
+            shared_build: OnceLock::new(),
         })
     }
 
@@ -486,12 +498,33 @@ impl Provider for FaultProvider {
                 return Err(GetError::Other(anyhow::anyhow!("go list: exit status 1")));
             }
             for (target, through) in &self.faults.builds {
-                if req.addr == *target {
-                    req.executor
-                        .result(through)
-                        .await
-                        .map_err(GetError::Other)?;
+                if req.addr != *target {
+                    continue;
                 }
+                let built = if self.faults.builds_on_own_task {
+                    let (executor, through) = (Arc::clone(&req.executor), through.clone());
+                    tokio::spawn(async move { executor.result(&through).await })
+                        .await
+                        .map_err(|e| GetError::Other(e.into()))?
+                } else {
+                    req.executor.result(through).await
+                };
+                built.map_err(GetError::Other)?;
+            }
+            if let Some((targets, through)) = &self.faults.shared_build
+                && targets.contains(&req.addr)
+            {
+                let executor = Arc::clone(&req.executor);
+                let dep = through.clone();
+                self.shared_build
+                    .get_or_init(|| {
+                        Memoizer::with_tag_task("shared_build", tokio::runtime::Handle::current())
+                    })
+                    .once(through.clone(), move || async move {
+                        executor.result(&dep).await.map(drop)
+                    })
+                    .await
+                    .map_err(|e| GetError::Other(unwrap_arc_err(e)))?;
             }
             for (target, on) in &self.faults.notes {
                 if req.addr == *target {

@@ -1,5 +1,8 @@
 mod stall;
 mod task_cell;
+mod wait_graph;
+
+pub use wait_graph::{WaitCtx, WaitCycle, look};
 
 use futures::FutureExt;
 use std::collections::HashMap;
@@ -1481,13 +1484,15 @@ where
 /// caller's invocation as its parent in the wait-for graph, so spawned
 /// work is reachable from the caller for cycle detection.
 ///
-/// When `HEPH_DEBUG_MEMOIZER_CYCLE` is disabled, this is identical to
-/// `tokio::spawn` — no scope at all.
+/// The frames are only kept with `HEPH_DEBUG_MEMOIZER_CYCLE`. What the task
+/// waits on always counts as the caller's wait ([`WaitCtx`]), so the caller
+/// must be waiting for the task.
 pub fn spawn_with_cycle_ctx<F>(fut: F) -> tokio::task::JoinHandle<F::Output>
 where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
+    let fut = WaitCtx::current().scope(fut);
     if !cycle_detection_enabled() {
         return tokio::spawn(fut);
     }
@@ -1526,6 +1531,7 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
+    let fut = WaitCtx::current().scope(fut);
     if !cycle_detection_enabled() {
         set.spawn(fut);
         return;

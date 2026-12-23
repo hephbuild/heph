@@ -21,6 +21,9 @@ futures = "0.3.34"
 enclose = "1"
 xxhash-rust = { version = "0.8.21", features = ["xxh3", "std"] }
 rustc-hash = "2"
+# The waits of a memo cell (`hmemoizer::wait_graph`); already in the tree via
+# futures-util.
+slab = "0.4"
 stacker = "0.1"
 libc = "0.2"
 tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }

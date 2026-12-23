@@ -7,6 +7,7 @@ use crate::engine::packages::merge_packages;
 use crate::engine::params::refused_arg;
 use crate::engine::provider::ListRequest;
 use crate::engine::request_state::RequestState;
+use crate::engine::result::look_at;
 use crate::engine::spec::EngineTargetSpec;
 use enclose::enclose;
 use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
@@ -355,23 +356,19 @@ impl Engine {
             // resolves a candidate's spec/def on a *speculative*
             // `RequestState`, and a speculative chain detects cycles by walking
             // its own breadcrumb list rather than the shared `DepDag`
-            // (`RequestState::speculative`). That is only sound while one such
-            // chain exists at a time. Run two concurrently and they are
-            // mutually invisible, with two consequences, both of which reach a
-            // build definition:
-            //
-            //   1. `mem_spec`/`mem_def` are shared across chains and keyed by
-            //      addr alone, and the memoized closure captures whichever
-            //      chain created the cell. `get_spec_inner` skips a provider
-            //      whose `get` cycles and falls through to the next one, so a
-            //      chain-dependent cycle means the *winning* chain decides
-            //      which provider resolves the addr — and `hashin` folds
-            //      `def.driver`. Whoever wins the race would pick the cache key.
-            //   2. Two chains that resolve each other close a cycle neither can
-            //      see: the `DepDag` is bypassed, the breadcrumbs are
-            //      per-chain, and the memoizer's own cycle detection is off
-            //      unless `HEPH_DEBUG_MEMOIZER_CYCLE=1`. That is a hang where
-            //      the serial code reported an error.
+            // (`RequestState::speculative`). Two concurrent chains are mutually
+            // invisible. A hang between them is broken by giving a look up
+            // (`look_at`), and a cycle of one is not the other's answer
+            // (`RequestState::memoized`), but the matches can then depend on
+            // timing (two looks in one cycle, or cycles that share a look).
+            // One more consequence is left, and it reaches a build
+            // definition: `mem_spec`/`mem_def` are shared
+            // across chains and keyed by addr alone, and the memoized closure
+            // captures whichever chain created the cell. `get_spec_inner`
+            // skips a provider whose `get` cycles and falls through to the next
+            // one, so a chain-dependent cycle means the *winning* chain decides
+            // which provider resolves the addr — and `hashin` folds
+            // `def.driver`. Whoever wins the race would pick the cache key.
             //
             // What guarantees one chain at a time is *structural*, not a claim
             // about which matchers reach the arm: the arm lives in the consumer
@@ -461,7 +458,7 @@ impl Engine {
                             // *within this walk* — see the note above the fan-out, which
                             // also records the engine-level exposure across walks.
                             let spec_rs = rs.speculative();
-                            let spec = match Arc::clone(&self).get_spec(spec_rs.clone(), &addr).await {
+                            let spec = match look_at(&addr, Arc::clone(&self).get_spec(spec_rs.clone(), &addr)).await {
                                 Ok(spec) => spec,
                                 // A candidate that was never there. (Any not-found in
                                 // the chain reads as this one: `get_spec_no_track`
@@ -503,7 +500,7 @@ impl Engine {
                                     }
                                 }
                                 MatchResult::MatchShrug => {
-                                    let def = match Arc::clone(&self).get_def(spec_rs.clone(), &addr).await {
+                                    let def = match look_at(&addr, Arc::clone(&self).get_def(spec_rs.clone(), &addr)).await {
                                         Ok(def) => def,
                                         // Cycle means this candidate transitively depends on the
                                         // query caller — it cannot be a result. Skip it.
