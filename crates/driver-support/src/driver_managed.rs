@@ -720,7 +720,7 @@ pub(crate) fn build_source_map(
         let filters = hartifactcontent::PathFilter::new(&managed_input.input.filters);
         // Enumerate the artifact's own paths directly instead of reading
         // list_path: after group expansion, multiple inputs share parent
-        // origin_id → list_path_for gives them one shared file (opened append).
+        // origin_id → `ListPaths` gives them one shared file (opened append).
         // Reading that shared list per-input would let the last-iterated input's
         // source_addr overwrite earlier ones for paths only the earlier inputs
         // produced. `entry_paths` is header-only for tar-backed content, so this
@@ -809,10 +809,46 @@ pub fn ws_dir(sandbox_dir: &Path) -> PathBuf {
     sandbox_dir.join("ws")
 }
 
-pub fn list_path_for(input: &RunInput, list_dir: &Path) -> Option<PathBuf> {
-    match input.artifact.r#type {
-        inputartifact::Type::Dep => Some(list_dir.join(format!("input_{}.list", input.origin_id))),
-        inputartifact::Type::Support => None,
+/// Where each Dep input's list file goes: `list/input_<n>.list`, one per
+/// `origin_id`, numbered in input order.
+///
+/// The `origin_id` itself stays out of the name: the run can list the
+/// directory, and the id of an input merged from a dep's `transitive` derives
+/// from that dep's address, which no cache key holds.
+#[derive(Debug, Clone)]
+pub struct ListPaths {
+    dir: PathBuf,
+    by_origin: HashMap<String, usize>,
+}
+
+impl ListPaths {
+    pub fn new<'i>(dir: PathBuf, inputs: impl IntoIterator<Item = &'i RunInput>) -> Self {
+        let mut by_origin: HashMap<String, usize> = HashMap::new();
+        for input in inputs {
+            if matches!(input.artifact.r#type, inputartifact::Type::Dep)
+                && !by_origin.contains_key(&input.origin_id)
+            {
+                by_origin.insert(input.origin_id.clone(), by_origin.len());
+            }
+        }
+        Self { dir, by_origin }
+    }
+
+    /// `input`'s list file, shared by every input of its origin; `None` for a
+    /// Support input, which has none.
+    pub fn path_for(&self, input: &RunInput) -> anyhow::Result<Option<PathBuf>> {
+        match input.artifact.r#type {
+            inputartifact::Type::Support => Ok(None),
+            inputartifact::Type::Dep => {
+                let n = self.by_origin.get(&input.origin_id).with_context(|| {
+                    format!(
+                        "no list file was laid out for the input from {}",
+                        input.source_addr.format()
+                    )
+                })?;
+                Ok(Some(self.dir.join(format!("input_{n}.list"))))
+            }
+        }
     }
 }
 
@@ -821,7 +857,7 @@ pub fn list_path_for(input: &RunInput, list_dir: &Path) -> Option<PathBuf> {
 #[derive(Debug)]
 pub struct GroupedInputs {
     pub ws_dir: PathBuf,
-    pub list_dir: PathBuf,
+    pub lists: ListPaths,
     /// Each input under its [`resolve_unpack_root`], in input order within a
     /// root; the map orders the roots.
     pub groups: BTreeMap<PathBuf, Vec<RunInput>>,
@@ -837,6 +873,7 @@ pub fn group_inputs(inputs: Vec<RunInput>, sandbox_dir: &Path) -> anyhow::Result
     let list_dir = sandbox_dir.join("list");
     fs::create_dir_all(&list_dir).with_context(|| format!("create list dir {:?}", list_dir))?;
 
+    let lists = ListPaths::new(list_dir, &inputs);
     let mut groups: BTreeMap<PathBuf, Vec<RunInput>> = BTreeMap::new();
     for input in inputs {
         let unpack_root = resolve_unpack_root(&input, sandbox_dir, &ws_dir);
@@ -844,7 +881,7 @@ pub fn group_inputs(inputs: Vec<RunInput>, sandbox_dir: &Path) -> anyhow::Result
     }
     Ok(GroupedInputs {
         ws_dir,
-        list_dir,
+        lists,
         groups,
     })
 }
@@ -1782,7 +1819,7 @@ mod source_map_tests {
     }
 
     // Regression: when group expansion (engine/expand.rs) inlines multiple
-    // child inputs under one parent origin_id, list_path_for assigns them all
+    // child inputs under one parent origin_id, `ListPaths` assigns them all
     // the same list file (opened with append=true at unpack). The old
     // build_source_map read that shared file per-input and let the
     // last-iterated input's source_addr overwrite the correct mapping for

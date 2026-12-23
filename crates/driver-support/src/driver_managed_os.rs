@@ -1,14 +1,44 @@
 use crate::driver_managed::{
     GroupedInputs, ManagedDriver, ManagedRunInput, ManagedRunResponse, ShellFallback,
-    collect_outputs, detect_output_collisions_blocking, group_inputs, invoke_inner, list_path_for,
-    unpack_input, write_source_map_blocking,
+    collect_outputs, detect_output_collisions_blocking, group_inputs, invoke_inner, unpack_input,
+    write_source_map_blocking,
 };
 use anyhow::Context;
 use hcore::hasync::Cancellable;
-use hplugin::driver::{RunRequest, RunResponse};
+use hplugin::driver::{RunInput, RunRequest, RunResponse, inputartifact};
+use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
+
+/// Puts each run of adjacent inputs linked as subtrees in an order that follows
+/// their content instead of the target's lists.
+///
+/// Such an input is listed by the directories it could link whole, and that
+/// depends on what was linked before it: of two inputs sharing a directory, the
+/// first lists the directory and the second its own files. Declaration order
+/// would so reach `$SRC` while no cache key holds it; the hashouts are in the
+/// key. Unhashed inputs stay last: what they link must not change what a hashed
+/// one lists.
+fn order_subtree_links(inputs: &mut [RunInput], unhashed: &HashSet<&str>) {
+    let subtree = |i: &RunInput| {
+        crate::stage::is_read_only(&i.annotations)
+            && (matches!(i.artifact.r#type, inputartifact::Type::Support)
+                || !crate::stage::is_per_file(&i.annotations))
+    };
+    for run in inputs.chunk_by_mut(|a, b| subtree(a) == subtree(b)) {
+        if run.len() > 1 && run.first().is_some_and(subtree) {
+            // An input whose hashout cannot be read fails its own staging.
+            run.sort_by_cached_key(|i| {
+                (
+                    unhashed.contains(i.origin_id.as_str()),
+                    i.artifact.content.hashout().unwrap_or_default(),
+                    i.filters.clone(),
+                )
+            });
+        }
+    }
+}
 
 /// OS-backed managed driver: materializes every input artifact to disk via
 /// `hartifactcontent::unpack`. No FUSE involvement.
@@ -52,7 +82,7 @@ impl ManagedDriverOs {
             }));
         let GroupedInputs {
             ws_dir,
-            list_dir,
+            lists,
             groups,
         } = group_inputs(std::mem::take(&mut req.inputs), &sandbox_dir)?;
 
@@ -70,11 +100,21 @@ impl ManagedDriverOs {
         // The list the last staged input appended to, still open: a
         // multi-output tool's inputs are adjacent and share one.
         let mut open_list: Option<crate::stage::ListFile> = None;
-        for (unpack_root, group) in groups {
+        let unhashed: HashSet<&str> = req
+            .target
+            .inputs
+            .iter()
+            .filter(|i| !i.hashed)
+            .map(|i| i.origin_id.as_str())
+            .collect();
+        for (unpack_root, mut group) in groups {
             fs::create_dir_all(&unpack_root)
                 .with_context(|| format!("create unpack root {:?}", unpack_root))?;
+            if self.stage_dir.is_some() {
+                order_subtree_links(&mut group, &unhashed);
+            }
             for input in group {
-                let list_path = list_path_for(&input, &list_dir);
+                let list_path = lists.path_for(&input)?;
                 match self.stage_dir.as_deref() {
                     Some(stage_dir) if crate::stage::is_read_only(&input.annotations) => {
                         // Per-file linking serves a consumer that reads the

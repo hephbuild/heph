@@ -96,12 +96,11 @@ never the other way round.
   `via.reason: transitive_all_names`. A
   later release scopes it to the selected name, which moves those consumers'
   keys once.
-- **Moving a dep between names can miss the cache for `//p:G` consumers**
-  (E-N). Members are ordered by name, and the ids of the inputs inherited from
-  their `transitive` nest a member's position, which reaches the consumer's
-  def hash. So renaming a name, or moving a dep under another one, misses for
-  a consumer of the whole group when a later member has a `transitive`. The
-  name order is stable from now on.
+- **A driver's def hash can still hold its deps' addresses or order.** `exec`
+  and `bash` hold neither: `$SRC` and `$LIST_*` are sorted by path, so
+  renaming a dep, or reordering a list or a group's members, keeps them
+  cached. Another driver may still hash the addresses it was given, and then
+  reruns on a rename.
 
 ## Where the key holds less than the target reads
 

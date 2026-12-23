@@ -853,15 +853,14 @@ target(name = "k", driver = "bash", out = "k.txt", deps = {"lib": [":G|lib"]},
     Ok(())
 }
 
-/// Accepted exemption E-N, frozen: a merged transitive's origin id nests its
-/// member's index among `G`'s members (names sorted, each name's deps as
-/// listed), and reaches the consumer's def hash. Moving `:c` from `data`
-/// ahead of `:t` to `lib` moves `:t` from index 1 to 0, so a `:G` consumer
-/// misses with the same three members. A move that keeps every member at its
-/// index (`:a` from `lib` to the end of `data`) keeps it cached, and still
-/// moves the `:G|lib` consumer's key.
+/// A merged transitive's origin id nests its member's index among `G`'s
+/// members (names sorted, each name's deps as listed), and never reaches the
+/// key of an exec or bash consumer. So moving a dep between `G`'s names keeps
+/// a `:G` consumer cached, with the same three members, whether it shifts
+/// `:t` (which has a `transitive`) or not, and still moves the key of a
+/// `:G|lib` consumer.
 #[tokio::test]
-async fn moving_dep_between_names_shifts_transitive_ids() -> anyhow::Result<()> {
+async fn moving_dep_between_names_keeps_a_whole_group_consumer() -> anyhow::Result<()> {
     let build_file = |lib: &str, data: &str| {
         format!(
             r#"{DEPS_ABC}{TRANSITIVE_T}
@@ -881,17 +880,14 @@ target(name = "G", driver = "group", deps = {{"lib": [{lib}], "data": [{data}]}}
     // data [:t], lib [:a, :c]: `:t` at 0.
     rewrite_build(&ws, "p", &build_file(r#"":a", ":c""#, r#"":t""#));
     let second = build_all(&ws, &addrs).await?;
-    assert_ne!(
-        second[1].hashin, first[1].hashin,
-        ":t's transitive id moved"
-    );
-    assert_eq!((runs(&ws, "kall"), second[1].out.as_str()), (2, all));
+    assert_eq!(second[1].hashin, first[1].hashin, "the same members");
+    assert_eq!((runs(&ws, "kall"), second[1].out.as_str()), (1, all));
 
     // data [:t, :a], lib [:c]: every member keeps its index.
     rewrite_build(&ws, "p", &build_file(r#"":c""#, r#"":t", ":a""#));
     let third = build_all(&ws, &addrs).await?;
     assert_eq!(third[1].hashin, second[1].hashin, "no member moved");
-    assert_eq!(runs(&ws, "kall"), 2);
+    assert_eq!(runs(&ws, "kall"), 1);
     assert_ne!(third[0].hashin, second[0].hashin, "lib lost :a");
     assert_eq!(third[0].out, "c.txt=c1");
     Ok(())
