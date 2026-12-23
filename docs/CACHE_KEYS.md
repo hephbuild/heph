@@ -34,6 +34,39 @@ Each field is length-prefixed. The group name is part of each entry, so a dep
 that moves files from group `x` to group `y` moves the key of a `|x`
 consumer even when the bytes it produces overall are the same.
 
+## Bytes and names, never addresses
+
+**A key holds the files a dep gives (their paths and bytes) and the name the
+consumer gives the dep, never the address of the target that made them.**
+Rename a dep, or put another target that makes the same files in its place, and
+its consumers stay cached. A dep that moves to another package moves their keys
+only when a path they get moves with it.
+
+That is the default for every driver. Two exceptions, where the run sees more
+of the producer than its files, so the record binds that: a tool's package,
+and the whole address of an input whose driver states no slot for it.
+A driver never puts a dep's address in its def hash: a test
+(`crates/e2e/tests/e2e/driver_dep_address.rs`) keys a target of every
+first-party driver, renames its deps, and fails on a driver it has no entry
+for.
+
+A relocating `group` follows the same rule one step on. Its consumers' keys
+hold the paths its transform gives, not the transform and not the package its
+patterns matched against, so moving one of its deps moves their keys when a
+path comes out different, and only then.
+
+These still hold an address:
+
+| What | Why |
+|---|---|
+| `${read://…}`, `${src://…}` and `${runtime_read://…}` in a driver option | The def hash covers the option as written, and the address is part of its text. The run gets only the value or the path, so renaming the producer reruns the consumer for nothing. |
+| `go.golist` | Its run writes the address of each file's target to its output, and the address of the module download. Its `deps` state no slot, on purpose. |
+| `oci.load` without a `tag` | The repository it loads into the daemon is named after the image's address. Set `tag` to choose the name. |
+| A plugin built before slots existed | It states no slot either, so the record binds the producer's address and the input's index instead: any rename and any reorder reruns the target. Rebuild the plugin against the current SDK. |
+
+A plugin's own driver can also hash the addresses it was given. Nothing in the
+engine can check that, and its targets then rerun on a rename.
+
 ## The rules
 
 - **Keyed covers visible (K1).** For every hashed input, everything a run can
@@ -99,16 +132,15 @@ never the other way round.
   `via.reason: transitive_all_names`. A
   later release scopes it to the selected name, which moves those consumers'
   keys once.
-- **A driver's def hash can still hold its deps' addresses or order.** `exec`
-  and `bash` hold neither: `$SRC` and `$LIST_*` are sorted by path, so
-  renaming a dep, or reordering a list or a group's members, keeps them
-  cached. A target that needs an order uses named deps
-  (`$SRC_FIRST $SRC_SECOND`). `archive.create`, `archive.extract`,
-  `template`, `gh.asset_url`, `group` and the `oci` drivers hold no dep
-  address either; a relocating group's order and its deps' packages are in its
-  key, because its run sees them. An `oci.load` with no `tag` names its
-  repository after its image's address, so that name is in its key. Another driver may still hash the addresses it was given, and
-  then reruns on a rename.
+- **The text of a reference** holds the producer's address (see
+  [above](#bytes-and-names-never-addresses)).
+- **Some drivers hold the order of a dep list.** `exec` and `bash` do not:
+  `$SRC` and `$LIST_*` are sorted by path, so reordering a list or a group's
+  members keeps them cached, and a target that needs an order uses named deps
+  (`$SRC_FIRST $SRC_SECOND`). A `group` holds none either. A driver whose run
+  can see the order names each entry by its position, so it is in the key: an
+  image's `layers`, an index's `images`. The Go drivers hold the order of
+  their dep lists too, through each dep's index.
 
 ## Where the key holds less than the target reads
 

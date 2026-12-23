@@ -226,8 +226,8 @@ one, and `c.axes["platform"]` says which platform an entry is. Every cell is an
 ordinary target. `TOOL.default` is this machine's tool
 (`tools = [TOOL.default]`). On a machine with no cell the `heph.core.matrix()`
 call fails, with a message listing the cells (leave `default` out to evaluate
-the file anywhere). A consumer of `TOOL.default` has this machine's address in
-its config, so its cache key moves with the machine.
+the file anywhere). A consumer of `TOOL.default` gets this machine's tool, so its
+cache key differs wherever the tool's files do.
 
 The asset name is not templated: a `${param:goos}` in an `http_fetch` url
 takes one `sha256` for every platform, so it cannot pin a per-platform asset.

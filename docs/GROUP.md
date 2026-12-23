@@ -140,8 +140,9 @@ of any one name.
 
 The members fill the place of the reference to the group. Swapping two groups'
 members, or what `:G|x` and `:G|y` name, moves the key of a consumer that reads
-them in two places. Renaming `G` or a member, or reordering `deps`, keeps an
-`exec` or `bash` consumer cached: its `$SRC` lists the files by path, never in
+them in two places. Renaming `G` or a member keeps every consumer cached
+([CACHE_KEYS.md](CACHE_KEYS.md#bytes-and-names-never-addresses) lists the
+exceptions). Reordering `deps` keeps an `exec` or `bash` consumer cached: its `$SRC` lists the files by path, never in
 the order `deps` does. A target that needs an order names its own deps
 (`deps = {"first": [":a"], "second": [":b"]}`) and reads `$SRC_FIRST
 $SRC_SECOND`.

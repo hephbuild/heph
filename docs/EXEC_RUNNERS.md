@@ -16,9 +16,9 @@ runner.json   { "runner": "wrap", "config": {…} }   ← a NAME
 runner        the builtin, or whichever plugin registered that name
 ```
 
-Two identifiers, two jobs. The **address** is what you write and what reaches
-the cache key — only a target has a hashout. The **name** inside the file
-selects code.
+Two identifiers, two jobs. The **address** is what you write; the content of
+the target it names is what reaches the cache key — only a target has a
+hashout. The **name** inside the file selects code.
 
 A worked example of both, wired together, is `example/execrunner`: a service
 whose config is built under a devenv toolchain, packaged into an image, and

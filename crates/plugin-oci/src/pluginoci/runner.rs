@@ -214,7 +214,7 @@ impl ManagedDriver for Driver {
             // keep their def hash.
             ImageSource::Ref(r) => h.update(r.as_bytes()),
             // A NUL no reference can hold keeps this apart from every `Ref`.
-            // The address is hashed through the input edge, by its content.
+            // Which image it is reaches the key through the input, by content.
             ImageSource::Target(_) => h.update(b"\0target"),
         }
         for a in &def.run_args {
