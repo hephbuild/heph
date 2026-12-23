@@ -13,7 +13,9 @@ use hplugin::driver::{
     ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, HostPath,
     ParseRequest, ParseResponse, TargetAddr,
 };
-use hplugin::htspec::{Spec, SpecStruct, parse_cache_history};
+use hplugin::htspec::{
+    REMOTE_HASHIN, REMOTE_HASHOUT, RemoteCache, Spec, SpecStruct, parse_cache_history,
+};
 use hproc::proc_exec::{self, StreamId};
 use std::ffi::OsString;
 use std::hash::{Hash, Hasher};
@@ -141,10 +143,12 @@ struct NixCache {
     remote: Option<bool>,
     /// What dependents are keyed on. `"inputs"`: this target's options, so a
     /// machine whose dependents are cached never runs nix; the default when
-    /// every ref is locked to a commit, and refused otherwise. `"output"`: the
-    /// scripts it wrote, so nix runs on every machine that needs a dependent's
-    /// key.
-    key_on: Option<DependentsKey>,
+    /// every ref is locked to a commit, and refused otherwise. `"hashout"`:
+    /// the output, whose hashes go to the remote cache without the files;
+    /// refused like `"hashin"`. `False`: the output, so nix runs on every
+    /// machine that needs a dependent's key.
+    /// `True` is refused: the files only work on this machine.
+    remote: Option<RemoteCache>,
     /// How many cache revisions to retain. Default 1.
     #[spec(default = 1u32, parse = parse_cache_history)]
     history: u32,
@@ -156,23 +160,26 @@ fn cache_config(
     cache: Option<NixCache>,
     unlocked: Option<&pin::Unlocked<'_>>,
 ) -> anyhow::Result<CacheConfig> {
-    let (remote, key_on, history) =
-        cache.map_or((None, None, 1), |c| (c.remote, c.key_on, c.history));
-    anyhow::ensure!(
-        remote != Some(true),
-        "`cache.remote = True` cannot go on a nix target: its files hold paths of this machine's \
-         nix store. Drop `remote`"
-    );
-    let dependents_key = match (key_on, unlocked) {
-        (Some(DependentsKey::Hashin), Some(reason)) => anyhow::bail!(
-            "`cache.key_on = \"inputs\"` needs an output that this target's options alone decide, \
+    let (remote, history) = cache.map_or((None, 1), |c| (c.remote, c.history));
+    let dependents_key = match (remote, unlocked) {
+        (Some(RemoteCache::Files), _) => anyhow::bail!(
+            "`cache.remote = True` cannot go on a nix target: its files hold paths of this \
+             machine's nix store. Use \"hashin\", \"hashout\" or False, or drop `remote`"
+        ),
+        (Some(mode @ (RemoteCache::Hashin | RemoteCache::Hashout)), Some(reason)) => anyhow::bail!(
+            "`cache.remote = \"{}\"` needs an output that this target's options alone decide, \
              and {reason}, so it could change with nothing telling the dependents. To keep it, \
-             {}; or drop `key_on`",
+             {}; or drop `remote`",
+            if mode == RemoteCache::Hashin {
+                REMOTE_HASHIN
+            } else {
+                REMOTE_HASHOUT
+            },
             reason.fix()
         ),
-        (Some(key_on), _) => key_on,
-        (None, Some(_)) => DependentsKey::Hashout,
-        (None, None) => DependentsKey::Hashin,
+        (Some(RemoteCache::Off), _) | (None, Some(_)) => DependentsKey::Hashout,
+        (Some(RemoteCache::Hashin) | None, None) => DependentsKey::Hashin,
+        (Some(RemoteCache::Hashout), None) => DependentsKey::PublishedHashout,
     };
     Ok(CacheConfig {
         history,
@@ -218,7 +225,7 @@ struct NixSpec {
     /// output. Default true; `False` makes nix refuse it.
     #[spec(default = true)]
     allow_import_from_derivation: bool,
-    /// `{"key_on": "inputs" | "output", "history": int}`: what dependents are
+    /// `{"remote": "hashin" | "hashout" | False, "history": int}`: what dependents are
     /// keyed on, and how many revisions to keep. Never hashed.
     cache: Option<NixCache>,
     /// What the target reserves from the resource pools while it runs, e.g.
@@ -488,7 +495,8 @@ impl ManagedDriver for Driver {
             r#ref: TargetAddr::parse(NIX_TOOL_ADDR, &PkgBuf::from(""))
                 .with_context(|| format!("parse {NIX_TOOL_ADDR}"))?,
             mode: InputMode::Tool,
-            // What lets a locked target keyed on its inputs leave it unhashed.
+            // What lets a locked target leave it unhashed in "hashin" and
+            // "hashout" mode.
             origin: InputOrigin::Driver,
             origin_id: "nix".to_string(),
             annotations: std::collections::BTreeMap::from([(
@@ -1486,19 +1494,14 @@ mod locked_tests {
     #[tokio::test]
     async fn nix_cache_values() -> anyhow::Result<()> {
         let remote = |v: Value| cache(&[("remote", v)]);
-        let key_on = |v: &str| cache(&[("key_on", Value::String(v.to_owned()))]);
+        let hashin = || Value::String("hashin".to_owned());
+        let hashout = || Value::String("hashout".to_owned());
         let history = || cache(&[("history", Value::Int(3))]);
         for (with, key, revisions) in [
             (vec![], DependentsKey::Hashin, 1),
-            (vec![key_on("inputs")], DependentsKey::Hashin, 1),
-            (vec![key_on("output")], DependentsKey::Hashout, 1),
-            (
-                vec![unlocked(), key_on("output")],
-                DependentsKey::Hashout,
-                1,
-            ),
-            // The files are never sent, so saying so changes nothing.
-            (vec![remote(Value::Bool(false))], DependentsKey::Hashin, 1),
+            (vec![remote(hashin())], DependentsKey::Hashin, 1),
+            (vec![remote(hashout())], DependentsKey::PublishedHashout, 1),
+            (vec![remote(Value::Bool(false))], DependentsKey::Hashout, 1),
             (vec![history()], DependentsKey::Hashin, 3),
             (vec![unlocked()], DependentsKey::Hashout, 1),
             (vec![unlocked(), history()], DependentsKey::Hashout, 3),
@@ -1532,7 +1535,11 @@ mod locked_tests {
                     ("packages", list(&["(fetchTarball \"https://h/x\")"])),
                     key_on("inputs"),
                 ],
-                "To keep it, take packages from `pkgs` only; or drop `key_on`",
+                "To keep it, take packages from `pkgs` only; or drop `remote`",
+            ),
+            (
+                vec![unlocked(), remote(hashout())],
+                "`cache.remote = \"hashout\"` needs an output",
             ),
             (vec![key_on("hashin")], "key_on"),
             (vec![cache(&[("history", Value::Int(0))])], "history"),

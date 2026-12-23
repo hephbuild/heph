@@ -1541,6 +1541,15 @@ mod tests {
                 Some(hashin),
                 "key_on inputs: never on the release JSON, which changes under one hashin",
             ),
+            (
+                Some(map(&[("remote", s("hashout"))])),
+                tsc(true, false, 1),
+                Some(TargetSpecCache {
+                    dependents_key: DependentsKey::PublishedHashout,
+                    ..tsc(true, false, 1)
+                }),
+                "hashout: never on the release JSON either",
+            ),
         ];
         for (passed, release, rest, why) in rows {
             let mut args = with(&[creds(&["//auth:gh"]), ("extract", Value::Bool(true))]);

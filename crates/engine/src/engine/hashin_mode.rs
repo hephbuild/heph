@@ -1,17 +1,18 @@
-//! What a target with `cache.key_on = "inputs"` may not have (H7). Its
-//! dependents are keyed on its `hashin`, so a value its run reads and no
-//! `hashin` holds could change its output with nothing telling them.
+//! What a target with `cache.remote = "hashin"` or `"hashout"` may not have
+//! (H7). Its dependents get a key without it running, from its `hashin` or
+//! from hashes found under it, so a value its run reads and no `hashin` holds
+//! could change its output with nothing telling them.
 //!
 //! The engine asks this of every driver's final def. What only the driver can
 //! see (exec's own `runtime_env` and `runtime_pass_env`) the driver refuses.
 
 use crate::engine::deferred::{DeferredRef, RUNTIME_READ};
-use crate::engine::expand::{MergedTransitives, keyed_on_hashin};
+use crate::engine::expand::MergedTransitives;
 use hmodel::htaddr::Addr;
 use hplugin::driver::sandbox::{EnvValue, Sandbox};
 use hplugin::driver::targetdef::{InputOrigin, TargetDef};
 
-/// Refuses `"inputs"` on `def`, the final one, where it cannot hold: `merged`
+/// Refuses either mode on `def`, the final one, where it cannot hold: `merged`
 /// is what its deps' `transitive`s add, `declared` who declared each entry of
 /// it, and `refs` the deferred references of its config. The caller names the
 /// target.
@@ -21,9 +22,9 @@ pub(crate) fn check(
     declared: &MergedTransitives,
     refs: &[DeferredRef],
 ) -> anyhow::Result<()> {
-    if !keyed_on_hashin(def) {
+    let Some(mode) = def.dependents_key().remote_value() else {
         return Ok(());
-    }
+    };
     def.check_dependents_key()?;
     let found = merged
         .and_then(|sb| unhashed_transitive(sb, declared))
@@ -33,7 +34,7 @@ pub(crate) fn check(
         return Ok(());
     };
     anyhow::bail!(
-        "`cache.key_on = \"inputs\"` cannot go with {what}: the run can read it, no cache key \
+        "`cache.remote = \"{mode}\"` cannot go with {what}: the run can read it, no cache key \
          holds it, and dependents would keep results built from an old value. {instead}, or set \
          `\"key_on\": \"output\"` in `cache`"
     )

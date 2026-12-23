@@ -81,7 +81,7 @@ impl Engine {
         Ok(inputs
             .with_defs()
             .filter(|(input, def)| {
-                input.hashed && def.target_def.dependents_key() == DependentsKey::Hashout
+                input.hashed && def.target_def.dependents_key() != DependentsKey::Hashin
             })
             .map(|(input, _)| &input.r#ref.r#ref)
             .collect::<std::collections::HashSet<_>>()
@@ -129,7 +129,7 @@ impl Engine {
                     std::env::consts::ARCH,
                 ))
             }
-            DependentsKey::Hashout => {
+            DependentsKey::Hashout | DependentsKey::PublishedHashout => {
                 rs.data.realize_sets.record(addr, &realize);
                 None
             }
@@ -268,7 +268,7 @@ impl Engine {
         let opts = ResultOptions::default();
         let keyed_on = dep.dependents_key();
         let entries = match keyed_on {
-            DependentsKey::Hashout => Arc::clone(
+            DependentsKey::Hashout | DependentsKey::PublishedHashout => Arc::clone(
                 &self
                     .result_addr(rc, &dep.addr, OutputMatcher::None, &opts)
                     .await?

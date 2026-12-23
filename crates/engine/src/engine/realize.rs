@@ -66,7 +66,7 @@ impl RealizeSets {
                 let dep = &*def.target_def;
                 let set = sets.added.get(&AddrKey(dep.addr.clone()));
                 debug_assert!(
-                    set.is_some() || dep.dependents_key() == DependentsKey::Hashout,
+                    set.is_some() || dep.dependents_key() != DependentsKey::Hashin,
                     "{} was keyed without a record of it",
                     dep.addr,
                 );

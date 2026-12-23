@@ -1106,7 +1106,7 @@ impl Engine {
                         DependentsKey::Hashin => {
                             crate::engine::meta::check_staged_groups_within_key(consumer, &input.r#ref, &key.entries, &input.output_names)?;
                         }
-                        DependentsKey::Hashout => {
+                        DependentsKey::Hashout | DependentsKey::PublishedHashout => {
                             let staged = crate::engine::meta::StagedHashouts {
                                 groups: &input.output_names,
                                 outputs: hashouts(&res.artifacts)?,

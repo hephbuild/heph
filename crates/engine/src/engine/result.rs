@@ -2066,7 +2066,7 @@ fn report_stale_rebuild(
     let addr = target.addr.format();
     match target.dependents_key() {
         DependentsKey::Hashin => warn_dependents_kept(&addr, Some(path), &changed),
-        DependentsKey::Hashout => {
+        DependentsKey::Hashout | DependentsKey::PublishedHashout => {
             tracing::info!(
                 addr = %addr,
                 path,

@@ -832,9 +832,24 @@ pub mod targetdef {
         /// and nothing checks that.
         #[serde(rename = "inputs")]
         Hashin,
+        /// The hashes of its real output, which a run may publish to the
+        /// remote cache without the files (`cache.remote = "hashout"`): a
+        /// dependent can have a key without it. The target makes the same
+        /// statement as [`Self::Hashin`], checked whenever it runs.
+        PublishedHashout,
     }
 
     impl DependentsKey {
+        /// The `cache.remote` value that asks for it; `None` for the default,
+        /// which `True` and `False` both give.
+        pub fn remote_value(self) -> Option<&'static str> {
+            match self {
+                Self::Hashout => None,
+                Self::Hashin => Some(crate::htspec::REMOTE_HASHIN),
+                Self::PublishedHashout => Some(crate::htspec::REMOTE_HASHOUT),
+            }
+        }
+
         fn is_default(&self) -> bool {
             *self == Self::default()
         }
@@ -1056,12 +1071,13 @@ pub mod targetdef {
             self.cache.dependents_key
         }
 
-        /// Refuses [`DependentsKey::Hashin`] where it cannot hold, for any
-        /// driver. The caller names the target.
+        /// Refuses [`DependentsKey::Hashin`] and
+        /// [`DependentsKey::PublishedHashout`] where they cannot hold, for
+        /// any driver. The caller names the target.
         pub fn check_dependents_key(&self) -> anyhow::Result<()> {
-            if self.cache.dependents_key != DependentsKey::Hashin {
+            let Some(mode) = self.cache.dependents_key.remote_value() else {
                 return Ok(());
-            }
+            };
             let why = if !self.cache.enabled {
                 "local caching is off for it, so its output is never kept here"
             } else if self.cache.max_age_local.is_some() {
@@ -1077,7 +1093,7 @@ pub mod targetdef {
             } else {
                 return Ok(());
             };
-            anyhow::bail!("`cache.key_on = \"inputs\"` cannot be used here: {why}")
+            anyhow::bail!("`cache.remote = \"{mode}\"` cannot be used here: {why}")
         }
 
         pub fn def<T: 'static>(&self) -> &T {

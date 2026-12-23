@@ -177,7 +177,8 @@ enum DependentsKey {
   DEPENDENTS_KEY_UNSPECIFIED = 0;
   // The target's `hashin` stands in for its output hashes.
   DEPENDENTS_KEY_HASHIN = 1;
-  // Reserved for `cache.remote = "hashout"`: refused until a host has it.
+  // The hashes of its real output, which a run may publish without the files
+  // (`cache.remote = "hashout"`, since 0.26.5). A 0.26.4 host refuses it.
   DEPENDENTS_KEY_PUBLISHED_HASHOUT = 2;
 }
 

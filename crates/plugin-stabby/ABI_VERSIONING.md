@@ -247,6 +247,9 @@ skipped in silence.
 
 ## History of breaks
 
+- **0.26.5** (additive patch) — `DependentsKey.PUBLISHED_HASHOUT`, reserved in
+  0.26.4, is accepted (`cache.remote = "hashout"`). A 0.26.4 host refuses such a
+  target; an older one treats it as `cache.remote = False`.
 - **0.26.4** (additive patch) — `CacheConfig.dependents_key`, what a target's
   dependents are keyed on (`cache.key_on = "inputs"`). An older host drops it
   and keys them on the real output hashes; an older plugin sends none, which

@@ -2,7 +2,7 @@ use crate::engine::Engine;
 use crate::engine::deferred::declared_origin;
 use crate::engine::driver::TargetAddr;
 use crate::engine::driver::sandbox::{Sandbox, SandboxEntry};
-use crate::engine::driver::targetdef::{DependentsKey, Input, InputMode, InputOrigin, TargetDef};
+use crate::engine::driver::targetdef::{Input, InputMode, InputOrigin, TargetDef};
 use crate::engine::error::{InputDefFailed, MultiError};
 use crate::engine::group_select::{GroupSelectionRefused, Selection, names_deps, select};
 use crate::engine::invoke::EntrypointAsInput;
@@ -542,8 +542,7 @@ impl Engine {
                     // (H7).
                     let keyed = (input.origin == InputOrigin::Runner)
                         .then(|| defs.iter().skip(first))
-                        .and_then(|mut members| members.find(|d| keyed_on_hashin(&d.target_def)))
-                        .map(|d| d.target_def.addr.clone());
+                        .and_then(|mut members| members.find_map(|d| keyed_unrun(&d.target_def)));
                     match (walked, keyed) {
                         (Ok(()), Some(keyed)) => {
                             // Refused like a direct one: not left among the
@@ -551,7 +550,7 @@ impl Engine {
                             defs.truncate(first);
                             origins.truncate(first);
                             let refusal =
-                                hashin_runner(&rs, consumer, own_transitives, input, &keyed);
+                                hashin_runner(&rs, consumer, own_transitives, input, keyed);
                             Err(Box::pin(refusal).await)
                         }
                         (walked, _) => walked,
@@ -859,8 +858,9 @@ impl Engine {
             }
             // A runner's `fingerprint` has to reach its consumer's key (H7).
             // One inside a group is refused once the group is expanded.
-            if input.origin == InputOrigin::Runner && keyed_on_hashin(&def.target_def) {
-                let keyed = &input.r#ref.r#ref;
+            if input.origin == InputOrigin::Runner
+                && let Some(keyed) = keyed_unrun(&def.target_def)
+            {
                 return Err(Box::pin(hashin_runner(rs, declarer, merged, input, keyed)).await);
             }
             Ok((input, def))
@@ -971,20 +971,21 @@ async fn hashin_runner(
     declarer: &Addr,
     merged: &MergedTransitives,
     input: &Input,
-    keyed: &Addr,
+    (keyed, mode): (Addr, &'static str),
 ) -> anyhow::Error {
     let at = InputDeclAt::of(rs, declarer, merged, input).await;
     HashinRunner {
         consumer: Some(at.declarer),
         runner: input.r#ref.r#ref.clone(),
-        keyed: keyed.clone(),
+        keyed,
+        mode,
         at: at.at,
     }
     .into()
 }
 
-/// A runner that is a `cache.key_on = "inputs"` target, or a group with one
-/// among its members (H7).
+/// A runner that is a `cache.remote = "hashin"` or `"hashout"` target, or a
+/// group with one among its members (H7).
 ///
 /// A consumer's key moves with its environment because it holds the runner's
 /// output, and so its `fingerprint`. Such a target's dependents are keyed
@@ -999,8 +1000,10 @@ pub(crate) struct HashinRunner {
     pub(crate) consumer: Option<Addr>,
     /// The runner as named: the target below, or a group reaching it.
     pub(crate) runner: Addr,
-    /// The target keyed on its inputs.
+    /// The "hashin" or "hashout" target.
     pub(crate) keyed: Addr,
+    /// Its `cache.remote`.
+    pub(crate) mode: &'static str,
     /// Where the consumer names the runner, when its provider reports a
     /// source.
     pub(crate) at: Option<hplugin::provider::DeclAt>,
@@ -1012,7 +1015,8 @@ impl std::fmt::Display for HashinRunner {
             consumer,
             runner,
             keyed,
-            ..
+            mode,
+            at: _,
         } = self;
         if let Some(consumer) = consumer {
             write!(f, "{consumer}: ")?;
@@ -1021,10 +1025,16 @@ impl std::fmt::Display for HashinRunner {
         if runner != keyed {
             write!(f, "is a group of \"{keyed}\", which ")?;
         }
+        let why = if *mode == hplugin::htspec::REMOTE_HASHIN {
+            "its dependents are not keyed on its output, so they would not see its `fingerprint` \
+             change"
+        } else {
+            "its dependents can be keyed on hashes another machine published, so they could miss \
+             a change of its `fingerprint`"
+        };
         write!(
             f,
-            "has `cache.key_on = \"inputs\"`: its dependents are not keyed on its output, so they \
-             would not see its `fingerprint` change; set `\"key_on\": \"output\"` in `cache` on \
+            "sets `cache.remote = \"{mode}\"`: {why}; set `cache = {{\"remote\": False}}` on \
              \"{keyed}\""
         )
     }
@@ -1032,9 +1042,11 @@ impl std::fmt::Display for HashinRunner {
 
 impl std::error::Error for HashinRunner {}
 
-/// Whether the dependents of `def` are keyed on its `hashin`.
-pub(crate) fn keyed_on_hashin(def: &TargetDef) -> bool {
-    def.dependents_key() == DependentsKey::Hashin
+/// `def`'s address and `cache.remote` value when its dependents can get a key
+/// without it having run here: `"hashin"` and `"hashout"`.
+pub(crate) fn keyed_unrun(def: &TargetDef) -> Option<(Addr, &'static str)> {
+    let mode = def.dependents_key().remote_value()?;
+    Some((def.addr.clone(), mode))
 }
 
 /// Whether `def` declares an output group named `group`.

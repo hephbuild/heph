@@ -1690,7 +1690,7 @@ impl hdriver_support::driver_managed::ManagedDriver for Driver {
 
         // H7: a build can read each of these and no `hashin` holds them, so
         // its output is not a function of its `hashin`.
-        if spec.cache.dependents_key == hplugin::driver::targetdef::DependentsKey::Hashin {
+        if let Some(mode) = spec.cache.dependents_key.remote_value() {
             for (field, set) in [
                 ("runtime_deps", !spec.runtime_deps.is_empty()),
                 ("runtime_env", !spec.runtime_env.is_empty()),
@@ -1698,7 +1698,7 @@ impl hdriver_support::driver_managed::ManagedDriver for Driver {
             ] {
                 anyhow::ensure!(
                     !set,
-                    "`cache.key_on = \"inputs\"` cannot go with `{field}`: the run can read it, no \
+                    "`cache.remote = \"{mode}\"` cannot go with `{field}`: the run can read it, no \
                      cache key holds it, and dependents would keep results built from an old \
                      value. Drop one"
                 );
@@ -3751,6 +3751,10 @@ mod tests {
         hashin.check_dependents_key()?;
         let off = parse_with(HashMap::from([cache("output")])).await?;
         assert_eq!(hashin.hash, off.hash, "the knob is not hashed");
+        let hashout = parse_with(HashMap::from([cache(s("hashout"))])).await?;
+        assert_eq!(hashout.dependents_key(), DependentsKey::PublishedHashout);
+        hashout.check_dependents_key()?;
+        assert_eq!(hashout.hash, off.hash, "the knob is not hashed");
 
         for (field, value) in [
             ("runtime_deps", Value::List(vec![s("//a:b")])),
@@ -3761,28 +3765,29 @@ mod tests {
             ("runtime_pass_env", Value::List(vec![s("HOME")])),
         ] {
             let row = (field.to_string(), value);
-            parse_with(HashMap::from([cache("output"), row.clone()])).await?;
-            let err = parse_with(HashMap::from([cache("inputs"), row]))
-                .await
-                .err()
-                .with_context(|| format!("{field} must be refused"))?;
-            assert!(
-                format!("{err:#}").contains(&format!("`{field}`")),
-                "{err:#}"
-            );
+            parse_with(HashMap::from([cache(Value::Bool(false)), row.clone()])).await?;
+            for mode in ["hashin", "hashout"] {
+                let err = parse_with(HashMap::from([cache(s(mode)), row.clone()]))
+                    .await
+                    .err()
+                    .with_context(|| format!("{field} must be refused"))?;
+                let want = format!("`cache.remote = \"{mode}\"` cannot go with `{field}`");
+                assert!(format!("{err:#}").contains(&want), "{err:#}");
+            }
         }
 
-        let mut codegen = hashin;
-        codegen.outputs = vec![Output {
-            group: String::new(),
-            paths: vec![Path {
-                content: Content::FilePath("gen.txt".to_string()),
-                codegen_tree: CodegenMode::Copy,
-                collect: true,
-            }],
-        }];
-        let err = codegen.check_dependents_key().expect_err("codegen");
-        assert!(err.to_string().contains("codegen"), "{err}");
+        for mut codegen in [hashin, hashout] {
+            codegen.outputs = vec![Output {
+                group: String::new(),
+                paths: vec![Path {
+                    content: Content::FilePath("gen.txt".to_string()),
+                    codegen_tree: CodegenMode::Copy,
+                    collect: true,
+                }],
+            }];
+            let err = codegen.check_dependents_key().expect_err("codegen");
+            assert!(err.to_string().contains("codegen"), "{err}");
+        }
         Ok(())
     }
 

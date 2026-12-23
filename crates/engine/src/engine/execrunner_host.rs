@@ -10,7 +10,7 @@
 use crate::engine::Engine;
 use crate::engine::driver::TargetAddr;
 use crate::engine::driver::targetdef::{Input, InputOrigin, TargetDef};
-use crate::engine::expand::{HashinRunner, RunnerGroupSelection, keyed_on_hashin};
+use crate::engine::expand::{HashinRunner, RunnerGroupSelection, keyed_unrun};
 use crate::engine::request_state::{AddrKey, RequestState};
 use crate::engine::result::ResultOptions;
 use anyhow::Context as _;
@@ -186,16 +186,16 @@ async fn refuse_hashin_runner(
             .await
             .with_context(|| format!("runner {addr}: expand the group"))?
             .with_defs()
-            .find(|(_, d)| keyed_on_hashin(&d.target_def))
-            .map(|(_, d)| d.target_def.addr.clone())
+            .find_map(|(_, d)| keyed_unrun(&d.target_def))
     } else {
-        keyed_on_hashin(&def.target_def).then(|| addr.clone())
+        keyed_unrun(&def.target_def)
     };
     match keyed {
-        Some(keyed) => Err(HashinRunner {
+        Some((keyed, mode)) => Err(HashinRunner {
             consumer: None,
             runner: addr.clone(),
             keyed,
+            mode,
             at: None,
         }
         .into()),
@@ -339,9 +339,9 @@ impl Engine {
         false
     }
 
-    /// Refuse `target`, whose dependents are keyed on its `hashin`, under a
-    /// runner that reads host variables at each spawn (H7): its run sees them,
-    /// and no hash holds them.
+    /// Refuse `target`, a "hashin" or "hashout" one, under a runner that reads
+    /// host variables at each spawn (H7): its run sees them, and no hash holds
+    /// them.
     ///
     /// The other refusals of `hashin_mode::check` are made on the def. This
     /// one is in the runner's output, so it waits until the target is about
@@ -356,7 +356,10 @@ impl Engine {
         rs: &Arc<RequestState>,
         target: &Arc<TargetDef>,
     ) -> anyhow::Result<()> {
-        if !names_a_runner(target) || !keyed_on_hashin(target) {
+        let Some(mode) = target.dependents_key().remote_value() else {
+            return Ok(());
+        };
+        if !names_a_runner(target) {
             return Ok(());
         }
         rs.data
@@ -364,7 +367,7 @@ impl Engine {
             .once(
                 AddrKey(target.addr.clone()),
                 enclose::enclose!((self => engine, rs, target) move || async move {
-                    engine.check_runner_env(&rs, &target).await
+                    engine.check_runner_env(&rs, &target, mode).await
                 }),
             )
             .await
@@ -375,6 +378,7 @@ impl Engine {
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         target: &TargetDef,
+        mode: &str,
     ) -> anyhow::Result<()> {
         let runners = target.inputs.iter();
         for input in runners.filter(|i| i.origin == InputOrigin::Runner) {
@@ -385,7 +389,7 @@ impl Engine {
                 continue;
             }
             anyhow::bail!(
-                "{}: `cache.key_on = \"inputs\"` cannot go with the runner {runner}, whose \
+                "{}: `cache.remote = \"{mode}\"` cannot go with the runner {runner}, whose \
                  `runtime_pass_env` passes {}: the run can read the host's value, no cache key \
                  holds it, and dependents would keep results built from an old value. Drop {} \
                  from the runner's `runtime_pass_env`, or set `\"key_on\": \"output\"` in `cache` \

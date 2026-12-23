@@ -3,9 +3,10 @@
 //! Any driver that lets a target configure its own caching exposes a `cache`
 //! field of type [`TargetSpecCache`]. It accepts either a bare bool (`cache =
 //! True/False`, toggling local **and** remote) or a
-//! `{enabled, remote, key_on, history, max_age_local}` dict, and lowers into
-//! the engine's [`CacheConfig`]. Defined once here so `exec`, `http_fetch`, and
-//! every future driver parse the knob identically.
+//! `{enabled, remote, history, max_age_local}` dict, and lowers into the
+//! engine's [`CacheConfig`]. Defined once here so `exec`, `http_fetch`, and
+//! every future driver parse the knob identically. `remote` takes a bool or
+//! `"hashin"` or `"hashout"` ([`RemoteCache`]).
 
 use anyhow::Context as _;
 use hcore::htvalue::Value;
@@ -15,26 +16,55 @@ use crate::driver::MaxAgeLocal;
 use crate::driver::targetdef::{CacheConfig, DependentsKey};
 use crate::htspec::{FromSpecValue, SpecStruct};
 
-/// `cache.key_on = "output"`, the default.
-pub const KEY_ON_OUTPUT: &str = "output";
-/// `cache.key_on = "inputs"`.
-pub const KEY_ON_INPUTS: &str = "inputs";
+/// `cache.remote`: what goes to the remote cache, and what the target's
+/// dependents are keyed on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteCache {
+    /// `True`: the files. Dependents are keyed on the output's hashes.
+    Files,
+    /// `False`: nothing. Dependents are keyed on the output's hashes, so the
+    /// target runs on every machine that needs a dependent's key.
+    Off,
+    /// `"hashin"`: nothing, and dependents are keyed on the target's `hashin`.
+    Hashin,
+    /// `"hashout"`: the output's hashes, without the files. Dependents are
+    /// keyed on them.
+    Hashout,
+}
 
-/// `cache.key_on`: what the target's dependents are keyed on. Independent of
-/// `cache.remote`, which says whether its files are shared.
-impl FromSpecValue for DependentsKey {
+/// `cache.remote = "hashin"`.
+pub const REMOTE_HASHIN: &str = "hashin";
+/// `cache.remote = "hashout"`.
+pub const REMOTE_HASHOUT: &str = "hashout";
+
+impl RemoteCache {
+    /// The value a BUILD file writes for it.
+    pub fn to_value(self) -> Value {
+        match self {
+            Self::Files => Value::Bool(true),
+            Self::Off => Value::Bool(false),
+            Self::Hashin => Value::String(REMOTE_HASHIN.to_owned()),
+            Self::Hashout => Value::String(REMOTE_HASHOUT.to_owned()),
+        }
+    }
+}
+
+impl FromSpecValue for RemoteCache {
     fn from_spec_value(v: &Value) -> anyhow::Result<Self> {
         match v {
-            Value::String(s) if s == KEY_ON_OUTPUT => Ok(Self::Hashout),
-            Value::String(s) if s == KEY_ON_INPUTS => Ok(Self::Hashin),
-            _ => anyhow::bail!("`cache.key_on` must be \"output\" or \"inputs\""),
+            Value::Bool(true) => Ok(Self::Files),
+            Value::Bool(false) => Ok(Self::Off),
+            Value::String(s) if s == REMOTE_HASHIN => Ok(Self::Hashin),
+            Value::String(s) if s == REMOTE_HASHOUT => Ok(Self::Hashout),
+            _ => anyhow::bail!("`cache.remote` must be True, False, \"hashin\" or \"hashout\""),
         }
     }
 
     fn spec_param_type() -> ParamType {
         ParamType::union(vec![
-            ParamType::literal(KEY_ON_OUTPUT),
-            ParamType::literal(KEY_ON_INPUTS),
+            ParamType::Bool,
+            ParamType::literal(REMOTE_HASHIN),
+            ParamType::literal(REMOTE_HASHOUT),
         ])
     }
 }
@@ -53,10 +83,22 @@ pub struct TargetSpecCache {
     pub history: u32,
     /// How old a local entry may get before it is a miss. Never hashed.
     pub max_age_local: Option<MaxAgeLocal>,
-    /// `cache.key_on`. Code that copies the caller's `cache` onto a target it
-    /// declares must decide this for that target: `"inputs"` is a statement
-    /// about one target's output.
+    /// `Hashin` and `PublishedHashout` only with `remote: false`. Code that copies the caller's
+    /// `cache` onto a target it declares must decide this for that target:
+    /// it is a statement about one target's output.
     pub dependents_key: DependentsKey,
+}
+
+impl TargetSpecCache {
+    /// The `cache.remote` value this was parsed from.
+    pub fn remote_value(&self) -> RemoteCache {
+        match (self.dependents_key, self.remote) {
+            (DependentsKey::Hashin, _) => RemoteCache::Hashin,
+            (DependentsKey::PublishedHashout, _) => RemoteCache::Hashout,
+            (DependentsKey::Hashout, true) => RemoteCache::Files,
+            (DependentsKey::Hashout, false) => RemoteCache::Off,
+        }
+    }
 }
 
 impl Default for TargetSpecCache {
@@ -87,24 +129,21 @@ impl From<TargetSpecCache> for CacheConfig {
 }
 
 /// The dict form of `cache`:
-/// `{"enabled": bool, "remote": bool, "key_on": "output" | "inputs", "history": int, "max_age_local": duration}`,
-/// each key optional and defaulting (enabled/remote true, keyed on the output,
-/// history 1, no max age). The `SpecStruct` derive parses the map and rejects
-/// unknown keys.
+/// `{"enabled": bool, "remote": bool | "hashin" | "hashout", "history": int, "max_age_local": duration}`,
+/// each key optional and defaulting (enabled/remote true, history 1, no max
+/// age). The `SpecStruct` derive parses the map and rejects unknown keys.
 #[derive(SpecStruct)]
 struct CacheDict {
     #[spec(rename = "enabled", default = true)]
     local: bool,
     /// Read and write the remote cache. Default true; false when
-    /// `max_age_local` is set, which refuses `True` here.
-    remote: Option<bool>,
-    /// What dependents are keyed on. `"output"`, the default: the hashes of
-    /// this target's real output, so it must have run or be cached first.
-    /// `"inputs"`: this target's inputs, so a machine whose dependents are
-    /// cached never runs or fetches it. Only for a target whose output is
-    /// fully decided by its hashed inputs: nothing checks that it is.
-    #[spec(default = DependentsKey::Hashout)]
-    key_on: DependentsKey,
+    /// `max_age_local` is set, which refuses `True` here. `"hashin"` keeps the
+    /// files off it and keys dependents on this target's inputs instead of its
+    /// output, so a machine whose dependents are cached never runs it. Only
+    /// for a target whose output is fully decided by its hashed inputs:
+    /// nothing checks that it is. `"hashout"` keeps the files off it too, and
+    /// sends the hashes of the output.
+    remote: Option<RemoteCache>,
     #[spec(default = 1u32, parse = parse_cache_history)]
     history: u32,
     /// A local entry older than this (e.g. `"24h"`) is a miss and the target
@@ -116,20 +155,25 @@ impl TryFrom<CacheDict> for TargetSpecCache {
     type Error = anyhow::Error;
 
     fn try_from(d: CacheDict) -> anyhow::Result<Self> {
-        if d.key_on == DependentsKey::Hashin {
+        let dependents_key = match d.remote {
+            Some(RemoteCache::Hashin) => DependentsKey::Hashin,
+            Some(RemoteCache::Hashout) => DependentsKey::PublishedHashout,
+            Some(RemoteCache::Files | RemoteCache::Off) | None => DependentsKey::Hashout,
+        };
+        if let Some(mode) = dependents_key.remote_value() {
             anyhow::ensure!(
                 d.max_age_local.is_none(),
-                "`cache.key_on = \"inputs\"` cannot go with `cache.max_age_local`: a max age says \
+                "`cache.remote = \"{mode}\"` cannot go with `cache.max_age_local`: a max age says \
                  the output changes with time, and nothing would tell the dependents. Drop one"
             );
             anyhow::ensure!(
                 d.local,
-                "`cache.key_on = \"inputs\"` needs the local cache, so it cannot go with \
+                "`cache.remote = \"{mode}\"` needs the local cache, so it cannot go with \
                  `\"enabled\": False`"
             );
         }
         let remote = match (d.max_age_local, d.remote) {
-            (Some(_), Some(true)) => anyhow::bail!(
+            (Some(_), Some(RemoteCache::Files)) => anyhow::bail!(
                 "`cache.max_age_local` turns the remote cache off for this target, so \
                  `\"remote\": True` cannot go with it: the remote keeps no write time, and a \
                  remote hit would bring back an entry older than the max age. Drop `remote`"
@@ -142,7 +186,7 @@ impl TryFrom<CacheDict> for TargetSpecCache {
             remote,
             history: d.history,
             max_age_local: d.max_age_local,
-            dependents_key: d.key_on,
+            dependents_key,
         })
     }
 }
@@ -274,12 +318,17 @@ mod tests {
     /// `key_on` and `remote` are independent: every pair parses, and neither
     /// moves the other. What `"inputs"` cannot go with is refused.
     #[test]
-    fn cache_key_on_values() {
-        let s = |v: &str| Value::String(v.into());
-        for (key_on, key) in [
-            (None, DependentsKey::Hashout),
-            (Some("output"), DependentsKey::Hashout),
-            (Some("inputs"), DependentsKey::Hashin),
+    fn cache_remote_values() {
+        let remote = |v: Value| parse(dict([("remote", v)]));
+        for (v, files, key) in [
+            (Value::Bool(true), true, DependentsKey::Hashout),
+            (Value::Bool(false), false, DependentsKey::Hashout),
+            (Value::String("hashin".into()), false, DependentsKey::Hashin),
+            (
+                Value::String("hashout".into()),
+                false,
+                DependentsKey::PublishedHashout,
+            ),
         ] {
             for remote in [None, Some(true), Some(false)] {
                 let pairs = [
@@ -296,23 +345,29 @@ mod tests {
             }
         }
 
-        for bad in [s("hashin"), Value::Bool(true)] {
-            let err = parse(dict([("key_on", bad)])).expect_err("unknown");
-            assert!(format!("{err:#}").contains("\"inputs\""), "{err:#}");
-        }
-
-        // Completion offers what parses.
-        assert_eq!(
-            DependentsKey::spec_param_type().literals(),
-            ["output", "inputs"]
+        let err = remote(Value::String("files".into())).expect_err("unknown");
+        assert!(
+            format!("{err:#}").contains("\"hashin\" or \"hashout\""),
+            "{err:#}"
         );
 
-        for (other, needle) in [
-            (("enabled", Value::Bool(false)), "enabled"),
-            (("max_age_local", s("1h")), "max_age"),
-        ] {
-            let err = parse(dict([("key_on", s("inputs")), other])).expect_err(needle);
-            assert!(format!("{err:#}").contains(needle), "{err:#}");
+        // Completion offers what parses, and nothing refused.
+        assert_eq!(
+            RemoteCache::spec_param_type().literals(),
+            ["hashin", "hashout"]
+        );
+
+        for mode in ["hashin", "hashout"] {
+            for (other, needle) in [
+                (("enabled", Value::Bool(false)), "enabled"),
+                (("max_age_local", Value::String("1h".into())), "max_age"),
+            ] {
+                let remote = ("remote", Value::String(mode.into()));
+                let err = parse(dict([remote, other])).expect_err(needle);
+                let err = format!("{err:#}");
+                assert!(err.contains(needle), "{err}");
+                assert!(err.contains(&format!("= \"{mode}\"")), "{err}");
+            }
         }
     }
 

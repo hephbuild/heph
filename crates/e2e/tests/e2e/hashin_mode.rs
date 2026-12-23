@@ -466,7 +466,23 @@ target(name = "via_group", driver = "bash", runner = ":g", out = "o.txt", run = 
 /// refusal points at the consumer's `runner` option.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hashin_runner_is_refused() -> anyhow::Result<()> {
-    let why = r#"has `cache.key_on = "inputs"`: its dependents are not keyed on its output, so they would not see its `fingerprint` change; set `"key_on": "output"` in `cache` on "//pkg:r""#;
+    let why = "its dependents are not keyed on its output, so they would not see its \
+               `fingerprint` change";
+    runner_is_refused("hashin", why).await
+}
+
+/// H7 for "hashout".
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hashout_runner_is_refused() -> anyhow::Result<()> {
+    let why = "its dependents can be keyed on hashes another machine published, so they could \
+               miss a change of its `fingerprint`";
+    runner_is_refused("hashout", why).await
+}
+
+async fn runner_is_refused(mode: &str, why: &str) -> anyhow::Result<()> {
+    let why = format!(
+        r#"sets `cache.remote = "{mode}"`: {why}; set `cache = {{"remote": False}}` on "//pkg:r""#
+    );
     for (addr, at, runner) in [
         ("//pkg:c", "pkg/BUILD:5:", r#""//pkg:r""#),
         (
@@ -476,7 +492,7 @@ async fn a_hashin_runner_is_refused() -> anyhow::Result<()> {
         ),
     ] {
         let root = hcore::fsutil::tempdir()?;
-        write_pkg(root.path(), RUNNER);
+        write_pkg(root.path(), &RUNNER.replace("hashin", mode));
         let engine = engine(root.path(), &knobs(root.path()), None)?;
         let rs = engine.new_state();
         let res = Arc::clone(&engine)
@@ -488,7 +504,7 @@ async fn a_hashin_runner_is_refused() -> anyhow::Result<()> {
             )
             .await;
         let err = match res {
-            Ok(_) => anyhow::bail!("{addr} built under a runner keyed on its inputs"),
+            Ok(_) => anyhow::bail!("{addr} built under a \"{mode}\" runner"),
             Err(e) => format!("{e:#}"),
         };
         let failed: Vec<_> = rs.take_failures().iter().map(|f| f.addr.format()).collect();
@@ -520,7 +536,7 @@ target(name = "gen", driver = "hostpaths", codegen = "copy", out = "gen.txt", ru
 target(name = "hashed", driver = "hostpaths", deps = [":keyed"], out = "o6.txt", run = "echo o > $OUT", cache = @CACHE@)
 "#;
 
-/// H7: whatever driver it is, an "inputs" target is refused beside a value its
+/// H7: whatever driver it is, a "hashin" or "hashout" target is refused beside a value its
 /// run reads and no key holds, wherever that comes from, and beside a codegen
 /// output, before anything runs. The refusal names the value, where it was
 /// declared and what to write. With "output" each of them is accepted, and a
@@ -546,14 +562,11 @@ async fn a_hashin_target_with_an_unhashed_value_is_refused() -> anyhow::Result<(
         ("//pkg:gen", vec!["it has a codegen output".to_owned()]),
         ("//pkg:hashed", vec![]),
     ];
-    for hashin in [true, false] {
+    for remote in ["\"hashin\"", "\"hashout\"", "False"] {
+        let refused = remote != "False";
         let root = hcore::fsutil::tempdir()?;
-        let cache = if hashin {
-            r#"{"key_on": "inputs"}"#
-        } else {
-            r#"{"key_on": "output"}"#
-        };
-        write_pkg(root.path(), &UNHASHED.replace("@CACHE@", cache));
+        let cache = format!("{{\"remote\": {remote}}}");
+        write_pkg(root.path(), &UNHASHED.replace("@CACHE@", &cache));
         let knobs = knobs(root.path());
         let engine = engine(root.path(), &knobs, None)?;
         for (addr, wants) in &rows {
@@ -562,8 +575,8 @@ async fn a_hashin_target_with_an_unhashed_value_is_refused() -> anyhow::Result<(
                 .get_def(rs.clone(), &parse_addr(addr)?)
                 .await;
             drain(rs).await;
-            if !hashin || wants.is_empty() {
-                def.map_err(|e| e.context(format!("{addr}, hashin: {hashin}")))?;
+            if !refused || wants.is_empty() {
+                def.map_err(|e| e.context(format!("{addr}, remote: {remote}")))?;
                 continue;
             }
             let err = match def {
@@ -574,6 +587,8 @@ async fn a_hashin_target_with_an_unhashed_value_is_refused() -> anyhow::Result<(
                 assert!(err.contains(want), "{addr}: want\n  {want}\ngot\n  {err}");
             }
             assert!(err.contains(addr), "{err}");
+            let mode = format!("`cache.remote = {remote}`");
+            assert!(err.contains(&mode), "{addr}: want {mode}\ngot\n  {err}");
             // The same through a build, which must run nothing.
             let res = files(&engine, addr, ResultOptions::default()).await?;
             assert_eq!(res, Err(vec![(*addr).to_owned()]));
@@ -802,8 +817,18 @@ target(name = "plain", driver = "hostpaths", runner = ":r", out = "o.txt", run =
 /// names the runner or the driver's `runner:` option does.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_runner_passing_host_variables_is_refused() -> anyhow::Result<()> {
+    host_variables_are_refused("hashin").await
+}
+
+/// H7 for "hashout".
+#[tokio::test(flavor = "multi_thread")]
+async fn a_runner_passing_host_variables_is_refused_for_hashout() -> anyhow::Result<()> {
+    host_variables_are_refused("hashout").await
+}
+
+async fn host_variables_are_refused(mode: &str) -> anyhow::Result<()> {
     let root = hcore::fsutil::tempdir()?;
-    write_pkg(root.path(), RUNNER_ENV);
+    write_pkg(root.path(), &RUNNER_ENV.replace("hashin", mode));
     let knobs = knobs(root.path());
     knobs.set_runner("//pkg:r");
     let engine = engine(root.path(), &knobs, None)?;
@@ -833,7 +858,7 @@ async fn a_runner_passing_host_variables_is_refused() -> anyhow::Result<()> {
             continue;
         }
         let [failure] = failures.as_slice() else {
-            panic!("{addr}: want one failure, got {}", failures.len())
+            anyhow::bail!("{addr}: want one failure, got {}", failures.len())
         };
         assert_eq!(failure.addr.format(), addr);
         let why = crate::common::failure_text(failure);

@@ -1560,6 +1560,7 @@ fn cache_config_to_pb(c: &CacheConfig) -> pb::CacheConfig {
         dependents_key: match c.dependents_key {
             DependentsKey::Hashout => None,
             DependentsKey::Hashin => Some(pb::DependentsKey::Hashin.into()),
+            DependentsKey::PublishedHashout => Some(pb::DependentsKey::PublishedHashout.into()),
         },
         ..Default::default()
     }
@@ -1567,23 +1568,20 @@ fn cache_config_to_pb(c: &CacheConfig) -> pb::CacheConfig {
 
 /// Lenient, unlike the fields beside it: absent — what every plugin before
 /// 0.26.4 sends — or a value this build does not know keys dependents on the
-/// real output hashes, which is always sound. The reserved value is refused:
-/// its target asked for something this host is known not to do.
-fn dependents_key_from_pb(
-    k: Option<EnumValue<pb::DependentsKey>>,
-) -> anyhow::Result<DependentsKey> {
+/// real output hashes, which is always sound.
+fn dependents_key_from_pb(k: Option<EnumValue<pb::DependentsKey>>) -> DependentsKey {
     match k {
-        None | Some(EnumValue::Known(pb::DependentsKey::Unspecified)) => Ok(DependentsKey::Hashout),
-        Some(EnumValue::Known(pb::DependentsKey::Hashin)) => Ok(DependentsKey::Hashin),
+        None | Some(EnumValue::Known(pb::DependentsKey::Unspecified)) => DependentsKey::Hashout,
+        Some(EnumValue::Known(pb::DependentsKey::Hashin)) => DependentsKey::Hashin,
         Some(EnumValue::Known(pb::DependentsKey::PublishedHashout)) => {
-            anyhow::bail!("`cache.remote = \"hashout\"` is not supported yet")
+            DependentsKey::PublishedHashout
         }
         Some(EnumValue::Unknown(n)) => {
             tracing::debug!(
                 value = n,
                 "unknown CacheConfig.dependents_key read as absent"
             );
-            Ok(DependentsKey::Hashout)
+            DependentsKey::Hashout
         }
     }
 }
@@ -1602,8 +1600,7 @@ fn cache_config_from_pb(c: pb::CacheConfig) -> anyhow::Result<CacheConfig> {
             .map(MaxAgeLocal::from_millis)
             .transpose()
             .context("decoding CacheConfig.max_age_local_ms")?,
-        dependents_key: dependents_key_from_pb(c.dependents_key)
-            .context("decoding CacheConfig.dependents_key")?,
+        dependents_key: dependents_key_from_pb(c.dependents_key),
     })
 }
 
@@ -6168,8 +6165,7 @@ nested: { a: 1, b: [x, y] }
             max_age_local: None,
             dependents_key: DependentsKey::Hashout,
         };
-        // Lenient by design: absent and unknown are today's behaviour; the
-        // reserved value is refused.
+        // Lenient by design: absent and unknown are the default.
         let keyed = |k: Option<EnumValue<pb::DependentsKey>>| {
             let mut wire = cache_config_to_pb(&cache);
             assert_eq!(wire.dependents_key, None, "the default is absent");
@@ -6181,12 +6177,19 @@ nested: { a: 1, b: [x, y] }
             keyed(Some(EnumValue::Unknown(99))).expect("unknown"),
             DependentsKey::Hashout
         );
-        assert_eq!(
-            keyed(Some(pb::DependentsKey::Hashin.into())).expect("hashin"),
-            DependentsKey::Hashin
-        );
-        let err = keyed(Some(pb::DependentsKey::PublishedHashout.into())).expect_err("reserved");
-        assert!(format!("{err:#}").contains("not supported yet"), "{err:#}");
+        for (dependents_key, value) in [
+            (DependentsKey::Hashin, 1),
+            (DependentsKey::PublishedHashout, 2),
+        ] {
+            let sent = cache_config_to_pb(&CacheConfig {
+                remote_enabled: false,
+                dependents_key,
+                ..cache
+            });
+            assert_eq!(sent.dependents_key.map(|k| k.to_i32()), Some(value));
+            let back = cache_config_from_pb(via_bytes(&sent)).expect("round trip");
+            assert_eq!(back.dependents_key, dependents_key);
+        }
         assert_eq!(
             cache_config_from_pb(via_bytes(&cache_config_to_pb(&cache)))
                 .expect("cache")
