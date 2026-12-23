@@ -32,6 +32,13 @@ use xxhash_rust::xxh3::Xxh3;
 
 pub const DRIVER_NAME: &str = "template";
 
+/// What the def hash holds, bumped when that changes. Apart from
+/// [`TEMPLATE_FORMAT_VERSION`], the renderer's, which every exec target's
+/// def hash holds too.
+///
+/// 2: `src`'s address is no longer in it.
+const DEF_FORMAT: &[u8] = b"template-def-v2\0";
+
 /// Config for a `template` target. `#[derive(Spec)]` provides the parser and
 /// the LSP schema.
 #[derive(Spec)]
@@ -118,13 +125,16 @@ impl hplugin::driver::Driver for Driver {
         let out = pkg_out(pkg.as_str(), out_rel);
 
         let mut h = Xxh3::new();
+        h.update(DEF_FORMAT);
         h.update(&TEMPLATE_FORMAT_VERSION.to_le_bytes());
         h.update(req.target_spec.addr.format().as_bytes());
+        h.update(b"\0");
         h.update(out.as_bytes());
+        h.update(b"\0");
         h.update(&[executable as u8]);
-        // The template's own bytes reach the key through the dep's hashout, so
-        // only the address goes in here.
-        h.update(src.r#ref.format().as_bytes());
+        // Not `src`: its record in the key binds the template's bytes, and the
+        // `|group` and `[filters]` that pick the file. The run names the
+        // address only in errors, and a failure is never cached.
         // The *unresolved* text: a `${read:}` producer's bytes reach `hashin`
         // through the edge the host appends, so the def stays computable
         // without building anything — and a plain value hashes exactly as it
@@ -336,6 +346,27 @@ mod tests {
         assert_eq!(def.inputs.len(), 1);
         assert_eq!(def.inputs[0].r#ref.r#ref.format(), "//pkg:conf.j2");
         assert!(def.inputs[0].hashed, "the template must be hashed");
+    }
+
+    /// `src` is keyed by its input record alone: renaming it, or moving it to
+    /// another package, keeps the def hash. The input carries the group and
+    /// the filters, which the record binds.
+    #[tokio::test]
+    async fn src_stays_out_of_the_def_hash() {
+        let def = |src: &'static str| async move {
+            parse("//pkg:conf", config(&[("src", s(src))]))
+                .await
+                .expect("parse")
+        };
+        let plain = def(":a").await.hash;
+        for src in [":renamed", "//other:a", ":a|x", ":a[x.j2]"] {
+            let def = def(src).await;
+            assert_eq!(def.hash, plain, "{src}");
+            assert_eq!(
+                def.inputs[0].r#ref,
+                TargetAddr::parse(src, &def.addr.package).expect("src")
+            );
+        }
     }
 
     #[tokio::test]
