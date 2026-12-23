@@ -1729,36 +1729,6 @@ fn workflow_script(name: &str) -> std::path::PathBuf {
         .join(name)
 }
 
-/// The groups `govet-race-test.sh` splits heph-govet's tests into leave none
-/// out: the last one runs what the named ones do not, by the same patterns.
-#[test]
-fn heph_govet_race_groups_leave_no_test_out() {
-    let script =
-        std::fs::read_to_string(workflow_script("govet-race-test.sh")).expect("read the script");
-    let runs: Vec<&str> = script
-        .lines()
-        .map(str::trim)
-        .filter(|l| l.starts_with("go test "))
-        .collect();
-    let (rest, named): (Vec<&str>, Vec<&str>) = runs.iter().partition(|l| l.contains(" -skip "));
-    assert_eq!(rest.len(), 1, "one group takes the rest: {runs:?}");
-    let groups: Vec<&str> = named
-        .iter()
-        .map(|l| {
-            l.split_once("-run \"")
-                .and_then(|(_, r)| r.split_once('"'))
-                .map(|(pattern, _)| pattern)
-                .expect("every other group is a quoted `-run`")
-        })
-        .collect();
-    assert!(!groups.is_empty(), "no named group: {runs:?}");
-    let skip = format!("-skip \"{}\" ./...", groups.join("|"));
-    assert!(
-        rest.iter().all(|l| l.contains(&skip)),
-        "the last group must be `{skip}`, or a test runs in no group: {rest:?}"
-    );
-}
-
 /// `content-mtimes.sh` gives the same content the same mtimes whatever they
 /// were, and a changed file moves its own and every directory's above it.
 #[test]

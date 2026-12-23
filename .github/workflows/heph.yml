@@ -280,7 +280,8 @@ jobs:
   govet:
     name: Build heph-govet
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # 13 to 15 without a Go cache; a run was cancelled at the 15 this used to be.
+    timeout-minutes: 25
     needs: gate
     if: needs.gate.outputs.run == 'true'
     outputs:
@@ -338,7 +339,7 @@ jobs:
         env:
           CGO_ENABLED: "1"
           GOFLAGS: "-buildvcs=false"
-        run: "$GITHUB_WORKSPACE/.github/workflows/govet-race-test.sh"
+        run: go test -race ./...
         background: true
 
       # T1 and D12's facts control lint whole import closures, standard library
@@ -347,7 +348,7 @@ jobs:
       # three skip under -race (`skipUnderRace`) and run here, without it
       # (`tests/root/ci_gate.rs` fails on one missing from `-run`). cgo stays
       # on: T1 has a cgo case. The timeout leaves room for this step's compile
-      # inside the job's 15 minutes, so a hang ends in go test's goroutine dump
+      # inside the job's 25 minutes, so a hang ends in go test's goroutine dump
       # rather than a cancelled job.
       - name: Test parity
         working-directory: tools/heph-govet
