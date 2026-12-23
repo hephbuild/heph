@@ -6184,6 +6184,8 @@ impl Engine {
         // the cache, never the target (I12).
         let remote = (def.target.cache.remote()
             && (self.remote_caches.has_readable() || self.remote_caches.has_writable()))
+            || (def.target.dependents_key() == DependentsKey::PublishedHashout
+                && self.remote_caches.has_writable())
             || self
                 .wants_remote_scratch(&rs, addr, &def.target.inputs, opts.no_scratch)
                 .await;
@@ -7308,6 +7310,8 @@ impl Engine {
         let interactive = opts.interactive.clone();
         let shell = opts.shell;
         let no_scratch = opts.no_scratch;
+        // `--no-scratch` is a forced run too.
+        let forced = opts.force || no_scratch;
         let key = (AddrKey(addr.clone()), hashin.clone());
 
         // Computed again only after a query's cycle. That is met while the
@@ -7488,6 +7492,9 @@ impl Engine {
                     .await
                 };
 
+                let publish = (!use_tmp_cache
+                    && def.target.dependents_key() == DependentsKey::PublishedHashout)
+                    .then(|| Arc::clone(&artifacts_meta));
                 let out = cached
                     .map(move |cached| {
                         let mut produced = passthrough;
@@ -7518,6 +7525,15 @@ impl Engine {
                 // doesn't have.
                 if out.is_ok() && !use_tmp_cache && def.target.cache.remote() {
                     engine.spawn_remote_upload(&rs, addr.clone(), hashin.clone());
+                }
+                // `cache.remote = "hashout"`: the hashes alone, from this run
+                // and never from a hit (E6). Only after the entry was kept.
+                if out.is_ok()
+                    && let Some(metas) = publish
+                {
+                    engine
+                        .publish_hashes(&rs, &def.target, &hashin, &metas, forced)
+                        .await;
                 }
 
                 // Post-write GC: record that this target's stale revisions

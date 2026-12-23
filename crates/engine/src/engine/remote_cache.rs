@@ -66,10 +66,12 @@ use crate::engine::cache_backend_registry::{
 };
 use crate::engine::cache_codec::{self, local_entry_name_of_remote, remote_entry_name};
 use crate::engine::cache_credential::{CacheCredentialCell, CacheCredentialState, CacheNeed};
+use crate::engine::driver::targetdef::TargetDef;
 use crate::engine::local_cache::{
     MANIFEST_CURRENT, MANIFEST_V3_VERSION, Manifest, ManifestArtifact, ManifestArtifactContentType,
     ManifestArtifactEncoding, ManifestArtifactType,
 };
+use crate::engine::published_hashes::{HASHES_V1, is_usable};
 use crate::engine::remote_cache_credential::HTTP_ACCEPTS;
 use crate::engine::remote_cache_latency::{UNREACHABLE, load_order, store_order};
 use crate::engine::remote_cache_objstore::{self, StoreOptions, cache_env_prefix};
@@ -1959,6 +1961,98 @@ impl RemoteCacheSet {
         join_all(per_cache).await;
     }
 
+    /// Write `bytes`, the output hashes of `(addr, hashin)`, to every writable
+    /// cache that holds no `usable` ones, or to all of them when `replace`
+    /// (D5). Best-effort, like [`Self::put_revision`].
+    ///
+    /// Two machines may both find none and both write: either object is one a
+    /// run made, and readers check it like any other.
+    pub(crate) async fn put_hashes(
+        &self,
+        addr: &Addr,
+        hashin: &str,
+        bytes: &[u8],
+        replace: bool,
+        usable: impl Fn(&[u8]) -> bool,
+    ) {
+        let (key, usable) = (&Self::key(addr, hashin, HASHES_V1), &usable);
+        let writers = self.caches.iter().filter(|c| c.def.write && !c.broken());
+        let per_cache = writers.map(|cache| async move {
+            if !replace {
+                let what = format!("read remote object {key}");
+                match cache.meta_op(&what, read_small_inner(cache, key)).await {
+                    Ok(Some(found)) if usable(&found) => return cache.note_ok(),
+                    Ok(_) => {}
+                    // Not known to be absent, so not written.
+                    Err(e) if cache.def.read => return cache.note_err("hashes read", &e),
+                    // A write-only cache may well refuse reads. Its uploads
+                    // work, so this is not held against it.
+                    Err(e) => {
+                        info!(
+                            cache = cache.def.name,
+                            error = %format!("{e:#}"),
+                            "output hashes not written: this write-only cache does not say \
+                             whether it has them",
+                        );
+                        return;
+                    }
+                }
+            }
+            let what = format!("write remote object {key}");
+            match cache
+                .meta_op(&what, cache.backend.write_small(key, bytes))
+                .await
+            {
+                Ok(()) => cache.note_ok(),
+                Err(e) => cache.note_err("hashes upload", &e),
+            }
+        });
+        join_all(per_cache).await;
+    }
+
+    /// The output hashes of `(addr, hashin)`, from the first readable cache
+    /// (latency order) with an object `decode` accepts: what it made of it, and
+    /// the bytes. An object it refuses is as good as absent.
+    pub(crate) async fn fetch_hashes<T>(
+        &self,
+        ctoken: &dyn Cancellable,
+        addr: &Addr,
+        hashin: &str,
+        decode: impl Fn(&[u8]) -> anyhow::Result<T>,
+    ) -> Option<(T, Vec<u8>)> {
+        if !self.has_readable() {
+            return None;
+        }
+        let key = Self::key(addr, hashin, HASHES_V1);
+        for &i in self.read_order().await {
+            if ctoken.is_cancelled() {
+                return None;
+            }
+            let Some(cache) = self.caches.get(i).filter(|c| !c.broken()) else {
+                continue;
+            };
+            let bytes = match self.read_small(i, &key).await {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    cache.note_err("hashes read", &e);
+                    continue;
+                }
+            };
+            cache.note_ok();
+            let Some(bytes) = bytes else { continue };
+            match decode(&bytes) {
+                Ok(hashes) => return Some((hashes, bytes)),
+                Err(e) => warn!(
+                    cache = cache.def.name,
+                    %addr,
+                    error = %format!("{e:#}"),
+                    "ignoring unusable output hashes",
+                ),
+            }
+        }
+        None
+    }
+
     /// Locate `(addr, hashin)` on the first readable cache (latency order) that
     /// holds its manifest — **manifest only, no blob transfer**.
     ///
@@ -2522,6 +2616,18 @@ fn key_segment(raw: &str) -> String {
     out
 }
 
+/// What a background upload sends.
+enum Upload {
+    /// The manifest and blobs of the revision, read from the local cache.
+    Revision,
+    /// The output hashes of the target `def`, without its files.
+    Hashes {
+        def: Arc<TargetDef>,
+        bytes: Vec<u8>,
+        replace: bool,
+    },
+}
+
 impl Engine {
     pub fn remote_caches(&self) -> &Arc<RemoteCacheSet> {
         &self.remote_caches
@@ -2550,6 +2656,35 @@ impl Engine {
         rs: &Arc<crate::engine::request_state::RequestState>,
         addr: Addr,
         hashin: String,
+    ) {
+        self.spawn_upload(rs, addr, hashin, Upload::Revision);
+    }
+
+    /// Push `bytes`, the output hashes a run of `def` made, the way
+    /// [`Self::spawn_remote_upload`] pushes a revision. See
+    /// [`RemoteCacheSet::put_hashes`] for `replace`.
+    pub(crate) fn spawn_hashes_upload(
+        self: &Arc<Self>,
+        rs: &Arc<crate::engine::request_state::RequestState>,
+        def: &Arc<TargetDef>,
+        hashin: &str,
+        bytes: Vec<u8>,
+        replace: bool,
+    ) {
+        let upload = Upload::Hashes {
+            def: Arc::clone(def),
+            bytes,
+            replace,
+        };
+        self.spawn_upload(rs, def.addr.clone(), hashin.to_owned(), upload);
+    }
+
+    fn spawn_upload(
+        self: &Arc<Self>,
+        rs: &Arc<crate::engine::request_state::RequestState>,
+        addr: Addr,
+        hashin: String,
+        upload: Upload,
     ) {
         use std::sync::atomic::Ordering;
         if self.remote_caches.is_empty() || !self.remote_caches.has_writable() {
@@ -2601,6 +2736,21 @@ impl Engine {
                         return;
                     }
                 };
+                // Carries its bytes, so it needs no read on the revision.
+                if let Upload::Hashes {
+                    def,
+                    bytes,
+                    replace,
+                } = &upload
+                {
+                    engine
+                        .remote_caches
+                        .put_hashes(&addr, &hashin, bytes, *replace, |found| {
+                            is_usable(def, &hashin, found)
+                        })
+                        .await;
+                    return;
+                }
                 // The upload reads the revision's manifest and blobs, so it
                 // holds its own read on the revision for exactly that long —
                 // the build's read lives only as long as the build's artifacts,

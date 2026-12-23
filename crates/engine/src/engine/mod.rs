@@ -179,6 +179,7 @@ mod link;
 mod matcher_spec;
 pub mod matcher_target;
 mod meta;
+mod published_hashes;
 mod realize;
 pub mod resource_pool;
 pub mod sandbox_cleaner;

@@ -40,6 +40,7 @@ use crate::engine::cache_db_space::{CompactAction, CompactReport};
 use crate::engine::error::TargetNotFoundError;
 use crate::engine::event::BuildEventKind;
 use crate::engine::local_cache::{Existence, MANIFEST_CURRENT};
+use crate::engine::published_hashes::HASHES_V1;
 use crate::engine::request_state::RequestState;
 use crate::engine::result_lock::TargetGuard;
 use anyhow::{Context, Result};
@@ -207,6 +208,9 @@ impl Engine {
     /// removes the [`MANIFEST_CURRENT`] key in case of a partial write; reports 0
     /// bytes).
     ///
+    /// The published output hashes go with it ([`HASHES_V1`]), also when they
+    /// are all there is: read from a remote, they have no manifest beside them.
+    ///
     /// Shared with [`Engine::clean`]: both commands delete revisions, and only
     /// the *choice* of which ones differs. Callers must hold the addr's target
     /// lock and this revision's write lock (`ResultLock::try_write_revision` /
@@ -247,7 +251,9 @@ impl Engine {
         let found = manifests.iter().map(|(name, _)| *name);
         let hedge = (!manifests.iter().any(|(name, _)| *name == MANIFEST_CURRENT))
             .then_some(MANIFEST_CURRENT);
-        let manifest_names: Vec<&str> = found.chain(hedge).collect();
+        // The hashes always: whether there are any is not worth a read, and an
+        // absent one is one more delete in the same batch.
+        let manifest_names: Vec<&str> = found.chain(hedge).chain([HASHES_V1]).collect();
         self.local_cache
             .delete_all(addr, hashin, &manifest_names)
             .with_context(|| format!("delete manifests for {addr} {hashin}"))?;
@@ -2838,8 +2844,8 @@ mod tests {
         hedged.gc_entry(&a, "h3").expect("gc_entry");
         assert_eq!(
             *deleted.lock().expect("lock"),
-            vec![MANIFEST_V3.to_owned()],
-            "the hedge deletes the v3 manifest key, and only that"
+            vec![MANIFEST_V3.to_owned(), HASHES_V1.to_owned()],
+            "the hedge deletes the v3 manifest key and the output hashes, and only those"
         );
     }
 
