@@ -87,6 +87,7 @@ mod host_paths;
 mod http_fetch;
 mod inspect_failure;
 mod json_field_costs;
+mod key_slots;
 mod label_select;
 mod listed_facts;
 mod log_api;
