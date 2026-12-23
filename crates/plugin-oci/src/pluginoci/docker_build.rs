@@ -1834,40 +1834,6 @@ exit 0
         .target_def
     }
 
-    /// Which target fills which named slot changes what the build sees: the
-    /// `SRC_*` args point at different files, or a `FROM` resolves to a
-    /// different image. The def hash holds no address, so the slot each
-    /// input's key record binds is what tells them apart
-    /// (`docs/CACHE_KEYS.md`).
-    #[tokio::test]
-    async fn swapping_targets_between_named_slots_changes_the_key() {
-        use super::super::testfake::key_places;
-        let places = async |ctx, bases, platforms| {
-            key_places(&built_from(":df", ctx, bases, platforms).await)
-        };
-        let base = places([":x", ":y"], [":alpine", ":ubuntu"], [":amd", ":arm"]).await;
-        assert_ne!(
-            base,
-            places([":y", ":x"], [":alpine", ":ubuntu"], [":amd", ":arm"]).await,
-            "SRC_A and SRC_B would name each other's files"
-        );
-        assert_ne!(
-            base,
-            places([":x", ":y"], [":ubuntu", ":alpine"], [":amd", ":arm"]).await,
-            "`FROM base` would resolve to the other image"
-        );
-        assert_ne!(
-            base,
-            places([":x", ":y"], [":alpine", ":ubuntu"], [":arm", ":amd"]).await,
-            "the amd64 leg would stage the arm64 binary"
-        );
-        assert_ne!(
-            places([":x|release", ":y"], [":alpine", ":ubuntu"], [":m", ":n"]).await,
-            places([":x|debug", ":y"], [":alpine", ":ubuntu"], [":m", ":n"]).await,
-            "the output group is in the record"
-        );
-    }
-
     /// Renaming a dep, or moving it to another package, keeps the def hash.
     /// The names the consumer gives, and how many deps each holds, do not.
     #[tokio::test]

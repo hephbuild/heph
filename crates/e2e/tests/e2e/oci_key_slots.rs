@@ -321,6 +321,61 @@ async fn groups_of_layers_trading_members_move_the_key() -> anyhow::Result<()> {
     .await
 }
 
+/// Each driver keys the output group its option names, `:both|release` or
+/// `:both|debug`: the dep is one target either way.
+#[tokio::test]
+async fn naming_another_output_group_of_a_dep_moves_the_key() -> anyhow::Result<()> {
+    let both = |release: &str, debug: &str| {
+        format!(
+            "{}target(name = \"both\", driver = \"group\", \
+             deps = {{\"release\": [\":{release}\"], \"debug\": [\":{debug}\"]}})\n",
+            one_and_two()
+        )
+    };
+    let img = |group: &str| {
+        let args = format!("layers = [\":both|{group}\"]");
+        [both("one", "two"), image("img", "amd64", &args)].concat()
+    };
+    assert_moves(
+        &img("release"),
+        &img("debug"),
+        &["amd64: one"],
+        &["amd64: two"],
+    )
+    .await?;
+
+    let srcs = |group: &str| [both("f1", "f2"), layer("img", &format!("both|{group}"))].concat();
+    // A tar of one file, `name`, the same bytes on every run.
+    let tarred = |name: &str| {
+        format!(
+            "target(name = \"{name}\", driver = \"bash\", out = \"{name}.tar\", \
+             run = \"touch -t 200001010000 {name} && tar -cf $OUT {name}\")\n"
+        )
+    };
+    let tar = |group: &str| {
+        [
+            tarred("t1"),
+            tarred("t2"),
+            both("t1", "t2"),
+            format!("target(name = \"img\", driver = \"oci.layer\", tar = \":both|{group}\")\n"),
+        ]
+        .concat()
+    };
+    let context = |group: &str| {
+        let args = format!(
+            "context_by_platform = {{\"linux/amd64\": {{\"bin\": [\":both|{group}\"]}}, \
+             \"linux/arm64\": {{\"bin\": [\":both|{group}\"]}}}}"
+        );
+        [both("f1", "f2"), docker_build(&args)].concat()
+    };
+    for text in [&srcs as &dyn Fn(&str) -> String, &tar, &context] {
+        let release = build(&text("release"), "img").await?;
+        let debug = build(&text("debug"), "img").await?;
+        assert_ne!(release.1, debug.1, "the key must move: {}", text("debug"));
+    }
+    Ok(())
+}
+
 /// A `docker_build` with the given arguments, beside its Dockerfile.
 fn docker_build(args: &str) -> String {
     format!(

@@ -1495,7 +1495,6 @@ mod tests {
     /// two a dep fills is in both the hash and the slot.
     #[test]
     fn the_deps_stay_out_of_the_hash() {
-        use super::super::testfake::key_places;
         let srcs = |deps: &[&str]| {
             parse_layer(&[("srcs", list(deps)), ("prefix", s("/x"))]).expect("srcs")
         };
@@ -1504,18 +1503,8 @@ mod tests {
         let ab = srcs(&[":a", ":b"]);
         assert_eq!(ab.hash, srcs(&[":renamed", "//other:b"]).hash);
         assert_ne!(ab.hash, srcs(&[":a"]).hash, "one src fewer");
-        assert_eq!(
-            key_places(&ab),
-            key_places(&srcs(&[":b", ":a"])),
-            "the entries are sorted by path, so their order is not keyed"
-        );
         assert_eq!(tar(":a").hash, tar("//other:renamed").hash);
         assert_ne!(tar(":a").hash, srcs(&[":a"]).hash);
-        assert_ne!(
-            key_places(&tar(":a|release")),
-            key_places(&tar(":a|debug")),
-            "the output group is in the record"
-        );
     }
 
     /// `tar` takes one dep, under origin `tar`, at its normalized address —

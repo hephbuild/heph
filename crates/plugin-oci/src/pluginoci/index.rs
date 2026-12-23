@@ -561,13 +561,10 @@ mod tests {
         assert_eq!(groups, vec!["", "digest"]);
     }
 
-    /// The manifest list's entry order is part of its bytes, so it is part of
-    /// the digest: each image's input record binds its position. The def hash
-    /// holds how many images there are, and no address: renaming one, or
-    /// moving it to another package, keeps it.
+    /// The def hash holds how many images there are, and no address: renaming
+    /// one, or moving it to another package, keeps it.
     #[tokio::test]
-    async fn the_images_are_keyed_by_their_place_not_their_address() {
-        use super::super::testfake::key_places;
+    async fn the_images_stay_out_of_the_hash() {
         let parse = |list: &'static [&'static str]| async move {
             parse_at("//app:img", cfg(&[("images", images(list))]))
                 .await
@@ -575,12 +572,6 @@ mod tests {
                 .target_def
         };
         let ab = parse(&[":a", ":b"]).await;
-        let ba = parse(&[":b", ":a"]).await;
-        assert_ne!(
-            key_places(&ab),
-            key_places(&ba),
-            "entry order is the digest"
-        );
         assert_eq!(
             ab.hash,
             parse(&[":renamed", "//other:b"]).await.hash,

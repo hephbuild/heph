@@ -608,46 +608,6 @@ pub(crate) mod testfake {
         }
     }
 
-    /// What the key record of one hashed input holds beside its content: its
-    /// slot's option and name, its position when the slot is ordered, its
-    /// annotations, and here the reference, standing in for the content.
-    pub(crate) type KeyPlace = (
-        String,
-        String,
-        Option<usize>,
-        std::collections::BTreeMap<String, String>,
-        String,
-    );
-
-    /// The [`KeyPlace`] of every hashed input of `def`, sorted as the key
-    /// sorts its records: two defs with equal hashes and equal places share a
-    /// key.
-    pub(crate) fn key_places(def: &TargetDef) -> Vec<KeyPlace> {
-        let mut filled: std::collections::HashMap<(String, String), usize> =
-            std::collections::HashMap::new();
-        let mut places: Vec<KeyPlace> = def
-            .inputs
-            .iter()
-            .filter(|input| input.hashed)
-            .map(|input| {
-                let slot = input.slot.as_ref().expect("an OCI input states its slot");
-                let place = (slot.option.to_string(), slot.name.clone());
-                let next = filled.entry(place.clone()).or_default();
-                let position = slot.ordered.then_some(*next);
-                *next += 1;
-                (
-                    place.0,
-                    place.1,
-                    position,
-                    input.annotations.clone(),
-                    input.r#ref.to_string(),
-                )
-            })
-            .collect();
-        places.sort();
-        places
-    }
-
     /// `err` refuses a dep that produced [`Sandbox::two_layouts`], naming the
     /// option `attr`, the dep and both layouts.
     pub(crate) fn assert_refuses_two_layouts(err: &str, attr: &str, dep: &str) {

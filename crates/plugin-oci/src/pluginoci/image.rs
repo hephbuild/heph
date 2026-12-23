@@ -1108,35 +1108,6 @@ mod tests {
         parse_image(&config).expect("parse").target_def
     }
 
-    /// The def hash holds no dep address, so the place each input's record
-    /// binds is the only thing standing between these swaps and one cache
-    /// entry serving two different images.
-    #[test]
-    fn swapping_dep_roles_changes_the_key() {
-        use super::super::testfake::key_places;
-        let differ = |a, b, why: &str| assert_ne!(key_places(&a), key_places(&b), "{why}");
-        differ(
-            image_of(None, &[":a", ":b"], None),
-            image_of(None, &[":b", ":a"], None),
-            "layer order decides diff_ids order and which file shadows which",
-        );
-        differ(
-            image_of(Some(":a"), &[":b"], None),
-            image_of(Some(":b"), &[":a"], None),
-            "base is not a layer",
-        );
-        differ(
-            image_of(None, &[":bin|release"], None),
-            image_of(None, &[":bin|debug"], None),
-            "the output group is in the record",
-        );
-        differ(
-            image_of(None, &[], Some((":x", ":y"))),
-            image_of(None, &[], Some((":y", ":x"))),
-            "which platform gets which layer is the whole point of the map",
-        );
-    }
-
     /// Renaming a dep, or moving it to another package, keeps the def hash.
     /// How many deps there are, and where, does not.
     #[test]
