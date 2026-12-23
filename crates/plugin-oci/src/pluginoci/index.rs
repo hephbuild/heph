@@ -124,11 +124,10 @@ struct OciIndexDef {
     format: ImageFormat,
     /// Normalized `images` addresses, **in order**.
     ///
-    /// The addresses, because `hashin` cannot carry them: it folds a *sorted,
-    /// unlabeled multiset* of dep hashouts (`engine/meta.rs`) with no origin,
-    /// no address and no output-group selector. Order matters here too — the
-    /// manifest list's entry order is part of its bytes, and therefore of the
-    /// image's digest.
+    /// Order matters: the manifest list's entry order is part of its bytes, and
+    /// therefore of the image's digest. `hashin` binds it already, with each
+    /// image's position in the `images` slot (`docs/CACHE_KEYS.md`); hashing
+    /// the addresses too makes renaming a producer rebuild, no more.
     images: Vec<String>,
 }
 

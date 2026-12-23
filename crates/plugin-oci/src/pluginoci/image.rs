@@ -176,22 +176,15 @@ struct OciImageDef {
     digest_out: String,
     layout: bool,
     format: ImageFormat,
-    /// The base's normalized address, or `None`.
-    ///
-    /// The address, not just the dep's hash: see [`layers`](Self::layers).
+    /// The base's normalized address, or `None`. Hashed, though the key does
+    /// not need it: see [`layers`](Self::layers).
     base: Option<String>,
     /// Normalized `layers` addresses, **in order**.
     ///
-    /// `hashin` cannot carry this. It folds a *sorted, unlabeled multiset* of
-    /// dep hashouts — no addr, no origin, and no output-group selector, since
-    /// `inputs_result_meta` folds every group a dep has. So `[":a", ":b"]` and
-    /// `[":b", ":a"]` reach it identically, as do `base = ":a", layers = [":b"]`
-    /// and the swap, and `[":bin|release"]` and `[":bin|debug"]` — four ways to
-    /// serve one cache entry for two different images.
-    ///
-    /// (`docker_build`'s single `dockerfile = ":target"` role can safely omit
-    /// its address: one occupant means any change to *which* target fills it
-    /// changes that dep's hashout. An ordered list has no such property.)
+    /// `hashin` tells two images apart without them: each input's record binds
+    /// its slot (`base`, or a position in `layers`), its selected output group
+    /// and its content (`docs/CACHE_KEYS.md`). The addresses being hashed here
+    /// too costs a rebuild when a producer is renamed, no more.
     layers: Vec<String>,
     /// Normalized per-platform layer addresses, in platform order then list
     /// order. Same reason.

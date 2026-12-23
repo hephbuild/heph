@@ -268,11 +268,9 @@ enum LayerSource {
     Srcs {
         /// The `srcs` addresses, normalized and sorted.
         ///
-        /// In the hash because `hashin` cannot carry them: it folds a *sorted,
-        /// unlabeled multiset* of dep hashouts, with no addr and — the sharp
-        /// edge — no output-group selector, since `inputs_result_meta` folds
-        /// every group a dep has. Without this, `srcs = [":bin|release"]` and
-        /// `[":bin|debug"]` compute the same key for two different layers.
+        /// Hashed, though `hashin` binds each dep's slot, selected output group
+        /// and content without it (`docs/CACHE_KEYS.md`): renaming a producer
+        /// rebuilds, no more.
         ///
         /// Sorted rather than ordered: within one layer, entries are sorted by
         /// path and two `srcs` in either order produce the same tar.
