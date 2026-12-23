@@ -8,6 +8,8 @@
 //!
 //! - `hash` is the def hash itself, readable.
 //! - `inputs`, `outputs` and `raw_def` are an xxh3 of their JSON serialization.
+//! - `slots` is each input's slot, in input order: it is in the cache key, and
+//!   off the serialized input.
 //!
 //! A moved `hash` invalidates every cached target of that driver: update it only
 //! alongside a deliberate format-version bump.
@@ -31,6 +33,7 @@ use hdriver_support::driver_managed::ManagedDriver;
 use hmodel::htaddr::Addr;
 use hmodel::htpkg::PkgBuf;
 use hplugin::driver::ParseRequest;
+use hplugin::driver::targetdef::{InputSlot, ProducerShown};
 use hplugin::provider::TargetSpec;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -51,15 +54,30 @@ struct Pin {
     inputs: u64,
     outputs: u64,
     raw_def: u64,
+    slots: Vec<Option<InputSlot>>,
 }
 
-fn golden(hash: &str, inputs: u64, outputs: u64, raw_def: u64) -> Pin {
+fn golden(
+    hash: &str,
+    inputs: u64,
+    outputs: u64,
+    raw_def: u64,
+    slots: Vec<Option<InputSlot>>,
+) -> Pin {
     Pin {
         hash: hash.to_string(),
         inputs,
         outputs,
         raw_def,
+        slots,
     }
+}
+
+/// One unordered slot per `(option, name)`, whose producers the run cannot see.
+fn slots(of: &[(&'static str, &str)]) -> Vec<Option<InputSlot>> {
+    of.iter()
+        .map(|(option, name)| Some(InputSlot::unordered(*option, *name)))
+        .collect()
 }
 
 fn xxh3_json(v: &(impl serde::Serialize + ?Sized)) -> u64 {
@@ -84,6 +102,7 @@ async fn pin(driver: &impl ManagedDriver, spec: TargetSpec) -> Pin {
         inputs: xxh3_json(&def.inputs),
         outputs: xxh3_json(&def.outputs),
         raw_def: xxh3_json(&*def.raw_def),
+        slots: def.inputs.iter().map(|i| i.slot.clone()).collect(),
     }
 }
 
@@ -158,7 +177,18 @@ async fn compile() {
             "1295e51d639792ec",
             10632303674053313757,
             10521890657529364954,
-            8852280943964926235
+            8852280943964926235,
+            slots(&[
+                ("deps", ""),
+                ("deps", ""),
+                ("deps", "embed_src"),
+                ("deps", "embed_src"),
+                ("deps", "golist"),
+                ("deps", "lib"),
+                ("go", ""),
+                ("runner", ""),
+                ("scratch", ""),
+            ])
         )
     );
 }
@@ -199,13 +229,19 @@ async fn golist() {
     // tool hint (D19), which is off every hash. `hash` and `inputs` moved when
     // the pin stopped taking the SDK's platform from the machine running it
     // (`HOST`); no production hash did. `hash` moved with 21 (`GoVersion`).
+    // The deps' slots show their producers' addresses, which the run writes to
+    // `package_addrs.bin`.
+    let dep = |name: &str| Some(InputSlot::unordered("deps", name).showing(ProducerShown::Address));
+    let mut want_slots = vec![dep("modfiles"), dep("srcfiles"), dep("srcfiles")];
+    want_slots.extend(slots(&[("runner", ""), ("go", ""), ("scratch", "")]));
     assert_eq!(
         pin(&driver, spec).await,
         golden(
             "3b1d683ce96246e1",
             1519550138351903603,
             14850982951679174278,
-            10067372677690474052
+            10067372677690474052,
+            want_slots
         )
     );
 }
@@ -246,7 +282,14 @@ async fn lint() {
             "2788e645b4eefd22",
             5368556370600870135,
             1760905735178133697,
-            12540567007242450015
+            12540567007242450015,
+            slots(&[
+                ("deps", ""),
+                ("deps", "govet_tool"),
+                ("deps", "lib"),
+                ("deps", "std_facts"),
+                ("runner", ""),
+            ])
         )
     );
 }
@@ -288,7 +331,15 @@ async fn lint_facts() {
             "29ff301c5f5c804c",
             4981672175051839492,
             13400901634279069699,
-            2567582979433793028
+            2567582979433793028,
+            slots(&[
+                ("deps", ""),
+                ("deps", "facts_example_com_other"),
+                ("deps", "govet_tool"),
+                ("deps", "lib_io"),
+                ("deps", "std_facts"),
+                ("runner", ""),
+            ])
         )
     );
 }
@@ -317,7 +368,8 @@ async fn lint_std_facts() {
             "7da65d82dac49af0",
             6673635484790806938,
             14731874694752946588,
-            10815478826754342418
+            10815478826754342418,
+            slots(&[("deps", "govet_tool"), ("go", ""), ("runner", "")])
         )
     );
 }
@@ -327,6 +379,16 @@ fn report_deps() -> Value {
         ("report", &["//app/lib:analyze_a", "//app/lib:analyze_b"]),
         ("config", &["//:.golangci.yml"]),
         ("", &["//app/lib:a.go"]),
+    ])
+}
+
+/// The slots of [`report_deps`].
+fn report_slots() -> Vec<Option<InputSlot>> {
+    slots(&[
+        ("deps", ""),
+        ("deps", "config"),
+        ("deps", "report"),
+        ("deps", "report"),
     ])
 }
 
@@ -345,7 +407,8 @@ async fn lint_gate() {
             "8b1a0743a988b02a",
             13958737055338426025,
             9444422325801888874,
-            14804639945453709835
+            14804639945453709835,
+            report_slots()
         )
     );
 }
@@ -366,7 +429,8 @@ async fn lint_fix() {
             "8b1a0743a988b02a",
             13958737055338426025,
             7464485803555944410,
-            14804639945453709835
+            14804639945453709835,
+            report_slots()
         )
     );
 }
@@ -396,7 +460,14 @@ async fn lint_inspect() {
             "a9dfc29a36c2e8a2",
             14716670100000285921,
             8416522964742841179,
-            11090311864318981379
+            11090311864318981379,
+            slots(&[
+                ("deps", "config"),
+                ("deps", "govet_tool"),
+                ("deps", "report"),
+                ("deps", "report"),
+                ("runner", ""),
+            ])
         )
     );
 }
@@ -415,6 +486,17 @@ fn format_spec(driver: &str) -> TargetSpec {
     )
 }
 
+/// The slots of [`format_spec`].
+fn format_slots() -> Vec<Option<InputSlot>> {
+    slots(&[
+        ("deps", ""),
+        ("deps", ""),
+        ("deps", "config"),
+        ("deps", "govet_tool"),
+        ("runner", ""),
+    ])
+}
+
 #[tokio::test]
 async fn format() {
     let driver = GoFormatDriver::fix().with_default_runner(Some(RUNNER.to_string()));
@@ -424,7 +506,8 @@ async fn format() {
             "6f840dba3c8960a2",
             1244605205655024339,
             9887955642903338788,
-            9852110652163183987
+            9852110652163183987,
+            format_slots()
         )
     );
 }
@@ -438,7 +521,8 @@ async fn format_check() {
             "b826610abe9904c0",
             1244605205655024339,
             9444422325801888874,
-            14868607915334334841
+            14868607915334334841,
+            format_slots()
         )
     );
 }
@@ -468,7 +552,8 @@ async fn download() {
             "fb6dd787db4c9bb6",
             1492208509732696999,
             15567405449820001154,
-            2403700923670545465
+            2403700923670545465,
+            slots(&[("go", ""), ("runner", ""), ("scratch", "")])
         )
     );
 }
@@ -514,7 +599,15 @@ async fn link() {
             "747838461db719c7",
             13779124086263066484,
             6768305426914331700,
-            8555262861495075733
+            8555262861495075733,
+            slots(&[
+                ("deps", "lib_example_com_app_dep"),
+                ("deps", "lib_fmt"),
+                ("deps", "link_deps"),
+                ("deps", "testmain"),
+                ("go", ""),
+                ("runner", ""),
+            ])
         )
     );
 }
@@ -543,7 +636,14 @@ async fn testmain() {
             "2382d7db813fd701",
             6059743352091058695,
             15317576171529450432,
-            4012289759480614559
+            4012289759480614559,
+            slots(&[
+                ("deps", "golist"),
+                ("deps", "golist"),
+                ("deps", "test"),
+                ("deps", "xtest"),
+                ("deps", "xtest"),
+            ])
         )
     );
 }
@@ -567,7 +667,8 @@ async fn toolchain() {
             "11c569d9ea4b4a56",
             9444422325801888874,
             11215949886407070152,
-            3845124157220098524
+            3845124157220098524,
+            vec![]
         )
     );
 }
