@@ -199,6 +199,28 @@ target(name = "cred_tool", driver = "auth.credential", ttl = "1h", present = {"e
        sources = [heph.auth.exec(["cli_tool"], fields = {"token": "t"}, tools = ["//pkg:cli_tool"])])
 target(name = "cred_dep", driver = "auth.credential", ttl = "1h", present = {"env": {"T": "${token}"}},
        sources = [heph.auth.exec(["cli_dep"], fields = {"token": "t"}, tools = ["//pkg:cli_dep"])])
+target(name = "support_hash", driver = "bash", hash_deps = ["//pkg:hp"], support_files = ["sh.txt"],
+       run = "test -e @STORE@/path || exit 7; echo support > sh.txt")
+target(name = "local", driver = "bash", out = "l.txt", cache = {"remote": "hashin"}, run = "echo l > $OUT")
+target(name = "over_local", driver = "bash", deps = {"in": ["//pkg:local"]}, out = "ol.txt",
+       run = "cat $SRC_IN > $OUT")
+target(name = "hp_ab", driver = "hostpaths", out = {"a": "a.txt", "b": "b.txt"},
+       cache = {"remote": "hashin"}, run = "echo a > $OUT_A; echo b > $OUT_B")
+target(name = "by_group", driver = "bash", deps = {"in": ["//pkg:hp_ab|a"]}, out = "o.txt",
+       run = "test -e a.txt && test ! -e b.txt && echo x > $OUT")
+target(name = "hp_tool", driver = "hostpaths", out = "hp_tool", cache = {"remote": "hashin"},
+       run = "printf '#!/bin/sh\necho tool\n' > $OUT; chmod +x $OUT")
+target(name = "tools", driver = "group", deps = ["//pkg:hp_tool"])
+target(name = "by_tool", driver = "bash", tools = ["//pkg:tools"], out = "o.txt",
+       run = "hp_tool > $OUT")
+target(name = "ep_dep", driver = "bash", entrypoint = True, deps = {"in": ["//pkg:mid"]},
+       run = "test -e @STORE@/path || exit 7")
+target(name = "ep_support", driver = "bash", entrypoint = True, deps = {"in": ["//pkg:support"]},
+       run = "test -e @STORE@/path || exit 7")
+target(name = "ep_hash", driver = "bash", entrypoint = True, hash_deps = ["//pkg:mid"],
+       run = "test -e @STORE@/path || exit 7")
+target(name = "ep_hash_support", driver = "bash", entrypoint = True, hash_deps = ["//pkg:support"],
+       run = "test -e @STORE@/path || exit 7")
 target(name = "copied", driver = "bash", deps = {"in": ["//pkg:hp"]}, out = "gen.txt",
        codegen = "copy", run = "echo generated > $OUT")
 target(name = "upper", driver = "bash", deps = {"in": ["//pkg:hp"], "src": [file("src.txt")]},
@@ -569,6 +591,133 @@ async fn a_credentials_support_only_tool_or_dep_is_realized() -> anyhow::Result<
     Ok(())
 }
 
+/// H2, H3: one output group of a "hashin" target, and one that is a tool
+/// through a group, on a cold hit, for its files, and on a miss.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_selected_group_and_a_grouped_tool_are_realized() -> anyhow::Result<()> {
+    for (addr, name) in [("//pkg:by_group", "hp_ab"), ("//pkg:by_tool", "hp_tool")] {
+        let fleet = Fleet::new()?;
+        let miss = fleet.machine("x")?;
+        assert_eq!(miss.files(addr, ResultOptions::default()).await?, Ok(()));
+        assert_eq!(miss.knobs.runs(name), 1, "{addr}: a miss");
+        let hit = fleet.machine("x")?;
+        resolve(&hit.engine, addr).await?;
+        assert_eq!(hit.knobs.runs(name), 0, "{addr}: a cold hit");
+        assert_eq!(hit.files(addr, ResultOptions::default()).await?, Ok(()));
+        assert_eq!(hit.knobs.runs(name), 1, "{addr}: its files");
+    }
+    Ok(())
+}
+
+/// H1: its files never reach the remote; its dependents' do. `local` declares
+/// no host path, which would keep it off the remote whatever its mode.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_remote_holds_nothing_of_a_hashin_target() -> anyhow::Result<()> {
+    let fleet = Fleet::new()?;
+    let m = fleet.machine("x")?;
+    let addr = "//pkg:over_local";
+    assert_eq!(m.files(addr, ResultOptions::default()).await?, Ok(()));
+    // `<package>/<name>/<hashin>/<object>`.
+    let held = std::fs::read_dir(fleet.remote.path().join("pkg"))?
+        .map(|e| Ok(e?.file_name().to_string_lossy().into_owned()))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    assert_eq!(held, ["over_local"]);
+    Ok(())
+}
+
+/// I5: its host path is gone while its consumer is cached: nothing notices
+/// until the consumer's files are asked for, which runs it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_host_path_behind_a_cached_consumer_reruns() -> anyhow::Result<()> {
+    let fleet = Fleet::new()?;
+    let m = fleet.machine("x")?;
+    let files = || m.files("//pkg:mid", ResultOptions::default());
+    assert_eq!(files().await?, Ok(()));
+    let path = fleet.store.path().join("path");
+    std::fs::remove_file(&path)?;
+    resolve(&m.engine, "//pkg:mid").await?;
+    assert_eq!(m.runs(), 1, "no files asked for");
+    assert_eq!(files().await?, Ok(()));
+    assert_eq!(m.runs(), 2);
+    assert!(path.exists());
+    Ok(())
+}
+
+/// Two hits of one request over it, and one of another process on the same
+/// home, all waiting for it: it runs once.
+#[tokio::test(flavor = "multi_thread")]
+async fn hits_realizing_at_once_run_it_once() -> anyhow::Result<()> {
+    let fleet = Fleet::new()?;
+    let cold = fleet.cold("x", &["//pkg:mid", "//pkg:mid2"]).await?;
+    let other = engine(cold.root.path(), &cold.knobs, Some(fleet.remote.path()))?;
+    let rs = cold.engine.new_state();
+    let (mid, mid2) = (parse_addr("//pkg:mid")?, parse_addr("//pkg:mid2")?);
+    let opts = ResultOptions::default();
+    let hit = |addr| {
+        let engine = Arc::clone(&cold.engine);
+        engine.result_addr(rs.clone(), addr, OutputMatcher::All, &opts)
+    };
+    let all = async {
+        tokio::join!(
+            hit(&mid),
+            hit(&mid2),
+            files(&other, "//pkg:mid", ResultOptions::default()),
+        )
+    };
+    let (a, b, c) = while_hp_runs(fleet.store.path(), all, async { Ok(()) }).await?;
+    a?;
+    b?;
+    assert_eq!(c?, Ok(()));
+    drain(rs).await;
+    assert_eq!(cold.runs(), 1);
+    Ok(())
+}
+
+/// H3: a target of support files alone, whose bytes the remote lost while it
+/// kept the manifest, is built again, after what its key was made over, though
+/// the caller asked for no output.
+#[tokio::test(flavor = "multi_thread")]
+async fn lost_support_files_are_rebuilt_after_realizing() -> anyhow::Result<()> {
+    let fleet = Fleet::new()?;
+    let cold = fleet.cold("x", &["//pkg:support_hash"]).await?;
+    let mut removed = 0;
+    for revision in std::fs::read_dir(fleet.remote.path().join("pkg/support_hash"))? {
+        for object in std::fs::read_dir(revision?.path())? {
+            let object = object?;
+            if !object.file_name().to_string_lossy().contains("manifest") {
+                std::fs::remove_file(object.path())?;
+                removed += 1;
+            }
+        }
+    }
+    assert_eq!(removed, 1, "the support file's bytes");
+    resolve(&cold.engine, "//pkg:support_hash").await?;
+    assert_eq!(cold.runs(), 1);
+    Ok(())
+}
+
+/// H3: an entrypoint runs in the caller's world with no key, over cached deps
+/// built with it, staged or only hashed, with outputs or support files alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_entrypoint_realizes_before_it_runs() -> anyhow::Result<()> {
+    use heph::engine::{InvokeOutcome, InvokeRequest};
+    for name in ["ep_dep", "ep_support", "ep_hash", "ep_hash_support"] {
+        let fleet = Fleet::new()?;
+        let cold = fleet.cold("x", &["//pkg:mid", "//pkg:support"]).await?;
+        let env = vec![("PATH".into(), "/usr/bin:/bin".into())];
+        let addr = parse_addr(&format!("//pkg:{name}"))?;
+        let req = InvokeRequest::new(addr, cold.root.path(), env);
+        let run = Arc::clone(&cold.engine).invoke(cold.engine.new_state(), req);
+        let res = tokio::time::timeout(std::time::Duration::from_secs(60), run).await??;
+        let InvokeOutcome::Exited(exit) = res else {
+            panic!("{name}: {res:?}")
+        };
+        assert_eq!(exit, hcore::process::Exit::Code(0), "{name}");
+        assert_eq!(cold.runs(), 1, "{name}");
+    }
+    Ok(())
+}
+
 /// The debug log says why a "hashin" target runs: which target needs it, here
 /// one that only reads it through a cached dep.
 #[tokio::test]
@@ -870,6 +1019,32 @@ async fn cancelled_while_realizing_leaves_no_lock() -> anyhow::Result<()> {
             .await?,
         Ok(())
     );
+    Ok(())
+}
+
+/// The same of a hit that realizes: it hands out no file, and its entry is not
+/// left locked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hit_cancelled_while_realizing_leaves_no_lock() -> anyhow::Result<()> {
+    let fleet = Fleet::new()?;
+    let cold = fleet.cold("x", &["//pkg:mid"]).await?;
+    let rs = cold.engine.new_state();
+    let (addr, opts) = (parse_addr("//pkg:mid")?, ResultOptions::default());
+    let engine = Arc::clone(&cold.engine);
+    let run = engine.result_addr(rs.clone(), &addr, OutputMatcher::All, &opts);
+    let cancel = async {
+        rs.ctoken().cancel();
+        Ok(())
+    };
+    let res = while_hp_runs(fleet.store.path(), run, cancel).await?;
+    assert!(res.is_err(), "the cancelled hit handed out its files");
+    let failures = rs.take_failures();
+    assert!(failures.is_empty(), "a cancellation is no failure");
+    drain(rs).await;
+    // Takes the entry's write lock.
+    assert_eq!(clean(&cold.engine, "//pkg:mid").await?, 1);
+    let again = cold.files("//pkg:mid", ResultOptions::default()).await?;
+    assert_eq!(again, Ok(()));
     Ok(())
 }
 

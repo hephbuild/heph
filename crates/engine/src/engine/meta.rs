@@ -1226,6 +1226,35 @@ mod tests {
             .expect_err("an opaque entry cannot be keyed");
     }
 
+    /// H4: the same of a dep keyed on its `hashin`, whose entries are no
+    /// hashes of content: a group with no entry of its own fails the target,
+    /// whether the dep never declared it or the reference left it out.
+    #[test]
+    fn staging_a_group_beyond_the_derived_entries_fails_target() {
+        let consumer = Addr::new(PkgBuf::from("c"), "t".to_string(), BTreeMap::new());
+        let entries = [out("dx", "x"), out("dy", "y"), sup("ds", "")];
+        let check = |r: &str, groups: &[&str]| {
+            let groups: Vec<String> = groups.iter().map(|g| g.to_string()).collect();
+            check_staged_groups_within_key(&consumer, &input(r).r#ref, &entries, &groups)
+        };
+        check("//dep:a", &["x", "y"]).expect("both are in the key");
+        check("//dep:a|x", &["x"]).expect("the selected one is");
+        check("//dep:a|x", &[]).expect("support files alone are always keyed");
+
+        // The last is the support files' entry, which is no output group.
+        for (r, groups, beyond) in [
+            ("//dep:a", ["x", "z"], "\"z\""),
+            ("//dep:a|x", ["x", "y"], "\"y\""),
+            ("//dep:a", ["x", ""], "\"\""),
+        ] {
+            let err = check(r, &groups).expect_err("staged beyond key");
+            let err = format!("{err:#}");
+            for part in ["//c:t", r, beyond, "heph bug", "heph inspect hashin //c:t"] {
+                assert!(err.contains(part), "missing {part:?}: {err}");
+            }
+        }
+    }
+
     #[test]
     fn selects_names_one_group_or_all() {
         let any = TargetAddr::parse("//dep:a", &PkgBuf::from("")).expect("addr");

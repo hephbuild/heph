@@ -1081,7 +1081,10 @@ impl Engine {
                 if input.output_names.is_empty() && !rc.data.realize_sets.is_empty() {
                     let set = engine.clone().meta(rc.clone(), &input.target.addr).await?.realize;
                     if rc.unrealized(&set) {
-                        // No read of the dep held while others build.
+                        // No read of the dep held while others build. If a
+                        // `clean` or a GC removes its entry meanwhile, the
+                        // second read fails with `RevisionChangedError`: rare,
+                        // and the next run works.
                         drop(res);
                         engine.realize(&rc, &set).await?;
                         res = engine.clone().result_for(rc.clone(), &input.r#ref, &ResultOptions::default()).await?;
