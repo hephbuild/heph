@@ -8026,6 +8026,9 @@ impl Engine {
         // mixed). Defs are memoized: one scan per def.
         let parsed_def = res.target_def;
         check_dep_names(&parsed_def, &driver.name)?;
+        parsed_def
+            .check_dependents_key()
+            .with_context(|| parsed_def.addr.format())?;
         let mut def = rewrite_query_inputs(parsed_def, addr, &spec.provider);
         // Expand the engine-baked `//@heph/introspect:outputs` magic input into
         // one `@heph/fs` input per declared output path of this target. Done

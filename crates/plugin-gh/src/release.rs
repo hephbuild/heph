@@ -31,6 +31,7 @@ use async_trait::async_trait;
 use harchive::Format;
 use hcore::htvalue::Value;
 use hcore::htvalue::signature::{FnSignature, ParamType};
+use hplugin::driver::targetdef::DependentsKey;
 use hplugin::function::{
     DeclaredTarget, FnArgs, FnCallContext, FnOutcome, PluginFn, PluginFnDef, spec_params,
     spec_params_doc,
@@ -523,15 +524,17 @@ fn patterns_value(patterns: Vec<String>) -> Value {
 fn cache_value(c: TargetSpecCache) -> Value {
     // Destructured, so a field added to `TargetSpecCache` fails to compile
     // here instead of being dropped on the way to the declared targets.
+    // `remote` and `dependents_key` are the two halves of the one `remote` key.
     let TargetSpecCache {
         local,
-        remote,
+        remote: _,
         history,
         max_age_local,
+        dependents_key: _,
     } = c;
     let mut map: std::collections::HashMap<String, Value> = [
         ("enabled".to_string(), Value::Bool(local)),
-        ("remote".to_string(), Value::Bool(remote)),
+        ("remote".to_string(), c.remote_value().to_value()),
         ("history".to_string(), Value::Int(i64::from(history))),
     ]
     .into();
@@ -617,6 +620,9 @@ fn release_asset(plugin: &str, pkg: &str, args: &FnArgs) -> anyhow::Result<FnOut
     let release_cache = cache.map_or_else(release_json_cache, |c| {
         cache_value(TargetSpecCache {
             remote: writes_remote(args.named.get("cache")),
+            // Whatever the call says: the release JSON changes under one
+            // `hashin`, so what reads it is keyed on its content.
+            dependents_key: DependentsKey::Hashout,
             ..c
         })
     });
@@ -1470,6 +1476,11 @@ mod tests {
             remote,
             history,
             max_age_local: None,
+            dependents_key: DependentsKey::Hashout,
+        };
+        let hashin = TargetSpecCache {
+            dependents_key: DependentsKey::Hashin,
+            ..tsc(true, false, 1)
         };
         let hour = hplugin::driver::MaxAgeLocal::from_millis(3_600_000).unwrap();
         let aged = TargetSpecCache {
@@ -1516,6 +1527,12 @@ mod tests {
                 aged,
                 Some(aged),
                 "max_age_local: forwarded, remote off",
+            ),
+            (
+                Some(map(&[("remote", s("hashin"))])),
+                tsc(true, false, 1),
+                Some(hashin),
+                "hashin: never on the release JSON, which changes under one hashin",
             ),
         ];
         for (passed, release, rest, why) in rows {

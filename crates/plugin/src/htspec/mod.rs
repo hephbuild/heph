@@ -29,7 +29,7 @@ use hcore::htvalue::{
 pub use htspec_derive::{Spec, SpecEnum, SpecStruct, SpecUnion};
 
 mod cache;
-pub use cache::TargetSpecCache;
+pub use cache::{REMOTE_HASHIN, RemoteCache, TargetSpecCache, parse_cache_history};
 
 // `Rename`'s type lives in `hcore` (it is applied by `hartifactcontent::view`);
 // only its parsing out of a spec's config map belongs here.

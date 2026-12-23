@@ -809,6 +809,32 @@ pub mod targetdef {
         /// as it always has.
         #[serde(rename = "max_age_local_ms", skip_serializing_if = "Option::is_none")]
         pub max_age_local: Option<super::MaxAgeLocal>,
+        /// What the target's dependents are keyed on. Read it through
+        /// [`TargetDef::dependents_key`]. Never in the target's own hash.
+        /// Absent from `inspect def` at its default.
+        #[serde(skip_serializing_if = "DependentsKey::is_default")]
+        pub dependents_key: DependentsKey,
+    }
+
+    /// What the dependents of a target are keyed on.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum DependentsKey {
+        /// The hashes of its real output: it must have run, or be a cache
+        /// hit, before a dependent has a key.
+        #[default]
+        Hashout,
+        /// Its own `hashin`, standing in for its output hashes
+        /// (`cache.remote = "hashin"`): a dependent has a key without it. The
+        /// target says that its output is a function of its `hashin` alone,
+        /// and nothing checks that.
+        Hashin,
+    }
+
+    impl DependentsKey {
+        fn is_default(&self) -> bool {
+            *self == Self::default()
+        }
     }
 
     impl CacheConfig {
@@ -822,6 +848,7 @@ pub mod targetdef {
                 remote_enabled,
                 history: Self::DEFAULT_HISTORY,
                 max_age_local: None,
+                dependents_key: DependentsKey::Hashout,
             }
         }
 
@@ -832,6 +859,7 @@ pub mod targetdef {
                 remote_enabled: false,
                 history: 0,
                 max_age_local: None,
+                dependents_key: DependentsKey::Hashout,
             }
         }
 
@@ -1018,6 +1046,39 @@ pub mod targetdef {
     }
 
     impl TargetDef {
+        /// The one answer to "what are this target's dependents keyed on?"
+        /// (D1). Every place that makes a key asks it, so a run, a hit and a
+        /// target that never ran on this machine give the same key (H2).
+        pub fn dependents_key(&self) -> DependentsKey {
+            self.cache.dependents_key
+        }
+
+        /// Refuses [`DependentsKey::Hashin`] where it cannot hold, for any
+        /// driver. The caller names the target.
+        pub fn check_dependents_key(&self) -> anyhow::Result<()> {
+            if self.cache.dependents_key != DependentsKey::Hashin {
+                return Ok(());
+            }
+            let why = if !self.cache.enabled {
+                "local caching is off for it, so its output is never kept here"
+            } else if self.cache.remote_enabled {
+                "its files go to the remote cache, which already carries their hashes"
+            } else if self.cache.max_age_local.is_some() {
+                "`max_age_local` says its output changes with time, and nothing would tell its \
+                 dependents"
+            } else if self
+                .outputs
+                .iter()
+                .flat_map(|o| &o.paths)
+                .any(|p| p.codegen_tree != path::CodegenMode::None)
+            {
+                "it has a codegen output, which is written to the tree"
+            } else {
+                return Ok(());
+            };
+            anyhow::bail!("`cache.remote = \"hashin\"` cannot be used here: {why}")
+        }
+
         pub fn def<T: 'static>(&self) -> &T {
             // Deref to `&dyn RawDef` before `as_any`: on a bare `self.raw_def`
             // (an `Arc<dyn RawDef>`), method resolution would pick the blanket

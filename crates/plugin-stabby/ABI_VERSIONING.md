@@ -247,6 +247,11 @@ skipped in silence.
 
 ## History of breaks
 
+- **0.26.4** (additive patch) — `CacheConfig.dependents_key`, what a target's
+  dependents are keyed on (`cache.remote = "hashin"`). An older host drops it
+  and keys them on the real output hashes; an older plugin sends none, which
+  means the same. An unknown value is read as absent; `PUBLISHED_HASHOUT` is
+  reserved and refused.
 - **0.26.2** (additive patch) — `ProviderExecutor::states_at`, the states one
   package declares, crosses the seam. A plugin that knows the declaring package
   had only `states_under` to ask with, which evaluates every BUILD file below it

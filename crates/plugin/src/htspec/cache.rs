@@ -5,15 +5,61 @@
 //! True/False`, toggling local **and** remote) or a
 //! `{enabled, remote, history, max_age_local}` dict, and lowers into the
 //! engine's [`CacheConfig`]. Defined once here so `exec`, `http_fetch`, and
-//! every future driver parse the knob identically.
+//! every future driver parse the knob identically. `remote` takes a bool or
+//! `"hashin"` ([`RemoteCache`]).
 
 use anyhow::Context as _;
 use hcore::htvalue::Value;
 use hcore::htvalue::signature::ParamType;
 
 use crate::driver::MaxAgeLocal;
-use crate::driver::targetdef::CacheConfig;
+use crate::driver::targetdef::{CacheConfig, DependentsKey};
 use crate::htspec::{FromSpecValue, SpecStruct};
+
+/// `cache.remote`: what goes to the remote cache, and what the target's
+/// dependents are keyed on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteCache {
+    /// `True`: the files. Dependents are keyed on the output's hashes.
+    Files,
+    /// `False`: nothing. Dependents are keyed on the output's hashes, so the
+    /// target runs on every machine that needs a dependent's key.
+    Off,
+    /// `"hashin"`: nothing, and dependents are keyed on the target's `hashin`.
+    Hashin,
+}
+
+/// `cache.remote = "hashin"`.
+pub const REMOTE_HASHIN: &str = "hashin";
+
+impl RemoteCache {
+    /// The value a BUILD file writes for it.
+    pub fn to_value(self) -> Value {
+        match self {
+            Self::Files => Value::Bool(true),
+            Self::Off => Value::Bool(false),
+            Self::Hashin => Value::String(REMOTE_HASHIN.to_owned()),
+        }
+    }
+}
+
+impl FromSpecValue for RemoteCache {
+    fn from_spec_value(v: &Value) -> anyhow::Result<Self> {
+        match v {
+            Value::Bool(true) => Ok(Self::Files),
+            Value::Bool(false) => Ok(Self::Off),
+            Value::String(s) if s == REMOTE_HASHIN => Ok(Self::Hashin),
+            Value::String(s) if s == "hashout" => anyhow::bail!(
+                "`cache.remote = \"hashout\"` is not supported yet; use True, False or \"hashin\""
+            ),
+            _ => anyhow::bail!("`cache.remote` must be True, False or \"hashin\""),
+        }
+    }
+
+    fn spec_param_type() -> ParamType {
+        ParamType::union(vec![ParamType::Bool, ParamType::literal(REMOTE_HASHIN)])
+    }
+}
 
 /// A parsed `cache` attribute. `local`/`remote` gate the two cache tiers;
 /// `history` is how many cache revisions to retain; `max_age_local` bounds
@@ -29,6 +75,21 @@ pub struct TargetSpecCache {
     pub history: u32,
     /// How old a local entry may get before it is a miss. Never hashed.
     pub max_age_local: Option<MaxAgeLocal>,
+    /// `Hashin` only with `remote: false`. Code that copies the caller's
+    /// `cache` onto a target it declares must decide this for that target:
+    /// it is a statement about one target's output.
+    pub dependents_key: DependentsKey,
+}
+
+impl TargetSpecCache {
+    /// The `cache.remote` value this was parsed from.
+    pub fn remote_value(&self) -> RemoteCache {
+        match (self.dependents_key, self.remote) {
+            (DependentsKey::Hashin, _) => RemoteCache::Hashin,
+            (DependentsKey::Hashout, true) => RemoteCache::Files,
+            (DependentsKey::Hashout, false) => RemoteCache::Off,
+        }
+    }
 }
 
 impl Default for TargetSpecCache {
@@ -38,6 +99,7 @@ impl Default for TargetSpecCache {
             remote: true,
             history: 1,
             max_age_local: None,
+            dependents_key: DependentsKey::Hashout,
         }
     }
 }
@@ -52,12 +114,13 @@ impl From<TargetSpecCache> for CacheConfig {
             remote_enabled: c.remote && c.max_age_local.is_none(),
             history: c.history,
             max_age_local: c.max_age_local,
+            dependents_key: c.dependents_key,
         }
     }
 }
 
 /// The dict form of `cache`:
-/// `{"enabled": bool, "remote": bool, "history": int, "max_age_local": duration}`,
+/// `{"enabled": bool, "remote": bool | "hashin", "history": int, "max_age_local": duration}`,
 /// each key optional and defaulting (enabled/remote true, history 1, no max
 /// age). The `SpecStruct` derive parses the map and rejects unknown keys.
 #[derive(SpecStruct)]
@@ -65,8 +128,12 @@ struct CacheDict {
     #[spec(rename = "enabled", default = true)]
     local: bool,
     /// Read and write the remote cache. Default true; false when
-    /// `max_age_local` is set, which refuses `True` here.
-    remote: Option<bool>,
+    /// `max_age_local` is set, which refuses `True` here. `"hashin"` keeps the
+    /// files off it and keys dependents on this target's inputs instead of its
+    /// output, so a machine whose dependents are cached never runs it. Only
+    /// for a target whose output is fully decided by its hashed inputs:
+    /// nothing checks that it is.
+    remote: Option<RemoteCache>,
     #[spec(default = 1u32, parse = parse_cache_history)]
     history: u32,
     /// A local entry older than this (e.g. `"24h"`) is a miss and the target
@@ -79,19 +146,31 @@ impl TryFrom<CacheDict> for TargetSpecCache {
 
     fn try_from(d: CacheDict) -> anyhow::Result<Self> {
         let remote = match (d.max_age_local, d.remote) {
-            (Some(_), Some(true)) => anyhow::bail!(
+            (Some(_), Some(RemoteCache::Hashin)) => anyhow::bail!(
+                "`cache.remote = \"hashin\"` cannot go with `cache.max_age_local`: a max age says \
+                 the output changes with time, and nothing would tell the dependents. Drop one"
+            ),
+            (_, Some(RemoteCache::Hashin)) if !d.local => anyhow::bail!(
+                "`cache.remote = \"hashin\"` needs the local cache, so it cannot go with \
+                 `\"enabled\": False`"
+            ),
+            (Some(_), Some(RemoteCache::Files)) => anyhow::bail!(
                 "`cache.max_age_local` turns the remote cache off for this target, so \
                  `\"remote\": True` cannot go with it: the remote keeps no write time, and a \
                  remote hit would bring back an entry older than the max age. Drop `remote`"
             ),
-            (Some(_), _) => false,
-            (None, remote) => remote.unwrap_or(true),
+            (Some(_), _) => RemoteCache::Off,
+            (None, remote) => remote.unwrap_or(RemoteCache::Files),
         };
         Ok(TargetSpecCache {
             local: d.local,
-            remote,
+            remote: remote == RemoteCache::Files,
             history: d.history,
             max_age_local: d.max_age_local,
+            dependents_key: match remote {
+                RemoteCache::Hashin => DependentsKey::Hashin,
+                RemoteCache::Files | RemoteCache::Off => DependentsKey::Hashout,
+            },
         })
     }
 }
@@ -110,6 +189,7 @@ impl FromSpecValue for TargetSpecCache {
                 remote: *b,
                 history: 1,
                 max_age_local: None,
+                dependents_key: DependentsKey::Hashout,
             }),
             Value::Map(_) => CacheDict::from_spec_value(v).and_then(TargetSpecCache::try_from),
             _ => anyhow::bail!("`cache` must be a bool or a dict"),
@@ -121,7 +201,8 @@ impl FromSpecValue for TargetSpecCache {
     }
 }
 
-fn parse_cache_history(v: &Value) -> anyhow::Result<u32> {
+/// `cache.history`, for a driver with a `cache` dict of its own (nix).
+pub fn parse_cache_history(v: &Value) -> anyhow::Result<u32> {
     let n: i64 = match v {
         Value::Int(i) => *i,
         Value::Uint(u) => i64::try_from(*u).context("`cache.history` too large")?,
@@ -209,12 +290,46 @@ mod tests {
             remote: false,
             history: 3,
             max_age_local: None,
+            dependents_key: DependentsKey::Hashout,
         }
         .into();
         assert!(cfg.enabled);
         assert!(!cfg.remote_enabled);
         assert_eq!(cfg.history, 3);
         assert_eq!(cfg.max_age_local, None);
+    }
+
+    /// Each value `cache.remote` takes, what it lowers to, and what is refused.
+    #[test]
+    fn cache_remote_values() {
+        let remote = |v: Value| parse(dict([("remote", v)]));
+        for (v, files, key) in [
+            (Value::Bool(true), true, DependentsKey::Hashout),
+            (Value::Bool(false), false, DependentsKey::Hashout),
+            (Value::String("hashin".into()), false, DependentsKey::Hashin),
+        ] {
+            let c = remote(v.clone()).expect("parse");
+            assert_eq!(c.remote_value().to_value(), v, "round trip");
+            let cfg: CacheConfig = c.into();
+            assert_eq!((cfg.remote(), cfg.dependents_key), (files, key), "{v:?}");
+        }
+
+        let err = remote(Value::String("hashout".into())).expect_err("hashout");
+        assert!(format!("{err:#}").contains("not supported yet"), "{err:#}");
+        let err = remote(Value::String("files".into())).expect_err("unknown");
+        assert!(format!("{err:#}").contains("\"hashin\""), "{err:#}");
+
+        // Completion offers what parses, and nothing refused.
+        assert_eq!(RemoteCache::spec_param_type().literals(), ["hashin"]);
+
+        let hashin = || Value::String("hashin".into());
+        for (other, needle) in [
+            (("enabled", Value::Bool(false)), "enabled"),
+            (("max_age_local", Value::String("1h".into())), "max_age"),
+        ] {
+            let err = parse(dict([("remote", hashin()), other])).expect_err(needle);
+            assert!(format!("{err:#}").contains(needle), "{err:#}");
+        }
     }
 
     /// D17: `max_age_local` parses as a duration, turns the remote cache off
