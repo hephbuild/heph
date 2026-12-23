@@ -596,12 +596,11 @@ enum Lookup {
 struct GateRun {
     run: String,
     reason: String,
-    runner: String,
     /// The fake `gh`'s argv, one per line, or `None` when it was never called.
     gh_args: Option<String>,
 }
 
-/// Runs one of the gate's steps as Actions would (`bash -e -o pipefail`),
+/// Runs the gate's `Decide` step as Actions would (`bash -e -o pipefail`),
 /// with `env` as its whole environment and a fake `gh` first on `PATH`.
 fn run_gate(script: &str, env: &[(&str, &str)], lookup: Lookup) -> GateRun {
     use std::os::unix::fs::PermissionsExt;
@@ -658,7 +657,6 @@ fn run_gate(script: &str, env: &[(&str, &str)], lookup: Lookup) -> GateRun {
     GateRun {
         run: out("run"),
         reason: out("reason"),
-        runner: out("runner"),
         gh_args: std::fs::read_to_string(&gh_args).ok(),
     }
 }
@@ -816,7 +814,6 @@ fn the_gate_script_decides_who_builds() {
             run,
             reason,
             gh_args,
-            ..
         } = got;
         assert_eq!(
             run,
@@ -1652,7 +1649,7 @@ fn a_run_uses_at_most_four_macos_jobs() {
     let is_mac = |v: &Value| {
         field(v, "os") == "darwin" || {
             let runs_on = field(v, "runs-on");
-            runs_on.contains("macos") || runs_on.contains("mac_runner")
+            runs_on.contains("macos") || runs_on.contains("outputs.mac_")
         }
     };
     let mut mac_jobs = Vec::new();
@@ -1679,61 +1676,265 @@ fn a_run_uses_at_most_four_macos_jobs() {
     );
 }
 
-/// Who may use the self-hosted Mac. This repository is public and the Mac
-/// keeps its disk between jobs, so a fork's PR must land on a hosted runner.
-/// Decided by running the script itself, and every darwin leg must take its
-/// answer.
-#[test]
-fn only_trusted_runs_use_the_self_hosted_mac() {
-    let wf = parsed();
-    let gate = job(&wf, "gate").expect("a `gate` job");
-    let pick = steps(gate)
-        .into_iter()
-        .find(|s| field(s, "id") == "mac")
-        .expect("the `gate` job has a step with `id: mac`");
-    assert_eq!(
-        env_of(pick, "HEAD_REPO"),
-        Some("${{ github.event.pull_request.head.repo.full_name }}"),
-        "a fork is told apart by the repository its head branch is in"
-    );
+/// Whose run it is, and what GitHub and our runners look like, when
+/// `pick-mac-runner.sh` is asked to place `build`, `lint` and `test`.
+struct MacCase {
+    what: &'static str,
+    event: &'static str,
+    head_repo: &'static str,
+    label: &'static str,
+    token: &'static str,
+    /// `(status, seconds since it was created, runs-on labels)` of each job in
+    /// the repository's one unfinished run.
+    jobs: Vec<(&'static str, i64, &'static [&'static str])>,
+    /// `(status, busy, os label)` of each runner of ours, or `None` when
+    /// listing them fails.
+    runners: Option<Vec<(&'static str, bool, &'static str)>>,
+    /// Which of `build`, `lint`, `test` go to our Mac.
+    ours: &'static [&'static str],
+}
 
-    let mac = r#"["self-hosted","macOS","ARM64","our-mac"]"#;
-    let hosted = r#""macos-latest""#;
-    // (what, event, head repository, SELF_HOSTED_MAC_RUNNER, runner)
-    let cases = [
-        ("a push", "push", "", "our-mac", mac),
-        ("our PR", "pull_request", "o/heph", "our-mac", mac),
-        ("a fork's PR", "pull_request", "x/heph", "our-mac", hosted),
-        ("a deleted fork's PR", "pull_request", "", "our-mac", hosted),
-        ("a push, Mac off", "push", "", "", hosted),
-        ("our PR, Mac off", "pull_request", "o/heph", "", hosted),
-    ];
-    for (what, event, head, label, want) in cases {
-        let run = run_gate(
-            field(pick, "run"),
-            &[
-                ("EVENT", event),
-                ("HEAD_REPO", head),
-                ("REPO", "o/heph"),
-                ("SELF_HOSTED", label),
-                ("HOSTED", "macos-latest"),
-            ],
-            Lookup::Fails,
-        );
-        assert_eq!(run.runner, want, "{what}");
+const OUR_LABELS: [&str; 4] = ["self-hosted", "macOS", "ARM64", "our-mac"];
+
+/// Runs `pick-mac-runner.sh build lint test` against a fake `gh`, and returns
+/// the jobs it sent to our Mac.
+fn jobs_on_our_mac(case: &MacCase) -> Vec<&'static str> {
+    use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("a clock after 1970")
+        .as_secs() as i64;
+    let jobs: Vec<_> = case
+        .jobs
+        .iter()
+        .enumerate()
+        .map(|(id, (status, age, labels))| {
+            let created = std::process::Command::new("jq")
+                .args(["-nr", &format!("{} | todate", now - age)])
+                .output()
+                .expect("jq formats a date");
+            let created = String::from_utf8(created.stdout).expect("utf-8");
+            json!({"id": id, "status": status, "labels": labels, "created_at": created.trim()})
+        })
+        .collect();
+    let write = |name: &str, body: serde_json::Value| {
+        std::fs::write(dir.path().join(name), body.to_string()).expect("writing a fake answer");
+    };
+    // The same run under both statuses: it can move between the two calls, and
+    // its jobs must not count twice.
+    write("runs", json!({"workflow_runs": [{"id": 7}]}));
+    write("jobs", json!({ "jobs": jobs }));
+    if let Some(runners) = &case.runners {
+        let runners: Vec<_> = runners
+            .iter()
+            .map(|(status, busy, os)| {
+                let labels: Vec<_> = ["self-hosted", os, "ARM64", "our-mac"]
+                    .iter()
+                    .map(|name| json!({ "name": name }))
+                    .collect();
+                json!({"status": status, "busy": busy, "labels": labels})
+            })
+            .collect();
+        write("runners", json!({ "runners": runners }));
     }
+    // Listing our runners takes RUNNER_TOKEN; the job's own token cannot.
+    let gh = dir.path().join("gh");
+    std::fs::write(
+        &gh,
+        "#!/bin/sh\n\
+         case \"$2\" in\n\
+         repos/o/heph/actions/runs\\?*) cat \"$FAKE/runs\" ;;\n\
+         repos/o/heph/actions/runs/7/jobs\\?*) cat \"$FAKE/jobs\" ;;\n\
+         orgs/o/actions/runners\\?*) [ \"$GH_TOKEN\" = org ] && cat \"$FAKE/runners\" ;;\n\
+         *) exit 1 ;;\n\
+         esac\n",
+    )
+    .expect("writing the fake gh");
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755))
+        .expect("making the fake gh executable");
 
-    for id in ["build", "lint", "test", "bin_e2e"] {
+    let mut path = std::ffi::OsString::from(dir.path());
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+    let output = dir.path().join("github_output");
+    let out = std::process::Command::new("bash")
+        .arg(workflow_script("pick-mac-runner.sh"))
+        .args(["build", "lint", "test"])
+        .env_clear()
+        .env("PATH", path)
+        .env("FAKE", dir.path())
+        .env("GITHUB_OUTPUT", &output)
+        .env("EVENT", case.event)
+        .env("HEAD_REPO", case.head_repo)
+        .env("REPO", "o/heph")
+        .env("SELF_HOSTED", case.label)
+        .env("HOSTED", "macos-latest")
+        .env("GH_TOKEN", "job")
+        .env("RUNNER_TOKEN", case.token)
+        .output()
+        .expect("running pick-mac-runner.sh");
+    assert!(
+        out.status.success(),
+        "{}: a failed pick would fail the run: {}",
+        case.what,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let written = std::fs::read_to_string(&output).expect("reading $GITHUB_OUTPUT");
+    ["build", "lint", "test"]
+        .into_iter()
+        .filter(|job| {
+            // Actions keeps the last value written for a key.
+            let runner = written
+                .lines()
+                .rev()
+                .find_map(|l| l.strip_prefix(job)?.strip_prefix('='))
+                .unwrap_or_default();
+            let runner: serde_json::Value =
+                serde_json::from_str(runner).expect("`fromJSON` must be able to read it");
+            if runner == json!("macos-latest") {
+                return false;
+            }
+            assert_eq!(runner, json!(OUR_LABELS), "{}", case.what);
+            true
+        })
+        .collect()
+}
+
+/// GitHub's runners come first, and our Mac takes only what GitHub has no room
+/// for. This repository is public and the Mac may outlive the job, so a fork's
+/// PR never goes there, whatever the queue.
+#[test]
+fn our_mac_takes_only_what_github_has_no_room_for() {
+    const HOSTED: &[&str] = &["macos-latest"];
+    const LINUX: &[&str] = &["ubuntu-latest"];
+    const OURS: &[&str] = &OUR_LABELS;
+    let idle = ("online", false, "macOS");
+    // GitHub at its limit, both our runners idle, on a push.
+    let full = |what, ours| MacCase {
+        what,
+        event: "push",
+        head_repo: "",
+        label: "our-mac",
+        token: "org",
+        jobs: vec![("in_progress", 900, HOSTED); 5],
+        runners: Some(vec![idle, idle]),
+        ours,
+    };
+    let two: &[&str] = &["build", "lint"];
+    let cases = [
+        MacCase {
+            jobs: vec![],
+            ..full("GitHub is free", &[])
+        },
+        full("the limit is reached; two idle runners take two", two),
+        MacCase {
+            jobs: vec![("in_progress", 900, HOSTED); 3],
+            ..full("room for two more: only the third overflows", &["test"])
+        },
+        MacCase {
+            jobs: vec![("queued", 600, HOSTED)],
+            ..full("under the limit, but GitHub cannot start a job", two)
+        },
+        MacCase {
+            jobs: vec![("queued", 20, HOSTED)],
+            ..full("a job that only just queued is not stuck", &[])
+        },
+        MacCase {
+            jobs: vec![("in_progress", 900, LINUX); 9],
+            ..full("Linux jobs take no macOS slot", &[])
+        },
+        MacCase {
+            jobs: vec![("completed", 900, HOSTED); 9],
+            ..full("finished jobs hold no slot", &[])
+        },
+        MacCase {
+            jobs: [
+                vec![("in_progress", 900, HOSTED); 5],
+                vec![("queued", 5, OURS)],
+            ]
+            .concat(),
+            ..full("a job on its way to our Mac holds a runner", &["build"])
+        },
+        MacCase {
+            runners: Some(vec![("offline", false, "macOS"), ("online", true, "macOS")]),
+            ..full("our runners are asleep or busy", &[])
+        },
+        MacCase {
+            runners: Some(vec![("online", false, "Linux")]),
+            ..full("a Linux container runner with our label", &[])
+        },
+        MacCase {
+            runners: None,
+            ..full("our runners cannot be listed", &[])
+        },
+        MacCase {
+            event: "pull_request",
+            head_repo: "o/heph",
+            ..full("our own PR", two)
+        },
+        MacCase {
+            event: "pull_request",
+            head_repo: "x/heph",
+            ..full("a fork's PR", &[])
+        },
+        MacCase {
+            event: "pull_request",
+            ..full("a deleted fork's PR", &[])
+        },
+        MacCase {
+            label: "",
+            ..full("SELF_HOSTED_MAC_RUNNER is unset", &[])
+        },
+        MacCase {
+            token: "",
+            ..full("RUNNER_TOKEN is unset", &[])
+        },
+    ];
+    for case in &cases {
+        assert_eq!(jobs_on_our_mac(case), case.ours, "{}", case.what);
+    }
+}
+
+/// Every darwin leg takes the script's answer, and starts from an empty
+/// workspace when the runner is ours.
+#[test]
+fn every_darwin_leg_asks_for_its_runner() {
+    let wf = parsed();
+    for (id, picker, output) in [
+        ("build", "gen", "mac_build"),
+        ("lint", "gen", "mac_lint"),
+        ("test", "gen", "mac_test"),
+        ("bin_e2e", "bin_e2e_pick", "bin_e2e"),
+    ] {
         let j = job(&wf, id).expect("a job with a darwin leg");
         let darwin = leg(j, "darwin/arm64").expect("a darwin leg");
         assert_eq!(
             field(darwin, "runs-on"),
-            "${{ fromJSON(needs.gate.outputs.mac_runner) }}",
+            format!("${{{{ fromJSON(needs.{picker}.outputs.{output}) }}}}"),
             "`{id}`"
         );
         assert!(
-            needs_of(j).contains(&"gate".to_string()),
-            "`{id}` reads `needs.gate`, which is empty unless it needs `gate` itself"
+            needs_of(j).contains(&picker.to_string()),
+            "`needs.{picker}` is empty in `{id}` unless it needs it directly"
+        );
+        let pick = job(&wf, picker).expect("the picking job");
+        assert_eq!(
+            pick.get("outputs")
+                .and_then(|o| o.get(output))
+                .and_then(Value::as_str),
+            Some(format!("${{{{ steps.mac.outputs.{id} }}}}").as_str()),
+            "`{picker}` hands on the answer for `{id}`"
+        );
+        let step = step_running(pick, "pick-mac-runner.sh").expect("the picking step");
+        assert_eq!(field(step, "id"), "mac");
+        assert!(field(step, "run").split_whitespace().any(|w| w == id));
+        assert_eq!(
+            env_of(step, "HEAD_REPO"),
+            Some("${{ github.event.pull_request.head.repo.full_name }}"),
+            "a fork is told apart by the repository its head branch is in"
         );
         let first = steps(j).into_iter().next().expect("a first step");
         assert_eq!(
