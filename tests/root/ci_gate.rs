@@ -596,11 +596,12 @@ enum Lookup {
 struct GateRun {
     run: String,
     reason: String,
+    runner: String,
     /// The fake `gh`'s argv, one per line, or `None` when it was never called.
     gh_args: Option<String>,
 }
 
-/// Runs the gate's `Decide` step as Actions would (`bash -e -o pipefail`),
+/// Runs one of the gate's steps as Actions would (`bash -e -o pipefail`),
 /// with `env` as its whole environment and a fake `gh` first on `PATH`.
 fn run_gate(script: &str, env: &[(&str, &str)], lookup: Lookup) -> GateRun {
     use std::os::unix::fs::PermissionsExt;
@@ -657,6 +658,7 @@ fn run_gate(script: &str, env: &[(&str, &str)], lookup: Lookup) -> GateRun {
     GateRun {
         run: out("run"),
         reason: out("reason"),
+        runner: out("runner"),
         gh_args: std::fs::read_to_string(&gh_args).ok(),
     }
 }
@@ -814,6 +816,7 @@ fn the_gate_script_decides_who_builds() {
             run,
             reason,
             gh_args,
+            ..
         } = got;
         assert_eq!(
             run,
@@ -1649,7 +1652,7 @@ fn a_run_uses_at_most_four_macos_jobs() {
     let is_mac = |v: &Value| {
         field(v, "os") == "darwin" || {
             let runs_on = field(v, "runs-on");
-            runs_on.contains("macos") || runs_on.contains("MACOS_RUNNER")
+            runs_on.contains("macos") || runs_on.contains("mac_runner")
         }
     };
     let mut mac_jobs = Vec::new();
@@ -1674,6 +1677,71 @@ fn a_run_uses_at_most_four_macos_jobs() {
          once, so a run would queue behind its own jobs",
         mac_jobs.len()
     );
+}
+
+/// Who may use the self-hosted Mac. This repository is public and the Mac
+/// keeps its disk between jobs, so a fork's PR must land on a hosted runner.
+/// Decided by running the script itself, and every darwin leg must take its
+/// answer.
+#[test]
+fn only_trusted_runs_use_the_self_hosted_mac() {
+    let wf = parsed();
+    let gate = job(&wf, "gate").expect("a `gate` job");
+    let pick = steps(gate)
+        .into_iter()
+        .find(|s| field(s, "id") == "mac")
+        .expect("the `gate` job has a step with `id: mac`");
+    assert_eq!(
+        env_of(pick, "HEAD_REPO"),
+        Some("${{ github.event.pull_request.head.repo.full_name }}"),
+        "a fork is told apart by the repository its head branch is in"
+    );
+
+    let mac = r#"["self-hosted","macOS","ARM64","our-mac"]"#;
+    let hosted = r#""macos-latest""#;
+    // (what, event, head repository, SELF_HOSTED_MAC_RUNNER, runner)
+    let cases = [
+        ("a push", "push", "", "our-mac", mac),
+        ("our PR", "pull_request", "o/heph", "our-mac", mac),
+        ("a fork's PR", "pull_request", "x/heph", "our-mac", hosted),
+        ("a deleted fork's PR", "pull_request", "", "our-mac", hosted),
+        ("a push, Mac off", "push", "", "", hosted),
+        ("our PR, Mac off", "pull_request", "o/heph", "", hosted),
+    ];
+    for (what, event, head, label, want) in cases {
+        let run = run_gate(
+            field(pick, "run"),
+            &[
+                ("EVENT", event),
+                ("HEAD_REPO", head),
+                ("REPO", "o/heph"),
+                ("SELF_HOSTED", label),
+                ("HOSTED", "macos-latest"),
+            ],
+            Lookup::Fails,
+        );
+        assert_eq!(run.runner, want, "{what}");
+    }
+
+    for id in ["build", "lint", "test", "bin_e2e"] {
+        let j = job(&wf, id).expect("a job with a darwin leg");
+        let darwin = leg(j, "darwin/arm64").expect("a darwin leg");
+        assert_eq!(
+            field(darwin, "runs-on"),
+            "${{ fromJSON(needs.gate.outputs.mac_runner) }}",
+            "`{id}`"
+        );
+        assert!(
+            needs_of(j).contains(&"gate".to_string()),
+            "`{id}` reads `needs.gate`, which is empty unless it needs `gate` itself"
+        );
+        let first = steps(j).into_iter().next().expect("a first step");
+        assert_eq!(
+            (field(first, "name"), field(first, "if")),
+            ("Empty the workspace", "runner.environment == 'self-hosted'"),
+            "`{id}` must not build on what the last job left on a self-hosted runner"
+        );
+    }
 }
 
 /// heph-bench is skipped on PRs without `ci/perf-test`, but every push builds

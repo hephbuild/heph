@@ -33,12 +33,41 @@ inputs:
 runs:
   using: composite
   steps:
+    # A self-hosted runner is somebody's Mac: it outlives the job, and its Nix
+    # store, Nix profile, `~/.cargo` and kache store belong to its owner. Every
+    # step below that would install into, restore over, garbage-collect or save
+    # one of those is for hosted runners only.
+    #
+    # Nix must already be there. The runner's PATH has no Nix directory, so add
+    # it: `install-nix-action` leaves an installed Nix alone only when it finds
+    # it on PATH, and would otherwise install over the owner's.
+    #
+    # Each runner gets a kache store of its own, kept between jobs. In the
+    # owner's store, this workflow's KACHE_MAX_SIZE would evict their entries.
+    # And a store has one daemon, which every job stops at its end: the owner's,
+    # or that of a job on another runner of the same Mac.
+    - name: Use the self-hosted runner's Nix
+      if: runner.environment == 'self-hosted'
+      shell: bash
+      run: |
+        nix_bin=/nix/var/nix/profiles/default/bin
+        if [ ! -x "$nix_bin/nix" ]; then
+          echo "::error title=self-hosted runner::Nix is not installed at $nix_bin (see docs/CI_MAC_RUNNER.md)"
+          exit 1
+        fi
+        echo "$nix_bin" >> "$GITHUB_PATH"
+        {
+          echo "NIX_CONFIG=extra-experimental-features = nix-command flakes"
+          echo "KACHE_CACHE_DIR=$HOME/Library/Caches/kache-ci-$RUNNER_NAME"
+        } >> "$GITHUB_ENV"
+
     # download-attempts/timeouts make fixed-output fetches (e.g. rust-overlay
     # patches) retry instead of hard-failing on a transient network blip, which
     # was a recurring "path '/nix/store/…patch' is not valid" rerun trigger.
     # narinfo negative-ttl=0 stops a momentary "not found" from being cached for
     # the rest of the job.
     - uses: cachix/install-nix-action@v31
+      if: runner.environment != 'self-hosted'
       with:
         extra_nix_config: |
           fallback = true
@@ -52,6 +81,7 @@ runs:
     # intermittently fails to fetch/realize a rust-overlay patch, forcing reruns.
     # Keyed on the devenv lock so a toolchain bump busts the cache.
     - name: Cache Nix store
+      if: runner.environment != 'self-hosted'
       uses: nix-community/cache-nix-action@v7
       with:
         # Keyed on arch as well as OS: the store holds realized derivations for
@@ -79,6 +109,9 @@ runs:
     # Not the root `nixpkgs` input: devenv-nixpkgs patches its source at eval
     # time (import-from-derivation, 23s). Falls back to the channel if a
     # devenv-nixpkgs bump renames its `nixpkgs-src` input.
+    #
+    # Self-hosted, it is linked into the job's temp directory rather than added
+    # to the owner's profile.
     - name: Install devenv.sh
       shell: bash
       run: |
@@ -87,7 +120,12 @@ runs:
           echo "::warning title=devenv install::devenv.lock has no nixpkgs-src pin; installing from the nixpkgs-unstable channel"
           ref=nixpkgs
         }
-        nix profile add "$ref#devenv"
+        if [ "$RUNNER_ENVIRONMENT" = "self-hosted" ]; then
+          nix build "$ref#devenv" --out-link "$RUNNER_TEMP/devenv"
+          echo "$RUNNER_TEMP/devenv/bin" >> "$GITHUB_PATH"
+        else
+          nix profile add "$ref#devenv"
+        fi
 
     # A restored cache can be partial or corrupt — on macOS the gtar restore
     # itself sometimes aborts mid-extraction ("Failed to restore the cache"),
@@ -103,11 +141,18 @@ runs:
     # check re-hashes the whole ~5 GB store: 5s on linux, but 82s on the
     # macOS runner, paid by every healthy job. It runs only once `devenv
     # shell` has failed, which is how a damaged restore shows itself.
+    #
+    # Neither check runs self-hosted: nothing was restored there, and the
+    # content check would re-hash the owner's whole store.
     - name: Repair store + warm devenv shell
       shell: bash
       run: |
-        repair() { nix-store --verify --check-contents --repair || true; }
-        nix-store --verify --repair || true
+        if [ "$RUNNER_ENVIRONMENT" = "self-hosted" ]; then
+          repair() { :; }
+        else
+          repair() { nix-store --verify --check-contents --repair || true; }
+          nix-store --verify --repair || true
+        fi
         for attempt in 1 2 3; do
           if devenv shell true; then
             exit 0
@@ -221,8 +266,9 @@ runs:
 
     # Cargo registry/git only — crate downloads + index. Compiled artifacts are
     # handled by kache (above), so target/ is intentionally not cached here.
+    # Self-hosted, `~/.cargo` persists by itself, and holds the owner's crates.
     - name: Cargo registry cache
-      if: inputs.cargo-target != ''
+      if: inputs.cargo-target != '' && runner.environment != 'self-hosted'
       uses: actions/cache@v6
       with:
         path: |

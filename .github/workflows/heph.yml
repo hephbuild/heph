@@ -167,6 +167,8 @@ jobs:
     outputs:
       run: ${{ steps.decide.outputs.run }}
       reason: ${{ steps.decide.outputs.reason }}
+      # JSON, for `fromJSON` in a darwin leg's `runs-on`: a list or a string.
+      mac_runner: ${{ steps.mac.outputs.runner }}
     steps:
       - name: Decide
         id: decide
@@ -222,6 +224,38 @@ jobs:
             echo "Skipping CI: $why"
             echo "::notice title=CI skipped::$why"
           fi
+
+      # Where every darwin leg in this file runs: a self-hosted
+      # Mac (managed with https://github.com/ditto-assistant/mac-runner) or the
+      # hosted `MACOS_RUNNER`. `docs/CI_MAC_RUNNER.md` has the setup.
+      #
+      # `SELF_HOSTED_MAC_RUNNER` is the switch: a repository variable holding
+      # the Mac's label. Unset it when the Mac is away, because GitHub queues a
+      # job for an offline runner instead of moving it elsewhere.
+      #
+      # This repository is public and the Mac outlives the job, so a fork's PR
+      # never goes there. That covers a fork that leaves this file alone; one
+      # that edits it is stopped only by the approval its run needs.
+      #
+      # `macOS` and `ARM64` are the runner's own labels: mac-runner's container
+      # mode registers Linux runners that can carry the same custom label.
+      - name: Pick the macOS runner
+        id: mac
+        env:
+          EVENT: ${{ github.event_name }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          REPO: ${{ github.repository }}
+          SELF_HOSTED: ${{ vars.SELF_HOSTED_MAC_RUNNER }}
+          HOSTED: ${{ vars.MACOS_RUNNER }}
+        run: |
+          set -euo pipefail
+          if [ -n "$SELF_HOSTED" ] && { [ "$EVENT" = "push" ] || [ "$HEAD_REPO" = "$REPO" ]; }; then
+            runner=$(jq -cn --arg label "$SELF_HOSTED" '["self-hosted", "macOS", "ARM64", $label]')
+          else
+            runner=$(jq -cn --arg label "$HOSTED" '$label')
+          fi
+          echo "runner=$runner" >> "$GITHUB_OUTPUT"
+          echo "macOS jobs run on $runner"
 
   gen:
     name: Codegen
@@ -546,7 +580,7 @@ jobs:
     # `kache-pr/v3` objects expired) took 18-19 min on linux and over 30 on
     # darwin, and that has to fit with room to spare.
     timeout-minutes: 90
-    needs: [gen, govet, prerelease_create]
+    needs: [gate, gen, govet, prerelease_create]
     # heph-bench's only consumer on a PR is `perfbench`, which runs only with
     # the `ci/perf-test` label, so an unlabelled PR skips one of the build's
     # six release-LTO leaves. Every push to master builds and publishes it:
@@ -576,15 +610,25 @@ jobs:
 #            runs-on: macos-latest-large
 #            target: x86_64-apple-darwin
 
-          # macOS ARM64 (Apple Silicon). The runner label is the `MACOS_RUNNER`
-          # repository variable, so switching between the blacksmith runner and a
-          # GitHub-hosted one is a repo-settings change rather than a code change.
-          # There is no fallback: unset the variable and the job fails to start.
+          # macOS ARM64 (Apple Silicon). `gate` picks the runner from the
+          # `SELF_HOSTED_MAC_RUNNER` and `MACOS_RUNNER` repository variables, so
+          # switching is a repo-settings change rather than a code change.
           - os: darwin
             arch: arm64
-            runs-on: ${{ vars.MACOS_RUNNER }}
+            runs-on: ${{ fromJSON(needs.gate.outputs.mac_runner) }}
             target: aarch64-apple-darwin
     steps:
+      # A self-hosted runner keeps its workspace between jobs, and the download
+      # below only adds files: without this, a file the last job's commit had
+      # and this one deleted is still compiled. Read-only directories (staged
+      # trees, kache restores) are why `chmod` comes first.
+      - name: Empty the workspace
+        if: runner.environment == 'self-hosted'
+        run: |
+          cd "${GITHUB_WORKSPACE:?}"
+          find . -type d ! -perm -u+w -exec chmod u+w {} +
+          find . -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+
       - name: Download repo
         uses: actions/download-artifact@v8
         with:
@@ -1201,7 +1245,7 @@ jobs:
     runs-on: ${{ matrix.runs-on }}
     # A backstop for a hung job, not a budget: cold, darwin took 15 min.
     timeout-minutes: 45
-    needs: gen
+    needs: [gate, gen]
     strategy:
       fail-fast: false
       matrix:
@@ -1220,9 +1264,20 @@ jobs:
 
           - os: darwin
             arch: arm64
-            runs-on: ${{ vars.MACOS_RUNNER }}
+            runs-on: ${{ fromJSON(needs.gate.outputs.mac_runner) }}
             target: aarch64-apple-darwin
     steps:
+      # A self-hosted runner keeps its workspace between jobs, and the download
+      # below only adds files: without this, a file the last job's commit had
+      # and this one deleted is still compiled. Read-only directories (staged
+      # trees, kache restores) are why `chmod` comes first.
+      - name: Empty the workspace
+        if: runner.environment == 'self-hosted'
+        run: |
+          cd "${GITHUB_WORKSPACE:?}"
+          find . -type d ! -perm -u+w -exec chmod u+w {} +
+          find . -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+
       - name: Download repo
         uses: actions/download-artifact@v8
         with:
@@ -1343,7 +1398,7 @@ jobs:
     # slower than linux/amd64. It takes 47 to 54 minutes, and 60 cut a run
     # with no failure whose change recompiled most crates (run 51050587420).
     timeout-minutes: ${{ matrix.os == 'darwin' && 75 || 45 }}
-    needs: gen
+    needs: [gate, gen]
     strategy:
       fail-fast: false
       matrix:
@@ -1371,18 +1426,28 @@ jobs:
             nextest-profile: ci-go-smoke
             go-smoke: "1"
 
-          # macOS ARM64 (Apple Silicon). The runner label is the `MACOS_RUNNER`
-          # repository variable, so switching between the blacksmith runner and a
-          # GitHub-hosted one is a repo-settings change rather than a code change.
-          # There is no fallback: unset the variable and the job fails to start.
+          # macOS ARM64 (Apple Silicon). `gate` picks the runner from the
+          # `SELF_HOSTED_MAC_RUNNER` and `MACOS_RUNNER` repository variables, so
+          # switching is a repo-settings change rather than a code change.
           - os: darwin
             arch: arm64
-            runs-on: ${{ vars.MACOS_RUNNER }}
+            runs-on: ${{ fromJSON(needs.gate.outputs.mac_runner) }}
             target: aarch64-apple-darwin
             tst-scope: "--workspace --exclude bin-e2e"
             nextest-profile: ci-go-smoke
             go-smoke: "1"
     steps:
+      # A self-hosted runner keeps its workspace between jobs, and the download
+      # below only adds files: without this, a file the last job's commit had
+      # and this one deleted is still compiled. Read-only directories (staged
+      # trees, kache restores) are why `chmod` comes first.
+      - name: Empty the workspace
+        if: runner.environment == 'self-hosted'
+        run: |
+          cd "${GITHUB_WORKSPACE:?}"
+          find . -type d ! -perm -u+w -exec chmod u+w {} +
+          find . -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+
       - name: Download repo
         uses: actions/download-artifact@v8
         with:
@@ -1900,7 +1965,7 @@ jobs:
     # the same crates concurrently, with neither seeing the other's objects.
     # Waiting makes the cache hit deterministic. The warm needs only `gen`, so
     # it is finished well before `build` on any run where `build` does work.
-    needs: [gen, build, bin_e2e_warm]
+    needs: [gate, gen, build, bin_e2e_warm]
     strategy:
       fail-fast: false
       matrix:
@@ -1915,9 +1980,17 @@ jobs:
             target: aarch64-unknown-linux-gnu
           - os: darwin
             arch: arm64
-            runs-on: macos-latest
+            runs-on: ${{ fromJSON(needs.gate.outputs.mac_runner) }}
             target: aarch64-apple-darwin
     steps:
+      # See the same step in `build`.
+      - name: Empty the workspace
+        if: runner.environment == 'self-hosted'
+        run: |
+          cd "${GITHUB_WORKSPACE:?}"
+          find . -type d ! -perm -u+w -exec chmod u+w {} +
+          find . -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+
       - name: Download repo
         uses: actions/download-artifact@v8
         with:
