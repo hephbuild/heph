@@ -232,6 +232,10 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       repo_artifact_id: ${{ steps.upload_repo.outputs.artifact-id }}
+      # JSON, for `fromJSON` in a darwin leg's `runs-on`: a list or a string.
+      mac_build: ${{ steps.mac.outputs.build }}
+      mac_lint: ${{ steps.mac.outputs.lint }}
+      mac_test: ${{ steps.mac.outputs.test }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -262,6 +266,21 @@ jobs:
             .
             !.devenv/
           include-hidden-files: true
+
+      # GitHub's runner, or our own Mac when GitHub has no room
+      # (docs/CI_MAC_RUNNER.md). Last, so the answer is as fresh as it can be:
+      # the jobs it is for queue as soon as this one ends.
+      - name: Pick the macOS runners
+        id: mac
+        env:
+          EVENT: ${{ github.event_name }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          REPO: ${{ github.repository }}
+          SELF_HOSTED: ${{ vars.SELF_HOSTED_MAC_RUNNER }}
+          HOSTED: ${{ vars.MACOS_RUNNER }}
+          GH_TOKEN: ${{ github.token }}
+          RUNNER_TOKEN: ${{ secrets.RUNNER_TOKEN }}
+        run: bash .github/workflows/pick-mac-runner.sh build lint test
 
   # `heph-govet` — the go/analysis unitchecker + formatter binary the go plugin's
   # lint/format targets exec. It is heph's own tool, not the user's: a workspace
@@ -576,15 +595,24 @@ jobs:
 #            runs-on: macos-latest-large
 #            target: x86_64-apple-darwin
 
-          # macOS ARM64 (Apple Silicon). The runner label is the `MACOS_RUNNER`
-          # repository variable, so switching between the blacksmith runner and a
-          # GitHub-hosted one is a repo-settings change rather than a code change.
-          # There is no fallback: unset the variable and the job fails to start.
+          # macOS ARM64 (Apple Silicon): `MACOS_RUNNER`, or our own Mac when
+          # GitHub has no room (`gen`'s last step).
           - os: darwin
             arch: arm64
-            runs-on: ${{ vars.MACOS_RUNNER }}
+            runs-on: ${{ fromJSON(needs.gen.outputs.mac_build) }}
             target: aarch64-apple-darwin
     steps:
+      # A self-hosted runner keeps its workspace between jobs, and the download
+      # below only adds files: without this, a file the last job's commit had
+      # and this one deleted is still compiled. Read-only directories (staged
+      # trees, kache restores) are why `chmod` comes first.
+      - name: Empty the workspace
+        if: runner.environment == 'self-hosted'
+        run: |
+          cd "${GITHUB_WORKSPACE:?}"
+          find . -type d ! -perm -u+w -exec chmod u+w {} +
+          find . -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+
       - name: Download repo
         uses: actions/download-artifact@v8
         with:
@@ -1220,9 +1248,20 @@ jobs:
 
           - os: darwin
             arch: arm64
-            runs-on: ${{ vars.MACOS_RUNNER }}
+            runs-on: ${{ fromJSON(needs.gen.outputs.mac_lint) }}
             target: aarch64-apple-darwin
     steps:
+      # A self-hosted runner keeps its workspace between jobs, and the download
+      # below only adds files: without this, a file the last job's commit had
+      # and this one deleted is still compiled. Read-only directories (staged
+      # trees, kache restores) are why `chmod` comes first.
+      - name: Empty the workspace
+        if: runner.environment == 'self-hosted'
+        run: |
+          cd "${GITHUB_WORKSPACE:?}"
+          find . -type d ! -perm -u+w -exec chmod u+w {} +
+          find . -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+
       - name: Download repo
         uses: actions/download-artifact@v8
         with:
@@ -1371,18 +1410,27 @@ jobs:
             nextest-profile: ci-go-smoke
             go-smoke: "1"
 
-          # macOS ARM64 (Apple Silicon). The runner label is the `MACOS_RUNNER`
-          # repository variable, so switching between the blacksmith runner and a
-          # GitHub-hosted one is a repo-settings change rather than a code change.
-          # There is no fallback: unset the variable and the job fails to start.
+          # macOS ARM64 (Apple Silicon): `MACOS_RUNNER`, or our own Mac when
+          # GitHub has no room (`gen`'s last step).
           - os: darwin
             arch: arm64
-            runs-on: ${{ vars.MACOS_RUNNER }}
+            runs-on: ${{ fromJSON(needs.gen.outputs.mac_test) }}
             target: aarch64-apple-darwin
             tst-scope: "--workspace --exclude bin-e2e"
             nextest-profile: ci-go-smoke
             go-smoke: "1"
     steps:
+      # A self-hosted runner keeps its workspace between jobs, and the download
+      # below only adds files: without this, a file the last job's commit had
+      # and this one deleted is still compiled. Read-only directories (staged
+      # trees, kache restores) are why `chmod` comes first.
+      - name: Empty the workspace
+        if: runner.environment == 'self-hosted'
+        run: |
+          cd "${GITHUB_WORKSPACE:?}"
+          find . -type d ! -perm -u+w -exec chmod u+w {} +
+          find . -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+
       - name: Download repo
         uses: actions/download-artifact@v8
         with:
@@ -1876,6 +1924,31 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  # The runner of `Binary E2E darwin/arm64`. Its own job because `gen`'s answer
+  # is up to an hour old by the time `build` is done.
+  bin_e2e_pick:
+    name: Pick Binary E2E macOS runner
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [gen, build]
+    outputs:
+      bin_e2e: ${{ steps.mac.outputs.bin_e2e }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Pick the macOS runner
+        id: mac
+        env:
+          EVENT: ${{ github.event_name }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          REPO: ${{ github.repository }}
+          SELF_HOSTED: ${{ vars.SELF_HOSTED_MAC_RUNNER }}
+          HOSTED: ${{ vars.MACOS_RUNNER }}
+          GH_TOKEN: ${{ github.token }}
+          RUNNER_TOKEN: ${{ secrets.RUNNER_TOKEN }}
+        run: bash .github/workflows/pick-mac-runner.sh bin_e2e
+
   # Black-box tests against the artifacts the `build` job just produced — the
   # exact bytes that get published. Covers only what `test` structurally cannot:
   # dlopen of the shipped plugin cdylibs, the TUI under a real PTY, and process
@@ -1900,7 +1973,7 @@ jobs:
     # the same crates concurrently, with neither seeing the other's objects.
     # Waiting makes the cache hit deterministic. The warm needs only `gen`, so
     # it is finished well before `build` on any run where `build` does work.
-    needs: [gen, build, bin_e2e_warm]
+    needs: [gen, build, bin_e2e_warm, bin_e2e_pick]
     strategy:
       fail-fast: false
       matrix:
@@ -1915,9 +1988,17 @@ jobs:
             target: aarch64-unknown-linux-gnu
           - os: darwin
             arch: arm64
-            runs-on: macos-latest
+            runs-on: ${{ fromJSON(needs.bin_e2e_pick.outputs.bin_e2e) }}
             target: aarch64-apple-darwin
     steps:
+      # See the same step in `build`.
+      - name: Empty the workspace
+        if: runner.environment == 'self-hosted'
+        run: |
+          cd "${GITHUB_WORKSPACE:?}"
+          find . -type d ! -perm -u+w -exec chmod u+w {} +
+          find . -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+
       - name: Download repo
         uses: actions/download-artifact@v8
         with:
