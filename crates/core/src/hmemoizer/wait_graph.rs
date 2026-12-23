@@ -23,15 +23,19 @@ use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use slab::Slab;
+
 use super::task_cell::{current_waiter, scope_waiter};
 
-/// The nodes one node waits on, one entry per wait.
+/// The nodes one node waits on, one entry per wait. A slab, so a wait is
+/// removed by its slot: a cell can wait on every target of a large selection.
 #[derive(Default)]
-pub(crate) struct Waits(Mutex<Vec<Arc<dyn WaitNode>>>);
+pub(crate) struct Waits(Mutex<Slab<Arc<dyn WaitNode>>>);
 
 impl Waits {
-    fn lock(&self) -> MutexGuard<'_, Vec<Arc<dyn WaitNode>>> {
-        // The critical sections push, remove or clone; poisoning means nothing.
+    fn lock(&self) -> MutexGuard<'_, Slab<Arc<dyn WaitNode>>> {
+        // The critical sections insert, remove or clone; poisoning means
+        // nothing.
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -63,6 +67,8 @@ fn same(a: &Arc<dyn WaitNode>, b: &Arc<dyn WaitNode>) -> bool {
 pub(crate) struct WaitGuard {
     waiter: Arc<dyn WaitNode>,
     on: Arc<dyn WaitNode>,
+    /// Where `waiter`'s [`Waits`] hold this wait.
+    slot: usize,
 }
 
 impl WaitGuard {
@@ -71,8 +77,8 @@ impl WaitGuard {
     pub(crate) fn enter(on: impl FnOnce() -> Arc<dyn WaitNode>) -> Option<Self> {
         let waiter = current_waiter()?;
         let on = on();
-        waiter.waits().lock().push(Arc::clone(&on));
-        Some(Self { waiter, on })
+        let slot = waiter.waits().lock().insert(Arc::clone(&on));
+        Some(Self { waiter, on, slot })
     }
 
     /// Give up the looks this wait closes a cycle with.
@@ -103,12 +109,11 @@ impl WaitGuard {
 impl Drop for WaitGuard {
     fn drop(&mut self) {
         let mut waits = self.waiter.waits().lock();
-        if let Some(i) = waits.iter().position(|n| same(n, &self.on)) {
-            waits.swap_remove(i);
-        }
+        // The slot is this guard's own until here, so it is always taken.
+        drop(waits.try_remove(self.slot));
         if waits.is_empty() {
             // A finished cell stays in its map for the whole request.
-            *waits = Vec::new();
+            *waits = Slab::new();
         }
     }
 }
@@ -154,7 +159,12 @@ fn search(waiter: &Arc<dyn WaitNode>, on: &Arc<dyn WaitNode>) -> Option<Vec<Arc<
         {
             continue;
         }
-        let waits = next.waits().lock().clone();
+        let waits = next
+            .waits()
+            .lock()
+            .iter()
+            .map(|(_, n)| Arc::clone(n))
+            .collect();
         path.push((next, waits));
     }
     None
@@ -167,7 +177,7 @@ fn holds(cycle: &[Arc<dyn WaitNode>]) -> bool {
         .zip(cycle.iter().cycle().skip(1))
         .all(|(from, to)| {
             !from.as_look().is_some_and(GiveUp::given_up)
-                && from.waits().lock().iter().any(|n| same(n, to))
+                && from.waits().lock().iter().any(|(_, n)| same(n, to))
         })
 }
 
@@ -379,6 +389,105 @@ mod tests {
             }
         })
         .await;
+    }
+
+    /// A computation that is no cell, to read the waits of.
+    #[derive(Default)]
+    struct Node(Waits);
+
+    impl WaitNode for Node {
+        fn waits(&self) -> &Waits {
+            &self.0
+        }
+    }
+
+    /// A cell that waits on a whole selection takes each wait back by its
+    /// slot. The last one first is the worst order for a scan.
+    #[tokio::test]
+    async fn many_waits_of_one_cell_are_removed_in_linear_time() {
+        const WAITS: usize = 100_000;
+        let node = Arc::new(Node::default());
+        let started = std::time::Instant::now();
+        let mut guards = scope_waiter(Arc::clone(&node) as _, async {
+            (0..WAITS)
+                .filter_map(|_| WaitGuard::enter(|| Arc::new(Node::default()) as _))
+                .collect::<Vec<_>>()
+        })
+        .await;
+        assert_eq!(node.waits().lock().len(), WAITS);
+        while guards.pop().is_some() {}
+        assert!(node.waits().lock().is_empty());
+        assert_eq!(node.waits().lock().capacity(), 0, "the memory is freed");
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(5), "took {took:?}");
+    }
+
+    /// A slot taken back is reused, and the waits around it stay.
+    #[tokio::test]
+    async fn a_removed_wait_leaves_the_others() {
+        let node = Arc::new(Node::default());
+        let on: Vec<Arc<dyn WaitNode>> = (0..4).map(|_| Arc::new(Node::default()) as _).collect();
+        let waits_on = || -> Vec<bool> {
+            let waits = node.waits().lock();
+            on.iter()
+                .map(|n| waits.iter().any(|(_, w)| same(w, n)))
+                .collect()
+        };
+        scope_waiter(Arc::clone(&node) as _, async {
+            let enter = |i: usize| WaitGuard::enter(|| Arc::clone(on.get(i).expect("a node")));
+            let (_first, second, _third) = (enter(0), enter(1), enter(2));
+            drop(second);
+            assert_eq!(waits_on(), [true, false, true, false]);
+            let _fourth = enter(3);
+            assert_eq!(waits_on(), [true, false, true, true]);
+        })
+        .await;
+        assert_eq!(waits_on(), [false; 4]);
+    }
+
+    /// A caller that stops waiting, by itself or in a look, waits no more, and
+    /// a dropped look is no longer live.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_dropped_wait_leaves_no_edge() {
+        let m = memo();
+        let (never, open) = (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(1)));
+        let x = needer(&m, "x", "leaf", &never);
+        in_flight(&m, &["x"]).await;
+        let join = || m.once("x", || async { anyhow::Ok("fresh".to_owned()) });
+
+        let node = Arc::new(Node::default());
+        let mut joiner = Box::pin(scope_waiter(Arc::clone(&node) as _, join()));
+        assert!(futures::poll!(joiner.as_mut()).is_pending());
+        assert_eq!(node.waits().lock().len(), 1);
+        drop(joiner);
+        assert_eq!(node.waits().lock().len(), 0);
+
+        let looking = look(|| "x".to_owned(), join());
+        let mut looking = Box::pin(scope_waiter(Arc::clone(&node) as _, looking));
+        assert!(futures::poll!(looking.as_mut()).is_pending());
+        let the_look = {
+            let waits = node.waits().lock();
+            let (_, on) = waits.iter().next().expect("waits on the look");
+            Arc::clone(on)
+        };
+        assert_eq!(the_look.waits().lock().len(), 1, "the look waits on x");
+        assert!(LOOKS.load(Ordering::SeqCst) > 0);
+        drop(looking);
+        assert_eq!(node.waits().lock().len(), 0);
+        assert_eq!(the_look.waits().lock().len(), 0);
+        // The count is the process's: other tests look too.
+        bounded(async {
+            while LOOKS.load(Ordering::SeqCst) != 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+
+        never.add_permits(1);
+        assert_eq!(bounded(x).await.expect("x"), "x(fresh)");
+        // The cell itself is unharmed: a need of it is met.
+        let y = needer(&m, "y", "x", &open);
+        assert_eq!(bounded(y).await.expect("y"), "y(x(fresh))");
     }
 
     /// Whichever wait comes last, the look is given up and the need is met.
