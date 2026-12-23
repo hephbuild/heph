@@ -551,8 +551,10 @@ mod tests {
         let x = needer(&m, "x", "leaf", &slow);
         in_flight(&m, &["x"]).await;
         let q = looker(&m, "q", "x", &open);
+        // Before `y` asks for it: else `y` may be the one that computes `q`.
+        in_flight(&m, &["q"]).await;
         let y = needer(&m, "y", "q", &open);
-        in_flight(&m, &["q", "y"]).await;
+        in_flight(&m, &["y"]).await;
         tokio::time::sleep(Duration::from_millis(20)).await;
         slow.add_permits(1);
         assert_eq!(bounded(q).await.expect("q"), "saw x(fresh)");
