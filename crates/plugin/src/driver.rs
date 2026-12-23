@@ -1240,7 +1240,8 @@ pub mod targetdef {
         /// in the order the group lists them, and swapping them there keeps
         /// this target's key. So a driver must never pick the first of
         /// several files one input produced; it sorts them, or refuses more
-        /// than one (e.g. `oci.image`, for its `layers` and its `base`).
+        /// than one (e.g. a driver that stacks its inputs refuses an entry of
+        /// two).
         pub ordered: bool,
         /// How much of its producer's address the run can see through this
         /// slot. What it sees is input, so the key binds it.

@@ -685,18 +685,21 @@ mod tests {
                 input.artifact.content = crate::stage::tests::content(hashout, &[]);
                 input.origin_id = (*id).to_string();
                 input.filters = filters.iter().map(|f| (*f).to_string()).collect();
-                let mut declared = Input::standard(
-                    hplugin::driver::TargetAddr {
+                let declared = Input {
+                    r#ref: hplugin::driver::TargetAddr {
                         r#ref: input.source_addr.clone(),
                         output: None,
                         filters: input.filters.clone(),
                     },
-                    InputMode::Standard,
-                    (*id).to_string(),
-                    BTreeMap::new(),
-                );
-                declared.slot = slot.clone();
-                declared.hashed = *hashed;
+                    mode: InputMode::Standard,
+                    origin_id: (*id).to_string(),
+                    annotations: BTreeMap::new(),
+                    hashed: *hashed,
+                    runtime: true,
+                    origin: InputOrigin::Unspecified,
+                    dep_name: String::new(),
+                    slot: slot.clone(),
+                };
                 (input, declared)
             })
             .unzip();
