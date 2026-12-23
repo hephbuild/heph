@@ -335,7 +335,7 @@ async fn lint() {
         ],
     );
     let driver = GoLintDriver::new().with_default_runner(Some(RUNNER.to_string()));
-    // Moved with `GO_LINT_FORMAT_VERSION` 5 (`module_dir`, -heph-module-dir).
+    // Moved with `GO_LINT_FORMAT_VERSION` 6 (no toolchain address).
     assert_eq!(
         pin(&driver, spec).await,
         golden(
