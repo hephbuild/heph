@@ -571,6 +571,126 @@ async fn golist_key_holds_the_address_of_a_group_member() -> anyhow::Result<()> 
     Ok(())
 }
 
+/// The key and the archive of a `go.compile` of `a.go` and `b.go`, in a fresh
+/// workspace: `group` declares `//lib:G` over their producers `:a` and `:b`,
+/// and `srcs` is the compile's source list.
+async fn compiled(group: &str, srcs: &str) -> anyhow::Result<(String, Vec<u8>)> {
+    let dir = hcore::fsutil::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    write_build(
+        &root,
+        "tools",
+        &launcher_target("go", &host_goroot()?, None),
+    )?;
+    let src = |name: &str| {
+        format!(
+            "target(name = {n}, driver = \"bash\", out = {file}, run = {run})\n",
+            n = star(name),
+            file = star(&format!("{name}.go")),
+            run = star_list(&[
+                "echo package lib > $OUT".to_string(),
+                format!("echo 'func F{name}() string {{ return \"{name}\" }}' >> $OUT"),
+            ]),
+        )
+    };
+    write_build(
+        &root,
+        "lib",
+        &format!(
+            "{a}{b}target(name = \"G\", driver = \"group\", {group})\n\
+             target(name = \"lib\", driver = \"go.compile\", p_flag = \"example.com/lib\", \
+             out_file = \"lib.a\", goos = {goos}, goarch = {goarch}, go_version = {go}, \
+             toolchain_probe = {probe}, deps = {{\"\": {srcs}}}, out = {{\"\": [\"lib.a\"]}})\n",
+            a = src("a"),
+            b = src("b"),
+            goos = star(hcore::htplatform::os()),
+            goarch = star(hcore::htplatform::arch()),
+            go = star(TOOLS_GO),
+            probe = star(&format!("${{runtime_read:{}}}", probe_addr(TOOLS_GO)?)),
+        ),
+    )?;
+    let ws = make_workspace_with_gotool(dir, TOOLS_GO)?;
+    let archive = artifact_bytes(&*ws.run("//lib:lib").await.context("compile //lib:lib")?);
+    Ok((hashin(&ws, "//lib:lib").await?, archive))
+}
+
+/// The compiler writes a package's functions in the order it is given its
+/// files, and the order a relocating group lists its deps in is not in its
+/// consumer's key: the archive must not show it.
+#[tokio::test]
+async fn compile_ignores_the_order_inside_a_relocating_group() -> anyhow::Result<()> {
+    require_go!();
+    let group = |deps: &str| format!("deps = [{deps}], include = [\"*.go\"]");
+    let ab = compiled(&group("\":a\", \":b\""), "[\":G\"]").await?;
+    let ba = compiled(&group("\":b\", \":a\""), "[\":G\"]").await?;
+    assert_eq!(ab.0, ba.0, "the premise: the reorder keeps the key");
+    assert!(ab.1 == ba.1, "one key, two archives");
+    Ok(())
+}
+
+/// Two sources listed one by one, and the same two through a transparent
+/// group, fill the same places of the slot. If the driver reads them in
+/// different orders, the keys must differ.
+#[tokio::test]
+async fn compile_of_a_transparent_group_never_shares_a_key_with_another_order() -> anyhow::Result<()>
+{
+    require_go!();
+    let group = "deps = [\":b\", \":a\"]";
+    let listed = compiled(group, "[\":b\", \":a\"]").await?;
+    let grouped = compiled(group, "[\":G\"]").await?;
+    assert!(
+        listed.0 != grouped.0 || listed.1 == grouped.1,
+        "one key, two archives"
+    );
+    Ok(())
+}
+
+/// A gate reads the reports of its `i`-th `report` dep as of build
+/// `report_builds[i]`. Moving a report from one group to the next leaves the
+/// flat list of reports, and the def, as they were: the key must still move.
+#[tokio::test]
+async fn lint_gate_key_holds_which_build_a_report_is_of() -> anyhow::Result<()> {
+    require_go!();
+    let key = async |one: &str, two: &str| -> anyhow::Result<String> {
+        let dir = hcore::fsutil::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let report = |name: &str| {
+            format!(
+                "target(name = \"{name}\", driver = \"bash\", out = \"{name}.json\", \
+                 run = \"echo {name} > $OUT\")\n"
+            )
+        };
+        write_build(
+            &root,
+            "lib",
+            &format!(
+                "{r1}{r2}{r3}target(name = \"one\", driver = \"group\", deps = [{one}])\n\
+                 target(name = \"two\", driver = \"group\", deps = [{two}])\n\
+                 target(name = \"gate\", driver = \"go.lint_gate\", \
+                 deps = {{\"report\": [\":one\", \":two\"]}}, \
+                 report_builds = [\"linux\", \"darwin\"])\n",
+                r1 = report("r1"),
+                r2 = report("r2"),
+                r3 = report("r3"),
+            ),
+        )?;
+        let ws = make_workspace_with_gotool(dir, TOOLS_GO)?;
+        hashin(&ws, "//lib:gate").await
+    };
+    let first = key("\":r1\", \":r2\"", "\":r3\"").await?;
+    assert_eq!(
+        key("\":r1\", \":r2\"", "\":r3\"").await?,
+        first,
+        "the same workspace, the same key"
+    );
+    assert_ne!(
+        key("\":r1\"", "\":r2\", \":r3\"").await?,
+        first,
+        "r2 is now of another build"
+    );
+    Ok(())
+}
+
 /// Two toolchains in one request: two launchers, each `go` in its own package
 /// (one local name), naming two GOROOTs. Each consumer runs its own `go` with
 /// its own probe's GOROOT, and their cache keys differ.
