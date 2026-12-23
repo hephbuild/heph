@@ -1367,6 +1367,7 @@ fn input_origin_to_pb(o: InputOrigin) -> pb::InputOrigin {
         InputOrigin::Src => pb::InputOrigin::Src,
         InputOrigin::Runner => pb::InputOrigin::Runner,
         InputOrigin::RuntimeRead => pb::InputOrigin::RuntimeRead,
+        InputOrigin::Driver => pb::InputOrigin::Driver,
     }
 }
 
@@ -1396,6 +1397,7 @@ fn input_origin_from_pb(o: Option<EnumValue<pb::InputOrigin>>) -> InputOrigin {
         pb::InputOrigin::Src => InputOrigin::Src,
         pb::InputOrigin::Runner => InputOrigin::Runner,
         pb::InputOrigin::RuntimeRead => InputOrigin::RuntimeRead,
+        pb::InputOrigin::Driver => InputOrigin::Driver,
     }
 }
 
@@ -5062,6 +5064,7 @@ nested: { a: 1, b: [x, y] }
             InputOrigin::Src,
             InputOrigin::Runner,
             InputOrigin::RuntimeRead,
+            InputOrigin::Driver,
         ];
         let mut td = full_target_def();
         td.inputs = all

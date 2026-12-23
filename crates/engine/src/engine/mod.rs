@@ -173,6 +173,7 @@ mod gc;
 pub use gc::GcStats;
 pub mod gitignore;
 mod grow_stack;
+mod hashin_mode;
 mod link;
 mod matcher_spec;
 pub mod matcher_target;

@@ -85,7 +85,8 @@ impl DepOrigin {
     /// Exhaustive, so a new [`InputOrigin`] cannot reach the JSON unnamed.
     fn of(origin: InputOrigin) -> Option<Self> {
         Some(match origin {
-            InputOrigin::Unspecified => return None,
+            // No option of the target names either.
+            InputOrigin::Unspecified | InputOrigin::Driver => return None,
             InputOrigin::Deps => Self::Deps,
             InputOrigin::RuntimeDeps => Self::RuntimeDeps,
             InputOrigin::HashDeps => Self::HashDeps,

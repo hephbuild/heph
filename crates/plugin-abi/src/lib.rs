@@ -40,7 +40,11 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// `cache.remote = False`, which it also sends: a slower cold build, never a
 /// wrong one. No plugin must be rebuilt.
 ///
-/// 0.26.2 (additive, a patch): `ProviderExecutor::states_at`, the states one
+/// Also in 0.26.4: `INPUT_ORIGIN_DRIVER` (11), an input the driver adds
+/// itself. An older peer reads it as `Unspecified`, which only a host that
+/// knows `HASHIN` tells apart from it.
+///
+/// 0.26.2(additive, a patch): `ProviderExecutor::states_at`, the states one
 /// package declares, crosses the seam. `StableExecutor` is unchanged: a
 /// `states_under` call whose prefix is `"\0states_at\0"` followed by the
 /// package path asks for that package only, not its subtree, and registers no

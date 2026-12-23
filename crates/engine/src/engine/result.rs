@@ -8280,9 +8280,6 @@ impl Engine {
         // mixed). Defs are memoized: one scan per def.
         let parsed_def = res.target_def;
         check_dep_names(&parsed_def, &driver.name)?;
-        parsed_def
-            .check_dependents_key()
-            .with_context(|| parsed_def.addr.format())?;
         let mut def = rewrite_query_inputs(parsed_def, addr, &spec.provider);
         // Expand the engine-baked `//@heph/introspect:outputs` magic input into
         // one `@heph/fs` input per declared output path of this target. Done
@@ -8397,6 +8394,16 @@ impl Engine {
             def.hash
                 .extend_from_slice(crate::engine::deferred::RUNTIME_READ_DEF_HASH_MARKER);
         }
+        // On the final def: what a dep's `transitive` brings in, and what the
+        // engine appended, can go against "hashin" as well as what the driver
+        // parsed.
+        crate::engine::hashin_mode::check(
+            &def,
+            all_transitive.as_ref(),
+            &merged_transitives,
+            &deferred_refs,
+        )
+        .with_context(|| addr.format())?;
 
         // Scratch references: resolve each to its declaration and reject an
         // incoherent set (a non-scratch addr, two claiming one env var, two

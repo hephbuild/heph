@@ -402,6 +402,92 @@ async fn a_hashin_runner_is_refused() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `@CACHE@` is `{"remote": "hashin"}`, then `{"remote": False}`.
+const UNHASHED: &str = r#"
+target(name = "lib", driver = "hostpaths", out = "l.txt", run = "echo l > $OUT",
+       transitive = {"runtime_pass_env": ["HOME"]})
+target(name = "keyed", driver = "hostpaths", out = "k.txt", run = "echo k > $OUT",
+       transitive = {"pass_env": ["HOME"], "env": {"A": "b"}, "deps": [":plain"]})
+target(name = "plain", driver = "hostpaths", out = "p.txt", run = "echo p > $OUT")
+target(name = "g", driver = "group", deps = [":lib"])
+target(name = "dep", driver = "hostpaths", deps = [":lib"], out = "o1.txt", run = "echo o > $OUT", cache = @CACHE@)
+target(name = "tool", driver = "hostpaths", tools = [":lib"], out = "o2.txt", run = "echo o > $OUT", cache = @CACHE@)
+target(name = "group", driver = "hostpaths", deps = [":g"], out = "o3.txt", run = "echo o > $OUT", cache = @CACHE@)
+target(name = "read_run", driver = "hostpaths", out = "o4.txt",
+       run = "echo ${runtime_read://pkg:plain} > $OUT", cache = @CACHE@)
+target(name = "read_env", driver = "hostpaths", env = {"V": "${runtime_read://pkg:plain}"}, out = "o5.txt",
+       run = "echo $V > $OUT", cache = @CACHE@)
+target(name = "gen", driver = "hostpaths", codegen = "copy", out = "gen.txt", run = "echo o > $OUT", cache = @CACHE@)
+target(name = "hashed", driver = "hostpaths", deps = [":keyed"], out = "o6.txt", run = "echo o > $OUT", cache = @CACHE@)
+"#;
+
+/// H7: whatever driver it is, a "hashin" target is refused beside a value its
+/// run reads and no key holds, wherever that comes from, and beside a codegen
+/// output, before anything runs. The refusal names the value, where it was
+/// declared and what to write. With `False` each of them is accepted, and a
+/// `transitive` that is all hashed is accepted in both modes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hashin_target_with_an_unhashed_value_is_refused() -> anyhow::Result<()> {
+    const HOME: [&str; 2] = [
+        "the `runtime_pass_env` variable `HOME` from the `transitive` of //pkg:lib:",
+        "List `HOME` in `pass_env` there",
+    ];
+    let read = |field: &str| {
+        [
+            format!("`${{runtime_read://pkg:plain}}` in `{field}`:"),
+            "Use `${read://…}`".to_owned(),
+        ]
+    };
+    let rows = [
+        ("//pkg:dep", HOME.map(str::to_owned).to_vec()),
+        ("//pkg:tool", HOME.map(str::to_owned).to_vec()),
+        ("//pkg:group", HOME.map(str::to_owned).to_vec()),
+        ("//pkg:read_run", read("run").to_vec()),
+        ("//pkg:read_env", read("env.V").to_vec()),
+        ("//pkg:gen", vec!["it has a codegen output".to_owned()]),
+        ("//pkg:hashed", vec![]),
+    ];
+    for hashin in [true, false] {
+        let root = hcore::fsutil::tempdir()?;
+        let cache = if hashin {
+            r#"{"remote": "hashin"}"#
+        } else {
+            r#"{"remote": False}"#
+        };
+        write_pkg(root.path(), &UNHASHED.replace("@CACHE@", cache));
+        let knobs = knobs(root.path());
+        let engine = engine(root.path(), &knobs, None)?;
+        for (addr, wants) in &rows {
+            let rs = engine.new_state();
+            let def = Arc::clone(&engine)
+                .get_def(rs.clone(), &parse_addr(addr)?)
+                .await;
+            drain(rs).await;
+            if !hashin || wants.is_empty() {
+                def.map_err(|e| e.context(format!("{addr}, hashin: {hashin}")))?;
+                continue;
+            }
+            let err = match def {
+                Ok(_) => anyhow::bail!("{addr} was accepted"),
+                Err(e) => format!("{e:#}"),
+            };
+            for want in wants {
+                assert!(err.contains(want), "{addr}: want\n  {want}\ngot\n  {err}");
+            }
+            assert!(err.contains(addr), "{err}");
+            // The same through a build, which must run nothing.
+            let res = files(&engine, addr, ResultOptions::default()).await?;
+            assert_eq!(res, Err(vec![(*addr).to_owned()]));
+        }
+        for name in [
+            "lib", "plain", "dep", "tool", "group", "read_run", "read_env", "gen",
+        ] {
+            assert_eq!(knobs.runs(name), 0, "{name} ran");
+        }
+    }
+    Ok(())
+}
+
 /// H3: a cached dep staged for its support files alone selects no output, so
 /// its result hands out none and realizes nothing. Its stager does. Taken as
 /// a `runtime_deps`, it is in no hashed closure the consumer realizes itself.

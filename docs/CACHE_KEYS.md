@@ -115,6 +115,9 @@ output would not be kept:
 - on a target with a codegen output;
 - on an `exec` or `bash` target with `runtime_deps`, `runtime_env` or
   `runtime_pass_env`: its run can read them, and no key holds them;
+- on any target that reads something else no key holds: a
+  `${runtime_read://…}`, or an unhashed value from a dep's `transitive`, such
+  as its `runtime_pass_env`. Use `${read://…}`, or `pass_env` on the dep;
 - on a `nix` target that is [not pinned to a commit](plugins/nix.md#pinning).
 
 A target also cannot use one as its `runner`, directly or through a group: the

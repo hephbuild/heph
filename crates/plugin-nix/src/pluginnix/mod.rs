@@ -475,7 +475,8 @@ impl ManagedDriver for Driver {
             r#ref: TargetAddr::parse(NIX_TOOL_ADDR, &PkgBuf::from(""))
                 .with_context(|| format!("parse {NIX_TOOL_ADDR}"))?,
             mode: InputMode::Tool,
-            origin: InputOrigin::Unspecified,
+            // What lets a locked target leave it unhashed in "hashin" mode.
+            origin: InputOrigin::Driver,
             origin_id: "nix".to_string(),
             annotations: std::collections::BTreeMap::from([(
                 "unpack_root".to_string(),

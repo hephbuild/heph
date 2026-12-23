@@ -100,6 +100,10 @@ enum InputOrigin {
   // A `${runtime_read://…}` reference (since 0.23.0): read at run, never
   // hashed. An older peer reads it as UNSPECIFIED.
   INPUT_ORIGIN_RUNTIME_READ = 10;
+  // An input the driver adds itself, which no option names (since 0.26.4).
+  // Left unhashed, it is the driver's statement that the output does not
+  // depend on it. An older peer reads it as UNSPECIFIED.
+  INPUT_ORIGIN_DRIVER = 11;
 }
 
 // A value this build does not know is a decode error, never read as any of

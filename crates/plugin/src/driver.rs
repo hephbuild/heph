@@ -1366,13 +1366,21 @@ pub mod targetdef {
         /// A `${runtime_read://…}` reference in the target's config: read at
         /// run like `${read://…}`, but never hashed.
         RuntimeRead,
+        /// The driver's own: it adds this input itself, and nothing in the
+        /// target's config names it (the nix driver's `nix`).
+        ///
+        /// The host reads this one too. An unhashed input of a target with
+        /// `cache.remote = "hashin"` is refused unless it has this origin, by
+        /// which the driver states that the output does not depend on it.
+        /// Still never part of a hash.
+        Driver,
     }
 
     impl InputOrigin {
         /// How the declaration reads to its author; `None` when not said.
         pub fn label(self) -> Option<&'static str> {
             Some(match self {
-                Self::Unspecified => return None,
+                Self::Unspecified | Self::Driver => return None,
                 Self::Deps => "deps",
                 Self::RuntimeDeps => "runtime_deps",
                 Self::HashDeps => "hash_deps",
@@ -1394,7 +1402,9 @@ pub mod targetdef {
         /// points at the call.
         pub fn field(self) -> Option<&'static str> {
             match self {
-                Self::Unspecified | Self::Read | Self::RuntimeRead | Self::Src => None,
+                Self::Unspecified | Self::Read | Self::RuntimeRead | Self::Src | Self::Driver => {
+                    None
+                }
                 Self::Deps => Some("deps"),
                 Self::RuntimeDeps => Some("runtime_deps"),
                 Self::HashDeps => Some("hash_deps"),

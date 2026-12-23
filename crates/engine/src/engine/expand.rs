@@ -1377,9 +1377,22 @@ impl TransitiveDecl {
 #[derive(Debug, Default)]
 pub(crate) struct MergedTransitives {
     by_origin_id: FxHashMap<String, TransitiveDecl>,
+    /// The target whose `transitive` declares each variable that is merged
+    /// unhashed, by name.
+    unhashed_env: FxHashMap<String, Addr>,
 }
 
 impl MergedTransitives {
+    /// The target whose `transitive` declares the merged tool or dep `id`.
+    pub(crate) fn declarer(&self, id: &str) -> Option<&Addr> {
+        self.by_origin_id.get(id)?.declarer()
+    }
+
+    /// The target whose `transitive` declares the unhashed variable `name`.
+    pub(crate) fn env_declarer(&self, name: &str) -> Option<&Addr> {
+        self.unhashed_env.get(name)
+    }
+
     /// The record of `input`, when the def merged it from a `transitive`.
     pub(crate) fn get(&self, input: &Input) -> Option<&TransitiveDecl> {
         // No hash of the id for a def that merged nothing.
@@ -1406,6 +1419,15 @@ impl MergedTransitives {
         from: &Addr,
         inner: Option<&MergedTransitives>,
     ) {
+        // As the merge below: of two deps' variables, the later one stands.
+        for (name, env) in &inbound.env {
+            if env.hash {
+                self.unhashed_env.remove(name);
+            } else {
+                let declarer = inner.and_then(|r| r.env_declarer(name)).unwrap_or(from);
+                self.unhashed_env.insert(name.clone(), declarer.clone());
+            }
+        }
         let direct: Arc<[Addr]> = Arc::from([from.clone()]);
         // One chain per member chain of the group's, shared by its entries.
         let mut through: FxHashMap<*const Addr, Arc<[Addr]>> = FxHashMap::default();
