@@ -133,9 +133,9 @@ has it cached stays on the commit it found then, until you run the target with
 
 ## Upgrading from a heph without `cache` on `nix`
 
-Every `nix` target runs once more. The dependents of a pinned one rebuild
-once, since what they are keyed on changed. The dependents of an unpinned one
-rebuild only if its output changed.
+A pinned `nix` target runs once more and its dependents rebuild once, since
+what they are keyed on changed. An unpinned one keeps its key, so neither it
+nor its dependents run again.
 
 ## Garbage collection
 

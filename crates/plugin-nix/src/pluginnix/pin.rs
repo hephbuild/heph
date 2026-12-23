@@ -18,13 +18,73 @@ const FETCHERS: &[&str] = &[
     "fetchMercurial",
 ];
 
-/// Why the output is not decided by the config alone, for a message; `None`
-/// when every reference in it is locked.
-pub(super) fn unlocked_reason(nixpkgs: &str, packages: &[String], system: &str) -> Option<String> {
+/// What keeps the config alone from deciding the output. `Display` says why,
+/// and [`fix`](Self::fix) what to write instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Unlocked<'a> {
+    /// The `nixpkgs` reference.
+    Nixpkgs(&'a str),
+    System(&'a str),
+    /// A `packages` entry that has one of [`FETCHERS`] in it.
+    Packages {
+        entry: &'a str,
+        fetcher: &'static str,
+    },
+}
+
+impl std::fmt::Display for Unlocked<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Nixpkgs(r) if lacks_commit(r) => {
+                write!(f, "`nixpkgs = {r:?}` does not name one full commit")
+            }
+            Self::Nixpkgs(r) => write!(
+                f,
+                "`nixpkgs = {r:?}` is not in a form heph accepts as pinned"
+            ),
+            Self::System(s) => write!(f, "`system = {s:?}` is not a plain system name"),
+            Self::Packages { entry, fetcher } => write!(
+                f,
+                "`{fetcher}` in the `packages` entry {entry:?} can read a source that `nixpkgs` \
+                 does not pin"
+            ),
+        }
+    }
+}
+
+impl Unlocked<'_> {
+    /// What the author has to do, to follow "to avoid it, ". It never names a
+    /// repository other than the author's own.
+    pub(super) fn fix(&self) -> String {
+        match self {
+            Self::Nixpkgs(r) => match pinned_form(r) {
+                Some(form) => {
+                    format!("pin it: nixpkgs = \"{form}\" (`nix flake metadata` prints the commit)")
+                }
+                None => format!(
+                    "name the repository and a commit in one of these forms: \
+                     `github:<owner>/<repo>/{COMMIT_PLACEHOLDER}`, \
+                     `git+https://<host>/<path>?rev={COMMIT_PLACEHOLDER}`, \
+                     `git+ssh://<host>/<path>?rev={COMMIT_PLACEHOLDER}`"
+                ),
+            },
+            Self::System(_) => {
+                "set `system` to a nix system name, such as \"x86_64-linux\"".to_owned()
+            }
+            Self::Packages { .. } => "take packages from `pkgs` only".to_owned(),
+        }
+    }
+}
+
+/// The first thing found that keeps the config alone from deciding the output;
+/// `None` when every reference in it is locked.
+pub(super) fn unlocked<'a>(
+    nixpkgs: &'a str,
+    packages: &'a [String],
+    system: &'a str,
+) -> Option<Unlocked<'a>> {
     if !is_commit_locked(nixpkgs) {
-        return Some(format!(
-            "`nixpkgs = {nixpkgs:?}` does not name one full commit"
-        ));
+        return Some(Unlocked::Nixpkgs(nixpkgs));
     }
     // Spliced into the expression inside quotes, which another character
     // could close.
@@ -33,40 +93,77 @@ pub(super) fn unlocked_reason(nixpkgs: &str, packages: &[String], system: &str) 
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
     {
-        return Some(format!("`system = {system:?}` is not a plain system name"));
+        return Some(Unlocked::System(system));
     }
-    packages.iter().find_map(|p| {
-        let word = FETCHERS.iter().find(|w| p.contains(**w))?;
-        Some(format!(
-            "`{word}` in the `packages` entry {p:?} can read a source that `nixpkgs` does not pin"
-        ))
+    packages.iter().find_map(|entry| {
+        let fetcher = FETCHERS.iter().find(|w| entry.contains(**w))?;
+        Some(Unlocked::Packages { entry, fetcher })
     })
+}
+
+/// The part of a flake reference before its `?`, of a kind that can be locked.
+struct Repo<'a> {
+    /// It without its `rev`.
+    base: &'a str,
+    /// What follows a `github:` repository, as written.
+    rev: Option<&'a str>,
+    /// `git+https:` or `git+ssh:`, rather than `github:`.
+    git: bool,
+}
+
+impl<'a> Repo<'a> {
+    fn parse(base: &'a str) -> Option<Self> {
+        if let Some(rest) = base.strip_prefix("github:") {
+            let mut parts = rest.splitn(3, '/');
+            let named = is_name(parts.next()?) && is_name(parts.next()?);
+            let rev = parts.next();
+            let base = match rev {
+                Some(rev) => base.strip_suffix(rev)?.strip_suffix('/')?,
+                None => base,
+            };
+            return named.then_some(Self {
+                base,
+                rev,
+                git: false,
+            });
+        }
+        let rest = base
+            .strip_prefix("git+https://")
+            .or_else(|| base.strip_prefix("git+ssh://"))?;
+        let mut segments = rest.split('/');
+        let shaped = segments.clone().count() >= 2 && segments.all(is_url_segment);
+        shaped.then_some(Self {
+            base,
+            rev: None,
+            git: true,
+        })
+    }
+}
+
+/// Splits a flake reference at its `?`.
+fn split_query(r: &str) -> (&str, Option<&str>) {
+    match r.split_once('?') {
+        Some((base, query)) => (base, Some(query)),
+        None => (r, None),
+    }
+}
+
+/// Whether `value` may stand for the parameter `key` of a locked reference.
+/// Not `rev`, which each caller treats on its own.
+fn is_locked_param(key: &str, value: &str, git: bool) -> bool {
+    match key {
+        "narHash" => is_nar_hash(value),
+        "dir" => is_plain_value(value),
+        "ref" | "shallow" | "submodules" => git && is_plain_value(value),
+        _ => false,
+    }
 }
 
 /// Whether the flake reference `r` names exactly one full commit of one
 /// repository, whatever machine reads it.
 pub(super) fn is_commit_locked(r: &str) -> bool {
-    let (base, query) = match r.split_once('?') {
-        Some((base, query)) => (base, Some(query)),
-        None => (r, None),
-    };
-    let (path_rev, git) = if let Some(rest) = base.strip_prefix("github:") {
-        match rest.split('/').collect::<Vec<_>>().as_slice() {
-            [owner, repo] if is_name(owner) && is_name(repo) => (None, false),
-            [owner, repo, rev] if is_name(owner) && is_name(repo) => (Some(*rev), false),
-            _ => return false,
-        }
-    } else if let Some(rest) = base
-        .strip_prefix("git+https://")
-        .or_else(|| base.strip_prefix("git+ssh://"))
-    {
-        let mut segments = rest.split('/');
-        let shaped = segments.clone().count() >= 2 && segments.all(is_url_segment);
-        if !shaped {
-            return false;
-        }
-        (None, true)
-    } else {
+    let (base, query) = split_query(r);
+    let Some(repo) = Repo::parse(base) else {
         return false;
     };
 
@@ -85,16 +182,13 @@ pub(super) fn is_commit_locked(r: &str) -> bool {
                 query_rev = Some(value);
                 true
             }
-            "narHash" => is_nar_hash(value),
-            "dir" => is_plain_value(value),
-            "ref" | "shallow" | "submodules" => git && is_plain_value(value),
-            _ => false,
+            key => is_locked_param(key, value, repo.git),
         };
         if !ok {
             return false;
         }
     }
-    match (path_rev, query_rev) {
+    match (repo.rev, query_rev) {
         (Some(rev), None) | (None, Some(rev)) => is_full_commit(rev),
         _ => false,
     }
@@ -121,19 +215,53 @@ pub(super) fn pinned_ref(locked: &str) -> Option<String> {
     })
 }
 
-/// The shape a pinned `nixpkgs` has, for a message written before nix resolved
-/// anything: the author's own repository when `r` names a GitHub one.
-pub(super) fn pinned_form(r: &str) -> String {
-    let base = r.split_once('?').map_or(r, |(base, _)| base);
-    let repo = base.strip_prefix("github:").and_then(|rest| {
-        let mut segments = rest.split('/');
-        match (segments.next(), segments.next()) {
-            (Some(owner), Some(repo)) if is_name(owner) && is_name(repo) => Some((owner, repo)),
-            _ => None,
+/// Whether `r` is of a kind that can be locked and gives no full commit, so
+/// that the commit is what it lacks.
+fn lacks_commit(r: &str) -> bool {
+    let (base, query) = split_query(r);
+    let Some(repo) = Repo::parse(base) else {
+        return false;
+    };
+    let query_revs = query
+        .into_iter()
+        .flat_map(|q| q.split('&'))
+        .filter_map(|p| p.strip_prefix("rev="));
+    !repo.rev.into_iter().chain(query_revs).any(is_full_commit)
+}
+
+/// `r` with a commit to fill in, for a message written before nix resolved
+/// anything. It keeps the repository and what else a locked reference may
+/// have. `None` when `r` is not of a kind that can be locked.
+fn pinned_form(r: &str) -> Option<String> {
+    let (base, query) = split_query(r);
+    let repo = Repo::parse(base)?;
+    let mut kept: Vec<(&str, &str)> = Vec::new();
+    for (key, value) in query
+        .into_iter()
+        .flat_map(|q| q.split('&'))
+        .filter_map(|p| p.split_once('='))
+    {
+        // The hash is of the source it named, not of the commit to come.
+        if key != "narHash"
+            && is_locked_param(key, value, repo.git)
+            && kept.iter().all(|(k, _)| *k != key)
+        {
+            kept.push((key, value));
         }
-    });
-    let (owner, repo) = repo.unwrap_or(("NixOS", "nixpkgs"));
-    format!("github:{owner}/{repo}/{COMMIT_PLACEHOLDER}")
+    }
+    let mut out = if repo.git {
+        kept.push(("rev", COMMIT_PLACEHOLDER));
+        repo.base.to_owned()
+    } else {
+        format!("{}/{COMMIT_PLACEHOLDER}", repo.base)
+    };
+    for (i, (key, value)) in kept.iter().enumerate() {
+        out.push(if i == 0 { '?' } else { '&' });
+        out.push_str(key);
+        out.push('=');
+        out.push_str(value);
+    }
+    Some(out)
 }
 
 fn is_full_commit(s: &str) -> bool {
@@ -287,11 +415,8 @@ mod tests {
     fn everything_must_be_locked() {
         let nixpkgs = format!("github:NixOS/nixpkgs/{REV}");
         let reason = |package: &str, system: &str| {
-            unlocked_reason(
-                &nixpkgs,
-                &["pkgs.jq".to_owned(), package.to_owned()],
-                system,
-            )
+            let packages = ["pkgs.jq".to_owned(), package.to_owned()];
+            unlocked(&nixpkgs, &packages, system).map(|r| r.to_string())
         };
         for package in [
             "pkgs.ripgrep",
@@ -313,8 +438,100 @@ mod tests {
             let r = reason("pkgs.ripgrep", system).expect(system);
             assert!(r.contains("`system"), "{r}");
         }
-        let r = unlocked_reason("github:o/r/main", &[], "x86_64-linux").expect("a branch");
-        assert!(r.contains("github:o/r/main"), "{r}");
+    }
+
+    /// The message fits the reason, and what it says to write is locked and
+    /// names the author's own repository, or none.
+    #[test]
+    fn the_fix_fits_the_reason() {
+        const NO_COMMIT: &str = "does not name one full commit";
+        const FORM: &str = "is not in a form heph accepts as pinned";
+        let sha = |s: &str| s.replace("REV", REV);
+        for (nixpkgs, why, pinned) in [
+            (
+                "github:o/r/main",
+                NO_COMMIT,
+                Some("github:o/r/<40-digit commit>"),
+            ),
+            (
+                "github:o/r",
+                NO_COMMIT,
+                Some("github:o/r/<40-digit commit>"),
+            ),
+            (
+                "github:o/r/0123456",
+                NO_COMMIT,
+                Some("github:o/r/<40-digit commit>"),
+            ),
+            (
+                "github:o/r?ref=REV&dir=x",
+                NO_COMMIT,
+                Some("github:o/r/<40-digit commit>?dir=x"),
+            ),
+            (
+                "github:o/r/feature/x",
+                NO_COMMIT,
+                Some("github:o/r/<40-digit commit>"),
+            ),
+            // It has a commit: something else is wrong with it.
+            (
+                "github:o/r/REV?host=h&narHash=sha256-a%3D",
+                FORM,
+                Some("github:o/r/<40-digit commit>"),
+            ),
+            (
+                "git+https://h/r.git?ref=main&dir=x&ref=b&lastModified=1",
+                NO_COMMIT,
+                Some("git+https://h/r.git?ref=main&dir=x&rev=<40-digit commit>"),
+            ),
+            (
+                "git+ssh://git@h/r?rev=abc",
+                NO_COMMIT,
+                Some("git+ssh://git@h/r?rev=<40-digit commit>"),
+            ),
+            // Kinds that are not accepted, whatever they name.
+            ("gitlab:o/r/REV", FORM, None),
+            ("https://h/x.tar.gz", FORM, None),
+            ("nixpkgs", FORM, None),
+            ("nixpkgs/REV", FORM, None),
+            ("path:/x", FORM, None),
+            ("github:o", FORM, None),
+            ("git+http://h/r?rev=REV", FORM, None),
+            ("", FORM, None),
+        ] {
+            let nixpkgs = sha(nixpkgs);
+            let r = unlocked(&nixpkgs, &[], "x86_64-linux").expect(&nixpkgs);
+            assert_eq!(r.to_string(), format!("`nixpkgs = {nixpkgs:?}` {why}"));
+            let fix = r.fix();
+            assert!(!fix.contains("NixOS"), "{nixpkgs}: {fix}");
+            match pinned {
+                Some(form) => {
+                    assert!(
+                        fix.contains(&format!("nixpkgs = \"{form}\"")),
+                        "{nixpkgs}: {fix}"
+                    );
+                    let filled = form.replace(COMMIT_PLACEHOLDER, REV);
+                    assert!(is_commit_locked(&filled), "{filled}");
+                }
+                None => {
+                    for form in ["`github:<owner>/", "`git+https://<host>/", "`git+ssh://"] {
+                        assert!(fix.contains(form), "{nixpkgs}: {fix}");
+                    }
+                }
+            }
+        }
+
+        // With `nixpkgs` pinned, nothing says to pin it.
+        let nixpkgs = sha("github:o/r/REV");
+        let foreign = ["(builtins.getFlake \"github:o/r/main\").x".to_owned()];
+        for (packages, system, want) in [
+            (&foreign[..], "x86_64-linux", "take packages from `pkgs`"),
+            (&[], "x y", "set `system` to a nix system name"),
+        ] {
+            let fix = unlocked(&nixpkgs, packages, system).expect(want).fix();
+            assert!(fix.contains(want), "{fix}");
+            assert!(!fix.contains("commit"), "{fix}");
+        }
     }
 
     #[test]
@@ -335,14 +552,6 @@ mod tests {
             ("path:/x?lastModified=1&narHash=sha256-a%3D", None),
         ] {
             assert_eq!(pinned_ref(&at(locked)), want.map(at), "{locked}");
-        }
-        for (r, want) in [
-            ("github:o/r/main", "github:o/r/<40-digit commit>"),
-            ("github:o/r?ref=main", "github:o/r/<40-digit commit>"),
-            ("nixpkgs", "github:NixOS/nixpkgs/<40-digit commit>"),
-            ("github:o", "github:NixOS/nixpkgs/<40-digit commit>"),
-        ] {
-            assert_eq!(pinned_form(r), want, "{r}");
         }
     }
 }

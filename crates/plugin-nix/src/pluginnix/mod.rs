@@ -39,9 +39,16 @@ pub const DRIVER_NAME: &str = "nix";
 /// `heph run --force` hint when it does not. A v2 entry declares nothing and
 /// would never be checked, so it is rebuilt once.
 ///
-/// v4: a target whose refs are locked is evaluated with [`PURE_EVAL_FLAGS`].
-/// `format_version_pins_the_bytes` fails on a change that needs a bump.
-const DRIVER_FORMAT_VERSION: u32 = 4;
+/// v4 ([`LOCKED_FORMAT_VERSION`]): a target whose refs are locked is evaluated
+/// with [`PURE_EVAL_FLAGS`]. An unlocked one runs as it did, so it stays on v3
+/// and keeps its key.
+///
+/// A change to what both write moves both constants, each to a number neither
+/// has had. `format_version_pins_the_bytes` fails on a change that needs it.
+const DRIVER_FORMAT_VERSION: u32 = 3;
+
+/// [`DRIVER_FORMAT_VERSION`] of a target whose refs are locked.
+const LOCKED_FORMAT_VERSION: u32 = 4;
 
 /// Passed to every nix command of a target whose refs are locked: a `nix.conf`
 /// could otherwise turn pure evaluation off, or give the evaluation builtins
@@ -82,14 +89,14 @@ struct NixDef {
 impl NixDef {
     /// Why the output is not decided by this config alone; `None` when every
     /// ref in it is locked to a commit.
-    fn unlocked_reason(&self) -> Option<String> {
-        pin::unlocked_reason(&self.nixpkgs, &self.packages, &self.system)
+    fn unlocked(&self) -> Option<pin::Unlocked<'_>> {
+        pin::unlocked(&self.nixpkgs, &self.packages, &self.system)
     }
 
     /// What every nix command that evaluates gets, after its subcommand.
     fn eval_flags(&self) -> Vec<&'static str> {
         let mut flags = Vec::new();
-        if self.unlocked_reason().is_none() {
+        if self.unlocked().is_none() {
             flags.extend_from_slice(PURE_EVAL_FLAGS);
         }
         if !self.allow_import_from_derivation {
@@ -109,7 +116,11 @@ impl NixDef {
 /// ([`NixCache`]).
 impl Hash for NixDef {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        DRIVER_FORMAT_VERSION.hash(state);
+        let version = match self.unlocked() {
+            Some(_) => DRIVER_FORMAT_VERSION,
+            None => LOCKED_FORMAT_VERSION,
+        };
+        version.hash(state);
         self.nixpkgs.hash(state);
         self.packages.hash(state);
         self.programs.hash(state);
@@ -140,8 +151,7 @@ struct NixCache {
 /// when they are not).
 fn cache_config(
     cache: Option<NixCache>,
-    nixpkgs: &str,
-    unlocked: Option<&str>,
+    unlocked: Option<&pin::Unlocked<'_>>,
 ) -> anyhow::Result<CacheConfig> {
     let (remote, history) = cache.map_or((None, 1), |c| (c.remote, c.history));
     let dependents_key = match (remote, unlocked) {
@@ -150,11 +160,10 @@ fn cache_config(
              machine's nix store. Use \"hashin\" or False, or drop `remote`"
         ),
         (Some(RemoteCache::Hashin), Some(reason)) => anyhow::bail!(
-            "`cache.remote = \"hashin\"` needs every ref locked to a commit, and {reason}, so the \
-             output could change with nothing telling the dependents. Pin it, as in \
-             `nixpkgs = \"{}\"` (`nix flake metadata` prints the commit), and take packages from \
-             `pkgs` only; or drop `remote`",
-            pin::pinned_form(nixpkgs)
+            "`cache.remote = \"hashin\"` needs an output that this target's options alone decide, \
+             and {reason}, so it could change with nothing telling the dependents. To keep it, \
+             {}; or drop `remote`",
+            reason.fix()
         ),
         (Some(RemoteCache::Off), _) | (None, Some(_)) => DependentsKey::Hashout,
         (Some(RemoteCache::Hashin) | None, None) => DependentsKey::Hashin,
@@ -168,17 +177,14 @@ fn cache_config(
 
 /// The line an unlocked target writes to its own log, once nix resolved its
 /// `nixpkgs` to `locked`: it answers "why does nix still run here".
-fn unlocked_note(reason: &str, nixpkgs: &str, locked: &str) -> String {
-    let fix = if pin::is_commit_locked(nixpkgs) {
-        "take packages from `pkgs` only to avoid it".to_owned()
-    } else {
-        match pin::pinned_ref(locked) {
-            Some(pinned) => format!("to pin what this run used: nixpkgs = \"{pinned}\""),
-            None => format!(
-                "pin a commit to avoid it: nixpkgs = \"{}\"",
-                pin::pinned_form(nixpkgs)
-            ),
-        }
+fn unlocked_note(reason: &pin::Unlocked<'_>, locked: &str) -> String {
+    let pinned = match reason {
+        pin::Unlocked::Nixpkgs(_) => pin::pinned_ref(locked),
+        pin::Unlocked::System(_) | pin::Unlocked::Packages { .. } => None,
+    };
+    let fix = match pinned {
+        Some(pinned) => format!("to pin what this run used: nixpkgs = \"{pinned}\""),
+        None => format!("to avoid it, {}", reason.fix()),
     };
     format!("nix runs on every machine that uses this target, because {reason}; {fix}\n")
 }
@@ -467,8 +473,9 @@ impl ManagedDriver for Driver {
             system,
             allow_import_from_derivation: spec.allow_import_from_derivation,
         };
-        let unlocked = def.unlocked_reason();
-        let cache = cache_config(spec.cache, &def.nixpkgs, unlocked.as_deref())?;
+        let unlocked = def.unlocked();
+        let cache = cache_config(spec.cache, unlocked.as_ref())?;
+        let locked = unlocked.is_none();
 
         let nix_tool = Input {
             dep_name: String::new(),
@@ -485,7 +492,7 @@ impl ManagedDriver for Driver {
             // Its output is the path of this machine's nix. A locked target's
             // output does not depend on it, and its key is to be the same on
             // every machine.
-            hashed: unlocked.is_some(),
+            hashed: !locked,
             runtime: true,
         };
 
@@ -606,8 +613,8 @@ impl ManagedDriver for Driver {
             lock_flake_url(&nix_bin, &def.nixpkgs, &eval_flags, log.as_mut(), ctoken)
                 .await
                 .with_context(|| format!("lock flake url {}", def.nixpkgs))?;
-        if let (Some(reason), Some(log)) = (def.unlocked_reason(), log.as_mut()) {
-            let note = unlocked_note(&reason, &def.nixpkgs, &locked_flake_url);
+        if let (Some(reason), Some(log)) = (def.unlocked(), log.as_mut()) {
+            let note = unlocked_note(&reason, &locked_flake_url);
             log.write(StreamId::Stderr, note.as_bytes()).await;
         }
 
@@ -1042,7 +1049,8 @@ mod fake {
     /// What the driver itself logs for [`REF`], a branch.
     pub(super) const NOTE: &str = "nix runs on every machine that uses this target, because \
         `nixpkgs = \"github:o/r/main\"` does not name one full commit; \
-        pin a commit to avoid it: nixpkgs = \"github:o/r/<40-digit commit>\"\n";
+        to avoid it, pin it: nixpkgs = \"github:o/r/<40-digit commit>\" \
+        (`nix flake metadata` prints the commit)\n";
 
     pub(super) struct Fake {
         pub(super) dir: tempfile::TempDir,
@@ -1505,6 +1513,14 @@ mod locked_tests {
                 vec![unlocked(), remote(hashin())],
                 "nixpkgs = \"github:o/r/<40-digit commit>\"",
             ),
+            // The refusal gives the remedy of its own reason.
+            (
+                vec![
+                    ("packages", list(&["(fetchTarball \"https://h/x\")"])),
+                    remote(hashin()),
+                ],
+                "To keep it, take packages from `pkgs` only; or drop `remote`",
+            ),
             (
                 vec![remote(Value::String("hashout".to_owned()))],
                 "not supported yet",
@@ -1558,10 +1574,35 @@ mod locked_tests {
         Ok(())
     }
 
-    /// D4: bytes of a wrapper and arguments of a build, beside the version
-    /// that invalidates them. If this fails, bump `DRIVER_FORMAT_VERSION` and
-    /// update it here: machines on two heph versions share dependents'
-    /// results, and the version is all that keeps their keys apart.
+    /// An unlocked target keeps the key it had before a locked one could be
+    /// told apart, so neither it nor its dependents run again on upgrade.
+    ///
+    /// The hashes are not this code's: they were printed by `parse` of the
+    /// driver as it was on master before `cache` came to it (its `mod.rs`,
+    /// built as a second module of this crate) for the same configs.
+    #[tokio::test]
+    async fn an_unlocked_target_keeps_its_def_hash() -> anyhow::Result<()> {
+        let foreign = list(&["(builtins.getFlake \"github:o/r/main\").x"]);
+        let system = Value::String("x\".y".to_owned());
+        for (with, want) in [
+            (unlocked(), "878c90547ef9ff62"),
+            (("packages", foreign), "996f333574437544"),
+            (("system", system), "1c9f7be629f03619"),
+        ] {
+            let def = parse(std::slice::from_ref(&with)).await?;
+            assert_eq!(String::from_utf8(def.hash)?, want, "{with:?}");
+        }
+        // Master's hash of the locked config: its key has to move, since nix
+        // now evaluates it with other flags.
+        assert_ne!(parse(&[]).await?.hash, b"61032951f537321a");
+        Ok(())
+    }
+
+    /// D4: bytes of a wrapper and arguments of a build, beside the versions
+    /// that invalidate them. If this fails, bump `DRIVER_FORMAT_VERSION` and
+    /// `LOCKED_FORMAT_VERSION` (only the latter for the flags) and update it
+    /// here: machines on two heph versions share dependents' results, and the
+    /// version is all that keeps their keys apart.
     #[tokio::test]
     async fn format_version_pins_the_bytes() -> anyhow::Result<()> {
         let wrapper = wrapper_script("/nix/store/abc-env/bin/rg", "//pkg:t");
@@ -1569,7 +1610,10 @@ mod locked_tests {
         let flags = def.def::<NixDef>().eval_flags();
         let expr = build_nix_expr("URL", "SYSTEM", &["pkgs.ripgrep".to_owned()], "NAME");
         let build = build_args(&expr, Path::new("LINK"), &flags);
-        assert_eq!(DRIVER_FORMAT_VERSION, 4);
+        assert_eq!((DRIVER_FORMAT_VERSION, LOCKED_FORMAT_VERSION), (3, 4));
+        // What an unlocked target adds to the arguments below.
+        let moving = parse(&[unlocked()]).await?;
+        assert!(moving.def::<NixDef>().eval_flags().is_empty());
         assert_eq!(
             wrapper,
             "#!/bin/sh\n\
@@ -1653,15 +1697,21 @@ mod locked_tests {
                 vec![("nixpkgs", Value::String(tarball.to_owned()))],
                 format!("{tarball}?narHash=sha256-a%3D"),
                 Some(
-                    "pin a commit to avoid it: nixpkgs = \
-                     \"github:NixOS/nixpkgs/<40-digit commit>\"\n"
+                    "is not in a form heph accepts as pinned; to avoid it, name the repository \
+                     and a commit in one of these forms: \
+                     `github:<owner>/<repo>/<40-digit commit>`, \
+                     `git+https://<host>/<path>?rev=<40-digit commit>`, \
+                     `git+ssh://<host>/<path>?rev=<40-digit commit>`\n"
                         .to_owned(),
                 ),
             ),
             (
                 vec![("packages", foreign)],
                 format!("github:NixOS/nixpkgs/{REV}"),
-                Some("take packages from `pkgs` only to avoid it\n".to_owned()),
+                Some(
+                    "that `nixpkgs` does not pin; to avoid it, take packages from `pkgs` only\n"
+                        .to_owned(),
+                ),
             ),
         ] {
             let fake = Fake::new();
