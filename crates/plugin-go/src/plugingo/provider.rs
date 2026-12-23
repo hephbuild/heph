@@ -1634,8 +1634,10 @@ fn pick_xtest_p_lib_name(pkg: &GoPackage) -> Option<&'static str> {
 /// external tests see what an `export_test.go` exports. Without in-package
 /// tests the test variant is the plain package: [`pick_xtest_p_lib_name`].
 ///
-/// This is not `build_xtest_lib`'s view, which links against the plain lib
-/// (see there). Lint only type-checks, so nothing needs the two to agree, and
+/// `build_xtest_lib` makes the same choice except in the xtest cycle, where it
+/// keeps the plain lib so that the link agrees
+/// ([`ProviderInner::xtest_p_lib_name`]). Lint only type-checks, so it needs
+/// no such exception, and
 /// the other imports keep their plain libs and facts: where `go vet` would
 /// recompile an import that itself imports P against P's test variant, heph
 /// type-checks against the plain one. The test variant only adds
@@ -2908,8 +2910,9 @@ impl ProviderInner {
             // and the external test package (`_lint-analyze-xtest`, `p_test`). Each
             // type-checks against the archives its test build compiles with, so
             // the test units mirror `build_test_lib` and `build_xtest_lib`; except
-            // that the external test package sees P's test variant, as `go vet`
-            // does and `build_xtest_lib` does not (`lint_xtest_p_lib_name`).
+            // that in the xtest cycle the external test package still sees P's
+            // test variant, as under `go vet`, where `build_xtest_lib` keeps the
+            // plain lib (`lint_xtest_p_lib_name`).
             name @ (crate::plugingo::driver_lint::ANALYZE_TARGET
             | crate::plugingo::driver_lint::ANALYZE_TEST_TARGET
             | crate::plugingo::driver_lint::ANALYZE_XTEST_TARGET) => {
