@@ -445,29 +445,25 @@ impl Engine {
         rs: Arc<RequestState>,
         addr: &Addr,
     ) -> anyhow::Result<Arc<ExpandedInputs>> {
-        rs.memoized(
-            &rs.data.mem_expanded_inputs,
-            || AddrKey(addr.clone()),
-            || {
-                enclose!((self => engine, rs, addr) move || async move {
-                    // _no_track: result_addr (the upstream entry point) already set
-                    // parent=addr before getting here, so tracked get_def would
-                    // record addr→addr (spurious self-cycle).
-                    // `def.target_def.inputs` has already had the engine-baked
-                    // `//@heph/introspect:outputs` magic input expanded into
-                    // `@heph/fs` inputs during `get_def` (see
-                    // `expand_introspect_inputs` in result.rs::get_def_inner),
-                    // so the transparent-group walk below never sees it.
-                    let def = Arc::clone(&engine)
-                        .get_def_no_track(rs.clone(), &addr)
-                        .await?;
-                    let expanded = Arc::clone(&engine)
-                        .expand_inputs(rs, &def)
-                        .await?;
-                    Ok(Arc::new(expanded))
-                })
-            },
-        )
+        rs.memoized(&rs.data.mem_expanded_inputs, AddrKey(addr.clone()), || {
+            enclose!((self => engine, rs, addr) move || async move {
+                // _no_track: result_addr (the upstream entry point) already set
+                // parent=addr before getting here, so tracked get_def would
+                // record addr→addr (spurious self-cycle).
+                // `def.target_def.inputs` has already had the engine-baked
+                // `//@heph/introspect:outputs` magic input expanded into
+                // `@heph/fs` inputs during `get_def` (see
+                // `expand_introspect_inputs` in result.rs::get_def_inner),
+                // so the transparent-group walk below never sees it.
+                let def = Arc::clone(&engine)
+                    .get_def_no_track(rs.clone(), &addr)
+                    .await?;
+                let expanded = Arc::clone(&engine)
+                    .expand_inputs(rs, &def)
+                    .await?;
+                Ok(Arc::new(expanded))
+            })
+        })
         .await
         .map_err(unwrap_arc_err)
     }

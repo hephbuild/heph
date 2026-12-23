@@ -2720,7 +2720,7 @@ impl RequestState {
     pub(crate) async fn memoized<K, T, F, Fut>(
         &self,
         memo: &Memoizer<K, Result<T, ArcErr>>,
-        key: impl Fn() -> K,
+        key: K,
         compute: impl Fn() -> F,
     ) -> Result<T, ArcErr>
     where
@@ -2729,8 +2729,8 @@ impl RequestState {
         F: FnOnce() -> Fut + Send + 'static,
         Fut: Future<Output = anyhow::Result<T>> + Send + 'static,
     {
-        // The common case, answered without the box below.
-        if let Some(Ok(v)) = memo.peek(&key()) {
+        // The common case, answered without the box below or a copy of the key.
+        if let Some(Ok(v)) = memo.peek(&key) {
             return Ok(v);
         }
         loop {
@@ -2738,7 +2738,7 @@ impl RequestState {
             // Both futures are boxed for their size: this one is held by every
             // caller up the stack, and the computation's first poll runs on
             // its caller's.
-            let res = Box::pin(memo.once(key(), move || {
+            let res = Box::pin(memo.once(key.clone(), move || {
                 let fut = Box::pin(compute());
                 async move { fut.await.map_err(|e| mark_cycle(e, look)) }
             }))
@@ -2746,10 +2746,7 @@ impl RequestState {
             match &res {
                 Err(e) if self.is_others_cycle(e) => {
                     // Only this error: another caller may have recomputed.
-                    memo.evict_if(
-                        &key(),
-                        |v| matches!(v, Err(cached) if Arc::ptr_eq(cached, e)),
-                    );
+                    memo.evict_if(&key, |v| matches!(v, Err(cached) if Arc::ptr_eq(cached, e)));
                 }
                 _ => return res,
             }

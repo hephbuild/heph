@@ -42,15 +42,11 @@ impl Engine {
             rs.with_parent(addr.clone())
         };
         let res = rs
-            .memoized(
-                &rs.data.mem_meta,
-                || AddrKey(addr.clone()),
-                || {
-                    enclose!((self => engine, rs, addr) move || async move {
-                        engine.inner_meta(rs, &addr).await
-                    })
-                },
-            )
+            .memoized(&rs.data.mem_meta, AddrKey(addr.clone()), || {
+                enclose!((self => engine, rs, addr) move || async move {
+                    engine.inner_meta(rs, &addr).await
+                })
+            })
             .await
             .map_err(unwrap_arc_err)?;
         Ok(res)
