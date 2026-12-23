@@ -344,8 +344,8 @@ const PLATFORM_CTX_ARG: &str = "CTX_BY_PLATFORM";
 
 /// A platform as a single path/id segment: `linux/arm64` → `linux_arm64`.
 ///
-/// An origin id becomes a `input_<id>.list` filename, so it cannot carry the
-/// `/` a platform string has.
+/// It names the directory the platform's deps unpack in, one segment under the
+/// sandbox, so it cannot carry the `/` a platform string has.
 fn platform_segment(platform: &str) -> String {
     platform.replace('/', "_")
 }
@@ -448,13 +448,9 @@ struct DockerBuildDef {
     /// `context` as `(group, normalized addresses)`, sorted by group, addresses
     /// in declaration order.
     ///
-    /// The **addresses**, not just the group names, and this is load-bearing:
-    /// `hashin` folds a *sorted, unlabeled multiset* of dep hashouts
-    /// (`engine/meta.rs`), with no origin_id, no address, and no output-group
-    /// selector — `inputs_result_meta` folds every group a dep has regardless of
-    /// the `|group` on the ref. So `{"a": [":x"], "b": [":y"]}` and the swap
-    /// reached the key identically while producing different `SRC_A` / `SRC_B`
-    /// build args, and `[":bin|release"]` and `[":bin|debug"]` were one entry.
+    /// Hashed with the addresses, though `hashin` binds each dep's slot (its
+    /// group here), selected output group and content without them
+    /// (`docs/CACHE_KEYS.md`): renaming a producer rebuilds, no more.
     ///
     /// Normalized (`//pkg:name`, not the BUILD-file spelling) so `:x` and
     /// `//app:x` in package `app` stay one key.
@@ -491,9 +487,9 @@ struct DockerBuildDef {
 ///
 /// v5: `context`, `context_by_platform` and `bases` hash the target *addresses*
 /// they map each name to, not just the names. Correctness, not layout: `hashin`
-/// folds an unlabeled multiset of dep hashouts, so swapping two groups' targets
-/// left the key untouched while changing the `SRC_*` args and the `FROM`
-/// resolution.
+/// then folded an unlabeled multiset of dep hashouts, so swapping two groups'
+/// targets left the key untouched while changing the `SRC_*` args and the
+/// `FROM` resolution. It has bound each dep's slot since.
 const DOCKER_BUILD_FORMAT_VERSION: u32 = 5;
 
 impl Hash for DockerBuildDef {
@@ -1770,15 +1766,10 @@ exit 0
         h.finish()
     }
 
-    /// Which target fills which named slot must reach the key, and only the def
-    /// hash can carry it.
-    ///
-    /// `hashin` folds a *sorted, unlabeled multiset* of dep hashouts
-    /// (`engine/meta.rs`) — no origin_id, no address — and `inputs_result_meta`
-    /// folds every output group a dep has regardless of the `|group` selector on
-    /// the ref. So every swap below leaves `hashin` byte-identical while
-    /// changing what the build sees: the `SRC_*` args point at different files,
-    /// or a `FROM` resolves to a different image.
+    /// Which target fills which named slot changes what the build sees: the
+    /// `SRC_*` args point at different files, or a `FROM` resolves to a
+    /// different image. The def hash holds it, beside the slot each input's
+    /// key record binds (`docs/CACHE_KEYS.md`).
     #[test]
     fn swapping_targets_between_named_slots_changes_the_key() {
         let base = bare_def();

@@ -373,7 +373,7 @@ pub(crate) fn is_os_arch(platform: &oci_client::manifest::Platform, os: &str, ar
 }
 
 /// All paths a Dep input materialized into the sandbox, read from its `.list`
-/// file (one absolute path per line — see `driver_managed.rs::list_path_for`).
+/// file (one absolute path per line — see `driver_managed.rs::ListPaths`).
 ///
 /// The list covers the whole origin. A dep that produces several artifacts (a
 /// `glob()` or a `group`, one per file) reaches the driver as several inputs
@@ -388,10 +388,10 @@ fn dep_files(req: &ManagedRunRequest<'_, '_>, origin_id: &str) -> anyhow::Result
 }
 
 /// The paths a Dep input's `.list` file names: one absolute materialized path
-/// per line (see `driver_managed.rs::list_path_for`), blank lines skipped.
+/// per line (see `driver_managed.rs::ListPaths`), blank lines skipped.
 fn read_dep_list(m: &ManagedRunInput) -> anyhow::Result<Vec<PathBuf>> {
     let list_path = m.require_list_path()?;
-    // Never the list's path: its name carries the origin id (O1).
+    // Never the list's path: it is internal to the sandbox (O1).
     let content = std::fs::read_to_string(list_path)
         .with_context(|| format!("read the dep list of {}", m.input.source_addr.format()))?;
     Ok(content

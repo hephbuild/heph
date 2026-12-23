@@ -553,7 +553,7 @@ pub trait Provider: Send + Sync {
     /// Unlike [`Provider::list_packages`], this order is *not* canonicalized by
     /// the engine: `Engine::query` yields these addrs as it receives them, they
     /// become `pluginquery`'s `deps`, and they reach the sandbox as the line
-    /// order of the staged `input_<origin>.list` / `dep_<group>.list` files.
+    /// order of the staged `input_<n>.list` / `dep_<group>.list` files.
     /// Returning `HashSet` iteration order — the natural shape when the addrs
     /// come off a filesystem walk — therefore gives the same tree a different
     /// build definition, and a different list-file order, on every run. Sort, or

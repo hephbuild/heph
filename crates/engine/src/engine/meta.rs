@@ -379,8 +379,8 @@ struct RecordScratch<'a> {
 
 /// Append `input`'s key record to `buf` (K2, D4), in this order:
 ///
-/// 1. its [`Place`]: the form's byte, then the slot's option and name (then
-///    the position, when ordered) and what the run sees of the producer's
+/// 1. its [`Place`]: the form's byte, then the position (when ordered), the
+///    slot's option and name and what the run sees of the producer's
 ///    address, or the index, the `origin_id` and the producer's whole address
 ///    when no slot is stated;
 /// 2. its `runtime` flag, its mode, and its annotations but the tool hint,
