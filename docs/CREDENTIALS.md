@@ -1912,14 +1912,29 @@ upgrade, since its key moved.
 A **producer** whose dependency closure uses credentials (its own
 `credentials`, and those of every target it reaches through its inputs,
 transitively) folds each one's key after the chain's, as
-`producer-credential:<addr>:<key>` by address. Those credentials are acquired
-first to learn their keys, from the cell the producer's run and its deps'
-runs read, so the key names the identity those runs hold, its digest
-included. A producer whose closure used env-derived material is env-derived
+`producer-credential:<addr>:<key>:<digest>` by address. Those credentials are
+acquired first to learn their keys, once each however many targets use them,
+from the cell the producer's run and its deps' runs read, so the key names the
+identity those runs hold, its digest included. The last part digests who holds
+it and how:
+
+- every target of the closure that names the credential, with its position in
+  that target's `credentials` (the run sees the order: credential helpers go
+  on `PATH` in it). No definition hash holds a `credentials` list, so a
+  producer and its uncached dep trading `:admin` and `:reader`, or a producer
+  given a credential its dep already uses, mint again because of this part
+  alone;
+- the presentation it is handed over in, as declared: the chosen source's
+  `present`, or the credential's. There is no per-use `present`. A source's
+  own is in the credential's key already; the credential's is not, since it
+  changes no material, but it does change what the producer's run reads.
+
+A producer whose closure used env-derived material is env-derived
 itself: never written to disk, and keyed apart when those values change, so a
 kubeconfig minted from job 1's `oidc` token is not handed to job 2. A
 producer whose closure uses no credential keeps its key; every other stored
-producer entry is fetched once more after the upgrade.
+producer entry is fetched once more after the upgrade, and once more after the
+upgrade that added the digest.
 
 A producer's key folds, last, what its hashed inputs hold, as far as that is
 known without keying on the output of a target whose output need not be a
@@ -1948,8 +1963,19 @@ the names alone. Unlike a `hashin`, the address is always in: renaming a dep
 mints again for nothing, which is the safe way for a key that decides who a
 build acts as.
 
-What still keys nothing: what an uncached input's run reads that it does not
-declare (the network, a host file), and runtime-only deps. An uncached
+What still keys nothing, in the producer and in each uncached input under it:
+
+- what a run reads that it does not declare (the network, a host file);
+- runtime-only deps (`runtime_deps`): neither which they are nor what they
+  hold, though the credentials they use are keyed as above;
+- `runtime_env` (names and values) and `runtime_pass_env` (names, and the
+  host values they pass), which no definition hash holds;
+- the value of a `${runtime_read://…}`. The definition hash holds only its
+  text, and not even that inside `runtime_env`;
+- the value of a `${read://…}` in the `present` of a credential the closure
+  uses, whose text is keyed.
+
+So never pick a role or an account through one of these. An uncached
 input-less leaf whose output is not a function of its definition (`date >
 out`) keys the producer's credential apart in every process: no typed signal
 says a run is pure, so it is over-keyed, the safe way. When a producer's
