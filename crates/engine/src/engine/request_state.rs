@@ -939,10 +939,9 @@ pub struct RequestStateData {
     /// key.
     pub(crate) mem_remote_blob: Memoizer<(AddrKey, String, String), Result<bool, ArcErr>>,
     pub mem_meta: Memoizer<AddrKey, Result<ResultMeta, ArcErr>>,
-    /// Set once any target of this request was keyed over a dep whose
-    /// dependents are keyed on its `hashin`. While unset, no `mem_meta` value
-    /// has such a target in its closure (see `Engine::hashin_closure`).
-    pub(crate) hashin_dep_keyed: std::sync::atomic::AtomicBool,
+    /// What each target of this request adds to the `ResultMeta::realize` of
+    /// its dependents, recorded beside its `mem_meta` value.
+    pub(crate) realize_sets: crate::engine::realize::RealizeSets,
     /// The targets of some `ResultMeta::realize` this request has run, or
     /// found in the local cache (see the `realize` module).
     pub(crate) realized: Mutex<FxHashSet<Addr>>,
@@ -3250,7 +3249,7 @@ impl Engine {
             mem_remote_blob: Memoizer::with_tag_task("remote_blob", self.runtime.clone()),
             mem_result: Memoizer::with_tag_task("result", self.runtime.clone()),
             mem_meta: Memoizer::with_tag_task("meta", self.runtime.clone()),
-            hashin_dep_keyed: Default::default(),
+            realize_sets: Default::default(),
             realized: Default::default(),
             mem_credential_walk: Memoizer::with_tag_task("credential_walk", self.runtime.clone()),
             mem_spec: Memoizer::with_tag_task("spec", self.runtime.clone()),

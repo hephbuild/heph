@@ -10,10 +10,114 @@
 //!
 //! Never while holding the write lock of the target whose closure it is (I3).
 
-use crate::engine::request_state::RequestState;
+use crate::engine::driver::targetdef::DependentsKey;
+use crate::engine::expand::ExpandedInputs;
+use crate::engine::request_state::{AddrKey, RequestState};
 use crate::engine::{Engine, OutputMatcher, ResultOptions};
 use hmodel::htaddr::Addr;
-use std::sync::Arc;
+use parking_lot::Mutex;
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::sync::{Arc, OnceLock};
+
+/// What each target of a request adds to the
+/// [`ResultMeta::realize`](crate::engine::meta::ResultMeta) of whatever is
+/// keyed over it. Allocated by the first `"hashin"` target keyed: until then
+/// every question costs one atomic load.
+///
+/// No `"hashin"` target of a closure can be missed. `Engine::inner_meta` is
+/// the one place a key is made, and it records what the target adds before it
+/// returns, so before that target's `mem_meta` cell completes. It asks
+/// [`of_inputs`](Self::of_inputs) once it holds the key of every hashed input,
+/// and each of those keys was read from the input's own `mem_meta` cell on
+/// this same request data (`dep_key`, directly or through `result_addr`). So
+/// each input's record happened before the question, and by induction on the
+/// graph it holds everything below that input. A target with no record
+/// therefore adds nothing.
+#[derive(Default)]
+pub(crate) struct RealizeSets(OnceLock<Mutex<Sets>>);
+
+#[derive(Default)]
+struct Sets {
+    /// Never an empty set: such a target has no entry.
+    added: FxHashMap<AddrKey, Arc<[Addr]>>,
+    /// Every distinct set, so equal ones are one allocation.
+    distinct: FxHashSet<Arc<[Addr]>>,
+}
+
+impl RealizeSets {
+    /// Whether no target of this request is a `"hashin"` one, or was keyed
+    /// over one, among those keyed so far.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.get().is_none()
+    }
+
+    /// The set of a target with these expanded inputs, each hashed one keyed.
+    pub(crate) fn of_inputs(&self, inputs: &ExpandedInputs) -> Arc<[Addr]> {
+        let Some(sets) = self.0.get() else {
+            return Arc::default();
+        };
+        let mut below: Vec<Arc<[Addr]>> = Vec::new();
+        {
+            let sets = sets.lock();
+            let mut seen = FxHashSet::default();
+            for (_, def) in inputs.with_defs().filter(|(input, _)| input.hashed) {
+                let dep = &*def.target_def;
+                let set = sets.added.get(&AddrKey(dep.addr.clone()));
+                debug_assert!(
+                    set.is_some() || dep.dependents_key() == DependentsKey::Hashout,
+                    "{} was keyed without a record of it",
+                    dep.addr,
+                );
+                if let Some(set) = set
+                    && seen.insert(Arc::as_ptr(set))
+                {
+                    below.push(Arc::clone(set));
+                }
+            }
+        }
+        // A chain of targets over one set shares it rather than copying it.
+        match &*below {
+            [] => Arc::default(),
+            [one] => Arc::clone(one),
+            _ => Self::share(sets, below.iter().flat_map(|set| set.iter())),
+        }
+    }
+
+    /// `addr`, whose set is `realize`, adds that set to its dependents'.
+    pub(crate) fn record(&self, addr: &Addr, realize: &Arc<[Addr]>) {
+        if !realize.is_empty() {
+            self.add(addr, Arc::clone(realize));
+        }
+    }
+
+    /// `addr` is a `"hashin"` target whose set is `realize`: it adds itself
+    /// too.
+    pub(crate) fn record_hashin(&self, addr: &Addr, realize: &[Addr]) {
+        let sets = self.0.get_or_init(Default::default);
+        let set = Self::share(sets, std::iter::once(addr).chain(realize));
+        self.add(addr, set);
+    }
+
+    fn add(&self, addr: &Addr, set: Arc<[Addr]>) {
+        let sets = self.0.get_or_init(Default::default);
+        sets.lock().added.insert(AddrKey(addr.clone()), set);
+    }
+
+    /// The one allocation holding exactly the targets of `addrs`.
+    fn share<'a>(sets: &Mutex<Sets>, addrs: impl Iterator<Item = &'a Addr>) -> Arc<[Addr]> {
+        let distinct: FxHashSet<AddrKey> = addrs.map(|a| AddrKey(a.clone())).collect();
+        let mut set: Vec<Addr> = distinct.into_iter().map(|AddrKey(a)| a).collect();
+        // One order, whichever inputs the set came from.
+        set.sort_by_cached_key(Addr::format);
+        let set: Arc<[Addr]> = set.into();
+        let mut sets = sets.lock();
+        if let Some(shared) = sets.distinct.get(&set) {
+            return Arc::clone(shared);
+        }
+        sets.distinct.insert(Arc::clone(&set));
+        set
+    }
+}
 
 impl RequestState {
     /// Whether some target of `set` has yet to be realized by this request.
@@ -81,6 +185,98 @@ mod tests {
     use std::collections::HashMap;
     use std::time::Duration;
 
+    /// `//pkg:<name>`, whose key holds `hash_deps`.
+    fn target(
+        name: &str,
+        run: String,
+        cache: (&str, Value),
+        hash_deps: &[&str],
+    ) -> pluginstatictarget::Target {
+        let deps = hash_deps.iter().map(|d| Value::String((*d).to_string()));
+        pluginstatictarget::Target {
+            addr: format!("//pkg:{name}"),
+            driver: "bash".to_string(),
+            run: Some(run),
+            out: HashMap::from([(String::new(), vec!["o.txt".to_string()])]),
+            cache: Some(Value::Map(HashMap::from([(cache.0.to_string(), cache.1)]))),
+            raw_config: HashMap::from([("hash_deps".to_string(), Value::List(deps.collect()))]),
+            ..Default::default()
+        }
+    }
+
+    fn hashin() -> (&'static str, Value) {
+        ("remote", Value::String("hashin".to_string()))
+    }
+
+    fn engine(
+        home: &TempDir,
+        targets: Vec<pluginstatictarget::Target>,
+    ) -> anyhow::Result<Arc<Engine>> {
+        let mut engine = Engine::new(Config::for_tests(home.path()))?;
+        engine.register_managed_driver(|_| {
+            Box::new(hplugin_exec::pluginexec::Driver::new_bash().with_host_path())
+        })?;
+        let provider = pluginstatictarget::Provider::new(targets)?;
+        engine.register_provider(move |_| Box::new(provider))?;
+        Ok(Arc::new(engine))
+    }
+
+    /// What dependents read of a "hashin" target is made once per request:
+    /// its entries, and the sets they inherit, equal ones being one
+    /// allocation. A target over none of them records nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dependents_share_what_they_are_keyed_on() -> anyhow::Result<()> {
+        let home = hcore::fsutil::tempdir()?;
+        let plain = |name, deps: &[&str]| {
+            let run = format!("echo {name} > $OUT");
+            target(name, run, ("enabled", Value::Bool(true)), deps)
+        };
+        let pinned = |name, deps: &[&str]| {
+            let run = format!("echo {name} > $OUT");
+            target(name, run, hashin(), deps)
+        };
+        let engine = engine(
+            &home,
+            vec![
+                pinned("hp", &[]),
+                pinned("hp2", &[]),
+                pinned("over_hp", &["//pkg:hp"]),
+                plain("a", &["//pkg:hp", "//pkg:hp2"]),
+                plain("b", &["//pkg:hp2", "//pkg:hp"]),
+                plain("top", &["//pkg:a", "//pkg:b"]),
+                plain("above", &["//pkg:over_hp"]),
+                plain("none", &[]),
+                plain("over_none", &["//pkg:none"]),
+            ],
+        )?;
+        let rs = engine.new_state();
+        let meta = |name: &str| {
+            let addr = hmodel::htaddr::parse_addr(&format!("//pkg:{name}"));
+            enclose!((engine, rs) async move { engine.meta(rs, &addr?).await })
+        };
+
+        assert!(meta("over_none").await?.realize.is_empty());
+        assert!(rs.data.realize_sets.is_empty(), "a plain target recorded");
+
+        let names = |set: &[Addr]| set.iter().map(Addr::format).collect::<Vec<_>>();
+        let top = meta("top").await?.realize;
+        assert_eq!(names(&top), ["//pkg:hp", "//pkg:hp2"]);
+        for name in ["a", "b"] {
+            assert!(Arc::ptr_eq(&top, &meta(name).await?.realize), "{name}");
+        }
+        // Itself, and what is below it.
+        let above = meta("above").await?.realize;
+        assert_eq!(names(&above), ["//pkg:hp", "//pkg:over_hp"]);
+        assert_eq!(names(&meta("over_hp").await?.realize), ["//pkg:hp"]);
+
+        let hp = hmodel::htaddr::parse_addr("//pkg:hp")?;
+        let def = Arc::clone(&engine).get_def(rs.clone(), &hp).await?;
+        let key = || Arc::clone(&engine).dep_key(rs.clone(), &def.target_def);
+        let (first, second) = (key().await?.entries, key().await?.entries);
+        assert!(Arc::ptr_eq(&first, &second), "the entries were made twice");
+        Ok(())
+    }
+
     /// `//pkg:c`, whose key holds `//pkg:hp` (`hash_deps`, so its run stages
     /// nothing of it), on an engine of its own. A run of `hp` says it started,
     /// then waits for [`Gated::release`].
@@ -94,39 +290,22 @@ mod tests {
         fn new(consumer_cached: bool) -> anyhow::Result<Self> {
             let (store, home) = (hcore::fsutil::tempdir()?, hcore::fsutil::tempdir()?);
             let dir = store.path().display();
-            let target =
-                |name: &str, run: String, cache: (&str, Value)| pluginstatictarget::Target {
-                    addr: format!("//pkg:{name}"),
-                    driver: "bash".to_string(),
-                    run: Some(run),
-                    out: HashMap::from([(String::new(), vec!["o.txt".to_string()])]),
-                    cache: Some(Value::Map(HashMap::from([(cache.0.to_string(), cache.1)]))),
-                    ..Default::default()
-                };
             let hp = target(
                 "hp",
                 format!(
                     "touch {dir}/started; while [ ! -e {dir}/go ]; do sleep 0.05; done; echo hp > $OUT"
                 ),
-                ("remote", Value::String("hashin".to_string())),
+                hashin(),
+                &[],
             );
-            let mut consumer = target(
+            let consumer = target(
                 "c",
                 "echo c > $OUT".to_string(),
                 ("enabled", Value::Bool(consumer_cached)),
+                &["//pkg:hp"],
             );
-            consumer.raw_config = HashMap::from([(
-                "hash_deps".to_string(),
-                Value::List(vec![Value::String("//pkg:hp".to_string())]),
-            )]);
-            let mut engine = Engine::new(Config::for_tests(home.path()))?;
-            engine.register_managed_driver(|_| {
-                Box::new(hplugin_exec::pluginexec::Driver::new_bash().with_host_path())
-            })?;
-            let provider = pluginstatictarget::Provider::new(vec![hp, consumer])?;
-            engine.register_provider(move |_| Box::new(provider))?;
             Ok(Self {
-                engine: Arc::new(engine),
+                engine: engine(&home, vec![hp, consumer])?,
                 store,
                 _home: home,
             })

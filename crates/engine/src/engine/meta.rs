@@ -25,6 +25,9 @@ pub struct ResultMeta {
     /// `hashin` ([`DependentsKey::Hashin`]), through cached deps too. This key
     /// was made without them having run on this machine.
     pub realize: Arc<[Addr]>,
+    /// The [`derived_entries`] its dependents are keyed on, when that is what
+    /// they are keyed on: made once, shared by every one of them.
+    pub(crate) derived: Option<Arc<[ArtifactMeta]>>,
 }
 
 /// What a dep contributes to its consumers' keys: the entries their records
@@ -114,56 +117,29 @@ impl Engine {
             .zip(results.iter())
             .map(|(input, dep)| (input, dep.keyed_on, &*dep.entries));
         let hashin = self.hashin(&def, deps).with_context(|| "hashin")?;
-        let realize = self.hashin_closure(&rs, &inputs).await?;
-
-        Ok(ResultMeta { hashin, realize })
-    }
-
-    /// [`ResultMeta::realize`] of the target whose expanded inputs are
-    /// `inputs`, once each of them has been keyed.
-    ///
-    /// Free for a request with no such target: the flag is unset. It cannot be
-    /// missed. A dep `d` with a non-empty set has, in its hashed closure, a
-    /// target that was keyed over one, and [`dep_key`](Self::dep_key) sets the
-    /// flag before that target's key exists. `d`'s own `meta` cell completed
-    /// after it, and the caller awaited `d`'s key, which awaits that cell on
-    /// this same request data, so the store happens before the load here.
-    async fn hashin_closure(
-        self: &Arc<Self>,
-        rs: &Arc<RequestState>,
-        inputs: &ExpandedInputs,
-    ) -> anyhow::Result<Arc<[Addr]>> {
-        if !rs
-            .data
-            .hashin_dep_keyed
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            return Ok(Arc::default());
-        }
-        let mut direct: Vec<&Addr> = Vec::new();
-        let mut below: Vec<Arc<[Addr]>> = Vec::new();
-        for (_, def) in inputs.with_defs().filter(|(input, _)| input.hashed) {
-            let dep = &def.target_def.addr;
-            if def.target_def.dependents_key() == DependentsKey::Hashin {
-                direct.push(dep);
+        let realize = rs.data.realize_sets.of_inputs(&inputs);
+        let target_def = &*def.target_def;
+        let derived = match target_def.dependents_key() {
+            DependentsKey::Hashin => {
+                rs.data.realize_sets.record_hashin(addr, &realize);
+                Some(derived_entries(
+                    &hashin,
+                    target_def,
+                    std::env::consts::OS,
+                    std::env::consts::ARCH,
+                ))
             }
-            // Memoized: the dep's key above came from it.
-            let set = Arc::clone(self).meta(Arc::clone(rs), dep).await?.realize;
-            if !set.is_empty() && !below.iter().any(|b| Arc::ptr_eq(b, &set)) {
-                below.push(set);
+            DependentsKey::Hashout => {
+                rs.data.realize_sets.record(addr, &realize);
+                None
             }
-        }
-        // A chain of targets over one set shares it rather than copying it.
-        if let ([], [one]) = (&*direct, &*below) {
-            return Ok(Arc::clone(one));
-        }
-        let mut seen = rustc_hash::FxHashSet::default();
-        Ok(direct
-            .into_iter()
-            .chain(below.iter().flat_map(|set| set.iter()))
-            .filter(|a| seen.insert(*a))
-            .cloned()
-            .collect())
+        };
+
+        Ok(ResultMeta {
+            hashin,
+            realize,
+            derived,
+        })
     }
 
     /// The cache key (format `k2`, D4).
@@ -299,17 +275,10 @@ impl Engine {
                     .artifacts_meta,
             ),
             DependentsKey::Hashin => {
-                // Before the consumer's key exists: see `hashin_closure`.
-                rc.data
-                    .hashin_dep_keyed
-                    .store(true, std::sync::atomic::Ordering::Release);
                 match Arc::clone(&self).meta(rc.clone(), &dep.addr).await {
-                    Ok(meta) => derived_entries(
-                        &meta.hashin,
-                        dep,
-                        std::env::consts::OS,
-                        std::env::consts::ARCH,
-                    ),
+                    Ok(meta) => meta.derived.with_context(|| {
+                        format!("{} has no entries to key its dependents on", dep.addr)
+                    })?,
                     Err(e) => {
                         // `meta` announces nothing. The dep's own scope fails
                         // on the same memoized error and says whose it is, so

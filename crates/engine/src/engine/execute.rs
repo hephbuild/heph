@@ -1078,9 +1078,7 @@ impl Engine {
                 // files alone looks there like a caller that wants only
                 // hashes, so it is done here. Set by now if any dep has such
                 // a target below it: the result above keyed this one.
-                if input.output_names.is_empty()
-                    && rc.data.hashin_dep_keyed.load(std::sync::atomic::Ordering::Acquire)
-                {
+                if input.output_names.is_empty() && !rc.data.realize_sets.is_empty() {
                     let set = engine.clone().meta(rc.clone(), &input.target.addr).await?.realize;
                     if rc.unrealized(&set) {
                         // No read of the dep held while others build.
