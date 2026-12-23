@@ -13,9 +13,16 @@ key reads and every output group it skips, with the reason for each
 ## What the key holds
 
 The key is the driver's name, the target's def hash, then one **record** per
-hashed input, in input order. A record holds:
+hashed input, sorted. A record holds:
 
-- the input's mode (`standard`, `link` or `tool`);
+- the input's **slot**: the option it was declared in and its name there
+  (`deps`' `one`). A group's members fill the slot of the reference to the
+  group. For a slot whose order the run can see (an image's `layers`), also
+  the input's position in it;
+- the producer's package or address, only when the run can see it: a tool's
+  package is `$TOOL_<G>_ROOT`, and `go.golist` writes addresses to its output;
+- whether it is staged, its mode (`standard`, `link` or `tool`), and the
+  driver's annotations on it, but the hint shown when a tool is missing;
 - the output group the reference selects (`//p:a|lib`), or "all";
 - the reference's filters (`//p:a[*.txt]`), sorted;
 - the dep's **keyed entries**, sorted: every support file of the dep, plus the
@@ -39,6 +46,11 @@ consumer even when the bytes it produces overall are the same.
   the filters and the content together. This, not the def hash, is what binds
   the selection for `hash_deps`, runners and Go deps, whose drivers leave the
   selection out of their def hash.
+- **A record says where its content is read.** Two inputs that trade slots
+  move the key. A driver states each input's slot (`Input.slot`). For a
+  plugin that states none, the record binds the input's `origin_id` and its
+  index among the hashed inputs instead, so any reorder misses; `--inputs`
+  shows such an input with a null `slot`.
 - **A selection names a declared group (K3).** `//p:a|tpyo` on a dep that
   declares no output group `tpyo` is refused when the target's inputs are
   expanded, for every kind of input (`deps`, `tools`, `hash_deps`, a deferred
@@ -52,19 +64,19 @@ consumer even when the bytes it produces overall are the same.
   record whatever the selection, whether or not this target stages them.
   `--inputs` reports them with `reason: support_always_keyed`.
 
-## The key format moved once (K6)
+## The key format (K6)
 
-The key starts with a `k2` format record. Every key written before it moved
-once, on the upgrade that introduced it:
+The key starts with a format record: `k3`, and `k2` before records held a
+slot. Every key moves once on the upgrade that introduces a format:
 
 - every workspace rebuilds cold once;
-- a remote cache holds both generations until it is garbage-collected, and an
+- a remote cache holds every generation until it is garbage-collected, and an
   older and a newer heph can share a bucket safely: their keys never collide,
   and neither misreads the other's entries;
 - a downgrade finds its own older entries where they have not been trimmed.
 
-`heph inspect hashin` values changed with it. `k2` is never reused for a
-different format.
+`heph inspect hashin` values change with it. A format's name is never reused
+for a different one.
 
 ## Where the key holds more than the target reads
 

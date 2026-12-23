@@ -161,6 +161,9 @@ fn file_inputs(addrs: impl IntoIterator<Item = hmodel::htaddr::Addr>) -> Vec<Inp
         .enumerate()
         .map(|(i, addr)| Input {
             dep_name: String::new(),
+            slot: Some(hplugin::driver::targetdef::InputSlot::unordered(
+                "files", "",
+            )),
             r#ref: TargetAddr {
                 r#ref: addr,
                 ..Default::default()

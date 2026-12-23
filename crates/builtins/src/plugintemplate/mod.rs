@@ -155,6 +155,7 @@ impl hplugin::driver::Driver for Driver {
                     runtime: true,
                     origin: InputOrigin::Unspecified,
                     dep_name: String::new(),
+                    slot: Some(hplugin::driver::targetdef::InputSlot::unordered("src", "")),
                 }],
                 outputs: vec![Output {
                     group: String::new(),

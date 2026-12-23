@@ -262,6 +262,9 @@ impl ManagedDriver for Driver {
                 raw_def: Arc::new(def),
                 inputs: std::iter::once(Input {
                     dep_name: String::new(),
+                    slot: Some(hplugin::driver::targetdef::InputSlot::unordered(
+                        "image", "",
+                    )),
                     r#ref: image_ref,
                     mode: InputMode::Standard,
                     origin: InputOrigin::Unspecified,

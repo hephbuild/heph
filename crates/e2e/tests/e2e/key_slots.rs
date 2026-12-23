@@ -6,11 +6,6 @@
 //! rename or a reorder that hands the run the same files in the same slots
 //! moves neither, because `$SRC` lists a slot's files by path.
 
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "restriction/style lints scoped to production code; tests are exempt"
-)]
-
 use crate::group_scoped_keys::{build, rewrite_build, workspace};
 
 /// Build `//p:use` of `before`, then of `after`, in one workspace: the output

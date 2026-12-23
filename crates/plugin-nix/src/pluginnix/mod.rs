@@ -318,6 +318,7 @@ impl ManagedDriver for Driver {
 
         let nix_tool = Input {
             dep_name: String::new(),
+            slot: Some(hplugin::driver::targetdef::InputSlot::unordered("nix", "")),
             r#ref: TargetAddr::parse(NIX_TOOL_ADDR, &PkgBuf::from(""))
                 .with_context(|| format!("parse {NIX_TOOL_ADDR}"))?,
             mode: InputMode::Tool,

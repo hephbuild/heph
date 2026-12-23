@@ -1202,10 +1202,92 @@ pub mod targetdef {
         /// field existed.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         pub dep_name: String,
+        /// The place this input fills in the target: what tells its cache key
+        /// which content is read where. `None` when the driver does not say;
+        /// the key then binds the `origin_id` and the input's position, which
+        /// is always safe and misses more often (`docs/CACHE_KEYS.md`).
+        ///
+        /// In the key record of a hashed input, so it is **off this type's
+        /// [`Hash`]** and off the serialized def, like `origin`. It crosses
+        /// the plugin seam on its own proto field.
+        #[serde(skip)]
+        pub slot: Option<InputSlot>,
     }
 
-    /// Every field but [`Input::origin`], in declaration order — the bytes the
-    /// derived impl wrote before `origin` existed, so no def hash moved.
+    /// The place an input fills in its target ([`Input::slot`]): the option
+    /// it was declared in, and its name there.
+    ///
+    /// It is in the target's cache key, so it must be deterministic and hold
+    /// no address of the input: renaming a dep that produces the same bytes
+    /// must not move a consumer's key. (A `${read://…}` edge is the one
+    /// exception: its address is text the author wrote in the target, which
+    /// the def hash holds already.)
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct InputSlot {
+        /// The option: `deps`, `tools`, `hash_deps`, `runner`, ….
+        pub option: std::borrow::Cow<'static, str>,
+        /// The name of the input's group in it, empty for none.
+        pub name: String,
+        /// Whether the run's result can depend on the order of the slot's
+        /// inputs, the members of a transparent group included. The key then
+        /// binds each input's position in the slot, so a reorder moves it. A
+        /// driver that leaves this off promises to sort what it shows.
+        pub ordered: bool,
+        /// How much of its producer's address the run can see through this
+        /// slot. What it sees is input, so the key binds it.
+        pub shows: ProducerShown,
+    }
+
+    /// What a run can see of the address of the target that produced an input
+    /// ([`InputSlot::shows`]).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub enum ProducerShown {
+        /// Its files and their paths only: renaming the producer keeps the
+        /// key.
+        #[default]
+        Nothing,
+        /// Its package, e.g. `$TOOL_<G>_ROOT`, or patterns matched relative
+        /// to it.
+        Package,
+        /// Its whole address, e.g. one written into an output.
+        Address,
+    }
+
+    impl InputSlot {
+        /// The slot `name` of `option`, whose inputs' order cannot reach the
+        /// run.
+        pub fn unordered(
+            option: impl Into<std::borrow::Cow<'static, str>>,
+            name: impl Into<String>,
+        ) -> Self {
+            Self {
+                option: option.into(),
+                name: name.into(),
+                ordered: false,
+                shows: ProducerShown::Nothing,
+            }
+        }
+
+        /// This slot, whose inputs' producers the run sees as `shows` says.
+        pub fn showing(self, shows: ProducerShown) -> Self {
+            Self { shows, ..self }
+        }
+
+        /// The slot `name` of `option`, whose inputs' order the run can see.
+        pub fn ordered(
+            option: impl Into<std::borrow::Cow<'static, str>>,
+            name: impl Into<String>,
+        ) -> Self {
+            Self {
+                ordered: true,
+                ..Self::unordered(option, name)
+            }
+        }
+    }
+
+    /// Every field but [`Input::origin`] and [`Input::slot`], in declaration
+    /// order: the bytes the derived impl wrote before those existed, so no def
+    /// hash moved.
     /// Destructured, so a new field must decide here whether it reaches one.
     impl std::hash::Hash for Input {
         fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
@@ -1218,6 +1300,7 @@ pub mod targetdef {
                 runtime,
                 origin: _,
                 dep_name,
+                slot: _,
             } = self;
             r#ref.hash(state);
             mode.hash(state);
@@ -1265,6 +1348,15 @@ pub mod targetdef {
                 runtime: true,
                 origin: InputOrigin::Unspecified,
                 dep_name: String::new(),
+                slot: None,
+            }
+        }
+
+        /// This input, filling `slot`.
+        pub fn with_slot(self, slot: InputSlot) -> Self {
+            Self {
+                slot: Some(slot),
+                ..self
             }
         }
     }
