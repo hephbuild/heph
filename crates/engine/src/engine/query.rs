@@ -357,10 +357,12 @@ impl Engine {
             // `RequestState`, and a speculative chain detects cycles by walking
             // its own breadcrumb list rather than the shared `DepDag`
             // (`RequestState::speculative`). Two concurrent chains are mutually
-            // invisible, and while a hang between them is caught (`look_at`)
-            // and a cycle of one is not the other's answer
-            // (`RequestState::memoized`), one consequence is left, and it
-            // reaches a build definition: `mem_spec`/`mem_def` are shared
+            // invisible. A hang between them is broken by giving a look up
+            // (`look_at`), and a cycle of one is not the other's answer
+            // (`RequestState::memoized`), but the matches can then depend on
+            // timing (two looks in one cycle, or cycles that share a look).
+            // One more consequence is left, and it reaches a build
+            // definition: `mem_spec`/`mem_def` are shared
             // across chains and keyed by addr alone, and the memoized closure
             // captures whichever chain created the cell. `get_spec_inner`
             // skips a provider whose `get` cycles and falls through to the next

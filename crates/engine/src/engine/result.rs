@@ -660,8 +660,18 @@ impl ProviderExecutor for EngineProviderExecutor {
 /// query on its own chain. They cannot see one another chain of the request
 /// is already resolving, and which waits for the query there: this look and
 /// that resolution would wait on each other forever. The look is then given
-/// up, with the [`CycleError`] the breadcrumbs would have reported, so the
-/// query answers the same whichever chain came first.
+/// up, with the [`CycleError`] the breadcrumbs would have reported, and the
+/// query skips the candidate as it does for a cycle it meets on its own.
+///
+/// The answer can still depend on which chain came first:
+///
+/// - A query that meets the cycle on its own does so inside one provider's
+///   `get`, and asks the next provider that could resolve the candidate. A
+///   look given up asks nobody else.
+/// - With two looks in one cycle, or cycles that share a look, timing decides
+///   which cycles come to exist, and so which candidates are skipped.
+///
+/// A cycle with no look in it is not broken.
 pub(crate) async fn look_at<T>(
     addr: &Addr,
     resolve: impl Future<Output = anyhow::Result<T>>,

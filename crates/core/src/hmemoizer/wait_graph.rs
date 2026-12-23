@@ -7,7 +7,13 @@
 //! it. The exception is a [`look`]: a caller that computes something only to
 //! look at it, and records no dependency for it. Its wait can close a cycle
 //! nothing else sees, and it is the one wait that can be dropped without
-//! failing anything.
+//! failing the computation that waits. A cycle made only of cells has no such
+//! wait: it is left as it is, and hangs.
+//!
+//! What the looking computation makes of a look given up is its own affair,
+//! and can depend on timing: with two looks in one cycle, or cycles that share
+//! a look, which looks are given up depends on which waits were there when a
+//! cycle was found.
 //!
 //! A cycle is looked for when a wait on a cell already in flight is added, and
 //! only while a look is live: a new cell waits on nothing yet, so waiting on
@@ -53,7 +59,8 @@ pub(crate) trait WaitNode: Send + Sync {
 /// A wait that can be given up.
 pub(crate) trait GiveUp {
     /// Decides which look of a cycle is given up: the smallest. Not the one
-    /// that closed the cycle, which is whichever came last.
+    /// that closed the cycle, which is whichever came last. It settles one
+    /// cycle, not which cycles come to exist.
     fn rank(&self) -> String;
     fn give_up(&self);
     fn given_up(&self) -> bool;
