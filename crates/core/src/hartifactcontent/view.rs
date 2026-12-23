@@ -733,8 +733,17 @@ impl Content for ViewContent {
         h.update(b"heph-view-v2\0");
         h.update(source.as_bytes());
         h.update(&[0]);
-        if !(self.transform.is_identity() && self.plan.is_empty()) {
-            for (src, dst) in self.mapping()?.pairs() {
+        // Tagged: a view that keeps no path has no pair to add either, and it
+        // is not the view that keeps them all.
+        if self.transform.is_identity() && self.plan.is_empty() {
+            h.update(b"identity\0");
+        } else {
+            let mapping = self
+                .mapping()
+                .context("resolve the paths of a view artifact to hash them")?;
+            h.update(b"mapped\0");
+            h.update(&(mapping.len() as u64).to_le_bytes());
+            for (src, dst) in mapping.pairs() {
                 for path in [src, dst] {
                     let path = path.as_os_str().as_encoded_bytes();
                     h.update(&(path.len() as u64).to_le_bytes());
@@ -1542,6 +1551,23 @@ mod tests {
         assert_eq!(renamed.entry_paths().unwrap(), [p("out")]);
         assert!(dropped.entry_paths().unwrap().is_empty());
         assert_ne!(renamed.hashout().unwrap(), dropped.hashout().unwrap());
+    }
+
+    /// Neither a view that keeps every path nor one that drops them all has a
+    /// moved path to hash.
+    #[test]
+    fn view_hashout_tells_all_paths_kept_from_none() {
+        let view = |t: PathTransform| {
+            ViewContent::new(source(&[("x", "data")]), t, None, RenamePlan::default())
+        };
+        let identity = view(transform());
+        let nothing = view(PathTransform {
+            include: vec!["y".into()],
+            ..transform()
+        });
+        assert_eq!(identity.entry_paths().unwrap(), [p("x")]);
+        assert!(nothing.entry_paths().unwrap().is_empty());
+        assert_ne!(identity.hashout().unwrap(), nothing.hashout().unwrap());
     }
 
     /// A view that rewrites nothing answers without listing its source, which
