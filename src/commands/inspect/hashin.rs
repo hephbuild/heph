@@ -186,7 +186,7 @@ mod tests {
         );
         assert_eq!(
             serde_json::to_value(record(&addr, &report, true)).unwrap(),
-            serde_json::json!({"addr": "//a:b", "hashin": "h", "key_format": "k2", "inputs": []})
+            serde_json::json!({"addr": "//a:b", "hashin": "h", "key_format": "k3", "inputs": []})
         );
     }
 }
