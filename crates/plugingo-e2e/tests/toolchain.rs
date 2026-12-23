@@ -628,6 +628,24 @@ async fn compile_ignores_the_order_inside_a_relocating_group() -> anyhow::Result
     Ok(())
 }
 
+/// The members of a transparent group are one dep's files, which the compile
+/// reads by path: reordering them moves neither the key nor the archive.
+/// Which dep comes first is the target's own order, and is in the key.
+#[tokio::test]
+async fn compile_ignores_the_order_of_a_transparent_groups_members() -> anyhow::Result<()> {
+    require_go!();
+    let ab = compiled("deps = [\":a\", \":b\"]", "[\":G\"]").await?;
+    let ba = compiled("deps = [\":b\", \":a\"]", "[\":G\"]").await?;
+    assert_eq!(ab.0, ba.0, "the run sees the same, so the key must stay");
+    assert!(ab.1 == ba.1, "one key, two archives");
+
+    let group = "deps = [\":a\", \":b\"]";
+    let ab = compiled(group, "[\":a\", \":b\"]").await?;
+    let ba = compiled(group, "[\":b\", \":a\"]").await?;
+    assert_ne!(ab.0, ba.0, "the order of the deps reaches the compiler");
+    Ok(())
+}
+
 /// Two sources listed one by one, and the same two through a transparent
 /// group, fill the same places of the slot. If the driver reads them in
 /// different orders, the keys must differ.

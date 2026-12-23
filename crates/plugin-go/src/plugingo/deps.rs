@@ -125,10 +125,11 @@ pub(crate) fn dep_input(
     annotations.insert(DEP_INDEX_ANNOTATION.to_string(), i.to_string());
     hplugin::driver::targetdef::Input {
         dep_name: String::new(),
-        // Ordered for every group: `staged_paths` hands a driver the deps'
-        // files in declaration order, and the single-file groups read the
-        // first.
-        slot: Some(hplugin::driver::targetdef::InputSlot::ordered(
+        // Unordered: the order of the deps is in `DEP_INDEX_ANNOTATION`, and
+        // the order of the inputs of one dep (a transparent group's members)
+        // reaches no run, since every reader sorts one dep's files by path or
+        // refuses more than one ([`one_listed`]).
+        slot: Some(hplugin::driver::targetdef::InputSlot::unordered(
             "deps", group,
         )),
         r#ref,
@@ -168,8 +169,8 @@ pub(crate) fn dep_inputs(
 /// `run` can rebuild every origin `parse` handed out.
 ///
 /// Never hashed. The key holds each dep that staged something: its content, its
-/// place in its group's slot and, in [`DEP_INDEX_ANNOTATION`], which dep it is,
-/// so moving a member from one transparent group to the next moves the key. A
+/// group and, in [`DEP_INDEX_ANNOTATION`], which dep of the group it is, so
+/// moving a member from one transparent group to the next moves the key. A
 /// dep that staged nothing is not in the key and reads as an empty entry; a
 /// driver that pairs the deps with a list of its own hashes that list.
 /// `#[serde(default)]` at each use, so a def serialized before the field existed
@@ -229,8 +230,9 @@ impl DepGroups {
     /// empty for a dep that staged nothing. For a driver that pairs each dep with
     /// something its spec says about that dep.
     ///
-    /// An entry is sorted by path: the order a relocating group lists its deps
-    /// in reaches the list file but not this target's key
+    /// An entry is sorted by path: the order a group, transparent or
+    /// relocating, lists its deps in reaches the list file but not this
+    /// target's key
     /// ([`InputSlot::ordered`](hplugin::driver::targetdef::InputSlot::ordered)).
     pub(crate) fn staged_paths_by_dep(
         &self,
