@@ -1024,7 +1024,7 @@ impl std::fmt::Display for HashinRunner {
         write!(
             f,
             "sets `cache.remote = \"hashin\"`: its dependents are not keyed on its output, so \
-             they would not see its `fingerprint` change; set `cache.remote` to true or false on \
+             they would not see its `fingerprint` change; set `cache = {{\"remote\": False}}` on \
              \"{keyed}\""
         )
     }

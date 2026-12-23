@@ -131,7 +131,8 @@ runner's `fingerprint` would reach no key
   dependents' results. Nothing compares the two outputs, and nothing warns.
 - **On one machine.** If a rerun (`--force`, or an entry whose host path is
   gone) gives another output, heph warns, names the groups that changed, and
-  the dependents keep their results. To rebuild one, run it with `--force`.
+  the dependents keep their results. To rebuild one, run it with `--force`. If
+  the output is meant to vary, set `cache = {"remote": False}` on the target.
 - **Within one request.** If an output already in use has to be rebuilt before
   the request ends and comes out different, the build fails, as it does for
   any target. The next run works.

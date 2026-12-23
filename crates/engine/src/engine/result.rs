@@ -2104,13 +2104,7 @@ fn report_stale_rebuild(
     };
     let addr = target.addr.format();
     match target.dependents_key() {
-        DependentsKey::Hashin => tracing::warn!(
-            addr = %addr,
-            path,
-            changed = %changed,
-            "rebuilt a stale cache entry and its output changed, but its dependents keep their \
-             results: `cache.remote = \"hashin\"` keys them on its inputs, not on its output"
-        ),
+        DependentsKey::Hashin => warn_dependents_kept(&addr, Some(path), &changed),
         DependentsKey::Hashout => {
             tracing::info!(
                 addr = %addr,
@@ -2121,6 +2115,23 @@ fn report_stale_rebuild(
             rs.emit(crate::engine::event::BuildEventKind::StaleOutputChanged { addr });
         }
     }
+}
+
+/// H5: the output of `addr`, a "hashin" target, `changed` in a re-run, and
+/// nothing else will say that its dependents do not follow. `path` is the gone
+/// host path that made it run again, if one did.
+///
+/// Its author may never have written `"hashin"`, which a driver can default
+/// to, so the warning says what the mode does and does not blame them for it.
+fn warn_dependents_kept(addr: &str, path: Option<&str>, changed: &str) {
+    tracing::warn!(
+        addr = %addr,
+        path,
+        changed = %changed,
+        "ran again and its output changed, but its dependents keep their results: they are keyed \
+         on its inputs, not on its output. Run them with `--force` to rebuild them, or, if its \
+         output is meant to vary, set `cache = {{\"remote\": False}}` on it"
+    );
 }
 
 /// The groups and kinds whose entries differ between the revision `old` and a
@@ -6086,12 +6097,7 @@ impl Engine {
                     .await?,
             );
             if let Some(changed) = old.and_then(|old| changed_outputs(&old, &executed.meta)) {
-                tracing::warn!(
-                    addr = %addr,
-                    changed = %changed,
-                    "ran again and its output changed, but its dependents keep their results: \
-                     `cache.remote = \"hashin\"` keys them on its inputs, not on its output"
-                );
+                warn_dependents_kept(&addr.format(), None, &changed);
             }
             let (guard, handed) = match write {
                 Some(write) if durable => {
@@ -16960,6 +16966,17 @@ mod tests {
             if warned == 1 {
                 assert!(log.contains("addr=//pkg:a"), "{case}: {log}");
                 assert!(log.contains("changed=output|main"), "{case}: {log}");
+                assert_eq!(log.contains("path="), !forced, "{case}: {log}");
+                // What to do, whoever chose the mode.
+                assert!(
+                    log.contains("Run them with `--force`"),
+                    "{case}: no next step: {log}"
+                );
+                assert!(
+                    log.contains("set `cache = {\"remote\": False}` on it"),
+                    "{case}: no way out: {log}"
+                );
+                assert!(!log.contains("hashin\""), "{case}: {log}");
             }
             while let Ok(ev) = rx.try_recv() {
                 assert!(

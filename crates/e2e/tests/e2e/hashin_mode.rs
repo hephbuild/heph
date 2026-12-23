@@ -386,7 +386,7 @@ target(name = "via_group", driver = "bash", runner = ":g", out = "o.txt", run = 
 /// refusal points at the consumer's `runner` option.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hashin_runner_is_refused() -> anyhow::Result<()> {
-    let why = r#"sets `cache.remote = "hashin"`: its dependents are not keyed on its output, so they would not see its `fingerprint` change; set `cache.remote` to true or false on "//pkg:r""#;
+    let why = r#"sets `cache.remote = "hashin"`: its dependents are not keyed on its output, so they would not see its `fingerprint` change; set `cache = {"remote": False}` on "//pkg:r""#;
     for (addr, at, runner) in [
         ("//pkg:c", "pkg/BUILD:5:", r#""//pkg:r""#),
         (
