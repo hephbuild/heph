@@ -266,10 +266,11 @@ struct OciLayerDef {
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 enum LayerSource {
     Srcs {
-        /// The `srcs` addresses, normalized and sorted. Only their number is
-        /// hashed: `hashin` binds each dep's slot, selected output group and
-        /// content (`docs/CACHE_KEYS.md`).
-        srcs: Vec<String>,
+        /// How many deps `srcs` lists: the i-th one's input has the origin
+        /// `src_origin(i)`. Which deps is in no field: `hashin` binds each
+        /// one's slot, selected output group and content
+        /// (`docs/CACHE_KEYS.md`).
+        srcs: usize,
         /// In-image prefix, with no leading `/` (tar entry names are relative).
         prefix: String,
         strip: Option<String>,
@@ -304,14 +305,21 @@ const OCI_LAYER_FORMAT_VERSION: u32 = 3;
 
 impl Hash for OciLayerDef {
     fn hash<H: Hasher>(&self, state: &mut H) {
+        // Every field by name, so a new one is hashed or says why not.
+        let Self {
+            out,
+            descriptor_out,
+            encoding,
+            source,
+        } = self;
         OCI_LAYER_FORMAT_VERSION.hash(state);
-        self.out.hash(state);
-        self.descriptor_out.hash(state);
+        out.hash(state);
+        descriptor_out.hash(state);
         // The media type rather than a derived `Hash`, whose discriminant
         // encoding is the compiler's business, not this format's.
-        self.encoding.media_type().hash(state);
+        encoding.media_type().hash(state);
         // A tag per source, spelled out for the same reason.
-        match &self.source {
+        match source {
             LayerSource::Srcs {
                 srcs,
                 prefix,
@@ -319,11 +327,12 @@ impl Hash for OciLayerDef {
                 mode,
             } => {
                 "srcs".hash(state);
-                super::hash_dep_count(srcs, state);
+                (*srcs as u64).hash(state);
                 prefix.hash(state);
                 strip.hash(state);
                 mode.hash(state);
             }
+            // The address, for the run's errors.
             LayerSource::Tar { tar: _ } => "tar".hash(state),
         }
     }
@@ -933,14 +942,9 @@ impl ManagedDriver for Driver {
                 // `normalize_prefix` refuses with the reason it is required.
                 let prefix = normalize_prefix(spec.prefix.as_deref().unwrap_or_default())?;
                 let mode = spec.mode.as_deref().map(parse_mode).transpose()?;
-                let mut srcs = Vec::new();
                 for (i, src) in spec.srcs.iter().enumerate() {
                     let r#ref = TargetAddr::parse(src, &pkg)
                         .with_context(|| format!("parse `srcs` entry {src:?}"))?;
-                    // The normalized rendering, not the BUILD-file spelling:
-                    // `:bin` and `//app:bin` in package `app` are one dep and
-                    // must be one key.
-                    srcs.push(r#ref.to_string());
                     inputs.push(Input {
                         dep_name: String::new(),
                         slot: Some(hplugin::driver::targetdef::InputSlot::new("srcs", "")),
@@ -953,9 +957,8 @@ impl ManagedDriver for Driver {
                         runtime: true,
                     });
                 }
-                srcs.sort();
                 LayerSource::Srcs {
-                    srcs,
+                    srcs: spec.srcs.len(),
                     prefix,
                     strip: spec.strip,
                     mode,
@@ -1040,7 +1043,7 @@ impl ManagedDriver for Driver {
                 strip,
                 mode,
             } => {
-                let entries = srcs_entries(&req, srcs.len(), &prefix, strip.as_deref())?;
+                let entries = srcs_entries(&req, srcs, &prefix, strip.as_deref())?;
                 hcore::blocking::run(move || write_layer(&job_out, &entries, mode, encoding)).await
             }
             LayerSource::Tar { tar } => {
@@ -1526,7 +1529,10 @@ mod tests {
         assert_eq!(input.origin_id, TAR_ORIGIN);
         assert_eq!(input.r#ref.to_string(), "//app:rootfs");
         let spelled = parse_layer(&[("tar", s("//app:rootfs"))]).expect("tar alone");
-        assert_eq!(def.hash, spelled.hash, "one dep, one key, however spelled");
+        assert_eq!(
+            spelled.inputs[0].r#ref, input.r#ref,
+            "one dep, however spelled"
+        );
 
         /// A case: its name, the attributes, and the error text.
         type Case<'a> = (&'a str, &'a [(&'a str, hcore::htvalue::Value)], &'a str);
