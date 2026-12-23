@@ -1,7 +1,6 @@
-use crate::plugingo::deps::{DepShape, dep_input, dep_origin};
+use crate::plugingo::deps::{DepShape, dep_input, dep_origin, read_golist};
 use crate::plugingo::gen_testmain::{analyze_test_main, generate_testmain};
 use crate::plugingo::parse_util::{def_hash, pkg_outputs};
-use crate::plugingo::pkg_analysis::decode_go_package;
 use anyhow::Context;
 use async_trait::async_trait;
 use hcore::hasync::Cancellable;
@@ -15,7 +14,6 @@ use hplugin::driver::{
 use hplugin::htspec::{Spec, SpecEnum};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::io::BufRead;
 use std::sync::Arc;
 
 pub struct GoTestmainDriver;
@@ -190,28 +188,7 @@ impl ManagedDriver for GoTestmainDriver {
     ) -> anyhow::Result<ManagedRunResponse> {
         let def = req.request.target.def_de::<GoTestmainDef>();
 
-        let managed = req
-            .inputs
-            .iter()
-            .find(|m| m.input.origin_id == def.golist_origin_id)
-            .ok_or_else(|| anyhow::anyhow!("go_testmain: the golist input was not staged"))?;
-
-        let list_path = managed.require_list_path()?;
-        let list_f = std::fs::File::open(list_path)
-            .with_context(|| format!("open golist list {:?}", list_path))?;
-        let pkg_bin_path = std::io::BufReader::new(list_f)
-            .lines()
-            .find(|l| {
-                l.as_ref()
-                    .is_ok_and(|s| !s.is_empty() && s.ends_with("package.bin"))
-            })
-            .ok_or_else(|| {
-                anyhow::anyhow!("go_testmain: package.bin not found in golist input")
-            })??;
-
-        let pkg_bin_file =
-            std::fs::File::open(&pkg_bin_path).with_context(|| "open package.bin")?;
-        let pkg = decode_go_package(pkg_bin_file).context("decode package.bin")?;
+        let pkg = read_golist(&req, &def.golist_origin_id).context("go_testmain")?;
 
         // Test sources are declared inputs (deps.test / deps.xtest), staged by the
         // engine into the sandbox package dir. Pass only relative names so absolute
@@ -300,6 +277,30 @@ mod tests {
     fn test_driver_name_is_go_testmain() {
         let resp = driver().config(ConfigRequest {}).unwrap();
         assert_eq!(resp.name, "testmain");
+    }
+
+    /// Two packages staged by the golist dep, a relocating group's: the order
+    /// they are listed in is not in the key, so neither is picked.
+    #[test]
+    fn two_golist_packages_are_refused() {
+        crate::plugingo::deps::tests::assert_two_golists_refused(|root, input| {
+            let def = TargetDef {
+                raw_def: Arc::new(GoTestmainDef {
+                    golist_origin_id: input.input.origin_id.clone(),
+                    mode: TestmainMode::Internal,
+                }),
+                ..Default::default()
+            };
+            let id = "t".to_string();
+            let req = ManagedRunRequest {
+                request: hplugin::driver::RunRequest::new(&id, &def, root),
+                sandbox_dir: root.to_path_buf(),
+                sandbox_ws_dir: root.to_path_buf(),
+                sandbox_pkg_dir: root.to_path_buf(),
+                inputs: vec![input],
+            };
+            futures::executor::block_on(driver().run(req, &noop_ctoken())).map(|_| ())
+        });
     }
 
     #[tokio::test]
