@@ -1,0 +1,477 @@
+//! Who waits on whom among in-flight cells, so a wait that can be given up is
+//! given up when it is part of a deadlock.
+//!
+//! Every in-flight cell holds the list of cells its body is waiting on. Two
+//! computations that each wait on the other never finish, and most of the time
+//! that cannot happen: the engine refuses a dependency cycle before waiting on
+//! it. The exception is a [`look`]: a caller that computes something only to
+//! look at it, and records no dependency for it. Its wait can close a cycle
+//! nothing else sees, and it is the one wait that can be dropped without
+//! failing anything.
+//!
+//! A cycle is looked for when a wait on a cell already in flight is added, and
+//! only while a look is live: a new cell waits on nothing yet, so waiting on
+//! one closes no cycle. No clock is involved: the wait that completes the
+//! cycle finds it.
+//!
+//! What is recorded is a wait the waiter cannot go on without. A caller that
+//! waits for a cell *or* something else must not record it (run it outside the
+//! [`WaitCtx`], e.g. on a plain spawned task), or a look could be given up for
+//! a deadlock that would have resolved itself.
+
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use super::task_cell::{current_waiter, scope_waiter};
+
+/// The nodes one node waits on, one entry per wait.
+#[derive(Default)]
+pub(crate) struct Waits(Mutex<Vec<Arc<dyn WaitNode>>>);
+
+impl Waits {
+    fn lock(&self) -> MutexGuard<'_, Vec<Arc<dyn WaitNode>>> {
+        // The critical sections push, remove or clone; poisoning means nothing.
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// An in-flight cell, or a [`look`].
+pub(crate) trait WaitNode: Send + Sync {
+    fn waits(&self) -> &Waits;
+    /// How to give this node's wait up; `None` for a cell, whose value others
+    /// need.
+    fn as_look(&self) -> Option<&dyn GiveUp> {
+        None
+    }
+}
+
+/// A wait that can be given up.
+pub(crate) trait GiveUp {
+    /// Decides which look of a cycle is given up: the smallest. Not the one
+    /// that closed the cycle, which is whichever came last.
+    fn rank(&self) -> String;
+    fn give_up(&self);
+    fn given_up(&self) -> bool;
+}
+
+fn same(a: &Arc<dyn WaitNode>, b: &Arc<dyn WaitNode>) -> bool {
+    std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b))
+}
+
+/// `waiter` waits on `on` for as long as this lives.
+pub(crate) struct WaitGuard {
+    waiter: Arc<dyn WaitNode>,
+    on: Arc<dyn WaitNode>,
+}
+
+impl WaitGuard {
+    /// Record that the current computation waits on `on`; `None` outside one,
+    /// where nothing can be waiting on the caller.
+    pub(crate) fn enter(on: impl FnOnce() -> Arc<dyn WaitNode>) -> Option<Self> {
+        let waiter = current_waiter()?;
+        let on = on();
+        waiter.waits().lock().push(Arc::clone(&on));
+        Some(Self { waiter, on })
+    }
+
+    /// Give up the looks this wait closes a cycle with.
+    pub(crate) fn break_cycles(&self) {
+        // Pairs with the increment in `look`: of the waits that make up a
+        // cycle, the last to pass its fence sees all the others and the live
+        // look, so no cycle is missed by every one of them.
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if LOOKS.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        // One search at a time, so none decides on a look another is giving up.
+        static SEARCH: Mutex<()> = Mutex::new(());
+        let _one = SEARCH.lock().unwrap_or_else(|e| e.into_inner());
+        while let Some(cycle) = find_cycle(&self.waiter, &self.on) {
+            let Some(look) = cycle
+                .iter()
+                .filter_map(|n| n.as_look())
+                .min_by_key(|l| l.rank())
+            else {
+                return;
+            };
+            look.give_up();
+        }
+    }
+}
+
+impl Drop for WaitGuard {
+    fn drop(&mut self) {
+        let mut waits = self.waiter.waits().lock();
+        if let Some(i) = waits.iter().position(|n| same(n, &self.on)) {
+            waits.swap_remove(i);
+        }
+        if waits.is_empty() {
+            // A finished cell stays in its map for the whole request.
+            *waits = Vec::new();
+        }
+    }
+}
+
+/// The nodes of a cycle `waiter → on → … → waiter`, if there is one.
+///
+/// The nodes are read one after the other, so what was found may never have
+/// held at once. A wait still there on a second read was there when the first
+/// read ended, so all of them were at once: a deadlock, which nothing else
+/// undoes. Otherwise a wait ended meanwhile, and the search starts over.
+fn find_cycle(
+    waiter: &Arc<dyn WaitNode>,
+    on: &Arc<dyn WaitNode>,
+) -> Option<Vec<Arc<dyn WaitNode>>> {
+    loop {
+        let cycle = search(waiter, on)?;
+        if holds(&cycle) {
+            return Some(cycle);
+        }
+    }
+}
+
+fn search(waiter: &Arc<dyn WaitNode>, on: &Arc<dyn WaitNode>) -> Option<Vec<Arc<dyn WaitNode>>> {
+    // `waiter` itself given up: its wait is on its way out.
+    if waiter.as_look().is_some_and(GiveUp::given_up) {
+        return None;
+    }
+    let mut seen = rustc_hash::FxHashSet::default();
+    // Depth first, iteratively: a chain of waits is as deep as the graph.
+    // Each level is a node and the nodes it waits on still to visit.
+    let mut path = vec![(Arc::clone(waiter), vec![Arc::clone(on)])];
+    seen.insert(Arc::as_ptr(waiter).cast::<()>().addr());
+    while let Some((_, todo)) = path.last_mut() {
+        let Some(next) = todo.pop() else {
+            path.pop();
+            continue;
+        };
+        if same(&next, waiter) {
+            return Some(path.into_iter().map(|(n, _)| n).collect());
+        }
+        if !seen.insert(Arc::as_ptr(&next).cast::<()>().addr())
+            || next.as_look().is_some_and(GiveUp::given_up)
+        {
+            continue;
+        }
+        let waits = next.waits().lock().clone();
+        path.push((next, waits));
+    }
+    None
+}
+
+/// Whether each node of `cycle` waits on the next one.
+fn holds(cycle: &[Arc<dyn WaitNode>]) -> bool {
+    cycle
+        .iter()
+        .zip(cycle.iter().cycle().skip(1))
+        .all(|(from, to)| {
+            !from.as_look().is_some_and(GiveUp::given_up)
+                && from.waits().lock().iter().any(|n| same(n, to))
+        })
+}
+
+/// How many looks are live in the process.
+static LOOKS: AtomicUsize = AtomicUsize::new(0);
+
+struct Look<R> {
+    waits: Waits,
+    rank: R,
+    given_up: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl<R: Fn() -> String + Send + Sync> WaitNode for Look<R> {
+    fn waits(&self) -> &Waits {
+        &self.waits
+    }
+    fn as_look(&self) -> Option<&dyn GiveUp> {
+        Some(self)
+    }
+}
+
+impl<R: Fn() -> String> GiveUp for Look<R> {
+    fn rank(&self) -> String {
+        (self.rank)()
+    }
+    fn give_up(&self) {
+        self.given_up.store(true, Ordering::Release);
+        self.notify.notify_one();
+    }
+    fn given_up(&self) -> bool {
+        self.given_up.load(Ordering::Acquire)
+    }
+}
+
+/// A [`look`] given up: what it looked at waits on the computation looking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WaitCycle;
+
+impl std::fmt::Display for WaitCycle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("what is being looked at waits on the computation looking at it")
+    }
+}
+
+impl std::error::Error for WaitCycle {}
+
+/// Await `fut`, whose value the current computation can do without: if a cell
+/// it waits on waits, through any number of cells, on the current computation,
+/// `fut` is dropped and this returns [`WaitCycle`].
+///
+/// When a cycle goes through several looks, the one with the smallest `rank`
+/// is given up. `rank` is only called then.
+pub fn look<F: Future, R: Fn() -> String + Send + Sync + 'static>(
+    rank: R,
+    fut: F,
+) -> impl Future<Output = Result<F::Output, WaitCycle>> + use<F, R> {
+    // Boxed before it is wrapped. A resolution's future is large, each wrapper
+    // would hold a copy of it, and these nest on one stack: a cold cell's
+    // first poll runs on its caller's.
+    look_boxed(rank, Box::pin(fut))
+}
+
+async fn look_boxed<F: Future>(
+    rank: impl Fn() -> String + Send + Sync + 'static,
+    fut: std::pin::Pin<Box<F>>,
+) -> Result<F::Output, WaitCycle> {
+    struct Live;
+    impl Drop for Live {
+        fn drop(&mut self) {
+            LOOKS.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    if current_waiter().is_none() {
+        // Not inside a computation: nothing can wait on this one.
+        return Ok(fut.await);
+    }
+    let look = Arc::new(Look {
+        waits: Waits::default(),
+        rank,
+        given_up: AtomicBool::new(false),
+        notify: tokio::sync::Notify::new(),
+    });
+    let _wait = WaitGuard::enter(|| Arc::clone(&look) as _);
+    LOOKS.fetch_add(1, Ordering::SeqCst);
+    let _live = Live;
+    tokio::select! {
+        biased;
+        out = scope_waiter(Arc::clone(&look) as _, fut) => Ok(out),
+        () = look.notify.notified() => Err(WaitCycle),
+    }
+}
+
+/// The computation the current task works for, to carry to code that runs for
+/// it on another task: a wait there is a wait of that computation.
+#[derive(Clone)]
+pub struct WaitCtx(Option<Arc<dyn WaitNode>>);
+
+impl std::fmt::Debug for WaitCtx {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("WaitCtx").field(&self.0.is_some()).finish()
+    }
+}
+
+impl WaitCtx {
+    pub fn current() -> Self {
+        Self(current_waiter())
+    }
+
+    /// Run `fut` for the captured computation. Outside one, `fut` runs as is.
+    pub fn scope<F: Future>(self, fut: F) -> impl Future<Output = F::Output> + use<F> {
+        // Boxed first, as in `look`.
+        let fut = Box::pin(fut);
+        async move {
+            match self.0 {
+                Some(waiter) => scope_waiter(waiter, fut).await,
+                None => fut.await,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Memoizer, spawn_with_cycle_ctx};
+    use super::*;
+    use std::time::Duration;
+    use tokio::sync::Semaphore;
+
+    type Memo = Arc<Memoizer<&'static str, Result<String, Arc<anyhow::Error>>>>;
+
+    fn memo() -> Memo {
+        Arc::new(Memoizer::with_tag_task(
+            "wait_graph_test",
+            tokio::runtime::Handle::current(),
+        ))
+    }
+
+    async fn bounded<T>(fut: impl Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(20), fut)
+            .await
+            .expect("deadlocked")
+    }
+
+    /// `key` looks at `at`, once `gate` opens.
+    fn looker(m: &Memo, key: &'static str, at: &'static str, gate: &Arc<Semaphore>) -> Task {
+        let (m, gate) = (Arc::clone(m), Arc::clone(gate));
+        tokio::spawn(async move {
+            let inner = Arc::clone(&m);
+            m.once(key, move || async move {
+                drop(gate.acquire().await?);
+                let seen = look(
+                    move || at.to_owned(),
+                    inner.once(at, || async { anyhow::Ok("fresh".to_owned()) }),
+                )
+                .await;
+                Ok(match seen {
+                    Ok(v) => format!("saw {}", v.map_err(|e| anyhow::anyhow!("{e:#}"))?),
+                    Err(WaitCycle) => "gave up".to_owned(),
+                })
+            })
+            .await
+            .expect("computes")
+        })
+    }
+
+    type Task = tokio::task::JoinHandle<String>;
+
+    /// `key` needs `on`, once `gate` opens.
+    fn needer(m: &Memo, key: &'static str, on: &'static str, gate: &Arc<Semaphore>) -> Task {
+        let (m, gate) = (Arc::clone(m), Arc::clone(gate));
+        tokio::spawn(async move {
+            let inner = Arc::clone(&m);
+            m.once(key, move || async move {
+                drop(gate.acquire().await?);
+                let v = inner
+                    .once(on, || async { anyhow::Ok("fresh".to_owned()) })
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{e:#}"))?;
+                Ok(format!("{key}({v})"))
+            })
+            .await
+            .expect("computes")
+        })
+    }
+
+    async fn in_flight(m: &Memo, keys: &[&'static str]) {
+        bounded(async {
+            while !keys.iter().all(|k| m.inner.in_flight(k)) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+    }
+
+    /// Whichever wait comes last, the look is given up and the need is met.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_look_in_a_cycle_is_given_up_whichever_wait_closes_it() {
+        for look_first in [true, false] {
+            let m = memo();
+            let (look_gate, need_gate) = (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0)));
+            let q = looker(&m, "q", "x", &look_gate);
+            let x = needer(&m, "x", "q", &need_gate);
+            in_flight(&m, &["q", "x"]).await;
+            let (first, last) = if look_first {
+                (&look_gate, &need_gate)
+            } else {
+                (&need_gate, &look_gate)
+            };
+            first.add_permits(1);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            last.add_permits(1);
+            assert_eq!(bounded(q).await.expect("q"), "gave up");
+            assert_eq!(bounded(x).await.expect("x"), "x(gave up)");
+        }
+    }
+
+    /// Both waits added at once: the search of one of them finds the other.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn racing_waits_never_miss_the_cycle() {
+        for _ in 0..500 {
+            let m = memo();
+            let gate = Arc::new(Semaphore::new(0));
+            let q = looker(&m, "q", "x", &gate);
+            let x = needer(&m, "x", "q", &gate);
+            in_flight(&m, &["q", "x"]).await;
+            gate.add_permits(2);
+            assert_eq!(bounded(q).await.expect("q"), "gave up");
+            assert_eq!(bounded(x).await.expect("x"), "x(gave up)");
+        }
+    }
+
+    /// A look at a slow cell that does not wait on the looker is not a cycle.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_look_outside_a_cycle_is_waited_for() {
+        let m = memo();
+        let (open, slow) = (Arc::new(Semaphore::new(1)), Arc::new(Semaphore::new(0)));
+        let x = needer(&m, "x", "leaf", &slow);
+        in_flight(&m, &["x"]).await;
+        let q = looker(&m, "q", "x", &open);
+        let y = needer(&m, "y", "q", &open);
+        in_flight(&m, &["q", "y"]).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        slow.add_permits(1);
+        assert_eq!(bounded(q).await.expect("q"), "saw x(fresh)");
+        assert_eq!(bounded(x).await.expect("x"), "x(fresh)");
+        assert_eq!(bounded(y).await.expect("y"), "y(saw x(fresh))");
+    }
+
+    /// Two looks at each other: the smaller rank gives up, whichever is last.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn of_two_looks_the_smaller_rank_is_given_up() {
+        for a_first in [true, false] {
+            let m = memo();
+            let (ga, gb) = (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0)));
+            let a = looker(&m, "a", "b", &ga);
+            let b = looker(&m, "b", "a", &gb);
+            in_flight(&m, &["a", "b"]).await;
+            let (first, last) = if a_first { (&ga, &gb) } else { (&gb, &ga) };
+            first.add_permits(1);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            last.add_permits(1);
+            // `b`'s look is ranked "a".
+            assert_eq!(bounded(b).await.expect("b"), "gave up");
+            assert_eq!(bounded(a).await.expect("a"), "saw gave up");
+        }
+    }
+
+    /// The need runs on a task its cell spawned, and through a captured
+    /// context on one that inherits nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_wait_on_another_task_counts_as_its_computations() {
+        for inherited in [true, false] {
+            let m = memo();
+            let (look_gate, need_gate) = (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0)));
+            let q = looker(&m, "q", "x", &look_gate);
+            let x = tokio::spawn({
+                let (m, gate) = (Arc::clone(&m), Arc::clone(&need_gate));
+                async move {
+                    let inner = Arc::clone(&m);
+                    m.once("x", move || async move {
+                        let need = async move {
+                            drop(gate.acquire().await?);
+                            inner
+                                .once("q", || async { anyhow::Ok("fresh".to_owned()) })
+                                .await
+                                .map_err(|e| anyhow::anyhow!("{e:#}"))
+                        };
+                        if inherited {
+                            spawn_with_cycle_ctx(need).await?
+                        } else {
+                            tokio::spawn(WaitCtx::current().scope(need)).await?
+                        }
+                    })
+                    .await
+                    .expect("computes")
+                }
+            });
+            in_flight(&m, &["q", "x"]).await;
+            look_gate.add_permits(1);
+            need_gate.add_permits(1);
+            assert_eq!(bounded(q).await.expect("q"), "gave up");
+            assert_eq!(bounded(x).await.expect("x"), "gave up");
+        }
+    }
+}

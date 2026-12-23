@@ -445,10 +445,10 @@ impl Engine {
         rs: Arc<RequestState>,
         addr: &Addr,
     ) -> anyhow::Result<Arc<ExpandedInputs>> {
-        rs.data
-            .mem_expanded_inputs
-            .once(
-                AddrKey(addr.clone()),
+        rs.memoized(
+            &rs.data.mem_expanded_inputs,
+            || AddrKey(addr.clone()),
+            || {
                 enclose!((self => engine, rs, addr) move || async move {
                     // _no_track: result_addr (the upstream entry point) already set
                     // parent=addr before getting here, so tracked get_def would
@@ -465,10 +465,11 @@ impl Engine {
                         .expand_inputs(rs, &def)
                         .await?;
                     Ok(Arc::new(expanded))
-                }),
-            )
-            .await
-            .map_err(unwrap_arc_err)
+                })
+            },
+        )
+        .await
+        .map_err(unwrap_arc_err)
     }
 
     /// Expands the transparent (group) inputs of `declared`, replacing each

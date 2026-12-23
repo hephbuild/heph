@@ -138,6 +138,11 @@ pub(crate) struct EngineProviderExecutor {
     /// ABI seam, where the guest cannot see host task-locals at all) would
     /// silently escape the guard. The instance flag survives any spawn.
     for_provider_list: bool,
+    /// The computation this executor was made in, which every callback runs
+    /// for: what a callback waits on, that computation waits on. Carried here
+    /// for the same reason as `for_provider_list`: a provider may call back
+    /// from a task of its own.
+    wait: hcore::hmemoizer::WaitCtx,
 }
 
 impl EngineProviderExecutor {
@@ -152,6 +157,7 @@ impl EngineProviderExecutor {
             skip: None,
             skipping_rs: std::sync::OnceLock::new(),
             for_provider_list: false,
+            wait: hcore::hmemoizer::WaitCtx::current(),
         }
     }
 
@@ -169,6 +175,7 @@ impl EngineProviderExecutor {
             skip: Some(provider),
             skipping_rs: std::sync::OnceLock::new(),
             for_provider_list: false,
+            wait: hcore::hmemoizer::WaitCtx::current(),
         }
     }
 
@@ -203,6 +210,7 @@ impl EngineProviderExecutor {
             skip: None,
             skipping_rs: std::sync::OnceLock::new(),
             for_provider_list: true,
+            wait: hcore::hmemoizer::WaitCtx::current(),
         }
     }
 }
@@ -212,7 +220,7 @@ impl ProviderExecutor for EngineProviderExecutor {
         &'a self,
         addr: &'a Addr,
     ) -> futures::future::BoxFuture<'a, anyhow::Result<Arc<EResult>>> {
-        Box::pin(async move {
+        Box::pin(self.wait.clone().scope(async move {
             let engine = self
                 .engine
                 .upgrade()
@@ -232,7 +240,7 @@ impl ProviderExecutor for EngineProviderExecutor {
                     &ResultOptions::default(),
                 )
                 .await
-        })
+        }))
     }
 
     fn note_dep<'a>(
@@ -248,7 +256,7 @@ impl ProviderExecutor for EngineProviderExecutor {
         &'a self,
         prefix: &'a PkgBuf,
     ) -> futures::future::BoxFuture<'a, anyhow::Result<Vec<State>>> {
-        Box::pin(async move {
+        Box::pin(self.wait.clone().scope(async move {
             let engine = self
                 .engine
                 .upgrade()
@@ -362,14 +370,14 @@ impl ProviderExecutor for EngineProviderExecutor {
                 .await
                 .map_err(unwrap_arc_err)?;
             Ok(states.as_ref().clone())
-        })
+        }))
     }
 
     fn states_at<'a>(
         &'a self,
         pkg: &'a PkgBuf,
     ) -> futures::future::BoxFuture<'a, anyhow::Result<Vec<State>>> {
-        Box::pin(async move {
+        Box::pin(self.wait.clone().scope(async move {
             let engine = self
                 .engine
                 .upgrade()
@@ -395,7 +403,7 @@ impl ProviderExecutor for EngineProviderExecutor {
                 acc.extend(states.iter().filter(|s| s.package == *pkg).cloned());
             }
             Ok(acc)
-        })
+        }))
     }
 
     fn query<'a>(
@@ -403,7 +411,7 @@ impl ProviderExecutor for EngineProviderExecutor {
         m: &'a Matcher,
         extra_skip: &'a [String],
     ) -> futures::future::BoxFuture<'a, anyhow::Result<Vec<Addr>>> {
-        Box::pin(async move {
+        Box::pin(self.wait.clone().scope(async move {
             // See `EngineProviderExecutor::for_list`: a provider calling back into
             // `query()` from its own `list()` would nest a K-wide walk under an
             // already-running one. Fail loudly here rather than let it silently
@@ -446,9 +454,9 @@ impl ProviderExecutor for EngineProviderExecutor {
             // The short version: the `MatchShrug` arm runs on a *speculative*
             // `RequestState` whose cycle detection is a per-chain breadcrumb walk
             // that bypasses the shared `DepDag`, so two concurrent chains are
-            // mutually invisible — which decides by race both which provider wins
-            // a shared `mem_spec` cell (and so `hashin`, which folds
-            // `def.driver`) and whether a two-chain cycle is reported or hangs.
+            // mutually invisible — which decides by race which provider wins a
+            // shared `mem_spec` cell (and so `hashin`, which folds
+            // `def.driver`).
             // Serial *within this walk* is structural: the arm is in the consumer
             // below, so the fan-out is not polled while it awaits. Across walks it
             // is not guaranteed — see the note in `Engine::query`.
@@ -641,7 +649,30 @@ impl ProviderExecutor for EngineProviderExecutor {
             }
 
             Ok(result)
-        })
+        }))
+    }
+}
+
+/// Resolve `addr` only to look at it, for a query: `resolve` is its spec's or
+/// its def's resolution on a [speculative](RequestState::speculative) state.
+///
+/// The breadcrumbs of that state catch a candidate that leads back to the
+/// query on its own chain. They cannot see one another chain of the request
+/// is already resolving, and which waits for the query there: this look and
+/// that resolution would wait on each other forever. The look is then given
+/// up, with the [`CycleError`] the breadcrumbs would have reported, so the
+/// query answers the same whichever chain came first.
+pub(crate) async fn look_at<T>(
+    addr: &Addr,
+    resolve: impl Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    let rank = enclose!((addr) move || addr.format());
+    match hcore::hmemoizer::look(rank, resolve).await {
+        Ok(res) => res,
+        Err(hcore::hmemoizer::WaitCycle) => {
+            tracing::debug!(addr = %addr.format(), "query candidate waits on the query: skipped");
+            Err(CycleError::through(addr.clone()).into())
+        }
     }
 }
 
@@ -661,7 +692,7 @@ async fn resolved_match(
     addr: &Addr,
 ) -> anyhow::Result<bool> {
     let spec_rs = rs.speculative();
-    let spec = match Arc::clone(engine).get_spec(spec_rs.clone(), addr).await {
+    let spec = match look_at(addr, Arc::clone(engine).get_spec(spec_rs.clone(), addr)).await {
         Ok(spec) => spec,
         Err(e) if downcast_chain_ref::<TargetNotFoundError>(&e).is_some() => return Ok(false),
         // Its target refuses its args: never there either (`skip_unresolvable`).
@@ -689,7 +720,7 @@ async fn resolved_match(
         // `Engine::query`.
         MatchResult::MatchShrug if family => Ok(true),
         MatchResult::MatchShrug => {
-            let def = match Arc::clone(engine).get_def(spec_rs, addr).await {
+            let def = match look_at(addr, Arc::clone(engine).get_def(spec_rs, addr)).await {
                 Ok(def) => def,
                 // Same as for the spec: a cycle back to the caller is no dep.
                 Err(e) if downcast_chain_ref::<CycleError>(&e).is_some() => return Ok(false),
@@ -734,7 +765,7 @@ pub(crate) fn program_outputs<'a>(
 }
 
 async fn spec_is_family(engine: &Arc<Engine>, rs: &RequestState, addr: &Addr) -> bool {
-    match Arc::clone(engine).get_spec(rs.speculative(), addr).await {
+    match look_at(addr, Arc::clone(engine).get_spec(rs.speculative(), addr)).await {
         Ok(spec) => spec
             .meta
             .as_deref()
@@ -3984,17 +4015,14 @@ impl Engine {
         // conservative rather than collapsed — the second variant hits the on-disk
         // cache (keyed by hashin, not is_top) so it costs a re-filter, not a
         // re-execute. Collapsing it is a separate simplification.
-        let key = (AddrKey(addr.clone()), key_outputs, is_top);
+        let key = || (AddrKey(addr.clone()), key_outputs.clone(), is_top);
         let opts = opts.clone();
         // Filled only if this call creates the cell: the read the computation
         // ran under, passed beside the memoized value rather than inside it.
         let handoff = Handoff::default();
         let res = rs
-            .data
-            .mem_result
-            .once(
-                key,
-                enclose!((self => engine, rs, addr, outputs, handoff) move || async move {
+            .memoized(&rs.data.mem_result, key, || {
+                enclose!((self => engine, rs, addr, outputs, handoff, opts) move || async move {
                     match engine.inner_result_addr(rs.clone(), &addr, outputs, &opts).await {
                         Ok((v, read)) => {
                             *handoff.lock() = read;
@@ -4002,8 +4030,8 @@ impl Engine {
                         }
                         Err(e) => Err(classify_failure(&rs, &addr, e)),
                     }
-                }),
-            )
+                })
+            })
             .await
             .map_err(unwrap_arc_err);
 
@@ -7891,16 +7919,17 @@ impl Engine {
         rs: Arc<RequestState>,
         addr: &Addr,
     ) -> anyhow::Result<Arc<ExtendedTargetDef>> {
-        rs.data
-            .mem_def
-            .once(
-                AddrKey(addr.clone()),
+        rs.memoized(
+            &rs.data.mem_def,
+            || AddrKey(addr.clone()),
+            || {
                 enclose!((self => engine, rs, addr) move || async move {
                     engine.get_def_inner(rs, &addr, true).await.stage(Boundary::GetDef, &addr)
-                }),
-            )
-            .await
-            .map_err(unwrap_arc_err)
+                })
+            },
+        )
+        .await
+        .map_err(unwrap_arc_err)
     }
 
     pub async fn get_direct_def(
@@ -8304,27 +8333,28 @@ impl Engine {
         rs: Arc<RequestState>,
         addr: &Addr,
     ) -> anyhow::Result<Arc<EngineTargetSpec>> {
-        rs.data
-            .mem_spec
-            .once(
-                AddrKey(addr.clone()),
+        rs.memoized(
+            &rs.data.mem_spec,
+            || AddrKey(addr.clone()),
+            || {
                 enclose!((self => engine, rs, addr) move || async move {
                     engine.get_spec_inner(&rs, &addr).await
-                }),
-            )
-            .await
-            .map_err(|arc| {
-                // Preserve typed errors so callers can downcast_ref to them even when
-                // the Arc is shared across concurrent memoizer waiters.
-                // Reconstruct TargetNotFoundError here (rather than via the chain wrapper)
-                // because callers in deeper code use `e.downcast_ref::<TargetNotFoundError>()`
-                // at the top level.
-                if arc.downcast_ref::<TargetNotFoundError>().is_some() {
-                    TargetNotFoundError { addr: addr.clone() }.into()
-                } else {
-                    unwrap_arc_err(arc)
-                }
-            })
+                })
+            },
+        )
+        .await
+        .map_err(|arc| {
+            // Preserve typed errors so callers can downcast_ref to them even when
+            // the Arc is shared across concurrent memoizer waiters.
+            // Reconstruct TargetNotFoundError here (rather than via the chain wrapper)
+            // because callers in deeper code use `e.downcast_ref::<TargetNotFoundError>()`
+            // at the top level.
+            if arc.downcast_ref::<TargetNotFoundError>().is_some() {
+                TargetNotFoundError { addr: addr.clone() }.into()
+            } else {
+                unwrap_arc_err(arc)
+            }
+        })
     }
 
     /// Probe every registered provider for every parent package of `pkg`, accumulating

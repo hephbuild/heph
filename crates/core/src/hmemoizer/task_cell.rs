@@ -65,6 +65,7 @@ use std::time::Instant;
 use futures::FutureExt as _;
 use rustc_hash::FxHashMap;
 
+use super::wait_graph::{WaitGuard, WaitNode, Waits};
 use crate::hasync::StdCancellationToken;
 
 /// One memoized computation. `Running` while the spawned task lives; `Done`
@@ -112,6 +113,8 @@ pub(crate) struct TaskCell<V> {
     /// abort lands only once it returns, and the work it waits on is never
     /// told to stop. A token is heard from a task of its own.
     abandoned: OnceLock<StdCancellationToken>,
+    /// The cells this one's body is waiting on (see [`super::wait_graph`]).
+    waits: Waits,
 }
 
 /// What a running body can reach of its own cell, without its value type.
@@ -145,29 +148,60 @@ impl<V: Send + Sync> AbandonSignal for TaskCell<V> {
     }
 }
 
+impl<V: Send + Sync> WaitNode for TaskCell<V> {
+    fn waits(&self) -> &Waits {
+        &self.waits
+    }
+}
+
+/// What the current task computes.
+struct Current {
+    /// The cell whose body the task is running. `None` on a task the body
+    /// only handed work to: it is not the task an abandonment aborts.
+    cell: Option<Arc<dyn AbandonSignal>>,
+    /// Who a wait on this task is a wait of: that cell, or a look in it.
+    waiter: Arc<dyn WaitNode>,
+}
+
 tokio::task_local! {
-    /// The cell whose body the current task is running. Scoped around the
-    /// body in [`BodyTask::run`], so it holds on the inline poll as on the
-    /// spawned task, and a nested cell's body sees its own.
-    static CURRENT_CELL: Arc<dyn AbandonSignal>;
+    /// Scoped around the body in [`BodyTask::run`], so it holds on the inline
+    /// poll as on the spawned task, and a nested cell's body sees its own.
+    static CURRENT: Current;
+}
+
+fn current_cell<T>(f: impl FnOnce(&dyn AbandonSignal) -> T) -> Option<T> {
+    CURRENT
+        .try_with(|c| c.cell.as_deref().map(f))
+        .ok()
+        .flatten()
 }
 
 /// The abandonment token of the cell whose body is running on this task.
 pub(crate) fn current_abandoned_token() -> Option<StdCancellationToken> {
-    CURRENT_CELL.try_with(|c| c.abandoned_token()).ok()
+    current_cell(|c| c.abandoned_token())
 }
 
 /// Whether the cell whose body is running on this task was abandoned.
 pub(crate) fn current_is_abandoned() -> bool {
-    CURRENT_CELL.try_with(|c| c.is_abandoned()).unwrap_or(false)
+    current_cell(|c| c.is_abandoned()).unwrap_or(false)
 }
 
 /// Whether the cell whose body is running on this task may still be in its
 /// inline first poll (see [`AbandonSignal::polled_inline`]).
 pub(crate) fn current_polled_inline() -> bool {
-    CURRENT_CELL
-        .try_with(|c| c.polled_inline())
-        .unwrap_or(false)
+    current_cell(|c| c.polled_inline()).unwrap_or(false)
+}
+
+/// Who a wait on this task is a wait of.
+pub(crate) fn current_waiter() -> Option<Arc<dyn WaitNode>> {
+    CURRENT.try_with(|c| Arc::clone(&c.waiter)).ok()
+}
+
+/// Run `fut` with its waits recorded as `waiter`'s. The cell whose body runs
+/// on this task, if any, stays the same.
+pub(crate) async fn scope_waiter<F: Future>(waiter: Arc<dyn WaitNode>, fut: F) -> F::Output {
+    let cell = CURRENT.try_with(|c| c.cell.clone()).ok().flatten();
+    CURRENT.scope(Current { cell, waiter }, fut).await
 }
 
 impl<V> TaskCell<V> {
@@ -471,11 +505,22 @@ where
             .and_then(|c| c.peek().cloned())
     }
 
+    /// Whether `key` has a cell still being computed.
+    #[cfg(test)]
+    pub(crate) fn in_flight(&self, key: &K) -> bool {
+        self.cache_lock(key)
+            .get(key)
+            .is_some_and(|c| c.outcome.get().is_none())
+    }
+
     pub(crate) async fn process<F, Fut>(&self, key: K, f: F) -> V
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = V> + Send + 'static,
     {
+        let mut joined = false;
+        // Held until this caller stops waiting.
+        let mut _wait: Option<WaitGuard> = None;
         let cell = 'cell: {
             // Hashed once for both locks this arm may take: the cell's and,
             // on a miss, the grave's.
@@ -498,6 +543,7 @@ where
                 // this interest and stands down, or already evicted the
                 // entry and we never find it — same rule as the poll cell.
                 existing.acquire_interest();
+                joined = true;
                 break 'cell Arc::clone(existing);
             }
             // Lazy async blocks: `f()` only builds the state machine,
@@ -519,8 +565,12 @@ where
                 restarts,
                 inline: AtomicBool::new(inline_first()),
                 abandoned: OnceLock::new(),
+                waits: Waits::default(),
             });
             cell.acquire_interest();
+            // Before the body is first polled, which may be right below. A
+            // new cell waits on nothing yet, so this closes no cycle.
+            _wait = WaitGuard::enter(|| Arc::clone(&cell) as _);
             let body = BodyTask {
                 cell: Arc::clone(&cell),
                 maps: Arc::clone(&self.maps),
@@ -626,6 +676,12 @@ where
             cell: Arc::clone(&cell),
             armed: true,
         };
+        if joined {
+            _wait = WaitGuard::enter(|| Arc::clone(&cell) as _);
+            if let Some(wait) = &_wait {
+                wait.break_cycles();
+            }
+        }
         let out =
             super::await_with_stall_check(wait_done(&cell, self.tag, &key), &key, self.tag).await;
         abandon.armed = false;
@@ -749,8 +805,11 @@ where
                 }
             }
         }
-        let cell: Arc<dyn AbandonSignal> = Arc::clone(&self.cell) as _;
-        let v = CURRENT_CELL.scope(cell, fut).await;
+        let current = Current {
+            cell: Some(Arc::clone(&self.cell) as _),
+            waiter: Arc::clone(&self.cell) as _,
+        };
+        let v = CURRENT.scope(current, fut).await;
         self.publish(v);
     }
 
