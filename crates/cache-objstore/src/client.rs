@@ -1,7 +1,15 @@
 //! The HTTP client and transfer settings every networked store shares.
 
-use object_store::client::{HttpClient, HttpConnector};
+use async_trait::async_trait;
+use hyper_util::client::legacy::connect::HttpInfo;
+use object_store::client::{
+    HttpClient, HttpConnector, HttpError, HttpErrorKind, HttpRequest, HttpResponse, HttpService,
+};
 use object_store::{ClientOptions, RetryConfig};
+use std::collections::HashSet;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 // Liveness for a cache transfer.
@@ -40,30 +48,165 @@ pub const INACTIVITY_TIMEOUT: Duration = Duration::from_secs(60);
 /// ephemeral-port / conntrack exhaustion) until new connects time out ("error
 /// sending request"). HTTP/2 multiplexes every request onto a handful of
 /// connections. object_store lets us swap the client via `with_http_connector`.
+///
+/// "A handful" is [`HTTP2_CONNECTIONS`], not one: see there.
 #[derive(Debug)]
-pub struct NegotiatingConnector;
+pub struct NegotiatingConnector {
+    cache: String,
+}
+
+impl NegotiatingConnector {
+    /// The connector of the cache at `cache`, the URI its connections are
+    /// logged under.
+    pub fn new(cache: impl Into<String>) -> Self {
+        Self {
+            cache: cache.into(),
+        }
+    }
+}
+
+/// HTTP/2 connections one store spreads its requests over.
+///
+/// A reqwest client keeps a single HTTP/2 connection per host, and a server
+/// bounds the requests in flight on a connection (`SETTINGS_MAX_CONCURRENT_STREAMS`,
+/// 100 on the large object stores). So one client caps a cache at 100 requests in
+/// flight whatever its `concurrency` says (256 by default): the rest hold a
+/// request slot while they queue inside the client.
+///
+/// Three connections would hold 256 requests only if they were spread
+/// perfectly, and a large blob stays on its connection far longer than a
+/// manifest does. Ten leave about four times the room at 256. A `concurrency`
+/// near 1,000 uses them up, and the rest queue in the client again.
+///
+/// Each connection's receive window may grow to 16 MiB, so the most a store
+/// buffers when the disk falls behind the network is ten times that.
+pub(crate) const HTTP2_CONNECTIONS: usize = 10;
 
 impl HttpConnector for NegotiatingConnector {
     fn connect(&self, _options: &ClientOptions) -> object_store::Result<HttpClient> {
-        // reqwest's rustls backend uses the process-default crypto provider.
-        ensure_rustls_provider_installed();
-        // Default builder = ALPN offering h2 + http/1.1 (server picks), env
-        // proxies honored, no gzip/brotli features so blobs aren't decompressed.
-        //
-        // `http2_adaptive_window` grows the HTTP/2 flow-control window under load
-        // (like Go's client). Without it, multiplexing every transfer over one
-        // connection would throttle aggregate throughput on a fixed 64 KiB
-        // window — the very reason object_store defaults to HTTP/1.1. With it, we
-        // get h2's few-connections benefit *and* full throughput.
-        let client = reqwest::Client::builder()
-            .timeout(REQUEST_TIMEOUT)
-            .http2_adaptive_window(true)
-            .build()
-            .map_err(|e| object_store::Error::Generic {
-                store: "remote-cache",
-                source: Box::new(e),
-            })?;
-        Ok(HttpClient::new(client))
+        spread_client(&self.cache, reqwest::Client::builder)
+    }
+}
+
+/// The client of the store at `cache`: [`HTTP2_CONNECTIONS`] clients, each
+/// over a `builder` of its own.
+///
+/// The first is built here, so a TLS setup that cannot work fails the store's
+/// build. The others are built at their first request: on Linux each one loads
+/// the system's root certificates, and a store's builder may ask for a second
+/// client (to sign URLs, say) that heph never sends a request on.
+pub(crate) fn spread_client(
+    cache: &str,
+    builder: fn() -> reqwest::ClientBuilder,
+) -> object_store::Result<HttpClient> {
+    let clients: [OnceLock<HttpClient>; HTTP2_CONNECTIONS] = Default::default();
+    if let Some(first) = clients.first() {
+        let client = negotiating_client(builder())?;
+        first.get_or_init(|| client);
+    }
+    Ok(HttpClient::new(SpreadClient {
+        cache: cache.to_owned(),
+        builder,
+        clients,
+        next: AtomicUsize::new(0),
+        seen: Mutex::default(),
+    }))
+}
+
+/// A client over `builder` that offers HTTP/2 and falls back to HTTP/1.1. It
+/// connects on its first request, not here.
+fn negotiating_client(builder: reqwest::ClientBuilder) -> object_store::Result<HttpClient> {
+    // reqwest's rustls backend uses the process-default crypto provider.
+    ensure_rustls_provider_installed();
+    // Default builder = ALPN offering h2 + http/1.1 (server picks), env
+    // proxies honored, no gzip/brotli features so blobs aren't decompressed.
+    //
+    // `http2_adaptive_window` grows the HTTP/2 flow-control window under load
+    // (like Go's client). Without it, multiplexing many transfers over one
+    // connection would throttle aggregate throughput on a fixed 64 KiB
+    // window — the very reason object_store defaults to HTTP/1.1. With it, we
+    // get h2's few-connections benefit *and* full throughput.
+    let client = builder
+        .timeout(REQUEST_TIMEOUT)
+        .http2_adaptive_window(true)
+        .build()
+        .map_err(|e| object_store::Error::Generic {
+            store: "remote-cache",
+            source: Box::new(e),
+        })?;
+    Ok(HttpClient::new(client))
+}
+
+/// Deals requests round robin over clients that each keep their own
+/// connections; see [`HTTP2_CONNECTIONS`]. A retried request usually goes to
+/// another client than the one that just failed it.
+#[derive(Debug)]
+struct SpreadClient {
+    cache: String,
+    builder: fn() -> reqwest::ClientBuilder,
+    clients: [OnceLock<HttpClient>; HTTP2_CONNECTIONS],
+    next: AtomicUsize,
+    /// The local address of every connection that answered, kept only while
+    /// debug logging is on.
+    seen: Mutex<HashSet<SocketAddr>>,
+}
+
+impl SpreadClient {
+    /// The client whose turn it is, built if this is its first request.
+    fn next_client(&self) -> Result<HttpClient, HttpError> {
+        // Relaxed: only the spread matters, not which request goes where.
+        let turn = self.next.fetch_add(1, Ordering::Relaxed);
+        let slot = self
+            .clients
+            .get(turn % HTTP2_CONNECTIONS)
+            .ok_or_else(|| build_error(std::io::Error::other("the store has no HTTP client")))?;
+        if let Some(client) = slot.get() {
+            return Ok(client.clone());
+        }
+        // Two first requests may both build one; one is kept, the other was
+        // never connected.
+        let client = negotiating_client((self.builder)()).map_err(build_error)?;
+        Ok(slot.get_or_init(|| client).clone())
+    }
+
+    /// Log the first answer on each connection: the HTTP version the server
+    /// picked, and how many connections have answered so far. A connection
+    /// dialed but never used is not counted: requests that start together each
+    /// dial until the first HTTP/2 handshake ends, and share that one after.
+    fn log_connection(&self, res: &HttpResponse) {
+        if !tracing::enabled!(tracing::Level::DEBUG) {
+            return;
+        }
+        let Some(local) = res.extensions().get::<HttpInfo>().map(HttpInfo::local_addr) else {
+            return;
+        };
+        let connections_used = {
+            let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+            if !seen.insert(local) {
+                return;
+            }
+            seen.len()
+        };
+        tracing::debug!(
+            cache = %self.cache,
+            version = ?res.version(),
+            connections_used,
+            "remote cache: first answer on a connection"
+        );
+    }
+}
+
+/// A client that could not be built, as a request's error: not retried.
+fn build_error(e: impl std::error::Error + Send + Sync + 'static) -> HttpError {
+    HttpError::new(HttpErrorKind::Unknown, e)
+}
+
+#[async_trait]
+impl HttpService for SpreadClient {
+    async fn call(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
+        let res = self.next_client()?.execute(req).await?;
+        self.log_connection(&res);
+        Ok(res)
     }
 }
 

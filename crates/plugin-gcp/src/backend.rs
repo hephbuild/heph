@@ -146,7 +146,7 @@ pub fn build(req: &OpenRequest, ctx: Arc<dyn BackendContext>) -> anyhow::Result<
     let builder = builder
         .with_url(uri)
         .with_retry(retry_config())
-        .with_http_connector(NegotiatingConnector);
+        .with_http_connector(NegotiatingConnector::new(uri));
     // The builder consumes only the bucket from the URL; the key prefix is the
     // path, as `parse_url_opts` would take it.
     let prefix = ObjPath::from_url_path(url.path())

@@ -336,12 +336,168 @@ fn retry_timeout_stays_well_above_request_timeout() {
     );
 }
 
-#[test]
-fn negotiating_connector_builds_a_client() {
-    // Smoke test: the connector builds an ALPN-negotiating reqwest client
-    // (installs the rustls provider, honors env proxies) without error.
-    HttpConnector::connect(&NegotiatingConnector, &ClientOptions::default())
+/// The connector a store is given deals its requests over
+/// [`HTTP2_CONNECTIONS`] connections, and logs each one once, under the
+/// cache's URI and with the HTTP version. Requests go one after another over
+/// HTTP/1.1, where a single client would keep reusing its one connection.
+#[tokio::test]
+async fn the_connector_spreads_requests_and_logs_each_connection() {
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use object_store::client::HttpRequestBody;
+    use std::io::Write;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+    impl Write for Log {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .map_err(|_poisoned| std::io::Error::other("the log is poisoned"))?
+                .write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let log = Log::default();
+    let writer = log.clone();
+    // This test's thread only, which is where its current-thread runtime runs.
+    let _subscriber = hcore::blocking::set_default(&tracing::Dispatch::new(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish(),
+    ));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let url = format!("http://{}/o", listener.local_addr().expect("local addr"));
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let server = tokio::spawn({
+        let accepted = Arc::clone(&accepted);
+        async move {
+            loop {
+                let (sock, _) = listener.accept().await.expect("accept");
+                accepted.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let service = service_fn(|_| async {
+                        Ok::<_, std::convert::Infallible>(hyper::Response::new(
+                            http_body_util::Empty::<bytes::Bytes>::new(),
+                        ))
+                    });
+                    // An error is the client hanging up at the end of the test.
+                    drop(
+                        hyper::server::conn::http1::Builder::new()
+                            .serve_connection(TokioIo::new(sock), service)
+                            .await,
+                    );
+                });
+            }
+        }
+    });
+
+    let client = NegotiatingConnector::new("mem://bucket/p")
+        .connect(&ClientOptions::default())
         .expect("connector builds a client");
+    for _ in 0..HTTP2_CONNECTIONS {
+        let req = hyper::Request::get(url.as_str())
+            .body(HttpRequestBody::empty())
+            .expect("request");
+        client.execute(req).await.expect("answered");
+    }
+    server.abort();
+    assert_eq!(accepted.load(Ordering::SeqCst), HTTP2_CONNECTIONS);
+
+    let log = String::from_utf8(log.0.lock().expect("log").clone()).expect("utf-8");
+    let lines: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("first answer on a connection"))
+        .collect();
+    assert_eq!(lines.len(), HTTP2_CONNECTIONS, "{log}");
+    for (i, line) in lines.iter().enumerate() {
+        for field in [
+            "cache=mem://bucket/p".to_owned(),
+            "version=HTTP/1.1".to_owned(),
+            format!("connections_used={}", i + 1),
+        ] {
+            assert!(line.contains(&field), "{field} in {line}");
+        }
+    }
+}
+
+/// A cache's default 256 requests are all in flight at once against a server
+/// that takes 100 per HTTP/2 connection, as the large object stores do. The
+/// server answers none until it holds all 256, so a client that keeps them on
+/// one connection never gets an answer.
+#[tokio::test]
+async fn requests_in_flight_are_not_capped_by_one_connections_streams() {
+    use http_body_util::Empty;
+    use hyper::service::service_fn;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use object_store::client::{HttpClient, HttpRequestBody};
+
+    const REQUESTS: usize = 256;
+    const STREAMS_PER_CONNECTION: u32 = 100;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let url = format!("http://{}/o", listener.local_addr().expect("local addr"));
+    let all_in_flight = Arc::new(tokio::sync::Barrier::new(REQUESTS));
+    let server = tokio::spawn(async move {
+        loop {
+            let (sock, _) = listener.accept().await.expect("accept");
+            let all_in_flight = Arc::clone(&all_in_flight);
+            tokio::spawn(async move {
+                let service = service_fn(move |_| {
+                    let all_in_flight = Arc::clone(&all_in_flight);
+                    async move {
+                        all_in_flight.wait().await;
+                        Ok::<_, std::convert::Infallible>(hyper::Response::new(
+                            Empty::<bytes::Bytes>::new(),
+                        ))
+                    }
+                });
+                // An error is the client hanging up at the end of the test.
+                drop(
+                    hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .max_concurrent_streams(STREAMS_PER_CONNECTION)
+                        .serve_connection(TokioIo::new(sock), service)
+                        .await,
+                );
+            });
+        }
+    });
+
+    // Cleartext, so HTTP/2 is assumed rather than negotiated; `no_proxy` keeps
+    // the developer's own proxy out of a loopback test.
+    let client: HttpClient = spread_client("test", || {
+        reqwest::Client::builder()
+            .http2_prior_knowledge()
+            .no_proxy()
+    })
+    .expect("client");
+    let requests = (0..REQUESTS).map(|_| {
+        let req = hyper::Request::get(url.as_str())
+            .body(HttpRequestBody::empty())
+            .expect("request");
+        client.execute(req)
+    });
+    let answers = tokio::time::timeout(
+        Duration::from_secs(20),
+        futures::future::try_join_all(requests),
+    )
+    .await
+    .expect("every request is in flight at once")
+    .expect("every request is answered");
+    assert_eq!(answers.len(), REQUESTS);
+    server.abort();
 }
 
 #[tokio::test]
