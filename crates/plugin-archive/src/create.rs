@@ -43,7 +43,9 @@ pub const DRIVER_NAME: &str = "create";
 /// Bump to invalidate every archive when what the writer or the layout
 /// produces from the same files changes (header fields, compressor settings,
 /// entry naming).
-const CREATE_FORMAT_VERSION: u32 = 1;
+///
+/// 2: the def hash no longer holds the deps' addresses.
+const CREATE_FORMAT_VERSION: u32 = 2;
 
 /// The mtime of every tar entry. Fixed: the bytes must be a function of the
 /// def and the deps alone.
@@ -231,14 +233,11 @@ impl ManagedDriver for Driver {
         h.update(&CREATE_FORMAT_VERSION.to_le_bytes());
         h.update(addr.format().as_bytes());
         h.update(b"\0");
-        // The files' bytes reach the key through the deps' hashouts, so only
-        // the addresses go in here — all of each: `|group` and `[filters]`
-        // pick which of a dep's files are packed.
+        // How many deps, not which: each one's record in the key binds its
+        // files' bytes and staged paths, which name the entries, and the
+        // `|group` and `[filters]` that pick them. The run sees nothing of
+        // their addresses, and packs by path, so nothing of their order.
         h.update(&(deps.len() as u64).to_le_bytes());
-        for d in deps.keys() {
-            h.update(d.as_bytes());
-            h.update(b"\0");
-        }
         h.update(format.as_str().as_bytes());
         h.update(b"\0");
         h.update(out.as_bytes());
@@ -585,10 +584,7 @@ mod tests {
             ("out", s("x.tar")),
             ("strip_prefix", s("pkg")),
             ("prefix", s("pkg")),
-            ("deps", list(&[":b"])),
             ("deps", list(&[":a", ":b"])),
-            ("deps", list(&[":a|bin"])),
-            ("deps", list(&[":a[x.txt]"])),
         ] {
             assert_ne!(
                 hash(vec![(k, v.clone())]).await,
@@ -615,16 +611,25 @@ mod tests {
         );
     }
 
+    /// A dep is keyed by its input record alone: renaming it, or moving it to
+    /// another package, keeps the def hash. The input carries the group and
+    /// the filters, which the record binds.
     #[tokio::test]
-    async fn the_group_of_a_dep_reaches_the_hash() {
-        let hash = |dep: &'static str| async move {
+    async fn the_deps_stay_out_of_the_hash() {
+        let def = |dep: &'static str| async move {
             parse("//pkg:t", &[("deps", list(&[dep])), ("format", s("tar"))])
                 .await
                 .unwrap()
-                .hash
         };
-        assert_ne!(hash(":a|x").await, hash(":a|y").await);
-        assert_ne!(hash(":a|x").await, hash(":a").await);
+        let plain = def(":a").await.hash;
+        for dep in [":renamed", "//other:a", ":a|x", ":a[x.txt]"] {
+            let def = def(dep).await;
+            assert_eq!(def.hash, plain, "{dep}");
+            assert_eq!(
+                def.inputs[0].r#ref,
+                TargetAddr::parse(dep, &def.addr.package).unwrap()
+            );
+        }
     }
 
     #[tokio::test]

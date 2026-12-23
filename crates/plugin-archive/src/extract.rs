@@ -32,7 +32,9 @@ pub const DRIVER_NAME: &str = "extract";
 /// what an archive produces (modes, what is refused, link handling, a gz's
 /// file name and mode). A change to how an omitted `format` is inferred bumps
 /// [`INFERENCE_VERSION`] instead, which moves only the inferring targets.
-const EXTRACT_FORMAT_VERSION: u32 = 1;
+///
+/// 2: the def hash no longer holds `src`'s address.
+const EXTRACT_FORMAT_VERSION: u32 = 2;
 
 /// Bump when the rules that infer an omitted `format` change
 /// ([`infer_format`], `Format::infer`'s suffixes, `Format::sniff`'s
@@ -344,13 +346,9 @@ impl ManagedDriver for Driver {
         h.update(&EXTRACT_FORMAT_VERSION.to_le_bytes());
         h.update(addr.format().as_bytes());
         h.update(b"\0");
-        // The archive's bytes reach the key through the dep's hashout, so
-        // only the address goes in here — all of it: `|group` and `[filters]`
-        // pick which of the dep's files are the archive.
-        // For a gz, the output file's name derives from the dep's file name,
-        // which is keyed through the dep's hashout too.
-        h.update(src.to_string().as_bytes());
-        h.update(b"\0");
+        // Not `src`: its record in the key binds the archive's bytes and its
+        // file name (a gz's output is named after it), and the `|group` and
+        // `[filters]` that pick the file. The run sees nothing of its address.
         hash_format(&mut h, format, INFERENCE_VERSION);
         h.update(&spec.strip_components.to_le_bytes());
         h.update(out.as_bytes());
@@ -652,7 +650,6 @@ mod tests {
             ("format", s("zip")),
             ("strip_components", Value::Int(1)),
             ("out", s("elsewhere")),
-            ("src", s(":b")),
         ] {
             assert_ne!(
                 hash(vec![(k, v)]).await,
@@ -676,19 +673,25 @@ mod tests {
         }
     }
 
-    /// The whole `src` reaches the hash: a group or a filter picks another
-    /// file of the same target as the archive.
+    /// `src` is keyed by its input record alone: renaming it, or moving it to
+    /// another package, keeps the def hash. The input carries the group and
+    /// the filters, which the record binds.
     #[tokio::test]
-    async fn the_src_group_and_filters_reach_the_hash() {
-        let hash = |src: &'static str| async move {
+    async fn src_stays_out_of_the_hash() {
+        let def = |src: &'static str| async move {
             parse("//pkg:t", &[("src", s(src)), ("format", s("tar"))])
                 .await
                 .unwrap()
-                .hash
         };
-        assert_ne!(hash(":a|x").await, hash(":a|y").await);
-        assert_ne!(hash(":a|x").await, hash(":a").await);
-        assert_ne!(hash(":a[x.tar]").await, hash(":a[y.tar]").await);
+        let plain = def(":a").await.hash;
+        for src in [":renamed", "//other:a", ":a|x", ":a[x.tar]"] {
+            let def = def(src).await;
+            assert_eq!(def.hash, plain, "{src}");
+            assert_eq!(
+                def.inputs[0].r#ref,
+                TargetAddr::parse(src, &def.addr.package).unwrap()
+            );
+        }
     }
 
     #[tokio::test]
@@ -887,16 +890,14 @@ mod tests {
     }
 
     /// The def hash of a target that names its format, rebuilt from the
-    /// bytes it hashed before `tar.xz`, `gz` and `executable` existed: those
-    /// must not move an existing key, `executable = False` included.
+    /// bytes it holds: an option left at its default adds nothing to it,
+    /// `executable = False` included.
     #[tokio::test]
     async fn an_existing_target_keeps_its_def_hash() {
         let pinned = |strip: u32, out: &str| {
             let mut h = Xxh3::new();
             h.update(&EXTRACT_FORMAT_VERSION.to_le_bytes());
             h.update(b"//pkg:t");
-            h.update(b"\0");
-            h.update(b"//pkg:a");
             h.update(b"\0");
             h.update(&[1]);
             h.update(b"tar.gz");
@@ -934,8 +935,8 @@ mod tests {
     #[tokio::test]
     async fn a_target_with_patterns_keeps_its_def_hash() {
         let mut h = Xxh3::new();
-        h.update(&1u32.to_le_bytes()); // EXTRACT_FORMAT_VERSION
-        h.update(b"//pkg:t\0//pkg:a\0");
+        h.update(&2u32.to_le_bytes()); // EXTRACT_FORMAT_VERSION
+        h.update(b"//pkg:t\0");
         h.update(&[1]);
         h.update(b"tar.gz\0");
         h.update(&0u32.to_le_bytes()); // strip_components
