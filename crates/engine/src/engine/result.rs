@@ -5683,32 +5683,37 @@ impl Engine {
         let no_scratch = opts.no_scratch;
         let reads = reads.to_vec();
 
+        // Computed again only after a query's cycle, which failed the first
+        // attempt before it built anything: `handoff` is then still empty.
         let resolution = rs
-            .data
-            .mem_locked_result
-            .once(
-                AddrKey(addr),
-                enclose!((self => engine, rs, handoff) move || async move {
-                    // The shared cell is addr-keyed and output/is_top-agnostic: it
-                    // decides build-vs-hit and nothing else. The codegen write-back
-                    // and fixpoint storage are not here (they hang off
-                    // `execute_and_cache`, single-flighted on their own per-addr
-                    // key), so the one frame-dependent thing this cell runs is
-                    // how a remote hit is proven (`reads`).
-                    let opts = ExecuteOptions {
-                        hashin: &hashin,
-                        spec: &spec,
-                        def: &def_owned,
-                        force,
-                        interactive,
-                        shell,
-                        no_scratch,
-                    };
-                    let (resolution, read) =
-                        engine.resolve_locked_inner(rs, &reads, &opts).await?;
-                    *handoff.lock() = read;
-                    anyhow::Ok(resolution)
-                }),
+            .memoized(
+                &rs.data.mem_locked_result,
+                || AddrKey(addr.clone()),
+                || {
+                    enclose!((
+                        self => engine, rs, handoff, hashin, spec, def_owned, interactive, reads
+                    ) move || async move {
+                        // The shared cell is addr-keyed and output/is_top-agnostic: it
+                        // decides build-vs-hit and nothing else. The codegen write-back
+                        // and fixpoint storage are not here (they hang off
+                        // `execute_and_cache`, single-flighted on their own per-addr
+                        // key), so the one frame-dependent thing this cell runs is
+                        // how a remote hit is proven (`reads`).
+                        let opts = ExecuteOptions {
+                            hashin: &hashin,
+                            spec: &spec,
+                            def: &def_owned,
+                            force,
+                            interactive,
+                            shell,
+                            no_scratch,
+                        };
+                        let (resolution, read) =
+                            engine.resolve_locked_inner(rs, &reads, &opts).await?;
+                        *handoff.lock() = read;
+                        anyhow::Ok(resolution)
+                    })
+                },
             )
             .await
             .map_err(unwrap_arc_err)?;
@@ -7037,21 +7042,29 @@ impl Engine {
         let no_scratch = opts.no_scratch;
         let key = (AddrKey(addr.clone()), hashin.clone());
 
-        rs.data
-            .mem_execute_cache
-            .once(
-                key,
-                enclose!((self => engine, rs) move || async move {
+        // Computed again only after a query's cycle. That is met while the
+        // target's inputs are resolved, never once its driver was called, so
+        // the target still runs once.
+        rs.memoized(&rs.data.mem_execute_cache, || key.clone(), || {
+                enclose!((self => engine, rs, addr, spec, def, hashin, interactive) move || async move {
                     // Approval gate: an `approval`-required target pauses here for
                     // an explicit user decision (interactive Y/N, stdin prompt, or
-                    // `--auto-approve`). Single-flighted by this memoizer cell, so
-                    // a target prompts at most once per request. Runs before the
-                    // execute semaphore is acquired, so a waiting prompt holds no
-                    // worker permit.
-                    engine
-                        .gate_approval(&rs, &spec, &def)
+                    // `--auto-approve`). In a cell of its own, so a target prompts
+                    // at most once per request even when this one is computed
+                    // again. Runs before the execute semaphore is acquired, so a
+                    // waiting prompt holds no worker permit.
+                    if spec.approval.required {
+                        rs.memoized(
+                            &rs.data.mem_approval,
+                            || (AddrKey(addr.clone()), hashin.clone()),
+                            || enclose!((engine, rs, spec, def) move || async move {
+                                engine.gate_approval(&rs, &spec, &def).await
+                            }),
+                        )
                         .await
+                        .map_err(unwrap_arc_err)
                         .with_context(|| format!("approval {addr}"))?;
+                    }
                     hcore::hmemoizer::set_phase("execute_cache:engine_execute");
                     // `_execute_guard` is held to the end of this closure, past
                     // `cache_locally`, which reads the outputs out of the sandbox
@@ -7290,8 +7303,8 @@ impl Engine {
 
                     hcore::hmemoizer::clear_phase();
                     out
-                }),
-            )
+                })
+            })
             .await
             .map_err(unwrap_arc_err)
     }

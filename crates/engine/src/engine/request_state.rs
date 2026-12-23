@@ -886,6 +886,10 @@ pub struct RequestStateData {
         Result<Arc<crate::engine::result::MemoResult>, ArcErr>,
     >,
     pub(crate) mem_execute_cache: Memoizer<(AddrKey, String), ExecuteCacheResult>,
+    /// The approval of a run that needs one, keyed as the run. Apart from
+    /// `mem_execute_cache` because that one computes again after a query's
+    /// cycle ([`RequestState::memoized`]), and nobody is asked twice.
+    pub(crate) mem_approval: Memoizer<(AddrKey, String), Result<(), ArcErr>>,
     /// Single-flights the per-addr result-LOCK + cache-fetch/execute, keyed by
     /// `Addr` ALONE (not `is_top`/`outputs`). The `(outputs, is_top)`
     /// `mem_result` cells all await this, share its one riding read guard (held
@@ -3228,6 +3232,7 @@ impl Engine {
             dep_dag: Mutex::new(DepDag::new()),
             speculative_live: std::sync::atomic::AtomicUsize::new(0),
             mem_execute_cache: Memoizer::with_tag_task("execute_cache", self.runtime.clone()),
+            mem_approval: Memoizer::with_tag_task("approval", self.runtime.clone()),
             mem_locked_result: Memoizer::with_tag_task("locked_result", self.runtime.clone()),
             mem_codegen_tree: Memoizer::with_tag_task("codegen_tree", self.runtime.clone()),
             mem_credential_sandbox: Memoizer::with_tag_task(
