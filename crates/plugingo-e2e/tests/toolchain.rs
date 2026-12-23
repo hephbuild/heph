@@ -534,13 +534,14 @@ async fn launcher_probe_ignores_a_newer_go_mod() -> anyhow::Result<()> {
 }
 
 /// `go.golist` writes the address of each file's producer into
-/// `package_addrs.bin`, so its key holds the address of a source that comes
-/// through a group, which the target itself does not name: renaming the
-/// member moves the key, though it still writes the same file.
+/// `package_addrs.bin`, so its key holds that address, of a source it names
+/// and of one that comes through a group, which the target itself does not
+/// name: renaming the producer moves the key, though it still writes the same
+/// file.
 #[tokio::test]
-async fn golist_key_holds_the_address_of_a_group_member() -> anyhow::Result<()> {
+async fn golist_key_holds_the_address_of_a_sources_producer() -> anyhow::Result<()> {
     require_go!();
-    let key = async |member: &str| -> anyhow::Result<String> {
+    let key = async |member: &str, src: &str| -> anyhow::Result<String> {
         let dir = hcore::fsutil::tempdir()?;
         let root = dir.path().canonicalize()?;
         write_build(&root, "tools", &launcher_target("go", "/unused", None))?;
@@ -553,8 +554,9 @@ async fn golist_key_holds_the_address_of_a_group_member() -> anyhow::Result<()> 
                  target(name = \"G\", driver = \"group\", deps = [{dep}])\n\
                  target(name = \"list\", driver = \"go.golist\", import_path = \"example.com/lib\", \
                  goos = {goos}, goarch = {goarch}, go_version = {go}, firstparty = True, \
-                 deps = {{\"srcfiles\": [\":G\"]}}, \
+                 deps = {{\"srcfiles\": [{src}]}}, \
                  out = {{\"pkg\": [\"package.bin\"], \"addrs\": [\"package_addrs.bin\"]}})\n",
+                src = star(src),
                 member = star(member),
                 dep = star(&format!(":{member}")),
                 goos = star(hcore::htplatform::os()),
@@ -565,9 +567,127 @@ async fn golist_key_holds_the_address_of_a_group_member() -> anyhow::Result<()> 
         let ws = make_workspace_with_gotool(dir, TOOLS_GO)?;
         hashin(&ws, "//lib:list").await
     };
-    let first = key("src").await?;
-    assert_eq!(key("src").await?, first, "the same workspace, the same key");
-    assert_ne!(key("renamed").await?, first, "the member's address moved");
+    let first = key("src", ":G").await?;
+    assert_eq!(
+        key("src", ":G").await?,
+        first,
+        "the same workspace, the same key"
+    );
+    assert_ne!(
+        key("renamed", ":G").await?,
+        first,
+        "the member's address moved"
+    );
+    assert_ne!(
+        key("renamed", ":renamed").await?,
+        key("src", ":src").await?,
+        "the source's address moved"
+    );
+    Ok(())
+}
+
+/// What a `go.link` of [`link_key`] is made of: the target names of its main
+/// package's archive and of `lib/a`'s, the producer each import path links
+/// (`lib/a`'s, then `lib/b`'s), and its toolchain.
+struct Link {
+    main: &'static str,
+    a: &'static str,
+    deps: [&'static str; 2],
+    toolchain: (&'static str, &'static str),
+}
+
+const LINK: Link = Link {
+    main: "main",
+    a: "a",
+    deps: ["a", "b"],
+    toolchain: ("sdk", "go"),
+};
+
+/// The key of a `go.link` of `main` against two archives, in a fresh
+/// workspace. A key needs the inputs' content, not the link: no archive here
+/// is a real one, and no Go runs.
+async fn link_key(link: &Link) -> anyhow::Result<String> {
+    let dir = hcore::fsutil::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let (sdk_pkg, sdk_name) = link.toolchain;
+    write_build(&root, sdk_pkg, &launcher_target(sdk_name, "/unused", None))?;
+    // The file and its bytes are the same whatever the target is called.
+    let archive = |name: &str, file: &str| {
+        format!(
+            "target(name = {name}, driver = \"bash\", out = {out}, run = {run})\n",
+            name = star(name),
+            out = star(&format!("{file}.a")),
+            run = star(&format!("echo {file} > $OUT")),
+        )
+    };
+    let [dep_a, dep_b] = link.deps.map(|d| star(&format!(":{d}")));
+    write_build(
+        &root,
+        "lib",
+        &format!(
+            "{main}{a}{b}target(name = \"link\", driver = \"go.link\", \
+             goos = {goos}, goarch = {goarch}, go_version = {go}, \
+             main_import_path = \"example.com/app\", \
+             import_paths = [\"example.com/lib/a\", \"example.com/lib/b\"], \
+             deps = {{\"lib_example_com_app\": [{main_dep}], \
+             \"lib_example_com_lib_a\": [{dep_a}], \"lib_example_com_lib_b\": [{dep_b}]}}, \
+             out = {{\"\": [\"app\"]}})\n",
+            main = archive(link.main, "main"),
+            a = archive(link.a, "a"),
+            b = archive("b", "b"),
+            goos = star(hcore::htplatform::os()),
+            goarch = star(hcore::htplatform::arch()),
+            go = star(&format!("//{sdk_pkg}:{sdk_name}")),
+            main_dep = star(&format!(":{}", link.main)),
+        ),
+    )?;
+    let ws = make_workspace_with_gotool(dir, TOOLS_GO)?;
+    hashin(&ws, "//lib:link").await
+}
+
+/// A link's key holds which archive each import path is linked from, by the
+/// archive's bytes: renaming the target that made one keeps the key, and
+/// swapping two archives between their import paths, the same set of bytes,
+/// moves it.
+#[tokio::test]
+async fn link_key_holds_the_archive_of_each_import_path_not_its_address() -> anyhow::Result<()> {
+    let base = link_key(&LINK).await?;
+    assert_eq!(link_key(&LINK).await?, base, "the same workspace");
+    let renamed_lib = Link {
+        a: "renamed",
+        deps: ["renamed", "b"],
+        ..LINK
+    };
+    assert_eq!(link_key(&renamed_lib).await?, base, "a lib was renamed");
+    let renamed_main = Link {
+        main: "renamed",
+        ..LINK
+    };
+    assert_eq!(link_key(&renamed_main).await?, base, "main was renamed");
+    let swapped = Link {
+        deps: ["b", "a"],
+        ..LINK
+    };
+    assert_ne!(link_key(&swapped).await?, base, "two archives were swapped");
+    Ok(())
+}
+
+/// The run sees where its toolchain is staged (GOROOT, for a tree), which is
+/// the package its files are in: their paths are in their hashout. So the key
+/// holds the package through the files, and not the target's name.
+#[tokio::test]
+async fn link_key_holds_the_toolchains_files_and_paths_not_its_name() -> anyhow::Result<()> {
+    let base = link_key(&LINK).await?;
+    let renamed = Link {
+        toolchain: ("sdk", "golang"),
+        ..LINK
+    };
+    assert_eq!(link_key(&renamed).await?, base, "the target was renamed");
+    let moved = Link {
+        toolchain: ("other", "go"),
+        ..LINK
+    };
+    assert_ne!(link_key(&moved).await?, base, "its files moved");
     Ok(())
 }
 

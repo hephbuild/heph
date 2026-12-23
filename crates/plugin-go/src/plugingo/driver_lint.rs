@@ -264,8 +264,6 @@ struct GoLintSpec {
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct LintToolchain {
     gotool: String,
-    /// The toolchain tool's address, formatted.
-    toolchain: String,
     /// Only whether it is set reaches the hash (D35).
     toolchain_probe: Option<Deferred<String>>,
 }
@@ -324,7 +322,8 @@ struct GoLintDef {
 /// (`std_facts_imports`), not a per-package `_lint-facts`.
 /// 5: every unit passes `-heph-module-dir` (`module_dir`), so heph-govet runs
 /// at the module root whatever the config enables.
-const GO_LINT_FORMAT_VERSION: u32 = 5;
+/// 6: no address of the toolchain in the hash.
+const GO_LINT_FORMAT_VERSION: u32 = 6;
 
 /// Hash `items` as a sorted view, with its length: the provider's import
 /// walks dedup through per-process-randomized sets, so iteration order must
@@ -344,7 +343,7 @@ impl Hash for GoLintDef {
         self.import_path.hash(state);
         self.goos.hash(state);
         self.goarch.hash(state);
-        self.go_version.hash(state);
+        crate::plugingo::toolchain::hashed_gotool(&self.go_version).hash(state);
         self.lang.hash(state);
         self.build_tags.hash(state);
         self.goexperiment.hash(state);
@@ -376,8 +375,7 @@ impl Hash for GoLintDef {
         // the probe only by whether one is read (D35).
         if let Some(tc) = &self.toolchain {
             "toolchain".hash(state);
-            tc.gotool.hash(state);
-            tc.toolchain.hash(state);
+            crate::plugingo::toolchain::hashed_gotool(&tc.gotool).hash(state);
             tc.toolchain_probe.is_some().hash(state);
         }
         // Sources, archives, facts and the govet binary arrive via inputs; the
@@ -453,12 +451,12 @@ impl ManagedDriver for GoLintDriver {
                 "go.lint: `gotool` stages the toolchain for the go.mod linters, so it needs a \
                  `{GO_MOD_GROUP}` dep group"
             );
-            let (input, name) =
-                crate::plugingo::toolchain::action_toolchain_input(&spec.gotool, self.host)?;
-            inputs.push(input);
+            inputs.push(crate::plugingo::toolchain::action_toolchain_input(
+                &spec.gotool,
+                self.host,
+            )?);
             Some(LintToolchain {
                 gotool: spec.gotool,
-                toolchain: name,
                 toolchain_probe: spec.toolchain_probe,
             })
         };
@@ -3375,24 +3373,23 @@ mod tests {
     #[tokio::test]
     async fn the_d15_toolchain_and_d18_files_are_hashed_inputs_only_when_staged() {
         let base = hash_of(&lint_def());
-        let staged = GoLintDef {
-            toolchain: Some(LintToolchain {
-                gotool: V.into(),
-                toolchain: "//@heph/go/toolchain:go".into(),
-                toolchain_probe: None,
-            }),
-            ..lint_def()
+        let staging = |gotool: &str| {
+            hash_of(&GoLintDef {
+                toolchain: Some(LintToolchain {
+                    gotool: gotool.into(),
+                    toolchain_probe: None,
+                }),
+                ..lint_def()
+            })
         };
-        assert_ne!(hash_of(&staged), base, "a staged toolchain moves the hash");
-        let other_tool = GoLintDef {
-            toolchain: Some(LintToolchain {
-                gotool: "host".into(),
-                toolchain: "//@heph/go/toolchain/host:go".into(),
-                toolchain_probe: None,
-            }),
-            ..lint_def()
-        };
-        assert_ne!(hash_of(&other_tool), hash_of(&staged), "per toolchain");
+        assert_ne!(staging(V), base, "a staged toolchain moves the hash");
+        assert_ne!(staging("host"), staging(V), "per toolchain");
+        assert_ne!(staging("host"), staging("//tools:go"), "per kind");
+        assert_eq!(
+            staging("//tools:go"),
+            staging("//sdk/new:golang"),
+            "the target's address is not in the hash"
+        );
 
         let go_mod = Addr::new(
             PkgBuf::from("@heph/fs"),

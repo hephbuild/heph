@@ -154,8 +154,7 @@ struct GoLinkSpec {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct LinkLib {
     import_path: String,
-    /// The dep's address as parsed against the target's package, so `:x` and
-    /// `//pkg:x` hash alike.
+    /// The dep's address, for errors. Off the hash.
     addr: String,
 }
 
@@ -164,8 +163,6 @@ struct GoLinkDef {
     goos: String,
     goarch: String,
     go_version: String,
-    /// The toolchain tool's address, formatted.
-    toolchain: String,
     /// See [`GoLinkSpec::toolchain_probe`]. Only whether it is set reaches the
     /// hash (D35).
     toolchain_probe: Option<Deferred<String>>,
@@ -176,7 +173,7 @@ struct GoLinkDef {
     test_binary: bool,
     /// Empty for a test link (main archive in [`TESTMAIN_DEP_GROUP`]).
     main_import_path: String,
-    /// The main archive's dep address.
+    /// The main archive's dep address, for errors. Off the hash.
     main_addr: String,
     /// Sorted by import path, which is the order the importcfg is written in.
     libs: Vec<LinkLib>,
@@ -206,18 +203,17 @@ fn main_group(main_import_path: &str) -> String {
 }
 
 /// Bump to invalidate every cached `go.link` binary whenever the link command
-/// shape changes.
-const GO_LINK_FORMAT_VERSION: u32 = 2;
+/// shape changes. 3: no address of a dep or of the toolchain in the hash.
+const GO_LINK_FORMAT_VERSION: u32 = 3;
 
 impl Hash for GoLinkDef {
     fn hash<H: Hasher>(&self, state: &mut H) {
         GO_LINK_FORMAT_VERSION.hash(state);
-        self.go_version.hash(state);
+        crate::plugingo::toolchain::hashed_gotool(&self.go_version).hash(state);
         // The toolchain's content reaches the key through its tool input's
         // hashout. Never the probe reference's text: it names the runner,
         // whose address is in no def hash (D35). The engine adds the
         // runtime-read marker.
-        self.toolchain.hash(state);
         self.toolchain_probe.is_some().hash(state);
         self.goos.hash(state);
         self.goarch.hash(state);
@@ -239,19 +235,18 @@ impl Hash for GoLinkDef {
             1u8.hash(state);
             self.main_import_path.hash(state);
         }
-        self.main_addr.hash(state);
-        // Which archive went to which import path. `hashin` hashes the deps'
-        // content as a sorted set, which loses the pairing, and a swapped pair
-        // is a different binary. Sorted at parse.
+        // The import paths the importcfg names, sorted at parse. Which archive
+        // each one links is in the key through the archive's input: its slot
+        // names the import path's dep group, beside the archive's content.
         self.libs.len().hash(state);
         for lib in &self.libs {
             lib.import_path.hash(state);
-            lib.addr.hash(state);
         }
         // In order, as the raw text: a `${read://…}` producer's content reaches
         // the key through its input, so the reference itself is what is hashed.
         self.flags.hash(state);
         // Not hashed:
+        // - `main_addr` and each lib's `addr`: the run names them in errors only;
         // - the GOCACHE directory: sandbox-local, and `go tool link` reads no
         //   build cache, so it cannot change the binary;
         // - the per-group dep counts: each group is checked at parse to hold
@@ -305,9 +300,10 @@ impl ManagedDriver for GoLinkDriver {
         let mut inputs = dep_inputs(&spec.deps, &pkg, |_, _| DepShape::staged(&[]))?;
 
         // The toolchain, as the tool `go`: read-only and staged per file (I3).
-        let (toolchain, toolchain_name) =
-            crate::plugingo::toolchain::action_toolchain_input(&spec.go_version, self.host)?;
-        inputs.push(toolchain);
+        inputs.push(crate::plugingo::toolchain::action_toolchain_input(
+            &spec.go_version,
+            self.host,
+        )?);
 
         let main_addr = single_dep(
             &spec.deps,
@@ -371,7 +367,6 @@ impl ManagedDriver for GoLinkDriver {
             goos: spec.goos,
             goarch: spec.goarch,
             go_version: spec.go_version,
-            toolchain: toolchain_name,
             toolchain_probe: spec.toolchain_probe,
             goexperiment,
             buildmode: spec.buildmode,
@@ -1394,7 +1389,10 @@ mod tests {
 
     /// D12: every hashed field moves the def hash; resources and the runner
     /// (a hashed input, not part of the def) do not, and neither does the
-    /// order of `goexperiment` or `import_paths`.
+    /// order of `goexperiment` or `import_paths`. Which target makes an
+    /// archive does not either (`parse_pins`): the archive's slot and content
+    /// are in the key, as plugingo-e2e's
+    /// `link_key_holds_the_archive_of_each_import_path_not_its_address` shows.
     #[tokio::test]
     async fn link_def_hash_moves_with_each_field() {
         let base = parse(spec(2, &["-X", "main.v=1"])).await.hash;
@@ -1436,28 +1434,6 @@ mod tests {
                     import_path_to_dep_group("example.com/other"),
                     list(&["//app:build_lib"]),
                 );
-                sp
-            }),
-            ("main addr", {
-                let mut sp = spec(2, &["-X", "main.v=1"]);
-                let Some(Value::Map(deps)) = sp.config.get_mut("deps") else {
-                    panic!("deps");
-                };
-                deps.insert(
-                    import_path_to_dep_group("example.com/app"),
-                    list(&["//app:other_lib"]),
-                );
-                sp
-            }),
-            ("lib pairing", {
-                // Same two addresses, swapped between the import paths: the
-                // inputs' content is the same set, the binary is not.
-                let mut sp = spec(2, &["-X", "main.v=1"]);
-                let Some(Value::Map(deps)) = sp.config.get_mut("deps") else {
-                    panic!("deps");
-                };
-                deps.insert(import_path_to_dep_group(&lib_ip(0)), list(&[&lib_addr(1)]));
-                deps.insert(import_path_to_dep_group(&lib_ip(1)), list(&[&lib_addr(0)]));
                 sp
             }),
         ];

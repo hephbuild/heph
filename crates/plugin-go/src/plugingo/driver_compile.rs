@@ -194,8 +194,6 @@ struct GoCompileDef {
     goos: String,
     goarch: String,
     go_version: String,
-    /// The toolchain tool's address, formatted.
-    toolchain: String,
     /// See [`GoCompileSpec::toolchain_probe`]. Only whether it is set reaches
     /// the hash (D35).
     toolchain_probe: Option<Deferred<String>>,
@@ -239,7 +237,8 @@ struct GoCompileDef {
 /// command shape or embed resolution semantics change.
 /// v6: `-lang` from the module's `go` line.
 /// v7: export data split from the object code (`-linkobj`).
-const GO_COMPILE_FORMAT_VERSION: u32 = 7;
+/// v8: no address of the toolchain in the hash.
+const GO_COMPILE_FORMAT_VERSION: u32 = 8;
 
 impl Hash for GoCompileDef {
     fn hash<H: Hasher>(&self, state: &mut H) {
@@ -254,12 +253,11 @@ impl Hash for GoCompileDef {
             .hash(state);
         self.goos.hash(state);
         self.goarch.hash(state);
-        self.go_version.hash(state);
+        crate::plugingo::toolchain::hashed_gotool(&self.go_version).hash(state);
         // The toolchain's content reaches the key through its tool input's
         // hashout. Never the probe reference's text: it names the runner,
         // whose address is in no def hash (D35). The engine adds the
         // runtime-read marker.
-        self.toolchain.hash(state);
         self.toolchain_probe.is_some().hash(state);
         // Variant toolchain knobs — each changes compiler output, so each must
         // key the cache. `goexperiment` is already sorted at variant-parse time;
@@ -331,7 +329,7 @@ impl ManagedDriver for GoCompileDriver {
         })?;
 
         // The toolchain, as the tool `go`: read-only and staged per file (I3).
-        let (toolchain, toolchain_name) =
+        let toolchain =
             crate::plugingo::toolchain::action_toolchain_input(&spec.go_version, self.host)?;
         inputs.push(toolchain);
         let deps = DepGroups::of(&spec.deps);
@@ -364,7 +362,6 @@ impl ManagedDriver for GoCompileDriver {
             goos: spec.goos,
             goarch: spec.goarch,
             go_version: spec.go_version,
-            toolchain: toolchain_name,
             toolchain_probe: spec.toolchain_probe,
             go_module: spec.go_module,
             go_variant: spec.go_variant,
@@ -2023,9 +2020,8 @@ mod driver_tests {
         assert_eq!(def_hash(&compile_def(false)), NON_RACE_COMPILE_HASH);
     }
 
-    /// Pinned at `GO_COMPILE_FORMAT_VERSION` 7 (the `-linkobj` split), for a
-    /// linux/amd64 SDK.
-    const NON_RACE_COMPILE_HASH: u64 = 11909998966943371198;
+    /// Pinned at `GO_COMPILE_FORMAT_VERSION` 8 (no toolchain address).
+    const NON_RACE_COMPILE_HASH: u64 = 10870083421719152934;
 
     fn compile_def(race: bool) -> GoCompileDef {
         GoCompileDef {
@@ -2037,15 +2033,6 @@ mod driver_tests {
             goos: "linux".to_string(),
             goarch: "amd64".to_string(),
             go_version: crate::plugingo::toolchain::HASH_GOLDEN_GO_VERSION.to_string(),
-            // A fixed SDK platform: the host's would pin one machine's hash.
-            toolchain: crate::plugingo::toolchain::toolchain_addr_on(
-                crate::plugingo::toolchain::HASH_GOLDEN_GO_VERSION,
-                crate::plugingo::toolchain::HostPlatform {
-                    goos: "linux",
-                    goarch: "amd64",
-                },
-            )
-            .format(),
             toolchain_probe: None,
             go_module: String::new(),
             lang: None,
@@ -2073,7 +2060,6 @@ mod driver_tests {
             goos: "linux".to_string(),
             goarch: "amd64".to_string(),
             go_version: crate::plugingo::toolchain::HASH_GOLDEN_GO_VERSION.to_string(),
-            toolchain: String::new(),
             toolchain_probe: None,
             go_module: String::new(),
             lang: None,
