@@ -128,13 +128,21 @@ ordinary undeclared-group error:
 ## Cache keys
 
 A consumer of `:G|lib` keys only the deps under `lib` (and their support
-files): see [CACHE_KEYS.md](CACHE_KEYS.md). Two exceptions, both
-over-hashing:
+files): see [CACHE_KEYS.md](CACHE_KEYS.md). One exception, which over-hashes:
+the `transitive` of every member of `G`, whatever its name, reaches a consumer
+of any one name.
 
-- the `transitive` of every member of `G`, whatever its name, reaches a
-  consumer of any one name;
-- renaming a name, or moving a dep under another one, can miss the cache for
-  a consumer of the whole of `G`.
+The members fill the place of the reference to the group. Swapping two groups'
+members, or what `:G|x` and `:G|y` name, moves the key of a consumer that reads
+them in two places. Renaming `G` or a member, or reordering `deps`, keeps an
+`exec` or `bash` consumer cached: its `$SRC` lists the files by path, never in
+the order `deps` does. A target that needs an order names its own deps
+(`deps = {"first": [":a"], "second": [":b"]}`) and reads `$SRC_FIRST
+$SRC_SECOND`.
+
+A driver that takes one thing from a dep refuses a group that hands it
+several: `oci.image`'s `base`, `oci.docker_build`'s `bases` and an entry of
+`oci.index`'s `images` each take one image.
 
 `heph inspect hashin --inputs //p:app` shows each member with the group and
 name it was selected through (`via`).
