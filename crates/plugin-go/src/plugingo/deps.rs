@@ -6,9 +6,12 @@
 //! rebuilds the same origins from that record and finds each input by equality,
 //! rather than decoding origin ids by prefix.
 
-use hdriver_support::driver_managed::ManagedRunRequest;
+use crate::plugingo::pkg_analysis::{GoPackage, decode_go_package};
+use crate::plugingo::toolchain::staged_listing;
+use hdriver_support::driver_managed::{ManagedRunInput, ManagedRunRequest};
 use std::collections::{BTreeMap, HashMap};
 use std::io::BufRead;
+use std::path::{Path, PathBuf};
 
 /// Origin id of the `i`-th dep of group `group`. The one place it is spelled:
 /// `parse` names the input with it and `run` looks the input up by it.
@@ -39,10 +42,77 @@ impl DepShape {
 
 /// Annotation of every dep input: the index of the dep it was declared as, in
 /// its group. Nothing reads it back. It is there for the key, which holds the
-/// annotations: a run tells the deps of a group apart
-/// ([`DepGroups::staged_paths_by_dep`]), and the slot's positions, counted
-/// over the members of transparent groups, do not say where one dep ends.
+/// annotations: a run reads a group's deps in declaration order and tells them
+/// apart ([`DepGroups::staged_paths_by_dep`]). The members of a transparent
+/// group are one dep and share its index.
 const DEP_INDEX_ANNOTATION: &str = "dep_index";
+
+/// The list file of `origin`'s dep: the paths it staged, and an input that has
+/// it. A support input can share its dep's origin but has no list, and which
+/// comes first is not in the key, so those are passed over.
+pub(crate) fn staged_list<'i>(
+    inputs: &'i [ManagedRunInput],
+    origin: &str,
+) -> Option<(&'i ManagedRunInput, &'i Path)> {
+    inputs
+        .iter()
+        .filter(|m| m.input.origin_id == origin)
+        .find_map(|m| Some((m, m.list_path.as_deref()?)))
+}
+
+/// The one file of `list` that `wanted` accepts, where a run reads exactly one
+/// `what`. More than one is refused, never picked from: the order a relocating
+/// group lists its deps in reaches the list, but not the key of the target
+/// that reads it. `producer` names the dep in an error, which shows paths
+/// relative to `root`.
+pub(crate) fn one_listed(
+    list: &Path,
+    producer: &str,
+    root: &Path,
+    what: &str,
+    wanted: impl Fn(&Path) -> bool,
+) -> anyhow::Result<PathBuf> {
+    use anyhow::Context as _;
+    let mut found = hdriver_support::driver_managed::read_listed_paths(list)
+        .with_context(|| format!("read the files {producer} staged"))?;
+    found.retain(|p| wanted(p));
+    found.sort_unstable();
+    found.dedup();
+    if found.len() > 1 {
+        anyhow::bail!(
+            "{producer} staged {n} files where one {what} is expected:{listing}",
+            n = found.len(),
+            listing = staged_listing(&found, root),
+        );
+    }
+    found
+        .pop()
+        .ok_or_else(|| anyhow::anyhow!("{producer} staged no {what}"))
+}
+
+/// The package a `_golist` target decoded, from the `package.bin` the dep of
+/// `origin` staged.
+pub(crate) fn read_golist(
+    req: &ManagedRunRequest<'_, '_>,
+    origin: &str,
+) -> anyhow::Result<GoPackage> {
+    use anyhow::Context as _;
+    let (_, list) = staged_list(&req.inputs, origin).context("the golist dep staged nothing")?;
+    // Every member of a transparent group shares the list: name them all.
+    let producers: std::collections::BTreeSet<String> = req
+        .inputs
+        .iter()
+        .filter(|m| m.input.origin_id == origin)
+        .map(|m| m.input.source_addr.format())
+        .collect();
+    let producers = producers.into_iter().collect::<Vec<_>>().join(", ");
+    let path = one_listed(list, &producers, &req.sandbox_ws_dir, "package.bin", |p| {
+        p.file_name().is_some_and(|n| n == "package.bin")
+    })?;
+    let file = std::fs::File::open(&path)
+        .with_context(|| format!("open the package.bin of {producers}"))?;
+    decode_go_package(file).with_context(|| format!("decode the package.bin of {producers}"))
+}
 
 /// The input for the `i`-th dep of `group`, origin [`dep_origin`]`(group, i)`.
 pub(crate) fn dep_input(
@@ -171,13 +241,7 @@ impl DepGroups {
         let mut by_dep: Vec<Vec<String>> = Vec::new();
         for origin in self.origins(group) {
             let mut out: Vec<String> = Vec::new();
-            // A support input can share its dep's origin but has no list file.
-            let Some((m, list_path)) = req
-                .inputs
-                .iter()
-                .filter(|m| m.input.origin_id == origin)
-                .find_map(|m| Some((m, m.list_path.as_deref()?)))
-            else {
+            let Some((m, list_path)) = staged_list(&req.inputs, &origin) else {
                 by_dep.push(out);
                 continue;
             };
@@ -214,15 +278,50 @@ impl DepGroups {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use hdriver_support::driver_managed::ManagedRunInput;
     use hplugin::driver::inputartifact::{InputArtifact, Type};
     use hplugin::driver::targetdef::TargetDef;
 
+    /// The error of `run`, a run whose golist dep (`//dep:x`) stages the
+    /// packages `one` and `two`, asserted to refuse them in either order.
+    pub(crate) fn assert_two_golists_refused<E: std::fmt::Display>(
+        run: impl Fn(&std::path::Path, ManagedRunInput) -> Result<(), E>,
+    ) {
+        for order in [["one", "two"], ["two", "one"]] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let files = order.map(|name| {
+                let file = dir.path().join(name).join("package.bin");
+                std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+                let pkg = crate::plugingo::pkg_analysis::GoPackage {
+                    import_path: format!("example.com/{name}"),
+                    ..Default::default()
+                };
+                let bytes = crate::plugingo::pkg_analysis::encode_go_package(&pkg).expect("encode");
+                std::fs::write(&file, bytes).expect("write package.bin");
+                file.display().to_string()
+            });
+            let list = list_file(
+                dir.path(),
+                "golist.list",
+                &files.each_ref().map(String::as_str),
+            );
+            let e = run(dir.path(), input(&dep_origin("golist", 0), Some(list)))
+                .expect_err("two package.bin, picked by the order they are listed in");
+            let e = format!("{e:#}");
+            assert!(
+                ["//dep:x", "one/package.bin", "two/package.bin"]
+                    .iter()
+                    .all(|want| e.contains(want)),
+                "{e}"
+            );
+        }
+    }
+
     /// A staged input of origin `origin`, its list file at `list` (`None` for a
     /// support input, which has none).
-    fn input(origin: &str, list: Option<std::path::PathBuf>) -> ManagedRunInput {
+    pub(crate) fn input(origin: &str, list: Option<std::path::PathBuf>) -> ManagedRunInput {
         ManagedRunInput {
             input: hplugin::driver::RunInput {
                 artifact: InputArtifact {
@@ -243,7 +342,11 @@ mod tests {
         }
     }
 
-    fn list_file(dir: &std::path::Path, name: &str, lines: &[&str]) -> std::path::PathBuf {
+    pub(crate) fn list_file(
+        dir: &std::path::Path,
+        name: &str,
+        lines: &[&str],
+    ) -> std::path::PathBuf {
         let p = dir.join(name);
         std::fs::write(&p, lines.join("\n")).expect("write list");
         p

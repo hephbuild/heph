@@ -485,7 +485,7 @@ pub(crate) struct GoToolchain {
 const STAGED_LISTED_MAX: usize = 20;
 
 /// `paths` relative to `root` where they are under it, one per line, capped.
-fn staged_listing(paths: &[std::path::PathBuf], root: &std::path::Path) -> String {
+pub(crate) fn staged_listing(paths: &[std::path::PathBuf], root: &std::path::Path) -> String {
     if paths.is_empty() {
         return "  (nothing)".to_string();
     }

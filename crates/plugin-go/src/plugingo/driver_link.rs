@@ -16,7 +16,7 @@
 //! environment.
 
 use crate::plugingo::addr_util::{LibUse, import_path_to_dep_group, lib_dep_ref};
-use crate::plugingo::deps::{DepShape, dep_inputs, dep_origin};
+use crate::plugingo::deps::{DepShape, dep_inputs, dep_origin, one_listed};
 use crate::plugingo::factors::{BuildMode, Factors};
 use crate::plugingo::listed;
 use crate::plugingo::parse_util::{def_hash, pkg_outputs};
@@ -41,7 +41,6 @@ use hplugin::provider::TargetSpec;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::hash::{Hash, Hasher};
-use std::io::BufRead;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -458,31 +457,20 @@ fn pair_archives<'d, 'l>(
         .collect()
 }
 
-/// The first file a dep's list names: the archive of a one-output lib.
-fn first_listed(list: &Path, producer: &str) -> anyhow::Result<String> {
-    let f =
-        std::fs::File::open(list).with_context(|| format!("open the dep list of {producer}"))?;
-    for line in std::io::BufReader::new(f).lines() {
-        let line = line.with_context(|| format!("read the dep list of {producer}"))?;
-        if !line.is_empty() {
-            return Ok(line);
-        }
-    }
-    anyhow::bail!("{producer} staged no archive")
+/// The one archive a dep's list names.
+fn listed_archive(list: &Path, producer: &str, ws: &Path) -> anyhow::Result<std::path::PathBuf> {
+    one_listed(list, producer, ws, "archive", |_| true)
 }
 
 /// The importcfg: one `packagefile <import>=<archive>` per lib, in `libs`
-/// order (sorted by import path).
-fn importcfg(libs: &[LinkLib], lists: &HashMap<&str, &Path>) -> anyhow::Result<String> {
+/// order (sorted by import path). `ws` is the sandbox's workspace dir.
+fn importcfg(libs: &[LinkLib], lists: &HashMap<&str, &Path>, ws: &Path) -> anyhow::Result<String> {
+    use std::fmt::Write as _;
     let pairs = pair_archives(libs, lists)?;
     let mut out = String::new();
     for ((ip, list), lib) in pairs.into_iter().zip(libs) {
-        let archive = first_listed(list, &lib.addr)?;
-        out.push_str("packagefile ");
-        out.push_str(ip);
-        out.push('=');
-        out.push_str(&archive);
-        out.push('\n');
+        let archive = listed_archive(list, &lib.addr, ws)?;
+        writeln!(out, "packagefile {ip}={}", archive.display()).context("format importcfg")?;
     }
     Ok(out)
 }
@@ -520,7 +508,7 @@ fn link_args(
     importcfg: &Path,
     flags: Vec<String>,
     out: &Path,
-    main_archive: String,
+    main_archive: std::path::PathBuf,
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec![
         "-importcfg".into(),
@@ -602,13 +590,13 @@ impl GoLinkDriver {
         }
 
         let lists = list_paths_by_origin(&req.inputs);
-        let cfg = importcfg(&def.libs, &lists)?;
+        let cfg = importcfg(&def.libs, &lists, &req.sandbox_ws_dir)?;
         let importcfg_path = work.join("importcfg");
         std::fs::write(&importcfg_path, cfg).context("write importcfg")?;
         let main_list = lists
             .get(dep_origin(&def.main_group(), 0).as_str())
             .with_context(|| format!("no staged archive for the main package {}", def.main_addr))?;
-        let main_archive = first_listed(main_list, &def.main_addr)?;
+        let main_archive = listed_archive(main_list, &def.main_addr, &req.sandbox_ws_dir)?;
 
         let mut flags = Vec::with_capacity(def.flags.len());
         for flag in &def.flags {
@@ -1051,6 +1039,16 @@ mod tests {
             def: &TargetDef,
             deferred: &[(&str, &str)],
         ) -> anyhow::Result<ManagedRunResponse> {
+            self.run_with(def, deferred, self.inputs(def.def::<GoLinkDef>()))
+                .await
+        }
+
+        async fn run_with(
+            &self,
+            def: &TargetDef,
+            deferred: &[(&str, &str)],
+            inputs: Vec<ManagedRunInput>,
+        ) -> anyhow::Result<ManagedRunResponse> {
             let id = "t".to_string();
             let mut request = hplugin::driver::RunRequest::new(&id, def, self.dir.path());
             for (raw, v) in deferred {
@@ -1064,7 +1062,7 @@ mod tests {
                 sandbox_dir: self.dir.path().to_path_buf(),
                 sandbox_ws_dir: self.ws(),
                 sandbox_pkg_dir: self.ws().join("app"),
-                inputs: self.inputs(def.def::<GoLinkDef>()),
+                inputs,
             };
             let ct = hcore::hasync::StdCancellationToken::new();
             GoLinkDriver::new().run(req, &ct).await
@@ -1248,6 +1246,50 @@ mod tests {
                     .as_str()
             )
         );
+    }
+
+    /// A lib, or the main package, that stages two archives is refused: the
+    /// order a relocating group lists its deps in is not in the link's key, so
+    /// linking the first one listed would serve a stale binary.
+    #[tokio::test]
+    async fn two_archives_where_one_is_expected_are_refused() {
+        let def = parse(spec(1, &[])).await;
+        for (group, producer) in [
+            (import_path_to_dep_group(&lib_ip(0)), lib_addr(0)),
+            (
+                def.def::<GoLinkDef>().main_group(),
+                def.def::<GoLinkDef>().main_addr.clone(),
+            ),
+        ] {
+            for order in [["one.a", "two.a"], ["two.a", "one.a"]] {
+                let sb = Sandbox::new(None);
+                let inputs = sb.inputs(def.def::<GoLinkDef>());
+                let list = inputs
+                    .iter()
+                    .find(|m| m.input.origin_id == dep_origin(&group, 0))
+                    .and_then(|m| m.list_path.clone())
+                    .expect("the group's list");
+                let lines = order.map(|a| sb.ws().join(a).display().to_string());
+                std::fs::write(list, lines.join("\n")).expect("write list");
+                let e = sb
+                    .run_with(&def, &[], inputs)
+                    .await
+                    .err()
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{producer} staged two archives, one was linked: {:?}",
+                            order[0]
+                        )
+                    });
+                let e = format!("{e:#}");
+                assert!(
+                    [producer.as_str(), "one.a", "two.a"]
+                        .iter()
+                        .all(|want| e.contains(want)),
+                    "{e}"
+                );
+            }
+        }
     }
 
     /// D2: the importcfg comes from each lib's own group, sorted by import
