@@ -461,7 +461,7 @@ struct ChecksumStamp {
 /// when it last changed.
 #[cfg(unix)]
 #[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-struct FileVersion {
+pub(crate) struct FileVersion {
     dev: u64,
     ino: u64,
     size: u64,
@@ -473,7 +473,7 @@ struct FileVersion {
 impl FileVersion {
     /// `None` for a timestamp outside `i64` nanoseconds — such a file is simply
     /// never stamped.
-    fn of(meta: &std::fs::Metadata) -> Option<Self> {
+    pub(crate) fn of(meta: &std::fs::Metadata) -> Option<Self> {
         use std::os::unix::fs::MetadataExt as _;
         let ns = |sec: i64, nsec: i64| sec.checked_mul(1_000_000_000)?.checked_add(nsec);
         Some(Self {
@@ -483,6 +483,16 @@ impl FileVersion {
             mtime_ns: ns(meta.mtime(), meta.mtime_nsec())?,
             ctime_ns: ns(meta.ctime(), meta.ctime_nsec())?,
         })
+    }
+
+    /// Whether every write after `clock` gives the file another version: its
+    /// times are further from `clock` than [`RACY_STAMP_WINDOW_NS`].
+    pub(crate) fn settled(&self, clock: std::time::SystemTime) -> bool {
+        let clock_ns = clock
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i128::try_from(d.as_nanos()).unwrap_or(i128::MAX));
+        let newest = i128::from(self.ctime_ns.max(self.mtime_ns));
+        newest <= clock_ns - RACY_STAMP_WINDOW_NS
     }
 }
 
@@ -690,11 +700,7 @@ fn stamp_refusal(
     }
     // Read the clock only now, after the last look at the file: a write after
     // this instant gets a `ctime` the racy rule guarantees differs.
-    let now_ns = now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i128::try_from(d.as_nanos()).unwrap_or(i128::MAX));
-    let newest = i128::from(version.ctime_ns.max(version.mtime_ns));
-    (newest > now_ns - RACY_STAMP_WINDOW_NS).then_some("racy")
+    (!version.settled(now())).then_some("racy")
 }
 
 /// Remove the checksum stamps whose plugin file no longer exists, and those
