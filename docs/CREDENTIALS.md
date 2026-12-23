@@ -1877,10 +1877,8 @@ the key holds which values selected it.
 A producer source's material is keyed by the declaration that names the
 producer `P` and by `P`'s *definition* hash, as an `exec` source's is by its
 command: edit `P`'s definition (its command, its role argument) and the next
-`heph` fetches again. `P`'s input hash is not in the key, so editing `P`'s
-sources, or anything else `P` reads, keeps the cached material, and the
-identity it carries, until it expires or `heph auth login --force <addr>`
-forgets it. This is the same accepted exemption as an `exec` source's files.
+`heph` fetches again. What `P` reads, and where it reads it, is keyed beside
+the definition (`producer-inputs`, below).
 The definition joined the key in one release, so every stored producer entry
 was fetched once more after that upgrade.
 
@@ -1940,6 +1938,16 @@ hashed input, so such a producer keeps its key):
   happens to print does not, so a dep that writes a nonce or a timestamp
   does not mint again in every process.
 
+Each input is keyed once for every place it is read, in the producer and in
+each uncached input under it: with the target that reads it, the record that
+target's `hashin` holds of it (its slot, e.g. `deps` and the name there, its
+mode, its selection; [CACHE_KEYS.md](CACHE_KEYS.md)) and its address. So two
+deps that trade names (`{"role": [":x"], "fallback": [":y"]}` with `:x` and
+`:y` swapped) mint again, although an `exec` or `bash` definition hash holds
+the names alone. Unlike a `hashin`, the address is always in: renaming a dep
+mints again for nothing, which is the safe way for a key that decides who a
+build acts as.
+
 What still keys nothing: what an uncached input's run reads that it does not
 declare (the network, a host file), and runtime-only deps. An uncached
 input-less leaf whose output is not a function of its definition (`date >
@@ -1965,7 +1973,11 @@ producer's own `hashin`, which runs its uncached deps that have inputs, is
 computed only on a miss, before the producer's flight, and finds these
 already resolved: a store hit runs none of the producer's uncached deps
 with inputs. Every stored producer entry with
-a hashed input is fetched once more after the upgrade, since its key moved.
+a hashed input is fetched once more after the upgrade, since its key moved,
+and once more after the upgrade that added where each input is read. What
+was derived under such an entry is acquired again with it. Neither asks
+anyone to sign in again: a producer does not sign in, and a sign-in's state
+(`~/.heph/auth-state`) is found by its source's declaration, not by this key.
 
 That digest is **keyed** (BLAKE3's keyed mode) with a secret of the home,
 `<home>/auth.key`: 32 random bytes at mode `0600`, created on the first acquire
