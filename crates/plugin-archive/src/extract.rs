@@ -327,7 +327,6 @@ impl ManagedDriver for Driver {
                     .with_context(|| format!("{}: `{option}`", addr.format()))?;
             }
         }
-        let executable = spec.executable;
 
         let pkg = addr.package.clone();
         let src = TargetAddr::parse(&spec.src, &pkg)
@@ -342,6 +341,28 @@ impl ManagedDriver for Driver {
                 .map_or(defaults.max_entries, NonZeroU64::get),
         };
 
+        let def = ExtractDef {
+            format,
+            strip_components: spec.strip_components,
+            include,
+            support_files,
+            executable: spec.executable,
+            limits,
+            out,
+        };
+        // Every field by name, so a new one is hashed or says why not.
+        let ExtractDef {
+            format,
+            strip_components,
+            include,
+            support_files,
+            executable,
+            // They decide only whether the run fails, and a failure is never
+            // cached; when it succeeds the tree is the same whatever the
+            // limits were, so raising one must not re-extract every archive.
+            limits: _,
+            out,
+        } = &def;
         let mut h = Xxh3::new();
         h.update(&EXTRACT_FORMAT_VERSION.to_le_bytes());
         h.update(addr.format().as_bytes());
@@ -349,8 +370,8 @@ impl ManagedDriver for Driver {
         // Not `src`: its record in the key binds the archive's bytes and its
         // file name (a gz's output is named after it), and the `|group` and
         // `[filters]` that pick the file. The run sees nothing of its address.
-        hash_format(&mut h, format, INFERENCE_VERSION);
-        h.update(&spec.strip_components.to_le_bytes());
+        hash_format(&mut h, *format, INFERENCE_VERSION);
+        h.update(&strip_components.to_le_bytes());
         h.update(out.as_bytes());
         // Each only when set, so every key from before the option stays put.
         // `out` holds no NUL (`check_rel`), so the separator keeps the two
@@ -360,7 +381,7 @@ impl ManagedDriver for Driver {
         // section carries `GLOB_VERSION` (`hash_patterns`): the key holds the
         // patterns' text, and a wax upgrade that changes what one matches
         // bumps it.
-        match &executable {
+        match executable {
             ExecutableArg::Bool(false) => {}
             ExecutableArg::Bool(true) => h.update(b"\0executable"),
             ExecutableArg::Patterns(p) => {
@@ -370,16 +391,13 @@ impl ManagedDriver for Driver {
         }
         if !include.is_empty() {
             h.update(b"\0include");
-            hash_patterns(&mut h, &include);
+            hash_patterns(&mut h, include);
         }
         // Moves what is extracted, and which artifact each file lands in.
         if !support_files.is_empty() {
             h.update(b"\0support_files");
-            hash_patterns(&mut h, &support_files);
+            hash_patterns(&mut h, support_files);
         }
-        // Not `limits`: they decide only whether the run fails, and a failure
-        // is never cached; when it succeeds the tree is the same whatever the
-        // limits were, so raising one must not re-extract every archive.
         let hash = format!("{:016x}", h.digest()).into_bytes();
         // Without `support_files`, the whole directory is the output. With
         // them, the bridge collects `include`'s files as the output and
@@ -402,22 +420,14 @@ impl ManagedDriver for Driver {
                     .map(|g| collected(Content::Glob(format!("{prefix}/{g}"))))
                     .collect()
             };
-            (below_out(&include), below_out(&support_files))
+            (below_out(include), below_out(support_files))
         };
 
         Ok(ParseResponse {
             target_def: TargetDef {
                 addr: addr.clone(),
                 labels: req.target_spec.labels.clone(),
-                raw_def: Arc::new(ExtractDef {
-                    format,
-                    strip_components: spec.strip_components,
-                    include,
-                    support_files,
-                    executable,
-                    limits,
-                    out,
-                }),
+                raw_def: Arc::new(def),
                 inputs: vec![Input {
                     dep_name: String::new(),
                     slot: Some(hplugin::driver::targetdef::InputSlot::new("src", "")),

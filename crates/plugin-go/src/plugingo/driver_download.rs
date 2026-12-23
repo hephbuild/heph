@@ -124,15 +124,24 @@ const GO_DOWNLOAD_FORMAT_VERSION: u32 = 3;
 
 impl Hash for GoDownloadDef {
     fn hash<H: Hasher>(&self, state: &mut H) {
+        // Every field by name, so a new one is hashed or says why not.
+        let Self {
+            module,
+            version,
+            go_version,
+            toolchain_probe,
+            // A hashed input.
+            runner: _,
+        } = self;
         GO_DOWNLOAD_FORMAT_VERSION.hash(state);
-        self.module.hash(state);
-        self.version.hash(state);
-        crate::plugingo::toolchain::hashed_gotool(&self.go_version).hash(state);
+        module.hash(state);
+        version.hash(state);
+        crate::plugingo::toolchain::hashed_gotool(go_version).hash(state);
         // The toolchain's content reaches the key through its tool input's
         // hashout. Never the probe reference's text: it names the runner,
         // whose address is in no def hash (D35). The engine adds the
         // runtime-read marker.
-        self.toolchain_probe.is_some().hash(state);
+        toolchain_probe.is_some().hash(state);
     }
 }
 

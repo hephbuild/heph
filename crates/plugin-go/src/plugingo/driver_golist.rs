@@ -260,32 +260,48 @@ const GOLIST_ONLY_PASS_ENV: &[&str] = &["GOMODCACHE"];
 
 impl Hash for GoGolistDef {
     fn hash<H: Hasher>(&self, state: &mut H) {
+        // Every field by name, so a new one is hashed or says why not.
+        let Self {
+            import_path,
+            goos,
+            goarch,
+            go_version,
+            toolchain_probe,
+            build_tags,
+            goexperiment,
+            race,
+            with_test,
+            thirdparty_download_addr,
+            firstparty,
+            // A hashed input.
+            runner: _,
+        } = self;
         GO_GOLIST_FORMAT_VERSION.hash(state);
-        self.import_path.hash(state);
-        self.goos.hash(state);
-        self.goarch.hash(state);
-        crate::plugingo::toolchain::hashed_gotool(&self.go_version).hash(state);
-        self.build_tags.hash(state);
-        self.goexperiment.hash(state);
+        import_path.hash(state);
+        goos.hash(state);
+        goarch.hash(state);
+        crate::plugingo::toolchain::hashed_gotool(go_version).hash(state);
+        build_tags.hash(state);
+        goexperiment.hash(state);
         // Hashed only when set, so introducing race mode left every ordinary
         // `_golist` def hash — and therefore every cached listing — untouched.
         // The marker is a distinct string, so it cannot alias a neighbouring
         // field's contribution.
-        if self.race {
+        if *race {
             "race".hash(state);
         }
         // Flips the `go list` command line, and with it which fields come back
         // populated — so it must key the cache.
-        self.with_test.hash(state);
+        with_test.hash(state);
         // An address on purpose: the run writes it into `package_addrs.bin`,
         // and no input carries it.
-        self.thirdparty_download_addr.hash(state);
-        self.firstparty.hash(state);
+        thirdparty_download_addr.hash(state);
+        firstparty.hash(state);
         // The toolchain's content reaches the key through its tool input's
         // hashout. Never the probe reference's text: it names the runner,
         // whose address is in no def hash (D35). The engine adds the
         // runtime-read marker.
-        self.toolchain_probe.is_some().hash(state);
+        toolchain_probe.is_some().hash(state);
         // Not hashed: the deps. They state no slot, so the key record of each
         // one's input holds its group and index (the `origin_id`), its content
         // and, since the run writes that too, its producer's address.

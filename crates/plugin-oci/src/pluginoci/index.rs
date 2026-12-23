@@ -138,12 +138,20 @@ const OCI_INDEX_FORMAT_VERSION: u32 = 2;
 
 impl Hash for OciIndexDef {
     fn hash<H: Hasher>(&self, state: &mut H) {
+        // Every field by name, so a new one is hashed or says why not.
+        let Self {
+            out,
+            digest_out,
+            layout,
+            format,
+            images,
+        } = self;
         OCI_INDEX_FORMAT_VERSION.hash(state);
-        self.out.hash(state);
-        self.digest_out.hash(state);
-        self.layout.hash(state);
-        self.format.output_type().hash(state);
-        super::hash_dep_count(&self.images, state);
+        out.hash(state);
+        digest_out.hash(state);
+        layout.hash(state);
+        format.output_type().hash(state);
+        super::hash_dep_count(images, state);
     }
 }
 

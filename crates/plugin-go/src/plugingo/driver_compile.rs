@@ -242,38 +242,64 @@ const GO_COMPILE_FORMAT_VERSION: u32 = 8;
 
 impl Hash for GoCompileDef {
     fn hash<H: Hasher>(&self, state: &mut H) {
+        // Every field by name, so a new one is hashed or says why not.
+        let Self {
+            p_flag,
+            out_file,
+            export_file,
+            goos,
+            goarch,
+            go_version,
+            toolchain_probe,
+            // The two name the GOCACHE, which changes no archive.
+            go_module: _,
+            go_variant: _,
+            goexperiment,
+            gcflags,
+            lang,
+            buildmode,
+            race,
+            import_paths,
+            s_files,
+            embed_variant,
+            golist_origin_id,
+            embed_src_origin_ids,
+            // Hashed inputs.
+            runner: _,
+            deps: _,
+        } = self;
         GO_COMPILE_FORMAT_VERSION.hash(state);
-        self.p_flag.hash(state);
-        self.out_file.hash(state);
+        p_flag.hash(state);
+        out_file.hash(state);
         // The group with the file: what the archive in `out_file` holds
         // depends on whether the export data went elsewhere.
-        self.export_file
+        export_file
             .as_deref()
             .map(|f| (LIB_EXPORT_GROUP, f))
             .hash(state);
-        self.goos.hash(state);
-        self.goarch.hash(state);
-        crate::plugingo::toolchain::hashed_gotool(&self.go_version).hash(state);
+        goos.hash(state);
+        goarch.hash(state);
+        crate::plugingo::toolchain::hashed_gotool(go_version).hash(state);
         // The toolchain's content reaches the key through its tool input's
         // hashout. Never the probe reference's text: it names the runner,
         // whose address is in no def hash (D35). The engine adds the
         // runtime-read marker.
-        self.toolchain_probe.is_some().hash(state);
+        toolchain_probe.is_some().hash(state);
         // Variant toolchain knobs — each changes compiler output, so each must
         // key the cache. `goexperiment` is already sorted at variant-parse time;
         // `gcflags` order is semantically meaningful, so hash as-is.
-        self.goexperiment.hash(state);
-        self.gcflags.hash(state);
+        goexperiment.hash(state);
+        gcflags.hash(state);
         // The language form only, so a patch bump of the `go` line (1.21.3 →
         // 1.21.5) rebuilds nothing.
-        self.lang.hash(state);
+        lang.hash(state);
         // `-shared` presence hangs off this, and a `-shared` archive is not
         // interchangeable with a plain one.
-        self.buildmode.hash(state);
+        buildmode.hash(state);
         // Hashed only when set, so introducing race mode left every ordinary
         // archive's def hash — and the caches holding them — untouched. The
         // marker is a distinct string, so it cannot alias a neighbouring field.
-        if self.race {
+        if *race {
             "race".hash(state);
         }
         // `import_paths` order is not semantically meaningful — it comes from a
@@ -281,16 +307,16 @@ impl Hash for GoCompileDef {
         // and `run()` re-sorts before writing importcfg, so the archive is
         // identical regardless of order. Hash a sorted view so the cache key is
         // order-invariant at the boundary, independent of how the spec was built.
-        let mut import_paths: Vec<&str> = self.import_paths.iter().map(String::as_str).collect();
+        let mut import_paths: Vec<&str> = import_paths.iter().map(String::as_str).collect();
         import_paths.sort_unstable();
         import_paths.len().hash(state);
         for ip in import_paths {
             ip.hash(state);
         }
-        self.s_files.hash(state);
-        self.embed_variant.map(|v| v.hash_tag()).hash(state);
-        self.golist_origin_id.hash(state);
-        self.embed_src_origin_ids.hash(state);
+        s_files.hash(state);
+        embed_variant.map(|v| v.hash_tag()).hash(state);
+        golist_origin_id.hash(state);
+        embed_src_origin_ids.hash(state);
         // Archives, sources, toolchain arrive via inputs; the engine hashes their
         // content, so no per-file hashing here.
     }

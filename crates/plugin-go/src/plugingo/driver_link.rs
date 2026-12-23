@@ -208,50 +208,73 @@ const GO_LINK_FORMAT_VERSION: u32 = 3;
 
 impl Hash for GoLinkDef {
     fn hash<H: Hasher>(&self, state: &mut H) {
+        // Every field by name, so a new one is hashed or says why not.
+        let Self {
+            goos,
+            goarch,
+            go_version,
+            toolchain_probe,
+            goexperiment,
+            buildmode,
+            race,
+            test_binary,
+            main_import_path,
+            // The run names it in errors only.
+            main_addr: _,
+            libs,
+            flags,
+            out_group,
+            out_path,
+            // A hashed input.
+            runner: _,
+        } = self;
         GO_LINK_FORMAT_VERSION.hash(state);
-        crate::plugingo::toolchain::hashed_gotool(&self.go_version).hash(state);
+        crate::plugingo::toolchain::hashed_gotool(go_version).hash(state);
         // The toolchain's content reaches the key through its tool input's
         // hashout. Never the probe reference's text: it names the runner,
         // whose address is in no def hash (D35). The engine adds the
         // runtime-read marker.
-        self.toolchain_probe.is_some().hash(state);
-        self.goos.hash(state);
-        self.goarch.hash(state);
+        toolchain_probe.is_some().hash(state);
+        goos.hash(state);
+        goarch.hash(state);
         // Sorted at parse.
-        self.goexperiment.hash(state);
+        goexperiment.hash(state);
         // Derived from goos and race today, hashed in its own right so a change
         // to that rule re-keys every link it touches.
-        crate::plugingo::factors::cgo_enabled_value(&self.goos, self.race).hash(state);
-        self.buildmode.hash(state);
-        self.race.hash(state);
-        self.test_binary.hash(state);
-        self.out_group.hash(state);
-        self.out_path.hash(state);
+        crate::plugingo::factors::cgo_enabled_value(goos, *race).hash(state);
+        buildmode.hash(state);
+        race.hash(state);
+        test_binary.hash(state);
+        out_group.hash(state);
+        out_path.hash(state);
         // Tagged, so a test link cannot alias a binary whose main import path
         // happens to be empty-equivalent.
-        if self.main_import_path.is_empty() {
+        if main_import_path.is_empty() {
             0u8.hash(state);
         } else {
             1u8.hash(state);
-            self.main_import_path.hash(state);
+            main_import_path.hash(state);
         }
         // The import paths the importcfg names, sorted at parse. Which archive
         // each one links is in the key through the archive's input: its slot
-        // names the import path's dep group, beside the archive's content.
-        self.libs.len().hash(state);
-        for lib in &self.libs {
-            lib.import_path.hash(state);
+        // names the import path's dep group, beside the archive's content. Its
+        // address is for errors.
+        libs.len().hash(state);
+        for LinkLib {
+            import_path,
+            addr: _,
+        } in libs
+        {
+            import_path.hash(state);
         }
         // In order, as the raw text: a `${read://…}` producer's content reaches
         // the key through its input, so the reference itself is what is hashed.
-        self.flags.hash(state);
-        // Not hashed:
-        // - `main_addr` and each lib's `addr`: the run names them in errors only;
+        flags.hash(state);
+        // Nor is anything the def does not hold:
         // - the GOCACHE directory: sandbox-local, and `go tool link` reads no
         //   build cache, so it cannot change the binary;
         // - the per-group dep counts: each group is checked at parse to hold
         //   exactly one dep, and the deps are inputs the engine hashes;
-        // - `runner`: a hashed input (see the field);
         // - resources: what the run reserved must not change its output.
     }
 }

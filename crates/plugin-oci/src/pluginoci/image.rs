@@ -230,26 +230,44 @@ const OCI_IMAGE_FORMAT_VERSION: u32 = 3;
 
 impl Hash for OciImageDef {
     fn hash<H: Hasher>(&self, state: &mut H) {
+        // Every field by name, so a new one is hashed or says why not.
+        let Self {
+            out,
+            digest_out,
+            layout,
+            format,
+            base,
+            layers,
+            layers_by_platform,
+            platforms,
+            entrypoint,
+            cmd,
+            env,
+            user,
+            workdir,
+            labels,
+            exposed_ports,
+        } = self;
         OCI_IMAGE_FORMAT_VERSION.hash(state);
-        self.out.hash(state);
-        self.digest_out.hash(state);
-        self.layout.hash(state);
-        self.format.output_type().hash(state);
-        self.base.is_some().hash(state);
-        super::hash_dep_count(&self.layers, state);
-        (self.layers_by_platform.len() as u64).hash(state);
-        for (platform, layers) in &self.layers_by_platform {
+        out.hash(state);
+        digest_out.hash(state);
+        layout.hash(state);
+        format.output_type().hash(state);
+        base.is_some().hash(state);
+        super::hash_dep_count(layers, state);
+        (layers_by_platform.len() as u64).hash(state);
+        for (platform, layers) in layers_by_platform {
             platform.hash(state);
             super::hash_dep_count(layers, state);
         }
-        self.platforms.hash(state);
-        self.entrypoint.hash(state);
-        self.cmd.hash(state);
-        self.env.hash(state);
-        self.user.hash(state);
-        self.workdir.hash(state);
-        self.labels.hash(state);
-        self.exposed_ports.hash(state);
+        platforms.hash(state);
+        entrypoint.hash(state);
+        cmd.hash(state);
+        env.hash(state);
+        user.hash(state);
+        workdir.hash(state);
+        labels.hash(state);
+        exposed_ports.hash(state);
     }
 }
 

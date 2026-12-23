@@ -491,8 +491,31 @@ const DOCKER_BUILD_FORMAT_VERSION: u32 = 6;
 
 impl Hash for DockerBuildDef {
     fn hash<H: Hasher>(&self, state: &mut H) {
+        // Every field by name, so a new one is hashed or says why not.
+        let Self {
+            dockerfile,
+            out,
+            digest_out,
+            format,
+            build_args,
+            stage,
+            platforms,
+            builder,
+            secrets,
+            ssh,
+            context,
+            platform_contexts,
+            bases,
+            // Where BuildKit may reuse layers from: it changes how long a build
+            // takes and can change the exported layer digests, but never what
+            // the image does. Changing one must not bust an otherwise-valid
+            // heph entry, and on a heph cache hit no build runs, so neither has
+            // an effect at all.
+            cache_from: _,
+            cache_to: _,
+        } = self;
         DOCKER_BUILD_FORMAT_VERSION.hash(state);
-        match &self.dockerfile {
+        match dockerfile {
             DockerfileSource::Path(p) => {
                 "path".hash(state);
                 p.hash(state);
@@ -502,37 +525,32 @@ impl Hash for DockerBuildDef {
             // cache on a rename that changes nothing.
             DockerfileSource::Dep => "dep".hash(state),
         }
-        self.out.hash(state);
-        self.digest_out.hash(state);
-        self.format.output_type().hash(state);
-        self.build_args.hash(state);
-        self.stage.hash(state);
+        out.hash(state);
+        digest_out.hash(state);
+        format.output_type().hash(state);
+        build_args.hash(state);
+        stage.hash(state);
         // Order is significant here and only here: `--platform a,b` and
         // `--platform b,a` order the manifest list's entries differently.
-        self.platforms.hash(state);
-        self.builder.hash(state);
-        self.secrets.hash(state);
-        self.ssh.hash(state);
-        (self.context.len() as u64).hash(state);
-        for (group, deps) in &self.context {
+        platforms.hash(state);
+        builder.hash(state);
+        secrets.hash(state);
+        ssh.hash(state);
+        (context.len() as u64).hash(state);
+        for (group, deps) in context {
             group.hash(state);
             super::hash_dep_count(deps, state);
         }
-        (self.bases.len() as u64).hash(state);
-        for (name, _) in &self.bases {
+        (bases.len() as u64).hash(state);
+        for (name, _addr) in bases {
             name.hash(state);
         }
-        (self.platform_contexts.len() as u64).hash(state);
-        for (platform, group, deps) in &self.platform_contexts {
+        (platform_contexts.len() as u64).hash(state);
+        for (platform, group, deps) in platform_contexts {
             platform.hash(state);
             group.hash(state);
             super::hash_dep_count(deps, state);
         }
-        // `cache_from` / `cache_to` are deliberately excluded: they select where
-        // BuildKit may reuse layers from, which changes how long a build takes
-        // and can change the exported layer digests, but never what the image
-        // does. Changing them must not bust an otherwise-valid heph entry — and
-        // on a heph cache hit no build runs, so they have no effect at all.
     }
 }
 

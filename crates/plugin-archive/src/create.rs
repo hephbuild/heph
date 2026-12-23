@@ -224,11 +224,25 @@ impl ManagedDriver for Driver {
                 Ok((a.to_string(), a))
             })
             .collect::<anyhow::Result<_>>()?;
-        let layout = Layout {
-            strip_prefix: spec.strip_prefix,
-            prefix: spec.prefix,
+        let out_ws = in_package(pkg.as_str(), &out);
+        let def = CreateDef {
+            format,
+            out,
+            layout: Layout {
+                strip_prefix: spec.strip_prefix,
+                prefix: spec.prefix,
+            },
         };
 
+        // Every field by name, so a new one is hashed or says why not.
+        let CreateDef {
+            format,
+            out,
+            layout: Layout {
+                strip_prefix,
+                prefix,
+            },
+        } = &def;
         let mut h = Xxh3::new();
         h.update(&CREATE_FORMAT_VERSION.to_le_bytes());
         h.update(addr.format().as_bytes());
@@ -242,7 +256,7 @@ impl ManagedDriver for Driver {
         h.update(b"\0");
         h.update(out.as_bytes());
         h.update(b"\0");
-        for opt in [&layout.strip_prefix, &layout.prefix] {
+        for opt in [strip_prefix, prefix] {
             match opt {
                 None => h.update(&[0]),
                 Some(v) => {
@@ -255,16 +269,11 @@ impl ManagedDriver for Driver {
         h.update(&MTIME.to_le_bytes());
         let hash = format!("{:016x}", h.digest()).into_bytes();
 
-        let out_ws = in_package(pkg.as_str(), &out);
         Ok(ParseResponse {
             target_def: TargetDef {
                 addr: addr.clone(),
                 labels: req.target_spec.labels.clone(),
-                raw_def: Arc::new(CreateDef {
-                    format,
-                    out,
-                    layout,
-                }),
+                raw_def: Arc::new(def),
                 inputs: deps
                     .into_values()
                     .map(|r#ref| Input {

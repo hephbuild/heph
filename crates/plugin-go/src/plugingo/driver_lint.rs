@@ -339,44 +339,69 @@ pub(super) fn hash_sorted<H: Hasher>(items: &[String], state: &mut H) {
 
 impl Hash for GoLintDef {
     fn hash<H: Hasher>(&self, state: &mut H) {
+        // Every field by name, so a new one is hashed or says why not.
+        let Self {
+            import_path,
+            goos,
+            goarch,
+            go_version,
+            lang,
+            run_go,
+            build_tags,
+            goexperiment,
+            cgo_enabled,
+            module_path,
+            module_dir,
+            variant,
+            import_paths,
+            std_facts_imports,
+            toolchain,
+            // Hashed inputs.
+            runner: _,
+            deps: _,
+        } = self;
         GO_LINT_FORMAT_VERSION.hash(state);
-        self.import_path.hash(state);
-        self.goos.hash(state);
-        self.goarch.hash(state);
-        crate::plugingo::toolchain::hashed_gotool(&self.go_version).hash(state);
-        self.lang.hash(state);
-        self.build_tags.hash(state);
-        self.goexperiment.hash(state);
+        import_path.hash(state);
+        goos.hash(state);
+        goarch.hash(state);
+        crate::plugingo::toolchain::hashed_gotool(go_version).hash(state);
+        lang.hash(state);
+        build_tags.hash(state);
+        goexperiment.hash(state);
         // All three change findings: cgo files and `//go:build cgo`, musttag's
         // and gci's module, and which unit (with or without its tests) is linted.
-        self.cgo_enabled.hash(state);
-        self.module_path.hash(state);
+        cgo_enabled.hash(state);
+        module_path.hash(state);
         // Reaches the run's argv (`-heph-module-dir`), and moves the directory
         // the config's relative paths resolve against. The addr, import path
         // and module path already determine it, so it costs no extra miss.
-        self.module_dir.hash(state);
-        self.variant.as_str().hash(state);
+        module_dir.hash(state);
+        variant.as_str().hash(state);
         // Order-invariant, exactly as `go_compile` does: the closure walk dedups
         // through a per-process-randomized HashSet, so hash a sorted view or the
         // cache key flips every run.
-        hash_sorted(&self.import_paths, state);
+        hash_sorted(import_paths, state);
         // Which imports read the std facts directory: the directory is one
         // input, so the files read from it are named here.
-        hash_sorted(&self.std_facts_imports, state);
+        hash_sorted(std_facts_imports, state);
         // `run.go`: linters gate on it (copyloopvar, intrange, revive's and
         // gosec's rules). Last and only when set, so the two shapes cannot
         // collide.
-        if !self.run_go.is_empty() {
-            self.run_go.hash(state);
+        if !run_go.is_empty() {
+            run_go.hash(state);
         }
         // D15's toolchain, after a tag so it cannot collide with `run_go`; only
         // when staged, so other modules keep their key. Its content, go.mod's
         // and the named files' reach the key through their inputs' hashouts;
         // the probe only by whether one is read (D35).
-        if let Some(tc) = &self.toolchain {
+        if let Some(LintToolchain {
+            gotool,
+            toolchain_probe,
+        }) = toolchain
+        {
             "toolchain".hash(state);
-            crate::plugingo::toolchain::hashed_gotool(&tc.gotool).hash(state);
-            tc.toolchain_probe.is_some().hash(state);
+            crate::plugingo::toolchain::hashed_gotool(gotool).hash(state);
+            toolchain_probe.is_some().hash(state);
         }
         // Sources, archives, facts and the govet binary arrive via inputs; the
         // engine hashes their content, so no per-file hashing here. A change to

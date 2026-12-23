@@ -344,6 +344,9 @@ impl hplugin::driver::Driver for Driver {
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
 
+        let def = GroupDef { transform };
+        // Every field by name, so a new one is hashed or says why not.
+        let GroupDef { transform } = &def;
         let mut h = Xxh3::new();
         h.update(DEF_FORMAT);
         h.update(req.target_spec.addr.format().as_bytes());
@@ -391,7 +394,7 @@ impl hplugin::driver::Driver for Driver {
             target_def: TargetDef {
                 addr: req.target_spec.addr.clone(),
                 labels: req.target_spec.labels.clone(),
-                raw_def: Arc::new(GroupDef { transform }),
+                raw_def: Arc::new(def),
                 inputs,
                 outputs,
                 hash,

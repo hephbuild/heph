@@ -101,7 +101,6 @@ impl hplugin::driver::Driver for Driver {
         let out_rel = spec
             .out
             .unwrap_or_else(|| req.target_spec.addr.name.clone());
-        let executable = spec.executable;
         let vars = spec.vars.unwrap_or_default();
         // `${src:}` is the sandbox path of an artifact, and this driver renders
         // in-process with no sandbox to stage one into — the host completes a
@@ -122,8 +121,18 @@ impl hplugin::driver::Driver for Driver {
         let src = TargetAddr::parse(&spec.src, &pkg)
             .with_context(|| format!("parsing template src '{}'", spec.src))?;
 
-        let out = pkg_out(pkg.as_str(), out_rel);
+        let def = TemplateDef {
+            out: pkg_out(pkg.as_str(), out_rel),
+            vars,
+            executable: spec.executable,
+        };
 
+        // Every field by name, so a new one is hashed or says why not.
+        let TemplateDef {
+            out,
+            vars,
+            executable,
+        } = &def;
         let mut h = Xxh3::new();
         h.update(DEF_FORMAT);
         h.update(&TEMPLATE_FORMAT_VERSION.to_le_bytes());
@@ -131,7 +140,7 @@ impl hplugin::driver::Driver for Driver {
         h.update(b"\0");
         h.update(out.as_bytes());
         h.update(b"\0");
-        h.update(&[executable as u8]);
+        h.update(&[u8::from(*executable)]);
         // Not `src`: its record in the key binds the template's bytes, and the
         // `|group` and `[filters]` that pick the file. The run names the
         // address only in errors, and a failure is never cached.
@@ -139,23 +148,20 @@ impl hplugin::driver::Driver for Driver {
         // through the edge the host appends, so the def stays computable
         // without building anything — and a plain value hashes exactly as it
         // did before `vars` became deferrable.
-        for (k, v) in &vars {
+        for (k, v) in vars {
             h.update(k.as_bytes());
             h.update(b"=");
             h.update(v.raw().as_bytes());
             h.update(b"\0");
         }
         let hash = format!("{:016x}", h.digest()).into_bytes();
+        let out = out.clone();
 
         Ok(ParseResponse {
             target_def: TargetDef {
                 addr: req.target_spec.addr.clone(),
                 labels: req.target_spec.labels.clone(),
-                raw_def: Arc::new(TemplateDef {
-                    out: out.clone(),
-                    vars,
-                    executable,
-                }),
+                raw_def: Arc::new(def),
                 inputs: vec![Input {
                     r#ref: src,
                     mode: InputMode::Standard,

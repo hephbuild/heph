@@ -175,14 +175,25 @@ const GO_LINT_STD_FACTS_FORMAT_VERSION: u32 = 3;
 
 impl Hash for GoLintStdFactsDef {
     fn hash<H: Hasher>(&self, state: &mut H) {
+        // Every field by name, so a new one is hashed or says why not.
+        let Self {
+            goos,
+            goarch,
+            goexperiment,
+            go_version,
+            toolchain_probe,
+            // Hashed inputs.
+            runner: _,
+            deps: _,
+        } = self;
         GO_LINT_STD_FACTS_FORMAT_VERSION.hash(state);
-        self.goos.hash(state);
-        self.goarch.hash(state);
-        self.goexperiment.hash(state);
+        goos.hash(state);
+        goarch.hash(state);
+        goexperiment.hash(state);
         // The toolchain's content reaches the key through its tool input's
         // hashout; never the probe reference's text (D35).
-        crate::plugingo::toolchain::hashed_gotool(&self.go_version).hash(state);
-        self.toolchain_probe.is_some().hash(state);
+        crate::plugingo::toolchain::hashed_gotool(go_version).hash(state);
+        toolchain_probe.is_some().hash(state);
         // heph-govet arrives as a hashed input. No consumer config, imports
         // or build tags, anywhere.
     }

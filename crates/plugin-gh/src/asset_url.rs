@@ -113,6 +113,12 @@ impl ManagedDriver for Driver {
             format!("{}/{}", pkg.as_str(), addr.name)
         };
 
+        let def = AssetUrlDef {
+            asset: spec.asset,
+            api: spec.api,
+        };
+        // Every field by name, so a new one is hashed or says why not.
+        let AssetUrlDef { asset, api } = &def;
         let mut h = Xxh3::new();
         h.update(&ASSET_URL_FORMAT_VERSION.to_le_bytes());
         h.update(addr.format().as_bytes());
@@ -120,19 +126,16 @@ impl ManagedDriver for Driver {
         // Not `src`: its record in the key binds the JSON's bytes, and the
         // `|group` and `[filters]` that pick the file. The run names the
         // address only in errors, and a failure is never cached.
-        h.update(spec.asset.as_bytes());
+        h.update(asset.as_bytes());
         h.update(b"\0");
-        h.update(spec.api.as_bytes());
+        h.update(api.as_bytes());
         let hash = format!("{:016x}", h.digest()).into_bytes();
 
         Ok(ParseResponse {
             target_def: TargetDef {
                 addr: addr.clone(),
                 labels: req.target_spec.labels.clone(),
-                raw_def: Arc::new(AssetUrlDef {
-                    asset: spec.asset,
-                    api: spec.api,
-                }),
+                raw_def: Arc::new(def),
                 inputs: vec![Input {
                     dep_name: String::new(),
                     slot: Some(hplugin::driver::targetdef::InputSlot::new("src", "")),
