@@ -331,9 +331,10 @@ impl Engine {
 ///
 /// The support entry is always there: whether a run makes support files is
 /// unknown without one. Each entry folds the paths it stands for, which
-/// `hashin` need not cover. Never the address: a renamed target re-keys no
-/// dependent. The `hashin:` prefix keeps an entry apart from every hash of
-/// content, which is bare hex.
+/// `hashin` need not cover. The address is not folded here, but a renamed
+/// target still re-keys its dependents when its driver hashes the address into
+/// the def, as `hashin` holds that. The `hashin:` prefix keeps an entry apart
+/// from every hash of content, which is bare hex.
 pub(crate) fn derived_entries(
     hashin: &str,
     def: &TargetDef,

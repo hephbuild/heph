@@ -98,7 +98,7 @@ impl KeyedOn {
     }
 }
 
-/// Where an input came from (D8, D13):`group` is the outermost group, and
+/// Where an input came from (D8, D13): `group` is the outermost group, and
 /// `name` the dep name it was taken under there.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, output::Shape)]
 pub struct KeyVia {
