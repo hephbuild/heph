@@ -100,6 +100,7 @@ mod not_found_hint;
 mod oci;
 mod oci_docker;
 mod oci_image;
+mod oci_key_slots;
 mod oci_runner;
 mod option_values;
 mod output_links;
