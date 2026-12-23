@@ -83,11 +83,20 @@ impl WaitGuard {
 
     /// Give up the looks this wait closes a cycle with.
     pub(crate) fn break_cycles(&self) {
-        // Pairs with the increment in `look`: of the waits that make up a
-        // cycle, the last to pass its fence sees all the others and the live
+        // Pairs with the increment in `look`: of the joined waits that make up
+        // a cycle, the last to pass its fence sees all the others and the live
         // look, so no cycle is missed by every one of them.
         std::sync::atomic::fence(Ordering::SeqCst);
         if LOOKS.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        // A node that waits on nothing needs no search, nor the process-wide
+        // lock below. No cycle is missed by it: a wait on a new cell or look
+        // is recorded before that node can wait on anything, so the edge that
+        // completes a cycle is always a joined wait. The last joined wait of
+        // the cycle to pass its fence sees every other edge, `on`'s own
+        // outgoing one included, and does not return here.
+        if self.on.waits().lock().is_empty() {
             return;
         }
         // One search at a time, so none decides on a look another is giving up.
