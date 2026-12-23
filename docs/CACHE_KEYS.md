@@ -104,9 +104,10 @@ never the other way round.
   renaming a dep, or reordering a list or a group's members, keeps them
   cached. A target that needs an order uses named deps
   (`$SRC_FIRST $SRC_SECOND`). `archive.create`, `archive.extract`,
-  `template`, `gh.asset_url` and `group` hold no dep address either; a
-  relocating group's order and its deps' packages are in its key, because its
-  run sees them. Another driver may still hash the addresses it was given, and
+  `template`, `gh.asset_url`, `group` and the `oci` drivers hold no dep
+  address either; a relocating group's order and its deps' packages are in its
+  key, because its run sees them. An `oci.load` with no `tag` names its
+  repository after its image's address, so that name is in its key. Another driver may still hash the addresses it was given, and
   then reruns on a rename.
 
 ## Where the key holds less than the target reads

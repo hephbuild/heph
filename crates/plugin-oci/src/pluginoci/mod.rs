@@ -218,6 +218,13 @@ pub(crate) fn parse_docker_load_ref(stdout: &str) -> anyhow::Result<String> {
     anyhow::bail!("no `Loaded image` line in docker load output: {stdout:?}")
 }
 
+/// Hashes how many deps an option lists, never which: each one's record in
+/// the key binds its slot, its selection and its content
+/// (`docs/CACHE_KEYS.md`), so renaming a producer keeps the def hash.
+fn hash_dep_count<H: std::hash::Hasher>(deps: &[String], state: &mut H) {
+    std::hash::Hash::hash(&(deps.len() as u64), state);
+}
+
 /// Pin an image dep to the archive output group (`""`). An explicit group is
 /// rejected rather than honoured: every other group on a `docker_build` target
 /// (`digest`) is a text file, and handing the archive reader a text file where
@@ -599,6 +606,46 @@ pub(crate) mod testfake {
             }
             staged
         }
+    }
+
+    /// What the key record of one hashed input holds beside its content: its
+    /// slot's option and name, its position when the slot is ordered, its
+    /// annotations, and here the reference, standing in for the content.
+    pub(crate) type KeyPlace = (
+        String,
+        String,
+        Option<usize>,
+        std::collections::BTreeMap<String, String>,
+        String,
+    );
+
+    /// The [`KeyPlace`] of every hashed input of `def`, sorted as the key
+    /// sorts its records: two defs with equal hashes and equal places share a
+    /// key.
+    pub(crate) fn key_places(def: &TargetDef) -> Vec<KeyPlace> {
+        let mut filled: std::collections::HashMap<(String, String), usize> =
+            std::collections::HashMap::new();
+        let mut places: Vec<KeyPlace> = def
+            .inputs
+            .iter()
+            .filter(|input| input.hashed)
+            .map(|input| {
+                let slot = input.slot.as_ref().expect("an OCI input states its slot");
+                let place = (slot.option.to_string(), slot.name.clone());
+                let next = filled.entry(place.clone()).or_default();
+                let position = slot.ordered.then_some(*next);
+                *next += 1;
+                (
+                    place.0,
+                    place.1,
+                    position,
+                    input.annotations.clone(),
+                    input.r#ref.to_string(),
+                )
+            })
+            .collect();
+        places.sort();
+        places
     }
 
     /// `err` refuses a dep that produced [`Sandbox::two_layouts`], naming the

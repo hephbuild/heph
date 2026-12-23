@@ -448,24 +448,19 @@ struct DockerBuildDef {
     /// `context` as `(group, normalized addresses)`, sorted by group, addresses
     /// in declaration order.
     ///
-    /// Hashed with the addresses, though `hashin` binds each dep's slot (its
-    /// group here), selected output group and content without them
-    /// (`docs/CACHE_KEYS.md`): renaming a producer rebuilds, no more.
-    ///
-    /// Normalized (`//pkg:name`, not the BUILD-file spelling) so `:x` and
-    /// `//app:x` in package `app` stay one key.
+    /// The groups are hashed with how many deps each has, never the
+    /// addresses: `hashin` binds each dep's slot (its group here), selected
+    /// output group and content (`docs/CACHE_KEYS.md`).
     context: Vec<(String, Vec<String>)>,
     /// `context_by_platform` as `(platform, group, normalized addresses)`,
-    /// sorted by platform then group.
-    ///
-    /// Same reason as [`context`](Self::context), with the platform as an extra
-    /// coordinate: swapping which platform gets which target left the key
-    /// untouched and put the amd64 binary in the arm64 image.
+    /// sorted by platform then group. Hashed as [`context`](Self::context)
+    /// is; the slot names both the platform and the group, so swapping which
+    /// platform gets which target moves the key.
     platform_contexts: Vec<(String, String, Vec<String>)>,
     /// Named build contexts (`--build-context <name>=…`) for base images, as
-    /// `(name, normalized address)`, sorted by name. The address is hashed for
-    /// the same reason as [`context`](Self::context) — swapping two bases
-    /// between their names changes which image each `FROM` resolves to.
+    /// `(name, normalized address)`, sorted by name. The names are hashed; the
+    /// address is for the run's errors. The slot binds the name, so swapping
+    /// two bases between their names moves the key.
     bases: Vec<(String, String)>,
     /// Layer-cache sources — NOT hashed (build optimization only).
     cache_from: Vec<String>,
@@ -490,7 +485,9 @@ struct DockerBuildDef {
 /// then folded an unlabeled multiset of dep hashouts, so swapping two groups'
 /// targets left the key untouched while changing the `SRC_*` args and the
 /// `FROM` resolution. It has bound each dep's slot since.
-const DOCKER_BUILD_FORMAT_VERSION: u32 = 5;
+///
+/// v6: the def hash no longer holds those addresses.
+const DOCKER_BUILD_FORMAT_VERSION: u32 = 6;
 
 impl Hash for DockerBuildDef {
     fn hash<H: Hasher>(&self, state: &mut H) {
@@ -516,9 +513,21 @@ impl Hash for DockerBuildDef {
         self.builder.hash(state);
         self.secrets.hash(state);
         self.ssh.hash(state);
-        self.context.hash(state);
-        self.bases.hash(state);
-        self.platform_contexts.hash(state);
+        (self.context.len() as u64).hash(state);
+        for (group, deps) in &self.context {
+            group.hash(state);
+            super::hash_dep_count(deps, state);
+        }
+        (self.bases.len() as u64).hash(state);
+        for (name, _) in &self.bases {
+            name.hash(state);
+        }
+        (self.platform_contexts.len() as u64).hash(state);
+        for (platform, group, deps) in &self.platform_contexts {
+            platform.hash(state);
+            group.hash(state);
+            super::hash_dep_count(deps, state);
+        }
         // `cache_from` / `cache_to` are deliberately excluded: they select where
         // BuildKit may reuse layers from, which changes how long a build takes
         // and can change the exported layer digests, but never what the image
@@ -1766,85 +1775,112 @@ exit 0
         h.finish()
     }
 
+    /// `{name: [target]}`, as `context` and `bases` take it.
+    fn named(entries: &[(&str, &str)]) -> Value {
+        Value::Map(
+            entries
+                .iter()
+                .map(|(name, target)| {
+                    (
+                        (*name).to_string(),
+                        Value::List(vec![Value::String((*target).to_string())]),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    /// A build of two `context` groups, two `bases`, one per-platform group
+    /// and a `dockerfile` target, by the targets that fill them.
+    async fn built_from(
+        dockerfile: &str,
+        [ctx_a, ctx_b]: [&str; 2],
+        [base, tools]: [&str; 2],
+        [amd, arm]: [&str; 2],
+    ) -> TargetDef {
+        parse_in(
+            &Sandbox::new("app"),
+            "//app:img",
+            cfg(&[
+                ("dockerfile", Value::String(dockerfile.to_string())),
+                ("context", named(&[("a", ctx_a), ("b", ctx_b)])),
+                ("bases", named(&[("base", base), ("tools", tools)])),
+                platforms_of(&["linux/amd64", "linux/arm64"]),
+                pbp(&[
+                    ("linux/amd64", &[("bin", amd)]),
+                    ("linux/arm64", &[("bin", arm)]),
+                ]),
+            ]),
+        )
+        .await
+        .target_def
+    }
+
     /// Which target fills which named slot changes what the build sees: the
     /// `SRC_*` args point at different files, or a `FROM` resolves to a
-    /// different image. The def hash holds it, beside the slot each input's
-    /// key record binds (`docs/CACHE_KEYS.md`).
-    #[test]
-    fn swapping_targets_between_named_slots_changes_the_key() {
-        let base = bare_def();
-
-        let mut xy = base.clone();
-        xy.context = vec![
-            ("a".to_string(), vec!["//app:x".to_string()]),
-            ("b".to_string(), vec!["//app:y".to_string()]),
-        ];
-        let mut yx = base.clone();
-        yx.context = vec![
-            ("a".to_string(), vec!["//app:y".to_string()]),
-            ("b".to_string(), vec!["//app:x".to_string()]),
-        ];
+    /// different image. The def hash holds no address, so the slot each
+    /// input's key record binds is what tells them apart
+    /// (`docs/CACHE_KEYS.md`).
+    #[tokio::test]
+    async fn swapping_targets_between_named_slots_changes_the_key() {
+        use super::super::testfake::key_places;
+        let places = async |ctx, bases, platforms| {
+            key_places(&built_from(":df", ctx, bases, platforms).await)
+        };
+        let base = places([":x", ":y"], [":alpine", ":ubuntu"], [":amd", ":arm"]).await;
         assert_ne!(
-            def_hash(&xy),
-            def_hash(&yx),
+            base,
+            places([":y", ":x"], [":alpine", ":ubuntu"], [":amd", ":arm"]).await,
             "SRC_A and SRC_B would name each other's files"
         );
-
-        let mut b1 = base.clone();
-        b1.bases = vec![
-            ("base".to_string(), "//app:alpine".to_string()),
-            ("tools".to_string(), "//app:ubuntu".to_string()),
-        ];
-        let mut b2 = base.clone();
-        b2.bases = vec![
-            ("base".to_string(), "//app:ubuntu".to_string()),
-            ("tools".to_string(), "//app:alpine".to_string()),
-        ];
         assert_ne!(
-            def_hash(&b1),
-            def_hash(&b2),
+            base,
+            places([":x", ":y"], [":ubuntu", ":alpine"], [":amd", ":arm"]).await,
             "`FROM base` would resolve to the other image"
         );
-
-        let mut p1 = base.clone();
-        p1.platform_contexts = vec![
-            (
-                "linux/amd64".to_string(),
-                "bin".to_string(),
-                vec!["//cmd:x".to_string()],
-            ),
-            (
-                "linux/arm64".to_string(),
-                "bin".to_string(),
-                vec!["//cmd:y".to_string()],
-            ),
-        ];
-        let mut p2 = base.clone();
-        p2.platform_contexts = vec![
-            (
-                "linux/amd64".to_string(),
-                "bin".to_string(),
-                vec!["//cmd:y".to_string()],
-            ),
-            (
-                "linux/arm64".to_string(),
-                "bin".to_string(),
-                vec!["//cmd:x".to_string()],
-            ),
-        ];
         assert_ne!(
-            def_hash(&p1),
-            def_hash(&p2),
+            base,
+            places([":x", ":y"], [":alpine", ":ubuntu"], [":arm", ":amd"]).await,
             "the amd64 leg would stage the arm64 binary"
         );
+        assert_ne!(
+            places([":x|release", ":y"], [":alpine", ":ubuntu"], [":m", ":n"]).await,
+            places([":x|debug", ":y"], [":alpine", ":ubuntu"], [":m", ":n"]).await,
+            "the output group is in the record"
+        );
+    }
 
-        // The output-group selector reaches no other part of the key either:
-        // `inputs_result_meta` folds every group the dep has.
-        let mut rel = base.clone();
-        rel.context = vec![("a".to_string(), vec!["//app:bin|release".to_string()])];
-        let mut dbg = base.clone();
-        dbg.context = vec![("a".to_string(), vec!["//app:bin|debug".to_string()])];
-        assert_ne!(def_hash(&rel), def_hash(&dbg));
+    /// Renaming a dep, or moving it to another package, keeps the def hash.
+    /// The names the consumer gives, and how many deps each holds, do not.
+    #[tokio::test]
+    async fn the_deps_stay_out_of_the_hash() {
+        let build = built_from(":df", [":x", ":y"], [":p", ":q"], [":amd", ":arm"]).await;
+        let renamed = built_from(
+            "//other:df",
+            [":renamed", "//other:y"],
+            ["//other:p", ":r"],
+            ["//other:amd", ":z"],
+        )
+        .await;
+        assert_eq!(build.hash, renamed.hash);
+
+        let one = |v: &str| vec![v.to_string()];
+        let mut def = bare_def();
+        def.context = vec![("a".to_string(), one("//app:x"))];
+        def.bases = vec![("base".to_string(), "//app:p".to_string())];
+        def.platform_contexts = vec![("linux/amd64".to_string(), "bin".to_string(), one("//c:x"))];
+        for mutate in [
+            (|d: &mut DockerBuildDef| d.context[0].0 = "z".to_string()) as fn(&mut _),
+            |d| d.context[0].1.push("//app:y".to_string()),
+            |d| d.bases[0].0 = "z".to_string(),
+            |d| d.platform_contexts[0].0 = "linux/arm64".to_string(),
+            |d| d.platform_contexts[0].1 = "z".to_string(),
+            |d| d.platform_contexts[0].2.push("//c:y".to_string()),
+        ] {
+            let mut other = def.clone();
+            mutate(&mut other);
+            assert_ne!(def_hash(&def), def_hash(&other));
+        }
     }
 
     /// The build command carries the format, dockerfile, output dest, metadata

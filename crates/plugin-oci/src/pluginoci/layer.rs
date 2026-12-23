@@ -266,14 +266,9 @@ struct OciLayerDef {
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 enum LayerSource {
     Srcs {
-        /// The `srcs` addresses, normalized and sorted.
-        ///
-        /// Hashed, though `hashin` binds each dep's slot, selected output group
-        /// and content without it (`docs/CACHE_KEYS.md`): renaming a producer
-        /// rebuilds, no more.
-        ///
-        /// Sorted rather than ordered: within one layer, entries are sorted by
-        /// path and two `srcs` in either order produce the same tar.
+        /// The `srcs` addresses, normalized and sorted. Only their number is
+        /// hashed: `hashin` binds each dep's slot, selected output group and
+        /// content (`docs/CACHE_KEYS.md`).
         srcs: Vec<String>,
         /// In-image prefix, with no leading `/` (tar entry names are relative).
         prefix: String,
@@ -284,8 +279,8 @@ enum LayerSource {
     },
     /// A prebuilt tar, copied as it is.
     Tar {
-        /// The `tar` address, normalized. In the hash for the same reason
-        /// `srcs` is: `hashin` carries no address or output-group selector.
+        /// The `tar` address, normalized, for the run's errors. Not hashed, as
+        /// `srcs`.
         tar: String,
     },
 }
@@ -303,7 +298,9 @@ enum LayerSource {
 /// keeps being served.
 ///
 /// 2: gzip by default, and the descriptor next to the blob.
-const OCI_LAYER_FORMAT_VERSION: u32 = 2;
+///
+/// 3: the def hash no longer holds the deps' addresses.
+const OCI_LAYER_FORMAT_VERSION: u32 = 3;
 
 impl Hash for OciLayerDef {
     fn hash<H: Hasher>(&self, state: &mut H) {
@@ -322,15 +319,12 @@ impl Hash for OciLayerDef {
                 mode,
             } => {
                 "srcs".hash(state);
-                srcs.hash(state);
+                super::hash_dep_count(srcs, state);
                 prefix.hash(state);
                 strip.hash(state);
                 mode.hash(state);
             }
-            LayerSource::Tar { tar } => {
-                "tar".hash(state);
-                tar.hash(state);
-            }
+            LayerSource::Tar { tar: _ } => "tar".hash(state),
         }
     }
 }
@@ -1491,6 +1485,34 @@ mod tests {
             Ok(_) => panic!("must be refused: {pairs:?}"),
             Err(e) => format!("{e:#}"),
         }
+    }
+
+    /// `srcs` and `tar` are keyed by their input records alone: renaming a
+    /// dep, or moving it to another package, keeps the def hash. Which of the
+    /// two a dep fills is in both the hash and the slot.
+    #[test]
+    fn the_deps_stay_out_of_the_hash() {
+        use super::super::testfake::key_places;
+        let srcs = |deps: &[&str]| {
+            parse_layer(&[("srcs", list(deps)), ("prefix", s("/x"))]).expect("srcs")
+        };
+        let tar = |dep: &str| parse_layer(&[("tar", s(dep))]).expect("tar");
+
+        let ab = srcs(&[":a", ":b"]);
+        assert_eq!(ab.hash, srcs(&[":renamed", "//other:b"]).hash);
+        assert_ne!(ab.hash, srcs(&[":a"]).hash, "one src fewer");
+        assert_eq!(
+            key_places(&ab),
+            key_places(&srcs(&[":b", ":a"])),
+            "the entries are sorted by path, so their order is not keyed"
+        );
+        assert_eq!(tar(":a").hash, tar("//other:renamed").hash);
+        assert_ne!(tar(":a").hash, srcs(&[":a"]).hash);
+        assert_ne!(
+            key_places(&tar(":a|release")),
+            key_places(&tar(":a|debug")),
+            "the output group is in the record"
+        );
     }
 
     /// `tar` takes one dep, under origin `tar`, at its normalized address —
