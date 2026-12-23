@@ -126,6 +126,9 @@ fn write_inputs(w: &mut impl std::io::Write, inputs: &[KeyRecord]) -> std::io::R
         if let Some(via) = &input.via {
             write!(w, " (via {})", via.display())?;
         }
+        if let Some(slot) = &input.slot {
+            write!(w, " slot={}", slot.display())?;
+        }
         write!(w, " selection={}", input.selection)?;
         if !input.filters.is_empty() {
             write!(

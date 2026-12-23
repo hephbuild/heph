@@ -255,6 +255,7 @@ impl ManagedDriver for Driver {
             images.push(r#ref.to_string());
             inputs.push(Input {
                 dep_name: String::new(),
+                slot: Some(hplugin::driver::targetdef::InputSlot::ordered("images", "")),
                 r#ref,
                 mode: InputMode::Standard,
                 origin: InputOrigin::Unspecified,

@@ -1150,6 +1150,13 @@ target(name = "k", driver = "bash", out = "k.txt", deps = {"lib": [":G|lib"], "o
             "addr": addr,
             "mode": "standard",
             "via": via,
+            // The consumer's own dep name, which `G`'s members fill.
+            "slot": {
+                "option": "deps",
+                "name": if via.is_null() { "own" } else { "lib" },
+                "position": null,
+                "producer": null,
+            },
             "selection": selection,
             "filters": [],
             "filters_ignored_by_content": false,

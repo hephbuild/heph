@@ -89,7 +89,7 @@ use hdriver_support::driver_managed::{ManagedDriver, ManagedRunRequest, ManagedR
 use hdriver_support::run_log::Streams;
 use hexecrunner::RunnerRef;
 use hplugin::driver::targetdef::path::{CodegenMode, Content, Path as OutPath};
-use hplugin::driver::targetdef::{Input, InputMode, InputOrigin, Output, TargetDef};
+use hplugin::driver::targetdef::{Input, InputMode, InputOrigin, InputSlot, Output, TargetDef};
 use hplugin::driver::{
     ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, ParseRequest,
     ParseResponse, TargetAddr,
@@ -866,6 +866,7 @@ impl ManagedDriver for Driver {
                 r#ref,
                 mode: InputMode::Standard,
                 origin: InputOrigin::Unspecified,
+                slot: Some(InputSlot::unordered("dockerfile", "")),
                 origin_id: DOCKERFILE_ORIGIN.to_string(),
                 annotations: BTreeMap::new(),
                 hashed: true,
@@ -884,6 +885,7 @@ impl ManagedDriver for Driver {
                     .with_context(|| format!("parse builder-platform probe addr {probe:?}"))?,
                 mode: InputMode::Standard,
                 origin: InputOrigin::Unspecified,
+                slot: Some(InputSlot::unordered("builder", "")),
                 origin_id: PLATFORM_ORIGIN.to_string(),
                 annotations: out_of_context_root(PLATFORM_ORIGIN),
                 hashed: true,
@@ -918,6 +920,10 @@ impl ManagedDriver for Driver {
                             "unpack_root".to_string(),
                             format!("{}_{group}", platform_segment(platform)),
                         )]),
+                        slot: Some(InputSlot::unordered(
+                            "context_by_platform",
+                            format!("{platform}|{group}"),
+                        )),
                         origin_id: origin,
                         hashed: true,
                         runtime: true,
@@ -943,6 +949,7 @@ impl ManagedDriver for Driver {
                     r#ref,
                     mode: InputMode::Standard,
                     origin: InputOrigin::Unspecified,
+                    slot: Some(InputSlot::unordered("context", group.as_str())),
                     origin_id: context_origin(group, i),
                     annotations: BTreeMap::new(),
                     hashed: true,
@@ -976,6 +983,7 @@ impl ManagedDriver for Driver {
                 r#ref,
                 mode: InputMode::Standard,
                 origin: InputOrigin::Unspecified,
+                slot: Some(InputSlot::unordered("bases", name.as_str())),
                 origin_id: format!("base|{name}"),
                 annotations: out_of_context_root(&format!("base_{}", arg_key_segment(name))),
                 hashed: true,

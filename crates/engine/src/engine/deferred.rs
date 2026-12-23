@@ -460,6 +460,12 @@ pub fn inputs_for_labelled(refs: &[DeferredRef], via: Option<&Addr>) -> Vec<Inpu
             }
             out.push(Input {
                 dep_name: String::new(),
+                // The author's text names the address, and the def hash holds
+                // that text: here it is the name of the place.
+                slot: Some(crate::engine::driver::targetdef::InputSlot::unordered(
+                    if staged { "src" } else { "read" },
+                    p.addr.r#ref.format(),
+                )),
                 r#ref: p.addr.clone(),
                 mode: InputMode::Standard,
                 origin_id: origin_id_for(r, p, via),
@@ -1349,6 +1355,7 @@ mod tests {
     fn origin_input(origin_id: &str, origin: InputOrigin) -> Input {
         Input {
             dep_name: String::new(),
+            slot: None,
             r#ref: TargetAddr::parse("//p:dep", &pkg()).expect("addr"),
             mode: InputMode::Standard,
             origin_id: origin_id.to_owned(),

@@ -517,6 +517,7 @@ impl ManagedDriver for Driver {
             .map(|(i, d)| {
                 Ok(Input {
                     dep_name: String::new(),
+                    slot: Some(hplugin::driver::targetdef::InputSlot::unordered("deps", "")),
                     r#ref: TargetAddr::parse(d, &pkg)?,
                     mode: InputMode::Standard,
                     origin: InputOrigin::Deps,

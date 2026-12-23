@@ -46,6 +46,11 @@ pub(crate) fn dep_input(
 ) -> hplugin::driver::targetdef::Input {
     hplugin::driver::targetdef::Input {
         dep_name: String::new(),
+        // Ordered for every group: `staged_paths` hands a driver the files in
+        // declaration order, and the single-file groups read the first.
+        slot: Some(hplugin::driver::targetdef::InputSlot::ordered(
+            "deps", group,
+        )),
         r#ref,
         mode: hplugin::driver::targetdef::InputMode::Standard,
         origin_id: dep_origin(group, i),

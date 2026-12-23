@@ -44,7 +44,7 @@ use hcore::debug_hash::DebugHasher;
 use hcore::hasync::Cancellable;
 use hdriver_support::driver_managed::{ManagedDriver, ManagedRunRequest, ManagedRunResponse};
 use hplugin::driver::targetdef::path::{CodegenMode, Content, Path as OutPath};
-use hplugin::driver::targetdef::{Input, InputMode, InputOrigin, Output, TargetDef};
+use hplugin::driver::targetdef::{Input, InputMode, InputOrigin, InputSlot, Output, TargetDef};
 use hplugin::driver::{
     ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, ParseRequest,
     ParseResponse, TargetAddr,
@@ -543,41 +543,55 @@ impl ManagedDriver for Driver {
         );
 
         let mut inputs = Vec::new();
-        let mut push_dep = |addr_str: &str, origin: String| -> anyhow::Result<String> {
-            let r#ref = TargetAddr::parse(addr_str, &pkg)
-                .with_context(|| format!("parse target address {addr_str:?}"))?;
-            let normalized = r#ref.to_string();
-            inputs.push(Input {
-                dep_name: String::new(),
-                r#ref,
-                mode: InputMode::Standard,
-                origin: InputOrigin::Unspecified,
-                origin_id: origin.clone(),
-                // Out of the workspace root: a base layout is hundreds of
-                // megabytes and has no business being unpacked over the tree.
-                annotations: BTreeMap::from([(
-                    "unpack_root".to_string(),
-                    format!("oci_{}", origin.replace(['|', '/'], "_")),
-                )]),
-                hashed: true,
-                runtime: true,
-            });
-            Ok(normalized)
-        };
+        let mut push_dep =
+            |addr_str: &str, origin: String, slot: InputSlot| -> anyhow::Result<String> {
+                let r#ref = TargetAddr::parse(addr_str, &pkg)
+                    .with_context(|| format!("parse target address {addr_str:?}"))?;
+                let normalized = r#ref.to_string();
+                inputs.push(Input {
+                    dep_name: String::new(),
+                    slot: Some(slot),
+                    r#ref,
+                    mode: InputMode::Standard,
+                    origin: InputOrigin::Unspecified,
+                    origin_id: origin.clone(),
+                    // Out of the workspace root: a base layout is hundreds of
+                    // megabytes and has no business being unpacked over the tree.
+                    annotations: BTreeMap::from([(
+                        "unpack_root".to_string(),
+                        format!("oci_{}", origin.replace(['|', '/'], "_")),
+                    )]),
+                    hashed: true,
+                    runtime: true,
+                });
+                Ok(normalized)
+            };
 
         let base = match &spec.base {
-            Some(b) => Some(push_dep(b, BASE_ORIGIN.to_string())?),
+            Some(b) => Some(push_dep(
+                b,
+                BASE_ORIGIN.to_string(),
+                InputSlot::unordered("base", ""),
+            )?),
             None => None,
         };
         let mut layers = Vec::new();
         for (i, l) in spec.layers.iter().enumerate() {
-            layers.push(push_dep(l, layer_origin(None, i))?);
+            layers.push(push_dep(
+                l,
+                layer_origin(None, i),
+                InputSlot::ordered("layers", ""),
+            )?);
         }
         let mut layers_by_platform = Vec::new();
         for (platform, (_, list)) in &pbp {
             let mut normalized = Vec::new();
             for (i, l) in list.iter().enumerate() {
-                normalized.push(push_dep(l, layer_origin(Some(platform), i))?);
+                normalized.push(push_dep(
+                    l,
+                    layer_origin(Some(platform), i),
+                    InputSlot::ordered("layers_by_platform", platform.to_string()),
+                )?);
             }
             layers_by_platform.push((platform.clone(), normalized));
         }

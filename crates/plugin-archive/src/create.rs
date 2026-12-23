@@ -270,6 +270,7 @@ impl ManagedDriver for Driver {
                     .into_values()
                     .map(|r#ref| Input {
                         dep_name: String::new(),
+                        slot: Some(hplugin::driver::targetdef::InputSlot::unordered("deps", "")),
                         r#ref,
                         mode: InputMode::Standard,
                         origin: InputOrigin::Deps,

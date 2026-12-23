@@ -2,7 +2,7 @@ use crate::engine::Engine;
 use crate::engine::deferred::declared_origin;
 use crate::engine::driver::TargetAddr;
 use crate::engine::driver::sandbox::{Sandbox, SandboxEntry};
-use crate::engine::driver::targetdef::{Input, InputMode, InputOrigin, TargetDef};
+use crate::engine::driver::targetdef::{Input, InputMode, InputOrigin, InputSlot, TargetDef};
 use crate::engine::error::{InputDefFailed, MultiError};
 use crate::engine::group_select::{GroupSelectionRefused, Selection, names_deps, select};
 use crate::engine::invoke::EntrypointAsInput;
@@ -54,6 +54,7 @@ fn introspect_input(fs_addr: Addr, template: &Input) -> Input {
         hashed: true,
         runtime: true,
         origin: template.origin,
+        slot: template.slot.clone(),
     }
 }
 
@@ -145,6 +146,8 @@ pub(crate) struct ParentOverride {
     pub runtime: bool,
     /// Where the parent was declared: a member reads as declared there too.
     pub origin: InputOrigin,
+    /// The place the parent fills: its members fill it instead.
+    pub slot: Option<InputSlot>,
 }
 
 impl ParentOverride {
@@ -158,6 +161,7 @@ impl ParentOverride {
             hashed: group.hashed,
             runtime: group.runtime,
             origin: group.origin,
+            slot: group.slot.clone(),
         }
     }
 
@@ -184,6 +188,7 @@ impl ParentOverride {
             hashed: self.hashed,
             runtime: self.runtime,
             origin: self.origin,
+            slot: self.slot.clone(),
         }
     }
 
@@ -202,6 +207,7 @@ impl ParentOverride {
             runtime: self.runtime,
             origin: self.origin,
             dep_name: String::new(),
+            slot: self.slot.clone(),
         }
     }
 }
@@ -264,6 +270,69 @@ impl ExpandedInputs {
     /// group's member.
     pub(crate) fn via(&self, idx: usize) -> Option<&Via> {
         self.vias.get(idx).and_then(Option::as_deref)
+    }
+
+    /// Each hashed input with its index in this list, as a key reads it: with
+    /// the [`Place`] it fills.
+    pub(crate) fn key_inputs(&self) -> impl Iterator<Item = (usize, KeyInput<'_>)> {
+        let mut places = Places::default();
+        self.iter()
+            .enumerate()
+            .filter(|(_, input)| input.hashed)
+            .map(move |(idx, input)| (idx, places.next(input)))
+    }
+}
+
+/// A hashed input as its consumer's key reads it
+/// ([`ExpandedInputs::key_inputs`]).
+#[derive(Clone, Copy)]
+pub(crate) struct KeyInput<'a> {
+    pub(crate) input: &'a Input,
+    pub(crate) place: Place<'a>,
+}
+
+/// Where a consumer reads a hashed input, as its key record binds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Place<'a> {
+    /// In a slot whose order the run cannot see.
+    Unordered(&'a InputSlot),
+    /// In a slot whose order it can: at this index among the slot's hashed
+    /// inputs.
+    Ordered(&'a InputSlot, u64),
+    /// The driver states no slot. Its id for the input, and the input's index
+    /// among all the target's hashed inputs: any move is a miss.
+    Unstated { origin_id: &'a str, index: u64 },
+}
+
+/// Numbers a target's hashed inputs, met in order.
+#[derive(Default)]
+pub(crate) struct Places<'a> {
+    met: u64,
+    /// How many of each ordered slot, by `(option, name)`.
+    in_slot: FxHashMap<(&'a str, &'a str), u64>,
+}
+
+impl<'a> Places<'a> {
+    pub(crate) fn next(&mut self, input: &'a Input) -> KeyInput<'a> {
+        let index = self.met;
+        self.met += 1;
+        let place = match &input.slot {
+            None => Place::Unstated {
+                origin_id: &input.origin_id,
+                index,
+            },
+            Some(slot) if slot.ordered => {
+                let next = self
+                    .in_slot
+                    .entry((slot.option.as_ref(), slot.name.as_str()))
+                    .or_default();
+                let position = *next;
+                *next += 1;
+                Place::Ordered(slot, position)
+            }
+            Some(slot) => Place::Unordered(slot),
+        };
+        KeyInput { input, place }
     }
 }
 
@@ -1519,6 +1588,7 @@ mod tests {
     fn input(addr: &str, origin: &str, ann: &[(&str, &str)]) -> Input {
         Input {
             dep_name: String::new(),
+            slot: None,
             r#ref: TargetAddr::parse(addr, &PkgBuf::from("")).expect("parse addr"),
             mode: InputMode::Tool,
             origin_id: origin.to_string(),

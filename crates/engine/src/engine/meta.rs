@@ -1,6 +1,6 @@
 use crate::engine::driver::TargetAddr;
-use crate::engine::driver::targetdef::{Input, InputMode};
-use crate::engine::expand::{ExpandedInputs, PartialExpansion};
+use crate::engine::driver::targetdef::{InputMode, InputSlot, ProducerShown, TOOL_HINT_ANNOTATION};
+use crate::engine::expand::{ExpandedInputs, KeyInput, PartialExpansion, Place};
 use crate::engine::key_record::KeyRecord;
 use crate::engine::request_state::{AddrKey, RequestState};
 use crate::engine::result::ExtendedTargetDef;
@@ -94,38 +94,40 @@ impl Engine {
 
         // `results` is the hashed inputs' results, index for index.
         let deps = inputs
-            .iter()
-            .filter(|input| input.hashed)
+            .key_inputs()
+            .map(|(_, input)| input)
             .zip(results.iter().map(|r| &**r));
         let hashin = self.hashin(&def, deps).with_context(|| "hashin")?;
 
         Ok(ResultMeta { hashin })
     }
 
-    /// The cache key (format `k2`, D4).
+    /// The cache key (format `k3`, D4).
     ///
-    /// A preamble — `k2\0`, the driver name and the def hash, each behind its
+    /// A preamble — `k3\0`, the driver name and the def hash, each behind its
     /// u64-LE length — then one record per hashed input in `deps` (see
     /// [`write_record`]). The records are sorted bytewise, so the inputs'
-    /// order never reaches the key; they are a multiset, so a dep listed twice
-    /// contributes twice. All records share one buffer, and each is streamed
-    /// into the hasher in sorted order: no copy of a hashout is made.
+    /// order reaches the key only through the [`Place`] each one binds; they
+    /// are a multiset, so a dep listed twice contributes twice. All records
+    /// share one buffer, and each is streamed into the hasher in sorted order:
+    /// no copy of a hashout is made.
     ///
-    /// A dep's addr reaches no key: under `HEPH_DEBUG_HASH` each record is
+    /// A dep's addr reaches no key, unless its slot says the run sees it
+    /// (`InputSlot::shows`): under `HEPH_DEBUG_HASH` each record is
     /// noted in the trace with the dep, its selection and every keyed entry
     /// (a note hashes nothing), so a diff of two traces says which dep, group
     /// and kind moved.
     pub(crate) fn hashin<'a>(
         &self,
         def: &ExtendedTargetDef,
-        deps: impl IntoIterator<Item = (&'a Input, &'a EResult)>,
+        deps: impl IntoIterator<Item = (KeyInput<'a>, &'a EResult)>,
     ) -> anyhow::Result<String> {
         let mut h = DebugHasher::new(Xxh3Default::new(), || {
             format!("hashin_{}", def.target_def.addr.format())
         });
 
         let mut buf: Vec<u8> = Vec::new();
-        let mut records: Vec<(Range<usize>, &'a Input, &'a EResult)> = Vec::new();
+        let mut records: Vec<(Range<usize>, KeyInput<'a>, &'a EResult)> = Vec::new();
         let mut scratch = RecordScratch::default();
         for (input, res) in deps {
             let start = buf.len();
@@ -238,10 +240,20 @@ pub(crate) fn matcher_for(r: &TargetAddr) -> OutputMatcher {
 }
 
 /// The key format's tag, first in every key. Bumped when what a key means
-/// changes; `k2` is never reused (K6).
-const KEY_FORMAT: &[u8] = b"k2\0";
+/// changes; `k2` and `k3` are never reused (K6).
+const KEY_FORMAT: &[u8] = b"k3\0";
 
-/// A record's first byte: its input's [`InputMode`].
+/// A record's first byte: the form of its [`Place`].
+const PLACE_UNORDERED: u8 = 0;
+const PLACE_ORDERED: u8 = 1;
+const PLACE_UNSTATED: u8 = 2;
+
+/// What a slot's record binds of its input's producer ([`ProducerShown`]).
+const SHOWS_NOTHING: u8 = 0;
+const SHOWS_PACKAGE: u8 = 1;
+const SHOWS_ADDRESS: u8 = 2;
+
+/// An input's [`InputMode`].
 const MODE_STANDARD: u8 = 0;
 const MODE_LINK: u8 = 1;
 const MODE_TOOL: u8 = 2;
@@ -365,18 +377,54 @@ struct RecordScratch<'a> {
     entries: Vec<&'a ArtifactMeta>,
 }
 
-/// Append `input`'s key record to `buf` (K2, D4): its mode, its selected
-/// group (or none), its sorted filters, and its [`keyed_entries`] sorted by
-/// `(hashout, group, kind)`. Every variable-length field is behind its u64-LE
+/// Append `input`'s key record to `buf` (K2, D4), in this order:
+///
+/// 1. its [`Place`]: the form's byte, then the slot's option and name (then
+///    the position, when ordered) and what the run sees of the producer's
+///    address, or the `origin_id` and the index when no slot is stated;
+/// 2. its `runtime` flag, its mode, and its annotations but the tool hint,
+///    which is text for the user;
+/// 3. its selected group (or none) and its sorted filters;
+/// 4. its [`keyed_entries`] sorted by `(hashout, group, kind)`.
+///
+/// Every number is a u64-LE, every variable-length field is behind its u64-LE
 /// length, every list behind its u64-LE count, so no two records encode the
 /// same, and a record ends where its own bytes say.
 fn write_record<'a>(
     buf: &mut Vec<u8>,
     scratch: &mut RecordScratch<'a>,
-    input: &'a Input,
+    KeyInput { input, place }: KeyInput<'a>,
     meta: &'a [ArtifactMeta],
 ) -> anyhow::Result<()> {
     let r = &input.r#ref;
+    match place {
+        Place::Unordered(slot) => {
+            buf.push(PLACE_UNORDERED);
+            put_slot(buf, slot, r);
+        }
+        Place::Ordered(slot, position) => {
+            buf.push(PLACE_ORDERED);
+            buf.extend_from_slice(&position.to_le_bytes());
+            put_slot(buf, slot, r);
+        }
+        Place::Unstated { origin_id, index } => {
+            buf.push(PLACE_UNSTATED);
+            buf.extend_from_slice(&index.to_le_bytes());
+            put_bytes(buf, origin_id.as_bytes());
+        }
+    }
+    buf.push(u8::from(input.runtime));
+    let annotations = || {
+        input
+            .annotations
+            .iter()
+            .filter(|(k, _)| k.as_str() != TOOL_HINT_ANNOTATION)
+    };
+    put_len(buf, annotations().count());
+    for (k, v) in annotations() {
+        put_bytes(buf, k.as_bytes());
+        put_bytes(buf, v.as_bytes());
+    }
     buf.push(match input.mode {
         InputMode::Standard => MODE_STANDARD,
         InputMode::Link => MODE_LINK,
@@ -422,6 +470,23 @@ fn write_record<'a>(
     Ok(())
 }
 
+/// A slot's option and name, and what the run sees of the address `r` names.
+fn put_slot(buf: &mut Vec<u8>, slot: &InputSlot, r: &TargetAddr) {
+    put_bytes(buf, slot.option.as_bytes());
+    put_bytes(buf, slot.name.as_bytes());
+    match slot.shows {
+        ProducerShown::Nothing => buf.push(SHOWS_NOTHING),
+        ProducerShown::Package => {
+            buf.push(SHOWS_PACKAGE);
+            put_bytes(buf, r.r#ref.package.as_str().as_bytes());
+        }
+        ProducerShown::Address => {
+            buf.push(SHOWS_ADDRESS);
+            put_bytes(buf, r.r#ref.format().as_bytes());
+        }
+    }
+}
+
 fn put_len(buf: &mut Vec<u8>, len: usize) {
     buf.extend_from_slice(&(len as u64).to_le_bytes());
 }
@@ -439,10 +504,10 @@ fn write_len_prefixed(h: &mut impl Hasher, bytes: &[u8]) {
 /// The `HEPH_DEBUG_HASH` note of `input`'s record: its [`KeyRecord`] (D8),
 /// which dep, how it was selected, each keyed entry's kind, group and
 /// hashout, and each group left out.
-fn describe_record(input: &Input, meta: &[ArtifactMeta]) -> String {
+fn describe_record(input: KeyInput<'_>, meta: &[ArtifactMeta]) -> String {
     match KeyRecord::of(input, meta, None) {
         Ok(record) => record.to_string(),
-        Err(e) => format!("{}: {e:#}", input.r#ref),
+        Err(e) => format!("{}: {e:#}", input.input.r#ref),
     }
 }
 
@@ -450,7 +515,8 @@ fn describe_record(input: &Input, meta: &[ArtifactMeta]) -> String {
 mod tests {
     use super::*;
     use crate::engine::Config;
-    use crate::engine::driver::targetdef::{CacheConfig, TargetDef};
+    use crate::engine::driver::targetdef::{CacheConfig, Input, TargetDef};
+    use crate::engine::expand::Places;
     use hmodel::htpkg::PkgBuf;
     use hplugin::eresult::ArtifactMeta;
     use std::collections::BTreeMap;
@@ -517,13 +583,135 @@ mod tests {
             "dep0".to_owned(),
             BTreeMap::new(),
         )
+        .with_slot(InputSlot::unordered("deps", ""))
+    }
+
+    /// `i` as the only hashed input of its target.
+    fn place(i: &Input) -> KeyInput<'_> {
+        Places::default().next(i)
     }
 
     /// The hashin of `def` whose hashed inputs and their results are `deps`.
     fn key_of(engine: &Engine, def: &ExtendedTargetDef, deps: &[(Input, EResult)]) -> String {
+        let mut places = Places::default();
         engine
-            .hashin(def, deps.iter().map(|(i, r)| (i, r)))
+            .hashin(def, deps.iter().map(|(i, r)| (places.next(i), r)))
             .expect("hashin")
+    }
+
+    /// The bytes of one key record.
+    fn record(input: KeyInput<'_>, res: &EResult) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let mut scratch = RecordScratch::default();
+        write_record(&mut buf, &mut scratch, input, &res.artifacts_meta).expect("record");
+        buf
+    }
+
+    /// Golden freeze of a record's bytes in each form. A change moves every
+    /// key: bump `KEY_FORMAT` with it.
+    #[test]
+    fn record_bytes_are_frozen() {
+        let res = res([out("h1", "g")]);
+        let mut input = input_mode("//dep:a|g", InputMode::Tool);
+        input.annotations = BTreeMap::from([
+            ("k".to_owned(), "v".to_owned()),
+            (TOOL_HINT_ANNOTATION.to_owned(), "install it".to_owned()),
+        ]);
+        // runtime, one annotation, mode, selection, no filter, one entry.
+        let rest: &[u8] = b"\x01\
+            \x01\0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0k\x01\0\0\0\0\0\0\0v\
+            \x02\
+            \x01\x01\0\0\0\0\0\0\0g\
+            \0\0\0\0\0\0\0\0\
+            \x01\0\0\0\0\0\0\0\
+            \x00\x01\0\0\0\0\0\0\0g\x02\0\0\0\0\0\0\0h1";
+        let check = |slot: Option<InputSlot>, head: &[u8]| {
+            let input = Input {
+                slot,
+                ..input.clone()
+            };
+            let mut places = Places::default();
+            places.next(&input);
+            assert_eq!(record(places.next(&input), &res), [head, rest].concat());
+        };
+        let tools: &[u8] = b"\x05\0\0\0\0\0\0\0tools\x01\0\0\0\0\0\0\0t";
+        check(
+            Some(InputSlot::unordered("tools", "t")),
+            &[b"\x00", tools, b"\x00"].concat(),
+        );
+        check(
+            Some(InputSlot::unordered("tools", "t").showing(ProducerShown::Package)),
+            &[b"\x00", tools, b"\x01\x03\0\0\0\0\0\0\0dep"].concat(),
+        );
+        check(
+            Some(InputSlot::unordered("tools", "t").showing(ProducerShown::Address)),
+            &[b"\x00", tools, b"\x02\x07\0\0\0\0\0\0\0//dep:a"].concat(),
+        );
+        check(
+            Some(InputSlot::ordered("tools", "t")),
+            &[b"\x01\x01\0\0\0\0\0\0\0", tools, b"\x00"].concat(),
+        );
+        check(None, b"\x02\x01\0\0\0\0\0\0\0\x04\0\0\0\0\0\0\0dep0");
+    }
+
+    /// The key of two inputs, `a` with content `1` and `b` with content `2`,
+    /// each in the slot given.
+    fn two(engine: &Engine, a: (&str, Option<InputSlot>), b: (&str, Option<InputSlot>)) -> String {
+        let make = |(r, slot): (&str, Option<InputSlot>), content: &str| {
+            let input = Input { slot, ..input(r) };
+            (input, dep(&[content]))
+        };
+        key(engine, &[make(a, "1"), make(b, "2")])
+    }
+
+    /// A key binds which content fills which slot, and no address: trading
+    /// slots moves it, a rename does not.
+    #[test]
+    fn slots_bind_content_not_addresses() {
+        let (engine, _dir) = test_engine();
+        let slot = |name: &str| Some(InputSlot::unordered("deps", name));
+        let base = two(&engine, ("//p:a", slot("x")), ("//p:b", slot("y")));
+        let traded = two(&engine, ("//p:a", slot("y")), ("//p:b", slot("x")));
+        let renamed = two(&engine, ("//p:c", slot("x")), ("//q:d", slot("y")));
+        assert_ne!(base, traded);
+        assert_eq!(base, renamed);
+    }
+
+    /// The order of a slot's inputs reaches the key only when the driver says
+    /// the run sees it, or says nothing.
+    #[test]
+    fn order_reaches_the_key_of_an_ordered_or_unstated_slot() {
+        let (engine, _dir) = test_engine();
+        let moves = |slot: Option<InputSlot>| {
+            let pair = |r: &str, content: &str| {
+                let input = Input {
+                    slot: slot.clone(),
+                    ..input(r)
+                };
+                (input, dep(&[content]))
+            };
+            let there = key(&engine, &[pair("//p:a", "1"), pair("//p:b", "2")]);
+            let back = key(&engine, &[pair("//p:b", "2"), pair("//p:a", "1")]);
+            there != back
+        };
+        assert!(!moves(Some(InputSlot::unordered("deps", ""))));
+        assert!(moves(Some(InputSlot::ordered("layers", ""))));
+        assert!(moves(None));
+    }
+
+    /// What the run sees of a producer's address is keyed, and no more.
+    #[test]
+    fn shown_producer_is_keyed() {
+        let (engine, _dir) = test_engine();
+        let key = |r: &str, shows| {
+            let slot = InputSlot::unordered("tools", "").showing(shows);
+            key(&engine, &[(input(r).with_slot(slot), dep(&["1"]))])
+        };
+        let package = |r| key(r, ProducerShown::Package);
+        assert_eq!(package("//p:a"), package("//p:b"));
+        assert_ne!(package("//p:a"), package("//p/q:a"));
+        let address = |r| key(r, ProducerShown::Address);
+        assert_ne!(address("//p:a"), address("//p:b"));
     }
 
     /// The hashin of a `bash` target over `deps`.
@@ -551,7 +739,7 @@ mod tests {
     /// the format tag, the driver name, the target-def hash, and one record per
     /// hashed input. A change to this constant means the cache key drifted —
     /// every cached artifact across versions would silently invalidate, so
-    /// this value must not change casually. Re-pinned once, for `k2` (K6).
+    /// this value must not change casually. Re-pinned for `k2` and `k3` (K6).
     #[test]
     fn hashin_is_stable_and_keyed_on_driver_and_inputs() {
         let (engine, _dir) = test_engine();
@@ -559,7 +747,7 @@ mod tests {
         let deps = [dep(&["ccc", "aaa"]), dep(&["bbb"])];
 
         let h = hashin_of(&engine, &def, &deps);
-        assert_eq!(h, "1bcb9701906e251c", "cache-key digest must stay stable");
+        assert_eq!(h, "2892c95fdf035305", "cache-key digest must stay stable");
 
         // Driver name and input hashouts both fold into the key.
         assert_ne!(
@@ -618,7 +806,7 @@ mod tests {
             hashin_of(&engine, &recorded, &deps),
             hashin_of(&engine, &bare, &deps)
         );
-        assert_eq!(hashin_of(&engine, &recorded, &deps), "1bcb9701906e251c");
+        assert_eq!(hashin_of(&engine, &recorded, &deps), "2892c95fdf035305");
     }
 
     /// A target with no hashed dep folds nothing after the preamble. A dep
@@ -629,7 +817,7 @@ mod tests {
     fn hashin_of_deps_with_no_artifacts_keeps_their_records() {
         let (engine, _dir) = test_engine();
         let none = hashin_over(&engine, &[]);
-        assert_eq!(none, "a7f2fbbf65cf4977", "a no-dep key must not move");
+        assert_eq!(none, "e27008e10da31a0b", "a no-dep key must not move");
         let one = hashin_over(&engine, &[dep(&[])]);
         assert_ne!(one, none);
         assert_ne!(hashin_over(&engine, &[dep(&[]), dep(&[])]), one);
@@ -647,7 +835,7 @@ mod tests {
 
         let forward = hashin_over(&engine, &[dep(&refs)]);
         assert_eq!(
-            forward, "6cb2dc2ed3003edc",
+            forward, "be14234005ba17a0",
             "a many-artifact key must not move"
         );
 
@@ -809,14 +997,7 @@ mod tests {
         // with that record.
         let dep_in = input("//dep:a");
         let dep_res = dep(&["h"]);
-        let mut record = Vec::new();
-        write_record(
-            &mut record,
-            &mut RecordScratch::default(),
-            &dep_in,
-            &dep_res.artifacts_meta,
-        )
-        .expect("record");
+        let record = record(place(&dep_in), &dep_res);
         let mut longer_hash = vec![1, 2, 3];
         longer_hash.extend_from_slice(&record);
         assert_ne!(
@@ -889,7 +1070,7 @@ mod tests {
             .expect_err("an opaque entry is refused");
         assert!(err.to_string().contains("//dep:a"), "{err:#}");
         let err = engine
-            .hashin(&ext_def("bash", vec![1]), [(&i, &opaque)])
+            .hashin(&ext_def("bash", vec![1]), [(place(&i), &opaque)])
             .expect_err("an opaque entry fails the key");
         assert!(format!("{err:#}").contains("//dep:a"), "{err:#}");
     }

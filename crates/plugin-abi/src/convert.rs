@@ -1314,7 +1314,8 @@ pub fn listed_facts_from_pb(
 
 use hplugin::driver::targetdef::path::{CodegenMode, Content as PathContent, Path};
 use hplugin::driver::targetdef::{
-    CacheConfig, FailureOutput, Input, InputMode, InputOrigin, Output, TargetDef,
+    CacheConfig, FailureOutput, Input, InputMode, InputOrigin, InputSlot, Output, ProducerShown,
+    TargetDef,
 };
 
 fn input_mode_to_pb(m: &InputMode) -> pb::InputMode {
@@ -1350,8 +1351,42 @@ fn input_to_pb(i: &Input) -> pb::Input {
             InputOrigin::Unspecified => None,
             o => Some(input_origin_to_pb(o).into()),
         },
+        slot: i.slot.as_ref().map(input_slot_to_pb).into(),
         ..Default::default()
     }
+}
+
+fn input_slot_to_pb(s: &InputSlot) -> pb::InputSlot {
+    pb::InputSlot {
+        option: Some(s.option.to_string()),
+        name: Some(s.name.clone()),
+        ordered: Some(s.ordered),
+        shows: Some(
+            match s.shows {
+                ProducerShown::Nothing => pb::ProducerShown::Nothing,
+                ProducerShown::Package => pb::ProducerShown::Package,
+                ProducerShown::Address => pb::ProducerShown::Address,
+            }
+            .into(),
+        ),
+        ..Default::default()
+    }
+}
+
+/// Every field is required: a slot read with a default in place of a dropped
+/// field would leave out of the cache key something the run can see.
+fn input_slot_from_pb(s: pb::InputSlot) -> anyhow::Result<InputSlot> {
+    Ok(InputSlot {
+        option: required(s.option, "InputSlot.option")?.into(),
+        name: required(s.name, "InputSlot.name")?,
+        ordered: required(s.ordered, "InputSlot.ordered")?,
+        shows: match required(s.shows, "InputSlot.shows")? {
+            EnumValue::Known(pb::ProducerShown::Nothing) => ProducerShown::Nothing,
+            EnumValue::Known(pb::ProducerShown::Package) => ProducerShown::Package,
+            EnumValue::Known(pb::ProducerShown::Address) => ProducerShown::Address,
+            other => anyhow::bail!("InputSlot.shows: unknown value {other:?}"),
+        },
+    })
 }
 
 fn input_origin_to_pb(o: InputOrigin) -> pb::InputOrigin {
@@ -1413,6 +1448,12 @@ fn input_from_pb(i: pb::Input) -> anyhow::Result<Input> {
         runtime: required(i.runtime, "Input.runtime")?,
         origin: input_origin_from_pb(i.origin),
         dep_name: String::new(),
+        slot: i
+            .slot
+            .into_option()
+            .map(input_slot_from_pb)
+            .transpose()
+            .context("Input.slot")?,
     })
 }
 
@@ -5020,6 +5061,84 @@ nested: { a: 1, b: [x, y] }
             runtime,
             origin: InputOrigin::Unspecified,
             dep_name: String::new(),
+            slot: None,
+        }
+    }
+
+    /// `Input.slot` crosses the seam whole. A plugin that sends none gets
+    /// none, and a slot that lost a field fails the decode: any default would
+    /// drop something from the consumer's key.
+    #[test]
+    fn input_slot_roundtrip() {
+        let slots = [
+            None,
+            Some(InputSlot::unordered("deps", "")),
+            Some(InputSlot::ordered("layers", "g")),
+            Some(InputSlot::unordered("tools", "t").showing(ProducerShown::Package)),
+            Some(InputSlot::unordered("deps", "src").showing(ProducerShown::Address)),
+        ];
+        let mut td = full_target_def();
+        td.inputs = slots
+            .iter()
+            .map(|slot| Input {
+                slot: slot.clone(),
+                ..input(InputMode::Standard, true, true)
+            })
+            .collect();
+        let wire = target_def_to_pb(&td).expect("encode");
+        assert!(wire.inputs[0].slot.as_option().is_none());
+        let back = target_def_from_pb(via_bytes(&wire)).expect("decode");
+        let got: Vec<Option<InputSlot>> = back.inputs.into_iter().map(|i| i.slot).collect();
+        assert_eq!(got, slots);
+
+        let full = input_slot_to_pb(&InputSlot::ordered("layers", "g"));
+        let lossy = [
+            (
+                "option",
+                pb::InputSlot {
+                    option: None,
+                    ..full.clone()
+                },
+            ),
+            (
+                "name",
+                pb::InputSlot {
+                    name: None,
+                    ..full.clone()
+                },
+            ),
+            (
+                "ordered",
+                pb::InputSlot {
+                    ordered: None,
+                    ..full.clone()
+                },
+            ),
+            (
+                "shows",
+                pb::InputSlot {
+                    shows: None,
+                    ..full.clone()
+                },
+            ),
+            (
+                "shows",
+                pb::InputSlot {
+                    shows: Some(EnumValue::Unknown(9)),
+                    ..full
+                },
+            ),
+        ];
+        for (field, slot) in lossy {
+            let mut wire = wire.clone();
+            wire.inputs[1].slot = slot.into();
+            let err = target_def_from_pb(wire)
+                .map(|_| ())
+                .expect_err("a lossy slot is refused");
+            assert!(
+                format!("{err:#}").contains(&format!("InputSlot.{field}")),
+                "{err:#}"
+            );
         }
     }
 

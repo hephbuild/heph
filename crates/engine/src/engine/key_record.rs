@@ -8,8 +8,8 @@
 //! the key itself never allocates one.
 
 use crate::engine::Engine;
-use crate::engine::driver::targetdef::{Input, InputMode};
-use crate::engine::expand::Via;
+use crate::engine::driver::targetdef::{Input, InputMode, ProducerShown};
+use crate::engine::expand::{KeyInput, Place, Via};
 use crate::engine::meta::{keyed_entries, selects};
 use crate::engine::request_state::RequestState;
 use hmodel::htaddr::Addr;
@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// The key format `hashin` writes today (K6).
-pub const KEY_FORMAT_NAME: &str = "k2";
+pub const KEY_FORMAT_NAME: &str = "k3";
 
 /// `heph inspect hashin --inputs`: a target's key and the record of each of
 /// its hashed inputs, in expansion order.
@@ -39,6 +39,9 @@ pub struct KeyRecord {
     /// The group this input came through, when it is a group's member or a
     /// group's inherited `transitive`; null for the target's own input.
     pub via: Option<KeyVia>,
+    /// The place it fills in the target; null when the driver states none,
+    /// and the key binds the input's position among all the hashed ones.
+    pub slot: Option<KeySlot>,
     /// The output group the reference selects, or `all`.
     pub selection: String,
     /// The reference's filters, sorted: bound into the key.
@@ -71,6 +74,54 @@ pub struct KeyVia {
     /// group; empty when there is neither.
     pub name: String,
     pub reason: ViaReason,
+}
+
+/// The place in the target that an input's record binds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, output::Shape)]
+pub struct KeySlot {
+    /// The option it was declared in: `deps`, `tools`, ….
+    pub option: String,
+    /// Its name in the option; empty for none.
+    pub name: String,
+    /// Its index, from 0, in the slot; null when the order cannot reach the
+    /// run, so a reorder keeps the key.
+    pub position: Option<u64>,
+    /// The package or the address of its producer, when the run sees it.
+    pub producer: Option<String>,
+}
+
+impl KeySlot {
+    fn of(input: &Input, place: Place<'_>) -> Option<Self> {
+        let (slot, position) = match place {
+            Place::Unordered(slot) => (slot, None),
+            Place::Ordered(slot, position) => (slot, Some(position)),
+            Place::Unstated { .. } => return None,
+        };
+        let addr = &input.r#ref.r#ref;
+        Some(Self {
+            option: slot.option.to_string(),
+            name: slot.name.clone(),
+            position,
+            producer: match slot.shows {
+                ProducerShown::Nothing => None,
+                ProducerShown::Package => Some(format!("//{}", addr.package.as_str())),
+                ProducerShown::Address => Some(addr.format()),
+            },
+        })
+    }
+
+    /// `option.name[position]`, each part only when there is one.
+    pub fn display(&self) -> String {
+        let mut s = self.option.clone();
+        if !self.name.is_empty() {
+            s.push('.');
+            s.push_str(&self.name);
+        }
+        if let Some(position) = self.position {
+            s.push_str(&format!("[{position}]"));
+        }
+        s
+    }
 }
 
 /// Why an input is there through its group: additive only.
@@ -161,7 +212,7 @@ impl KeyRecord {
     /// keys, and what it leaves out. Fails as `keyed_entries` does, on an
     /// entry that cannot be keyed.
     pub(crate) fn of(
-        input: &Input,
+        KeyInput { input, place }: KeyInput<'_>,
         meta: &[ArtifactMeta],
         via: Option<KeyVia>,
     ) -> anyhow::Result<Self> {
@@ -208,6 +259,7 @@ impl KeyRecord {
                 InputMode::Tool => KeyMode::Tool,
             },
             via,
+            slot: KeySlot::of(input, place),
             selection: r.output.clone().unwrap_or_else(|| "all".to_owned()),
             filters_ignored_by_content: !filters.is_empty(),
             filters,
@@ -244,6 +296,9 @@ impl std::fmt::Display for KeyRecord {
         }
         if let Some(via) = &self.via {
             write!(f, " (via {})", via.display())?;
+        }
+        if let Some(slot) = &self.slot {
+            write!(f, " slot={}", slot.display())?;
         }
         f.write_str(":")?;
         for e in &self.keyed {
@@ -328,10 +383,8 @@ impl Engine {
             .expanded_inputs_for(rs.clone(), addr)
             .await?;
         let mut inputs = Vec::new();
-        for (idx, input) in expanded.iter().enumerate() {
-            if !input.hashed {
-                continue;
-            }
+        for (idx, key_input) in expanded.key_inputs() {
+            let input = key_input.input;
             let res = Arc::clone(&self)
                 .key_result(rs.clone(), &input.r#ref.r#ref)
                 .await?;
@@ -339,7 +392,7 @@ impl Engine {
                 Some(via) => Some(KeyVia::selected(via)),
                 None => self.inherited_via(&rs, &def, input).await?,
             };
-            inputs.push(KeyRecord::of(input, &res.artifacts_meta, via)?);
+            inputs.push(KeyRecord::of(key_input, &res.artifacts_meta, via)?);
         }
         Ok(KeyReport { hashin, inputs })
     }
@@ -423,6 +476,7 @@ mod tests {
     #[test]
     fn support_files_keyed_with_their_reason() -> anyhow::Result<()> {
         use crate::engine::driver::TargetAddr;
+        use crate::engine::expand::Places;
         use hmodel::htpkg::PkgBuf;
 
         let input = Input::standard(
@@ -437,7 +491,7 @@ mod tests {
             out("3", "lib"),
             sup("4", "lib"),
         ];
-        let record = KeyRecord::of(&input, &meta, None)?;
+        let record = KeyRecord::of(Places::default().next(&input), &meta, None)?;
         let entry = |group: &str, kind, hashout: &str, reason| KeyedEntry {
             group: group.to_owned(),
             kind,

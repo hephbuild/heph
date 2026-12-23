@@ -81,6 +81,30 @@ message Input {
   // value the receiver does not know: not said (an unknown value never fails
   // the decode), and a failure names no option.
   InputOrigin origin = 7;
+  // The place the input fills in the target, bound by its record in the
+  // target's cache key (since 0.26.3). Absent: the driver does not say, and
+  // the host binds `origin_id` and the input's position instead.
+  InputSlot slot = 8;
+}
+
+// Mirrors driver::targetdef::InputSlot (since 0.26.3). Every field is
+// required: one read as its default would drop something from the key.
+message InputSlot {
+  string option = 1;
+  string name = 2;
+  // Whether the run can see the order of the slot's inputs.
+  bool ordered = 3;
+  // What the run can see of the address of an input's producer.
+  ProducerShown shows = 4;
+}
+
+// Mirrors driver::targetdef::ProducerShown. An unknown value is a decode
+// error, like an absent one.
+enum ProducerShown {
+  PRODUCER_SHOWN_UNSPECIFIED = 0;
+  PRODUCER_SHOWN_NOTHING = 1;
+  PRODUCER_SHOWN_PACKAGE = 2;
+  PRODUCER_SHOWN_ADDRESS = 3;
 }
 
 // Mirrors driver::targetdef::InputOrigin. A value this build does not know is

@@ -2119,6 +2119,7 @@ impl Engine {
                 runtime: true,
                 origin: hplugin::driver::targetdef::InputOrigin::Unspecified,
                 dep_name: String::new(),
+                slot: None,
             })
             .collect();
         let (merged, _) = Arc::clone(self)

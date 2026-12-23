@@ -39,7 +39,7 @@ use hplugin::driver::{
     ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, ParseRequest,
     ParseResponse, RunRequest, RunResponse, outputartifact,
     targetdef::{
-        Input, InputMode, InputOrigin, Output, TargetDef,
+        Input, InputMode, InputOrigin, InputSlot, Output, TargetDef,
         path::{CodegenMode, Content as PathContent, Path},
     },
 };
@@ -269,6 +269,16 @@ impl hplugin::driver::Driver for Driver {
                     runtime: true,
                     origin: InputOrigin::Deps,
                     dep_name: name.to_owned(),
+                    // A relocating group's patterns match relative to each
+                    // dep's package, and its views come out in dep order. An
+                    // aggregate one's slot reaches no key: its members fill
+                    // the consumer's.
+                    slot: Some(if relocating {
+                        use hplugin::driver::targetdef::ProducerShown;
+                        InputSlot::ordered("deps", name).showing(ProducerShown::Package)
+                    } else {
+                        InputSlot::unordered("deps", name)
+                    }),
                 })
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
