@@ -68,3 +68,119 @@ impl Engine {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::Config;
+    use anyhow::Context as _;
+    use enclose::enclose;
+    use hbuiltins::pluginstatictarget;
+    use hcore::fsutil::TempDir;
+    use hcore::htvalue::Value;
+    use std::collections::HashMap;
+    use std::time::Duration;
+
+    /// `//pkg:c`, whose key holds `//pkg:hp` (`hash_deps`, so its run stages
+    /// nothing of it), on an engine of its own. A run of `hp` says it started,
+    /// then waits for [`Gated::release`].
+    struct Gated {
+        engine: Arc<Engine>,
+        store: TempDir,
+        _home: TempDir,
+    }
+
+    impl Gated {
+        fn new(consumer_cached: bool) -> anyhow::Result<Self> {
+            let (store, home) = (hcore::fsutil::tempdir()?, hcore::fsutil::tempdir()?);
+            let dir = store.path().display();
+            let target =
+                |name: &str, run: String, cache: (&str, Value)| pluginstatictarget::Target {
+                    addr: format!("//pkg:{name}"),
+                    driver: "bash".to_string(),
+                    run: Some(run),
+                    out: HashMap::from([(String::new(), vec!["o.txt".to_string()])]),
+                    cache: Some(Value::Map(HashMap::from([(cache.0.to_string(), cache.1)]))),
+                    ..Default::default()
+                };
+            let hp = target(
+                "hp",
+                format!(
+                    "touch {dir}/started; while [ ! -e {dir}/go ]; do sleep 0.05; done; echo hp > $OUT"
+                ),
+                ("remote", Value::String("hashin".to_string())),
+            );
+            let mut consumer = target(
+                "c",
+                "echo c > $OUT".to_string(),
+                ("enabled", Value::Bool(consumer_cached)),
+            );
+            consumer.raw_config = HashMap::from([(
+                "hash_deps".to_string(),
+                Value::List(vec![Value::String("//pkg:hp".to_string())]),
+            )]);
+            let mut engine = Engine::new(Config::for_tests(home.path()))?;
+            engine.register_managed_driver(|_| {
+                Box::new(hplugin_exec::pluginexec::Driver::new_bash().with_host_path())
+            })?;
+            let provider = pluginstatictarget::Provider::new(vec![hp, consumer])?;
+            engine.register_provider(move |_| Box::new(provider))?;
+            Ok(Self {
+                engine: Arc::new(engine),
+                store,
+                _home: home,
+            })
+        }
+
+        async fn started(&self) -> anyhow::Result<()> {
+            let started = self.store.path().join("started");
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while !started.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .context("`hp` never ran")
+        }
+
+        fn release(&self) -> anyhow::Result<()> {
+            std::fs::write(self.store.path().join("go"), b"").context("releasing `hp`")
+        }
+    }
+
+    /// I3: the consumer's write lock is free while the "hashin" target it was
+    /// keyed over runs for it, whether the consumer is about to run on a miss
+    /// or runs whatever the cache holds.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn realizing_leaves_the_consumers_write_lock_free() -> anyhow::Result<()> {
+        for (case, cached, force) in [
+            ("miss", true, false),
+            ("forced", true, true),
+            ("uncached", false, false),
+        ] {
+            let gated = Gated::new(cached)?;
+            let engine = &gated.engine;
+            let addr = hmodel::htaddr::parse_addr("//pkg:c")?;
+            let meta = Arc::clone(engine).meta(engine.new_state(), &addr).await?;
+            let opts = ResultOptions {
+                force,
+                ..Default::default()
+            };
+            let run = tokio::spawn(enclose!((engine, addr) async move {
+                let rs = engine.new_state();
+                let res = engine.result_addr(rs, &addr, OutputMatcher::None, &opts).await;
+                res.map(drop)
+            }));
+            let started = gated.started().await;
+            let free = engine.result_lock().try_write(&addr, &meta.hashin);
+            // Before any assertion, or a failure leaves `hp` waiting.
+            gated.release()?;
+            started.context(case)?;
+            assert!(free?.is_some(), "{case}: the consumer's lock was held");
+            tokio::time::timeout(Duration::from_secs(60), run)
+                .await
+                .context(case)???;
+        }
+        Ok(())
+    }
+}

@@ -159,6 +159,8 @@ target(name = "through_group", driver = "bash", deps = {"in": ["//pkg:g"]}, out 
        run = "echo a > $OUT")
 target(name = "through_hash", driver = "bash", hash_deps = ["//pkg:hp"], out = "o.txt",
        run = "test -e @STORE@/path || exit 7; echo b > $OUT")
+target(name = "uncached", driver = "bash", hash_deps = ["//pkg:hp"], out = "o.txt", cache = False,
+       run = "test -e @STORE@/path || exit 7; echo u > $OUT")
 target(name = "through_read", driver = "bash", out = "o.txt",
        run = "test -n '${read://pkg:hp}' && echo c > $OUT")
 target(name = "runner", driver = "bash", deps = {"in": ["//pkg:hp"]}, out = "runner.json",
@@ -622,6 +624,49 @@ async fn a_forced_run_realizes_and_does_not_deadlock() -> anyhow::Result<()> {
         );
         assert_eq!((a?, b?), (Ok(()), Ok(())), "{addr}");
         assert_eq!(cold.runs(), 1, "{addr}: the second engine finds it cached");
+    }
+    Ok(())
+}
+
+/// H3: what runs whatever the cache holds realizes first: a target with no
+/// cache, a forced one its remote holds, and a `--shell`. Each only hashes it,
+/// so staging inputs would not run it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_no_cache_serves_realizes_first() -> anyhow::Result<()> {
+    use heph::engine::{InteractiveInner, InteractiveWrapper};
+    // Types what the target's command does, which a shell does not run.
+    let typing = |store: &Path| -> InteractiveWrapper {
+        let typed = format!(
+            "test -e {}/path || exit 7\necho b > \"$OUT\"\nexit 0\n",
+            store.display()
+        );
+        Arc::new(move |inner: InteractiveInner| {
+            let typed = typed.clone();
+            Box::pin(async move {
+                let mut typed = typed.as_bytes();
+                let (mut out, mut err) = (tokio::io::sink(), tokio::io::sink());
+                inner(Some(&mut typed), Some(&mut out), Some(&mut err), None)
+                    .await
+                    .map(|_| heph::engine::TerminalUse::default())
+            })
+        })
+    };
+    for (addr, force, shell) in [
+        ("//pkg:uncached", false, false),
+        ("//pkg:through_hash", true, false),
+        ("//pkg:through_hash", false, true),
+    ] {
+        let case = format!("{addr} force={force} shell={shell}");
+        let fleet = Fleet::new()?;
+        let cold = fleet.cold("x", &["//pkg:through_hash"]).await?;
+        let opts = ResultOptions {
+            force,
+            shell,
+            interactive: shell.then(|| typing(fleet.store.path())),
+            ..Default::default()
+        };
+        assert_eq!(cold.files(addr, opts).await?, Ok(()), "{case}");
+        assert_eq!(cold.runs(), 1, "{case}");
     }
     Ok(())
 }
