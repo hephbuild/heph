@@ -812,6 +812,52 @@ async fn a_runner_passing_host_variables_is_refused() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// H7: `cache.remote` is not in a target's key, so one built with `False`
+/// under such a runner is a local hit once it says "hashin". It is refused all
+/// the same before a dependent runs over it, and is the one blamed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hit_older_than_hashin_is_refused_under_such_a_runner() -> anyhow::Result<()> {
+    let root = hcore::fsutil::tempdir()?;
+    let knobs = knobs(root.path());
+    let build = |remote: &str| {
+        format!(
+            r#"{RUNNER_ENV}
+target(name = "x", driver = "hostpaths", runner = ":r", out = "o.txt", run = "echo o > $OUT",
+       cache = {{"remote": {remote}}})
+target(name = "dep", driver = "hostpaths", deps = {{"in": [":x"]}}, out = "d.txt",
+       run = "cat $SRC_IN > $OUT")
+"#
+        )
+    };
+    write_pkg(root.path(), &build("False"));
+    resolve(&engine(root.path(), &knobs, None)?, "//pkg:x").await?;
+    assert_eq!(knobs.runs("x"), 1);
+
+    write_pkg(root.path(), &build(r#""hashin""#));
+    let engine = engine(root.path(), &knobs, None)?;
+    // Still the entry `False` left: nothing runs, so nothing is refused.
+    resolve(&engine, "//pkg:x").await?;
+    assert_eq!(knobs.runs("x"), 1, "want a local hit");
+
+    let rs = engine.new_state();
+    let dep = parse_addr("//pkg:dep")?;
+    let opts = ResultOptions::default();
+    let run = Arc::clone(&engine).result_addr(rs.clone(), &dep, OutputMatcher::All, &opts);
+    let res = run.await.map(drop);
+    let failures = rs.take_failures();
+    drain(rs).await;
+    assert_eq!(knobs.runs("dep"), 0, "the dependent ran");
+    assert!(res.is_err(), "the dependent was accepted");
+    let [failure] = failures.as_slice() else {
+        panic!("want one failure, got {}", failures.len())
+    };
+    assert_eq!(failure.addr.format(), "//pkg:x");
+    let why = crate::common::failure_text(failure);
+    assert!(why.contains("the runner //pkg:r,"), "{why}");
+    assert_eq!(knobs.runs("x"), 1);
+    Ok(())
+}
+
 /// The debug log says why a "hashin" target runs: which target needs it, here
 /// one that only reads it through a cached dep.
 #[tokio::test]

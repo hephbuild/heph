@@ -945,6 +945,10 @@ pub struct RequestStateData {
     /// The targets of some `ResultMeta::realize` this request has run, or
     /// found in the local cache (see the `realize` module).
     pub(crate) realized: Mutex<FxHashSet<Addr>>,
+    /// Whether the runner of a `"hashin"` target may run it
+    /// (`Engine::refuse_unhashed_runner_env`), asked once per target however
+    /// many dependents realize it at once. No entry for one without a runner.
+    pub(crate) mem_runner_env: Memoizer<AddrKey, Result<(), ArcErr>>,
     /// A credential's walk (phase B), once per request per `(address, chain
     /// keys)`: what source, which runners, nested credentials and producer.
     pub(crate) mem_credential_walk:
@@ -3251,6 +3255,7 @@ impl Engine {
             mem_meta: Memoizer::with_tag_task("meta", self.runtime.clone()),
             realize_sets: Default::default(),
             realized: Default::default(),
+            mem_runner_env: Memoizer::with_tag_task("runner_env", self.runtime.clone()),
             mem_credential_walk: Memoizer::with_tag_task("credential_walk", self.runtime.clone()),
             mem_spec: Memoizer::with_tag_task("spec", self.runtime.clone()),
             mem_def: Memoizer::with_tag_task("def", self.runtime.clone()),

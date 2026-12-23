@@ -120,10 +120,11 @@ output would not be kept:
   as its `runtime_pass_env`. Use `${read://…}`, or `pass_env` on the dep;
 - on a `nix` target that is [not pinned to a commit](plugins/nix.md#pinning).
 
-One case is refused when the target runs, before its command starts, because
-only the runner's output shows it: a target under a
-[runner](EXEC_RUNNERS.md) whose config has a `runtime_pass_env`, whether the
-target or the driver's `runner:` option names it. Drop the variables from the
+One case is refused later, because only the runner's output shows it: a target
+under a [runner](EXEC_RUNNERS.md) whose config has a `runtime_pass_env`,
+whether the target or the driver's `runner:` option names it. It is refused
+before its command starts, and before a dependent runs, also when the target
+itself is cached from a time when it had another `remote`. Drop the variables from the
 runner, or set `cache = {"remote": False}` on the target.
 
 heph does not check the `path:` option of the `exec` and `bash` drivers. The

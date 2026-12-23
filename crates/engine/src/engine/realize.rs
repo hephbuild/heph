@@ -11,9 +11,11 @@
 //! Never while holding the write lock of the target whose closure it is (I3).
 
 use crate::engine::driver::targetdef::DependentsKey;
+use crate::engine::execrunner_host::names_a_runner;
 use crate::engine::expand::ExpandedInputs;
 use crate::engine::request_state::{AddrKey, RequestState};
 use crate::engine::{Engine, OutputMatcher, ResultOptions};
+use anyhow::Context as _;
 use hmodel::htaddr::Addr;
 use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -161,6 +163,7 @@ impl Engine {
                     "resolving a target that dependents were keyed on without running it, \
                      before its files are used"
                 );
+                engine.refuse_realizing(&rs, addr).await?;
                 engine
                     .result_addr(Arc::clone(&rs), addr, OutputMatcher::None, opts)
                     .await?;
@@ -171,13 +174,38 @@ impl Engine {
         crate::engine::fanout::join_all_failable(runs, rs.fail_fast()).await?;
         Ok(())
     }
+
+    /// [`refuse_unhashed_runner_env`](Self::refuse_unhashed_runner_env) for a
+    /// target about to be realized, blamed on it. Its run asks too, but a
+    /// local hit has none, and the entry can be older than the target's
+    /// `"hashin"`.
+    async fn refuse_realizing(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        addr: &Addr,
+    ) -> anyhow::Result<()> {
+        // Memoized: the target was keyed.
+        let def = Arc::clone(self)
+            .get_def_no_track(Arc::clone(rs), addr)
+            .await
+            .with_context(|| format!("{addr}: read its definition"))?;
+        if !names_a_runner(&def.target_def) {
+            return Ok(());
+        }
+        // The edge `result_addr` is about to commit, then its state.
+        rs.track_dep(addr).map_err(anyhow::Error::new)?;
+        let own = rs.for_build(addr.clone(), self.has_credentialed_cache());
+        match self.refuse_unhashed_runner_env(&own, &def.target_def).await {
+            Ok(()) => Ok(()),
+            Err(e) => Err(self.fail_unscoped(&own, addr, e, false).await),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::engine::Config;
-    use anyhow::Context as _;
     use enclose::enclose;
     use hbuiltins::pluginstatictarget;
     use hcore::fsutil::TempDir;
