@@ -87,10 +87,10 @@ async fn unknown_function_in_build_file_is_actionable() -> anyhow::Result<()> {
 }
 
 /// The def hash of a target whose config comes from `heph.fs.glob` and
-/// `heph.go.build_addr`, pinned to its value at 407d3050 — before functions
-/// moved from providers to plugins. Equal means the move re-keyed nothing: the
-/// values the functions return, and so every consumer's cache key, are where
-/// they were.
+/// `heph.go.build_addr`, pinned with the command those two give it, which is
+/// the one of 407d3050, before functions moved from providers to plugins. Equal
+/// means the functions still return what they did, and so move no consumer's
+/// cache key.
 #[tokio::test]
 async fn def_hash_unchanged_for_glob_and_build_addr() -> anyhow::Result<()> {
     let ws = htestkit::WorkspaceBuilder::new()?
@@ -121,19 +121,31 @@ async fn def_hash_unchanged_for_glob_and_build_addr() -> anyhow::Result<()> {
     out = "o.txt",
 )"#,
     );
+    // What the functions returned, on its own: the hash below also moves with
+    // the exec def's format, this text only with the functions.
+    let spec = ws.get_spec("//p:t").await?;
+    assert_eq!(
+        spec.config.get("run"),
+        Some(&hcore::htvalue::Value::String(
+            "echo a.txt b.txt //p/lib:build@v=linux_amd64 > $OUT".to_string()
+        )),
+        "the functions return other values"
+    );
     let addr = heph::htaddr::parse_addr("//p:t")?;
     let def = Arc::clone(&ws.engine)
         .get_def(ws.engine.new_state(), &addr)
         .await?;
     let hash = String::from_utf8(def.target_def.hash.clone())?;
-    assert_eq!(hash, DEF_HASH_AT_407D3050, "the def hash moved");
+    assert_eq!(hash, DEF_HASH_AT_EXEC_FORMAT_2, "the def hash moved");
     Ok(())
 }
 
-/// Computed at 407d3050 (provider functions, `ProviderFunctionRegistry`, the
-/// go *provider* registered for `heph.go.*`) with the same BUILD file and the
-/// same buildfile provider and `bash` driver.
-const DEF_HASH_AT_407D3050: &str = "2b6805fc6595e7b";
+/// Computed when `EXEC_DEF_FORMAT_VERSION` became 2, which moved every exec and
+/// bash def hash. The command it holds was the same before and after, so it
+/// still is the one of 407d3050 (provider functions, the go *provider*
+/// registered for `heph.go.*`). Update it only with another such bump, and only
+/// while the test's command assertion holds.
+const DEF_HASH_AT_EXEC_FORMAT_2: &str = "d8742ab5334e6c00";
 
 /// I1's engine-lifetime limit: a tree-reading function's value is replayed
 /// within one engine at most. A file added between two engines shows up in the
