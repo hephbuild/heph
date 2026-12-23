@@ -39,7 +39,7 @@ use crate::engine::Engine;
 use crate::engine::credential_claims::{PresentationClaims, check_consumer, check_uniform};
 use crate::engine::credential_flight::{
     Attached, FlightCancelled, FlightFuture, FlightKind, FlightOutcome, FlightPanicked,
-    InputsLapsed, NestedSourceChanged, Phase, RemoveOnExit, Seed, SourceTimedOut,
+    InputsLapsed, NestedSourceChanged, Phase, RemoveOnExit, Role, Seed, SourceTimedOut,
 };
 use crate::engine::credential_presenter::{
     PresenterPluginMissing, PresenterRegistry, RegisteredPresenter,
@@ -4307,7 +4307,11 @@ impl Engine {
                 rs,
                 target,
                 None,
-                self.result_lock().lock_target(target, rs.ctoken()),
+                self.announce_if_blocked(
+                    rs,
+                    target,
+                    self.result_lock().lock_target(target, rs.ctoken()),
+                ),
             )
             .await?;
 
@@ -8297,7 +8301,8 @@ impl Engine {
         res: &Arc<Resolution>,
         hashin: String,
     ) -> anyhow::Result<Acquired> {
-        let (id, owner, done) = cell.flights.join_or_create(
+        let (id, role, done) = cell.flights.join_or_create_as(
+            crs.request_id(),
             &res.key,
             FlightKind::Producer,
             |seed| {
@@ -8353,9 +8358,18 @@ impl Engine {
                 flight_future(handle, Arc::clone(cell), res.key.clone(), id)
             },
         );
+        let owner = role == Role::Owner;
         let attached = Attached::new(Arc::clone(cell), res.key.clone(), id, owner);
         // A producer flight has no detach (I-W5): nobody with a bound joins it.
-        await_flight(crs.ctoken(), attached, done, WaitBound::None, addr).await
+        let wait = await_flight(crs.ctoken(), attached, done, WaitBound::None, addr);
+        if role == Role::JoinedAnotherRequest {
+            // P runs on the owner's request, whose dependencies this one's
+            // graph does not have. For a flight of this request it does, and
+            // announcing would release lookups the flight does not need.
+            self.announce_if_blocked(crs, addr, wait).await
+        } else {
+            wait.await
+        }
     }
 
     async fn producer_flight(
@@ -8368,8 +8382,10 @@ impl Engine {
     ) -> anyhow::Result<Acquired> {
         let source = res.source(addr)?;
         let key = res.key.as_str();
+        // Another process may hold it through a run of P, whose dependencies
+        // no graph here has.
         let _guard = self
-            .credential_lock_guard(key)
+            .announce_if_blocked(crs, addr, self.credential_lock_guard(key))
             .await
             .with_context(|| format!("lock credential {addr}"))?;
         // Memory-only material is not served from the store, as C does not

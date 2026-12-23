@@ -593,9 +593,12 @@ session inflight	report	string	free	default
 session list	argv	[string]	free	default
 session list	blocked_on	[object]	free	default
 session list	blocked_on[].kind	"admission"	free	default
+session list	blocked_on[].kind	"credential"	free	default
 session list	blocked_on[].kind	"lock"	free	default
 session list	blocked_on[]{kind=admission}.addr	string	free	default
 session list	blocked_on[]{kind=admission}.pool	string	free	default
+session list	blocked_on[]{kind=credential}.addr	string	free	default
+session list	blocked_on[]{kind=credential}.credential	string	free	default
 session list	blocked_on[]{kind=lock}.addr	string	free	default
 session list	blocked_on[]{kind=lock}.holder_pid	number?	free	default
 session list	blocked_on[]{kind=lock}.holder_session	string?	free	default
@@ -635,9 +638,12 @@ session show	approval_standing	"reject"	free	default
 session show	approval_standing	string?	free	default
 session show	blocked_on	[object]	free	default
 session show	blocked_on[].kind	"admission"	free	default
+session show	blocked_on[].kind	"credential"	free	default
 session show	blocked_on[].kind	"lock"	free	default
 session show	blocked_on[]{kind=admission}.addr	string	free	default
 session show	blocked_on[]{kind=admission}.pool	string	free	default
+session show	blocked_on[]{kind=credential}.addr	string	free	default
+session show	blocked_on[]{kind=credential}.credential	string	free	default
 session show	blocked_on[]{kind=lock}.addr	string	free	default
 session show	blocked_on[]{kind=lock}.holder_pid	number?	free	default
 session show	blocked_on[]{kind=lock}.holder_session	string?	free	default
@@ -652,6 +658,10 @@ session show	counts.matched_cached	number	free	default
 session show	counts.matched_complete	bool	free	default
 session show	counts.matched_done	number	free	default
 session show	counts.running_unblocked	number?	free	default
+session show	credential_waits	[object]	free	default
+session show	credential_waits[].addr	string	free	default
+session show	credential_waits[].credential	string	free	default
+session show	credential_waits[].since_unix_ms	number	free	default
 session show	end	object?	free	default
 session show	end.at_unix_ms	number	free	default
 session show	end.exit_code	number?	free	default
@@ -694,6 +704,9 @@ session show	totals	object	free	default
 session show	totals.admission_waits	object	free	default
 session show	totals.admission_waits.total	number	free	default
 session show	totals.admission_waits.truncated	bool	free	default
+session show	totals.credential_waits	object	free	default
+session show	totals.credential_waits.total	number	free	default
+session show	totals.credential_waits.truncated	bool	free	default
 session show	totals.failed	object	free	default
 session show	totals.failed.total	number	free	default
 session show	totals.failed.truncated	bool	free	default

@@ -710,16 +710,32 @@ impl Engine {
     ///
     /// Through the memoizer rather than a bare map so two concurrent misses
     /// single-flight rather than both doing the read.
+    ///
+    /// The producer is resolved *before* the cell, on `rs`, so the cell only
+    /// reads bytes and waits on no target. The cell is the engine's, shared by
+    /// every request: a build inside it would run on the graph of whichever
+    /// request came first, and a joiner, which may hold a resource slot, would
+    /// wait on that build with neither request's graph showing it (see
+    /// [`wait_for_walk`](Self::wait_for_walk)).
     async fn read_deferred_value_cached(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         addr: &TargetAddr,
     ) -> anyhow::Result<String> {
         let key = Arc::clone(self).read_key(rs, addr).await?;
-        // Only a value is kept: a failed or cancelled read is this request's,
-        // and the next request on this engine reads again. Within the request,
-        // the producer's own result stays memoized, so its other consumers do
-        // not rebuild it.
+        // Already read on this engine: the producer's result is not needed.
+        if let Some(Ok(value)) = self.deferred_values.peek(&key) {
+            return Ok(value);
+        }
+        // `|group` narrows a multi-output producer exactly as it does on a dep,
+        // so a value can be read from a target that also emits something else.
+        let res = Arc::clone(self)
+            .result_for(rs.clone(), addr, &crate::engine::ResultOptions::default())
+            .await?;
+        // Only a value is kept: a failed read is this request's, and the next
+        // request on this engine reads again. Within the request, the
+        // producer's own result stays memoized, so its other consumers do not
+        // rebuild it.
         //
         // The eviction is a drop guard, not code after the `await`: the read
         // can finish with an error after this future stopped being polled (its
@@ -734,8 +750,8 @@ impl Engine {
             .deferred_values
             .once(
                 key,
-                enclose::enclose!((self => engine, rs, addr) move || async move {
-                    engine.read_deferred_value(&rs, &addr).await
+                enclose::enclose!((addr) move || async move {
+                    Self::read_deferred_value(&addr, &res)
                 }),
             )
             .await;
@@ -827,24 +843,17 @@ impl Engine {
         Ok(())
     }
 
-    /// The contents of a producer's single output.
+    /// The contents of the single output of `addr`, whose result is `res`.
     ///
     /// Read through `walk`, not `reader`: an artifact is a packed stream, so
     /// `reader` hands back the tar rather than the file — which arrives as a value
     /// full of header bytes and fails at `execve` with "nul byte in provided
     /// data", a very long way from where the mistake was.
-    async fn read_deferred_value(
-        self: &Arc<Self>,
-        rs: &Arc<RequestState>,
+    fn read_deferred_value(
         addr: &TargetAddr,
+        res: &crate::engine::EResult,
     ) -> anyhow::Result<String> {
         use hcore::hartifactcontent::WalkEntryKind;
-
-        // `|group` narrows a multi-output producer exactly as it does on a dep,
-        // so a value can be read from a target that also emits something else.
-        let res = Arc::clone(self)
-            .result_for(rs.clone(), addr, &crate::engine::ResultOptions::default())
-            .await?;
 
         // Counted before anything is read. A reference pointed at an ordinary
         // build target — a binary, an image layer — would otherwise buffer its whole
@@ -1076,26 +1085,28 @@ mod tests {
         assert!(calls.load(Ordering::SeqCst) > registered);
     }
 
-    /// A read that fails after its waiter stopped polling is not memoized: the
-    /// finished cell outlives its waiters, so the eviction cannot wait for the
-    /// waiter to see the result. Here the waiter is dropped between the
-    /// producer failing and its next poll — the window a dropped request or a
-    /// fail-fast sibling leaves.
+    /// The producer runs outside the engine-wide cell, on the request that
+    /// reads it: while it runs no cell exists for another request to wait on,
+    /// and its failure memoizes nothing. A read that fails on the producer's
+    /// output (here, none) is evicted.
     #[tokio::test]
-    async fn a_failed_read_whose_waiter_is_dropped_is_not_memoized() -> anyhow::Result<()> {
+    async fn a_producer_runs_outside_the_shared_cell_and_no_failure_is_memoized()
+    -> anyhow::Result<()> {
         use crate::engine::driver::targetdef::{CacheConfig, Output};
         use crate::engine::driver::{
             ApplyTransitiveResponse, ConfigRequest as DriverConfigRequest,
             ConfigResponse as DriverConfigResponse, Driver as RawDriver, ParseResponse, RunRequest,
             RunResponse,
         };
-        use std::time::Duration;
+        use std::sync::atomic::{AtomicBool, Ordering};
         use tokio::sync::Notify;
 
-        /// Runs only when let through, then fails.
+        /// Runs only when let through, then fails, or once `empty` is set
+        /// succeeds with no output.
         struct Gated {
             started: Arc<Notify>,
             gate: Arc<Notify>,
+            empty: Arc<AtomicBool>,
         }
 
         #[async_trait::async_trait]
@@ -1142,6 +1153,9 @@ mod tests {
             ) -> anyhow::Result<RunResponse> {
                 self.started.notify_one();
                 self.gate.notified().await;
+                if self.empty.load(Ordering::SeqCst) {
+                    return Ok(RunResponse::default());
+                }
                 anyhow::bail!("producer is broken")
             }
             async fn run_shell<'a, 'io>(
@@ -1157,8 +1171,9 @@ mod tests {
         let started = Arc::new(Notify::new());
         let gate = Arc::new(Notify::new());
         let mut engine = Engine::new(crate::engine::Config::for_tests(dir.path()))?;
-        engine.register_driver(enclose::enclose!((started, gate) move |_init| {
-            Box::new(Gated { started, gate })
+        let empty = Arc::new(AtomicBool::new(false));
+        engine.register_driver(enclose::enclose!((started, gate, empty) move |_init| {
+            Box::new(Gated { started, gate, empty })
         }))?;
         let provider = hbuiltins::pluginstatictarget::Provider::new(vec![
             hbuiltins::pluginstatictarget::Target {
@@ -1182,33 +1197,37 @@ mod tests {
             .hashin;
 
         let mut read = Box::pin(engine.read_deferred_value_cached(&rs, &addr));
-        // Poll the read until the producer runs: its waiter now holds the cell.
         tokio::select! {
             biased;
             () = started.notified() => {}
             r = &mut read => anyhow::bail!("the read finished before its producer ran: {r:?}"),
         }
-        // Let the producer fail without polling the read again.
-        gate.notify_one();
-        tokio::time::timeout(Duration::from_secs(60), async {
-            while engine.deferred_values.peek(&key).is_none() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .context("the producer's read never finished")?;
+        let cell_key = format!("{key:?}");
         assert!(
-            engine
-                .deferred_values
-                .peek(&key)
-                .is_some_and(|v| v.is_err()),
-            "the control: the read finished with the producer's error"
+            !hcore::hmemoizer::inventory()
+                .iter()
+                .any(|c| c.tag == "deferred_value" && c.key == cell_key),
+            "the producer runs inside the engine-wide cell"
         );
+        gate.notify_one();
+        let failed = read.await.expect_err("the producer failed");
+        assert!(format!("{failed:#}").contains("producer is broken"));
+        assert!(engine.deferred_values.peek(&key).is_none());
 
-        drop(read);
+        // The next request runs the producer again; now its output is no value.
+        empty.store(true, Ordering::SeqCst);
+        gate.notify_one();
+        let failed = engine
+            .read_deferred_value_cached(&engine.new_state(), &addr)
+            .await
+            .expect_err("no file to read");
+        assert!(
+            format!("{failed:#}").contains("produces 0 files"),
+            "{failed:#}"
+        );
         assert!(
             engine.deferred_values.peek(&key).is_none(),
-            "a failed read stays memoized once its waiter is dropped"
+            "a failed read stays memoized"
         );
         Ok(())
     }

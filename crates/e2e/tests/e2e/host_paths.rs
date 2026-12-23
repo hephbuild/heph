@@ -36,9 +36,11 @@ use std::sync::{Arc, Mutex};
 
 /// What every run of the [`HostPaths`] driver does, shared with the test.
 #[derive(Default)]
-struct Knobs {
+pub(crate) struct Knobs {
     /// The host paths each run declares.
     paths: Mutex<Vec<PathBuf>>,
+    /// The one host path a run of this target (by name) declares instead.
+    own: HashMap<String, PathBuf>,
     /// Each run creates every declared path before declaring it.
     create: AtomicBool,
     /// Each run fails before it starts.
@@ -59,6 +61,15 @@ impl Knobs {
         })
     }
 
+    /// Each named target declares, and creates, a host path of its own.
+    pub(crate) fn one_each(own: HashMap<String, PathBuf>) -> Arc<Self> {
+        Arc::new(Self {
+            own,
+            create: AtomicBool::new(true),
+            ..Self::default()
+        })
+    }
+
     fn set_paths(&self, paths: Vec<PathBuf>) {
         *self.paths.lock().expect("paths") = paths;
     }
@@ -67,7 +78,7 @@ impl Knobs {
         *self.remote.lock().expect("remote") = remote;
     }
 
-    fn runs(&self, name: &str) -> usize {
+    pub(crate) fn runs(&self, name: &str) -> usize {
         self.runs
             .lock()
             .expect("runs")
@@ -79,9 +90,18 @@ impl Knobs {
 
 /// The bash driver, registered as `hostpaths`, whose runs declare the
 /// [`Knobs`]' paths.
-struct HostPaths {
+pub(crate) struct HostPaths {
     bash: pluginexec::Driver,
     knobs: Arc<Knobs>,
+}
+
+impl HostPaths {
+    pub(crate) fn new(knobs: Arc<Knobs>) -> Self {
+        Self {
+            bash: pluginexec::Driver::new_bash().with_host_path(),
+            knobs,
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -121,6 +141,7 @@ impl ManagedDriver for HostPaths {
         ctoken: &(dyn hcore::hasync::Cancellable + Send + Sync),
     ) -> anyhow::Result<ManagedRunResponse> {
         let name = req.request.target.addr.name.to_string();
+        let own = self.knobs.own.get(&name).cloned();
         *self
             .knobs
             .runs
@@ -131,7 +152,10 @@ impl ManagedDriver for HostPaths {
         if self.knobs.fail.load(Ordering::SeqCst) {
             anyhow::bail!("hostpaths: this run was told to fail");
         }
-        let paths = self.knobs.paths.lock().expect("paths").clone();
+        let paths = match own {
+            Some(path) => vec![path],
+            None => self.knobs.paths.lock().expect("paths").clone(),
+        };
         if self.knobs.create.load(Ordering::SeqCst) {
             for p in &paths {
                 std::fs::write(p, b"")
@@ -177,12 +201,7 @@ fn engine(root: &Path, knobs: &Arc<Knobs>, remote: Option<&Path>) -> anyhow::Res
     })?;
     e.register_managed_driver(|_| Box::new(pluginexec::Driver::new_bash().with_host_path()))?;
     let knobs = Arc::clone(knobs);
-    e.register_managed_driver(move |_| {
-        Box::new(HostPaths {
-            bash: pluginexec::Driver::new_bash().with_host_path(),
-            knobs,
-        })
-    })?;
+    e.register_managed_driver(move |_| Box::new(HostPaths::new(knobs)))?;
     Ok(Arc::new(e))
 }
 

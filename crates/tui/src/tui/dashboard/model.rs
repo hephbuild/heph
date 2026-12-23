@@ -243,6 +243,7 @@ const ENDED_IN_FLIGHT: u8 = 1 << 7;
 const WAIT_ADMISSION: u8 = 1;
 const WAIT_LOCK: u8 = 1 << 1;
 const WAIT_SCRATCH: u8 = 1 << 2;
+const WAIT_CREDENTIAL: u8 = 1 << 3;
 
 /// No root named.
 const NO_ROOT: Id = Id::MAX;
@@ -532,6 +533,12 @@ impl Model {
                 self.wait(addr, WAIT_LOCK, true);
             }
             BuildEventKind::ResultLockWaitEnd { addr } => self.wait(addr, WAIT_LOCK, false),
+            BuildEventKind::RemoteCacheCredentialWaitStart { addr, .. } => {
+                self.wait(addr, WAIT_CREDENTIAL, true);
+            }
+            BuildEventKind::RemoteCacheCredentialWaitEnd { addr, .. } => {
+                self.wait(addr, WAIT_CREDENTIAL, false);
+            }
             BuildEventKind::ScratchLockWaitStart { addr, .. } => {
                 self.wait(addr, WAIT_SCRATCH, true);
             }
@@ -755,7 +762,7 @@ impl Model {
     /// `id`'s phases on one time scale, the open one ending at `now_ms`.
     pub fn phases(&self, id: Id, now_ms: u64) -> Vec<Phase> {
         match (self.record(id), self.detail(id)) {
-            (Some(r), Some(d)) => self.details.phases(r, d, now_ms),
+            (Some(r), Some(d)) => self.details.phases(id, r, d, now_ms),
             _ => Vec::new(),
         }
     }

@@ -414,7 +414,8 @@ pub struct SessionSnapshot {
     /// oldest first.
     #[serde(default)]
     pub running: Vec<RunningTarget>,
-    /// Targets blocked on a result lock or on admission, sorted.
+    /// Targets blocked on a result lock, on admission or on a remote cache's
+    /// credential, sorted.
     #[serde(default)]
     pub waiting: Vec<String>,
     /// Failed targets, in failure order.
@@ -424,6 +425,8 @@ pub struct SessionSnapshot {
     pub lock_waits: Vec<LockWaitEntry>,
     #[serde(default)]
     pub admission_waits: Vec<AdmissionWaitEntry>,
+    #[serde(default)]
+    pub credential_waits: Vec<CredentialWaitEntry>,
     /// Each list's full length, and whether the list above was cut to
     /// [`STATUS_LIST_CAP`].
     #[serde(default)]
@@ -473,6 +476,8 @@ pub struct ListTotals {
     pub lock_waits: ListTotal,
     #[serde(default)]
     pub admission_waits: ListTotal,
+    #[serde(default)]
+    pub credential_waits: ListTotal,
 }
 
 impl ListTotals {
@@ -484,6 +489,7 @@ impl ListTotals {
             self.failed,
             self.lock_waits,
             self.admission_waits,
+            self.credential_waits,
         ]
         .iter()
         .any(|t| t.truncated)
@@ -502,6 +508,7 @@ impl Default for SessionSnapshot {
             failed: Vec::new(),
             lock_waits: Vec::new(),
             admission_waits: Vec::new(),
+            credential_waits: Vec::new(),
             totals: ListTotals::default(),
             truncated: false,
             end: None,
@@ -579,8 +586,8 @@ pub struct SnapshotCounts {
     /// the dashboard counted those here.
     #[serde(default)]
     pub failed: u64,
-    /// Running targets that are in no lock or admission wait. Counted over the
-    /// full lists, so a viewer can tell "every running target waits" from a
+    /// Running targets that are in no `waiting` entry. Counted over the full
+    /// lists, so a viewer can tell "every running target waits" from a
     /// capped `status.json`, whose `running` and `waiting` may each be cut.
     /// `None` when the writer predates the field: a viewer falls back to
     /// comparing the lists.
@@ -621,6 +628,15 @@ pub struct AdmissionWaitEntry {
     pub need: u64,
     pub free: u64,
     pub ahead: u64,
+    pub since_unix_ms: u64,
+}
+
+/// A target waiting for a remote cache's credential before its lookup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, output_derive::Shape)]
+pub struct CredentialWaitEntry {
+    pub addr: String,
+    /// The credential's address.
+    pub credential: String,
     pub since_unix_ms: u64,
 }
 
@@ -694,6 +710,18 @@ mod tests {
         assert_eq!(m.header, HeaderKind::Unknown);
         assert!(m.argv.is_empty() && m.capabilities.is_empty());
         assert!(!m.has_capability(CAPABILITY_INFLIGHT));
+    }
+
+    /// A `status.json` from a writer without `credential_waits` still reads,
+    /// with none; `credential_waits` came without a version bump.
+    #[test]
+    fn snapshot_without_credential_waits_decodes() {
+        let json = br#"{"version":1,"waiting":["//a:b"],
+            "totals":{"waiting":{"total":1,"truncated":false}}}"#;
+        let s = SessionSnapshot::decode(json).expect("decodes");
+        assert_eq!(s.waiting, ["//a:b"]);
+        assert!(s.credential_waits.is_empty());
+        assert_eq!(s.totals.credential_waits, ListTotal::default());
     }
 
     /// I5: an event record is the plugin wire's `BuildEvent` byte for byte, and

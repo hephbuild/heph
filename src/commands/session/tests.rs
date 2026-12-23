@@ -1322,6 +1322,96 @@ async fn show_prints_the_standing_decision() {
     }
 }
 
+/// A target waiting for a remote cache's credential: the session is `waiting`,
+/// and `show`, `show --json` and `list` name the target and the credential.
+/// While another target runs, the session is `running` and NOW names that one.
+#[tokio::test]
+async fn credential_wait_is_named_as_a_wait() {
+    use crate::tui::TUIAppView as _;
+    let id = SessionId::new(T0, 1);
+    let m = || meta(id, 1, &["heph", "run", "//..."]);
+    let session = |records: Vec<SessionRecord>| {
+        let mut view = show::new_view(&m());
+        for ev in records.iter().filter_map(SessionRecord::build_event) {
+            view.apply(&ev);
+        }
+        let status = SessionSnapshot {
+            last_event_unix_ms: Some(NOW - 1_000),
+            ..view.state().snapshot()
+        };
+        FakeSource {
+            sessions: vec![(entry(m(), true, Some(status)), records)],
+        }
+    };
+    let mut records = vec![
+        record(
+            T0,
+            BuildEventKind::ResultStart {
+                addr: "//a:x".into(),
+            },
+        ),
+        record(
+            T0,
+            BuildEventKind::RemoteCacheCredentialWaitStart {
+                addr: "//a:x".into(),
+                credential: "//auth:cache".into(),
+            },
+        ),
+    ];
+
+    let source = session(records.clone());
+    let sources: [&dyn SessionSource; 1] = [&source];
+    let out = run_show(&sources, &id.encode(), false).await.expect("show");
+    assert!(
+        out.contains(
+            "\nStuck on\n  //a:x   waiting 2m00s for cache credential //auth:cache\n\nNext:"
+        ),
+        "{out}"
+    );
+    let json: serde_json::Value =
+        serde_json::from_str(&run_show(&sources, &id.encode(), true).await.expect("json"))
+            .expect("json");
+    let blocked_on =
+        serde_json::json!([{"kind": "credential", "addr": "//a:x", "credential": "//auth:cache"}]);
+    assert_eq!(json["state"], "waiting", "{json}");
+    assert_eq!(json["blocked_on"], blocked_on);
+    assert_eq!(json["running"], serde_json::json!([]));
+    assert_eq!(json["waiting"], serde_json::json!(["//a:x"]));
+    assert_eq!(
+        json["credential_waits"],
+        serde_json::json!([
+            {"addr": "//a:x", "credential": "//auth:cache", "since_unix_ms": T0}
+        ])
+    );
+    assert_eq!(
+        json["totals"]["credential_waits"],
+        serde_json::json!({"total": 1, "truncated": false})
+    );
+    assert_eq!(json["next"]["kind"], "attach");
+    let listed: serde_json::Value =
+        serde_json::from_str(&run_list(&sources, Workspace::All, true).await).expect("json");
+    assert_eq!(listed[0]["state"], "waiting");
+    assert_eq!(listed[0]["blocked_on"], blocked_on);
+    assert_eq!(
+        listed[0]["now"],
+        "//a:x waits for cache credential //auth:cache"
+    );
+    assert_eq!(listed[0]["progress"]["running_ops"], 0);
+
+    records.push(record(
+        T0,
+        BuildEventKind::LocalCacheWriteStart {
+            addr: "//a:y".into(),
+        },
+    ));
+    let source = session(records);
+    let sources: [&dyn SessionSource; 1] = [&source];
+    let listed: serde_json::Value =
+        serde_json::from_str(&run_list(&sources, Workspace::All, true).await).expect("json");
+    assert_eq!(listed[0]["state"], "running");
+    assert_eq!(listed[0]["now"], "//a:y (2m00s)");
+}
+
 /// U3: `status.json` keeps the first entries of each list, with the full count;
 /// `show` folds the event log and has them all.
 #[tokio::test]

@@ -217,10 +217,13 @@ impl ProviderExecutor for EngineProviderExecutor {
                 .engine
                 .upgrade()
                 .ok_or_else(|| anyhow::anyhow!("engine dropped"))?;
-            // The one way from a spec or a def to a target's run: counted for
-            // as long as it is in flight, so no target waits on a cache
-            // credential's closure walk meanwhile (D36).
-            let _build = engine.provider_builds.enter();
+            // The one way from a spec or a def to a target's run: recorded
+            // before the build starts, so neither this target nor anything it
+            // needs waits on a cache credential's closure walk, which may be
+            // waiting on this very call (D36).
+            if engine.has_credentialed_cache() {
+                self.rs().needs_built(addr);
+            }
             Arc::clone(&engine)
                 .result_addr(
                     self.rs().clone(),
@@ -2221,9 +2224,13 @@ impl GuardSlot {
                 rs,
                 &self.addr,
                 Some(&self.hashin),
-                engine
-                    .result_lock()
-                    .read(&self.addr, &self.hashin, rs.ctoken()),
+                engine.announce_if_blocked(
+                    rs,
+                    &self.addr,
+                    engine
+                        .result_lock()
+                        .read(&self.addr, &self.hashin, rs.ctoken()),
+                ),
             )
             .await
             .with_context(|| format!("re-acquiring read lock for {}", self.addr))?;
@@ -3938,7 +3945,7 @@ impl Engine {
 
         // Set addr as parent so all sub-calls carry the right context for cycle detection.
         // Done outside the memoizer so context setup isn't buried in the deduplication boundary.
-        let rs = rs.with_parent(addr.clone());
+        let rs = rs.for_build(addr.clone(), self.has_credentialed_cache());
 
         // Transparent targets (groups) never execute — inline their deps' results.
         // Handled before the memoizer: nothing to deduplicate for groups, and calling
@@ -5809,7 +5816,11 @@ impl Engine {
                         &rs,
                         addr,
                         Some(hashin),
-                        self.result_lock().write(addr, hashin, ctoken),
+                        self.announce_if_blocked(
+                            &rs,
+                            addr,
+                            self.result_lock().write(addr, hashin, ctoken),
+                        ),
                     )
                     .await?,
                 )
@@ -5860,7 +5871,7 @@ impl Engine {
                 &rs,
                 addr,
                 Some(hashin),
-                self.result_lock().read(addr, hashin, ctoken),
+                self.announce_if_blocked(&rs, addr, self.result_lock().read(addr, hashin, ctoken)),
             )
             .await?;
         // A stale entry falls through as a miss: a hash-only request answers
@@ -5953,6 +5964,9 @@ impl Engine {
                     },
                     ctoken,
                 );
+                // The whole wait, whichever arm it is in: `try_write` above
+                // found the lock taken.
+                let contended = self.announce_if_blocked(&rs, addr, contended);
                 match self
                     .acquire_with_notice(&rs, addr, Some(hashin), contended)
                     .await?

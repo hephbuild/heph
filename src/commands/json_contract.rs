@@ -464,6 +464,9 @@ mod tests {
             "AdmissionWaitEntry" => {
                 Derived(htui::tui::session::format::AdmissionWaitEntry::__OUTPUT_SHAPE)
             }
+            "CredentialWaitEntry" => {
+                Derived(htui::tui::session::format::CredentialWaitEntry::__OUTPUT_SHAPE)
+            }
             "SnapshotCounts" => Derived(htui::tui::session::format::SnapshotCounts::__OUTPUT_SHAPE),
             "ListTotals" => Derived(htui::tui::session::format::ListTotals::__OUTPUT_SHAPE),
             "ApprovalStanding" => {

@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use super::target::BODY_TOP;
 use super::*;
 use crate::tui::progress::{BuildState, CountScope};
+use crate::tui::session::format::{CredentialWaitEntry, ListTotal};
 use crate::tui::text::Redact;
 
 const T0: u64 = 1_700_000_000_000;
@@ -632,6 +633,104 @@ fn op(addr: &str, kind: &str) -> BuildEventKind {
         "write" => BuildEventKind::LocalCacheWriteStart { addr },
         _ => BuildEventKind::LocalCacheWriteEnd { addr, error: None },
     }
+}
+
+/// A wait for a cache credential blocks its row, in words, is a bar of its
+/// timeline and a wait of the session (never a running target of it), takes
+/// the spotlight once it is long, and runs nothing; its end clears all of it
+/// but the bar.
+#[test]
+fn a_credential_wait_shows_as_a_wait() {
+    let wait_start = BuildEventKind::RemoteCacheCredentialWaitStart {
+        addr: "//c:x".into(),
+        credential: "//auth:c".into(),
+    };
+    let wait_end = BuildEventKind::RemoteCacheCredentialWaitEnd {
+        addr: "//c:x".into(),
+        credential: "//auth:c".into(),
+        outcome: hcore::events::CredentialWaitOutcome::Answered,
+    };
+    let mut s = fold(&[at(0, start("//c:x")), at(100, wait_start)]);
+    let counts = s.dashboard().counts(CountScope::All);
+    assert_eq!((counts.blocked, counts.running), (1, 0));
+    let rows = frame(&s, &mut ListState::default(), Tab::Pending, 8_100);
+    assert!(
+        rows.iter().any(|r| r.contains("⧗ //c:x")
+            && r.contains("waits credential")
+            && r.contains("waiting for the cache")),
+        "{rows:#?}"
+    );
+    let bars = |s: &BuildState| -> Vec<(&'static str, u64, bool)> {
+        s.dashboard()
+            .phases(id_of(s, "//c:x"), T0 + 8_100)
+            .iter()
+            .map(|p| (p.label, p.ms, p.open))
+            .collect()
+    };
+    assert_eq!(bars(&s), [("cred wait", 8_000, true)]);
+    assert_eq!(s.spotlight(T0 + 2_000), None, "a short wait is not news");
+    assert_eq!(
+        s.spotlight(T0 + 8_100).map(|s| s.text()).as_deref(),
+        Some("⧗ //auth:c cache credential, 1 target waiting 8s")
+    );
+    let snap = s.snapshot();
+    assert!(snap.running.is_empty(), "{:?}", snap.running);
+    assert_eq!(snap.waiting, ["//c:x"]);
+    assert_eq!(
+        snap.credential_waits,
+        [CredentialWaitEntry {
+            addr: "//c:x".to_owned(),
+            credential: "//auth:c".to_owned(),
+            since_unix_ms: T0 + 100,
+        }]
+    );
+
+    s.apply(&at(8_100, wait_end));
+    assert_eq!(s.dashboard().counts(CountScope::All).blocked, 0);
+    assert_eq!(bars(&s), [("cred wait", 8_000, false)]);
+    assert_eq!(s.spotlight(T0 + 9_000), None);
+    let snap = s.snapshot();
+    assert!(snap.waiting.is_empty() && snap.credential_waits.is_empty());
+    assert_eq!(snap.counts.executed, 0);
+}
+
+/// The snapshot's credential waits: sorted and capped with their full count,
+/// one `waiting` entry for a target in two waits, and a target with an open
+/// op that waits is not counted as running unblocked.
+#[test]
+fn snapshot_lists_credential_waits() {
+    let wait = |addr: &str| BuildEventKind::RemoteCacheCredentialWaitStart {
+        addr: addr.into(),
+        credential: "//auth:c".into(),
+    };
+    let mut s = fold(&[
+        at(0, start("//c:c")),
+        at(0, exec("//c:c")),
+        at(1, wait("//c:c")),
+        at(2, wait("//c:b")),
+        at(3, wait("//c:a")),
+        at(4, op("//c:a", "lock")),
+    ]);
+    let snap = s.snapshot_capped(2);
+    let addrs: Vec<&str> = snap
+        .credential_waits
+        .iter()
+        .map(|w| w.addr.as_str())
+        .collect();
+    assert_eq!(addrs, ["//c:a", "//c:b"]);
+    assert_eq!(snap.waiting, ["//c:a", "//c:b"]);
+    let three = ListTotal {
+        total: 3,
+        truncated: true,
+    };
+    assert_eq!(snap.totals.credential_waits, three);
+    assert_eq!(snap.totals.waiting, three);
+    assert!(snap.totals.any_truncated());
+    assert_eq!(snap.totals.running.total, 1);
+    assert_eq!(snap.counts.running_unblocked, Some(0));
+
+    s.apply(&at(5, exec("//c:d")));
+    assert_eq!(s.snapshot().counts.running_unblocked, Some(1));
 }
 
 /// The Overview's bars come from the op Start/End stamps: a finished run's

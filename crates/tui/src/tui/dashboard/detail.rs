@@ -124,6 +124,11 @@ pub struct Details {
     shapes: Vec<Shape>,
     /// A shape's hash to the indices (plus one) of the shapes with it.
     index: HashMap<u64, Vec<u32>>,
+    /// The waits for a cache credential: `(start, end)` in unix ms, no end
+    /// while it goes on. Beside the fixed-size [`Detail`], whose budget has
+    /// no room for them, and few: only the targets in flight before a cache's
+    /// first credential fetch wait.
+    credential_waits: HashMap<Id, (u64, Option<u64>)>,
 }
 
 /// A [`Shape`] borrowed from the event that carries it.
@@ -184,7 +189,11 @@ impl Details {
             | BuildEventKind::CacheOutcome { addr, .. }
             | BuildEventKind::CacheHitRebuilt { addr, .. }
             | BuildEventKind::ResultLockWaitStart { addr, .. }
-            | BuildEventKind::ResultLockWaitEnd { addr } => Some(addr.as_str().into()),
+            | BuildEventKind::ResultLockWaitEnd { addr }
+            | BuildEventKind::RemoteCacheCredentialWaitStart { addr, .. }
+            | BuildEventKind::RemoteCacheCredentialWaitEnd { addr, .. } => {
+                Some(addr.as_str().into())
+            }
             BuildEventKind::ResultEnd { addr, .. } => Some(addr.format().into()),
             _ => None,
         }
@@ -213,6 +222,17 @@ impl Details {
 
     pub(super) fn fold(&mut self, id: Id, kind: &BuildEventKind, at: u64) {
         let end_bits = match kind {
+            // The bar spans the first wait's start to the last one's end.
+            BuildEventKind::RemoteCacheCredentialWaitStart { .. } => {
+                self.credential_waits.entry(id).or_insert((at, None)).1 = None;
+                return;
+            }
+            BuildEventKind::RemoteCacheCredentialWaitEnd { .. } => {
+                if let Some(w) = self.credential_waits.get_mut(&id) {
+                    w.1 = Some(at);
+                }
+                return;
+            }
             BuildEventKind::ResultLockWaitStart { .. } => {
                 let rel = self.rel(at);
                 if let Some(d) = self.list.get_mut(id as usize) {
@@ -319,8 +339,19 @@ impl Details {
     /// The bars of `r`'s timeline, by start: the admission wait before the
     /// run, then each op from its first start for the time it took; the
     /// open op runs to `now_ms`.
-    pub(super) fn phases(&self, r: &Record, d: &Detail, now_ms: u64) -> Vec<Phase> {
+    pub(super) fn phases(&self, id: Id, r: &Record, d: &Detail, now_ms: u64) -> Vec<Phase> {
         let mut out = Vec::new();
+        if let Some(&(start, end)) = self.credential_waits.get(&id) {
+            let end_ms = end.unwrap_or(now_ms).max(start);
+            out.push(Phase {
+                glyph: '⧖',
+                label: "cred wait",
+                start_ms: start,
+                end_ms,
+                ms: end_ms - start,
+                open: end.is_none(),
+            });
+        }
         // The wait on the result's lock (another heph building it): from
         // the first wait to the last one's end.
         if let (Some(t0), Some(first)) = (self.t0, d.lock_start.checked_sub(1)) {

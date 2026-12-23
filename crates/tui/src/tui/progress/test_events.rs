@@ -82,6 +82,22 @@ pub(super) fn scratch(addr: &str, cache: &str) -> BuildEventKind {
     }
 }
 
+/// `addr` starts waiting for a remote cache's `credential`.
+pub(super) fn credential(addr: &str, credential: &str) -> BuildEventKind {
+    BuildEventKind::RemoteCacheCredentialWaitStart {
+        addr: addr.into(),
+        credential: credential.into(),
+    }
+}
+
+pub(super) fn credential_end(addr: &str, credential: &str) -> BuildEventKind {
+    BuildEventKind::RemoteCacheCredentialWaitEnd {
+        addr: addr.into(),
+        credential: credential.into(),
+        outcome: hcore::events::CredentialWaitOutcome::Answered,
+    }
+}
+
 /// An admission wait on `pool`, with its sandbox removals and the waiter it
 /// yields to, when those apply.
 pub(super) fn admission(

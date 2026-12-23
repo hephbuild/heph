@@ -46,6 +46,9 @@ pub struct Faults {
     /// `get` of `.0` builds `.1` through the executor first, failing if that
     /// does: the go provider's `_golist`.
     pub builds: Vec<(Addr, Addr)>,
+    /// `get` of `.0` notes a dependency on `.1` through the executor, building
+    /// nothing: a provider that already has what it derives from `.1`.
+    pub notes: Vec<(Addr, Addr)>,
     /// Packages whose probe fails.
     pub fail_probe: Vec<String>,
     /// Packages whose `list` fails.
@@ -93,8 +96,8 @@ pub struct Faults {
     /// A `get` of `.0` waits for a permit of `.1` (handed back at once) or
     /// for the request to be cancelled, before anything else: a resolution
     /// the test holds for as long as it likes, and releases with
-    /// `add_permits(1)`.
-    pub held_get: Option<(Addr, Arc<tokio::sync::Semaphore>)>,
+    /// `add_permits(1)`. One entry per held addr.
+    pub held_get: Vec<(Addr, Arc<tokio::sync::Semaphore>)>,
     /// A `get` of any of these addrs waits at the barrier before doing
     /// anything else, so it returns only once every one of them is in flight
     /// at the same time: a test of concurrent resolution that cannot pass by
@@ -455,9 +458,7 @@ impl Provider for FaultProvider {
             if let Some(d) = self.faults.slow_get {
                 tokio::time::sleep(d).await;
             }
-            if let Some((addr, hold)) = &self.faults.held_get
-                && *addr == req.addr
-            {
+            if let Some((_, hold)) = self.faults.held_get.iter().find(|(a, _)| *a == req.addr) {
                 tokio::select! {
                     // A closed semaphore releases the hold too.
                     _ = hold.acquire() => {}
@@ -490,6 +491,11 @@ impl Provider for FaultProvider {
                         .result(through)
                         .await
                         .map_err(GetError::Other)?;
+                }
+            }
+            for (target, on) in &self.faults.notes {
+                if req.addr == *target {
+                    req.executor.note_dep(on).await.map_err(GetError::Other)?;
                 }
             }
             let addr = req.addr.clone();

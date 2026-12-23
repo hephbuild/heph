@@ -599,7 +599,7 @@ fn state_words(m: &Model, id: Id, r: &Record, inp: &TargetInputs<'_>) -> (String
             let first = m
                 .phases(id, inp.now_ms)
                 .iter()
-                .find(|p| !matches!(p.label, "queued" | "lock wait"))
+                .find(|p| !matches!(p.label, "queued" | "lock wait" | "cred wait"))
                 .map(|p| p.start_ms);
             let so_far = first.map_or(0, |s| inp.now_ms.saturating_sub(s));
             (

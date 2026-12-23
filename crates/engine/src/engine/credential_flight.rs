@@ -90,6 +90,9 @@ pub(crate) struct Seed {
 struct Flight {
     id: u64,
     kind: FlightKind,
+    /// The request whose waiter created it, where the creator said
+    /// ([`FlightMap::join_or_create_as`]).
+    request: Option<String>,
     phase: Arc<PhaseCell>,
     /// Waiters attached and not yet left.
     waiters: usize,
@@ -107,6 +110,18 @@ pub(crate) struct FlightMap(
     parking_lot::Mutex<HashMap<String, Flight>>,
     tokio::sync::Notify,
 );
+
+/// How a waiter came to a flight ([`FlightMap::join_or_create_as`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Role {
+    /// It created it.
+    Owner,
+    /// It joined one its own request created.
+    Joined,
+    /// It joined one another request created, on whose state a producer
+    /// flight runs.
+    JoinedAnotherRequest,
+}
 
 /// How a waiter leaves its flight.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,11 +145,40 @@ impl FlightMap {
         kind: FlightKind,
         create: impl FnOnce(Seed) -> FlightFuture,
     ) -> (u64, bool, FlightFuture) {
+        let (id, role, done) = self.join_or_create_for(None, key, kind, create);
+        (id, role == Role::Owner, done)
+    }
+
+    /// [`join_or_create`](Self::join_or_create) from the request `request`:
+    /// the flight remembers who created it, so a joiner learns whether that
+    /// was its own request.
+    pub(crate) fn join_or_create_as(
+        &self,
+        request: &str,
+        key: &str,
+        kind: FlightKind,
+        create: impl FnOnce(Seed) -> FlightFuture,
+    ) -> (u64, Role, FlightFuture) {
+        self.join_or_create_for(Some(request), key, kind, create)
+    }
+
+    fn join_or_create_for(
+        &self,
+        request: Option<&str>,
+        key: &str,
+        kind: FlightKind,
+        create: impl FnOnce(Seed) -> FlightFuture,
+    ) -> (u64, Role, FlightFuture) {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let mut map = self.0.lock();
         if let Some(f) = map.get_mut(key) {
             f.waiters += 1;
-            return (f.id, false, f.done.clone());
+            let role = if f.request.as_deref() == request {
+                Role::Joined
+            } else {
+                Role::JoinedAnotherRequest
+            };
+            return (f.id, role, f.done.clone());
         }
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let token = StdCancellationToken::new();
@@ -149,6 +193,7 @@ impl FlightMap {
             Flight {
                 id,
                 kind,
+                request: request.map(str::to_owned),
                 phase,
                 waiters: 1,
                 detached: false,
@@ -158,7 +203,7 @@ impl FlightMap {
         );
         drop(map);
         self.1.notify_waiters();
-        (id, true, done)
+        (id, Role::Owner, done)
     }
 
     /// Resolves after the next flight is created in this cell, on any key:
@@ -650,6 +695,33 @@ mod tests {
         assert!(!token.is_cancelled(), "the joiner still waits");
         drop(joiner);
         assert!(token.is_cancelled(), "the joiner was the last waiter");
+    }
+
+    /// A waiter learns whether the flight it joined is its own request's: one
+    /// that another request created runs on that request, out of sight of the
+    /// joiner's graph.
+    #[test]
+    fn a_joiner_learns_whether_its_own_request_created_the_flight() {
+        let flights = FlightMap::default();
+        let ask = |request: &str| {
+            let (id, role, _done) =
+                flights.join_or_create_as(request, "k", FlightKind::Producer, |_| {
+                    futures::future::pending::<FlightOutcome>().boxed().shared()
+                });
+            (id, role)
+        };
+        let (id, role) = ask("a");
+        assert_eq!(role, Role::Owner);
+        assert_eq!(ask("a"), (id, Role::Joined));
+        assert_eq!(ask("b"), (id, Role::JoinedAnotherRequest));
+        assert_eq!(ask("a"), (id, Role::Joined), "whoever joined in between");
+        assert_eq!(flights.waiters(), 4, "each of them waits on the one flight");
+
+        flights.remove("k", id);
+        let (next, role) = ask("b");
+        assert_ne!(next, id);
+        assert_eq!(role, Role::Owner, "a new flight has a new owner");
+        assert_eq!(ask("a"), (next, Role::JoinedAnotherRequest));
     }
 
     fn cannot() -> anyhow::Result<()> {

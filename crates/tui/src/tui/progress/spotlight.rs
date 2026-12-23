@@ -6,7 +6,9 @@
 //! 1. a pending approval (the view's, not the fold's: it is not an event);
 //! 2. the newest root failure — the first one, until a newer one replaces it;
 //! 3. the longest-running target, past [`LONG_RUNNING_THRESHOLD_MS`];
-//! 4. only while nothing runs, the longest wait: result lock or scratch lock.
+//! 4. only while nothing runs, the longest wait: result lock or scratch lock,
+//!    or a cache credential's past [`LONG_RUNNING_THRESHOLD_MS`] (it is
+//!    announced at once, where a lock's is only once it is long).
 //!
 //! An admission (pool) wait never takes the spotlight: it is the build
 //! working through its own pools, which the cpu segment already shows, not
@@ -39,6 +41,11 @@ const REASON_MAX: usize = 120;
 pub(super) struct SpotIndex {
     /// `(since, addr)` of every result-lock wait.
     pub(super) lock: BTreeSet<(u64, String)>,
+    /// `(since, addr)` of every wait for a cache credential.
+    pub(super) credential: BTreeSet<(u64, String)>,
+    /// Those waits per credential, `(since, waiting addr)`: the group a
+    /// credential spotlight names and its oldest wait.
+    pub(super) by_credential: std::collections::HashMap<String, BTreeSet<(u64, String)>>,
     /// `(since, consumer addr)` of every scratch-lock wait.
     pub(super) scratch: BTreeSet<(u64, String)>,
     /// Scratch waits per cache, `(since, consumer addr)`: the group a
@@ -100,6 +107,8 @@ impl RootFailure {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SpotKey {
     Lock(String),
+    /// By credential: the waits for one are grouped.
+    Credential(String),
     /// By cache: scratch waits are grouped.
     Scratch(String),
     Run(String),
@@ -109,6 +118,7 @@ enum SpotKey {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SpotRef<'a> {
     Lock(&'a str),
+    Credential(&'a str),
     Scratch(&'a str),
     Run(&'a str),
 }
@@ -118,13 +128,14 @@ impl SpotRef<'_> {
     fn rule(self) -> u8 {
         match self {
             Self::Run(_) => 3,
-            Self::Lock(_) | Self::Scratch(_) => 4,
+            Self::Lock(_) | Self::Credential(_) | Self::Scratch(_) => 4,
         }
     }
 
     fn owned(self) -> SpotKey {
         match self {
             Self::Lock(a) => SpotKey::Lock(a.to_owned()),
+            Self::Credential(c) => SpotKey::Credential(c.to_owned()),
             Self::Scratch(c) => SpotKey::Scratch(c.to_owned()),
             Self::Run(a) => SpotKey::Run(a.to_owned()),
         }
@@ -135,6 +146,7 @@ impl SpotKey {
     fn as_ref(&self) -> SpotRef<'_> {
         match self {
             Self::Lock(a) => SpotRef::Lock(a),
+            Self::Credential(c) => SpotRef::Credential(c),
             Self::Scratch(c) => SpotRef::Scratch(c),
             Self::Run(a) => SpotRef::Run(a),
         }
@@ -153,7 +165,7 @@ pub struct Spot {
     /// One glyph: `✦` approval, `✗` failure, `⧗` wait, `▶` run.
     pub icon: &'static str,
     pub style: Style,
-    /// What it is about: an address, or a cache. Control bytes removed. The
+    /// What it is about: a target, a scratch cache or a credential. Control bytes removed. The
     /// line shortens this, from the left, before it drops the spotlight.
     pub name: String,
     /// The rest: `exit 101`, `7 queued 31s`, `42s`. May be empty.
@@ -266,6 +278,16 @@ impl crate::tui::dashboard::Waits for BuildState {
                 waited_ms: now_ms.saturating_sub(*since),
             });
         }
+        if let Some((credential, since)) = self.credential_waits.get(addr) {
+            // PHASE is 18 columns; LAST LINE says the rest.
+            let detail = format!("waiting for the cache credential {credential}");
+            return Some(WaitWords {
+                phase: "waits credential".to_owned(),
+                row_detail: detail.clone(),
+                detail,
+                waited_ms: now_ms.saturating_sub(*since),
+            });
+        }
         let w = self.scratch_waits.get(addr)?;
         let detail = match w.holder_pid {
             Some(pid) => format!("held by {}", self.holder(pid)),
@@ -306,7 +328,13 @@ impl BuildState {
             let w = self.scratch_waits.get(a)?;
             Some((*t, a.as_str(), SpotRef::Scratch(w.scratch.as_str())))
         });
-        let (_, _, key) = [lock, scratch]
+        let credential = front(&i.credential)
+            .filter(|(t, _)| now_ms.saturating_sub(*t) > LONG_RUNNING_THRESHOLD_MS)
+            .and_then(|(t, a)| {
+                let (credential, _) = self.credential_waits.get(a)?;
+                Some((*t, a.as_str(), SpotRef::Credential(credential)))
+            });
+        let (_, _, key) = [lock, scratch, credential]
             .into_iter()
             .flatten()
             .min_by(|x, y| (x.0, x.1).cmp(&(y.0, y.1)))?;
@@ -318,6 +346,11 @@ impl BuildState {
     fn spot_alive(&self, key: SpotRef<'_>) -> bool {
         match key {
             SpotRef::Lock(a) => self.lock_waits.contains_key(a),
+            SpotRef::Credential(c) => self
+                .spot
+                .by_credential
+                .get(c)
+                .is_some_and(|s| !s.is_empty()),
             SpotRef::Scratch(c) => self.spot.by_cache.get(c).is_some_and(|s| !s.is_empty()),
             SpotRef::Run(a) => self.dash.open_since(a).is_some(),
         }
@@ -381,6 +414,19 @@ impl BuildState {
                     detail: format!("{by} {waited}"),
                 })
             }
+            SpotRef::Credential(credential) => {
+                let waits = self.spot.by_credential.get(credential)?;
+                let (since, _) = waits.first()?;
+                let waited = elapsed(now_ms.saturating_sub(*since));
+                let n = waits.len();
+                let targets = if n == 1 { "target" } else { "targets" };
+                Some(Spot {
+                    icon: "⧗",
+                    style: wait_style(),
+                    name: clean_inline(credential).into_owned(),
+                    detail: format!("cache credential, {n} {targets} waiting {waited}"),
+                })
+            }
             SpotRef::Scratch(cache) => {
                 let waits = self.spot.by_cache.get(cache)?;
                 let (since, _) = waits.first()?;
@@ -422,7 +468,8 @@ mod tests {
     use hcore::events::{BuildEvent, BuildEventKind, YieldingToData};
 
     use super::super::test_events::{
-        T0, admission, at, end, exec, fold, lock, lock_end, scratch, start,
+        T0, admission, at, credential, credential_end, end, exec, fold, lock, lock_end, scratch,
+        start,
     };
     use super::*;
     use crate::tui::app::TUIAppView;
@@ -580,6 +627,29 @@ mod tests {
         assert_eq!(
             shown(&grouped, 31_000).as_deref(),
             Some("⧗ //build:gocache 2 queued 31s")
+        );
+
+        // Waits for a cache credential group by credential, timed from the
+        // oldest; a waiter that leaves takes only itself out of the group,
+        // and one that starts over on another credential changes groups.
+        let mut events = vec![
+            at(0, credential("//c:a", "//auth:cache")),
+            at(1_000, credential("//c:b", "//auth:cache")),
+            at(2_000, credential("//c:c", "//auth:other")),
+        ];
+        assert_eq!(
+            shown(&fold(&events), 8_000).as_deref(),
+            Some("⧗ //auth:cache cache credential, 2 targets waiting 8s")
+        );
+        events.push(at(3_000, credential_end("//c:a", "//auth:cache")));
+        assert_eq!(
+            shown(&fold(&events), 8_000).as_deref(),
+            Some("⧗ //auth:cache cache credential, 1 target waiting 7s")
+        );
+        events.push(at(4_000, credential("//c:b", "//auth:other")));
+        assert_eq!(
+            shown(&fold(&events), 8_000).as_deref(),
+            Some("⧗ //auth:other cache credential, 2 targets waiting 6s")
         );
 
         // A lock held by another session names it.

@@ -2351,20 +2351,32 @@ package to evaluate, a provider doing network work in its `get`) delays the
 lookups for as long as it takes, and they then read the cache rather than
 rebuild what they could have downloaded. The wait ends when the walk ends,
 however it ends (finished, failed, cancelled). A lookup skips the cache
-instead (counted as `closure_pending`) only when waiting could deadlock:
+instead (counted as `closure_pending`) only when:
 
-- the target is built by a provider's executor under the walk, which may be
-  waiting on it;
-- any provider is building a target through its executor, the one way the
-  walk can come to wait on a target's run (the wait ends the moment one
-  starts);
-- the request is cancelled.
+- a provider built the target while the walk ran: the walk may be waiting
+  on it;
+- a provider is waiting for the target, or for one that needs it, through any
+  number of dependencies. A lookup that already waits stops waiting when that
+  becomes true. A provider building anything else makes no lookup skip;
+- a target some provider is waiting for is itself blocked by another request
+  or another heph process: by a lock on its result, or by a credential fetch
+  the other one is running. Until it goes on, no lookup of this process
+  waits;
+- the walk was abandoned, or the request is cancelled.
 
 Why nothing else can deadlock: a waiting lookup holds no write lock, no
 resource slot and no upload permit, only its own unfinished result and reads
 on its dependencies, which only another target's run waits on. The walk
 reads definitions (a provider's `get`, a driver's `parse`), and the one way
-from there to a target's run is a provider building through its executor.
+from there to a target's run is a provider building through its executor. The
+request's dependency graph says which targets that build needs. The third
+rule covers what the graph cannot see: two requests, each running a target
+that reads what the other one's provider has to rebuild, while a runtime
+dependency of that target waits for the walk.
+
+The debug log has a line for each lookup that skips ("remote cache skipped
+for this target"), with the target, the credential, the reason, the cause
+(which of the above), and the target the provider asked for.
 
 That skip is the lookup's only. The target's upload, after its run, asks
 again: it waits for the walk whatever is building, again with no time limit
@@ -2491,8 +2503,9 @@ target goes on without it. There are three reasons:
 A skip is not a cache error: it never counts toward the breaker that turns a
 failing cache off for the run. Skips are counted per cache by reason: these
 three, and the closure set's `closure` (the target is in the set),
-`closure_pending` (the walk was running) and `closure_failed` (the closure has
-a cycle or could not be resolved).
+`closure_pending` (the walk was running, and waiting for it could deadlock)
+and `closure_failed` (the closure has a cycle or could not be resolved). The
+debug log names each target that skipped its lookup, and why.
 
 **A source's own failure is remembered.** When a source's command, run
 again by a refresh, fails, the cache is disabled like a failed fetch, with
@@ -2531,6 +2544,61 @@ cache on a line of its own:
 ```text
 remote cache "shared" off: credential //auth:cache could not be acquired (exit status 3) · sign in: heph auth login //auth:cache · 7 lookups skipped (closure 2, disabled 5)
 ```
+
+**What each target's events say.** A lookup that waits for the closure walk
+or the first fetch sends a `RemoteCacheCredentialWaitStart` and a
+`RemoteCacheCredentialWaitEnd`. A lookup that does not wait sends neither. The
+end's `outcome` is one of:
+
+- `answered`: the wait got an answer. The lookup uses the cache or skips it,
+  see `RemoteCacheSkipped`. A credential that could not be acquired is an
+  answer too.
+- `released`: the lookup stopped waiting with no answer. It skips the cache,
+  and its `RemoteCacheSkipped` follows.
+- `cancelled`: the run was cancelled.
+
+A lookup that skips a cache for a reason of its own sends one
+`RemoteCacheSkipped` per cache, with `addr`, `cache`, `credential` and
+`reason`. Here `reason` is a stable key a program may branch on. It is one of:
+
+- `closure`: the credential needs this target.
+- `closure_pending`: the lookup went on before the credential was there.
+  `cause` says why: `under_walk`, `needed_by_provider`,
+  `needed_target_blocked` (a target a provider waits for is blocked by a lock
+  or by another request's credential fetch) or `abandoned`. `needed_by` is the
+  target a provider asked for. It is set with `needed_by_provider`, and may be
+  set with `under_walk`.
+
+The other reasons (`closure_failed`, `disabled`, `lapsed_under_lock`,
+`credential_busy`) appear only in the `RemoteCacheSkips` totals. The first two
+hold for the whole run, and `RemoteCacheDisabled` reports them once.
+
+These events do not count as hits or misses. The terminal shows the wait on the
+target's row and timeline, `waiting for the cache credential`. When nothing
+runs and the wait is over 5 seconds, the status line names the credential and
+counts its targets: `⧗ //auth:cache cache credential, 3 targets waiting 8s`.
+`heph session show` lists each target under "Stuck on" (`//app:web   waiting
+8s for cache credential //auth:cache`) and, with `--json`, in
+`credential_waits`.
+
+### Why was this target rebuilt?
+
+When a target ran although a remote cache should have had it, check whether its
+lookup skipped the cache:
+
+- Run it again with `HEPH_LOG=debug`. Each skip is a line `remote cache skipped
+  for this target`, with the target, the reason and the cause.
+- Or search the session of the run that rebuilt it. Its `events.ndjson` (see
+  `docs/SESSIONS.md`) has one `RemoteCacheSkipped` line for the address:
+
+  ```bash
+  grep RemoteCacheSkipped ~/.heph/sessions/<id>/events.ndjson | grep '"//app:web"'
+  ```
+
+  No line for the address means that it did not skip for a reason of its own.
+  Then look for a `RemoteCacheDisabled` line: the cache was off for the run.
+
+### Where a cache's credential shows
 
 `heph auth explain` lists every cache that names the credential, `remote
 cache "shared": acquired lazily, at the cache's first remote lookup`; its
