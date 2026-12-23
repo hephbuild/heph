@@ -126,8 +126,8 @@ impl DepList {
 /// The paths the list file at `list` names: one absolute materialized path
 /// per line, blank lines skipped. Blocking IO.
 ///
-/// The error never names the file: its name carries the input's origin id,
-/// which is internal correlation (O1). A caller names the producer.
+/// The error never names the file, which is internal to the sandbox and says
+/// nothing about the dep (O1). A caller names the producer.
 pub fn read_listed_paths(list: &Path) -> anyhow::Result<Vec<PathBuf>> {
     let content = fs::read_to_string(list).context("read the staged file list")?;
     Ok(content
@@ -1816,6 +1816,41 @@ mod source_map_tests {
             list_path: Some(PathBuf::from("/dev/null")),
             unpack_root: PathBuf::from("/ws"),
         }
+    }
+
+    /// One list file per origin, numbered as the origins are first met; the
+    /// inputs of an origin share theirs, and a support input neither has one
+    /// nor takes a number.
+    #[test]
+    fn list_files_are_numbered_by_origin_in_input_order() {
+        let of = |origin: &str, r#type: Type| {
+            let mut input = make_input(origin, "//pkg:t", &[]).input;
+            input.artifact.r#type = r#type;
+            input
+        };
+        let inputs = [
+            of("tool|z", Type::Support),
+            of("dep|z|0", Type::Dep),
+            of("dep|a|0", Type::Dep),
+            of("dep|z|0", Type::Dep),
+            of("dep|a|0", Type::Support),
+            of("dep|m|0", Type::Dep),
+        ];
+        let lists = ListPaths::new(PathBuf::from("/list"), &inputs);
+        let got: Vec<Option<PathBuf>> = inputs
+            .iter()
+            .map(|i| lists.path_for(i).expect("laid out"))
+            .collect();
+        let n = |n: usize| Some(PathBuf::from(format!("/list/input_{n}.list")));
+        assert_eq!(got, [None, n(0), n(1), n(0), None, n(2)]);
+
+        // An input that was not laid out is an error naming its producer, not
+        // its origin id.
+        let err = lists
+            .path_for(&of("dep|other|0", Type::Dep))
+            .expect_err("no list file for this origin");
+        assert!(err.to_string().contains("//pkg:t"), "{err}");
+        assert!(!err.to_string().contains("dep|other|0"), "{err}");
     }
 
     // Regression: when group expansion (engine/expand.rs) inlines multiple

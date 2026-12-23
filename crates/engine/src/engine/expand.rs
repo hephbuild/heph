@@ -1951,6 +1951,88 @@ mod tests {
         Ok(())
     }
 
+    /// The places [`ExpandedInputs::key_inputs`] gives `inputs`, as
+    /// `(address, slot option, slot name, position)`.
+    async fn places(
+        engine: &Arc<Engine>,
+        inputs: Vec<Input>,
+    ) -> anyhow::Result<Vec<(String, String, String, u64)>> {
+        let expanded = Arc::clone(engine)
+            .expand_inputs(engine.new_state(), &declaring(inputs))
+            .await?;
+        expanded
+            .key_inputs()
+            .map(|(idx, key)| {
+                let addr = expanded[idx].r#ref.r#ref.format();
+                let Place::Ordered(slot, position) = key.place else {
+                    anyhow::bail!("{addr} is not in an ordered slot: {:?}", key.place);
+                };
+                Ok((addr, slot.option.to_string(), slot.name.clone(), position))
+            })
+            .collect()
+    }
+
+    /// `addr` in the ordered slot `name` of `option`.
+    fn ordered(addr: &str, option: &'static str, name: &str) -> Input {
+        Input {
+            slot: Some(InputSlot::ordered(option, name)),
+            ..input(addr, &format!("{option}|{name}|{addr}"), &[])
+        }
+    }
+
+    /// `layers = [":G", ":z"]`: the members of `G` take the positions, in the
+    /// order `G` lists them, and what follows the group counts on from them.
+    /// An unhashed input takes none.
+    #[tokio::test]
+    async fn an_ordered_slot_counts_the_members_of_a_group() -> anyhow::Result<()> {
+        let (engine, _root) = engine_with(vec![
+            group_spec("//pkg:G", &["//pkg:b", "//pkg:a"]),
+            exec_spec("//pkg:a"),
+            exec_spec("//pkg:b"),
+            exec_spec("//pkg:u"),
+            exec_spec("//pkg:z"),
+        ])?;
+        let unhashed = Input {
+            hashed: false,
+            ..ordered("//pkg:u", "layers", "")
+        };
+        let got = places(
+            &engine,
+            vec![
+                ordered("//pkg:G", "layers", ""),
+                unhashed,
+                ordered("//pkg:z", "layers", ""),
+            ],
+        )
+        .await?;
+        let want = [("//pkg:b", 0), ("//pkg:a", 1), ("//pkg:z", 2)]
+            .map(|(a, n)| (a.to_string(), "layers".to_string(), String::new(), n));
+        assert_eq!(got, want);
+        Ok(())
+    }
+
+    /// Each ordered slot counts from 0, told apart by its option and by its
+    /// name, however their inputs are interleaved.
+    #[tokio::test]
+    async fn ordered_slots_count_independently() -> anyhow::Result<()> {
+        let (engine, _root) = engine_with(vec![exec_spec("//pkg:a"), exec_spec("//pkg:b")])?;
+        let declared = [
+            ("//pkg:a", "layers", "", 0),
+            ("//pkg:a", "by_platform", "amd64", 0),
+            ("//pkg:b", "layers", "", 1),
+            ("//pkg:a", "by_platform", "arm64", 0),
+            ("//pkg:b", "by_platform", "amd64", 1),
+        ];
+        let got = places(
+            &engine,
+            declared.map(|(a, o, n, _)| ordered(a, o, n)).to_vec(),
+        )
+        .await?;
+        let want = declared.map(|(a, o, n, i)| (a.to_string(), o.to_string(), n.to_string(), i));
+        assert_eq!(got, want);
+        Ok(())
+    }
+
     /// A group that contains itself is refused, not expanded forever, and the
     /// message names the cycle. The group's def collects its members'
     /// transitives, so the dependency tracker refuses it while resolving that
