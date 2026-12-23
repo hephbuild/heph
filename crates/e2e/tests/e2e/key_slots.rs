@@ -12,7 +12,20 @@ use anyhow::Context as _;
 /// Build `//p:use` of `before`, then of `after`, in one workspace: the output
 /// and the key of each.
 async fn both(before: &str, after: &str) -> anyhow::Result<[(String, String); 2]> {
+    both_beside(&[], before, after).await
+}
+
+/// [`both`], in a workspace that also holds the `(package, BUILD)` pairs of
+/// `beside`, the same for the two builds.
+async fn both_beside(
+    beside: &[(&str, &str)],
+    before: &str,
+    after: &str,
+) -> anyhow::Result<[(String, String); 2]> {
     let ws = workspace("p", before);
+    for (pkg, build) in beside {
+        rewrite_build(&ws, pkg, build);
+    }
     let first = build(&ws, "//p:use").await?;
     rewrite_build(&ws, "p", after);
     let second = build(&ws, "//p:use").await?;
@@ -262,23 +275,130 @@ async fn reordering_members_keeps_src_and_the_key() -> anyhow::Result<()> {
     .await
 }
 
+/// A target `name` whose output `<name>/say` is a tool printing `name`.
+fn say(name: &str) -> String {
+    format!(
+        "target(name = \"{name}\", driver = \"bash\", out = \"{name}/say\", \
+         run = \"printf '#!/bin/sh\\\\nprintf {name}' > $OUT; chmod +x $OUT\")\n"
+    )
+}
+
 /// Two tools of one group with one file name: the one with the smaller path
 /// is on `PATH`, whatever the order they are listed in.
 #[tokio::test]
 async fn tools_sharing_a_name_resolve_the_same_in_any_order() -> anyhow::Result<()> {
     let text = |tools: &str| {
-        let tool = |name: &str| {
-            format!(
-                "target(name = \"{name}\", driver = \"bash\", out = \"{name}/say\", \
-                 run = \"printf '#!/bin/sh\\\\nprintf {name}' > $OUT; chmod +x $OUT\")\n"
-            )
-        };
         [
-            tool("y"),
-            tool("x"),
+            say("y"),
+            say("x"),
             using(&format!("tools = [{tools}]"), "say > $OUT"),
         ]
         .concat()
     };
     assert_stays(&text("\":y\", \":x\""), &text("\":x\", \":y\""), "x").await
+}
+
+/// The members of a group handed down in a dep's `transitive.deps`: the
+/// consumer's `$SRC_ONE` lists them by path, so their order is not in its key.
+#[tokio::test]
+async fn reordering_a_transitive_groups_members_keeps_src_and_the_key() -> anyhow::Result<()> {
+    let text = |members: &str| {
+        [
+            leaf("z", "1"),
+            leaf("a", "2"),
+            format!("target(name = \"G\", driver = \"group\", deps = [{members}])\n"),
+            "target(name = \"t\", driver = \"bash\", out = \"t.txt\", run = \"printf t > $OUT\", \
+             transitive = {\"deps\": {\"one\": [\":G\"]}})\n"
+                .to_owned(),
+            using(
+                "deps = {\"t\": [\":t\"]}",
+                "for f in $SRC_ONE; do printf '%s ' ${f##*/}; done > $OUT",
+            ),
+        ]
+        .concat()
+    };
+    // Unsorted first: that is the build that runs.
+    assert_stays(
+        &text("\":a\", \":z\""),
+        &text("\":z\", \":a\""),
+        "1.txt 2.txt ",
+    )
+    .await
+}
+
+/// The same for `transitive.tools`: of two tools with one file name, the one
+/// with the smaller path is on the consumer's `PATH`.
+#[tokio::test]
+async fn reordering_a_transitive_groups_tools_keeps_the_winner_and_the_key() -> anyhow::Result<()> {
+    let text = |members: &str| {
+        [
+            say("y"),
+            say("x"),
+            format!("target(name = \"G\", driver = \"group\", deps = [{members}])\n"),
+            "target(name = \"t\", driver = \"bash\", out = \"t.txt\", run = \"printf t > $OUT\", \
+             transitive = {\"tools\": [\":G\"]})\n"
+                .to_owned(),
+            using("deps = [\":t\"]", "say > $OUT"),
+        ]
+        .concat()
+    };
+    assert_stays(&text("\":y\", \":x\""), &text("\":x\", \":y\""), "x").await
+}
+
+/// `text` of a dep `//x:g` gives `x`; of `//x/y:g` it gives `y` under another
+/// key, and of `//x:renamed` it is the same build. The three re-export the
+/// same `files` of `x/f` and `x/y/f`, so a consumer can tell them apart only
+/// by the package of the target it named.
+async fn assert_package_is_keyed(files: &str, text: impl Fn(&str) -> String) -> anyhow::Result<()> {
+    let group = |name: &str| {
+        format!(
+            "target(name = \"{name}\", driver = \"group\", deps = [\"//:both\"], \
+             include = [\"{files}\"])\n"
+        )
+    };
+    let beside = [
+        (
+            "",
+            "target(name = \"both\", driver = \"bash\", out = [\"x/f\", \"x/y/f\"], \
+             run = \"mkdir -p x/y; printf x > x/f; printf y > x/y/f; chmod +x x/f x/y/f\")\n",
+        ),
+        ("x", &[group("g"), group("renamed")].concat()),
+        ("x/y", &group("g")),
+    ];
+
+    let [x, y] = both_beside(&beside, &text("//x:g"), &text("//x/y:g")).await?;
+    assert_eq!([x.0.as_str(), y.0.as_str()], ["x", "y"]);
+    assert_ne!(x.1, y.1, "another package must move the key");
+
+    let [x, renamed] = both_beside(&beside, &text("//x:g"), &text("//x:renamed")).await?;
+    assert_eq!([x.0.as_str(), renamed.0.as_str()], ["x", "x"]);
+    assert_eq!(x.1, renamed.1, "a rename in one package must not");
+    Ok(())
+}
+
+/// `$TOOL_ROOT` is the tool's package directory. A tool is one file, and it
+/// is under both packages.
+#[tokio::test]
+async fn a_tools_package_is_in_the_key_but_not_its_name() -> anyhow::Result<()> {
+    assert_package_is_keyed("x/y/f", |tool| {
+        using(
+            &format!("tools = [\"{tool}\"]"),
+            "printf %s ${TOOL_ROOT##*/} > $OUT",
+        )
+    })
+    .await
+}
+
+/// A relocating group matches its patterns relative to each dep's package. The
+/// dep comes through an aggregate group, because a relocating group's own def
+/// hash holds the addresses it lists.
+#[tokio::test]
+async fn a_relocated_deps_package_is_in_the_key_but_not_its_name() -> anyhow::Result<()> {
+    assert_package_is_keyed("**/f", |dep| {
+        format!(
+            "target(name = \"G\", driver = \"group\", deps = [\"{dep}\"])\n\
+             target(name = \"use\", driver = \"group\", deps = [\":G\"], include = [\"f\"])\n"
+        )
+    })
+    .await
 }

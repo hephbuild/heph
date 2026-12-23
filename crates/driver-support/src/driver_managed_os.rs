@@ -269,7 +269,7 @@ mod tests {
     use async_trait::async_trait;
     use hcore::hasync::StdCancellationToken;
     use hplugin::driver::inputartifact::{InputArtifact, Type};
-    use hplugin::driver::targetdef::TargetDef;
+    use hplugin::driver::targetdef::{Input, InputMode, InputOrigin, InputSlot, TargetDef};
     use hplugin::driver::{
         ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse,
         ParseRequest, ParseResponse, RunInput,
@@ -570,6 +570,91 @@ mod tests {
             1,
             "a failed run holds nothing"
         );
+        Ok(())
+    }
+
+    /// Runs with the read-only inputs `(id, file, hashed)` in that order, each
+    /// one file of the shared directory `sdk`, and returns what the run's
+    /// list files name, relative to the workspace, sorted.
+    async fn listed(inputs: &[(&str, &str, bool)]) -> anyhow::Result<Vec<String>> {
+        let tmp = hcore::fsutil::tempdir()?;
+        let input = |id: &str, file: &str| {
+            let mut input = read_only_input();
+            // The id is the hashout too.
+            input.artifact.content = crate::stage::tests::content(id, &[(file, id, false)]);
+            input.artifact.origin_id = id.to_string();
+            input.origin_id = id.to_string();
+            input
+        };
+        let target = TargetDef {
+            inputs: inputs
+                .iter()
+                .map(|(id, _, hashed)| Input {
+                    r#ref: hplugin::driver::TargetAddr {
+                        r#ref: hmodel::htaddr::parse_addr("//sdk:go").expect("addr"),
+                        output: None,
+                        filters: vec![],
+                    },
+                    mode: InputMode::Standard,
+                    origin_id: (*id).to_string(),
+                    annotations: BTreeMap::new(),
+                    hashed: *hashed,
+                    runtime: true,
+                    origin: InputOrigin::Deps,
+                    dep_name: String::new(),
+                    slot: Some(InputSlot::unordered("deps", "sdk")),
+                })
+                .collect(),
+            ..TargetDef::default()
+        };
+        let id = "t".to_string();
+        let sandbox = tmp.path().join("sandbox");
+        let mut req = RunRequest::new(&id, &target, sandbox.clone());
+        req.inputs = inputs.iter().map(|(id, file, _)| input(id, file)).collect();
+        os(true, &tmp.path().join("stage"))
+            .run_inner(req, &StdCancellationToken::new(), false)
+            .await?;
+
+        let ws = sandbox.join("ws");
+        let mut lines = Vec::new();
+        for list in fs::read_dir(sandbox.join("list"))? {
+            for line in fs::read_to_string(list?.path())?.lines() {
+                lines.push(
+                    std::path::Path::new(line)
+                        .strip_prefix(&ws)?
+                        .display()
+                        .to_string(),
+                );
+            }
+        }
+        lines.sort_unstable();
+        Ok(lines)
+    }
+
+    /// Of two read-only inputs sharing a directory, the first linked lists the
+    /// directory and the second its own file. Which is which follows their
+    /// content, so the declared order, which no key holds, does not reach
+    /// `$SRC`.
+    #[tokio::test]
+    async fn read_only_inputs_sharing_a_directory_list_the_same_in_any_order() -> anyhow::Result<()>
+    {
+        let (a, b) = (("h1", "sdk/a", true), ("h2", "sdk/b", true));
+        let first = listed(&[a, b]).await?;
+        assert_eq!(first, ["sdk", "sdk/b"]);
+        assert_eq!(listed(&[b, a]).await?, first);
+        Ok(())
+    }
+
+    /// An unhashed input is linked after the hashed ones, whatever its content
+    /// and place: it must not change what a hashed one lists, since the key
+    /// does not know of it.
+    #[tokio::test]
+    async fn an_unhashed_read_only_input_does_not_change_what_a_hashed_one_lists()
+    -> anyhow::Result<()> {
+        let (unhashed, hashed) = (("h1", "sdk/a", false), ("h2", "sdk/b", true));
+        for inputs in [[unhashed, hashed], [hashed, unhashed]] {
+            assert_eq!(listed(&inputs).await?, ["sdk", "sdk/a"], "{inputs:?}");
+        }
         Ok(())
     }
 
