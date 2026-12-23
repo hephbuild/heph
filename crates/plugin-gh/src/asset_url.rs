@@ -30,7 +30,9 @@ use xxhash_rust::xxh3::Xxh3;
 pub const DRIVER_NAME: &str = "asset_url";
 
 /// Bump to invalidate every resolved URL when what this driver writes changes.
-const ASSET_URL_FORMAT_VERSION: u32 = 1;
+///
+/// 2: the def hash no longer holds `src`'s address.
+const ASSET_URL_FORMAT_VERSION: u32 = 2;
 
 /// The dep input's origin id.
 const SRC_ORIGIN: &str = "asset_url:src";
@@ -115,11 +117,9 @@ impl ManagedDriver for Driver {
         h.update(&ASSET_URL_FORMAT_VERSION.to_le_bytes());
         h.update(addr.format().as_bytes());
         h.update(b"\0");
-        // The JSON's bytes reach the key through the dep's hashout, so only
-        // the address goes in here — all of it, `|group` and `[filters]`
-        // included, since they pick which of the dep's files is read.
-        h.update(src.to_string().as_bytes());
-        h.update(b"\0");
+        // Not `src`: its record in the key binds the JSON's bytes, and the
+        // `|group` and `[filters]` that pick the file. The run names the
+        // address only in errors, and a failure is never cached.
         h.update(spec.asset.as_bytes());
         h.update(b"\0");
         h.update(spec.api.as_bytes());
@@ -427,7 +427,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn src_is_a_hashed_input_and_every_option_moves_the_hash() {
+    async fn src_is_a_hashed_input_and_every_other_option_moves_the_hash() {
         let base = [("src", ":tool_release"), ("asset", "a"), ("api", API)];
         let def = parse(&base).await.unwrap();
         assert_eq!(def.inputs[0].r#ref.r#ref.format(), "//pkg:tool_release");
@@ -436,20 +436,32 @@ mod tests {
             &def.outputs[0].paths[0].content,
             Content::FilePath(p) if p == "pkg/tool_url"
         ));
-        for (k, v) in [
-            ("src", ":other"),
-            ("src", ":tool_release|x"),
-            ("src", ":tool_release[x.json]"),
-            ("asset", "b"),
-            ("api", "https://x"),
-        ] {
+        let with = |k: &str, v: &'static str| {
             let mut cfg = base;
             for kv in &mut cfg {
                 if kv.0 == k {
                     kv.1 = v;
                 }
             }
-            assert_ne!(parse(&cfg).await.unwrap().hash, def.hash, "{k}");
+            cfg
+        };
+        for (k, v) in [("asset", "b"), ("api", "https://x")] {
+            assert_ne!(parse(&with(k, v)).await.unwrap().hash, def.hash, "{k}");
+        }
+        // `src` is keyed by its input record alone, which binds the group and
+        // the filters the input carries: a rename or a move keeps the hash.
+        for src in [
+            ":renamed",
+            "//other:tool_release",
+            ":tool_release|x",
+            ":tool_release[x.json]",
+        ] {
+            let other = parse(&with("src", src)).await.unwrap();
+            assert_eq!(other.hash, def.hash, "{src}");
+            assert_eq!(
+                other.inputs[0].r#ref,
+                TargetAddr::parse(src, &def.addr.package).unwrap()
+            );
         }
         assert!(parse(&[("src", ":r"), ("api", API)]).await.is_err());
         assert!(
