@@ -138,10 +138,10 @@ pub(crate) struct EngineProviderExecutor {
     /// ABI seam, where the guest cannot see host task-locals at all) would
     /// silently escape the guard. The instance flag survives any spawn.
     for_provider_list: bool,
-    /// The computation this executor was made in, which every callback runs
-    /// for: what a callback waits on, that computation waits on. Carried here
-    /// for the same reason as `for_provider_list`: a provider may call back
-    /// from a task of its own.
+    /// The computation this executor was made in. A callback made on a task of
+    /// the provider's own, which works for no computation, is made for it:
+    /// what the callback waits on, that computation waits on. Carried here
+    /// for the same reason as `for_provider_list`.
     wait: hcore::hmemoizer::WaitCtx,
 }
 
@@ -220,7 +220,7 @@ impl ProviderExecutor for EngineProviderExecutor {
         &'a self,
         addr: &'a Addr,
     ) -> futures::future::BoxFuture<'a, anyhow::Result<Arc<EResult>>> {
-        Box::pin(self.wait.clone().scope(async move {
+        Box::pin(self.wait.clone().scope_if_none(async move {
             let engine = self
                 .engine
                 .upgrade()
@@ -256,7 +256,7 @@ impl ProviderExecutor for EngineProviderExecutor {
         &'a self,
         prefix: &'a PkgBuf,
     ) -> futures::future::BoxFuture<'a, anyhow::Result<Vec<State>>> {
-        Box::pin(self.wait.clone().scope(async move {
+        Box::pin(self.wait.clone().scope_if_none(async move {
             let engine = self
                 .engine
                 .upgrade()
@@ -377,7 +377,7 @@ impl ProviderExecutor for EngineProviderExecutor {
         &'a self,
         pkg: &'a PkgBuf,
     ) -> futures::future::BoxFuture<'a, anyhow::Result<Vec<State>>> {
-        Box::pin(self.wait.clone().scope(async move {
+        Box::pin(self.wait.clone().scope_if_none(async move {
             let engine = self
                 .engine
                 .upgrade()
@@ -411,7 +411,7 @@ impl ProviderExecutor for EngineProviderExecutor {
         m: &'a Matcher,
         extra_skip: &'a [String],
     ) -> futures::future::BoxFuture<'a, anyhow::Result<Vec<Addr>>> {
-        Box::pin(self.wait.clone().scope(async move {
+        Box::pin(self.wait.clone().scope_if_none(async move {
             // See `EngineProviderExecutor::for_list`: a provider calling back into
             // `query()` from its own `list()` would nest a K-wide walk under an
             // already-running one. Fail loudly here rather than let it silently

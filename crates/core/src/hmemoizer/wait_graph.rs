@@ -278,6 +278,23 @@ impl WaitCtx {
         Self(current_waiter())
     }
 
+    /// Run `fut` for the computation the polling task already works for, and
+    /// for the captured one on a task that works for none. For a callback
+    /// that may come from anywhere: made from inside a cell of the caller's
+    /// own, its wait is that cell's, which more than the captured computation
+    /// may be waiting on.
+    pub fn scope_if_none<F: Future>(self, fut: F) -> impl Future<Output = F::Output> + use<F> {
+        // Boxed first, as in `look`.
+        let fut = Box::pin(fut);
+        async move {
+            // Read on the first poll, by the task that waits.
+            match current_waiter() {
+                Some(_) => fut.await,
+                None => self.scope(fut).await,
+            }
+        }
+    }
+
     /// Run `fut` for the captured computation. Outside one, `fut` runs as is.
     pub fn scope<F: Future>(self, fut: F) -> impl Future<Output = F::Output> + use<F> {
         // Boxed first, as in `look`.
