@@ -699,8 +699,8 @@ impl ManagedDriver for Driver {
         let out_path = req.sandbox_pkg_dir.join(super::basename(&def.out)?);
 
         let base_image = match &def.base {
-            Some(_) => {
-                let path = layout_path(&req, BASE_ORIGIN, "`base`")?;
+            Some(dep) => {
+                let path = layout_path(&req, BASE_ORIGIN, "`base`", dep)?;
                 let layout = archive::Layout::read(&path)
                     .with_context(|| format!("read the base image at {path:?}"))?;
                 // Once, not once per platform: listing reads every manifest.
@@ -1682,6 +1682,34 @@ mod tests {
     /// Computed at 2bc03b623 (before `heph.core.matrix`; this crate is
     /// unchanged by it).
     const LAYERS_BY_PLATFORM_DEF_HASH: &str = "afac9d2a322327b";
+
+    /// A `base` naming a group of two images used to build on whichever the
+    /// group listed first. The key does not bind that order, so swapping them
+    /// served the old image.
+    #[tokio::test]
+    async fn run_refuses_a_base_with_two_layouts() {
+        use super::super::testfake::{Sandbox, assert_refuses_two_layouts, run_request};
+        let s = |v: &str| hcore::htvalue::Value::String(v.to_string());
+        let sbx = Sandbox::new("app");
+        let def = parse_image(&[
+            ("base", s(":both")),
+            (
+                "platforms",
+                hcore::htvalue::Value::List(vec![s("linux/amd64")]),
+            ),
+        ])
+        .expect("parse")
+        .target_def;
+        let rid = "req".to_string();
+        let staged = sbx.two_layouts();
+        let req = run_request(&rid, "hashin", &def, &sbx, &[(BASE_ORIGIN, staged)]);
+        let err = Driver::new()
+            .run(req, &hcore::hasync::StdCancellationToken::new())
+            .await
+            .err()
+            .expect("two layouts must be refused");
+        assert_refuses_two_layouts(&format!("{err:#}"), "`base`", "//app:both");
+    }
 
     /// Two spellings of one platform must not collapse into whichever sorts
     /// last: the other entry's layers would silently leave the image.

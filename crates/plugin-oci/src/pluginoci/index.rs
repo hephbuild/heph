@@ -371,7 +371,7 @@ impl ManagedDriver for Driver {
 
         for (i, addr) in def.images.iter().enumerate() {
             let origin = image_origin(i);
-            let path = layout_path(&req, &origin, "`images`")?;
+            let path = layout_path(&req, &origin, "`images`", addr)?;
             let layout = Layout::read(&path)
                 .with_context(|| format!("read the image {addr} at {path:?}"))?;
             let manifests = layout
@@ -598,6 +598,30 @@ mod tests {
         )
         .await
         .expect("the listed format parses");
+    }
+
+    /// An `images` entry naming a group of two images used to index whichever
+    /// the group listed first, and leave the other out without a word. The key
+    /// does not bind the order inside one entry, so swapping them served the
+    /// old index.
+    #[tokio::test]
+    async fn run_refuses_an_entry_with_two_layouts() {
+        use super::super::testfake::{Sandbox, assert_refuses_two_layouts, run_request};
+        let sbx = Sandbox::new("app");
+        let def = parse_at("//app:img", cfg(&[("images", images(&[":both"]))]))
+            .await
+            .expect("parse")
+            .target_def;
+        let rid = "req".to_string();
+        let staged = sbx.two_layouts();
+        let origin = image_origin(0);
+        let req = run_request(&rid, "hashin", &def, &sbx, &[(&origin, staged)]);
+        let err = Driver::new()
+            .run(req, &StdCancellationToken::new())
+            .await
+            .err()
+            .expect("two layouts must be refused");
+        assert_refuses_two_layouts(&format!("{err:#}"), "`images`", "//app:both");
     }
 
     #[tokio::test]
