@@ -461,10 +461,12 @@ pub fn inputs_for_labelled(refs: &[DeferredRef], via: Option<&Addr>) -> Vec<Inpu
             out.push(Input {
                 dep_name: String::new(),
                 // The author's text names the address, and the def hash holds
-                // that text: here it is the name of the place.
+                // that text: here it is the name of the place. The selection
+                // and the filters are part of it: `|x` and `|y` of one group
+                // are read in two places.
                 slot: Some(crate::engine::driver::targetdef::InputSlot::unordered(
                     if staged { "src" } else { "read" },
-                    p.addr.r#ref.format(),
+                    p.addr.to_string(),
                 )),
                 r#ref: p.addr.clone(),
                 mode: InputMode::Standard,
