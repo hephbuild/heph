@@ -726,6 +726,55 @@ func TestAllotment(t *testing.T) {
     Ok(())
 }
 
+/// An external test package (`package lib_test`) sees what `lib`'s
+/// `export_test.go` exports, as under `go test`: the xtest compiles and links
+/// against `lib [lib.test]`, `lib` built with its in-package test files,
+/// whenever `lib` has some. The internal test binary, built from the same
+/// files, still passes.
+#[tokio::test]
+async fn go_xtest_sees_export_test() -> anyhow::Result<()> {
+    require_go!();
+    let dir = fixture("xtest")?;
+    let lib = dir.path().join("lib");
+    std::fs::write(
+        lib.join("triple.go"),
+        "package lib\n\nfunc triple(n int) int { return n * 3 }\n",
+    )?;
+    std::fs::write(
+        lib.join("export_test.go"),
+        "package lib\n\n// Triple is triple, for the external tests.\nvar Triple = triple\n",
+    )?;
+    std::fs::write(
+        lib.join("lib_test.go"),
+        "package lib\n\nimport \"testing\"\n\n\
+         func TestTriple(t *testing.T) {\n\tif triple(2) != 6 {\n\t\tt.Fatal(\"triple(2) != 6\")\n\t}\n}\n",
+    )?;
+    std::fs::write(
+        lib.join("lib_ext_test.go"),
+        "package lib_test\n\nimport (\n\t\"testing\"\n\n\t\"example.com/xtest/lib\"\n)\n\n\
+         func TestDouble(t *testing.T) {\n\tif lib.Double(2) != 4 {\n\t\tt.Fatal(\"Double(2) != 4\")\n\t}\n}\n\n\
+         func TestExportedTriple(t *testing.T) {\n\tif lib.Triple(2) != 6 {\n\t\tt.Fatal(\"Triple(2) != 6\")\n\t}\n}\n",
+    )?;
+    let ws = make_workspace(dir)?;
+    ws.run("//lib:xtest@v=host")
+        .await
+        .context("the external tests use lib.Triple from export_test.go")?;
+    ws.run("//lib:test@v=host")
+        .await
+        .context("the internal tests")?;
+    Ok(())
+}
+
+/// An external test package whose package has no in-package test files
+/// builds and passes against the plain package.
+#[tokio::test]
+async fn go_xtest_without_internal_tests() -> anyhow::Result<()> {
+    require_go!();
+    let ws = make_workspace(fixture("xtest")?)?;
+    ws.run("//lib:xtest@v=host").await?;
+    Ok(())
+}
+
 /// #731: a package selection over a Go library builds what the package has.
 /// The go provider lists `build` for every variant of `//lib` and declines the
 /// ones it will not build; the selection drops those rather than failing on
