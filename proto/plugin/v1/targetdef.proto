@@ -83,7 +83,8 @@ message Input {
   InputOrigin origin = 7;
   // The place the input fills in the target, bound by its record in the
   // target's cache key (since 0.26.3). Absent: the driver does not say, and
-  // the host binds `origin_id` and the input's position instead.
+  // the host binds `origin_id`, the input's position and its producer's
+  // address instead.
   InputSlot slot = 8;
 }
 

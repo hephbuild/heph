@@ -300,7 +300,8 @@ pub(crate) enum Place<'a> {
     /// inputs.
     Ordered(&'a InputSlot, u64),
     /// The driver states no slot. Its id for the input, and the input's index
-    /// among all the target's hashed inputs: any move is a miss.
+    /// among all the target's hashed inputs: any move is a miss, and so is a
+    /// rename, since the record holds the producer's address too.
     Unstated { origin_id: &'a str, index: u64 },
 }
 
