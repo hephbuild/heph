@@ -234,6 +234,10 @@ chmod +x $OUT""")
 target(name = "named", driver = "group", deps = {"x": ["//pkg:cli_x"], "y": ["//pkg:over_broken"]})
 target(name = "cred_named", driver = "auth.credential", ttl = "1h", present = {"env": {"T": "${token}"}},
        sources = [heph.auth.exec(["cli_x"], fields = {"token": "t"}, tools = ["//pkg:named|x"])])
+target(name = "abc", driver = "bash", deps = {"in": ["//pkg:hp"]},
+       out = {"a": "a.txt", "b": "b.txt", "c": "c.txt"},
+       run = """touch @STORE@/abc_started; sleep 0.5
+cat @STORE@/abc > $OUT_A; cat @STORE@/abc > $OUT_B; cat @STORE@/abc > $OUT_C""")
 target(name = "copied", driver = "bash", deps = {"in": ["//pkg:hp"]}, out = "gen.txt",
        codegen = "copy", run = "echo generated > $OUT")
 target(name = "upper", driver = "bash", deps = {"in": ["//pkg:hp"], "src": [file("src.txt")]},
@@ -1020,6 +1024,55 @@ async fn a_hit_removed_while_realizing_is_rebuilt() -> anyhow::Result<()> {
     assert_eq!(cold.runs(), 1);
     // Built, and so cached, again.
     assert_eq!(clean(&cold.engine, "//pkg:mid").await?, 1);
+    Ok(())
+}
+
+/// The same with several callers in one request, each for its own group: two
+/// that realize, and one that comes while the target is built again. When it
+/// writes what it wrote before, all get it. When it does not, all fail: none
+/// gets the new bytes under the hashout its consumers are keyed on, nor files
+/// the build then writes over.
+#[tokio::test(flavor = "multi_thread")]
+async fn callers_of_a_hit_removed_while_realizing_agree() -> anyhow::Result<()> {
+    for rebuilt in ["old", "new"] {
+        let fleet = Fleet::new()?;
+        let (bytes, building) = (
+            fleet.store.path().join("abc"),
+            fleet.store.path().join("abc_started"),
+        );
+        std::fs::write(&bytes, "old")?;
+        let cold = fleet.cold("x", &["//pkg:abc"]).await?;
+        std::fs::remove_file(&building)?;
+
+        let rs = cold.engine.new_state();
+        let (addr, opts) = (parse_addr("//pkg:abc")?, ResultOptions::default());
+        let group = |group: &str| {
+            let outputs = OutputMatcher::Exact(vec![group.to_owned()]);
+            Arc::clone(&cold.engine).result_addr(rs.clone(), &addr, outputs, &opts)
+        };
+        let late = async {
+            while !building.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            group("c").await
+        };
+        let all = async { tokio::join!(group("a"), group("b"), late) };
+        let (a, b, c) = while_hp_runs(fleet.store.path(), all, async {
+            std::fs::write(&bytes, rebuilt)?;
+            assert_eq!(clean(&cold.engine, "//pkg:abc").await?, 1);
+            Ok(())
+        })
+        .await?;
+        for (group, res) in [("a", a), ("b", b), ("c", c)] {
+            let got = res.ok().map(|r| crate::common::artifact_string(&r));
+            let want = (rebuilt == "old").then(|| "old".to_owned());
+            assert_eq!(got, want, "group {group}, rebuilt as {rebuilt}");
+        }
+        let failed: Vec<_> = rs.take_failures().iter().map(|f| f.addr.format()).collect();
+        assert_eq!(failed.is_empty(), rebuilt == "old");
+        assert!(failed.iter().all(|f| f == "//pkg:abc"), "{failed:?}");
+        drain(rs).await;
+    }
     Ok(())
 }
 

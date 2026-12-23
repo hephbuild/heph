@@ -2232,7 +2232,9 @@ impl LockedResolution {
 /// non-reproducible target leaves new bytes under the old key). Either would
 /// make the memoized artifacts wrong, so the re-acquired read checks the
 /// on-disk manifest still carries exactly the hashouts this request handed
-/// out, and fails with [`RevisionChangedError`] when it does not. Hashouts, not
+/// out, and fails with [`RevisionChangedError`] when it does not. (A caller
+/// about to read a hit builds one that is gone again instead:
+/// [`hold_or_gone`](Self::hold_or_gone).) Hashouts, not
 /// `created_at_nanos`: a reproducible rebuild wrote the same bytes and must
 /// pass. Blob presence is not required — a matching manifest names the same
 /// bytes, and a partial / remote-backed cache pulls them lazily as before.
@@ -2352,9 +2354,12 @@ impl GuardSlot {
         // one check settles it for as long as this guard lives.
         let on_disk = self.validate(engine, rs).await?;
         let read = Arc::new(read);
-        // Shared when it is gone too: another caller then finds the bytes
-        // unavailable and joins the rebuild, as when a blob goes missing.
-        *self.weak.lock() = Arc::downgrade(&read);
+        // Not shared when it is gone: the caller builds it again under this
+        // read, and an upgrade would tell another caller that the new bytes are
+        // the ones this request resolved. That caller looks for itself.
+        if on_disk == OnDisk::Unchanged {
+            *self.weak.lock() = Arc::downgrade(&read);
+        }
         Ok((read, on_disk))
     }
 
@@ -5341,14 +5346,21 @@ impl Engine {
         // support files and no output, whose stager realizes for it
         // (`inputs_result_exec`).
         let unrealized = locked.executed.is_none() && rs.unrealized(opts.realize);
+        let mut on_disk = OnDisk::Unchanged;
         let mut riding = match (&locked.guard, handed) {
             (Some(_), Some(read)) => Some(read),
             (Some(slot), None) if !outputs.is_empty() && !unrealized => {
-                Some(slot.hold(&self, &rs).await?)
+                // What this request built itself is not built a second time.
+                Some(if locked.executed.is_some() {
+                    slot.hold(&self, &rs).await?
+                } else {
+                    let (read, found) = slot.hold_or_gone(&self, &rs).await?;
+                    on_disk = found;
+                    read
+                })
             }
             _ => None,
         };
-        let mut on_disk = OnDisk::Unchanged;
         // Set when the write-back below was found to have nothing to do.
         let mut same = None;
         if unrealized {
@@ -5387,8 +5399,8 @@ impl Engine {
                     // announced.
                     let manifest = locked.manifest.as_deref();
                     let res = match (manifest, &locked.manifest_meta) {
-                        // Removed while its set was realized, with no read of it
-                        // held: built again below, never read in part.
+                        // Removed while no read of it was held, as when its set
+                        // was realized: built again below, never read in part.
                         _ if on_disk == OnDisk::Gone => None,
                         (Some(manifest), Some(meta)) => {
                             // Lazy materialization: probe just the blobs THIS caller
