@@ -7,6 +7,7 @@
 //! moves neither, because `$SRC` lists a slot's files by path.
 
 use crate::group_scoped_keys::{build, rewrite_build, workspace};
+use anyhow::Context as _;
 
 /// Build `//p:use` of `before`, then of `after`, in one workspace: the output
 /// and the key of each.
@@ -110,6 +111,36 @@ async fn read_producers_trading_outputs_move_the_key() -> anyhow::Result<()> {
         .concat()
     };
     assert_moves(&text("l", "r"), &text("r", "l"), ["lr", "rl"]).await
+}
+
+/// One group read twice, by the names it gives its deps: the two references
+/// share an address, and only their selection tells them apart.
+#[tokio::test]
+async fn selections_of_one_group_trading_members_move_the_key() -> anyhow::Result<()> {
+    for run in [
+        "\"cat $0 $1 > o.out\", \"${src://p:G|x}\", \"${src://p:G|y}\"",
+        "\"printf %s '${read://p:G|x}${read://p:G|y}' > o.out\"",
+    ] {
+        let text = |x: &str, y: &str| {
+            [
+                leaf("l", "l"),
+                leaf("r", "r"),
+                format!(
+                    "target(name = \"G\", driver = \"group\", \
+                     deps = {{\"x\": [\":{x}\"], \"y\": [\":{y}\"]}})\n"
+                ),
+                format!(
+                    "target(name = \"use\", driver = \"exec\", out = \"o.out\", \
+                     run = [\"sh\", \"-c\", {run}])\n"
+                ),
+            ]
+            .concat()
+        };
+        assert_moves(&text("l", "r"), &text("r", "l"), ["lr", "rl"])
+            .await
+            .with_context(|| run.to_owned())?;
+    }
+    Ok(())
 }
 
 #[tokio::test]
