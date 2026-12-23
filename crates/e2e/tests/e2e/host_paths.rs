@@ -28,6 +28,7 @@ use heph::engine::{
 };
 use heph::htaddr::parse_addr;
 use heph::{pluginbuildfile, pluginexec};
+use hplugin::driver::targetdef::DependentsKey;
 use hplugin::error::HashUnknownError;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -79,7 +80,7 @@ impl Knobs {
         self.fail.store(fail, Ordering::SeqCst);
     }
 
-    fn set_remote(&self, remote: Option<bool>) {
+    pub(crate) fn set_remote(&self, remote: Option<bool>) {
         *self.remote.lock().expect("remote") = remote;
     }
 
@@ -128,7 +129,10 @@ impl ManagedDriver for HostPaths {
         ctoken: &(dyn hcore::hasync::Cancellable + Send + Sync),
     ) -> anyhow::Result<hplugin::driver::ParseResponse> {
         let mut res = ManagedDriver::parse(&self.bash, req, ctoken).await?;
-        if let Some(remote) = *self.knobs.remote.lock().expect("remote") {
+        // A "hashin" target's stays off: it is part of the mode.
+        if let Some(remote) = *self.knobs.remote.lock().expect("remote")
+            && res.target_def.dependents_key() == DependentsKey::Hashout
+        {
             res.target_def.cache.remote_enabled = remote;
         }
         Ok(res)
@@ -238,13 +242,13 @@ target(name = "dep", driver = "bash", deps = {"in": ["//pkg:hp"]},
 "#;
 
 /// One request's answer and every event it emitted.
-struct Ran {
+pub(crate) struct Ran {
     res: anyhow::Result<Arc<EResult>>,
     events: Vec<BuildEventKind>,
 }
 
 impl Ran {
-    fn ok(&self) -> &EResult {
+    pub(crate) fn ok(&self) -> &EResult {
         self.res
             .as_ref()
             .map_err(|e| format!("{e:#}"))
@@ -263,7 +267,7 @@ impl Ran {
     /// `stale_host_path` is checked against its reason here, so every
     /// assertion on a stale miss's reason also pins the machine signal: the
     /// path is set exactly when the reason names it.
-    fn outcomes(&self, addr: &str) -> Vec<(CacheOutcomeKind, Option<String>)> {
+    pub(crate) fn outcomes(&self, addr: &str) -> Vec<(CacheOutcomeKind, Option<String>)> {
         self.events
             .iter()
             .filter_map(|e| match e {
@@ -290,7 +294,7 @@ impl Ran {
             .collect()
     }
 
-    fn count(&self, pred: impl Fn(&BuildEventKind) -> bool) -> usize {
+    pub(crate) fn count(&self, pred: impl Fn(&BuildEventKind) -> bool) -> usize {
         self.events.iter().filter(|e| pred(e)).count()
     }
 
@@ -302,7 +306,7 @@ impl Ran {
 /// `heph run <addr>` on one event-collecting request, its background work
 /// drained. A failure carries the root causes the request recorded, as the
 /// CLI renders them.
-async fn run(engine: &Arc<Engine>, addr: &str) -> Ran {
+pub(crate) async fn run(engine: &Arc<Engine>, addr: &str) -> Ran {
     let addr = parse_addr(addr).expect("parse addr");
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let rs = engine.new_state_with_events(false, Some(tx));
@@ -363,7 +367,7 @@ async fn def_hash(engine: &Arc<Engine>, addr: &str) -> anyhow::Result<Vec<u8>> {
         .clone())
 }
 
-fn stale_reason(path: &Path) -> Option<String> {
+pub(crate) fn stale_reason(path: &Path) -> Option<String> {
     Some(format!("stale: host path {} is gone", path.display()))
 }
 

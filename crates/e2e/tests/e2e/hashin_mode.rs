@@ -727,6 +727,114 @@ async fn a_broken_one_fails_only_a_miss() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Drives `run` until `hp`, which it needs, has started, then `during` while
+/// `hp` waits. `store` is where `hp` looks for `slow` and says it started.
+async fn while_hp_runs<T>(
+    store: &Path,
+    run: impl Future<Output = T>,
+    during: impl Future<Output = anyhow::Result<()>>,
+) -> anyhow::Result<T> {
+    let (slow, started) = (store.join("slow"), store.join("started"));
+    if started.exists() {
+        std::fs::remove_file(&started)?;
+    }
+    std::fs::write(&slow, b"")?;
+    let during = async {
+        while !started.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let res = during.await;
+        // Also when it failed, or `hp` waits for ever.
+        std::fs::remove_file(&slow)?;
+        res
+    };
+    let both = async { tokio::join!(run, during) };
+    let (out, during) = tokio::time::timeout(std::time::Duration::from_secs(60), both).await?;
+    during?;
+    Ok(out)
+}
+
+/// `heph tool clean <addr>`; how many entries it removed.
+async fn clean(engine: &Arc<Engine>, addr: &str) -> anyhow::Result<usize> {
+    let stats = Arc::clone(engine)
+        .clean(
+            engine.new_state(),
+            &heph::htmatcher::Matcher::Addr(parse_addr(addr)?),
+            heph::engine::Discovery::Complete,
+        )
+        .await?;
+    Ok(stats.revisions_removed)
+}
+
+/// A hit whose entry another process removes while its set is realized, with
+/// no read of it held, is built again rather than failing the request.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hit_removed_while_realizing_is_rebuilt() -> anyhow::Result<()> {
+    let fleet = Fleet::new()?;
+    let cold = fleet.cold("x", &["//pkg:mid"]).await?;
+    let run = cold.files("//pkg:mid", ResultOptions::default());
+    let res = while_hp_runs(fleet.store.path(), run, async {
+        assert_eq!(clean(&cold.engine, "//pkg:mid").await?, 1);
+        Ok(())
+    });
+    assert_eq!(res.await??, Ok(()));
+    assert_eq!(cold.runs(), 1);
+    // Built, and so cached, again.
+    assert_eq!(clean(&cold.engine, "//pkg:mid").await?, 1);
+    Ok(())
+}
+
+/// I6: a stale entry that is gone by the time its closure is realized is still
+/// why the target runs, and still keeps the remote, which holds an entry for
+/// the same key, out of it. The key is set up as in `host_paths`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_entry_removed_while_realizing_is_still_the_reason() -> anyhow::Result<()> {
+    use crate::host_paths::{run, stale_reason};
+    use heph::engine::event::BuildEventKind as K;
+    let (store, remote) = (hcore::fsutil::tempdir()?, hcore::fsutil::tempdir()?);
+    let root = hcore::fsutil::tempdir()?;
+    let build = r#"
+target(name = "hp", driver = "hostpaths", out = "o.txt", cache = {"remote": "hashin"},
+       run = "touch @STORE@/started; while [ -e @STORE@/slow ]; do sleep 0.05; done; echo hp > $OUT")
+target(name = "st", driver = "hostpaths", hash_deps = ["//pkg:hp"], out = "s.txt",
+       run = "echo st > $OUT")
+"#;
+    write_pkg(
+        root.path(),
+        &build.replace("@STORE@", &store.path().display().to_string()),
+    );
+    let path = store.path().join("path");
+
+    // The remote's entry, which declares nothing.
+    let uploads = Knobs::new(vec![]);
+    uploads.set_remote(Some(true));
+    let e = engine(root.path(), &uploads, Some(remote.path()))?;
+    run(&e, "//pkg:st").await.ok();
+    assert_eq!(clean(&e, "//pkg:st").await?, 1);
+    // The local one, stale once its path is gone.
+    let declares = Knobs::one_each([("st".to_owned(), path.clone())].into());
+    declares.set_remote(Some(false));
+    let e = engine(root.path(), &declares, Some(remote.path()))?;
+    run(&e, "//pkg:st").await.ok();
+    assert_eq!(declares.runs("st"), 1);
+    std::fs::remove_file(&path)?;
+
+    let e = engine(root.path(), &uploads, Some(remote.path()))?;
+    assert_eq!(clean(&e, "//pkg:hp").await?, 1);
+    let ran = while_hp_runs(store.path(), run(&e, "//pkg:st"), async {
+        assert_eq!(clean(&e, "//pkg:st").await?, 1);
+        Ok(())
+    })
+    .await?;
+    ran.ok();
+    let miss = hcore::events::CacheOutcomeKind::Miss;
+    assert_eq!(ran.outcomes("//pkg:st"), [(miss, stale_reason(&path))]);
+    let asked = ran.count(|e| matches!(e, K::RemoteCacheReadStart { .. }));
+    assert_eq!(asked, 0, "the remote was asked");
+    assert_eq!(uploads.runs("st"), 2);
+    Ok(())
+}
+
 /// Cancelled while realizing, the request stops with nothing recorded as a
 /// failure, and the consumer's lock is free: the next request builds it.
 #[tokio::test(flavor = "multi_thread")]

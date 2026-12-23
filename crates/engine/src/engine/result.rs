@@ -2344,8 +2344,22 @@ impl GuardSlot {
         engine: &Engine,
         rs: &Arc<RequestState>,
     ) -> anyhow::Result<Arc<ResultReadGuard>> {
+        match self.hold_or_gone(engine, rs).await? {
+            (read, OnDisk::Unchanged) => Ok(read),
+            (_, OnDisk::Gone) => Err(self.changed()),
+        }
+    }
+
+    /// [`hold`](Self::hold) for a caller that builds a revision which is gone
+    /// again, under the read it gets, and holds the build to the hashouts this
+    /// request resolved.
+    async fn hold_or_gone(
+        &self,
+        engine: &Engine,
+        rs: &Arc<RequestState>,
+    ) -> anyhow::Result<(Arc<ResultReadGuard>, OnDisk)> {
         if let Some(read) = self.weak.lock().upgrade() {
-            return Ok(read);
+            return Ok((read, OnDisk::Unchanged));
         }
         let read = engine
             .acquire_with_notice(
@@ -2364,28 +2378,43 @@ impl GuardSlot {
             .with_context(|| format!("re-acquiring read lock for {}", self.addr))?;
         // Under the new read: nothing can change the revision from here on, so
         // one check settles it for as long as this guard lives.
-        self.validate(engine, rs).await?;
+        let on_disk = self.validate(engine, rs).await?;
         let read = Arc::new(read);
+        // Shared when it is gone too: another caller then finds the bytes
+        // unavailable and joins the rebuild, as when a blob goes missing.
         *self.weak.lock() = Arc::downgrade(&read);
-        Ok(read)
+        Ok((read, on_disk))
     }
 
-    /// Whether the revision on disk is still the one this request resolved.
-    async fn validate(&self, engine: &Engine, rs: &RequestState) -> anyhow::Result<()> {
+    /// What is on disk of the revision this request resolved. Another one in
+    /// its place is an error.
+    async fn validate(&self, engine: &Engine, rs: &RequestState) -> anyhow::Result<OnDisk> {
         let manifest = engine
             .read_manifest_blocking(rs.ctoken(), &self.addr, &self.hashin)
             .await
             .with_context(|| format!("revalidating {} {}", self.addr, self.hashin))?;
-        let unchanged = manifest.is_some_and(|m| manifest_hashouts(&m) == self.resolved.hashouts());
-        if unchanged {
-            return Ok(());
+        match manifest {
+            None => Ok(OnDisk::Gone),
+            Some(m) if manifest_hashouts(&m) == self.resolved.hashouts() => Ok(OnDisk::Unchanged),
+            Some(_) => Err(self.changed()),
         }
-        Err(RevisionChangedError {
+    }
+
+    fn changed(&self) -> anyhow::Error {
+        RevisionChangedError {
             addr: self.addr.clone(),
             hashin: self.hashin.clone(),
         }
-        .into())
+        .into()
     }
+}
+
+/// What a re-acquired read finds of the revision this request resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OnDisk {
+    Unchanged,
+    /// No manifest: another process removed the entry.
+    Gone,
 }
 
 /// The value a `mem_result` cell keeps: the caller-filtered result with its
@@ -5347,11 +5376,12 @@ impl Engine {
             }
             _ => None,
         };
+        let mut on_disk = OnDisk::Unchanged;
         if unrealized
             && (!outputs.is_empty()
                 || Box::pin(self.write_back_needs_realizing(&rs, opts, &locked)).await?)
         {
-            Box::pin(self.realize_released(&rs, opts, &locked, &mut riding)).await?;
+            on_disk = Box::pin(self.realize_released(&rs, opts, &locked, &mut riding)).await?;
         }
         // `streamed`: whether the run this caller's artifacts came from wrote to
         // the terminal. False on a hit, which ran nothing.
@@ -5375,6 +5405,9 @@ impl Engine {
                     // announced.
                     let manifest = locked.manifest.as_deref();
                     let res = match (manifest, &locked.manifest_meta) {
+                        // Removed while its set was realized, with no read of it
+                        // held: built again below, never read in part.
+                        _ if on_disk == OnDisk::Gone => None,
                         (Some(manifest), Some(meta)) => {
                             // Lazy materialization: probe just the blobs THIS caller
                             // reads, and pull only those it doesn't already have.
@@ -5594,20 +5627,23 @@ impl Engine {
     /// again: nothing that waits on another target's build keeps the revision
     /// locked. The new read is validated, so a revision another process
     /// replaced meanwhile fails with [`RevisionChangedError`] rather than
-    /// handing out bytes this request never resolved.
+    /// handing out bytes this request never resolved. One it removed (a
+    /// `clean`, a GC) answers [`OnDisk::Gone`]: the caller builds it again.
     async fn realize_released(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         opts: &ExecuteOptions<'_>,
         locked: &LockedResolution,
         riding: &mut Option<Arc<ResultReadGuard>>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<OnDisk> {
         drop(riding.take());
         self.realize(rs, opts.realize).await?;
-        if let Some(slot) = &locked.guard {
-            *riding = Some(slot.hold(self, rs).await?);
-        }
-        Ok(())
+        let Some(slot) = &locked.guard else {
+            return Ok(OnDisk::Unchanged);
+        };
+        let (read, on_disk) = slot.hold_or_gone(self, rs).await?;
+        *riding = Some(read);
+        Ok(on_disk)
     }
 
     /// Whether the codegen write-back of a hit whose set is not realized must
@@ -6206,8 +6242,9 @@ impl Engine {
         // have been built, or its host path brought back, meanwhile. The
         // second pass finds the set realized, so there are at most two. What
         // the first one learned is kept: a remote is asked once, and an entry
-        // seen stale keeps the remote out of it (I6).
-        let (mut asked_remote, mut seen_stale) = (false, false);
+        // seen stale is the reason of the miss and keeps the remote out of it
+        // (I6), also when it is gone by the second pass.
+        let (mut asked_remote, mut stale) = (false, None);
         let (write, executed, manifest, remote, hit) = loop {
             let write = match self
                 .result_lock()
@@ -6291,16 +6328,12 @@ impl Engine {
                     // Not on a pass that realizes first: that may fail, or bring
                     // the path back.
                     let unrealized = rs.unrealized(opts.realize);
-                    let stale = match probe {
-                        Probe::Stale { reason, manifest } => {
-                            seen_stale = true;
-                            if !unrealized {
-                                self.delete_stale_manifest(addr, hashin, &reason).await?;
-                            }
-                            Some((reason, manifest))
+                    if let Probe::Stale { reason, manifest } = probe {
+                        if !unrealized {
+                            self.delete_stale_manifest(addr, hashin, &reason).await?;
                         }
-                        _ => None,
-                    };
+                        stale = Some((reason, manifest));
+                    }
                     // The settled local miss: both probes came back empty under the
                     // write lock, so this fires exactly once per cold target — the
                     // probe itself stays silent on a miss (see
@@ -6348,7 +6381,7 @@ impl Engine {
                     // a revision built on another machine or the same stale
                     // output, and neither is checked here.
                     let ask_remote = !asked_remote
-                        && !seen_stale
+                        && stale.is_none()
                         && def.target.cache.remote()
                         && self.remote_caches.has_readable();
                     let located = if ask_remote {
