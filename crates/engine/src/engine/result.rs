@@ -1,5 +1,5 @@
 use crate::engine::Engine;
-use crate::engine::codegen_compare::{Compared, Generated, TreeMatch};
+use crate::engine::codegen_compare::{Compared, Generated};
 use crate::engine::discovery::{Discovery, InProvider};
 use crate::engine::driver::targetdef::{DependentsKey, Input, TargetDef};
 use crate::engine::driver::{ApplyTransitiveRequest, ParseRequest, outputartifact};
@@ -1456,9 +1456,8 @@ impl CopyOutputs {
 struct FrameOutputs {
     /// The outputs it holds already: all, some or none of the codegen groups.
     cached: Vec<ResultArtifact>,
-    /// Its own comparison of the codegen groups with the tree, when it made
-    /// one and found nothing to write.
-    same: Option<TreeMatch>,
+    /// What its own comparison with the tree found, when it made one.
+    compared: Compared,
 }
 
 /// What one pass of [`Engine::materialize_codegen_tree`] may do.
@@ -1468,6 +1467,9 @@ struct CodegenWrite<'a> {
     /// The `copy` entries to write (root-relative), as the write protocol
     /// selected them; `None` for every entry (the frozen check compares all).
     copy_writes: Option<&'a rustc_hash::FxHashSet<Vec<u8>>>,
+    /// Whether to look at the `in_place` entries at all: not when they were
+    /// found equal to the tree ([`Compared::Same`]).
+    in_place: bool,
     /// What the `in_place` guard reads. `None` only for a target with no
     /// `in_place` group.
     snapshot: Option<&'a hwalk::codegen_index::Snapshot>,
@@ -1521,19 +1523,6 @@ fn in_place_skips(
         "{path} is recorded as a `copy` output of {addr}, which now rewrites it in place; \
          run heph tool codegen keep {path} to make it a source file first"
     )
-}
-
-/// Whether an earlier comparison found nothing to write back for `target` and
-/// says so of the tree as it is now.
-fn still_same(
-    same: Option<&TreeMatch>,
-    target: &crate::engine::driver::targetdef::TargetDef,
-    root: &std::path::Path,
-    snapshot: &hwalk::codegen_index::Snapshot,
-) -> anyhow::Result<bool> {
-    let Some(same) = same else { return Ok(false) };
-    let addr = target.addr.format();
-    same.still_holds(root, &|rel| in_place_skips(Some(snapshot), &addr, rel))
 }
 
 /// The write-back hints (spec: Write-back hints): written paths no section
@@ -5361,20 +5350,13 @@ impl Engine {
             }
             _ => None,
         };
-        // Set when the write-back below was found to have nothing to do.
-        let mut same = None;
+        let mut compared = Compared::Differs;
         if unrealized {
-            let compared = if outputs.is_empty() {
-                Box::pin(self.compare_write_back(&rs, opts, &locked)).await?
-            } else {
-                Compared::Differs
-            };
-            match compared {
-                Compared::Same(found) => same = found,
-                Compared::Differs => {
-                    on_disk =
-                        Box::pin(self.realize_released(&rs, opts, &locked, &mut riding)).await?;
-                }
+            if outputs.is_empty() {
+                compared = Box::pin(self.compare_write_back(&rs, opts, &locked)).await?;
+            }
+            if compared == Compared::Differs {
+                on_disk = Box::pin(self.realize_released(&rs, opts, &locked, &mut riding)).await?;
             }
         }
         // `streamed`: whether the run this caller's artifacts came from wrote to
@@ -5590,7 +5572,7 @@ impl Engine {
         // It runs outside the memoized execute, so a write-back that fails
         // after a run that streamed is marked so here, as the cache store's
         // failure is inside it (D6.1c).
-        self.materialize_codegen(&rs, opts, &locked, &cached, same)
+        self.materialize_codegen(&rs, opts, &locked, &cached, compared)
             .await
             .map_err(|e| crate::engine::failure_slot::RunStreamed::mark(e, streamed))?;
 
@@ -5659,7 +5641,7 @@ impl Engine {
 
         // As `materialize_codegen`, which then does nothing.
         if rs.hash_only() || rs.ctoken().is_cancelled() {
-            return Ok(Compared::Same(None));
+            return Ok(Compared::Same);
         }
         let def = opts.def;
         let frozen = rs.frozen();
@@ -5669,7 +5651,7 @@ impl Engine {
             .map(|(group, _)| group.to_owned())
             .collect();
         if groups.is_empty() {
-            return Ok(Compared::Same(None));
+            return Ok(Compared::Same);
         }
         let Some(cached) = self
             .fetch_output_artifacts(rs, def, opts.hashin, locked, &groups)
@@ -5683,8 +5665,7 @@ impl Engine {
         hcore::blocking::run(move || {
             let snap = index.snapshot()?;
             let addr = target.addr.format();
-            let clock = std::time::SystemTime::now();
-            Compared::of(&target, &cached, &root, frozen, clock, &|rel| {
+            Compared::of(&target, &cached, &root, frozen, &|rel| {
                 in_place_skips(Some(&snap), &addr, rel)
             })
         })
@@ -6537,17 +6518,17 @@ impl Engine {
     /// (the write-back guard, the fixpoint recompute) and must not touch the tree.
     /// A frozen run does not write but still runs — that is where it diffs.
     ///
-    /// `same` is this frame's own comparison of the same outputs, when it made
-    /// one and found nothing to do. The decision is still made on the tree as
-    /// it is at write time: `same` counts only while every file has the stat it
-    /// was compared under ([`TreeMatch::still_holds`]).
+    /// `compared` is what this frame found when it compared the same outputs.
+    /// On [`Compared::Same`] a frozen run has no more to do, and any other
+    /// writes the `copy` outputs alone. Those still go through the codegen
+    /// index, which records a file whether or not its bytes had to move.
     async fn materialize_codegen(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         opts: &ExecuteOptions<'_>,
         locked: &Arc<LockedResolution>,
         cached: &[ResultArtifact],
-        same: Option<TreeMatch>,
+        compared: Compared,
     ) -> anyhow::Result<()> {
         if rs.hash_only() || rs.ctoken().is_cancelled() {
             return Ok(());
@@ -6564,7 +6545,7 @@ impl Engine {
         let hashin = opts.hashin.clone();
         let outputs = FrameOutputs {
             cached: cached.to_vec(),
-            same,
+            compared,
         };
         rs.data
             .mem_codegen_tree
@@ -6587,10 +6568,19 @@ impl Engine {
         def: &LinkedTargetDef,
         hashin: &str,
         locked: &LockedResolution,
-        FrameOutputs { mut cached, same }: FrameOutputs,
+        FrameOutputs {
+            mut cached,
+            compared,
+        }: FrameOutputs,
         can_cache: bool,
     ) -> anyhow::Result<()> {
         let frozen = rs.frozen();
+        // Whether the `in_place` outputs, or on a frozen run all of them, are
+        // still to be looked at.
+        let pending = compared == Compared::Differs;
+        if !pending && (frozen || !codegen_modes(&def.target).0) {
+            return Ok(());
+        }
         let groups = codegen_groups(def);
 
         // The calling frame's artifacts cover the codegen groups when it executed
@@ -6632,8 +6622,9 @@ impl Engine {
         // Guard the write against a tree that moved under us — an in_place target
         // is about to overwrite the very files it hashed as inputs. It lives here,
         // inside the single flight, because it exists to protect this write: one
-        // write, one guard, whichever frame got here first.
-        if !frozen {
+        // write, one guard, whichever frame got here first. No such write, no
+        // guard.
+        if !frozen && pending {
             Arc::clone(&self)
                 .check_in_place_inputs_unchanged(&rs, def)
                 .await?;
@@ -6647,9 +6638,6 @@ impl Engine {
                 // The frozen check writes and records nothing and takes no
                 // lock; its snapshot only steers the `in_place` guard.
                 let snap = index.snapshot()?;
-                if still_same(same.as_ref(), &target, &root, &snap)? {
-                    return Ok(WrittenPaths::default());
-                }
                 Self::materialize_codegen_tree(
                     &target,
                     &cached,
@@ -6657,13 +6645,14 @@ impl Engine {
                     &CodegenWrite {
                         frozen: true,
                         copy_writes: None,
+                        in_place: true,
                         snapshot: Some(&snap),
                     },
                 )
             })
             .await?
         } else {
-            self.codegen_write_back(&rs, def, cached, same).await?
+            self.codegen_write_back(&rs, def, cached, pending).await?
         };
 
         // Test-only seam: an edit landing here reaches the fixpoint recompute
@@ -6701,15 +6690,18 @@ impl Engine {
     ///    held while waiting); its guard moves into a second blocking job that
     ///    marks the rows pending, moves only the selected bytes, and settles.
     ///    A failed settle fails the write-back.
+    ///
+    /// `in_place`: whether to write the `in_place` groups, if there are any.
     async fn codegen_write_back(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         def: &LinkedTargetDef,
         cached: Vec<ResultArtifact>,
-        same: Option<TreeMatch>,
+        in_place: bool,
     ) -> anyhow::Result<WrittenPaths> {
         let target = Arc::clone(&def.target);
         let (has_copy, has_in_place) = codegen_modes(&target);
+        let in_place = in_place && has_in_place;
         let root = self.cfg.root.clone();
         let index = Arc::clone(&self.codegen_index);
         let addr = target.addr.format();
@@ -6728,10 +6720,10 @@ impl Engine {
         };
 
         let Some(plan) = plan else {
-            if !has_in_place {
+            if !in_place {
                 return Ok(WrittenPaths::default());
             }
-            return self.write_in_place_only(target, cached, same).await;
+            return self.write_in_place_only(target, cached).await;
         };
 
         if index.store().is_none() {
@@ -6770,6 +6762,7 @@ impl Engine {
                 &CodegenWrite {
                     frozen: false,
                     copy_writes: Some(&writes),
+                    in_place,
                     snapshot: Some(&snap),
                 },
             )?;
@@ -6818,20 +6811,16 @@ impl Engine {
     /// index has nothing to record for them (docs/CODEGEN.md). Shared by a
     /// passing write-back with no `copy` entry to write and by the write-back
     /// of a failed run, so the two cannot drift.
-    pub(crate) async fn write_in_place_only(
+    async fn write_in_place_only(
         &self,
         target: Arc<crate::engine::driver::targetdef::TargetDef>,
         cached: Arc<Vec<ResultArtifact>>,
-        same: Option<TreeMatch>,
     ) -> anyhow::Result<WrittenPaths> {
         let root = self.cfg.root.clone();
         let index = Arc::clone(&self.codegen_index);
         hcore::blocking::run(move || {
             let none = rustc_hash::FxHashSet::default();
             let snap = index.snapshot()?;
-            if still_same(same.as_ref(), &target, &root, &snap)? {
-                return Ok(WrittenPaths::default());
-            }
             Self::materialize_codegen_tree(
                 &target,
                 &cached,
@@ -6839,6 +6828,7 @@ impl Engine {
                 &CodegenWrite {
                     frozen: false,
                     copy_writes: Some(&none),
+                    in_place: true,
                     snapshot: Some(&snap),
                 },
             )
@@ -6971,7 +6961,6 @@ impl Engine {
                                         .write_in_place_only(
                                             Arc::clone(&def_owned.target),
                                             Arc::new(cached),
-                                            None,
                                         )
                                         .await
                                 }
@@ -7119,6 +7108,9 @@ impl Engine {
             let Some(mode) = group_mode.get(artifact.group.as_str()).copied() else {
                 continue;
             };
+            if !w.in_place && matches!(mode, CodegenMode::InPlace { .. }) {
+                continue;
+            }
             let group = artifact.group.as_str();
 
             if frozen {
@@ -21160,7 +21152,10 @@ mod tests {
                 &def,
                 "hashin",
                 &locked,
-                FrameOutputs { cached, same: None },
+                FrameOutputs {
+                    cached,
+                    compared: Compared::Differs,
+                },
                 false,
             )
             .await?;
@@ -21174,6 +21169,118 @@ mod tests {
             Some(true),
             "the codegen write-back must run inside a blocking::run job (None = never walked)"
         );
+        Ok(())
+    }
+
+    /// A frame whose own comparison found nothing to write has settled its
+    /// `in_place` outputs, or on a frozen run all of them: they are not
+    /// compared again, and an edit made since is left alone and not reported.
+    /// A `copy` output the tree already holds is still recorded in the index.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_write_back_compares_an_in_place_output_once() -> anyhow::Result<()> {
+        use crate::engine::driver::targetdef::{Output, path};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        /// One file holding `new`; counts its reads.
+        struct One(&'static str, AtomicUsize);
+
+        impl Content for One {
+            fn reader(&self) -> anyhow::Result<Box<dyn std::io::Read>> {
+                Ok(Box::new(std::io::empty()))
+            }
+            fn walk(
+                &self,
+            ) -> anyhow::Result<Box<dyn Iterator<Item = anyhow::Result<WalkEntry>> + '_>>
+            {
+                self.1.fetch_add(1, Ordering::Relaxed);
+                Ok(Box::new(std::iter::once(Ok(WalkEntry {
+                    path: self.0.into(),
+                    kind: WalkEntryKind::File {
+                        data: Box::new(&b"new"[..]),
+                        x: false,
+                        size: 3,
+                    },
+                }))))
+            }
+            fn hashout(&self) -> anyhow::Result<String> {
+                Ok("h".to_string())
+            }
+        }
+
+        let (src, copied) = ("src.txt", "gen.txt");
+        let in_place = path::CodegenMode::InPlace {
+            write_on_failure: false,
+        };
+        for (frozen, with_copy) in [(false, false), (false, true), (true, true)] {
+            let case = format!("frozen={frozen} with_copy={with_copy}");
+            let (engine, _dir) = crate::engine::cache_test_support::test_engine();
+            let rs = engine.new_state();
+            rs.set_frozen(frozen);
+            let root = engine.root().to_path_buf();
+            let rewritten = Arc::new(One(src, AtomicUsize::new(0)));
+            let mut files = vec![(src, in_place.clone(), Arc::clone(&rewritten))];
+            if with_copy {
+                let content = Arc::new(One(copied, AtomicUsize::new(0)));
+                files.push((copied, path::CodegenMode::Copy, content));
+            }
+            let (mut outputs, mut cached) = (Vec::new(), Vec::new());
+            for (name, mode, content) in files {
+                std::fs::write(root.join(name), "new")?;
+                outputs.push(Output {
+                    group: name.to_string(),
+                    paths: vec![path::Path {
+                        content: path::Content::FilePath(name.to_string()),
+                        codegen_tree: mode,
+                        collect: true,
+                    }],
+                });
+                cached.push(ResultArtifact {
+                    content,
+                    group: name.to_string(),
+                    r#type: ManifestArtifactType::Output,
+                });
+            }
+            let def = LinkedTargetDef {
+                target: Arc::new(TargetDef {
+                    addr: hmodel::htaddr::parse_addr("//pkg:gen")?,
+                    outputs,
+                    ..Default::default()
+                }),
+                inputs: Vec::new(),
+            };
+            let locked = LockedResolution {
+                guard: None,
+                executed: None,
+                manifest: None,
+                manifest_meta: None,
+                remote: RemoteCell::new(),
+                hit: None,
+                rebuilt: Default::default(),
+            };
+
+            let compared = Compared::of(&def.target, &cached, &root, frozen, &|_| Ok(false))?;
+            assert_eq!(compared, Compared::Same, "{case}");
+            std::fs::write(root.join(src), "edited")?;
+            Arc::clone(&engine)
+                .materialize_codegen_inner(
+                    Arc::clone(&rs),
+                    &def,
+                    "hashin",
+                    &locked,
+                    FrameOutputs { cached, compared },
+                    false,
+                )
+                .await
+                .with_context(|| case.clone())?;
+
+            assert_eq!(rewritten.1.load(Ordering::Relaxed), 1, "{case}: reads");
+            assert_eq!(std::fs::read(root.join(src))?, b"edited", "{case}");
+            engine.open_codegen_index(&rs).await?;
+            let point = hwalk::codegen_index::LookupMeta::point(false);
+            let snap = engine.codegen_index.snapshot()?;
+            let row = snap.status(copied.as_bytes(), &point)?.row;
+            assert_eq!(row.is_some(), with_copy && !frozen, "{case}: recorded");
+        }
         Ok(())
     }
 
