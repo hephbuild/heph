@@ -83,6 +83,34 @@ async fn hashin_mode_keys_are_stable() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `heph inspect hashin --inputs` says which deps are keyed on their `hashin`,
+/// in the records and in the text the debug trace shares, without running
+/// them.
+#[tokio::test(flavor = "multi_thread")]
+async fn key_records_say_what_a_dep_is_keyed_on() -> anyhow::Result<()> {
+    let root = hcore::fsutil::tempdir()?;
+    write_pkg(root.path(), BUILD);
+    let knobs = knobs(root.path());
+    let engine = engine(root.path(), &knobs, None)?;
+    for (addr, runs, keyed_on, text) in [
+        ("//pkg:mid", 0, "hashin", " selection=all keyed_on=hashin:"),
+        ("//pkg:top", 1, "hashout", " selection=all:"),
+    ] {
+        let rs = engine.new_state();
+        let report = Arc::clone(&engine)
+            .key_report(rs.clone(), &parse_addr(addr)?)
+            .await?;
+        drain(rs).await;
+        let [record] = report.inputs.as_slice() else {
+            anyhow::bail!("{addr}: want one input, got {:?}", report.inputs);
+        };
+        assert_eq!(serde_json::to_value(record)?["keyed_on"], keyed_on);
+        assert!(record.to_string().contains(text), "{addr}: {record}");
+        assert_eq!(knobs.runs("hp"), runs, "{addr}");
+    }
+    Ok(())
+}
+
 /// H3: on a cold machine whose remote holds the dependents, neither resolving
 /// them nor keying what is above them runs the target, direct or not.
 #[tokio::test(flavor = "multi_thread")]

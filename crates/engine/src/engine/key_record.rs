@@ -8,7 +8,7 @@
 //! the key itself never allocates one.
 
 use crate::engine::Engine;
-use crate::engine::driver::targetdef::{Input, InputMode};
+use crate::engine::driver::targetdef::{DependentsKey, Input, InputMode};
 use crate::engine::expand::Via;
 use crate::engine::meta::{keyed_entries, selects};
 use crate::engine::request_state::RequestState;
@@ -46,8 +46,13 @@ pub struct KeyRecord {
     /// Whether filters narrow what is staged while the key still reads the
     /// whole selected artifacts (an edit elsewhere in them reruns).
     pub filters_ignored_by_content: bool,
+    /// What the dep's entries are made of: its real output hashes, or, for a
+    /// `cache.remote = "hashin"` dep, its own `hashin`. Absent (an older
+    /// heph's output) means `hashout`.
+    pub keyed_on: KeyedOn,
     /// Each entry of the dep's result the key reads, sorted by
-    /// `(group, kind, hashout)`.
+    /// `(group, kind, hashout)`. With `keyed_on` `hashin` each `hashout`
+    /// stands in for the real one.
     pub keyed: Vec<KeyedEntry>,
     /// Each output group of the dep the key does not read, sorted.
     pub skipped: Vec<SkippedGroup>,
@@ -62,7 +67,38 @@ pub enum KeyMode {
     Tool,
 }
 
-/// Where an input came from (D8, D13): `group` is the outermost group, and
+/// What a dep's key entries are made of: [`DependentsKey`], as a record says
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, output::Shape)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyedOn {
+    /// The hashes of its real output.
+    Hashout,
+    /// Its own `hashin`: a change of its output alone reruns no dependent.
+    Hashin,
+}
+
+impl From<DependentsKey> for KeyedOn {
+    fn from(key: DependentsKey) -> Self {
+        match key {
+            DependentsKey::Hashout => Self::Hashout,
+            DependentsKey::Hashin => Self::Hashin,
+        }
+    }
+}
+
+impl KeyedOn {
+    /// What a text listing adds to the dep's line: nothing for `hashout`, the
+    /// usual case.
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::Hashout => "",
+            Self::Hashin => " keyed_on=hashin",
+        }
+    }
+}
+
+/// Where an input came from (D8, D13):`group` is the outermost group, and
 /// `name` the dep name it was taken under there.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, output::Shape)]
 pub struct KeyVia {
@@ -158,10 +194,12 @@ impl KeyedReason {
 
 impl KeyRecord {
     /// The record of `input` over its dep's `meta`: what [`keyed_entries`]
-    /// keys, and what it leaves out. Fails as `keyed_entries` does, on an
-    /// entry that cannot be keyed.
+    /// keys, and what it leaves out. `keyed_on` says what those entries are
+    /// made of. Fails as `keyed_entries` does, on an entry that cannot be
+    /// keyed.
     pub(crate) fn of(
         input: &Input,
+        keyed_on: DependentsKey,
         meta: &[ArtifactMeta],
         via: Option<KeyVia>,
     ) -> anyhow::Result<Self> {
@@ -211,6 +249,7 @@ impl KeyRecord {
             selection: r.output.clone().unwrap_or_else(|| "all".to_owned()),
             filters_ignored_by_content: !filters.is_empty(),
             filters,
+            keyed_on: keyed_on.into(),
             keyed,
             skipped: skipped
                 .into_iter()
@@ -242,6 +281,7 @@ impl std::fmt::Display for KeyRecord {
         if !self.filters.is_empty() {
             write!(f, " filters=[{}]", self.filters.join(","))?;
         }
+        f.write_str(self.keyed_on.text())?;
         if let Some(via) = &self.via {
             write!(f, " (via {})", via.display())?;
         }
@@ -339,7 +379,7 @@ impl Engine {
                 Some(via) => Some(KeyVia::selected(via)),
                 None => self.inherited_via(&rs, &def, input).await?,
             };
-            inputs.push(KeyRecord::of(input, &key.entries, via)?);
+            inputs.push(KeyRecord::of(input, key.keyed_on, &key.entries, via)?);
         }
         Ok(KeyReport { hashin, inputs })
     }
@@ -437,7 +477,7 @@ mod tests {
             out("3", "lib"),
             sup("4", "lib"),
         ];
-        let record = KeyRecord::of(&input, &meta, None)?;
+        let record = KeyRecord::of(&input, DependentsKey::Hashout, &meta, None)?;
         let entry = |group: &str, kind, hashout: &str, reason| KeyedEntry {
             group: group.to_owned(),
             kind,

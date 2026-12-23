@@ -777,6 +777,7 @@ per entry under it.
 | `via` | the outermost group it was selected through, `{group, name, reason}`: `name` is its dep name there (or the selection an unnamed group passed through); `reason` is `selected`, or `transitive_all_names` for an input inherited from the `transitive` of a member of a group with named deps, whatever name was selected. Null for the target's own input |
 | `selection` | the output group the reference selects, or `all` |
 | `filters`, `filters_ignored_by_content` | the reference's filters, sorted, which the key binds; the key still reads the whole selected artifacts, so an edit elsewhere in them reruns |
+| `keyed_on` | what the dep's entries are made of: `hashout`, its real output hashes, or `hashin`, its own input hash, for a dep with `cache.remote = "hashin"`. With `hashin` each `hashout` under `keyed` stands in for the real one, and a change of the dep's output alone reruns nothing. Absent, in the output of an older heph, means `hashout`. The text output says `keyed_on=hashin` on the dep's line, and nothing for `hashout` |
 | `keyed` | each entry the key reads, `{group, kind, hashout, reason}`, sorted by group and kind: `kind` is `output` or `support`; `reason` is `selected_group`, `all_groups`, or `support_always_keyed` (a dep's support files are keyed whatever the selection) |
 | `skipped` | each output group of the dep the key does not read, `{group, reason: "not_selected"}` |
 

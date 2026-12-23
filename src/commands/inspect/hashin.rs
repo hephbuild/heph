@@ -134,7 +134,7 @@ fn write_inputs(w: &mut impl std::io::Write, inputs: &[KeyRecord]) -> std::io::R
                 input.filters.join(",")
             )?;
         }
-        writeln!(w)?;
+        writeln!(w, "{}", input.keyed_on.text())?;
         for e in &input.keyed {
             writeln!(
                 w,
@@ -184,6 +184,37 @@ mod tests {
         assert_eq!(
             serde_json::to_value(record(&addr, &report, true)).unwrap(),
             serde_json::json!({"addr": "//a:b", "hashin": "h", "key_format": "k2", "inputs": []})
+        );
+    }
+
+    /// The text says a dep is keyed on its `hashin`, and leaves the line of
+    /// any other as it was.
+    #[test]
+    fn the_text_says_keyed_on_hashin_only() {
+        use crate::engine::key_record::{KeyMode, KeyedOn};
+        let record = |addr: &str, keyed_on| KeyRecord {
+            addr: crate::htaddr::parse_addr(addr).unwrap(),
+            mode: KeyMode::Standard,
+            via: None,
+            selection: "all".to_owned(),
+            filters: Vec::new(),
+            filters_ignored_by_content: false,
+            keyed_on,
+            keyed: Vec::new(),
+            skipped: Vec::new(),
+        };
+        let mut out = Vec::new();
+        write_inputs(
+            &mut out,
+            &[
+                record("//a:x", KeyedOn::Hashin),
+                record("//a:y", KeyedOn::Hashout),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "//a:x selection=all keyed_on=hashin\n//a:y selection=all\n"
         );
     }
 }

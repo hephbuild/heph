@@ -111,7 +111,8 @@ impl Engine {
         let deps = inputs
             .iter()
             .filter(|input| input.hashed)
-            .zip(results.iter().map(|r| &*r.entries));
+            .zip(results.iter())
+            .map(|(input, dep)| (input, dep.keyed_on, &*dep.entries));
         let hashin = self.hashin(&def, deps).with_context(|| "hashin")?;
         let realize = self.hashin_closure(&rs, &inputs).await?;
 
@@ -177,23 +178,25 @@ impl Engine {
     /// A dep's addr reaches no key: under `HEPH_DEBUG_HASH` each record is
     /// noted in the trace with the dep, its selection and every keyed entry
     /// (a note hashes nothing), so a diff of two traces says which dep, group
-    /// and kind moved.
+    /// and kind moved. What a dep's entries are made of is for that note too:
+    /// the key holds the entries alone.
     pub(crate) fn hashin<'a>(
         &self,
         def: &ExtendedTargetDef,
-        deps: impl IntoIterator<Item = (&'a Input, &'a [ArtifactMeta])>,
+        deps: impl IntoIterator<Item = (&'a Input, DependentsKey, &'a [ArtifactMeta])>,
     ) -> anyhow::Result<String> {
         let mut h = DebugHasher::new(Xxh3Default::new(), || {
             format!("hashin_{}", def.target_def.addr.format())
         });
 
         let mut buf: Vec<u8> = Vec::new();
-        let mut records: Vec<(Range<usize>, &'a Input, &'a [ArtifactMeta])> = Vec::new();
+        type Record<'a> = (Range<usize>, &'a Input, DependentsKey, &'a [ArtifactMeta]);
+        let mut records: Vec<Record<'a>> = Vec::new();
         let mut scratch = RecordScratch::default();
-        for (input, meta) in deps {
+        for (input, keyed_on, meta) in deps {
             let start = buf.len();
             write_record(&mut buf, &mut scratch, input, meta)?;
-            records.push((start..buf.len(), input, meta));
+            records.push((start..buf.len(), input, keyed_on, meta));
         }
         records.sort_unstable_by(|(a, ..), (b, ..)| buf.get(a.clone()).cmp(&buf.get(b.clone())));
 
@@ -207,8 +210,8 @@ impl Engine {
         write_len_prefixed(&mut h, def.driver.as_bytes());
         write_len_prefixed(&mut h, &def.target_def.hash);
 
-        for (span, input, meta) in records {
-            h.note(|| describe_record(input, meta));
+        for (span, input, keyed_on, meta) in records {
+            h.note(|| describe_record(input, keyed_on, meta));
             let record = buf
                 .get(span)
                 .context("a key record's span lies outside its buffer")?;
@@ -607,8 +610,8 @@ fn write_len_prefixed(h: &mut impl Hasher, bytes: &[u8]) {
 /// The `HEPH_DEBUG_HASH` note of `input`'s record: its [`KeyRecord`] (D8),
 /// which dep, how it was selected, each keyed entry's kind, group and
 /// hashout, and each group left out.
-fn describe_record(input: &Input, meta: &[ArtifactMeta]) -> String {
-    match KeyRecord::of(input, meta, None) {
+fn describe_record(input: &Input, keyed_on: DependentsKey, meta: &[ArtifactMeta]) -> String {
+    match KeyRecord::of(input, keyed_on, meta, None) {
         Ok(record) => record.to_string(),
         Err(e) => format!("{}: {e:#}", input.r#ref),
     }
@@ -690,7 +693,11 @@ mod tests {
     /// The hashin of `def` whose hashed inputs and their results are `deps`.
     fn key_of(engine: &Engine, def: &ExtendedTargetDef, deps: &[(Input, EResult)]) -> String {
         engine
-            .hashin(def, deps.iter().map(|(i, r)| (i, &*r.artifacts_meta)))
+            .hashin(
+                def,
+                deps.iter()
+                    .map(|(i, r)| (i, DependentsKey::Hashout, &*r.artifacts_meta)),
+            )
             .expect("hashin")
     }
 
@@ -1127,7 +1134,10 @@ mod tests {
             .expect_err("an opaque entry is refused");
         assert!(err.to_string().contains("//dep:a"), "{err:#}");
         let err = engine
-            .hashin(&ext_def("bash", vec![1]), [(&i, &*opaque.artifacts_meta)])
+            .hashin(
+                &ext_def("bash", vec![1]),
+                [(&i, DependentsKey::Hashout, &*opaque.artifacts_meta)],
+            )
             .expect_err("an opaque entry fails the key");
         assert!(format!("{err:#}").contains("//dep:a"), "{err:#}");
     }
