@@ -2463,7 +2463,7 @@ mod tests {
     /// `delete_all` queues every delete before it waits on any, so the writer
     /// drains them as one batch — with the writer held, all of them are in
     /// flight at once, where one `delete` at a time would show only the first.
-    /// A name given twice is queued once, and everything named is gone after.
+    /// A name given twice does no harm, and everything named is gone after.
     #[test]
     fn delete_all_queues_every_delete_before_waiting() -> Result<()> {
         let dir = tempdir()?;
@@ -2472,7 +2472,10 @@ mod tests {
         for name in ["a", "b", "c", "keep"] {
             put(&cache, &addr, name, b"bytes")?;
         }
-        assert!(cache.exists(&addr, "h", "c")?, "barrier");
+        // The last write queued, so once it has landed no write is pending. An
+        // earlier one would let `keep` still be in flight when the gate closes,
+        // and be counted below with the deletes.
+        assert!(cache.exists(&addr, "h", "keep")?, "barrier");
 
         cache.gate.close();
         let deleting = std::thread::spawn({
@@ -2487,10 +2490,22 @@ mod tests {
             );
             std::thread::yield_now();
         }
+        // Collected before the assert, so that a failure does not panic with the
+        // tracker locked: the poisoned lock would panic the writer thread, then
+        // its `DrainOnExit`, and abort the whole test process.
+        let mut queued: Vec<String> = cache
+            .pending
+            .map
+            .lock()
+            .expect("pending")
+            .keys()
+            .map(|(_, _, name)| name.clone())
+            .collect();
+        queued.sort();
         assert_eq!(
-            cache.pending.map.lock().expect("pending").len(),
-            3,
-            "a repeated name is queued once"
+            queued,
+            ["a", "b", "c"],
+            "exactly the named blobs are being deleted"
         );
         cache.gate.open();
         deleting.join().expect("delete_all thread")?;
