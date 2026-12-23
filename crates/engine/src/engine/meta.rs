@@ -381,7 +381,8 @@ struct RecordScratch<'a> {
 ///
 /// 1. its [`Place`]: the form's byte, then the slot's option and name (then
 ///    the position, when ordered) and what the run sees of the producer's
-///    address, or the `origin_id` and the index when no slot is stated;
+///    address, or the index, the `origin_id` and the producer's whole address
+///    when no slot is stated;
 /// 2. its `runtime` flag, its mode, and its annotations but the tool hint,
 ///    which is text for the user;
 /// 3. its selected group (or none) and its sorted filters;
@@ -411,6 +412,7 @@ fn write_record<'a>(
             buf.push(PLACE_UNSTATED);
             buf.extend_from_slice(&index.to_le_bytes());
             put_bytes(buf, origin_id.as_bytes());
+            put_bytes(buf, r.r#ref.format().as_bytes());
         }
     }
     buf.push(u8::from(input.runtime));
@@ -651,7 +653,10 @@ mod tests {
             Some(InputSlot::ordered("tools", "t")),
             &[b"\x01\x01\0\0\0\0\0\0\0", tools, b"\x00"].concat(),
         );
-        check(None, b"\x02\x01\0\0\0\0\0\0\0\x04\0\0\0\0\0\0\0dep0");
+        check(
+            None,
+            b"\x02\x01\0\0\0\0\0\0\0\x04\0\0\0\0\0\0\0dep0\x07\0\0\0\0\0\0\0//dep:a",
+        );
     }
 
     /// The key of two inputs, `a` with content `1` and `b` with content `2`,
@@ -770,6 +775,19 @@ mod tests {
             key_of(&engine, &def, &renamed),
             "a dep's addr is not part of the cache key"
         );
+    }
+
+    /// A driver that states no slot has not said what its run sees, so its
+    /// inputs' addresses are keyed: a rename misses rather than risk a stale
+    /// result.
+    #[test]
+    fn a_slotless_input_keys_its_producer() {
+        let (engine, _dir) = test_engine();
+        let base = two(&engine, ("//p:a", None), ("//p:b", None));
+        let renamed = two(&engine, ("//p:c", None), ("//p:b", None));
+        let moved = two(&engine, ("//q:a", None), ("//p:b", None));
+        assert_ne!(base, renamed);
+        assert_ne!(base, moved);
     }
 
     /// Who declared a merged transitive is the engine's record beside the

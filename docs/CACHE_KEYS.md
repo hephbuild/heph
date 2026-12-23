@@ -48,9 +48,9 @@ consumer even when the bytes it produces overall are the same.
   selection out of their def hash.
 - **A record says where its content is read.** Two inputs that trade slots
   move the key. A driver states each input's slot (`Input.slot`). For a
-  plugin that states none, the record binds the input's `origin_id` and its
-  index among the hashed inputs instead, so any reorder misses; `--inputs`
-  shows such an input with a null `slot`.
+  plugin that states none, the record binds the input's `origin_id`, its
+  index among the hashed inputs and its producer's address instead, so any
+  reorder and any rename misses.
 - **A selection names a declared group (K3).** `//p:a|tpyo` on a dep that
   declares no output group `tpyo` is refused when the target's inputs are
   expanded, for every kind of input (`deps`, `tools`, `hash_deps`, a deferred

@@ -1204,8 +1204,10 @@ pub mod targetdef {
         pub dep_name: String,
         /// The place this input fills in the target: what tells its cache key
         /// which content is read where. `None` when the driver does not say;
-        /// the key then binds the `origin_id` and the input's position, which
-        /// is always safe and misses more often (`docs/CACHE_KEYS.md`).
+        /// the key then binds the `origin_id`, the input's position and its
+        /// producer's address, so a rename or a reorder of the inputs misses.
+        /// The order of the artifacts inside one input still is not bound
+        /// ([`InputSlot::ordered`]) (`docs/CACHE_KEYS.md`).
         ///
         /// In the key record of a hashed input, so it is **off this type's
         /// [`Hash`]** and off the serialized def, like `origin`. It crosses
@@ -1219,9 +1221,9 @@ pub mod targetdef {
     ///
     /// It is in the target's cache key, so it must be deterministic and hold
     /// no address of the input: renaming a dep that produces the same bytes
-    /// must not move a consumer's key. (A `${read://…}` edge is the one
-    /// exception: its address is text the author wrote in the target, which
-    /// the def hash holds already.)
+    /// must not move a consumer's key. (A `${read://…}` or `${src://…}` edge
+    /// is the one exception: its reference, selection and filters included, is
+    /// text the author wrote in the target, which the def hash holds already.)
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct InputSlot {
         /// The option: `deps`, `tools`, `hash_deps`, `runner`, ….
