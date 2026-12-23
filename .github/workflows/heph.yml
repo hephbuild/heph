@@ -280,7 +280,8 @@ jobs:
   govet:
     name: Build heph-govet
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # 13 to 15 without a Go cache; a run was cancelled at the 15 this used to be.
+    timeout-minutes: 25
     needs: gate
     if: needs.gate.outputs.run == 'true'
     outputs:
@@ -295,7 +296,28 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: tools/heph-govet/go.mod
-          cache-dependency-path: tools/heph-govet/go.sum
+          # Its key is go.sum alone: an entry is never saved again, so the
+          # results of a changed test were never kept, and a changed go.sum
+          # started from nothing. The step below replaces it.
+          cache: false
+
+      # Go's build cache, which holds test results too, and the module cache.
+      # The key covers all that decides what this job compiles and tests, so a
+      # change to any of it saves a new entry, and starts from the closest older
+      # one. About 1 GB each.
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: govet-go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/heph-govet/go.sum') }}-${{ hashFiles('tools/heph-govet/**', '.github/workflows/govet-*.sh', '.github/workflows/content-mtimes.sh') }}
+          restore-keys: |
+            govet-go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/heph-govet/go.sum') }}-
+            govet-go-${{ runner.os }}-${{ runner.arch }}-
+
+      # So that `go test` can reuse the results in that cache.
+      - name: Set mtimes from content
+        run: .github/workflows/content-mtimes.sh tools/heph-govet
 
       # Every platform heph supports. The binary runs natively on whichever host
       # lints, so a supported host with no published asset could not lint at all.
@@ -326,7 +348,7 @@ jobs:
       # three skip under -race (`skipUnderRace`) and run here, without it
       # (`tests/root/ci_gate.rs` fails on one missing from `-run`). cgo stays
       # on: T1 has a cgo case. The timeout leaves room for this step's compile
-      # inside the job's 15 minutes, so a hang ends in go test's goroutine dump
+      # inside the job's 25 minutes, so a hang ends in go test's goroutine dump
       # rather than a cancelled job.
       - name: Test parity
         working-directory: tools/heph-govet
