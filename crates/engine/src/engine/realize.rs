@@ -277,6 +277,65 @@ mod tests {
         Ok(())
     }
 
+    /// H3: a cached target of support files alone, asked for with no output,
+    /// realizes nothing until its bytes turn out to be gone. It is then built
+    /// again, and what it was keyed over runs first.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hit_whose_support_file_is_gone_realizes_then_rebuilds() -> anyhow::Result<()> {
+        let (store, home) = (hcore::fsutil::tempdir()?, hcore::fsutil::tempdir()?);
+        let path = store.path().join("path");
+        let at = path.display();
+        let hp = target("hp", format!("touch {at}; echo hp > $OUT"), hashin(), &[]);
+        let mut support = target(
+            "s",
+            format!("test -e {at} || exit 7; echo s > s.txt"),
+            ("enabled", Value::Bool(true)),
+            &["//pkg:hp"],
+        );
+        support.out = HashMap::new();
+        let files = Value::List(vec![Value::String("s.txt".to_string())]);
+        support
+            .raw_config
+            .insert("support_files".to_string(), files);
+        let engine = engine(&home, vec![hp, support])?;
+        let resolve = |name: &str| {
+            let addr = hmodel::htaddr::parse_addr(&format!("//pkg:{name}"));
+            enclose!((engine) async move {
+                let (addr, rs, opts) = (addr?, engine.new_state(), ResultOptions::default());
+                let run = engine.result_addr(rs, &addr, OutputMatcher::None, &opts);
+                run.await.map(drop)
+            })
+        };
+        // Drops the files of `name`'s entry, and with `whole` the entry.
+        let lose = |name: &str, whole: bool| {
+            let addr = hmodel::htaddr::parse_addr(&format!("//pkg:{name}"));
+            enclose!((engine) async move {
+                let (addr, rs) = (addr?, engine.new_state());
+                let hashin = Arc::clone(&engine).meta(rs.clone(), &addr).await?.hashin;
+                let manifest = engine
+                    .read_manifest_blocking(rs.ctoken(), &addr, &hashin)
+                    .await?
+                    .context("no entry")?;
+                let mut names: Vec<_> = manifest.artifacts.iter().map(|a| a.name.as_str()).collect();
+                if whole {
+                    names.push(crate::engine::local_cache::MANIFEST_V3);
+                }
+                engine.local_cache.delete_all(&addr, &hashin, &names)
+            })
+        };
+
+        resolve("s").await?;
+        lose("hp", true).await?;
+        std::fs::remove_file(&path)?;
+        resolve("s").await?;
+        assert!(!path.exists(), "a hit that hands out no file ran `hp`");
+
+        lose("s", false).await?;
+        resolve("s").await?;
+        assert!(path.exists(), "`s` was built without `hp`");
+        Ok(())
+    }
+
     /// `//pkg:c`, whose key holds `//pkg:hp` (`hash_deps`, so its run stages
     /// nothing of it), on an engine of its own. A run of `hp` says it started,
     /// then waits for [`Gated::release`].
