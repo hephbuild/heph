@@ -1232,6 +1232,13 @@ pub mod targetdef {
         /// inputs, the members of a transparent group included. The key then
         /// binds each input's position in the slot, so a reorder moves it. A
         /// driver that leaves this off promises to sort what it shows.
+        ///
+        /// The order **inside** one input is never bound, on or off: an input
+        /// that is a relocating `group` carries the artifacts of all its deps,
+        /// in the order the group lists them, and swapping them there keeps
+        /// this target's key. So a driver must never pick the first of
+        /// several files one input produced; it sorts them, or refuses more
+        /// than one, as `oci.image` does for its `layers` and its `base`.
         pub ordered: bool,
         /// How much of its producer's address the run can see through this
         /// slot. What it sees is input, so the key binds it.

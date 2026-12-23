@@ -104,7 +104,8 @@ use std::sync::Arc;
 use xxhash_rust::xxh3::Xxh3Default;
 
 use super::{
-    ImageFormat, basename, dep_files, dep_single_file, is_addr, normalize_platform, ws_path,
+    ImageFormat, basename, dep_files, dep_single_file, is_addr, normalize_platform, only_layout,
+    ws_path,
 };
 
 /// Where a run's tool output goes: the run's log.
@@ -1576,31 +1577,22 @@ fn resolve_named_contexts(
     def: &DockerBuildDef,
 ) -> anyhow::Result<BTreeMap<String, String>> {
     let mut out = BTreeMap::new();
-    for (name, _) in &def.bases {
+    for (name, dep) in &def.bases {
         let origin = format!("base|{name}");
         let paths = dep_files(req, &origin)?;
-        anyhow::ensure!(
-            !paths.is_empty(),
-            "`bases` entry {name:?} produced no files in the sandbox"
-        );
-        // A dep's unpack list names *files*, never the directories holding them,
-        // so the layout root cannot be found by looking for a directory entry.
-        // Locate it by its marker instead: an OCI layout is exactly a tree with
-        // an `oci-layout` file at its root, which is also the thing buildx's
-        // `oci-layout://` wants pointed at.
-        let dir = paths
-            .iter()
-            .find(|p| p.file_name().is_some_and(|n| n == "oci-layout"))
-            .and_then(|p| p.parent())
-            .with_context(|| {
-                format!(
-                    "`bases` entry {name:?} is not an OCI layout directory: no `oci-layout` file \
-                     among {} staged path(s), the first being {:?}. Build the base with \
-                     `oci_pull(layout = True)` — a plain archive cannot be a build context.",
-                    paths.len(),
-                    paths.first()
-                )
-            })?;
+        let attr = format!("`bases` entry {name:?}");
+        anyhow::ensure!(!paths.is_empty(), "{attr} produced no files in the sandbox");
+        // Not `layout_path`: buildx reads a layout tree, so the single archive
+        // that one also accepts is refused here.
+        let dir = only_layout(&paths, &attr, dep)?.with_context(|| {
+            format!(
+                "{attr} is not an OCI layout directory: no `oci-layout` file among {} staged \
+                 path(s), the first being {:?}. Build the base with `oci_pull(layout = True)` — \
+                 a plain archive cannot be a build context.",
+                paths.len(),
+                paths.first()
+            )
+        })?;
         out.insert(
             name.clone(),
             format!("oci-layout://{}", dir.to_string_lossy()),
@@ -1611,7 +1603,7 @@ fn resolve_named_contexts(
 
 #[cfg(test)]
 mod tests {
-    use super::super::testfake::{Sandbox, run_request};
+    use super::super::testfake::{Sandbox, assert_refuses_two_layouts, run_request};
     use super::*;
     use hcore::hasync::StdCancellationToken;
     use hcore::htvalue::Value;
@@ -2719,6 +2711,46 @@ exit 0
             )),
             "the base must point at the layout directory, got: {build}"
         );
+    }
+
+    /// A `bases` entry naming a group of two images used to build on whichever
+    /// the group listed first. The key does not bind that order, so swapping
+    /// them served the old build.
+    #[tokio::test]
+    async fn run_refuses_a_base_with_two_layouts() {
+        let sbx = Sandbox::new("app");
+        std::fs::write(sbx.pkg.join("Dockerfile"), "FROM base\n").expect("dockerfile");
+        let resp = parse_in(
+            &sbx,
+            "//app:img",
+            cfg(&[
+                ctx(),
+                (
+                    "bases",
+                    Value::Map(HashMap::from([(
+                        "base".to_string(),
+                        Value::String(":both".to_string()),
+                    )])),
+                ),
+            ]),
+        )
+        .await;
+        let bin = sbx.fake("docker", FAKE_DOCKER_OK);
+        let rid = "req".to_string();
+        let staged = sbx.two_layouts();
+        let req = run_request(
+            &rid,
+            "hashin",
+            &resp.target_def,
+            &sbx,
+            &[("base|base", staged)],
+        );
+        let err = Driver::with_binary(bin)
+            .run(req, &StdCancellationToken::new())
+            .await
+            .err()
+            .expect("two layouts must be refused");
+        assert_refuses_two_layouts(&format!("{err:#}"), "`bases` entry \"base\"", "//app:both");
     }
 
     /// A base that is not a layout at all (a `docker_build` tar, say) must say so
