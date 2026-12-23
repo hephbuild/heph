@@ -2698,6 +2698,12 @@ fn culprit_location(
     {
         return r.at.clone();
     }
+    // A runner whose dependents are keyed on its `hashin`: likewise.
+    if let Some(r) = hcore::hmemoizer::find::<crate::engine::expand::HashinRunner>(e)
+        && r.consumer.as_ref() == Some(culprit)
+    {
+        return r.at.clone();
+    }
     let no_driver = downcast_chain_ref::<hplugin::error::DriverNotFound>(e).is_some();
     if stage != hcore::diagnostic::Stage::Parse && !no_driver {
         return None;

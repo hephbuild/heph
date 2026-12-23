@@ -10,7 +10,7 @@
 use crate::engine::Engine;
 use crate::engine::driver::TargetAddr;
 use crate::engine::driver::targetdef::{Input, InputOrigin};
-use crate::engine::expand::RunnerGroupSelection;
+use crate::engine::expand::{HashinRunner, RunnerGroupSelection, keyed_on_hashin};
 use crate::engine::request_state::RequestState;
 use crate::engine::result::ResultOptions;
 use anyhow::Context as _;
@@ -158,6 +158,45 @@ impl EngineRunnerHost {
     }
 }
 
+/// Refuse the runner at `addr` when its dependents are keyed on its `hashin`,
+/// or it is a group of such a target (H7, [`HashinRunner`]), whatever the
+/// driver labelled the input that names it.
+///
+/// Call it once the runner's result is in: the defs read here are then the
+/// ones that result memoized on `rs`, so nothing is evaluated and no cycle can
+/// be met outside the graph that reports it.
+async fn refuse_hashin_runner(
+    engine: &Arc<Engine>,
+    rs: &Arc<RequestState>,
+    addr: &Addr,
+) -> anyhow::Result<()> {
+    let def = Arc::clone(engine)
+        .get_def_no_track(Arc::clone(rs), addr)
+        .await
+        .with_context(|| format!("runner {addr}: read its definition"))?;
+    let keyed = if def.target_def.transparent {
+        Arc::clone(engine)
+            .expanded_inputs_for(Arc::clone(rs), addr)
+            .await
+            .with_context(|| format!("runner {addr}: expand the group"))?
+            .with_defs()
+            .find(|(_, d)| keyed_on_hashin(&d.target_def))
+            .map(|(_, d)| d.target_def.addr.clone())
+    } else {
+        keyed_on_hashin(&def.target_def).then(|| addr.clone())
+    };
+    match keyed {
+        Some(keyed) => Err(HashinRunner {
+            consumer: None,
+            runner: addr.clone(),
+            keyed,
+            at: None,
+        }
+        .into()),
+        None => Ok(()),
+    }
+}
+
 /// Resolve the runner target at `addr` on `rs` and return its parsed,
 /// validated config.
 ///
@@ -178,11 +217,12 @@ async fn resolve_config(
     // no group (refused in `prepare`, and a prepared runner is built from a
     // bare address), so this reads every group: the config *is* the output.
     let res = Arc::clone(engine)
-        .result_for(rs, addr, &ResultOptions::default())
+        .result_for(Arc::clone(&rs), addr, &ResultOptions::default())
         .await
         // Typed causes kept: a credential walk tells a cycle from a skip by
         // its `CycleError`.
         .with_context(|| format!("runner {formatted}: resolve"))?;
+    refuse_hashin_runner(engine, &rs, &addr.r#ref).await?;
 
     let hashout = res
         .artifacts_meta
@@ -307,6 +347,7 @@ impl Engine {
             .result_for(Arc::clone(rs), &runner, &ResultOptions::default())
             .await
             .map_err(|e| anyhow::anyhow!("runner {formatted}: resolve: {e:#}"))?;
+        refuse_hashin_runner(self, rs, addr).await?;
         let bytes = EngineRunnerHost::read_config(&res, &formatted)?;
         drop(res);
         RunnerConfig::parse(&bytes, &formatted)
@@ -414,5 +455,78 @@ mod tests {
             format!("{err:#}"),
             r#"runner "//t:r|g" selects output group "g": a runner is read whole, so it takes no |group; name it "//t:r""#
         );
+    }
+
+    /// Both of the host's reads refuse a runner in "hashin" mode, direct or a
+    /// member of a group, whatever the driver labelled the input (H7). A
+    /// runner merely built with such a target is read.
+    #[tokio::test]
+    async fn runner_host_refuses_a_hashin_runner() -> anyhow::Result<()> {
+        use hbuiltins::pluginstatictarget::{Provider, Target};
+        use hcore::htvalue::Value;
+
+        let runner = |name: &str, remote: Value, deps: &[&str]| {
+            Target {
+            addr: format!("//t:{name}"),
+            driver: "bash".to_string(),
+            run: Some(
+                r#"echo '{"version": 1, "fingerprint": "fp", "runner": "wrap", "config": {}}' > $OUT"#
+                    .to_string(),
+            ),
+            out: HashMap::from([(String::new(), vec![RUNNER_JSON.to_string()])]),
+            deps: deps
+                .iter()
+                .map(|d| ("in".to_string(), vec![(*d).to_string()]))
+                .collect(),
+            cache: Some(Value::Map(HashMap::from([("remote".to_string(), remote)]))),
+            ..Default::default()
+        }
+        };
+        let group = Target {
+            addr: "//t:g".to_string(),
+            driver: "group".to_string(),
+            raw_config: HashMap::from([(
+                "deps".to_string(),
+                Value::List(vec![Value::String("//t:r".to_string())]),
+            )]),
+            ..Default::default()
+        };
+        let provider = Provider::new(vec![
+            runner("r", Value::String("hashin".to_string()), &[]),
+            runner("built_with", Value::Bool(true), &["//t:r"]),
+            group,
+        ])?;
+        let root = hcore::fsutil::tempdir()?;
+        let mut engine = Engine::new(crate::engine::Config::for_tests(root.path()))?;
+        engine.register_managed_driver(|_| {
+            Box::new(hplugin_exec::pluginexec::Driver::new_bash().with_host_path())
+        })?;
+        engine.register_provider(move |_| Box::new(provider))?;
+        let engine = Arc::new(engine);
+
+        for (addr, refused) in [("//t:r", true), ("//t:g", true), ("//t:built_with", false)] {
+            let at = hmodel::htaddr::parse_addr(addr)?;
+            let prepared = engine.prepare_runner(engine.new_state(), &at).await;
+            let config = engine.runner_config(&engine.new_state(), &at).await;
+            for (read, res) in [
+                ("prepare", prepared.map(drop)),
+                ("config", config.map(drop)),
+            ] {
+                let Err(e) = res else {
+                    assert!(!refused, "{read} {addr}: want a refusal");
+                    continue;
+                };
+                assert!(refused, "{read} {addr}: {e:#}");
+                let e = e
+                    .downcast_ref::<HashinRunner>()
+                    .with_context(|| format!("{read} {addr}: want the typed refusal"))?;
+                assert_eq!(
+                    (e.runner.format(), e.keyed.format()),
+                    (addr.into(), "//t:r".into())
+                );
+                assert!(e.consumer.is_none());
+            }
+        }
+        Ok(())
     }
 }

@@ -325,6 +325,55 @@ async fn a_runners_closure_is_its_consumers() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `r` is a runner in "hashin" mode; `c` names it, `via_group` a group of it.
+const RUNNER: &str = r#"
+target(name = "r", driver = "bash", out = "runner.json", cache = {"remote": "hashin"},
+       run = """echo '{"version": 1, "fingerprint": "fp", "runner": "wrap", "config": {}}' > $OUT""")
+target(name = "g", driver = "group", deps = [":r"])
+target(name = "c", driver = "bash", runner = ":r", out = "o.txt", run = "echo c > $OUT")
+target(name = "via_group", driver = "bash", runner = ":g", out = "o.txt", run = "echo c > $OUT")
+"#;
+
+/// H7: a runner in "hashin" mode is refused, named or through a group, before
+/// anything runs: its `fingerprint` would reach no consumer's key. The
+/// refusal points at the consumer's `runner` option.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hashin_runner_is_refused() -> anyhow::Result<()> {
+    let why = r#"sets `cache.remote = "hashin"`: its dependents are not keyed on its output, so they would not see its `fingerprint` change; set `cache.remote` to true or false on "//pkg:r""#;
+    for (addr, at, runner) in [
+        ("//pkg:c", "pkg/BUILD:5:", r#""//pkg:r""#),
+        (
+            "//pkg:via_group",
+            "pkg/BUILD:6:",
+            r#""//pkg:g" is a group of "//pkg:r", which"#,
+        ),
+    ] {
+        let root = hcore::fsutil::tempdir()?;
+        write_pkg(root.path(), RUNNER);
+        let engine = engine(root.path(), &knobs(root.path()), None)?;
+        let rs = engine.new_state();
+        let res = Arc::clone(&engine)
+            .result_addr(
+                rs.clone(),
+                &parse_addr(addr)?,
+                OutputMatcher::All,
+                &ResultOptions::default(),
+            )
+            .await;
+        let err = match res {
+            Ok(_) => anyhow::bail!("{addr} built under a \"hashin\" runner"),
+            Err(e) => format!("{e:#}"),
+        };
+        let failed: Vec<_> = rs.take_failures().iter().map(|f| f.addr.format()).collect();
+        drain(rs).await;
+        let want = format!("{addr}: runner {runner} {why}");
+        assert!(err.contains(&want), "want\n  {want}\ngot\n  {err}");
+        assert!(err.contains(at), "{addr}: not located at {at}\n  {err}");
+        assert_eq!(failed, [addr]);
+    }
+    Ok(())
+}
+
 /// H3: a cached dep staged for its support files alone selects no output, so
 /// its result hands out none and realizes nothing. Its stager does. Taken as
 /// a `runtime_deps`, it is in no hashed closure the consumer realizes itself.

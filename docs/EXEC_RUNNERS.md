@@ -376,6 +376,12 @@ Two rules for anyone writing a runner:
    workspace full-misses forever*. Nothing errors; the build is just always
    cold, and nobody traces it back here.
 
+For the same reason a runner cannot set `cache.remote = "hashin"`, nor be a
+group with such a target among its members: its consumers would be keyed on
+what it is built from, and the fingerprint would reach no key. heph refuses it,
+pointing at the consumer's `runner`. A runner *built with* such a target is
+fine.
+
 The runner is a **hash dep**: `hashed: true, runtime: false`. Its hashout folds
 into `hashin`, nothing about it enters the sandbox, and its own transitive
 tools and env do not leak into consumers. Its *address* is deliberately not in
