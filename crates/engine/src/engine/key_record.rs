@@ -328,18 +328,18 @@ impl Engine {
             .expanded_inputs_for(rs.clone(), addr)
             .await?;
         let mut inputs = Vec::new();
-        for (idx, input) in expanded.iter().enumerate() {
+        for (idx, (input, dep)) in expanded.with_defs().enumerate() {
             if !input.hashed {
                 continue;
             }
-            let res = Arc::clone(&self)
-                .key_result(rs.clone(), &input.r#ref.r#ref)
+            let key = Arc::clone(&self)
+                .dep_key(rs.clone(), &dep.target_def)
                 .await?;
             let via = match expanded.via(idx) {
                 Some(via) => Some(KeyVia::selected(via)),
                 None => self.inherited_via(&rs, &def, input).await?,
             };
-            inputs.push(KeyRecord::of(input, &res.artifacts_meta, via)?);
+            inputs.push(KeyRecord::of(input, &key.entries, via)?);
         }
         Ok(KeyReport { hashin, inputs })
     }

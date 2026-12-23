@@ -1076,18 +1076,26 @@ impl Engine {
                 if input.hashed {
                     // The record's entries, from the result the key read:
                     // memoized by now.
-                    let full = engine.clone().key_result(rc.clone(), &input.target.addr).await?;
+                    use hplugin::driver::targetdef::DependentsKey;
+                    let key = engine.clone().dep_key(rc.clone(), &input.target).await?;
                     let hashouts = |arts: &[Arc<dyn hcore::hartifactcontent::Content>]| {
                         arts.iter()
                             .map(|a| a.hashout().with_context(|| format!("hashout of a staged artifact of {}", input.target.addr)))
                             .collect::<anyhow::Result<Vec<_>>>()
                     };
-                    let staged = crate::engine::meta::StagedHashouts {
-                        groups: &input.output_names,
-                        outputs: hashouts(&res.artifacts)?,
-                        support: hashouts(&res.support_artifacts)?,
-                    };
-                    crate::engine::meta::check_staged_within_key(consumer, &input.r#ref, &full.artifacts_meta, &staged)?;
+                    match key.keyed_on {
+                        DependentsKey::Hashin => {
+                            crate::engine::meta::check_staged_groups_within_key(consumer, &input.r#ref, &key.entries, &input.output_names)?;
+                        }
+                        DependentsKey::Hashout => {
+                            let staged = crate::engine::meta::StagedHashouts {
+                                groups: &input.output_names,
+                                outputs: hashouts(&res.artifacts)?,
+                                support: hashouts(&res.support_artifacts)?,
+                            };
+                            crate::engine::meta::check_staged_within_key(consumer, &input.r#ref, &key.entries, &staged)?;
+                        }
+                    }
                 }
                 for output in &input.tool_outputs_counted_at_run {
                     // The one selected output's artifacts are `res`'s; with

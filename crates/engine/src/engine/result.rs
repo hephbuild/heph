@@ -7469,16 +7469,13 @@ impl Engine {
         rs: Arc<RequestState>,
         input: &Input,
     ) -> anyhow::Result<Vec<ArtifactMeta>> {
-        let res = self
-            .result_addr(
-                rs,
-                &input.r#ref.r#ref,
-                OutputMatcher::None,
-                &ResultOptions::default(),
-            )
+        // Memoized: the expansion that listed `input` resolved it.
+        let dep = Arc::clone(&self)
+            .get_def_no_track(rs.clone(), &input.r#ref.r#ref)
             .await?;
+        let key = self.dep_key(rs, &dep.target_def).await?;
         let mut keyed: Vec<ArtifactMeta> =
-            crate::engine::meta::keyed_entries(&input.r#ref, &res.artifacts_meta)?
+            crate::engine::meta::keyed_entries(&input.r#ref, &key.entries)?
                 .cloned()
                 .collect();
         keyed.sort_unstable_by(|a, b| {

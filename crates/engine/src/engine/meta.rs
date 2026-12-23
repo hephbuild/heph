@@ -1,10 +1,11 @@
 use crate::engine::driver::TargetAddr;
-use crate::engine::driver::targetdef::{Input, InputMode};
+use crate::engine::driver::targetdef::path::{Content, Path};
+use crate::engine::driver::targetdef::{DependentsKey, Input, InputMode, TargetDef};
 use crate::engine::expand::{ExpandedInputs, PartialExpansion};
 use crate::engine::key_record::KeyRecord;
 use crate::engine::request_state::{AddrKey, RequestState};
 use crate::engine::result::ExtendedTargetDef;
-use crate::engine::{EResult, Engine, OutputMatcher, ResultOptions};
+use crate::engine::{Engine, OutputMatcher, ResultOptions};
 use anyhow::Context;
 use async_recursion::async_recursion;
 use enclose::enclose;
@@ -20,6 +21,17 @@ use xxhash_rust::xxh3::Xxh3Default;
 #[derive(Clone)]
 pub struct ResultMeta {
     pub hashin: String,
+    /// Every target of the hashed closure whose dependents are keyed on its
+    /// `hashin` ([`DependentsKey::Hashin`]), through cached deps too. This key
+    /// was made without them having run on this machine.
+    pub realize: Arc<[Addr]>,
+}
+
+/// What a dep contributes to its consumers' keys: the entries their records
+/// select from ([`keyed_entries`]), and what those are made of.
+pub(crate) struct DepKey {
+    pub entries: Arc<[ArtifactMeta]>,
+    pub keyed_on: DependentsKey,
 }
 
 impl Engine {
@@ -53,9 +65,10 @@ impl Engine {
     }
 
     /// How many distinct targets [`meta`](Self::meta) needs the results of
-    /// before it can hash `addr`: what it builds, or finds cached. The
-    /// expansion is memoized in `rs`, so a `meta` on the same state that
-    /// follows does not expand the inputs again.
+    /// before it can hash `addr`: what it builds, or finds cached. A dep keyed
+    /// on its `hashin` is not one: its result is not needed. The expansion is
+    /// memoized in `rs`, so a `meta` on the same state that follows does not
+    /// expand the inputs again.
     pub async fn hash_dep_count(
         self: Arc<Self>,
         rs: Arc<RequestState>,
@@ -63,9 +76,11 @@ impl Engine {
     ) -> anyhow::Result<usize> {
         let inputs = self.expanded_inputs_for(rs, addr).await?;
         Ok(inputs
-            .iter()
-            .filter(|input| input.hashed)
-            .map(|input| &input.r#ref.r#ref)
+            .with_defs()
+            .filter(|(input, def)| {
+                input.hashed && def.target_def.dependents_key() == DependentsKey::Hashout
+            })
+            .map(|(input, _)| &input.r#ref.r#ref)
             .collect::<std::collections::HashSet<_>>()
             .len())
     }
@@ -92,14 +107,62 @@ impl Engine {
             "{addr}: an expanded input is a transparent group",
         );
 
-        // `results` is the hashed inputs' results, index for index.
+        // `results` is the hashed inputs' entries, index for index.
         let deps = inputs
             .iter()
             .filter(|input| input.hashed)
-            .zip(results.iter().map(|r| &**r));
+            .zip(results.iter().map(|r| &*r.entries));
         let hashin = self.hashin(&def, deps).with_context(|| "hashin")?;
+        let realize = self.hashin_closure(&rs, &inputs).await?;
 
-        Ok(ResultMeta { hashin })
+        Ok(ResultMeta { hashin, realize })
+    }
+
+    /// [`ResultMeta::realize`] of the target whose expanded inputs are
+    /// `inputs`, once each of them has been keyed.
+    ///
+    /// Free for a request with no such target: the flag is unset. It cannot be
+    /// missed. A dep `d` with a non-empty set has, in its hashed closure, a
+    /// target that was keyed over one, and [`dep_key`](Self::dep_key) sets the
+    /// flag before that target's key exists. `d`'s own `meta` cell completed
+    /// after it, and the caller awaited `d`'s key, which awaits that cell on
+    /// this same request data, so the store happens before the load here.
+    async fn hashin_closure(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        inputs: &ExpandedInputs,
+    ) -> anyhow::Result<Arc<[Addr]>> {
+        if !rs
+            .data
+            .hashin_dep_keyed
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(Arc::default());
+        }
+        let mut direct: Vec<&Addr> = Vec::new();
+        let mut below: Vec<Arc<[Addr]>> = Vec::new();
+        for (_, def) in inputs.with_defs().filter(|(input, _)| input.hashed) {
+            let dep = &def.target_def.addr;
+            if def.target_def.dependents_key() == DependentsKey::Hashin {
+                direct.push(dep);
+            }
+            // Memoized: the dep's key above came from it.
+            let set = Arc::clone(self).meta(Arc::clone(rs), dep).await?.realize;
+            if !set.is_empty() && !below.iter().any(|b| Arc::ptr_eq(b, &set)) {
+                below.push(set);
+            }
+        }
+        // A chain of targets over one set shares it rather than copying it.
+        if let ([], [one]) = (&*direct, &*below) {
+            return Ok(Arc::clone(one));
+        }
+        let mut seen = rustc_hash::FxHashSet::default();
+        Ok(direct
+            .into_iter()
+            .chain(below.iter().flat_map(|set| set.iter()))
+            .filter(|a| seen.insert(*a))
+            .cloned()
+            .collect())
     }
 
     /// The cache key (format `k2`, D4).
@@ -118,19 +181,19 @@ impl Engine {
     pub(crate) fn hashin<'a>(
         &self,
         def: &ExtendedTargetDef,
-        deps: impl IntoIterator<Item = (&'a Input, &'a EResult)>,
+        deps: impl IntoIterator<Item = (&'a Input, &'a [ArtifactMeta])>,
     ) -> anyhow::Result<String> {
         let mut h = DebugHasher::new(Xxh3Default::new(), || {
             format!("hashin_{}", def.target_def.addr.format())
         });
 
         let mut buf: Vec<u8> = Vec::new();
-        let mut records: Vec<(Range<usize>, &'a Input, &'a EResult)> = Vec::new();
+        let mut records: Vec<(Range<usize>, &'a Input, &'a [ArtifactMeta])> = Vec::new();
         let mut scratch = RecordScratch::default();
-        for (input, res) in deps {
+        for (input, meta) in deps {
             let start = buf.len();
-            write_record(&mut buf, &mut scratch, input, &res.artifacts_meta)?;
-            records.push((start..buf.len(), input, res));
+            write_record(&mut buf, &mut scratch, input, meta)?;
+            records.push((start..buf.len(), input, meta));
         }
         records.sort_unstable_by(|(a, ..), (b, ..)| buf.get(a.clone()).cmp(&buf.get(b.clone())));
 
@@ -144,8 +207,8 @@ impl Engine {
         write_len_prefixed(&mut h, def.driver.as_bytes());
         write_len_prefixed(&mut h, &def.target_def.hash);
 
-        for (span, input, res) in records {
-            h.note(|| describe_record(input, &res.artifacts_meta));
+        for (span, input, meta) in records {
+            h.note(|| describe_record(input, meta));
             let record = buf
                 .get(span)
                 .context("a key record's span lies outside its buffer")?;
@@ -155,8 +218,8 @@ impl Engine {
         Ok(format!("{:x}", h.finish()))
     }
 
-    /// The expanded inputs of `def`, and the result of each hashed one, in the
-    /// order the hashed inputs appear in them.
+    /// The expanded inputs of `def`, and what each hashed one is keyed on, in
+    /// the order the hashed inputs appear in them.
     ///
     /// An expansion that failed is never hashed: this fails with its errors.
     /// It first builds the hashed inputs that resolved (D1.f), so their own
@@ -167,7 +230,7 @@ impl Engine {
         self: Arc<Self>,
         rc: Arc<RequestState>,
         def: &ExtendedTargetDef,
-    ) -> anyhow::Result<(Arc<ExpandedInputs>, Vec<Arc<EResult>>)> {
+    ) -> anyhow::Result<(Arc<ExpandedInputs>, Vec<DepKey>)> {
         let declared = &def.target_def;
         let inputs = match Arc::clone(&self)
             .expanded_inputs_for(rc.clone(), &declared.addr)
@@ -176,24 +239,21 @@ impl Engine {
             Ok(inputs) => inputs,
             Err(e) => {
                 if let Some(partial) = downcast_chain_ref::<PartialExpansion>(&e) {
-                    let hashed: Vec<&Addr> = partial
+                    let hashed: Vec<&TargetDef> = partial
                         .resolved()
                         .filter(|(_, idx)| declared.inputs.get(*idx).is_some_and(|i| i.hashed))
-                        .map(|(def, _)| &def.target_def.addr)
+                        .map(|(def, _)| &*def.target_def)
                         .collect();
                     // Each one's failure is its own scope's to record; the
-                    // expansion's errors are what this target fails with.
-                    let opts = ResultOptions::default();
-                    let _built: Vec<anyhow::Result<Arc<EResult>>> =
-                        futures::future::join_all(hashed.into_iter().map(|input| {
-                            Arc::clone(&self).result_addr(
-                                rc.clone(),
-                                input,
-                                OutputMatcher::None,
-                                &opts,
-                            )
-                        }))
-                        .await;
+                    // expansion's errors are what this target fails with. As
+                    // for a whole expansion, one keyed on its `hashin` is not
+                    // run.
+                    let _built: Vec<anyhow::Result<DepKey>> = futures::future::join_all(
+                        hashed
+                            .into_iter()
+                            .map(|input| Arc::clone(&self).dep_key(rc.clone(), input)),
+                    )
+                    .await;
                 }
                 return Err(e);
             }
@@ -203,28 +263,111 @@ impl Engine {
         // Only `hashed=true` inputs contribute their hashout to the parent's
         // hashin. `runtime_deps` (hashed=false) are still materialized via
         // the link/execute path, but must not alter the cache key.
-        let futures = inputs.iter().filter(|input| input.hashed).map(|input| {
-            enclose!((self => engine, rc) async move {
-                engine.key_result(rc, &input.r#ref.r#ref).await
-            })
-        });
+        let futures = inputs
+            .with_defs()
+            .filter(|(input, _)| input.hashed)
+            .map(|(_, def)| {
+                enclose!((self => engine, rc) async move {
+                    engine.dep_key(rc, &def.target_def).await
+                })
+            });
 
         let results = crate::engine::fanout::join_all_failable(futures, fail_fast).await?;
         Ok((inputs, results))
     }
 
-    /// The result of `dep` a consumer's key reads: no artifacts, only the
-    /// `artifacts_meta` its records key ([`keyed_entries`]). Memoized per
-    /// request, so staging's D7 check ([`check_staged_within_key`]) reads the
-    /// very entries the key did.
-    pub(crate) async fn key_result(
+    /// What `dep` contributes to its consumers' keys, the one answer every
+    /// key path reads: the hashes of its real output, or, for a dep whose
+    /// dependents are keyed on its `hashin`, [`derived_entries`], whether or
+    /// not it ran here (H2). Both are memoized per request, so staging's D7
+    /// check reads the very entries the key did.
+    pub(crate) async fn dep_key(
         self: Arc<Self>,
         rc: Arc<RequestState>,
-        dep: &Addr,
-    ) -> anyhow::Result<Arc<EResult>> {
-        self.result_addr(rc, dep, OutputMatcher::None, &ResultOptions::default())
-            .await
+        dep: &TargetDef,
+    ) -> anyhow::Result<DepKey> {
+        let opts = ResultOptions::default();
+        let keyed_on = dep.dependents_key();
+        let entries = match keyed_on {
+            DependentsKey::Hashout => Arc::clone(
+                &self
+                    .result_addr(rc, &dep.addr, OutputMatcher::None, &opts)
+                    .await?
+                    .artifacts_meta,
+            ),
+            DependentsKey::Hashin => {
+                // Before the consumer's key exists: see `hashin_closure`.
+                rc.data
+                    .hashin_dep_keyed
+                    .store(true, std::sync::atomic::Ordering::Release);
+                match Arc::clone(&self).meta(rc.clone(), &dep.addr).await {
+                    Ok(meta) => derived_entries(
+                        &meta.hashin,
+                        dep,
+                        std::env::consts::OS,
+                        std::env::consts::ARCH,
+                    ),
+                    Err(e) => {
+                        // `meta` announces nothing. The dep's own scope fails
+                        // on the same memoized error and says whose it is, so
+                        // the consumer is not blamed for it.
+                        self.result_addr(rc, &dep.addr, OutputMatcher::None, &opts)
+                            .await?;
+                        return Err(e);
+                    }
+                }
+            }
+        };
+        Ok(DepKey { entries, keyed_on })
     }
+}
+
+/// The key entries standing in for the output of `def`, whose `hashin` is
+/// `hashin` (H1, H6): one per output group and one for its support files, on
+/// `os` and `arch`.
+///
+/// The support entry is always there: whether a run makes support files is
+/// unknown without one. Each entry folds the paths it stands for, which
+/// `hashin` need not cover. Never the address: a renamed target re-keys no
+/// dependent. The `hashin:` prefix keeps an entry apart from every hash of
+/// content, which is bare hex.
+pub(crate) fn derived_entries(
+    hashin: &str,
+    def: &TargetDef,
+    os: &str,
+    arch: &str,
+) -> Arc<[ArtifactMeta]> {
+    let entry = |kind: u8, group: &str, paths: &mut dyn Iterator<Item = &Path>| {
+        let mut h = Xxh3Default::new();
+        for part in ["heph dependents key v1", hashin, os, arch, group] {
+            write_len_prefixed(&mut h, part.as_bytes());
+        }
+        h.write(&[kind]);
+        for path in paths {
+            let (tag, path) = match &path.content {
+                Content::FilePath(p) => (0u8, p),
+                Content::DirPath(p) => (1, p),
+                Content::Glob(p) => (2, p),
+            };
+            h.write(&[tag]);
+            write_len_prefixed(&mut h, path.as_bytes());
+        }
+        format!("hashin:{:016x}", h.finish())
+    };
+    def.output_names()
+        .into_iter()
+        .map(|group| {
+            let mut paths = def
+                .outputs
+                .iter()
+                .filter(|o| o.group == group)
+                .flat_map(|o| &o.paths);
+            ArtifactMeta::output(entry(KIND_OUTPUT, &group, &mut paths), group)
+        })
+        .chain(std::iter::once_with(|| {
+            ArtifactMeta::support(entry(KIND_SUPPORT, "", &mut def.support_files.iter()), "")
+        }))
+        .collect()
 }
 
 /// The [`OutputMatcher`] a consumer reads a dep referenced as `r` with (D2):
@@ -358,6 +501,31 @@ pub(crate) fn check_staged_within_key(
     Ok(())
 }
 
+/// D7 for a dep keyed on its `hashin` (H4): its entries hold no hash of
+/// content to compare, so every group staged is one the key record holds.
+/// Its support files are keyed whatever was selected (K5).
+pub(crate) fn check_staged_groups_within_key(
+    consumer: &Addr,
+    r: &TargetAddr,
+    entries: &[ArtifactMeta],
+    groups: &[String],
+) -> anyhow::Result<()> {
+    let keyed = keyed_entries(r, entries)?;
+    for group in groups {
+        if !keyed
+            .clone()
+            .any(|m| m.kind == MetaKind::Output && m.group == *group)
+        {
+            anyhow::bail!(
+                "{consumer}: staged group {group:?} of dep {r} is not in the dep's key record: \
+                 the run would read what its cache key does not hold. This is a heph bug; please \
+                 report it with the output of `heph inspect hashin {consumer}`",
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Buffers [`write_record`] reuses from one record to the next.
 #[derive(Default)]
 struct RecordScratch<'a> {
@@ -449,8 +617,8 @@ fn describe_record(input: &Input, meta: &[ArtifactMeta]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::Config;
     use crate::engine::driver::targetdef::{CacheConfig, TargetDef};
+    use crate::engine::{Config, EResult};
     use hmodel::htpkg::PkgBuf;
     use hplugin::eresult::ArtifactMeta;
     use std::collections::BTreeMap;
@@ -522,8 +690,78 @@ mod tests {
     /// The hashin of `def` whose hashed inputs and their results are `deps`.
     fn key_of(engine: &Engine, def: &ExtendedTargetDef, deps: &[(Input, EResult)]) -> String {
         engine
-            .hashin(def, deps.iter().map(|(i, r)| (i, r)))
+            .hashin(def, deps.iter().map(|(i, r)| (i, &*r.artifacts_meta)))
             .expect("hashin")
+    }
+
+    /// H1, H6: a derived entry moves with the dep's `hashin`, the host's OS
+    /// and arch, and the declared paths, never with the address; there is one
+    /// per group and one for support files, and none reads as a content hash.
+    #[test]
+    fn hashin_mode_entry_covers_host_and_paths() {
+        use crate::engine::driver::targetdef::Output;
+        use crate::engine::driver::targetdef::path::CodegenMode;
+        let path = |p: &str| Path {
+            content: Content::FilePath(p.to_owned()),
+            codegen_tree: CodegenMode::None,
+            collect: true,
+        };
+        let def = |name: &str, bin: &str, support: &[&str]| TargetDef {
+            addr: dep_addr(name),
+            outputs: [("bin", bin), ("lib", "l")]
+                .map(|(group, p)| Output {
+                    group: group.to_owned(),
+                    paths: vec![path(p)],
+                })
+                .into(),
+            support_files: support.iter().map(|p| path(p)).collect(),
+            ..Default::default()
+        };
+        let base = derived_entries("h", &def("a", "b", &[]), "linux", "x86_64");
+        assert_eq!(
+            base.iter()
+                .map(|m| (m.kind, m.group.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (MetaKind::Output, "bin"),
+                (MetaKind::Output, "lib"),
+                (MetaKind::Support, "")
+            ]
+        );
+        assert!(base.iter().all(|m| m.hashout.starts_with("hashin:")));
+        let hashouts =
+            |m: &[ArtifactMeta]| -> Vec<String> { m.iter().map(|m| m.hashout.clone()).collect() };
+        let base = hashouts(&base);
+        // Golden: a change re-keys every dependent of every such target.
+        assert_eq!(
+            base.join(" "),
+            "hashin:91ccefced6d43917 hashin:556e780a4c6f31cd hashin:e756b039ac4f6250"
+        );
+        // Which of the three entries each difference moves.
+        let moved = |hashin: &str, def: &TargetDef, os: &str, arch: &str| {
+            let now = hashouts(&derived_entries(hashin, def, os, arch));
+            base.iter()
+                .zip(&now)
+                .map(|(a, b)| a != b)
+                .collect::<Vec<_>>()
+        };
+        let same = def("a", "b", &[]);
+        let all = [true, true, true];
+        assert_eq!(moved("h2", &same, "linux", "x86_64"), all);
+        assert_eq!(moved("h", &same, "macos", "x86_64"), all);
+        assert_eq!(moved("h", &same, "linux", "aarch64"), all);
+        let renamed = def("z", "b", &[]);
+        assert_eq!(moved("h", &renamed, "linux", "x86_64"), [false; 3]);
+        let other_bin = def("a", "c", &[]);
+        assert_eq!(
+            moved("h", &other_bin, "linux", "x86_64"),
+            [true, false, false]
+        );
+        let support = def("a", "b", &["s"]);
+        assert_eq!(
+            moved("h", &support, "linux", "x86_64"),
+            [false, false, true]
+        );
     }
 
     /// The hashin of a `bash` target over `deps`.
@@ -889,7 +1127,7 @@ mod tests {
             .expect_err("an opaque entry is refused");
         assert!(err.to_string().contains("//dep:a"), "{err:#}");
         let err = engine
-            .hashin(&ext_def("bash", vec![1]), [(&i, &opaque)])
+            .hashin(&ext_def("bash", vec![1]), [(&i, &*opaque.artifacts_meta)])
             .expect_err("an opaque entry fails the key");
         assert!(format!("{err:#}").contains("//dep:a"), "{err:#}");
     }

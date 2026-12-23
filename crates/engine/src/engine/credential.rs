@@ -4156,7 +4156,7 @@ impl Engine {
                     }
                     let own = &def.target_def;
                     if own.cache.enabled || !own.inputs.iter().any(|i| i.hashed) {
-                        resolve.push((Arc::clone(nrs), dep.clone()));
+                        resolve.push((Arc::clone(nrs), Arc::clone(own)));
                     } else {
                         keys.insert(
                             dep.format(),
@@ -4169,26 +4169,22 @@ impl Engine {
                     }
                 }
             }
-            let resolved: Vec<(Addr, Arc<crate::engine::EResult>)> = futures::stream::iter(resolve)
+            let resolved: Vec<(Addr, crate::engine::meta::DepKey)> = futures::stream::iter(resolve)
                 .map(|(nrs, dep)| {
                     enclose::enclose!((self => engine) async move {
-                        let opts = crate::engine::ResultOptions::default();
-                        let res = Arc::clone(&engine)
-                            .result_addr(nrs, &dep, crate::engine::OutputMatcher::None, &opts)
+                        let key = Arc::clone(&engine)
+                            .dep_key(nrs, &dep)
                             .await
-                            .with_context(|| format!("resolve {dep}"))?;
-                        anyhow::Ok((dep, res))
+                            .with_context(|| format!("resolve {}", dep.addr))?;
+                        anyhow::Ok((dep.addr.clone(), key))
                     })
                 })
                 .buffer_unordered(concurrency)
                 .try_collect()
                 .await?;
-            for (dep, res) in resolved {
-                let mut hashouts: Vec<String> = res
-                    .artifacts_meta
-                    .iter()
-                    .map(|m| m.hashout.clone())
-                    .collect();
+            for (dep, key) in resolved {
+                let mut hashouts: Vec<String> =
+                    key.entries.iter().map(|m| m.hashout.clone()).collect();
                 hashouts.sort_unstable();
                 keys.insert(dep.format(), ProducerInputKey::Hashouts(hashouts));
             }

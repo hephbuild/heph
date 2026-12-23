@@ -82,6 +82,7 @@ mod group;
 mod group_relocate;
 mod group_scoped_keys;
 mod group_selection;
+mod hashin_mode;
 mod home_dir;
 mod host_paths;
 mod http_fetch;

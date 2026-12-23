@@ -53,7 +53,7 @@ pub(crate) struct Knobs {
 }
 
 impl Knobs {
-    fn new(paths: Vec<PathBuf>) -> Arc<Self> {
+    pub(crate) fn new(paths: Vec<PathBuf>) -> Arc<Self> {
         Arc::new(Self {
             paths: Mutex::new(paths),
             create: AtomicBool::new(true),
@@ -175,7 +175,11 @@ impl ManagedDriver for HostPaths {
 /// An engine over `root` with the buildfile provider, `bash`, and `hostpaths`
 /// driven by `knobs`; with a read+write `file://` remote at `remote` if given.
 /// Each call is a fresh `heph` invocation over the same on-disk cache.
-fn engine(root: &Path, knobs: &Arc<Knobs>, remote: Option<&Path>) -> anyhow::Result<Arc<Engine>> {
+pub(crate) fn engine(
+    root: &Path,
+    knobs: &Arc<Knobs>,
+    remote: Option<&Path>,
+) -> anyhow::Result<Arc<Engine>> {
     let mut e = Engine::new(Config {
         remote_caches: remote
             .map(|dir| RemoteCacheDef {
@@ -205,7 +209,7 @@ fn engine(root: &Path, knobs: &Arc<Knobs>, remote: Option<&Path>) -> anyhow::Res
     Ok(Arc::new(e))
 }
 
-fn write_pkg(root: &Path, build: &str) {
+pub(crate) fn write_pkg(root: &Path, build: &str) {
     std::fs::create_dir_all(root.join("pkg")).expect("mkdir pkg");
     std::fs::write(root.join("pkg").join("BUILD"), build).expect("write BUILD");
 }
