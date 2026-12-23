@@ -416,6 +416,16 @@ impl Mode {
     }
 }
 
+/// Every driver the devenv plugin exports, each under the local name its
+/// `config()` reports. The cdylib exports exactly this list, and in-process
+/// tests that stand the plugin up take it from here rather than from a copy.
+pub fn managed_drivers(
+    opts: &hplugin::config::Options,
+    home: &Path,
+) -> anyhow::Result<Vec<Box<dyn ManagedDriver>>> {
+    Ok(vec![Box::new(Driver::from_options(opts, home)?)])
+}
+
 #[derive(Debug)]
 pub struct Driver {
     /// The `devenv` binary. From the driver's `bin:` option so a workspace can

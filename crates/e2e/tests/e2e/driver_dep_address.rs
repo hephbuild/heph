@@ -6,7 +6,10 @@
 //! works, passes its tests, and rebuilds whenever a producer is renamed. So
 //! every registered driver has a row in [`rows`], a target of it with deps, or
 //! one in [`NO_DEPS`]. The list of drivers is what the plugins register, so a
-//! new driver without a row fails [`every_registered_driver_has_a_row`].
+//! new driver without a row fails [`every_registered_driver_has_a_row`]. Each
+//! option of a driver's schema has a dep in one of its rows, or is listed as
+//! taking none ([`NEVER_DEPS`], [`NOT_DEPS`]), so a new option fails
+//! [`every_option_has_a_dep_in_a_row_or_takes_none`].
 //!
 //! Each row is parsed and keyed by a real engine over producers whose content
 //! is known, never run:
@@ -23,6 +26,13 @@
 //! - `oci.load` without a `tag`: the loaded repository is named after the
 //!   image, so the row sets one;
 //! - the text of a `${read://…}` or `${src://…}` reference in an option.
+//!
+//! What this cannot see: it never runs a driver. One whose run writes a dep's
+//! address or package to its output, while its input's slot says
+//! `shows: Nothing`, passes here and serves the old address after a rename.
+//! `tests/root/input_slot_gate.rs` holds each input to state a slot, not to
+//! state the right `shows`: a run that reads `source_addr` for more than an
+//! error message must say so with `InputSlot::showing`.
 
 #![expect(
     clippy::panic_in_result_fn,
@@ -46,16 +56,18 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 /// A target of one driver, with a dep in every place the driver keys.
+#[derive(Clone)]
 struct Row {
     driver: &'static str,
-    /// The spec. `$0`, `$1`, … stand for the addresses of its deps.
+    /// The spec. `$0`, `$1`, … stand for the addresses of its deps, and
+    /// `${runtime_read:$0}` for a reference to one.
     config: serde_json::Value,
     /// The deps that, trading places, make another build.
-    swaps: &'static [(usize, usize)],
+    swaps: Vec<(usize, usize)>,
     /// The deps that share a place whose order the run cannot see.
     same_place: &'static [(usize, usize)],
     /// The deps whose content is in no key by design.
-    unkeyed: &'static [usize],
+    unkeyed: Vec<usize>,
     /// Why the run sees its deps' addresses, so that a rename moves the key.
     /// Even then they stay out of the def hash.
     shows_address: Option<&'static str>,
@@ -65,16 +77,19 @@ fn row(driver: &'static str, config: serde_json::Value) -> Row {
     Row {
         driver,
         config,
-        swaps: &[],
+        swaps: Vec::new(),
         same_place: &[],
-        unkeyed: &[],
+        unkeyed: Vec::new(),
         shows_address: None,
     }
 }
 
 impl Row {
-    fn swaps(self, swaps: &'static [(usize, usize)]) -> Self {
-        Self { swaps, ..self }
+    fn swaps(self, swaps: &[(usize, usize)]) -> Self {
+        Self {
+            swaps: swaps.to_vec(),
+            ..self
+        }
     }
 
     fn same_place(self, same_place: &'static [(usize, usize)]) -> Self {
@@ -83,17 +98,52 @@ impl Row {
 
     /// How many deps the row names: `$0` to the last one, no gap.
     fn deps(&self) -> usize {
-        let text = self.config.to_string();
-        (0..)
-            .take_while(|i| text.contains(&format!("\"${i}\"")))
-            .count()
+        (0..).take_while(|i| names_dep(&self.config, *i)).count()
     }
+
+    /// The options the row gives a dep.
+    fn dep_options(&self) -> impl Iterator<Item = &str> {
+        self.config
+            .as_object()
+            .expect("a row's config is a map")
+            .iter()
+            .filter(|(_, value)| (0..self.deps()).any(|i| names_dep(value, i)))
+            .map(|(option, _)| option.as_str())
+    }
+
+    /// This row with its Go toolchain given as a target and the probe of it, in
+    /// place of a version; `None` for a row that names no toolchain. `go.lint`
+    /// takes it in two options, and stages the one in `gotool`.
+    fn on_a_toolchain_target(&self) -> Option<Self> {
+        let toolchain = self.deps();
+        let mut row = self.clone();
+        let config = row.config.as_object_mut()?;
+        for option in ["go_version", "gotool"] {
+            if let Some(value) = config.get_mut(option) {
+                *value = json!(format!("${toolchain}"));
+            }
+        }
+        if row.deps() == toolchain {
+            return None;
+        }
+        let probe = toolchain + 1;
+        row.config["toolchain_probe"] = json!(format!("${{runtime_read:${probe}}}"));
+        row.unkeyed.push(probe);
+        row.swaps.extend([(0, toolchain), (toolchain, probe)]);
+        Some(row)
+    }
+}
+
+/// Whether `value` holds dep `i`, or a reference to it.
+fn names_dep(value: &serde_json::Value, i: usize) -> bool {
+    let text = value.to_string();
+    text.contains(&format!("\"${i}\"")) || text.contains(&format!("\"${{runtime_read:${i}}}\""))
 }
 
 /// `exec` and `bash` read the same options.
 fn exec_row(driver: &'static str) -> Row {
     Row {
-        unkeyed: &[6],
+        unkeyed: vec![6],
         ..row(
             driver,
             json!({
@@ -116,7 +166,7 @@ fn exec_row(driver: &'static str) -> Row {
 /// each one is.
 fn rows() -> Vec<Row> {
     let platforms = json!(["linux/amd64", "linux/arm64"]);
-    vec![
+    let mut rows = vec![
         exec_row("exec"),
         exec_row("bash"),
         row("template", json!({"src": "$0", "out": "o"})),
@@ -255,18 +305,20 @@ fn rows() -> Vec<Row> {
                 "goos": "linux",
                 "goarch": "amd64",
                 "go_version": "1.26.4",
+                "gotool": "1.26.4",
                 "import_paths": ["fmt"],
                 "deps": {
                     "": ["$0", "$1"],
                     "govet_tool": ["$2"],
                     "lib": ["$3"],
                     "std_facts": ["$4"],
+                    "go_mod": ["$5"],
                 },
-                "runner": "$5",
+                "runner": "$6",
                 "out": {"": ["report.json"]},
             }),
         )
-        .swaps(&[(0, 1), (0, 2), (2, 3), (3, 4), (4, 5)]),
+        .swaps(&[(0, 1), (0, 2), (2, 3), (3, 4), (4, 5), (5, 6)]),
         row(
             "go.lint_facts",
             json!({
@@ -328,7 +380,10 @@ fn rows() -> Vec<Row> {
         .swaps(&[(0, 1), (1, 2), (2, 3), (3, 4)]),
         format_row("go.format"),
         format_row("go.format_check"),
-    ]
+    ];
+    let on_targets: Vec<_> = rows.iter().filter_map(Row::on_a_toolchain_target).collect();
+    rows.extend(on_targets);
+    rows
 }
 
 fn format_row(driver: &'static str) -> Row {
@@ -370,16 +425,182 @@ const NO_DEPS: &[(&str, &str)] = &[
     ("textfile", "its text is in its spec"),
 ];
 
-/// The driver a plugin's cdylib exports, or the function listing them, by
-/// crate: what [`Bench::new`] registers in-process.
-const CDYLIBS: &[(&str, &str)] = &[
+/// The plugins shipped as a cdylib that export drivers. [`Bench::new`]
+/// registers each one's `managed_drivers`, the list its cdylib exports.
+const CDYLIBS: &[&str] = &[
+    "plugin-devenv-cdylib",
+    "plugin-gh-cdylib",
+    "plugin-go-cdylib",
+    "plugin-oci-cdylib",
+];
+
+/// The options that take no dep in any driver that has them. A `${read://…}`
+/// in one does not count: the host makes that edge, not the driver.
+/// `credentials` names targets, and no key holds which (`docs/CREDENTIALS.md`).
+const NEVER_DEPS: &[&str] = &[
+    "ambient_credentials",
+    "build_tags",
+    "cache",
+    "credentials",
+    "entrypoint",
+    "env",
+    "executable",
+    "format",
+    "goarch",
+    "goexperiment",
+    "goos",
+    "import_path",
+    "import_paths",
+    "insecure",
+    "layout",
+    "module_path",
+    "out",
+    "pass_env",
+    "platforms",
+    "prefix",
+    "ref",
+    "resources",
+    "run_go",
+    "support_files",
+    "workdir",
+];
+
+/// The other options that take no dep, by driver.
+const NOT_DEPS: &[(&[&str], &[&str])] = &[
+    (&["archive.create"], &["strip_prefix"]),
     (
-        "plugin-devenv-cdylib",
-        "plugindevenv::Driver::from_options(",
+        &["archive.extract"],
+        &["include", "max_bytes", "max_entries", "strip_components"],
     ),
-    ("plugin-gh-cdylib", "asset_url::Driver)"),
-    ("plugin-go-cdylib", "in plugingo::managed_drivers("),
-    ("plugin-oci-cdylib", "in pluginoci::managed_drivers("),
+    // The tools in `sources` are the credential's inputs: see NO_DEPS.
+    (
+        &["auth.credential"],
+        &["persist", "present", "sources", "ttl"],
+    ),
+    // `read_only_deps` names groups of `deps`. `scratch` names targets that
+    // declare a directory, and no key holds which.
+    (
+        &["bash", "exec"],
+        &[
+            "args",
+            "codegen",
+            "failure_out",
+            "read_only_deps",
+            "run",
+            "runtime_env",
+            "runtime_pass_env",
+            "scratch",
+            "timeout",
+        ],
+    ),
+    (
+        &["buildfile.format", "buildfile.format_check"],
+        &["files", "indent"],
+    ),
+    (
+        &["buildfile.lint_check"],
+        &[
+            "driverKwargsDigest",
+            "patterns",
+            "pluginFnsDigest",
+            "requireTypeAnnotations",
+            "walk",
+        ],
+    ),
+    (&["devenv.runner"], &["mode", "profile", "root"]),
+    (&["fs"], &["e", "f", "p"]),
+    (&["gh.asset_url"], &["api", "asset"]),
+    (
+        &["go.compile"],
+        &[
+            "buildmode",
+            "embed_variant",
+            "gcflags",
+            "go_module",
+            "go_variant",
+            "module_go_version",
+            "out_file",
+            "p_flag",
+            "race",
+            "s_files",
+        ],
+    ),
+    (&["go.download"], &["module", "version"]),
+    // `thirdparty_download_addr` is an address the run writes to its output.
+    (
+        &["go.golist"],
+        &[
+            "firstparty",
+            "go_module",
+            "go_variant",
+            "race",
+            "thirdparty_download_addr",
+            "with_test",
+        ],
+    ),
+    (
+        &["go.link"],
+        &[
+            "buildmode",
+            "flags",
+            "main_import_path",
+            "race",
+            "test_binary",
+        ],
+    ),
+    (
+        &["go.lint"],
+        &[
+            "cgo_enabled",
+            "module_dir",
+            "module_go_version",
+            "std_facts_imports",
+            "variant",
+        ],
+    ),
+    (
+        &["go.lint_facts"],
+        &["cgo_enabled", "lang_version", "std_facts_imports"],
+    ),
+    (
+        &["go.lint_fix", "go.lint_gate", "go.lint_inspect"],
+        &["report_builds"],
+    ),
+    (&["go.testmain"], &["mode"]),
+    (&["go.toolchain"], &["sha256", "version"]),
+    (
+        &["group"],
+        &["exclude", "include", "rename", "strip_prefix"],
+    ),
+    (
+        &["http_fetch"],
+        &["headers", "refresh", "sha256", "unpinned", "url"],
+    ),
+    (&["nix"], &["nixpkgs", "packages", "programs", "system"]),
+    (
+        &["oci.docker_build"],
+        &[
+            "build_args",
+            "builder",
+            "cache_from",
+            "cache_to",
+            "secrets",
+            "ssh",
+            "stage",
+        ],
+    ),
+    (&["oci.image"], &["cmd", "exposed_ports", "labels", "user"]),
+    (&["oci.layer"], &["compress", "mode", "strip"]),
+    (&["oci.load"], &["platform", "tag"]),
+    (&["oci.pull"], &["all_platforms"]),
+    (&["oci.runner"], &["run_args"]),
+    (&["oci.tag"], &["tags"]),
+    (
+        &["scratch"],
+        &["access", "max_size", "path", "remote", "version"],
+    ),
+    (&["template"], &["vars"]),
+    (&["textfile"], &["text"]),
 ];
 
 const USE: &str = "//p:use";
@@ -398,12 +619,14 @@ fn fill(value: &serde_json::Value, naming: &Naming) -> Value {
         serde_json::Value::Null => Value::Null(),
         serde_json::Value::Bool(b) => Value::Bool(*b),
         serde_json::Value::Number(n) => Value::Int(n.as_i64().expect("an integer")),
-        serde_json::Value::String(s) => Value::String(
-            match s.strip_prefix('$').and_then(|i| i.parse::<usize>().ok()) {
-                Some(i) => naming(i),
-                None => s.clone(),
-            },
-        ),
+        serde_json::Value::String(s) => {
+            let dep = |s: &str| Some(naming(s.strip_prefix('$')?.parse().ok()?));
+            let read = |s: &str| {
+                let addr = dep(s.strip_prefix("${runtime_read:")?.strip_suffix('}')?)?;
+                Some(format!("${{runtime_read:{addr}}}"))
+            };
+            Value::String(dep(s).or_else(|| read(s)).unwrap_or_else(|| s.clone()))
+        }
         serde_json::Value::Array(items) => {
             Value::List(items.iter().map(|v| fill(v, naming)).collect())
         }
@@ -540,8 +763,7 @@ impl Bench {
                 .into_iter()
                 .fold(PluginParts::default(), PluginParts::with_managed_driver)
         };
-        // `the_bench_registers_what_the_cdylibs_export` holds the four below
-        // to what ships.
+        // Each from the list its cdylib exports. A fifth one goes in CDYLIBS too.
         e.register_plugin("go", |_| {
             Ok(managed(hplugin_go::plugingo::managed_drivers(None)))
         })?;
@@ -550,12 +772,10 @@ impl Bench {
                 home.clone()
             ))))
         })?;
-        e.register_plugin("gh", |_| {
-            Ok(PluginParts::default().with_managed_driver(Box::new(hplugin_gh::asset_url::Driver)))
-        })?;
+        e.register_plugin("gh", |_| Ok(managed(hplugin_gh::managed_drivers())))?;
         e.register_plugin("devenv", |_| {
-            Ok(PluginParts::default()
-                .with_managed_driver(Box::new(hplugin_devenv::plugindevenv::Driver::new(&home))))
+            let options = Default::default();
+            hplugin_devenv::plugindevenv::managed_drivers(&options, &home).map(managed)
         })?;
         let producers = Producers::default();
         let under_test = Arc::clone(&producers.under_test);
@@ -572,7 +792,7 @@ impl Bench {
     }
 
     /// The def hash and the key of `row` with its deps named by `naming`.
-    async fn keys(&self, row: &Row, naming: Naming) -> anyhow::Result<(String, String)> {
+    async fn keys(&self, row: &Row, naming: Naming) -> anyhow::Result<(Vec<u8>, String)> {
         let Value::Map(config) = fill(&row.config, &naming) else {
             anyhow::bail!("a row's config is a map");
         };
@@ -588,7 +808,7 @@ impl Bench {
             .get_def(Arc::clone(&rs), &addr)
             .await?;
         let hashin = Arc::clone(&self.engine).meta(rs, &addr).await?.hashin;
-        Ok((format!("{:?}", def.target_def.hash), hashin))
+        Ok((def.target_def.hash.clone(), hashin))
     }
 
     /// What is wrong with `row`, one line each.
@@ -618,7 +838,7 @@ impl Bench {
                 i => dep(i),
             })
         };
-        for &(a, b) in row.swaps {
+        for &(a, b) in &row.swaps {
             if self.keys(row, swapped((a, b))).await?.1 == key {
                 wrong.push(format!("${a} and ${b} trading places keep the key"));
             }
@@ -660,10 +880,10 @@ async fn no_driver_keys_a_target_on_a_deps_address() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A cdylib cannot be linked here, so its source is read: a plugin that starts
-/// to export a driver, or exports one more, must reach [`Bench::new`].
+/// A cdylib cannot be linked here, so its source says whether it exports
+/// drivers: all of them from its plugin's `managed_drivers`, or none.
 #[test]
-fn the_bench_registers_what_the_cdylibs_export() -> anyhow::Result<()> {
+fn the_bench_registers_every_cdylib_with_drivers() -> anyhow::Result<()> {
     let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut exporting = Vec::new();
     for entry in std::fs::read_dir(crates)? {
@@ -674,26 +894,20 @@ fn the_bench_registers_what_the_cdylibs_export() -> anyhow::Result<()> {
             continue;
         }
         let code = std::fs::read_to_string(entry.path().join("src/lib.rs"))?;
-        let pushes = code.matches("drivers.push(").count();
-        if pushes == 0 {
-            assert!(
-                !code.contains("managed_driver"),
-                "{name} exports drivers in a way this test does not read"
-            );
-            continue;
-        }
-        let from = CDYLIBS.iter().find(|(krate, _)| *krate == name);
         assert!(
-            pushes == 1 && from.is_some_and(|(_, from)| code.contains(from)),
-            "{name} exports other drivers than `Bench::new` registers: add them there, a row for \
-             each, and update CDYLIBS"
+            !code.contains("named_managed_driver"),
+            "{name} exports a driver of its own: move it to its plugin's `managed_drivers`, which \
+             `Bench::new` registers"
         );
-        exporting.push(name);
+        if code.contains("::managed_drivers(") {
+            exporting.push(name);
+        }
     }
+    exporting.sort();
     assert_eq!(
-        exporting.len(),
-        CDYLIBS.len(),
-        "exporting drivers: {exporting:?}"
+        exporting, CDYLIBS,
+        "the cdylibs that export drivers: register a new one's `managed_drivers` in `Bench::new`, \
+         give each driver a row, and update CDYLIBS"
     );
     Ok(())
 }
@@ -727,5 +941,55 @@ async fn every_registered_driver_has_a_row() -> anyhow::Result<()> {
         .filter(|d| !registered.contains(**d))
         .collect();
     assert!(gone.is_empty(), "rows of no registered driver: {gone:?}");
+    Ok(())
+}
+
+/// A schema does not say which options take deps, so each option is either
+/// given one in a row or listed as taking none: a new option is in neither.
+#[tokio::test]
+async fn every_option_has_a_dep_in_a_row_or_takes_none() -> anyhow::Result<()> {
+    let mut in_rows = BTreeSet::new();
+    for row in rows() {
+        in_rows.extend(row.dep_options().map(|o| format!("{}: {o}", row.driver)));
+    }
+    let mut listed = BTreeSet::new();
+    for (drivers, options) in NOT_DEPS {
+        for driver in *drivers {
+            listed.extend(options.iter().map(|o| format!("{driver}: {o}")));
+        }
+    }
+
+    let mut never: BTreeSet<&str> = NEVER_DEPS.iter().copied().collect();
+
+    let engine = Bench::new()?.engine;
+    let mut wrong = Vec::new();
+    for driver in engine.driver_names() {
+        let schema = engine.driver_schema(&driver).expect("a registered driver");
+        for field in schema.fields {
+            let name = field.name.as_str();
+            let option = format!("{driver}: {name}");
+            never.remove(name);
+            let takes_none = listed.remove(&option) || NEVER_DEPS.contains(&name);
+            match (in_rows.contains(&option), takes_none) {
+                (false, false) => wrong.push(format!(
+                    "{option}: if it takes a dep, give it one in a row of the driver; if not, add \
+                     it to NOT_DEPS"
+                )),
+                (true, true) => wrong.push(format!(
+                    "{option}: a row gives it a dep, so drop it from NOT_DEPS or NEVER_DEPS"
+                )),
+                _ => {}
+            }
+        }
+    }
+    wrong.extend(listed.iter().map(|option| {
+        format!("{option}: the driver has no such option, so drop it from NOT_DEPS")
+    }));
+    wrong.extend(
+        never.iter().map(|name| {
+            format!("{name}: no driver has such an option, so drop it from NEVER_DEPS")
+        }),
+    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     Ok(())
 }
