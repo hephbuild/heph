@@ -779,11 +779,11 @@ impl Engine {
     /// different values.
     ///
     /// One producer's `hashin` does not: a relocating group's holds no package
-    /// of a nested transparent group's members, and its patterns match
-    /// relative to that. Two such groups are apart, each by its own address in
-    /// its def hash. But if one engine serves a request before and one after
-    /// an edit that moves such a member to another package, with the same
-    /// content, the second reads the first's value. The group's hashout would
+    /// of its deps, and its patterns match relative to that. Two such groups
+    /// are apart only by their own address, which their def hash holds and
+    /// must keep. But if one engine serves a request before and one after an
+    /// edit that moves such a dep to another package, with the same content,
+    /// the second reads the first's value. The group's hashout would
     /// tell them apart, and it is not at hand here: the memo is asked first so
     /// that a value already read needs no result of its producer.
     ///

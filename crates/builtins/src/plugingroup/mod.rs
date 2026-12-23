@@ -52,6 +52,11 @@ use xxhash_rust::xxh3::Xxh3;
 
 pub const DRIVER_NAME: &str = "group";
 
+/// What the def hash holds, bumped when that changes.
+///
+/// 2: the deps' addresses are no longer in it.
+const DEF_FORMAT: &[u8] = b"group-def-v2\0";
+
 /// Config for a `group` target. `#[derive(Spec)]` provides the parser and the
 /// LSP schema.
 #[derive(Spec)]
@@ -176,24 +181,20 @@ impl GroupDeps {
             .flat_map(|(name, deps)| deps.iter().map(move |d| (name.as_str(), d.as_str())))
     }
 
-    /// Folds the names into the def hash, only for a named group, so an
-    /// unnamed group's digest stays what it was before names existed. Every
-    /// length is written, so `{"a":[x,y],"b":[z]}` and `{"a":[x],"b":[y,z]}`
-    /// differ.
-    fn hash_names(&self, h: &mut Xxh3) {
-        if !self.named() {
-            return;
-        }
+    /// Folds the names into the def hash, each with how many deps it holds,
+    /// so `{"a":[x,y],"b":[z]}` and `{"a":[x],"b":[y,z]}` differ. A list is
+    /// the one name `""`.
+    ///
+    /// Not which deps: a relocating group's key binds each one's content
+    /// through its input, and an aggregate group has no key, its members being
+    /// its consumers' inputs.
+    fn hash_shape(&self, h: &mut Xxh3) {
         let len = |n: usize| (n as u64).to_le_bytes();
-        h.update(b"\0group-names-v1\0");
+        h.update(&len(self.by_name.len()));
         for (name, deps) in &self.by_name {
             h.update(&len(name.len()));
             h.update(name.as_bytes());
             h.update(&len(deps.len()));
-            for d in deps {
-                h.update(&len(d.len()));
-                h.update(d.as_bytes());
-            }
         }
     }
 }
@@ -331,24 +332,23 @@ impl hplugin::driver::Driver for Driver {
                     // fill the consumer's. A relocating one's reaches its own
                     // `hashin`, which can leave out what else decides its
                     // paths: the package each dep's patterns match relative
-                    // to. The def hash (below) holds the addresses written
-                    // here, but not those of a nested aggregate group's
-                    // members. No revision is stored under that `hashin` (the
-                    // group is never cached), and its consumers key on its
-                    // views' hashouts, which hold the paths. Only the memo of
-                    // `${read://…}` values is under it: `Engine::read_key`
-                    // says what that leaves.
+                    // to. The def hash (below) holds how many deps there are,
+                    // not their addresses. No revision is stored under that
+                    // `hashin` (the group is never cached), and its consumers
+                    // key on its views' hashouts, which hold the paths. Only
+                    // the memo of `${read://…}` values is under it:
+                    // `Engine::read_key` says what that leaves, and why the
+                    // group's own address must stay in the def hash.
                     slot: Some(InputSlot::new("deps", name)),
                 })
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
 
         let mut h = Xxh3::new();
+        h.update(DEF_FORMAT);
         h.update(req.target_spec.addr.format().as_bytes());
-        for (_, d) in deps.iter() {
-            h.update(d.as_bytes());
-        }
-        deps.hash_names(&mut h);
+        h.update(b"\0");
+        deps.hash_shape(&mut h);
         // A transform changes no dep's hashout, so the group's own key moves
         // with it only through here. (Its consumers' keys move through the
         // views' hashouts, when it gives another path.)
@@ -767,19 +767,53 @@ mod tests {
         assert!(!def.cache.enabled);
     }
 
-    /// ...and its def hash must be byte-identical to the pre-transform digest,
-    /// so shipping this feature invalidates no existing cached revision.
+    /// Renaming a dep, or moving it to another package, keeps the def hash of
+    /// an aggregate and of a relocating group alike. The paths a relocating
+    /// group's run gives, which depend on each dep's package, reach its
+    /// consumers' keys through its views' hashouts.
     #[tokio::test]
-    async fn aggregate_group_hash_is_unchanged_by_the_feature() {
-        let def = parse_group(&[]).await;
-        let mut h = Xxh3::new();
-        h.update(b"//pkg:g");
-        h.update(b"//pkg:a");
-        let expected = format!("{:016x}", h.digest()).into_bytes();
-        assert_eq!(
-            def.hash, expected,
-            "an aggregate group's def hash must not move when transforms exist"
-        );
+    async fn the_deps_stay_out_of_the_def_hash() {
+        for extra in [&[][..], &[("prefix", Value::String("lib".into()))]] {
+            let def = |deps: Vec<&'static str>| async move {
+                let mut config = extra.to_vec();
+                config.push(("deps", deps_value(&deps)));
+                try_parse(&config).await.expect("parse")
+            };
+            let plain = def(vec!["//pkg:a", "//pkg:b"]).await;
+            for deps in [
+                vec!["//pkg:renamed", "//pkg:b"],
+                vec!["//other:a", "//pkg:b"],
+                vec!["//pkg:a|x", "//pkg:b[y]"],
+                vec!["//pkg:b", "//pkg:a"],
+            ] {
+                assert_eq!(def(deps.clone()).await.hash, plain.hash, "{deps:?}");
+            }
+            assert_ne!(def(vec!["//pkg:a"]).await.hash, plain.hash, "the count");
+            for input in &plain.inputs {
+                assert_eq!(input.slot, Some(InputSlot::new("deps", "")));
+            }
+        }
+    }
+
+    /// The group's own address is in its def hash: `Engine::read_key` memoizes
+    /// a `${read://…}` value under its producer's `hashin` alone, and two
+    /// relocating groups of one content must not share it.
+    #[tokio::test]
+    async fn the_groups_own_address_is_in_the_def_hash() {
+        let hash = |addr: &'static str| async move {
+            let config = HashMap::from([
+                ("prefix".to_string(), Value::String("lib".into())),
+                ("deps".to_string(), deps_value(&["//pkg:a"])),
+            ]);
+            Driver
+                .parse(make_parse_req(addr, config), &ctoken())
+                .await
+                .expect("parse")
+                .target_def
+                .hash
+        };
+        assert_ne!(hash("//pkg:g").await, hash("//pkg:h").await);
+        assert_ne!(hash("//pkg:g").await, hash("//other:g").await);
     }
 
     /// `{name: [addr]}` as a config value.
@@ -815,9 +849,8 @@ mod tests {
             .collect()
     }
 
-    /// The def hash of an unnamed group as origin/master computed it (the
-    /// address, then each dep's bytes in list order), pinned as a literal.
-    const UNNAMED_AB_HASH: &str = "7ea4b57bb85cec31";
+    /// The def hash of `//pkg:g` with a list of two deps, pinned as a literal.
+    const UNNAMED_AB_HASH: &str = "2910c4921f63bcf4";
 
     /// D13: a dict naming deps alongside the empty name (the list form) is
     /// refused, naming the names; a named group's inputs carry their names
@@ -943,7 +976,7 @@ mod tests {
     }
 
     /// The names reach the def hash in sorted order whatever the map order,
-    /// with every length written, and an unnamed group's hash is what it was.
+    /// each with its number of deps.
     #[tokio::test]
     async fn group_def_hash_names_sorted_and_stable() {
         let entries: &[(&str, &[&str])] = &[
@@ -1093,7 +1126,7 @@ mod tests {
             ),
         ])
         .await;
-        assert_eq!(String::from_utf8(def.hash).unwrap(), "d02b4a33dfa1a4f0");
+        assert_eq!(String::from_utf8(def.hash).unwrap(), "9149852b0d10f17b");
     }
 
     /// `rename` is a dict, so its iteration order is not stable; the def hash
