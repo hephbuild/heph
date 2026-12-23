@@ -103,8 +103,11 @@ never the other way round.
   and `bash` hold neither: `$SRC` and `$LIST_*` are sorted by path, so
   renaming a dep, or reordering a list or a group's members, keeps them
   cached. A target that needs an order uses named deps
-  (`$SRC_FIRST $SRC_SECOND`). Another driver may still hash the addresses it was given, and then
-  reruns on a rename.
+  (`$SRC_FIRST $SRC_SECOND`). `archive.create`, `archive.extract`,
+  `template`, `gh.asset_url` and `group` hold no dep address either; a
+  relocating group's order and its deps' packages are in its key, because its
+  run sees them. Another driver may still hash the addresses it was given, and
+  then reruns on a rename.
 
 ## Where the key holds less than the target reads
 

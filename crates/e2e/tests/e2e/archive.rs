@@ -7,7 +7,6 @@
 //! targets' outputs, `archive.extract` unpacks the result, and the real engine
 //! stages, hashes and caches both. See `docs/ARCHIVE.md`.
 
-use heph::engine::PluginParts;
 use heph::{pluginarchive, pluginbuildfile, pluginexec};
 use std::io::Read as _;
 use std::sync::Arc;
@@ -16,9 +15,7 @@ use std::sync::Arc;
 /// does.
 pub(crate) fn archive_plugin(builder: htestkit::WorkspaceBuilder) -> htestkit::WorkspaceBuilder {
     builder.with_plugin(pluginarchive::PLUGIN_NAME, |_| {
-        Ok(PluginParts::default()
-            .with_managed_driver(Box::new(pluginarchive::extract::Driver))
-            .with_managed_driver(Box::new(pluginarchive::create::Driver)))
+        Ok(crate::common::archive_parts())
     })
 }
 

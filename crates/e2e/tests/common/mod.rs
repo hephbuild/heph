@@ -12,6 +12,7 @@ pub mod failure_load;
 
 use anyhow::{Context as _, Result};
 use heph::engine::{Config, Engine, PluginParts};
+use heph::pluginarchive;
 use heph::pluginbuildfile;
 use heph::pluginexec;
 use heph::pluginhttp;
@@ -22,6 +23,13 @@ use htestkit::WorkspaceBuilder;
 use std::sync::Arc;
 
 pub use htestkit::{artifact_bytes, artifact_paths, artifact_string, root};
+
+/// The builtin `archive` plugin, as `register_builtin_plugins` registers it.
+pub fn archive_parts() -> PluginParts {
+    PluginParts::default()
+        .with_managed_driver(Box::new(pluginarchive::extract::Driver))
+        .with_managed_driver(Box::new(pluginarchive::create::Driver))
+}
 
 /// The plugins whose presenters and BUILD functions a [`Workspace`] configures
 /// beside auth's (D7, D3): a workspace presenting through aws, gcp, gh,
@@ -475,7 +483,8 @@ impl Workspace {
             .with_managed_driver(Box::new(pluginexec::Driver::new_exec().with_host_path()))
             .with_managed_driver(Box::new(pluginexec::Driver::new_bash().with_host_path()))
             .with_managed_driver(Box::new(pluginhttp::Driver))
-            .with_driver(Box::new(heph::plugintemplate::Driver));
+            .with_driver(Box::new(heph::plugintemplate::Driver))
+            .with_plugin(pluginarchive::PLUGIN_NAME, |_| Ok(archive_parts()));
         let builder = PRESENTER_PLUGINS.into_iter().fold(builder, |b, plugin| {
             let name = plugin.0;
             b.with_plugin(name, move |init| {
@@ -626,6 +635,9 @@ impl Workspace {
         engine
             .register_driver(|_| Box::new(heph::plugintemplate::Driver))
             .context("reopen: register template driver")?;
+        engine
+            .register_plugin(pluginarchive::PLUGIN_NAME, |_| Ok(archive_parts()))
+            .context("reopen: register the archive plugin")?;
         for plugin in PRESENTER_PLUGINS {
             let name = plugin.0;
             engine
