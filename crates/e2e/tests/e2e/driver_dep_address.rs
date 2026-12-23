@@ -103,9 +103,10 @@ fn exec_row(driver: &'static str) -> Row {
                 "hash_deps": ["$3"],
                 "tools": {"t": ["$4"], "u": ["$5"]},
                 "runtime_deps": ["$6"],
+                "runner": "$7",
             }),
         )
-        .swaps(&[(0, 2), (2, 3), (4, 5), (0, 4)])
+        .swaps(&[(0, 2), (2, 3), (4, 5), (0, 4), (4, 7)])
         .same_place(&[(0, 1)])
     }
 }
@@ -177,12 +178,17 @@ fn rows() -> Vec<Row> {
                     "go_version": "1.26.4",
                     "firstparty": true,
                     "deps": {"srcfiles": ["$0", "$1"], "modfiles": ["$2"]},
+                    "runner": "$3",
                     "out": {"": ["golist.json"]},
                 }),
             )
-            .swaps(&[(0, 1), (0, 2)])
+            .swaps(&[(0, 1), (0, 2), (2, 3)])
         },
-        row("go.toolchain_probe", json!({"tool": "$0"})),
+        row(
+            "go.host_toolchain",
+            json!({"goos": "linux", "goarch": "amd64", "runner": "$0"}),
+        ),
+        row("go.toolchain_probe", json!({"tool": "$0", "runner": "$1"})).swaps(&[(0, 1)]),
         row(
             "go.compile",
             json!({
@@ -198,10 +204,11 @@ fn rows() -> Vec<Row> {
                     "golist": ["$3"],
                     "lib": ["$4"],
                 },
+                "runner": "$5",
                 "out": {"a": ["a.a"]},
             }),
         )
-        .swaps(&[(0, 1), (0, 2), (2, 3), (3, 4)]),
+        .swaps(&[(0, 1), (0, 2), (2, 3), (3, 4), (4, 5)]),
         row(
             "go.link",
             json!({
@@ -216,10 +223,11 @@ fn rows() -> Vec<Row> {
                     "lib_example_com_b": ["$2"],
                     "link_deps": ["$3"],
                 },
+                "runner": "$4",
                 "out": {"bin": ["a"]},
             }),
         )
-        .swaps(&[(0, 1), (1, 2), (2, 3)]),
+        .swaps(&[(0, 1), (1, 2), (2, 3), (3, 4)]),
         row(
             "go.download",
             json!({
@@ -227,9 +235,10 @@ fn rows() -> Vec<Row> {
                 "version": "v1.0.0",
                 "go_version": "1.26.4",
                 "deps": {"modfiles": ["$0"], "sumfiles": ["$1"]},
+                "runner": "$2",
             }),
         )
-        .swaps(&[(0, 1)]),
+        .swaps(&[(0, 1), (1, 2)]),
         row(
             "go.testmain",
             json!({
@@ -253,10 +262,11 @@ fn rows() -> Vec<Row> {
                     "lib": ["$3"],
                     "std_facts": ["$4"],
                 },
+                "runner": "$5",
                 "out": {"": ["report.json"]},
             }),
         )
-        .swaps(&[(0, 1), (0, 2), (2, 3), (3, 4)]),
+        .swaps(&[(0, 1), (0, 2), (2, 3), (3, 4), (4, 5)]),
         row(
             "go.lint_facts",
             json!({
@@ -271,10 +281,11 @@ fn rows() -> Vec<Row> {
                     "lib_io": ["$3"],
                     "facts_example_com_b": ["$4"],
                 },
+                "runner": "$5",
                 "out": {"facts": ["lint.facts"]},
             }),
         )
-        .swaps(&[(0, 1), (0, 2), (2, 3), (3, 4)]),
+        .swaps(&[(0, 1), (0, 2), (2, 3), (3, 4), (4, 5)]),
         row(
             "go.lint_std_facts",
             json!({
@@ -282,8 +293,10 @@ fn rows() -> Vec<Row> {
                 "goarch": "amd64",
                 "go_version": "1.26.4",
                 "deps": {"govet_tool": ["$0"]},
+                "runner": "$1",
             }),
-        ),
+        )
+        .swaps(&[(0, 1)]),
         // `report_builds` names the build of each report, by position.
         row(
             "go.lint_gate",
@@ -309,9 +322,10 @@ fn rows() -> Vec<Row> {
                 "report_builds": ["v=a", "v=b"],
                 "module_path": "example.com/a",
                 "run_go": "go1.22",
+                "runner": "$4",
             }),
         )
-        .swaps(&[(0, 1), (1, 2), (2, 3)]),
+        .swaps(&[(0, 1), (1, 2), (2, 3), (3, 4)]),
         format_row("go.format"),
         format_row("go.format_check"),
     ]
@@ -320,9 +334,12 @@ fn rows() -> Vec<Row> {
 fn format_row(driver: &'static str) -> Row {
     row(
         driver,
-        json!({"deps": {"": ["$0", "$1"], "govet_tool": ["$2"], "config": ["$3"]}}),
+        json!({
+            "deps": {"": ["$0", "$1"], "govet_tool": ["$2"], "config": ["$3"]},
+            "runner": "$4",
+        }),
     )
-    .swaps(&[(0, 1), (0, 2), (2, 3)])
+    .swaps(&[(0, 1), (0, 2), (2, 3), (3, 4)])
 }
 
 /// The drivers that take no dep, and why.
@@ -338,7 +355,6 @@ const NO_DEPS: &[(&str, &str)] = &[
     ("buildfile.format_check", "as `buildfile.format`"),
     ("buildfile.lint_check", "as `buildfile.format`"),
     ("fs", "reads the workspace"),
-    ("go.host_toolchain", "takes a runner and nothing else"),
     ("go.toolchain", "downloads an SDK by version"),
     ("hostbin", "names a host binary"),
     ("http_fetch", "only through `${read://…}`"),
