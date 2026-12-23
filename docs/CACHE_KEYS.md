@@ -99,7 +99,8 @@ never the other way round.
 - **A driver's def hash can still hold its deps' addresses or order.** `exec`
   and `bash` hold neither: `$SRC` and `$LIST_*` are sorted by path, so
   renaming a dep, or reordering a list or a group's members, keeps them
-  cached. Another driver may still hash the addresses it was given, and then
+  cached. A target that needs an order uses named deps
+  (`$SRC_FIRST $SRC_SECOND`). Another driver may still hash the addresses it was given, and then
   reruns on a rename.
 
 ## Where the key holds less than the target reads
