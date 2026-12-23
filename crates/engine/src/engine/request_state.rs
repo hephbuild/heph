@@ -943,6 +943,9 @@ pub struct RequestStateData {
     /// dependents are keyed on its `hashin`. While unset, no `mem_meta` value
     /// has such a target in its closure (see `Engine::hashin_closure`).
     pub(crate) hashin_dep_keyed: std::sync::atomic::AtomicBool,
+    /// The targets of some `ResultMeta::realize` this request has run, or
+    /// found in the local cache (see the `realize` module).
+    pub(crate) realized: Mutex<FxHashSet<Addr>>,
     /// A credential's walk (phase B), once per request per `(address, chain
     /// keys)`: what source, which runners, nested credentials and producer.
     pub(crate) mem_credential_walk:
@@ -3248,6 +3251,7 @@ impl Engine {
             mem_result: Memoizer::with_tag_task("result", self.runtime.clone()),
             mem_meta: Memoizer::with_tag_task("meta", self.runtime.clone()),
             hashin_dep_keyed: Default::default(),
+            realized: Default::default(),
             mem_credential_walk: Memoizer::with_tag_task("credential_walk", self.runtime.clone()),
             mem_spec: Memoizer::with_tag_task("spec", self.runtime.clone()),
             mem_def: Memoizer::with_tag_task("def", self.runtime.clone()),

@@ -3654,6 +3654,13 @@ impl Engine {
                     .meta(crs.clone(), target)
                     .await
                     .with_context(|| format!("credential {addr} via {}", source.label()))?;
+                // P is about to run (H3). For the same reason, before the
+                // flight.
+                if crs.unrealized(&meta.realize) {
+                    self.realize(crs, &meta.realize)
+                        .await
+                        .with_context(|| format!("credential {addr} via {}", source.label()))?;
+                }
                 self.join_producer_flight(crs, cell, addr, res, meta.hashin)
                     .await
             }

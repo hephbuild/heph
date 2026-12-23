@@ -74,6 +74,11 @@ impl Knobs {
         *self.paths.lock().expect("paths") = paths;
     }
 
+    /// Whether each run fails before it starts.
+    pub(crate) fn set_fail(&self, fail: bool) {
+        self.fail.store(fail, Ordering::SeqCst);
+    }
+
     fn set_remote(&self, remote: Option<bool>) {
         *self.remote.lock().expect("remote") = remote;
     }

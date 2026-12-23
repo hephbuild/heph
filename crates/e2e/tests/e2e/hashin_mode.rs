@@ -109,3 +109,340 @@ async fn a_cold_hit_does_not_run_a_hashin_target() -> anyhow::Result<()> {
     assert_eq!(hashin, key(&warm_engine, "//pkg:top").await?.0);
     Ok(())
 }
+
+/// Targets built with `hp` whose runs work only where its host path is, as a
+/// binary linked against a store path does: each checks for `@STORE@/path`.
+/// `hp` blocks, once started, while `@STORE@/slow` exists.
+const REALIZE: &str = r#"
+target(name = "hp", driver = "hostpaths", out = "o.txt", cache = {"remote": "hashin"},
+       run = "touch @STORE@/started; while [ -e @STORE@/slow ]; do sleep 0.05; done; echo $RANDOM$RANDOM > $OUT")
+target(name = "mid", driver = "bash", deps = {"in": ["//pkg:hp"]}, out = "m.txt",
+       run = "test -e @STORE@/path || exit 7; echo mid > $OUT")
+target(name = "mid2", driver = "bash", deps = {"in": ["//pkg:hp"]}, out = "m2.txt",
+       run = "test -e @STORE@/path || exit 7; echo mid2 > $OUT")
+target(name = "both", driver = "bash", deps = {"in": ["//pkg:mid", "//pkg:mid2"]}, out = "b.txt",
+       run = "cat $SRC_IN > $OUT")
+target(name = "test", driver = "bash", deps = {"in": ["//pkg:mid"]}, out = "t.txt",
+       run = "test -e @STORE@/path || exit 7; cat $SRC_IN > $OUT")
+target(name = "g", driver = "group", deps = ["//pkg:hp"])
+target(name = "forced", driver = "group", deps = ["//pkg:test"])
+target(name = "through_group", driver = "bash", deps = {"in": ["//pkg:g"]}, out = "o.txt",
+       run = "echo a > $OUT")
+target(name = "through_hash", driver = "bash", hash_deps = ["//pkg:hp"], out = "o.txt",
+       run = "test -e @STORE@/path || exit 7; echo b > $OUT")
+target(name = "through_read", driver = "bash", out = "o.txt",
+       run = "test -n '${read://pkg:hp}' && echo c > $OUT")
+target(name = "copied", driver = "bash", deps = {"in": ["//pkg:hp"]}, out = "gen.txt",
+       codegen = "copy", run = "echo generated > $OUT")
+target(name = "upper", driver = "bash", deps = {"in": ["//pkg:hp"], "src": [file("src.txt")]},
+       out = "src.txt", codegen = "in_place",
+       run = "up=$(tr a-z A-Z < src.txt); printf '%s' \"$up\" > $OUT")
+"#;
+
+/// Machines that share a remote cache and, so that their keys agree, the path
+/// of the "store" `hp` writes to. One machine is in use at a time.
+struct Fleet {
+    store: tempfile::TempDir,
+    remote: hcore::fsutil::TempDir,
+}
+
+struct Machine {
+    root: hcore::fsutil::TempDir,
+    knobs: Arc<Knobs>,
+    engine: Arc<Engine>,
+}
+
+impl Fleet {
+    fn new() -> anyhow::Result<Self> {
+        Ok(Self {
+            store: tempfile::tempdir()?,
+            remote: hcore::fsutil::tempdir()?,
+        })
+    }
+
+    /// A machine with nothing local, its store included, and `src` in
+    /// `pkg/src.txt`.
+    fn machine(&self, src: &str) -> anyhow::Result<Machine> {
+        for f in ["path", "started"] {
+            if self.store.path().join(f).exists() {
+                std::fs::remove_file(self.store.path().join(f))?;
+            }
+        }
+        let root = hcore::fsutil::tempdir()?;
+        let build = REALIZE.replace("@STORE@", &self.store.path().display().to_string());
+        write_pkg(root.path(), &build);
+        std::fs::write(root.path().join("pkg/src.txt"), src)?;
+        let knobs = Knobs::new(vec![self.store.path().join("path")]);
+        let engine = engine(root.path(), &knobs, Some(self.remote.path()))?;
+        Ok(Machine {
+            root,
+            knobs,
+            engine,
+        })
+    }
+
+    /// A cold machine whose remote holds what a warm one built of `addrs`.
+    async fn cold(&self, src: &str, addrs: &[&str]) -> anyhow::Result<Machine> {
+        let warm = self.machine(src)?;
+        for addr in addrs {
+            resolve(&warm.engine, addr).await?;
+        }
+        self.machine(src)
+    }
+}
+
+impl Machine {
+    fn runs(&self) -> usize {
+        self.knobs.runs("hp")
+    }
+
+    /// Resolve `addr` for its files; what failed, if it did, by address.
+    async fn files(
+        &self,
+        addr: &str,
+        opts: ResultOptions,
+    ) -> anyhow::Result<Result<(), Vec<String>>> {
+        files(&self.engine, addr, opts).await
+    }
+
+    fn tree(&self, file: &str) -> anyhow::Result<String> {
+        Ok(std::fs::read_to_string(
+            self.root.path().join("pkg").join(file),
+        )?)
+    }
+}
+
+async fn files(
+    engine: &Arc<Engine>,
+    addr: &str,
+    opts: ResultOptions,
+) -> anyhow::Result<Result<(), Vec<String>>> {
+    request(engine, addr, OutputMatcher::All, opts).await
+}
+
+async fn request(
+    engine: &Arc<Engine>,
+    addr: &str,
+    outputs: OutputMatcher,
+    opts: ResultOptions,
+) -> anyhow::Result<Result<(), Vec<String>>> {
+    let rs = engine.new_state();
+    let addr = parse_addr(addr)?;
+    let run = Arc::clone(engine).result_addr(rs.clone(), &addr, outputs, &opts);
+    let res = tokio::time::timeout(std::time::Duration::from_secs(60), run).await?;
+    let res = res.map(drop).map_err(|_marker| {
+        let failures = rs.take_failures();
+        failures.iter().map(|f| f.addr.format()).collect()
+    });
+    drain(rs).await;
+    Ok(res)
+}
+
+/// H2: a cold hit runs nothing however the target is reached.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cold_hit_runs_nothing_through_any_hashed_edge() -> anyhow::Result<()> {
+    let fleet = Fleet::new()?;
+    let addrs = [
+        "//pkg:through_group",
+        "//pkg:through_hash",
+        "//pkg:through_read",
+    ];
+    let cold = fleet.cold("x", &addrs).await?;
+    for addr in addrs {
+        resolve(&cold.engine, addr).await?;
+        assert_eq!(cold.runs(), 0, "{addr}");
+    }
+    // The hits are real: asked for their files, they realize it.
+    for addr in addrs {
+        assert_eq!(cold.files(addr, ResultOptions::default()).await?, Ok(()));
+        assert_eq!(cold.runs(), 1, "{addr}");
+    }
+    Ok(())
+}
+
+/// H3: a miss runs it first, once for two consumers; a hash-only dep too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_miss_realizes_first_and_once() -> anyhow::Result<()> {
+    for addr in ["//pkg:both", "//pkg:through_hash"] {
+        let m = Fleet::new()?;
+        let m = m.machine("x")?;
+        assert_eq!(m.files(addr, ResultOptions::default()).await?, Ok(()));
+        assert_eq!(m.runs(), 1, "{addr}");
+    }
+    Ok(())
+}
+
+/// H3, I5: a cached binary built with it, used by a missing test: it runs
+/// before the test does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cached_binary_used_by_a_missing_test_is_realized() -> anyhow::Result<()> {
+    let fleet = Fleet::new()?;
+    let cold = fleet.cold("x", &["//pkg:mid"]).await?;
+    assert_eq!(
+        cold.files("//pkg:test", ResultOptions::default()).await?,
+        Ok(())
+    );
+    assert_eq!(cold.runs(), 1);
+    Ok(())
+}
+
+/// I5: a hit asked for no files costs nothing; asked for them, it realizes.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_files_realize() -> anyhow::Result<()> {
+    let fleet = Fleet::new()?;
+    let cold = fleet.cold("x", &["//pkg:mid"]).await?;
+    resolve(&cold.engine, "//pkg:mid").await?;
+    assert_eq!(cold.runs(), 0);
+    assert_eq!(
+        cold.files("//pkg:mid", ResultOptions::default()).await?,
+        Ok(())
+    );
+    assert_eq!(cold.runs(), 1);
+    Ok(())
+}
+
+/// I3: a forced consumer, named or through a transparent group, realizes
+/// before it takes its lock, with a second engine doing the same on one home.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forced_run_realizes_and_does_not_deadlock() -> anyhow::Result<()> {
+    for addr in ["//pkg:test", "//pkg:forced"] {
+        let fleet = Fleet::new()?;
+        let cold = fleet.cold("x", &["//pkg:test"]).await?;
+        let other = engine(cold.root.path(), &cold.knobs, Some(fleet.remote.path()))?;
+        let force = || ResultOptions {
+            force: true,
+            ..Default::default()
+        };
+        let (a, b) = tokio::join!(
+            request(&cold.engine, addr, OutputMatcher::None, force()),
+            request(&other, addr, OutputMatcher::None, force()),
+        );
+        assert_eq!((a?, b?), (Ok(()), Ok(())), "{addr}");
+        assert_eq!(cold.runs(), 1, "{addr}: the second engine finds it cached");
+    }
+    Ok(())
+}
+
+/// E5: a `copy` write-back does not run it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_write_back_does_not_realize() -> anyhow::Result<()> {
+    let fleet = Fleet::new()?;
+    let cold = fleet.cold("x", &["//pkg:copied"]).await?;
+    resolve(&cold.engine, "//pkg:copied").await?;
+    assert_eq!(cold.tree("gen.txt")?, "generated\n");
+    assert_eq!(cold.runs(), 0);
+    Ok(())
+}
+
+/// E5: an `in_place` write-back runs it only when it would change a file, and
+/// a frozen run before it reports a difference, `copy` ones included.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_in_place_write_back_realizes_before_a_change() -> anyhow::Result<()> {
+    let fleet = Fleet::new()?;
+    let settled = fleet.cold("ABC", &["//pkg:upper"]).await?;
+    resolve(&settled.engine, "//pkg:upper").await?;
+    assert_eq!(settled.runs(), 0, "nothing to change");
+
+    let changing = fleet.cold("abc", &["//pkg:upper"]).await?;
+    resolve(&changing.engine, "//pkg:upper").await?;
+    assert_eq!(changing.tree("src.txt")?, "ABC");
+    assert_eq!(changing.runs(), 1);
+
+    let frozen = || ResultOptions {
+        frozen: true,
+        ..Default::default()
+    };
+    for (src, addr) in [("abc", "//pkg:upper"), ("x", "//pkg:copied")] {
+        let cold = fleet.cold(src, &[addr]).await?;
+        let res = request(&cold.engine, addr, OutputMatcher::None, frozen()).await?;
+        assert_eq!(res, Err(vec![addr.to_owned()]), "a frozen difference");
+        assert_eq!(cold.runs(), 1, "{addr}");
+    }
+    let cold = fleet.cold("ABC", &["//pkg:upper"]).await?;
+    let res = request(&cold.engine, "//pkg:upper", OutputMatcher::None, frozen()).await?;
+    assert_eq!((res, cold.runs()), (Ok(()), 0));
+    Ok(())
+}
+
+/// A broken one fails only what has to run, and is the one blamed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_broken_one_fails_only_a_miss() -> anyhow::Result<()> {
+    let fleet = Fleet::new()?;
+    let cold = fleet.cold("x", &["//pkg:mid"]).await?;
+    cold.knobs.set_fail(true);
+    resolve(&cold.engine, "//pkg:mid").await?;
+    assert_eq!(cold.runs(), 0);
+    assert_eq!(
+        cold.files("//pkg:test", ResultOptions::default()).await?,
+        Err(vec!["//pkg:hp".to_owned()])
+    );
+    Ok(())
+}
+
+/// Cancelled while realizing, the request stops with nothing recorded as a
+/// failure, and the consumer's lock is free: the next request builds it.
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelled_while_realizing_leaves_no_lock() -> anyhow::Result<()> {
+    let fleet = Fleet::new()?;
+    let m = fleet.machine("x")?;
+    let (slow, started) = (
+        fleet.store.path().join("slow"),
+        fleet.store.path().join("started"),
+    );
+    std::fs::write(&slow, b"")?;
+    let rs = m.engine.new_state();
+    // Its run stages nothing of `hp`'s, so only realizing starts `hp`.
+    let (addr, opts) = (parse_addr("//pkg:through_hash")?, ResultOptions::default());
+    let run = Arc::clone(&m.engine).result_addr(rs.clone(), &addr, OutputMatcher::All, &opts);
+    let cancel = async {
+        while !started.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        rs.ctoken().cancel();
+    };
+    let both = async { tokio::join!(run, cancel).0 };
+    let res = tokio::time::timeout(std::time::Duration::from_secs(60), both).await?;
+    assert!(res.is_err(), "the cancelled run finished");
+    assert!(
+        rs.take_failures().is_empty(),
+        "a cancellation is no failure"
+    );
+    drain(rs).await;
+    std::fs::remove_file(&slow)?;
+    assert_eq!(
+        m.files("//pkg:through_hash", ResultOptions::default())
+            .await?,
+        Ok(())
+    );
+    Ok(())
+}
+
+/// One settled outcome per target: the pass that realizes is not counted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_realizing_miss_is_counted_once() -> anyhow::Result<()> {
+    use heph::engine::event::BuildEventKind as K;
+    let fleet = Fleet::new()?;
+    let m = fleet.machine("x")?;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let rs = m.engine.new_state_with_events(true, Some(tx));
+    let (addr, opts) = (parse_addr("//pkg:mid")?, ResultOptions::default());
+    Arc::clone(&m.engine)
+        .result_addr(rs.clone(), &addr, OutputMatcher::None, &opts)
+        .await?;
+    drain(rs).await;
+    let mut seen = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        let (kind, of) = match event.kind {
+            K::LocalCacheMiss { addr } => ("local miss", addr),
+            K::RemoteCacheReadStart { addr } => ("asked", addr),
+            K::RemoteCacheMiss { addr } => ("remote miss", addr),
+            K::CacheOutcome { addr, .. } => ("outcome", addr),
+            _ => continue,
+        };
+        if of == "//pkg:mid" {
+            seen.push(kind);
+        }
+    }
+    assert_eq!(seen, ["asked", "local miss", "remote miss", "outcome"]);
+    Ok(())
+}

@@ -1072,7 +1072,23 @@ impl Engine {
         let fail_fast = rc.fail_fast();
         let futs = inputs.iter().map(|input| {
             enclose!((self => engine, rc) async move {
-                let res = engine.clone().result_for(rc.clone(), &input.r#ref, &ResultOptions::default()).await?;
+                let mut res = engine.clone().result_for(rc.clone(), &input.r#ref, &ResultOptions::default()).await?;
+                // A dep that hands out files realizes its own set first
+                // (`Engine::execute_and_cache`). One staged for its support
+                // files alone looks there like a caller that wants only
+                // hashes, so it is done here. Set by now if any dep has such
+                // a target below it: the result above keyed this one.
+                if input.output_names.is_empty()
+                    && rc.data.hashin_dep_keyed.load(std::sync::atomic::Ordering::Acquire)
+                {
+                    let set = engine.clone().meta(rc.clone(), &input.target.addr).await?.realize;
+                    if rc.unrealized(&set) {
+                        // No read of the dep held while others build.
+                        drop(res);
+                        engine.realize(&rc, &set).await?;
+                        res = engine.clone().result_for(rc.clone(), &input.r#ref, &ResultOptions::default()).await?;
+                    }
+                }
                 if input.hashed {
                     // The record's entries, from the result the key read:
                     // memoized by now.
