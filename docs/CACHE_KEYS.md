@@ -52,6 +52,87 @@ consumer even when the bytes it produces overall are the same.
   record whatever the selection, whether or not this target stages them.
   `--inputs` reports them with `reason: support_always_keyed`.
 
+## What dependents are keyed on: `cache.remote`
+
+The `hashout`s above are hashes of the dep's real output, so a target has no
+key until its deps have run or been found in a cache. That is a problem for a
+dep whose files only work on the machine that made them, such as a
+[`nix`](plugins/nix.md) target: they cannot go to the remote cache, so every
+machine has to run the dep, even one that would then find all of its
+dependents in the remote cache.
+
+`cache = {"remote": …}` on a target decides both things: whether its files go
+to the remote cache, and what its dependents are keyed on.
+
+| `remote` | Sent to the remote cache | Dependents are keyed on | On a machine with an empty cache whose dependents are in the remote cache |
+|---|---|---|---|
+| `True` (the default) | the files | the real output's hashes | the target is a remote hit |
+| `False` | nothing | the real output's hashes | the target runs, to find out the dependents' keys |
+| `"hashin"` | nothing | the target's own `hashin` | the target does not run |
+
+The value is not in the target's own key. Changing it between `"hashin"` and
+the other two re-keys the target's dependents once.
+
+**Use `"hashin"` only on a target whose output is fully decided by its hashed
+inputs.** You state that by writing it, and nothing checks it. A target that
+fetches "latest", reads the clock or depends on something installed on the
+machine keeps `False`.
+
+### What a `"hashin"` dep contributes
+
+Its keyed entries are one per output group, plus one for its support files.
+Each is derived from its `hashin`, the group, the paths it declares for them,
+and the OS and architecture heph runs on, so a macOS and a Linux machine never
+share a dependent built with one. The entries are the same whether or not the
+target ran here.
+
+Compared with keying on the output, a change to the target reruns every
+dependent, also when the new output has the same bytes.
+`heph inspect hashin --inputs` marks these deps with `keyed_on=hashin`.
+
+### When a `"hashin"` target runs
+
+It runs, or is found in the local cache, before anything that needs its files:
+
+- before a target that has it among its hashed deps runs, also when it is only
+  reached through deps that are cached themselves;
+- before the files of such a target's cache hit are used: staged for another
+  target, or asked for with `--cat-out`, `--list-out` or `--copy-out`;
+- before an `in_place` codegen target built with it changes a file in the
+  tree, and before a frozen run reports a difference;
+- when you ask for it by name.
+
+A cache hit whose files nobody asks for does not run it. Neither does writing
+a cached `codegen = "copy"` output to the tree, so a generated file that names
+a path on the machine that made it can name one that does not exist here.
+
+### What `"hashin"` refuses
+
+heph refuses it, at definition time, where dependents could go stale or the
+output would not be kept:
+
+- with local caching off (`"enabled": False`), or with `max_age_local`;
+- on a target with a codegen output;
+- on an `exec` or `bash` target with `runtime_deps`, `runtime_env` or
+  `runtime_pass_env`: its run can read them, and no key holds them;
+- on a `nix` target that is [not pinned to a commit](plugins/nix.md#pinning).
+
+A target also cannot use one as its `runner`, directly or through a group: the
+runner's `fingerprint` would reach no key
+([EXEC_RUNNERS.md](EXEC_RUNNERS.md)). A runner built with one is fine.
+
+### Differences nobody notices
+
+- **Between machines.** If the target gives one output on one machine and
+  another elsewhere, both machines still compute the same keys and share the
+  dependents' results. Nothing compares the two outputs, and nothing warns.
+- **On one machine.** If a rerun (`--force`, or an entry whose host path is
+  gone) gives another output, heph warns, names the groups that changed, and
+  the dependents keep their results. To rebuild one, run it with `--force`.
+- **Within one request.** If an output already in use has to be rebuilt before
+  the request ends and comes out different, the build fails, as it does for
+  any target. The next run works.
+
 ## The key format moved once (K6)
 
 The key starts with a `k2` format record. Every key written before it moved
