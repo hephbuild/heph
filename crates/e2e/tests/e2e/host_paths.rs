@@ -211,7 +211,9 @@ pub(crate) fn engine(
     e.register_managed_driver(|_| Box::new(pluginexec::Driver::new_bash().with_host_path()))?;
     let knobs = Arc::clone(knobs);
     e.register_managed_driver(move |_| Box::new(HostPaths::new(knobs)))?;
-    Ok(Arc::new(e))
+    let e = Arc::new(e);
+    e.install_exec_runner_host();
+    Ok(e)
 }
 
 pub(crate) fn write_pkg(root: &Path, build: &str) {

@@ -132,6 +132,24 @@ target(name = "through_hash", driver = "bash", hash_deps = ["//pkg:hp"], out = "
        run = "test -e @STORE@/path || exit 7; echo b > $OUT")
 target(name = "through_read", driver = "bash", out = "o.txt",
        run = "test -n '${read://pkg:hp}' && echo c > $OUT")
+target(name = "runner", driver = "bash", deps = {"in": ["//pkg:hp"]}, out = "runner.json",
+       run = """echo '{"version": 1, "fingerprint": "fp", "runner": "wrap", "config": {"env": {"XR": "wrapped"}}}' > $OUT""")
+target(name = "through_runner", driver = "bash", runner = "//pkg:runner", out = "o.txt",
+       run = "test -e @STORE@/path || exit 7; echo $XR > $OUT")
+target(name = "support", driver = "bash", deps = {"in": ["//pkg:hp"]}, support_files = ["s.txt"],
+       run = "echo support > s.txt")
+target(name = "stages_support", driver = "bash", runtime_deps = ["//pkg:support"], out = "o.txt",
+       cache = False, run = "test -e @STORE@/path || exit 7; cat s.txt > $OUT")
+target(name = "fetch", driver = "bash", deps = {"in": ["//pkg:mid"]}, cache = False,
+       out = {"credential": "cred.json"},
+       run = "test -e @STORE@/path || exit 7; printf '{\"token\":\"t\"}' > $OUT_CREDENTIAL")
+target(name = "cred", driver = "auth.credential", sources = ["//pkg:fetch"], ttl = "1h",
+       present = {"env": {"T": "${token}"}})
+target(name = "fetch_hash", driver = "bash", hash_deps = ["//pkg:mid"], cache = False,
+       out = {"credential": "cred.json"},
+       run = "test -e @STORE@/path || exit 7; printf '{\"token\":\"t\"}' > $OUT_CREDENTIAL")
+target(name = "cred_hash", driver = "auth.credential", sources = ["//pkg:fetch_hash"], ttl = "1h",
+       present = {"env": {"T": "${token}"}})
 target(name = "copied", driver = "bash", deps = {"in": ["//pkg:hp"]}, out = "gen.txt",
        codegen = "copy", run = "echo generated > $OUT")
 target(name = "upper", driver = "bash", deps = {"in": ["//pkg:hp"], "src": [file("src.txt")]},
@@ -283,6 +301,66 @@ async fn a_cached_binary_used_by_a_missing_test_is_realized() -> anyhow::Result<
         Ok(())
     );
     assert_eq!(cold.runs(), 1);
+    Ok(())
+}
+
+/// H2, H3: a runner's closure counts as its consumer's. A cold hit of a target
+/// whose runner was built with it runs nothing, and its files realize it, as
+/// does running the target under the cached runner.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_runners_closure_is_its_consumers() -> anyhow::Result<()> {
+    let addr = "//pkg:through_runner";
+    let fleet = Fleet::new()?;
+    let hit = fleet.cold("x", &[addr]).await?;
+    resolve(&hit.engine, addr).await?;
+    assert_eq!(key(&hit.engine, addr).await?.1, ["//pkg:hp"]);
+    assert_eq!(hit.runs(), 0, "a cold hit ran it");
+    assert_eq!(hit.files(addr, ResultOptions::default()).await?, Ok(()));
+    assert_eq!(hit.runs(), 1, "the hit's files");
+
+    let fleet = Fleet::new()?;
+    let miss = fleet.cold("x", &["//pkg:runner"]).await?;
+    assert_eq!(miss.files(addr, ResultOptions::default()).await?, Ok(()));
+    assert_eq!(miss.runs(), 1, "a miss under a cached runner");
+    Ok(())
+}
+
+/// H3: a cached dep staged for its support files alone selects no output, so
+/// its result hands out none and realizes nothing. Its stager does. Taken as
+/// a `runtime_deps`, it is in no hashed closure the consumer realizes itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dep_staged_for_support_files_alone_is_realized() -> anyhow::Result<()> {
+    let fleet = Fleet::new()?;
+    let cold = fleet.cold("x", &["//pkg:support"]).await?;
+    resolve(&cold.engine, "//pkg:support").await?;
+    assert_eq!(cold.runs(), 0, "resolved for no files");
+    let addr = "//pkg:stages_support";
+    assert_eq!(cold.files(addr, ResultOptions::default()).await?, Ok(()));
+    assert_eq!(cold.runs(), 1);
+    Ok(())
+}
+
+/// H3: a credential's producer that reads a cached target built with it: it
+/// runs before the producer does, whether the producer stages that target or
+/// only hashes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_credential_producer_realizes_before_it_runs() -> anyhow::Result<()> {
+    use heph::engine::credential::Chain;
+    for cred in ["//pkg:cred", "//pkg:cred_hash"] {
+        let fleet = Fleet::new()?;
+        let cold = fleet.cold("x", &["//pkg:mid"]).await?;
+        let rs = cold.engine.new_state();
+        let (addr, chain) = (parse_addr(cred)?, Chain::root());
+        let got = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            cold.engine.acquire_credential(&rs, &addr, &chain),
+        )
+        .await?
+        .map_err(|e| e.context(cred))?;
+        drain(rs).await;
+        assert_eq!(got.material.fields["token"], "t", "{cred}");
+        assert_eq!(cold.runs(), 1, "{cred}");
+    }
     Ok(())
 }
 
