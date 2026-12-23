@@ -458,6 +458,33 @@ async fn moving_a_relocated_dep_moves_the_consumers_key_with_the_paths() -> anyh
     Ok(())
 }
 
+/// The group drops the output `x`, and re-exports it once `x` is a support
+/// file: its view adds no moved path either way, and only the second one
+/// stages `x` beside the tool.
+#[tokio::test]
+async fn a_dropped_output_turned_support_file_moves_the_key() -> anyhow::Result<()> {
+    let text = |outputs: &str| {
+        format!(
+            r#"
+target(name = "t", driver = "bash", {outputs}, run = """printf x > x
+cat > y <<'EOF'
+#!/bin/sh
+if [ -e "$(dirname "$(readlink -f "$0")")/x" ]; then printf with; else printf without; fi
+EOF
+chmod +x y""")
+target(name = "g", driver = "group", deps = [":t"], include = ["y"])
+{}"#,
+            using("tools = [\":g\"]", "y > $OUT"),
+        )
+    };
+    assert_moves(
+        &text(r#"out = {"a": "x", "b": "y"}"#),
+        &text(r#"out = {"b": "y"}, support_files = ["x"]"#),
+        ["without", "with"],
+    )
+    .await
+}
+
 /// Where the paths come out the same the consumer cannot see the move, even
 /// under a transform that could have shown it.
 #[tokio::test]
