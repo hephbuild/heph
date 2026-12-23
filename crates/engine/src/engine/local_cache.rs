@@ -527,8 +527,8 @@ pub struct NotFoundError;
 /// artifact's `hashout`/size/type — not which of its blobs are resident. A
 /// revision written by [`cache_locally`](Engine::cache_locally) does have all of
 /// them (blobs first, manifest last); one mirrored from a remote
-/// ([`probe_remote_revision`](Engine::probe_remote_revision)) starts with none of
-/// them, and materializes per caller. Read paths therefore check residency
+/// ([`probe_remote_revision`](Engine::probe_remote_revision)) may start with none
+/// of them, and materializes per caller. Read paths therefore check residency
 /// explicitly — see [`missing_local_blobs`](Engine::missing_local_blobs).
 ///
 /// Every revision this version writes uses [`MANIFEST_CURRENT`]. A v1 manifest
@@ -1891,7 +1891,7 @@ mod tests {
         // Probing the remote mirrors the manifest — and only the manifest.
         let needed = vec!["out".to_string()];
         let (manifest, rev) = engine_b
-            .probe_remote_revision(&ctoken, &addr, "HASHIN1", &needed)
+            .probe_remote_revision(&ctoken, &addr, "HASHIN1", &needed, &[])
             .await
             .expect("probe")
             .expect("remote hit");
@@ -2080,7 +2080,7 @@ mod tests {
         let (engine2, _e2) = engine_with_remote(&remote_uri);
         assert!(
             engine2
-                .probe_remote_revision(&ctoken, &addr, "HASHBG", &["out".to_string()])
+                .probe_remote_revision(&ctoken, &addr, "HASHBG", &["out".to_string()], &[])
                 .await
                 .expect("probe")
                 .is_some(),
@@ -2132,7 +2132,7 @@ mod tests {
         let (engine2, _e2) = engine_with_remote(&remote_uri);
         assert!(
             engine2
-                .probe_remote_revision(&ctoken, &addr, "HASHLOCK", &["out".to_string()])
+                .probe_remote_revision(&ctoken, &addr, "HASHLOCK", &["out".to_string()], &[])
                 .await
                 .expect("probe")
                 .is_none(),
@@ -2150,7 +2150,7 @@ mod tests {
         }
         assert!(
             engine2
-                .probe_remote_revision(&ctoken, &addr, "HASHLOCK", &["out".to_string()])
+                .probe_remote_revision(&ctoken, &addr, "HASHLOCK", &["out".to_string()], &[])
                 .await
                 .expect("probe")
                 .is_some(),
@@ -2168,7 +2168,7 @@ mod tests {
         let addr = test_addr();
         assert!(
             engine
-                .probe_remote_revision(&ctoken, &addr, "NOPE", &["out".to_string()])
+                .probe_remote_revision(&ctoken, &addr, "NOPE", &["out".to_string()], &[])
                 .await
                 .expect("probe")
                 .is_none()
@@ -2203,7 +2203,7 @@ mod tests {
         // Expire every blob object, leaving the manifest behind.
         let needed = vec!["out".to_string()];
         let (manifest, _) = engine_a
-            .probe_remote_revision(&ctoken, &addr, "HASHEVICT", &needed)
+            .probe_remote_revision(&ctoken, &addr, "HASHEVICT", &needed, &[])
             .await
             .expect("probe")
             .expect("remote hit while intact");
@@ -2220,7 +2220,7 @@ mod tests {
         let (engine_b, _b) = engine_with_remote(&remote_uri);
         assert!(
             engine_b
-                .probe_remote_revision(&ctoken, &addr, "HASHEVICT", &needed)
+                .probe_remote_revision(&ctoken, &addr, "HASHEVICT", &needed, &[])
                 .await
                 .expect("probe")
                 .is_none(),

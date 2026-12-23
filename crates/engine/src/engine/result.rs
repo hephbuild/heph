@@ -5181,7 +5181,10 @@ impl Engine {
         opts: &ExecuteOptions<'_>,
     ) -> anyhow::Result<(MemoResult, Option<Arc<ResultReadGuard>>)> {
         let def = opts.def;
-        let (locked, handed) = self.clone().resolve_locked(rs.clone(), opts).await?;
+        let (locked, handed) = self
+            .clone()
+            .resolve_locked(rs.clone(), &outputs, opts)
+            .await?;
         // This caller's riding read, held across everything below (output
         // reads, codegen write-back) and handed on beside the result to the
         // caller that created this cell — never kept by the memoized value.
@@ -5611,9 +5614,16 @@ impl Engine {
     /// The cell's read is returned beside the resolution — never inside it — to
     /// the caller that created the cell; every other caller gets `None` and
     /// goes through [`GuardSlot::hold`].
+    ///
+    /// `reads` is what the calling frame will read. Only the cell's creator's
+    /// counts, and it reaches one place: how a remote hit's blobs are proven
+    /// obtainable (see [`probe_remote_revision`](Self::probe_remote_revision)).
+    /// That can turn a hit into a miss when the remote lists a blob it cannot
+    /// serve. Either way every caller shares the one resolution.
     async fn resolve_locked(
         self: Arc<Self>,
         rs: Arc<RequestState>,
+        reads: &[String],
         opts: &ExecuteOptions<'_>,
     ) -> anyhow::Result<(Arc<LockedResolution>, Option<Arc<ResultReadGuard>>)> {
         let addr = opts.def.target.addr.clone();
@@ -5636,6 +5646,7 @@ impl Engine {
         let shell = opts.shell;
         let interactive = opts.interactive.clone();
         let no_scratch = opts.no_scratch;
+        let reads = reads.to_vec();
 
         let resolution = rs
             .data
@@ -5647,7 +5658,8 @@ impl Engine {
                     // decides build-vs-hit and nothing else. The codegen write-back
                     // and fixpoint storage are not here (they hang off
                     // `execute_and_cache`, single-flighted on their own per-addr
-                    // key), so nothing this cell runs is frame-dependent.
+                    // key), so the one frame-dependent thing this cell runs is
+                    // how a remote hit is proven (`reads`).
                     let opts = ExecuteOptions {
                         hashin: &hashin,
                         spec: &spec,
@@ -5657,7 +5669,8 @@ impl Engine {
                         shell,
                         no_scratch,
                     };
-                    let (resolution, read) = engine.resolve_locked_inner(rs, &opts).await?;
+                    let (resolution, read) =
+                        engine.resolve_locked_inner(rs, &reads, &opts).await?;
                     *handoff.lock() = read;
                     anyhow::Ok(resolution)
                 }),
@@ -5703,8 +5716,10 @@ impl Engine {
     /// non-cacheable force/shell branch). Runs once per addr per request via
     /// [`resolve_locked`].
     ///
-    /// Cache presence is decided at the **manifest** level, never by downloading
-    /// outputs, and the split must stay intact:
+    /// Cache presence is decided at the **manifest** level, and the split must
+    /// stay intact. The one download made here is a remote revision's few small
+    /// blobs, for a caller about to read all of them (see
+    /// [`probe_remote_revision`](Self::probe_remote_revision)):
     ///
     /// - *Presence (here):* a manifest — local, or fetched from a remote. Nothing
     ///   more: presence deliberately does **not** establish that the blobs the
@@ -5733,6 +5748,7 @@ impl Engine {
     async fn resolve_locked_inner(
         self: Arc<Self>,
         rs: Arc<RequestState>,
+        reads: &[String],
         opts: &ExecuteOptions<'_>,
     ) -> anyhow::Result<(Arc<LockedResolution>, Option<Arc<ResultReadGuard>>)> {
         let def = opts.def;
@@ -6001,9 +6017,10 @@ impl Engine {
                     addr: addr_s.clone(),
                 });
                 // Local miss under the write lock: ask the remote caches whether
-                // this revision exists. Manifest only — no output blob is
-                // downloaded here, and none may be: a dependent that just needs
-                // this target's `hashout` must not pay for its outputs. The
+                // this revision exists. A dependent that just needs this target's
+                // `hashout` must not pay for its outputs, so no output blob is
+                // downloaded here unless the caller is about to read all of them
+                // and they are small (see `probe_remote_revision`). The
                 // manifest is mirrored into the local cache (safe under the write
                 // lock, which excludes GC and other writers) and each caller pulls
                 // the groups it reads in `execute_and_cache`.
@@ -6030,14 +6047,14 @@ impl Engine {
                 let located = if remote_attempted {
                     let span_addr = addr_s.clone();
                     // Every blob a caller of this addr could read must still be on
-                    // the remote for the hit to stand — checked by presence, not by
-                    // transfer (see `RemoteCacheSet::blobs_exist`).
+                    // the remote for the hit to stand (see `probe_remote_revision`).
                     let needed: Vec<String> = def.target.output_names();
                     // A backend read error is not an error here: the remote
                     // set reports it as absence (breaker), so the target is a
                     // plain `Miss`. Only a local error the probe propagates
-                    // (mirroring the manifest) returns here, before any
-                    // outcome: the resolution failed, nothing was settled.
+                    // (storing a blob, mirroring the manifest) or a
+                    // cancellation returns here, before any outcome: the
+                    // resolution failed, nothing was settled.
                     crate::engine::event::emit_scope(
                         &rs,
                         crate::engine::event::BuildEventKind::RemoteCacheReadStart {
@@ -6047,7 +6064,13 @@ impl Engine {
                             addr: span_addr,
                             error: error.map(crate::engine::event::ErrorDetail::into_message),
                         },
-                        self.probe_remote_revision(ctoken, addr, opts.hashin.as_str(), &needed),
+                        self.probe_remote_revision(
+                            ctoken,
+                            addr,
+                            opts.hashin.as_str(),
+                            &needed,
+                            reads,
+                        ),
                     )
                     .await?
                 } else {
@@ -7729,7 +7752,7 @@ impl Engine {
     ///
     /// A local manifest is not proof of residency: a revision whose manifest was
     /// mirrored from a remote (see
-    /// [`probe_remote_revision`](Self::probe_remote_revision)) names blobs that
+    /// [`probe_remote_revision`](Self::probe_remote_revision)) may name blobs that
     /// were never downloaded, because nothing has needed them yet. The probe does
     /// **not** try to settle that here — it costs a manifest GET plus a prefix
     /// LIST, per addr, per run, under the per-addr lock, and on an interior node
@@ -11083,15 +11106,26 @@ mod tests {
     /// blob GET failed. That leaves the engine holding a confirmed "already built"
     /// entry with nothing behind it — which must degrade to executing the target,
     /// exactly as a plain cache miss would have.
+    ///
+    /// The caller reads one group of two: one reading all of them would find the
+    /// loss before the hit is announced (see
+    /// `an_expired_blob_found_by_the_download_is_a_plain_miss`).
     #[tokio::test]
     async fn unservable_remote_blob_rebuilds_instead_of_failing() -> anyhow::Result<()> {
         let remote = tempdir()?;
         let remote_uri = format!("file://{}", remote.path().display());
         let addr = hmodel::htaddr::parse_addr("//pkg:t")?;
+        let target = || pluginstatictarget::Target {
+            run: Some("echo a > $OUT_A; echo b > $OUT_B".to_string()),
+            out: HashMap::from([
+                ("a".to_string(), vec!["a.txt".to_string()]),
+                ("b".to_string(), vec!["b.txt".to_string()]),
+            ]),
+            ..out_target("//pkg:t")
+        };
 
         // Seed the remote for real, so the stub serves a genuine manifest.
-        let (seeder, _seeder_home) =
-            engine_with_remote_bash(vec![out_target("//pkg:t")], &remote_uri)?;
+        let (seeder, _seeder_home) = engine_with_remote_bash(vec![target()], &remote_uri)?;
         let seed_rs = seeder.new_state();
         seeder
             .clone()
@@ -11106,7 +11140,7 @@ mod tests {
 
         // Cold engine whose remote serves the manifest, claims the blobs exist,
         // and then cannot produce them.
-        let (engine, _home) = engine_with_remote_bash(vec![out_target("//pkg:t")], &remote_uri)?;
+        let (engine, _home) = engine_with_remote_bash(vec![target()], &remote_uri)?;
         let mut engine = engine;
         let home = engine.home.to_path_buf();
         Arc::get_mut(&mut engine)
@@ -11118,7 +11152,13 @@ mod tests {
             home,
         );
 
-        let (res, events) = resolve_collecting_events(&engine, &addr).await;
+        let (res, events) = resolve_collecting_events_with(
+            &engine,
+            &addr,
+            OutputMatcher::Exact(vec!["a".to_string()]),
+            &ResultOptions::default(),
+        )
+        .await;
         res.expect("an unservable remote revision must rebuild, not fail the run");
         assert!(
             events.iter().any(
@@ -11253,6 +11293,8 @@ mod tests {
         /// GETs of the manifest object, HEADs, and revision LISTs — the requests
         /// a presence check costs.
         metadata: AtomicUsize,
+        /// The revision LISTs among `metadata`.
+        lists: AtomicUsize,
         /// GETs of a blob object: real bytes moving.
         blobs: AtomicUsize,
         /// Milliseconds each blob GET waits before answering, so concurrent
@@ -11308,6 +11350,7 @@ mod tests {
         }
         async fn list_names(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
             self.metadata.fetch_add(1, Ordering::SeqCst);
+            self.lists.fetch_add(1, Ordering::SeqCst);
             let Ok(entries) = std::fs::read_dir(self.root.join(prefix)) else {
                 return Ok(Vec::new());
             };
@@ -11424,6 +11467,122 @@ mod tests {
             backend.metadata(),
             after_run1,
             "a fully-cached second run must issue no metadata request at all"
+        );
+        Ok(())
+    }
+
+    /// A remote hit is proven by one LIST, except for a caller about to read
+    /// every output of a small revision: its downloads are the proof. Either
+    /// way it is one announced hit that runs nothing.
+    #[tokio::test]
+    async fn a_remote_hit_lists_only_what_the_caller_does_not_download() -> anyhow::Result<()> {
+        let two_outputs = |run: &str| pluginstatictarget::Target {
+            run: Some(run.to_string()),
+            out: HashMap::from([
+                ("a".to_string(), vec!["a.txt".to_string()]),
+                ("b".to_string(), vec!["b.txt".to_string()]),
+            ]),
+            ..out_target("//pkg:t")
+        };
+        let small = "echo a > $OUT_A; echo b > $OUT_B";
+        // Compresses to nothing: the limit is on the decoded size.
+        let large = "head -c 5000000 /dev/zero > $OUT_A; echo b > $OUT_B";
+        let exact = |groups: &[&str]| {
+            OutputMatcher::Exact(groups.iter().map(|g| (*g).to_string()).collect())
+        };
+        for (case, run, outputs, lists, blobs) in [
+            ("all of it", small, OutputMatcher::All, 0, 2),
+            ("every group by name", small, exact(&["b", "a"]), 0, 2),
+            ("one group of two", small, exact(&["a"]), 1, 1),
+            ("only the hashouts", small, OutputMatcher::None, 1, 0),
+            ("all of a large one", large, OutputMatcher::All, 1, 2),
+        ] {
+            let remote = tempdir()?;
+            let remote_uri = format!("file://{}", remote.path().display());
+            let addr = hmodel::htaddr::parse_addr("//pkg:t")?;
+            let (seeder, _seeder_home) =
+                engine_with_remote_bash(vec![two_outputs(run)], &remote_uri)?;
+            let seed_rs = seeder.new_state();
+            resolve(&seeder, &seed_rs, &addr, OutputMatcher::All).await?;
+            drain_bg(seed_rs).await;
+
+            let backend = Arc::new(CountingRemoteBackend::new(remote.path()));
+            let (engine, _home) = engine_with_remote_bash(vec![two_outputs(run)], &remote_uri)?;
+            let engine = with_counting_remote(engine, backend.clone());
+            let (res, events) =
+                resolve_collecting_events_with(&engine, &addr, outputs, &ResultOptions::default())
+                    .await;
+            res?;
+
+            assert_eq!(backend.lists.load(Ordering::SeqCst), lists, "{case}: LISTs");
+            assert_eq!(backend.blobs(), blobs, "{case}: blob GETs");
+            assert_eq!(backend.metadata(), 1 + lists, "{case}: one manifest GET");
+            assert_eq!(
+                count_outcome(
+                    &events,
+                    "//pkg:t",
+                    hcore::events::CacheOutcomeKind::RemoteHit
+                ),
+                1,
+                "{case}: {events:?}"
+            );
+            assert_eq!(
+                count_kind(&events, |e| matches!(
+                    e,
+                    BuildEventKind::ExecuteStart { .. }
+                )),
+                0,
+                "{case}: {events:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A blob the remote expired, found out by the download that stands in for
+    /// the listing, is an ordinary miss: the target runs, and no hit is
+    /// announced and taken back.
+    #[tokio::test]
+    async fn an_expired_blob_found_by_the_download_is_a_plain_miss() -> anyhow::Result<()> {
+        let remote = tempdir()?;
+        let remote_uri = format!("file://{}", remote.path().display());
+        let addr = hmodel::htaddr::parse_addr("//pkg:t")?;
+        let (seeder, _seeder_home) =
+            engine_with_remote_bash(vec![out_target("//pkg:t")], &remote_uri)?;
+        let seed_rs = seeder.new_state();
+        resolve(&seeder, &seed_rs, &addr, OutputMatcher::All).await?;
+        drain_bg(seed_rs).await;
+        // A recorded hashout the rebuild does not reproduce: had the manifest
+        // been published as a hit first, the run would fail on it.
+        retag_remote_hashouts(remote.path(), "deadbeefdeadbeef");
+        assert!(evict_remote_blobs(remote.path()) > 0);
+
+        let backend = Arc::new(CountingRemoteBackend::new(remote.path()));
+        let (engine, _home) = engine_with_remote_bash(vec![out_target("//pkg:t")], &remote_uri)?;
+        let engine = with_counting_remote(engine, backend.clone());
+        let (res, events) = resolve_collecting_events(&engine, &addr).await;
+        assert_eq!(res?.artifacts.len(), 1, "the outputs must be served");
+
+        assert_eq!(backend.lists.load(Ordering::SeqCst), 0, "no LIST");
+        assert_eq!(
+            count_outcome(&events, "//pkg:t", hcore::events::CacheOutcomeKind::Miss),
+            1,
+            "{events:?}"
+        );
+        assert_eq!(
+            count_kind(&events, |e| matches!(
+                e,
+                BuildEventKind::ExecuteStart { .. }
+            )),
+            1,
+            "{events:?}"
+        );
+        assert_eq!(
+            count_kind(&events, |e| matches!(
+                e,
+                BuildEventKind::RemoteCacheHit { .. } | BuildEventKind::CacheHitRebuilt { .. }
+            )),
+            0,
+            "{events:?}"
         );
         Ok(())
     }

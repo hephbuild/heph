@@ -678,7 +678,9 @@ target(
     let root = tempfile::tempdir()?;
     std::fs::create_dir_all(root.path().join("fix"))?;
     std::fs::write(root.path().join("fix/BUILD"), &build)?;
-    std::fs::write(root.path().join("fix/src.txt"), "HELLO")?;
+    // Over the 1 MiB a hit's outputs may have to be downloaded before it is
+    // announced: the loss must be found after.
+    std::fs::write(root.path().join("fix/src.txt"), "HELLO".repeat(1_000_000))?;
 
     // A passing run files the revision on the remote...
     let seeder = common::build_engine(root.path(), &remote_uri);

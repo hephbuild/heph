@@ -11,10 +11,13 @@
 //!   cache whose manifest is present serves the revision: every blob comes from
 //!   that same cache, never spliced across caches.
 //!
-//! **Reads are lazy.** A remote hit is decided from the *manifest alone* — it
-//! carries every artifact's `hashout`, which is all a dependent needs to compute
-//! its own `hashin`. Output blobs transfer only when a caller actually reads
+//! **Reads are lazy.** A remote hit is a *manifest* — it carries every
+//! artifact's `hashout`, which is all a dependent needs to compute its own
+//! `hashin`. Output blobs transfer only when a caller actually reads
 //! them, and only the groups it asked for (see [`Engine::pull_remote_blobs`]).
+//! The blobs are still proven obtainable before the hit is announced: by one
+//! listing, or by the download itself when the caller reads all of them and they
+//! are small (see [`Engine::probe_remote_revision`]).
 //! A target resolved purely to feed a dependent's hash — the common case in a
 //! fully-cached build — therefore moves a few hundred manifest bytes, not its
 //! outputs.
@@ -420,8 +423,10 @@ impl RemoteCacheDef {
     }
 }
 
-/// Requests reserved for *metadata* — manifest reads and blob presence checks —
-/// out of a cache's request budget ([`RemoteCacheDef::concurrency`]).
+/// Requests reserved for *metadata* — manifest reads and blob presence checks,
+/// including the small downloads that stand in for one
+/// ([`Engine::download_as_proof`]) — out of a cache's request budget
+/// ([`RemoteCacheDef::concurrency`]).
 ///
 /// Metadata and bulk blob transfers are not interchangeable, so they must not
 /// share one budget. A blob download holds its request slot for the entire
@@ -1138,9 +1143,10 @@ const LATENCY_SAMPLES: usize = 3;
 const LATENCY_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Hard cap on one metadata request: manifest read or write, revision listing,
-/// blob presence check.
+/// blob presence check (a listing, or a download of at most
+/// [`DOWNLOAD_AS_PROOF_MAX_BYTES`]).
 ///
-/// All of them move at most a few hundred bytes, so one that hasn't answered in a
+/// All of them move little, so one that hasn't answered in a
 /// minute is stuck rather than slow. The bound matters because every one of them
 /// happens under a target's per-addr lock: left to the backend's own budget
 /// (`retry_config`, sized for resuming multi-GiB blobs) a single wedged request
@@ -1939,10 +1945,9 @@ impl RemoteCacheSet {
     /// Locate `(addr, hashin)` on the first readable cache (latency order) that
     /// holds its manifest — **manifest only, no blob transfer**.
     ///
-    /// This is the whole remote hit/miss decision: the manifest carries every
-    /// artifact's `hashout`, so "already built" is answerable, and a dependent's
-    /// `hashin` computable, without moving a single output byte. Blobs follow
-    /// later, per caller, via [`Self::fetch_blob`].
+    /// The manifest carries every artifact's `hashout`, so a dependent's
+    /// `hashin` is computable without moving a single output byte. Whether its
+    /// blobs can still be served is [`Engine::probe_remote_revision`]'s to prove.
     ///
     /// `None` on a miss (no readable cache has it) or on an unparseable manifest.
     pub(crate) async fn fetch_manifest(
@@ -2142,6 +2147,53 @@ impl RemoteCacheSet {
         // Bulk half of the request budget, held for the whole stream — the
         // download *is* the slot's occupancy.
         let _slot = cache.bulk_slot(name).await?;
+        Self::download_blob(cache, ctoken, addr, hashin, name, dest_dir).await
+    }
+
+    /// [`Self::fetch_blob`] for a small blob ([`DOWNLOAD_AS_PROOF_MAX_BYTES`])
+    /// that a hit/miss decision waits for: a metadata request, so it never queues
+    /// behind bulk transfers and is bounded by [`METADATA_TIMEOUT`] (see
+    /// [`ConfiguredCache::meta_op`]).
+    async fn fetch_small_blob(
+        &self,
+        ctoken: &dyn Cancellable,
+        rev: &RemoteRevision,
+        addr: &Addr,
+        hashin: &str,
+        name: &str,
+        dest_dir: &Path,
+    ) -> anyhow::Result<Option<TempBlob>> {
+        let cache = self
+            .caches
+            .get(rev.cache_idx)
+            .context("remote cache index out of range")?;
+        // The download's own result is nested: its errors are the local side's,
+        // fatal, and the outer one is the request's, a miss held against the
+        // cache.
+        let download = async {
+            anyhow::Ok(Self::download_blob(cache, ctoken, addr, hashin, name, dest_dir).await)
+        };
+        match cache
+            .meta_op(&format!("download small remote blob {name}"), download)
+            .await
+        {
+            Ok(downloaded) => downloaded,
+            Err(e) => {
+                cache.note_err("blob download", &e);
+                Ok(None)
+            }
+        }
+    }
+
+    /// The transfer itself, under whichever request slot the caller holds.
+    async fn download_blob(
+        cache: &ConfiguredCache,
+        ctoken: &dyn Cancellable,
+        addr: &Addr,
+        hashin: &str,
+        name: &str,
+        dest_dir: &Path,
+    ) -> anyhow::Result<Option<TempBlob>> {
         let key = Self::key(addr, hashin, remote_entry_name(name));
         // Every early exit below — and every point the caller can drop this
         // future — unlinks the partial temp through `TempBlob`'s drop.
@@ -2756,22 +2808,35 @@ impl Engine {
     }
 
     /// Locate a revision on the remote and, if every blob a caller could ask for
-    /// is still there, mirror its manifest into the local cache — **without
-    /// downloading a single output blob**.
+    /// is still there, mirror its manifest into the local cache.
     ///
     /// This is the remote half of the hit/miss decision. `output_groups` are the
     /// groups the target's callers may ask for; the blobs backing them (plus
     /// support files, never logs — see [`Engine::needed_artifacts`]) are
-    /// presence-checked before the hit is accepted, so a revision whose blobs the
-    /// remote has expired degrades to a miss (execute) instead of failing later,
-    /// mid-read. Returns the mirrored local manifest plus the located
+    /// proven obtainable before the hit is accepted, so a revision whose blobs
+    /// the remote has expired degrades to a miss (execute) instead of failing
+    /// later, mid-read. The proof is one of two:
+    ///
+    /// - **A listing** ([`RemoteCacheSet::blobs_exist`]): no output blob is
+    ///   downloaded.
+    /// - **The download itself** ([`Self::download_as_proof`]), when the caller
+    ///   this resolution runs for is about to read every one of them (`reads`,
+    ///   the groups it asked for) and they are few and small
+    ///   ([`DOWNLOAD_AS_PROOF_MAX_BYTES`]). The listing would only repeat what
+    ///   the GETs say, one round trip earlier.
+    ///
+    /// `reads` picks the proof. The two can disagree (a blob that lists and
+    /// cannot be read), so it can turn a hit into a miss; either answer is one
+    /// whole revision, shared by every caller, and `reads` reaches no hash.
+    ///
+    /// Returns the mirrored local manifest plus the located
     /// [`RemoteRevision`], which callers keep to pull their own outputs on demand
     /// via [`Self::pull_remote_blobs`].
     ///
     /// Must be called under the per-addr **write** lock: it writes the manifest
     /// into the local cache, and the write lock excludes GC and other writers.
     ///
-    /// The mirrored manifest deliberately names blobs that are not local yet — it
+    /// The mirrored manifest may name blobs that are not local yet — it
     /// records the revision's identity and hashouts, not its residency. Every
     /// read path materializes what it needs first (see
     /// [`Engine::missing_local_blobs`]).
@@ -2781,6 +2846,7 @@ impl Engine {
         addr: &Addr,
         hashin: &str,
         output_groups: &[String],
+        reads: &[String],
     ) -> anyhow::Result<Option<(Manifest, RemoteRevision)>> {
         let Some(rev) = self
             .remote_caches
@@ -2796,11 +2862,27 @@ impl Engine {
         let needed: Vec<String> = Self::needed_artifacts(&local_manifest, output_groups)
             .map(|a| a.name.clone())
             .collect();
+        // No manifest vouched for this entry, so nothing says which revision a
+        // blob already under one of these names came from: a store cut short, or
+        // a rebuild that failed, may have left it. Reads go by name alone, so
+        // mirroring the manifest would serve that blob under this revision's
+        // `hashout`.
         if !self
-            .remote_caches
-            .blobs_exist(ctoken, &rev, addr, hashin, &needed)
-            .await
+            .delete_unvouched_blobs(addr, hashin, &local_manifest)
+            .await?
         {
+            return Ok(None);
+        }
+
+        let obtainable = if download_proves_presence(&local_manifest, output_groups, reads) {
+            self.download_as_proof(ctoken, addr, hashin, &rev, &needed)
+                .await?
+        } else {
+            self.remote_caches
+                .blobs_exist(ctoken, &rev, addr, hashin, &needed)
+                .await
+        };
+        if !obtainable {
             return Ok(None);
         }
 
@@ -2830,6 +2912,127 @@ impl Engine {
         );
 
         Ok(Some((local_manifest, rev)))
+    }
+
+    /// Delete every local blob that `manifest` names. Called under the write
+    /// lock, for an entry that has no local manifest. `false` if one is still
+    /// there after: the sqlite writer drops a batch it cannot commit (a full
+    /// disk) and logs it, so a delete can return without having landed.
+    async fn delete_unvouched_blobs(
+        &self,
+        addr: &Addr,
+        hashin: &str,
+        manifest: &Manifest,
+    ) -> anyhow::Result<bool> {
+        let names: Vec<String> = manifest.artifacts.iter().map(|a| a.name.clone()).collect();
+        let (cache, a, h) = (self.local_cache.clone(), addr.clone(), hashin.to_owned());
+        // One job for the lot: a wide revision is many lookups.
+        hcore::blocking::run(move || {
+            let stray = || -> anyhow::Result<Vec<&str>> {
+                let mut found = Vec::new();
+                for name in &names {
+                    if cache
+                        .exists(&a, &h, name)
+                        .with_context(|| format!("probe local blob {name}"))?
+                    {
+                        found.push(name.as_str());
+                    }
+                }
+                Ok(found)
+            };
+            let found = stray()?;
+            if found.is_empty() {
+                return anyhow::Ok(true);
+            }
+            debug!(addr = %a, hashin = %h, blobs = ?found, "deleting local blobs no manifest names");
+            cache.delete_all(&a, &h, &found)?;
+            Ok(stray()?.is_empty())
+        })
+        .await
+        .with_context(|| format!("clearing the local entry of {addr} {hashin}"))
+    }
+
+    /// Delete `names` from the local entry, behind every write queued before.
+    async fn delete_local_blobs(
+        &self,
+        addr: &Addr,
+        hashin: &str,
+        names: Vec<String>,
+    ) -> anyhow::Result<()> {
+        let (cache, a, h) = (self.local_cache.clone(), addr.clone(), hashin.to_owned());
+        hcore::blocking::run(move || {
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            cache.delete_all(&a, &h, &names)
+        })
+        .await
+        .with_context(|| format!("deleting local blobs of {addr} {hashin}"))
+    }
+
+    /// Download `names` into the local cache as the proof that the remote can
+    /// serve them: `true` once all are stored, `false` when one is not
+    /// obtainable.
+    ///
+    /// Runs under the per-addr **write** lock with no manifest mirrored yet, so
+    /// whatever it stores must be all of it or nothing: every blob is
+    /// downloaded to a temp file first, so an expired blob, a dead remote or a
+    /// cancellation stores nothing. The stores then all run to their end, one
+    /// that fails deleting what the others wrote, so none lands after the lock
+    /// is gone.
+    ///
+    /// Exemption: this future dropped, or the process killed, during the
+    /// stores. [`Self::delete_unvouched_blobs`] clears what that leaves before
+    /// a manifest is mirrored over it, but a store still queued can land after
+    /// the lock is gone, over what another process builds meanwhile: the
+    /// window [`cache_locally`](Self::cache_locally) accepts too.
+    async fn download_as_proof(
+        &self,
+        ctoken: &dyn Cancellable,
+        addr: &Addr,
+        hashin: &str,
+        rev: &RemoteRevision,
+        names: &[String],
+    ) -> anyhow::Result<bool> {
+        if names.is_empty() {
+            return Ok(true);
+        }
+        let tmp_dir = self.remote_tmp_dir().await?;
+        // Unbounded: `download_proves_presence` caps how many there are.
+        let fetches: Vec<_> = names
+            .iter()
+            .map(|name| {
+                self.remote_caches
+                    .fetch_small_blob(ctoken, rev, addr, hashin, name, tmp_dir)
+            })
+            .collect();
+        // Raced against cancellation as a whole: the wait for a request slot
+        // does not watch it.
+        let fetched = tokio::select! {
+            biased;
+            () = ctoken.cancelled() => return Err(crate::engine::error::CancelledError.into()),
+            r = futures::future::try_join_all(fetches) => r?,
+        };
+        if ctoken.is_cancelled() {
+            return Err(crate::engine::error::CancelledError.into());
+        }
+        let Some(temps) = fetched.into_iter().collect::<Option<Vec<TempBlob>>>() else {
+            debug!(%addr, hashin, "remote cache could not serve every blob; a miss");
+            return Ok(false);
+        };
+
+        let stores: Vec<_> = names
+            .iter()
+            .zip(temps)
+            .map(|(name, temp)| self.store_remote_blob(addr, hashin, rev, name, temp))
+            .collect();
+        let stored: anyhow::Result<Vec<bool>> = join_all(stores).await.into_iter().collect();
+        if matches!(&stored, Ok(all) if all.iter().all(|ok| *ok)) {
+            return Ok(true);
+        }
+        let deleted = self.delete_local_blobs(addr, hashin, names.to_vec()).await;
+        // The store's own error is the one to report.
+        stored?;
+        deleted?;
+        Ok(false)
     }
 
     /// Pull exactly `names` from `rev` into the local cache, decoding each blob
@@ -2895,9 +3098,7 @@ impl Engine {
         tmp_dir: &Path,
     ) -> anyhow::Result<bool> {
         // Only a blob the revision names is fetched.
-        let artifact = rev.artifact(name)?;
-        let expected = artifact.size;
-        let encoding = artifact.encoding.clone();
+        rev.artifact(name)?;
         let Some(temp) = self
             .remote_caches
             .fetch_blob(ctoken, rev, addr, hashin, name, tmp_dir)
@@ -2916,7 +3117,23 @@ impl Engine {
             );
             return Ok(false);
         };
+        self.store_remote_blob(addr, hashin, rev, name, temp).await
+    }
 
+    /// Check a downloaded blob against `rev`'s manifest and copy it verbatim
+    /// into the local cache. `Ok(false)` if the check refuses it, held against
+    /// the cache. The copy runs to its end once queued, whatever the caller does.
+    async fn store_remote_blob(
+        &self,
+        addr: &Addr,
+        hashin: &str,
+        rev: &RemoteRevision,
+        name: &str,
+        temp: TempBlob,
+    ) -> anyhow::Result<bool> {
+        let artifact = rev.artifact(name)?;
+        let expected = artifact.size;
+        let encoding = artifact.encoding.clone();
         let local_cache = self.local_cache.clone();
         let addr_owned = addr.clone();
         let hashin_owned = hashin.to_string();
@@ -2982,6 +3199,44 @@ impl Engine {
             }
         }
     }
+}
+
+/// The most output bytes, decoded, that [`Engine::probe_remote_revision`]
+/// downloads to prove a revision is obtainable.
+///
+/// The probe holds the target's write lock, and every other caller of the
+/// target waits for it: a dependent that only wants its `hashout` must not wait
+/// for a large download to save one listing. The downloads also take metadata
+/// slots, which must stay short (see [`META_SLOT_RESERVE`]).
+const DOWNLOAD_AS_PROOF_MAX_BYTES: u64 = 1024 * 1024;
+
+/// The most blobs it downloads. One listing is saved however many there are,
+/// while the wait is that of the slowest.
+const DOWNLOAD_AS_PROOF_MAX_BLOBS: usize = 8;
+
+/// Whether a caller reading the groups `reads` is about to download every blob
+/// the groups `output_groups` need, and those are few and small enough to
+/// download under the write lock (see [`DOWNLOAD_AS_PROOF_MAX_BYTES`]).
+fn download_proves_presence(
+    manifest: &Manifest,
+    output_groups: &[String],
+    reads: &[String],
+) -> bool {
+    let read: std::collections::HashSet<&str> = Engine::needed_artifacts(manifest, reads)
+        .map(|a| a.name.as_str())
+        .collect();
+    let (mut blobs, mut bytes) = (0usize, 0u64);
+    for a in Engine::needed_artifacts(manifest, output_groups) {
+        blobs += 1;
+        bytes = bytes.saturating_add(a.size);
+        if blobs > DOWNLOAD_AS_PROOF_MAX_BLOBS
+            || bytes > DOWNLOAD_AS_PROOF_MAX_BYTES
+            || !read.contains(a.name.as_str())
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// The local view of a remote manifest: a [`MANIFEST_CURRENT`] revision with the
@@ -5676,8 +5931,288 @@ mod tests {
         async fn exists(&self, key: &str) -> anyhow::Result<bool> {
             Ok(self.get(key).is_some())
         }
-        async fn list_names(&self, _prefix: &str) -> anyhow::Result<Vec<String>> {
-            Ok(Vec::new())
+        async fn list_names(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
+            Ok(self
+                .objects
+                .lock()
+                .expect("lock")
+                .keys()
+                .filter_map(|k| k.strip_prefix(prefix)?.strip_prefix('/'))
+                .map(str::to_owned)
+                .collect())
+        }
+    }
+
+    /// Two 4-byte outputs in one group, and the local names of their blobs.
+    fn two_blobs() -> (Vec<RemoteManifestArtifact>, Vec<String>) {
+        let artifacts: Vec<_> = (0..2).map(probe_artifact).collect();
+        let local = artifacts
+            .iter()
+            .map(|a| local_entry_name_of_remote(&a.name))
+            .collect();
+        (artifacts, local)
+    }
+
+    async fn probe(
+        engine: &crate::engine::Engine,
+        ctoken: &hcore::hasync::StdCancellationToken,
+        reads: &[String],
+    ) -> anyhow::Result<Option<(Manifest, RemoteRevision)>> {
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            engine.probe_remote_revision(ctoken, &addr(), "h", &["out".to_owned()], reads),
+        )
+        .await
+        .expect("the probe ends")
+    }
+
+    fn local_bytes(engine: &crate::engine::Engine, name: &str) -> Vec<u8> {
+        use std::io::Read as _;
+        let mut got = Vec::new();
+        engine
+            .local_cache
+            .reader(&addr(), "h", name)
+            .expect("local blob")
+            .reader
+            .read_to_end(&mut got)
+            .expect("read");
+        got
+    }
+
+    /// Downloads that stand in for the listing store every blob or none: a
+    /// blob that is gone, and one whose size is not the manifest's, are misses
+    /// that leave nothing of the revision behind.
+    #[tokio::test]
+    async fn a_download_that_proves_nothing_stores_nothing() {
+        let (artifacts, local) = two_blobs();
+        let good = || ("blob-0", b"data".to_vec());
+        for (case, blobs) in [
+            ("expired", vec![good()]),
+            (
+                "wrong size",
+                vec![good(), ("blob-1", b"longer data".to_vec())],
+            ),
+        ] {
+            let dir = hcore::fsutil::tempdir().expect("tempdir");
+            let backend: Arc<dyn CacheBackend> =
+                Arc::new(seam_backend(&addr().format(), "h", &artifacts, &blobs));
+            let engine = engine_with_set(dir.path(), set_with(backend, dir.path().to_path_buf()));
+            let found = probe(&engine, &never(), &["out".to_owned()])
+                .await
+                .expect("probe");
+            assert!(found.is_none(), "{case}: must be a miss");
+            for name in &local {
+                assert!(!cached(&engine, name), "{case}: {name} was left behind");
+            }
+            assert!(!cached(&engine, MANIFEST_CURRENT), "{case}: manifest");
+        }
+    }
+
+    /// A cancellation while one blob is still downloading ends the probe as
+    /// cancelled, with the other one not stored either.
+    #[tokio::test]
+    async fn a_download_cancelled_midway_stores_nothing() {
+        let (artifacts, local) = two_blobs();
+        let addr = addr();
+        let manifest = RemoteManifest {
+            version: REMOTE_MANIFEST_VERSION.to_string(),
+            target: addr.format(),
+            hashin: "h".to_string(),
+            artifacts: artifacts.clone(),
+        };
+        let mut objects = std::collections::HashMap::from([(
+            RemoteCacheSet::key(&addr, "h", REMOTE_MANIFEST),
+            borsh::to_vec(&manifest).expect("serialize manifest"),
+        )]);
+        for a in &artifacts {
+            objects.insert(RemoteCacheSet::key(&addr, "h", &a.name), b"data".to_vec());
+        }
+        let backend = Arc::new(SlowHeadBackend {
+            objects,
+            head: RemoteCacheSet::key(&addr, "h", "blob-0"),
+            others_opened: tokio::sync::watch::Sender::new(0),
+            // Never reached: the head blob hangs.
+            others: usize::MAX,
+        });
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
+        let engine = engine_with_set(
+            dir.path(),
+            set_with(backend.clone(), dir.path().to_path_buf()),
+        );
+        let ctoken = never();
+        let mut opened = backend.others_opened.subscribe();
+        let reads = ["out".to_owned()];
+        let (res, ()) = tokio::join!(probe(&engine, &ctoken, &reads), async {
+            opened.wait_for(|n| *n > 0).await.expect("other blob");
+            ctoken.cancel();
+        });
+        let err = res.err().expect("cancelled");
+        assert!(
+            err.is::<crate::engine::error::CancelledError>(),
+            "must read as a cancellation: {err:#}"
+        );
+        for name in &local {
+            assert!(!cached(&engine, name), "{name} was left behind");
+        }
+    }
+
+    /// A blob already under a name the manifest uses, in an entry no manifest
+    /// vouched for, may be of another revision. Mirroring the manifest must not
+    /// adopt it, whichever way the hit was proven.
+    #[tokio::test]
+    async fn a_mirrored_manifest_never_adopts_a_blob_it_found() {
+        use std::io::Write as _;
+        let (artifacts, local) = two_blobs();
+        let blobs = [("blob-0", b"data".to_vec()), ("blob-1", b"data".to_vec())];
+        for reads in [vec![], vec!["out".to_owned()]] {
+            let dir = hcore::fsutil::tempdir().expect("tempdir");
+            let backend: Arc<dyn CacheBackend> =
+                Arc::new(seam_backend(&addr().format(), "h", &artifacts, &blobs));
+            let engine = engine_with_set(dir.path(), set_with(backend, dir.path().to_path_buf()));
+            let mut w = engine
+                .local_cache
+                .writer(&addr(), "h", &local[0])
+                .expect("writer");
+            w.write_all(b"old!").expect("write");
+            w.commit().expect("commit");
+
+            let (manifest, rev) = probe(&engine, &never(), &reads)
+                .await
+                .expect("probe")
+                .expect("a hit");
+            let out = ["out".to_owned()];
+            let missing = engine
+                .missing_local_blobs(&never(), &addr(), "h", &manifest, &out)
+                .await
+                .expect("missing");
+            if reads.is_empty() {
+                assert_eq!(missing, local, "the stray blob counts as missing");
+                assert!(
+                    engine
+                        .pull_remote_blobs(&never(), &addr(), "h", &rev, &missing)
+                        .await
+                        .expect("pull")
+                );
+            } else {
+                assert!(missing.is_empty(), "the proof stored them: {missing:?}");
+            }
+            for name in &local {
+                assert_eq!(local_bytes(&engine, name), b"data", "{name}, {reads:?}");
+            }
+        }
+    }
+
+    /// The proof is a metadata request: with every bulk slot taken by long
+    /// transfers it still resolves, as the listing does.
+    #[tokio::test]
+    async fn a_download_as_proof_does_not_wait_behind_bulk_transfers() {
+        let (artifacts, local) = two_blobs();
+        let blobs = [("blob-0", b"data".to_vec()), ("blob-1", b"data".to_vec())];
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
+        let backend: Arc<dyn CacheBackend> =
+            Arc::new(seam_backend(&addr().format(), "h", &artifacts, &blobs));
+        let set = set_with(backend, dir.path().to_path_buf());
+        let cache = set.caches.first().expect("one cache");
+        let slots = u32::try_from(cache.shared_slots.available_permits()).expect("slots");
+        let _bulk = cache
+            .shared_slots
+            .try_acquire_many(slots)
+            .expect("every bulk slot");
+        let engine = engine_with_set(dir.path(), Arc::clone(&set));
+        let found = probe(&engine, &never(), &["out".to_owned()])
+            .await
+            .expect("probe");
+        assert!(found.is_some(), "a hit");
+        for name in &local {
+            assert!(cached(&engine, name), "{name} was not downloaded");
+        }
+    }
+
+    #[test]
+    fn a_download_proves_presence_only_for_few_small_blobs_all_read() {
+        let max = DOWNLOAD_AS_PROOF_MAX_BYTES;
+        let artifact = |group: &str, size: u64, r#type: ManifestArtifactType| {
+            let i = usize::try_from(size).expect("size");
+            RemoteManifestArtifact {
+                name: format!("{group}-{type:?}-{i}"),
+                group: group.to_owned(),
+                size,
+                r#type,
+                ..probe_artifact(0)
+            }
+        };
+        let output = |group: &str, size| artifact(group, size, ManifestArtifactType::Output);
+        let log = artifact("", max * 2, ManifestArtifactType::Log);
+        let support = |size| artifact("", size, ManifestArtifactType::SupportFile);
+        let many = |n: usize| -> Vec<_> {
+            (0..n)
+                .map(|i| output("a", u64::try_from(i).expect("i")))
+                .collect()
+        };
+        for (case, artifacts, groups, reads, want) in [
+            ("at the limit", vec![output("a", max)], "a", "a", true),
+            ("over it", vec![output("a", max + 1)], "a", "a", false),
+            (
+                "over it together",
+                vec![output("a", max), output("b", 1)],
+                "a b",
+                "a b",
+                false,
+            ),
+            (
+                "a log is not read",
+                vec![output("a", 1), log],
+                "a",
+                "a",
+                true,
+            ),
+            (
+                "support files count",
+                vec![output("a", 1), support(max)],
+                "a",
+                "a",
+                false,
+            ),
+            (
+                "one group of two",
+                vec![output("a", 1), output("b", 1)],
+                "a b",
+                "a",
+                false,
+            ),
+            ("only hashouts", vec![output("a", 1)], "a", "", false),
+            ("support files alone", vec![support(1)], "", "", true),
+            (
+                "as many as allowed",
+                many(DOWNLOAD_AS_PROOF_MAX_BLOBS),
+                "a",
+                "a",
+                true,
+            ),
+            (
+                "one more",
+                many(DOWNLOAD_AS_PROOF_MAX_BLOBS + 1),
+                "a",
+                "a",
+                false,
+            ),
+        ] {
+            let manifest = local_manifest_from_remote(
+                &RemoteManifest {
+                    version: REMOTE_MANIFEST_VERSION.to_string(),
+                    target: addr().format(),
+                    hashin: "h".to_string(),
+                    artifacts,
+                },
+                "h",
+            );
+            let split =
+                |s: &str| -> Vec<String> { s.split_whitespace().map(str::to_owned).collect() };
+            assert_eq!(
+                download_proves_presence(&manifest, &split(groups), &split(reads)),
+                want,
+                "{case}"
+            );
         }
     }
 
