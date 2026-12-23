@@ -179,6 +179,19 @@ impl WorkspaceBuilder {
     }
 
     pub fn build(self) -> anyhow::Result<Workspace> {
+        let root = self.dir.path().to_path_buf();
+        let (engine, dir) = self.engine_at(&root)?;
+        Ok(Workspace { dir, engine })
+    }
+
+    /// A second engine on `ws`'s root and home, as another `heph` process in
+    /// that workspace has: the two share the lock files and the local cache,
+    /// and nothing in memory. This builder's own directory is not used.
+    pub fn build_beside(self, ws: &Workspace) -> anyhow::Result<Arc<Engine>> {
+        Ok(self.engine_at(ws.dir.path())?.0)
+    }
+
+    fn engine_at(self, root: &Path) -> anyhow::Result<(Arc<Engine>, TempDir)> {
         let remote_caches = self
             .remote_cache
             .map(|uri| heph::engine::RemoteCacheDef {
@@ -202,16 +215,13 @@ impl WorkspaceBuilder {
             remote_cache_allow_http: true,
             // Per-user state (sign-in) under the test's own directory, never
             // the real `~/.heph`.
-            user_home: Some(self.dir.path().join(".heph").join("user-home")),
+            user_home: Some(root.join(".heph").join("user-home")),
             fuse: heph::engine::FuseConfig {
                 enabled: self
                     .fuse
                     .then_some(heph::engine::config_yaml::FuseEnabled::On),
             },
-            ..Config::new(
-                self.dir.path().to_path_buf(),
-                HomeDir::resolve(self.dir.path(), None)?,
-            )
+            ..Config::new(root.to_path_buf(), HomeDir::resolve(root, None)?)
         })?;
         for setup in self.setups {
             setup(&mut e)?;
@@ -224,10 +234,7 @@ impl WorkspaceBuilder {
         // a provider directly (no request, which would seal it) still sees
         // `heph.<plugin>.<fn>`.
         let _sealed = engine.function_registry();
-        Ok(Workspace {
-            dir: self.dir,
-            engine,
-        })
+        Ok((engine, self.dir))
     }
 }
 

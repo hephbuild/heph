@@ -262,6 +262,10 @@ pub struct BuildState {
     /// `ResultLockWaitStart`, removed on `ResultLockWaitEnd`, so it reflects
     /// only currently-blocked waits.
     lock_waits: HashMap<String, (LockHolder, u64)>,
+    /// Addrs waiting for a remote cache's credential before their lookup,
+    /// mapped to the credential and when the wait started. Added on
+    /// `RemoteCacheCredentialWaitStart`, removed on its `End`.
+    credential_waits: HashMap<String, (String, u64)>,
     /// The session behind each holder pid a wait named, resolved once per pid
     /// when its wait starts and only read when rendering. Given no root (the
     /// default: a test, the recorder's own fold), it names none.
@@ -732,7 +736,24 @@ impl BuildState {
             BuildEventKind::LocalCacheHit { .. }
             | BuildEventKind::LocalCacheMiss { .. }
             | BuildEventKind::RemoteCacheHit { .. }
-            | BuildEventKind::RemoteCacheMiss { .. } => {}
+            | BuildEventKind::RemoteCacheMiss { .. }
+            | BuildEventKind::RemoteCacheSkipped { .. } => {}
+            BuildEventKind::RemoteCacheCredentialWaitStart { addr, credential } => {
+                // A repeated Start replaces the wait, so it counts once.
+                self.end_credential_wait(addr);
+                self.credential_waits
+                    .insert(addr.clone(), (credential.clone(), ev.at_unix_ms));
+                let key = (ev.at_unix_ms, addr.clone());
+                self.spot.credential.insert(key.clone());
+                self.spot
+                    .by_credential
+                    .entry(credential.clone())
+                    .or_default()
+                    .insert(key);
+            }
+            BuildEventKind::RemoteCacheCredentialWaitEnd { addr, .. } => {
+                self.end_credential_wait(addr);
+            }
             // The per-target hit bit is the model's; a retracted hit clears it.
             BuildEventKind::CacheOutcome {
                 addr,
@@ -1005,6 +1026,23 @@ impl BuildState {
         self.admission_waits.remove(addr);
     }
 
+    /// Drop `addr`'s wait for a cache credential, if any, and take it out of
+    /// the spotlight's order, with its credential's group once the last waiter
+    /// leaves it.
+    fn end_credential_wait(&mut self, addr: &str) {
+        let Some((credential, since)) = self.credential_waits.remove(addr) else {
+            return;
+        };
+        let key = (since, addr.to_owned());
+        self.spot.credential.remove(&key);
+        if let Some(group) = self.spot.by_credential.get_mut(&credential) {
+            group.remove(&key);
+            if group.is_empty() {
+                self.spot.by_credential.remove(&credential);
+            }
+        }
+    }
+
     /// Take a scratch wait that ended or was replaced out of the spotlight's
     /// order, dropping its cache's group once the last waiter leaves it.
     fn unindex_scratch_wait(&mut self, addr: &str, w: &ScratchWait) {
@@ -1178,20 +1216,22 @@ impl BuildState {
     /// a second by the recorder, on its own thread.
     pub fn snapshot_capped(&self, cap: usize) -> crate::tui::session::SessionSnapshot {
         use crate::tui::session::format::{
-            AdmissionWaitEntry, ListTotal, ListTotals, LockWaitEntry, RunningTarget,
-            SessionSnapshot, SnapshotCounts,
+            AdmissionWaitEntry, CredentialWaitEntry, ListTotal, ListTotals, LockWaitEntry,
+            RunningTarget, SessionSnapshot, SnapshotCounts,
         };
         let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
-        let mut running: Vec<(&str, Op, u64)> = self
+        let mut running: Vec<(&str, &'static str, u64)> = self
             .dash
             .open_ops()
-            .filter_map(|(id, r)| Some((self.dash.addr(id), r.op()?, r.op_since_ms)))
+            .filter_map(|(id, r)| Some((self.dash.addr(id), r.op()?.name(), r.op_since_ms)))
             .collect();
         running.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(b.0)));
         let running_unblocked = running
             .iter()
             .filter(|(addr, ..)| {
-                !self.lock_waits.contains_key(*addr) && !self.admission_waits.contains_key(*addr)
+                !self.lock_waits.contains_key(*addr)
+                    && !self.admission_waits.contains_key(*addr)
+                    && !self.credential_waits.contains_key(*addr)
             })
             .count();
         let all = self.dash.counts(CountScope::All);
@@ -1204,10 +1244,14 @@ impl BuildState {
         let mut admission_waits: Vec<(&String, &AdmissionWait)> =
             self.admission_waits.iter().collect();
         admission_waits.sort_by(|a, b| a.0.cmp(b.0));
+        let mut credential_waits: Vec<(&String, &(String, u64))> =
+            self.credential_waits.iter().collect();
+        credential_waits.sort_by(|a, b| a.0.cmp(b.0));
         let mut waiting: Vec<&String> = lock_waits
             .iter()
             .map(|(addr, _)| *addr)
             .chain(admission_waits.iter().map(|(addr, _)| *addr))
+            .chain(credential_waits.iter().map(|(addr, _)| *addr))
             .collect();
         waiting.sort();
         waiting.dedup();
@@ -1217,13 +1261,14 @@ impl BuildState {
             failed: ListTotal::of(all.failed_total(), cap),
             lock_waits: ListTotal::of(lock_waits.len(), cap),
             admission_waits: ListTotal::of(admission_waits.len(), cap),
+            credential_waits: ListTotal::of(credential_waits.len(), cap),
         };
         let running: Vec<RunningTarget> = running
             .into_iter()
             .take(cap)
             .map(|(addr, op, since)| RunningTarget {
                 addr: addr.to_owned(),
-                op: op.name().to_owned(),
+                op: op.to_owned(),
                 since_unix_ms: since,
             })
             .collect();
@@ -1252,6 +1297,15 @@ impl BuildState {
                 since_unix_ms: w.since_ms,
             })
             .collect();
+        let credential_waits: Vec<CredentialWaitEntry> = credential_waits
+            .into_iter()
+            .take(cap)
+            .map(|(addr, (credential, since))| CredentialWaitEntry {
+                addr: addr.clone(),
+                credential: credential.clone(),
+                since_unix_ms: *since,
+            })
+            .collect();
         let waiting: Vec<String> = waiting.into_iter().take(cap).cloned().collect();
         SessionSnapshot {
             first_event_unix_ms: self.started_at_ms,
@@ -1277,6 +1331,7 @@ impl BuildState {
                 .collect(),
             lock_waits,
             admission_waits,
+            credential_waits,
             totals,
             ..SessionSnapshot::default()
         }

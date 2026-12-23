@@ -46,8 +46,9 @@ pub struct ListRow {
     /// The PROGRESS column's numbers; `null` before the session wrote its
     /// first `status.json`.
     progress: Option<Progress>,
-    /// The NOW column for a live session: the lock or pool it waits on, else
-    /// its oldest running target. `null` once it ended, or with nothing on.
+    /// The NOW column for a live session: the lock, pool or (with nothing
+    /// else running) cache credential it waits on, else its oldest running
+    /// target. `null` once it ended, or with nothing on.
     /// Human text, not a stable field: an agent reads `blocked_on` and
     /// `progress`.
     now: Option<String>,
@@ -326,7 +327,8 @@ fn row(e: &SessionEntry, every: &[&SessionEntry], opts: ViewOpts) -> [String; 7]
     ]
 }
 
-/// What a live session is on: the lock it waits for and who holds it, else its
+/// What a live session is on: the lock it waits for and who holds it, else the
+/// pool, else (while every running target waits) the cache credential, else its
 /// oldest running target.
 fn now_cell(
     s: &crate::tui::session::SessionSnapshot,
@@ -349,6 +351,16 @@ fn now_cell(
     }
     if let Some(w) = s.admission_waits.first() {
         return format!("{} waits for {}", escape(&w.addr), escape(&w.pool));
+    }
+    // Announced from its first instant, so a target that runs comes first.
+    if super::every_running_waits(s)
+        && let Some(w) = s.credential_waits.first()
+    {
+        return format!(
+            "{} waits for cache credential {}",
+            escape(&w.addr),
+            escape(&w.credential)
+        );
     }
     match s.running.first() {
         Some(r) => format!(

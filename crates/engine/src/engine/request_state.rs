@@ -158,6 +158,29 @@ pub struct DepDag {
     /// Held here rather than beside the graph so a walk reads it under the
     /// one `dep_dag` lock, which stays a leaf.
     requested: FxHashSet<u32>,
+    /// The targets a provider's `get` or `list` can be waiting on: those it
+    /// builds through its executor, and what such a build reaches where no
+    /// edge says so (a speculative one). Recorded from the request's start,
+    /// only with a credentialed remote cache ([`RequestState::needs_built`]).
+    graph_roots: FxHashSet<u32>,
+    /// Per node, the graph root it was first reached from, or [`UNSEEN`]:
+    /// the targets some provider may be waiting on. `None` until the first
+    /// [`DepDag::listen`], so a request that never waits on a closure walk
+    /// pays nothing for it; from then on kept up to date by
+    /// [`DepDag::commit_edge`] and [`DepDag::add_graph_root`], and never
+    /// cleared within the request.
+    needed: Option<Vec<u32>>,
+    /// Who to tell, with the root, once a node becomes needed.
+    mark_listeners: FxHashMap<u32, Vec<tokio::sync::oneshot::Sender<Addr>>>,
+}
+
+/// Whether a target is needed by a provider ([`DepDag::listen`]).
+#[derive(Debug)]
+pub(crate) enum Needed {
+    /// It is: the target the provider asked for that reaches it.
+    By(Addr),
+    /// Not so far: receives that target if it comes to be.
+    NotYet(tokio::sync::oneshot::Receiver<Addr>),
 }
 
 /// Unvisited, in the dense per-node tables of a [`DepDag`] walk.
@@ -370,6 +393,79 @@ impl DepDag {
         self.succ[f as usize].push(t);
         self.pred[t as usize].push(f);
         self.edges.insert(edge_key(f, t));
+        if let Some(needed) = &self.needed {
+            let root = needed[f as usize];
+            if root != UNSEEN {
+                self.mark_needed(t, root);
+            }
+        }
+    }
+
+    /// Record `addr` as a graph root (see [`DepDag::graph_roots`]). Adds no
+    /// edge: the cycle check, the failure paths and the counts never see it.
+    pub(crate) fn add_graph_root(&mut self, addr: &Addr) {
+        let n = self.get_or_insert(addr);
+        if self.graph_roots.insert(n) {
+            self.mark_needed(n, n);
+        }
+    }
+
+    /// Whether `addr` is needed by a provider, answered or subscribed to in
+    /// one step under the graph's lock: a root or an edge recorded after this
+    /// reaches the receiver.
+    pub(crate) fn listen(&mut self, addr: &Addr) -> Needed {
+        let n = self.get_or_insert(addr);
+        if self.needed.is_none() {
+            self.needed = Some(vec![UNSEEN; self.nodes.len()]);
+            let mut roots: Vec<u32> = self.graph_roots.iter().copied().collect();
+            // Set iteration order must not pick which root is reported.
+            roots.sort_unstable();
+            for root in roots {
+                self.mark_needed(root, root);
+            }
+        }
+        if let Some(&root) = self.needed.as_ref().and_then(|v| v.get(n as usize))
+            && let Some(root) = self.nodes.get(root as usize)
+        {
+            return Needed::By(root.clone());
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let listeners = self.mark_listeners.entry(n).or_default();
+        // Forget the listeners that stopped waiting, only when the list would
+        // grow, and leave room for as many again as are left: a scan is paid
+        // for by the pushes since the last one, so `n` listens cost O(n).
+        if listeners.len() == listeners.capacity() {
+            listeners.retain(|tx| !tx.is_closed());
+            listeners.reserve(listeners.len().max(4));
+        }
+        listeners.push(tx);
+        Needed::NotYet(rx)
+    }
+
+    /// Mark `n`, and everything it reaches that is not marked yet, as needed
+    /// by `root`, telling their listeners. Nothing before the first
+    /// [`DepDag::listen`]. A marked node's successors are always marked, so
+    /// each node is visited once per request.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "`needed` grows with the nodes in get_or_insert, and callers pass node indices"
+    )]
+    fn mark_needed(&mut self, n: u32, root: u32) {
+        let Some(needed) = &mut self.needed else {
+            return;
+        };
+        let mut stack = vec![n];
+        while let Some(n) = stack.pop() {
+            if needed[n as usize] != UNSEEN {
+                continue;
+            }
+            needed[n as usize] = root;
+            for tx in self.mark_listeners.remove(&n).into_iter().flatten() {
+                // A listener that stopped waiting is expected.
+                drop(tx.send(self.nodes[root as usize].clone()));
+            }
+            stack.extend_from_slice(&self.succ[n as usize]);
+        }
     }
 
     fn get_or_insert(&mut self, addr: &Addr) -> u32 {
@@ -382,6 +478,9 @@ impl DepDag {
         self.succ.push(Vec::new());
         self.pred.push(Vec::new());
         self.ord.push(idx);
+        if let Some(needed) = &mut self.needed {
+            needed.push(UNSEEN);
+        }
         self.index_of.insert(key, idx);
         idx
     }
@@ -1395,6 +1494,19 @@ pub struct RequestState {
     ///
     /// [`track_dep`]: RequestState::track_dep
     speculative: bool,
+    /// Set under a target being *built* from a speculative state (a provider
+    /// asked for it through its executor), with a credentialed cache: its
+    /// waits are real, but [`track_dep`] records no edge for them, so it
+    /// records each dependency as a graph root instead
+    /// ([`DepDag::graph_roots`]). Set by [`for_build`], inherited by forks,
+    /// cleared by [`speculative`]: a candidate only inspected is waited on by
+    /// nothing, and marking every candidate of a `label()` query would make
+    /// every one of them skip the cache.
+    ///
+    /// [`track_dep`]: RequestState::track_dep
+    /// [`for_build`]: RequestState::for_build
+    /// [`speculative`]: RequestState::speculative
+    speculative_build: bool,
     /// The cache credentials whose closure walk this subtree runs under (D36).
     /// A target a provider's executor builds during the walk is resolved
     /// under the walk's state, so it inherits this and joins those
@@ -1483,25 +1595,30 @@ pub struct FailFastStopped {
 /// A [`RequestState`] that does not keep its request alive: what a task
 /// detached from every frame (a cache credential's closure walk, D36) holds
 /// between its steps. Built by [`RequestState::for_closure_walk`].
+///
+/// Carries nothing of the state it was made from but the request, the walks
+/// it runs under and the skipped providers (why:
+/// [`RequestState::for_closure_walk`]).
 pub(crate) struct WeakRequestState {
     data: Weak<RequestStateData>,
     skip_providers: Arc<HashSet<String>>,
-    speculative: bool,
     closure_walks: Option<Arc<[Addr]>>,
-    fetch: Option<Arc<crate::engine::event::FetchScope>>,
 }
 
 impl WeakRequestState {
     /// The state, while its request lives; `None` once every frame, and the
-    /// request's owner, dropped it. With no parent: the holder is no frame.
+    /// request's owner, dropped it. With no parent (the holder is no frame),
+    /// and, but for the skipped providers, otherwise as a request's own first
+    /// state is.
     pub(crate) fn upgrade(&self) -> Option<Arc<RequestState>> {
         Some(Arc::new(RequestState {
             data: self.data.upgrade()?,
             skip_providers: Arc::clone(&self.skip_providers),
             crumbs: None,
-            speculative: self.speculative,
+            speculative: false,
+            speculative_build: false,
             closure_walks: self.closure_walks.clone(),
-            fetch: self.fetch.clone(),
+            fetch: None,
             tracked: Mutex::new(FxHashSet::default()),
         }))
     }
@@ -2397,6 +2514,21 @@ impl RequestState {
 
     /// Returns a child RequestState sharing the same data but with a new parent.
     pub fn with_parent(&self, parent: Addr) -> Arc<RequestState> {
+        self.child(parent, self.speculative_build)
+    }
+
+    /// [`with_parent`](Self::with_parent) for a target being built, not only
+    /// resolved. `credentialed`: a remote cache names a credential, so a
+    /// build under a speculative state records what it waits on (see
+    /// `speculative_build`).
+    pub(crate) fn for_build(&self, target: Addr, credentialed: bool) -> Arc<RequestState> {
+        self.child(
+            target,
+            self.speculative_build || (self.speculative && credentialed),
+        )
+    }
+
+    fn child(&self, parent: Addr, speculative_build: bool) -> Arc<RequestState> {
         let crumbs = Some(Arc::new(Crumb {
             addr: parent,
             parent: self.crumbs.clone(),
@@ -2406,6 +2538,7 @@ impl RequestState {
             skip_providers: Arc::clone(&self.skip_providers),
             crumbs,
             speculative: self.speculative,
+            speculative_build,
             closure_walks: self.closure_walks.clone(),
             fetch: self.fetch.clone(),
             tracked: Mutex::new(FxHashSet::default()),
@@ -2421,6 +2554,7 @@ impl RequestState {
             skip_providers: Arc::clone(&self.skip_providers),
             crumbs: self.crumbs.clone(),
             speculative: self.speculative,
+            speculative_build: self.speculative_build,
             closure_walks: self.closure_walks.clone(),
             fetch: Some(Arc::new(crate::engine::event::FetchScope {
                 credential: credential.format(),
@@ -2438,7 +2572,17 @@ impl RequestState {
     /// A state for a cache credential's closure walk (D36): no parent, so the
     /// walk's `get_spec`/`get_def` record no edge from the target that
     /// started it, and marked with `credential`, so a target a provider's
-    /// executor builds under the walk joins its closure set.
+    /// executor builds under the walk joins its closure set. The speculative
+    /// mode and the fetch scope of the target that started it are not carried
+    /// over: they are that target's, the walk's set is the request's.
+    ///
+    /// The skipped providers are carried over, because the specs the walk
+    /// resolves are shared with the request. A walk started inside a
+    /// provider's nested build that did not skip that provider would resolve
+    /// its targets through a query, join a `get` in flight that waits for
+    /// that very build, and hang. The cost: a query target such a walk
+    /// resolves first keeps, for the request, a dep list without the skipped
+    /// provider's targets, as when the nested build resolves it first.
     ///
     /// Weak: the walk is a task detached from every frame, and must not keep
     /// the request alive between its steps. Each step upgrades it.
@@ -2450,9 +2594,7 @@ impl RequestState {
         WeakRequestState {
             data: Arc::downgrade(&self.data),
             skip_providers: Arc::clone(&self.skip_providers),
-            speculative: self.speculative,
             closure_walks: Some(walks),
-            fetch: self.fetch.clone(),
         }
     }
 
@@ -2472,6 +2614,7 @@ impl RequestState {
             skip_providers: Arc::new(set),
             crumbs: self.crumbs.clone(),
             speculative: self.speculative,
+            speculative_build: self.speculative_build,
             closure_walks: self.closure_walks.clone(),
             fetch: self.fetch.clone(),
             tracked: Mutex::new(FxHashSet::default()),
@@ -2493,6 +2636,7 @@ impl RequestState {
             skip_providers: Arc::clone(&self.skip_providers),
             crumbs: self.crumbs.clone(),
             speculative: true,
+            speculative_build: false,
             closure_walks: self.closure_walks.clone(),
             fetch: self.fetch.clone(),
             tracked: Mutex::new(FxHashSet::default()),
@@ -2511,6 +2655,19 @@ impl RequestState {
         self.data.speculative_live.load(Ordering::Acquire)
     }
 
+    /// Record that a provider waits on `addr`'s build ([`DepDag::graph_roots`]):
+    /// from here on, `addr` and all it depends on never wait on a cache
+    /// credential's closure walk, which may be waiting on that provider.
+    pub(crate) fn needs_built(&self, addr: &Addr) {
+        self.data.dep_dag.lock().add_graph_root(addr);
+    }
+
+    /// Whether a provider waits on `addr`, through any number of targets, or
+    /// how to learn that one does ([`DepDag::listen`]).
+    pub(crate) fn listen_needed(&self, addr: &Addr) -> Needed {
+        self.data.dep_dag.lock().listen(addr)
+    }
+
     /// Record that the current `parent` depends on `addr`, returning a
     /// [`CycleError`] if that closes a cycle.
     ///
@@ -2519,7 +2676,8 @@ impl RequestState {
     /// memoizer would deadlock. A speculative inspection instead walks the
     /// breadcrumb chain: if `addr` is already an ancestor it's a cycle (skip the
     /// candidate), otherwise it proceeds without touching the shared graph, so a
-    /// rejected candidate never pollutes it.
+    /// rejected candidate never pollutes it. Under a target being built from a
+    /// speculative state, `addr` is recorded as a graph root (no edge).
     pub fn track_dep(&self, addr: &Addr) -> Result<(), CycleError> {
         if self.speculative {
             let mut cur = self.crumbs.as_deref();
@@ -2533,6 +2691,9 @@ impl RequestState {
                     return Err(CycleError { path });
                 }
                 cur = crumb.parent.as_deref();
+            }
+            if self.speculative_build {
+                self.needs_built(addr);
             }
             Ok(())
         } else if let Some(parent) = self.parent() {
@@ -3032,6 +3193,7 @@ impl Engine {
             skip_providers: Arc::new(HashSet::new()),
             crumbs: None,
             speculative: false,
+            speculative_build: false,
             closure_walks: None,
             fetch: None,
             tracked: Mutex::new(FxHashSet::default()),
@@ -3384,6 +3546,179 @@ mod tests {
         let mut dag = DepDag::new();
         let a = addr("a");
         assert!(dag.add_dep(&a, &a).is_err());
+    }
+
+    /// Listeners that stopped waiting do not pile up, and dropping them loses
+    /// none that still waits.
+    #[test]
+    fn listeners_that_left_are_forgotten_and_the_live_ones_told() {
+        let mut dag = DepDag::new();
+        let mut live = subscribe(&mut dag, "t");
+        for _ in 0..10_000 {
+            drop(subscribe(&mut dag, "t"));
+        }
+        let kept: usize = dag.mark_listeners.values().map(Vec::len).sum();
+        assert!(kept <= 16, "{kept} listeners kept for one that waits");
+        dag.add_graph_root(&addr("t"));
+        assert_eq!(live.try_recv().expect("told").name, "t");
+    }
+
+    /// The root `target` is needed by right now, by name.
+    fn needed_by(dag: &mut DepDag, target: &str) -> Option<String> {
+        match dag.listen(&addr(target)) {
+            Needed::By(root) => Some(root.name.clone()),
+            Needed::NotYet(_) => None,
+        }
+    }
+
+    fn subscribe(dag: &mut DepDag, target: &str) -> tokio::sync::oneshot::Receiver<Addr> {
+        match dag.listen(&addr(target)) {
+            Needed::NotYet(rx) => rx,
+            Needed::By(root) => panic!("{target} is already needed by {root}"),
+        }
+    }
+
+    /// Roots and edges recorded before anyone listens are found by the first
+    /// `listen`, transitively; what no root reaches is not marked.
+    #[test]
+    fn a_root_recorded_before_the_first_listen_marks_what_it_reaches() -> anyhow::Result<()> {
+        let mut dag = DepDag::new();
+        dag.add_dep(&addr("root"), &addr("mid"))?;
+        dag.add_graph_root(&addr("root"));
+        dag.add_dep(&addr("mid"), &addr("leaf"))?;
+        dag.add_dep(&addr("top"), &addr("root"))?;
+        assert!(dag.needed.is_none(), "nothing computed until asked");
+        assert_eq!(needed_by(&mut dag, "leaf").as_deref(), Some("root"));
+        assert_eq!(needed_by(&mut dag, "root").as_deref(), Some("root"));
+        assert_eq!(needed_by(&mut dag, "top"), None, "a consumer of the root");
+        assert_eq!(needed_by(&mut dag, "unknown"), None);
+        Ok(())
+    }
+
+    /// A root recorded after the first `listen` fires the listeners of all it
+    /// reaches, each with the root, and only those.
+    #[test]
+    fn a_root_recorded_after_the_first_listen_fires_the_listeners() -> anyhow::Result<()> {
+        let mut dag = DepDag::new();
+        dag.add_dep(&addr("root"), &addr("mid"))?;
+        dag.add_dep(&addr("mid"), &addr("leaf"))?;
+        let mut leaf = subscribe(&mut dag, "leaf");
+        let mut leaf_again = subscribe(&mut dag, "leaf");
+        let mut other = subscribe(&mut dag, "other");
+        assert!(leaf.try_recv().is_err());
+        dag.add_graph_root(&addr("root"));
+        assert_eq!(leaf.try_recv()?.name, "root");
+        assert_eq!(leaf_again.try_recv()?.name, "root", "every listener");
+        assert!(other.try_recv().is_err(), "nothing needs it");
+        assert_eq!(needed_by(&mut dag, "leaf").as_deref(), Some("root"));
+        Ok(())
+    }
+
+    /// An edge out of a marked node marks its target and what that reaches,
+    /// also for nodes the graph first sees after the marks were computed.
+    #[test]
+    fn an_edge_added_later_fires_the_listeners() -> anyhow::Result<()> {
+        let mut dag = DepDag::new();
+        dag.add_graph_root(&addr("root"));
+        let mut leaf = subscribe(&mut dag, "leaf");
+        dag.add_dep(&addr("new"), &addr("leaf"))?;
+        assert!(leaf.try_recv().is_err(), "an unmarked node's edge");
+        dag.add_dep(&addr("root"), &addr("new"))?;
+        assert_eq!(leaf.try_recv()?.name, "root");
+        Ok(())
+    }
+
+    /// A node keeps the first root that reached it, and a second root does
+    /// not hide what only it reaches.
+    #[test]
+    fn a_marked_node_keeps_its_root() -> anyhow::Result<()> {
+        let mut dag = DepDag::new();
+        dag.add_graph_root(&addr("first"));
+        dag.add_dep(&addr("first"), &addr("shared"))?;
+        assert_eq!(needed_by(&mut dag, "shared").as_deref(), Some("first"));
+        let mut own = subscribe(&mut dag, "own");
+        dag.add_dep(&addr("second"), &addr("shared"))?;
+        dag.add_dep(&addr("second"), &addr("own"))?;
+        dag.add_graph_root(&addr("second"));
+        assert_eq!(needed_by(&mut dag, "shared").as_deref(), Some("first"));
+        assert_eq!(own.try_recv()?.name, "second");
+        Ok(())
+    }
+
+    /// An edge the cycle check refuses marks nothing.
+    #[test]
+    fn a_rejected_edge_marks_nothing() -> anyhow::Result<()> {
+        let mut dag = DepDag::new();
+        dag.add_dep(&addr("a"), &addr("root"))?;
+        dag.add_graph_root(&addr("root"));
+        assert_eq!(needed_by(&mut dag, "a"), None);
+        assert!(dag.add_dep(&addr("root"), &addr("a")).is_err());
+        assert_eq!(needed_by(&mut dag, "a"), None);
+        Ok(())
+    }
+
+    /// What a speculative build waits on is recorded as roots, with no edge:
+    /// the shared cycle check does not see them, and candidates only
+    /// inspected (`speculative`), under it or not, are not recorded at all.
+    #[test]
+    fn a_speculative_build_records_roots_and_no_edges() -> anyhow::Result<()> {
+        let (_dir, engine) = test_engine()?;
+        let root = engine.new_state();
+        let spec = root.speculative();
+        spec.with_parent(addr("candidate"))
+            .track_dep(&addr("inspected"))?;
+        spec.for_build(addr("uncredentialed"), false)
+            .track_dep(&addr("inspected"))?;
+
+        let build = spec.for_build(addr("built"), true);
+        build.track_dep(&addr("dep"))?;
+        build
+            .with_skip_provider("p")
+            .with_parent(addr("dep"))
+            .track_dep(&addr("dep_of_dep"))?;
+        build
+            .speculative()
+            .with_parent(addr("candidate"))
+            .track_dep(&addr("inspected"))?;
+        root.for_build(addr("real"), true)
+            .track_dep(&addr("real_dep"))?;
+
+        let mut dag = root.data.dep_dag.lock();
+        assert_eq!(needed_by(&mut dag, "dep").as_deref(), Some("dep"));
+        assert_eq!(
+            needed_by(&mut dag, "dep_of_dep").as_deref(),
+            Some("dep_of_dep")
+        );
+        assert_eq!(needed_by(&mut dag, "inspected"), None);
+        assert_eq!(needed_by(&mut dag, "real_dep"), None, "an edge, no root");
+        // Were `built → dep` an edge, this would close a cycle.
+        dag.add_dep(&addr("dep"), &addr("built"))?;
+        Ok(())
+    }
+
+    /// A walk's state is the request's own but for the providers its starter
+    /// skipped, and takes no part in the count of speculative states.
+    #[test]
+    fn a_closure_walks_state_carries_only_its_starters_skipped_providers() -> anyhow::Result<()> {
+        let (_dir, engine) = test_engine()?;
+        let root = engine.new_state();
+        let credential = addr("credential");
+        let weak = root
+            .speculative()
+            .with_skip_provider("p")
+            .for_cache_fetch(&addr("other"))
+            .for_build(addr("t"), true)
+            .for_closure_walk(&credential);
+        let live = root.speculative_live();
+        let walk = weak.upgrade().ok_or_else(|| anyhow::anyhow!("gone"))?;
+        assert_eq!(*walk.skip_providers, HashSet::from(["p".to_string()]));
+        assert!(!walk.speculative && !walk.speculative_build);
+        assert!(walk.fetch_scope().is_none());
+        assert!(walk.parent().is_none());
+        assert!(walk.under_closure_walk(&credential));
+        drop(walk);
+        assert_eq!(root.speculative_live(), live);
+        Ok(())
     }
 
     fn cycle_names(e: &CycleError) -> Vec<String> {

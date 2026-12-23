@@ -85,6 +85,11 @@ finished.
   Adding them made a 99.99%-cached run report `50.0%`. The per-target outcome is its own event,
   `CacheOutcome` (one per cacheable addr per request), with `CacheHitRebuilt` taking a hit back;
   every count and rate in the report is folded from those two through `hcore::events::CacheCounts`.
+- `RemoteCacheSkipped` — a cache that was not asked, for the reason `closure` or `closure_pending`.
+  It does not count as a hit or a miss. The other skip reasons appear only in the `RemoteCacheSkips`
+  totals.
+- `RemoteCacheCredentialWaitStart` / `End` — a target's phase, `waiting for the cache credential`,
+  never an execution
 - `ResultStart` — per-target start time
 - `GcTargetSwept`
 

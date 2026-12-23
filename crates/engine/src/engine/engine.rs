@@ -534,9 +534,10 @@ pub struct Engine {
     /// ([`Self::finish_remote_caches`]).
     pub(crate) remote_caches: crate::engine::cache_backend_registry::RemoteCacheSlot,
 
-    /// Builds a provider asked for through its executor, in flight: while
-    /// one runs, no target waits on a cache credential's closure walk (D36).
-    pub(crate) provider_builds: crate::engine::cache_credential::ProviderBuilds,
+    /// Targets a provider needs that are blocked out of its request's sight:
+    /// while there is one, no lookup waits on a cache credential's closure
+    /// walk (D36).
+    pub(crate) blocked_targets: crate::engine::cache_credential::BlockedTargets,
 
     /// Every plugin's functions, keyed `(plugin, fn)`. Built
     /// incrementally while plugins register (`Arc::get_mut`, so only while the
@@ -1276,7 +1277,7 @@ impl Engine {
             credential_env_key: std::sync::OnceLock::new(),
             deferred_values: hcore::hmemoizer::Memoizer::with_tag_task("deferred_value", runtime),
             remote_caches,
-            provider_builds: Default::default(),
+            blocked_targets: Default::default(),
             functions: Arc::new(FunctionRegistry::default()),
             function_slot: FunctionSlot::new(),
             driver_schema_slot: hplugin::driver::DriverSchemaSlot::new(),

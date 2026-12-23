@@ -61,7 +61,8 @@ pub enum SessionCommands {
     /// STATE is computed by this viewer:
     ///
     /// - `running`: live, with a target working.
-    /// - `waiting`: live, every open target in a lock or admission wait.
+    /// - `waiting`: live, every open target in a lock, admission or
+    ///   cache-credential wait.
     /// - `quiet`: live, no event for longer than `--stall-notice` (60s when
     ///   it is off); not a verdict, a long compile is quiet too.
     /// - `ok` / `failed`: ended, by its exit code.
@@ -405,9 +406,11 @@ pub(crate) enum BlockedOn {
     },
     /// Admission into a resource pool.
     Admission { addr: String, pool: String },
+    /// A remote cache's credential, before the target's lookup there.
+    Credential { addr: String, credential: String },
 }
 
-/// Every wait in `status`, lock waits first, each holder pid mapped to the
+/// Every wait in `status`, lock waits first, then admission, each holder pid mapped to the
 /// session that records it.
 pub(crate) fn blocked_on(
     status: &crate::tui::session::SessionSnapshot,
@@ -429,6 +432,15 @@ pub(crate) fn blocked_on(
             addr: w.addr.clone(),
             pool: w.pool.clone(),
         }))
+        .chain(
+            status
+                .credential_waits
+                .iter()
+                .map(|w| BlockedOn::Credential {
+                    addr: w.addr.clone(),
+                    credential: w.credential.clone(),
+                }),
+        )
         .collect()
 }
 

@@ -57,6 +57,9 @@ pub(crate) enum Phase {
     /// slot guard and precedes the worker permit), so unlike a background upload
     /// it belongs in "running longest".
     ScratchPrepare,
+    /// Waiting for a remote cache's credential before the lookup. Not
+    /// execution: it moves no counter, only names what the target is on.
+    CredentialWait,
     CachePull,
     LocalCacheWrite,
 }
@@ -66,6 +69,7 @@ impl Phase {
         match self {
             Phase::Execute => "execute",
             Phase::ScratchPrepare => "scratch prepare",
+            Phase::CredentialWait => "waiting for the cache credential",
             Phase::CachePull => "cache pull",
             Phase::LocalCacheWrite => "cache write",
         }
@@ -510,6 +514,9 @@ impl Tally {
                 }
                 self.clear_phase(addr);
             }
+            BuildEventKind::RemoteCacheCredentialWaitStart { addr, .. } => {
+                self.start_phase(addr, Phase::CredentialWait, ev.at_unix_ms);
+            }
             BuildEventKind::RemoteCacheReadStart { addr } => {
                 self.start_phase(addr, Phase::CachePull, ev.at_unix_ms);
             }
@@ -523,6 +530,7 @@ impl Tally {
                 self.uploads_done = self.uploads_done.saturating_add(1);
             }
             BuildEventKind::RemoteCacheReadEnd { addr, .. }
+            | BuildEventKind::RemoteCacheCredentialWaitEnd { addr, .. }
             | BuildEventKind::LocalCacheWriteEnd { addr, .. } => {
                 self.clear_phase(addr);
             }
@@ -533,7 +541,9 @@ impl Tally {
             | BuildEventKind::RemoteCacheHit { addr, .. } => {
                 self.ensure(addr, ev.at_unix_ms);
             }
-            BuildEventKind::RemoteCacheMiss { .. } | BuildEventKind::LocalCacheMiss { .. } => {}
+            BuildEventKind::RemoteCacheMiss { .. }
+            | BuildEventKind::LocalCacheMiss { .. }
+            | BuildEventKind::RemoteCacheSkipped { .. } => {}
 
             BuildEventKind::CacheOutcome { addr, outcome, .. } => {
                 self.cache.apply(&ev.kind);
@@ -1802,6 +1812,44 @@ mod tests {
         t.apply(&ev(0, outcome("//a:x", CacheOutcomeKind::LocalHit)));
         t.apply(&ev(0, outcome("//a:y", CacheOutcomeKind::Miss)));
         assert_eq!(t.counters().hit_rate(), Some(0.5));
+    }
+
+    /// The wait for a cache credential is what the target is on, never an
+    /// execution; it and the skip leave every count and the hit rate alone.
+    #[test]
+    fn a_credential_wait_and_skip_count_nothing() {
+        let mut t = Tally::default();
+        t.apply(&ev(
+            0,
+            BuildEventKind::RemoteCacheCredentialWaitStart {
+                addr: "//a:x".into(),
+                credential: "//auth:c".into(),
+            },
+        ));
+        let phase = |t: &Tally| t.live.get("//a:x").and_then(|r| r.phase);
+        assert_eq!(phase(&t), Some((Phase::CredentialWait, 0)));
+        t.apply(&ev(
+            10,
+            BuildEventKind::RemoteCacheCredentialWaitEnd {
+                addr: "//a:x".into(),
+                credential: "//auth:c".into(),
+                outcome: hcore::events::CredentialWaitOutcome::Answered,
+            },
+        ));
+        t.apply(&ev(
+            10,
+            BuildEventKind::RemoteCacheSkipped {
+                addr: "//a:x".into(),
+                cache: "shared".into(),
+                credential: "//auth:c".into(),
+                reason: "closure".into(),
+                cause: None,
+                needed_by: None,
+            },
+        ));
+        assert_eq!(phase(&t), None, "cleared on end");
+        assert_eq!(t.counters().executed, 0);
+        assert!(t.counters().hit_rate().is_none());
     }
 
     #[test]

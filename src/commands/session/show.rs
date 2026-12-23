@@ -21,7 +21,8 @@ use crate::tui::session::{
     ApprovalStanding, HeaderKind, SessionEntry, SessionItem, SessionMeta, SessionRecordKind,
     SessionSnapshot, SessionSource,
     format::{
-        AdmissionWaitEntry, ListTotals, LockWaitEntry, RunningTarget, SessionEnd, SnapshotCounts,
+        AdmissionWaitEntry, CredentialWaitEntry, ListTotals, LockWaitEntry, RunningTarget,
+        SessionEnd, SnapshotCounts,
     },
     holder_session,
 };
@@ -158,7 +159,8 @@ pub struct ShowView<'a> {
     counts: &'a SnapshotCounts,
     /// Targets with an operation open, oldest first.
     running: &'a [RunningTarget],
-    /// Targets blocked on a result lock or on admission, sorted.
+    /// Targets blocked on a result lock, on admission or on a remote cache's
+    /// credential, sorted.
     waiting: &'a [String],
     /// Failed targets, in failure order.
     failed: &'a [String],
@@ -166,6 +168,8 @@ pub struct ShowView<'a> {
     lock_waits: &'a [LockWaitEntry],
     /// Resource-pool admissions waited on.
     admission_waits: &'a [AdmissionWaitEntry],
+    /// Remote-cache credentials waited on.
+    credential_waits: &'a [CredentialWaitEntry],
     /// Each list's full length, and whether it was cut.
     totals: &'a ListTotals,
     /// The event log hit its cap; the fold is short of the session.
@@ -197,6 +201,7 @@ impl<'a> ShowView<'a> {
             failed,
             lock_waits,
             admission_waits,
+            credential_waits,
             totals,
             truncated,
             end,
@@ -216,6 +221,7 @@ impl<'a> ShowView<'a> {
             failed,
             lock_waits,
             admission_waits,
+            credential_waits,
             totals,
             truncated: *truncated,
             end: end.as_ref(),
@@ -497,6 +503,15 @@ fn stuck_on<'a>(
         ));
     }
     more(&mut block, snapshot.admission_waits.len());
+    for w in snapshot.credential_waits.iter().take(MAX_ROWS) {
+        block.push_str(&format!(
+            "  {}   waiting {} for cache credential {}\n",
+            escape(&w.addr),
+            ago(now_ms, w.since_unix_ms),
+            escape(&w.credential)
+        ));
+    }
+    more(&mut block, snapshot.credential_waits.len());
     let long: Vec<_> = snapshot
         .running
         .iter()

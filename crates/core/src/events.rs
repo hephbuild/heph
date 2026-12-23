@@ -73,6 +73,11 @@
 //! then a `RemoteCacheMiss`. They are for timelines and tier statistics.
 //! **Never fold them into a hit count or a hit rate**: doing so counts every
 //! remote hit as a miss and every full miss twice.
+//! [`RemoteCacheSkipped`](BuildEventKind::RemoteCacheSkipped) (a tier that was
+//! not asked) and the
+//! [`RemoteCacheCredentialWaitStart`](BuildEventKind::RemoteCacheCredentialWaitStart)
+//! / `End` pair do not count as hits or misses either: the target's own
+//! outcome is still its `CacheOutcome`.
 //!
 //! Per-target numbers come from [`CacheOutcome`](BuildEventKind::CacheOutcome)
 //! (at most one per cacheable addr per request; none when the resolution fails
@@ -959,6 +964,66 @@ pub enum BuildEventKind {
         #[serde(default)]
         skips: BTreeMap<String, u64>,
     },
+    /// A target that missed locally started waiting for the credential of a
+    /// remote cache before its lookup: for heph to work out which targets the
+    /// credential needs, then for the credential's fetch. Emitted as the wait
+    /// starts, with no threshold, and only for a real wait: a lookup that
+    /// goes on, or skips the cache, at once emits none. At most one per
+    /// lookup and credential, paired one-to-one with
+    /// [`RemoteCacheCredentialWaitEnd`](Self::RemoteCacheCredentialWaitEnd).
+    /// An older consumer reads it as [`BuildEventKind::Unknown`].
+    RemoteCacheCredentialWaitStart {
+        #[serde(default)]
+        addr: String,
+        /// The credential's address.
+        #[serde(default)]
+        credential: String,
+    },
+    /// The wait ended, also when it was cancelled or dropped. A `released`
+    /// wait is followed by a [`RemoteCacheSkipped`](Self::RemoteCacheSkipped)
+    /// for each cache it was for. An older consumer reads it as
+    /// [`BuildEventKind::Unknown`].
+    RemoteCacheCredentialWaitEnd {
+        #[serde(default)]
+        addr: String,
+        #[serde(default)]
+        credential: String,
+        #[serde(default)]
+        outcome: CredentialWaitOutcome,
+    },
+    /// A target's lookup sat out one remote cache that names a credential,
+    /// for a reason of this target's own: once per target and cache in a
+    /// resolution, however the target then ends. Never for a skip a
+    /// cancellation caused, and never for a cache that is off for the whole
+    /// run: [`RemoteCacheDisabled`](Self::RemoteCacheDisabled) says that
+    /// once, and [`RemoteCacheSkips`](Self::RemoteCacheSkips) has the total.
+    /// It does not count as a hit or a miss: count targets with
+    /// [`CacheOutcome`](Self::CacheOutcome). An older consumer reads it as
+    /// [`BuildEventKind::Unknown`].
+    RemoteCacheSkipped {
+        #[serde(default)]
+        addr: String,
+        /// The cache's configured name (`caches:` in `.hephconfig`).
+        #[serde(default)]
+        cache: String,
+        /// The credential's address.
+        #[serde(default)]
+        credential: String,
+        /// A stable key a program may branch on: `closure` (the credential
+        /// needs this target) or `closure_pending` (the lookup went on before
+        /// the credential was there; `cause` says why). The other keys of
+        /// [`RemoteCacheSkips`](Self::RemoteCacheSkips) appear only there.
+        #[serde(default)]
+        reason: String,
+        /// For `closure_pending`, why the lookup did not wait to the end.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cause: Option<CacheSkipCause>,
+        /// The target a provider asked for that needs this one (or is this
+        /// one). Set with cause `needed_by_provider`, and with `under_walk`
+        /// when it is known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        needed_by: Option<String>,
+    },
     /// What a run's refresh-ahead timer did with one credential it holds
     /// (R-D12): armed, refreshed a presented file before the material in it
     /// expired, failed, stopped. Carries no material. Repeated identical
@@ -1558,6 +1623,47 @@ impl CacheDisablePhase {
     pub fn sign_in_helps(self) -> bool {
         matches!(self, Self::Acquire | Self::Refresh)
     }
+}
+
+/// How a [`BuildEventKind::RemoteCacheCredentialWaitStart`] wait ended.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialWaitOutcome {
+    /// The wait got an answer: use the cache or skip it, see
+    /// [`RemoteCacheSkipped`](BuildEventKind::RemoteCacheSkipped). Also when
+    /// the credential could not be acquired, which turns the cache off
+    /// ([`RemoteCacheDisabled`](BuildEventKind::RemoteCacheDisabled)).
+    Answered,
+    /// The lookup stopped waiting before there was an answer: a provider
+    /// needs the target, a target a provider needs is blocked, or the work
+    /// waited on was abandoned.
+    Released,
+    /// The request was cancelled, or the wait dropped.
+    Cancelled,
+    /// An outcome this build does not know, from a newer host.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// Why a lookup skipped a cache rather than wait for its credential, in
+/// [`BuildEventKind::RemoteCacheSkipped`].
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheSkipCause {
+    /// A provider built the target while heph was working out what the
+    /// credential needs.
+    UnderWalk,
+    /// A provider is waiting for the target, or for one that needs it.
+    NeededByProvider,
+    /// A target a provider is waiting for is blocked by a lock, or by a
+    /// credential fetch another request makes.
+    NeededTargetBlocked,
+    /// Working out what the credential needs, or fetching it, was abandoned.
+    Abandoned,
+    /// A cause this build does not know, from a newer host.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Which cache tier a hit came from.
@@ -2964,6 +3070,105 @@ mod tests {
         );
     }
 
+    /// The credential wait and the per-target skip round-trip, a frame
+    /// missing their fields or carrying a newer value decodes, and a consumer
+    /// built before them skips them as `Unknown` and reads on.
+    #[test]
+    fn credential_waits_and_skips_round_trip_and_old_decoders_see_unknown() {
+        let wait = |outcome| BuildEventKind::RemoteCacheCredentialWaitEnd {
+            addr: "//a:x".into(),
+            credential: "//auth:c".into(),
+            outcome,
+        };
+        let skip = |cause, needed_by: Option<&str>| BuildEventKind::RemoteCacheSkipped {
+            addr: "//a:x".into(),
+            cache: "shared".into(),
+            credential: "//auth:c".into(),
+            reason: "closure_pending".into(),
+            cause,
+            needed_by: needed_by.map(str::to_owned),
+        };
+        let cases = [
+            (
+                BuildEventKind::RemoteCacheCredentialWaitStart {
+                    addr: "//a:x".into(),
+                    credential: "//auth:c".into(),
+                },
+                r#"{"type":"RemoteCacheCredentialWaitStart","addr":"//a:x","credential":"//auth:c"}"#,
+            ),
+            (
+                wait(CredentialWaitOutcome::Answered),
+                r#"{"type":"RemoteCacheCredentialWaitEnd","addr":"//a:x","credential":"//auth:c","outcome":"answered"}"#,
+            ),
+            (
+                wait(CredentialWaitOutcome::Released),
+                r#"{"type":"RemoteCacheCredentialWaitEnd","addr":"//a:x","credential":"//auth:c","outcome":"released"}"#,
+            ),
+            (
+                wait(CredentialWaitOutcome::Cancelled),
+                r#"{"type":"RemoteCacheCredentialWaitEnd","addr":"//a:x","credential":"//auth:c","outcome":"cancelled"}"#,
+            ),
+            (
+                skip(Some(CacheSkipCause::NeededByProvider), Some("//gen:b")),
+                r#"{"type":"RemoteCacheSkipped","addr":"//a:x","cache":"shared","credential":"//auth:c","reason":"closure_pending","cause":"needed_by_provider","needed_by":"//gen:b"}"#,
+            ),
+            (
+                skip(Some(CacheSkipCause::NeededTargetBlocked), None),
+                r#"{"type":"RemoteCacheSkipped","addr":"//a:x","cache":"shared","credential":"//auth:c","reason":"closure_pending","cause":"needed_target_blocked"}"#,
+            ),
+            (
+                skip(None, None),
+                r#"{"type":"RemoteCacheSkipped","addr":"//a:x","cache":"shared","credential":"//auth:c","reason":"closure_pending"}"#,
+            ),
+        ];
+
+        #[derive(serde::Deserialize, Debug)]
+        #[serde(tag = "type")]
+        enum OldKind {
+            #[serde(other)]
+            Unknown,
+        }
+        for (kind, want) in &cases {
+            let json = serde_json::to_string(kind).expect("encode");
+            assert_eq!(json, *want);
+            let back: BuildEventKind = serde_json::from_str(&json).expect("decode");
+            assert_eq!(serde_json::to_string(&back).expect("encode"), *want);
+            let OldKind::Unknown = serde_json::from_str(&json).expect("old decoder");
+        }
+
+        let decode = |json: &str| serde_json::from_str::<BuildEventKind>(json).expect("decodes");
+        for json in [
+            r#"{"type":"RemoteCacheCredentialWaitEnd"}"#,
+            r#"{"type":"RemoteCacheCredentialWaitEnd","outcome":"from_the_future"}"#,
+        ] {
+            assert!(
+                matches!(
+                    decode(json),
+                    BuildEventKind::RemoteCacheCredentialWaitEnd {
+                        outcome: CredentialWaitOutcome::Unknown,
+                        ..
+                    }
+                ),
+                "{json}"
+            );
+        }
+        assert!(matches!(
+            decode(r#"{"type":"RemoteCacheSkipped","addr":"//a:x"}"#),
+            BuildEventKind::RemoteCacheSkipped {
+                cause: None,
+                needed_by: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            decode(r#"{"type":"RemoteCacheSkipped","cause":"from_the_future"}"#),
+            BuildEventKind::RemoteCacheSkipped {
+                cause: Some(CacheSkipCause::Unknown),
+                ..
+            }
+        ));
+    }
+
     /// `PoolUsage` round-trips, a frame missing its later fields decodes,
     /// and a consumer built before it skips it as `Unknown` and reads on.
     #[test]
@@ -3369,6 +3574,14 @@ mod tests {
             BuildEventKind::RemoteCacheHit {
                 addr: "//a:z".into(),
                 cache: None,
+            },
+            BuildEventKind::RemoteCacheSkipped {
+                addr: "//a:w".into(),
+                cache: "shared".into(),
+                credential: "//auth:c".into(),
+                reason: "closure".into(),
+                cause: None,
+                needed_by: None,
             },
         ]);
         assert_eq!(c, CacheCounts::default());

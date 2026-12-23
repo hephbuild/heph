@@ -63,16 +63,21 @@ pub enum Op {
     /// process has nothing to do — a stall paragraph for a build that is working
     /// exactly as designed.
     ScratchPrepare,
+    /// A lookup waiting for a remote cache's credential. Work, not an idle
+    /// process: without it, a build whose every miss waits on a sign-in would
+    /// report that it has nothing to do.
+    CacheCredentialWait,
 }
 
 impl Op {
-    pub const ALL: [Op; 6] = [
+    pub const ALL: [Op; 7] = [
         Op::Result,
         Op::Execute,
         Op::RemoteCacheRead,
         Op::RemoteCacheWrite,
         Op::LocalCacheWrite,
         Op::ScratchPrepare,
+        Op::CacheCredentialWait,
     ];
 
     const fn idx(self) -> usize {
@@ -83,6 +88,7 @@ impl Op {
             Op::RemoteCacheWrite => 3,
             Op::LocalCacheWrite => 4,
             Op::ScratchPrepare => 5,
+            Op::CacheCredentialWait => 6,
         }
     }
 
@@ -95,19 +101,21 @@ impl Op {
             Op::RemoteCacheWrite => "remote-cache-write",
             Op::LocalCacheWrite => "local-cache-write",
             Op::ScratchPrepare => "scratch-prepare",
+            Op::CacheCredentialWait => "cache-credential-wait",
         }
     }
 
     /// Whether an "oldest open" age can be reported for this op.
     ///
-    /// Every op except [`Op::Result`] is bounded by a semaphore (workers, the
+    /// Every op except [`Op::Result`] and [`Op::CacheCredentialWait`] (any
+    /// number of misses may wait at once) is bounded by a semaphore (workers, the
     /// remote-cache request budget, the blocking pool), so a fixed slot array
     /// tracks all of them exactly. `Result` spans are *not* bounded — every
     /// ancestor holds one open while awaiting its children, so thousands are live
     /// at once on a deep graph. Rather than report an age from a slot array that
     /// silently evicted the span we care about, report count only and say so.
     pub const fn tracks_oldest(self) -> bool {
-        !matches!(self, Op::Result)
+        !matches!(self, Op::Result | Op::CacheCredentialWait)
     }
 
     /// Whether [`DiagState::add_bytes`] is ever called for this op.
@@ -986,6 +994,12 @@ impl hplugin::hook::Hook for DiagHook {
             BuildEventKind::RemoteCacheReadEnd { addr, .. } => {
                 s.op_end(Op::RemoteCacheRead, addr, now);
             }
+            BuildEventKind::RemoteCacheCredentialWaitStart { addr, .. } => {
+                s.op_start(Op::CacheCredentialWait, addr, now);
+            }
+            BuildEventKind::RemoteCacheCredentialWaitEnd { addr, .. } => {
+                s.op_end(Op::CacheCredentialWait, addr, now);
+            }
             // The cache-write spans. Unwired until now, which cut both ways: a
             // build wedged in a cache write reported "0 open" for it, and — worse
             // — a build *progressing* through the write-heavy tail of a cached
@@ -1031,6 +1045,7 @@ impl hplugin::hook::Hook for DiagHook {
             | BuildEventKind::LocalCacheMiss { .. }
             | BuildEventKind::RemoteCacheHit { .. }
             | BuildEventKind::RemoteCacheMiss { .. }
+            | BuildEventKind::RemoteCacheSkipped { .. }
             | BuildEventKind::CacheOutcome { .. }
             | BuildEventKind::CacheHitRebuilt { .. }
             | BuildEventKind::Matched { .. } => s.touch(now),
@@ -2169,6 +2184,29 @@ mod tests {
             s.evaluate(61_000, T).expect("reported").no_work_in_flight(),
             "the prepare closed",
         );
+    }
+
+    /// A wait for a cache credential is work in the in-flight report, with no
+    /// age (any number may wait), until its end.
+    #[test]
+    fn the_credential_wait_events_open_and_close_their_op() {
+        use hplugin::hook::Hook as _;
+        let s = state();
+        let hook = DiagHook::new(std::sync::Arc::clone(&s));
+        hook.on_event(&ev(BuildEventKind::RemoteCacheCredentialWaitStart {
+            addr: "//a:b".into(),
+            credential: "//auth:c".into(),
+        }));
+        let r = s.evaluate(61_000, T).expect("reported");
+        assert!(!r.no_work_in_flight(), "an open wait is work");
+        assert_eq!(r.open, [(Op::CacheCredentialWait, 1, None)]);
+
+        hook.on_event(&ev(BuildEventKind::RemoteCacheCredentialWaitEnd {
+            addr: "//a:b".into(),
+            credential: "//auth:c".into(),
+            outcome: hcore::events::CredentialWaitOutcome::Answered,
+        }));
+        assert_eq!(s.open_count(Op::CacheCredentialWait), 0);
     }
 
     /// Every [`Op`] has a distinct tracking slot. `op_state` degrades an

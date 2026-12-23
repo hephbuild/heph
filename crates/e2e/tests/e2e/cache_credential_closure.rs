@@ -12,8 +12,10 @@
 )]
 
 use crate::common::{self, Workspace};
+use crate::host_paths::{HostPaths, Knobs};
 use anyhow::Context as _;
-use heph::engine::fault_provider::{FaultProvider, Faults};
+use heph::engine::event::{BuildEvent, BuildEventKind};
+use heph::engine::fault_provider::{FaultProvider, Faults, GetLog};
 use heph::engine::{Engine, OutputMatcher, RemoteCacheDef, ResultOptions};
 use heph::htaddr::Addr;
 use heph::pluginstatictarget::Target;
@@ -315,8 +317,18 @@ async fn run_in(
     )
     .await
     .context("the run hung")??;
-    common::drain(rs.clone()).await;
+    drain(rs.clone()).await?;
     Ok(rs.cache_closure(&addr(credential)))
+}
+
+/// Wait, within [`BOUND`], for the request's background uploads.
+async fn drain(rs: Arc<heph::engine::request_state::RequestState>) -> anyhow::Result<()> {
+    let pending = rs.bg_pending();
+    drop(rs);
+    until("the background uploads drained", || {
+        pending.load(std::sync::atomic::Ordering::Acquire) == 0
+    })
+    .await
 }
 
 fn state(engine: &Engine, cache: &str) -> heph::engine::cache_credential::CacheCredentialState {
@@ -332,6 +344,15 @@ fn enabled(engine: &Engine, cache: &str) -> bool {
 
 /// Warnings logged while `fut` runs on this (current-thread) runtime.
 async fn capture_warnings<F: std::future::Future>(fut: F) -> (F::Output, String) {
+    capture_log(tracing_subscriber::filter::LevelFilter::WARN, fut).await
+}
+
+/// What is logged at `level` and above while `fut` runs on this
+/// (current-thread) runtime.
+async fn capture_log<F: std::future::Future>(
+    level: tracing_subscriber::filter::LevelFilter,
+    fut: F,
+) -> (F::Output, String) {
     #[derive(Clone, Default)]
     struct Captured(Arc<Mutex<Vec<u8>>>);
     impl std::io::Write for Captured {
@@ -354,7 +375,7 @@ async fn capture_warnings<F: std::future::Future>(fut: F) -> (F::Output, String)
             &tracing_subscriber::fmt()
                 .with_writer(move || writer.clone())
                 .with_ansi(false)
-                .with_max_level(tracing_subscriber::filter::LevelFilter::WARN)
+                .with_max_level(level)
                 .finish()
                 .into(),
         );
@@ -872,16 +893,35 @@ async fn a_fully_local_run_evaluates_no_credential_package() -> anyhow::Result<(
 /// What the [`FaultProvider`] serving `//gen:a` and `//gen:b` does.
 #[derive(Default)]
 struct Gen {
-    /// `//gen:b`'s run sleeps this long.
-    b_secs: u32,
+    /// `get` of `//gen:b` waits for a permit here: with `build`, a walk held
+    /// on a target a provider builds under it, whose dependencies the graph
+    /// learns only once the test releases it.
+    b_held: Option<Arc<tokio::sync::Semaphore>>,
+    /// `//tools:dep` depends on a label query instead of on `//gen:a`, and
+    /// the generated targets are listed without their labels: the query
+    /// resolves each of them, `//gen:a` included, only to look.
+    through_query: bool,
+    /// The engine's parallelism; the machine's by default.
+    parallelism: Option<usize>,
     /// `//gen:b`'s dependencies.
     b_deps: &'static [&'static str],
     /// `get` of `//gen:a` builds `//gen:b` through the executor first, during
     /// the walk.
     build: bool,
+    /// `get` of `//gen:a` notes a dependency on each of these, building none:
+    /// the graph knows it needs them, the closure walk's set does not.
+    a_notes: &'static [&'static str],
     /// `get` of `//gen:a` waits for a permit here: a walk held until the
     /// test releases it, which builds nothing.
     held: Option<Arc<tokio::sync::Semaphore>>,
+    /// `//gen:d`'s dependencies.
+    d_deps: &'static [&'static str],
+    /// `get` of `//gen:d` waits for a permit here. `get` of `//gen:c` builds
+    /// `//gen:d` through the executor, and nothing else uses either: a
+    /// provider build unrelated to the walk and to the apps.
+    unrelated: Option<Arc<tokio::sync::Semaphore>>,
+    /// Registers the `hostpaths` driver, whose runs declare host paths.
+    host_paths: Option<Arc<Knobs>>,
 }
 
 /// The fixture, but `//tools:dep` depends on `//gen:a`, which a
@@ -899,7 +939,42 @@ fn setup_gen(spec: &Gen) -> anyhow::Result<(TkWorkspace, Counters, Cache, tempfi
 
 /// [`setup_gen`] in a workspace of its own, on `counters` and `cache`.
 fn setup_gen_in(spec: &Gen, counters: &Counters, cache: &Cache) -> anyhow::Result<TkWorkspace> {
+    Ok(setup_gen_logged(spec, counters, cache)?.0)
+}
+
+/// [`setup_gen_in`], and what reaches the generated targets' `get`.
+fn setup_gen_logged(
+    spec: &Gen,
+    counters: &Counters,
+    cache: &Cache,
+) -> anyhow::Result<(TkWorkspace, Arc<GetLog>)> {
+    let (builder, gets) = gen_builder(spec, cache)?;
+    let ws = builder.build()?;
+    let dep_extra = if spec.through_query {
+        r#"deps = ["//@heph/query:q@expr=label(nothing-has-it),exclude_provider=__none__"],"#
+    } else {
+        r#"deps = ["//gen:a"],"#
+    };
+    write_fixture(&ws, counters, dep_extra, false);
+    Ok((ws, gets))
+}
+
+/// The engine `spec` describes, not built yet, and what reaches the generated
+/// targets' `get`.
+fn gen_builder(
+    spec: &Gen,
+    cache: &Cache,
+) -> anyhow::Result<(htestkit::WorkspaceBuilder, Arc<GetLog>)> {
     let out = |f: &str| HashMap::from([(String::new(), vec![f.to_owned()])]);
+    let builds = [
+        (spec.build, "//gen:a", "//gen:b"),
+        (true, "//gen:c", "//gen:d"),
+    ];
+    let holds = [
+        ("//gen:a", &spec.held),
+        ("//gen:b", &spec.b_held),
+        ("//gen:d", &spec.unrelated),
+    ];
     let provider = FaultProvider::new(
         vec![
             Target {
@@ -912,7 +987,7 @@ fn setup_gen_in(spec: &Gen, counters: &Counters, cache: &Cache) -> anyhow::Resul
             Target {
                 addr: "//gen:b".into(),
                 driver: "bash".into(),
-                run: Some(format!("sleep {}; echo $RANDOM > b.txt", spec.b_secs)),
+                run: Some("echo $RANDOM > b.txt".into()),
                 out: out("b.txt"),
                 deps: HashMap::from([(
                     String::new(),
@@ -920,39 +995,79 @@ fn setup_gen_in(spec: &Gen, counters: &Counters, cache: &Cache) -> anyhow::Resul
                 )]),
                 ..Default::default()
             },
+            Target {
+                addr: "//gen:c".into(),
+                driver: "bash".into(),
+                run: Some("echo c > c.txt".into()),
+                out: out("c.txt"),
+                ..Default::default()
+            },
+            Target {
+                addr: "//gen:d".into(),
+                driver: "bash".into(),
+                run: Some("echo d > d.txt".into()),
+                out: out("d.txt"),
+                deps: HashMap::from([(
+                    String::new(),
+                    spec.d_deps.iter().map(|d| (*d).to_owned()).collect(),
+                )]),
+                ..Default::default()
+            },
         ],
         Faults {
-            builds: if spec.build {
-                vec![(addr("//gen:a"), addr("//gen:b"))]
-            } else {
-                Vec::new()
-            },
-            held_get: spec.held.clone().map(|h| (addr("//gen:a"), h)),
+            builds: builds
+                .into_iter()
+                .filter(|(on, ..)| *on)
+                .map(|(_, target, built)| (addr(target), addr(built)))
+                .collect(),
+            notes: spec
+                .a_notes
+                .iter()
+                .map(|on| (addr("//gen:a"), addr(on)))
+                .collect(),
+            held_get: holds
+                .into_iter()
+                .filter_map(|(target, hold)| Some((addr(target), hold.clone()?)))
+                .collect(),
+            facts_unknown: spec.through_query,
             ..Faults::default()
         },
     )?;
-    let ws = htestkit::WorkspaceBuilder::new()?
+    let gets = provider.gets();
+    let mut builder = htestkit::WorkspaceBuilder::new()?;
+    if let Some(p) = spec.parallelism {
+        builder = builder.with_parallelism(p);
+    }
+    if let Some(knobs) = &spec.host_paths {
+        builder = builder.with_managed_driver(Box::new(HostPaths::new(Arc::clone(knobs))));
+    }
+    let builder = builder
         .with_remote_caches(vec![cache.def("shared", "//auth:cache")])
         .with_provider(|init| common::buildfile_provider(init.root.to_path_buf(), init))
         .with_provider(move |_| Box::new(provider))
         .with_managed_driver(Box::new(
             heph::pluginexec::Driver::new_bash().with_host_path(),
-        ))
-        .build()?;
-    write_fixture(&ws, counters, r#"deps = ["//gen:a"],"#, false);
-    Ok(ws)
+        ));
+    Ok((builder, gets))
 }
 
-/// [`setup_gen`] with `//gen:a`'s `get` building `//gen:b`, which sleeps
-/// `b_secs`.
-fn setup_with_executor(
-    b_secs: u32,
-) -> anyhow::Result<(TkWorkspace, Counters, Cache, tempfile::TempDir)> {
-    setup_gen(&Gen {
-        b_secs,
-        build: true,
-        ..Gen::default()
+/// Wait, within [`BOUND`], until `ready`.
+async fn until(what: &str, ready: impl Fn() -> bool) -> anyhow::Result<()> {
+    tokio::time::timeout(BOUND, async {
+        while !ready() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     })
+    .await
+    .with_context(|| format!("never happened: {what}"))
+}
+
+/// The lookups that skipped the cache while the walk ran, so far.
+fn pending_skips(engine: &Engine) -> u64 {
+    engine
+        .remote_caches()
+        .credential_skips("shared")
+        .map_or(0, |s| s.closure_pending)
 }
 
 /// The apps' outputs, each run in a request of its own.
@@ -970,7 +1085,7 @@ async fn app_outputs(engine: &Arc<Engine>) -> anyhow::Result<Vec<String>> {
             .await?;
         outs.push(common::artifact_string(&result));
         drop(result);
-        common::drain(rs).await;
+        drain(rs).await?;
     }
     Ok(outs)
 }
@@ -982,27 +1097,24 @@ fn puts(seen: &[Seen]) -> usize {
 
 /// T-Y: a provider builds a target through its executor during the closure
 /// walk: that target skips the cache (`closure_pending`) and joins the set.
-/// The build releases the apps waiting on the walk, so their lookups skip
-/// too; their uploads, once the walk is done, fetch the credential once and
-/// write to the cache.
+/// It needs none of the apps, so their lookups wait for the walk, fetch the
+/// credential once and use the cache.
 #[tokio::test]
 async fn a_target_built_by_a_providers_executor_during_the_walk_joins_the_set() -> anyhow::Result<()>
 {
-    let (ws, counters, cache, _dir) = setup_with_executor(0)?;
+    let (ws, counters, cache, _dir) = setup_gen(&Gen {
+        build: true,
+        ..Gen::default()
+    })?;
     let closure = run(&ws.engine, "//app:all", "//auth:cache", false)
         .await?
         .context("the walk ran")?;
     assert!(closure.contains(&addr("//gen:b")), "{closure:?}");
     assert!(closure.contains(&addr("//gen:a")), "{closure:?}");
     assert!(!closure.contains(&addr("//app:a1")), "{closure:?}");
-    assert_eq!(lines(&counters.ran), 1, "the uploads fetched once");
+    assert_eq!(lines(&counters.ran), 1, "fetched once");
     assert!(enabled(&ws.engine, "shared"));
-    let skips = ws
-        .engine
-        .remote_caches()
-        .credential_skips("shared")
-        .context("skips")?;
-    assert!(skips.closure_pending >= 1, "{skips:?}");
+    assert_eq!(pending_skips(&ws.engine), 1, "//gen:b alone");
     let seen = cache.seen();
     assert!(puts(&seen) >= 4, "every app uploaded: {seen:?}");
     assert!(
@@ -1012,26 +1124,33 @@ async fn a_target_built_by_a_providers_executor_during_the_walk_joins_the_set() 
     Ok(())
 }
 
-/// D36: while a provider builds through its executor, a lookup during the
-/// walk skips the cache (`closure_pending`) rather than wait on it. The walk
-/// is held by a slow target a provider builds under it, so the other apps'
-/// lookups land during it. Their uploads come after the walk, and use the
-/// cache: the skip was the lookup's, not the run's.
+/// D36: a provider building through its executor under the walk itself
+/// releases no lookup its target does not need. The walk is held on that
+/// target until all four apps wait on the walk; none of them skips.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn lookups_skip_while_the_closure_walk_runs() -> anyhow::Result<()> {
-    let (ws, counters, cache, _dir) = setup_with_executor(3)?;
-    let closure = run(&ws.engine, "//app:all", "//auth:cache", false)
-        .await?
-        .context("the walk ran")?;
+async fn lookups_wait_while_a_provider_builds_under_the_walk() -> anyhow::Result<()> {
+    let b_held = Arc::new(tokio::sync::Semaphore::new(0));
+    let (ws, counters, cache, _dir) = setup_gen(&Gen {
+        build: true,
+        b_held: Some(Arc::clone(&b_held)),
+        ..Gen::default()
+    })?;
+    let rs = ws.engine.new_state();
+    let running = tokio::spawn({
+        let (engine, rs) = (Arc::clone(&ws.engine), rs.clone());
+        async move { run_in(&engine, rs, "//app:all", "//auth:cache", false).await }
+    });
+    let credential = addr("//auth:cache");
+    until("the four apps wait on the walk", || {
+        rs.cache_closure_waiters(&credential) == 4
+    })
+    .await?;
+    b_held.add_permits(1);
+    drop(rs);
+    let closure = running.await??.context("the walk ran")?;
     assert!(!closure.contains(&addr("//app:a1")), "{closure:?}");
     assert_eq!(lines(&counters.ran), 1);
-    let skips = ws
-        .engine
-        .remote_caches()
-        .credential_skips("shared")
-        .context("skips")?;
-    // `//gen:b`, and the four apps, released by its build.
-    assert!(skips.closure_pending >= 4, "{skips:?}");
+    assert_eq!(pending_skips(&ws.engine), 1, "//gen:b alone");
     let seen = cache.seen();
     assert!(puts(&seen) >= 4, "every app uploaded: {seen:?}");
     assert!(
@@ -1044,7 +1163,7 @@ async fn lookups_skip_while_the_closure_walk_runs() -> anyhow::Result<()> {
 /// D2: a target outside the closure waits for the walk instead of skipping,
 /// for as long as the walk takes (no clock), and gets its remote hit. The
 /// walk is held on `//gen:a`'s `get` until every app's lookup is waiting on
-/// it, then for a while longer, and builds nothing. One workspace warms the
+/// it, and builds nothing. One workspace warms the
 /// cache; a second, with a cold local cache (the next machine), pulls every
 /// app instead of running it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1084,10 +1203,6 @@ async fn a_target_outside_the_closure_waits_for_the_walk_and_gets_its_remote_hit
     })
     .await
     .context("the four apps never all waited on the walk")?;
-    // Held a while longer: the lookups keep waiting, none gives up.
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(rs.cache_closure_waiters(&credential), 4);
-    assert!(!running.is_finished());
     held.add_permits(1);
     let closure = running.await??.context("the walk ran")?;
     assert!(!closure.contains(&addr("//app:a1")), "{closure:?}");
@@ -1111,17 +1226,1028 @@ async fn a_target_outside_the_closure_waits_for_the_walk_and_gets_its_remote_hit
     Ok(())
 }
 
-/// How long the cycle below may take. The walk's wait has no clock, so only
-/// the provider build releasing `//app:a1` ends it: a run that does not
-/// finish within this hangs.
-const CYCLE_BOUND: Duration = Duration::from_secs(10);
+/// The regression: a provider build that needs none of the waiting targets
+/// releases none of them. `//gen:c`'s `get` builds `//gen:d`, held on a gate
+/// for the whole of the apps' run, while the walk is held on another. The
+/// apps wait for the walk, and are pulled instead of run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unrelated_provider_build_does_not_make_lookups_skip() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let counters = Counters {
+        ran: dir.path().join("cli-ran"),
+        dep_built: dir.path().join("dep-built"),
+    };
+    let cache = Cache::start(counters.ran.clone());
+    let warm = setup_gen_in(&Gen::default(), &counters, &cache)?;
+    run(&warm.engine, "//app:all", "//auth:cache", false).await?;
+    let warmed = app_outputs(&warm.engine).await?;
+
+    let held = Arc::new(tokio::sync::Semaphore::new(0));
+    let unrelated = Arc::new(tokio::sync::Semaphore::new(0));
+    let (cold, gets) = setup_gen_logged(
+        &Gen {
+            held: Some(Arc::clone(&held)),
+            unrelated: Some(Arc::clone(&unrelated)),
+            ..Gen::default()
+        },
+        &counters,
+        &cache,
+    )?;
+    let rs = cold.engine.new_state();
+    let request = |target: &'static str| {
+        let (engine, rs) = (Arc::clone(&cold.engine), rs.clone());
+        tokio::spawn(async move {
+            engine
+                .result_addr(
+                    rs,
+                    &addr(target),
+                    OutputMatcher::All,
+                    &ResultOptions::default(),
+                )
+                .await
+                .map(drop)
+        })
+    };
+    let building = request("//gen:c");
+    tokio::time::timeout(BOUND, async {
+        while !gets.addrs().contains(&addr("//gen:d")) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("//gen:c's get never built //gen:d")?;
+
+    let running = request("//app:all");
+    let credential = addr("//auth:cache");
+    let pending = || {
+        cold.engine
+            .remote_caches()
+            .credential_skips("shared")
+            .map_or(0, |s| s.closure_pending)
+    };
+    tokio::time::timeout(BOUND, async {
+        while rs.cache_closure_waiters(&credential) < 4 && pending() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("the four apps neither waited on the walk nor skipped")?;
+    assert_eq!(pending(), 0, "an app skipped instead of waiting");
+
+    held.add_permits(1);
+    tokio::time::timeout(BOUND, running)
+        .await
+        .context("the apps hung")???;
+    assert!(!building.is_finished(), "//gen:d was held throughout");
+    assert_eq!(pending(), 0);
+    unrelated.add_permits(1);
+    tokio::time::timeout(BOUND, building)
+        .await
+        .context("the provider's build hung")???;
+    drain(rs).await?;
+    assert_eq!(
+        app_outputs(&cold.engine).await?,
+        warmed,
+        "the apps were pulled, not run again"
+    );
+    Ok(())
+}
+
+/// The graph learns that a provider needs `//app:a1` only after `//app:a1`
+/// began waiting: `//gen:b`'s dependencies resolve once all four apps wait.
+/// That releases `//app:a1` and none of the others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dependency_found_during_the_wait_releases_only_its_target() -> anyhow::Result<()> {
+    let b_held = Arc::new(tokio::sync::Semaphore::new(0));
+    let (ws, _counters, _cache, _dir) = setup_gen(&Gen {
+        b_deps: &["//app:a1"],
+        build: true,
+        b_held: Some(Arc::clone(&b_held)),
+        ..Gen::default()
+    })?;
+    let rs = ws.engine.new_state();
+    let running = tokio::spawn({
+        let (engine, rs) = (Arc::clone(&ws.engine), rs.clone());
+        async move { run_in(&engine, rs, "//app:all", "//auth:cache", false).await }
+    });
+    let credential = addr("//auth:cache");
+    until("the four apps wait on the walk", || {
+        rs.cache_closure_waiters(&credential) == 4
+    })
+    .await?;
+    assert_eq!(pending_skips(&ws.engine), 0, "nothing skipped so far");
+    b_held.add_permits(1);
+    drop(rs);
+    running.await??.context("the walk ran")?;
+    assert_eq!(pending_skips(&ws.engine), 2, "//gen:b and //app:a1");
+    Ok(())
+}
+
+/// What one target's events say of its caches' credentials, in order.
+fn credential_events(events: &[BuildEvent], target: &str) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            BuildEventKind::RemoteCacheCredentialWaitStart { addr, credential }
+                if addr == target =>
+            {
+                Some(format!("start {credential}"))
+            }
+            BuildEventKind::RemoteCacheCredentialWaitEnd {
+                addr,
+                credential,
+                outcome,
+            } if addr == target => Some(format!("end {credential} {outcome:?}")),
+            BuildEventKind::RemoteCacheSkipped {
+                addr,
+                cache,
+                credential,
+                reason,
+                cause,
+                needed_by,
+            } if addr == target => Some(format!(
+                "skip {cache} {credential} {reason} {cause:?} {needed_by:?}"
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `//app:all` on `engine`, and its events up to the four apps' wait starts.
+async fn run_until_the_apps_wait(
+    engine: &Arc<Engine>,
+) -> anyhow::Result<(
+    Arc<heph::engine::request_state::RequestState>,
+    tokio::task::JoinHandle<anyhow::Result<Option<Vec<Addr>>>>,
+    tokio::sync::mpsc::UnboundedReceiver<BuildEvent>,
+    Vec<BuildEvent>,
+)> {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let rs = engine.new_state_with_events(false, Some(tx));
+    let running = tokio::spawn({
+        let (engine, rs) = (Arc::clone(engine), rs.clone());
+        async move { run_in(&engine, rs, "//app:all", "//auth:cache", false).await }
+    });
+    let mut events = Vec::new();
+    let mut waiting = 0;
+    while waiting < 4 {
+        let ev = tokio::time::timeout(BOUND, rx.recv())
+            .await
+            .context("the four apps never all announced their wait")?
+            .context("the run ended first")?;
+        waiting += usize::from(matches!(
+            ev.kind,
+            BuildEventKind::RemoteCacheCredentialWaitStart { .. }
+        ));
+        events.push(ev);
+    }
+    Ok((rs, running, rx, events))
+}
+
+/// The events of a whole run of `//app:all` whose walk is held, on
+/// `//gen:b` built under it, until all four apps have announced their wait.
+async fn events_of_a_held_walk(b_deps: &'static [&'static str]) -> anyhow::Result<Vec<BuildEvent>> {
+    let b_held = Arc::new(tokio::sync::Semaphore::new(0));
+    let (ws, _counters, _cache, _dir) = setup_gen(&Gen {
+        b_deps,
+        build: true,
+        b_held: Some(Arc::clone(&b_held)),
+        ..Gen::default()
+    })?;
+    let (rs, running, mut rx, mut events) = run_until_the_apps_wait(&ws.engine).await?;
+    b_held.add_permits(1);
+    drop(rs);
+    running.await??.context("the walk ran")?;
+    while let Ok(ev) = rx.try_recv() {
+        events.push(ev);
+    }
+    Ok(events)
+}
+
+/// Every event `rx` holds so far.
+fn received(rx: &mut tokio::sync::mpsc::UnboundedReceiver<BuildEvent>) -> Vec<BuildEvent> {
+    std::iter::from_fn(|| rx.try_recv().ok()).collect()
+}
+
+/// `target` on `engine` in a request of its own, and its events.
+async fn events_of(engine: &Arc<Engine>, target: &str) -> anyhow::Result<Vec<BuildEvent>> {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let rs = engine.new_state_with_events(false, Some(tx));
+    run_in(engine, rs, target, "//auth:cache", false).await?;
+    Ok(received(&mut rx))
+}
+
+/// A lookup outside the closure set whose fetch turns out to need it: the
+/// fetch is refused as a cycle, and the wait, answered, is one `closure` skip.
+#[tokio::test]
+async fn a_lookup_whose_fetch_reaches_it_skips_as_a_member() -> anyhow::Result<()> {
+    let (ws, counters, _cache, _dir) = setup_gen(&Gen {
+        a_notes: &["//app:a1"],
+        ..Gen::default()
+    })?;
+    let (events, log) = capture_log(
+        tracing_subscriber::filter::LevelFilter::DEBUG,
+        events_of(&ws.engine, "//app:a1"),
+    )
+    .await;
+    assert_eq!(
+        credential_events(&events?, "//app:a1"),
+        [
+            "start //auth:cache",
+            "end //auth:cache Answered",
+            "skip shared //auth:cache closure None None",
+        ]
+    );
+    assert!(
+        log.contains("cache credential fetch reached its requester"),
+        "the fetch itself found the cycle"
+    );
+    assert_eq!(lines(&counters.ran), 0);
+    assert_eq!(
+        state(&ws.engine, "shared"),
+        heph::engine::cache_credential::CacheCredentialState::NotBootstrapped,
+        "not the credential's failure"
+    );
+    Ok(())
+}
+
+/// A lookup made while another's fetch runs, which the fetch already needs:
+/// its own edge to the credential is refused, so it skips at once, with no
+/// wait. The credential's command is parked throughout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lookup_a_running_fetch_needs_skips_without_waiting() -> anyhow::Result<()> {
+    let (ws, counters, _cache, dir) = setup_gen(&Gen {
+        a_notes: &["//app:a1"],
+        ..Gen::default()
+    })?;
+    let gate = OpenOnDrop(dir.path().join("cli-gate"));
+    ws.write_file(
+        "tools/cli.sh",
+        &format!(
+            "#!/bin/sh\necho x >> '{ran}'\nwhile [ ! -e '{gate}' ]; do sleep 0.02; done\n\
+             printf '{{\"token\":\"{TOKEN}\"}}'\n",
+            ran = counters.ran.display(),
+            gate = gate.0.display(),
+        ),
+    );
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let rs = ws.engine.new_state_with_events(false, Some(tx));
+    let request = |target: &'static str| {
+        let (engine, rs) = (Arc::clone(&ws.engine), rs.clone());
+        tokio::spawn(async move {
+            engine
+                .result_addr(
+                    rs,
+                    &addr(target),
+                    OutputMatcher::All,
+                    &ResultOptions::default(),
+                )
+                .await
+                .map(drop)
+        })
+    };
+    let a2 = request("//app:a2");
+    until("the credential's command runs", || {
+        lines(&counters.ran) == 1
+    })
+    .await?;
+    tokio::time::timeout(BOUND, request("//app:a1"))
+        .await
+        .context("//app:a1 waited on a fetch that needs it")???;
+    assert!(!a2.is_finished(), "the fetch is parked throughout");
+    drop(gate);
+    tokio::time::timeout(BOUND, a2)
+        .await
+        .context("//app:a2 hung")???;
+    common::drain(rs).await;
+    let events = received(&mut rx);
+    assert_eq!(
+        credential_events(&events, "//app:a1"),
+        ["skip shared //auth:cache closure None None"]
+    );
+    assert_eq!(
+        credential_events(&events, "//app:a2"),
+        ["start //auth:cache", "end //auth:cache Answered"]
+    );
+    Ok(())
+}
+
+/// Two caches on one credential: a lookup that skips sends one event for
+/// each, and waits once for both.
+#[tokio::test]
+async fn a_skip_is_one_event_per_cache() -> anyhow::Result<()> {
+    let f = setup_with("", false, &[("second", "//auth:cache")]);
+    let events = events_of(&f.ws.engine, "//app:a1").await?;
+    let mut skips = credential_events(&events, "//tools:cli");
+    skips.sort();
+    assert_eq!(
+        skips,
+        [
+            "skip second //auth:cache closure None None",
+            "skip shared //auth:cache closure None None",
+        ]
+    );
+    assert_eq!(
+        credential_events(&events, "//app:a1"),
+        ["start //auth:cache", "end //auth:cache Answered"]
+    );
+    Ok(())
+}
+
+/// A cache that is off for the whole run is in the totals, under
+/// `closure_failed` or `disabled`, and never one event per target.
+#[tokio::test]
+async fn a_run_wide_skip_sends_no_event_per_target() -> anyhow::Result<()> {
+    let skipped = |events: &[BuildEvent]| -> Vec<(String, String)> {
+        events
+            .iter()
+            .filter_map(|e| match &e.kind {
+                BuildEventKind::RemoteCacheSkipped { addr, reason, .. } => {
+                    Some((addr.clone(), reason.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let totals = |f: &Fixture| {
+        f.ws.engine
+            .remote_caches()
+            .credential_skips("shared")
+            .context("skips")
+    };
+
+    let cyclic = setup(r#"credentials = ["//auth:cache"],"#);
+    let events = events_of(&cyclic.ws.engine, "//app:all").await?;
+    assert_eq!(skipped(&events), []);
+    assert!(totals(&cyclic)?.closure_failed >= 4, "the four apps");
+
+    let failing = setup("");
+    failing
+        .ws
+        .write_file("tools/cli.sh", "#!/bin/sh\necho no >&2\nexit 1\n");
+    let events = events_of(&failing.ws.engine, "//app:all").await?;
+    let skips = skipped(&events);
+    assert!(
+        skips.iter().all(|(addr, _)| !addr.starts_with("//app:")),
+        "{skips:?}"
+    );
+    assert!(
+        skips.iter().all(|(_, reason)| reason == "closure"),
+        "the credential's own tools: {skips:?}"
+    );
+    assert!(totals(&failing)?.disabled >= 4, "the four apps");
+    Ok(())
+}
+
+/// Each waiting lookup is one start and one end, `answered`, and no skip. A
+/// lookup that skips without waiting is one skip, with its reason and what
+/// needed it, and no wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wait_and_a_skip_are_one_event_each() -> anyhow::Result<()> {
+    let events = events_of_a_held_walk(&[]).await?;
+    for app in ["//app:a1", "//app:a2", "//app:a3", "//app:a4"] {
+        assert_eq!(
+            credential_events(&events, app),
+            ["start //auth:cache", "end //auth:cache Answered"],
+            "{app}"
+        );
+    }
+    assert_eq!(
+        credential_events(&events, "//gen:b"),
+        ["skip shared //auth:cache closure_pending Some(UnderWalk) Some(\"//gen:b\")"],
+        "built under the walk: it never waits"
+    );
+    assert_eq!(
+        credential_events(&events, "//tools:cli"),
+        ["skip shared //auth:cache closure None None"],
+        "in the closure set"
+    );
+    Ok(())
+}
+
+/// A wait a provider's need cuts short ends `released`, then its lookup is
+/// one skip naming the target that needed it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_released_wait_ends_then_skips() -> anyhow::Result<()> {
+    let events = events_of_a_held_walk(&["//app:a1"]).await?;
+    assert_eq!(
+        credential_events(&events, "//app:a1"),
+        [
+            "start //auth:cache",
+            "end //auth:cache Released",
+            "skip shared //auth:cache closure_pending Some(NeededByProvider) Some(\"//gen:b\")",
+        ]
+    );
+    Ok(())
+}
+
+/// Cancelling the request ends each wait, `cancelled`, and is no skip.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_wait_still_ends() -> anyhow::Result<()> {
+    let held = Arc::new(tokio::sync::Semaphore::new(0));
+    let (ws, _counters, _cache, _dir) = setup_gen(&Gen {
+        held: Some(Arc::clone(&held)),
+        ..Gen::default()
+    })?;
+    let (rs, running, mut rx, mut events) = run_until_the_apps_wait(&ws.engine).await?;
+    rs.ctoken().cancel();
+    held.add_permits(1);
+    assert!(running.await?.is_err(), "the run was cancelled");
+    drop(rs);
+    // Every end is sent before the last holder of the request is gone.
+    while let Some(ev) = tokio::time::timeout(BOUND, rx.recv())
+        .await
+        .context("the request never ended")?
+    {
+        events.push(ev);
+    }
+    for app in ["//app:a1", "//app:a2", "//app:a3", "//app:a4"] {
+        assert_eq!(
+            credential_events(&events, app),
+            ["start //auth:cache", "end //auth:cache Cancelled"],
+            "{app}"
+        );
+    }
+    Ok(())
+}
+
+/// The same cycle through a query: the walk resolves a label query, which
+/// resolves `//gen:a` only to look at it (speculatively), and that builds
+/// `//gen:b`, which needs `//app:a1`. A speculative build records no edge to
+/// what it waits on, so `//app:a1` is recorded as needed in its own right.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_target_needed_only_through_a_query_is_released() -> anyhow::Result<()> {
+    let b_held = Arc::new(tokio::sync::Semaphore::new(0));
+    let (ws, _counters, _cache, _dir) = setup_gen(&Gen {
+        b_deps: &["//app:a1"],
+        build: true,
+        b_held: Some(Arc::clone(&b_held)),
+        through_query: true,
+        ..Gen::default()
+    })?;
+    let rs = ws.engine.new_state();
+    let running = tokio::spawn({
+        let (engine, rs) = (Arc::clone(&ws.engine), rs.clone());
+        async move { run_in(&engine, rs, "//app:a1", "//auth:cache", false).await }
+    });
+    let credential = addr("//auth:cache");
+    until("//app:a1 waits on the walk", || {
+        rs.cache_closure_waiters(&credential) == 1
+    })
+    .await?;
+    b_held.add_permits(1);
+    drop(rs);
+    running.await??.context("the walk ran")?;
+    assert_eq!(
+        pending_skips(&ws.engine),
+        3,
+        "//gen:b and //gen:d, built under the walk, and //app:a1"
+    );
+    Ok(())
+}
+
+/// `//gen:a`'s `get` builds `//gen:b`, which needs `//app:a1` and, through
+/// `//mid:via` and `//gen:d`, `//tools:dep`. `//app:a1` starts the walk under
+/// that very `get`, and the walk resolves `//tools:dep`, whose label query is
+/// shared with the request, before the build does (`get` of `//gen:d` is
+/// held). A walk that did not skip the provider, as the build does, would
+/// have the query resolve `//gen:a`: it would wait for the `get`, and the
+/// `get` for the query.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_walk_never_queries_the_provider_whose_build_started_it() -> anyhow::Result<()> {
+    let d_held = Arc::new(tokio::sync::Semaphore::new(0));
+    let (ws, _counters, _cache, _dir) = setup_gen(&Gen {
+        b_deps: &["//app:a1", "//mid:via"],
+        d_deps: &["//tools:dep"],
+        build: true,
+        unrelated: Some(Arc::clone(&d_held)),
+        through_query: true,
+        ..Gen::default()
+    })?;
+    // Two hops to `//gen:d`: `//gen:b` resolves its dependencies' defs, and so
+    // the specs of theirs, before it builds any. With fewer, it would wait for
+    // the held `get` there, and `//app:a1` would never be looked up.
+    ws.write_build_file(
+        "mid",
+        r#"target(name = "via", driver = "bash", deps = [":next"], out = "via.txt", run = "cat $SRC > $OUT")
+target(name = "next", driver = "bash", deps = ["//gen:d"], out = "next.txt", run = "cat $SRC > $OUT")
+"#,
+    );
+    let rs = ws.engine.new_state();
+    let running = tokio::spawn({
+        let (engine, rs) = (Arc::clone(&ws.engine), rs.clone());
+        async move { run_in(&engine, rs, "//gen:a", "//auth:cache", false).await }
+    });
+    let credential = addr("//auth:cache");
+    until("the walk resolved the query, or is resolving it", || {
+        rs.speculative_live() > 0 || rs.cache_closure(&credential).is_some()
+    })
+    .await?;
+    d_held.add_permits(1);
+    drop(rs);
+    running.await??.context("the walk ran")?;
+    Ok(())
+}
+
+/// Lookups waiting on the walk hold every slot a selection's targets are
+/// admitted through (16 at a parallelism of 1), with more behind them. The
+/// provider's build the walk waits on takes none, so everything finishes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waiting_lookups_past_the_spawn_limit_do_not_block_a_provider_build() -> anyhow::Result<()>
+{
+    const LIMIT: usize = 16;
+    let b_held = Arc::new(tokio::sync::Semaphore::new(0));
+    let (ws, _counters, _cache, _dir) = setup_gen(&Gen {
+        b_deps: &["//app:a1"],
+        build: true,
+        b_held: Some(Arc::clone(&b_held)),
+        parallelism: Some(1),
+        ..Gen::default()
+    })?;
+    ws.write_build_file(
+        "many",
+        r#"[target(name = "t%d" % i, driver = "bash", out = "t%d.txt" % i, run = "echo %d > $OUT" % i) for i in range(24)]
+"#,
+    );
+    let rs = ws.engine.new_state();
+    let running = tokio::spawn({
+        let (engine, rs) = (Arc::clone(&ws.engine), rs.clone());
+        async move {
+            engine
+                .result(
+                    rs,
+                    &heph::htmatcher::Matcher::Package("many".into()),
+                    OutputMatcher::All,
+                    &ResultOptions::default(),
+                )
+                .await
+        }
+    });
+    let credential = addr("//auth:cache");
+    until("the waiting lookups fill the limit", || {
+        rs.cache_closure_waiters(&credential) == LIMIT
+    })
+    .await?;
+    b_held.add_permits(1);
+    let batch = tokio::time::timeout(BOUND, running)
+        .await
+        .context("the waiting lookups blocked the provider's build")???;
+    assert_eq!(batch.ok.len(), 24);
+    drop(batch);
+    drain(rs).await?;
+    assert_eq!(pending_skips(&ws.engine), 2, "//gen:b and //app:a1");
+    Ok(())
+}
+
+/// Two requests, on one engine or one each, waiting on what the other holds. A runs
+/// `//app:ta`, whose execute holds a read on `//app:d1` while its runtime
+/// dependency `//app:xa` (in no key, so resolved only now) waits on A's
+/// closure walk; B the same with `tb`, `d2` and `xb`. Both walks build
+/// `//gen:b`, which needs `d1` and `d2`, and both entries went stale meanwhile
+/// (the host path each declares is gone), so A's walk rebuilds `d2`, which B
+/// reads, and B's `d1`, which A reads. No request's graph shows that cycle:
+/// the blocked rebuilds announce themselves, and the waiting lookups let go.
+async fn a_lock_cycle_between_two_requests(two_engines: bool) -> anyhow::Result<()> {
+    let host = tempfile::tempdir()?;
+    let (p1, p2) = (host.path().join("d1"), host.path().join("d2"));
+    let knobs = Knobs::one_each(HashMap::from([
+        ("d1".to_owned(), p1.clone()),
+        ("d2".to_owned(), p2.clone()),
+    ]));
+    let b_held = Arc::new(tokio::sync::Semaphore::new(0));
+    let spec = Gen {
+        b_deps: &["//app:d1", "//app:d2"],
+        build: true,
+        b_held: Some(Arc::clone(&b_held)),
+        host_paths: Some(Arc::clone(&knobs)),
+        ..Gen::default()
+    };
+    let (ws, _counters, cache, _dir) = setup_gen(&spec)?;
+    let on_a = Arc::clone(&ws.engine);
+    let on_b = if two_engines {
+        gen_builder(&spec, &cache)?.0.build_beside(&ws)?
+    } else {
+        Arc::clone(&ws.engine)
+    };
+    let skipped = || {
+        let b = if two_engines { pending_skips(&on_b) } else { 0 };
+        pending_skips(&on_a) + b
+    };
+    ws.write_build_file(
+        "app",
+        r#"[target(name = "d%d" % i, driver = "hostpaths", out = "d%d.txt" % i, run = "echo %d > $OUT" % i,
+        cache = {"remote": False}) for i in range(1, 3)]
+[target(name = "x" + n, driver = "bash", out = "x%s.txt" % n, run = "echo %s > $OUT" % n) for n in ["a", "b"]]
+[target(name = "t" + n, driver = "bash", deps = {"d": [d]}, runtime_deps = {"x": [":x" + n]},
+        out = "t%s.txt" % n, run = "cat $SRC_D > $OUT", cache = {"remote": False})
+ for n, d in [("a", ":d1"), ("b", ":d2")]]
+"#,
+    );
+    let (d1, d2) = (addr("//app:d1"), addr("//app:d2"));
+    let looking = ws.engine.new_state();
+    let h1 = Arc::clone(&ws.engine).meta(looking.clone(), &d1).await?;
+    let h2 = Arc::clone(&ws.engine).meta(looking.clone(), &d2).await?;
+    drain(looking).await?;
+    let read = |d: &Addr, hashin: &str| ws.engine.result_lock().revision_in_use(d, hashin);
+
+    let (a, b) = (on_a.new_state(), on_b.new_state());
+    let start = |engine: &Arc<Engine>,
+                 rs: &Arc<heph::engine::request_state::RequestState>,
+                 target: &'static str| {
+        let (engine, rs) = (Arc::clone(engine), rs.clone());
+        tokio::spawn(async move { run_in(&engine, rs, target, "//auth:cache", false).await })
+    };
+    let (ta, tb) = (start(&on_a, &a, "//app:ta"), start(&on_b, &b, "//app:tb"));
+    let credential = addr("//auth:cache");
+    until(
+        "each request waits on its walk, reading its dependency",
+        || {
+            a.cache_closure_waiters(&credential) == 1
+                && b.cache_closure_waiters(&credential) == 1
+                && read(&d1, &h1.hashin)
+                && read(&d2, &h2.hashin)
+        },
+    )
+    .await?;
+    assert_eq!(skipped(), 0, "nothing skipped so far");
+    assert_eq!((knobs.runs("d1"), knobs.runs("d2")), (1, 1));
+    std::fs::remove_file(&p1)?;
+    std::fs::remove_file(&p2)?;
+    b_held.add_permits(1);
+    drop((a, b));
+    ta.await??.context("A's walk ran")?;
+    tb.await??.context("B's walk ran")?;
+    assert_eq!(
+        (knobs.runs("d1"), knobs.runs("d2")),
+        (2, 2),
+        "each stale dependency was rebuilt once, by whichever walk got to it first"
+    );
+    assert!(
+        skipped() > 2,
+        "//gen:b in each request, and at least one lookup that let go: {}",
+        skipped()
+    );
+    assert_eq!(on_a.blocked_targets_for_test(), 0);
+    assert_eq!(on_b.blocked_targets_for_test(), 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_requests_whose_walks_need_what_the_other_reads_both_finish() -> anyhow::Result<()> {
+    a_lock_cycle_between_two_requests(false).await
+}
+
+/// The same cycle between two engines on one home, as two `heph` processes
+/// are: only the lock files are common to them, so each announces its own
+/// blocked rebuild to its own lookups.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_engines_whose_walks_need_what_the_other_reads_both_finish() -> anyhow::Result<()> {
+    a_lock_cycle_between_two_requests(true).await
+}
+
+/// A provider's build of a target with its cache off waits for that target's
+/// write lock, which another holder has: it is announced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_needed_cache_off_target_waiting_for_its_write_lock_is_announced() -> anyhow::Result<()> {
+    let (ws, _counters, _cache, _dir) = setup_gen(&Gen {
+        b_deps: &["//off:o"],
+        build: true,
+        ..Gen::default()
+    })?;
+    ws.write_build_file(
+        "off",
+        r#"target(name = "o", driver = "bash", cache = False, out = "o.txt", run = "echo o > $OUT")
+"#,
+    );
+    let off = addr("//off:o");
+    let holder = ws.engine.new_state();
+    let meta = Arc::clone(&ws.engine).meta(holder.clone(), &off).await?;
+    let locks = ws.engine.result_lock();
+    let held = locks.write(&off, &meta.hashin, holder.ctoken()).await?;
+    let running = tokio::spawn({
+        let engine = Arc::clone(&ws.engine);
+        async move { run(&engine, "//gen:a", "//auth:cache", false).await }
+    });
+    until("the wait for the write lock is announced", || {
+        ws.engine.blocked_targets_for_test() == 1
+    })
+    .await?;
+    drop(held);
+    running.await??;
+    assert_eq!(ws.engine.blocked_targets_for_test(), 0);
+    Ok(())
+}
+
+/// A provider's build needs a credential whose producer another engine on the
+/// same home is running: its own flight waits for the credential's lock, and
+/// that is announced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_needed_credential_another_process_is_producing_is_announced() -> anyhow::Result<()> {
+    let spec = Gen {
+        b_deps: &["//cons:u2"],
+        build: true,
+        ..Gen::default()
+    };
+    let (ws, _counters, cache, dir) = setup_gen(&spec)?;
+    let other = gen_builder(&spec, &cache)?.0.build_beside(&ws)?;
+    let (ran, gate) = (
+        dir.path().join("p-ran"),
+        OpenOnDrop(dir.path().join("p-gate")),
+    );
+    write_producer(&ws, &ran, &gate.0);
+    let start = |engine: &Arc<Engine>, target: &'static str| {
+        let engine = Arc::clone(engine);
+        tokio::spawn(async move { run(&engine, target, "//auth:cache", false).await })
+    };
+    let u1 = start(&other, "//cons:u1");
+    until("the producer runs", || lines(&ran) == 1).await?;
+    let a = start(&ws.engine, "//gen:a");
+    until("the wait for the credential's lock is announced", || {
+        ws.engine.blocked_targets_for_test() == 1
+    })
+    .await?;
+    assert_eq!(other.blocked_targets_for_test(), 0, "it waits for nobody");
+    drop(gate);
+    u1.await??;
+    a.await??;
+    assert_eq!(lines(&ran), 1, "one producer run served both engines");
+    assert_eq!(ws.engine.blocked_targets_for_test(), 0);
+    Ok(())
+}
+
+/// `//cons:u1` and `//cons:u2`, which present `//cons:c`, whose material
+/// `//cons:p` writes: a run of it is counted in `ran`, then waits for `gate`
+/// to exist. None of them uses the remote cache.
+fn write_producer(ws: &TkWorkspace, ran: &Path, gate: &Path) {
+    ws.write_build_file(
+        "cons",
+        &format!(
+            r#"target(name = "p", driver = "bash", cache = False, out = {{"credential": "cred.json"}},
+       run = ["echo x >> '{ran}'; while [ ! -e '{gate}' ]; do sleep 0.02; done; printf '{{\"token\":\"p\",\"expires_in\":600}}' > cred.json"])
+target(name = "c", driver = "auth.credential", sources = [":p"], present = {{"env": {{"T": "${{token}}"}}}})
+[target(name = "u%d" % i, driver = "bash", cache = False, out = "u%d.txt" % i,
+        credentials = [":c"], run = "echo $T > $OUT") for i in range(1, 3)]
+"#,
+            ran = ran.display(),
+            gate = gate.display(),
+        ),
+    );
+}
+
+/// Creates its file when dropped, so a test that fails first does not leave a
+/// gated script looping.
+struct OpenOnDrop(PathBuf);
+
+impl Drop for OpenOnDrop {
+    fn drop(&mut self) {
+        drop(std::fs::write(&self.0, ""));
+    }
+}
+
+/// A credential fetch another request owns runs where this one's graph does
+/// not see: while a provider's build waits on it, this request's lookups let
+/// go. `//app:a1` finishes with the other request's producer still parked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_walk_waiting_on_another_requests_fetch_releases_lookups() -> anyhow::Result<()> {
+    let (ws, _counters, _cache, dir) = setup_gen(&Gen {
+        b_deps: &["//cons:u2"],
+        build: true,
+        ..Gen::default()
+    })?;
+    let (ran, gate) = (
+        dir.path().join("p-ran"),
+        OpenOnDrop(dir.path().join("p-gate")),
+    );
+    write_producer(&ws, &ran, &gate.0);
+    let request = |rs: &Arc<heph::engine::request_state::RequestState>, target: &'static str| {
+        let (engine, rs) = (Arc::clone(&ws.engine), rs.clone());
+        tokio::spawn(async move {
+            engine
+                .result_addr(
+                    rs,
+                    &addr(target),
+                    OutputMatcher::All,
+                    &ResultOptions::default(),
+                )
+                .await
+                .map(drop)
+        })
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let owner = ws.engine.new_state();
+    let joiner = ws.engine.new_state_with_events(false, Some(tx));
+    let u1 = request(&owner, "//cons:u1");
+    until("the producer runs", || lines(&ran) == 1).await?;
+    let a1 = request(&joiner, "//app:a1");
+    tokio::time::timeout(BOUND, a1)
+        .await
+        .context("//app:a1 waited on a walk that waits on another request")???;
+    assert!(!u1.is_finished(), "the producer is parked throughout");
+    assert_eq!(ws.engine.blocked_targets_for_test(), 1, "//gen:b's wait");
+
+    drop(gate);
+    tokio::time::timeout(BOUND, u1)
+        .await
+        .context("the owner hung")???;
+    drain(owner).await?;
+    drain(joiner).await?;
+    assert_eq!(lines(&ran), 1, "one producer run served both requests");
+    assert_eq!(ws.engine.blocked_targets_for_test(), 0);
+    assert_eq!(pending_skips(&ws.engine), 2, "//gen:b and //app:a1");
+    let said = credential_events(&received(&mut rx), "//app:a1");
+    let skip = "skip shared //auth:cache closure_pending Some(NeededTargetBlocked) None";
+    let waited = ["start //auth:cache", "end //auth:cache Released", skip];
+    // No wait to announce when `//gen:b` was blocked before the lookup began.
+    assert!(said == waited || said == [skip], "{said:?}");
+    Ok(())
+}
+
+/// The same fetch, joined within the request that owns it: its graph has
+/// every edge, so nothing is announced and `//app:a1`, which the fetch does
+/// not need, waits for the walk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_walk_waiting_on_its_own_requests_fetch_releases_nothing() -> anyhow::Result<()> {
+    let (ws, _counters, cache, dir) = setup_gen(&Gen {
+        b_deps: &["//cons:u2"],
+        build: true,
+        ..Gen::default()
+    })?;
+    let (ran, gate) = (
+        dir.path().join("p-ran"),
+        OpenOnDrop(dir.path().join("p-gate")),
+    );
+    write_producer(&ws, &ran, &gate.0);
+    let rs = ws.engine.new_state();
+    let request = |target: &'static str| {
+        let (engine, rs) = (Arc::clone(&ws.engine), rs.clone());
+        tokio::spawn(async move {
+            engine
+                .result_addr(
+                    rs,
+                    &addr(target),
+                    OutputMatcher::All,
+                    &ResultOptions::default(),
+                )
+                .await
+                .map(drop)
+        })
+    };
+    let u1 = request("//cons:u1");
+    until("the producer runs", || lines(&ran) == 1).await?;
+    let a1 = request("//app:a1");
+    let (credential, c) = (addr("//auth:cache"), addr("//cons:c"));
+    until(
+        "the walk's build joined the fetch, and //app:a1 waits",
+        || {
+            ws.engine.credential_waiters_for_test(&c) == 2
+                && rs.cache_closure_waiters(&credential) == 1
+        },
+    )
+    .await?;
+    assert_eq!(ws.engine.blocked_targets_for_test(), 0);
+
+    drop(gate);
+    for run in [u1, a1] {
+        tokio::time::timeout(BOUND, run)
+            .await
+            .context("the run hung")???;
+    }
+    drain(rs).await?;
+    assert_eq!(lines(&ran), 1);
+    assert_eq!(pending_skips(&ws.engine), 1, "//gen:b alone");
+    assert!(puts(&cache.seen()) >= 1, "//app:a1 used the cache");
+    Ok(())
+}
+
+/// A deferred value is one engine-wide cell, but each request resolves its
+/// producer on its own graph before it joins. `reader` reads `//cons:v` first,
+/// whose lookup waits on `reader`'s closure walk, held. In `presenter`, a
+/// provider needs `//cons:u`, so `//cons:v` does not wait there; `//cons:u`
+/// then holds the only cpu while its credential presents the value. Were the
+/// producer built inside the cell, it would wait there for `reader`'s walk,
+/// which can need that cpu. It runs with that walk still held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deferred_value_never_waits_on_another_requests_walk() -> anyhow::Result<()> {
+    let held = Arc::new(tokio::sync::Semaphore::new(0));
+    let (ws, _counters, _cache, dir) = setup_gen(&Gen {
+        held: Some(Arc::clone(&held)),
+        d_deps: &["//cons:u"],
+        parallelism: Some(1),
+        ..Gen::default()
+    })?;
+    let u_ran = dir.path().join("u-ran");
+    ws.write_build_file(
+        "cons",
+        &r#"target(name = "v", driver = "bash", out = "v.txt", run = "echo value > $OUT")
+target(name = "p", driver = "bash", cache = False, out = {"credential": "cred.json"},
+       run = ["printf '{\"token\":\"p\",\"expires_in\":600}' > cred.json"])
+target(name = "c", driver = "auth.credential", sources = [":p"],
+       present = {"env": {"T": "${token}", "V": "${read://cons:v}"}})
+target(name = "u", driver = "bash", cache = False, out = "u.txt", credentials = [":c"],
+       run = "echo $V > $OUT; echo $V >> 'U_RAN'")
+target(name = "r", driver = "bash", cache = False, out = "r.txt", run = "echo '${runtime_read://cons:v}' > $OUT")
+"#
+        .replace("U_RAN", &u_ran.display().to_string()),
+    );
+    let request = |rs: &Arc<heph::engine::request_state::RequestState>, target: &'static str| {
+        let (engine, rs) = (Arc::clone(&ws.engine), rs.clone());
+        tokio::spawn(async move {
+            engine
+                .result_addr(
+                    rs,
+                    &addr(target),
+                    OutputMatcher::All,
+                    &ResultOptions::default(),
+                )
+                .await
+                .map(|r| common::artifact_string(&r))
+        })
+    };
+    let (reader, presenter) = (ws.engine.new_state(), ws.engine.new_state());
+    let r = request(&reader, "//cons:r");
+    let credential = addr("//auth:cache");
+    until("//cons:v waits on the reader's walk", || {
+        reader.cache_closure_waiters(&credential) == 1
+    })
+    .await?;
+    // `//gen:c`, which no provider needs, itself waits on `presenter`'s walk.
+    let presented = request(&presenter, "//gen:c");
+    until(
+        "//cons:u ran (it waits on the reader's walk through the shared value)",
+        || lines(&u_ran) == 1,
+    )
+    .await?;
+    assert_eq!(
+        reader.cache_closure_waiters(&credential),
+        1,
+        "the reader's walk is held throughout"
+    );
+
+    held.add_permits(1);
+    let read = tokio::time::timeout(BOUND, r)
+        .await
+        .context("the reader hung")???;
+    assert!(read.contains("value"), "{read}");
+    tokio::time::timeout(BOUND, presented)
+        .await
+        .context("the presenter hung")???;
+    assert_eq!(std::fs::read_to_string(&u_ran)?, "value\n");
+    drain(reader).await?;
+    drain(presenter).await?;
+    Ok(())
+}
+
+/// A skipped lookup is logged with its target, the credential, the reason
+/// and what needed the target, at `debug`: it is a line per target.
+#[tokio::test]
+async fn a_skipped_lookup_is_logged_with_its_target_and_reason() -> anyhow::Result<()> {
+    let (ws, _counters, _cache, _dir) = setup_gen(&Gen {
+        b_deps: &["//app:a1"],
+        build: true,
+        ..Gen::default()
+    })?;
+    let (ran, log) = capture_log(
+        tracing_subscriber::filter::LevelFilter::DEBUG,
+        run(&ws.engine, "//app:a1", "//auth:cache", false),
+    )
+    .await;
+    ran?;
+    let skips: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("remote cache skipped"))
+        .collect();
+    assert!(skips.iter().all(|l| l.contains("DEBUG")), "{skips:#?}");
+    let line = |target: &str| {
+        let field = format!("target_addr={target} ");
+        skips
+            .iter()
+            .find(|l| l.contains(&field))
+            .with_context(|| format!("no skip logged for {target}: {skips:#?}"))
+    };
+    let needed = line("//app:a1")?;
+    for part in [
+        "credential=//auth:cache",
+        "reason=\"closure_pending\"",
+        "cause=\"a provider is waiting for it\"",
+        "needed_by=//gen:b",
+    ] {
+        assert!(needed.contains(part), "{part}: {needed}");
+    }
+    let built = line("//gen:b")?;
+    assert!(
+        built.contains("cause=\"built while the credential's closure was worked out\""),
+        "{built}"
+    );
+    Ok(())
+}
 
 /// D2, the cycle the spec feared: `//app:a1` starts the walk and would wait
 /// on it; the walk resolves `//gen:a`, whose provider builds `//gen:b`
 /// through its executor; `//gen:b` depends on `//app:a1`. Walk → provider
-/// `get` → `//gen:b` → `//app:a1` → walk. The provider's build releases
-/// `//app:a1` from its wait (it skips, `closure_pending`), so the run
-/// finishes.
+/// `get` → `//gen:b` → `//app:a1` → walk. The provider needs `//app:a1`, so
+/// it does not wait, or stops as soon as the graph says so (it skips,
+/// `closure_pending`), and the run finishes. The wait has no clock: were it
+/// not released, the run would hang until [`BOUND`].
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_walk_never_waits_on_a_target_waiting_on_it() -> anyhow::Result<()> {
     let (ws, counters, cache, _dir) = setup_gen(&Gen {
@@ -1129,13 +2255,10 @@ async fn the_walk_never_waits_on_a_target_waiting_on_it() -> anyhow::Result<()> 
         build: true,
         ..Gen::default()
     })?;
-    let closure = tokio::time::timeout(
-        CYCLE_BOUND,
-        run(&ws.engine, "//app:a1", "//auth:cache", false),
-    )
-    .await
-    .context("the walk and //app:a1 waited on each other")??
-    .context("the walk ran")?;
+    let closure = run(&ws.engine, "//app:a1", "//auth:cache", false)
+        .await
+        .context("the walk and //app:a1 waited on each other")?
+        .context("the walk ran")?;
     assert!(closure.contains(&addr("//gen:b")), "{closure:?}");
     assert!(!closure.contains(&addr("//app:a1")), "{closure:?}");
     let skips = ws
@@ -1143,8 +2266,8 @@ async fn the_walk_never_waits_on_a_target_waiting_on_it() -> anyhow::Result<()> 
         .remote_caches()
         .credential_skips("shared")
         .context("skips")?;
-    // `//app:a1`, released by the build, and `//gen:b`, built under the walk.
-    assert!(skips.closure_pending >= 2, "{skips:?}");
+    // `//app:a1`, which `//gen:b` needs, and `//gen:b`, built under the walk.
+    assert_eq!(skips.closure_pending, 2, "{skips:?}");
     // `//app:a1`'s upload: its fetch reaches `//app:a1` through `//gen:b`,
     // which the walk's set misses. The cycle is refused, and the upload
     // skips as a member would; the cache is not turned off.
