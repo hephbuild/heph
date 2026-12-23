@@ -221,6 +221,19 @@ target(name = "ep_hash", driver = "bash", entrypoint = True, hash_deps = ["//pkg
        run = "test -e @STORE@/path || exit 7")
 target(name = "ep_hash_support", driver = "bash", entrypoint = True, hash_deps = ["//pkg:support"],
        run = "test -e @STORE@/path || exit 7")
+target(name = "broken", driver = "bash", out = "o.txt", run = "exit 1")
+target(name = "over_broken", driver = "bash", deps = {"in": ["//pkg:broken"]}, out = "ob.txt",
+       run = "echo ob > $OUT")
+target(name = "cli_x", driver = "bash", out = "cli_x", hash_deps = ["//pkg:hp"], support_files = ["x.txt"],
+       run = """echo x > x.txt; cat > $OUT <<'EOF'
+#!/bin/sh
+test -e @STORE@/path || exit 7
+echo '{"t":"t"}'
+EOF
+chmod +x $OUT""")
+target(name = "named", driver = "group", deps = {"x": ["//pkg:cli_x"], "y": ["//pkg:over_broken"]})
+target(name = "cred_named", driver = "auth.credential", ttl = "1h", present = {"env": {"T": "${token}"}},
+       sources = [heph.auth.exec(["cli_x"], fields = {"token": "t"}, tools = ["//pkg:named|x"])])
 target(name = "copied", driver = "bash", deps = {"in": ["//pkg:hp"]}, out = "gen.txt",
        codegen = "copy", run = "echo generated > $OUT")
 target(name = "upper", driver = "bash", deps = {"in": ["//pkg:hp"], "src": [file("src.txt")]},
@@ -591,6 +604,13 @@ async fn a_credentials_support_only_tool_or_dep_is_realized() -> anyhow::Result<
     Ok(())
 }
 
+/// One member of a group taken as a credential's tool: a member it leaves out
+/// is not asked for its key, so a broken one does not fail the credential.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_credentials_tool_ignores_a_groups_other_members() -> anyhow::Result<()> {
+    acquires_realized("//pkg:cred_named", &["//pkg:cli_x"]).await
+}
+
 /// H2, H3: one output group of a "hashin" target, and one that is a tool
 /// through a group, on a cold hit, for its files, and on a miss.
 #[tokio::test(flavor = "multi_thread")]
@@ -714,6 +734,76 @@ async fn an_entrypoint_realizes_before_it_runs() -> anyhow::Result<()> {
         };
         assert_eq!(exit, hcore::process::Exit::Code(0), "{name}");
         assert_eq!(cold.runs(), 1, "{name}");
+    }
+    Ok(())
+}
+
+/// `r` passes two host variables through at each spawn; `r_ok` none.
+const RUNNER_ENV: &str = r#"
+target(name = "r", driver = "bash", out = "runner.json",
+       run = """echo '{"version": 1, "fingerprint": "fp", "runner": "wrap", "config": {"runtime_pass_env": ["XR_A", "XR_B"]}}' > $OUT""")
+target(name = "r_ok", driver = "bash", out = "runner.json",
+       run = """echo '{"version": 1, "fingerprint": "fp", "runner": "wrap", "config": {}}' > $OUT""")
+target(name = "own", driver = "hostpaths", runner = ":r", out = "o.txt", run = "echo o > $OUT",
+       cache = {"remote": "hashin"})
+target(name = "default", driver = "hostpaths", out = "o.txt", run = "echo o > $OUT",
+       cache = {"remote": "hashin"})
+target(name = "ok", driver = "hostpaths", runner = ":r_ok", out = "o.txt", run = "echo o > $OUT",
+       cache = {"remote": "hashin"})
+target(name = "plain", driver = "hostpaths", runner = ":r", out = "o.txt", run = "echo o > $OUT",
+       cache = {"remote": False})
+"#;
+
+/// H7: a runner that passes host variables through puts values no hash holds
+/// in the run, so a "hashin" target is refused before it starts, whether it
+/// names the runner or the driver's `runner:` option does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_runner_passing_host_variables_is_refused() -> anyhow::Result<()> {
+    let root = hcore::fsutil::tempdir()?;
+    write_pkg(root.path(), RUNNER_ENV);
+    let knobs = knobs(root.path());
+    knobs.set_runner("//pkg:r");
+    let engine = engine(root.path(), &knobs, None)?;
+    for (name, refused) in [
+        ("own", true),
+        ("default", true),
+        ("ok", false),
+        ("plain", false),
+    ] {
+        let addr = format!("//pkg:{name}");
+        let rs = engine.new_state();
+        let res = Arc::clone(&engine)
+            .result_addr(
+                rs.clone(),
+                &parse_addr(&addr)?,
+                OutputMatcher::All,
+                &ResultOptions::default(),
+            )
+            .await
+            .map(drop);
+        let failures = rs.take_failures();
+        drain(rs).await;
+        let why = failures.first().map(|f| crate::common::failure_text(f));
+        assert_eq!(res.is_err(), refused, "{addr}: {why:?}");
+        assert_eq!(knobs.runs(name), usize::from(!refused), "{addr}: runs");
+        if !refused {
+            continue;
+        }
+        let [failure] = failures.as_slice() else {
+            panic!("{addr}: want one failure, got {}", failures.len())
+        };
+        assert_eq!(failure.addr.format(), addr);
+        let why = crate::common::failure_text(failure);
+        let why = format!("{why:#}");
+        for part in [
+            addr.as_str(),
+            "the runner //pkg:r,",
+            "`XR_A`, `XR_B`",
+            "Drop them",
+            r#"`cache = {"remote": False}`"#,
+        ] {
+            assert!(why.contains(part), "{addr}: missing {part}\n{why}");
+        }
     }
     Ok(())
 }

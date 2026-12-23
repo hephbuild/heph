@@ -49,6 +49,8 @@ pub(crate) struct Knobs {
     /// Overrides the parsed target's `cache.remote`. The def hash is the bash
     /// driver's and does not see it, so the target keeps its `hashin`.
     remote: Mutex<Option<bool>>,
+    /// The driver's own `runner:` option, for an engine made after it is set.
+    runner: Mutex<Option<String>>,
     /// Runs started, per target name.
     runs: Mutex<HashMap<String, usize>>,
 }
@@ -84,6 +86,10 @@ impl Knobs {
         *self.remote.lock().expect("remote") = remote;
     }
 
+    pub(crate) fn set_runner(&self, runner: &str) {
+        *self.runner.lock().expect("runner") = Some(runner.to_owned());
+    }
+
     pub(crate) fn runs(&self, name: &str) -> usize {
         self.runs
             .lock()
@@ -103,8 +109,16 @@ pub(crate) struct HostPaths {
 
 impl HostPaths {
     pub(crate) fn new(knobs: Arc<Knobs>) -> Self {
+        // As `new_bash`, which takes no options: no coreutils of heph's.
+        let mut opts = hplugin::config::Options::new();
+        opts.insert("coreutils".to_owned(), false.into());
+        if let Some(runner) = knobs.runner.lock().expect("runner").clone() {
+            opts.insert("runner".to_owned(), runner.into());
+        }
         Self {
-            bash: pluginexec::Driver::new_bash().with_host_path(),
+            bash: pluginexec::Driver::from_options_bash(&opts)
+                .expect("the bash driver's options")
+                .with_host_path(),
             knobs,
         }
     }

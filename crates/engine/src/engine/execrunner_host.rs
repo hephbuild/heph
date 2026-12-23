@@ -9,7 +9,7 @@
 
 use crate::engine::Engine;
 use crate::engine::driver::TargetAddr;
-use crate::engine::driver::targetdef::{Input, InputOrigin};
+use crate::engine::driver::targetdef::{Input, InputOrigin, TargetDef};
 use crate::engine::expand::{HashinRunner, RunnerGroupSelection, keyed_on_hashin};
 use crate::engine::request_state::RequestState;
 use crate::engine::result::ResultOptions;
@@ -331,6 +331,45 @@ impl Engine {
             }
         }
         false
+    }
+
+    /// Refuse to run `target`, whose dependents are keyed on its `hashin`,
+    /// under a runner that reads host variables at each spawn (H7): its run
+    /// sees them, and no hash holds them.
+    ///
+    /// The other refusals of `hashin_mode::check` are made on the def. This
+    /// one is in the runner's output, so it waits for the run, which is early
+    /// enough: a target keyed over this one runs only after it has. The
+    /// runner is a hashed input, so it is built by now. Free for any other
+    /// target.
+    pub(crate) async fn refuse_unhashed_runner_env(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        target: &TargetDef,
+    ) -> anyhow::Result<()> {
+        if !keyed_on_hashin(target) {
+            return Ok(());
+        }
+        let runners = target.inputs.iter();
+        for input in runners.filter(|i| i.origin == InputOrigin::Runner) {
+            let runner = &input.r#ref.r#ref;
+            let cfg = self.runner_config(rs, runner).await?;
+            let names: Vec<String> = cfg.runtime_pass_env().map(|n| format!("`{n}`")).collect();
+            if names.is_empty() {
+                continue;
+            }
+            anyhow::bail!(
+                "{}: `cache.remote = \"hashin\"` cannot go with the runner {runner}, whose \
+                 `runtime_pass_env` passes {}: the run can read the host's value, no cache key \
+                 holds it, and dependents would keep results built from an old value. Drop {} \
+                 from the runner's `runtime_pass_env`, or set `cache = {{\"remote\": False}}` on \
+                 the target",
+                target.addr,
+                names.join(", "),
+                if names.len() == 1 { "it" } else { "them" },
+            );
+        }
+        Ok(())
     }
 
     /// The `runner.json` the runner target at `addr` produced, parsed.

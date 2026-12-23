@@ -106,6 +106,8 @@ impl Engine {
             .into());
         }
 
+        self.refuse_unhashed_runner_env(&rs, &def.target).await?;
+
         hcore::hmemoizer::set_phase("execute:inputs_result_exec");
         let deps_result = self
             .clone()

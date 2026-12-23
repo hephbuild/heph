@@ -157,7 +157,9 @@ error.
   target's value, as under every runner (`PATH` is composed instead — see
   below). **Hashed**, because it lives in the runner target's output.
 - `runtime_pass_env` — host variables pulled through at spawn, by name, under
-  the same rule. **Unhashed**, and named to say so.
+  the same rule. **Unhashed**, and named to say so. A target with
+  `cache.remote = "hashin"` refuses to run under a runner that has any
+  ([CACHE_KEYS.md](CACHE_KEYS.md#what-hashin-refuses)).
 
 There is deliberately no `pass_env` here and no `cwd`. In the exec driver
 `pass_env` means *snapshotted at parse and hashed*; a runner config resolves at
