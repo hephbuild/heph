@@ -61,6 +61,7 @@ mod decl_site_hashin;
 mod deps;
 mod devenv_runner;
 mod discovery;
+mod driver_dep_address;
 mod endpoints;
 mod engine_core;
 mod engine_sanity;
