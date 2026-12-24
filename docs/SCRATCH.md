@@ -233,6 +233,20 @@ to a cold build. Publishing is none of those things, so it is a command:
 heph tool scratch push --all --producer "$CI_RUN_ID"
 ```
 
+When a cache names a [credential](CREDENTIALS.md#remote-caches), a build
+fetches it for a cold scratch before the target takes its write lock, and a
+credential that fails means a cold build. The commands fetch it themselves and
+say what failed, with the sign-in command: `push` still uploads to the other
+writable caches, then fails; `pull` reports the scratch as `failed` when no
+other cache has a snapshot; `head` lists the caches it could not consult
+(`caches_off` under `--json`).
+
+What a script checks differs between the two. `pull` exits 0 for a `failed`
+scratch, since the next build only starts cold: read each row's `outcome` under
+`--json`. `push` exits 1 when a publish is partial, although the working caches
+received the snapshot; the next `push` publishes a new generation to every
+cache.
+
 Snapshots record the absolute path they were produced under, because a cache that
 is portable in content but embeds absolute paths will restore and be inert —
 present, and useless. `heph tool scratch head` reports it.

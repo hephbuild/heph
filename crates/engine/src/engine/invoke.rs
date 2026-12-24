@@ -965,6 +965,15 @@ impl Engine {
             .resolve_credentials(rs, addr, &target.inputs)
             .await
             .stage(Boundary::ResolveCredentials, addr)?;
+        // An invocation looks in no remote cache, but may restore a cold
+        // scratch from one. Before its own credentials, which could lapse
+        // while a fetch builds its tools, and before the scratch slots, which
+        // one of those tools may need.
+        let remote_scratch = self
+            .wants_remote_scratch(rs, addr, &target.inputs, false)
+            .await;
+        self.bootstrap_cache_credentials(rs, addr, remote_scratch)
+            .await;
         // Acquired before the sandbox exists, as a build's are; presented
         // inside it by `run_in_sandbox`. An invocation takes no admission (no
         // cpu, no `sandbox` slot), so nothing waits between acquiring and

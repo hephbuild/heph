@@ -65,7 +65,7 @@ use crate::engine::cache_backend_registry::{
     CORE_SCHEMES, CacheBackendRegistry, MissingBackend, MissingCacheBackend,
 };
 use crate::engine::cache_codec::{self, local_entry_name_of_remote, remote_entry_name};
-use crate::engine::cache_credential::{CacheCredentialCell, CacheCredentialState};
+use crate::engine::cache_credential::{CacheCredentialCell, CacheCredentialState, CacheNeed};
 use crate::engine::local_cache::{
     MANIFEST_CURRENT, MANIFEST_V3_VERSION, Manifest, ManifestArtifact, ManifestArtifactContentType,
     ManifestArtifactEncoding, ManifestArtifactType,
@@ -1624,9 +1624,11 @@ impl RemoteCacheSet {
             .collect()
     }
 
-    /// Writable caches, as `(name, backend)`. Same rationale as
-    /// [`readable_backends`](Self::readable_backends). A credentialed cache
-    /// is left out until its credential enabled it.
+    /// Writable caches, as `(name, backend)`, for the scratch lineage as
+    /// [`scratch_sources`](Self::scratch_sources) is. A credentialed cache
+    /// is left out until its credential enabled it, and nothing here says so:
+    /// a caller outside a target's run fetches first, with
+    /// [`Engine::fetch_cache_credentials`](crate::engine::Engine::fetch_cache_credentials).
     pub fn writable_backends(&self) -> Vec<(String, Arc<dyn CacheBackend>)> {
         self.caches
             .iter()
@@ -1642,6 +1644,21 @@ impl RemoteCacheSet {
     /// The credential cells of the caches that name a credential.
     pub(crate) fn credential_cells(&self) -> impl Iterator<Item = &Arc<CacheCredentialCell>> {
         self.caches.iter().filter_map(|c| c.credential.as_ref())
+    }
+
+    /// [`credential_cells`](Self::credential_cells), of the caches configured
+    /// for `need` only.
+    pub(crate) fn credential_cells_for(
+        &self,
+        need: CacheNeed,
+    ) -> impl Iterator<Item = &Arc<CacheCredentialCell>> {
+        self.caches
+            .iter()
+            .filter(move |c| match need {
+                CacheNeed::Read => c.def.read,
+                CacheNeed::Write => c.def.write,
+            })
+            .filter_map(|c| c.credential.as_ref())
     }
 
     /// Where the named cache's credential stands; `None` for a cache that

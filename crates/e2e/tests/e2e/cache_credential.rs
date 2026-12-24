@@ -33,17 +33,17 @@ const TOKEN: &str = "e2e-cache-token";
 const BEARER: &str = "Bearer e2e-cache-token";
 
 /// The cache's name in every fixture.
-const CACHE: &str = "shared";
+pub(crate) const CACHE: &str = "shared";
 
 /// The credential every fixture's cache names.
-const CREDENTIAL: &str = "//auth:cache";
+pub(crate) const CREDENTIAL: &str = "//auth:cache";
 
 /// A bound on every run: a lookup that waits on its own fetch hangs.
 const BOUND: Duration = Duration::from_secs(120);
 
 /// One request the server answered.
 #[derive(Debug, Clone)]
-struct Seen {
+pub(crate) struct Seen {
     method: String,
     path: String,
     auth: Option<String>,
@@ -62,14 +62,14 @@ struct ServerState {
 
 /// A key-value HTTP server on a loopback port, one thread per connection,
 /// one request per connection.
-struct KvServer {
+pub(crate) struct KvServer {
     port: u16,
     state: Arc<ServerState>,
 }
 
 impl KvServer {
     /// A server that answers every request.
-    fn open() -> anyhow::Result<Self> {
+    pub(crate) fn open() -> anyhow::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").context("bind the cache server")?;
         let port = listener
             .local_addr()
@@ -91,7 +91,7 @@ impl KvServer {
     }
 
     /// A server that refuses with `status` any request without [`BEARER`].
-    fn requiring_bearer(status: u16) -> anyhow::Result<Self> {
+    pub(crate) fn requiring_bearer(status: u16) -> anyhow::Result<Self> {
         let server = Self::open()?;
         server.require(status);
         Ok(server)
@@ -105,16 +105,16 @@ impl KvServer {
         format!("http://127.0.0.1:{}/cache", self.port)
     }
 
-    fn seen(&self) -> Vec<Seen> {
+    pub(crate) fn seen(&self) -> Vec<Seen> {
         self.state.log.lock().expect("log lock").clone()
     }
 
-    fn objects(&self) -> usize {
+    pub(crate) fn objects(&self) -> usize {
         self.state.objects.lock().expect("objects lock").len()
     }
 
     /// The cache's definition, naming [`CREDENTIAL`] when `credentialed`.
-    fn cache(&self, credentialed: bool) -> RemoteCacheDef {
+    pub(crate) fn cache(&self, credentialed: bool) -> RemoteCacheDef {
         RemoteCacheDef {
             name: CACHE.to_owned(),
             uri: self.uri(),
@@ -295,13 +295,13 @@ fn answer(
 }
 
 /// Lines in `path`; 0 when it does not exist.
-fn lines(path: &Path) -> usize {
+pub(crate) fn lines(path: &Path) -> usize {
     std::fs::read_to_string(path).map_or(0, |s| s.lines().count())
 }
 
 /// `//auth:cache`, whose one source runs `script` after appending a line to
 /// the returned counter, and yields `fields`.
-fn write_credential(ws: &Workspace, script: &str, fields: &str) -> PathBuf {
+pub(crate) fn write_credential(ws: &Workspace, script: &str, fields: &str) -> PathBuf {
     write_credential_presenting(ws, script, fields, "token")
 }
 
@@ -329,7 +329,7 @@ fn write_credential_presenting(
 }
 
 /// The credential yielding [`TOKEN`] as a bearer.
-fn bearer_credential(ws: &Workspace) -> PathBuf {
+pub(crate) fn bearer_credential(ws: &Workspace) -> PathBuf {
     write_credential(
         ws,
         &format!(r#"printf '{{\"token\":\"{TOKEN}\"}}'"#),
@@ -390,7 +390,7 @@ async fn run_together_in(
     Ok(outs)
 }
 
-fn state(engine: &Engine) -> Option<CacheCredentialState> {
+pub(crate) fn state(engine: &Engine) -> Option<CacheCredentialState> {
     engine.remote_caches().credential_state(CACHE)
 }
 

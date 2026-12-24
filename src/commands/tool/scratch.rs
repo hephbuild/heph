@@ -4,9 +4,11 @@
 //! commands that inspect or repair heph's own state rather than build anything.
 //! A scratch slot is exactly that kind of state.
 //!
-//! Everything here reads the store directly and resolves no BUILD files, so it
-//! keeps working when the targets that produced a slot have been deleted or
-//! renamed — the same property `heph tool clean` has for addr-only selections.
+//! `ls`, `path`, `rm` and `push` pick their slots from the store and resolve no
+//! BUILD file for it, so they keep working when the targets that produced a slot
+//! have been deleted or renamed — the same property `heph tool clean` has for
+//! addr-only selections. `push`, `pull` and `head` may still build: a remote
+//! cache's credential can have tools of its own.
 
 use crate::tui::session::SessionSlot;
 use std::io::Write as _;
@@ -14,10 +16,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context as _;
+use hcore::hasync::Cancellable as _;
 
 use crate::commands::progress_app::{DashboardArgs, request_state, run_with_progress_out};
 use crate::commands::{GlobalOptions, bootstrap};
 use crate::engine::Engine;
+use crate::engine::cache_credential::{CacheNeed, CacheOff};
 use crate::engine::request_state::RequestState;
 use crate::engine::scratch_remote::RemoteHead;
 use crate::engine::scratch_store::{SlotEntry, head_dir, store_root};
@@ -96,6 +100,8 @@ pub enum ScratchCommands {
         #[arg(long, default_value = "")]
         producer: String,
         #[command(flatten)]
+        dashboard: DashboardArgs,
+        #[command(flatten)]
         out: output::JsonArgs<PushRow<'static>>,
     },
     /// Fetch scratch caches from the remote without building
@@ -148,9 +154,10 @@ macro_rules! outln {
 
 impl ScratchArgs {
     /// `head` and `pull` resolve every spec in the workspace to find the
-    /// declarations, and a provider may run a target to answer that — so they
-    /// run under the TUI like `run` does. The rest read the store, or the remote,
-    /// and build nothing.
+    /// declarations, and a provider may run a target to answer that; they and
+    /// `push` also fetch the remote caches' credentials, whose tools may need
+    /// building. So the three run under the TUI like `run` does. The rest read
+    /// the store and build nothing.
     pub fn execute(
         &self,
         sink: LogSink,
@@ -182,15 +189,18 @@ impl ScratchArgs {
                 all,
                 force,
                 producer,
+                dashboard,
                 out,
             } => bootstrap::block_on(push(
-                addr.as_deref(),
+                addr.clone(),
                 *all,
                 *force,
                 producer.clone(),
-                out,
+                dashboard.dashboard,
+                out.clone(),
+                sink,
                 session,
-                global,
+                global.clone(),
             ))?,
             ScratchCommands::Pull {
                 addr,
@@ -399,6 +409,8 @@ struct HeadTrace {
     /// first warm one ([`local_trace`]).
     local: Vec<LocalCandidate>,
     remote: RemoteTrace,
+    /// The readable caches the remote walk could not consult.
+    caches_off: Vec<CacheOff>,
 }
 
 struct LocalCandidate {
@@ -490,6 +502,12 @@ impl HeadTrace {
             RemoteTrace::Consulted(trace) => trace,
         };
 
+        // Before the walk they are missing from: "nothing published" below
+        // says nothing about a cache that was never asked.
+        for off in &self.caches_off {
+            lines.push(format!("  not consulted: {off}"));
+        }
+
         let mut winner_shown = false;
         for (sc, head) in trace {
             let Some(h) = head else {
@@ -542,10 +560,12 @@ impl HeadTrace {
             // Only cold if the local head is cold too — resolution consults the
             // remote *because* local missed, so an empty remote with a warm
             // local is a perfectly good build.
-            lines.push(
+            lines.push(if self.caches_off.is_empty() {
                 "  nothing published in any candidate lineage — a build here starts cold"
-                    .to_string(),
-            );
+                    .to_string()
+            } else {
+                "  nothing found in the caches consulted — a build here starts cold".to_string()
+            });
         }
         lines
     }
@@ -589,6 +609,7 @@ impl HeadTrace {
                 .collect(),
             remote,
             remote_skipped,
+            caches_off: self.caches_off.iter().map(CacheOffView::new).collect(),
             restores_from,
             restores_lineage,
         }
@@ -615,6 +636,10 @@ pub struct HeadView<'a> {
     /// Why the remote was not consulted: `declared_local` (`remote = False`)
     /// or `no_remote_cache`; `null` when it was.
     remote_skipped: Option<RemoteSkipped>,
+    /// The remote caches whose credential could not be fetched, `{cache,
+    /// credential, reason, remedy}`: `remote` says nothing about what they
+    /// hold. `[]` when every one was consulted.
+    caches_off: Vec<CacheOffView<'a>>,
     /// Where a build here restores the cache from: `local` or `remote`; `null`
     /// when it starts cold.
     restores_from: Option<RestoresFrom>,
@@ -660,6 +685,29 @@ impl<'a> RemoteView<'a> {
     }
 }
 
+#[derive(Debug, serde::Serialize, output::Shape)]
+pub(crate) struct CacheOffView<'a> {
+    /// The remote cache's configured name.
+    cache: &'a str,
+    /// The credential it names.
+    credential: &'a Addr,
+    /// What happened to the credential.
+    reason: &'a str,
+    /// The command that signs in, as argv; `[]` when that would not help.
+    remedy: &'a [String],
+}
+
+impl<'a> CacheOffView<'a> {
+    fn new(off: &'a CacheOff) -> Self {
+        Self {
+            cache: &off.cache,
+            credential: &off.credential,
+            reason: &off.reason,
+            remedy: &off.remedy,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, serde::Serialize, output::Shape)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum RemoteSkipped {
@@ -683,6 +731,7 @@ async fn head(
     global: GlobalOptions,
 ) -> anyhow::Result<()> {
     let (engine, shutdown) = bootstrap::new_engine(&global, session)?;
+    bootstrap::cancel_on_term_and_hup(&shutdown);
     let label = format!("Resolving scratch {addr}");
     run_with_progress_out(
         label,
@@ -733,7 +782,7 @@ async fn head_trace(
 ) -> anyhow::Result<HeadTrace> {
     let gaps = crate::engine::Gaps::new("//...");
     let discovery = crate::engine::Discovery::keep_going_unless(fail_fast, &gaps);
-    let found = declared_scratches(engine, rs, discovery, report_skip)
+    let found = declared_scratches(engine, Arc::clone(&rs), discovery, report_skip)
         .await?
         .into_iter()
         .find(|(a, _)| a.format() == addr);
@@ -770,11 +819,13 @@ async fn head_trace(
     })
     .collect();
 
+    let mut caches_off = Vec::new();
     let remote = if !remote_declared {
         RemoteTrace::DeclaredLocal
     } else if engine.remote_caches().is_empty() {
         RemoteTrace::NoRemoteCache
     } else {
+        caches_off = engine.fetch_cache_credentials(&rs, CacheNeed::Read).await?;
         RemoteTrace::Consulted(engine.scratch_remote_trace(&slot, &scope, &fallbacks).await)
     };
     Ok(HeadTrace {
@@ -783,6 +834,7 @@ async fn head_trace(
         scope,
         local,
         remote,
+        caches_off,
     })
 }
 
@@ -958,29 +1010,69 @@ impl Pushed {
     }
 }
 
+/// Publish what `addr` or `--all` selects ([`select`] refuses both or neither).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the command's flags plus what every progress command takes"
+)]
 async fn push(
-    addr: Option<&str>,
+    addr: Option<String>,
     all: bool,
     force: bool,
     producer: String,
-    out: &output::JsonArgs<PushRow<'static>>,
+    dashboard: bool,
+    out: output::JsonArgs<PushRow<'static>>,
+    sink: LogSink,
     session: &Arc<SessionSlot>,
-    global: &GlobalOptions,
+    global: GlobalOptions,
 ) -> anyhow::Result<()> {
-    let (engine, _shutdown) = bootstrap::new_engine(global, session)?;
-    let selected = select(engine.scratch_slots()?, addr, all)?;
-    let mut list = out
-        .enabled()
-        .then(|| out.printer().start_list())
-        .transpose()?;
-    if selected.is_empty() && list.is_none() {
-        writeln!(std::io::stdout(), "Nothing to publish.").context("writing the summary")?;
-        return Ok(());
+    let (engine, shutdown) = bootstrap::new_engine(&global, session)?;
+    let selected = select(engine.scratch_slots()?, addr.as_deref(), all)?;
+    if selected.is_empty() && !out.enabled() {
+        return writeln!(std::io::stdout(), "Nothing to publish.").context("writing the summary");
     }
+    bootstrap::cancel_on_term_and_hup(&shutdown);
+    let label = match &addr {
+        Some(a) => format!("Publishing scratch {a}"),
+        None => "Publishing scratch caches".to_string(),
+    };
+    run_with_progress_out(
+        label,
+        sink,
+        session,
+        global.no_tui,
+        &out.clone(),
+        dashboard,
+        shutdown,
+        move |ctx| async move {
+            let rs = request_state(&engine, &ctx);
+            let text = BufferedStdout::new(&ctx);
+            let list = out
+                .enabled()
+                .then(|| out.printer().start_list())
+                .transpose()?;
+            let res = push_selected(&engine, rs, &selected, force, &producer, &text, list).await;
+            text.close().await;
+            res
+        },
+    )
+    .await
+}
 
+/// Publish each of `selected`. `list` is the `--json` document, `None` for the
+/// human lines on `text`.
+async fn push_selected<W: std::io::Write>(
+    engine: &Arc<Engine>,
+    rs: Arc<RequestState>,
+    selected: &[SlotEntry],
+    force: bool,
+    producer: &str,
+    text: &BufferedStdout,
+    mut list: Option<output::ListWriter<'_, PushRow<'static>, W>>,
+) -> anyhow::Result<()> {
     let scope = engine.scratch_scope().to_string();
     let mut failed = 0usize;
-    for slot in &selected {
+    for slot in selected {
         let name = slot
             .meta
             .as_ref()
@@ -990,12 +1082,20 @@ async fn push(
             let parent =
                 crate::engine::scratch_remote::read_local_meta(&engine.home, &slot.slot, &scope);
             let parent = if force { None } else { parent };
-            match engine
-                .scratch_push(&slot.slot, &scope, &dir, parent.as_ref(), &producer)
-                .await
-            {
+            let push =
+                engine.scratch_push(&rs, &slot.slot, &scope, &dir, parent.as_ref(), producer);
+            // An upload watches no token of its own: Ctrl-C drops it here. What
+            // it leaves has no meta, so no reader ever finds it.
+            let res = tokio::select! {
+                biased;
+                () = rs.ctoken().cancelled() => Err(hplugin::error::CancelledError.into()),
+                res = push => res,
+            };
+            match res {
                 Ok((generation, 0)) => Pushed::Unchanged(generation),
                 Ok((generation, bytes)) => Pushed::Published { generation, bytes },
+                // The person's stop, not this cache's failure.
+                Err(err) if rs.ctoken().is_cancelled() => return Err(err),
                 // Reported per slot and counted, rather than aborting: one
                 // unpublishable cache should not silently drop the rest.
                 Err(err) => {
@@ -1015,13 +1115,12 @@ async fn push(
                     break;
                 }
             }
-            None => writeln!(std::io::stdout(), "{}", pushed.line(name))
-                .context("writing the report")?,
+            None => text.println(pushed.line(name)),
         }
     }
     if let Some(list) = list {
         // Whole even when a publish failed: every row is in it.
-        list.finish(&output::never_cancelled)?;
+        list.finish(&|| rs.ctoken().is_cancelled())?;
     }
     if failed > 0 {
         anyhow::bail!("{failed} scratch cache(s) failed to publish");
@@ -1092,6 +1191,7 @@ async fn pull(
     global: GlobalOptions,
 ) -> anyhow::Result<()> {
     let (engine, shutdown) = bootstrap::new_engine(&global, session)?;
+    bootstrap::cancel_on_term_and_hup(&shutdown);
     let label = match &addr {
         Some(a) => format!("Fetching scratch {a}"),
         None => "Fetching scratch caches".to_string(),
@@ -1129,13 +1229,14 @@ pub struct PullRow<'a> {
     /// The `scratch` target.
     addr: &'a Addr,
     /// `fetched`, `nothing_published` (no candidate lineage has a head) or
-    /// `failed`.
+    /// `failed` (the transfer failed, or no head was found and a remote cache
+    /// that may hold one is off).
     outcome: PullOutcome,
-    /// The generation fetched, or that failed to; `null` when nothing is
-    /// published.
+    /// The generation fetched, or that failed to; `null` when no head was
+    /// found.
     generation: Option<u64>,
     /// The lineage it came from (the branch's, or a fallback); `null` when
-    /// nothing is published.
+    /// no head was found.
     lineage: Option<&'a str>,
     /// Bytes fetched; `null` unless fetched.
     bytes: Option<u64>,
@@ -1159,7 +1260,9 @@ enum Pulled {
         bytes: u64,
     },
     Failed {
-        head: RemoteHead,
+        /// The head that could not be fetched; `None` when none was found and
+        /// a cache that may hold one is off.
+        head: Option<RemoteHead>,
         err: anyhow::Error,
     },
 }
@@ -1185,7 +1288,7 @@ impl Pulled {
             }
             Pulled::Failed { head, err } => (
                 PullOutcome::Failed,
-                Some(head),
+                head.as_ref(),
                 None,
                 Some(format!("{err:#}")),
             ),
@@ -1219,7 +1322,7 @@ async fn pull_selected<W: std::io::Write>(
     };
     let json = list.is_some();
 
-    let selected: Vec<_> = declared_scratches(engine, rs, discovery, |a, err| {
+    let selected: Vec<_> = declared_scratches(engine, Arc::clone(&rs), discovery, |a, err| {
         if json {
             warn_skip(a, err)
         } else {
@@ -1260,12 +1363,21 @@ async fn pull_selected<W: std::io::Write>(
     let scope = engine.scratch_scope().to_string();
     let fallbacks = engine.scratch_restore_scopes().to_vec();
     for (addr, def) in &selected {
+        // Per cache, not once: the material can lapse during a long transfer,
+        // and a cache that went off would read as `nothing_published`. Free
+        // while it is on; a failure is remembered, not fetched again.
+        let off = engine.fetch_cache_credentials(&rs, CacheNeed::Read).await?;
         let slot = crate::engine::scratch::ResolvedScratch {
             addr: addr.clone(),
             def: def.clone(),
         }
         .slot();
         let pulled = match engine.scratch_remote_head(&slot, &scope, &fallbacks).await {
+            // A cache that was never asked may hold one.
+            None if !off.is_empty() => Pulled::Failed {
+                head: None,
+                err: anyhow::anyhow!("{}", CacheOff::list(&off)),
+            },
             None => Pulled::NothingPublished,
             Some(head) => {
                 let dir = head_dir(&engine.home, &slot, &scope);
@@ -1298,7 +1410,10 @@ async fn pull_selected<W: std::io::Write>(
                         );
                         Pulled::Fetched { head, bytes }
                     }
-                    Err(err) => Pulled::Failed { head, err },
+                    Err(err) => Pulled::Failed {
+                        head: Some(head),
+                        err,
+                    },
                 }
             }
         };
@@ -1570,6 +1685,7 @@ mod tests {
                 })
                 .collect(),
             remote,
+            caches_off: Vec::new(),
         }
     }
 
@@ -1695,6 +1811,50 @@ mod tests {
         serde_json::to_value(value).expect("serialize")
     }
 
+    /// A cache that is off is named, in the text and the record: "nothing
+    /// published" alone would blame an empty cache nobody asked.
+    #[test]
+    fn head_names_the_caches_it_could_not_consult() {
+        let mut t = trace(
+            Path::new("/h"),
+            &[("pr-1", false)],
+            RemoteTrace::Consulted(vec![("pr-1".to_string(), None)]),
+        );
+        t.caches_off = vec![CacheOff {
+            cache: "shared".to_string(),
+            credential: crate::htaddr::parse_addr("//auth:cache").expect("addr"),
+            reason: "could not be acquired (exit status 3)".to_string(),
+            remedy: vec!["heph".to_string(), "auth".to_string()],
+        }];
+        let line = "remote cache \"shared\" is off: credential //auth:cache could not be \
+                    acquired (exit status 3); to sign in, run `heph auth`";
+        let text = t.render(Path::new("/h"));
+        assert!(
+            text.contains(&format!("  not consulted: {line}")),
+            "{text:?}"
+        );
+        assert!(
+            text.last()
+                .is_some_and(|l| l.contains("nothing found in the caches consulted")),
+            "{text:?}"
+        );
+        assert_eq!(
+            json(&t.view())["caches_off"],
+            serde_json::json!([{
+                "cache": "shared",
+                "credential": "//auth:cache",
+                "reason": "could not be acquired (exit status 3)",
+                "remedy": ["heph", "auth"],
+            }])
+        );
+        // No remedy is an empty argv, not a missing key.
+        t.caches_off[0].remedy.clear();
+        assert_eq!(
+            json(&t.view())["caches_off"][0]["remedy"],
+            serde_json::json!([])
+        );
+    }
+
     /// The record says what the text says: which lineage wins, and from where.
     #[test]
     fn head_record_names_what_a_build_restores_from() {
@@ -1798,7 +1958,7 @@ mod tests {
         let addr = crate::htaddr::parse_addr("//a:b").expect("addr");
         let v = json(
             &Pulled::Failed {
-                head: remote_head("master", 2, "", "/x"),
+                head: Some(remote_head("master", 2, "", "/x")),
                 err: anyhow::anyhow!("gone"),
             }
             .row(&addr),
@@ -1942,6 +2102,257 @@ mod tests {
         assert_eq!(head["local"].as_array().map(Vec::len), Some(1));
         let pulled: serde_json::Value = serde_json::from_slice(&pulled)?;
         assert_eq!(pulled, serde_json::json!([]));
+        Ok(())
+    }
+
+    /// `//cache:go`, a `remote = True` scratch, behind the cache `shared`,
+    /// whose credential's one source runs `script` after appending a line to
+    /// the returned file. Nothing in these tests reaches the cache itself.
+    fn credentialed_engine(root: &Path, script: &str) -> anyhow::Result<(Arc<Engine>, PathBuf)> {
+        use hcore::htvalue::Value;
+        let s = |v: &str| Value::String(v.to_string());
+        let ran = root.join("cred-ran");
+        let mut engine = Engine::new(crate::engine::Config {
+            parallelism: None,
+            remote_caches: vec![crate::engine::RemoteCacheDef {
+                name: "shared".to_string(),
+                uri: "https://cache.invalid/shared".to_string(),
+                read: true,
+                write: true,
+                concurrency: 1,
+                endpoint: None,
+                region: None,
+                credential: Some(crate::htaddr::parse_addr("//auth:cache")?),
+            }],
+            ..crate::engine::Config::for_tests(root)
+        })?;
+        let source = Value::Map(
+            [
+                ("kind".to_string(), s("exec")),
+                (
+                    "run".to_string(),
+                    Value::List(vec![
+                        s("sh"),
+                        s("-c"),
+                        s(&format!("echo x >> '{}'; {script}", ran.display())),
+                    ]),
+                ),
+                (
+                    "fields".to_string(),
+                    Value::Map([("token".to_string(), s("token"))].into()),
+                ),
+            ]
+            .into(),
+        );
+        let present = Value::Map(
+            [(
+                "env".to_string(),
+                Value::Map([("T".to_string(), s("${token}"))].into()),
+            )]
+            .into(),
+        );
+        let provider = hbuiltins::pluginstatictarget::Provider::new(vec![
+            hbuiltins::pluginstatictarget::Target {
+                addr: "//cache:go".to_string(),
+                driver: hbuiltins::pluginscratch::DRIVER_NAME.to_string(),
+                raw_config: [("remote".to_string(), Value::Bool(true))].into(),
+                ..Default::default()
+            },
+            hbuiltins::pluginstatictarget::Target {
+                addr: "//auth:cache".to_string(),
+                driver: "auth.credential".to_string(),
+                raw_config: [
+                    ("sources".to_string(), Value::List(vec![source])),
+                    ("present".to_string(), present),
+                ]
+                .into(),
+                ..Default::default()
+            },
+        ])?;
+        engine.register_provider(move |_| Box::new(provider))?;
+        Ok((Arc::new(engine), ran))
+    }
+
+    /// How many times a [`credentialed_engine`]'s source ran.
+    fn runs(ran: &Path) -> usize {
+        std::fs::read_to_string(ran).map_or(0, |s| s.lines().count())
+    }
+
+    /// Run `body` under the line backend an agent gets, bounded: a fetch that
+    /// waits on itself hangs.
+    async fn bounded<F, Fut>(body: F) -> anyhow::Result<()>
+    where
+        F: FnOnce(AppContext) -> Fut + Send + 'static,
+        Fut: Future<Output = anyhow::Result<()>> + Send + 'static,
+    {
+        let session = Arc::new(SessionSlot::new());
+        let sink = LogSink::new_direct_with(Arc::clone(&session));
+        let (shutdown, _rx) = hcore::shutdown::ShutdownTrigger::new();
+        let app = run_with_progress("t", sink, &session, true, false, shutdown, body);
+        tokio::time::timeout(std::time::Duration::from_secs(60), app)
+            .await
+            .context("the command hung")?
+    }
+
+    /// `push --json` of `selected`: what it returned, and what it printed.
+    /// `during` runs beside it, on its request.
+    async fn push_json<F, Fut>(
+        engine: &Arc<Engine>,
+        selected: Vec<SlotEntry>,
+        during: F,
+    ) -> anyhow::Result<(anyhow::Result<()>, String)>
+    where
+        F: FnOnce(Arc<RequestState>) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        for slot in &selected {
+            let dir = head_dir(&engine.home, &slot.slot, engine.scratch_scope());
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(dir.join("f"), b"x")?;
+        }
+        let doc = Arc::new(std::sync::Mutex::new(None));
+        let (body_doc, engine) = (Arc::clone(&doc), Arc::clone(engine));
+        bounded(move |ctx| async move {
+            let rs = request_state(&engine, &ctx);
+            let args = output::JsonArgs::<PushRow<'static>>::try_parse_from(["--json"])?;
+            let mut buf = Vec::new();
+            let text = BufferedStdout::new(&ctx);
+            let list = args
+                .printer_to(&mut buf, output::Style::Compact)
+                .start_list()?;
+            let push = push_selected(
+                &engine,
+                Arc::clone(&rs),
+                &selected,
+                false,
+                "",
+                &text,
+                Some(list),
+            );
+            let (res, ()) = tokio::join!(push, during(rs));
+            text.close().await;
+            *body_doc.lock().expect("lock") = Some((res, String::from_utf8(buf)?));
+            Ok(())
+        })
+        .await?;
+        let out = doc.lock().expect("lock").take();
+        out.context("the body ran")
+    }
+
+    /// Every selected cache is reported, the command fails, and the
+    /// credential that fails is asked once for all of them.
+    #[tokio::test]
+    async fn push_reports_a_failing_credential_on_every_cache() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let (engine, ran) = credentialed_engine(root.path(), "exit 3")?;
+        let selected = vec![slot("//cache:go", true), slot("//cache:rust", true)];
+        let (res, printed) = push_json(&engine, selected, |_| async {}).await?;
+        let err = res.expect_err("nothing was published");
+        assert_eq!(err.to_string(), "2 scratch cache(s) failed to publish");
+        let rows: serde_json::Value = serde_json::from_str(&printed)?;
+        assert_eq!(rows.as_array().map(Vec::len), Some(2), "{rows}");
+        for (i, addr) in ["//cache:go", "//cache:rust"].into_iter().enumerate() {
+            assert_eq!(rows[i]["addr"], addr);
+            assert_eq!(rows[i]["outcome"], "failed");
+            assert!(
+                rows[i]["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("credential //auth:cache could not be acquired")),
+                "{rows}"
+            );
+        }
+        assert_eq!(runs(&ran), 1, "one fetch for both");
+        Ok(())
+    }
+
+    /// Ctrl-C while the credential's source hangs is the person's stop: no
+    /// row blames the cache, and nothing is recorded as published.
+    #[tokio::test]
+    async fn push_cancelled_during_the_fetch_is_not_a_failed_cache() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let (engine, ran) = credentialed_engine(root.path(), "sleep 600")?;
+        let selected = vec![slot("//cache:go", true)];
+        let id = selected[0].slot.clone();
+        let started = Arc::new(std::sync::OnceLock::new());
+        let cancelled_at = Arc::clone(&started);
+        let (res, printed) = push_json(&engine, selected, move |rs| async move {
+            while runs(&ran) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            // Still hanging, so the cancel is what ends the push.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            cancelled_at
+                .set(std::time::Instant::now())
+                .expect("cancelled once");
+            rs.ctoken().cancel();
+        })
+        .await?;
+        let err = res.expect_err("a stopped push is not a success");
+        assert!(crate::commands::errors::is_cancelled(&err), "{err:#}");
+        assert!(!printed.contains("outcome"), "no row: {printed}");
+        let took = started.get().expect("the source started").elapsed();
+        assert!(took < std::time::Duration::from_secs(20), "{took:?}");
+        assert_eq!(
+            crate::engine::scratch_remote::read_local_meta(
+                &engine.home,
+                &id,
+                engine.scratch_scope()
+            ),
+            None
+        );
+        Ok(())
+    }
+
+    /// A cache that is off is not an empty one: `pull` reports the scratch as
+    /// failed, and `head` lists the cache.
+    #[tokio::test]
+    async fn pull_and_head_name_a_failing_credential() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let (engine, _ran) = credentialed_engine(root.path(), "exit 3")?;
+        let doc = Arc::new(std::sync::Mutex::new((serde_json::Value::Null, Vec::new())));
+        let body_doc = Arc::clone(&doc);
+        bounded(move |ctx| async move {
+            let rs = request_state(&engine, &ctx);
+            let trace = head_trace(&engine, rs.clone(), "//cache:go", false, warn_skip).await?;
+            let head = serde_json::to_value(trace.view())?;
+
+            let args = output::JsonArgs::<PullRow<'static>>::try_parse_from(["--json"])?;
+            let mut buf = Vec::new();
+            let text = BufferedStdout::new(&ctx);
+            let list = args
+                .printer_to(&mut buf, output::Style::Compact)
+                .start_list()?;
+            let res = pull_selected(&engine, rs, None, false, &text, Some(list)).await;
+            text.close().await;
+            res?;
+            *body_doc.lock().expect("lock") = (head, buf);
+            Ok(())
+        })
+        .await?;
+
+        let (head, pulled) = std::mem::take(&mut *doc.lock().expect("lock"));
+        assert_eq!(head["remote_skipped"], serde_json::Value::Null);
+        let off = &head["caches_off"];
+        assert_eq!(off.as_array().map(Vec::len), Some(1), "{head}");
+        assert_eq!(off[0]["cache"], "shared");
+        assert_eq!(off[0]["credential"], "//auth:cache");
+        assert!(
+            off[0]["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("could not be acquired")),
+            "{head}"
+        );
+
+        let rows: serde_json::Value = serde_json::from_slice(&pulled)?;
+        assert_eq!(rows.as_array().map(Vec::len), Some(1), "{rows}");
+        assert_eq!(rows[0]["outcome"], "failed");
+        assert_eq!(rows[0]["generation"], serde_json::Value::Null);
+        assert!(
+            rows[0]["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("credential //auth:cache could not be acquired")),
+            "{rows}"
+        );
         Ok(())
     }
 

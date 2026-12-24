@@ -2336,8 +2336,15 @@ that target takes its write lock, so a credential whose source builds tools
 builds them before anything waits on them. What never fetches it:
 
 - a run in which every target is a local hit;
-- a target that does not look in the remote cache: `cache = False`,
-  `cache = {"remote": False}`, or `max_age_local`.
+- a target that does not look in the remote cache (`cache = False`,
+  `cache = {"remote": False}`, `max_age_local`, `--force`, an entrypoint),
+  unless it runs with a `remote = True` [scratch](SCRATCH.md#remote) that is
+  cold here: restoring that scratch needs the cache, so the target fetches
+  the credential at the same point, under the rules below.
+
+`heph tool scratch push`, `pull` and `head` use the caches without running a
+target, so they fetch the credential themselves: `push` for the caches with
+`write: true`, the others for those with `read: true`.
 
 **The closure set.** Before the first fetch, each request walks the
 credential's closure once: every target the fetch can reach, over every
