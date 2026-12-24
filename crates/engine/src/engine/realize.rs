@@ -13,7 +13,9 @@
 //!
 //! Never while holding the write lock of the target whose closure it is (I3).
 
+use crate::engine::driver::TargetAddr;
 use crate::engine::execrunner_host::names_a_runner;
+use crate::engine::meta::matcher_for;
 use crate::engine::published_hashes::in_object_order;
 use crate::engine::request_state::RequestState;
 use crate::engine::{Engine, OutputMatcher, ResultOptions};
@@ -248,10 +250,16 @@ impl Engine {
         self.realize_each(rs, set.iter(), generation).await
     }
 
-    /// The result of `addr`, which is no group, once every target its key was
-    /// made without running has run here and that key stands: for a caller
-    /// that uses what it stages even when that is support files alone, which
-    /// [`result_addr`](Self::result_addr) takes for a request for hashes.
+    /// [`result_for`](Self::result_for) `r`, once every target its key was made
+    /// without running has run here and that key stands: for a caller that uses
+    /// what it is handed even when that is support files alone.
+    /// [`result_addr`](Self::result_addr) realizes the set of a target that
+    /// hands out outputs, but takes a read that finds none for a request for
+    /// hashes.
+    ///
+    /// `r` can be a group, whose result merges its members': outputs in it do
+    /// not say that a member with support files alone was realized, so what was
+    /// handed out is never looked at to skip this.
     ///
     /// No read of it is held while others build. If a `clean` or a GC removes
     /// its entry meanwhile, the second read fails with `RevisionChangedError`:
@@ -259,22 +267,55 @@ impl Engine {
     pub(crate) async fn result_settled(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
-        addr: &Addr,
-        outputs: OutputMatcher,
+        r: &TargetAddr,
     ) -> anyhow::Result<Arc<crate::engine::result::EResult>> {
         let opts = ResultOptions::default();
         loop {
             let generation = rs.generation();
-            let (result, set) = Arc::clone(self)
-                .result_with_realize(Arc::clone(rs), addr, outputs.clone(), &opts)
-                .await?;
-            if !rs.unrealized(&set) {
+            let result = Arc::clone(self).result_for(Arc::clone(rs), r, &opts);
+            let result = result.await?;
+            if rs.data.realize_sets.is_empty() {
+                return Ok(result);
+            }
+            let set = self.staged_realize_set(rs, r).await?;
+            // Otherwise the set may be of newer keys than the result.
+            let same_keys = rs.generation() == generation;
+            if same_keys && !rs.unrealized(&set) {
                 return Ok(result);
             }
             drop(result);
-            // Read again either way: under the same key or another.
-            let (Settled::Held | Settled::Differs) = self.realize(rs, &set, generation).await?;
+            if same_keys {
+                // Read again either way: under the same keys or others.
+                let (Settled::Held | Settled::Differs) = self.realize(rs, &set, generation).await?;
+            }
         }
+    }
+
+    /// The targets to realize before what `r` stages is used. A group is read
+    /// through the members `r` selects, never through its own key: that needs
+    /// every member's, so one `r` leaves out could fail it.
+    async fn staged_realize_set(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        r: &TargetAddr,
+    ) -> anyhow::Result<Vec<Unrealized>> {
+        let mut set = Vec::new();
+        let mut todo = vec![r.clone()];
+        while let Some(r) = todo.pop() {
+            let def = Arc::clone(self)
+                .get_def_no_track(Arc::clone(rs), &r.r#ref)
+                .await?;
+            if !def.target_def.transparent {
+                let meta = Arc::clone(self).meta(Arc::clone(rs), &r.r#ref).await?;
+                set.extend_from_slice(&meta.realize);
+                continue;
+            }
+            // The members were read already, so the selection holds.
+            let members = crate::engine::group_select::select(&def.target_def, &matcher_for(&r))
+                .map_err(|_refused| anyhow::anyhow!("select the members of {r}"))?;
+            todo.extend(members.iter().map(|m| m.r#ref.clone()));
+        }
+        Ok(set)
     }
 
     /// [`realize`](Self::realize) for the targets of `set` whose hashes were
@@ -619,6 +660,18 @@ mod tests {
         lose("s", false).await?;
         resolve("s").await?;
         assert!(path.exists(), "`s` was built without `hp`");
+
+        // A provider reads what it asked for, support files alone included.
+        lose("hp", true).await?;
+        std::fs::remove_file(&path)?;
+        let asked = crate::engine::result::EngineProviderExecutor::new(
+            Arc::downgrade(&engine),
+            engine.new_state(),
+        );
+        let s = hmodel::htaddr::parse_addr("//pkg:s")?;
+        let read = hplugin::provider::ProviderExecutor::result(&asked, &s).await?;
+        assert_eq!(read.support_artifacts.len(), 1);
+        assert!(path.exists(), "`s` was handed out without `hp`");
         Ok(())
     }
 

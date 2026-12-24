@@ -1080,8 +1080,7 @@ impl Engine {
                 // (`Engine::execute_and_cache`). One staged for its support
                 // files alone looks there like a caller that wants only
                 // hashes: `result_settled` asks for it too.
-                let outputs = crate::engine::meta::matcher_for(&input.r#ref);
-                let res = engine.result_settled(&rc, &input.r#ref.r#ref, outputs).await?;
+                let res = engine.result_settled(&rc, &input.r#ref).await?;
                 if input.hashed {
                     // The record's entries, from the result the key read:
                     // memoized by now.

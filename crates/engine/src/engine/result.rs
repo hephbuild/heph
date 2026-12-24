@@ -235,14 +235,13 @@ impl ProviderExecutor for EngineProviderExecutor {
             if engine.has_credentialed_cache() {
                 self.rs().needs_built(addr);
             }
-            Arc::clone(&engine)
-                .result_addr(
-                    self.rs().clone(),
-                    addr,
-                    OutputMatcher::All,
-                    &ResultOptions::default(),
-                )
-                .await
+            // The provider reads what it is handed, support files included.
+            let all = crate::engine::driver::TargetAddr {
+                r#ref: addr.clone(),
+                output: None,
+                filters: Vec::new(),
+            };
+            engine.result_settled(self.rs(), &all).await
         }))
     }
 
@@ -4054,10 +4053,11 @@ impl Engine {
 
     /// A dep's result as a consumer referencing it as `r` reads it (D2): the
     /// group `r` selects, or every group when it names none
-    /// ([`crate::engine::meta::matcher_for`]). The one entry point for every
-    /// consumer-side read (staging, approval, `${read://}`, the runner host,
-    /// the transparent merge), so what a consumer can take from a dep is what
-    /// its key record holds (K1). `r`'s filters are the caller's to apply.
+    /// ([`crate::engine::meta::matcher_for`]). Every consumer-side read
+    /// (approval, `${read://}`, the runner host, the transparent merge, and
+    /// staging through [`result_settled`](Self::result_settled)) is one of
+    /// these, so what a consumer can take from a dep is what its key record
+    /// holds (K1). `r`'s filters are the caller's to apply.
     pub(crate) fn result_for<'a>(
         self: Arc<Self>,
         rs: Arc<RequestState>,

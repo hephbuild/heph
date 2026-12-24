@@ -2037,8 +2037,10 @@ impl Engine {
                         .collect::<anyhow::Result<Vec<_>>>()?;
                     let mut results = Vec::with_capacity(tools.len());
                     for (tool, ta) in tools.into_iter().zip(&parsed) {
+                        // On the edge credential → tool, as what the tools
+                        // hand down is below.
                         let result = engine
-                            .build_credential_input(&rs_cred, ta)
+                            .result_settled(&rs_cred, ta)
                             .await
                             .with_context(|| format!("build credential {addr}'s tool {tool}"))?;
                         results.push(crate::engine::credential_sandbox::ToolResult {
@@ -2064,80 +2066,6 @@ impl Engine {
             )
             .await
             .map_err(hcore::hmemoizer::unwrap_arc_err)
-    }
-
-    /// Build one of a credential's tools, or what they hand down, on the
-    /// edge credential → it (`rs` has the credential as its parent).
-    async fn build_credential_input(
-        self: &Arc<Self>,
-        rs: &Arc<RequestState>,
-        ta: &hplugin::driver::TargetAddr,
-    ) -> anyhow::Result<Arc<crate::engine::result::EResult>> {
-        let outputs = match &ta.output {
-            Some(o) => crate::engine::result::OutputMatcher::Exact(vec![o.clone()]),
-            None => crate::engine::result::OutputMatcher::All,
-        };
-        let opts = crate::engine::result::ResultOptions::default();
-        loop {
-            let generation = rs.generation();
-            let result = Arc::clone(self)
-                .result_addr(rs.clone(), &ta.r#ref, outputs.clone(), &opts)
-                .await?;
-            // A target that hands out outputs realized its own set (H3). One
-            // with support files alone looks there like a caller that wants
-            // only hashes, so it is done here, as `result_settled` does for a
-            // target. `ta` can be a group, whose result merges its members',
-            // so outputs in it do not say that a member of support files alone
-            // was realized.
-            if rs.data.realize_sets.is_empty() || result.support_artifacts.is_empty() {
-                return Ok(result);
-            }
-            let set = self.staged_realize_set(rs, ta).await?;
-            // Otherwise the set may be of newer keys than the result.
-            let same_keys = rs.generation() == generation;
-            if same_keys && !rs.unrealized(&set) {
-                return Ok(result);
-            }
-            // No read of the tool held while others build. If a `clean` or a
-            // GC removes its entry meanwhile, the second read fails with
-            // `RevisionChangedError`: rare, and the next run works.
-            drop(result);
-            if same_keys {
-                // Read again either way: under the same keys or others.
-                let (Settled::Held | Settled::Differs) = self.realize(rs, &set, generation).await?;
-            }
-        }
-    }
-
-    /// The targets to realize before what `ta` stages is used. A group is read
-    /// through the members `ta` selects, never through its own key: that needs
-    /// every member's, so one `ta` leaves out could fail it.
-    async fn staged_realize_set(
-        self: &Arc<Self>,
-        rs: &Arc<RequestState>,
-        ta: &hplugin::driver::TargetAddr,
-    ) -> anyhow::Result<Vec<crate::engine::realize::Unrealized>> {
-        let mut set = Vec::new();
-        let mut todo = vec![ta.clone()];
-        while let Some(ta) = todo.pop() {
-            let def = Arc::clone(self)
-                .get_def_no_track(rs.clone(), &ta.r#ref)
-                .await?;
-            if !def.target_def.transparent {
-                let meta = Arc::clone(self).meta(rs.clone(), &ta.r#ref).await?;
-                set.extend_from_slice(&meta.realize);
-                continue;
-            }
-            let outputs = match &ta.output {
-                Some(o) => crate::engine::result::OutputMatcher::Exact(vec![o.clone()]),
-                None => crate::engine::result::OutputMatcher::All,
-            };
-            // The members were read already, so the selection holds.
-            let members = crate::engine::group_select::select(&def.target_def, &outputs)
-                .map_err(|_refused| anyhow::anyhow!("select the members of {ta}"))?;
-            todo.extend(members.iter().map(|m| m.r#ref.clone()));
-        }
-        Ok(set)
     }
 
     /// What `tools` hand down through their `transitive`, merged as for a
@@ -2188,7 +2116,7 @@ impl Engine {
             }
             let shown = t.r#ref.to_string();
             let result = self
-                .build_credential_input(rs, &t.r#ref)
+                .result_settled(rs, &t.r#ref)
                 .await
                 .with_context(|| {
                     format!("build {shown}, a tool credential {credential}'s tools hand down")
@@ -2201,7 +2129,7 @@ impl Engine {
         for d in merged.deps().iter().filter(|d| d.runtime) {
             let shown = d.r#ref.to_string();
             let result = self
-                .build_credential_input(rs, &d.r#ref)
+                .result_settled(rs, &d.r#ref)
                 .await
                 .with_context(|| {
                     format!(

@@ -32,7 +32,6 @@ use crate::engine::invoke_sandbox::{
     invoke_parent,
 };
 use crate::engine::request_state::RequestState;
-use crate::engine::result::OutputMatcher;
 use anyhow::Context;
 use hcore::process::Exit;
 use hmodel::htaddr::Addr;
@@ -832,10 +831,7 @@ impl Engine {
         let fail_fast = rs.fail_fast();
         let hash_only = expanded.iter().filter(|i| !i.runtime).map(|input| {
             enclose::enclose!((Arc::clone(self) => engine, rs) async move {
-                engine
-                    .result_settled(&rs, &input.r#ref.r#ref, OutputMatcher::All)
-                    .await
-                    .map(drop)
+                engine.result_settled(&rs, &input.r#ref).await.map(drop)
             })
         });
         let (inputs, hash_only) = futures::future::join(

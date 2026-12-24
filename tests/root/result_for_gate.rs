@@ -5,9 +5,10 @@
 //! every read a consumer makes of a dep on its own behalf — staging, approval,
 //! a `${read://}` value, the runner config, a transparent group's members —
 //! selects the same group, which `Engine::result_for(&TargetAddr)` does by
-//! construction. A direct `result_addr` with a hand-picked matcher compiles,
-//! passes its own tests, and quietly lets a run see what its key does not
-//! hold. Nothing else in the tree would notice.
+//! construction, and `Engine::result_settled(&TargetAddr)`, which staging uses,
+//! through it. A direct read with a hand-picked matcher compiles, passes its
+//! own tests, and quietly lets a run see what its key does not hold. Nothing
+//! else in the tree would notice.
 //!
 //! Scanning the consumer-side files for the call is the check: scanning for
 //! `OutputMatcher::All` across the engine cannot work (it would miss a
@@ -25,12 +26,17 @@ const CONSUMER_FILES: &[&str] = &[
     "crates/engine/src/engine/transparent_merge.rs",
 ];
 
-/// A direct read, however it is spelled.
-const DIRECT_READ: &[&str] = &[".result_addr(", "::result_addr("];
+/// A read that takes a matcher from its caller, however it is spelled.
+const DIRECT_READ: &[&str] = &[
+    ".result_addr(",
+    "::result_addr(",
+    ".result_with_realize(",
+    "::result_with_realize(",
+];
 
 /// Reads allowed by text. The tool count's subset read: a tool input selecting
 /// several groups has each counted output's artifacts read alone, a subset of
-/// what `result_for` staged for the same reference.
+/// what staging read for the same reference.
 const ALLOWED: &[&str] =
     &["result_addr(rc.clone(), &input.target.addr, OutputMatcher::Exact(vec![output.clone()])"];
 
@@ -63,10 +69,10 @@ fn consumer_reads_go_through_result_for() {
 
     assert!(
         offenders.is_empty(),
-        "these read a dep with `result_addr` on a consumer's behalf, so the run \
-         can see a group its key does not hold (K1):\n  {}\n\nRead through \
-         `Engine::result_for(rs, &TargetAddr, opts)`, which selects what the \
-         reference's key record holds.",
+        "these read a dep on a consumer's behalf with a matcher of their own, so \
+         the run can see a group its key does not hold (K1):\n  {}\n\nRead \
+         through `Engine::result_for(rs, &TargetAddr, opts)`, which selects what \
+         the reference's key record holds.",
         offenders.join("\n  ")
     );
     for (ok, seen) in ALLOWED.iter().zip(allowed_seen) {
