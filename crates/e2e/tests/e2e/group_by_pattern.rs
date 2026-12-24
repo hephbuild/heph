@@ -97,6 +97,24 @@ impl Shared {
     fn runs(&self, name: &str) -> usize {
         std::fs::read_to_string(self.store.path().join(name)).map_or(0, |s| s.lines().count())
     }
+
+    /// What a later process on `machine` reads as the files of `addr`, with no
+    /// remote to fetch them from. A run to make them is an error.
+    async fn offline(&self, machine: &Machine, addr: &str) -> anyhow::Result<String> {
+        machine.engine.local_cache_writes_committed().await;
+        let ran = || ["m", "xy"].map(|name| self.runs(name));
+        let before = ran();
+        let later = engine(machine.root.path(), &Knobs::new(vec![]), None)?;
+        let (rs, opts) = (later.new_state(), ResultOptions::default());
+        let addr = parse_addr(addr)?;
+        let files = Arc::clone(&later).result_addr(rs.clone(), &addr, OutputMatcher::All, &opts);
+        let files = tokio::time::timeout(Duration::from_secs(60), files).await??;
+        let text = text_of(&files)?;
+        drop(files);
+        drain(rs).await;
+        anyhow::ensure!(ran() == before, "{addr} ran again: its files were not here");
+        Ok(text)
+    }
 }
 
 /// What came of a selection.
@@ -163,13 +181,14 @@ impl Machine {
         Ok(tokio::time::timeout(Duration::from_secs(60), run).await?)
     }
 
-    /// Whose files are in the local cache.
-    fn has_files_of(&self) -> Vec<&'static str> {
+    /// No member's files are in the local cache. For files that are to be
+    /// there, read them: [`Shared::offline`].
+    async fn assert_no_files(&self, at: &str) {
+        self.engine.local_cache_writes_committed().await;
         let cache = HomeDir::for_tests(self.root.path()).join("cache");
-        ["of_m", "of_y", "of_helped", "of_beside"]
-            .into_iter()
-            .filter(|text| holds(&cache, text))
-            .collect()
+        for text in ["of_m", "of_x", "of_y", "of_helped", "of_beside"] {
+            assert!(!holds(&cache, text), "{at}: {text} is here");
+        }
     }
 
     fn file(&self, name: &str) -> Option<String> {
@@ -185,7 +204,6 @@ fn label(label: &str) -> Matcher {
 /// its files later gets them, on the same request and on one after it.
 #[tokio::test(flavor = "multi_thread")]
 async fn files_are_fetched_only_when_asked_for() -> anyhow::Result<()> {
-    let shared = Shared::new()?;
     let group = label("files");
     for (case, force) in [
         ("pattern", false),
@@ -195,6 +213,8 @@ async fn files_are_fetched_only_when_asked_for() -> anyhow::Result<()> {
     ] {
         for same_request in [true, false] {
             let at = format!("{case}, force: {force}, same request: {same_request}");
+            // Its own remote: `dependent` found in one would need no files.
+            let shared = Shared::new()?;
             let cold = shared.cold(&group).await?;
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             let rs = cold.engine.new_state_with_events(false, Some(tx));
@@ -208,7 +228,7 @@ async fn files_are_fetched_only_when_asked_for() -> anyhow::Result<()> {
                 assert!(!r.artifacts_meta.is_empty(), "{at}");
             }
             let events = received(&mut rx);
-            assert_eq!(cold.has_files_of(), Vec::<&str>::new(), "{at}");
+            cold.assert_no_files(&at).await;
             for member in ["//pkg:m", "//pkg:xy"] {
                 assert_eq!(counted(&events, member), ["RemoteHit"], "{at}: {member}");
             }
@@ -240,12 +260,14 @@ async fn files_are_fetched_only_when_asked_for() -> anyhow::Result<()> {
             for r in &results {
                 assert_eq!(text_of(r)?, "of_m\nof_y\n", "{at}");
             }
-            assert_eq!(cold.has_files_of(), ["of_m", "of_y"], "{at}");
             drop((results, hit));
             drain(rs).await;
             if !same_request {
                 drain(next).await;
             }
+            let kept = shared.offline(&cold, "//pkg:outer").await;
+            let kept = kept.map_err(|e| e.context(at.clone()))?;
+            assert_eq!(kept, "of_m\nof_y\n", "{at}");
         }
     }
     Ok(())
@@ -270,7 +292,7 @@ async fn support_files_are_fetched_only_when_asked_for() -> anyhow::Result<()> {
             let handed_out: Vec<_> = hit.ok.iter().map(|r| r.support_artifacts.len()).collect();
             assert_eq!(handed_out, [early], "{at}");
             if early == 0 {
-                assert_eq!(cold.has_files_of(), Vec::<&str>::new(), "{at}");
+                cold.assert_no_files(&at).await;
             }
 
             let files = cold.batch(&rs, &matcher, OutputMatcher::All, &opts);
@@ -327,8 +349,15 @@ async fn a_group_named_beside_the_pattern_has_its_files() -> anyhow::Result<()> 
     let group = label("files");
     let cold = shared.cold(&group).await?;
     let named = Matcher::Or(vec![group, Matcher::Addr(parse_addr("//pkg:outer")?)]);
-    cold.select(&named).await?.res?;
-    assert_eq!(cold.has_files_of(), ["of_m", "of_y"]);
+    let ok = cold.select(&named).await?.res?.ok;
+    // `g` has hashes alone.
+    let with_files: Vec<_> = ok.iter().filter(|r| !r.artifacts.is_empty()).collect();
+    let [outer] = with_files.as_slice() else {
+        anyhow::bail!("want the files of one group, not of {}", with_files.len())
+    };
+    assert_eq!(text_of(outer)?, "of_m\nof_y\n");
+    drop(ok);
+    assert_eq!(shared.offline(&cold, "//pkg:outer").await?, "of_m\nof_y\n");
     Ok(())
 }
 
@@ -434,9 +463,11 @@ async fn a_member_matched_twice_counts_once() -> anyhow::Result<()> {
                 };
                 let ran = one.select_each(&order, ResultOptions::default()).await?;
                 assert_eq!(counted(&ran.events, "//pkg:m"), [want], "{at}");
-                let made_here = if warm { vec![] } else { vec!["of_m"] };
-                assert_eq!(one.has_files_of(), made_here, "{at}");
                 assert_eq!(ran.res?.errors.len(), 0, "{at}");
+                match warm {
+                    true => one.assert_no_files(&at).await,
+                    false => assert_eq!(shared.offline(&one, "//pkg:m").await?, "of_m\n", "{at}"),
+                }
                 assert_eq!(shared.runs("m"), 1, "{at}");
                 // Then it is here.
                 let ran = one.select_each(&order, ResultOptions::default()).await?;
