@@ -1365,6 +1365,11 @@ impl std::fmt::Debug for ShellTarget {
 struct Crumb {
     addr: Addr,
     parent: Option<Arc<Crumb>>,
+    /// How many looks it was made under ([`Speculation::depth`]).
+    looks: u32,
+    /// Whether it is built, or resolved for one that is, under the innermost
+    /// of those looks.
+    built: bool,
 }
 
 /// One query's look at one candidate ([`RequestState::speculative`]), and the
@@ -1372,6 +1377,36 @@ struct Crumb {
 #[derive(Debug)]
 struct Speculation {
     parent: Option<Arc<Speculation>>,
+    /// 1 for a look made under no other.
+    depth: u32,
+    state: Mutex<LookState>,
+    /// The cycles met right under it, of a [probe](RequestState::probe).
+    rings: Option<Mutex<Vec<Ring>>>,
+}
+
+/// Whether a cycle a query meets under a look may end that look, rather than
+/// be skipped by the query ([`RequestState::hand_up`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LookState {
+    /// It may not: what is looked at is known to match, or nobody asked.
+    Closed,
+    /// It may: whether what is looked at matches is not known yet.
+    Open,
+    /// It did: every query under the look fails with the cycles it meets.
+    HandedUp,
+    /// It did, and then something other than a cycle came of it: what was
+    /// resolved under this look says nothing, and it has to be made anew.
+    Redo,
+}
+
+/// A cycle met under a [probe](RequestState::probe).
+#[derive(Debug, Clone)]
+pub(crate) struct Ring {
+    pub(crate) path: Vec<Addr>,
+    /// [`Crumb::looks`] of the target it leads back to.
+    looks: u32,
+    /// Whether it was met by a build.
+    built: bool,
 }
 
 /// Rides a [`CycleError`] out of a memo cell computed under a speculative
@@ -1682,8 +1717,11 @@ impl RequestState {
         &self.data.ctoken
     }
 
+    /// Whether the first failure ends the work. Never what a
+    /// [probe](Self::probe) resolves itself: it is after every cycle.
     pub fn fail_fast(&self) -> bool {
         self.data.fail_fast
+            && (self.head_built() || self.speculative.as_ref().is_none_or(|l| l.rings.is_none()))
     }
 
     /// Whether this request's query walks trust listed facts.
@@ -2558,7 +2596,20 @@ impl RequestState {
 
     /// Returns a child RequestState sharing the same data but with a new parent.
     pub fn with_parent(&self, parent: Addr) -> Arc<RequestState> {
-        self.child(parent, self.speculative_build)
+        self.child(parent, self.speculative_build, self.head_built())
+    }
+
+    /// How many looks this state is under.
+    fn looks(&self) -> u32 {
+        self.speculative.as_ref().map_or(0, |look| look.depth)
+    }
+
+    /// [`Crumb::built`] of what is resolved right now, under the innermost look.
+    fn head_built(&self) -> bool {
+        let looks = self.looks();
+        self.crumbs
+            .as_ref()
+            .is_some_and(|c| c.looks == looks && c.built)
     }
 
     /// [`with_parent`](Self::with_parent) for a target being built, not only
@@ -2569,13 +2620,16 @@ impl RequestState {
         self.child(
             target,
             self.speculative_build || (self.speculative.is_some() && credentialed),
+            true,
         )
     }
 
-    fn child(&self, parent: Addr, speculative_build: bool) -> Arc<RequestState> {
+    fn child(&self, parent: Addr, speculative_build: bool, built: bool) -> Arc<RequestState> {
         let crumbs = Some(Arc::new(Crumb {
             addr: parent,
             parent: self.crumbs.clone(),
+            looks: self.looks(),
+            built,
         }));
         Arc::new(RequestState {
             data: Arc::clone(&self.data),
@@ -2674,6 +2728,27 @@ impl RequestState {
     ///
     /// [`track_dep`]: RequestState::track_dep
     pub fn speculative(&self) -> Arc<RequestState> {
+        self.look(LookState::Closed, None)
+    }
+
+    /// [`speculative`](Self::speculative) for a candidate not known to match:
+    /// a query under it may end this look with a cycle ([`hand_up`]), until
+    /// [`settle_look`] says how it went.
+    ///
+    /// [`hand_up`]: Self::hand_up
+    /// [`settle_look`]: Self::settle_look
+    pub(crate) fn undecided_look(&self) -> Arc<RequestState> {
+        self.look(LookState::Open, None)
+    }
+
+    /// [`speculative`](Self::speculative), to learn every cycle a candidate
+    /// that failed with cycles leads to ([`rings`](Self::rings)): one found
+    /// before, under a look around this one, is found again here.
+    pub(crate) fn probe(&self) -> Arc<RequestState> {
+        self.look(LookState::Closed, Some(Mutex::default()))
+    }
+
+    fn look(&self, state: LookState, rings: Option<Mutex<Vec<Ring>>>) -> Arc<RequestState> {
         self.data.speculative_live.fetch_add(1, Ordering::AcqRel);
         Arc::new(RequestState {
             data: Arc::clone(&self.data),
@@ -2681,12 +2756,90 @@ impl RequestState {
             crumbs: self.crumbs.clone(),
             speculative: Some(Arc::new(Speculation {
                 parent: self.speculative.clone(),
+                depth: self.looks() + 1,
+                state: Mutex::new(state),
+                rings,
             })),
             speculative_build: false,
             closure_walks: self.closure_walks.clone(),
             fetch: self.fetch.clone(),
             tracked: Mutex::new(FxHashSet::default()),
         })
+    }
+
+    /// The look this state is directly under may be ended by a cycle.
+    pub(crate) fn look_is_open(&self) -> bool {
+        self.speculative
+            .as_ref()
+            .is_some_and(|look| *look.state.lock() == LookState::Open)
+    }
+
+    /// End the look this state is directly under, if it is still open: the
+    /// cycle a query met goes through that look, which is no dependency, so
+    /// it is the look that is skipped and not what the query found. From here
+    /// on every query under the look fails with a cycle rather than answer
+    /// without the target ([`under_handed_look`](Self::under_handed_look)).
+    pub(crate) fn hand_up(&self) {
+        if let Some(look) = &self.speculative {
+            let mut state = look.state.lock();
+            if *state == LookState::Open {
+                *state = LookState::HandedUp;
+            }
+        }
+    }
+
+    /// The look of this very state is over: how it went. One still open is
+    /// closed.
+    pub(crate) fn settle_look(&self) -> LookState {
+        let Some(look) = &self.speculative else {
+            return LookState::Closed;
+        };
+        let mut state = look.state.lock();
+        if *state == LookState::Open {
+            *state = LookState::Closed;
+        }
+        *state
+    }
+
+    fn handed_looks(&self) -> impl Iterator<Item = &Speculation> {
+        std::iter::successors(self.speculative.as_deref(), |look| look.parent.as_deref()).filter(
+            |look| {
+                matches!(
+                    *look.state.lock(),
+                    LookState::HandedUp | LookState::Redo
+                )
+            },
+        )
+    }
+
+    /// Whether any look this state is under was ended by a cycle: an answer
+    /// made here would be kept, and is not the answer without that look.
+    pub(crate) fn under_handed_look(&self) -> bool {
+        self.handed_looks().next().is_some()
+    }
+
+    /// Something under a look that was [handed up](Self::hand_up) went on past
+    /// the failure that comes of it: the look has to be made anew.
+    pub(crate) fn redo_looks(&self) {
+        for look in self.handed_looks() {
+            *look.state.lock() = LookState::Redo;
+        }
+    }
+
+    /// Of a [probe](Self::probe): the cycles met right under it, and whether
+    /// each of them, met by no build, leads back to whoever made the look
+    /// around the one who probes.
+    pub(crate) fn rings(&self) -> (Vec<Ring>, bool) {
+        let Some(look) = &self.speculative else {
+            return (Vec::new(), false);
+        };
+        let rings = look.rings.as_ref().map(|r| r.lock().clone());
+        let rings = rings.unwrap_or_default();
+        let through = !rings.is_empty()
+            && rings
+                .iter()
+                .all(|r| !r.built && r.looks + 2 == look.depth);
+        (rings, through)
     }
 
     /// How many speculative states are alive on this request right now.
@@ -2760,7 +2913,9 @@ impl RequestState {
     }
 
     /// Whether `e` is a cycle found under a look this state is not part of.
-    /// The outermost mark is the look the cell itself was computed under.
+    /// The outermost mark is the look the cell itself was computed under. A
+    /// [probe](Self::probe) is part of no other look: it meets each cycle
+    /// itself.
     fn is_others_cycle(&self, e: &anyhow::Error) -> bool {
         let Some(FoundUnder(Some(found))) = hcore::hmemoizer::find::<FoundUnder>(e) else {
             return false;
@@ -2769,6 +2924,9 @@ impl RequestState {
         while let Some(look) = mine {
             if Arc::ptr_eq(look, found) {
                 return false;
+            }
+            if look.rings.is_some() {
+                return true;
             }
             mine = look.parent.as_ref();
         }
@@ -2786,7 +2944,16 @@ impl RequestState {
     /// rejected candidate never pollutes it. Under a target being built from a
     /// speculative state, `addr` is recorded as a graph root (no edge).
     pub fn track_dep(&self, addr: &Addr) -> Result<(), CycleError> {
-        if self.speculative.is_some() {
+        self.track(addr, false)
+    }
+
+    /// [`track_dep`](Self::track_dep) for `addr` being built.
+    pub(crate) fn track_build(&self, addr: &Addr) -> Result<(), CycleError> {
+        self.track(addr, true)
+    }
+
+    fn track(&self, addr: &Addr, build: bool) -> Result<(), CycleError> {
+        if let Some(look) = &self.speculative {
             let mut cur = self.crumbs.as_deref();
             let mut back: Vec<&Addr> = Vec::new();
             while let Some(crumb) = cur {
@@ -2795,6 +2962,13 @@ impl RequestState {
                     // `back` runs from the parent up to `addr`'s crumb.
                     let mut path: Vec<Addr> = back.into_iter().rev().cloned().collect();
                     path.push(addr.clone());
+                    if let Some(rings) = &look.rings {
+                        rings.lock().push(Ring {
+                            path: path.clone(),
+                            looks: crumb.looks,
+                            built: build || self.head_built(),
+                        });
+                    }
                     return Err(CycleError { path });
                 }
                 cur = crumb.parent.as_deref();

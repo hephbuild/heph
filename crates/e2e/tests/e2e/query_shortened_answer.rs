@@ -165,9 +165,10 @@ impl Graph {
     }
 }
 
-/// `//outer:a` and `targets`. `builds`: the `get` of `.0` builds `.1` first.
-/// `//outer:a` has a provider of its own: a query under a `get` does not list
-/// the targets of that `get`'s provider.
+/// `targets`, and a plain `//outer:a` if it is not one of them. `builds`: the `get` of `.0` builds `.1` first.
+/// `//outer:a` and each target whose `get` builds have a provider of their
+/// own: a query under a `get` does not list the targets of that `get`'s
+/// provider.
 fn graph(targets: Vec<Target>, builds: &[(&str, &str)]) -> anyhow::Result<Graph> {
     graph_with(targets, builds, None)
 }
@@ -193,8 +194,19 @@ fn graph_with(
         };
         FaultProvider::new(targets, faults)
     };
-    let outer = provider("outer", vec![target(A, &[], &[])])?;
-    let rest = provider("rest", targets)?;
+    let (mut outer, targets): (Vec<_>, Vec<_>) = targets.into_iter().partition(|t| t.addr == A);
+    if outer.is_empty() {
+        outer.push(target(A, &[], &[]));
+    }
+    let (own, rest): (Vec<_>, Vec<_>) = targets
+        .into_iter()
+        .partition(|t| builds.iter().any(|(a, _)| t.addr == *a));
+    let outer = provider("outer", outer)?;
+    // Asked for every target, so its log has them all.
+    let rest = provider("rest", rest)?;
+    let own = std::iter::zip(["own1", "own2", "own3"], own)
+        .map(|(name, t)| provider(name, vec![t]))
+        .collect::<anyhow::Result<Vec<_>>>()?;
     let gets = rest.gets();
     let parses = Arc::<Mutex<Vec<Addr>>>::default();
     let driver = Bash {
@@ -202,11 +214,13 @@ fn graph_with(
         parses: Arc::clone(&parses),
         retracts: retracts.map(addr),
     };
-    let ws = htestkit::WorkspaceBuilder::new()?
+    let mut ws = htestkit::WorkspaceBuilder::new()?
         .with_provider(move |_| Box::new(outer))
-        .with_provider(move |_| Box::new(rest))
-        .with_managed_driver(Box::new(driver))
-        .build()?;
+        .with_provider(move |_| Box::new(rest));
+    for own in own {
+        ws = ws.with_provider(move |_| Box::new(own));
+    }
+    let ws = ws.with_managed_driver(Box::new(driver)).build()?;
     Ok(Graph { ws, gets, parses })
 }
 
@@ -451,5 +465,451 @@ async fn a_cycle_that_is_not_the_looks_is_kept() -> anyhow::Result<()> {
         assert_eq!(graph.output(&rs, B).await?, "b\n");
         assert_eq!(graph.gets.addrs(), looked, "nothing was resolved again");
     }
+    Ok(())
+}
+
+/// What `//tools:dep`'s query looks at `//outer:a` for. `//outer:a` has no
+/// label, but what it is is only known once its `get` is done.
+fn wanted() -> String {
+    query("//outer/... && label(wanted)")
+}
+
+/// `//tools:dep`'s query looks at `//outer:a`, whose `get` builds `//mid:b`,
+/// whose query takes `c`, which needs `//tools:dep`.
+fn ring(b_query: &str, c: Target) -> anyhow::Result<Graph> {
+    graph(
+        vec![
+            target(DEP, &[], &[&wanted()]),
+            target(B, &[], &[&query(b_query)]),
+            c,
+        ],
+        &[(A, B)],
+    )
+}
+
+const RING: [(&str, &str); 4] = [
+    (DEP, "dep\n"),
+    (A, "a\n"),
+    (B, "dep\nc\nb\n"),
+    (C, "dep\nc\n"),
+];
+
+/// `//mid:b` is built for `//tools:dep`'s look at `//outer:a` when it meets
+/// the cycle. It does not go on without `//inner:c`: the look ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_match_that_leads_back_by_its_def_is_in_the_answer() -> anyhow::Result<()> {
+    same_in_every_order(
+        || ring("tree_output(inner)", generator(C, &[DEP])),
+        &RING,
+    )
+    .await
+}
+
+/// As above, `//inner:c` matched by its spec alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_labelled_match_that_leads_back_is_in_the_answer() -> anyhow::Result<()> {
+    same_in_every_order(
+        || ring("//inner/... && label(part)", target(C, &["part"], &[DEP])),
+        &RING,
+    )
+    .await
+}
+
+/// Two queries of `//mid:b` each meet a cycle, and `//inner:c` leads back in
+/// two ways: with keep-going, both are reported at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_cycles_in_one_target_are_as_good_as_one() -> anyhow::Result<()> {
+    const TOP: &str = "//tools:top";
+    let make = || {
+        graph(
+            vec![
+                target(DEP, &[], &[&wanted()]),
+                target(TOP, &[], &[DEP]),
+                target(
+                    B,
+                    &[],
+                    &[&query("tree_output(inner)"), &query("tree_output(side)")],
+                ),
+                generator(C, &[DEP, TOP]),
+                generator("//side:e", &[DEP]),
+            ],
+            &[(A, B)],
+        )
+    };
+    let want = [
+        (TOP, "dep\ntop\n"),
+        (DEP, "dep\n"),
+        (B, "dep\ndep\ntop\nc\ndep\ne\nb\n"),
+        (C, "dep\ndep\ntop\nc\n"),
+    ];
+    same_in_every_order(make, &want).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failure_beside_a_cycle_stays_a_failure() -> anyhow::Result<()> {
+    for first in [DEP, B, C] {
+        let graph = ring("tree_output(inner)", generator(C, &[DEP, "//far:missing"]))?;
+        let rs = graph.state(false);
+        for target in [first, B, C] {
+            let err = graph.output(&rs, target).await;
+            let err = format!("{:#}", err.expect_err("a dep is missing"));
+            // `//tools:dep` may report the cycle in place of what is beside it.
+            assert!(
+                target == DEP || err.contains("//far:missing"),
+                "{first} first, {target}: {err}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// `//inner:c` needs `//mid:b`, by its definition, so it can never be its
+/// dep, whether it leads to `//tools:dep` as well or not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_match_that_needs_who_asks_is_left_out() -> anyhow::Result<()> {
+    let make = |deps: &'static [&'static str]| {
+        move || ring("tree_output(inner)", generator(C, deps))
+    };
+    let want = [(DEP, "dep\n"), (A, "a\n"), (B, "b\n"), (C, "b\nc\n")];
+    same_in_every_order(make(&[B]), &want).await?;
+    let want = [(DEP, "dep\n"), (A, "a\n"), (B, "b\n"), (C, "dep\nb\nc\n")];
+    same_in_every_order(make(&[DEP, B]), &want).await?;
+
+    let graph = make(&[B])()?;
+    let rs = graph.state(true);
+    for target in [DEP, B] {
+        graph.output(&rs, target).await?;
+    }
+    assert_eq!((graph.gets(B), graph.gets(C)), (1, 1), "resolved once");
+    Ok(())
+}
+
+/// `//mid:b` needs a group that leads back, and its query takes
+/// `//inner:c`, which needs that group: whichever meets the cycle, the other
+/// finds it in the group's cell.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cycle_found_in_a_shared_def_is_the_same_cycle() -> anyhow::Result<()> {
+    const G: &str = "//tools:group";
+    let group = || Target {
+        driver: "group".into(),
+        run: None,
+        out: HashMap::new(),
+        ..target(G, &[], &[DEP])
+    };
+    let make = || {
+        graph(
+            vec![
+                target(DEP, &[], &[&wanted()]),
+                group(),
+                target(B, &[], &[G, &query("tree_output(inner)")]),
+                generator(C, &[G]),
+            ],
+            &[(A, B)],
+        )
+    };
+    let want = [
+        (DEP, "dep\n"),
+        (A, "a\n"),
+        (B, "dep\ndep\nc\nb\n"),
+        (C, "dep\nc\n"),
+    ];
+    same_in_every_order(make, &want).await
+}
+
+/// `//mid:b` needs `//mid:s`, whose query meets the cycle, and `//mid:t`,
+/// whose query looks at `//side:e`, whose `get` builds `//mid:s` too. That
+/// `//mid:s` fails under the look says nothing about `//side:e`: `//mid:t`
+/// must not keep an answer without it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_query_beside_the_one_that_met_the_cycle_keeps_no_short_answer() -> anyhow::Result<()> {
+    const S: &str = "//mid:s";
+    const T: &str = "//mid:t";
+    const E: &str = "//side:e";
+    let make = || {
+        graph(
+            vec![
+                target(DEP, &[], &[&wanted()]),
+                target(S, &[], &[&query("tree_output(inner)")]),
+                target(T, &[], &[&query("//side/... && label(part)")]),
+                target(B, &[], &[S, T]),
+                target(E, &["part"], &[]),
+                generator(C, &[DEP]),
+            ],
+            &[(A, B), (E, S)],
+        )
+    };
+    let want = [
+        (DEP, "dep\n"),
+        (S, "dep\nc\ns\n"),
+        (T, "e\nt\n"),
+        (B, "dep\nc\ns\ne\nt\nb\n"),
+    ];
+    same_in_every_order(make, &want).await
+}
+
+/// Graphs whose answers go by the order still, each to be fixed on its own:
+/// whichever target comes first, everything builds, as it did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cycles_that_are_still_skipped_fail_nothing() -> anyhow::Result<()> {
+    // `//inner:c` leads back through a build of its own.
+    let both_build = || {
+        graph(
+            vec![
+                target(DEP, &[], &[&wanted()]),
+                target(B, &[], &[&query("//inner/... && label(part)")]),
+                target(C, &["part"], &[]),
+                target("//inner:d", &[], &[DEP]),
+            ],
+            &[(A, B), (C, "//inner:d")],
+        )
+    };
+    builds_in_every_order(both_build, &[DEP, A, B, C, "//inner:d"]).await?;
+    // The cycle goes through three looks.
+    let nested = || {
+        graph(
+            vec![
+                target(DEP, &[], &[&wanted()]),
+                target(B, &[], &[&query("//inner/... && label(part)")]),
+                target(C, &["part"], &[]),
+                target("//mid:m", &[], &[&query("tree_output(last)")]),
+                generator("//last:e", &[DEP]),
+            ],
+            &[(A, B), (C, "//mid:m")],
+        )
+    };
+    builds_in_every_order(nested, &[DEP, A, B, C, "//mid:m"]).await?;
+    // The outer query takes `//outer:a` by its address and looks only to see
+    // whether it is a family.
+    for fail_fast in MODES {
+        let graph = graph(
+            vec![
+                target(DEP, &[], &[&query("//outer/...")]),
+                target(B, &[], &[&query("tree_output(inner)")]),
+                generator(C, &[DEP]),
+            ],
+            &[(A, B)],
+        )?;
+        let dep = graph.output(&graph.state(fail_fast), DEP).await?;
+        assert_eq!(dep, "a\ndep\n");
+    }
+    Ok(())
+}
+
+async fn builds_in_every_order(
+    make: impl Fn() -> anyhow::Result<Graph>,
+    targets: &[&str],
+) -> anyhow::Result<()> {
+    for fail_fast in MODES {
+        for order in orders(targets) {
+            let graph = make()?;
+            let rs = graph.state(fail_fast);
+            for target in &order {
+                let built = graph.output(&rs, target).await;
+                built.with_context(|| format!("fail_fast={fail_fast}, {order:?}"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Every target of the cycle asked for at once: whichever chain gets where
+/// first, each ends with what it has when asked for alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cycle_met_from_everywhere_at_once() -> anyhow::Result<()> {
+    for round in 0..25 {
+        for fail_fast in MODES {
+            let graph = ring("tree_output(inner)", generator(C, &[DEP]))?;
+            let rs = graph.state(fail_fast);
+            let built = futures::future::join_all(RING.map(|(target, want)| {
+                let (graph, rs) = (&graph, &rs);
+                async move { (target, want, graph.output(rs, target).await) }
+            }));
+            for (target, want, got) in built.await {
+                let got = got.with_context(|| format!("round {round}, fail_fast={fail_fast}"))?;
+                assert_eq!(got, want, "{target}, round {round}, fail_fast={fail_fast}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// splitmix64: the same graphs for the same seed, everywhere.
+struct Rand(u64);
+
+impl Rand {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        ((z ^ (z >> 31)) % n as u64) as usize
+    }
+    fn chance(&mut self, percent: usize) -> bool {
+        self.below(100) < percent
+    }
+}
+
+/// A small graph: what a target declares never leads back to it, but the
+/// queries and the `get`s that build may lead anywhere.
+struct Random {
+    targets: Vec<Target>,
+    builds: Vec<(String, String)>,
+    /// All but the groups.
+    asked: Vec<String>,
+}
+
+fn random(seed: u64) -> Random {
+    let mut r = Rand(seed);
+    let n = 4 + r.below(3);
+    let at = |i: usize| match i {
+        0 => A.to_owned(),
+        i => format!("//p{i}:t{i}"),
+    };
+    let mut targets = Vec::new();
+    let mut builds = Vec::new();
+    let mut asked = Vec::new();
+    for i in 0..n {
+        let mut deps = Vec::new();
+        for j in 1..i {
+            if r.chance(35) {
+                deps.push(at(j));
+            }
+        }
+        for _ in 0..r.below(3) {
+            let of = r.below(n);
+            let package = if of == 0 { "outer".to_owned() } else { format!("p{of}") };
+            deps.push(query(&match r.below(5) {
+                0 | 1 => format!("tree_output({package})"),
+                2 | 3 => format!("//{package}/... && label(part)"),
+                _ => format!("//{package}/..."),
+            }));
+        }
+        let deps: Vec<&str> = deps.iter().map(String::as_str).collect();
+        let labels: &[&str] = if r.chance(50) { &["part"] } else { &[] };
+        let build = r.chance(if i == 0 { 90 } else { 25 });
+        let mut target = match r.chance(50) {
+            true => generator(&at(i), &deps),
+            false => target(&at(i), &[], &deps),
+        };
+        target.labels = labels.iter().map(|l| (*l).to_owned()).collect();
+        if i > 0 && !deps.is_empty() && r.chance(12) {
+            target.driver = "group".into();
+            target.run = None;
+            target.out = HashMap::new();
+            target.codegen = None;
+        } else {
+            asked.push(at(i));
+        }
+        if build && builds.len() < 4 {
+            let of = r.below(n);
+            if of != i {
+                builds.push((at(i), at(of)));
+            }
+        }
+        targets.push(target);
+    }
+    Random {
+        targets,
+        builds,
+        asked,
+    }
+}
+
+/// What `rs` gets for `target`, in a word: what it wrote, or how it failed.
+async fn answer(graph: &Graph, rs: &Arc<RequestState>, target: &str) -> String {
+    // A graph has six targets that run `echo`.
+    let mut built = Box::pin(graph.output(rs, target));
+    let built = match tokio::time::timeout(BOUND / 6, built.as_mut()).await {
+        Err(_) if std::env::var_os("HEPH_SEED").is_some() => {
+            for cell in hcore::hmemoizer::inventory() {
+                println!("stuck: {cell:?}");
+            }
+            Err(())
+        }
+        built => built.map_err(drop),
+    };
+    match built.unwrap_or_else(|_| Err(anyhow::anyhow!("hung"))) {
+        Ok(wrote) => wrote.trim_end().replace('\n', ","),
+        Err(e) => {
+            let e = format!("{e:#}");
+            let kind = ["hung", "cyclic dependency"].into_iter().find(|k| e.contains(k));
+            format!("!{}", kind.unwrap_or(e.as_str()).replace(['\n', '\t'], " "))
+        }
+    }
+}
+
+/// An instrument: the answers over random graphs, for a fixed list of seeds,
+/// written to `HEPH_ANSWERS` to be compared with those of another build.
+/// `HEPH_SEEDS` graphs (2000), each asked for its targets in 6 orders, and
+/// all at once, in both [`MODES`]. It asserts only that nothing hangs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 12)]
+#[ignore = "an instrument, see its docs"]
+async fn answers_over_random_graphs() -> anyhow::Result<()> {
+    use futures::StreamExt as _;
+    let seeds = std::env::var("HEPH_SEEDS").ok();
+    let seeds: u64 = seeds.map_or(Ok(2000), |s| s.parse())?;
+    let mut seeds = 0..seeds;
+    if let Ok(one) = std::env::var("HEPH_SEED") {
+        let one = one.parse()?;
+        seeds = one..one + 1;
+        let graph = random(one);
+        for t in &graph.targets {
+            let deps = t.deps.values().flatten();
+            let deps: Vec<_> = deps
+                .map(|d| d.split_once("expr=").map_or(&**d, |(_, e)| e))
+                .collect();
+            println!(
+                "{} {} {:?} tree={} <- {deps:?}",
+                t.addr,
+                t.driver,
+                t.labels,
+                t.codegen.is_some()
+            );
+        }
+        println!("builds: {:?}", graph.builds);
+    }
+    let runs = seeds.map(|seed| async move {
+        let mut lines = Vec::new();
+        let made = random(seed);
+        let builds: Vec<_> = made.builds.iter().map(|(a, b)| (&**a, &**b)).collect();
+        for fail_fast in MODES {
+            for round in 0..6 {
+                let mut order = made.asked.clone();
+                let mut r = Rand(seed ^ (round as u64) << 32);
+                for i in (1..order.len()).rev() {
+                    order.swap(i, r.below(i + 1));
+                }
+                order.rotate_left(round % made.asked.len());
+                let graph = graph(random(seed).targets, &builds)?;
+                let rs = graph.state(fail_fast);
+                for target in &order {
+                    let got = answer(&graph, &rs, target).await;
+                    let hung = got == "!hung";
+                    let order = order.join(" ");
+                    lines.push(format!("{seed}\t{fail_fast}\t{order}\t{target}\t{got}\n"));
+                    if hung {
+                        break;
+                    }
+                }
+            }
+            let graph = graph(random(seed).targets, &builds)?;
+            let rs = graph.state(fail_fast);
+            let all = made.asked.iter().map(|t| answer(&graph, &rs, t));
+            let all = futures::future::join_all(all).await;
+            for (target, got) in made.asked.iter().zip(all) {
+                lines.push(format!("{seed}\t{fail_fast}\tat once\t{target}\t{got}\n"));
+            }
+        }
+        anyhow::Ok(lines.concat())
+    });
+    let mut runs = futures::stream::iter(runs).buffered(12);
+    let mut out = String::new();
+    while let Some(lines) = runs.next().await {
+        out.push_str(&lines?);
+    }
+    if let Ok(path) = std::env::var("HEPH_ANSWERS") {
+        std::fs::write(path, &out)?;
+    }
+    anyhow::ensure!(!out.contains("\t!hung"), "a build hung");
     Ok(())
 }
