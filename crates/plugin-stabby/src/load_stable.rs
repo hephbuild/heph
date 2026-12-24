@@ -1715,7 +1715,7 @@ mod tests {
         for ok in ["0.27.0", "0.27.1", "0.27.9"] {
             check_plugin_abi(path, Some(ok)).unwrap_or_else(|e| panic!("{ok}: {e:#}"));
         }
-        for refused in ["0.24.1", "0.25.0", "0.25.1", "0.26.0", "0.26.1", "0.28.0"] {
+        for refused in ["0.24.1", "0.25.1", "0.26.0", "0.26.1", "0.26.2", "0.28.0"] {
             assert!(
                 check_plugin_abi(path, Some(refused)).is_err(),
                 "{refused} must be refused"
