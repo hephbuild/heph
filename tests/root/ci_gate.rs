@@ -862,6 +862,7 @@ fn the_gate_picks_the_macos_runners() {
         .expect("the `gate` job has a step with `id: macos`");
     for (key, expr) in [
         ("EVENT", "${{ github.event_name }}"),
+        ("REF", "${{ github.ref }}"),
         (
             "SAME_REPO",
             "${{ github.event.pull_request.head.repo.full_name == github.repository }}",
@@ -913,18 +914,24 @@ fn the_gate_picks_the_macos_runners() {
         );
     }
 
-    const PUSH: &str = "push";
-    const PR: &str = "pull_request";
+    // (event, ref)
+    const PUSH: (&str, &str) = ("push", "refs/heads/master");
+    const OTHER_BRANCH: (&str, &str) = ("push", "refs/heads/feat/master");
+    const TAG: (&str, &str) = ("push", "refs/tags/master");
+    const PR: (&str, &str) = ("pull_request", "refs/pull/1/merge");
     const FREE: &str = "macos-latest";
     const NONE: [bool; 3] = [false; 3];
     const ALL: [bool; 3] = [true; 3];
     let set = ["def", "m-b", "m-t", "m-l", "p-b", "p-t", "p-l"];
     let only_default = ["def", "", "", "", "", "", ""];
     let unset = [""; 7];
-    // (event, same repo, [build, test, lint] labels, VARS' values,
+    // ((event, ref), same repo, [build, test, lint] labels, VARS' values,
     //  [build, test, lint] runners)
     let cases = [
         (PUSH, false, NONE, set, ["m-b", "m-t", "m-l"]),
+        // The master runners are for master alone.
+        (OTHER_BRANCH, false, NONE, set, ["def"; 3]),
+        (TAG, false, NONE, set, ["def"; 3]),
         (PR, true, NONE, set, ["def"; 3]),
         (PR, true, [true, false, false], set, ["p-b", "def", "def"]),
         (PR, true, [false, true, false], set, ["def", "p-t", "def"]),
@@ -940,7 +947,7 @@ fn the_gate_picks_the_macos_runners() {
         (PR, true, NONE, unset, [""; 3]),
         (PR, false, ALL, unset, [FREE; 3]),
     ];
-    for (event, same_repo, labels, vars, [build, test, lint]) in cases {
+    for ((event, git_ref), same_repo, labels, vars, [build, test, lint]) in cases {
         let dir = tempfile::tempdir().expect("tempdir");
         let output = dir.path().join("github_output");
         let ran = std::process::Command::new("bash")
@@ -948,6 +955,7 @@ fn the_gate_picks_the_macos_runners() {
             .arg(field(pick, "run"))
             .env("GITHUB_OUTPUT", &output)
             .env("EVENT", event)
+            .env("REF", git_ref)
             .env("SAME_REPO", same_repo.to_string())
             .env("PREMIUM_BUILD", labels[0].to_string())
             .env("PREMIUM_TEST", labels[1].to_string())
@@ -955,7 +963,9 @@ fn the_gate_picks_the_macos_runners() {
             .envs(VARS.into_iter().zip(vars))
             .output()
             .expect("running the runner script with bash");
-        let what = format!("event={event} same_repo={same_repo} labels={labels:?} vars={vars:?}");
+        let what = format!(
+            "event={event} ref={git_ref} same_repo={same_repo} labels={labels:?} vars={vars:?}"
+        );
         assert!(ran.status.success(), "{what}: the script failed: {ran:?}");
         let written = std::fs::read_to_string(&output).expect("reading $GITHUB_OUTPUT");
         assert_eq!(

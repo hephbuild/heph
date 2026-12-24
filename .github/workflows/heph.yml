@@ -232,7 +232,8 @@ jobs:
       #   MACOS_RUNNER_MASTER_<JOB>   pushes to master
       #   MACOS_RUNNER_PREMIUM_<JOB>  PRs labelled `ci/premium-mac-runner-<job>`
       #   MACOS_RUNNER                any other PR from a branch of this
-      #                               repository
+      #                               repository, and a push to any branch
+      #                               but master
       # A fork's PR always gets GitHub's free runner, whatever its labels.
       #
       # An unset variable falls back to MACOS_RUNNER with a warning. MACOS_RUNNER
@@ -243,6 +244,7 @@ jobs:
         id: macos
         env:
           EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
           # False when the fork was deleted too: `head.repo` is then null.
           SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
           PREMIUM_BUILD: ${{ contains(github.event.pull_request.labels.*.name, 'ci/premium-mac-runner-build') }}
@@ -262,12 +264,14 @@ jobs:
           # pick <output> <JOB>
           pick() {
             local var=MACOS_RUNNER premium="PREMIUM_$2" runner
-            if [ "$EVENT" != "pull_request" ]; then
+            if [ "$EVENT" = "pull_request" ]; then
+              if [ "$SAME_REPO" != "true" ]; then
+                var=free
+              elif [ "${!premium}" = "true" ]; then
+                var="MACOS_RUNNER_PREMIUM_$2"
+              fi
+            elif [ "$REF" = "refs/heads/master" ]; then
               var="MACOS_RUNNER_MASTER_$2"
-            elif [ "$SAME_REPO" != "true" ]; then
-              var=free
-            elif [ "${!premium}" = "true" ]; then
-              var="MACOS_RUNNER_PREMIUM_$2"
             fi
             runner="${!var}"
             if [ -z "$runner" ]; then
