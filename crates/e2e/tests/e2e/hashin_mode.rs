@@ -1170,6 +1170,29 @@ async fn a_broken_one_fails_only_a_miss() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Dependents a pattern matched, all on the remote: each is a hit, and what
+/// they are built over runs nowhere. A second one is served from here.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cold_hit_by_pattern_runs_nothing() -> anyhow::Result<()> {
+    for mode in MODES {
+        let fleet = Fleet::of(mode)?;
+        let cold = fleet.cold("x", &["//pkg:mid", "//pkg:mid2"]).await?;
+        for pass in ["cold", "warm"] {
+            assert_eq!(
+                labelled(&cold.engine, "mids").await?,
+                Ok(2),
+                "{mode} {pass}"
+            );
+            assert_eq!(cold.runs(), 0, "{mode} {pass}");
+        }
+        // The hits are real: their files need it.
+        let files = cold.files("//pkg:mid2", ResultOptions::default());
+        assert_eq!(files.await?, Ok(()), "{mode}");
+        assert_eq!(cold.runs(), 1, "{mode}");
+    }
+    Ok(())
+}
+
 /// Drives `run` until `hp`, which it needs, has started, then `during` while
 /// `hp` waits. `store` is where `hp` looks for `slow` and says it started.
 async fn while_hp_runs<T>(
