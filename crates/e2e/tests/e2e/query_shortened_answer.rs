@@ -1418,6 +1418,221 @@ async fn a_cycle_met_from_everywhere_at_once() -> anyhow::Result<()> {
     Ok(())
 }
 
+const PX: &str = "//px:x";
+const PY: &str = "//py:y";
+const P: &str = "//one:p";
+const Q: &str = "//two:q";
+
+/// The `get`s of `//px:x` and `//py:y` build each other, and each waits for
+/// its semaphore first. `//one:p`'s query looks at the one, `//two:q`'s at the
+/// other. `last` are the targets of a provider asked after every other.
+fn two_gets(last: Vec<Target>) -> anyhow::Result<(Arc<Graph>, [Arc<Semaphore>; 2])> {
+    let held = [PX, PY].map(|_| Arc::new(Semaphore::new(0)));
+    let extra = Extra {
+        held: std::iter::zip([PX, PY].map(addr), held.clone()).collect(),
+        last,
+        ..Extra::default()
+    };
+    let targets = vec![
+        target(PX, &["part"], &[]),
+        target(PY, &["part"], &[]),
+        target(P, &[], &[&query("//px/... && label(part)")]),
+        target(Q, &[], &[&query("//py/... && label(part)")]),
+    ];
+    let graph = graph_with(targets, &[(PX, PY), (PY, PX)], extra)?;
+    Ok((Arc::new(graph), held))
+}
+
+/// Builds `first`, which comes to the `get` of `//px:x`, and `second`, which
+/// comes to that of `//py:y`, so that each `get` has begun before either goes
+/// on: neither can end without the other.
+async fn meet(
+    graph: &Arc<Graph>,
+    rs: &Arc<RequestState>,
+    held: &[Arc<Semaphore>; 2],
+    [first, second]: [&'static str; 2],
+    x_first: bool,
+) -> anyhow::Result<[anyhow::Result<String>; 2]> {
+    let start = |target: &'static str| {
+        let (graph, rs) = (Arc::clone(graph), Arc::clone(rs));
+        tokio::spawn(async move { graph.output(&rs, target).await })
+    };
+    let first = start(first);
+    until("the get of //px:x began", || graph.gets(PX) > 0).await?;
+    let second = start(second);
+    until("the get of //py:y began", || graph.gets(PY) > 0).await?;
+    release(held, x_first).await;
+    Ok([first.await?, second.await?])
+}
+
+/// Lets both `get`s go on. The pause only makes one interleaving likelier than
+/// the other: what a test says holds in all of them.
+async fn release([x, y]: &[Arc<Semaphore>; 2], x_first: bool) {
+    let (one, other) = if x_first { (x, y) } else { (y, x) };
+    one.add_permits(1);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    other.add_permits(1);
+}
+
+fn is_cycle(got: anyhow::Result<String>) -> anyhow::Result<()> {
+    match got {
+        Ok(wrote) => anyhow::bail!("wrote {wrote:?}"),
+        Err(e) if format!("{e:#}").contains("cyclic dependency") => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Two queries come into one cycle at once, at two places. Neither look is in
+/// it, only what they look at, and a target found under a look leaves no edge
+/// that would show the cycle to the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_looks_that_come_into_one_cycle_end() -> anyhow::Result<()> {
+    for fail_fast in MODES {
+        for x_first in [true, false] {
+            let at = format!("fail_fast={fail_fast}, x_first={x_first}");
+            let (graph, held) = two_gets(vec![])?;
+            let rs = graph.state(fail_fast);
+            let [p, q] = meet(&graph, &rs, &held, [P, Q], x_first).await?;
+            assert_eq!(p.with_context(|| at.clone())?, "p\n", "{at}");
+            assert_eq!(q.with_context(|| at.clone())?, "q\n", "{at}");
+            for target in [PX, PY] {
+                is_cycle(graph.output(&rs, target).await).with_context(|| at.clone())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// As above, with one of the two built in its own right.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_look_and_a_build_that_come_into_one_cycle_end() -> anyhow::Result<()> {
+    for fail_fast in MODES {
+        for x_first in [true, false] {
+            let at = format!("fail_fast={fail_fast}, x_first={x_first}");
+            let (graph, held) = two_gets(vec![])?;
+            let rs = graph.state(fail_fast);
+            let [x, q] = meet(&graph, &rs, &held, [PX, Q], x_first).await?;
+            is_cycle(x).with_context(|| at.clone())?;
+            assert_eq!(q.with_context(|| at.clone())?, "q\n", "{at}");
+        }
+    }
+    Ok(())
+}
+
+/// As above, where the look is that of a selection's walk, which no memoized
+/// computation makes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_selection_and_a_build_that_come_into_one_cycle_end() -> anyhow::Result<()> {
+    use futures::TryStreamExt as _;
+    for fail_fast in MODES {
+        for x_first in [true, false] {
+            let at = format!("fail_fast={fail_fast}, x_first={x_first}");
+            let (graph, held) = two_gets(vec![])?;
+            let rs = graph.state(fail_fast);
+            let (g, r) = (Arc::clone(&graph), Arc::clone(&rs));
+            let x = tokio::spawn(async move { g.output(&r, PX).await });
+            until("the get of //px:x began", || graph.gets(PX) > 0).await?;
+            let engine = Arc::clone(&graph.ws.engine);
+            let selected = tokio::spawn(async move {
+                let part = heph::htmatcher::Matcher::And(vec![
+                    heph::htmatcher::Matcher::PackagePrefix("py".into()),
+                    heph::htmatcher::Matcher::Label("part".to_owned()),
+                ]);
+                let selected = engine
+                    .query(rs, &part, heph::engine::Discovery::Complete)
+                    .try_collect::<Vec<Addr>>();
+                tokio::time::timeout(BOUND, selected).await
+            });
+            until("the get of //py:y began", || graph.gets(PY) > 0).await?;
+            release(&held, x_first).await;
+            is_cycle(x.await?).with_context(|| at.clone())?;
+            let selected = selected.await?.context("the walk hung")?;
+            assert_eq!(selected.with_context(|| at.clone())?, [], "{at}");
+        }
+    }
+    Ok(())
+}
+
+/// Another provider has `//px:x` as well, and needs nothing for it: whoever
+/// comes first, both build, as each does when it is asked for alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_comes_first_into_a_cycle_does_not_decide_who_gets_round_it() -> anyhow::Result<()> {
+    let x_last = || vec![target(PX, &["part"], &[])];
+    for fail_fast in MODES {
+        // Not with `//px:x` built in its own right: a cycle that a build meets
+        // is kept for the request, so what comes after it can be told of it.
+        for ask in [[P, Q], [P, PY]] {
+            let mut alone = Vec::new();
+            for target in ask {
+                let (graph, held) = two_gets(x_last())?;
+                release(&held, true).await;
+                let got = graph.output(&graph.state(fail_fast), target).await;
+                alone.push(got.map_err(|e| format!("{e:#}")).ok());
+            }
+            for x_first in [true, false] {
+                let (graph, held) = two_gets(x_last())?;
+                let rs = graph.state(fail_fast);
+                let got = meet(&graph, &rs, &held, ask, x_first).await?;
+                let got = got.map(|g| g.map_err(|e| println!("{e:#}")).ok());
+                let at = format!("fail_fast={fail_fast}, x_first={x_first}, {ask:?}");
+                assert_eq!(got.as_slice(), alone, "{at}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Four `get`s that each build the three others, each looked at by a query
+/// and built as well, all at once: everything ends, and no target is resolved
+/// more often than twice for each of the looks and builds that come to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn gets_that_all_build_each_other_end_and_resolve_little() -> anyhow::Result<()> {
+    const GETS: [&str; 4] = ["//px:x", "//py:y", "//pz:z", "//pw:w"];
+    const ASKS: [&str; 4] = ["//q:x", "//q:y", "//q:z", "//q:w"];
+    let builds: Vec<_> = GETS
+        .iter()
+        .flat_map(|a| GETS.iter().filter(move |b| *b != a).map(move |b| (*a, *b)))
+        .collect();
+    let mut most = 0;
+    for round in 0..25 {
+        for fail_fast in MODES {
+            let mut targets: Vec<_> = GETS.iter().map(|t| target(t, &["part"], &[])).collect();
+            for (ask, of) in std::iter::zip(ASKS, GETS) {
+                let package = of.split(':').next().expect("a package");
+                let looks = query(&format!("{package}/... && label(part)"));
+                targets.push(target(ask, &[], &[&looks]));
+            }
+            // A `get` goes on to the next build when one fails.
+            let held = Arc::new(Semaphore::new(0));
+            let extra = Extra {
+                on_failed_build: OnFailedBuild::GoOn,
+                held: GETS.map(|t| (addr(t), Arc::clone(&held))).to_vec(),
+                ..Extra::default()
+            };
+            let graph = Arc::new(graph_with(targets, &builds, extra)?);
+            let rs = graph.state(fail_fast);
+            let start = |t: &&'static str| {
+                let (graph, rs, t) = (Arc::clone(&graph), Arc::clone(&rs), *t);
+                (t, tokio::spawn(async move { graph.output(&rs, t).await }))
+            };
+            // The queries first: the builds alone refuse each cycle at once.
+            let mut started: Vec<_> = ASKS.iter().map(start).collect();
+            until("each get began", || GETS.iter().all(|t| graph.gets(t) > 0)).await?;
+            started.extend(GETS.iter().map(start));
+            held.add_permits(GETS.len());
+            for (target, got) in started {
+                let hung = got.await?.is_err_and(|e| format!("{e:#}").contains("hung"));
+                assert!(!hung, "{target}, round {round}, fail_fast={fail_fast}");
+            }
+            most = most.max(GETS.iter().map(|t| graph.gets(t)).max().unwrap_or(0));
+        }
+    }
+    println!("resolved at most {most} times");
+    // Four looks, and what no look leads to.
+    assert!(most <= 2 * (ASKS.len() + 1), "resolved {most} times");
+    Ok(())
+}
+
 /// What building `targets` one after the other in one request says of queries
 /// that skip a target. Each target has to build.
 async fn said(graph: &Graph, fail_fast: bool, targets: &[&str]) -> anyhow::Result<Vec<String>> {
