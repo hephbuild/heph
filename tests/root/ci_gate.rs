@@ -466,6 +466,32 @@ fn test_fixtures_are_never_published() {
     }
 }
 
+/// `actions/runs?head_sha=` answers one page of 30 runs, newest first, and a
+/// `master` commit keeps collecting runs that are no push (`Stack status` has
+/// one per finished CI run). Filtering the page for the push run afterwards
+/// loses it once 30 newer ones exist: Perf then fails for want of a baseline
+/// that is published. The API has to do the filtering.
+#[test]
+fn perf_asks_the_api_for_the_push_run_only() {
+    let perf = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/workflows/perf.yml"),
+    )
+    .expect("read .github/workflows/perf.yml");
+    let perf = without_comments(&perf);
+    let lookups: Vec<&str> = perf
+        .lines()
+        .filter(|line| line.contains("actions/runs?"))
+        .collect();
+    assert!(!lookups.is_empty(), "perf.yml no longer looks a run up");
+    for lookup in lookups {
+        assert!(
+            lookup.contains("&event=push"),
+            "a run lookup that filters one page of every event's runs: {}",
+            lookup.trim()
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Structural checks over the parsed workflow.
 //
