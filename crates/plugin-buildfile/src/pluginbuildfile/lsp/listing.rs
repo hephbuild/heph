@@ -117,13 +117,10 @@ impl Listing {
         logged(self.listed(package)).metas
     }
 
-    /// The target names in `package`, sorted, or why the engine could not
-    /// list them: for a caller that must tell "no targets" from a failure.
-    pub(crate) fn try_targets(&self, package: &str) -> anyhow::Result<Arc<[String]>> {
-        Ok(self.listed(package)?.names)
-    }
-
-    fn listed(&self, package: &str) -> anyhow::Result<Listed> {
+    /// The targets in `package` and their metas, from one listing, or why the
+    /// engine could not list them: for a caller that must tell "no targets"
+    /// from a failure.
+    pub(crate) fn listed(&self, package: &str) -> anyhow::Result<Listed> {
         self.cached(
             |c| &mut c.targets,
             package,
@@ -220,9 +217,10 @@ impl Listing {
 
 /// One cached listing.
 #[derive(Clone, Default)]
-struct Listed {
-    names: Arc<[String]>,
-    metas: Metas,
+pub(crate) struct Listed {
+    /// Sorted.
+    pub(crate) names: Arc<[String]>,
+    pub(crate) metas: Metas,
 }
 
 /// `listed`, or none when it failed. Completion and the symbols degrade to

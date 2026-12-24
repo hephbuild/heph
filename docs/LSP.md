@@ -355,8 +355,16 @@ need not have a BUILD file: that is the point of the request.
   a file names its parent directory (the server stats the path to tell
   which). The package is that directory relative to the heph root, as the
   evaluation names a BUILD file's package.
-- **Result:** `{ "package": "<pkg>", "targets": ["//<pkg>:<name>", …] }`,
-  sorted. An empty `targets` means the package has no targets.
+- **Result:** `{ "package": "<pkg>", "targets": ["//<pkg>:<name>", …],
+  "rows": [{ "addr", "title", "doc" }, …] }`. An empty `targets` means the
+  package has no targets.
+  - `targets` is the addresses alone, sorted.
+  - `rows` has one entry per address, in the same order, so a view needs no
+    second query for what to show. `title` and `doc` mean what they do in a
+    `heph/fileTargets` row (below): `title` is the doc's first line (the
+    target's name without a doc), and `doc` is the lines after it, `null` when
+    there are none. **Add-only**, as that row is. A server that predates
+    `rows` omits it.
 - **Errors:**
   - `InvalidParams` (-32602) for a URI that is not a local `file:` URI, a
     path that does not exist or cannot be read, or a path outside the heph
