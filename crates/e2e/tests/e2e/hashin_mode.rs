@@ -1193,6 +1193,39 @@ async fn a_cold_hit_by_pattern_runs_nothing() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// H5: run again with another output, a `"hashin"` target leaves its
+/// dependents cached. In the default mode they are built again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_output_leaves_dependents_cached() -> anyhow::Result<()> {
+    // Under the counting driver, whose targets may not upload their files.
+    let hashin = BUILD
+        .replace("driver = \"bash\"", "driver = \"hostpaths\"")
+        .replace("\"m.txt\"", "\"m.txt\", cache = {\"remote\": False}");
+    let default = hashin.replace("\"hashin\"", "False");
+    for (build, reruns) in [(hashin, 0), (default, 1)] {
+        let root = hcore::fsutil::tempdir()?;
+        write_pkg(root.path(), &build);
+        let knobs = knobs(root.path());
+        let engine = engine(root.path(), &knobs, None)?;
+        assert_eq!(
+            files(&engine, "//pkg:mid", ResultOptions::default()).await?,
+            Ok(())
+        );
+        let forced = ResultOptions {
+            force: true,
+            ..Default::default()
+        };
+        assert_eq!(files(&engine, "//pkg:hp", forced).await?, Ok(()));
+        assert_eq!(knobs.runs("hp"), 2);
+        assert_eq!(
+            files(&engine, "//pkg:mid", ResultOptions::default()).await?,
+            Ok(())
+        );
+        assert_eq!((knobs.runs("hp"), knobs.runs("mid")), (2, 1 + reruns));
+    }
+    Ok(())
+}
+
 /// Drives `run` until `hp`, which it needs, has started, then `during` while
 /// `hp` waits. `store` is where `hp` looks for `slow` and says it started.
 async fn while_hp_runs<T>(
