@@ -8332,7 +8332,7 @@ impl Engine {
         rs: Arc<RequestState>,
         addr: &Addr,
     ) -> anyhow::Result<Arc<ExtendedTargetDef>> {
-        rs.memoized(&rs.data.mem_def, AddrKey(addr.clone()), || {
+        rs.memoized_def(addr, || {
             enclose!((self => engine, rs, addr) move || async move {
                 engine.get_def_inner(rs, &addr, true).await.stage(Boundary::GetDef, &addr)
             })
@@ -8769,7 +8769,7 @@ impl Engine {
         rs: Arc<RequestState>,
         addr: &Addr,
     ) -> anyhow::Result<Arc<EngineTargetSpec>> {
-        rs.memoized(&rs.data.mem_spec, AddrKey(addr.clone()), || {
+        rs.memoized_spec(addr, || {
             enclose!((self => engine, rs, addr) move || async move {
                 engine.get_spec_inner(&rs, &addr).await
             })

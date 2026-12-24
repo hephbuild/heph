@@ -958,6 +958,8 @@ pub struct RequestStateData {
         Memoizer<(String, Vec<String>), Result<Arc<crate::engine::credential::Resolution>, ArcErr>>,
     pub mem_spec: Memoizer<AddrKey, Result<Arc<EngineTargetSpec>, ArcErr>>,
     pub mem_def: Memoizer<AddrKey, Result<Arc<ExtendedTargetDef>, ArcErr>>,
+    own_spec: OwnCopies<AddrKey, Arc<EngineTargetSpec>>,
+    own_def: OwnCopies<AddrKey, Arc<ExtendedTargetDef>>,
     /// The parse half of a def ([`Engine::parse_def`]) of each target a query
     /// target looked at the definition of. Only that look fills it, so a
     /// target no query looked at keeps no second def; the def itself starts
@@ -1388,10 +1390,17 @@ struct Crumb {
     built: bool,
 }
 
+/// What a look computed for itself where it could not wait for the request's
+/// one computation, which waits for it in turn ([`RequestState::memoized_or_own`]).
+/// By the look's [`Speculation::id`], 0 for what no look led to.
+type OwnCopies<K, T> = Memoizer<(u64, K), Result<T, ArcErr>>;
+
 /// One query's look at one candidate ([`RequestState::speculative`]), and the
 /// look it was made under. Told apart by address.
 #[derive(Debug)]
 struct Speculation {
+    /// Of no other look in the process, and never 0.
+    id: u64,
     parent: Option<Arc<Speculation>>,
     /// 1 for a look made under no other.
     depth: u32,
@@ -2821,12 +2830,14 @@ impl RequestState {
     }
 
     fn look(&self, state: LookState, rings: Option<Mutex<Vec<Ring>>>) -> Arc<RequestState> {
+        static LOOKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         self.data.speculative_live.fetch_add(1, Ordering::AcqRel);
         Arc::new(RequestState {
             data: Arc::clone(&self.data),
             skip_providers: Arc::clone(&self.skip_providers),
             crumbs: self.crumbs.clone(),
             speculative: Some(Arc::new(Speculation {
+                id: LOOKS.fetch_add(1, Ordering::Relaxed),
                 parent: self.speculative.clone(),
                 depth: self.looks() + 1,
                 state: Mutex::new(state),
@@ -3005,19 +3016,72 @@ impl RequestState {
         F: FnOnce() -> Fut + Send + 'static,
         Fut: Future<Output = anyhow::Result<T>> + Send + 'static,
     {
+        self.memoized_or_own(memo, None, key, compute).await
+    }
+
+    /// The spec of `addr`, computed by `compute` if nobody has.
+    pub(crate) async fn memoized_spec<F, Fut>(
+        &self,
+        addr: &Addr,
+        compute: impl Fn() -> F,
+    ) -> Result<Arc<EngineTargetSpec>, ArcErr>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = anyhow::Result<Arc<EngineTargetSpec>>> + Send + 'static,
+    {
+        let (memo, own) = (&self.data.mem_spec, &self.data.own_spec);
+        self.memoized_or_own(memo, Some(own), AddrKey(addr.clone()), compute)
+            .await
+    }
+
+    /// [`memoized_spec`](Self::memoized_spec), of the definition.
+    pub(crate) async fn memoized_def<F, Fut>(
+        &self,
+        addr: &Addr,
+        compute: impl Fn() -> F,
+    ) -> Result<Arc<ExtendedTargetDef>, ArcErr>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = anyhow::Result<Arc<ExtendedTargetDef>>> + Send + 'static,
+    {
+        let (memo, own) = (&self.data.mem_def, &self.data.own_def);
+        self.memoized_or_own(memo, Some(own), AddrKey(addr.clone()), compute)
+            .await
+    }
+
+    /// [`memoized`](Self::memoized), where a second computation does no harm.
+    /// If the request's one waits for this state's target, that says nothing
+    /// yet of the answer: a provider that meets the cycle leaves `key` to the
+    /// next one, but which of the two chains meets it is a matter of who came
+    /// first. So this state computes `key` for itself, meets the cycle where it
+    /// would have met it alone, and gets the same answer.
+    ///
+    /// It ends. A look has one own copy of a key at most, shared by all that is
+    /// resolved under it, and waits for a copy are waits like any other: one
+    /// that closes a cycle in turn is refused, and there is no third copy.
+    async fn memoized_or_own<K, T, F, Fut>(
+        &self,
+        memo: &Memoizer<K, Result<T, ArcErr>>,
+        own: Option<&OwnCopies<K, T>>,
+        key: K,
+        compute: impl Fn() -> F,
+    ) -> Result<T, ArcErr>
+    where
+        K: std::hash::Hash + Eq + Send + Sync + 'static + std::fmt::Debug + Clone,
+        T: Clone + Send + Sync + 'static,
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = anyhow::Result<T>> + Send + 'static,
+    {
         // The common case, answered without the box below or a copy of the key.
         if let Some(Ok(v)) = memo.peek(&key) {
             return Ok(v);
         }
-        loop {
+        // Of a probe in a fail-fast request: it went on past the first
+        // failure, and all it met together is nobody else's answer.
+        let went_on = self.data.fail_fast && !self.fail_fast();
+        let marked = || {
             let (look, compute) = (self.speculative.clone(), compute());
-            // Of a probe in a fail-fast request: it went on past the first
-            // failure, and all it met together is nobody else's answer.
-            let went_on = self.data.fail_fast && !self.fail_fast();
-            // Both futures are boxed for their size: this one is held by every
-            // caller up the stack, and the computation's first poll runs on
-            // its caller's.
-            let res = Box::pin(memo.try_once(key.clone(), move || {
+            move || {
                 let fut = Box::pin(compute());
                 async move {
                     fut.await.map_err(|e| {
@@ -3027,9 +3091,25 @@ impl RequestState {
                         mark_cycle(e, look)
                     })
                 }
-            }))
-            .await
-            .unwrap_or_else(|refused| Err(Arc::new(self.cycle_of(refused))));
+            }
+        };
+        loop {
+            // Both futures are boxed for their size: this one is held by every
+            // caller up the stack, and the computation's first poll runs on
+            // its caller's.
+            let res = match Box::pin(memo.try_once(key.clone(), marked())).await {
+                Ok(res) => res,
+                Err(refused) => {
+                    let copy = match own {
+                        Some(own) => {
+                            let look = self.speculative.as_ref().map_or(0, |look| look.id);
+                            Box::pin(own.try_once((look, key), marked())).await
+                        }
+                        None => Err(refused),
+                    };
+                    return copy.unwrap_or_else(|refused| Err(Arc::new(self.cycle_of(refused))));
+                }
+            };
             match &res {
                 Err(e) if self.is_others_cycle(e) => {
                     // Only this error: another caller may have recomputed.
@@ -3574,6 +3654,8 @@ impl Engine {
             mem_credential_walk: Memoizer::with_tag_task("credential_walk", self.runtime.clone()),
             mem_spec: Memoizer::with_tag_task("spec", self.runtime.clone()),
             mem_def: Memoizer::with_tag_task("def", self.runtime.clone()),
+            own_spec: Memoizer::with_tag_task("own_spec", self.runtime.clone()),
+            own_def: Memoizer::with_tag_task("own_def", self.runtime.clone()),
             mem_parsed: Memoizer::with_tag_task("parsed", self.runtime.clone()),
             mem_expanded_inputs: Memoizer::with_tag_task("expanded_inputs", self.runtime.clone()),
             mem_packages: Memoizer::with_tag_task("packages", self.runtime.clone()),
