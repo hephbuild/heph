@@ -3704,22 +3704,19 @@ impl Engine {
                 // so it runs none of them. On `crs`'s edges before the
                 // flight exists, as a command's sandbox is, so the flight
                 // resolves nothing but P's own execute (I-W1).
-                let hashin = loop {
-                    let meta = Arc::clone(self)
-                        .meta(crs.clone(), target)
-                        .await
-                        .with_context(|| format!("credential {addr} via {}", source.label()))?;
-                    // P is about to run (H3). For the same reason, before the
-                    // flight.
-                    let settled = self
-                        .realize(crs, &meta.realize, meta.generation)
-                        .await
-                        .with_context(|| format!("credential {addr} via {}", source.label()))?;
-                    if settled == Settled::Held {
-                        break meta.hashin;
-                    }
-                };
-                self.join_producer_flight(crs, cell, addr, res, hashin)
+                let meta = Arc::clone(self)
+                    .meta(crs.clone(), target)
+                    .await
+                    .with_context(|| format!("credential {addr} via {}", source.label()))?;
+                // P is about to run (H3). For the same reason, before the
+                // flight. Only `"hashin"` targets are left: phase B, on this
+                // request, settled every hash P's key could have read
+                // (`producer_input_keys`), so nothing differs.
+                let (Settled::Held | Settled::Differs) = self
+                    .realize(crs, &meta.realize, meta.generation)
+                    .await
+                    .with_context(|| format!("credential {addr} via {}", source.label()))?;
+                self.join_producer_flight(crs, cell, addr, res, meta.hashin)
                     .await
             }
         }

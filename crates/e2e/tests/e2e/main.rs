@@ -83,6 +83,7 @@ mod group_relocate;
 mod group_scoped_keys;
 mod group_selection;
 mod hashin_mode;
+mod hashout_differs;
 mod hashout_mode;
 mod home_dir;
 mod host_paths;
