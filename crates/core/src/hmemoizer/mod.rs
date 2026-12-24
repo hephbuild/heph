@@ -2,7 +2,7 @@ mod stall;
 mod task_cell;
 mod wait_graph;
 
-pub use wait_graph::{WaitCtx, WaitCycle, look};
+pub use wait_graph::{Speculating, WaitCtx, WaitCycle, look};
 
 use futures::FutureExt;
 use std::collections::HashMap;
@@ -1291,7 +1291,26 @@ where
     /// are NOT cached — they are context-dependent (only valid for the current call
     /// chain). The cache entry is evicted before returning so a future, non-cyclic
     /// caller can compute the real result.
+    ///
+    /// A wait that would never end (see [`try_once`](Self::try_once)) is an
+    /// error too, a [`WaitCycle`]: this caller's alone, never the cell's.
     pub async fn once<F, Fut>(&self, key: K, f: F) -> Result<T, Arc<anyhow::Error>>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = anyhow::Result<T>> + Send + 'static,
+    {
+        let done = self.try_once(key, f).await;
+        done.unwrap_or_else(|refused| Err(Arc::new(refused.into())))
+    }
+
+    /// [`once`](Self::once) for a caller that has something else to do if the
+    /// value waits on it in turn: its wait is then refused, and `key` is still
+    /// being computed for whoever else asked.
+    pub async fn try_once<F, Fut>(
+        &self,
+        key: K,
+        f: F,
+    ) -> Result<Result<T, Arc<anyhow::Error>>, WaitCycle>
     where
         F: FnOnce() -> Fut + Send + 'static,
         Fut: Future<Output = anyhow::Result<T>> + Send + 'static,
@@ -1314,12 +1333,12 @@ where
         // and bail before we'd re-enter our own in-flight future.
         if let Some(reentry) = check_recursion(tag, key_hash) {
             let stack = format_frame_stack(&reentry);
-            return Err(Arc::new(anyhow::Error::new(MemoizerCycleError {
+            return Ok(Err(Arc::new(anyhow::Error::new(MemoizerCycleError {
                 tag,
                 key: debug_key.to_string(),
                 kind: CycleKind::SelfRecursion,
                 stack,
-            })));
+            }))));
         }
 
         let cell_id: CellId = (tag, key_hash);
@@ -1375,12 +1394,12 @@ where
                         if let Some(p) = parent {
                             wg.remove_wait(p, cell_id);
                         }
-                        return Err(Arc::new(anyhow::Error::new(MemoizerCycleError {
+                        return Ok(Err(Arc::new(anyhow::Error::new(MemoizerCycleError {
                             tag,
                             key: debug_key.to_string(),
                             kind: CycleKind::CrossTask,
                             stack,
-                        })));
+                        }))));
                     }
                 }
             }
@@ -1435,7 +1454,7 @@ where
             phases().lock().expect("phases mutex poisoned").remove(&me);
         }
 
-        if let Err(arc) = &result
+        if let Ok(Err(arc)) = &result
             && downcast_chain_ref::<MemoizerCycleError>(arc).is_some()
         {
             self.evict_cached_cycle_error(&key_for_evict);
@@ -1446,7 +1465,8 @@ where
     /// The value of `key` if somebody computed it, or once whoever is
     /// computing it has; `None` if nobody is. Never computes it, and leaves
     /// nothing behind. The wait is one like any other: a [`look`] that it
-    /// closes a cycle with is given up.
+    /// closes a cycle with is given up, and with no look in it the wait is
+    /// refused, which is `None` as well.
     pub async fn join(&self, key: &K) -> Option<Result<T, Arc<anyhow::Error>>> {
         task_cell::catch_poison(async { self.inner.join(key).await.transpose() })
             .await
@@ -1460,12 +1480,26 @@ where
     /// target instead of unwinding into a cdylib seam, where an unwind is an
     /// abort. Any non-poison panic is resumed, so the debug-only stall panic
     /// stays loud.
-    async fn process_result<F, Fut>(&self, key: K, f: F) -> Result<T, Arc<anyhow::Error>>
+    async fn process_result<F, Fut>(
+        &self,
+        key: K,
+        f: F,
+    ) -> Result<Result<T, Arc<anyhow::Error>>, WaitCycle>
     where
         F: FnOnce() -> Fut + Send + 'static,
         Fut: Future<Output = Result<T, Arc<anyhow::Error>>> + Send + 'static,
     {
-        task_cell::catch_poison(self.process(key, f)).await
+        let done = task_cell::catch_poison(async {
+            match self.inner.try_process(key, f).await {
+                Ok(done) => done.map(Ok),
+                Err(refused) => Ok(Err(refused)),
+            }
+        });
+        match done.await {
+            Ok(Ok(v)) => Ok(Ok(v)),
+            Ok(Err(refused)) => Err(refused),
+            Err(e) => Ok(Err(e)),
+        }
     }
 
     /// Evict `key` iff its cell completed with a cycle error.

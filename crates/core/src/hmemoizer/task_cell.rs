@@ -65,7 +65,7 @@ use std::time::Instant;
 use futures::FutureExt as _;
 use rustc_hash::FxHashMap;
 
-use super::wait_graph::{WaitGuard, WaitNode, Waits};
+use super::wait_graph::{WaitCycle, WaitGuard, WaitNode, Waits};
 use crate::hasync::StdCancellationToken;
 
 /// One memoized computation. `Running` while the spawned task lives; `Done`
@@ -528,7 +528,8 @@ where
     }
 
     /// [`process`](Self::process) for a caller that never computes: `None` if
-    /// there is no cell to wait for, and none is made then.
+    /// there is no cell to wait for, and none is made then; nor is there one
+    /// if the wait is refused.
     pub(crate) async fn join(&self, key: &K) -> Option<V> {
         let cell = {
             let cache = self.cache_lock(key);
@@ -547,17 +548,38 @@ where
             cell: Arc::clone(&cell),
             armed: true,
         };
-        let wait = WaitGuard::enter(|| Arc::clone(&cell) as _);
-        if let Some(wait) = &wait {
-            wait.break_cycles();
-        }
+        let _wait = WaitGuard::join(|| Arc::clone(&cell) as _).ok()?;
         let out =
             super::await_with_stall_check(wait_done(&cell, self.tag, key), key, self.tag).await;
         abandon.armed = false;
         Some(out)
     }
 
+    /// [`try_process`](Self::try_process) for a caller that has no use for a
+    /// refused wait: it panics as for a cell with no value, which [`catch_poison`]
+    /// makes an error of.
+    #[expect(
+        clippy::panic,
+        reason = "as in `wait_done`: loud, where the wait would last forever"
+    )]
     pub(crate) async fn process<F, Fut>(&self, key: K, f: F) -> V
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = V> + Send + 'static,
+    {
+        match self.try_process(key, f).await {
+            Ok(v) => v,
+            Err(refused) => std::panic::panic_any(PoisonPanic {
+                tag: self.tag,
+                msg: refused.to_string(),
+            }),
+        }
+    }
+
+    /// The value of `key`, computed by `f` if nobody has. [`WaitCycle`] if
+    /// somebody is computing it, and waits on this caller: the wait is
+    /// refused, nothing of it is left, and `key`'s cell does not know.
+    pub(crate) async fn try_process<F, Fut>(&self, key: K, f: F) -> Result<V, WaitCycle>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = V> + Send + 'static,
@@ -581,7 +603,7 @@ where
             // is noise next to the task spawn it sits in front of.
             if let Some(existing) = cache.get(&key) {
                 if let Some(v) = existing.peek() {
-                    return v.clone();
+                    return Ok(v.clone());
                 }
                 // Under the lock, so a cancellation racing us either sees
                 // this interest and stands down, or already evicted the
@@ -721,15 +743,12 @@ where
             armed: true,
         };
         if joined {
-            _wait = WaitGuard::enter(|| Arc::clone(&cell) as _);
-            if let Some(wait) = &_wait {
-                wait.break_cycles();
-            }
+            _wait = WaitGuard::join(|| Arc::clone(&cell) as _)?;
         }
         let out =
             super::await_with_stall_check(wait_done(&cell, self.tag, &key), &key, self.tag).await;
         abandon.armed = false;
-        out
+        Ok(out)
     }
 
     /// Evict-and-abort, unless somebody wants the cell after all. The decision

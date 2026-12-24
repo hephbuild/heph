@@ -1398,6 +1398,10 @@ struct Speculation {
     state: Mutex<LookState>,
     /// The cycles met right under it, of a [probe](RequestState::probe).
     rings: Option<Mutex<Vec<Ring>>>,
+    /// What is resolved under a look records no edge in the [`DepDag`], so
+    /// only the memoizer sees a cycle its waits close. This makes it search,
+    /// for as long as a state of the look, and so a wait made for it, lives.
+    _speculating: hcore::hmemoizer::Speculating,
 }
 
 /// See [`RequestState::first_report`].
@@ -1438,9 +1442,16 @@ pub(crate) struct Ring {
 /// so it holds for that look and nobody else ([`RequestState::memoized`]).
 /// Rides the failures a [probe](RequestState::probe) met together, too.
 /// `None`: computed under no look, whatever an inner mark says. Prints
-/// nothing: it is not a cause.
+/// nothing: it is not a cause. Weak: an error is kept for the request, and
+/// the look is over long before.
 #[derive(Debug)]
-struct FoundUnder(Option<Arc<Speculation>>);
+struct FoundUnder(Option<Weak<Speculation>>);
+
+impl FoundUnder {
+    fn new(look: Option<&Arc<Speculation>>) -> Self {
+        Self(look.map(Arc::downgrade))
+    }
+}
 
 /// Mark `e`, what a memo cell computed under `look` failed with, if it is a
 /// cycle or has a mark already. The outermost mark is then always the cell's
@@ -1450,7 +1461,7 @@ fn mark_cycle(e: anyhow::Error, look: Option<Arc<Speculation>>) -> anyhow::Error
     if !marked && (look.is_none() || find::<CycleError>(&e).is_none()) {
         return e;
     }
-    e.context(FoundUnder(look))
+    e.context(FoundUnder::new(look.as_ref()))
 }
 
 impl std::fmt::Display for FoundUnder {
@@ -2820,6 +2831,7 @@ impl RequestState {
                 depth: self.looks() + 1,
                 state: Mutex::new(state),
                 rings,
+                _speculating: hcore::hmemoizer::Speculating::new(),
             })),
             speculative_build: false,
             closure_walks: self.closure_walks.clone(),
@@ -2977,6 +2989,10 @@ impl RequestState {
     /// found under a look this state is not part of is not its answer, and it
     /// computes its own. That ends: a cell this call creates runs under this
     /// very state.
+    ///
+    /// If somebody computes `key` already and waits for this state's target in
+    /// turn, neither would ever end. That is a cycle through this target, and
+    /// fails as one: for this caller, not for who computes `key`.
     pub(crate) async fn memoized<K, T, F, Fut>(
         &self,
         memo: &Memoizer<K, Result<T, ArcErr>>,
@@ -3001,18 +3017,19 @@ impl RequestState {
             // Both futures are boxed for their size: this one is held by every
             // caller up the stack, and the computation's first poll runs on
             // its caller's.
-            let res = Box::pin(memo.once(key.clone(), move || {
+            let res = Box::pin(memo.try_once(key.clone(), move || {
                 let fut = Box::pin(compute());
                 async move {
                     fut.await.map_err(|e| {
                         if went_on && find::<MultiError>(&e).is_some() {
-                            return e.context(FoundUnder(look));
+                            return e.context(FoundUnder::new(look.as_ref()));
                         }
                         mark_cycle(e, look)
                     })
                 }
             }))
-            .await;
+            .await
+            .unwrap_or_else(|refused| Err(Arc::new(self.cycle_of(refused))));
             match &res {
                 Err(e) if self.is_others_cycle(e) => {
                     // Only this error: another caller may have recomputed.
@@ -3020,6 +3037,18 @@ impl RequestState {
                 }
                 _ => return res,
             }
+        }
+    }
+
+    /// A wait for this state's target that was refused, as the cycle it is.
+    fn cycle_of(&self, refused: hcore::hmemoizer::WaitCycle) -> anyhow::Error {
+        match self.parent() {
+            Some(at) => {
+                tracing::debug!(%at, "what computes it waits for this very wait: a cycle");
+                CycleError::through(at.clone()).into()
+            }
+            // Nothing waits on what no target asked for.
+            None => refused.into(),
         }
     }
 
@@ -3033,7 +3062,7 @@ impl RequestState {
         };
         let mut mine = self.speculative.as_ref();
         while let Some(look) = mine {
-            if Arc::ptr_eq(look, found) {
+            if std::ptr::eq(Arc::as_ptr(look), found.as_ptr()) {
                 return false;
             }
             if look.rings.is_some() {
