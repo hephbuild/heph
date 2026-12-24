@@ -1078,6 +1078,13 @@ where
         self.inner.peek(key)
     }
 
+    /// The keys that satisfy `pred` and are being computed right now. By the
+    /// time a caller acts on one, it may have ended. Walks the whole table:
+    /// not for a hot path.
+    pub fn in_flight_keys(&self, pred: impl Fn(&K) -> bool) -> Vec<K> {
+        self.inner.in_flight_keys(pred)
+    }
+
     /// Remove `key` iff its computation has completed and its value satisfies
     /// `pred`, so the next call computes it again. An in-flight computation is
     /// never touched, and deciding on the stored value (not on the key alone)

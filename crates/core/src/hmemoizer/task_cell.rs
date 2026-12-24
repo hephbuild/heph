@@ -513,6 +513,20 @@ where
             .is_some_and(|c| c.outcome.get().is_none())
     }
 
+    /// The keys still being computed that satisfy `pred`. Walks every cell,
+    /// one shard's lock at a time.
+    pub(crate) fn in_flight_keys(&self, pred: impl Fn(&K) -> bool) -> Vec<K> {
+        let mut keys = Vec::new();
+        for shard in &self.maps.shards {
+            let cells = shard.cells();
+            let wanted = cells
+                .iter()
+                .filter(|(k, c)| c.outcome.get().is_none() && pred(k));
+            keys.extend(wanted.map(|(k, _)| k.clone()));
+        }
+        keys
+    }
+
     /// [`process`](Self::process) for a caller that never computes: `None` if
     /// there is no cell to wait for, and none is made then.
     pub(crate) async fn join(&self, key: &K) -> Option<V> {

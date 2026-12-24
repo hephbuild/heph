@@ -4154,16 +4154,6 @@ pub(crate) fn surface_top(is_top: bool, rs: &RequestState, e: anyhow::Error) -> 
     e
 }
 
-/// `outputs` as a memo key: distinct caller-side orderings of the same logical
-/// output set share one entry.
-fn sorted_outputs(outputs: &OutputMatcher) -> OutputMatcher {
-    let mut outputs = outputs.clone();
-    if let OutputMatcher::Exact(names) = &mut outputs {
-        names.sort();
-    }
-    outputs
-}
-
 impl Engine {
     /// Resolve a target's result.
     ///
@@ -4277,13 +4267,10 @@ impl Engine {
     ///
     /// Anything else gives up the probe, and fails with a cycle, as what is
     /// skipped for one: a build that failed too, for that is not the probe's
-    /// to tell.
-    async fn built_for_probe(
-        &self,
-        rs: &Arc<RequestState>,
-        addr: &Addr,
-        outputs: &OutputMatcher,
-    ) -> anyhow::Result<()> {
+    /// to tell. So does one that was asked for, but whose own definition is
+    /// still being resolved: nothing says yet that it is to be built, as a
+    /// query may resolve a definition only to look at it.
+    async fn built_for_probe(&self, rs: &Arc<RequestState>, addr: &Addr) -> anyhow::Result<()> {
         let key = AddrKey(addr.clone());
         let is_built = || matches!(rs.data.mem_locked_result.peek(&key), Some(Ok(_)));
         if is_built() {
@@ -4295,13 +4282,16 @@ impl Engine {
         {
             return Ok(());
         }
-        for is_top in [false, true] {
-            let key = (key.clone(), sorted_outputs(outputs), is_top);
-            // However it ends: `is_built` says what came of it.
-            drop(rs.data.mem_result.join(&key).await);
+        // Once the probe is over nothing more is of use to it, so the table is
+        // walked once per build it waits for, and once to give up.
+        if !rs.under_handed_look() {
+            let results = &rs.data.mem_result;
+            // Whatever outputs it was asked for.
+            for key in results.in_flight_keys(|(of, ..)| *of == key) {
+                // However it ends: `is_built` says what came of it.
+                drop(results.join(&key).await);
+            }
         }
-        // Asked for by other outputs.
-        drop(rs.data.mem_locked_result.join(&key).await);
         if is_built() {
             return Ok(());
         }
@@ -4370,7 +4360,7 @@ impl Engine {
         // before the memoizer blocks, preventing memoizer deadlocks on dependency cycles.
         rs.track_build(addr).map_err(anyhow::Error::new)?;
         if rs.probing() {
-            Box::pin(self.built_for_probe(&rs, addr, &outputs)).await?;
+            Box::pin(self.built_for_probe(&rs, addr)).await?;
         }
 
         // Set addr as parent so all sub-calls carry the right context for cycle detection.
@@ -4397,6 +4387,12 @@ impl Engine {
                 .await;
         }
 
+        // Sort Exact output names so distinct caller-side orderings of the same
+        // logical output set share one memoizer entry.
+        let mut key_outputs = outputs.clone();
+        if let OutputMatcher::Exact(names) = &mut key_outputs {
+            names.sort();
+        }
         // `is_top` is part of the key: the same target can be reached both
         // top-level (is_top=true) and as a transparent-group member (is_top=false)
         // in one request, and a shared cell would have baked whichever frame won
@@ -4408,7 +4404,7 @@ impl Engine {
         // conservative rather than collapsed — the second variant hits the on-disk
         // cache (keyed by hashin, not is_top) so it costs a re-filter, not a
         // re-execute. Collapsing it is a separate simplification.
-        let key = (AddrKey(addr.clone()), sorted_outputs(&outputs), is_top);
+        let key = (AddrKey(addr.clone()), key_outputs, is_top);
         let opts = opts.clone();
         // Filled only if this call creates the cell: the read the computation
         // ran under, passed beside the memoized value rather than inside it.

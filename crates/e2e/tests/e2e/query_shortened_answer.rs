@@ -148,13 +148,18 @@ impl Graph {
 
     /// Builds `target` and returns what it wrote.
     async fn output(&self, rs: &Arc<RequestState>, target: &str) -> anyhow::Result<String> {
+        self.outputs(rs, target, OutputMatcher::All).await
+    }
+
+    /// [`output`](Self::output), asked for by `outputs`.
+    async fn outputs(
+        &self,
+        rs: &Arc<RequestState>,
+        target: &str,
+        outputs: OutputMatcher,
+    ) -> anyhow::Result<String> {
         let (at, options) = (addr(target), ResultOptions::default());
-        let build = Arc::clone(&self.ws.engine).result_addr(
-            Arc::clone(rs),
-            &at,
-            OutputMatcher::All,
-            &options,
-        );
+        let build = Arc::clone(&self.ws.engine).result_addr(Arc::clone(rs), &at, outputs, &options);
         let res = tokio::time::timeout(BOUND, build)
             .await
             .with_context(|| format!("{target} hung"))?
@@ -1107,6 +1112,18 @@ async fn a_look_uses_what_is_built() -> anyhow::Result<()> {
 /// fails, that is not the look's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_look_waits_for_a_build_someone_else_started() -> anyhow::Result<()> {
+    waits_for_a_build_of(&OutputMatcher::All).await
+}
+
+/// The same, of a build that was asked for other outputs than the look asks
+/// for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_look_waits_for_a_build_someone_else_started_for_other_outputs() -> anyhow::Result<()> {
+    waits_for_a_build_of(&OutputMatcher::Exact(vec![String::new()])).await?;
+    waits_for_a_build_of(&OutputMatcher::None).await
+}
+
+async fn waits_for_a_build_of(outputs: &OutputMatcher) -> anyhow::Result<()> {
     const SLOW: &str = "//far:slow";
     let gates = tempfile::tempdir()?;
     let cases = [(X, true), (SLOW, true), (X, false), (SLOW, false)];
@@ -1130,11 +1147,11 @@ async fn a_look_waits_for_a_build_someone_else_started() -> anyhow::Result<()> {
         };
         let graph = Arc::new(ring_and_build(x, more, Extra::default())?);
         let (rs, mut events) = graph.recorded(true);
-        let start = |target: &'static str| {
-            let (graph, rs) = (Arc::clone(&graph), Arc::clone(&rs));
-            tokio::spawn(async move { graph.output(&rs, target).await })
+        let start = |target: &'static str, outputs: &OutputMatcher| {
+            let (graph, rs, outputs) = (Arc::clone(&graph), Arc::clone(&rs), outputs.clone());
+            tokio::spawn(async move { graph.outputs(&rs, target, outputs).await })
         };
-        let x = start(X);
+        let x = start(X, outputs);
         let mut ran = Vec::new();
         tokio::time::timeout(BOUND, async {
             while !ran.iter().any(|r| r == slow) {
@@ -1144,7 +1161,7 @@ async fn a_look_waits_for_a_build_someone_else_started() -> anyhow::Result<()> {
         })
         .await
         .context("it never ran")?;
-        let dep = start(DEP);
+        let dep = start(DEP, &OutputMatcher::All);
         // The inventory is the process's: another test's `//side` only opens
         // the gate early.
         let waited = || {
@@ -1160,7 +1177,7 @@ async fn a_look_waits_for_a_build_someone_else_started() -> anyhow::Result<()> {
         })
         .await?;
         std::fs::write(&gate, "")?;
-        let at = format!("{slow} is slow, ends_well={ends_well}");
+        let at = format!("{outputs:?}: {slow} is slow, ends_well={ends_well}");
         assert_eq!(dep.await?.with_context(|| at.clone())?, "dep\n", "{at}");
         assert_eq!(x.await?.is_ok(), ends_well, "{at}");
         if ends_well {

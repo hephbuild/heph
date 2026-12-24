@@ -538,6 +538,8 @@ mod tests {
         let gate = Arc::new(Semaphore::new(0));
         let x = needer(&m, "x", "leaf", &gate);
         in_flight(&m, &["x"]).await;
+        assert_eq!(m.in_flight_keys(|_| true), ["x"]);
+        assert!(m.in_flight_keys(|k| *k != "x").is_empty());
         let mut joiner = Box::pin(m.join(&"x"));
         assert!(futures::poll!(joiner.as_mut()).is_pending());
         // Who started it is gone: the one who joined still has it computed.
@@ -549,6 +551,7 @@ mod tests {
         assert_eq!(joined, "x(fresh)");
         let again = m.join(&"x").await.expect("done").expect("computes");
         assert_eq!(again, "x(fresh)");
+        assert!(m.in_flight_keys(|_| true).is_empty());
     }
 
     /// What is joined waits on who joins it, whichever wait is there first.
