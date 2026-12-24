@@ -3023,29 +3023,6 @@ impl RequestState {
         }
     }
 
-    /// Wait for the computation of `key`, a cell of `addr`'s, if somebody else
-    /// is at it, however it ends. Never starts it: if it was dropped in
-    /// between, the cell gets a cycle that is marked as this look's, so
-    /// whoever else asks computes it ([`memoized`](Self::memoized)).
-    pub(crate) async fn wait_if_in_flight<K, T>(
-        &self,
-        memo: &Memoizer<K, Result<T, ArcErr>>,
-        key: K,
-        addr: &Addr,
-    ) where
-        K: std::hash::Hash + Eq + Send + Sync + 'static + std::fmt::Debug + Clone,
-        T: Clone + Send + Sync + 'static,
-    {
-        if !memo.in_flight(&key) {
-            return;
-        }
-        let waited = self.memoized(memo, key, || {
-            let addr = addr.clone();
-            move || async move { Err(CycleError::through(addr).into()) }
-        });
-        drop(waited.await);
-    }
-
     /// Whether `e` is a cycle found under a look this state is not part of.
     /// The outermost mark is the look the cell itself was computed under. A
     /// [probe](Self::probe) is part of no other look: it meets each cycle

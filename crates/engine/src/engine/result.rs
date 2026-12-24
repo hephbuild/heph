@@ -4297,11 +4297,11 @@ impl Engine {
         }
         for is_top in [false, true] {
             let key = (key.clone(), sorted_outputs(outputs), is_top);
-            rs.wait_if_in_flight(&rs.data.mem_result, key, addr).await;
+            // However it ends: `is_built` says what came of it.
+            drop(rs.data.mem_result.join(&key).await);
         }
         // Asked for by other outputs.
-        rs.wait_if_in_flight(&rs.data.mem_locked_result, key.clone(), addr)
-            .await;
+        drop(rs.data.mem_locked_result.join(&key).await);
         if is_built() {
             return Ok(());
         }

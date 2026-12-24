@@ -1078,12 +1078,6 @@ where
         self.inner.peek(key)
     }
 
-    /// Whether `key` is being computed right now. By the time a caller acts on
-    /// it, it may have ended.
-    pub fn in_flight(&self, key: &K) -> bool {
-        self.inner.in_flight(key)
-    }
-
     /// Remove `key` iff its computation has completed and its value satisfies
     /// `pred`, so the next call computes it again. An in-flight computation is
     /// never touched, and deciding on the stored value (not on the key alone)
@@ -1440,6 +1434,16 @@ where
             self.evict_cached_cycle_error(&key_for_evict);
         }
         result
+    }
+
+    /// The value of `key` if somebody computed it, or once whoever is
+    /// computing it has; `None` if nobody is. Never computes it, and leaves
+    /// nothing behind. The wait is one like any other: a [`look`] that it
+    /// closes a cycle with is given up.
+    pub async fn join(&self, key: &K) -> Option<Result<T, Arc<anyhow::Error>>> {
+        task_cell::catch_poison(async { self.inner.join(key).await.transpose() })
+            .await
+            .transpose()
     }
 
     /// `process` with the poison contract applied: a poisoned cell panics

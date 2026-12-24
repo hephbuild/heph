@@ -528,6 +528,63 @@ mod tests {
         }
     }
 
+    /// A caller that joins a cell waits for its value, and makes none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_joined_cell_is_waited_for_and_never_made() {
+        let m = memo();
+        assert!(m.join(&"x").await.is_none());
+        assert!(m.peek("x").is_none(), "no cell is left behind");
+
+        let gate = Arc::new(Semaphore::new(0));
+        let x = needer(&m, "x", "leaf", &gate);
+        in_flight(&m, &["x"]).await;
+        let mut joiner = Box::pin(m.join(&"x"));
+        assert!(futures::poll!(joiner.as_mut()).is_pending());
+        // Who started it is gone: the one who joined still has it computed.
+        x.abort();
+        assert!(x.await.expect_err("aborted").is_cancelled());
+        assert!(futures::poll!(joiner.as_mut()).is_pending());
+        gate.add_permits(1);
+        let joined = bounded(joiner).await.expect("a cell").expect("computes");
+        assert_eq!(joined, "x(fresh)");
+        let again = m.join(&"x").await.expect("done").expect("computes");
+        assert_eq!(again, "x(fresh)");
+    }
+
+    /// What is joined waits on who joins it, whichever wait is there first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_look_that_joins_a_cell_in_a_cycle_is_given_up() {
+        for look_first in [true, false] {
+            let m = memo();
+            let (look_gate, need_gate) = (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0)));
+            let q: Task = tokio::spawn({
+                let (m, gate) = (Arc::clone(&m), Arc::clone(&look_gate));
+                async move {
+                    let inner = Arc::clone(&m);
+                    m.once("q", move || async move {
+                        drop(gate.acquire().await?);
+                        let joined = look(String::new, async { inner.join(&"x").await }).await;
+                        Ok(if joined.is_err() { "gave up" } else { "saw x" }.to_owned())
+                    })
+                    .await
+                    .expect("computes")
+                }
+            });
+            let x = needer(&m, "x", "q", &need_gate);
+            in_flight(&m, &["q", "x"]).await;
+            let (first, last) = if look_first {
+                (&look_gate, &need_gate)
+            } else {
+                (&need_gate, &look_gate)
+            };
+            first.add_permits(1);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            last.add_permits(1);
+            assert_eq!(bounded(q).await.expect("q"), "gave up");
+            assert_eq!(bounded(x).await.expect("x"), "x(gave up)");
+        }
+    }
+
     /// Both waits added at once: the search of one of them finds the other.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn racing_waits_never_miss_the_cycle() {
