@@ -1506,6 +1506,34 @@ async fn skipped_candidates_of_one_query_share_a_line() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Two queries of one target that ask the same of other providers skip other
+/// targets: each has its line, and one line, whichever target comes first.
+#[tokio::test]
+async fn queries_of_different_providers_have_a_line_each() -> anyhow::Result<()> {
+    const EXPR: &str = "//own/... && label(wanted)";
+    let without = format!(r#"//@heph/query:q@exclude_provider=own1,expr="{EXPR}""#);
+    for fail_fast in MODES {
+        for order in [[DEP, B], [B, DEP]] {
+            let graph = graph(
+                vec![
+                    target(DEP, &[], &[&query(EXPR), &without]),
+                    target(B, &[], &[DEP]),
+                    target("//own:x", &["wanted"], &[]),
+                    target("//own:y", &["wanted"], &[]),
+                ],
+                &[("//own:x", B), ("//own:y", B)],
+            )?;
+            let mut said = said(&graph, fail_fast, &order).await?;
+            said.sort();
+            let at = format!("fail_fast={fail_fast}, {order:?}: {said:?}");
+            assert_eq!(said.len(), 2, "{at}");
+            assert!(said[0].contains("skips //own:y, which"), "{at}");
+            assert!(said[1].contains("skips 2 targets"), "{at}");
+        }
+    }
+    Ok(())
+}
+
 /// Nothing is said of a candidate known not to match, of a target its own
 /// query selects, nor where there is no cycle.
 #[tokio::test]

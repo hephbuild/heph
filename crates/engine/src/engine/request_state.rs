@@ -876,9 +876,9 @@ pub struct RequestStateData {
     /// Speculative `RequestState`s alive on this request — see
     /// [`RequestState::speculative_live`].
     speculative_live: std::sync::atomic::AtomicUsize,
-    /// The queries reported to leave out a target for a cycle, each with who
-    /// makes it ([`RequestState::first_report`]). A few at most.
-    reported_queries: Mutex<Vec<(Addr, hmodel::htmatcher::Matcher)>>,
+    /// The queries reported to leave out a target for a cycle
+    /// ([`RequestState::first_report`]). A few at most.
+    reported_queries: Mutex<Vec<ReportedQuery>>,
     // Key includes `is_top`: a top-level frame surfaces a failure as the run's own
     // (`surface_top`) where a dependency frame reports it as collateral, so the two
     // do not produce interchangeable results and must not share a cell. The codegen
@@ -1398,6 +1398,13 @@ struct Speculation {
     state: Mutex<LookState>,
     /// The cycles met right under it, of a [probe](RequestState::probe).
     rings: Option<Mutex<Vec<Ring>>>,
+}
+
+/// See [`RequestState::first_report`].
+struct ReportedQuery {
+    made_by: Option<Addr>,
+    by: Addr,
+    query: hmodel::htmatcher::Matcher,
 }
 
 /// Whether a cycle a query meets under a look may end that look, rather than
@@ -2889,12 +2896,21 @@ impl RequestState {
         std::iter::successors(self.crumbs.as_deref(), |c| c.parent.as_deref()).map(|c| &c.addr)
     }
 
-    /// Whether nothing was reported yet of the query `m` that `by` makes.
+    /// Whether nothing was reported yet of the query `m` that this state's
+    /// target makes for `by`. Two targets that ask the same `m` can ask other
+    /// providers.
     pub(crate) fn first_report(&self, by: &Addr, m: &hmodel::htmatcher::Matcher) -> bool {
         let mut reported = self.data.reported_queries.lock();
-        let first = !reported.iter().any(|(b, q)| b == by && q == m);
+        let made_by = self.parent();
+        let first = !reported
+            .iter()
+            .any(|r| r.made_by.as_ref() == made_by && r.by == *by && r.query == *m);
         if first {
-            reported.push((by.clone(), m.clone()));
+            reported.push(ReportedQuery {
+                made_by: made_by.cloned(),
+                by: by.clone(),
+                query: m.clone(),
+            });
         }
         first
     }
