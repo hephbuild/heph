@@ -28,18 +28,13 @@ use std::sync::{Arc, OnceLock};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unrealized {
     pub addr: Addr,
-    /// The output hashes that key holds, read from an object published for the
-    /// target. `None` for a `"hashin"` target, whose output no key holds.
-    pub read: Option<ReadHashes>,
-}
-
-/// Output hashes read from a published object.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReadHashes {
-    /// The target's own key, which the object was found under.
+    /// The target's own key then: what has to have run is the target under
+    /// this one.
     pub hashin: Arc<str>,
-    /// In the object's order.
-    pub hashes: Arc<[ArtifactMeta]>,
+    /// The output hashes the key made over it holds, read from the object
+    /// published under `hashin`, in the object's order. `None` for a
+    /// `"hashin"` target, whose output no key holds.
+    pub read: Option<Arc<[ArtifactMeta]>>,
 }
 
 /// By address alone: two entries of one target are rare.
@@ -53,7 +48,8 @@ impl std::hash::Hash for Unrealized {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use = "a key made with hashes that differ must be made again"]
 pub(crate) enum Settled {
-    /// Every target of the set ran here, and made what the key holds.
+    /// Every target of the set ran here, under the key it has in the set, and
+    /// made what the key holds.
     Held,
     /// Some target makes something else here. The request moved past the
     /// generation the key was made at: asked again, the key is made with the
@@ -107,11 +103,11 @@ impl RealizeSets {
         let distinct: FxHashSet<&Unrealized> = targets.collect();
         let mut set: Vec<Unrealized> = distinct.into_iter().cloned().collect();
         // One order, whichever deps the set came from: by address, then by
-        // hashes for a target whose hashes were read twice and differ.
+        // key and hashes for a target that had two or was read twice.
         set.sort_by_cached_key(|t| {
-            let read = t.read.iter().flat_map(|read| read.hashes.iter());
+            let read = t.read.iter().flat_map(|read| read.iter());
             let hashes: Vec<String> = read.map(|m| m.hashout.clone()).collect();
-            (t.addr.format(), hashes)
+            (t.addr.format(), Arc::clone(&t.hashin), hashes)
         });
         let set: Arc<[Unrealized]> = set.into();
         let mut sets = self.0.get_or_init(Default::default).lock();
@@ -123,15 +119,33 @@ impl RealizeSets {
     }
 }
 
-/// The targets a request realized.
+/// The targets a request realized, each pinned to what it made. Two rules make
+/// a pin say something of a key:
+///
+/// - *A pin is of the generation current when it is made.* Pins are added, and
+///   the generation moves ([`RequestState::outdate`]), only under the lock
+///   around this. A target resolved while the generation moved is resolved
+///   again, so its key and its hashes are of one generation, and a key asked
+///   for at a later one sees every pin of those before.
+/// - *A pin speaks of one key of its target.* It answers nothing for a
+///   dependent keyed on another one: a target pinned at one generation can
+///   have another key at the next, which nothing ran under yet, and a key
+///   being made while the generation moves can hold either.
 #[derive(Default)]
 pub(crate) struct Realized {
-    /// Each with its real output hashes, in the order of
-    /// [`ReadHashes::hashes`]. From then on no key of the request is made with
-    /// read ones.
-    real: FxHashMap<Addr, Arc<[ArtifactMeta]>>,
+    /// From the first pin of a target on, no key of the request is made with
+    /// read hashes of it.
+    real: FxHashMap<Addr, Real>,
     /// Those said to make something else than what is published for them.
     warned: FxHashSet<Addr>,
+}
+
+/// What a target made here.
+struct Real {
+    /// The key it made it under.
+    hashin: Arc<str>,
+    /// In the order of [`Unrealized::read`].
+    hashes: Arc<[ArtifactMeta]>,
 }
 
 impl Realized {
@@ -139,11 +153,15 @@ impl Realized {
         self.real.contains_key(addr)
     }
 
-    /// What is known of a key made with `target`: `None` until it is realized.
+    /// What is known of a key made with `target`: `None` until it is realized
+    /// under the key it had.
     fn check(&self, target: &Unrealized) -> Option<Settled> {
         let real = self.real.get(&target.addr)?;
+        if real.hashin != target.hashin {
+            return None;
+        }
         Some(match &target.read {
-            Some(read) if read.hashes != *real => Settled::Differs,
+            Some(read) if *read != real.hashes => Settled::Differs,
             _ => Settled::Held,
         })
     }
@@ -162,13 +180,16 @@ impl RequestState {
     }
 
     /// A key made at `generation` holds hashes that differ from real ones
-    /// pinned in `realized` since: keys asked for from now on are made again.
-    /// Nothing when the request is past that generation already, so the
-    /// dependents that find one difference move it once.
-    fn outdate(&self, generation: u64) {
+    /// pinned since: keys asked for from now on are made again. Nothing when
+    /// the request is past that generation already, so the dependents that find
+    /// one difference move it once.
+    ///
+    /// `_pins` is this request's, and so held locked: no pin is made while the
+    /// generation moves ([`Realized`]).
+    fn outdate(&self, _pins: &Realized, generation: u64) {
         use std::sync::atomic::Ordering;
-        // `Release` pairs with the load above: who reads the new generation
-        // sees the pins.
+        // `Release` pairs with the load above, which holds no lock: who reads
+        // the new generation sees the pins.
         let _past: Result<u64, u64> = self.data.generation.compare_exchange(
             generation,
             generation + 1,
@@ -183,20 +204,18 @@ impl RequestState {
         if set.is_empty() {
             return false;
         }
-        let differs = {
-            let done = self.data.realized.lock();
-            set.iter().any(|t| done.check(t) == Some(Settled::Differs))
-        };
+        let done = self.data.realized.lock();
+        let differs = set.iter().any(|t| done.check(t) == Some(Settled::Differs));
         if differs {
-            self.outdate(generation);
+            self.outdate(&done, generation);
         }
         differs
     }
 
-    /// Whether some target of `set` has yet to be realized by this request, or
-    /// was and its hashes are not the ones `set` holds. Free for an empty set,
-    /// which is every set of a workspace whose targets are all keyed on what
-    /// they made here.
+    /// Whether some target of `set` has yet to be realized by this request
+    /// under the key it has there, or was and its hashes are not the ones `set`
+    /// holds. Free for an empty set, which is every set of a workspace whose
+    /// targets are all keyed on what they made here.
     pub(crate) fn unrealized(&self, set: &[Unrealized]) -> bool {
         if set.is_empty() {
             return false;
@@ -308,32 +327,41 @@ impl Engine {
                      before its files are used"
                 );
                 engine.refuse_realizing(&rs, addr).await?;
-                let result = Arc::clone(&engine)
-                    .result_addr(Arc::clone(&rs), addr, OutputMatcher::None, opts)
-                    .await?;
-                let real = in_object_order(&result.artifacts_meta);
-                // The key it was resolved under: another than the one its
-                // hashes were read under when a target below it differed too.
-                // What was published for that one was then not shown wrong.
-                let hashin = match &target.read {
-                    Some(read) if read.hashes != real => Some(
-                        Arc::clone(&engine)
-                            .meta(Arc::clone(&rs), addr)
-                            .await?
-                            .hashin,
-                    ),
-                    _ => None,
-                };
-                let mut done = rs.data.realized.lock();
-                done.real.insert(addr.clone(), Arc::clone(&real));
-                if let (Some(read), Some(hashin)) = (&target.read, hashin)
-                    && *read.hashin == *hashin
-                    && !rs.hash_only()
-                    && done.warned.insert(addr.clone())
-                {
-                    warn_published_differ(addr, &read.hashes, &real);
+                // Until the generation stands still over it. It ends, as the
+                // generation moves at most once per target ever read.
+                loop {
+                    let current = rs.generation();
+                    let result = Arc::clone(&engine)
+                        .result_addr(Arc::clone(&rs), addr, OutputMatcher::None, opts)
+                        .await?;
+                    // Memoized: the result was just found under it, or the
+                    // generation moved.
+                    let meta = Arc::clone(&engine).meta(Arc::clone(&rs), addr).await?;
+                    let hashes = in_object_order(&result.artifacts_meta);
+                    let mut done = rs.data.realized.lock();
+                    if rs.generation() != current {
+                        continue;
+                    }
+                    let real = Real {
+                        hashin: meta.hashin.into(),
+                        hashes: Arc::clone(&hashes),
+                    };
+                    done.real.insert(addr.clone(), real);
+                    let settled = done.check(target);
+                    // Not when it has another key by now, over a target below
+                    // it that differs: what was published under the one it had
+                    // was then not shown wrong.
+                    if settled == Some(Settled::Differs)
+                        && let Some(read) = &target.read
+                        && !rs.hash_only()
+                        && done.warned.insert(addr.clone())
+                    {
+                        warn_published_differ(addr, read, &hashes);
+                    }
+                    // That other key is reason enough to make the dependent's
+                    // again.
+                    return Ok(settled != Some(Settled::Held));
                 }
-                Ok(done.check(target) == Some(Settled::Differs))
             }
         });
         let differ = crate::engine::fanout::join_all_failable(runs, rs.fail_fast()).await?;
@@ -356,7 +384,7 @@ impl Engine {
         {
             return Err(crate::engine::error::HashUnknownError { addr: addr.clone() }.into());
         }
-        rs.outdate(generation);
+        rs.outdate(&rs.data.realized.lock(), generation);
         Ok(Settled::Differs)
     }
 
@@ -406,6 +434,7 @@ fn warn_published_differ(addr: &Addr, read: &[ArtifactMeta], real: &[ArtifactMet
 mod tests {
     use super::*;
     use crate::engine::Config;
+    use crate::engine::request_state::AddrKey;
     use enclose::enclose;
     use hbuiltins::pluginstatictarget;
     use hcore::fsutil::TempDir;
@@ -661,8 +690,9 @@ mod tests {
     }
 
     impl Published {
-        /// `a` and `e` publish their hashes, and `b`, over `a`. The rest are
-        /// `consumers`, cached or not, each over its deps.
+        /// `a` and `e` publish their hashes, and `b`, over `a`. `h`, over `a`
+        /// too, is a `"hashin"` one. The rest are `consumers`, cached or not,
+        /// each over its deps.
         fn new(consumers: &[(&str, bool, &[&str])]) -> anyhow::Result<Self> {
             let (dir, home) = (hcore::fsutil::tempdir()?, hcore::fsutil::tempdir()?);
             let run = |name: &str| {
@@ -677,6 +707,7 @@ mod tests {
                 target("a", run("a"), hashout(), &[]),
                 target("e", run("e"), hashout(), &[]),
                 target("b", run("b"), hashout(), &["//pkg:a"]),
+                target("h", run("h"), hashin(), &["//pkg:a"]),
             ];
             for (name, cached, deps) in consumers {
                 let cache = ("enabled", Value::Bool(*cached));
@@ -785,19 +816,16 @@ mod tests {
         }
     }
 
-    /// I2: what a target makes counts for the key it was made under. `b` is
-    /// found under the key it has over `a`'s published hashes, and that is
-    /// still going on when the request learns those are wrong and reads what
-    /// is published for `b` under its real key: equal, though `b` makes
-    /// something else there now. `c2`, keyed on that, must not run on it.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_result_under_an_earlier_key_confirms_no_later_one() -> anyhow::Result<()> {
+    /// `b` is published over the `a` that is published and over the one a run
+    /// makes, "one" each time, and makes "two" now. A request that keyed `c1`
+    /// and `b` over the first, where `b` is cached; asking for `x` shows it
+    /// that `a` differs. `c2` is not keyed yet.
+    async fn published_alike() -> anyhow::Result<(Published, Arc<RequestState>)> {
         let p = Published::new(&[
             ("x", false, &["//pkg:a"]),
             ("c1", true, &["//pkg:b"]),
             ("c2", true, &["//pkg:b"]),
         ])?;
-        // `b` made "one" over each `a`.
         p.makes("a", "new")?;
         p.publish("b", "one", "one").await?;
         let over_new = p.object("b").await?;
@@ -810,7 +838,7 @@ mod tests {
         let rs = p.engine.new_state();
         let read = p.meta(&rs, "c1").await?.realize;
         assert_eq!(read.len(), 2, "want `a` and `b` read: {read:?}");
-        let under = p.meta(&rs, "b").await?.hashin;
+        p.meta(&rs, "b").await?;
         // Another process builds `b` where `a` is as published.
         p.makes("a", "old")?;
         p.resolve(&p.engine.new_state(), "b").await?;
@@ -819,8 +847,90 @@ mod tests {
         p.makes("b", "two")?;
         // Gone with the revision, which only the last one of is kept.
         p.put_object("b", &over_new)?;
+        Ok((p, rs))
+    }
 
-        let held = p.hold("b", &under).await?;
+    /// `c2`, which `rs` keyed under `unconfirmed`, ran once, and under another
+    /// key: `b` does not make what was published for it.
+    async fn assert_c2_keyed_again(p: &Published, unconfirmed: &str) -> anyhow::Result<()> {
+        let confirmed = p.meta(&p.engine.new_state(), "c2").await?.hashin;
+        assert_ne!(unconfirmed, confirmed, "`b` makes what was published");
+        p.resolve(&p.engine.new_state(), "c2").await?;
+        assert_eq!(p.runs("c2"), 1, "it was stored under a key never confirmed");
+        Ok(())
+    }
+
+    /// I2: what was found of `b` before the generation moved is not pinned
+    /// after. It says nothing of the key `b` has then, which `c2` was keyed on
+    /// reading, with equal hashes, before the pin could stop it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_result_found_before_the_generation_moved_is_not_pinned() -> anyhow::Result<()> {
+        let (p, rs) = published_alike().await?;
+        let b = hmodel::htaddr::parse_addr("//pkg:b")?;
+        let set = p.meta(&rs, "c1").await?.realize;
+        let set: Vec<_> = set.iter().filter(|t| t.addr == b).cloned().collect();
+        let held = p.hold("b", &p.meta(&rs, "b").await?.hashin).await?;
+
+        let c1 = rs.with_parent(hmodel::htaddr::parse_addr("//pkg:c1")?);
+        let mut pin = Box::pin(p.engine.realize(&c1, &set, rs.generation()));
+        let waits = tokio::time::timeout(Duration::from_millis(300), &mut pin).await;
+        assert!(waits.is_err(), "`b` is held");
+        drop(held);
+        // Found, by the cell's own task. `pin` learns of it when next polled.
+        let cell = (AddrKey(b), OutputMatcher::None, false, rs.generation());
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while rs.data.mem_result.peek(&cell).is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("`b` was not looked up under the first key")?;
+
+        p.resolve(&rs, "x").await?;
+        assert_eq!(rs.generation(), 1);
+        let c2 = p.meta(&rs, "c2").await?;
+        assert_eq!(c2.realize.len(), 1, "want `b` read again");
+        assert_eq!(pin.await?, Settled::Differs);
+        p.resolve(&rs, "c2").await?;
+        assert_c2_keyed_again(&p, &c2.hashin).await
+    }
+
+    /// H3: what has to have run is a target under the key a dependent holds.
+    /// `h` is cached under the key it has over `a`'s published hashes and is
+    /// realized under it, before those turn out wrong and give it another.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hashin_target_runs_under_the_key_it_gets() -> anyhow::Result<()> {
+        let p = Published::new(&[("m", true, &["//pkg:h"])])?;
+        p.makes("h", "h")?;
+        p.makes("a", "old")?;
+        p.resolve(&p.engine.new_state(), "h").await?;
+        p.forget("a").await?;
+        // `a` runs until its value is there: `h` is realized first.
+        std::fs::remove_file(p.dir.path().join("a"))?;
+        let rs = p.engine.new_state();
+        let differs = async {
+            while p.runs("a") < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            p.makes("a", "new")
+        };
+        let (m, differs) = tokio::join!(p.resolve(&rs, "m"), differs);
+        differs?;
+        m?;
+        assert_eq!((p.runs("a"), p.runs("h"), p.runs("m")), (2, 2, 1));
+        Ok(())
+    }
+
+    /// I2: what a target makes counts for the key it was made under. `b` is
+    /// found under the key it has over `a`'s published hashes, and that is
+    /// still going on when the request learns those are wrong and reads what
+    /// is published for `b` under its real key: equal, though `b` makes
+    /// something else there now. `c2`, keyed on that, must not run on it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_result_under_an_earlier_key_confirms_no_later_one() -> anyhow::Result<()> {
+        let (p, rs) = published_alike().await?;
+        let held = p.hold("b", &p.meta(&rs, "b").await?.hashin).await?;
         let c1 = async {
             let res = p.resolve(&rs, "c1").await;
             res.context("c1")
@@ -838,11 +948,7 @@ mod tests {
         };
         let (c1, unconfirmed) = tokio::join!(c1, c2);
         c1?;
-        let confirmed = p.meta(&p.engine.new_state(), "c2").await?.hashin;
-        assert_ne!(unconfirmed?, confirmed, "`b` makes what was published");
-        p.resolve(&p.engine.new_state(), "c2").await?;
-        assert_eq!(p.runs("c2"), 1, "it was stored under a key never confirmed");
-        Ok(())
+        assert_c2_keyed_again(&p, &unconfirmed?).await
     }
 
     /// One cache outcome per target, also when its lookup under a wrong key

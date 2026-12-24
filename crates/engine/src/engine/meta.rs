@@ -3,7 +3,7 @@ use crate::engine::driver::targetdef::path::{Content, Path};
 use crate::engine::driver::targetdef::{DependentsKey, Input, InputMode, TargetDef};
 use crate::engine::expand::{ExpandedInputs, PartialExpansion};
 use crate::engine::key_record::KeyRecord;
-use crate::engine::realize::{ReadHashes, Unrealized};
+use crate::engine::realize::Unrealized;
 use crate::engine::request_state::{AddrKey, RequestState};
 use crate::engine::result::ExtendedTargetDef;
 use crate::engine::{Engine, OutputMatcher, ResultOptions};
@@ -148,6 +148,7 @@ impl Engine {
                     &realize,
                     Unrealized {
                         addr: addr.clone(),
+                        hashin: hashin.as_str().into(),
                         read: None,
                     },
                 ),
@@ -394,10 +395,10 @@ impl Engine {
         tracing::debug!(%addr, hashin = meta.hashin, "keying dependents on published output hashes");
         let read = Unrealized {
             addr: addr.clone(),
-            read: Some(ReadHashes {
-                hashin: meta.hashin.into(),
-                hashes: Arc::clone(&entries),
-            }),
+            // Of a later generation than this cell's when that moved since, and
+            // then a pin under the key before answers nothing for it.
+            hashin: meta.hashin.into(),
+            read: Some(Arc::clone(&entries)),
         };
         Some(DepKey {
             entries,
