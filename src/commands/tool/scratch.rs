@@ -1085,7 +1085,8 @@ async fn push_selected<W: std::io::Write>(
             let push =
                 engine.scratch_push(&rs, &slot.slot, &scope, &dir, parent.as_ref(), producer);
             // An upload watches no token of its own: Ctrl-C drops it here. What
-            // it leaves has no meta, so no reader ever finds it.
+            // it leaves has no meta, so no reader ever finds it, and the
+            // caches already done are recorded.
             let res = tokio::select! {
                 biased;
                 () = rs.ctoken().cancelled() => Err(hplugin::error::CancelledError.into()),

@@ -243,9 +243,10 @@ other cache has a snapshot; `head` lists the caches it could not consult
 
 What a script checks differs between the two. `pull` exits 0 for a `failed`
 scratch, since the next build only starts cold: read each row's `outcome` under
-`--json`. `push` exits 1 when a publish is partial, although the working caches
-received the snapshot; the next `push` publishes a new generation to every
-cache.
+`--json`. `push` exits 1 when a publish is partial (a credential or an upload
+failed), although the working caches received the snapshot; the error names each
+cache that did not. After a partial or interrupted publish, the next `push`
+publishes a new generation to every cache.
 
 Snapshots record the absolute path they were produced under, because a cache that
 is portable in content but embeds absolute paths will restore and be inert —

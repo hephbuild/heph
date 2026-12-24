@@ -1986,6 +1986,134 @@ async fn a_push_after_a_partial_one_supersedes_it() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `server`'s cache as `name`, with no credential: a server that requires the
+/// bearer refuses its uploads, at once (a 403 is not retried).
+fn plain_cache(server: &KvServer, name: &str) -> heph::engine::RemoteCacheDef {
+    heph::engine::RemoteCacheDef {
+        name: name.to_owned(),
+        ..server.cache(false)
+    }
+}
+
+/// A push whose second cache refuses the upload is recorded: the next one is
+/// a newer generation, so it wins in the cache that worked although it is
+/// smaller.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_push_after_a_failed_upload_supersedes_it() -> anyhow::Result<()> {
+    let (open, refusing) = (KvServer::open()?, KvServer::requiring_bearer(403)?);
+    let ws = built_behind_a_credential(vec![
+        plain_cache(&open, "open"),
+        plain_cache(&refusing, "refusing"),
+    ])
+    .await?;
+    let pusher = ws.reopen()?;
+    let (slot, dir) = only_slot(&pusher)?;
+    std::fs::write(dir.join("bulk"), vec![0u8; 64 * 1024])?;
+    let msg = push_error(&pusher).await?;
+    assert!(
+        msg.contains("upload scratch snapshot to `refusing`"),
+        "{msg}"
+    );
+
+    std::fs::remove_file(dir.join("bulk"))?;
+    let pusher = ws.reopen()?;
+    push_error(&pusher).await?;
+    let head = pusher
+        .scratch_remote_head(&slot, pusher.scratch_scope(), &[])
+        .await
+        .expect("a head in the working cache");
+    assert_eq!(head.cache, "open");
+    assert!(
+        head.meta.bytes < 64 * 1024,
+        "the older, larger snapshot won: {:?}",
+        head.meta
+    );
+    assert_eq!(head.meta.generation, 1);
+    assert!(msg.contains("published to `open` only: "), "{msg}");
+    Ok(())
+}
+
+/// A failed upload does not keep the snapshot from the caches after it, and
+/// every cache without it is named: refused or off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_upload_does_not_stop_the_next_cache() -> anyhow::Result<()> {
+    let (refusing, open) = (KvServer::requiring_bearer(403)?, KvServer::open()?);
+    let off = KvServer::requiring_bearer(401)?;
+    let ws = built_behind_a_credential(vec![
+        plain_cache(&refusing, "refusing"),
+        plain_cache(&open, "open"),
+        off.cache(true),
+    ])
+    .await?;
+    let pusher = ws.reopen()?;
+    let msg = push_error(&pusher).await?;
+    assert!(msg.contains("published to `open` only: "), "{msg}");
+    assert!(
+        msg.contains("upload scratch snapshot to `refusing`"),
+        "{msg}"
+    );
+    assert!(msg.contains("//auth:cache could not be acquired"), "{msg}");
+    assert_eq!(open.objects(), 2, "the snapshot and its meta");
+    let meta = local_meta(&pusher)?.expect("the partial publish is recorded");
+    assert_eq!((meta.generation, meta.content_hash.as_str()), (0, ""));
+    Ok(())
+}
+
+/// A push no cache took names them all and records nothing: there is no
+/// generation to supersede.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_push_every_cache_refuses_records_nothing() -> anyhow::Result<()> {
+    let (one, two) = (
+        KvServer::requiring_bearer(403)?,
+        KvServer::requiring_bearer(403)?,
+    );
+    let ws =
+        built_behind_a_credential(vec![plain_cache(&one, "one"), plain_cache(&two, "two")]).await?;
+    let pusher = ws.reopen()?;
+    let msg = push_error(&pusher).await?;
+    assert!(msg.contains("upload scratch snapshot to `one`"), "{msg}");
+    assert!(msg.contains("upload scratch snapshot to `two`"), "{msg}");
+    assert!(!msg.contains("published to"), "{msg}");
+    assert!(local_meta(&pusher)?.is_none());
+    Ok(())
+}
+
+/// A push dropped (Ctrl-C) while a cache hangs has recorded the cache that
+/// already has the snapshot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_push_dropped_midway_keeps_its_record() -> anyhow::Result<()> {
+    let open = KvServer::open()?;
+    // Connects, and never answers: nothing accepts.
+    let hanging = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let ws = built_behind_a_credential(vec![
+        plain_cache(&open, "open"),
+        heph::engine::RemoteCacheDef {
+            uri: format!("http://{}/cache", hanging.local_addr()?),
+            read: false,
+            ..plain_cache(&open, "hanging")
+        },
+    ])
+    .await?;
+    let pusher = ws.reopen()?;
+    let recorded = async {
+        loop {
+            if let Some(meta) = local_meta(&pusher)? {
+                return anyhow::Ok(meta);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    let meta = tokio::select! {
+        msg = push_error(&pusher) => panic!("the push ended: {msg:?}"),
+        meta = tokio::time::timeout(std::time::Duration::from_secs(20), recorded) => {
+            meta.expect("nothing recorded while the second cache hangs")?
+        }
+    };
+    assert_eq!((meta.generation, meta.content_hash.as_str()), (0, ""));
+    assert_eq!(open.objects(), 2, "the snapshot and its meta");
+    Ok(())
+}
+
 /// `heph tool scratch pull` and `head` ask with no target either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_command_turns_the_readable_caches_on_or_says_why_not() -> anyhow::Result<()> {
