@@ -15,8 +15,9 @@
 use crate::common;
 use crate::query_wait_cycle::addr;
 use anyhow::Context as _;
+use hcore::htvalue::Value;
 use heph::engine::driver_managed::{ManagedDriver, ManagedRunRequest, ManagedRunResponse};
-use heph::engine::fault_provider::{FaultProvider, Faults, GetLog};
+use heph::engine::fault_provider::{FaultProvider, Faults, GetLog, OnFailedBuild};
 use heph::engine::request_state::RequestState;
 use heph::engine::{OutputMatcher, ResultOptions};
 use heph::htaddr::Addr;
@@ -27,6 +28,7 @@ use htestkit::Workspace;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::Semaphore;
 
 const BOUND: Duration = Duration::from_secs(60);
 
@@ -170,13 +172,28 @@ impl Graph {
 /// own: a query under a `get` does not list the targets of that `get`'s
 /// provider.
 fn graph(targets: Vec<Target>, builds: &[(&str, &str)]) -> anyhow::Result<Graph> {
-    graph_with(targets, builds, None)
+    graph_with(targets, builds, Extra::default())
+}
+
+/// What few graphs have.
+#[derive(Default)]
+struct Extra {
+    /// See [`Bash::retracts`].
+    retracts: Option<&'static str>,
+    /// What a `get` whose build fails does.
+    on_failed_build: OnFailedBuild,
+    /// The targets of a provider that is asked after every other.
+    last: Vec<Target>,
+    /// The `get` of `.0` waits for a permit of `.1`.
+    held: Vec<(Addr, Arc<Semaphore>)>,
+    /// `auth/BUILD`.
+    auth: Option<String>,
 }
 
 fn graph_with(
     targets: Vec<Target>,
     builds: &[(&str, &str)],
-    retracts: Option<&str>,
+    extra: Extra,
 ) -> anyhow::Result<Graph> {
     // Every provider is asked for every target, but only the one that has it
     // builds first.
@@ -188,6 +205,13 @@ fn graph_with(
                 .iter()
                 .filter(|(a, _)| has(a))
                 .map(|(a, b)| (addr(a), addr(b)))
+                .collect(),
+            on_failed_build: extra.on_failed_build,
+            held_get: extra
+                .held
+                .iter()
+                .filter(|(a, _)| has(&a.format()))
+                .cloned()
                 .collect(),
             facts_unknown: true,
             ..Faults::default()
@@ -207,12 +231,15 @@ fn graph_with(
     let own = std::iter::zip(["own1", "own2", "own3"], own)
         .map(|(name, t)| provider(name, vec![t]))
         .collect::<anyhow::Result<Vec<_>>>()?;
+    let last = (!extra.last.is_empty())
+        .then(|| provider("last", extra.last))
+        .transpose()?;
     let gets = rest.gets();
     let parses = Arc::<Mutex<Vec<Addr>>>::default();
     let driver = Bash {
         bash: pluginexec::Driver::new_bash().with_host_path(),
         parses: Arc::clone(&parses),
-        retracts: retracts.map(addr),
+        retracts: extra.retracts.map(addr),
     };
     let mut ws = htestkit::WorkspaceBuilder::new()?
         .with_provider(move |_| Box::new(outer))
@@ -220,7 +247,16 @@ fn graph_with(
     for own in own {
         ws = ws.with_provider(move |_| Box::new(own));
     }
+    if let Some(last) = last {
+        ws = ws.with_provider(move |_| Box::new(last));
+    }
+    if extra.auth.is_some() {
+        ws = ws.with_provider(|init| common::buildfile_provider(init.root.to_path_buf(), init));
+    }
     let ws = ws.with_managed_driver(Box::new(driver)).build()?;
+    if let Some(auth) = &extra.auth {
+        ws.write_build_file("auth", auth);
+    }
     Ok(Graph { ws, gets, parses })
 }
 
@@ -414,7 +450,10 @@ async fn a_match_its_driver_retracts_is_not_taken() -> anyhow::Result<()> {
             dep,
         ],
         &[],
-        Some(D),
+        Extra {
+            retracts: Some(D),
+            ..Extra::default()
+        },
     )?;
     let b = graph.output(&graph.state(true), B).await?;
     assert_eq!(b, "dep\ne\nb\n");
@@ -640,6 +679,64 @@ async fn a_query_beside_the_one_that_met_the_cycle_keeps_no_short_answer() -> an
         (B, "dep\nc\ns\ne\nt\nb\n"),
     ];
     same_in_every_order(make, &want).await
+}
+
+/// `//mid:b` holds a credential whose source needs `//cred:t`, a tool it runs
+/// or the target that mints it, and it is `//cred:t` whose query takes
+/// `//inner:c`. The cycle passes through what the request keeps of a
+/// credential, and that it was found under a look holds there too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cycle_through_a_credential_is_kept_for_no_one_else() -> anyhow::Result<()> {
+    const T: &str = "//cred:t";
+    const TOOL: &str = "heph-e2e-ring-cli";
+    // The material is what `$SRC` holds, and a `t`: `depct` with `//inner:c`.
+    let material = r#"json="{\"t\":\"$(cat $SRC | tr -d '\n')t\"}""#;
+    let sources = [
+        (
+            format!(r#"heph.auth.exec(["{TOOL}"], fields = {{"t": "t"}}, tools = ["{T}"])"#),
+            ("", TOOL),
+            r#"printf '#!/bin/sh\nprintf %%s %s\n' "'$json'" > $OUT; chmod +x $OUT"#,
+        ),
+        (
+            format!(r#""{T}""#),
+            ("credential", "cred.json"),
+            r#"echo "$json" > $OUT_CREDENTIAL"#,
+        ),
+    ];
+    for (source, (group, file), run) in sources {
+        let make = || {
+            let t = Target {
+                run: Some(format!("{material}; {run}")),
+                out: HashMap::from([(group.to_owned(), vec![file.to_owned()])]),
+                cache: Some(Value::Bool(false)),
+                ..target(T, &[], &[&query("tree_output(inner)")])
+            };
+            let b = Target {
+                run: Some("(echo ${#T}; echo b) > $OUT".into()),
+                raw_config: HashMap::from([(
+                    "credentials".to_owned(),
+                    Value::List(vec![Value::String("//auth:k".into())]),
+                )]),
+                ..target(B, &[], &[])
+            };
+            let auth = format!(
+                r#"target(name = "k", driver = "auth.credential", sources = [{source}],
+       present = {{"env": {{"T": "${{t}}"}}}})
+"#
+            );
+            graph_with(
+                vec![target(DEP, &[], &[&wanted()]), b, t, generator(C, &[DEP])],
+                &[(A, B)],
+                Extra {
+                    auth: Some(auth),
+                    ..Extra::default()
+                },
+            )
+        };
+        let want = [(DEP, "dep\n"), (A, "a\n"), (B, "5\nb\n"), (C, "dep\nc\n")];
+        same_in_every_order(make, &want).await.context(source)?;
+    }
+    Ok(())
 }
 
 /// Graphs whose answers go by the order still, each to be fixed on its own:

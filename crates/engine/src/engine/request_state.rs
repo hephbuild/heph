@@ -909,6 +909,11 @@ pub struct RequestStateData {
     /// request no matter how many ways the target was reached. The in_place
     /// write-back guard and the fixpoint registration ride inside it, for the same
     /// reason: one write, one guard, one fixpoint.
+    ///
+    /// Not through [`RequestState::memoized`]: the target has its result by
+    /// then, so what the guard resolves is in its cells already, and the
+    /// fixpoint resolves on a request of its own and fails nothing. No cycle
+    /// a look met can end up here.
     pub(crate) mem_codegen_tree: Memoizer<AddrKey, Result<(), ArcErr>>,
     /// Single-flights a credential's first fetch sandbox within the request
     /// (D34), keyed by the credential's address and its source's config key:
@@ -922,6 +927,11 @@ pub struct RequestStateData {
     /// handed its caches back: every target outside the credential's closure
     /// set that misses at once waits on one fetch, and a lapse lets the
     /// request fetch again (D33).
+    ///
+    /// Not through [`RequestState::memoized`]: a fetch starts once the
+    /// credential's closure walk is done, which resolved under no look all
+    /// that the fetch reaches, with every look on the way. A cycle left to
+    /// meet is one of the graph's, whoever asks.
     pub(crate) mem_cache_fetch: Memoizer<String, Result<(), ArcErr>>,
     /// Each cache credential's closure set on this request (D36), keyed by
     /// the credential. Per request, so a long-lived engine (the LSP's) walks
