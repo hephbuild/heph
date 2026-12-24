@@ -23,7 +23,8 @@ use anyhow::Context as _;
 use hmodel::htaddr::Addr;
 use hplugin::eresult::ArtifactMeta;
 use parking_lot::Mutex;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
+use std::hash::BuildHasher as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -69,7 +70,10 @@ pub(crate) enum Settled {
 /// [`DepKey`](crate::engine::meta::DepKey) its dependents read their entries
 /// from, so a set always belongs to the hashes beside it.
 #[derive(Default)]
-pub(crate) struct RealizeSets(OnceLock<Mutex<FxHashSet<Arc<[Unrealized]>>>>);
+pub(crate) struct RealizeSets(OnceLock<Mutex<SetsByHash>>);
+
+/// Each set under the sum of its targets' hashes, which no order changes.
+type SetsByHash = FxHashMap<u64, Vec<Arc<[Unrealized]>>>;
 
 impl RealizeSets {
     /// Whether every target keyed so far in this request, and everything below
@@ -104,7 +108,22 @@ impl RealizeSets {
     /// The one allocation holding exactly `targets`.
     fn share<'a>(&self, targets: impl Iterator<Item = &'a Unrealized>) -> Arc<[Unrealized]> {
         let distinct: FxHashSet<&Unrealized> = targets.collect();
-        let mut set: Vec<Unrealized> = distinct.into_iter().cloned().collect();
+        let hash = distinct.iter().fold(0u64, |sum, target| {
+            sum.wrapping_add(FxBuildHasher.hash_one(target))
+        });
+        let known = |sets: &SetsByHash| {
+            let equal = |set: &&Arc<[Unrealized]>| {
+                set.len() == distinct.len() && set.iter().all(|target| distinct.contains(target))
+            };
+            sets.get(&hash)?.iter().find(equal).cloned()
+        };
+        let sets = self.0.get_or_init(Default::default);
+        // Most dependents of the same targets come after the first: they pay
+        // for no copy and no order.
+        if let Some(shared) = known(&sets.lock()) {
+            return shared;
+        }
+        let mut set: Vec<Unrealized> = distinct.iter().copied().cloned().collect();
         // One order, whichever deps the set came from: by address, then by
         // key and hashes for a target that had two or was read twice.
         set.sort_by_cached_key(|t| {
@@ -113,11 +132,12 @@ impl RealizeSets {
             (t.addr.format(), Arc::clone(&t.hashin), hashes)
         });
         let set: Arc<[Unrealized]> = set.into();
-        let mut sets = self.0.get_or_init(Default::default).lock();
-        if let Some(shared) = sets.get(&set) {
-            return Arc::clone(shared);
+        let mut sets = sets.lock();
+        // Another dependent may have made it meanwhile.
+        if let Some(shared) = known(&sets) {
+            return shared;
         }
-        sets.insert(Arc::clone(&set));
+        sets.entry(hash).or_default().push(Arc::clone(&set));
         set
     }
 }
@@ -549,7 +569,32 @@ mod tests {
         Ok(Arc::new(engine))
     }
 
-    /// What dependents read of an "inputs" target is made once per request:
+    /// One allocation per set, whatever order its targets come in; and two sets
+    /// over the same addresses, which hash alike, stay two when a key differs.
+    #[test]
+    fn equal_sets_are_one_and_like_ones_are_not() -> anyhow::Result<()> {
+        let of = |name: &str, hashin: &str| -> anyhow::Result<Unrealized> {
+            Ok(Unrealized {
+                addr: hmodel::htaddr::parse_addr(&format!("//pkg:{name}"))?,
+                hashin: hashin.into(),
+                read: None,
+            })
+        };
+        let (a, b, moved) = (of("a", "1")?, of("b", "1")?, of("b", "2")?);
+        let sets = RealizeSets::default();
+        let ab = sets.share([&a, &b].into_iter());
+        assert!(Arc::ptr_eq(&ab, &sets.share([&b, &a, &b].into_iter())));
+        assert_eq!(&*ab, [a.clone(), b.clone()]);
+        let other = sets.share([&a, &moved].into_iter());
+        assert_eq!(&*other, [a.clone(), moved.clone()]);
+        assert_eq!(&*sets.share([&a].into_iter()), std::slice::from_ref(&a));
+        // `b` twice, under two keys: neither set above holds both.
+        assert_eq!(sets.share([&moved, &b, &a].into_iter()).len(), 3);
+        assert!(Arc::ptr_eq(&ab, &sets.share([&a, &b].into_iter())));
+        Ok(())
+    }
+
+    /// What dependents read of a "hashin" target is made once per request:
     /// its entries, and the sets they inherit, equal ones being one
     /// allocation. A target over none of them records nothing.
     #[tokio::test(flavor = "multi_thread")]
