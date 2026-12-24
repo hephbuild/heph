@@ -876,6 +876,9 @@ pub struct RequestStateData {
     /// Speculative `RequestState`s alive on this request — see
     /// [`RequestState::speculative_live`].
     speculative_live: std::sync::atomic::AtomicUsize,
+    /// The queries reported to leave out a target for a cycle, each with who
+    /// makes it ([`RequestState::first_report`]). A few at most.
+    reported_queries: Mutex<Vec<(Addr, hmodel::htmatcher::Matcher)>>,
     // Key includes `is_top`: a top-level frame surfaces a failure as the run's own
     // (`surface_top`) where a dependency frame reports it as collateral, so the two
     // do not produce interchangeable results and must not share a cell. The codegen
@@ -2812,6 +2815,21 @@ impl RequestState {
         )
     }
 
+    /// The targets this state was forked for, the innermost first.
+    pub(crate) fn ancestors(&self) -> impl Iterator<Item = &Addr> {
+        std::iter::successors(self.crumbs.as_deref(), |c| c.parent.as_deref()).map(|c| &c.addr)
+    }
+
+    /// Whether nothing was reported yet of the query `m` that `by` makes.
+    pub(crate) fn first_report(&self, by: &Addr, m: &hmodel::htmatcher::Matcher) -> bool {
+        let mut reported = self.data.reported_queries.lock();
+        let first = !reported.iter().any(|(b, q)| b == by && q == m);
+        if first {
+            reported.push((by.clone(), m.clone()));
+        }
+        first
+    }
+
     /// Whether any look this state is under was ended by a cycle: an answer
     /// made here would be kept, and is not the answer without that look.
     pub(crate) fn under_handed_look(&self) -> bool {
@@ -3408,6 +3426,7 @@ impl Engine {
             ctoken: StdCancellationToken::new(),
             dep_dag: Mutex::new(DepDag::new()),
             speculative_live: std::sync::atomic::AtomicUsize::new(0),
+            reported_queries: Mutex::default(),
             mem_execute_cache: Memoizer::with_tag_task("execute_cache", self.runtime.clone()),
             mem_approval: Memoizer::with_tag_task("approval", self.runtime.clone()),
             mem_locked_result: Memoizer::with_tag_task("locked_result", self.runtime.clone()),

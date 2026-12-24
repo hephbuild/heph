@@ -733,6 +733,110 @@ async fn a_cycle_met_from_everywhere_at_once() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// What building `targets` one after the other in one request says of queries
+/// that leave a target out: each message, with its query.
+async fn said(
+    graph: &Graph,
+    fail_fast: bool,
+    targets: &[&str],
+) -> anyhow::Result<Vec<(String, String)>> {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    let warnings = crate::group_selection::Warnings::default();
+    {
+        // Two live dispatchers, as in `group_selection_narrowing_warns`.
+        let _second = hcore::blocking::set_default(&tracing_subscriber::registry().into());
+        let _guard = hcore::blocking::set_default(
+            &tracing_subscriber::registry().with(warnings.clone()).into(),
+        );
+        let rs = graph.state(fail_fast);
+        for target in targets {
+            // Only what is said matters.
+            drop(graph.output(&rs, target).await);
+        }
+    }
+    let warnings = warnings.0.lock().expect("lock");
+    Ok(warnings
+        .iter()
+        .filter(|w| w.contains_key("query"))
+        .map(|w| (w["message"].clone(), w["query"].clone()))
+        .collect())
+}
+
+/// The same is said, once, whichever target comes first: who asks, what it
+/// does not get, and the cycle. But for `//outer:a` itself: a query under its
+/// `get` does not list what its provider has, so it never looks at it.
+#[tokio::test]
+async fn a_skipped_candidate_is_reported_in_every_order() -> anyhow::Result<()> {
+    let start = "//tools:dep: query leaves out //outer:a because of a dependency cycle: ";
+    for fail_fast in MODES {
+        for order in orders(&[DEP, A, B, C]) {
+            if order.first() == Some(&A) {
+                continue;
+            }
+            let graph = ring("tree_output(inner)", generator(C, &[DEP]))?;
+            let said = said(&graph, fail_fast, &order).await?;
+            let [(message, query)] = said.as_slice() else {
+                anyhow::bail!("{order:?}, fail_fast={fail_fast}: {said:?}");
+            };
+            let path = message.strip_prefix(start).context(message.clone())?;
+            let mut path: Vec<_> = path.split(" → ").collect();
+            assert_eq!(path.first(), path.last(), "{message}");
+            path.pop();
+            path.sort_unstable();
+            assert_eq!(path, [C, B, A, DEP], "{message}");
+            assert!(query.contains("wanted"), "{query}");
+        }
+    }
+    Ok(())
+}
+
+/// Two candidates of one query make one line.
+#[tokio::test]
+async fn skipped_candidates_of_one_query_share_a_line() -> anyhow::Result<()> {
+    let graph = graph(
+        vec![
+            target(DEP, &[], &[&query("//own/... && label(wanted)")]),
+            target(B, &[], &[DEP]),
+            target("//own:x", &["wanted"], &[]),
+            target("//own:y", &["wanted"], &[]),
+        ],
+        &[("//own:x", B), ("//own:y", B)],
+    )?;
+    let said = said(&graph, true, &[DEP]).await?;
+    let [(message, _)] = said.as_slice() else {
+        anyhow::bail!("{said:?}");
+    };
+    assert_eq!(
+        message,
+        "//tools:dep: query leaves out 2 targets because of dependency cycles: \
+         //own:x, //own:y; the first: //tools:dep → //own:x → //mid:b → //tools:dep"
+    );
+    Ok(())
+}
+
+/// Nothing is said of a candidate known not to match, of a target its own
+/// query selects, nor where there is no cycle.
+#[tokio::test]
+async fn nothing_else_is_reported() -> anyhow::Result<()> {
+    for fail_fast in MODES {
+        // `//inner:c` leads back, and writes where no one asks.
+        let rejected = graph(
+            vec![
+                target(B, &[], &[&query("tree_output(inner/x)")]),
+                generator(C, &[B]),
+                generator(D, &[]),
+            ],
+            &[],
+        )?;
+        let itself = graph(vec![target(B, &["part"], &[&query("label(part)")])], &[])?;
+        for (graph, targets) in [(rejected, [B, C]), (itself, [B, A])] {
+            let said = said(&graph, fail_fast, &targets).await?;
+            assert!(said.is_empty(), "fail_fast={fail_fast}: {said:?}");
+        }
+    }
+    Ok(())
+}
+
 /// splitmix64: the same graphs for the same seed, everywhere.
 struct Rand(u64);
 

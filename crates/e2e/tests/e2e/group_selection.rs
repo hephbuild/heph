@@ -1002,7 +1002,7 @@ target(name = "rt", driver = "bash", out = "rt.txt",
 
 /// The fields of each `warn!` event, as recorded.
 #[derive(Clone, Default)]
-struct Warnings(Arc<Mutex<Vec<BTreeMap<String, String>>>>);
+pub(crate) struct Warnings(pub(crate) Arc<Mutex<Vec<BTreeMap<String, String>>>>);
 
 /// One event's fields: strings as they are, anything else by its `Debug`
 /// (a `%display` field's `Debug` is its `Display`).

@@ -603,6 +603,7 @@ impl ProviderExecutor for EngineProviderExecutor {
             let trusts = rs.listed_facts_trust().trusts();
             let trusted = trusts && m.reads_listed_facts();
             let mut result = Vec::new();
+            let mut left_out = Vec::new();
             loop {
                 let mut candidates = match per_pkg.next().await {
                     None => break,
@@ -668,7 +669,8 @@ impl ProviderExecutor for EngineProviderExecutor {
                         MatchResult::MatchYes | MatchResult::MatchShrug => {
                             match resolved_match(&engine, &rs, m, &addr).await {
                                 Ok(Looked::Match) => result.push(addr),
-                                Ok(Looked::NoMatch | Looked::Skipped) => {}
+                                Ok(Looked::NoMatch) => {}
+                                Ok(Looked::Skipped(ring)) => left_out.push((addr, ring)),
                                 // Same as the `Some(Err(e))` arm above: join
                                 // the package tasks before returning.
                                 Err(e) => {
@@ -689,6 +691,7 @@ impl ProviderExecutor for EngineProviderExecutor {
                 return Err(cycle.clone().into());
             }
 
+            report_left_out(&rs, m, &left_out);
             Ok(result)
         });
         Box::pin(walk.map_err(|e| self.failed(e)))
@@ -840,8 +843,68 @@ async fn resolved_match(
 enum Looked {
     Match,
     NoMatch,
-    /// Left out for a cycle, and not known to be no match.
-    Skipped,
+    /// Left out for this cycle, and not known to be no match.
+    Skipped(CycleError),
+}
+
+/// How many targets one [`report_left_out`] names.
+const LEFT_OUT_NAMED: usize = 10;
+
+/// Say which targets the query `m` that `rs` makes leaves out for a cycle: the
+/// one who wrote it may count on them. One line per query and request, with
+/// the cycle of the first.
+fn report_left_out(rs: &RequestState, m: &Matcher, left_out: &[(Addr, CycleError)]) {
+    if left_out.is_empty() {
+        return;
+    }
+    // Who a query is for is what its author knows it by, not its own address.
+    let is_query = |a: &Addr| a.package.as_str() == hplugin_query::pluginquery::PACKAGE;
+    let Some(by) = rs.ancestors().find(|a| !is_query(a)).or(rs.parent()) else {
+        return;
+    };
+    // That it is no dep of itself is no news.
+    let left_out: Vec<_> = left_out.iter().filter(|(a, _)| a != by).collect();
+    let Some((first, cycle)) = left_out.first() else {
+        return;
+    };
+    if !rs.first_report(by, m) {
+        return;
+    }
+    let query = hmodel::htquery::format(m);
+    // The path ends where it starts, so what is left of it is closed again.
+    let mut ring: Vec<&Addr> = cycle.path.iter().filter(|a| !is_query(a)).collect();
+    if ring.len() > 1 && ring.first() != ring.last() {
+        ring.extend(ring.first().copied());
+    }
+    // One member is a cycle whose path is not known.
+    let ring = match ring.len() {
+        0 | 1 => String::new(),
+        _ => {
+            let ring: Vec<String> = ring.into_iter().map(Addr::format).collect();
+            format!(": {}", ring.join(" → "))
+        }
+    };
+    if left_out.len() == 1 {
+        tracing::warn!(
+            %query,
+            "{by}: query leaves out {first} because of a dependency cycle{ring}"
+        );
+        return;
+    }
+    let named = left_out.iter().take(LEFT_OUT_NAMED).map(|(a, _)| a.format());
+    let mut named = named.collect::<Vec<_>>().join(", ");
+    if let Some(more @ 1..) = left_out.len().checked_sub(LEFT_OUT_NAMED) {
+        named.push_str(&format!(" and {more} more"));
+    }
+    let ring = match ring.is_empty() {
+        true => ring,
+        false => format!("; the first{ring}"),
+    };
+    tracing::warn!(
+        %query,
+        "{by}: query leaves out {} targets because of dependency cycles: {named}{ring}",
+        left_out.len()
+    );
 }
 
 /// Leave out `addr`, whose resolution failed with the cycles `e`. Under a look
@@ -852,8 +915,10 @@ fn skip(rs: &RequestState, addr: &Addr, e: anyhow::Error) -> anyhow::Result<Look
     if rs.under_handed_look() {
         return Err(e);
     }
-    tracing::debug!(addr = %addr.format(), error = %e, "query candidate skipped for a cycle");
-    Ok(Looked::Skipped)
+    let cycle = hcore::hmemoizer::find::<CycleError>(&e).cloned();
+    Ok(Looked::Skipped(
+        cycle.unwrap_or_else(|| CycleError::through(addr.clone())),
+    ))
 }
 
 /// `addr` matches the query that `rs` makes, and cannot be resolved for its
