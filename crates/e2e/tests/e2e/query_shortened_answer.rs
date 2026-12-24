@@ -1111,12 +1111,8 @@ async fn a_cycle_met_from_everywhere_at_once() -> anyhow::Result<()> {
 }
 
 /// What building `targets` one after the other in one request says of queries
-/// that leave a target out: each message, with its query.
-async fn said(
-    graph: &Graph,
-    fail_fast: bool,
-    targets: &[&str],
-) -> anyhow::Result<Vec<(String, String)>> {
+/// that skip a target. Each target has to build.
+async fn said(graph: &Graph, fail_fast: bool, targets: &[&str]) -> anyhow::Result<Vec<String>> {
     use tracing_subscriber::layer::SubscriberExt as _;
     let warnings = crate::group_selection::Warnings::default();
     {
@@ -1127,24 +1123,30 @@ async fn said(
         );
         let rs = graph.state(fail_fast);
         for target in targets {
-            // Only what is said matters.
-            drop(graph.output(&rs, target).await);
+            let built = graph.output(&rs, target).await;
+            built.with_context(|| format!("fail_fast={fail_fast}, {targets:?}"))?;
         }
     }
     let warnings = warnings.0.lock().expect("lock");
-    Ok(warnings
-        .iter()
-        .filter(|w| w.contains_key("query"))
-        .map(|w| (w["message"].clone(), w["query"].clone()))
+    let messages = warnings.iter().filter_map(|w| w.get("message"));
+    Ok(messages
+        .filter(|m| m.contains(": query `"))
+        .cloned()
         .collect())
 }
+
+const ADVICE: &str = ". If unintended, break the cycle; to silence this, exclude the target in \
+                      the query";
 
 /// The same is said, once, whichever target comes first: who asks, what it
 /// does not get, and the cycle. But for `//outer:a` itself: a query under its
 /// `get` does not list what its provider has, so it never looks at it.
 #[tokio::test]
 async fn a_skipped_candidate_is_reported_in_every_order() -> anyhow::Result<()> {
-    let start = "//tools:dep: query leaves out //outer:a because of a dependency cycle: ";
+    let line = format!(
+        "//tools:dep: query `//outer/... && label(wanted)` skips //outer:a, which would create a \
+         dependency cycle: {DEP} → {A} → {B} → {C} → {DEP}{ADVICE}"
+    );
     for fail_fast in MODES {
         for order in orders(&[DEP, A, B, C]) {
             if order.first() == Some(&A) {
@@ -1152,42 +1154,82 @@ async fn a_skipped_candidate_is_reported_in_every_order() -> anyhow::Result<()> 
             }
             let graph = ring("tree_output(inner)", generator(C, &[DEP]))?;
             let said = said(&graph, fail_fast, &order).await?;
-            let [(message, query)] = said.as_slice() else {
-                anyhow::bail!("{order:?}, fail_fast={fail_fast}: {said:?}");
-            };
-            let path = message.strip_prefix(start).context(message.clone())?;
-            let mut path: Vec<_> = path.split(" → ").collect();
-            assert_eq!(path.first(), path.last(), "{message}");
-            path.pop();
-            path.sort_unstable();
-            assert_eq!(path, [C, B, A, DEP], "{message}");
-            assert!(query.contains("wanted"), "{query}");
+            assert_eq!(said, [line.as_str()], "{order:?}, fail_fast={fail_fast}");
         }
     }
     Ok(())
 }
 
-/// Two candidates of one query make one line.
+/// What the line advises is so: a query that excludes the target says nothing,
+/// and has the same answer.
+#[tokio::test]
+async fn excluding_a_skipped_candidate_silences_the_line() -> anyhow::Result<()> {
+    let line = format!(
+        "//tools:dep: query `tree_output(inner)` skips //inner:c, which would create a dependency \
+         cycle: {DEP} → {C} → {DEP}{ADVICE}"
+    );
+    for fail_fast in MODES {
+        for order in [[DEP, C], [C, DEP]] {
+            for (expr, line) in [
+                ("tree_output(inner)", Some(line.as_str())),
+                ("tree_output(inner) && !//inner:c", None),
+            ] {
+                let targets = vec![
+                    target(DEP, &[], &[&query(expr)]),
+                    generator(C, &[DEP]),
+                    generator("//inner:other", &[]),
+                ];
+                let graph = graph(targets, &[])?;
+                let rs = graph.state(fail_fast);
+                assert_eq!(graph.output(&rs, DEP).await?, "other\ndep\n", "{expr}");
+                let said = said(&graph, fail_fast, &order).await?;
+                let at = format!("{expr}, {order:?}, fail_fast={fail_fast}");
+                assert_eq!(said, Vec::from_iter(line), "{at}");
+            }
+        }
+    }
+    // One whose `get` leads back, skipped by its spec's look.
+    for order in [[DEP, B], [B, DEP]] {
+        let excluding = query("//outer/... && label(wanted) && !//outer:a");
+        let graph = graph(
+            vec![
+                target(DEP, &[], &[&excluding]),
+                target(B, &[], &[&query("tree_output(inner)")]),
+                generator(C, &[DEP]),
+            ],
+            &[(A, B)],
+        )?;
+        assert_eq!(said(&graph, true, &order).await?, [""; 0], "{order:?}");
+        let rs = graph.state(true);
+        assert_eq!(graph.output(&rs, B).await?, "dep\nc\nb\n");
+    }
+    Ok(())
+}
+
+/// Two candidates of one query make one line, by name: not in the order their
+/// providers list them.
 #[tokio::test]
 async fn skipped_candidates_of_one_query_share_a_line() -> anyhow::Result<()> {
-    let graph = graph(
-        vec![
-            target(DEP, &[], &[&query("//own/... && label(wanted)")]),
-            target(B, &[], &[DEP]),
-            target("//own:x", &["wanted"], &[]),
-            target("//own:y", &["wanted"], &[]),
-        ],
-        &[("//own:x", B), ("//own:y", B)],
-    )?;
-    let said = said(&graph, true, &[DEP]).await?;
-    let [(message, _)] = said.as_slice() else {
-        anyhow::bail!("{said:?}");
-    };
-    assert_eq!(
-        message,
-        "//tools:dep: query leaves out 2 targets because of dependency cycles: \
-         //own:x, //own:y; the first: //tools:dep → //own:x → //mid:b → //tools:dep"
-    );
+    for own in [["//own:x", "//own:y"], ["//own:y", "//own:x"]] {
+        let graph = graph(
+            vec![
+                target(DEP, &[], &[&query("//own/... && label(wanted)")]),
+                target(B, &[], &[DEP]),
+                target(own[0], &["wanted"], &[]),
+                target(own[1], &["wanted"], &[]),
+            ],
+            &[("//own:x", B), ("//own:y", B)],
+        )?;
+        assert_eq!(
+            said(&graph, true, &[DEP]).await?,
+            [
+                "//tools:dep: query `//own/... && label(wanted)` skips 2 targets that would \
+                 create dependency cycles: //own:x, //own:y. First cycle: //tools:dep → //own:x → \
+                 //mid:b → //tools:dep. If unintended, break the cycles; to silence this, exclude \
+                 the targets in the query"
+            ]
+        );
+    }
     Ok(())
 }
 

@@ -862,7 +862,7 @@ const LEFT_OUT_NAMED: usize = 10;
 
 /// Say which targets the query `m` that `rs` makes leaves out for a cycle: the
 /// one who wrote it may count on them. One line per query and request, with
-/// the cycle of the first.
+/// the cycle of the first by name: it reads the same however the walk met them.
 fn report_left_out(rs: &RequestState, m: &Matcher, left_out: &[(Addr, CycleError)]) {
     if left_out.is_empty() {
         return;
@@ -873,7 +873,8 @@ fn report_left_out(rs: &RequestState, m: &Matcher, left_out: &[(Addr, CycleError
         return;
     };
     // That it is no dep of itself is no news.
-    let left_out: Vec<_> = left_out.iter().filter(|(a, _)| a != by).collect();
+    let mut left_out: Vec<_> = left_out.iter().filter(|(a, _)| a != by).collect();
+    left_out.sort_by_cached_key(|(a, _)| a.format());
     let Some((first, cycle)) = left_out.first() else {
         return;
     };
@@ -881,23 +882,25 @@ fn report_left_out(rs: &RequestState, m: &Matcher, left_out: &[(Addr, CycleError
         return;
     }
     let query = hmodel::htquery::format(m);
-    // The path ends where it starts, so what is left of it is closed again.
     let mut ring: Vec<&Addr> = cycle.path.iter().filter(|a| !is_query(a)).collect();
-    if ring.len() > 1 && ring.first() != ring.last() {
-        ring.extend(ring.first().copied());
-    }
     // One member is a cycle whose path is not known.
-    let ring = match ring.len() {
-        0 | 1 => String::new(),
-        _ => {
-            let ring: Vec<String> = ring.into_iter().map(Addr::format).collect();
-            format!(": {}", ring.join(" → "))
+    let ring = (ring.len() > 1).then(|| {
+        // The path ends where it starts, which is wherever it was met: told
+        // from who asks.
+        if ring.first() == ring.last() {
+            ring.pop();
         }
-    };
+        let start = ring.iter().position(|a| *a == by).unwrap_or(0);
+        ring.rotate_left(start);
+        ring.extend(ring.first().copied());
+        let ring: Vec<String> = ring.into_iter().map(Addr::format).collect();
+        ring.join(" → ")
+    });
     if left_out.len() == 1 {
+        let ring = ring.map_or(String::new(), |ring| format!(": {ring}"));
         tracing::warn!(
-            %query,
-            "{by}: query leaves out {first} because of a dependency cycle{ring}"
+            "{by}: query `{query}` skips {first}, which would create a dependency cycle{ring}. If \
+             unintended, break the cycle; to silence this, exclude the target in the query"
         );
         return;
     }
@@ -909,13 +912,10 @@ fn report_left_out(rs: &RequestState, m: &Matcher, left_out: &[(Addr, CycleError
     if let Some(more @ 1..) = left_out.len().checked_sub(LEFT_OUT_NAMED) {
         named.push_str(&format!(" and {more} more"));
     }
-    let ring = match ring.is_empty() {
-        true => ring,
-        false => format!("; the first{ring}"),
-    };
+    let ring = ring.map_or(String::new(), |ring| format!(". First cycle: {ring}"));
     tracing::warn!(
-        %query,
-        "{by}: query leaves out {} targets because of dependency cycles: {named}{ring}",
+        "{by}: query `{query}` skips {} targets that would create dependency cycles: {named}{ring}. \
+         If unintended, break the cycles; to silence this, exclude the targets in the query",
         left_out.len()
     );
 }
