@@ -359,6 +359,10 @@ inspect hashin	inputs	[object]?	free	default
 inspect hashin	inputs[].addr	string	free	default
 inspect hashin	inputs[].filters	[string]	free	default
 inspect hashin	inputs[].filters_ignored_by_content	bool	free	default
+inspect hashin	inputs[].hashes_from	"local"	free	default
+inspect hashin	inputs[].hashes_from	"published"	free	default
+inspect hashin	inputs[].hashes_from	"run"	free	default
+inspect hashin	inputs[].hashes_from	string?	free	default
 inspect hashin	inputs[].keyed	[object]	free	default
 inspect hashin	inputs[].keyed[].group	string	free	default
 inspect hashin	inputs[].keyed[].hashout	string	free	default

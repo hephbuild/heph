@@ -3245,6 +3245,21 @@ fn resolution_at(
     Some((cell.1, resolved.ok().flatten()))
 }
 
+/// Whether `rs` ran `addr` under the key it had at `generation`, rather than
+/// finding it in a cache: some locked cell of that key did.
+pub(crate) fn ran_at(rs: &RequestState, addr: &Addr, generation: u64) -> bool {
+    let key = AddrKey(addr.clone());
+    let Some(Ok(meta)) = rs.data.mem_meta.peek(&(key.clone(), generation)) else {
+        return false;
+    };
+    (0u32..)
+        .map_while(|attempt| {
+            let cell = (key.clone(), meta.hashin.clone(), attempt);
+            rs.data.mem_locked_result.peek(&cell)
+        })
+        .any(|resolved| matches!(resolved, Ok(Some(locked)) if locked.executed.is_some()))
+}
+
 /// The [`CodegenTurns`](crate::engine::request_state::CodegenTurns) number
 /// under which `addr` writes its files for `hashin`, the key it had at
 /// `generation`; `None` when they are out of date.

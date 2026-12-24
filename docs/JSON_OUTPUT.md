@@ -777,12 +777,14 @@ per entry under it.
 | `via` | the outermost group it was selected through, `{group, name, reason}`: `name` is its dep name there (or the selection an unnamed group passed through); `reason` is `selected`, or `transitive_all_names` for an input inherited from the `transitive` of a member of a group with named deps, whatever name was selected. Null for the target's own input |
 | `selection` | the output group the reference selects, or `all` |
 | `filters`, `filters_ignored_by_content` | the reference's filters, sorted, which the key binds; the key still reads the whole selected artifacts, so an edit elsewhere in them reruns |
-| `keyed_on` | what the dep's entries are made of: `output`, its real output hashes, or `inputs`, its own input hash, for a dep with `cache.key_on = "inputs"`. With `inputs` each `hashout` under `keyed` stands in for the real one, and a change of the dep's output alone reruns nothing. Absent, in the output of an older heph, means `output`. The text output says `keyed_on=inputs` on the dep's line, and nothing for `output` |
+| `keyed_on` | what the dep's entries are made of: `hashout`, its real output hashes, or `hashin`, its own input hash, for a dep with `cache.remote = "hashin"`. With `hashin` each `hashout` under `keyed` stands in for the real one, and a change of the dep's output alone reruns nothing. Absent, in the output of an older heph, means `hashout`. The text output says `keyed_on=hashin` on the dep's line, and nothing for `hashout` |
+| `hashes_from` | for a dep with `cache.remote = "hashout"`, where its hashes came from: `published`, read from the hashes another run published, so the dep did not run; `local`, its entry in this machine's cache; or `run`, it ran just now to find them out. Null for any other dep. The text output says `hashes_from=published` on the dep's line |
 | `keyed` | each entry the key reads, `{group, kind, hashout, reason}`, sorted by group and kind: `kind` is `output` or `support`; `reason` is `selected_group`, `all_groups`, or `support_always_keyed` (a dep's support files are keyed whatever the selection) |
 | `skipped` | each output group of the dep the key does not read, `{group, reason: "not_selected"}` |
 
 No field carries a timestamp: two runs over the same inputs print the same
-document, so a `diff` of two says which dep, group and kind moved.
+document, so a `diff` of two says which dep, group and kind moved. The one
+exception is `hashes_from`, which says what this run found.
 
 ### Commands without JSON
 

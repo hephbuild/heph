@@ -10,8 +10,10 @@
 use crate::engine::Engine;
 use crate::engine::driver::targetdef::{DependentsKey, Input, InputMode};
 use crate::engine::expand::Via;
-use crate::engine::meta::{keyed_entries, selects};
+use crate::engine::meta::{DepKey, keyed_entries, selects};
+use crate::engine::realize::Unrealized;
 use crate::engine::request_state::RequestState;
+use crate::engine::result::ran_at;
 use hmodel::htaddr::Addr;
 use hplugin::eresult::{ArtifactMeta, MetaKind};
 use serde::Serialize;
@@ -50,6 +52,9 @@ pub struct KeyRecord {
     /// `cache.key_on = "inputs"` dep, its own `hashin`. Absent (an older
     /// heph's output) means `output`.
     pub keyed_on: KeyedOn,
+    /// Where the hashes of a `cache.remote = "hashout"` dep came from this
+    /// time; null for any other dep, and it can differ between two runs.
+    pub hashes_from: Option<HashesFrom>,
     /// Each entry of the dep's result the key reads, sorted by
     /// `(group, kind, hashout)`. With `keyed_on` `inputs` each `hashout`
     /// stands in for the real one.
@@ -94,6 +99,29 @@ impl KeyedOn {
         match self {
             Self::Output => "",
             Self::Inputs => " keyed_on=inputs",
+        }
+    }
+}
+
+/// Where the hashes of a `"hashout"` dep came from (D9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, output::Shape)]
+#[serde(rename_all = "snake_case")]
+pub enum HashesFrom {
+    /// Its entry in the local cache: it ran on this machine before.
+    Local,
+    /// The hashes published for it, which it was not run to check.
+    Published,
+    /// It ran just now, to find them out.
+    Run,
+}
+
+impl HashesFrom {
+    /// What a text listing adds to the dep's line.
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::Local => " hashes_from=local",
+            Self::Published => " hashes_from=published",
+            Self::Run => " hashes_from=run",
         }
     }
 }
@@ -250,6 +278,8 @@ impl KeyRecord {
             filters_ignored_by_content: !filters.is_empty(),
             filters,
             keyed_on: keyed_on.into(),
+            // Not the key's to know: `key_report` says it.
+            hashes_from: None,
             keyed,
             skipped: skipped
                 .into_iter()
@@ -352,6 +382,18 @@ pub(crate) fn changed_groups(was: &[ArtifactMeta], now: &[ArtifactMeta]) -> Vec<
         .collect()
 }
 
+/// Where `rs` got the hashes in `key`, those of `addr`, a `"hashout"` target.
+fn hashes_from(rs: &RequestState, addr: &Addr, key: &DepKey) -> HashesFrom {
+    let read = |t: &Unrealized| t.addr == *addr && t.read.is_some();
+    if key.realize.iter().any(read) {
+        HashesFrom::Published
+    } else if ran_at(rs, addr, rs.generation()) {
+        HashesFrom::Run
+    } else {
+        HashesFrom::Local
+    }
+}
+
 impl Engine {
     /// The key of `addr` and the record of each of its hashed inputs (D8),
     /// for `heph inspect hashin --inputs`. Every read is memoized on `rs`,
@@ -361,10 +403,28 @@ impl Engine {
         rs: Arc<RequestState>,
         addr: &Addr,
     ) -> anyhow::Result<KeyReport> {
-        let hashin = Arc::clone(&self).meta(rs.clone(), addr).await?.hashin;
+        loop {
+            let meta = Arc::clone(&self).meta(rs.clone(), addr).await?;
+            let inputs = self.key_records(&rs, addr).await?;
+            // A dep that had to run can have shown published hashes to be
+            // wrong: the key is then made again, and so are its records.
+            if rs.generation() == meta.generation {
+                return Ok(KeyReport {
+                    hashin: meta.hashin,
+                    inputs,
+                });
+            }
+        }
+    }
+
+    async fn key_records(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        addr: &Addr,
+    ) -> anyhow::Result<Vec<KeyRecord>> {
         let rs = rs.with_parent(addr.clone());
-        let def = Arc::clone(&self).get_def_no_track(rs.clone(), addr).await?;
-        let expanded = Arc::clone(&self)
+        let def = Arc::clone(self).get_def_no_track(rs.clone(), addr).await?;
+        let expanded = Arc::clone(self)
             .expanded_inputs_for(rs.clone(), addr)
             .await?;
         let mut inputs = Vec::new();
@@ -372,16 +432,20 @@ impl Engine {
             if !input.hashed {
                 continue;
             }
-            let key = Arc::clone(&self)
-                .dep_key(rs.clone(), &dep.target_def)
-                .await?;
+            let dep = &dep.target_def;
+            let key = Arc::clone(self).dep_key(rs.clone(), dep).await?;
             let via = match expanded.via(idx) {
                 Some(via) => Some(KeyVia::selected(via)),
                 None => self.inherited_via(&rs, &def, input).await?,
             };
-            inputs.push(KeyRecord::of(input, key.keyed_on, &key.entries, via)?);
+            let mut record = KeyRecord::of(input, key.keyed_on, &key.entries, via)?;
+            record.hashes_from = match key.keyed_on {
+                DependentsKey::PublishedHashout => Some(hashes_from(&rs, &dep.addr, &key)),
+                DependentsKey::Hashout | DependentsKey::Hashin => None,
+            };
+            inputs.push(record);
         }
-        Ok(KeyReport { hashin, inputs })
+        Ok(inputs)
     }
 
     /// E-T: when `input` was merged from the `transitive` of a member of a

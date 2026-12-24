@@ -556,6 +556,7 @@ t("mid2", [":a"])
 t("top", [":mid"])
 t("over_b", [":b"])
 t("over_h", [":h"])
+t("pair", [":a", ":mid"])
 "#;
 
 /// Machines that share a remote and what each target makes, set per machine.
@@ -568,7 +569,9 @@ struct Values {
 impl Values {
     fn new() -> anyhow::Result<Self> {
         let store = tempfile::tempdir()?;
-        for name in ["a", "b", "h", "mid", "mid2", "top", "over_b", "over_h"] {
+        for name in [
+            "a", "b", "h", "mid", "mid2", "top", "over_b", "over_h", "pair",
+        ] {
             std::fs::write(store.path().join(name), format!("{name}\n"))?;
         }
         Ok(Self {
@@ -855,6 +858,63 @@ async fn cancelled_while_settling() -> anyhow::Result<()> {
         assert_eq!(attempt(&cold.engine, "//pkg:top").await?, Ok(()));
         assert_eq!(cold.knobs.runs("top"), 1, "{during}");
     }
+    Ok(())
+}
+
+/// The key of `addr`, and per input its address and where `heph inspect hashin
+/// --inputs` says its hashes came from.
+async fn origins(
+    machine: &Machine,
+    addr: &str,
+) -> anyhow::Result<(String, Vec<(String, serde_json::Value)>)> {
+    let rs = machine.engine.new_state();
+    let report = Arc::clone(&machine.engine)
+        .key_report(rs.clone(), &parse_addr(addr)?)
+        .await?;
+    drain(rs).await;
+    let inputs = report.inputs.iter();
+    let inputs = inputs.map(|r| Ok((r.addr.format(), serde_json::to_value(r.hashes_from)?)));
+    Ok((report.hashin, inputs.collect::<anyhow::Result<_>>()?))
+}
+
+/// D9: each source of a "hashout" dep's hashes has its name, and any other dep
+/// has none. Published hashes are read without running it, so an explanation
+/// costs no more than the hit it explains.
+#[tokio::test(flavor = "multi_thread")]
+async fn inspect_says_where_hashes_came_from() -> anyhow::Result<()> {
+    let of = |from: &str| vec![("//pkg:a".to_owned(), serde_json::json!(from))];
+    let values = Values::new()?;
+    let cold = values.differing(&["//pkg:mid"]).await?;
+    for _ in 0..2 {
+        assert_eq!(origins(&cold, "//pkg:mid").await?.1, of("published"));
+        assert_eq!(cold.knobs.runs("a"), 0, "explaining a key ran it");
+    }
+    cold.run("//pkg:a", false).await?;
+    assert_eq!(origins(&cold, "//pkg:mid").await?.1, of("local"));
+
+    let values = Values::new()?;
+    let nothing_published = values.machine("a")?;
+    let found = origins(&nothing_published, "//pkg:mid").await?;
+    assert_eq!(found.1, of("run"));
+    let mid = vec![("//pkg:mid".to_owned(), serde_json::Value::Null)];
+    assert_eq!(origins(&nothing_published, "//pkg:top").await?.1, mid);
+    Ok(())
+}
+
+/// D9: another input that has to run shows the published hashes to be wrong
+/// halfway: the key and its records are those a later request finds.
+#[tokio::test(flavor = "multi_thread")]
+async fn inspect_reports_one_key_when_hashes_differ_halfway() -> anyhow::Result<()> {
+    let values = Values::new()?;
+    let cold = values.differing(&["//pkg:a"]).await?;
+    let (hashin, inputs) = origins(&cold, "//pkg:pair").await?;
+    assert_eq!(cold.knobs.runs("a"), 1);
+    let want = [
+        ("//pkg:a".to_owned(), serde_json::json!("run")),
+        ("//pkg:mid".to_owned(), serde_json::Value::Null),
+    ];
+    assert_eq!(inputs, want);
+    assert_eq!(hashin, cold.hashin("//pkg:pair").await?);
     Ok(())
 }
 

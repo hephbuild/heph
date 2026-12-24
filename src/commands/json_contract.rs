@@ -565,6 +565,7 @@ mod tests {
             "KeyRecord" => Derived(crate::engine::key_record::KeyRecord::__OUTPUT_SHAPE),
             "KeyMode" => Derived(crate::engine::key_record::KeyMode::__OUTPUT_SHAPE),
             "KeyedOn" => Derived(crate::engine::key_record::KeyedOn::__OUTPUT_SHAPE),
+            "HashesFrom" => Derived(crate::engine::key_record::HashesFrom::__OUTPUT_SHAPE),
             "KeyVia" => Derived(crate::engine::key_record::KeyVia::__OUTPUT_SHAPE),
             "ViaReason" => Derived(crate::engine::key_record::ViaReason::__OUTPUT_SHAPE),
             "KeyedEntry" => Derived(crate::engine::key_record::KeyedEntry::__OUTPUT_SHAPE),

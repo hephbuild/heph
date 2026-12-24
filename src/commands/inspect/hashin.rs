@@ -134,7 +134,8 @@ fn write_inputs(w: &mut impl std::io::Write, inputs: &[KeyRecord]) -> std::io::R
                 input.filters.join(",")
             )?;
         }
-        writeln!(w, "{}", input.keyed_on.text())?;
+        let from = input.hashes_from.map_or("", |from| from.text());
+        writeln!(w, "{}{from}", input.keyed_on.text())?;
         for e in &input.keyed {
             writeln!(
                 w,
@@ -187,12 +188,12 @@ mod tests {
         );
     }
 
-    /// The text says a dep is keyed on its inputs, and leaves the line of any
-    /// other as it was.
+    /// The text says a dep is keyed on its `hashin`, or where the hashes of a
+    /// `"hashout"` one came from, and leaves the line of any other as it was.
     #[test]
-    fn the_text_says_keyed_on_inputs_only() {
-        use crate::engine::key_record::{KeyMode, KeyedOn};
-        let record = |addr: &str, keyed_on| KeyRecord {
+    fn the_text_says_what_is_unusual_about_a_dep() {
+        use crate::engine::key_record::{HashesFrom, KeyMode, KeyedOn};
+        let record = |addr: &str, keyed_on, hashes_from| KeyRecord {
             addr: crate::htaddr::parse_addr(addr).unwrap(),
             mode: KeyMode::Standard,
             via: None,
@@ -200,6 +201,7 @@ mod tests {
             filters: Vec::new(),
             filters_ignored_by_content: false,
             keyed_on,
+            hashes_from,
             keyed: Vec::new(),
             skipped: Vec::new(),
         };
@@ -207,14 +209,16 @@ mod tests {
         write_inputs(
             &mut out,
             &[
-                record("//a:x", KeyedOn::Inputs),
-                record("//a:y", KeyedOn::Output),
+                record("//a:x", KeyedOn::Hashin, None),
+                record("//a:y", KeyedOn::Hashout, None),
+                record("//a:z", KeyedOn::Hashout, Some(HashesFrom::Published)),
             ],
         )
         .unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "//a:x selection=all keyed_on=inputs\n//a:y selection=all\n"
+            "//a:x selection=all keyed_on=hashin\n//a:y selection=all\n\
+             //a:z selection=all hashes_from=published\n"
         );
     }
 }
