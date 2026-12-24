@@ -82,7 +82,10 @@ impl Engine {
 
     /// How many distinct targets [`meta`](Self::meta) needs the results of
     /// before it can hash `addr`: what it builds, or finds cached. A dep keyed
-    /// on its `hashin` is not one: its result is not needed. The expansion is
+    /// on its `hashin` is not one: its result is not needed. A `"hashout"` one
+    /// is, though published hashes may do instead: whether they do is known
+    /// only once its own key is made, which can build what this is asked to
+    /// announce (`heph log --current`). The expansion is
     /// memoized in `rs`, so a `meta` on the same state that follows does not
     /// expand the inputs again.
     pub async fn hash_dep_count(
