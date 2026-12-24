@@ -788,19 +788,20 @@ async fn resolved_match(
     let mut look = rs.undecided_look();
     let mut spec = resolve_spec(&look).await;
     match (look.settle_look(), &spec) {
-        (LookState::Closed | LookState::Open, _) => {}
         // The cycle that ended the look is why the candidate failed.
         (LookState::HandedUp, Err(e)) if only_cycles(e) => {}
         // It resolved without what failed for the look's sake. What is left
         // to resolve is not under that look.
-        (_, Ok(_)) => look = rs.speculative(),
+        (LookState::HandedUp | LookState::Redo, Ok(_)) => look = rs.speculative(),
         // Something else came of the cycle, which says nothing about the
         // candidate: look again, and let the queries below skip as they do
         // when this look cannot be ended. Once: that look is closed.
-        (_, Err(_)) => {
+        (LookState::HandedUp | LookState::Redo, Err(_)) => {
             look = rs.speculative();
             spec = resolve_spec(&look).await;
         }
+        // No cycle ended it.
+        _ => {}
     }
     let spec_rs = look;
     let spec = match spec {
@@ -946,6 +947,11 @@ fn skip(rs: &RequestState, addr: &Addr, e: anyhow::Error) -> anyhow::Result<Look
 /// look is one in the graph, and `addr` is then skipped here. So it is if a
 /// build met the cycle, or if it goes through a further look: which look to
 /// end is not known then.
+///
+/// What was being built when the look ended failed for that look only, so
+/// whoever asks for it next builds it again, up to the cycle or to its end.
+/// That is once per look that ends: the cost grows with the number of
+/// providers whose `get` builds on such a cycle.
 async fn hand_up(engine: &Arc<Engine>, rs: &RequestState, addr: &Addr) {
     if !rs.look_is_open() {
         return;
@@ -1033,13 +1039,6 @@ async fn own_match(
     }
 }
 
-/// Whether a query-target candidate its addr selected is a family, when no
-/// listed fact said: its spec's meta, resolved speculatively as
-/// [`resolved_match`] does. A candidate that does not resolve here (one
-/// never there, a cycle back to the caller, any failure) is no family: it
-/// stays in the dep set as it did before families, and its build reports
-/// whatever is wrong with it. An error only for a cycle under a look that one
-/// ended ([`skip`]).
 /// The declared endpoints' names for an error: `` `a`, `b` ``, or "no
 /// endpoints".
 pub(crate) fn declared_names(declared: &[hplugin::provider::EndpointSpec]) -> String {
@@ -1064,6 +1063,13 @@ pub(crate) fn program_outputs<'a>(
         .collect()
 }
 
+/// Whether a query-target candidate its addr selected is a family, when no
+/// listed fact said: its spec's meta, resolved speculatively as
+/// [`resolved_match`] does. A candidate that does not resolve here (one
+/// never there, a cycle back to the caller, any failure) is no family: it
+/// stays in the dep set as it did before families, and its build reports
+/// whatever is wrong with it. An error only for a cycle under a look that one
+/// ended ([`skip`]).
 async fn spec_is_family(
     engine: &Arc<Engine>,
     rs: &RequestState,
