@@ -49,6 +49,13 @@ target(name = "upper", driver = "bash", deps = [file("src.txt")], out = "src.txt
        run = "echo ran >> @STORE@/upper; up=$(tr a-z A-Z < src.txt); printf '%s' \"$up\" > $OUT",
        codegen = "in_place", labels = ["upper_direct"])
 target(name = "upper_g", driver = "group", deps = [":upper"], labels = ["upper_group"])
+target(name = "helped", driver = "bash", out = "helped.txt", support_files = ["beside.txt"],
+       run = "echo ran >> @STORE@/helped; echo of'_'helped > $OUT; echo of'_'beside > beside.txt",
+       labels = ["helped_direct"])
+target(name = "helped_g", driver = "group", deps = [":helped"], labels = ["helped_group"])
+target(name = "aside", driver = "bash", support_files = ["aside.txt"],
+       run = "echo ran >> @STORE@/aside; echo of'_'aside > aside.txt", labels = ["aside_direct"])
+target(name = "aside_g", driver = "group", deps = [":aside"], labels = ["aside_group"])
 "#;
 
 /// A remote cache, and what the targets that ran left beside it.
@@ -159,7 +166,7 @@ impl Machine {
     /// Whose files are in the local cache.
     fn has_files_of(&self) -> Vec<&'static str> {
         let cache = HomeDir::for_tests(self.root.path()).join("cache");
-        ["of_m", "of_y"]
+        ["of_m", "of_y", "of_helped", "of_beside"]
             .into_iter()
             .filter(|text| holds(&cache, text))
             .collect()
@@ -244,6 +251,75 @@ async fn files_are_fetched_only_when_asked_for() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Nor are the support files beside a member's outputs. A member that has
+/// nothing else hands them out whatever is asked for, matched itself or not.
+#[tokio::test(flavor = "multi_thread")]
+async fn support_files_are_fetched_only_when_asked_for() -> anyhow::Result<()> {
+    for (name, early, text, support) in [
+        ("helped", 0, "of_helped\n", "of_beside\n"),
+        ("aside", 1, "", "of_aside\n"),
+    ] {
+        for through in ["direct", "group"] {
+            let at = format!("{name}, {through}");
+            let shared = Shared::new()?;
+            let matcher = label(&format!("{name}_{through}"));
+            let cold = shared.cold(&matcher).await?;
+            let (rs, opts) = (cold.engine.new_state(), ResultOptions::default());
+            let hit = cold.batch(&rs, &matcher, OutputMatcher::None, &opts);
+            let hit = hit.await??;
+            let handed_out: Vec<_> = hit.ok.iter().map(|r| r.support_artifacts.len()).collect();
+            assert_eq!(handed_out, [early], "{at}");
+            if early == 0 {
+                assert_eq!(cold.has_files_of(), Vec::<&str>::new(), "{at}");
+            }
+
+            let files = cold.batch(&rs, &matcher, OutputMatcher::All, &opts);
+            let files = files.await??;
+            let [files] = files.ok.as_slice() else {
+                anyhow::bail!("{at}: want one result")
+            };
+            assert_eq!(text_of(files)?, text, "{at}");
+            let beside = EResult {
+                artifacts: files.support_artifacts.clone(),
+                support_artifacts: Vec::new(),
+                artifacts_meta: Arc::default(),
+            };
+            assert_eq!(text_of(&beside)?, support, "{at}");
+            assert_eq!(shared.runs(name), 1, "{at}");
+            drain(rs).await;
+        }
+    }
+    Ok(())
+}
+
+/// A member that is not cached runs once for a pattern and for its files, asked
+/// for later in the same request: the first run has them.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_uncached_member_has_its_files_later() -> anyhow::Result<()> {
+    for through in ["direct", "group"] {
+        let shared = Shared::new()?;
+        let one = shared.machine()?;
+        let matcher = label(&format!("uncached_{through}"));
+        let (rs, opts) = (one.engine.new_state(), ResultOptions::default());
+        let ran = one.batch(&rs, &matcher, OutputMatcher::None, &opts);
+        assert_eq!(ran.await??.ok.len(), 1, "{through}");
+        for addr in ["//pkg:uncached_g", "//pkg:uncached"] {
+            let addr = parse_addr(addr)?;
+            let files = Arc::clone(&one.engine).result_addr(
+                Arc::clone(&rs),
+                &addr,
+                OutputMatcher::All,
+                &opts,
+            );
+            let files = tokio::time::timeout(Duration::from_secs(60), files).await??;
+            assert_eq!(text_of(&files)?, "u\n", "{through}: {addr}");
+        }
+        assert_eq!(shared.runs("uncached"), 1, "{through}");
+        drain(rs).await;
+    }
+    Ok(())
+}
+
 /// A group named beside the pattern that matches it has its files.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_group_named_beside_the_pattern_has_its_files() -> anyhow::Result<()> {
@@ -299,16 +375,27 @@ async fn codegen_members_write_the_tree() -> anyhow::Result<()> {
                 frozen: true,
                 ..Default::default()
             };
-            let shared = Shared::new()?;
             for from in ["run", "remote"] {
-                let one = shared.machine()?;
+                // A remote each: what the frozen run made would be a hit.
+                let (checked, shared) = (Shared::new()?, Shared::new()?);
+                if from == "remote" {
+                    for warm in [&checked, &shared] {
+                        warm.machine()?.select(&matcher).await?.res?;
+                    }
+                }
+                let one = checked.machine()?;
                 let check = one.select_each(&[&matcher], frozen()).await?;
                 assert_eq!(check.res?.errors.len(), 1, "{at}, {from}, frozen");
                 assert_eq!(one.file(file).as_deref(), before, "{at}, {from}, frozen");
+                assert_eq!(checked.runs(name), 1, "{at}, {from}, frozen");
 
                 let cold = shared.machine()?;
-                for _ in 0..2 {
+                for again in [false, true] {
                     cold.select(&matcher).await?.res?;
+                    if !again {
+                        // Here, or on the machine that filled the remote.
+                        assert_eq!(shared.runs(name), 1, "{at}, {from}");
+                    }
                     assert_eq!(cold.file(file).as_deref(), Some(after), "{at}, {from}");
                     let same = cold.select_each(&[&matcher], frozen()).await?;
                     assert_eq!(same.res?.errors.len(), 0, "{at}, {from}, frozen, same");

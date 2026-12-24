@@ -1090,6 +1090,10 @@ async fn named_and_forced_deps_run() -> anyhow::Result<()> {
         force: true,
         ..Default::default()
     };
+    let no_scratch = || ResultOptions {
+        no_scratch: true,
+        ..Default::default()
+    };
     let (none, all) = (OutputMatcher::None, OutputMatcher::All);
     let good = true;
     for (case, matcher, outputs, opts, usable, then, runs, want) in [
@@ -1231,6 +1235,17 @@ async fn named_and_forced_deps_run() -> anyhow::Result<()> {
             groups(),
             &none,
             forced(),
+            good,
+            vec![],
+            1,
+            vec![],
+        ),
+        // As a forced one: it runs the members, whatever is published.
+        (
+            "in a group, no scratch",
+            groups(),
+            &none,
+            no_scratch(),
             good,
             vec![],
             1,
