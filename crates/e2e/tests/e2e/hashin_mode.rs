@@ -375,7 +375,7 @@ impl Machine {
         files(&self.engine, addr, opts).await
     }
 
-    fn tree(&self, file: &str) -> anyhow::Result<String> {
+    pub(crate) fn tree(&self, file: &str) -> anyhow::Result<String> {
         Ok(std::fs::read_to_string(
             self.root.path().join("pkg").join(file),
         )?)
@@ -390,7 +390,9 @@ async fn files(
     request(engine, addr, OutputMatcher::All, opts).await
 }
 
-async fn request(
+/// Resolve `outputs` of `addr` on a request of its own; what failed, if it
+/// did, by address.
+pub(crate) async fn request(
     engine: &Arc<Engine>,
     addr: &str,
     outputs: OutputMatcher,

@@ -83,7 +83,7 @@ impl Machine {
 }
 
 /// Every object on the remote, by name relative to it.
-fn objects(remote: &Path) -> anyhow::Result<BTreeMap<String, Vec<u8>>> {
+pub(crate) fn objects(remote: &Path) -> anyhow::Result<BTreeMap<String, Vec<u8>>> {
     let mut found = BTreeMap::new();
     let mut dirs = vec![remote.to_path_buf()];
     while let Some(dir) = dirs.pop() {

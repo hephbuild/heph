@@ -12,9 +12,11 @@
 )]
 
 use crate::common::drain;
-use crate::hashin_mode::{Machine, acquire};
+use crate::hashin_mode::{Machine, acquire, key, request, resolve};
+use crate::hashout_mode::objects;
 use crate::host_paths::{Knobs, engine, write_pkg};
 use anyhow::Context as _;
+use heph::engine::{OutputMatcher, ResultOptions};
 use heph::htaddr::parse_addr;
 use std::path::Path;
 use std::sync::Arc;
@@ -60,6 +62,23 @@ credential("cred_tool_support",
 t("ep_out", "cat $SRC_IN > @STORE@/seen", [":mid"], entrypoint = True)
 t("ep_support", "cat $WORKSPACE_ROOT/pkg/s.txt > @STORE@/seen", [":support"], entrypoint = True)
 t("ep_read", "printf '${read://pkg:mid}' > @STORE@/seen", entrypoint = True)
+
+t("gen", "cat $SRC_IN > $OUT", [":a"], out = "gen.txt", codegen = "copy")
+target(name = "fmt", driver = "hostpaths", deps = {"in": [":a"], "src": [file("src.txt")]},
+       run = "cat $SRC_IN > $OUT", out = "src.txt", codegen = "in_place")
+t("d", "if [ $(cat $SRC_IN) = ABC ]; then cat @STORE@/a; else printf old; fi > $OUT", [file("src.txt")],
+  out = "d.txt", cache = {"remote": "hashout"})
+target(name = "upper", driver = "hostpaths", deps = {"in": [":d"], "src": [file("src.txt")]},
+       run = "printf $(tr a-z A-Z < $SRC_SRC) > $OUT", out = "src.txt", codegen = "in_place")
+
+t("read_a", "printf '${read://pkg:a}' > $OUT", out = "read_a.txt")
+t("read_mid", "printf '${read://pkg:mid}' > $OUT", out = "read_mid.txt")
+t("label_a", "printf '${runtime_read://pkg:a}' > $OUT", out = "label_a.txt")
+t("label_mid", "printf '${runtime_read://pkg:mid}' > $OUT", out = "label_mid.txt")
+t("runner", """v=$(cat $SRC_IN)
+echo '{"version": 1, "fingerprint": "'$v'", "runner": "wrap", "config": {"env": {"XR": "'$v'"}}}' > $OUT""",
+  [":a"], out = "runner.json")
+t("wrapped", "printf $XR > $OUT", out = "wrapped.txt", runner = ":runner")
 "#;
 
 /// Machines that share a remote, and what `a` makes on each.
@@ -111,11 +130,18 @@ impl Site {
 
 /// The files of `addr`, on a request of its own, one after the other.
 async fn content(machine: &Machine, addr: &str) -> anyhow::Result<String> {
-    use heph::engine::{OutputMatcher, ResultOptions};
+    content_with(machine, addr, ResultOptions::default()).await
+}
+
+async fn content_with(
+    machine: &Machine,
+    addr: &str,
+    opts: ResultOptions,
+) -> anyhow::Result<String> {
     use heph::hartifactcontent::WalkEntryKind;
     use std::io::Read as _;
     let rs = machine.engine.new_state();
-    let (parsed, opts) = (parse_addr(addr)?, ResultOptions::default());
+    let parsed = parse_addr(addr)?;
     let run =
         Arc::clone(&machine.engine).result_addr(rs.clone(), &parsed, OutputMatcher::All, &opts);
     let result = tokio::time::timeout(std::time::Duration::from_secs(60), run)
@@ -135,7 +161,7 @@ async fn content(machine: &Machine, addr: &str) -> anyhow::Result<String> {
     Ok(text)
 }
 
-/// The entries of the credential store of the machine at `root`.
+/// The entries of the credential store of `machine`.
 fn stored(machine: &Machine) -> anyhow::Result<usize> {
     let names = std::fs::read_dir(machine.engine.home.join("auth"))?
         .map(|entry| Ok(entry?.path()))
@@ -218,6 +244,136 @@ async fn an_entrypoint_sees_the_real_content() -> anyhow::Result<()> {
         let seen = std::fs::read_to_string(site.store.path().join("seen"))?;
         assert_eq!(seen, "new", "{name}");
         assert_eq!(cold.knobs.runs("a"), 1, "{name}");
+    }
+    Ok(())
+}
+
+/// A cold hit with a codegen output, asked for no file: what an `in_place` one
+/// writes, and the difference a frozen run reports, are made of the real
+/// content. Where the published one alone differs from the tree, a frozen run
+/// passes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_back_and_a_frozen_run_rest_on_the_real_hashes() -> anyhow::Result<()> {
+    for (case, name, tree, frozen, want) in [
+        ("in_place", "fmt", "x", false, Ok("new")),
+        ("in_place, same", "fmt", "new", false, Ok("new")),
+        ("frozen in_place", "fmt", "x", true, Err("x")),
+        ("frozen in_place, same", "fmt", "new", true, Ok("new")),
+        ("frozen copy", "gen", "x", true, Err("x")),
+        ("frozen copy, same", "gen", "new", true, Ok("new")),
+    ] {
+        let site = Site::new()?;
+        let file = if name == "fmt" { "src.txt" } else { "gen.txt" };
+        let addr = format!("//pkg:{name}");
+        let warm = site.machine("old")?;
+        std::fs::write(warm.root.path().join("pkg").join(file), tree)?;
+        assert_eq!(content(&warm, &addr).await?, "old", "{case}");
+        let cold = site.machine("new")?;
+        std::fs::write(cold.root.path().join("pkg").join(file), tree)?;
+        let opts = || ResultOptions {
+            frozen,
+            ..Default::default()
+        };
+        let res = request(&cold.engine, &addr, OutputMatcher::None, opts()).await?;
+        assert_eq!(res.is_ok(), want.is_ok(), "{case}: {res:?}");
+        let (Ok(left) | Err(left)) = want;
+        assert_eq!(cold.tree(file)?, left, "{case}");
+        let runs = || (cold.knobs.runs("a"), cold.knobs.runs(name));
+        assert_eq!(runs(), (1, 1), "{case}");
+        // What it made is stored under the keys the next run has.
+        let res = request(&cold.engine, &addr, OutputMatcher::None, opts()).await?;
+        assert_eq!(res.is_ok(), want.is_ok(), "{case}, again: {res:?}");
+        assert_eq!(runs(), (1, 1), "{case}, again");
+    }
+    Ok(())
+}
+
+/// D6: `upper` changes a file that `d`, one of its deps, reads too. What
+/// another machine published for `d` over the changed file is what `d` made
+/// here over the old one, so the key of the changed tree looks like this run
+/// made it. It is not known to: the entry is not filed under it, and there `d`
+/// makes something else.
+#[tokio::test(flavor = "multi_thread")]
+async fn in_place_with_a_published_dep() -> anyhow::Result<()> {
+    let site = Site::new()?;
+    let warm = site.machine("old")?;
+    std::fs::write(warm.root.path().join("pkg/src.txt"), "ABC")?;
+    assert_eq!(content(&warm, "//pkg:d").await?, "old");
+
+    let cold = site.machine("new")?;
+    let upper = "//pkg:upper";
+    // An earlier run saw the changed tree: what was published for it is on
+    // this machine, the one place the recomputed key takes it from.
+    std::fs::write(cold.root.path().join("pkg/src.txt"), "ABC")?;
+    assert_eq!(key(&cold.engine, upper).await?.1, ["//pkg:d"]);
+    std::fs::write(cold.root.path().join("pkg/src.txt"), "abc")?;
+    resolve(&cold.engine, upper).await?;
+    assert_eq!(cold.tree("src.txt")?, "ABC");
+    assert_eq!((cold.knobs.runs("d"), cold.knobs.runs("upper")), (1, 1));
+
+    assert_eq!(key(&cold.engine, upper).await?.1, ["//pkg:d"]);
+    resolve(&cold.engine, upper).await?;
+    assert_eq!((cold.knobs.runs("d"), cold.knobs.runs("upper")), (2, 2));
+    Ok(())
+}
+
+/// I2: a forced dependent runs over the real content and is uploaded under the
+/// key that holds its hashes. Nothing is written under the one it had, whether
+/// another machine has files there or not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forced_dependent_uploads_under_the_real_key_alone() -> anyhow::Result<()> {
+    for warm in ["//pkg:a", "//pkg:mid"] {
+        let site = Site::new()?;
+        let cold = site.differing(&[warm]).await?;
+        let (unconfirmed, read) = key(&cold.engine, "//pkg:mid").await?;
+        assert_eq!(read, ["//pkg:a"], "{warm}");
+        let before = objects(site.remote.path())?;
+        let force = ResultOptions {
+            force: true,
+            ..Default::default()
+        };
+        assert_eq!(content_with(&cold, "//pkg:mid", force).await?, "new");
+        assert_eq!((cold.knobs.runs("a"), cold.knobs.runs("mid")), (1, 1));
+
+        let (confirmed, read) = key(&cold.engine, "//pkg:mid").await?;
+        assert_eq!(read, Vec::<String>::new(), "{warm}");
+        assert_ne!(confirmed, unconfirmed, "{warm}");
+        let mut after = objects(site.remote.path())?;
+        after.retain(|name, bytes| before.get(name) != Some(bytes));
+        let written: Vec<&String> = after.keys().collect();
+        assert!(!written.is_empty(), "{warm}: uploaded nothing");
+        let under = format!("pkg/mid/{confirmed}/");
+        let stray = written.iter().find(|name| !name.starts_with(&under));
+        assert_eq!(stray, None, "{warm}: {written:?}");
+    }
+    Ok(())
+}
+
+/// A value read into a target's config, a label no key holds, and the config
+/// of a runner are the real content, over a dependent that misses, over a
+/// cached target between, and for the files of a hit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_difference_reaches_unstaged_inputs() -> anyhow::Result<()> {
+    for (name, cached) in [
+        ("read_a", "a"),
+        ("read_a", "read_a"),
+        ("read_mid", "mid"),
+        ("read_mid", "read_mid"),
+        ("label_a", "a"),
+        ("label_mid", "mid"),
+        ("wrapped", "a"),
+        ("wrapped", "runner"),
+        ("wrapped", "wrapped"),
+    ] {
+        let case = format!("{name} over a cached {cached}");
+        let site = Site::new()?;
+        let warm = site.machine("old")?;
+        content(&warm, &format!("//pkg:{cached}")).await?;
+        let cold = site.machine("new")?;
+        let made = content(&cold, &format!("//pkg:{name}")).await?;
+        assert_eq!(made, "new", "{case}");
+        let runs = (cold.knobs.runs("a"), cold.knobs.runs(name));
+        assert_eq!(runs, (1, 1), "{case}");
     }
     Ok(())
 }
