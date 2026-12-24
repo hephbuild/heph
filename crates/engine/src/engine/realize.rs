@@ -162,6 +162,8 @@ pub(crate) struct Realized {
     real: FxHashMap<Addr, Real>,
     /// Those said to make something else than what is published for them.
     warned: FxHashSet<Addr>,
+    /// Those said to run because no published hashes could be used.
+    unpublished: FxHashSet<Addr>,
 }
 
 /// What a target made here.
@@ -242,6 +244,13 @@ impl RequestState {
             done.real.insert(addr.clone(), real);
         }
         true
+    }
+
+    /// Whether this is the first time the request finds no published hashes for
+    /// `addr`: they are looked up once per generation, and said to be missing
+    /// once.
+    pub(crate) fn first_unpublished(&self, addr: &Addr) -> bool {
+        self.data.realized.lock().unpublished.insert(addr.clone())
     }
 
     /// Whether a key made at `generation` with `set` is already known to be
@@ -542,9 +551,11 @@ fn warn_published_differ(addr: &Addr, read: &[ArtifactMeta], real: &[ArtifactMet
     tracing::warn!(
         addr = %addr,
         changed = %changed.join(", "),
-        "its output here differs from the output hashes published for it, so its dependents are \
-         looked up again under its real ones. To replace the published hashes, run it with \
-         `--force` on a machine set up like the others, where the remote cache can be written"
+        "its output here differs from the output hashes published for it. The build goes on: its \
+         dependents are looked up again under the output made here. If the published hashes are \
+         stale, run `heph run --force {addr}` where the remote cache can be written. If this \
+         machine differs from the others (another version of a tool, say), align it. If the \
+         output always varies, set `cache = {{\"remote\": False}}` on the target"
     );
 }
 

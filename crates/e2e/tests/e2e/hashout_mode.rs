@@ -818,8 +818,82 @@ async fn a_difference_is_one_warning() -> anyhow::Result<()> {
     let [line] = said.as_slice() else {
         panic!("want one warning, got {said:?}")
     };
-    for part in ["addr=//pkg:a", "changed=output|", "--force"] {
+    for part in [
+        "addr=//pkg:a",
+        "changed=output|",
+        "The build goes on",
+        "`heph run --force //pkg:a`",
+        "`cache = {\"remote\": False}`",
+    ] {
         assert!(line.contains(part), "{part}: {line}");
+    }
+    Ok(())
+}
+
+/// A target that runs because no published hashes could be used says why, once
+/// however many dependents ask, and which caches were asked. Nothing is said
+/// of one whose hashes were read, nor of the targets of other modes.
+#[tokio::test]
+async fn a_run_for_want_of_published_hashes_says_why() -> anyhow::Result<()> {
+    type Spoil = fn(&Path) -> std::io::Result<()>;
+    let keep: Spoil = |_| Ok(());
+    let rows: [(&str, bool, Spoil, Option<&str>); 4] = [
+        ("published", true, keep, None),
+        (
+            "none found",
+            true,
+            |object| std::fs::remove_file(object),
+            Some(r#"reason="none found" asked="shared" unreadable="""#),
+        ),
+        (
+            "unreadable",
+            true,
+            |object| std::fs::write(object, "junk"),
+            Some(r#"reason="unreadable" asked="shared" unreadable="shared""#),
+        ),
+        (
+            "no remote",
+            false,
+            keep,
+            Some(r#"reason="no remote cache that can be read" asked="" unreadable="""#),
+        ),
+    ];
+    let debug = tracing_subscriber::filter::LevelFilter::DEBUG;
+    for (case, readable, spoil, want) in rows {
+        let fleet = Fleet::of("hashout")?;
+        let cold = fleet.cold("x", &["//pkg:mid"]).await?;
+        spoil(&object_of(fleet.remote.path(), "hp")?)?;
+        let engine = match readable {
+            true => Arc::clone(&cold.engine),
+            false => engine(cold.root.path(), &cold.knobs, None)?,
+        };
+        let rs = engine.new_state();
+        let both = async {
+            for addr in ["//pkg:mid", "//pkg:mid", "//pkg:hp"] {
+                let (addr, opts) = (parse_addr(addr)?, ResultOptions::default());
+                let result = Arc::clone(&engine);
+                result
+                    .result_addr(rs.clone(), &addr, OutputMatcher::None, &opts)
+                    .await?;
+            }
+            anyhow::Ok(())
+        };
+        let (res, log) = crate::codegen_index_write::capture_logs(debug, both).await;
+        res?;
+        drain(rs).await;
+        let said: Vec<_> = log
+            .lines()
+            .filter(|l| l.contains("no published ones could be used"))
+            .collect();
+        match (want, said.as_slice()) {
+            (None, []) => {}
+            (Some(want), [line]) => {
+                assert!(line.contains(want), "{case}: {line}");
+                assert!(line.contains("DEBUG"), "{case}: {line}");
+                assert!(line.contains("addr=//pkg:hp"), "{case}: {line}");
+            }
+            _ => panic!("{case}: {said:?}"),
+        }
     }
     Ok(())
 }

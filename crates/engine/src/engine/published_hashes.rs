@@ -13,9 +13,11 @@
 use crate::engine::Engine;
 use crate::engine::driver::targetdef::TargetDef;
 use crate::engine::local_cache::NotFoundError;
+use crate::engine::remote_cache::NoHashes;
 use crate::engine::request_state::RequestState;
 use anyhow::Context as _;
 use borsh::{BorshDeserialize, BorshSerialize};
+use hmodel::htaddr::Addr;
 use hplugin::eresult::{ArtifactMeta, MetaKind};
 use std::collections::BTreeSet;
 use std::io::Read as _;
@@ -155,6 +157,61 @@ pub(crate) fn is_usable(def: &TargetDef, hashin: &str, bytes: &[u8]) -> bool {
     decode(def, hashin, bytes).is_ok()
 }
 
+/// Why a target runs rather than have its dependents keyed on published hashes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unpublished {
+    /// No cache that was asked has any.
+    NoneFound,
+    /// Some cache could not be read, or what it holds cannot be used.
+    Unreadable,
+    /// No remote cache is configured to be read.
+    NoReadableRemote,
+}
+
+impl Unpublished {
+    /// `None` when the request ended first: nothing runs. `stored_unreadable`:
+    /// the local copy is there and cannot be used.
+    fn of(none: &NoHashes<'_>, stored_unreadable: bool) -> Option<Self> {
+        Some(match none {
+            NoHashes::Cancelled => return None,
+            _ if stored_unreadable => Self::Unreadable,
+            NoHashes::NoReadableCache => Self::NoReadableRemote,
+            NoHashes::NotFound { unreadable, .. } if unreadable.is_empty() => Self::NoneFound,
+            NoHashes::NotFound { .. } => Self::Unreadable,
+        })
+    }
+
+    fn text(self) -> &'static str {
+        match self {
+            Self::NoneFound => "none found",
+            Self::Unreadable => "unreadable",
+            Self::NoReadableRemote => "no remote cache that can be read",
+        }
+    }
+}
+
+/// Say why `addr` runs, once per request. At debug, as what a cold run does
+/// anyway: the first machine to build a target finds nothing.
+fn log_unpublished(rs: &RequestState, addr: &Addr, none: &NoHashes<'_>, stored_unreadable: bool) {
+    let Some(reason) = Unpublished::of(none, stored_unreadable) else {
+        return;
+    };
+    if !rs.first_unpublished(addr) {
+        return;
+    }
+    let (asked, unreadable) = match none {
+        NoHashes::NotFound { asked, unreadable } => (asked.as_slice(), unreadable.as_slice()),
+        NoHashes::Cancelled | NoHashes::NoReadableCache => (&[][..], &[][..]),
+    };
+    tracing::debug!(
+        %addr,
+        reason = reason.text(),
+        asked = asked.join(", "),
+        unreadable = unreadable.join(", "),
+        "running it here to learn its output hashes: no published ones could be used"
+    );
+}
+
 impl Engine {
     /// Publish `metas`, what a run of `def` under `hashin` just produced: the
     /// local copy is replaced, and a background upload writes the remotes that
@@ -227,7 +284,9 @@ impl Engine {
         hashin: &str,
     ) -> Option<(Arc<[ArtifactMeta]>, Option<Arc<str>>)> {
         let addr = &def.addr;
-        match self.stored_hashes(def, hashin).await {
+        let stored = self.stored_hashes(def, hashin).await;
+        let stored_unreadable = stored.is_err();
+        match stored {
             Ok(Some(metas)) => return Some((metas, None)),
             Ok(None) => {}
             Err(e) => {
@@ -239,12 +298,19 @@ impl Engine {
         }
         self.bootstrap_cache_credentials(rs, addr, self.remote_caches.has_readable())
             .await;
-        let (metas, bytes, cache) = self
+        let fetched = self
             .remote_caches
             .fetch_hashes(rs.ctoken(), addr, hashin, |bytes| {
                 decode(def, hashin, bytes)
             })
-            .await?;
+            .await;
+        let (metas, bytes, cache) = match fetched {
+            Ok(found) => found,
+            Err(none) => {
+                log_unpublished(rs, addr, &none, stored_unreadable);
+                return None;
+            }
+        };
         if let Err(e) = self.store_hashes(def, hashin, bytes).await {
             tracing::warn!(%addr, error = %format!("{e:#}"), "could not store the output hashes");
         }

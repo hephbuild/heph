@@ -1364,6 +1364,23 @@ impl ScratchSource<'_> {
     }
 }
 
+/// Why [`RemoteCacheSet::fetch_hashes`] has no hashes to give. Caches are named
+/// as their config names them.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum NoHashes<'a> {
+    /// The request ended before a cache answered.
+    Cancelled,
+    /// No cache is configured to be read.
+    NoReadableCache,
+    /// No cache in `asked` has a usable object. Those in `unreadable` could not
+    /// say, or have one that was refused. One that is skipped, after failing
+    /// before or for want of its credential, is in `unreadable` alone.
+    NotFound {
+        asked: Vec<&'a str>,
+        unreadable: Vec<&'a str>,
+    },
+}
+
 /// The ordered set of remote caches. Empty when no `caches:` are configured, in
 /// which case every method is a cheap no-op and the engine behaves exactly as
 /// before.
@@ -2012,45 +2029,57 @@ impl RemoteCacheSet {
 
     /// The output hashes of `(addr, hashin)`, from the first readable cache
     /// (latency order) with an object `decode` accepts: what it made of it, the
-    /// bytes, and the cache's name. An object it refuses is as good as absent.
+    /// bytes, and the cache's name. An object it refuses is as good as absent,
+    /// but told apart in the [`NoHashes`].
     pub(crate) async fn fetch_hashes<T>(
         &self,
         ctoken: &dyn Cancellable,
         addr: &Addr,
         hashin: &str,
         decode: impl Fn(&[u8]) -> anyhow::Result<T>,
-    ) -> Option<(T, Vec<u8>, &str)> {
+    ) -> Result<(T, Vec<u8>, &str), NoHashes<'_>> {
         if !self.has_readable() {
-            return None;
+            return Err(NoHashes::NoReadableCache);
         }
         let key = Self::key(addr, hashin, HASHES_V1);
+        let (mut asked, mut unreadable) = (Vec::new(), Vec::new());
         for &i in self.read_order().await {
             if ctoken.is_cancelled() {
-                return None;
+                return Err(NoHashes::Cancelled);
             }
-            let Some(cache) = self.caches.get(i).filter(|c| !c.broken()) else {
+            let Some(cache) = self.caches.get(i) else {
                 continue;
             };
+            let name = cache.def.name.as_str();
+            if cache.broken() {
+                unreadable.push(name);
+                continue;
+            }
+            asked.push(name);
             let bytes = match self.read_small(i, &key).await {
                 Ok(bytes) => bytes,
                 Err(e) => {
                     cache.note_err("hashes read", &e);
+                    unreadable.push(name);
                     continue;
                 }
             };
             cache.note_ok();
             let Some(bytes) = bytes else { continue };
             match decode(&bytes) {
-                Ok(hashes) => return Some((hashes, bytes, &cache.def.name)),
-                Err(e) => warn!(
-                    cache = cache.def.name,
-                    %addr,
-                    error = %format!("{e:#}"),
-                    "ignoring unusable output hashes",
-                ),
+                Ok(hashes) => return Ok((hashes, bytes, name)),
+                Err(e) => {
+                    warn!(
+                        cache = name,
+                        %addr,
+                        error = %format!("{e:#}"),
+                        "ignoring unusable output hashes",
+                    );
+                    unreadable.push(name);
+                }
             }
         }
-        None
+        Err(NoHashes::NotFound { asked, unreadable })
     }
 
     /// Locate `(addr, hashin)` on the first readable cache (latency order) that
@@ -5023,11 +5052,49 @@ mod tests {
         let found = tokio::time::timeout(METADATA_TIMEOUT * 10, found)
             .await
             .expect("the lookup hangs");
-        let found = found.map(|(hashes, _, cache)| {
+        let found = found.ok().map(|(hashes, _, cache)| {
             assert_eq!(cache, "good");
             hashes
         });
         (found, start.elapsed())
+    }
+
+    /// Which caches were asked, and which of them could not say.
+    #[tokio::test]
+    async fn no_hashes_says_which_caches_were_asked() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let addr = addr();
+        let key = RemoteCacheSet::key(&addr, "h", HASHES_V1);
+        let cache = |name: &str, read, backend: Arc<dyn CacheBackend>| {
+            ConfiguredCache::new(def(name, "memory:///c", read, true), backend)
+        };
+        let empty = || -> Arc<dyn CacheBackend> { Arc::new(MapBackend::with([])) };
+        let junk = Arc::new(MapBackend::with([(key, b"junk".to_vec())]));
+        let set = |caches: Vec<ConfiguredCache>| RemoteCacheSet {
+            read_order: OnceCell::new_with(Some(
+                (0..caches.len()).filter(|&i| caches[i].def.read).collect(),
+            )),
+            caches,
+            home: dir.path().to_path_buf(),
+            config_hash: String::new(),
+        };
+        let refuse = |_: &[u8]| -> anyhow::Result<()> { anyhow::bail!("refused") };
+
+        let mixed = set(vec![
+            cache("empty", true, empty()),
+            cache("unread", false, empty()),
+            cache("junk", true, junk),
+        ]);
+        let none = mixed.fetch_hashes(&never(), &addr, "h", refuse).await;
+        let want = NoHashes::NotFound {
+            asked: vec!["empty", "junk"],
+            unreadable: vec!["junk"],
+        };
+        assert_eq!(none, Err(want));
+
+        let unread = set(vec![cache("unread", false, empty())]);
+        let none = unread.fetch_hashes(&never(), &addr, "h", refuse).await;
+        assert_eq!(none, Err(NoHashes::NoReadableCache));
     }
 
     /// A first remote that never answers costs one metadata bound, and the
