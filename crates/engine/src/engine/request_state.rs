@@ -1436,10 +1436,11 @@ pub(crate) struct Ring {
 struct FoundUnder(Option<Arc<Speculation>>);
 
 /// Mark `e`, what a memo cell computed under `look` failed with, if it is a
-/// cycle. The outermost mark is then always the cell's own; an error no look
-/// touched is left as it is.
+/// cycle or has a mark already. The outermost mark is then always the cell's
+/// own; an error no look touched is left as it is.
 fn mark_cycle(e: anyhow::Error, look: Option<Arc<Speculation>>) -> anyhow::Error {
-    if find::<CycleError>(&e).is_none() || (look.is_none() && find::<FoundUnder>(&e).is_none()) {
+    let marked = find::<FoundUnder>(&e).is_some();
+    if !marked && (look.is_none() || find::<CycleError>(&e).is_none()) {
         return e;
     }
     e.context(FoundUnder(look))
@@ -4206,6 +4207,37 @@ mod tests {
         assert!(cell.ask_cyclic(&probe.with_parent(addr("c"))).await);
         assert!(cell.ask_cyclic(&probe.speculative()).await);
         assert_eq!(cell.runs(), 2, "once");
+        Ok(())
+    }
+
+    /// A cell that fails with what a probe met, kept by whoever computes it (a
+    /// provider with a cache of its own), has that for its answer: it is not
+    /// computed again and again to lose the probe's mark.
+    #[tokio::test]
+    async fn a_kept_failure_of_a_probe_is_an_answer() -> anyhow::Result<()> {
+        let (_dir, engine) = test_engine()?;
+        let root = engine.new_state();
+        let failed = || async {
+            let both = ["one", "two"].map(|e| anyhow::anyhow!(e));
+            Err(MultiError(Vec::from(both)).into())
+        };
+        let probed = Cell::new().ask(&root.probe(), failed).await;
+        let kept = probed.expect_err("it failed");
+        assert!(root.is_others_cycle(&kept), "it has the probe's mark");
+
+        for rs in [&root, &root.speculative()] {
+            let cell = Cell::new();
+            let (runs, kept) = (Arc::clone(&cell.runs), Arc::clone(&kept));
+            let again = move || {
+                let (runs, kept) = (Arc::clone(&runs), Arc::clone(&kept));
+                async move {
+                    anyhow::ensure!(runs.load(Ordering::SeqCst) < 10, "computed for ever");
+                    Err(hcore::hmemoizer::unwrap_arc_err(kept))
+                }
+            };
+            assert!(cell.ask(rs, again).await.is_err());
+            assert_eq!(cell.runs(), 1);
+        }
         Ok(())
     }
 
