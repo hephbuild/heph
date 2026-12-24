@@ -21,6 +21,7 @@
 //! here also means every driver gets the checks, not just pluginexec.
 
 use crate::engine::Engine;
+use crate::engine::cache_credential::CacheNeed;
 use crate::engine::driver::targetdef::Input;
 use crate::engine::keyed_file_lock::{KeyedFileGuard, KeyedFileLock};
 use crate::engine::request_state::RequestState;
@@ -314,7 +315,83 @@ pub(crate) fn is_scratch_input(input: &Input) -> bool {
     hdriver_support::scratch::is_scratch(&input.annotations)
 }
 
+/// Whether a run that mounts `slot` now would find it cold after the local
+/// fallbacks, and so ask the remote for a snapshot. The same choice
+/// [`resolve_scope_dir`] then `pull_if_cold` make, without seeding anything.
+fn cold_after_local_seed(
+    home: &Path,
+    slot: &str,
+    opts: &crate::engine::config::ScratchOptions,
+) -> bool {
+    let empty = |dir: &Path| std::fs::read_dir(dir).map_or(true, |mut d| d.next().is_none());
+    let own = head_dir(home, slot, &opts.scope);
+    if own.is_dir() {
+        return empty(&own);
+    }
+    if !opts.seed_on_fork {
+        return true;
+    }
+    opts.restore_scopes
+        .iter()
+        .filter(|scope| **scope != opts.scope)
+        .map(|scope| head_dir(home, slot, scope))
+        .find(|dir| dir.is_dir())
+        .is_none_or(|dir| empty(&dir))
+}
+
 impl Engine {
+    /// Whether `consumer`'s run would restore a scratch from a remote cache
+    /// whose credential is not fetched yet: what makes a target that looks in
+    /// no remote cache (`cache = False`, `--force`, an entrypoint) fetch it
+    /// all the same, at its pre-lock point. By the time the run prepares its
+    /// scratch it holds locks a fetch could wait on.
+    ///
+    /// A prediction, read with no slot lock held: another process can fill or
+    /// drop the slot in between. Being wrong costs a fetch nobody needed, or
+    /// a cold scratch, never a wrong build.
+    ///
+    /// Free for a target with no scratch, and when no readable cache waits on
+    /// a credential.
+    pub(crate) async fn wants_remote_scratch(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        consumer: &Addr,
+        inputs: &[Input],
+        no_scratch: bool,
+    ) -> bool {
+        // A hash-only request is nested in one that may hold locks, on a
+        // graph of its own: nothing in it may wait on a fetch.
+        if no_scratch
+            || rs.hash_only()
+            || !inputs.iter().any(is_scratch_input)
+            || self
+                .remote_caches()
+                .credential_cells_for(CacheNeed::Read)
+                .all(|cell| cell.enabled())
+        {
+            return false;
+        }
+        // What does not resolve is the run's to report.
+        let Ok(resolved) = self.resolve_scratch(rs, consumer, inputs).await else {
+            return false;
+        };
+        let slots: Vec<String> = resolved
+            .iter()
+            .filter(|r| r.def.remote)
+            .map(ResolvedScratch::slot)
+            .collect();
+        if slots.is_empty() {
+            return false;
+        }
+        let (home, opts) = (self.home.to_path_buf(), self.cfg.scratch.clone());
+        hcore::blocking::run(move || {
+            slots
+                .iter()
+                .any(|slot| cold_after_local_seed(&home, slot, &opts))
+        })
+        .await
+    }
+
     /// Resolve every scratch reference on a def, and reject an incoherent set.
     ///
     /// Returns them in the order the target declared them, which is the order the
@@ -964,6 +1041,41 @@ mod scope_tests {
                 .expect("resolve");
         assert!(!got.join("f").exists(), "must not have seeded");
         assert_eq!(prepared, Prepared::Cold);
+    }
+
+    /// The prediction a target's pre-lock point makes, against what preparing
+    /// the scratch then finds: they must agree in every shape of the store.
+    #[tokio::test]
+    async fn the_cold_prediction_agrees_with_the_prepared_directory() {
+        // `None`: no directory; `Some(false)`: an empty one; `Some(true)`: warm.
+        let shapes = [None, Some(false), Some(true)];
+        for seed in [true, false] {
+            for own in shapes {
+                for near in shapes {
+                    for far in shapes {
+                        let home = tempfile::tempdir().expect("tempdir");
+                        for (scope, shape) in [("pr", own), ("near", near), ("far", far)] {
+                            let Some(warm) = shape else { continue };
+                            let dir = head_dir(home.path(), "s1", scope);
+                            std::fs::create_dir_all(&dir).expect("mkdir");
+                            if warm {
+                                std::fs::write(dir.join("f"), b"x").expect("write");
+                            }
+                        }
+                        let o = opts("pr", &["pr", "near", "far"], seed);
+                        let predicted = cold_after_local_seed(home.path(), "s1", &o);
+                        let (dir, _) = resolve_scope_dir(home.path(), "s1", &o, &addr())
+                            .await
+                            .expect("resolve");
+                        let cold = std::fs::read_dir(&dir).map_or(true, |mut d| d.next().is_none());
+                        assert_eq!(
+                            predicted, cold,
+                            "seed={seed} own={own:?} near={near:?} far={far:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// An already-warm lineage is used as-is; nothing re-seeds over live work.

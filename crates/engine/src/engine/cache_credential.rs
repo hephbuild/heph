@@ -171,6 +171,51 @@ impl std::fmt::Display for CacheCredentialSkip {
 
 impl std::error::Error for CacheCredentialSkip {}
 
+/// What a command wants of the remote caches: which ones
+/// [`Engine::fetch_cache_credentials`] turns on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheNeed {
+    /// The caches with `read: true`.
+    Read,
+    /// The caches with `write: true`.
+    Write,
+}
+
+/// A credentialed cache a command wanted and could not turn on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheOff {
+    pub cache: String,
+    pub credential: Addr,
+    /// One line, never material: what happened to the credential.
+    pub reason: String,
+    /// The command that signs in, as argv; empty when that would not help.
+    pub remedy: Vec<String>,
+}
+
+impl std::fmt::Display for CacheOff {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "remote cache {:?} is off: credential {} {}",
+            self.cache, self.credential, self.reason
+        )?;
+        if !self.remedy.is_empty() {
+            write!(f, "; to sign in, run `{}`", self.remedy.join(" "))?;
+        }
+        Ok(())
+    }
+}
+
+impl CacheOff {
+    /// Every one of `off`, on one line.
+    pub fn list(off: &[Self]) -> String {
+        off.iter()
+            .map(Self::to_string)
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+}
+
 /// Whether `e` is, anywhere in its chain, an operation a credentialed cache
 /// skipped. An `io::Error` built around another error (object_store's
 /// `BufWriter` reports a failed upload that way) hides it from `source()`, so
@@ -1381,8 +1426,9 @@ impl Engine {
     /// first fetch of every credentialed cache that has not had one, so its
     /// lookup under the write lock can use it.
     ///
-    /// `remote` is whether the target looks in the remote cache at all; one
-    /// that does not (remote off, `max_age_local`) never fetches.
+    /// `remote` is whether the target needs the remote cache at all: it looks
+    /// in it, or it is about to run with a cold `remote = True` scratch
+    /// ([`Self::wants_remote_scratch`]). One that does neither never fetches.
     ///
     /// The request's first such frame starts the credential's closure walk
     /// (D36), in a task of its own: the walk never runs in a target's frame,
@@ -1571,33 +1617,7 @@ impl Engine {
                         }
                         continue;
                     }
-                    // One fetch per request, until a lapse hands the cache
-                    // back (D33): then the request fetches again.
-                    let unfetched: u64 = self
-                        .remote_caches
-                        .credential_cells()
-                        .filter(|c| c.credential == *credential)
-                        .map(|c| c.unfetched.load(Ordering::Relaxed))
-                        .sum();
-                    let fetch = rs.data.mem_cache_fetch.once(
-                        format!("{credential}#{unfetched}"),
-                        enclose::enclose!((self => engine, rs, credential.clone() => credential) move || async move {
-                            engine
-                                .first_fetch(&rs, &credential)
-                                .await
-                                .map_err(anyhow::Error::new)
-                        }),
-                    );
-                    // A fetch settles its caches itself; an error is one that
-                    // settled none, and every lookup that shared it goes on
-                    // without them. The memo's own error (the fetch's task is
-                    // gone) is one more way to abandon it.
-                    let put_back = wait.on(fetch).await.err().map(|e| {
-                        tracing::debug!(credential = %credential, error = %e, "cache credential fetch settled nothing");
-                        hcore::hmemoizer::find::<PutBack>(&e)
-                            .copied()
-                            .unwrap_or(PutBack::Abandoned)
-                    });
+                    let put_back = wait.on(self.fetch_once(rs, credential)).await;
                     let cancelled = hcore::hasync::Cancellable::is_cancelled(rs.ctoken());
                     let (reason, cause) = match put_back {
                         // Skipped as a member of the closure set would be.
@@ -1640,6 +1660,99 @@ impl Engine {
                 }
             }
         }
+    }
+
+    /// Join the request's one first fetch of `credential`, until a lapse hands
+    /// a cache back (D33): then the request fetches again.
+    ///
+    /// A fetch settles its caches itself (`None`); `Some` is one that settled
+    /// none, and everyone who shared it goes on without them. The memo's own
+    /// error (the fetch's task is gone) is one more way to abandon it.
+    async fn fetch_once(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        credential: &Addr,
+    ) -> Option<PutBack> {
+        let unfetched: u64 = self
+            .remote_caches
+            .credential_cells()
+            .filter(|c| c.credential == *credential)
+            .map(|c| c.unfetched.load(Ordering::Relaxed))
+            .sum();
+        rs.data
+            .mem_cache_fetch
+            .once(
+                format!("{credential}#{unfetched}"),
+                enclose::enclose!((self => engine, rs, credential.clone() => credential) move || async move {
+                    engine
+                        .first_fetch(&rs, &credential)
+                        .await
+                        .map_err(anyhow::Error::new)
+                }),
+            )
+            .await
+            .err()
+            .map(|e| {
+                tracing::debug!(credential = %credential, error = %e, "cache credential fetch settled nothing");
+                hcore::hmemoizer::find::<PutBack>(&e)
+                    .copied()
+                    .unwrap_or(PutBack::Abandoned)
+            })
+    }
+
+    /// Turn on every credentialed cache configured for `need`, for a command
+    /// that uses the caches itself instead of running a target (`heph tool
+    /// scratch push`): no target's pre-lock point fetches for it. Returns the
+    /// caches that stay off, and why; the caller decides whether that is an
+    /// error.
+    ///
+    /// `rs` is the command's root request. No closure walk is needed first
+    /// (D36): no target asks here, so there is none the fetch could come back
+    /// to and wait on. Never call it from a target's frame, which needs
+    /// [`Self::bootstrap_cache_credentials`]'s rules. A target the fetch
+    /// builds follows them, and skips the cache as a member of the closure.
+    ///
+    /// Within a request a failed fetch is remembered, not made again (D37),
+    /// so calling this once per item of a list is cheap, and picks up a cache
+    /// a lapse handed back in between.
+    pub async fn fetch_cache_credentials(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        need: CacheNeed,
+    ) -> anyhow::Result<Vec<CacheOff>> {
+        let mut fetched: HashMap<&Addr, Option<PutBack>> = HashMap::new();
+        let mut off = Vec::new();
+        for cell in self.remote_caches.credential_cells_for(need) {
+            if cell.needs_fetch(rs.request_id(), &self.home)
+                && !fetched.contains_key(&cell.credential)
+            {
+                let put_back = self.fetch_once(rs, &cell.credential).await;
+                if hcore::hasync::Cancellable::is_cancelled(rs.ctoken()) {
+                    return Err(hplugin::error::CancelledError.into());
+                }
+                fetched.insert(&cell.credential, put_back);
+            }
+            if cell.enabled() {
+                continue;
+            }
+            let (reason, remedy) = match cell.state() {
+                CacheCredentialState::Disabled { reason, remedy, .. } => (reason, remedy),
+                _ => {
+                    let reason = match fetched.get(&cell.credential) {
+                        Some(Some(PutBack::Cycle)) => "is needed to fetch itself",
+                        _ => "was not fetched",
+                    };
+                    (reason.to_owned(), Vec::new())
+                }
+            };
+            off.push(CacheOff {
+                cache: cell.cache.clone(),
+                credential: cell.credential.clone(),
+                reason,
+                remedy,
+            });
+        }
+        Ok(off)
     }
 
     /// Count a skip on every cache of `credential` that is not enabled: a

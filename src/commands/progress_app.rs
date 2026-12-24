@@ -453,6 +453,7 @@ mod tests {
             &["tool", "codegen", "import"],
             &["tool", "scratch", "head", "//c:go"],
             &["tool", "scratch", "pull", "//c:go"],
+            &["tool", "scratch", "push", "//c:go"],
         ];
         for cmd in progress {
             let argv = |flag: Option<&'static str>| -> Vec<&str> {

@@ -4,9 +4,11 @@
 //! commands that inspect or repair heph's own state rather than build anything.
 //! A scratch slot is exactly that kind of state.
 //!
-//! Everything here reads the store directly and resolves no BUILD files, so it
-//! keeps working when the targets that produced a slot have been deleted or
-//! renamed — the same property `heph tool clean` has for addr-only selections.
+//! `ls`, `path`, `rm` and `push` pick their slots from the store and resolve no
+//! BUILD file for it, so they keep working when the targets that produced a slot
+//! have been deleted or renamed — the same property `heph tool clean` has for
+//! addr-only selections. `push`, `pull` and `head` may still build: a remote
+//! cache's credential can have tools of its own.
 
 use crate::tui::session::SessionSlot;
 use std::io::Write as _;
@@ -14,10 +16,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context as _;
+use hcore::hasync::Cancellable as _;
 
 use crate::commands::progress_app::{DashboardArgs, request_state, run_with_progress_out};
 use crate::commands::{GlobalOptions, bootstrap};
 use crate::engine::Engine;
+use crate::engine::cache_credential::{CacheNeed, CacheOff};
 use crate::engine::request_state::RequestState;
 use crate::engine::scratch_remote::RemoteHead;
 use crate::engine::scratch_store::{SlotEntry, head_dir, store_root};
@@ -96,6 +100,8 @@ pub enum ScratchCommands {
         #[arg(long, default_value = "")]
         producer: String,
         #[command(flatten)]
+        dashboard: DashboardArgs,
+        #[command(flatten)]
         out: output::JsonArgs<PushRow<'static>>,
     },
     /// Fetch scratch caches from the remote without building
@@ -148,9 +154,10 @@ macro_rules! outln {
 
 impl ScratchArgs {
     /// `head` and `pull` resolve every spec in the workspace to find the
-    /// declarations, and a provider may run a target to answer that — so they
-    /// run under the TUI like `run` does. The rest read the store, or the remote,
-    /// and build nothing.
+    /// declarations, and a provider may run a target to answer that; they and
+    /// `push` also fetch the remote caches' credentials, whose tools may need
+    /// building. So the three run under the TUI like `run` does. The rest read
+    /// the store and build nothing.
     pub fn execute(
         &self,
         sink: LogSink,
@@ -182,15 +189,18 @@ impl ScratchArgs {
                 all,
                 force,
                 producer,
+                dashboard,
                 out,
             } => bootstrap::block_on(push(
-                addr.as_deref(),
+                addr.clone(),
                 *all,
                 *force,
                 producer.clone(),
-                out,
+                dashboard.dashboard,
+                out.clone(),
+                sink,
                 session,
-                global,
+                global.clone(),
             ))?,
             ScratchCommands::Pull {
                 addr,
@@ -399,6 +409,8 @@ struct HeadTrace {
     /// first warm one ([`local_trace`]).
     local: Vec<LocalCandidate>,
     remote: RemoteTrace,
+    /// The readable caches the remote walk could not consult.
+    remote_off: Vec<CacheOff>,
 }
 
 struct LocalCandidate {
@@ -490,6 +502,12 @@ impl HeadTrace {
             RemoteTrace::Consulted(trace) => trace,
         };
 
+        // Before the walk they are missing from: "nothing published" below
+        // says nothing about a cache that was never asked.
+        for off in &self.remote_off {
+            lines.push(format!("  not consulted: {off}"));
+        }
+
         let mut winner_shown = false;
         for (sc, head) in trace {
             let Some(h) = head else {
@@ -542,10 +560,12 @@ impl HeadTrace {
             // Only cold if the local head is cold too — resolution consults the
             // remote *because* local missed, so an empty remote with a warm
             // local is a perfectly good build.
-            lines.push(
+            lines.push(if self.remote_off.is_empty() {
                 "  nothing published in any candidate lineage — a build here starts cold"
-                    .to_string(),
-            );
+                    .to_string()
+            } else {
+                "  nothing found in the caches consulted — a build here starts cold".to_string()
+            });
         }
         lines
     }
@@ -589,6 +609,7 @@ impl HeadTrace {
                 .collect(),
             remote,
             remote_skipped,
+            remote_off: self.remote_off.iter().map(CacheOff::to_string).collect(),
             restores_from,
             restores_lineage,
         }
@@ -615,6 +636,10 @@ pub struct HeadView<'a> {
     /// Why the remote was not consulted: `declared_local` (`remote = False`)
     /// or `no_remote_cache`; `null` when it was.
     remote_skipped: Option<RemoteSkipped>,
+    /// One line for each remote cache whose credential could not be fetched,
+    /// with why: `remote` says nothing about what it holds. `[]` when every
+    /// one was consulted.
+    remote_off: Vec<String>,
     /// Where a build here restores the cache from: `local` or `remote`; `null`
     /// when it starts cold.
     restores_from: Option<RestoresFrom>,
@@ -733,7 +758,7 @@ async fn head_trace(
 ) -> anyhow::Result<HeadTrace> {
     let gaps = crate::engine::Gaps::new("//...");
     let discovery = crate::engine::Discovery::keep_going_unless(fail_fast, &gaps);
-    let found = declared_scratches(engine, rs, discovery, report_skip)
+    let found = declared_scratches(engine, Arc::clone(&rs), discovery, report_skip)
         .await?
         .into_iter()
         .find(|(a, _)| a.format() == addr);
@@ -770,11 +795,13 @@ async fn head_trace(
     })
     .collect();
 
+    let mut remote_off = Vec::new();
     let remote = if !remote_declared {
         RemoteTrace::DeclaredLocal
     } else if engine.remote_caches().is_empty() {
         RemoteTrace::NoRemoteCache
     } else {
+        remote_off = engine.fetch_cache_credentials(&rs, CacheNeed::Read).await?;
         RemoteTrace::Consulted(engine.scratch_remote_trace(&slot, &scope, &fallbacks).await)
     };
     Ok(HeadTrace {
@@ -783,6 +810,7 @@ async fn head_trace(
         scope,
         local,
         remote,
+        remote_off,
     })
 }
 
@@ -958,29 +986,68 @@ impl Pushed {
     }
 }
 
+/// Publish what `addr` or `--all` selects ([`select`] refuses both or neither).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the command's flags plus what every progress command takes"
+)]
 async fn push(
-    addr: Option<&str>,
+    addr: Option<String>,
     all: bool,
     force: bool,
     producer: String,
-    out: &output::JsonArgs<PushRow<'static>>,
+    dashboard: bool,
+    out: output::JsonArgs<PushRow<'static>>,
+    sink: LogSink,
     session: &Arc<SessionSlot>,
-    global: &GlobalOptions,
+    global: GlobalOptions,
 ) -> anyhow::Result<()> {
-    let (engine, _shutdown) = bootstrap::new_engine(global, session)?;
-    let selected = select(engine.scratch_slots()?, addr, all)?;
-    let mut list = out
-        .enabled()
-        .then(|| out.printer().start_list())
-        .transpose()?;
-    if selected.is_empty() && list.is_none() {
-        writeln!(std::io::stdout(), "Nothing to publish.").context("writing the summary")?;
-        return Ok(());
+    let (engine, shutdown) = bootstrap::new_engine(&global, session)?;
+    let selected = select(engine.scratch_slots()?, addr.as_deref(), all)?;
+    if selected.is_empty() && !out.enabled() {
+        return writeln!(std::io::stdout(), "Nothing to publish.").context("writing the summary");
     }
+    let label = match &addr {
+        Some(a) => format!("Publishing scratch {a}"),
+        None => "Publishing scratch caches".to_string(),
+    };
+    run_with_progress_out(
+        label,
+        sink,
+        session,
+        global.no_tui,
+        &out.clone(),
+        dashboard,
+        shutdown,
+        move |ctx| async move {
+            let rs = request_state(&engine, &ctx);
+            let text = BufferedStdout::new(&ctx);
+            let list = out
+                .enabled()
+                .then(|| out.printer().start_list())
+                .transpose()?;
+            let res = push_selected(&engine, rs, &selected, force, &producer, &text, list).await;
+            text.close().await;
+            res
+        },
+    )
+    .await
+}
 
+/// Publish each of `selected`. `list` is the `--json` document, `None` for the
+/// human lines on `text`.
+async fn push_selected<W: std::io::Write>(
+    engine: &Arc<Engine>,
+    rs: Arc<RequestState>,
+    selected: &[SlotEntry],
+    force: bool,
+    producer: &str,
+    text: &BufferedStdout,
+    mut list: Option<output::ListWriter<'_, PushRow<'static>, W>>,
+) -> anyhow::Result<()> {
     let scope = engine.scratch_scope().to_string();
     let mut failed = 0usize;
-    for slot in &selected {
+    for slot in selected {
         let name = slot
             .meta
             .as_ref()
@@ -990,12 +1057,20 @@ async fn push(
             let parent =
                 crate::engine::scratch_remote::read_local_meta(&engine.home, &slot.slot, &scope);
             let parent = if force { None } else { parent };
-            match engine
-                .scratch_push(&slot.slot, &scope, &dir, parent.as_ref(), &producer)
-                .await
-            {
+            let push =
+                engine.scratch_push(&rs, &slot.slot, &scope, &dir, parent.as_ref(), producer);
+            // An upload watches no token of its own: Ctrl-C drops it here. What
+            // it leaves has no meta, so no reader ever finds it.
+            let res = tokio::select! {
+                biased;
+                () = rs.ctoken().cancelled() => Err(hplugin::error::CancelledError.into()),
+                res = push => res,
+            };
+            match res {
                 Ok((generation, 0)) => Pushed::Unchanged(generation),
                 Ok((generation, bytes)) => Pushed::Published { generation, bytes },
+                // The person's stop, not this cache's failure.
+                Err(err) if rs.ctoken().is_cancelled() => return Err(err),
                 // Reported per slot and counted, rather than aborting: one
                 // unpublishable cache should not silently drop the rest.
                 Err(err) => {
@@ -1015,8 +1090,7 @@ async fn push(
                     break;
                 }
             }
-            None => writeln!(std::io::stdout(), "{}", pushed.line(name))
-                .context("writing the report")?,
+            None => text.println(pushed.line(name)),
         }
     }
     if let Some(list) = list {
@@ -1129,13 +1203,14 @@ pub struct PullRow<'a> {
     /// The `scratch` target.
     addr: &'a Addr,
     /// `fetched`, `nothing_published` (no candidate lineage has a head) or
-    /// `failed`.
+    /// `failed` (the transfer failed, or no head was found and a remote cache
+    /// that may hold one is off).
     outcome: PullOutcome,
-    /// The generation fetched, or that failed to; `null` when nothing is
-    /// published.
+    /// The generation fetched, or that failed to; `null` when no head was
+    /// found.
     generation: Option<u64>,
     /// The lineage it came from (the branch's, or a fallback); `null` when
-    /// nothing is published.
+    /// no head was found.
     lineage: Option<&'a str>,
     /// Bytes fetched; `null` unless fetched.
     bytes: Option<u64>,
@@ -1159,7 +1234,9 @@ enum Pulled {
         bytes: u64,
     },
     Failed {
-        head: RemoteHead,
+        /// The head that could not be fetched; `None` when none was found and
+        /// a cache that may hold one is off.
+        head: Option<RemoteHead>,
         err: anyhow::Error,
     },
 }
@@ -1185,7 +1262,7 @@ impl Pulled {
             }
             Pulled::Failed { head, err } => (
                 PullOutcome::Failed,
-                Some(head),
+                head.as_ref(),
                 None,
                 Some(format!("{err:#}")),
             ),
@@ -1219,7 +1296,7 @@ async fn pull_selected<W: std::io::Write>(
     };
     let json = list.is_some();
 
-    let selected: Vec<_> = declared_scratches(engine, rs, discovery, |a, err| {
+    let selected: Vec<_> = declared_scratches(engine, Arc::clone(&rs), discovery, |a, err| {
         if json {
             warn_skip(a, err)
         } else {
@@ -1257,6 +1334,7 @@ async fn pull_selected<W: std::io::Write>(
         return Ok(());
     }
 
+    let off = engine.fetch_cache_credentials(&rs, CacheNeed::Read).await?;
     let scope = engine.scratch_scope().to_string();
     let fallbacks = engine.scratch_restore_scopes().to_vec();
     for (addr, def) in &selected {
@@ -1266,6 +1344,11 @@ async fn pull_selected<W: std::io::Write>(
         }
         .slot();
         let pulled = match engine.scratch_remote_head(&slot, &scope, &fallbacks).await {
+            // A cache that was never asked may hold one.
+            None if !off.is_empty() => Pulled::Failed {
+                head: None,
+                err: anyhow::anyhow!("{}", CacheOff::list(&off)),
+            },
             None => Pulled::NothingPublished,
             Some(head) => {
                 let dir = head_dir(&engine.home, &slot, &scope);
@@ -1298,7 +1381,10 @@ async fn pull_selected<W: std::io::Write>(
                         );
                         Pulled::Fetched { head, bytes }
                     }
-                    Err(err) => Pulled::Failed { head, err },
+                    Err(err) => Pulled::Failed {
+                        head: Some(head),
+                        err,
+                    },
                 }
             }
         };
@@ -1570,6 +1656,7 @@ mod tests {
                 })
                 .collect(),
             remote,
+            remote_off: Vec::new(),
         }
     }
 
@@ -1695,6 +1782,36 @@ mod tests {
         serde_json::to_value(value).expect("serialize")
     }
 
+    /// A cache that is off is named, in the text and the record: "nothing
+    /// published" alone would blame an empty cache nobody asked.
+    #[test]
+    fn head_names_the_caches_it_could_not_consult() {
+        let mut t = trace(
+            Path::new("/h"),
+            &[("pr-1", false)],
+            RemoteTrace::Consulted(vec![("pr-1".to_string(), None)]),
+        );
+        t.remote_off = vec![CacheOff {
+            cache: "shared".to_string(),
+            credential: crate::htaddr::parse_addr("//auth:cache").expect("addr"),
+            reason: "could not be acquired (exit status 3)".to_string(),
+            remedy: vec!["heph".to_string(), "auth".to_string()],
+        }];
+        let line = "remote cache \"shared\" is off: credential //auth:cache could not be \
+                    acquired (exit status 3); to sign in, run `heph auth`";
+        let text = t.render(Path::new("/h"));
+        assert!(
+            text.contains(&format!("  not consulted: {line}")),
+            "{text:?}"
+        );
+        assert!(
+            text.last()
+                .is_some_and(|l| l.contains("nothing found in the caches consulted")),
+            "{text:?}"
+        );
+        assert_eq!(json(&t.view())["remote_off"], serde_json::json!([line]));
+    }
+
     /// The record says what the text says: which lineage wins, and from where.
     #[test]
     fn head_record_names_what_a_build_restores_from() {
@@ -1798,7 +1915,7 @@ mod tests {
         let addr = crate::htaddr::parse_addr("//a:b").expect("addr");
         let v = json(
             &Pulled::Failed {
-                head: remote_head("master", 2, "", "/x"),
+                head: Some(remote_head("master", 2, "", "/x")),
                 err: anyhow::anyhow!("gone"),
             }
             .row(&addr),

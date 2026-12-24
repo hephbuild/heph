@@ -5834,6 +5834,13 @@ impl Engine {
             // TODO(targetdef): expose this as an explicit flag on TargetDef
             // (e.g. `needs_lock`) instead of hardcoding the fs driver name here.
             let skip_lock = opts.spec.driver == hbuiltins::pluginfs::DRIVER_NAME;
+            // This path looks in no remote cache, but its run may restore a
+            // scratch from one. Before the write lock, as on the miss path
+            // below (D18).
+            let scratch = self
+                .wants_remote_scratch(&rs, addr, &def.target.inputs, opts.no_scratch)
+                .await;
+            self.bootstrap_cache_credentials(&rs, addr, scratch).await;
             let write = if skip_lock {
                 None
             } else {
@@ -5945,17 +5952,15 @@ impl Engine {
         }
         drop(read);
         // Before the write lock (D18): the first fetch of a credentialed
-        // remote cache, for a target that would look in it or write to it.
-        // The non-cacheable path above never gets here, so it never fetches
-        // a cache's credential; a failed fetch disables the cache, never the
-        // target (I12).
-        self.bootstrap_cache_credentials(
-            &rs,
-            addr,
-            def.target.cache.remote()
-                && (self.remote_caches.has_readable() || self.remote_caches.has_writable()),
-        )
-        .await;
+        // remote cache, for a target that would look in it or write to it, or
+        // whose run would restore a scratch from it. A failed fetch disables
+        // the cache, never the target (I12).
+        let remote = (def.target.cache.remote()
+            && (self.remote_caches.has_readable() || self.remote_caches.has_writable()))
+            || self
+                .wants_remote_scratch(&rs, addr, &def.target.inputs, opts.no_scratch)
+                .await;
+        self.bootstrap_cache_credentials(&rs, addr, remote).await;
         // The write lock, without queueing behind readers of a revision that
         // has become a hit since the probe. A blocking `write` waits for every
         // reader to drain, and a reader may be a long-running consumer riding

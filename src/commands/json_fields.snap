@@ -873,6 +873,7 @@ tool scratch head	remote[].generation	number?	free	default
 tool scratch head	remote[].lineage	string	free	default
 tool scratch head	remote[].produced_at	string?	free	default
 tool scratch head	remote[].producer	string?	free	default
+tool scratch head	remote_off	[string]	free	default
 tool scratch head	remote_skipped	"declared_local"	free	default
 tool scratch head	remote_skipped	"no_remote_cache"	free	default
 tool scratch head	remote_skipped	string?	free	default

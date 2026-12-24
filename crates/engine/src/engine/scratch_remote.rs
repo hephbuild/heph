@@ -43,12 +43,15 @@
 //! parent it was last seeded from, and `heph tool scratch push` is the commit.
 
 use crate::engine::Engine;
+use crate::engine::cache_credential::{CacheNeed, CacheOff};
 use crate::engine::remote_cache::{SNAPSHOT_STREAM_BUF, ScratchSource, TempBlob};
+use crate::engine::request_state::RequestState;
 use crate::engine::scratch_store::head_meta_path;
 use anyhow::Context as _;
 use borsh::{BorshDeserialize, BorshSerialize};
 use futures::StreamExt as _;
 use std::path::Path;
+use std::sync::Arc;
 
 /// Key-layout version. Bumping it makes every older entry invisible rather than
 /// misread, which is the right failure for a cache.
@@ -325,6 +328,11 @@ impl Engine {
     /// one a CI author already knows. Generations are compared **only within a
     /// scope**: `feat` at generation 40 is not "ahead of" `master` at 12, and
     /// asking would be a category error.
+    ///
+    /// Looks only in caches already on: a build calls this under its write
+    /// lock, where no credential may be fetched. It fetched at its pre-lock
+    /// point ([`Self::wants_remote_scratch`]); a command fetches first, with
+    /// [`Self::fetch_cache_credentials`].
     pub async fn scratch_remote_head(
         &self,
         slot: &str,
@@ -385,16 +393,27 @@ impl Engine {
     /// Writes into `scope` and **never** into a fallback, even the one the
     /// directory was seeded from. That is the isolation: a PR job cannot advance
     /// the lineage its base builds from.
+    ///
+    /// Fetches the credential of each writable cache that names one: a push
+    /// runs no target, so nothing before it did. A cache whose credential
+    /// fails makes the push an error naming it, after the snapshot went to
+    /// the caches that work; the publish is then not recorded locally, so a
+    /// later push sends the same contents again.
     pub async fn scratch_push(
-        &self,
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
         slot: &str,
         scope: &str,
         dir: &Path,
         parent: Option<&SnapshotMeta>,
         producer: &str,
     ) -> anyhow::Result<(u64, u64)> {
+        let off = self.fetch_cache_credentials(rs, CacheNeed::Write).await?;
         let backends = self.remote_caches().writable_backends();
         if backends.is_empty() {
+            if !off.is_empty() {
+                anyhow::bail!("{}", CacheOff::list(&off));
+            }
             anyhow::bail!("no writable remote cache is configured");
         }
 
@@ -453,6 +472,17 @@ impl Engine {
                 .write_small(&format!("{stem}.meta"), &meta_bytes)
                 .await
                 .with_context(|| format!("upload scratch meta to `{name}`"))?;
+        }
+        if !off.is_empty() {
+            let published: Vec<String> = backends
+                .iter()
+                .map(|(name, _)| format!("`{name}`"))
+                .collect();
+            anyhow::bail!(
+                "published to {} only: {}",
+                published.join(", "),
+                CacheOff::list(&off)
+            );
         }
         // Recorded locally so the next publish knows its parent, and so an
         // unchanged re-publish is recognized above.
