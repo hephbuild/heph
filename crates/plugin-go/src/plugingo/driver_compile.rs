@@ -279,11 +279,11 @@ impl Hash for GoCompileDef {
         if self.race {
             "race".hash(state);
         }
-        // `import_paths` order is not semantically meaningful — it comes from a
-        // closure walk that dedups through a per-process-randomized `HashSet`,
-        // and `run()` re-sorts before writing importcfg, so the archive is
-        // identical regardless of order. Hash a sorted view so the cache key is
-        // order-invariant at the boundary, independent of how the spec was built.
+        // `import_paths` order is not semantically meaningful: `run()` re-sorts
+        // before writing importcfg, so the archive is identical regardless of
+        // order. The provider's order is deterministic, but hash a sorted view
+        // so the cache key is order-invariant at the boundary, independent of
+        // how the spec was built.
         let mut import_paths: Vec<&str> = self.import_paths.iter().map(String::as_str).collect();
         import_paths.sort_unstable();
         import_paths.len().hash(state);
@@ -1041,10 +1041,10 @@ pub fn build_compile_spec(p: CompileParams) -> TargetSpec {
         deps.insert("embed_src".to_string(), str_list(p.embed_src_addrs));
     }
     // Sort so the config (and thus the GoCompileDef cache key) is independent of
-    // the order `transitive_libs` arrives in. The closure walk dedups imports
-    // through a HashSet whose iteration order is randomized per process; without
-    // this sort the hash flips every run and the whole graph rebuilds even though
-    // run() already sorts before writing importcfg, so the archive is identical.
+    // the order `transitive_libs` arrives in. The provider's order is
+    // deterministic, but it is not meaningful: run() sorts before writing
+    // importcfg, so the archive is identical, and a change to that order must
+    // not rebuild the whole graph.
     let mut import_paths: Vec<String> =
         p.transitive_libs.iter().map(|(ip, _)| ip.clone()).collect();
     import_paths.sort();
@@ -1874,10 +1874,9 @@ mod driver_tests {
         })
     }
 
-    // Regression: the closure walk dedups imports through a HashSet whose order
-    // is randomized per process. import_paths must be sorted before it enters
-    // the GoCompileDef hash, or the cache key flips every run and the whole graph
-    // rebuilds even though the produced archive is byte-identical.
+    // Regression: the closure walk once gave its imports in a per-process random
+    // order. import_paths must be sorted before it enters the GoCompileDef hash:
+    // whatever order the walk gives, the produced archive is byte-identical.
     #[tokio::test]
     async fn import_path_order_does_not_affect_compile_def_hash() {
         let lib = |ip: &str, name: &str| {

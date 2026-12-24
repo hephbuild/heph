@@ -31,10 +31,11 @@ use crate::plugingo::toolchain;
 use crate::plugingo::toolchain_probe;
 use crate::plugingo::variant;
 use anyhow::Context;
-use async_recursion::async_recursion;
 use async_trait::async_trait;
 use enclose::enclose;
+use futures::StreamExt as _;
 use futures::future::{BoxFuture, try_join_all};
+use futures::stream::FuturesUnordered;
 use hbuiltins::pluginfs;
 use hcore::hasync::Cancellable;
 use hcore::hmemoizer::{Memoizer, downcast_chain_ref, unwrap_arc_err};
@@ -52,7 +53,8 @@ use hwalk::{CachedWalker, EntryKind, Ignore};
 use parking_lot::RwLock;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 pub struct Config {
     /// Toolchain spec every build/test/list target resolves against. Either a
@@ -146,8 +148,7 @@ impl Default for Config {
 }
 
 /// Public façade: thin wrapper around `Arc<ProviderInner>` so trait-method
-/// closures (e.g. `Memoizer::once` in `collect_*_libs`) can capture `Arc<Self>`
-/// without dragging `&self` lifetimes through `'static` future bounds.
+/// futures can own what they use instead of borrowing `&self`.
 pub struct Provider {
     inner: Arc<ProviderInner>,
 }
@@ -189,22 +190,24 @@ pub(crate) struct ProviderInner {
     /// Cache: golist addr → driver-resolved per-file addresses. Same constraint
     /// as `pkg_cache` — caches the parse, not the executor call.
     pkg_addrs_cache: Memoizer<Addr, Result<Arc<PackageAddrs>, Arc<anyhow::Error>>>,
-    /// Cache: dedup `collect_direct_libs` / `collect_transitive_libs` BFS across
-    /// `handle_get` calls (`build_lib`, `build`, `build_test`, `build_test_lib`,
-    /// `build_xtest_lib`, `build_testmain_lib`) that share the same root pkg + factors.
-    libs_cache: Memoizer<LibsKey, Result<Arc<TransitiveDeps>, Arc<anyhow::Error>>>,
-    /// Cache: per-`(import_path, factors, module_root)` transitive closure. Used by the
-    /// `transitive=true` path of `collect_libs_inner`: each top-level walk recursively
-    /// composes per-import sub-closures from this cache instead of BFS-walking the
-    /// full subtree itself. Subtree-sharing across all consumers — e.g. if 200
-    /// top-level targets all transitively depend on `fmt`, `fmt`'s closure is computed
-    /// once total, not 200 times.
-    import_closure_cache:
-        Memoizer<ImportClosureKey, Result<Arc<ImportClosure>, Arc<anyhow::Error>>>,
+    /// Cache: what `collect_direct_libs` / `collect_transitive_libs` returned,
+    /// for the next `get` that asks for the same imports in the same variant.
+    ///
+    /// Holds finished answers only, never work in progress: each `get` makes
+    /// its own executor calls, for the reason given on `pkg_cache`. Two `get`s
+    /// that need the same answer at once both work it out (the engine runs
+    /// each `_golist` once), and never wait for each other. A failure is not
+    /// kept either: a cycle one caller met says nothing about the next one.
+    libs_cache: RwLock<HashMap<LibsKey, Arc<TransitiveDeps>>>,
+    /// Cache: what each import path links and imports, per variant and module.
+    /// Filled by every transitive walk ([`ProviderInner::import_closure`]) as
+    /// it lists each package, so `fmt` is listed once for the 200 targets that
+    /// reach it. Same rules as `libs_cache`.
+    listed_packages: RwLock<HashMap<ClosureScope, Arc<Packages>>>,
     /// Cache: what each module's golangci config makes its analyze targets
     /// stage, one read per request and file version (see `lint_staging`).
     lint_staging_cache: lint_staging::StagingCache,
-    /// Cache: parsed `go.mod` per `module_root`. `collect_libs_inner` is invoked
+    /// Cache: parsed `go.mod` per `module_root`. `resolve_libs` is invoked
     /// per `LibsKey` (≥ K×N for K target variants × N root pkgs in module), so
     /// the same `go.mod` is otherwise read+parsed hundreds of times per build.
     /// Race-tolerant; parse is sync, idempotent, µs-scale — no Memoizer needed.
@@ -230,26 +233,236 @@ struct LibsKey {
     transitive: bool,
 }
 
+/// What decides, beside the import path itself, what an import path reaches.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct ImportClosureKey {
-    import_path: String,
+struct ClosureScope {
     vref: VariantRef,
     module_root: PathBuf,
 }
 
-/// Result of `import_closure(ip)`: the import_path's lib (if any) plus its full
-/// transitive closure, in topological order (deps before dependents). Composing
-/// multiple `ImportClosure`s requires de-duplication by `import_path` at the
-/// composition site (see `compose_closures`).
+/// The packages the walks of one [`ClosureScope`] have reached, and what the
+/// `_golist` of each says once some walk has read it.
 ///
-/// Import paths are `Arc<str>` so that composing a node's closure from its
-/// children's closures (which copies every transitive entry, at every node — an
-/// O(closure-size) copy per node) is a refcount bump rather than a String
-/// heap-allocation+copy. The flattened result is converted to owned `String`s
-/// once, at the top of `collect_libs_inner`.
-#[derive(Debug, Clone, Default)]
-struct ImportClosure {
-    libs: Vec<(Arc<str>, Addr)>,
+/// Only facts are kept: a listing that was read, never one being read. A walk
+/// that needs a listing nobody has read yet asks the engine for it, whoever
+/// else is asking, so no `get` ever waits here for another one.
+#[derive(Default)]
+struct Packages(RwLock<PackageTable>);
+
+#[derive(Default)]
+struct PackageTable {
+    ids: HashMap<Arc<str>, PackageId>,
+    /// By [`PackageId`].
+    packages: Vec<Package>,
+}
+
+/// A package's place in [`PackageTable::packages`]: what a listing names its
+/// imports by, and what a walk keeps its marks by, so that going over an
+/// import hashes no path.
+type PackageId = usize;
+
+struct Package {
+    path: Arc<str>,
+    /// What its `_golist` says, set by the first walk to read it.
+    listing: OnceLock<Listing>,
+    /// How many walks are asking the engine for its listing right now. Only a
+    /// hint of what another walk should ask for *last*: nothing waits on it.
+    asking: Arc<AtomicUsize>,
+}
+
+/// What a walk that reaches a package finds there.
+enum Known<'a> {
+    Listed(&'a Listing),
+    /// Not listed, and some walk is asking for the listing.
+    Asked,
+    Nothing,
+}
+
+impl Package {
+    fn known(&self) -> Known<'_> {
+        // `asking` first: when the last walk to ask has just stopped, this
+        // sees the listing it set.
+        let asked = self.asking.load(Ordering::Acquire) > 0;
+        match self.listing.get() {
+            Some(listing) => Known::Listed(listing),
+            None if asked => Known::Asked,
+            None => Known::Nothing,
+        }
+    }
+}
+
+/// One walk asking for a package's listing, until dropped: when the listing
+/// is read, fails, or the walk is cancelled.
+struct Asking(Arc<AtomicUsize>);
+
+impl Asking {
+    fn new(package: &Package) -> Self {
+        package.asking.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(&package.asking))
+    }
+}
+
+impl Drop for Asking {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// One walk ([`ProviderInner::import_closure`]): who asks, and in what scope.
+struct Walk<'a> {
+    provider: &'a ProviderInner,
+    executor: &'a Arc<dyn ProviderExecutor>,
+    packages: &'a Packages,
+    vref: &'a VariantRef,
+    module_root: &'a Path,
+    go_mod: &'a GoModData,
+}
+
+impl<'a> Walk<'a> {
+    /// Ask the engine for the listing of `package`, and keep it there. The
+    /// package counts as asked for from this call on, until the future is done
+    /// or dropped.
+    fn list<'w>(
+        &'w self,
+        id: PackageId,
+        package: &Package,
+    ) -> impl Future<Output = anyhow::Result<PackageId>> + use<'w, 'a> {
+        let (path, asking) = (Arc::clone(&package.path), Asking::new(package));
+        async move {
+            let _asking = asking;
+            let (_, lib, imports) = self
+                .provider
+                .resolve_import(
+                    Arc::clone(self.executor),
+                    &path,
+                    self.vref,
+                    &self.go_mod.requires,
+                    &self.go_mod.module_path,
+                    self.module_root,
+                    // The walk goes on from the sub-imports: this is the one
+                    // caller that needs them.
+                    true,
+                )
+                .await?;
+            let imports = self.packages.ids(
+                imports
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|i| *i != "unsafe" && *i != "C"),
+            );
+            // The first walk to read it sets it. Another one read the same.
+            if let Some(package) = self.packages.0.read().packages.get(id) {
+                package.listing.get_or_init(|| Listing { lib, imports });
+            }
+            Ok(id)
+        }
+    }
+}
+
+/// What one package's `_golist` says about it.
+#[derive(Debug)]
+struct Listing {
+    /// Its `build_lib`, if there is a lib to link.
+    lib: Option<Addr>,
+    /// What it imports, in the order its `_golist` lists them.
+    imports: Vec<PackageId>,
+}
+
+impl Packages {
+    /// The ids of `paths`, in their order, new ones for those not reached yet.
+    fn ids<'a>(&self, paths: impl Iterator<Item = &'a str> + Clone) -> Vec<PackageId> {
+        {
+            let table = self.0.read();
+            let known: Option<Vec<PackageId>> =
+                paths.clone().map(|p| table.ids.get(p).copied()).collect();
+            if let Some(known) = known {
+                return known;
+            }
+        }
+        let mut table = self.0.write();
+        paths.map(|path| table.id(path)).collect()
+    }
+}
+
+impl PackageTable {
+    fn id(&mut self, path: &str) -> PackageId {
+        if let Some(id) = self.ids.get(path) {
+            return *id;
+        }
+        let id = self.packages.len();
+        let path: Arc<str> = Arc::from(path);
+        self.ids.insert(Arc::clone(&path), id);
+        self.packages.push(Package {
+            path,
+            listing: OnceLock::new(),
+            asking: Arc::default(),
+        });
+        id
+    }
+
+    /// The libs `roots` reach, deps first and each once: what linking them
+    /// needs, in the order the importcfg lists it. A package comes after all
+    /// it imports, those in the order its `_golist` names them, and where the
+    /// first root to reach it puts it.
+    ///
+    /// Every package reached must be listed. Packages that import each other
+    /// are an error: Go refuses them.
+    fn libs(&self, roots: &[PackageId]) -> anyhow::Result<Vec<(String, Addr)>> {
+        const OPEN: u8 = 1;
+        const DONE: u8 = 2;
+        let mut state = vec![0u8; self.packages.len()];
+        let mut libs = Vec::new();
+        // The packages being gone through, each with its imports left to see.
+        let mut open: Vec<(
+            PackageId,
+            &Package,
+            &Listing,
+            std::slice::Iter<'_, PackageId>,
+        )> = Vec::new();
+        for root in roots {
+            let mut next = Some(*root);
+            loop {
+                if let Some(id) = next.take() {
+                    let (Some(seen), Some(package)) = (state.get_mut(id), self.packages.get(id))
+                    else {
+                        anyhow::bail!("no package {id}");
+                    };
+                    if *seen == OPEN {
+                        let cycle: Vec<&str> = open
+                            .iter()
+                            .skip_while(|(at, ..)| *at != id)
+                            .map(|(_, p, ..)| &*p.path)
+                            .chain([&*package.path])
+                            .collect();
+                        anyhow::bail!("import cycle not allowed: {}", cycle.join(" -> "));
+                    }
+                    if *seen != DONE {
+                        *seen = OPEN;
+                        let listing = package
+                            .listing
+                            .get()
+                            .with_context(|| format!("{} was not listed", package.path))?;
+                        open.push((id, package, listing, listing.imports.iter()));
+                    }
+                }
+                let Some((id, package, listing, imports)) = open.last_mut() else {
+                    break;
+                };
+                if let Some(import) = imports.next() {
+                    next = Some(*import);
+                    continue;
+                }
+                if let Some(lib) = &listing.lib {
+                    libs.push((package.path.to_string(), lib.clone()));
+                }
+                if let Some(seen) = state.get_mut(*id) {
+                    *seen = DONE;
+                }
+                open.pop();
+            }
+        }
+        Ok(libs)
+    }
 }
 
 /// Read `file` out of a `_golist` target's output artifact, decoded by `decode`
@@ -267,8 +480,9 @@ struct ImportClosure {
 /// register the `parent → golist_addr` dep edge (the host's cycle check). That
 /// is a cheap edge-only `note_dep` instead of a full `result()`, which would
 /// re-run the engine's whole result pipeline plus a lease round-trip for every
-/// edge — the dominant cost on the remote resolve path (every transitive import
-/// hits this).
+/// edge. A package's own targets and its direct importers take it; a transitive
+/// walk reads a package some walk has listed from [`Packages`], with no call at
+/// all.
 async fn read_golist_cached<T, D>(
     cache: &Memoizer<Addr, Result<Arc<T>, Arc<anyhow::Error>>>,
     executor: Arc<dyn ProviderExecutor>,
@@ -308,38 +522,6 @@ where
         })
         .await
         .map_err(unwrap_arc_err)
-}
-
-/// Flatten already-deps-first-deduped `sub_closures` into one deps-first list,
-/// deduped by import_path, with `self_lib` (if any) appended last. Shared by
-/// `import_closure` (composing a node from its children's closures) and
-/// `collect_libs_inner` (composing the transitive set from the root imports).
-///
-/// Import paths are `Arc<str>`, so re-listing a child's transitive entries here —
-/// which happens at *every* node, an O(closure-size) copy per node — is a refcount
-/// bump rather than a String heap-copy. The dedup set and result are pre-sized to
-/// the summed child closure size (+ self).
-fn compose_closures(
-    sub_closures: &[Arc<ImportClosure>],
-    self_lib: Option<(Arc<str>, Addr)>,
-) -> Vec<(Arc<str>, Addr)> {
-    let extra = self_lib.is_some() as usize;
-    let cap = sub_closures.iter().map(|s| s.libs.len()).sum::<usize>() + extra;
-    let mut seen: HashSet<Arc<str>> = HashSet::with_capacity(cap);
-    let mut libs: Vec<(Arc<str>, Addr)> = Vec::with_capacity(cap);
-    for sub in sub_closures {
-        for (ip, addr) in &sub.libs {
-            if seen.insert(Arc::clone(ip)) {
-                libs.push((Arc::clone(ip), addr.clone()));
-            }
-        }
-    }
-    if let Some((ip, addr)) = self_lib
-        && seen.insert(Arc::clone(&ip))
-    {
-        libs.push((ip, addr));
-    }
-    libs
 }
 
 impl Provider {
@@ -470,11 +652,8 @@ impl Provider {
                 foreign_name_guard: config.foreign_name_guard,
                 pkg_cache: Memoizer::with_tag_task("pkg_cache", runtime.clone()),
                 pkg_addrs_cache: Memoizer::with_tag_task("pkg_addrs_cache", runtime.clone()),
-                libs_cache: Memoizer::with_tag_task("libs_cache", runtime.clone()),
-                import_closure_cache: Memoizer::with_tag_task(
-                    "import_closure_cache",
-                    runtime.clone(),
-                ),
+                libs_cache: RwLock::new(HashMap::new()),
+                listed_packages: RwLock::new(HashMap::new()),
                 lint_staging_cache: lint_staging::StagingCache::new(runtime),
                 go_mod_cache: RwLock::new(HashMap::new()),
             }),
@@ -2757,7 +2936,7 @@ impl ProviderInner {
                 if pkg.go_files.is_empty() {
                     return Err(GetError::NotFound);
                 }
-                let transitive = Arc::clone(&self)
+                let transitive = self
                     .collect_direct_libs(
                         Arc::clone(&req.executor),
                         &pkg.imports,
@@ -2865,7 +3044,7 @@ impl ProviderInner {
                     ),
                     GoPackageKind::Stdlib { .. } => return Err(GetError::NotFound),
                 };
-                let transitive = Arc::clone(&self)
+                let transitive = self
                     .collect_direct_libs(
                         Arc::clone(&req.executor),
                         &pkg.imports,
@@ -2932,7 +3111,7 @@ impl ProviderInner {
                 if own_files.is_empty() {
                     return Err(GetError::NotFound);
                 }
-                let transitive = Arc::clone(&self)
+                let transitive = self
                     .collect_direct_libs(
                         Arc::clone(&req.executor),
                         imports,
@@ -3077,7 +3256,7 @@ impl ProviderInner {
                 target_bin::check_race_binary(addr, &factors).map_err(GetError::Other)?;
 
                 let own_lib_addr = self.build_lib_addr(addr, &vref);
-                let transitive = Arc::clone(&self)
+                let transitive = self
                     .collect_transitive_libs(
                         Arc::clone(&req.executor),
                         &pkg.imports,
@@ -3154,7 +3333,7 @@ impl ProviderInner {
                 if !has_tests && !has_go {
                     return Err(GetError::NotFound);
                 }
-                let transitive = Arc::clone(&self)
+                let transitive = self
                     .collect_direct_libs(
                         Arc::clone(&req.executor),
                         &pkg.imports,
@@ -3231,7 +3410,7 @@ impl ProviderInner {
                 //     nothing can import P normally.
                 //   - both empty (xtest-only) → drop P from importcfg; xtest
                 //     source can't reference symbols that don't exist.
-                let transitive = Arc::clone(&self)
+                let transitive = self
                     .collect_direct_libs(
                         Arc::clone(&req.executor),
                         &pkg.xtest_imports,
@@ -3242,7 +3421,7 @@ impl ProviderInner {
                     .await
                     .map_err(GetError::Other)?;
 
-                let p_lib_name = Arc::clone(&self)
+                let p_lib_name = self
                     .xtest_p_lib_name(
                         Arc::clone(&req.executor),
                         &pkg,
@@ -3309,7 +3488,7 @@ impl ProviderInner {
                 if pkg.test_go_files.is_empty() {
                     return Err(GetError::NotFound);
                 }
-                let transitive = Arc::clone(&self)
+                let transitive = self
                     .collect_direct_libs(
                         Arc::clone(&req.executor),
                         &TESTMAIN_IMPORTS.map(String::from),
@@ -3344,7 +3523,7 @@ impl ProviderInner {
                 if pkg.xtest_go_files.is_empty() {
                     return Err(GetError::NotFound);
                 }
-                let transitive = Arc::clone(&self)
+                let transitive = self
                     .collect_direct_libs(
                         Arc::clone(&req.executor),
                         &TESTMAIN_IMPORTS.map(String::from),
@@ -3390,7 +3569,7 @@ impl ProviderInner {
                     .chain(TESTMAIN_IMPORTS.map(String::from))
                     .chain(race_link_imports(&factors))
                     .collect();
-                let transitive = Arc::clone(&self)
+                let transitive = self
                     .collect_transitive_libs(
                         Arc::clone(&req.executor),
                         &pkg.imports,
@@ -3439,7 +3618,7 @@ impl ProviderInner {
                 if pkg.xtest_go_files.is_empty() {
                     return Err(GetError::NotFound);
                 }
-                let p_lib_name = Arc::clone(&self)
+                let p_lib_name = self
                     .xtest_p_lib_name(
                         Arc::clone(&req.executor),
                         &pkg,
@@ -3469,7 +3648,7 @@ impl ProviderInner {
                 // Walk from the xtest root's imports; pkg.imports are already in
                 // there, so the transitive closure covers everything both P
                 // and P_test (xtest_lib) need.
-                let transitive = Arc::clone(&self)
+                let transitive = self
                     .collect_transitive_libs(
                         Arc::clone(&req.executor),
                         &xtest_root_imports,
@@ -4303,18 +4482,10 @@ impl ProviderInner {
     }
 
     /// Collect all transitive lib addresses for a package's imports
-    /// (`root_imports`, plus `extra_imports`), recursively.
-    ///
-    /// Each BFS frontier is processed concurrently via `try_join_all`. Each dep's
-    /// `_golist` target is fetched via `executor.result` (engine pipeline with disk
-    /// cache), memoized in `pkg_cache` for the Provider lifetime so repeated calls
-    /// for the same dep cost nothing after the first resolution.
-    ///
-    /// The full BFS result is itself memoized via `libs_cache`, deduping calls
-    /// across `build_lib`/`build`/`build_test`/`build_test_lib` etc. for the same
-    /// root pkg + factors within a single Provider lifetime.
+    /// (`root_imports`, plus `extra_imports`): everything they reach, deps
+    /// first (see [`Self::import_closure`]).
     async fn collect_transitive_libs(
-        self: Arc<Self>,
+        &self,
         executor: Arc<dyn ProviderExecutor>,
         root_imports: &[String],
         extra_imports: &[String],
@@ -4334,7 +4505,7 @@ impl ProviderInner {
 
     /// Resolve direct imports only (no recursion) — correct for compile steps.
     async fn collect_direct_libs(
-        self: Arc<Self>,
+        &self,
         executor: Arc<dyn ProviderExecutor>,
         root_imports: &[String],
         extra_imports: &[String],
@@ -4370,7 +4541,7 @@ impl ProviderInner {
     /// Without in-package tests the test variant is the plain package:
     /// [`pick_xtest_p_lib_name`].
     async fn xtest_p_lib_name(
-        self: Arc<Self>,
+        &self,
         executor: Arc<dyn ProviderExecutor>,
         pkg: &GoPackage,
         import_path: &str,
@@ -4395,7 +4566,7 @@ impl ProviderInner {
     }
 
     async fn collect_libs(
-        self: Arc<Self>,
+        &self,
         executor: Arc<dyn ProviderExecutor>,
         root_imports: &[String],
         extra_imports: &[String],
@@ -4404,27 +4575,19 @@ impl ProviderInner {
         transitive: bool,
     ) -> anyhow::Result<Arc<TransitiveDeps>> {
         let key = Self::libs_key(root_imports, extra_imports, vref, module_root, transitive);
-        let extra = extra_imports.to_vec();
-        let root_imports = root_imports.to_vec();
-        let module_root = module_root.to_path_buf();
-        self.libs_cache
-            .once(
-                key,
-                enclose!((self => me, executor, vref) move || async move {
-                    me.collect_libs_inner(
-                        executor,
-                        &root_imports,
-                        &extra,
-                        &vref,
-                        &module_root,
-                        transitive,
-                    )
-                    .await
-                    .map(Arc::new)
-                }),
-            )
-            .await
-            .map_err(unwrap_arc_err)
+        if let Some(libs) = self.libs_cache.read().get(&key) {
+            return Ok(Arc::clone(libs));
+        }
+        // Boxed: `handle_get` awaits this from many arms, and each would
+        // otherwise hold the whole walk's future.
+        let libs = Box::pin(self.resolve_libs(executor, &key)).await?;
+        // The first to finish wins, so everyone shares one copy.
+        Ok(Arc::clone(
+            self.libs_cache
+                .write()
+                .entry(key)
+                .or_insert_with(|| Arc::new(libs)),
+        ))
     }
 
     /// golangci-lint's `run.go` default for the module at `module_root`, as
@@ -4500,85 +4663,149 @@ impl ProviderInner {
         ))
     }
 
-    /// Memoized per-import_path transitive closure.
+    /// What `roots` reach: the lib (if any) of each and those of all it
+    /// imports, deps first, each once ([`PackageTable::libs`]).
     ///
-    /// Returns `import_path`'s lib (if any) plus the transitive closure of its
-    /// sub-imports, in deps-first order with import_paths deduped. Cached by
-    /// `(import_path, factors, module_root)` — so a hot dep like `fmt` is walked
-    /// once per request even if hundreds of top-level targets reach it.
+    /// One walk, all of it this `get`'s own. It first makes sure every package
+    /// reached is listed: one no walk has listed yet is listed through this
+    /// `get`'s executor, whoever else is asking for it, and the walk goes on
+    /// from what it imports. So this `get` waits for the engine only, and for
+    /// nothing the engine has not been asked for by this `get`: a dependency
+    /// cycle through any of it is the engine's to report. Nothing here waits
+    /// for another walk, and no lock is held across an await.
     ///
-    /// Recurses via `try_join_all` over each sub-import; each recursive call
-    /// hits the same cache, so the work for any subtree is amortized.
-    #[async_recursion]
+    /// A listing another walk has read makes no call to the engine, not even
+    /// to note the dependency. Within a request that `_golist` is built, so
+    /// nothing it needs can be waiting for this `get`. In a long-lived process
+    /// it may be from an earlier request, stale, and rebuilding right now. That
+    /// is safe too: this `get` does not wait for it, and the `get` of
+    /// `p:build_lib`, which the spec made here depends on, records its own
+    /// edge to `p:_golist`. A listing that failed is kept nowhere.
+    ///
+    /// A package another walk is asking for is left for last, which saves
+    /// engine calls. It is taken over as soon as this walk sees that nobody is
+    /// asking any more: whenever a listing of its own completes.
+    ///
+    /// Then the libs are read off the listings in one pass, without hashing a
+    /// path.
     async fn import_closure(
-        self: Arc<Self>,
-        executor: Arc<dyn ProviderExecutor>,
-        import_path: String,
-        vref: VariantRef,
-        go_mod: Arc<GoModData>,
-        module_root: PathBuf,
-    ) -> anyhow::Result<Arc<ImportClosure>> {
-        let key = ImportClosureKey {
-            import_path: import_path.clone(),
-            vref: vref.clone(),
-            module_root: module_root.clone(),
-        };
-        self.import_closure_cache
-            .once(
-                key,
-                enclose!((self => me, executor, import_path, vref, go_mod, module_root) move || async move {
-                    let (resolved_path, dep_addr_opt, sub_imports) = me
-                        .resolve_import(
-                            Arc::clone(&executor),
-                            &import_path,
-                            &vref,
-                            &go_mod.requires,
-                            &go_mod.module_path,
-                            &module_root,
-                            // The transitive walk recurses on the sub-imports —
-                            // this is the one caller that needs them.
-                            true,
-                        )
-                        .await?;
-
-                    let sub_closures = try_join_all(
-                        sub_imports
-                            .into_iter()
-                            .filter(|s| s != "unsafe" && s != "C")
-                            .map(|sub| {
-                                Arc::clone(&me).import_closure(
-                                    Arc::clone(&executor),
-                                    sub,
-                                    vref.clone(),
-                                    Arc::clone(&go_mod),
-                                    module_root.clone(),
-                                )
-                            }),
-                    )
-                    .await?;
-
-                    // Deps first, then self (deduped by import_path so a diamond
-                    // dependency only shows once).
-                    let self_lib =
-                        dep_addr_opt.map(|addr| (Arc::<str>::from(resolved_path), addr));
-                    let libs = compose_closures(&sub_closures, self_lib);
-
-                    anyhow::Ok(Arc::new(ImportClosure { libs }))
-                }),
-            )
-            .await
-            .map_err(unwrap_arc_err)
-    }
-
-    async fn collect_libs_inner(
-        self: Arc<Self>,
-        executor: Arc<dyn ProviderExecutor>,
-        root_imports: &[String],
-        extra_imports: &[String],
+        &self,
+        executor: &Arc<dyn ProviderExecutor>,
+        roots: &[&str],
         vref: &VariantRef,
         module_root: &Path,
-        transitive: bool,
+        go_mod: &GoModData,
+    ) -> anyhow::Result<Vec<(String, Addr)>> {
+        let packages = &*self.packages_in(vref, module_root);
+        let walk = Walk {
+            provider: self,
+            executor,
+            packages,
+            vref,
+            module_root,
+            go_mod,
+        };
+        let roots = packages.ids(roots.iter().copied());
+        // The packages this walk has reached, by id; those whose imports are
+        // still to reach; those left to another walk, which was asking for them.
+        let mut reached: Vec<bool> = Vec::new();
+        let mut todo: Vec<PackageId> = roots.clone();
+        let mut listings = FuturesUnordered::new();
+        let mut later: Vec<PackageId> = Vec::new();
+        loop {
+            {
+                let table = packages.0.read();
+                loop {
+                    while let Some(id) = todo.pop() {
+                        if reached.len() <= id {
+                            reached.resize(table.packages.len(), false);
+                        }
+                        let (Some(seen), Some(package)) =
+                            (reached.get_mut(id), table.packages.get(id))
+                        else {
+                            continue;
+                        };
+                        if std::mem::replace(seen, true) {
+                            continue;
+                        }
+                        match package.known() {
+                            Known::Listed(listing) => todo.extend(&listing.imports),
+                            Known::Asked => later.push(id),
+                            Known::Nothing => listings.push(walk.list(id, package)),
+                        }
+                    }
+                    // Go on from what the other walks listed meanwhile, and
+                    // ask at once for all that none is asking for any more:
+                    // the walk it was left to failed, or was dropped.
+                    later.retain(|id| {
+                        let Some(package) = table.packages.get(*id) else {
+                            return false;
+                        };
+                        match package.known() {
+                            Known::Listed(listing) => todo.extend(&listing.imports),
+                            Known::Asked => return true,
+                            Known::Nothing => listings.push(walk.list(*id, package)),
+                        }
+                        false
+                    });
+                    if !todo.is_empty() {
+                        continue;
+                    }
+                    // Nothing of its own to wait for, and other walks are
+                    // asking for all that is left: ask for one of those too,
+                    // rather than wait for a walk.
+                    if listings.is_empty()
+                        && let Some(id) = later.pop()
+                        && let Some(package) = table.packages.get(id)
+                    {
+                        listings.push(walk.list(id, package));
+                    }
+                    break;
+                }
+            }
+            let Some(listed) = listings.next().await else {
+                break;
+            };
+            let id = listed?;
+            if let Some(listing) = packages
+                .0
+                .read()
+                .packages
+                .get(id)
+                .and_then(|p| p.listing.get())
+            {
+                todo.extend(&listing.imports);
+            }
+        }
+
+        packages.0.read().libs(&roots)
+    }
+
+    /// What is known of the packages of one variant of one module.
+    fn packages_in(&self, vref: &VariantRef, module_root: &Path) -> Arc<Packages> {
+        let scope = ClosureScope {
+            vref: vref.clone(),
+            module_root: module_root.to_path_buf(),
+        };
+        if let Some(packages) = self.listed_packages.read().get(&scope) {
+            return Arc::clone(packages);
+        }
+        Arc::clone(self.listed_packages.write().entry(scope).or_default())
+    }
+
+    /// Work out what [`Self::collect_libs`] caches under `key`.
+    async fn resolve_libs(
+        &self,
+        executor: Arc<dyn ProviderExecutor>,
+        key: &LibsKey,
     ) -> anyhow::Result<TransitiveDeps> {
+        let LibsKey {
+            imports: root_imports,
+            extra: extra_imports,
+            vref,
+            module_root,
+            transitive,
+        } = key;
         let go_mod = self.load_go_mod(module_root)?;
 
         // Dedupe the top-level set so we don't fan out the same import_path
@@ -4596,26 +4823,10 @@ impl ProviderInner {
         imports.sort_unstable();
         imports.dedup();
 
-        if transitive {
-            let module_root_buf = module_root.to_path_buf();
-            let sub_closures = try_join_all(imports.into_iter().map(|ip| {
-                Arc::clone(&self).import_closure(
-                    Arc::clone(&executor),
-                    ip.to_string(),
-                    vref.clone(),
-                    Arc::clone(&go_mod),
-                    module_root_buf.clone(),
-                )
-            }))
-            .await?;
-
-            // Compose the root sub-closures into one deps-first deduped set, then
-            // materialize owned `String`s once for `TransitiveDeps` — O(closure)
-            // String allocations total rather than O(closure) per node.
-            let libs = compose_closures(&sub_closures, None)
-                .into_iter()
-                .map(|(ip, addr)| (ip.to_string(), addr))
-                .collect();
+        if *transitive {
+            let libs = self
+                .import_closure(&executor, &imports, vref, module_root, &go_mod)
+                .await?;
             return Ok(TransitiveDeps { libs });
         }
 
@@ -5803,46 +6014,210 @@ mod tests {
         assert_eq!(expected, to_pkgs(cached2));
     }
 
+    /// The libs `roots` reach in `graph`, each package listed with a lib
+    /// unless named in `no_lib`.
+    fn libs_in(
+        graph: &[(&str, &[&str])],
+        no_lib: &[&str],
+        roots: &[&str],
+    ) -> anyhow::Result<Vec<String>> {
+        let mut table = PackageTable::default();
+        for (path, imports) in graph {
+            let id = table.id(path);
+            let listing = Listing {
+                lib: (!no_lib.contains(path)).then(|| make_addr(path, "build_lib")),
+                imports: imports.iter().map(|i| table.id(i)).collect(),
+            };
+            table.packages[id].listing.get_or_init(|| listing);
+        }
+        let roots: Vec<PackageId> = roots.iter().map(|r| table.id(r)).collect();
+        let libs = table.libs(&roots)?;
+        // Each path with its own lib.
+        Ok(libs
+            .into_iter()
+            .map(|(path, lib)| {
+                if lib == make_addr(&path, "build_lib") {
+                    path
+                } else {
+                    format!("{path} with {lib}")
+                }
+            })
+            .collect())
+    }
+
+    /// What a package imports comes first, in import order, a package many
+    /// import comes once, where it was first met, and the package itself comes
+    /// last. The order is a function of the listings alone, so a spec is the
+    /// same on every run; the drivers sort at the hash as well.
     #[test]
-    fn compose_closures_dedups_diamond_and_keeps_deps_first() {
-        // T1.3 froze the closure-composition contract while switching import paths
-        // to `Arc<str>`: children's transitive libs come first, a diamond dep
-        // appears once (first-seen wins), and the composing node's own lib is
-        // appended last. `import_closure` and `collect_libs_inner` both route
-        // through `compose_closures`, so this freezes both.
-        let mk = |ip: &str| {
-            (
-                Arc::<str>::from(ip),
-                Addr::new(PkgBuf::from("p"), format!("lib_{ip}"), Default::default()),
-            )
-        };
+    fn libs_come_deps_first_each_once_in_import_order() {
         // Diamond: top → {left, right}; left → shared; right → shared.
-        let left = Arc::new(ImportClosure {
-            libs: vec![mk("shared"), mk("left")],
-        });
-        let right = Arc::new(ImportClosure {
-            libs: vec![mk("shared"), mk("right")],
-        });
-
-        let composed = compose_closures(&[left, right], Some(mk("top")));
-        let ips: Vec<&str> = composed.iter().map(|(ip, _)| ip.as_ref()).collect();
+        let diamond: &[(&str, &[&str])] = &[
+            ("top", &["left", "right"]),
+            ("left", &["shared"]),
+            ("right", &["shared"]),
+            ("shared", &[]),
+        ];
         assert_eq!(
-            ips,
-            ["shared", "left", "right", "top"],
-            "deps-first, diamond 'shared' deduped to its first occurrence, self last"
+            libs_in(diamond, &[], &["top"]).expect("libs"),
+            ["shared", "left", "right", "top"]
         );
+        // Several roots, as `resolve_libs` passes a package's imports: what
+        // an earlier root reached is not repeated.
+        assert_eq!(
+            libs_in(diamond, &[], &["right", "left", "right"]).expect("libs"),
+            ["shared", "right", "left"]
+        );
+        // A later import that an earlier one reaches.
+        assert_eq!(
+            libs_in(
+                &[
+                    ("top", &["l", "r"]),
+                    ("l", &["base"]),
+                    ("r", &["base", "l"]),
+                    ("base", &[]),
+                ],
+                &[],
+                &["top"]
+            )
+            .expect("libs"),
+            ["base", "l", "r", "top"]
+        );
+        // A package with no lib to link still brings what it imports.
+        assert_eq!(
+            libs_in(diamond, &["left"], &["top"]).expect("libs"),
+            ["shared", "right", "top"]
+        );
+    }
 
-        // Without a self lib (the `collect_libs_inner` shape), only the merged,
-        // deduped child set remains.
-        let a = Arc::new(ImportClosure {
-            libs: vec![mk("x"), mk("y")],
-        });
-        let b = Arc::new(ImportClosure {
-            libs: vec![mk("y"), mk("z")],
-        });
-        let merged = compose_closures(&[a, b], None);
-        let ips: Vec<&str> = merged.iter().map(|(ip, _)| ip.as_ref()).collect();
-        assert_eq!(ips, ["x", "y", "z"], "diamond 'y' deduped, order preserved");
+    /// The same libs, in the same order, as composing closures package by
+    /// package: for one root and for several, over a sparse and a dense graph
+    /// with shared and repeated imports, and packages without a lib.
+    #[test]
+    fn libs_match_composing_closures_package_by_package() {
+        /// `lists` one after the other, each lib where it first is.
+        fn merged(lists: impl IntoIterator<Item = Vec<String>>) -> Vec<String> {
+            let mut libs: Vec<String> = Vec::new();
+            for lib in lists.into_iter().flatten() {
+                if !libs.contains(&lib) {
+                    libs.push(lib);
+                }
+            }
+            libs
+        }
+        fn composed(
+            graph: &[(String, Vec<String>)],
+            no_lib: &[&str],
+            path: &str,
+            memo: &mut HashMap<String, Vec<String>>,
+        ) -> Vec<String> {
+            if let Some(done) = memo.get(path) {
+                return done.clone();
+            }
+            let (_, imports) = graph.iter().find(|(p, _)| p == path).expect("package");
+            let imported: Vec<Vec<String>> = imports
+                .iter()
+                .map(|import| composed(graph, no_lib, import, memo))
+                .collect();
+            let mut libs = merged(imported);
+            if !no_lib.contains(&path) && !libs.iter().any(|l| l == path) {
+                libs.push(path.to_string());
+            }
+            memo.insert(path.to_string(), libs.clone());
+            libs
+        }
+
+        // Fixed pseudo-random DAGs: package `i` imports up to `most` of those
+        // below it, in a scrambled order, and every third one repeats its
+        // first import at the end.
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = move |n: u64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        for most in [6, 40] {
+            let graph: Vec<(String, Vec<String>)> = (0..60u64)
+                .map(|i| {
+                    let mut imports: Vec<String> = (0..if i == 0 { 0 } else { next(most + 1) })
+                        .map(|_| format!("p{}", next(i)))
+                        .collect();
+                    if i % 3 == 0 {
+                        imports.extend(imports.first().cloned());
+                    }
+                    (format!("p{i}"), imports)
+                })
+                .collect();
+            let borrowed: Vec<(&str, Vec<&str>)> = graph
+                .iter()
+                .map(|(p, i)| (p.as_str(), i.iter().map(String::as_str).collect()))
+                .collect();
+            let borrowed: Vec<(&str, &[&str])> =
+                borrowed.iter().map(|(p, i)| (*p, i.as_slice())).collect();
+            let no_lib = ["p3", "p17", "p40"];
+
+            let mut memo = HashMap::new();
+            let roots: [&[&str]; 8] = [
+                &["p59"],
+                &["p58"],
+                &["p31"],
+                &["p17"],
+                &["p31", "p59", "p58"],
+                &["p59", "p58", "p31"],
+                &["p5", "p17", "p44", "p17", "p5"],
+                &["p40", "p3", "p0"],
+            ];
+            for roots in roots {
+                let want = merged(
+                    roots
+                        .iter()
+                        .map(|root| composed(&graph, &no_lib, root, &mut memo)),
+                );
+                assert_eq!(
+                    libs_in(&borrowed, &no_lib, roots).expect("libs"),
+                    want,
+                    "at most {most} imports, from {roots:?}"
+                );
+            }
+        }
+    }
+
+    /// Go refuses packages that import each other. The walk says which, and
+    /// hangs on none.
+    #[test]
+    fn libs_report_an_import_cycle() {
+        let err = |graph, roots| format!("{:#}", libs_in(graph, &[], roots).expect_err("cycle"));
+        assert_eq!(
+            err(
+                &[
+                    ("main", &["fine", "x"]),
+                    ("fine", &[]),
+                    ("x", &["fine", "y"]),
+                    ("y", &["x"]),
+                ],
+                &["main"]
+            ),
+            "import cycle not allowed: x -> y -> x"
+        );
+        assert_eq!(
+            err(&[("x", &["x"])], &["x"]),
+            "import cycle not allowed: x -> x"
+        );
+    }
+
+    /// A package nobody listed is an error, not a silently shorter list.
+    #[test]
+    fn libs_refuse_a_package_that_was_not_listed() {
+        let mut table = PackageTable::default();
+        let top = table.id("top");
+        let imports = vec![table.id("missing")];
+        table.packages[top]
+            .listing
+            .set(Listing { lib: None, imports })
+            .expect("listed once");
+        let err = table.libs(&[top]).expect_err("not listed");
+        assert_eq!(format!("{err:#}"), "missing was not listed");
     }
 
     fn make_get_req(addr: Addr, workspace_root: &std::path::Path) -> GetRequest {
@@ -6168,7 +6543,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
 
     /// A stdlib import's `build_lib` addr is derived syntactically
     /// (`encode_stdlib`), so on the direct-libs lane its `_golist` is read for
-    /// exactly one thing — the sub-imports — which `collect_libs_inner` then
+    /// exactly one thing — the sub-imports — which `resolve_libs` then
     /// discards. That made every `build_lib` in the tree force an
     /// `executor.result()` (cold: a sandboxed `go list`) per std package it
     /// directly imports, for a value nobody reads.
@@ -6217,6 +6592,630 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             !std_golist_reads(&seen).is_empty(),
             "build's transitive closure must still walk stdlib _golist"
         );
+    }
+
+    /// A package of the module at `root`, importing others of it.
+    fn write_package(root: &Path, pkg: &str, imports: &[impl AsRef<str>]) {
+        let imports: String = imports
+            .iter()
+            .map(|i| format!("import _ \"example.com/m/{}\"\n", i.as_ref()))
+            .collect();
+        std::fs::create_dir_all(root.join(pkg)).expect("mkdir");
+        std::fs::write(
+            root.join(pkg).join("x.go"),
+            format!("package {pkg}\n\n{imports}"),
+        )
+        .expect("write");
+    }
+
+    /// A module of `layers` × `width` packages, each importing every package
+    /// of the layer below: `width ^ layers` import paths through it. `top`
+    /// imports the last layer.
+    fn wide_diamond(layers: usize, width: usize) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let write =
+            |pkg: &str, imports: Vec<String>| write_package(dir.path(), pkg, imports.as_slice());
+        std::fs::write(
+            dir.path().join("go.mod"),
+            "module example.com/m\n\ngo 1.22\n",
+        )
+        .expect("write");
+        let layer = |l: usize| (0..width).map(move |w| format!("l{l}w{w}")).collect();
+        for l in 0..layers {
+            for w in 0..width {
+                write(
+                    &format!("l{l}w{w}"),
+                    if l == 0 { vec![] } else { layer(l - 1) },
+                );
+            }
+        }
+        write("top", layer(layers - 1));
+        dir
+    }
+
+    /// What `pkg` of a [`wide_diamond`] links, as one `get` works it out.
+    async fn libs_of(
+        p: &Provider,
+        executor: Arc<dyn ProviderExecutor>,
+        pkg: &str,
+    ) -> anyhow::Result<Vec<(String, Addr)>> {
+        let libs = p
+            .inner
+            .collect_transitive_libs(
+                executor,
+                &[format!("example.com/m/{pkg}")],
+                &[],
+                &VariantRef::new("host", ""),
+                &p.inner.workspace_root,
+            )
+            .await?;
+        Ok(libs.libs.clone())
+    }
+
+    async fn libs_of_top(p: &Provider, executor: Arc<dyn ProviderExecutor>) -> Vec<(String, Addr)> {
+        libs_of(p, executor, "top").await.expect("collect")
+    }
+
+    /// What one walk finished, the next one takes: it lists only its own
+    /// packages, and links what it would have linked on its own.
+    #[tokio::test]
+    async fn a_finished_closure_is_reused_by_another_root() {
+        require_go!();
+        let dir = wide_diamond(4, 3);
+        write_package(dir.path(), "other", &["l2w1", "fresh"]);
+        write_package(dir.path(), "fresh", &["l0w2"]);
+        let provider =
+            || Provider::new(dir.path().to_path_buf(), test_runtime()).expect("provider");
+        let clean = libs_of(&provider(), test_executor(dir.path()), "other")
+            .await
+            .expect("clean");
+        // `l2w1` and the six packages below it, `fresh`, `other`.
+        assert_eq!(clean.len(), 9, "{clean:?}");
+
+        let p = provider();
+        libs_of_top(&p, test_executor(dir.path())).await;
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let executor = Arc::new(RecordingExecutor {
+            inner: test_executor(dir.path()),
+            seen: Arc::clone(&seen),
+        });
+        assert_eq!(libs_of(&p, executor, "other").await.expect("reuse"), clean);
+
+        let mut asked = seen.lock().clone();
+        asked.sort();
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        assert!(asked[0].starts_with("//fresh:_golist"), "{asked:?}");
+        assert!(asked[1].starts_with("//other:_golist"), "{asked:?}");
+    }
+
+    /// A failed listing is not remembered, and neither is a result without it:
+    /// the same provider then gives what a clean one does. `top` was
+    /// listed, though not finished, and is not listed again.
+    #[tokio::test]
+    async fn a_listing_that_failed_once_leaves_nothing_behind() {
+        require_go!();
+        let dir = wide_diamond(4, 3);
+        let provider =
+            || Provider::new(dir.path().to_path_buf(), test_runtime()).expect("provider");
+        let clean = libs_of_top(&provider(), test_executor(dir.path())).await;
+
+        let p = provider();
+        let failing = HeldExecutor::new(dir.path(), |pkg| (pkg == "l0w1").then(fails));
+        let err = libs_of(&p, failing, "top")
+            .await
+            .expect_err("the listing failed");
+        assert!(format!("{err:#}").contains("listing failed"), "{err:#}");
+
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let recording = Arc::new(RecordingExecutor {
+            inner: test_executor(dir.path()),
+            seen: Arc::clone(&seen),
+        });
+        assert_eq!(libs_of_top(&p, recording).await, clean);
+        let asked = seen.lock().clone();
+        assert!(
+            asked.iter().any(|a| a.starts_with("//l0w1:_golist"))
+                && !asked.iter().any(|a| a.starts_with("//top:")),
+            "{asked:?}"
+        );
+    }
+
+    /// A package many others import is listed once per walk, not once per
+    /// path to it.
+    #[tokio::test]
+    async fn a_wide_diamond_is_listed_once_per_package() {
+        require_go!();
+        let dir = wide_diamond(5, 3);
+        let p = Provider::new(dir.path().to_path_buf(), test_runtime()).expect("provider");
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let executor = Arc::new(RecordingExecutor {
+            inner: test_executor(dir.path()),
+            seen: Arc::clone(&seen),
+        });
+        let libs = libs_of_top(&p, executor).await;
+
+        // Deps first, each layer in import order.
+        let mut want: Vec<String> = (0..5)
+            .flat_map(|l| (0..3).map(move |w| format!("example.com/m/l{l}w{w}")))
+            .collect();
+        want.push("example.com/m/top".to_string());
+        assert_eq!(
+            libs.iter().map(|(ip, _)| ip.clone()).collect::<Vec<_>>(),
+            want
+        );
+
+        let mut asked = seen.lock().clone();
+        asked.sort();
+        let total = asked.len();
+        asked.dedup();
+        assert_eq!(
+            (total, asked.len()),
+            (16, 16),
+            "one listing per package: {asked:?}"
+        );
+    }
+
+    /// What a listing waits for before it is read, or fails with.
+    type Hold = BoxFuture<'static, anyhow::Result<()>>;
+    type HoldOf = dyn Fn(&str) -> Option<Hold> + Send + Sync;
+
+    /// Holds the listings `hold` returns something for, told their package.
+    struct HeldExecutor {
+        inner: Arc<dyn ProviderExecutor>,
+        hold: Box<HoldOf>,
+        /// How many held listings were asked for.
+        calls: AtomicUsize,
+        /// A permit for each of them.
+        asked: tokio::sync::Semaphore,
+    }
+
+    impl HeldExecutor {
+        fn new(
+            root: &Path,
+            hold: impl Fn(&str) -> Option<Hold> + Send + Sync + 'static,
+        ) -> Arc<Self> {
+            Self::over(test_executor(root), hold)
+        }
+
+        fn over(
+            inner: Arc<dyn ProviderExecutor>,
+            hold: impl Fn(&str) -> Option<Hold> + Send + Sync + 'static,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                inner,
+                hold: Box::new(hold),
+                calls: AtomicUsize::new(0),
+                asked: tokio::sync::Semaphore::new(0),
+            })
+        }
+
+        /// Until `n` more held listings were asked for.
+        async fn asked(&self, n: u32) {
+            soon("the listings are asked for", self.asked.acquire_many(n))
+                .await
+                .expect("open")
+                .forget();
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    /// `f`, which only a hang makes take this long.
+    async fn soon<F: std::future::Future>(what: &str, f: F) -> F::Output {
+        tokio::time::timeout(std::time::Duration::from_secs(30), f)
+            .await
+            .unwrap_or_else(|_| panic!("hung: {what}"))
+    }
+
+    fn after(gate: &Arc<tokio::sync::Semaphore>) -> Hold {
+        let gate = Arc::clone(gate);
+        Box::pin(async move {
+            gate.acquire().await.context("closed")?.forget();
+            Ok(())
+        })
+    }
+
+    fn fails() -> Hold {
+        Box::pin(async { anyhow::bail!("listing failed") })
+    }
+
+    fn together(barrier: &Arc<tokio::sync::Barrier>) -> Hold {
+        let barrier = Arc::clone(barrier);
+        Box::pin(async move {
+            barrier.wait().await;
+            Ok(())
+        })
+    }
+
+    impl ProviderExecutor for HeldExecutor {
+        fn result<'a>(&'a self, addr: &'a Addr) -> BoxFuture<'a, anyhow::Result<Arc<EResult>>> {
+            Box::pin(async move {
+                if let Some(hold) = (self.hold)(addr.package.as_str()) {
+                    self.calls.fetch_add(1, Ordering::SeqCst);
+                    self.asked.add_permits(1);
+                    hold.await?;
+                }
+                self.inner.result(addr).await
+            })
+        }
+        fn states_under<'a>(
+            &'a self,
+            prefix: &'a hmodel::htpkg::PkgBuf,
+        ) -> BoxFuture<'a, anyhow::Result<Vec<State>>> {
+            self.inner.states_under(prefix)
+        }
+        fn query<'a>(
+            &'a self,
+            m: &'a hmodel::htmatcher::Matcher,
+            extra_skip: &'a [String],
+        ) -> BoxFuture<'a, anyhow::Result<Vec<Addr>>> {
+            self.inner.query(m, extra_skip)
+        }
+    }
+
+    /// Two `get`s that need the same imports at once each ask the engine for
+    /// them: one that waited for the other instead would hide its dependency,
+    /// and a cycle through it would hang. Both get what one alone gets, in the
+    /// same order.
+    #[tokio::test]
+    async fn concurrent_walks_each_ask_the_engine_and_agree() {
+        require_go!();
+        let dir = wide_diamond(4, 3);
+        let alone = libs_of_top(
+            &Provider::new(dir.path().to_path_buf(), test_runtime()).expect("provider"),
+            test_executor(dir.path()),
+        )
+        .await;
+
+        let p = Provider::new(dir.path().to_path_buf(), test_runtime()).expect("provider");
+        let both = Arc::new(tokio::sync::Barrier::new(2));
+        let executor = || {
+            let both = Arc::clone(&both);
+            HeldExecutor::new(dir.path(), move |pkg| {
+                (pkg == "top").then(|| together(&both))
+            })
+        };
+        let (a, b) = soon(
+            "one walk waits for the other",
+            futures::future::join(libs_of_top(&p, executor()), libs_of_top(&p, executor())),
+        )
+        .await;
+        assert_eq!(a, alone);
+        assert_eq!(b, alone);
+    }
+
+    /// The same for a compile, whose two `get`s need the very same answer:
+    /// neither waits for the other to work it out.
+    #[tokio::test]
+    async fn concurrent_direct_libs_each_ask_the_engine_and_agree() {
+        require_go!();
+        let dir = wide_diamond(1, 2);
+        let p = Provider::new(dir.path().to_path_buf(), test_runtime()).expect("provider");
+        let both = Arc::new(tokio::sync::Barrier::new(2));
+        let direct = || {
+            let both = Arc::clone(&both);
+            let executor = HeldExecutor::new(dir.path(), move |pkg| {
+                (pkg == "l0w1").then(|| together(&both))
+            });
+            let imports = ["l0w1", "l0w0"].map(|i| format!("example.com/m/{i}"));
+            let p = &p.inner;
+            async move {
+                let vref = VariantRef::new("host", "");
+                p.collect_direct_libs(executor, &imports, &[], &vref, &p.workspace_root)
+                    .await
+                    .expect("direct libs")
+            }
+        };
+        let (a, b) = soon(
+            "one get waits for the other",
+            futures::future::join(direct(), direct()),
+        )
+        .await;
+        let want: Vec<(String, Addr)> = ["l0w0", "l0w1"]
+            .iter()
+            .map(|pkg| (format!("example.com/m/{pkg}"), make_addr(pkg, "build_lib")))
+            .collect();
+        assert_eq!(a.libs, want);
+        assert_eq!(b.libs, want);
+    }
+
+    /// Packages that import each other are refused by every walk that meets
+    /// them, those at the same time and those after: no walk waits inside the
+    /// cycle, and none leaves an answer another would take.
+    #[tokio::test]
+    async fn every_walk_reports_a_go_import_cycle() {
+        require_go!();
+        const WALKS: usize = 3;
+        let dir = wide_diamond(1, 1);
+        for (pkg, import) in [("main1", "x"), ("main2", "y"), ("x", "y"), ("y", "x")] {
+            write_package(dir.path(), pkg, &[import]);
+        }
+        let p = Provider::new(dir.path().to_path_buf(), test_runtime()).expect("provider");
+        let refused = |libs: anyhow::Result<Vec<(String, Addr)>>| {
+            let err = format!("{:#}", libs.expect_err("a cycle has no libs"));
+            assert!(err.contains("import cycle not allowed"), "{err}");
+        };
+
+        // All are at `x` or `y` before any gets past it.
+        let all = Arc::new(tokio::sync::Barrier::new(WALKS));
+        let walk = |pkg| {
+            let (all, first) = (Arc::clone(&all), AtomicUsize::new(0));
+            let executor = HeldExecutor::new(dir.path(), move |pkg| {
+                (["x", "y"].contains(&pkg) && first.fetch_add(1, Ordering::SeqCst) == 0)
+                    .then(|| together(&all))
+            });
+            libs_of(&p, executor, pkg)
+        };
+        let ends = soon(
+            "a walk waits in the cycle",
+            futures::future::join_all(["main1", "main2", "x"].map(walk)),
+        )
+        .await;
+        assert_eq!(ends.len(), WALKS);
+        ends.into_iter().for_each(refused);
+
+        for pkg in ["main1", "y"] {
+            let later = libs_of(&p, test_executor(dir.path()), pkg);
+            refused(soon("a later walk hangs", later).await);
+        }
+    }
+
+    /// Answers from what `inner` answered before, and lets others run first.
+    struct ReplayExecutor {
+        inner: Arc<dyn ProviderExecutor>,
+        results: parking_lot::Mutex<HashMap<Addr, Arc<EResult>>>,
+    }
+
+    impl ProviderExecutor for ReplayExecutor {
+        fn result<'a>(&'a self, addr: &'a Addr) -> BoxFuture<'a, anyhow::Result<Arc<EResult>>> {
+            Box::pin(async move {
+                let known = self.results.lock().get(addr).cloned();
+                if let Some(result) = known {
+                    tokio::task::yield_now().await;
+                    return Ok(result);
+                }
+                let result = self.inner.result(addr).await?;
+                self.results
+                    .lock()
+                    .insert(addr.clone(), Arc::clone(&result));
+                Ok(result)
+            })
+        }
+        fn states_under<'a>(
+            &'a self,
+            prefix: &'a hmodel::htpkg::PkgBuf,
+        ) -> BoxFuture<'a, anyhow::Result<Vec<State>>> {
+            self.inner.states_under(prefix)
+        }
+        fn query<'a>(
+            &'a self,
+            m: &'a hmodel::htmatcher::Matcher,
+            extra_skip: &'a [String],
+        ) -> BoxFuture<'a, anyhow::Result<Vec<Addr>>> {
+            self.inner.query(m, extra_skip)
+        }
+    }
+
+    /// Many walks at once in parallel, a third of them failing and a third
+    /// dropped at some listing: each that is left ends, with what a walk alone
+    /// gives.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn walks_survive_others_that_fail_or_are_dropped() {
+        require_go!();
+        const ROUNDS: usize = 40;
+        const WALKS: usize = 24;
+        let dir = wide_diamond(5, 4);
+        let roots = ["top", "l4w0", "l4w3", "l3w1", "l2w2"];
+        let provider =
+            || Provider::new(dir.path().to_path_buf(), test_runtime()).expect("provider");
+        let replay: Arc<dyn ProviderExecutor> = Arc::new(ReplayExecutor {
+            inner: test_executor(dir.path()),
+            results: Default::default(),
+        });
+        let mut clean = HashMap::new();
+        for root in roots {
+            let libs = libs_of(&provider(), Arc::clone(&replay), root).await;
+            clean.insert(root, libs.expect("clean"));
+        }
+
+        let (mut survived, mut failed, mut dropped) = (0, 0, 0);
+        for round in 0..ROUNDS {
+            let p = Arc::new(provider());
+            let walks: Vec<_> = (0..WALKS)
+                .map(|n| {
+                    let root = roots[(n + round) % roots.len()];
+                    // The listing it asks for that ends it, if any does.
+                    let last = (n + round) % 7;
+                    let nth = AtomicUsize::new(0);
+                    let executor = HeldExecutor::over(Arc::clone(&replay), move |_| {
+                        (n % 3 != 0 && nth.fetch_add(1, Ordering::SeqCst) == last).then(|| {
+                            if n % 3 == 1 {
+                                fails()
+                            } else {
+                                Box::pin(std::future::pending())
+                            }
+                        })
+                    });
+                    (n, root, walk(&p, &executor, root), executor)
+                })
+                .collect();
+            for (n, root, mut task, executor) in walks {
+                // One that never got to the listing that ends it survives.
+                let end = tokio::select! {
+                    end = soon("a walk left behind", &mut task) => Some(end.expect("no panic")),
+                    () = executor.asked(1), if n % 3 == 2 => None,
+                };
+                match end {
+                    None => {
+                        task.abort();
+                        dropped += 1;
+                    }
+                    Some(Ok(libs)) => {
+                        assert_eq!(libs, clean[root], "round {round}, walk {n} of {root}");
+                        survived += 1;
+                    }
+                    Some(Err(err)) => {
+                        assert_eq!(n % 3, 1, "round {round}, walk {n} of {root}: {err:#}");
+                        failed += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            survived >= ROUNDS * WALKS / 3 && failed > 0 && dropped > 0,
+            "{survived} survived, {failed} failed, {dropped} were dropped"
+        );
+    }
+
+    type LibsTask = tokio::task::JoinHandle<anyhow::Result<Vec<(String, Addr)>>>;
+
+    fn walk(p: &Arc<Provider>, executor: &Arc<HeldExecutor>, pkg: &'static str) -> LibsTask {
+        let (p, executor) = (Arc::clone(p), Arc::clone(executor));
+        tokio::spawn(async move { libs_of(&p, executor, pkg).await })
+    }
+
+    /// A walk of `top` of a one-layer [`wide_diamond`], asking for each of its
+    /// `width` packages and getting none.
+    struct Stuck {
+        walk: LibsTask,
+        fail: Arc<tokio::sync::Semaphore>,
+    }
+
+    impl Stuck {
+        async fn new(p: &Arc<Provider>, width: usize) -> Self {
+            let fail = Arc::new(tokio::sync::Semaphore::new(0));
+            let executor = HeldExecutor::new(&p.inner.workspace_root, {
+                let fail = Arc::clone(&fail);
+                move |pkg| {
+                    pkg.starts_with("l0").then(|| -> Hold {
+                        let fail = after(&fail);
+                        Box::pin(async move {
+                            fail.await?;
+                            fails().await
+                        })
+                    })
+                }
+            });
+            let walk = walk(p, &executor, "top");
+            executor.asked(width as u32).await;
+            Self { walk, fail }
+        }
+
+        async fn ends_dropped(self) {
+            self.walk.abort();
+            let end = soon("the walk is dropped", self.walk).await;
+            assert!(end.is_err_and(|e| e.is_cancelled()));
+        }
+
+        async fn ends_failed(self) {
+            self.fail.add_permits(1);
+            let end = soon("the walk fails", self.walk).await.expect("no panic");
+            let err = end.expect_err("a listing failed");
+            assert!(format!("{err:#}").contains("listing failed"), "{err:#}");
+        }
+    }
+
+    /// A walk leaves to another what that one is asking for. When the other
+    /// ends before it read any of it, the walk asks for all of it at once: one
+    /// at a time would make every survivor of a failed walk list its packages
+    /// in sequence.
+    async fn takes_over<F: std::future::Future<Output = ()>>(end: impl FnOnce(Stuck) -> F) {
+        const WIDTH: usize = 5;
+        let dir = wide_diamond(1, WIDTH);
+        let provider =
+            || Provider::new(dir.path().to_path_buf(), test_runtime()).expect("provider");
+        let clean = libs_of_top(&provider(), test_executor(dir.path())).await;
+        assert_eq!(clean.len(), WIDTH + 1);
+
+        let p = Arc::new(provider());
+        let a = Stuck::new(&p, WIDTH).await;
+
+        // The first listing waits for `first`, the others for each other.
+        let first = Arc::new(tokio::sync::Semaphore::new(0));
+        let b = HeldExecutor::new(dir.path(), {
+            let first = Arc::clone(&first);
+            let rest = Arc::new(tokio::sync::Barrier::new(WIDTH - 1));
+            let nth = AtomicUsize::new(0);
+            move |pkg| {
+                pkg.starts_with("l0")
+                    .then(|| match nth.fetch_add(1, Ordering::SeqCst) {
+                        0 => after(&first),
+                        _ => together(&rest),
+                    })
+            }
+        });
+        let walk_b = walk(&p, &b, "top");
+        b.asked(1).await;
+        assert_eq!(b.calls(), 1, "the rest is left to A");
+
+        end(a).await;
+        first.add_permits(1);
+        let libs = soon("B asks for the rest together", walk_b)
+            .await
+            .expect("no panic")
+            .expect("B's libs");
+        assert_eq!(libs, clean);
+        assert_eq!(b.calls(), WIDTH);
+    }
+
+    #[tokio::test]
+    async fn a_walk_takes_over_from_one_that_was_dropped() {
+        require_go!();
+        takes_over(Stuck::ends_dropped).await;
+    }
+
+    #[tokio::test]
+    async fn a_walk_takes_over_from_one_that_failed() {
+        require_go!();
+        takes_over(Stuck::ends_failed).await;
+    }
+
+    /// It does not first wait for all it asked for itself: one slow listing of
+    /// its own would hold up what it could be listing meanwhile.
+    #[tokio::test]
+    async fn a_busy_walk_takes_over_from_one_that_was_dropped() {
+        require_go!();
+        const WIDTH: usize = 3;
+        let dir = wide_diamond(1, WIDTH);
+        write_package(dir.path(), "busy", &["quick", "slow", "top"]);
+        write_package(dir.path(), "quick", &[""; 0]);
+        write_package(dir.path(), "slow", &[""; 0]);
+        let provider =
+            || Provider::new(dir.path().to_path_buf(), test_runtime()).expect("provider");
+        let clean = libs_of(&provider(), test_executor(dir.path()), "busy")
+            .await
+            .expect("clean");
+
+        let p = Arc::new(provider());
+        let a = Stuck::new(&p, WIDTH).await;
+        let quick = Arc::new(tokio::sync::Semaphore::new(0));
+        let slow = Arc::new(tokio::sync::Semaphore::new(0));
+        let b = HeldExecutor::new(dir.path(), {
+            let (quick, slow) = (Arc::clone(&quick), Arc::clone(&slow));
+            move |pkg| match pkg {
+                "quick" => Some(after(&quick)),
+                "slow" => Some(after(&slow)),
+                pkg if pkg.starts_with("l0") => Some(Box::pin(async { Ok(()) })),
+                _ => None,
+            }
+        });
+        let walk_b = walk(&p, &b, "busy");
+        b.asked(2).await;
+        assert_eq!(b.calls(), 2, "the rest is left to A");
+
+        a.ends_dropped().await;
+        quick.add_permits(1);
+        // `slow` is still being listed.
+        b.asked(WIDTH as u32).await;
+        slow.add_permits(1);
+        let libs = soon("B ends", walk_b)
+            .await
+            .expect("no panic")
+            .expect("B's libs");
+        assert_eq!(libs, clean);
+        assert_eq!(b.calls(), 2 + WIDTH);
     }
 
     #[tokio::test]

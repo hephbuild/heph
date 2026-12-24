@@ -694,11 +694,9 @@ async fn host_launcher_from_another_go_fails_the_probe() -> anyhow::Result<()> {
     assert_eq!(m.count(Tag::Launcher, true)?, 1, "{:?}", m.invocations()?);
 
     // Nothing was cached: the next heph process on this workspace probes, and
-    // fails, again. A second request on the same engine would not show it:
-    // the go provider memoizes its `_golist` reads for its own lifetime,
-    // errors included (`import_closure_cache`), so that request fails on the
-    // first one's error without resolving the probe. A fresh engine over the
-    // same home and local cache is what "the next request" is here.
+    // fails, again. A fresh engine over the same home and local cache is that
+    // process: it shares what is on disk and nothing the first one held in
+    // memory.
     let Workspace { dir, engine } = cold.ws;
     drop(engine);
     let next = open(&m, mode, &remote, dir)?;
