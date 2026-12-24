@@ -13,7 +13,7 @@
 )]
 
 use crate::common;
-use crate::query_wait_cycle::addr;
+use crate::query_wait_cycle::{addr, until};
 use anyhow::Context as _;
 use hcore::htvalue::Value;
 use heph::engine::driver_managed::{ManagedDriver, ManagedRunRequest, ManagedRunResponse};
@@ -881,8 +881,57 @@ async fn builds_in_every_order(
     Ok(())
 }
 
-/// Every target of the cycle asked for at once: whichever chain gets where
-/// first, each ends with what it has when asked for alone.
+/// `//mid:b` is built in its own right while `//inner:late`, which its query
+/// takes, still waits for `//tools:dep`. Each chain then waits on the other,
+/// and it is `//tools:dep`'s look at `//outer:a` that is given up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_build_started_while_its_match_is_being_resolved_gets_the_full_answer()
+-> anyhow::Result<()> {
+    const LATE: &str = "//inner:late";
+    for fail_fast in MODES {
+        let held = Arc::new(Semaphore::new(0));
+        let graph = graph_with(
+            vec![
+                target(DEP, &[], &[&wanted()]),
+                target(B, &[], &[&query("tree_output(inner)")]),
+                generator(LATE, &[DEP]),
+            ],
+            &[(A, B)],
+            Extra {
+                held: vec![(addr(DEP), Arc::clone(&held))],
+                ..Extra::default()
+            },
+        )?;
+        let graph = Arc::new(graph);
+        let rs = graph.state(fail_fast);
+        let start = |target: &'static str| {
+            let (graph, rs) = (Arc::clone(&graph), Arc::clone(&rs));
+            tokio::spawn(async move { graph.output(&rs, target).await })
+        };
+        let late = start(LATE);
+        until("//tools:dep is resolved", || graph.gets(DEP) > 0).await?;
+        let b = start(B);
+        // The inventory is the process's, but no other test has this target.
+        let both_wait = || {
+            let mut cells = hcore::hmemoizer::inventory().into_iter();
+            cells.any(|c| {
+                c.tag == "def" && c.key.contains("\"late\"") && c.waiters.is_some_and(|w| w > 1)
+            })
+        };
+        until("//mid:b's query waits on its match", both_wait).await?;
+        held.add_permits(1);
+        assert_eq!(b.await??, "dep\nlate\nb\n", "fail_fast={fail_fast}");
+        assert_eq!(late.await??, "dep\nlate\n", "fail_fast={fail_fast}");
+        assert_eq!(graph.output(&rs, DEP).await?, "dep\n");
+        assert_eq!(graph.output(&rs, A).await?, "a\n");
+    }
+    Ok(())
+}
+
+/// Every target of the cycle asked for at once, in rounds: each ends with
+/// what it has when asked for alone. It guards the interleavings that come
+/// up, no more. Of two looks in one wait cycle the one at the smallest address
+/// is given up, wanted or not, so another graph can get a short answer still.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cycle_met_from_everywhere_at_once() -> anyhow::Result<()> {
     for round in 0..25 {

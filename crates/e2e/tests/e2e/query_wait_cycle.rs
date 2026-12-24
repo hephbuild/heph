@@ -117,7 +117,7 @@ fn start(
     })
 }
 
-async fn until(what: &str, ready: impl Fn() -> bool) -> anyhow::Result<()> {
+pub(crate) async fn until(what: &str, ready: impl Fn() -> bool) -> anyhow::Result<()> {
     tokio::time::timeout(BOUND, async {
         while !ready() {
             tokio::time::sleep(Duration::from_millis(5)).await;
