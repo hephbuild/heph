@@ -747,6 +747,40 @@ async fn a_cycle_through_a_credential_is_kept_for_no_one_else() -> anyhow::Resul
     Ok(())
 }
 
+/// `//inner:c`, met by the look at `//outer:a`, needs a group with two broken
+/// deps beside the cycle. To know every cycle, all of it is resolved, and a
+/// fail-fast request still says of the group what it says without the look.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_look_adds_no_failure_to_a_fail_fast_request() -> anyhow::Result<()> {
+    const G: &str = "//far:group";
+    let missing = ["//far:missing1", "//far:missing2"];
+    for look in [false, true] {
+        let group = Target {
+            driver: "group".into(),
+            run: None,
+            out: HashMap::new(),
+            ..target(G, &[], &missing)
+        };
+        let graph = graph(
+            vec![
+                target(DEP, &[], &[&wanted()]),
+                group,
+                target(B, &[], &[&query("tree_output(inner)")]),
+                generator(C, &[DEP, G]),
+            ],
+            &[(A, B)],
+        )?;
+        let rs = graph.state(true);
+        if look {
+            drop(graph.output(&rs, DEP).await);
+        }
+        let err = format!("{:#}", graph.output(&rs, G).await.expect_err("broken"));
+        let named = missing.iter().filter(|m| err.contains(**m)).count();
+        assert_eq!(named, 1, "after a look: {look}: {err}");
+    }
+    Ok(())
+}
+
 const X: &str = "//side:x";
 
 /// `//mid:b`'s query lists `//listed`, and that `list` builds `//side:x`,

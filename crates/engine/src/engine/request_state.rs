@@ -9,7 +9,7 @@ use crate::engine::result::{
 };
 use crate::engine::spec::EngineTargetSpec;
 use hcore::hasync::StdCancellationToken;
-use hcore::hmemoizer::Memoizer;
+use hcore::hmemoizer::{Memoizer, MultiError, find};
 use hmodel::htaddr::{Addr, AddrInner};
 use hmodel::htpkg::PkgBuf;
 use parking_lot::Mutex;
@@ -1425,6 +1425,7 @@ pub(crate) struct Ring {
 /// Rides a [`CycleError`] out of a memo cell computed under a speculative
 /// state: the cycle may be closed by the look itself, which is no dependency,
 /// so it holds for that look and nobody else ([`RequestState::memoized`]).
+/// Rides the failures a [probe](RequestState::probe) met together, too.
 /// `None`: computed under no look, whatever an inner mark says. Prints
 /// nothing: it is not a cause.
 #[derive(Debug)]
@@ -1434,7 +1435,6 @@ struct FoundUnder(Option<Arc<Speculation>>);
 /// cycle. The outermost mark is then always the cell's own; an error no look
 /// touched is left as it is.
 fn mark_cycle(e: anyhow::Error, look: Option<Arc<Speculation>>) -> anyhow::Error {
-    use hcore::hmemoizer::find;
     if find::<CycleError>(&e).is_none() || (look.is_none() && find::<FoundUnder>(&e).is_none()) {
         return e;
     }
@@ -2914,12 +2914,22 @@ impl RequestState {
         }
         loop {
             let (look, compute) = (self.speculative.clone(), compute());
+            // Of a probe in a fail-fast request: it went on past the first
+            // failure, and all it met together is nobody else's answer.
+            let went_on = self.data.fail_fast && !self.fail_fast();
             // Both futures are boxed for their size: this one is held by every
             // caller up the stack, and the computation's first poll runs on
             // its caller's.
             let res = Box::pin(memo.once(key.clone(), move || {
                 let fut = Box::pin(compute());
-                async move { fut.await.map_err(|e| mark_cycle(e, look)) }
+                async move {
+                    fut.await.map_err(|e| {
+                        if went_on && find::<MultiError>(&e).is_some() {
+                            return e.context(FoundUnder(look));
+                        }
+                        mark_cycle(e, look)
+                    })
+                }
             }))
             .await;
             match &res {
