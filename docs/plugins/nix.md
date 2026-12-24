@@ -92,7 +92,7 @@ So with a pinned commit, a machine whose dependents are all in the remote
 cache runs no nix and downloads no packages. Keep nix installed there all the
 same, in CI too: it runs as soon as one dependent is not in the cache, or a
 cached one's files are used
-([when exactly](../CACHE_KEYS.md#when-an-inputs-target-runs)).
+([when exactly](../CACHE_KEYS.md#when-a-hashin-or-hashout-target-runs)).
 
 `{"remote": "hashout"}` on a pinned target sends the hashes of the scripts to
 the remote cache, without the scripts, and keys dependents on them. A machine
@@ -100,7 +100,12 @@ that finds them there runs no nix either. Choose it to have dependents rerun
 only when a script they use changes, and to be warned when a machine gets
 other store paths than the one that published. It needs a remote cache that
 some machine writes to, and nix runs where no hashes are found
-([what happens on a difference](../CACHE_KEYS.md#when-published-hashes-differ)).
+([what happens on a difference](../CACHE_KEYS.md#when-published-hashes-differ),
+[how to see why it ran](../CACHE_KEYS.md#where-the-hashes-of-a-hashout-dep-come-from)).
+
+Switching to `"hashout"` does not run nix where the target is already cached,
+and only a run publishes. Run `heph run --force //p:t` once, on a machine that
+can write to the remote cache.
 
 `{"remote": False}` on a pinned target gives it the behaviour of an unpinned
 one. `"hashin"` and `"hashout"` on an unpinned target are refused, with the

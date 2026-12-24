@@ -287,9 +287,10 @@ How the outcome is decided:
 - `cached`: no process ran; the result came from a cache (`cache` says which).
   A target with `cache.remote = "hashout"` that a pattern matched can be one on
   its published hashes alone
-  ([CACHE_KEYS.md](CACHE_KEYS.md#when-a-hashin-target-runs)). `cache` is then
-  `local` or `remote`, by where the hashes were found, and `remote` names the
-  cache that had them in the second case. The record stays as written if a dependent makes the target run later.
+  ([CACHE_KEYS.md](CACHE_KEYS.md#when-a-hashin-or-hashout-target-runs)). `cache`
+  is then `local` or `remote`, by where the hashes were found, and `remote` names
+  the cache that had them in the second case. If a dependent later makes it run,
+  this record is not updated.
 - `ran`: it ran and succeeded (`cache: miss`, `none` for a `cache = False`
   target, or null under `--force`). A
   cache hit whose blobs turned out to be gone is rebuilt, and reads as a miss.

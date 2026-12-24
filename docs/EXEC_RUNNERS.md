@@ -159,7 +159,7 @@ error.
 - `runtime_pass_env` — host variables pulled through at spawn, by name, under
   the same rule. **Unhashed**, and named to say so. A target with
   `cache.remote = "hashin"` or `"hashout"` refuses to run under a runner that has any
-  ([CACHE_KEYS.md](CACHE_KEYS.md#what-hashin-refuses)).
+  ([CACHE_KEYS.md](CACHE_KEYS.md#what-hashin-and-hashout-refuse)).
 
 There is deliberately no `pass_env` here and no `cwd`. In the exec driver
 `pass_env` means *snapshotted at parse and hashed*; a runner config resolves at

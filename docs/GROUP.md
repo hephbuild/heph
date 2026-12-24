@@ -9,10 +9,12 @@ A `group` target aggregates other targets' outputs. It comes in two kinds:
   `prefix` or `rename`. It re-exports its deps' files at new paths, as one
   output group of its own (`example/group/BUILD` has examples).
 
-When a pattern such as `//...`, or a label, matches a transparent group and
-you ask for no files, its members are cached or built as if the pattern had
-matched them, and the files of a cached one are not downloaded. Naming the
-group, or forcing it, still downloads them.
+When a pattern such as `//...`, or a label, matches a transparent group, its
+members are cached or built as if the pattern had matched them. **heph does not
+download the output files of a member that is in the remote cache.** To get
+them, name the group (`heph run //p:G`), add `--force`, or ask for output
+(`--list-out`, `--cat-out`, `--copy-out`). A member that has support files and
+no outputs is the exception: its files are always fetched.
 
 The rest of this page is about selecting part of a transparent group,
 `//p:G|x`, and what that does to a consumer's cache key

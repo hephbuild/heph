@@ -73,6 +73,11 @@ Two independent settings in a target's `cache` decide this:
 The value is not in the target's own key. Changing it between `"hashin"` and
 the other three re-keys the target's dependents once.
 
+So changing a target to `"hashout"` does not rerun it, and only a run
+publishes: a machine that already has the target cached sends nothing. After
+the change, run `heph run --force //p:t` once, on a machine that can write to
+the remote cache.
+
 **Use `"hashin"` or `"hashout"` only on a target whose output is fully decided
 by its hashed inputs.** You state that by writing it. With `"hashin"` nothing
 checks it; with `"hashout"` heph compares when the target runs. A target that
@@ -80,6 +85,9 @@ fetches "latest", reads the clock or depends on something installed on the
 machine keeps `"output"`.
 
 ### Which one to choose
+
+Keep the default unless the files only work on the machine that made them. A
+`nix` target pinned to a commit already defaults to `"hashin"`.
 
 - **`True`** when the files work on any machine. The cost is their upload and
   download.
@@ -112,17 +120,31 @@ dependent, also when the new output has the same bytes.
 From its entry in the local cache, if it has one. Otherwise from the hashes a
 run published: a copy kept on this machine, then the remote caches. If there
 are none, or they cannot be read, the target runs as with `False`; that is
-never an error. `heph inspect hashin --inputs` says which it was, with
-`hashes_from=local`, `published` or `run`.
+never an error. `heph inspect hashin --inputs` on a dependent says which it
+was, with `hashes_from=local`, `published` or `run`. It needs the hashes too,
+so with none published it runs the target itself.
+
+To see why a target ran, turn on this debug log:
+
+```bash
+HEPH_LOG=info,engine::engine::published_hashes=debug heph run //p:dependent
+```
+
+It has one line per target that ran for want of published hashes, with the
+`reason` (`none found`, `unreadable`, or `no remote cache that can be read`),
+the caches `asked`, and those that were `unreadable`: they failed, were skipped
+after failing before or for want of a credential, or hold something heph
+cannot use.
 
 Only a run publishes hashes. A local hit sends nothing, and a target with no
 outputs has none to send. Hashes already on the remote cache stay as they are,
 unless the target runs with `--force`.
 
-### When a `"hashin"` target runs
+### When a `"hashin"` or `"hashout"` target runs
 
-The same goes for a `"hashout"` target whose published hashes were used. It
-runs, or is found in the local cache, before anything that needs its files:
+This is about a `"hashin"` target, and a `"hashout"` one whose published hashes
+were used. It runs, or is found in the local cache, before anything that needs
+its files:
 
 - before a target that has it among its hashed deps runs, also when it is only
   reached through deps that are cached themselves;
@@ -142,10 +164,10 @@ A cache hit whose files nobody asks for does not run it. Neither does writing
 a cached `codegen = "copy"` output to the tree, so a generated file that names
 a path on the machine that made it can name one that does not exist here.
 
-### What `"inputs"` refuses
+### What `"hashin"` and `"hashout"` refuse
 
-All of this holds for `"hashout"` too. heph refuses either, at definition
-time, where dependents could go stale or the output would not be kept:
+Either is refused at definition time where dependents could go stale or the
+output would not be kept:
 
 - with local caching off (`"enabled": False`), or with `max_age_local`;
 - on a target with a codegen output;
@@ -184,8 +206,11 @@ heph warns once per target in a run, with its address and, as `changed`, the
 groups that moved (`output|lib`, or `support|` for its support files):
 
 ```
-its output here differs from the output hashes published for it, so its dependents are looked up again under its real ones. To replace the published hashes, run it with `--force` on a machine set up like the others, where the remote cache can be written
+its output here differs from the output hashes published for it. The build goes on: its dependents are looked up again under the output made here. If the published hashes are stale, run `heph run --force //p:t` where the remote cache can be written. If this machine differs from the others (another version of a tool, say), align it. If the output always varies, set `cache = {"remote": False}` on the target
 ```
+
+If a target that heph ran to check its published hashes fails, the run reports
+it and exits 1, even when the dependent was then found in the cache.
 
 A machine that always makes something else, with another nix version say, gets
 this on every run with an empty cache, and does not share the dependents'
