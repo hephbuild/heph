@@ -467,12 +467,15 @@ async fn the_deps_of_a_rejected_candidate_are_not_resolved() -> anyhow::Result<(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_candidate_is_parsed_once() -> anyhow::Result<()> {
     for fail_fast in MODES {
-        let graph = rejected("//far:dep")?;
-        let rs = graph.state(fail_fast);
-        for target in [B, C, D] {
-            graph.output(&rs, target).await?;
+        for order in orders(&[B, C, D]) {
+            let graph = rejected("//far:dep")?;
+            let rs = graph.state(fail_fast);
+            for target in &order {
+                graph.output(&rs, target).await?;
+            }
+            let parses = (graph.parses(C), graph.parses(D));
+            assert_eq!(parses, (1, 1), "fail_fast={fail_fast}, {order:?}");
         }
-        assert_eq!((graph.parses(C), graph.parses(D)), (1, 1));
     }
     Ok(())
 }
@@ -961,8 +964,12 @@ async fn a_list_that_hides_the_cycle_fails_nothing() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Graphs whose answers go by the order still, each to be fixed on its own:
-/// whichever target comes first, everything builds, as it did.
+/// Graphs whose answers go by which target comes first still, each to be fixed
+/// on its own: whichever it is, everything builds, as it did. Known short:
+/// - `//mid:b` is without `//inner:c` in the first graph, unless it or
+///   `//outer:a` comes first, and in the second if `//inner:c` or `//mid:m`
+///   does;
+/// - `//mid:m` is without `//last:e` in the second if `//tools:dep` is first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cycles_that_are_still_skipped_fail_nothing() -> anyhow::Result<()> {
     // `//inner:c` leads back through a build of its own.
@@ -977,7 +984,7 @@ async fn cycles_that_are_still_skipped_fail_nothing() -> anyhow::Result<()> {
             &[(A, B), (C, "//inner:d")],
         )
     };
-    builds_in_every_order(both_build, &[DEP, A, B, C, "//inner:d"]).await?;
+    builds_whoever_is_first(both_build, &[DEP, A, B, C, "//inner:d"]).await?;
     // The cycle goes through three looks.
     let nested = || {
         graph(
@@ -991,7 +998,7 @@ async fn cycles_that_are_still_skipped_fail_nothing() -> anyhow::Result<()> {
             &[(A, B), (C, "//mid:m")],
         )
     };
-    builds_in_every_order(nested, &[DEP, A, B, C, "//mid:m"]).await?;
+    builds_whoever_is_first(nested, &[DEP, A, B, C, "//mid:m"]).await?;
     // The outer query takes `//outer:a` by its address and looks only to see
     // whether it is a family.
     for fail_fast in MODES {
@@ -1009,18 +1016,25 @@ async fn cycles_that_are_still_skipped_fail_nothing() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn builds_in_every_order(
+async fn builds_whoever_is_first(
     make: impl Fn() -> anyhow::Result<Graph>,
     targets: &[&str],
 ) -> anyhow::Result<()> {
     for fail_fast in MODES {
-        for order in orders(targets) {
+        for first in 0..targets.len() {
+            let mut order = targets.to_vec();
+            order.rotate_left(first);
             let graph = make()?;
-            let rs = graph.state(fail_fast);
+            let (rs, mut events) = graph.recorded(fail_fast);
             for target in &order {
                 let built = graph.output(&rs, target).await;
                 built.with_context(|| format!("fail_fast={fail_fast}, {order:?}"))?;
             }
+            let reported = reported_failures(&rs, &mut events);
+            anyhow::ensure!(
+                reported.is_empty(),
+                "fail_fast={fail_fast}, {order:?}: {reported:?}"
+            );
         }
     }
     Ok(())
@@ -1183,18 +1197,27 @@ async fn skipped_candidates_of_one_query_share_a_line() -> anyhow::Result<()> {
 async fn nothing_else_is_reported() -> anyhow::Result<()> {
     for fail_fast in MODES {
         // `//inner:c` leads back, and writes where no one asks.
-        let rejected = graph(
-            vec![
-                target(B, &[], &[&query("tree_output(inner/x)")]),
-                generator(C, &[B]),
-                generator(D, &[]),
-            ],
-            &[],
-        )?;
+        let rejected = || {
+            graph(
+                vec![
+                    target(B, &[], &[&query("tree_output(inner/x)")]),
+                    generator(C, &[B]),
+                    generator(D, &[]),
+                ],
+                &[],
+            )
+        };
         let itself = graph(vec![target(B, &["part"], &[&query("label(part)")])], &[])?;
-        for (graph, targets) in [(rejected, [B, C]), (itself, [B, A])] {
+        for (graph, targets) in [
+            (rejected()?, [B, C]),
+            (rejected()?, [C, B]),
+            (itself, [B, A]),
+        ] {
             let said = said(&graph, fail_fast, &targets).await?;
-            assert!(said.is_empty(), "fail_fast={fail_fast}: {said:?}");
+            assert!(
+                said.is_empty(),
+                "fail_fast={fail_fast}, {targets:?}: {said:?}"
+            );
         }
     }
     Ok(())
