@@ -16,6 +16,7 @@
 use crate::common::drain;
 use crate::hashin_mode::{self, Fleet};
 use crate::host_paths::{self, Knobs, engine, write_pkg};
+use crate::run_json::run_json;
 use anyhow::Context as _;
 use hcore::events::BuildEventKind as K;
 use heph::engine::{Engine, OutputMatcher, ResultOptions};
@@ -1320,6 +1321,36 @@ async fn a_running_target_is_no_hit() -> anyhow::Result<()> {
     }
     assert_eq!(counted(&events, "//pkg:slow"), ["Miss"]);
     assert_eq!(cold.knobs.runs("slow"), 1);
+    Ok(())
+}
+
+/// `heph run --json` names the remote cache whose published hashes a target is
+/// a hit on, and none for the copy of them kept here.
+#[tokio::test(flavor = "multi_thread")]
+async fn json_names_the_cache_that_had_the_hashes() -> anyhow::Result<()> {
+    const ONE: &str = r#"
+target(name = "a", driver = "hostpaths", run = "echo a > $OUT", out = "a.txt",
+       cache = {"remote": "hashout"})
+"#;
+    let remote = hcore::fsutil::tempdir()?;
+    let warm = Machine::with(ONE, remote.path())?;
+    warm.run("//pkg:a", false).await?;
+    let cold = Machine::with(ONE, remote.path())?;
+    let pattern = Matcher::Driver("hostpaths".to_owned());
+    for (cache, remote) in [
+        ("remote", serde_json::json!("shared")),
+        ("local", serde_json::Value::Null),
+    ] {
+        let ran = run_json(&cold.engine, &pattern, &["--json"], None).await;
+        ran.res?;
+        assert_eq!(ran.entries.len(), 1, "{:?}", ran.entries);
+        let entry = &ran.entries[0];
+        assert_eq!(entry["addr"], "//pkg:a", "{entry}");
+        assert_eq!(entry["outcome"], "cached", "{entry}");
+        assert_eq!(entry["cache"], cache, "{entry}");
+        assert_eq!(entry["remote"], remote, "{entry}");
+    }
+    assert_eq!(cold.knobs.runs("a"), 0);
     Ok(())
 }
 

@@ -2011,15 +2011,15 @@ impl RemoteCacheSet {
     }
 
     /// The output hashes of `(addr, hashin)`, from the first readable cache
-    /// (latency order) with an object `decode` accepts: what it made of it, and
-    /// the bytes. An object it refuses is as good as absent.
+    /// (latency order) with an object `decode` accepts: what it made of it, the
+    /// bytes, and the cache's name. An object it refuses is as good as absent.
     pub(crate) async fn fetch_hashes<T>(
         &self,
         ctoken: &dyn Cancellable,
         addr: &Addr,
         hashin: &str,
         decode: impl Fn(&[u8]) -> anyhow::Result<T>,
-    ) -> Option<(T, Vec<u8>)> {
+    ) -> Option<(T, Vec<u8>, &str)> {
         if !self.has_readable() {
             return None;
         }
@@ -2041,7 +2041,7 @@ impl RemoteCacheSet {
             cache.note_ok();
             let Some(bytes) = bytes else { continue };
             match decode(&bytes) {
-                Ok(hashes) => return Some((hashes, bytes)),
+                Ok(hashes) => return Some((hashes, bytes, &cache.def.name)),
                 Err(e) => warn!(
                     cache = cache.def.name,
                     %addr,
@@ -5023,7 +5023,11 @@ mod tests {
         let found = tokio::time::timeout(METADATA_TIMEOUT * 10, found)
             .await
             .expect("the lookup hangs");
-        (found.map(|(hashes, _)| hashes), start.elapsed())
+        let found = found.map(|(hashes, _, cache)| {
+            assert_eq!(cache, "good");
+            hashes
+        });
+        (found, start.elapsed())
     }
 
     /// A first remote that never answers costs one metadata bound, and the

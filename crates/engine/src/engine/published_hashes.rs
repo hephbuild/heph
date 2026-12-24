@@ -16,7 +16,6 @@ use crate::engine::local_cache::NotFoundError;
 use crate::engine::request_state::RequestState;
 use anyhow::Context as _;
 use borsh::{BorshDeserialize, BorshSerialize};
-use hcore::events::CacheHitKind;
 use hplugin::eresult::{ArtifactMeta, MetaKind};
 use std::collections::BTreeSet;
 use std::io::Read as _;
@@ -211,8 +210,8 @@ impl Engine {
 
     /// The hashes published for `def` under `hashin`: from the local copy, else
     /// from the first readable remote that has a usable object, whose bytes
-    /// become the local copy, and which of the two it was. `None` when there is
-    /// none, whatever the reason.
+    /// become the local copy, and that remote's name (`None` for the local
+    /// copy). `None` when there is none, whatever the reason.
     ///
     /// The caller has looked for a live local entry first. `rs` is the
     /// target's own state, and holds none of its locks: the remotes'
@@ -226,10 +225,10 @@ impl Engine {
         rs: &Arc<RequestState>,
         def: &Arc<TargetDef>,
         hashin: &str,
-    ) -> Option<(Arc<[ArtifactMeta]>, CacheHitKind)> {
+    ) -> Option<(Arc<[ArtifactMeta]>, Option<Arc<str>>)> {
         let addr = &def.addr;
         match self.stored_hashes(def, hashin).await {
-            Ok(Some(metas)) => return Some((metas, CacheHitKind::Local)),
+            Ok(Some(metas)) => return Some((metas, None)),
             Ok(None) => {}
             Err(e) => {
                 tracing::debug!(%addr, hashin, error = %format!("{e:#}"), "ignoring the stored output hashes");
@@ -240,7 +239,7 @@ impl Engine {
         }
         self.bootstrap_cache_credentials(rs, addr, self.remote_caches.has_readable())
             .await;
-        let (metas, bytes) = self
+        let (metas, bytes, cache) = self
             .remote_caches
             .fetch_hashes(rs.ctoken(), addr, hashin, |bytes| {
                 decode(def, hashin, bytes)
@@ -249,7 +248,7 @@ impl Engine {
         if let Err(e) = self.store_hashes(def, hashin, bytes).await {
             tracing::warn!(%addr, error = %format!("{e:#}"), "could not store the output hashes");
         }
-        Some((metas, CacheHitKind::Remote))
+        Some((metas, Some(cache.into())))
     }
 
     /// The local copy. `None` when there is none, an error when it cannot be

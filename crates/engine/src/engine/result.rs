@@ -4924,7 +4924,7 @@ impl Engine {
         opts: &ResultOptions,
     ) -> Option<Arc<EResult>> {
         use crate::engine::event::BuildEventKind;
-        use hcore::events::{CacheHitKind, CacheOutcomeKind};
+        use hcore::events::CacheOutcomeKind;
         // A forced group's members are forced, and the selection need not
         // have them: `published_key` asks only it.
         if opts.shell || opts.force || opts.no_scratch || rs.ctoken().is_cancelled() {
@@ -4940,18 +4940,27 @@ impl Engine {
         // As the top frame of `result_addr`: making the key can build deps.
         rs.set_frozen(opts.frozen);
         let published = self.published_key(rs, addr).await.ok()??;
+        let announced = rs.data.outcomes.lock().get(addr).copied();
         // It missed, so it runs: its own scope says how that ends.
-        if rs.data.outcomes.lock().get(addr) == Some(&None) {
+        if announced == Some(None) {
             return None;
         }
-        let outcome = match published.copy {
-            CacheHitKind::Local => CacheOutcomeKind::LocalHit,
-            CacheHitKind::Remote => CacheOutcomeKind::RemoteHit,
-            CacheHitKind::Unknown => CacheOutcomeKind::Unknown,
-        };
         rs.emit(BuildEventKind::ResultStart {
             addr: addr.format(),
         });
+        let outcome = match published.remote {
+            None => CacheOutcomeKind::LocalHit,
+            Some(cache) => {
+                // Matched again, through a group say, it is the same hit.
+                if announced.is_none() {
+                    rs.emit(BuildEventKind::RemoteCacheHit {
+                        addr: addr.format(),
+                        cache: Some(cache.as_ref().to_owned()),
+                    });
+                }
+                CacheOutcomeKind::RemoteHit
+            }
+        };
         announce_outcome(rs, addr, outcome, None, true);
         rs.emit(result_end_event(rs, addr, None, EndBlame::Unknown, None));
         Some(Arc::new(EResult {

@@ -254,7 +254,7 @@ Each record is output contract 2 (`heph version --json` reports
 | `file` | yes | the workspace-relative source file that did not evaluate, as its provider reported it (the buildfile provider's `d/BUILD`, say); null on every other record |
 | `outcome` | yes | `cached`, `ran`, `failed`, `skipped` or `cancelled` |
 | `cache` | yes | `local`, `remote` or `miss`; `none` when the target does not cache (`cache = False`) and ran, failed run included; null when no cache was consulted for another reason (`--force`, or it failed before its run) |
-| `remote` | yes | the name of the remote cache a `remote` hit came from; null otherwise, and for a hit on published hashes alone (see `cached` below) |
+| `remote` | yes | the name of the remote cache a `remote` hit came from, or its published hashes for a hit on those alone (see `cached` below); null otherwise |
 | `duration_ms` | yes | from the start of its resolution to its end |
 | `exit_code` | yes | its process's exit code: 0 for `ran`, the code for a `failed` run; null when nothing ran or a signal ended it. Read from the run's structured exit status, never parsed out of the error text |
 | `timed_out` | yes | it failed because its run outlasted its `timeout` |
@@ -288,8 +288,8 @@ How the outcome is decided:
   A target with `cache.remote = "hashout"` that a pattern matched can be one on
   its published hashes alone
   ([CACHE_KEYS.md](CACHE_KEYS.md#when-a-hashin-target-runs)). `cache` is then
-  `local` or `remote`, by where the hashes were found, and `remote` is null.
-  The record stays as written if a dependent makes the target run later.
+  `local` or `remote`, by where the hashes were found, and `remote` names the
+  cache that had them in the second case. The record stays as written if a dependent makes the target run later.
 - `ran`: it ran and succeeded (`cache: miss`, `none` for a `cache = False`
   target, or null under `--force`). A
   cache hit whose blobs turned out to be gone is rebuilt, and reads as a miss.

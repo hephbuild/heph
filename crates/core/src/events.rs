@@ -758,8 +758,11 @@ pub enum BuildEventKind {
         path_mismatch: bool,
         error: Option<String>,
     },
-    /// A remote tier had the revision. A **tier event, not a target outcome**:
-    /// count targets with [`CacheOutcome`](Self::CacheOutcome).
+    /// A remote tier had the revision, or the published output hashes that a
+    /// target nobody asked files of is a hit on: no
+    /// [`LocalCacheMiss`](Self::LocalCacheMiss) comes before it then. A **tier
+    /// event, not a target outcome**: count targets with
+    /// [`CacheOutcome`](Self::CacheOutcome).
     RemoteCacheHit {
         addr: String,
         /// The configured name of the remote cache that had it (`caches:` in

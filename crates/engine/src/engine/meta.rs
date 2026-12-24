@@ -52,8 +52,9 @@ pub(crate) struct DepKey {
 #[derive(Clone)]
 pub(crate) struct Published {
     pub key: DepKey,
-    /// Which copy of the object answered.
-    pub copy: hcore::events::CacheHitKind,
+    /// The name of the remote cache whose object answered, `None` when the
+    /// local copy did.
+    pub remote: Option<Arc<str>>,
 }
 
 impl Engine {
@@ -401,7 +402,7 @@ impl Engine {
         if let Some((_, None)) = entry.await? {
             return Ok(None);
         }
-        let Some((entries, copy)) = self.published_hashes(own, def, &meta.hashin).await else {
+        let Some((entries, remote)) = self.published_hashes(own, def, &meta.hashin).await else {
             return Ok(None);
         };
         tracing::debug!(%addr, hashin = meta.hashin, "keying dependents on published output hashes");
@@ -418,7 +419,7 @@ impl Engine {
                 keyed_on: def.dependents_key(),
                 realize: own.data.realize_sets.with(&meta.realize, read),
             },
-            copy,
+            remote,
         }))
     }
 }
