@@ -966,6 +966,10 @@ pub struct RequestStateData {
     pub(crate) generation: std::sync::atomic::AtomicU64,
     /// The distinct `ResultMeta::realize` sets of this request.
     pub(crate) realize_sets: crate::engine::realize::RealizeSets,
+    /// The cache outcome announced for a target whose key may be made again:
+    /// the hit it was, until that is taken back, or `None` for a miss
+    /// (`result::announce_outcome`).
+    pub(crate) outcomes: Mutex<FxHashMap<Addr, Option<hcore::events::CacheHitKind>>>,
     /// The targets of some `ResultMeta::realize` this request has run, or
     /// found in the local cache (see the `realize` module).
     pub(crate) realized: Mutex<crate::engine::realize::Realized>,
@@ -3280,6 +3284,7 @@ impl Engine {
             mem_published: Memoizer::with_tag_task("published", self.runtime.clone()),
             generation: Default::default(),
             realize_sets: Default::default(),
+            outcomes: Default::default(),
             realized: Default::default(),
             mem_runner_env: Memoizer::with_tag_task("runner_env", self.runtime.clone()),
             mem_credential_walk: Memoizer::with_tag_task("credential_walk", self.runtime.clone()),

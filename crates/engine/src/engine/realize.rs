@@ -649,4 +649,349 @@ mod tests {
         }
         Ok(())
     }
+
+    /// Targets over `"hashout"` ones, each writing what the file of its name
+    /// in `dir` holds, once it is there. A test makes one process or machine after another out
+    /// of it: what is published, what is cached and what a run makes now are
+    /// set apart. A run adds the target's name to `dir/runs`.
+    struct Published {
+        engine: Arc<Engine>,
+        dir: TempDir,
+        _home: TempDir,
+    }
+
+    impl Published {
+        /// `a` and `e` publish their hashes, and `b`, over `a`. The rest are
+        /// `consumers`, cached or not, each over its deps.
+        fn new(consumers: &[(&str, bool, &[&str])]) -> anyhow::Result<Self> {
+            let (dir, home) = (hcore::fsutil::tempdir()?, hcore::fsutil::tempdir()?);
+            let run = |name: &str| {
+                let dir = dir.path().display();
+                format!(
+                    "echo {name} >> {dir}/runs; while [ ! -e {dir}/{name} ]; do sleep 0.05; done; \
+                     cat {dir}/{name} > $OUT"
+                )
+            };
+            let hashout = || ("remote", Value::String("hashout".to_string()));
+            let mut targets = vec![
+                target("a", run("a"), hashout(), &[]),
+                target("e", run("e"), hashout(), &[]),
+                target("b", run("b"), hashout(), &["//pkg:a"]),
+            ];
+            for (name, cached, deps) in consumers {
+                let cache = ("enabled", Value::Bool(*cached));
+                targets.push(target(name, run(name), cache, deps));
+                std::fs::write(dir.path().join(name), name)?;
+            }
+            Ok(Self {
+                engine: engine(&home, targets)?,
+                dir,
+                _home: home,
+            })
+        }
+
+        /// What a run of `name` makes from now on.
+        fn makes(&self, name: &str, value: &str) -> anyhow::Result<()> {
+            std::fs::write(self.dir.path().join(name), value).context("setting a value")
+        }
+
+        fn runs(&self, name: &str) -> usize {
+            let runs = std::fs::read_to_string(self.dir.path().join("runs")).unwrap_or_default();
+            runs.lines().filter(|ran| *ran == name).count()
+        }
+
+        async fn resolve(&self, rs: &Arc<RequestState>, name: &str) -> anyhow::Result<()> {
+            let addr = hmodel::htaddr::parse_addr(&format!("//pkg:{name}"))?;
+            let opts = ResultOptions::default();
+            let run = Arc::clone(&self.engine).result_addr(
+                Arc::clone(rs),
+                &addr,
+                OutputMatcher::None,
+                &opts,
+            );
+            let run = tokio::time::timeout(Duration::from_secs(60), run);
+            run.await
+                .with_context(|| format!("{name} hangs"))?
+                .map(drop)
+        }
+
+        async fn meta(
+            &self,
+            rs: &Arc<RequestState>,
+            name: &str,
+        ) -> anyhow::Result<crate::engine::meta::ResultMeta> {
+            let addr = hmodel::htaddr::parse_addr(&format!("//pkg:{name}"))?;
+            Arc::clone(&self.engine).meta(Arc::clone(rs), &addr).await
+        }
+
+        /// The local entry of `name` under the key it has now is gone, and
+        /// what was published for it stays.
+        async fn forget(&self, name: &str) -> anyhow::Result<()> {
+            let rs = self.engine.new_state();
+            let hashin = self.meta(&rs, name).await?.hashin;
+            let addr = hmodel::htaddr::parse_addr(&format!("//pkg:{name}"))?;
+            let manifest = self
+                .engine
+                .read_manifest_blocking(rs.ctoken(), &addr, &hashin)
+                .await?
+                .context("no entry")?;
+            let mut names: Vec<_> = manifest.artifacts.iter().map(|a| a.name.as_str()).collect();
+            names.push(crate::engine::local_cache::MANIFEST_V3);
+            self.engine.local_cache.delete_all(&addr, &hashin, &names)
+        }
+
+        /// `value` is published for `name`, whose key has only real hashes in
+        /// it, and no local entry has it. A run makes `now`.
+        async fn publish(&self, name: &str, value: &str, now: &str) -> anyhow::Result<()> {
+            self.makes(name, value)?;
+            self.resolve(&self.engine.new_state(), name).await?;
+            self.forget(name).await?;
+            self.makes(name, now)
+        }
+
+        /// The published object of `name` under the key it has now, and that key.
+        async fn object(&self, name: &str) -> anyhow::Result<(String, Vec<u8>)> {
+            let hashin = self.meta(&self.engine.new_state(), name).await?.hashin;
+            let addr = hmodel::htaddr::parse_addr(&format!("//pkg:{name}"))?;
+            let object = crate::engine::published_hashes::HASHES_V1;
+            let mut read = self.engine.local_cache.reader(&addr, &hashin, object)?;
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut read.reader, &mut bytes)?;
+            Ok((hashin, bytes))
+        }
+
+        fn put_object(&self, name: &str, object: &(String, Vec<u8>)) -> anyhow::Result<()> {
+            let (hashin, bytes) = object;
+            let addr = hmodel::htaddr::parse_addr(&format!("//pkg:{name}"))?;
+            let object = crate::engine::published_hashes::HASHES_V1;
+            let mut write = self.engine.local_cache.writer(&addr, hashin, object)?;
+            std::io::Write::write_all(&mut write, bytes)?;
+            write.commit().context("commit")
+        }
+
+        /// The revision of `name` under `hashin`, held as by a process that
+        /// writes it: nobody reads it until this is dropped. The target's
+        /// other revisions are free.
+        async fn hold(
+            &self,
+            name: &str,
+            hashin: &str,
+        ) -> anyhow::Result<crate::engine::result_lock::RevisionWriteGuard> {
+            let addr = hmodel::htaddr::parse_addr(&format!("//pkg:{name}"))?;
+            let (rs, lock) = (self.engine.new_state(), self.engine.result_lock());
+            let target = lock.lock_target(&addr, rs.ctoken()).await?;
+            lock.try_write_revision(&target, &addr, hashin)?
+                .context("the revision is in use")
+        }
+    }
+
+    /// I2: what a target makes counts for the key it was made under. `b` is
+    /// found under the key it has over `a`'s published hashes, and that is
+    /// still going on when the request learns those are wrong and reads what
+    /// is published for `b` under its real key: equal, though `b` makes
+    /// something else there now. `c2`, keyed on that, must not run on it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_result_under_an_earlier_key_confirms_no_later_one() -> anyhow::Result<()> {
+        let p = Published::new(&[
+            ("x", false, &["//pkg:a"]),
+            ("c1", true, &["//pkg:b"]),
+            ("c2", true, &["//pkg:b"]),
+        ])?;
+        // `b` made "one" over each `a`.
+        p.makes("a", "new")?;
+        p.publish("b", "one", "one").await?;
+        let over_new = p.object("b").await?;
+        p.forget("a").await?;
+        p.makes("a", "old")?;
+        p.publish("b", "one", "one").await?;
+        p.forget("a").await?;
+        p.makes("a", "new")?;
+
+        let rs = p.engine.new_state();
+        let read = p.meta(&rs, "c1").await?.realize;
+        assert_eq!(read.len(), 2, "want `a` and `b` read: {read:?}");
+        let under = p.meta(&rs, "b").await?.hashin;
+        // Another process builds `b` where `a` is as published.
+        p.makes("a", "old")?;
+        p.resolve(&p.engine.new_state(), "b").await?;
+        p.forget("a").await?;
+        p.makes("a", "new")?;
+        p.makes("b", "two")?;
+        // Gone with the revision, which only the last one of is kept.
+        p.put_object("b", &over_new)?;
+
+        let held = p.hold("b", &under).await?;
+        let c1 = async {
+            let res = p.resolve(&rs, "c1").await;
+            res.context("c1")
+        };
+        let c2 = async {
+            // `c1` waits for `b`, whose key over the old `a` it asked for.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            p.resolve(&rs, "x").await?;
+            let meta = p.meta(&rs, "c2").await?;
+            assert!(!meta.realize.is_empty(), "want `b` read again");
+            drop(held);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            p.resolve(&rs, "c2").await.context("c2")?;
+            anyhow::Ok(meta.hashin)
+        };
+        let (c1, unconfirmed) = tokio::join!(c1, c2);
+        c1?;
+        let confirmed = p.meta(&p.engine.new_state(), "c2").await?.hashin;
+        assert_ne!(unconfirmed?, confirmed, "`b` makes what was published");
+        p.resolve(&p.engine.new_state(), "c2").await?;
+        assert_eq!(p.runs("c2"), 1, "it was stored under a key never confirmed");
+        Ok(())
+    }
+
+    /// One cache outcome per target, also when its lookup under a wrong key
+    /// ends after the one under the right key.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_late_hit_under_an_earlier_key_is_no_outcome() -> anyhow::Result<()> {
+        use crate::engine::event::BuildEventKind as K;
+        let p = Published::new(&[("x", false, &["//pkg:a"]), ("m", true, &["//pkg:a"])])?;
+        p.makes("a", "old")?;
+        p.resolve(&p.engine.new_state(), "m").await?;
+        p.forget("a").await?;
+        p.makes("a", "new")?;
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let rs = p.engine.new_state_with_events(true, Some(tx));
+        let held = p.hold("m", &p.meta(&rs, "m").await?.hashin).await?;
+        let late = p.resolve(&rs, "m");
+        let first = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            p.resolve(&rs, "x").await?;
+            p.resolve(&rs, "m").await?;
+            drop(held);
+            anyhow::Ok(())
+        };
+        let (late, first) = tokio::join!(late, first);
+        late?;
+        first?;
+        assert_eq!(p.runs("m"), 2);
+        let mut seen = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            match event.kind {
+                K::CacheOutcome { addr, outcome, .. } if addr == "//pkg:m" => {
+                    seen.push(format!("{outcome:?}"));
+                }
+                K::CacheHitRebuilt { addr, .. } if addr == "//pkg:m" => {
+                    seen.push("Rebuilt".to_owned());
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(seen, ["Miss"]);
+        Ok(())
+    }
+
+    /// I4: two dependents of one target, keyed on hashes read at different
+    /// times that differ. Each is held to its own: one is keyed again, and
+    /// both run once, under the key they have ever after.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_dependent_checks_the_hashes_it_read() -> anyhow::Result<()> {
+        let p = Published::new(&[
+            ("x", false, &["//pkg:e"]),
+            ("m1", true, &["//pkg:a"]),
+            ("m2", true, &["//pkg:a"]),
+        ])?;
+        p.publish("a", "real", "real").await?;
+        let real = p.object("a").await?;
+        p.publish("a", "old", "real").await?;
+        p.publish("e", "old", "new").await?;
+
+        let rs = p.engine.new_state();
+        let first = p.meta(&rs, "m1").await?.realize;
+        // The request moves on for another target, and `a` is published anew.
+        p.meta(&rs, "x").await?;
+        p.resolve(&rs, "x").await?;
+        p.put_object("a", &real)?;
+        let second = p.meta(&rs, "m2").await?.realize;
+        assert_eq!((first.len(), second.len()), (1, 1));
+        assert_ne!(first, second);
+        let before = p.runs("a");
+        let (m1, m2) = tokio::join!(p.resolve(&rs, "m1"), p.resolve(&rs, "m2"));
+        m1?;
+        m2?;
+        assert_eq!(p.runs("a"), before + 1);
+        for name in ["m1", "m2"] {
+            p.resolve(&p.engine.new_state(), name).await?;
+            assert_eq!(p.runs(name), 1, "{name}");
+        }
+        Ok(())
+    }
+
+    /// I3: a target whose real hashes this request has is not read again, even
+    /// if its entry is gone and what is published is still wrong, or keying a
+    /// dependent again would never end.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_realized_target_is_not_read_again() -> anyhow::Result<()> {
+        let p = Published::new(&[("x", false, &["//pkg:a"]), ("m", true, &["//pkg:a"])])?;
+        p.publish("a", "old", "new").await?;
+        let old = p.object("a").await?;
+        let rs = p.engine.new_state();
+        p.resolve(&rs, "x").await?;
+        p.forget("a").await?;
+        p.put_object("a", &old)?;
+        assert!(p.meta(&rs, "m").await?.realize.is_empty(), "read again");
+        p.resolve(&rs, "m").await?;
+        assert_eq!((p.runs("a"), p.runs("m")), (2, 1));
+        Ok(())
+    }
+
+    /// I3 with a difference: neither the key a dependent had nor the one it
+    /// gets is locked while what it was keyed over runs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn settling_leaves_the_dependents_write_lock_free() -> anyhow::Result<()> {
+        for (case, cached, force, files) in [
+            ("miss", true, false, false),
+            ("forced", true, true, false),
+            ("uncached", false, false, false),
+            ("hit", true, false, true),
+        ] {
+            let p = Published::new(&[("m", cached, &["//pkg:a"])])?;
+            p.makes("a", "old")?;
+            p.resolve(&p.engine.new_state(), if files { "m" } else { "a" })
+                .await?;
+            p.forget("a").await?;
+            // `a` blocks until its value is there.
+            let (value, ran) = (p.dir.path().join("a"), p.runs("a"));
+            std::fs::remove_file(&value)?;
+
+            let addr = hmodel::htaddr::parse_addr("//pkg:m")?;
+            let hashin = p.meta(&p.engine.new_state(), "m").await?.hashin;
+            let opts = ResultOptions {
+                force,
+                ..Default::default()
+            };
+            let outputs = if files {
+                OutputMatcher::All
+            } else {
+                OutputMatcher::None
+            };
+            let engine = Arc::clone(&p.engine);
+            let run = tokio::spawn(enclose!((addr) async move {
+                let rs = engine.new_state();
+                engine.result_addr(rs, &addr, outputs, &opts).await.map(drop)
+            }));
+            let started = tokio::time::timeout(Duration::from_secs(30), async {
+                while p.runs("a") == ran {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+            let free = p.engine.result_lock().try_write(&addr, &hashin);
+            let free = free.map(|guard| guard.is_some());
+            tokio::task::spawn_blocking(move || std::fs::write(value, "new")).await??;
+            started.context(case)?;
+            assert!(free?, "{case}: the dependent's lock was held");
+            tokio::time::timeout(Duration::from_secs(60), run)
+                .await
+                .context(case)???;
+            assert_eq!(p.runs("a"), ran + 1, "{case}");
+        }
+        Ok(())
+    }
 }

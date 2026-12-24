@@ -3245,9 +3245,9 @@ fn resolution_at(
     Some((cell.1, resolved.ok().flatten()))
 }
 
-/// Announce how the lookup of `addr` ended, once per target: a hit already
-/// announced under an earlier key of it stands when this one is a hit too, and
-/// is taken back when it is a miss.
+/// Announce how the lookup of `addr` ended, once per target. Of a target
+/// looked up under several keys, in whichever order those end, the first
+/// outcome stands, except that a miss takes back a hit.
 fn announce_outcome(
     rs: &RequestState,
     addr: &Addr,
@@ -3255,19 +3255,29 @@ fn announce_outcome(
     stale: Option<&StaleReason>,
 ) {
     use crate::engine::event::BuildEventKind;
-    let earlier = (0..rs.generation())
-        .filter_map(|g| resolution_at(rs, addr, g)?.1)
-        .find(|locked| locked.hit.is_some());
-    if let Some(earlier) = earlier {
-        if outcome == hcore::events::CacheOutcomeKind::Miss
-            && let Some(was) = earlier.take_rebuilt()
-        {
-            rs.emit(BuildEventKind::CacheHitRebuilt {
-                addr: addr.format(),
-                was,
-            });
+    use hcore::events::{CacheHitKind, CacheOutcomeKind};
+    let hit = match outcome {
+        CacheOutcomeKind::LocalHit => Some(CacheHitKind::Local),
+        CacheOutcomeKind::RemoteHit => Some(CacheHitKind::Remote),
+        CacheOutcomeKind::Miss | CacheOutcomeKind::Unknown => None,
+    };
+    // A key can only change over a target keyed without having run: until
+    // there is one, nothing is recorded. Held over the events, so they go out
+    // in the order they are recorded in.
+    let mut outcomes = (!rs.data.realize_sets.is_empty()).then(|| rs.data.outcomes.lock());
+    if let Some(outcomes) = &mut outcomes {
+        if let Some(announced) = outcomes.get_mut(addr) {
+            if hit.is_none()
+                && let Some(was) = announced.take()
+            {
+                rs.emit(BuildEventKind::CacheHitRebuilt {
+                    addr: addr.format(),
+                    was,
+                });
+            }
+            return;
         }
-        return;
+        outcomes.insert(addr.clone(), hit);
     }
     rs.emit(BuildEventKind::CacheOutcome {
         addr: addr.format(),
@@ -5630,8 +5640,13 @@ impl Engine {
                             // This addr was already announced as a cache hit; take it
                             // back, once per addr however many callers land here.
                             // Every consumer (TUI, GHA, telemetry) moves one count
-                            // from `was` to misses.
-                            if let Some(was) = locked.take_rebuilt() {
+                            // from `was` to misses. The hit announced can be
+                            // one under an earlier key (`announce_outcome`).
+                            let was = match rs.data.outcomes.lock().get_mut(&def.target.addr) {
+                                Some(announced) => announced.take(),
+                                None => locked.take_rebuilt(),
+                            };
+                            if let Some(was) = was {
                                 rs.emit(crate::engine::event::BuildEventKind::CacheHitRebuilt {
                                     addr: def.target.addr.format(),
                                     was,
