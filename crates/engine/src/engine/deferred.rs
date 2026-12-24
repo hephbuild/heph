@@ -67,6 +67,7 @@
 use crate::engine::Engine;
 use crate::engine::driver::targetdef::{Input, InputMode, InputOrigin, TargetDef};
 use crate::engine::driver::{DeferredValue, TargetAddr};
+use crate::engine::realize::{Settled, Unrealized};
 use crate::engine::request_state::RequestState;
 use anyhow::Context as _;
 use hcore::htvalue::Value;
@@ -717,21 +718,43 @@ impl Engine {
     /// request came first, and a joiner, which may hold a resource slot, would
     /// wait on that build with neither request's graph showing it (see
     /// [`wait_for_walk`](Self::wait_for_walk)).
+    ///
+    /// The cell outlives the request, so its key holds no hash that was only
+    /// read: what the producer was keyed over without running is realized
+    /// first, before a kept value is served too, and the result is of the
+    /// generation the key is.
     async fn read_deferred_value_cached(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         addr: &TargetAddr,
     ) -> anyhow::Result<String> {
-        let key = Arc::clone(self).read_key(rs, addr).await?;
-        // Already read on this engine: the producer's result is not needed.
-        if let Some(Ok(value)) = self.deferred_values.peek(&key) {
-            return Ok(value);
-        }
-        // `|group` narrows a multi-output producer exactly as it does on a dep,
-        // so a value can be read from a target that also emits something else.
-        let res = Arc::clone(self)
-            .result_for(rs.clone(), addr, &crate::engine::ResultOptions::default())
-            .await?;
+        let (key, res) = loop {
+            let generation = rs.generation();
+            let ReadKey { key, realize } = Arc::clone(self).read_key(rs, addr).await?;
+            if rs.generation() != generation {
+                // Its parts can be of two generations.
+                continue;
+            }
+            if rs.unrealized(&realize) {
+                // Keyed again either way: the same or another.
+                let (Settled::Held | Settled::Differs) =
+                    self.realize(rs, &realize, generation).await?;
+                continue;
+            }
+            // Already read on this engine: the producer's result is not needed.
+            if let Some(Ok(value)) = self.deferred_values.peek(&key) {
+                return Ok(value);
+            }
+            // `|group` narrows a multi-output producer exactly as it does on a
+            // dep, so a value can be read from a target that also emits
+            // something else.
+            let res = Arc::clone(self)
+                .result_for(rs.clone(), addr, &crate::engine::ResultOptions::default())
+                .await?;
+            if rs.generation() == generation {
+                break (key, res);
+            }
+        };
         // Only a value is kept: a failed read is this request's, and the next
         // request on this engine reads again. Within the request, the
         // producer's own result stays memoized, so its other consumers do not
@@ -783,24 +806,30 @@ impl Engine {
         self: Arc<Self>,
         rs: &Arc<RequestState>,
         addr: &TargetAddr,
-    ) -> anyhow::Result<String> {
+    ) -> anyhow::Result<ReadKey> {
         let def = Arc::clone(&self).get_def(rs.clone(), &addr.r#ref).await?;
         if !def.target_def.transparent {
-            let mut key = self.meta(rs.clone(), &addr.r#ref).await?.hashin;
+            let meta = self.meta(rs.clone(), &addr.r#ref).await?;
+            let mut key = meta.hashin;
             push_group(&mut key, addr);
-            return Ok(key);
+            let realize = meta.realize.to_vec();
+            return Ok(ReadKey { key, realize });
         }
-        let mut key = addr.to_string();
+        let mut read = ReadKey {
+            key: addr.to_string(),
+            realize: Vec::new(),
+        };
         let mut visited = rustc_hash::FxHashSet::default();
-        self.push_selected_keys(rs.clone(), addr, def, &mut visited, &mut key)
+        self.push_selected_keys(rs.clone(), addr, def, &mut visited, &mut read)
             .await?;
-        Ok(key)
+        Ok(read)
     }
 
-    /// Appends, to `key`, `\0` and the key of each member of the transparent
-    /// `group` (whose def is `def`) its reference `r` selects, a nested group's
-    /// members in its place. `\0` is in no `hashin`, group name or address, so
-    /// the members' keys stay apart.
+    /// Appends, to `read`'s key, `\0` and the key of each member of the
+    /// transparent `group` (whose def is `def`) its reference `r` selects, a
+    /// nested group's members in its place, and to what it rests on what each
+    /// of those does. `\0` is in no `hashin`, group name or address, so the
+    /// members' keys stay apart.
     #[async_recursion::async_recursion]
     async fn push_selected_keys(
         self: Arc<Self>,
@@ -808,7 +837,7 @@ impl Engine {
         r: &TargetAddr,
         def: Arc<crate::engine::result::ExtendedTargetDef>,
         visited: &mut rustc_hash::FxHashSet<Addr>,
-        key: &mut String,
+        read: &mut ReadKey,
     ) -> anyhow::Result<()> {
         use crate::engine::group_select::{GroupSelectionRefused, select};
 
@@ -830,14 +859,15 @@ impl Engine {
             let member_def = Arc::clone(&self).get_def(rs.clone(), &member.r#ref).await?;
             if member_def.target_def.transparent {
                 Arc::clone(&self)
-                    .push_selected_keys(rs.clone(), member, member_def, visited, key)
+                    .push_selected_keys(rs.clone(), member, member_def, visited, read)
                     .await?;
                 continue;
             }
             let meta = Arc::clone(&self).meta(rs.clone(), &member.r#ref).await?;
-            key.push('\0');
-            key.push_str(&meta.hashin);
-            push_group(key, member);
+            read.key.push('\0');
+            read.key.push_str(&meta.hashin);
+            push_group(&mut read.key, member);
+            read.realize.extend_from_slice(&meta.realize);
         }
         visited.remove(&r.r#ref);
         Ok(())
@@ -926,6 +956,13 @@ impl Engine {
         }
         Ok(text.to_string())
     }
+}
+
+/// The key of a read, and what it rests on.
+struct ReadKey {
+    key: String,
+    /// The targets it was made over that have not run here.
+    realize: Vec<Unrealized>,
 }
 
 /// Appends `|group` to a read's key when `r` selects one: `|out` and `|meta`

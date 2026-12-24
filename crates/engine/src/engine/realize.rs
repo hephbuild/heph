@@ -692,7 +692,7 @@ mod tests {
     impl Published {
         /// `a` and `e` publish their hashes, and `b`, over `a`. `h`, over `a`
         /// too, is a `"hashin"` one, `g` is copied into the tree and `i` writes
-        /// a file of it in place. The rest are `consumers`, cached or not, each
+        /// a file of it in place. `all` is a group of `b`. The rest are `consumers`, cached or not, each
         /// over its deps.
         fn new(consumers: &[(&str, bool, &[&str])]) -> anyhow::Result<Self> {
             let (dir, home) = (hcore::fsutil::tempdir()?, hcore::fsutil::tempdir()?);
@@ -717,6 +717,15 @@ mod tests {
                 target("e", run("e"), hashout(), &[]),
                 target("b", run("b"), hashout(), &["//pkg:a"]),
                 target("h", run("h"), hashin(), &["//pkg:a"]),
+                pluginstatictarget::Target {
+                    addr: "//pkg:all".to_string(),
+                    driver: hbuiltins::plugingroup::DRIVER_NAME.to_string(),
+                    raw_config: HashMap::from([(
+                        "deps".to_string(),
+                        Value::List(vec![Value::String("//pkg:b".to_string())]),
+                    )]),
+                    ..Default::default()
+                },
             ];
             for (name, cached, deps) in consumers {
                 let cache = ("enabled", Value::Bool(*cached));
@@ -1153,6 +1162,76 @@ mod tests {
         // One turn while the key stays, whatever the generation.
         assert_eq!(codegen_turn(&rs, &addr, "a", 3).await, Some(2));
         assert_eq!(codegen_turn(&rs, &addr, "a", 0).await, Some(2));
+        Ok(())
+    }
+
+    /// What a `${runtime_read://…}` of `r` gives a consumer.
+    async fn runtime_read(p: &Published, r: &str) -> anyhow::Result<String> {
+        use crate::engine::deferred::{DeferredRef, Producer, RUNTIME_READ};
+        let consumer = hmodel::htaddr::parse_addr("//pkg:reader")?;
+        let addr = hplugin::driver::TargetAddr::parse(r, &consumer.package)?;
+        let refs = [DeferredRef {
+            raw: format!("${{runtime_read:{r}}}"),
+            producers: vec![Producer {
+                kind: RUNTIME_READ,
+                addr: addr.clone(),
+            }],
+            runtime: Vec::new(),
+            path: "run".to_string(),
+        }];
+        let rs = p.engine.new_state().with_parent(consumer.clone());
+        let read = p.engine.deferred_values(&rs, &refs, &consumer);
+        let mut values = tokio::time::timeout(Duration::from_secs(60), read)
+            .await
+            .with_context(|| format!("reading {r} hangs"))??;
+        let value = values.remove(&addr.to_string());
+        Ok(value.context("no value")?.trim().to_string())
+    }
+
+    /// A value read is kept on the engine, past the request that read it, so
+    /// never under a key made from hashes that turned out wrong: `b` has that
+    /// very key in a later request, where `a` does make what is published.
+    /// Through a group, whose reads are kept under its members' keys, too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_value_is_not_kept_under_a_key_that_did_not_stand() -> anyhow::Result<()> {
+        for producer in ["//pkg:b", "//pkg:all"] {
+            let p = Published::new(&[])?;
+            p.publish("a", "old", "new").await?;
+            p.makes("b", "over new")?;
+            assert_eq!(
+                runtime_read(&p, producer).await?,
+                "over new",
+                "{producer}: the first request"
+            );
+            p.forget("a").await?;
+            // Its real hashes, so the later request reads no other.
+            p.makes("a", "old")?;
+            p.alone("a").await?;
+            p.makes("b", "over old")?;
+            assert_eq!(
+                runtime_read(&p, producer).await?,
+                "over old",
+                "{producer}: the later request"
+            );
+        }
+        Ok(())
+    }
+
+    /// Nor is a kept value handed out on a key nobody checked: `b` was read
+    /// under the key it has over what is published for `a`, which makes
+    /// something else by now.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_kept_value_is_not_served_on_a_key_only_read() -> anyhow::Result<()> {
+        for producer in ["//pkg:b", "//pkg:all"] {
+            let p = Published::new(&[])?;
+            p.makes("a", "old")?;
+            p.makes("b", "over old")?;
+            assert_eq!(runtime_read(&p, producer).await?, "over old", "{producer}");
+            p.forget("a").await?;
+            p.makes("a", "new")?;
+            p.makes("b", "over new")?;
+            assert_eq!(runtime_read(&p, producer).await?, "over new", "{producer}");
+        }
         Ok(())
     }
 
