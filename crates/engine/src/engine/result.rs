@@ -13,6 +13,7 @@ use crate::engine::provider::{
     TargetSpec,
 };
 use crate::engine::query::{Candidate, FamilyListing, reconcile_by_name};
+use crate::engine::realize::Unrealized;
 use crate::engine::request_state::{AddrKey, RequestState};
 use crate::engine::spec::EngineTargetSpec;
 use async_recursion::async_recursion;
@@ -108,9 +109,10 @@ fn jittered(d: std::time::Duration) -> std::time::Duration {
     d * (500 + per_mille) / 1000
 }
 
-/// The boxed future produced by `#[async_recursion]` for `result_addr_impl`.
-type BoxedResultFuture<'a> =
-    Pin<Box<dyn Future<Output = anyhow::Result<Arc<EResult>>> + Send + 'a>>;
+/// The boxed future of every edge of the dependency graph: the recursion
+/// through `result_addr_impl` is broken here.
+type BoxedResultFuture<'a, T = Arc<EResult>> =
+    Pin<Box<dyn Future<Output = anyhow::Result<T>> + Send + 'a>>;
 
 /// rs carries the parent addr (set by result_addr via with_parent) so the executor
 /// does not need to store it separately.
@@ -1980,7 +1982,7 @@ struct ExecuteOptions<'a> {
     hashin: &'a String,
     /// [`ResultMeta::realize`](crate::engine::meta::ResultMeta): what must
     /// have run here before this target runs or hands out files.
-    realize: &'a Arc<[Addr]>,
+    realize: &'a Arc<[Unrealized]>,
     /// Shared, not borrowed plainly: the memoizer closures below need owned,
     /// `'static` copies, and an `Arc::clone` is all that costs.
     spec: &'a Arc<TargetSpec>,
@@ -2390,6 +2392,9 @@ enum OnDisk {
 pub(crate) struct MemoResult {
     eresult: Arc<EResult>,
     slot: Option<Arc<GuardSlot>>,
+    /// The [`ResultMeta::realize`](crate::engine::meta::ResultMeta) of the key
+    /// this result was resolved under.
+    realize: Arc<[Unrealized]>,
 }
 
 impl MemoResult {
@@ -3923,7 +3928,26 @@ impl Engine {
         opts: &'a ResultOptions,
     ) -> BoxedResultFuture<'a> {
         crate::engine::credential_flight::debug_assert_no_producer_flight("result_addr", addr);
-        self.result_addr_impl(rs, addr, outputs, opts)
+        Box::pin(async move {
+            let (result, _) = self.result_addr_impl(rs, addr, outputs, opts).await?;
+            Ok(result)
+        })
+    }
+
+    /// [`result_addr`](Self::result_addr), with the
+    /// [`ResultMeta::realize`](crate::engine::meta::ResultMeta) of the key the
+    /// result was resolved under, from the same memoized value: what a
+    /// dependent keyed on the result's hashes rests on. Empty for a
+    /// transparent group, which is keyed through its members.
+    pub(crate) fn result_with_realize<'a>(
+        self: Arc<Self>,
+        rs: Arc<RequestState>,
+        addr: &'a Addr,
+        outputs: OutputMatcher,
+        opts: &'a ResultOptions,
+    ) -> BoxedResultFuture<'a, (Arc<EResult>, Arc<[Unrealized]>)> {
+        crate::engine::credential_flight::debug_assert_no_producer_flight("result_addr", addr);
+        Box::pin(self.result_addr_impl(rs, addr, outputs, opts))
     }
 
     /// A dep's result as a consumer referencing it as `r` reads it (D2): the
@@ -3938,7 +3962,11 @@ impl Engine {
         r: &'a crate::engine::driver::TargetAddr,
         opts: &'a ResultOptions,
     ) -> BoxedResultFuture<'a> {
-        self.result_addr_impl(rs, &r.r#ref, crate::engine::meta::matcher_for(r), opts)
+        Box::pin(async move {
+            let outputs = crate::engine::meta::matcher_for(r);
+            let (result, _) = self.result_addr_impl(rs, &r.r#ref, outputs, opts).await?;
+            Ok(result)
+        })
     }
 
     /// [`classify_failure`] for a failure `result_addr` meets outside the
@@ -4011,14 +4039,13 @@ impl Engine {
         e
     }
 
-    #[async_recursion]
     async fn result_addr_impl(
         self: Arc<Self>,
         rs: Arc<RequestState>,
         addr: &Addr,
         outputs: OutputMatcher,
         opts: &ResultOptions,
-    ) -> anyhow::Result<Arc<EResult>> {
+    ) -> anyhow::Result<(Arc<EResult>, Arc<[Unrealized]>)> {
         if opts.shell && opts.interactive.is_none() {
             return Err(ShellNeedsSingleTarget::NotInteractive { addr: addr.clone() }.into());
         }
@@ -4091,9 +4118,10 @@ impl Engine {
             }
         };
         if def.target_def.transparent {
-            return self
+            let result = self
                 .transparent_result(rs, addr, &def, &outputs, opts, is_top)
-                .await;
+                .await?;
+            return Ok((result, Arc::default()));
         }
 
         // Sort Exact output names so distinct caller-side orderings of the same
@@ -4138,12 +4166,13 @@ impl Engine {
             // the read for as long as its artifacts live. See `GuardSlot`.
             Ok(v) => {
                 let handed = handoff.lock().take();
-                v.claim(&self, &rs, handed).await.map_err(|e| {
+                let result = v.claim(&self, &rs, handed).await.map_err(|e| {
                     // A failed claim (the revision changed under a lapsed read,
                     // a cancelled re-acquire) is this addr's failure, classified
                     // like the computation's own.
                     surface_top(is_top, &rs, classify_failure(&rs, addr, e))
-                })
+                })?;
+                Ok((result, Arc::clone(&v.realize)))
             }
             // The scope's end already announced it (an own failure's end:
             // no root named, not a stop); the record makes it the run's.
@@ -5594,6 +5623,7 @@ impl Engine {
             MemoResult {
                 eresult: Arc::new(build_eresult(cached, meta, &outputs)),
                 slot: locked.guard.clone(),
+                realize: Arc::clone(opts.realize),
             },
             riding,
         ))

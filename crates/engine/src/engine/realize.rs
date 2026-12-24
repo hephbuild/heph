@@ -1,136 +1,142 @@
-//! Realizing (H3): running every target of a hashed closure whose dependents
-//! are keyed on its `hashin`, before what was keyed over it runs or hands out
+//! Realizing (H3): running every target of a hashed closure that was keyed
+//! without having run here, before what was keyed over it runs or hands out
 //! files.
 //!
 //! A cached dependent is found without such a target ever having run on this
 //! machine, and its files may only work where it has (a binary linked against
 //! a `/nix/store` path). [`ResultMeta::realize`](crate::engine::meta::ResultMeta)
-//! says which targets those are. Nothing is compared afterwards: no key here
-//! holds their output.
+//! says which targets those are.
+//!
+//! For a `"hashin"` one nothing is compared afterwards: no key holds its
+//! output. For a `"hashout"` one the key holds hashes that were only read, so
+//! they are compared with the real ones (I2), each target's own (I4).
 //!
 //! Never while holding the write lock of the target whose closure it is (I3).
 
-use crate::engine::driver::targetdef::DependentsKey;
 use crate::engine::execrunner_host::names_a_runner;
-use crate::engine::expand::ExpandedInputs;
-use crate::engine::request_state::{AddrKey, RequestState};
+use crate::engine::published_hashes::in_object_order;
+use crate::engine::request_state::RequestState;
 use crate::engine::{Engine, OutputMatcher, ResultOptions};
 use anyhow::Context as _;
 use hmodel::htaddr::Addr;
+use hplugin::eresult::ArtifactMeta;
 use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::{Arc, OnceLock};
 
-/// What each target of a request adds to the
-/// [`ResultMeta::realize`](crate::engine::meta::ResultMeta) of whatever is
-/// keyed over it. Allocated by the first `"inputs"` target keyed (one with
-/// `cache.key_on = "inputs"`): until then every question costs one atomic load.
-///
-/// No `"inputs"` target of a closure can be missed. `Engine::inner_meta` is
-/// the one place a key is made, and it records what the target adds before it
-/// returns, so before that target's `mem_meta` cell completes. It asks
-/// [`of_inputs`](Self::of_inputs) once it holds the key of every hashed input,
-/// and each of those keys was read from the input's own `mem_meta` cell on
-/// this same request data (`dep_key`, directly or through `result_addr`). So
-/// each input's record happened before the question, and by induction on the
-/// graph it holds everything below that input. A target with no record
-/// therefore adds nothing.
-#[derive(Default)]
-pub(crate) struct RealizeSets(OnceLock<Mutex<Sets>>);
-
-#[derive(Default)]
-struct Sets {
-    /// Never an empty set: such a target has no entry.
-    added: FxHashMap<AddrKey, Arc<[Addr]>>,
-    /// Every distinct set, so equal ones are one allocation.
-    distinct: FxHashSet<Arc<[Addr]>>,
+/// A target some key was made over without its having run on this machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unrealized {
+    pub addr: Addr,
+    /// The output hashes that key holds, read from an object published for the
+    /// target, in the object's order. `None` for a `"hashin"` target, whose
+    /// output no key holds.
+    pub read: Option<Arc<[ArtifactMeta]>>,
 }
 
+/// By address alone: two entries of one target are rare.
+impl std::hash::Hash for Unrealized {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.addr.hash(state);
+    }
+}
+
+/// What a key was made with is not what the target makes here.
+///
+/// A placeholder: such a dependent is to be keyed again from the real hashes,
+/// never failed.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "internal error: the output of {addr} differs from the hashes published for it, which its \
+     dependents were keyed on. Run it with `--force` where the cache can be written to replace them"
+)]
+pub(crate) struct PublishedHashesDiffer {
+    pub addr: Addr,
+}
+
+/// The distinct [`ResultMeta::realize`](crate::engine::meta::ResultMeta) sets
+/// of a request, equal ones being one allocation. Allocated by the first
+/// target keyed without having run: until then every question costs one atomic
+/// load, and no set is ever made.
+///
+/// Which target adds what is not here but in the
+/// [`DepKey`](crate::engine::meta::DepKey) its dependents read their entries
+/// from, so a set always belongs to the hashes beside it.
+#[derive(Default)]
+pub(crate) struct RealizeSets(OnceLock<Mutex<FxHashSet<Arc<[Unrealized]>>>>);
+
 impl RealizeSets {
-    /// Whether no target of this request is an `"inputs"` one, or was keyed
-    /// over one, among those keyed so far.
+    /// Whether every target keyed so far in this request, and everything below
+    /// it, had run on this machine.
     pub(crate) fn is_empty(&self) -> bool {
         self.0.get().is_none()
     }
 
-    /// The set of a target with these expanded inputs, each hashed one keyed.
-    pub(crate) fn of_inputs(&self, inputs: &ExpandedInputs) -> Arc<[Addr]> {
-        let Some(sets) = self.0.get() else {
-            return Arc::default();
-        };
-        let mut below: Vec<Arc<[Addr]>> = Vec::new();
-        {
-            let sets = sets.lock();
-            let mut seen = FxHashSet::default();
-            for (_, def) in inputs.with_defs().filter(|(input, _)| input.hashed) {
-                let dep = &*def.target_def;
-                let set = sets.added.get(&AddrKey(dep.addr.clone()));
-                debug_assert!(
-                    set.is_some() || dep.dependents_key() != DependentsKey::Hashin,
-                    "{} was keyed without a record of it",
-                    dep.addr,
-                );
-                if let Some(set) = set
-                    && seen.insert(Arc::as_ptr(set))
-                {
-                    below.push(Arc::clone(set));
-                }
-            }
-        }
+    /// The set of a target whose hashed deps add `deps`.
+    pub(crate) fn of_deps<'a>(
+        &self,
+        deps: impl Iterator<Item = &'a Arc<[Unrealized]>>,
+    ) -> Arc<[Unrealized]> {
+        let mut seen = FxHashSet::default();
+        let below: Vec<&Arc<[Unrealized]>> = deps
+            .filter(|set| !set.is_empty() && seen.insert(Arc::as_ptr(set)))
+            .collect();
         // A chain of targets over one set shares it rather than copying it.
         match &*below {
             [] => Arc::default(),
             [one] => Arc::clone(one),
-            _ => Self::share(sets, below.iter().flat_map(|set| set.iter())),
+            _ => self.share(below.iter().flat_map(|set| set.iter())),
         }
     }
 
-    /// `addr`, whose set is `realize`, adds that set to its dependents'.
-    pub(crate) fn record(&self, addr: &Addr, realize: &Arc<[Addr]>) {
-        if !realize.is_empty() {
-            self.add(addr, Arc::clone(realize));
-        }
+    /// `set` and `own`, what a target whose set is `set` adds when it was
+    /// itself keyed without having run.
+    pub(crate) fn with(&self, set: &[Unrealized], own: Unrealized) -> Arc<[Unrealized]> {
+        self.share(std::iter::once(&own).chain(set))
     }
 
-    /// `addr` is an `"inputs"` target whose set is `realize`: it adds itself
-    /// too.
-    pub(crate) fn record_hashin(&self, addr: &Addr, realize: &[Addr]) {
-        let sets = self.0.get_or_init(Default::default);
-        let set = Self::share(sets, std::iter::once(addr).chain(realize));
-        self.add(addr, set);
-    }
-
-    fn add(&self, addr: &Addr, set: Arc<[Addr]>) {
-        let sets = self.0.get_or_init(Default::default);
-        sets.lock().added.insert(AddrKey(addr.clone()), set);
-    }
-
-    /// The one allocation holding exactly the targets of `addrs`.
-    fn share<'a>(sets: &Mutex<Sets>, addrs: impl Iterator<Item = &'a Addr>) -> Arc<[Addr]> {
-        let distinct: FxHashSet<AddrKey> = addrs.map(|a| AddrKey(a.clone())).collect();
-        let mut set: Vec<Addr> = distinct.into_iter().map(|AddrKey(a)| a).collect();
-        // One order, whichever inputs the set came from.
-        set.sort_by_cached_key(Addr::format);
-        let set: Arc<[Addr]> = set.into();
-        let mut sets = sets.lock();
-        if let Some(shared) = sets.distinct.get(&set) {
+    /// The one allocation holding exactly `targets`.
+    fn share<'a>(&self, targets: impl Iterator<Item = &'a Unrealized>) -> Arc<[Unrealized]> {
+        let distinct: FxHashSet<&Unrealized> = targets.collect();
+        let mut set: Vec<Unrealized> = distinct.into_iter().cloned().collect();
+        // One order, whichever deps the set came from: by address, then by
+        // hashes for a target whose hashes were read twice and differ.
+        set.sort_by_cached_key(|t| {
+            let read = t.read.iter().flat_map(|read| read.iter());
+            let hashes: Vec<String> = read.map(|m| m.hashout.clone()).collect();
+            (t.addr.format(), hashes)
+        });
+        let set: Arc<[Unrealized]> = set.into();
+        let mut sets = self.0.get_or_init(Default::default).lock();
+        if let Some(shared) = sets.get(&set) {
             return Arc::clone(shared);
         }
-        sets.distinct.insert(Arc::clone(&set));
+        sets.insert(Arc::clone(&set));
         set
     }
 }
 
+/// The targets a request realized, each with its real output hashes, in the
+/// order of [`Unrealized::read`].
+pub(crate) type Realized = FxHashMap<Addr, Arc<[ArtifactMeta]>>;
+
+/// Whether `target` was realized and what was keyed over it holds.
+fn is_settled(done: &Realized, target: &Unrealized) -> bool {
+    done.get(&target.addr)
+        .is_some_and(|real| target.read.as_ref().is_none_or(|read| read == real))
+}
+
 impl RequestState {
-    /// Whether some target of `set` has yet to be realized by this request.
-    /// Free for an empty set, which is every set of a workspace with no
-    /// `"inputs"` target.
-    pub(crate) fn unrealized(&self, set: &[Addr]) -> bool {
+    /// Whether some target of `set` has yet to be realized by this request, or
+    /// was and its hashes are not the ones `set` holds. Free for an empty set,
+    /// which is every set of a workspace whose targets are all keyed on what
+    /// they made here.
+    pub(crate) fn unrealized(&self, set: &[Unrealized]) -> bool {
         if set.is_empty() {
             return false;
         }
         let done = self.data.realized.lock();
-        set.iter().any(|addr| !done.contains(addr))
+        set.iter().any(|target| !is_settled(&done, target))
     }
 }
 
@@ -140,20 +146,44 @@ impl Engine {
     /// blamed. A hash-only request runs nothing: a target that is not cached
     /// is its usual `HashUnknownError`.
     ///
+    /// Everything that runs a target or hands out files comes through here
+    /// first. The one place read hashes meet the real ones: when they differ
+    /// it is a [`PublishedHashesDiffer`].
+    ///
     /// Resolved on `rs`, whose parent is the target that needs them: they are
     /// in its hashed closure, so the edges close no cycle.
     pub(crate) async fn realize(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
-        set: &[Addr],
+        set: &[Unrealized],
     ) -> anyhow::Result<()> {
-        let todo: Vec<&Addr> = {
+        self.realize_each(rs, set.iter()).await
+    }
+
+    /// [`realize`](Self::realize) for the targets of `set` whose hashes were
+    /// read, before those hashes key something kept outside the cache.
+    pub(crate) async fn realize_read(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        set: &[Unrealized],
+    ) -> anyhow::Result<()> {
+        self.realize_each(rs, set.iter().filter(|target| target.read.is_some()))
+            .await
+    }
+
+    async fn realize_each(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        set: impl Iterator<Item = &Unrealized>,
+    ) -> anyhow::Result<()> {
+        let todo: Vec<&Unrealized> = {
             let done = rs.data.realized.lock();
-            set.iter().filter(|addr| !done.contains(*addr)).collect()
+            set.filter(|target| !is_settled(&done, target)).collect()
         };
         let opts = ResultOptions::default();
-        let runs = todo.into_iter().map(|addr| {
+        let runs = todo.into_iter().map(|target| {
             let (engine, rs, opts) = (Arc::clone(self), Arc::clone(rs), &opts);
+            let addr = &target.addr;
             async move {
                 // The one place that says why it runs: what needs it can be
                 // far above it, over targets that were all cached.
@@ -164,11 +194,18 @@ impl Engine {
                      before its files are used"
                 );
                 engine.refuse_realizing(&rs, addr).await?;
-                engine
+                let result = engine
                     .result_addr(Arc::clone(&rs), addr, OutputMatcher::None, opts)
                     .await?;
-                rs.data.realized.lock().insert(addr.clone());
-                anyhow::Ok(())
+                let real = in_object_order(&result.artifacts_meta);
+                let mut done = rs.data.realized.lock();
+                done.insert(addr.clone(), real);
+                // The placeholder for keying the dependent again.
+                anyhow::ensure!(
+                    is_settled(&done, target),
+                    PublishedHashesDiffer { addr: addr.clone() }
+                );
+                Ok(())
             }
         });
         crate::engine::fanout::join_all_failable(runs, rs.fail_fast()).await?;
@@ -286,7 +323,7 @@ mod tests {
         assert!(meta("over_none").await?.realize.is_empty());
         assert!(rs.data.realize_sets.is_empty(), "a plain target recorded");
 
-        let names = |set: &[Addr]| set.iter().map(Addr::format).collect::<Vec<_>>();
+        let names = |set: &[Unrealized]| set.iter().map(|t| t.addr.format()).collect::<Vec<_>>();
         let top = meta("top").await?.realize;
         assert_eq!(names(&top), ["//pkg:hp", "//pkg:hp2"]);
         for name in ["a", "b"] {

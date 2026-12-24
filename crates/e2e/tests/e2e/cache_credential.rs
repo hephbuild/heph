@@ -636,6 +636,41 @@ async fn a_credentialed_cache_is_not_probed_before_it_is_enabled() -> anyhow::Re
     Ok(())
 }
 
+/// The published hashes of a `cache.remote = "hashout"` dep are read from a
+/// credentialed cache once its credential is fetched, so on an empty machine
+/// the dep does not run for its cached dependent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn published_hashes_are_read_with_the_credential() -> anyhow::Result<()> {
+    let server = KvServer::requiring_bearer(403)?;
+    let shared = tempfile::tempdir()?;
+    let runs = shared.path().join("runs");
+    let build = format!(
+        "target(name = \"p\", driver = \"bash\", out = \"p.txt\", cache = {{\"remote\": \"hashout\"}},\n       \
+         run = \"echo x >> {}; echo p > $OUT\")\n\
+         target(name = \"c\", driver = \"bash\", deps = [\":p\"], out = \"c.txt\", run = \"echo c > $OUT\")\n",
+        runs.display()
+    );
+    for machine in ["warm", "cold"] {
+        let ws = Workspace::with_remote_caches(vec![server.cache(true)]);
+        let ran = bearer_credential(&ws);
+        ws.write_build_file("pkg", &build);
+        let rs = ws.engine.new_state();
+        let (addr, opts) = (
+            heph::htaddr::parse_addr("//pkg:c")?,
+            ResultOptions::default(),
+        );
+        Arc::clone(&ws.engine)
+            .result_addr(rs.clone(), &addr, OutputMatcher::None, &opts)
+            .await?;
+        common::drain(rs).await;
+        assert_eq!(lines(&ran), 1, "{machine}: the credential");
+        assert_eq!(lines(&runs), 1, "{machine}: runs of `p`");
+    }
+    let seen = server.seen();
+    assert!(unauthorized(&seen).is_empty(), "{seen:?}");
+    Ok(())
+}
+
 /// D10: every target a local hit; nothing is acquired and the server sees no
 /// request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

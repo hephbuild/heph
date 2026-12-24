@@ -2110,7 +2110,7 @@ impl Engine {
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         ta: &hplugin::driver::TargetAddr,
-    ) -> anyhow::Result<Vec<Addr>> {
+    ) -> anyhow::Result<Vec<crate::engine::realize::Unrealized>> {
         let mut set = Vec::new();
         let mut todo = vec![ta.clone()];
         while let Some(ta) = todo.pop() {
@@ -4177,6 +4177,9 @@ impl Engine {
     /// an uncached input-less leaf that is not (`date > out`) keys the
     /// producer's credential apart in every process: over-keyed, the safe
     /// way. Runtime-only inputs and credentials reach no `hashin`, nor this.
+    ///
+    /// Every `"hashout"` target below a keyed input whose hashes were only
+    /// read is realized first, whatever the credential store holds.
     async fn producer_input_keys(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -4228,7 +4231,14 @@ impl Engine {
                 .map(|(nrs, dep)| {
                     enclose::enclose!((self => engine) async move {
                         let key = Arc::clone(&engine)
-                            .dep_key(nrs, &dep)
+                            .dep_key(nrs.clone(), &dep)
+                            .await
+                            .with_context(|| format!("resolve {}", dep.addr))?;
+                        // Material is saved under what this returns, and a
+                        // store hit runs nothing that would check it: no hash
+                        // that was only read may be in it (D6).
+                        engine
+                            .realize_read(&nrs, &key.realize)
                             .await
                             .with_context(|| format!("resolve {}", dep.addr))?;
                         anyhow::Ok((dep.addr.clone(), key))

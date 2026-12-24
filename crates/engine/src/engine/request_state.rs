@@ -939,13 +939,17 @@ pub struct RequestStateData {
     /// key.
     pub(crate) mem_remote_blob: Memoizer<(AddrKey, String, String), Result<bool, ArcErr>>,
     pub mem_meta: Memoizer<AddrKey, Result<ResultMeta, ArcErr>>,
-    /// What each target of this request adds to the `ResultMeta::realize` of
-    /// its dependents, recorded beside its `mem_meta` value.
+    /// What dependents of a `"hashout"` target are keyed on when its hashes
+    /// were read from a published object, `None` when it is to be resolved:
+    /// one lookup per target.
+    pub(crate) mem_published:
+        Memoizer<AddrKey, Result<Option<crate::engine::meta::DepKey>, ArcErr>>,
+    /// The distinct `ResultMeta::realize` sets of this request.
     pub(crate) realize_sets: crate::engine::realize::RealizeSets,
     /// The targets of some `ResultMeta::realize` this request has run, or
     /// found in the local cache (see the `realize` module).
-    pub(crate) realized: Mutex<FxHashSet<Addr>>,
-    /// Whether the runner of a target keyed on its inputs may run it
+    pub(crate) realized: Mutex<crate::engine::realize::Realized>,
+    /// Whether the runner of a `"hashin"` target may run it
     /// (`Engine::refuse_unhashed_runner_env`), asked once per target however
     /// many dependents realize it at once. No entry for one without a runner.
     pub(crate) mem_runner_env: Memoizer<AddrKey, Result<(), ArcErr>>,
@@ -3253,6 +3257,7 @@ impl Engine {
             mem_remote_blob: Memoizer::with_tag_task("remote_blob", self.runtime.clone()),
             mem_result: Memoizer::with_tag_task("result", self.runtime.clone()),
             mem_meta: Memoizer::with_tag_task("meta", self.runtime.clone()),
+            mem_published: Memoizer::with_tag_task("published", self.runtime.clone()),
             realize_sets: Default::default(),
             realized: Default::default(),
             mem_runner_env: Memoizer::with_tag_task("runner_env", self.runtime.clone()),

@@ -3,6 +3,7 @@ use crate::engine::driver::targetdef::path::{Content, Path};
 use crate::engine::driver::targetdef::{DependentsKey, Input, InputMode, TargetDef};
 use crate::engine::expand::{ExpandedInputs, PartialExpansion};
 use crate::engine::key_record::KeyRecord;
+use crate::engine::realize::Unrealized;
 use crate::engine::request_state::{AddrKey, RequestState};
 use crate::engine::result::ExtendedTargetDef;
 use crate::engine::{Engine, OutputMatcher, ResultOptions};
@@ -21,20 +22,27 @@ use xxhash_rust::xxh3::Xxh3Default;
 #[derive(Clone)]
 pub struct ResultMeta {
     pub hashin: String,
-    /// Every target of the hashed closure whose dependents are keyed on its
-    /// `hashin` ([`DependentsKey::Hashin`]), through cached deps too. This key
-    /// was made without them having run on this machine.
-    pub realize: Arc<[Addr]>,
-    /// The [`derived_entries`] its dependents are keyed on, when that is what
-    /// they are keyed on: made once, shared by every one of them.
-    pub(crate) derived: Option<Arc<[ArtifactMeta]>>,
+    /// Every target of the hashed closure, through cached deps too, that this
+    /// key was made without having run on this machine: those whose dependents
+    /// are keyed on its `hashin` ([`DependentsKey::Hashin`]), and those whose
+    /// output hashes were only read from a published object, each with the
+    /// hashes read ([`DependentsKey::PublishedHashout`], the read set).
+    pub realize: Arc<[Unrealized]>,
+    /// What its dependents are keyed on, when that is its [`derived_entries`]:
+    /// made once, shared by every one of them.
+    pub(crate) derived: Option<DepKey>,
 }
 
-/// What a dep contributes to its consumers' keys: the entries their records
-/// select from ([`keyed_entries`]), and what those are made of.
+/// What a dep contributes to its consumers' keys. One value: the entries and
+/// what they rest on never come from two calls (I4).
+#[derive(Clone)]
 pub(crate) struct DepKey {
+    /// The entries the consumers' records select from ([`keyed_entries`]).
     pub entries: Arc<[ArtifactMeta]>,
+    /// What the entries are made of.
     pub keyed_on: DependentsKey,
+    /// What it adds to the [`ResultMeta::realize`] of whatever is keyed on it.
+    pub realize: Arc<[Unrealized]>,
 }
 
 impl Engine {
@@ -117,22 +125,28 @@ impl Engine {
             .zip(results.iter())
             .map(|(input, dep)| (input, dep.keyed_on, &*dep.entries));
         let hashin = self.hashin(&def, deps).with_context(|| "hashin")?;
-        let realize = rs.data.realize_sets.of_inputs(&inputs);
+        let sets = &rs.data.realize_sets;
+        let realize = sets.of_deps(results.iter().map(|dep| &dep.realize));
         let target_def = &*def.target_def;
-        let derived = match target_def.dependents_key() {
-            DependentsKey::Hashin => {
-                rs.data.realize_sets.record_hashin(addr, &realize);
-                Some(derived_entries(
+        let keyed_on = target_def.dependents_key();
+        let derived = match keyed_on {
+            DependentsKey::Hashin => Some(DepKey {
+                entries: derived_entries(
                     &hashin,
                     target_def,
                     std::env::consts::OS,
                     std::env::consts::ARCH,
-                ))
-            }
-            DependentsKey::Hashout | DependentsKey::PublishedHashout => {
-                rs.data.realize_sets.record(addr, &realize);
-                None
-            }
+                ),
+                keyed_on,
+                realize: sets.with(
+                    &realize,
+                    Unrealized {
+                        addr: addr.clone(),
+                        read: None,
+                    },
+                ),
+            }),
+            DependentsKey::Hashout | DependentsKey::PublishedHashout => None,
         };
 
         Ok(ResultMeta {
@@ -260,6 +274,11 @@ impl Engine {
     /// dependents are keyed on its `hashin`, [`derived_entries`], whether or
     /// not it ran here (H2). Both are memoized per request, so staging's D7
     /// check reads the very entries the key did.
+    ///
+    /// The hashes of a target that publishes them may be ones only read, from
+    /// an object ([`published_key`](Self::published_key)). They are then in
+    /// the key's `realize`, and staging, which comes after that was realized,
+    /// reads the real ones here: the same, or realizing failed.
     pub(crate) async fn dep_key(
         self: Arc<Self>,
         rc: Arc<RequestState>,
@@ -267,30 +286,109 @@ impl Engine {
     ) -> anyhow::Result<DepKey> {
         let opts = ResultOptions::default();
         let keyed_on = dep.dependents_key();
-        let entries = match keyed_on {
-            DependentsKey::Hashout | DependentsKey::PublishedHashout => Arc::clone(
-                &self
-                    .result_addr(rc, &dep.addr, OutputMatcher::None, &opts)
-                    .await?
-                    .artifacts_meta,
-            ),
+        match keyed_on {
+            DependentsKey::Hashout => {}
+            DependentsKey::PublishedHashout => {
+                if let Some(key) = self.published_key(&rc, &dep.addr).await? {
+                    return Ok(key);
+                }
+            }
             DependentsKey::Hashin => {
-                match Arc::clone(&self).meta(rc.clone(), &dep.addr).await {
+                return match Arc::clone(&self).meta(rc.clone(), &dep.addr).await {
                     Ok(meta) => meta.derived.with_context(|| {
                         format!("{} has no entries to key its dependents on", dep.addr)
-                    })?,
+                    }),
                     Err(e) => {
                         // `meta` announces nothing. The dep's own scope fails
                         // on the same memoized error and says whose it is, so
                         // the consumer is not blamed for it.
                         self.result_addr(rc, &dep.addr, OutputMatcher::None, &opts)
                             .await?;
-                        return Err(e);
+                        Err(e)
                     }
-                }
+                };
             }
+        }
+        let (result, realize) = self
+            .result_with_realize(rc, &dep.addr, OutputMatcher::None, &opts)
+            .await?;
+        Ok(DepKey {
+            entries: Arc::clone(&result.artifacts_meta),
+            keyed_on,
+            realize,
+        })
+    }
+
+    /// The key of `addr`, a `"hashout"` target, from hashes published for it,
+    /// read without running it. `None` when it is to be resolved instead: this
+    /// request must run it or already has its real hashes, a live local entry
+    /// has them, no usable object is there, or its own key cannot be made
+    /// (resolving it then fails under its own address).
+    ///
+    /// Looked up once per request, so that every dependent keyed before the
+    /// target is realized reads the same hashes.
+    async fn published_key(
+        self: &Arc<Self>,
+        rc: &Arc<RequestState>,
+        addr: &Addr,
+    ) -> anyhow::Result<Option<DepKey>> {
+        if rc.data.realized.lock().contains_key(addr)
+            || rc.shell_target().is_some_and(|shell| shell.addr == *addr)
+        {
+            return Ok(None);
+        }
+        // As `result_addr`: an edge, then the target's own state.
+        rc.track_dep(addr).map_err(anyhow::Error::new)?;
+        let own = rc.for_build(addr.clone(), self.has_credentialed_cache());
+        own.memoized(&own.data.mem_published, AddrKey(addr.clone()), || {
+            enclose!((self => engine, own, addr) move || async move {
+                Ok(engine.inner_published_key(&own, &addr).await)
+            })
+        })
+        .await
+        .map_err(unwrap_arc_err)
+    }
+
+    /// Everything that goes wrong here is `None`: resolving the target meets
+    /// it again, and reports it as its own.
+    async fn inner_published_key(
+        self: &Arc<Self>,
+        own: &Arc<RequestState>,
+        addr: &Addr,
+    ) -> Option<DepKey> {
+        let def = Arc::clone(self)
+            .get_def_no_track(Arc::clone(own), addr)
+            .await
+            .ok()?;
+        let def = &def.target_def;
+        if let Some(selection) = own.selection() {
+            let spec = Arc::clone(self)
+                .get_spec_no_track(Arc::clone(own), addr)
+                .await
+                .ok()?;
+            // Forced: its dependents are keyed on what this run makes (I8).
+            if selection.effective(false, false, addr, &spec.spec, def) != (false, false) {
+                return None;
+            }
+        }
+        let meta = Arc::clone(self).meta(Arc::clone(own), addr).await.ok()?;
+        // A live entry is resolved, which takes its lock and reports the hit.
+        // One whose host path is gone is not live, but its hashes stand.
+        match self.probe_manifest_blocking(addr, &meta.hashin, None).await {
+            Ok(None | Some((_, Some(_)))) => {}
+            Ok(Some((_, None))) | Err(_) => return None,
+        }
+        let entries = self.published_hashes(own, def, &meta.hashin).await?;
+        tracing::debug!(%addr, hashin = meta.hashin, "keying dependents on published output hashes");
+        let read = Unrealized {
+            addr: addr.clone(),
+            read: Some(Arc::clone(&entries)),
         };
-        Ok(DepKey { entries, keyed_on })
+        Some(DepKey {
+            entries,
+            keyed_on: def.dependents_key(),
+            realize: own.data.realize_sets.with(&meta.realize, read),
+        })
     }
 }
 

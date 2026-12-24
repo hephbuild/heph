@@ -16,7 +16,6 @@ use crate::engine::local_cache::NotFoundError;
 use crate::engine::request_state::RequestState;
 use anyhow::Context as _;
 use borsh::{BorshDeserialize, BorshSerialize};
-use hcore::hasync::Cancellable;
 use hplugin::eresult::{ArtifactMeta, MetaKind};
 use std::collections::BTreeSet;
 use std::io::Read as _;
@@ -134,6 +133,22 @@ fn check(def: &TargetDef, entries: &[Entry]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `metas`, what a run produced, in the order an object holds them: equal to
+/// what [`Engine::published_hashes`] reads exactly when no hash differs.
+pub(crate) fn in_object_order(metas: &[ArtifactMeta]) -> Arc<[ArtifactMeta]> {
+    let rank = |kind| match kind {
+        MetaKind::Output => OUTPUT,
+        MetaKind::Support => SUPPORT,
+        // In no object: it is unequal wherever it sorts.
+        MetaKind::Opaque => u8::MAX,
+    };
+    let mut metas = metas.to_vec();
+    metas.sort_unstable_by(|a, b| {
+        (rank(a.kind), &a.group, &a.hashout).cmp(&(rank(b.kind), &b.group, &b.hashout))
+    });
+    metas.into()
+}
+
 /// Whether `bytes` is an object for `def` under `hashin`: an unusable one
 /// counts as absent, so a run may replace it.
 pub(crate) fn is_usable(def: &TargetDef, hashin: &str, bytes: &[u8]) -> bool {
@@ -197,16 +212,16 @@ impl Engine {
     /// from the first readable remote that has a usable object, whose bytes
     /// become the local copy. `None` when there is none, whatever the reason.
     ///
-    /// The caller has looked for a live local entry first, and has fetched the
-    /// remotes' credentials (`bootstrap_cache_credentials`). These hashes were
-    /// only read: nothing may run or hand out files on them unchecked (I2).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "read by keys in the next change, not written yet")
-    )]
+    /// The caller has looked for a live local entry first. `rs` is the
+    /// target's own state, and holds none of its locks: the remotes'
+    /// credentials are fetched here, once the local copy did not answer. A
+    /// hash-only request, which may build nothing, asks the local copy alone.
+    ///
+    /// These hashes were only read: nothing may run or hand out files on them
+    /// unchecked (I2).
     pub(crate) async fn published_hashes(
-        &self,
-        ctoken: &dyn Cancellable,
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
         def: &Arc<TargetDef>,
         hashin: &str,
     ) -> Option<Arc<[ArtifactMeta]>> {
@@ -218,9 +233,16 @@ impl Engine {
                 tracing::debug!(%addr, hashin, error = %format!("{e:#}"), "ignoring the stored output hashes");
             }
         }
+        if rs.hash_only() {
+            return None;
+        }
+        self.bootstrap_cache_credentials(rs, addr, self.remote_caches.has_readable())
+            .await;
         let (metas, bytes) = self
             .remote_caches
-            .fetch_hashes(ctoken, addr, hashin, |bytes| decode(def, hashin, bytes))
+            .fetch_hashes(rs.ctoken(), addr, hashin, |bytes| {
+                decode(def, hashin, bytes)
+            })
             .await?;
         if let Err(e) = self.store_hashes(def, hashin, bytes).await {
             tracing::warn!(%addr, error = %format!("{e:#}"), "could not store the output hashes");
@@ -315,6 +337,7 @@ mod tests {
         assert_eq!(bytes, want);
         let back = decode(&def(&["", "lib"]), "abc", &bytes).expect("decode");
         assert_eq!(*back, *sorted("o1"));
+        assert_eq!(in_object_order(&metas("o1")), back, "a run compares equal");
     }
 
     fn entry(kind: u8, group: &str, hashout: &str) -> Entry {
@@ -458,10 +481,9 @@ mod tests {
         tokio::time::timeout(limit, wait).await.expect("uploaded");
     }
 
-    async fn read(engine: &Engine) -> Option<Vec<ArtifactMeta>> {
-        let ctoken = StdCancellationToken::new();
+    async fn read(engine: &Arc<Engine>) -> Option<Vec<ArtifactMeta>> {
         let metas = engine
-            .published_hashes(&ctoken, &def(&["", "lib"]), "abc")
+            .published_hashes(&engine.new_state(), &def(&["", "lib"]), "abc")
             .await?;
         Some(metas.to_vec())
     }
