@@ -30,7 +30,7 @@ use crate::engine::local_cache::{BlobResidency, CacheArtifact, Manifest, Manifes
 use crate::engine::remote_cache::RemoteRevision;
 use crate::engine::result_lock::ResultReadGuard;
 use anyhow::Context;
-use futures::{StreamExt, TryFutureExt, TryStreamExt};
+use futures::{FutureExt, StreamExt, TryStreamExt};
 use hcore::hartifactcontent::{Content, ReadSeek, WalkEntry, WalkEntryKind};
 use hmodel::htmatcher::Matcher;
 use std::future::Future;
@@ -146,7 +146,7 @@ pub(crate) struct EngineProviderExecutor {
     /// The first cycle a callback failed with under a look that is over
     /// because of one ([`RequestState::hand_up`]). A provider that goes on
     /// past it has an answer nobody may keep.
-    handed: std::sync::OnceLock<CycleError>,
+    handed: Arc<std::sync::OnceLock<CycleError>>,
 }
 
 impl EngineProviderExecutor {
@@ -162,7 +162,7 @@ impl EngineProviderExecutor {
             skipping_rs: std::sync::OnceLock::new(),
             for_provider_list: false,
             wait: hcore::hmemoizer::WaitCtx::current(),
-            handed: std::sync::OnceLock::new(),
+            handed: Arc::default(),
         }
     }
 
@@ -181,7 +181,7 @@ impl EngineProviderExecutor {
             skipping_rs: std::sync::OnceLock::new(),
             for_provider_list: false,
             wait: hcore::hmemoizer::WaitCtx::current(),
-            handed: std::sync::OnceLock::new(),
+            handed: Arc::default(),
         }
     }
 
@@ -230,7 +230,7 @@ impl EngineProviderExecutor {
             skipping_rs: std::sync::OnceLock::new(),
             for_provider_list: true,
             wait: hcore::hmemoizer::WaitCtx::current(),
-            handed: std::sync::OnceLock::new(),
+            handed: Arc::default(),
         }
     }
 }
@@ -436,6 +436,9 @@ impl ProviderExecutor for EngineProviderExecutor {
         m: &'a Matcher,
         extra_skip: &'a [String],
     ) -> futures::future::BoxFuture<'a, anyhow::Result<Vec<Addr>>> {
+        // What the walk's `list`s were told of, readable however it ends.
+        let listing: Arc<std::sync::OnceLock<CycleError>> = Arc::default();
+        let handed = Arc::clone(&listing);
         let walk = self.wait.clone().scope_if_none(async move {
             // See `EngineProviderExecutor::for_list`: a provider calling back into
             // `query()` from its own `list()` would nest a K-wide walk under an
@@ -460,11 +463,10 @@ impl ProviderExecutor for EngineProviderExecutor {
             // (package, provider) pair — it is stateless apart from the engine
             // handle and the request. `for_list`, so a reentrant `query()` on it
             // is caught — see its doc comment.
-            let lists = Arc::new(EngineProviderExecutor::for_list(
-                Arc::downgrade(&engine),
-                rs.clone(),
-            ));
-            let executor = Arc::clone(&lists) as Arc<dyn ProviderExecutor>;
+            let mut executor =
+                EngineProviderExecutor::for_list(Arc::downgrade(&engine), rs.clone());
+            executor.handed = Arc::clone(&handed);
+            let executor: Arc<dyn ProviderExecutor> = Arc::new(executor);
 
             // Set when the walk is abandoning; see `Engine::query`.
             let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -684,17 +686,23 @@ impl ProviderExecutor for EngineProviderExecutor {
                 }
             }
 
-            // As in `get_spec_inner`: a `list` that went on past a cycle that
-            // ended a look listed what it lists without that look.
-            if let Some(cycle) = lists.handed.get() {
-                rs.redo_looks();
-                return Err(cycle.clone().into());
+            // A `list` went on past the cycle: `result` is not kept (below).
+            if handed.get().is_none() {
+                report_left_out(&rs, m, &left_out);
             }
-
-            report_left_out(&rs, m, &left_out);
             Ok(result)
         });
-        Box::pin(walk.map_err(|e| self.failed(e)))
+        // As in `get_spec_inner`: a `list` that was told of a cycle that ended
+        // a look listed what it lists without that look, or failed with
+        // something it made of the cycle.
+        Box::pin(walk.map(move |res| match (listing.get(), res) {
+            (None, res) => res.map_err(|e| self.failed(e)),
+            (_, Err(e)) if only_cycles(&e) => Err(self.failed(e)),
+            (Some(cycle), _) => {
+                self.rs().redo_looks();
+                Err(self.failed(cycle.clone().into()))
+            }
+        }))
     }
 }
 

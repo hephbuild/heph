@@ -47,7 +47,9 @@ pub struct Faults {
     /// `get` of `.0` builds `.1` through the executor first, failing if that
     /// does: the go provider's `_golist`.
     pub builds: Vec<(Addr, Addr)>,
-    /// What a `get` does when what it `builds` fails.
+    /// `list` of package `.0` builds `.1` through the executor first.
+    pub list_builds: Vec<(String, Addr)>,
+    /// What a `get` or a `list` does when what it builds first fails.
     pub on_failed_build: OnFailedBuild,
     /// `builds` calls the executor from a bare `tokio::spawn`, which inherits
     /// no task-local: a provider with tasks of its own.
@@ -361,6 +363,17 @@ impl Provider for FaultProvider {
             }
             if self.hidden(&pkg) {
                 return Ok(Box::new(std::iter::empty()) as Box<dyn Iterator<Item = _> + Send>);
+            }
+            for (listed, through) in &self.faults.list_builds {
+                if *listed == pkg
+                    && let Err(e) = req.executor.result(through).await
+                {
+                    match self.faults.on_failed_build {
+                        OnFailedBuild::Fail => return Err(e),
+                        OnFailedBuild::Text => anyhow::bail!("{e:#}"),
+                        OnFailedBuild::GoOn | OnFailedBuild::NotFound => {}
+                    }
+                }
             }
             if self.faults.list_reads_states_under {
                 req.executor

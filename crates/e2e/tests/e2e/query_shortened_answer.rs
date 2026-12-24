@@ -184,6 +184,9 @@ struct Extra {
     on_failed_build: OnFailedBuild,
     /// The targets of a provider that is asked after every other.
     last: Vec<Target>,
+    /// That provider's `list` of package `.0` builds `.1` first, and does `.2`
+    /// if that fails.
+    last_list_builds: Option<(&'static str, &'static str, OnFailedBuild)>,
     /// The `get` of `.0` waits for a permit of `.1`.
     held: Vec<(Addr, Arc<Semaphore>)>,
     /// `auth/BUILD`.
@@ -199,14 +202,19 @@ fn graph_with(
     // builds first.
     let provider = |name: &'static str, targets: Vec<Target>| {
         let has = |a: &str| targets.iter().any(|t| t.addr == a);
+        let list_builds = extra.last_list_builds.filter(|_| name == "last");
         let faults = Faults {
+            list_builds: list_builds
+                .iter()
+                .map(|(package, built, _)| ((*package).to_owned(), addr(built)))
+                .collect(),
             name: Some(name),
             builds: builds
                 .iter()
                 .filter(|(a, _)| has(a))
                 .map(|(a, b)| (addr(a), addr(b)))
                 .collect(),
-            on_failed_build: extra.on_failed_build,
+            on_failed_build: list_builds.map_or(extra.on_failed_build, |(.., how)| how),
             held_get: extra
                 .held
                 .iter()
@@ -735,6 +743,41 @@ async fn a_cycle_through_a_credential_is_kept_for_no_one_else() -> anyhow::Resul
         };
         let want = [(DEP, "dep\n"), (A, "a\n"), (B, "5\nb\n"), (C, "dep\nc\n")];
         same_in_every_order(make, &want).await.context(source)?;
+    }
+    Ok(())
+}
+
+const X: &str = "//side:x";
+
+/// `//mid:b`'s query lists `//listed`, and that `list` builds `//side:x`,
+/// whose query meets the cycle of the look at `//outer:a`. Whatever the `list`
+/// makes of the failure, nothing of it is left once the look is over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_list_that_hides_the_cycle_fails_nothing() -> anyhow::Result<()> {
+    for how in [
+        OnFailedBuild::Fail,
+        OnFailedBuild::GoOn,
+        OnFailedBuild::Text,
+    ] {
+        let make = || {
+            graph_with(
+                vec![
+                    target(DEP, &[], &[&wanted()]),
+                    target(B, &[], &[&query("//listed/... && label(part)")]),
+                    target(X, &[], &[&query("tree_output(inner)")]),
+                    generator(C, &[DEP]),
+                ],
+                &[(A, B)],
+                Extra {
+                    last: vec![target("//listed:p", &["part"], &[])],
+                    last_list_builds: Some(("listed", X, how)),
+                    ..Extra::default()
+                },
+            )
+        };
+        let want = [(DEP, "dep\n"), (A, "a\n"), (B, "p\nb\n"), (C, "dep\nc\n")];
+        let same = same_in_every_order(make, &want).await;
+        same.with_context(|| format!("{how:?}"))?;
     }
     Ok(())
 }
