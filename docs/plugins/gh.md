@@ -496,8 +496,8 @@ and CLIs that read this are on [the `oci` page](oci.md#recipes).
   ```
   heph.auth.oidc("gh.actions"): `gh.actions` would be the `gh` plugin's, and this workspace
   configures no plugin `gh` with identity-token providers: add its entry (`path:` or `url:` of
-  its manifest) to `plugins:` in `.hephconfig`. The providers are auth.generic; `heph tool
-  plugins` lists the configured plugins
+  its manifest) to `plugins:` in `.hephconfig`. The providers are auth.generic;
+  `heph tool plugin list` lists the configured plugins
   ```
   <!-- tested: crates/e2e/tests/credential.rs::{ci_gh_actions_without_the_gh_plugin_is_refused_at_parse, a_github_actions_oidc_without_the_gh_plugin_is_refused_naming_it} -->
 
