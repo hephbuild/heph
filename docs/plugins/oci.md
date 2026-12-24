@@ -494,9 +494,9 @@ hub = target(
 
 - `heph auth status` says which credentials apply here; `heph auth explain
   //auth:ghcr` prints the whole chain: each source, why it was skipped, which
-  won, and what it yields against what `oci.docker` accepts. `heph tool
-  plugins` shows whether `oci` (and `aws`, `gh` or `gcp`, for the sources that
-  use them) loaded.
+  won, and what it yields against what `oci.docker` accepts.
+  `heph tool plugin list` shows whether `oci` (and `aws`, `gh` or `gcp`, for
+  the sources that use them) loaded.
 - The plugin is not configured. A consumer of an `oci.docker` presentation is
   refused before anything is acquired:
 
