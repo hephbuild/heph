@@ -529,7 +529,18 @@ mod tests {
         let one = engine(&dir.path().join("a"), vec![remote(&bucket, true, true)]);
         publish(&one, "o1", false).await;
         let two = engine(&dir.path().join("b"), vec![remote(&bucket, true, false)]);
+        // A hash-only request asks no remote, whose credential could need a
+        // build. It reads the local copy.
+        let hash_only = async || {
+            let trust = crate::engine::listed::ListedFactsTrust::default();
+            let rs = two.new_hash_only_state(parse_addr("//p:t").expect("addr"), trust);
+            let def = def(&["", "lib"]);
+            let read = two.published_hashes(&rs, &def, "abc").await;
+            read.map(|metas| metas.to_vec())
+        };
+        assert_eq!(hash_only().await, None);
         assert_eq!(read(&two).await, Some(sorted("o1")));
+        assert_eq!(hash_only().await, Some(sorted("o1")));
         std::fs::remove_file(bucket.join(REMOTE_KEY)).expect("remove");
         assert_eq!(read(&two).await, Some(sorted("o1")));
     }
