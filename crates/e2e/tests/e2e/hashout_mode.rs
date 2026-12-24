@@ -578,6 +578,8 @@ t("top", [":mid"])
 t("over_b", [":b"])
 t("over_h", [":h"])
 t("pair", [":a", ":mid"])
+t("c", cache = {"remote": "hashout"})
+t("over_ac", [":a", ":c"])
 "#;
 
 /// Machines that share a remote and what each target makes, set per machine.
@@ -591,7 +593,7 @@ impl Values {
     fn new() -> anyhow::Result<Self> {
         let store = tempfile::tempdir()?;
         for name in [
-            "a", "b", "h", "mid", "mid2", "top", "over_b", "over_h", "pair",
+            "a", "b", "h", "mid", "mid2", "top", "over_b", "over_h", "pair", "c", "over_ac",
         ] {
             std::fs::write(store.path().join(name), format!("{name}\n"))?;
         }
@@ -1024,6 +1026,40 @@ async fn select(
         events.push(event.kind);
     }
     Ok((resolved, events))
+}
+
+/// Keep-going: `a` differs, and `c` fails, realized for the first key of
+/// `over_ac`. Its next one is a hit that needs no files of `c`, so it succeeds,
+/// and the run still reports `c`, which ran and failed, as any other failure.
+/// The run after it is a hit from the start, and runs nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failure_beside_a_difference_is_reported() -> anyhow::Result<()> {
+    let values = Values::new()?;
+    let old = values.machine("old")?;
+    old.run("//pkg:a", false).await?;
+    values.machine("new")?.run("//pkg:over_ac", false).await?;
+    let cold = values.machine("new")?;
+    // What `c` prints.
+    std::fs::remove_file(values.store.path().join("c"))?;
+
+    let over_ac = Matcher::Addr(parse_addr("//pkg:over_ac")?);
+    let ran = run_json(&cold.engine, &over_ac, &["--json"], None).await;
+    ran.res.as_ref().map_err(|e| anyhow::anyhow!("{e:#}"))?;
+    assert_eq!(ran.entry("//pkg:over_ac")["outcome"], "cached");
+    let c = ran.entry("//pkg:c");
+    assert_eq!(
+        (&c["outcome"], &c["selected"]),
+        (&"failed".into(), &false.into())
+    );
+    // What makes the run exit 1.
+    assert_eq!(ran.box_count(), 1, "{}", ran.boxes);
+    assert_eq!(cold.knobs.runs("over_ac"), 0);
+
+    let ran = run_json(&cold.engine, &over_ac, &["--json"], None).await;
+    assert_eq!(ran.entry("//pkg:over_ac")["outcome"], "cached");
+    assert_eq!((ran.entries.len(), ran.box_count()), (1, 0));
+    assert_eq!((cold.knobs.runs("a"), cold.knobs.runs("c")), (1, 1));
+    Ok(())
 }
 
 /// How `addr` counts: each outcome announced, and each hit taken back.
