@@ -177,9 +177,7 @@ impl RequestState {
     /// Keys and results are memoized per generation, lookups and runs per
     /// `(address, hashin)`.
     pub(crate) fn generation(&self) -> u64 {
-        self.data
-            .generation
-            .load(Ordering::Acquire)
+        self.data.generation.load(Ordering::Acquire)
     }
 
     /// A key made at `generation` holds hashes that differ from real ones
@@ -1374,8 +1372,9 @@ mod tests {
         let settled = p.engine.realize(&rs, &key.realize, key.generation).await?;
         assert_eq!((settled, rs.generation()), (Settled::Differs, 1));
         assert_eq!(p.runs("e"), 2, "it did not run again, so it did not fail");
-        // The next key rests on it still, and fails with it.
-        assert!(p.meta(&rs, "c").await.is_err());
+        // The next key rests on it still, so `c` fails with it.
+        assert!(p.resolve(&rs, "c").await.is_err());
+        assert_eq!((p.runs("a"), p.runs("c")), (2, 0));
         Ok(())
     }
 

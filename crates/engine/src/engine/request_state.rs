@@ -1412,7 +1412,7 @@ impl Drop for DeferredTrims {
 ///   has no `opts` in scope at all, so an addr named with `--shell=` would be
 ///   unreachable the moment it appeared as a dependency — and "the flag you
 ///   passed did nothing" is the bug this feature exists to fix.
-/// - `mem_locked_result` is keyed by `Addr` alone. If "does this frame shell?"
+/// - `mem_locked_result` is keyed by the revision, not by who asks. If "does this frame shell?"
 ///   were a function of the *frame's* options, an addr reached both as a
 ///   selected target and as some sibling's dependency would bake whichever of
 ///   the two won that memoizer race. Read from the request it is a pure

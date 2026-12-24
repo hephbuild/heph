@@ -2115,12 +2115,9 @@ impl Engine {
                 continue;
             }
             let shown = t.r#ref.to_string();
-            let result = self
-                .result_settled(rs, &t.r#ref)
-                .await
-                .with_context(|| {
-                    format!("build {shown}, a tool credential {credential}'s tools hand down")
-                })?;
+            let result = self.result_settled(rs, &t.r#ref).await.with_context(|| {
+                format!("build {shown}, a tool credential {credential}'s tools hand down")
+            })?;
             out.tools.push(ToolResult {
                 addr: shown,
                 result,
@@ -2128,14 +2125,9 @@ impl Engine {
         }
         for d in merged.deps().iter().filter(|d| d.runtime) {
             let shown = d.r#ref.to_string();
-            let result = self
-                .result_settled(rs, &d.r#ref)
-                .await
-                .with_context(|| {
-                    format!(
-                        "build {shown}, a runtime dep credential {credential}'s tools hand down"
-                    )
-                })?;
+            let result = self.result_settled(rs, &d.r#ref).await.with_context(|| {
+                format!("build {shown}, a runtime dep credential {credential}'s tools hand down")
+            })?;
             out.deps.push((
                 ToolResult {
                     addr: shown,

@@ -2112,11 +2112,11 @@ fn changed_outputs(old: &Manifest, new: &[ArtifactMeta]) -> Option<String> {
     Some(changed.join(", "))
 }
 
-/// Output-independent result of the per-addr lock dance, single-flighted by
-/// `mem_locked_result` (keyed by `Addr` alone). Every `(outputs, is_top)`
-/// memoizer cell of one addr awaits the same cell and shares its single riding
-/// read, so two sibling computations can never both contend the non-reentrant
-/// per-addr result lock — the self-deadlock this prevents.
+/// Output-independent result of the per-revision lock dance, single-flighted by
+/// `mem_locked_result` (keyed by address and `hashin`). Every
+/// `(outputs, is_top)` memoizer cell of one revision awaits the same cell and
+/// shares its single riding read, so two sibling computations can never both
+/// contend its non-reentrant result lock — the self-deadlock this prevents.
 pub(crate) struct LockedResolution {
     /// The riding read on this revision, shared by all callers — held only
     /// while some caller's artifacts are alive (see [`GuardSlot`]), never for
@@ -2160,8 +2160,8 @@ pub(crate) struct LockedResolution {
     /// when this cell mirrored the manifest off a remote itself, `None` when there
     /// is no manifest to serve (executed / force / shell).
     ///
-    /// The cell is keyed by `Addr` alone, like the `LockedResolution` that holds
-    /// it. Nothing per-caller may enter it: the value is a property of the
+    /// The cell is the revision's, like the `LockedResolution` that holds it.
+    /// Nothing per-caller may enter it: the value is a property of the
     /// revision ("where can its bytes be fetched from"), never of what one caller
     /// asked for — see [`Engine::locate_remote_revision`].
     remote: RemoteCell,
@@ -5173,7 +5173,7 @@ impl Engine {
                         let resolved = Arc::clone(&self)
                             .execute_and_cache(
                                 rs.clone(),
-                                output_names.clone(),
+                                &output_names,
                                 &ExecuteOptions {
                                     hashin: &meta.hashin,
                                     realize: &meta.realize,
@@ -5529,13 +5529,13 @@ impl Engine {
     async fn execute_and_cache(
         self: Arc<Self>,
         rs: Arc<RequestState>,
-        outputs: Vec<String>,
+        outputs: &[String],
         opts: &ExecuteOptions<'_>,
     ) -> anyhow::Result<Option<(MemoResult, Option<Arc<ResultReadGuard>>)>> {
         let def = opts.def;
         let Some((locked, handed)) = self
             .clone()
-            .resolve_locked(rs.clone(), &outputs, opts)
+            .resolve_locked(rs.clone(), outputs, opts)
             .await?
         else {
             return Ok(None);
@@ -5633,7 +5633,7 @@ impl Engine {
                                     &locked.remote,
                                     def,
                                     opts.hashin.as_str(),
-                                    &outputs,
+                                    outputs,
                                 )
                                 .await?
                             {
@@ -5643,7 +5643,7 @@ impl Engine {
                                         &def.target.addr,
                                         opts.hashin.as_str(),
                                         manifest,
-                                        &outputs,
+                                        outputs,
                                         residency,
                                     )
                                     .await?
@@ -5657,7 +5657,7 @@ impl Engine {
                                     rs.ctoken(),
                                     def,
                                     opts.hashin.as_str(),
-                                    outputs.clone(),
+                                    outputs.to_vec(),
                                 )
                                 .await?
                         }
@@ -5831,7 +5831,7 @@ impl Engine {
 
         Ok(Some((
             MemoResult {
-                eresult: Arc::new(build_eresult(cached, meta, &outputs)),
+                eresult: Arc::new(build_eresult(cached, meta, outputs)),
                 slot: locked.guard.clone(),
                 realize: Arc::clone(opts.realize),
             },
@@ -6077,11 +6077,11 @@ impl Engine {
         .await
     }
 
-    /// Single-flight the per-addr result-lock + cache-fetch/execute, keyed by
-    /// `Addr` ALONE (not `outputs`/`is_top`). All `(outputs, is_top)` cells of
-    /// one addr await this one cell and share its single riding read, so two
-    /// sibling computations of the same addr can never both hold the
-    /// non-reentrant per-addr lock (the self-deadlock this prevents).
+    /// Single-flight the result-lock + cache-fetch/execute of one revision,
+    /// keyed by address and `hashin` (not `outputs`/`is_top`). All
+    /// `(outputs, is_top)` cells of one revision await this one cell and share
+    /// its single riding read, so two sibling computations of it can never both
+    /// hold its non-reentrant lock (the self-deadlock this prevents).
     ///
     /// Sound because the on-disk cache is keyed by `hashin` (independent of
     /// `outputs`/`is_top`) and execution always produces the full output set:
