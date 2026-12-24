@@ -684,8 +684,8 @@ missing — the plugin, or the provider in a plugin that is configured:
 ```
 heph.auth.oidc("gh.actions"): `gh.actions` would be the `gh` plugin's, and this workspace
 configures no plugin `gh` with identity-token providers: add its entry (`path:` or `url:` of
-its manifest) to `plugins:` in `.hephconfig`. The providers are auth.generic; `heph tool
-plugins` lists the configured plugins
+its manifest) to `plugins:` in `.hephconfig`. The providers are auth.generic;
+`heph tool plugin list` lists the configured plugins
 ```
 
 The reference is the function's argument only: the source it returns

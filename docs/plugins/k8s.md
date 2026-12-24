@@ -618,8 +618,8 @@ is for `kustomize build` with a newer kustomize than kubectl embeds.
 
 - `heph auth status` says which credentials apply here; `heph auth explain
   //auth:onprem` prints the chain: each source, why it was skipped, which won,
-  and what it yields against what `k8s.kubernetes` accepts. `heph tool
-  plugins` shows whether `k8s` (and `gcp`, `aws`, `gh`) loaded.
+  and what it yields against what `k8s.kubernetes` accepts.
+  `heph tool plugin list` shows whether `k8s` (and `gcp`, `aws`, `gh`) loaded.
 - The plugin is not configured, in a BUILD file calling the function:
 
   ```
