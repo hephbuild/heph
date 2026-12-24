@@ -236,15 +236,18 @@ pub async fn emit_scope<T>(
 /// from the error as the body returned it, first, so a scope cancelled
 /// during that await still ends as the failure it was, without what the
 /// await would have added. `make_end` may build none, for an end that is not
-/// one yet ([`RequestState::withhold_end`]).
+/// one yet ([`RequestState::withhold_end`]), and `start` may be none, for the
+/// scope that goes on after it.
 pub async fn emit_scope_with<T, F: Future<Output = ()>, K: Into<Option<BuildEventKind>>>(
     rs: &RequestState,
-    start: BuildEventKind,
+    start: impl Into<Option<BuildEventKind>>,
     make_end: impl FnOnce(Option<ErrorDetail>) -> K + Send + 'static,
     on_error: impl FnOnce(anyhow::Error) -> (anyhow::Error, Option<F>),
     fut: impl Future<Output = anyhow::Result<T>>,
 ) -> anyhow::Result<T> {
-    rs.emit(start);
+    if let Some(start) = start.into() {
+        rs.emit(start);
+    }
     let mut guard = EndGuard {
         data: Some(rs.data()),
         make_end: Some(make_end),

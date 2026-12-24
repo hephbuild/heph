@@ -178,7 +178,8 @@ type Events = tokio::sync::mpsc::UnboundedReceiver<heph::engine::event::BuildEve
 
 /// What a run that ended well says went wrong. The CLI prints, and exits by,
 /// the request's failures; the TUI, the line backend, `--json` and the GitHub
-/// hook count the ends that carry an error, and show what never ended.
+/// hook count the ends that carry an error, and show what never ended: what
+/// started twice has to end twice.
 fn reported_failures(rs: &RequestState, events: &mut Events) -> Vec<String> {
     use heph::engine::event::BuildEventKind as Kind;
     let mut said: Vec<_> = rs
@@ -186,12 +187,12 @@ fn reported_failures(rs: &RequestState, events: &mut Events) -> Vec<String> {
         .iter()
         .map(|f| format!("recorded: {f}"))
         .collect();
-    let mut running = std::collections::BTreeSet::new();
+    let mut running = std::collections::BTreeMap::<_, i32>::new();
     while let Ok(event) = events.try_recv() {
         match event.kind {
-            Kind::ResultStart { addr } => drop(running.insert(addr)),
+            Kind::ResultStart { addr } => *running.entry(addr).or_default() += 1,
             Kind::ResultEnd { addr, error, .. } => {
-                running.remove(&addr.format());
+                *running.entry(addr.format()).or_default() -= 1;
                 said.extend(error.map(|e| format!("{addr} ended with: {e}")));
             }
             Kind::ExecuteEnd { addr, error } => {
@@ -201,6 +202,7 @@ fn reported_failures(rs: &RequestState, events: &mut Events) -> Vec<String> {
             _ => {}
         }
     }
+    running.retain(|_, open| *open != 0);
     if !running.is_empty() {
         said.push(format!("started and not ended: {running:?}"));
     }
@@ -813,30 +815,86 @@ async fn a_cycle_through_a_credential_is_kept_for_no_one_else() -> anyhow::Resul
         let same = same_in_every_order(make, &want).await;
         same.with_context(|| format!("{source}, {needs}"))?;
 
-        // Every consumer takes the first end for the outcome. There is one,
-        // also of a `//mid:b` that no one asks for after the look.
-        for asked in [&[DEP][..], &[DEP, B]] {
+        // Every consumer takes the first end for the outcome. There is one, for
+        // the one start. A `//mid:b` that no one asks for after the look made
+        // nothing: it neither succeeded nor failed.
+        for (asked, end) in [(&[DEP][..], End::Neither), (&[DEP, B], End::Ok)] {
             let graph = make()?;
-            let (rs, mut events) = graph.recorded(true);
+            let (rs, events) = graph.recorded(true);
             for target in asked {
                 graph.output(&rs, target).await?;
             }
             drop(rs);
-            let mut ends = Vec::new();
-            let all = async {
-                while let Some(event) = events.recv().await {
-                    if let heph::engine::event::BuildEventKind::ResultEnd { addr, error, .. } =
-                        event.kind
-                        && addr.format() == B
-                    {
-                        ends.push(error);
-                    }
-                }
-            };
-            let all = tokio::time::timeout(BOUND, all).await;
-            all.context("the request does not end")?;
-            assert_eq!(ends, [None], "{asked:?}, {source}, {needs}");
+            let seen = scopes_of(B, events).await?;
+            assert_eq!(seen, (1, vec![end]), "{asked:?}, {source}, {needs}");
         }
+    }
+    Ok(())
+}
+
+/// How a consumer reads a `ResultEnd`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    Ok,
+    Failed,
+    /// Closes the row, and is counted as nothing.
+    Neither,
+}
+
+/// How often `target` started in a request that is over, and its ends.
+async fn scopes_of(target: &str, mut events: Events) -> anyhow::Result<(usize, Vec<End>)> {
+    use heph::engine::event::BuildEventKind as Kind;
+    let (mut starts, mut ends) = (0, Vec::new());
+    let all = async {
+        while let Some(event) = events.recv().await {
+            match event.kind {
+                Kind::ResultStart { addr } if addr == target => starts += 1,
+                Kind::ResultEnd {
+                    addr,
+                    error,
+                    cancelled,
+                    duplicate,
+                    ..
+                } if addr.format() == target => ends.push(match (error, cancelled, duplicate) {
+                    (None, ..) => End::Ok,
+                    (Some(_), true, true) => End::Neither,
+                    (Some(_), ..) => End::Failed,
+                }),
+                _ => {}
+            }
+        }
+    };
+    let all = tokio::time::timeout(BOUND, all).await;
+    all.context("the request does not end")?;
+    Ok((starts, ends))
+}
+
+/// The walk of a selection, as `heph run` makes it, looks at `//outer:a`,
+/// whose `get` builds `//mid:b`, which needs itself. No target's query is
+/// there to say what it leaves out, so the failure has to be told: `//outer:a`
+/// is missing from the selection for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_build_that_fails_for_a_selections_look_is_reported() -> anyhow::Result<()> {
+    use futures::TryStreamExt as _;
+    for fail_fast in MODES {
+        let graph = graph(
+            vec![
+                target(A, &["wanted"], &[]),
+                target(B, &[], &[X]),
+                target(X, &[], &[B]),
+            ],
+            &[(A, B)],
+        )?;
+        let (rs, events) = graph.recorded(fail_fast);
+        let wanted = heph::htmatcher::Matcher::Label("wanted".to_owned());
+        let engine = Arc::clone(&graph.ws.engine);
+        let selected = engine
+            .query(rs, &wanted, heph::engine::Discovery::Complete)
+            .try_collect::<Vec<Addr>>();
+        let selected = tokio::time::timeout(BOUND, selected).await;
+        assert_eq!(selected.context("the walk hung")??, []);
+        let seen = scopes_of(B, events).await?;
+        assert_eq!(seen, (1, vec![End::Failed]), "fail_fast={fail_fast}");
     }
     Ok(())
 }
@@ -1050,7 +1108,8 @@ async fn builds_whoever_is_first(
 
 /// `//mid:b` is built in its own right while `//inner:late`, which its query
 /// takes, still waits for `//tools:dep`. Each chain then waits on the other,
-/// and it is `//tools:dep`'s look at `//outer:a` that is given up.
+/// and it is `//tools:dep`'s look at `//outer:a` that is given up. It was so
+/// before a cycle could end a look: this guards that it stays so.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_build_started_while_its_match_is_being_resolved_gets_the_full_answer()
 -> anyhow::Result<()> {

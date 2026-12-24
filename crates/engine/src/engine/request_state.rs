@@ -2620,24 +2620,40 @@ impl RequestState {
         self.speculative.as_ref().map_or(0, |look| look.depth)
     }
 
-    /// Whether what this state resolves may be for a query's look only.
-    pub(crate) fn under_look(&self) -> bool {
-        self.speculative.is_some()
+    /// Whether the innermost look this state is under is a target's query's,
+    /// which says what it leaves out: not the look of a selection's walk,
+    /// which is made for no target.
+    pub(crate) fn under_a_targets_look(&self) -> bool {
+        let looks = self.looks();
+        std::iter::successors(self.crumbs.as_deref(), |c| c.parent.as_deref())
+            .any(|c| c.looks < looks)
     }
 
     /// `addr` started and failed for a look only: a consumer reads the first
     /// end of a target as its outcome, so it gets none until `addr` is built
-    /// again. If nobody does, the request's end closes it, as no failure.
+    /// again, by a scope that [takes this one over](Self::take_over_withheld).
+    ///
+    /// If nobody does, the request's end closes it, whether the request ran
+    /// to its end or was stopped. It is then neither a success, for it made
+    /// nothing, nor a failure, for it failed no one: the end is `cancelled`,
+    /// and `duplicate` as well, since the CI report counts a stop as the
+    /// failure it was before there was `cancelled`.
     pub(crate) fn withhold_end(&self, addr: Addr) {
-        let mut withheld = self.data.withheld_ends.lock();
-        if !withheld.iter().any(|(a, _)| *a == addr) {
-            withheld.push((addr, self.fetch_scope()));
-        }
+        let withheld = (addr, self.fetch_scope());
+        self.data.withheld_ends.lock().push(withheld);
     }
 
-    /// `addr` ends: nothing is [withheld](Self::withhold_end) any more.
-    pub(crate) fn drop_withheld_end(&self, addr: &Addr) {
-        self.data.withheld_ends.lock().retain(|(a, _)| a != addr);
+    /// Whether a scope of `addr` that starts now is a
+    /// [withheld](Self::withhold_end) one going on: it has its start already,
+    /// and gets the end of the new one.
+    pub(crate) fn take_over_withheld(&self, addr: &Addr) -> bool {
+        let mut withheld = self.data.withheld_ends.lock();
+        // An end is of the fetch its start was.
+        let fetch = self.fetch.as_deref();
+        let at = withheld
+            .iter()
+            .position(|(a, f)| a == addr && f.as_ref() == fetch);
+        at.map(|at| withheld.swap_remove(at)).is_some()
     }
 
     /// [`Crumb::built`] of what is resolved right now, under the innermost look.
@@ -3162,7 +3178,7 @@ impl Drop for RequestStateData {
             self.dispatch(crate::engine::event::BuildEvent {
                 fetch,
                 at_unix_ms: crate::engine::event::now_unix_ms(),
-                kind: crate::engine::result::ended_ok(addr),
+                kind: crate::engine::result::never_built(addr),
             });
         }
         // The pool's last change since the sampler's last tick, before the
@@ -4208,6 +4224,69 @@ mod tests {
         settled.settle_look();
         settled.hand_up();
         assert!(!settled.under_handed_look(), "decided before");
+        Ok(())
+    }
+
+    /// Two scopes of one target, one withheld and one that ends well, in
+    /// either order, and with a third that takes the withheld one over or
+    /// not: as many ends as starts, and only what was built ends as built.
+    #[tokio::test]
+    async fn a_withheld_scope_ends_once() -> anyhow::Result<()> {
+        use crate::engine::event::{BuildEventKind, emit_scope_with};
+        let (_dir, engine) = test_engine()?;
+        for (withheld_first, again) in [(true, true), (true, false), (false, true), (false, false)]
+        {
+            let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+            let rs = engine.new_state_with_events(true, Some(tx));
+            let gates = [(); 2].map(|()| Arc::new(tokio::sync::Semaphore::new(0)));
+            let scope = |withhold: bool, gate: &Arc<tokio::sync::Semaphore>| {
+                let (rs, end_rs, gate) = (Arc::clone(&rs), Arc::clone(&rs), Arc::clone(gate));
+                let start =
+                    (!rs.take_over_withheld(&addr("t"))).then(|| BuildEventKind::ResultStart {
+                        addr: addr("t").format(),
+                    });
+                let end = move |_| {
+                    if withhold {
+                        end_rs.withhold_end(addr("t"));
+                        return None;
+                    }
+                    Some(crate::engine::result::bare_end(addr("t"), None))
+                };
+                async move {
+                    let run = async { gate.acquire().await.map(drop).map_err(Into::into) };
+                    let plain = |e| (e, None::<std::future::Ready<()>>);
+                    emit_scope_with(&rs, start, end, plain, run).await
+                }
+            };
+            let mut first = Box::pin(scope(withheld_first, &gates[0]));
+            let mut second = Box::pin(scope(!withheld_first, &gates[1]));
+            assert!(futures::poll!(first.as_mut()).is_pending());
+            assert!(futures::poll!(second.as_mut()).is_pending());
+            gates[0].add_permits(1);
+            first.await?;
+            gates[1].add_permits(1);
+            second.await?;
+            if again {
+                scope(false, &gates[0]).await?;
+            }
+            drop(rs);
+
+            let (mut starts, mut built, mut neither) = (0, 0, 0);
+            while let Ok(event) = events.try_recv() {
+                match event.kind {
+                    BuildEventKind::ResultStart { .. } => starts += 1,
+                    BuildEventKind::ResultEnd { error: None, .. } => built += 1,
+                    BuildEventKind::ResultEnd {
+                        cancelled: true,
+                        duplicate: true,
+                        ..
+                    } => neither += 1,
+                    _ => {}
+                }
+            }
+            let want = if again { (2, 2, 0) } else { (2, 1, 1) };
+            assert_eq!((starts, built, neither), want, "{withheld_first}, {again}");
+        }
         Ok(())
     }
 

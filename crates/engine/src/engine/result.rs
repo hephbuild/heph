@@ -3537,13 +3537,13 @@ fn result_end_event(
     blame: EndBlame,
     log_readable: Option<bool>,
 ) -> crate::engine::event::BuildEventKind {
-    rs.drop_withheld_end(addr);
     match error {
         Some(mut d) => {
             d.upstream_of = None;
             let duplicate = matches!(blame, EndBlame::Duplicate { .. });
             let (upstream_file, path, record) = match blame {
-                EndBlame::Unknown => (None, Vec::new(), None),
+                // One that is withheld has no end.
+                EndBlame::Unknown | EndBlame::Withheld => (None, Vec::new(), None),
                 EndBlame::Duplicate { file } => (file, Vec::new(), None),
                 EndBlame::Skipped { of, file } => {
                     d.upstream_of = Some(of);
@@ -3597,17 +3597,28 @@ fn result_end_event(
                 failure,
             }
         }
-        None => ended_ok(addr.clone()),
+        None => bare_end(addr.clone(), None),
     }
 }
 
-/// The `ResultEnd` of a target that did not fail.
-pub(crate) fn ended_ok(addr: Addr) -> crate::engine::event::BuildEventKind {
+/// The `ResultEnd` of a target whose end was
+/// [withheld](RequestState::withhold_end) and that nobody built after that.
+pub(crate) fn never_built(addr: Addr) -> crate::engine::event::BuildEventKind {
+    let why = "not built: a query looked at what needs it, and skipped that";
+    bare_end(addr, Some(why.to_owned()))
+}
+
+/// The `ResultEnd` of a target that did not fail: `not_built` says why there is
+/// nothing of it, if there is not.
+pub(crate) fn bare_end(
+    addr: Addr,
+    not_built: Option<String>,
+) -> crate::engine::event::BuildEventKind {
     crate::engine::event::BuildEventKind::ResultEnd {
-        cancelled: false,
-        duplicate: false,
+        cancelled: not_built.is_some(),
+        duplicate: not_built.is_some(),
         addr,
-        error: None,
+        error: not_built,
         upstream_of: None,
         upstream_file: None,
         path: Vec::new(),
@@ -3646,6 +3657,11 @@ enum EndBlame {
     /// names it in `upstream_file`, so a consumer can tell the target was
     /// skipped because of its own file.
     Duplicate { file: Option<String> },
+    /// None yet ([`RequestState::withhold_end`]): it failed for a cycle met
+    /// under a query's look. The query skips its candidate for that and says
+    /// so; nobody's build failed, and whoever needs this target builds it
+    /// again.
+    Withheld,
 }
 
 impl EndBlame {
@@ -5065,29 +5081,26 @@ impl Engine {
         // is built.
         let blame: Arc<parking_lot::Mutex<EndBlame>> = Arc::default();
         let end_blame = Arc::clone(&blame);
-        // Set for a cycle met under a query's look: the query skips its
-        // candidate for it, so nobody's build failed, and this target is
-        // built again if anybody needs it.
-        let withhold: Arc<std::sync::OnceLock<()>> = Arc::default();
-        let withheld = Arc::clone(&withhold);
         let fate_rs = Arc::clone(&rs);
         let log_engine = Arc::clone(&self);
         let prime_engine = Arc::clone(&self);
         crate::engine::event::emit_scope_with(
             &rs,
-            crate::engine::event::BuildEventKind::ResultStart {
-                addr: addr_str.clone(),
-            },
+            (!rs.take_over_withheld(addr)).then(|| {
+                crate::engine::event::BuildEventKind::ResultStart {
+                    addr: addr_str.clone(),
+                }
+            }),
             // The one scope that carries structured detail: `ResultEnd` is where
             // a consumer learns a target's outcome, so it is where `upstream_of`
             // (root vs collateral), the exit status, the log tail and a timeout
             // belong.
             move |error| {
-                if withheld.get().is_some() {
+                let blame = std::mem::take(&mut *end_blame.lock());
+                if matches!(blame, EndBlame::Withheld) {
                     end_rs.withhold_end(end_addr);
                     return None;
                 }
-                let blame = std::mem::take(&mut *end_blame.lock());
                 Some(result_end_event(
                     &end_rs,
                     &end_addr,
@@ -5097,9 +5110,7 @@ impl Engine {
                 ))
             },
             |e| {
-                if fate_rs.under_look() && only_cycles(&e) {
-                    let _first: Result<(), ()> = withhold.set(());
-                }
+                let withhold = only_cycles(&e) && fate_rs.under_a_targets_look();
                 let fate = failure_fate(addr, &e);
                 // A skipped target names its culprit's address (the culprit
                 // target, or the address that led into a broken file, with
@@ -5111,7 +5122,9 @@ impl Engine {
                 // end that lost it (another scope of the same target, or a
                 // dependent that announced it first) closes non-announcing.
                 let (e, fresh) = classify_failure_fresh(&fate_rs, addr, e);
-                *blame.lock() = if own && !fresh {
+                *blame.lock() = if withhold {
+                    EndBlame::Withheld
+                } else if own && !fresh {
                     EndBlame::Duplicate { file: None }
                 } else {
                     end.with_record(&fate_rs, addr)
