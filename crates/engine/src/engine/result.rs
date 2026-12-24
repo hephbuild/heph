@@ -1978,6 +1978,18 @@ pub enum OutputMatcher {
     Exact(Vec<String>),
 }
 
+impl OutputMatcher {
+    /// Whether `def` declares every output this names.
+    fn declared_by(&self, def: &TargetDef) -> bool {
+        match self {
+            Self::None | Self::All => true,
+            Self::Exact(names) => names
+                .iter()
+                .all(|name| def.outputs.iter().any(|out| out.group == *name)),
+        }
+    }
+}
+
 struct ExecuteOptions<'a> {
     hashin: &'a String,
     /// [`ResultMeta::realize`](crate::engine::meta::ResultMeta): what must
@@ -4077,9 +4089,11 @@ impl Engine {
     }
 
     /// [`result_for`](Self::result_for) for the member `r` of a group that a
-    /// selection matched without naming it, and asks no files of: a
-    /// `"hashout"` member, of a nested group too, is a hit on its published
-    /// hashes ([`published_hit`](Self::published_hit)). Any other is resolved.
+    /// selection matched without naming it, and asks no files of: `r`, and the
+    /// members of a nested group, are resolved as if the selection had matched
+    /// them itself. A `"hashout"` one is a hit on its published hashes
+    /// ([`published_hit`](Self::published_hit)); any other is found cached or
+    /// built, and its files are not fetched.
     pub(crate) fn hashes_or_result_for<'a>(
         self: Arc<Self>,
         rs: Arc<RequestState>,
@@ -4169,9 +4183,9 @@ impl Engine {
         e
     }
 
-    /// `hashes_do`: of a transparent group, whether its members' published
-    /// hashes stand in for them ([`hashes_or_result_for`]). Any other target
-    /// ignores it.
+    /// `hashes_do`: whether the hashes of `outputs` are enough, so no files
+    /// are fetched. A transparent group passes it on to its members
+    /// ([`hashes_or_result_for`]). An output the target lacks stays an error.
     ///
     /// [`hashes_or_result_for`]: Self::hashes_or_result_for
     async fn result_addr_impl(
@@ -4263,6 +4277,11 @@ impl Engine {
             let result = self.transparent_result(rs, addr, &def, read).await?;
             return Ok((result, Arc::default()));
         }
+        // Below the group's: there `outputs` says which members are read.
+        let outputs = match hashes_do && outputs.declared_by(&def.target_def) {
+            true => OutputMatcher::None,
+            false => outputs,
+        };
 
         // Sort Exact output names so distinct caller-side orderings of the same
         // logical output set share one memoizer entry.
@@ -4754,7 +4773,9 @@ impl Engine {
                 break;
             }
             admitted += 1;
-            let hashes_do = outputs == OutputMatcher::None && !named.contains(&addr);
+            // A forced group's members are forced, and the selection need not
+            // have them, so a forced run takes nothing for a hit.
+            let hashes_do = outputs == OutputMatcher::None && !opts.force && !named.contains(&addr);
             hcore::hmemoizer::join_set_spawn(
                 &mut set,
                 enclose!((self => engine, rs, opts, addr, outputs) async move {
@@ -4905,16 +4926,16 @@ impl Engine {
         })
     }
 
-    /// The hit a selection takes `addr` for when it matched it, or a group it
-    /// is in, without naming either and asks for no files: a `"hashout"`
+    /// The hit an unforced selection takes `addr` for when it matched it, or a
+    /// group it is in, without naming either and asks for no files: a `"hashout"`
     /// target whose hashes are published is not run (I8). It has no artifacts,
     /// only their hashes. `output` is the output group a group's reference to
     /// it selects.
     ///
     /// `None` when it is to be resolved as any other target, which reports
     /// whatever went wrong here as its own: it publishes nothing usable, has
-    /// no such output, is forced or entered, has a live local entry, or this
-    /// request runs it. A dependent that makes it run later takes the hit back
+    /// no such output, is entered, has a live local entry, or this request
+    /// runs it. A dependent that makes it run later takes the hit back
     /// ([`announce_outcome`]).
     async fn published_hit(
         self: &Arc<Self>,
@@ -4925,9 +4946,7 @@ impl Engine {
     ) -> Option<Arc<EResult>> {
         use crate::engine::event::BuildEventKind;
         use hcore::events::CacheOutcomeKind;
-        // A forced group's members are forced, and the selection need not
-        // have them: `published_key` asks only it.
-        if opts.shell || opts.force || opts.no_scratch || rs.ctoken().is_cancelled() {
+        if opts.shell || opts.no_scratch || rs.ctoken().is_cancelled() {
             return None;
         }
         // Memoized: the entrypoint check read it.

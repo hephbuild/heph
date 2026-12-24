@@ -197,6 +197,8 @@ target(name = "g", driver = "group", deps = ["//pkg:hp"])
 target(name = "nested", driver = "group", deps = ["//pkg:g", "//pkg:hp"], labels = ["groups"])
 target(name = "no_output", driver = "group", deps = ["//pkg:hp|nope"], labels = ["no_output"])
 target(name = "forced", driver = "group", deps = ["//pkg:test"])
+target(name = "of_mids", driver = "group", deps = ["//pkg:mid", "//pkg:mid2"], labels = ["grouped"])
+target(name = "of_group", driver = "group", deps = ["//pkg:of_mids", "//pkg:test"], labels = ["grouped"])
 target(name = "through_group", driver = "bash", deps = {"in": ["//pkg:g"]}, out = "o.txt",
        run = "echo a > $OUT")
 target(name = "through_hash", driver = "bash", hash_deps = ["//pkg:hp"], out = "o.txt",
@@ -1138,6 +1140,24 @@ async fn labelled(engine: &Arc<Engine>, label: &str) -> anyhow::Result<Result<us
         true => Ok(res?.ok.len()),
         false => Err(failures.iter().map(|f| f.addr.format()).collect()),
     })
+}
+
+/// A cached dependent in a group a pattern matched, a nested one too, is a hit
+/// that runs nothing, as it is when the pattern matches it. Naming the group
+/// asks for its files, so runs what they rest on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cold_hit_in_a_matched_group_runs_nothing() -> anyhow::Result<()> {
+    for mode in MODES {
+        let fleet = Fleet::of(mode)?;
+        let warm = ["//pkg:mid", "//pkg:mid2", "//pkg:test"];
+        let cold = fleet.cold("x", &warm).await?;
+        assert_eq!(labelled(&cold.engine, "grouped").await?, Ok(2), "{mode}");
+        assert_eq!(cold.runs(), 0, "{mode}");
+        let named = cold.files("//pkg:of_group", ResultOptions::default());
+        assert_eq!(named.await?, Ok(()), "{mode}");
+        assert_eq!(cold.runs(), 1, "{mode}");
+    }
+    Ok(())
 }
 
 /// A broken one fails only what has to run, and is the one blamed, whether

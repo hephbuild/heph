@@ -134,8 +134,9 @@ runs, or is found in the local cache, before anything that needs its files:
 
 A pattern such as `//...`, or a label, runs a `"hashin"` target it matches. A
 `"hashout"` one it counts as a hit on the published hashes, without running
-it, unless you force it or ask for its files. The same goes for a `"hashout"`
-target in a `group` it matches.
+it, unless you force it or ask for its files. The members of a transparent
+`group` it matches are treated the same way, so a cached one does not run the
+targets it was built with.
 
 A cache hit whose files nobody asks for does not run it. Neither does writing
 a cached `codegen = "copy"` output to the tree, so a generated file that names

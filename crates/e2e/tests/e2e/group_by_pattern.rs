@@ -1,0 +1,377 @@
+//! A transparent group a pattern matches, when no files are asked for: its
+//! members are cached or built as if the pattern had matched them, and their
+//! files are not fetched. The `"hashin"` and `"hashout"` side of it is in
+//! [`hashin_mode`](super::hashin_mode) and [`hashout_mode`](super::hashout_mode).
+
+#![expect(
+    clippy::panic_in_result_fn,
+    reason = "restriction/style lints scoped to production code; tests are exempt"
+)]
+
+use crate::common::drain;
+use crate::hashout_mode::{counted, text_of};
+use crate::host_paths::{Knobs, engine, write_pkg};
+use crate::run_json::run_json;
+use hcore::events::{BuildEventKind as K, EventReceiver};
+use heph::engine::request_state::RequestState;
+use heph::engine::{BatchResult, EResult, Engine, HomeDir, OutputMatcher, ResultOptions};
+use heph::htaddr::parse_addr;
+use heph::htmatcher::Matcher;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Each run adds a line to `@STORE@/<name>`. Label `x_direct` is on a member,
+/// `x_group` on a group of it: `a_g` is ordered before it, `z_g` after. What
+/// `m` and `xy` write is not in this text as they write it, so where it is
+/// found, it is their files that are there.
+const BUILD: &str = r#"
+target(name = "m", driver = "bash", run = "echo ran >> @STORE@/m; echo of'_'m > $OUT",
+       out = "m.txt", labels = ["m_direct"])
+target(name = "xy", driver = "bash", out = {"x": "x.txt", "y": "y.txt"},
+       run = "echo ran >> @STORE@/xy; echo of'_'x > $OUT_X; echo of'_'y > $OUT_Y")
+target(name = "a_g", driver = "group", deps = [":m"], labels = ["m_group", "a_group"])
+target(name = "z_g", driver = "group", deps = [":m"], labels = ["z_group"])
+target(name = "g", driver = "group", deps = [":m", ":xy|y"], labels = ["files"])
+target(name = "outer", driver = "group", deps = [":g"], labels = ["files"])
+target(name = "dependent", driver = "bash", deps = {"in": [":outer"]}, out = "d.txt",
+       run = "cat $SRC_IN > $OUT")
+target(name = "uncached", driver = "bash", run = "echo ran >> @STORE@/uncached; echo u > $OUT",
+       out = "u.txt", cache = False, labels = ["uncached_direct"])
+target(name = "uncached_g", driver = "group", deps = [":uncached"], labels = ["uncached_group"])
+target(name = "bad", driver = "bash", run = "echo ran >> @STORE@/bad; exit 3", out = "bad.txt",
+       labels = ["bad_direct"])
+target(name = "bad_g", driver = "group", deps = [":bad", ":m"], labels = ["bad_group"])
+target(name = "copied", driver = "bash", run = "echo ran >> @STORE@/copied; echo made > $OUT",
+       out = "gen.txt", codegen = "copy", labels = ["copied_direct"])
+target(name = "copied_g", driver = "group", deps = [":copied"], labels = ["copied_group"])
+target(name = "upper", driver = "bash", deps = [file("src.txt")], out = "src.txt",
+       run = "echo ran >> @STORE@/upper; up=$(tr a-z A-Z < src.txt); printf '%s' \"$up\" > $OUT",
+       codegen = "in_place", labels = ["upper_direct"])
+target(name = "upper_g", driver = "group", deps = [":upper"], labels = ["upper_group"])
+"#;
+
+/// A remote cache, and what the targets that ran left beside it.
+struct Shared {
+    store: tempfile::TempDir,
+    remote: hcore::fsutil::TempDir,
+}
+
+/// A machine with nothing local.
+struct Machine {
+    engine: Arc<Engine>,
+    root: hcore::fsutil::TempDir,
+}
+
+impl Shared {
+    fn new() -> anyhow::Result<Self> {
+        Ok(Self {
+            store: tempfile::tempdir()?,
+            remote: hcore::fsutil::tempdir()?,
+        })
+    }
+
+    fn machine(&self) -> anyhow::Result<Machine> {
+        let root = hcore::fsutil::tempdir()?;
+        let store = self.store.path().display().to_string();
+        write_pkg(root.path(), &BUILD.replace("@STORE@", &store));
+        std::fs::write(root.path().join("pkg/src.txt"), "hello")?;
+        let engine = engine(root.path(), &Knobs::new(vec![]), Some(self.remote.path()))?;
+        Ok(Machine { engine, root })
+    }
+
+    /// A cold machine whose remote has what a warm one made of `matcher`.
+    async fn cold(&self, matcher: &Matcher) -> anyhow::Result<Machine> {
+        self.machine()?.select(matcher).await?.res?;
+        self.machine()
+    }
+
+    /// How often `name` ran, on any machine.
+    fn runs(&self, name: &str) -> usize {
+        std::fs::read_to_string(self.store.path().join(name)).map_or(0, |s| s.lines().count())
+    }
+}
+
+/// What came of a selection.
+struct Selected {
+    res: anyhow::Result<BatchResult>,
+    /// The targets that failed.
+    failed: Vec<String>,
+    events: Vec<K>,
+}
+
+/// Whether a file under `dir` holds `text`. One that goes away meanwhile (a
+/// database's journal) does not.
+fn holds(dir: &Path, text: &str) -> bool {
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    entries.map(|e| e.path()).any(|path| match path.is_dir() {
+        true => holds(&path, text),
+        false => std::fs::read(&path)
+            .is_ok_and(|bytes| bytes.windows(text.len()).any(|w| w == text.as_bytes())),
+    })
+}
+
+fn received(rx: &mut EventReceiver) -> Vec<K> {
+    std::iter::from_fn(|| rx.try_recv().ok())
+        .map(|event| event.kind)
+        .collect()
+}
+
+impl Machine {
+    /// `heph run` of `matcher`, no files asked for.
+    async fn select(&self, matcher: &Matcher) -> anyhow::Result<Selected> {
+        self.select_each(&[matcher], ResultOptions::default()).await
+    }
+
+    /// The same of each matcher in turn, on one request. The result is the
+    /// last one's.
+    async fn select_each(
+        &self,
+        matchers: &[&Matcher],
+        opts: ResultOptions,
+    ) -> anyhow::Result<Selected> {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let rs = self.engine.new_state_with_events(false, Some(tx));
+        let mut last = None;
+        for matcher in matchers {
+            last = Some(self.batch(&rs, matcher, OutputMatcher::None, &opts).await?);
+        }
+        let failed = rs.take_failures();
+        drain(rs).await;
+        Ok(Selected {
+            res: last.unwrap_or_else(|| Err(anyhow::anyhow!("nothing selected"))),
+            failed: failed.iter().map(|f| f.addr.format()).collect(),
+            events: received(&mut rx),
+        })
+    }
+
+    async fn batch(
+        &self,
+        rs: &Arc<RequestState>,
+        matcher: &Matcher,
+        outputs: OutputMatcher,
+        opts: &ResultOptions,
+    ) -> anyhow::Result<anyhow::Result<BatchResult>> {
+        let run = Arc::clone(&self.engine).result(Arc::clone(rs), matcher, outputs, opts);
+        Ok(tokio::time::timeout(Duration::from_secs(60), run).await?)
+    }
+
+    /// Whose files are in the local cache.
+    fn has_files_of(&self) -> Vec<&'static str> {
+        let cache = HomeDir::for_tests(self.root.path()).join("cache");
+        ["of_m", "of_y"]
+            .into_iter()
+            .filter(|text| holds(&cache, text))
+            .collect()
+    }
+
+    fn file(&self, name: &str) -> Option<String> {
+        std::fs::read_to_string(self.root.path().join("pkg").join(name)).ok()
+    }
+}
+
+fn label(label: &str) -> Matcher {
+    Matcher::Label(label.to_owned())
+}
+
+/// Nothing is fetched for a group a pattern matches, nested or not. What reads
+/// its files later gets them, on the same request and on one after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_are_fetched_only_when_asked_for() -> anyhow::Result<()> {
+    let shared = Shared::new()?;
+    let group = label("files");
+    for (case, force) in [
+        ("pattern", false),
+        ("//pkg:outer", false),
+        ("//pkg:outer", true),
+        ("//pkg:dependent", false),
+    ] {
+        for same_request in [true, false] {
+            let at = format!("{case}, force: {force}, same request: {same_request}");
+            let cold = shared.cold(&group).await?;
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let rs = cold.engine.new_state_with_events(false, Some(tx));
+            let plain = ResultOptions::default();
+            let hit = cold
+                .batch(&rs, &group, OutputMatcher::None, &plain)
+                .await??;
+            assert_eq!(hit.ok.len(), 2, "{at}");
+            for r in &hit.ok {
+                assert!(r.artifacts.is_empty(), "{at}");
+                assert!(!r.artifacts_meta.is_empty(), "{at}");
+            }
+            let events = received(&mut rx);
+            assert_eq!(cold.has_files_of(), Vec::<&str>::new(), "{at}");
+            for member in ["//pkg:m", "//pkg:xy"] {
+                assert_eq!(counted(&events, member), ["RemoteHit"], "{at}: {member}");
+            }
+
+            let next = match same_request {
+                true => Arc::clone(&rs),
+                false => cold.engine.new_state(),
+            };
+            let opts = ResultOptions {
+                force,
+                ..Default::default()
+            };
+            let results: Vec<Arc<EResult>> = match case {
+                "pattern" => {
+                    let all = OutputMatcher::All;
+                    cold.batch(&next, &group, all, &opts).await??.ok
+                }
+                addr => {
+                    let addr = parse_addr(addr)?;
+                    let files = Arc::clone(&cold.engine).result_addr(
+                        Arc::clone(&next),
+                        &addr,
+                        OutputMatcher::All,
+                        &opts,
+                    );
+                    vec![tokio::time::timeout(Duration::from_secs(60), files).await??]
+                }
+            };
+            for r in &results {
+                assert_eq!(text_of(r)?, "of_m\nof_y\n", "{at}");
+            }
+            assert_eq!(cold.has_files_of(), ["of_m", "of_y"], "{at}");
+            drop((results, hit));
+            drain(rs).await;
+            if !same_request {
+                drain(next).await;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A group named beside the pattern that matches it has its files.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_group_named_beside_the_pattern_has_its_files() -> anyhow::Result<()> {
+    let shared = Shared::new()?;
+    let group = label("files");
+    let cold = shared.cold(&group).await?;
+    let named = Matcher::Or(vec![group, Matcher::Addr(parse_addr("//pkg:outer")?)]);
+    cold.select(&named).await?.res?;
+    assert_eq!(cold.has_files_of(), ["of_m", "of_y"]);
+    Ok(())
+}
+
+/// A member a pattern reaches through its group runs, and fails, as one it
+/// matches: the failure is the member's.
+#[tokio::test(flavor = "multi_thread")]
+async fn members_run_and_fail_as_matched_ones() -> anyhow::Result<()> {
+    for through in ["direct", "group"] {
+        let shared = Shared::new()?;
+        let one = shared.machine()?;
+        // A second selection finds the first one's result, unless it is not
+        // to be cached.
+        for (name, runs) in [("m", [1, 1]), ("uncached", [1, 2]), ("bad", [1, 2])] {
+            let matcher = label(&format!("{name}_{through}"));
+            for runs in runs {
+                let ran = one.select(&matcher).await?;
+                let at = format!("{name}, {through}");
+                assert_eq!(shared.runs(name), runs, "{at}");
+                let fails = name == "bad";
+                let errors = ran.res?.errors.len();
+                assert_eq!(errors, usize::from(fails), "{at}");
+                let blamed = if fails { vec!["//pkg:bad"] } else { vec![] };
+                assert_eq!(ran.failed, blamed, "{at}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The tree is written for a member with a codegen output as for one the
+/// pattern matches: run, found on the remote cache, and found here once the
+/// tree has changed back. A frozen run writes none of it, and fails where the
+/// tree differs.
+#[tokio::test(flavor = "multi_thread")]
+async fn codegen_members_write_the_tree() -> anyhow::Result<()> {
+    for through in ["direct", "group"] {
+        for (name, file, before, after) in [
+            ("copied", "gen.txt", None, "made\n"),
+            ("upper", "src.txt", Some("hello"), "HELLO"),
+        ] {
+            let at = format!("{name}, {through}");
+            let matcher = label(&format!("{name}_{through}"));
+            let frozen = || ResultOptions {
+                frozen: true,
+                ..Default::default()
+            };
+            let shared = Shared::new()?;
+            for from in ["run", "remote"] {
+                let one = shared.machine()?;
+                let check = one.select_each(&[&matcher], frozen()).await?;
+                assert_eq!(check.res?.errors.len(), 1, "{at}, {from}, frozen");
+                assert_eq!(one.file(file).as_deref(), before, "{at}, {from}, frozen");
+
+                let cold = shared.machine()?;
+                for _ in 0..2 {
+                    cold.select(&matcher).await?.res?;
+                    assert_eq!(cold.file(file).as_deref(), Some(after), "{at}, {from}");
+                    let same = cold.select_each(&[&matcher], frozen()).await?;
+                    assert_eq!(same.res?.errors.len(), 0, "{at}, {from}, frozen, same");
+                    let path = cold.root.path().join("pkg").join(file);
+                    match before {
+                        Some(before) => std::fs::write(path, before)?,
+                        None => std::fs::remove_file(path)?,
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A member matched by the pattern too counts once, whichever comes first, and
+/// as it does without the group. `heph run --json` says the same of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_matched_twice_counts_once() -> anyhow::Result<()> {
+    let member = label("m_direct");
+    for (warm, want, outcome) in [(false, "Miss", "ran"), (true, "RemoteHit", "cached")] {
+        for group in ["a_group", "z_group"] {
+            let group = label(group);
+            let both = Matcher::Or(vec![member.clone(), group.clone()]);
+            for order in [
+                vec![&member],
+                vec![&member, &group],
+                vec![&group, &member],
+                vec![&both],
+            ] {
+                let at = format!("warm: {warm}, {order:?}");
+                let shared = Shared::new()?;
+                let one = match warm {
+                    true => shared.cold(&member).await?,
+                    false => shared.machine()?,
+                };
+                let ran = one.select_each(&order, ResultOptions::default()).await?;
+                assert_eq!(counted(&ran.events, "//pkg:m"), [want], "{at}");
+                let made_here = if warm { vec![] } else { vec!["of_m"] };
+                assert_eq!(one.has_files_of(), made_here, "{at}");
+                assert_eq!(ran.res?.errors.len(), 0, "{at}");
+                assert_eq!(shared.runs("m"), 1, "{at}");
+                // Then it is here.
+                let ran = one.select_each(&order, ResultOptions::default()).await?;
+                assert_eq!(counted(&ran.events, "//pkg:m"), ["LocalHit"], "{at}");
+            }
+            for matcher in [&group, &both] {
+                let shared = Shared::new()?;
+                let one = match warm {
+                    true => shared.cold(&member).await?,
+                    false => shared.machine()?,
+                };
+                let ran = run_json(&one.engine, matcher, &["--json"], None).await;
+                ran.res?;
+                let of = |e: &&serde_json::Value| e["addr"] == "//pkg:m";
+                let entries: Vec<_> = ran.entries.iter().filter(of).collect();
+                let wanted = usize::from(std::ptr::eq(matcher, &both));
+                assert_eq!(entries.len(), wanted, "{:?}", ran.entries);
+                for entry in entries {
+                    assert_eq!(entry["outcome"], outcome, "{entry}");
+                }
+            }
+        }
+    }
+    Ok(())
+}

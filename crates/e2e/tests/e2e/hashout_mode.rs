@@ -823,7 +823,7 @@ async fn a_difference_is_one_warning() -> anyhow::Result<()> {
 }
 
 /// What `result` holds, its files one after the other.
-fn text_of(result: &heph::engine::EResult) -> anyhow::Result<String> {
+pub(crate) fn text_of(result: &heph::engine::EResult) -> anyhow::Result<String> {
     let mut text = String::new();
     for artifact in &result.artifacts {
         for entry in artifact.walk()? {
@@ -1027,7 +1027,7 @@ async fn select(
 }
 
 /// How `addr` counts: each outcome announced, and each hit taken back.
-fn counted(events: &[K], addr: &str) -> Vec<String> {
+pub(crate) fn counted(events: &[K], addr: &str) -> Vec<String> {
     let of = |e: &K| match e {
         K::CacheOutcome {
             addr: a, outcome, ..

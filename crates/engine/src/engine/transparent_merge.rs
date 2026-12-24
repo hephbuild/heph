@@ -53,8 +53,9 @@ pub(crate) struct GroupRead<'a> {
     pub(crate) outputs: &'a OutputMatcher,
     pub(crate) opts: &'a ResultOptions,
     pub(crate) is_top: bool,
-    /// Whether a member's published hashes stand in for it
-    /// ([`Engine::hashes_or_result_for`]), in a nested group too.
+    /// Whether the members' hashes are enough: their files are not fetched
+    /// ([`Engine::hashes_or_result_for`]), in a nested group too, and the
+    /// merged result has hashes and no artifacts.
     pub(crate) hashes_do: bool,
 }
 
