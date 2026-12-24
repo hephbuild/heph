@@ -134,6 +134,8 @@ impl Engine {
             .await
             .stage(Boundary::ResolveDeferred, addr)?;
 
+        self.check_runs_under_its_key(&rs, addr, hashin).await?;
+
         // Resolution (which declaration does each reference name, and is the
         // set coherent?) already happened at `get_def`; this repeats it on the
         // finalized def. Acquisition happens in `admit_with_credentials`.

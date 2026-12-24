@@ -371,6 +371,35 @@ impl Engine {
         Ok(Settled::Held)
     }
 
+    /// The backstop of H3, for a run that has what it stages: `hashin`, which
+    /// it is stored under, is still the key of `addr`. Each staged dep was held
+    /// to the entries it has now, not to the ones `hashin` was made with, and
+    /// a dep keyed on its own key to no content at all. Asks nothing in a
+    /// request where every target was keyed on what it made here.
+    pub(crate) async fn check_runs_under_its_key(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        addr: &Addr,
+        hashin: &str,
+    ) -> anyhow::Result<()> {
+        if rs.data.realize_sets.is_empty() {
+            return Ok(());
+        }
+        // Memoized, unless the generation moved since.
+        let now = Arc::clone(self)
+            .meta(Arc::clone(rs), addr)
+            .await
+            .with_context(|| format!("{addr}: key it again before it runs"))?
+            .hashin;
+        anyhow::ensure!(
+            now == hashin,
+            "{addr}: about to run under the cache key {hashin}, but what it reads makes its key \
+             {now}. This is a heph bug; please report it with the output of \
+             `heph inspect hashin {addr}`",
+        );
+        Ok(())
+    }
+
     /// A key made at `generation` is wrong. `addr`, or the target asking, is
     /// what a hash-only request says it does not know.
     fn differs(
@@ -1232,6 +1261,41 @@ mod tests {
             p.makes("b", "over new")?;
             assert_eq!(runtime_read(&p, producer).await?, "over new", "{producer}");
         }
+        Ok(())
+    }
+
+    /// A run handed a key that did not stand fails before its command starts:
+    /// what it stages by then is what the key it has now holds.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_under_a_key_that_did_not_stand_is_refused() -> anyhow::Result<()> {
+        let p = Published::new(&[("c", true, &["//pkg:a"])])?;
+        p.publish("a", "old", "new").await?;
+        let addr = hmodel::htaddr::parse_addr("//pkg:c")?;
+        let rs = p.engine.new_state().with_parent(addr.clone());
+        let stale = p.meta(&rs, "c").await?;
+        let settled = p.engine.realize(&rs, &stale.realize, stale.generation);
+        assert_eq!(settled.await?, Settled::Differs);
+        let current = p.meta(&rs, "c").await?;
+        assert_ne!(stale.hashin, current.hashin);
+
+        let engine = &p.engine;
+        let spec = Arc::clone(engine).get_spec_no_track(rs.clone(), &addr);
+        let spec = spec.await?;
+        let def = Arc::clone(engine).get_def_no_track(rs.clone(), &addr);
+        let def = Arc::clone(&def.await?.target_def);
+        let def = Arc::new(Arc::clone(engine).link(rs.clone(), def).await?);
+        let run = |hashin: String| {
+            enclose!((engine, rs, addr, spec, def) async move {
+                let flags = crate::engine::execute::ExecuteFlags::default();
+                let run = engine.execute(rs, &addr, &spec.spec, &def, &hashin, None, flags);
+                run.await.map(drop)
+            })
+        };
+        let refused = run(stale.hashin).await.expect_err("it ran under it");
+        assert!(format!("{refused:#}").contains("heph bug"), "{refused:#}");
+        assert_eq!(p.runs("c"), 0, "its command started");
+        run(current.hashin).await?;
+        assert_eq!(p.runs("c"), 1);
         Ok(())
     }
 
