@@ -498,11 +498,7 @@ const RING: [(&str, &str); 4] = [
 /// the cycle. It does not go on without `//inner:c`: the look ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_match_that_leads_back_by_its_def_is_in_the_answer() -> anyhow::Result<()> {
-    same_in_every_order(
-        || ring("tree_output(inner)", generator(C, &[DEP])),
-        &RING,
-    )
-    .await
+    same_in_every_order(|| ring("tree_output(inner)", generator(C, &[DEP])), &RING).await
 }
 
 /// As above, `//inner:c` matched by its spec alone.
@@ -567,9 +563,8 @@ async fn a_failure_beside_a_cycle_stays_a_failure() -> anyhow::Result<()> {
 /// dep, whether it leads to `//tools:dep` as well or not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_match_that_needs_who_asks_is_left_out() -> anyhow::Result<()> {
-    let make = |deps: &'static [&'static str]| {
-        move || ring("tree_output(inner)", generator(C, deps))
-    };
+    let make =
+        |deps: &'static [&'static str]| move || ring("tree_output(inner)", generator(C, deps));
     let want = [(DEP, "dep\n"), (A, "a\n"), (B, "b\n"), (C, "b\nc\n")];
     same_in_every_order(make(&[B]), &want).await?;
     let want = [(DEP, "dep\n"), (A, "a\n"), (B, "b\n"), (C, "dep\nb\nc\n")];
@@ -881,7 +876,11 @@ fn random(seed: u64) -> Random {
         }
         for _ in 0..r.below(3) {
             let of = r.below(n);
-            let package = if of == 0 { "outer".to_owned() } else { format!("p{of}") };
+            let package = if of == 0 {
+                "outer".to_owned()
+            } else {
+                format!("p{of}")
+            };
             deps.push(query(&match r.below(5) {
                 0 | 1 => format!("tree_output({package})"),
                 2 | 3 => format!("//{package}/... && label(part)"),
@@ -936,7 +935,9 @@ async fn answer(graph: &Graph, rs: &Arc<RequestState>, target: &str) -> String {
         Ok(wrote) => wrote.trim_end().replace('\n', ","),
         Err(e) => {
             let e = format!("{e:#}");
-            let kind = ["hung", "cyclic dependency"].into_iter().find(|k| e.contains(k));
+            let kind = ["hung", "cyclic dependency"]
+                .into_iter()
+                .find(|k| e.contains(k));
             format!("!{}", kind.unwrap_or(e.as_str()).replace(['\n', '\t'], " "))
         }
     }

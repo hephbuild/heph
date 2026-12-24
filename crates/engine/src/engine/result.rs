@@ -831,10 +831,12 @@ async fn resolved_match(
                 }
                 Err(e) => return Err(e),
             };
-            Ok(match crate::engine::matcher_target::match_target(m, &spec, &def.target_def) {
-                MatchResult::MatchYes => Looked::Match,
-                _ => Looked::NoMatch,
-            })
+            Ok(
+                match crate::engine::matcher_target::match_target(m, &spec, &def.target_def) {
+                    MatchResult::MatchYes => Looked::Match,
+                    _ => Looked::NoMatch,
+                },
+            )
         }
     }
 }
@@ -891,7 +893,10 @@ fn report_left_out(rs: &RequestState, m: &Matcher, left_out: &[(Addr, CycleError
         );
         return;
     }
-    let named = left_out.iter().take(LEFT_OUT_NAMED).map(|(a, _)| a.format());
+    let named = left_out
+        .iter()
+        .take(LEFT_OUT_NAMED)
+        .map(|(a, _)| a.format());
     let mut named = named.collect::<Vec<_>>().join(", ");
     if let Some(more @ 1..) = left_out.len().checked_sub(LEFT_OUT_NAMED) {
         named.push_str(&format!(" and {more} more"));

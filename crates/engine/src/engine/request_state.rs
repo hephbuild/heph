@@ -2805,14 +2805,8 @@ impl RequestState {
     }
 
     fn handed_looks(&self) -> impl Iterator<Item = &Speculation> {
-        std::iter::successors(self.speculative.as_deref(), |look| look.parent.as_deref()).filter(
-            |look| {
-                matches!(
-                    *look.state.lock(),
-                    LookState::HandedUp | LookState::Redo
-                )
-            },
-        )
+        std::iter::successors(self.speculative.as_deref(), |look| look.parent.as_deref())
+            .filter(|look| matches!(*look.state.lock(), LookState::HandedUp | LookState::Redo))
     }
 
     /// The targets this state was forked for, the innermost first.
@@ -2853,10 +2847,8 @@ impl RequestState {
         };
         let rings = look.rings.as_ref().map(|r| r.lock().clone());
         let rings = rings.unwrap_or_default();
-        let through = !rings.is_empty()
-            && rings
-                .iter()
-                .all(|r| !r.built && r.looks + 2 == look.depth);
+        let through =
+            !rings.is_empty() && rings.iter().all(|r| !r.built && r.looks + 2 == look.depth);
         (rings, through)
     }
 
@@ -4082,6 +4074,100 @@ mod tests {
             .map_err(hcore::hmemoizer::unwrap_arc_err)?;
         assert!(!cell.ask_cyclic(&beside).await);
         assert_eq!(cell.runs(), 3);
+        Ok(())
+    }
+
+    /// A probe takes no look's cycle for its own, not even that of a look
+    /// around it, and shares its own with what it resolves.
+    #[tokio::test]
+    async fn a_probe_meets_every_cycle_itself() -> anyhow::Result<()> {
+        let (_dir, engine) = test_engine()?;
+        let outer = engine.new_state().speculative();
+        let probe = outer.with_parent(addr("t")).probe();
+        let cell = Cell::new();
+        assert!(cell.ask_cyclic(&outer).await);
+        assert!(cell.ask_cyclic(&probe).await);
+        assert_eq!(cell.runs(), 2, "found again");
+        assert!(cell.ask_cyclic(&probe.with_parent(addr("c"))).await);
+        assert!(cell.ask_cyclic(&probe.speculative()).await);
+        assert_eq!(cell.runs(), 2, "once");
+        Ok(())
+    }
+
+    /// `asks` looks at `seen`, for which `built` is built, whose query probes.
+    #[tokio::test]
+    async fn a_probe_tells_whose_look_its_cycles_go_through() -> anyhow::Result<()> {
+        let (_dir, engine) = test_engine()?;
+        let look = engine
+            .new_state()
+            .for_build(addr("asks"), false)
+            .undecided_look();
+        let built = look
+            .with_parent(addr("seen"))
+            .for_build(addr("built"), false);
+        let through = |meet: &dyn Fn(&RequestState)| {
+            let probe = built.probe();
+            meet(&probe.with_parent(addr("match")));
+            probe.rings().1
+        };
+        let dep = |rs: &RequestState, a: &str| drop(rs.track_dep(&addr(a)));
+
+        assert!(!through(&|_| {}), "no cycle");
+        assert!(through(&|rs| dep(rs, "asks")));
+        // A cycle that comes back without the look, alone or beside one.
+        assert!(!through(&|rs| dep(rs, "built")));
+        assert!(!through(&|rs| {
+            dep(rs, "asks");
+            dep(rs, "built");
+        }));
+        // One that a build met, itself or below.
+        assert!(!through(&|rs| drop(rs.track_build(&addr("asks")))));
+        assert!(!through(&|rs| dep(&rs.for_build(addr("x"), false), "asks")));
+        // One a query below the probe met is that query's.
+        assert!(!through(&|rs| dep(&rs.speculative(), "asks")));
+
+        // And only `asks`' own look is in between.
+        let further = built.undecided_look().with_parent(addr("seen2"));
+        let probe = further.probe();
+        dep(&probe.with_parent(addr("match")), "asks");
+        assert!(!probe.rings().1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_look_is_handed_up_only_while_it_is_open() -> anyhow::Result<()> {
+        let (_dir, engine) = test_engine()?;
+        let root = engine.new_state();
+        let closed = root.speculative();
+        closed.hand_up();
+        assert!(!closed.under_handed_look());
+
+        let look = root.undecided_look();
+        let below = look.with_parent(addr("t")).speculative();
+        assert!(look.look_is_open() && !below.look_is_open());
+        look.with_parent(addr("t")).hand_up();
+        assert!(below.under_handed_look(), "whatever is under it");
+        assert!(!root.under_handed_look());
+        assert_eq!(look.settle_look(), LookState::HandedUp);
+        below.redo_looks();
+        assert_eq!(look.settle_look(), LookState::Redo);
+
+        let settled = root.undecided_look();
+        settled.settle_look();
+        settled.hand_up();
+        assert!(!settled.under_handed_look(), "decided before");
+        Ok(())
+    }
+
+    /// A probe is after every cycle; what is built under it is not.
+    #[tokio::test]
+    async fn a_probe_does_not_stop_at_the_first_failure() -> anyhow::Result<()> {
+        let (_dir, engine) = test_engine()?;
+        let probe = engine.new_state().probe();
+        assert!(!probe.fail_fast());
+        assert!(!probe.with_parent(addr("t")).fail_fast());
+        assert!(probe.for_build(addr("t"), false).fail_fast());
+        assert!(probe.speculative().fail_fast());
         Ok(())
     }
 
