@@ -873,6 +873,56 @@ type ResultKey = (AddrKey, OutputMatcher, bool, u64);
 /// [`RequestStateData::mem_locked_result`]: `(addr, hashin, attempt)`.
 type LockedKey = (AddrKey, String, u32);
 
+/// Whose turn it is to write each codegen target's files: the key of the
+/// latest [`generation`](RequestState::generation) that offered any.
+///
+/// Numbered rather than told apart by key, as a target can get back to a key it
+/// had: the target it is over publishes "x" under its first key and "y" under
+/// the next, and makes "x" under the last. The files of "y" are in the tree by
+/// then.
+#[derive(Default)]
+pub(crate) struct CodegenTurns(Mutex<FxHashMap<Addr, CodegenTurn>>);
+
+struct CodegenTurn {
+    generation: u64,
+    hashin: String,
+    number: u32,
+}
+
+impl CodegenTurns {
+    /// The turn of `addr` under `hashin`, the key it had at `generation`. A new
+    /// one when the last was another key's. `None` once a later generation gave
+    /// the target another key: its files are not to be written over.
+    pub(crate) fn enter(&self, addr: &Addr, hashin: &str, generation: u64) -> Option<u32> {
+        let mut turns = self.0.lock();
+        let Some(turn) = turns.get_mut(addr) else {
+            let first = CodegenTurn {
+                generation,
+                hashin: hashin.to_owned(),
+                number: 0,
+            };
+            turns.insert(addr.clone(), first);
+            return Some(0);
+        };
+        if turn.hashin != hashin {
+            if generation < turn.generation {
+                return None;
+            }
+            turn.hashin = hashin.to_owned();
+            turn.number += 1;
+        }
+        turn.generation = turn.generation.max(generation);
+        Some(turn.number)
+    }
+
+    /// The turn `addr` is at, when it is `hashin`'s.
+    pub(crate) fn current(&self, addr: &Addr, hashin: &str) -> Option<u32> {
+        let turns = self.0.lock();
+        let turn = turns.get(addr)?;
+        (turn.hashin == hashin).then_some(turn.number)
+    }
+}
+
 /// Shared mutable state for a request — common across all child RequestStates.
 pub struct RequestStateData {
     pub engine: Weak<Engine>,
@@ -915,15 +965,17 @@ pub struct RequestStateData {
     /// (`Engine::resolve_locked`).
     pub(crate) mem_locked_result:
         Memoizer<LockedKey, Result<Option<Arc<LockedResolution>>, ArcErr>>,
-    /// Single-flights the codegen tree write-back, keyed by `(Addr, hashin)`:
-    /// a target keyed again writes its files again (D8). Every
+    /// Single-flights the codegen tree write-back, keyed by the target and its
+    /// [`CodegenTurns`] number: one per key it gets, in the order it gets them,
+    /// so a target keyed again writes its files again (D8). Every
     /// frame that resolves the target offers it — the top-level one, each
     /// dependent that reads an output group, and the `meta` walk that only hashes
     /// it — and exactly one performs it, so the tree is written once per addr per
     /// request no matter how many ways the target was reached. The in_place
     /// write-back guard and the fixpoint registration ride inside it, for the same
     /// reason: one write, one guard, one fixpoint.
-    pub(crate) mem_codegen_tree: Memoizer<(AddrKey, String), Result<(), ArcErr>>,
+    pub(crate) mem_codegen_tree: Memoizer<(AddrKey, u32), Result<(), ArcErr>>,
+    pub(crate) codegen_turns: CodegenTurns,
     /// Single-flights a credential's first fetch sandbox within the request
     /// (D34), keyed by the credential's address and its source's config key:
     /// concurrent first fetches build the tools and stage them once, on edges
@@ -3270,6 +3322,7 @@ impl Engine {
             mem_approval: Memoizer::with_tag_task("approval", self.runtime.clone()),
             mem_locked_result: Memoizer::with_tag_task("locked_result", self.runtime.clone()),
             mem_codegen_tree: Memoizer::with_tag_task("codegen_tree", self.runtime.clone()),
+            codegen_turns: Default::default(),
             mem_credential_sandbox: Memoizer::with_tag_task(
                 "credential_sandbox",
                 self.runtime.clone(),

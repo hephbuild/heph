@@ -694,6 +694,73 @@ async fn a_key_older_than_the_difference_is_recomputed() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `gen`, written into the tree, over `d`, which is over `a`. Both publish
+/// their hashes. `d` writes what `@STORE@/d` holds, whatever `a` made.
+const GENERATED: &str = r#"
+def t(name, run, deps = [], cache = True, codegen = None):
+    target(name = name, driver = "hostpaths", deps = {"in": deps}, out = name + ".txt", cache = cache,
+           run = run, codegen = codegen)
+
+t("a", "cat @STORE@/a > $OUT", cache = {"remote": "hashout"})
+t("d", "cat $SRC_IN > /dev/null; cat @STORE@/d > $OUT", [":a"], cache = {"remote": "hashout"})
+t("gen", "cat $SRC_IN > $OUT", [":d"], codegen = "copy")
+t("over_a", "cat $SRC_IN > $OUT", [":a"])
+t("over_d", "cat $SRC_IN > $OUT", [":d"])
+"#;
+
+/// D8, E5: a generator writes its files again for each key it gets, without
+/// running what that key only read, and also when it gets back to a key whose
+/// files it wrote before another's: `d` was published as "one" over the old
+/// `a` and as "two" over the new one, and makes "one" here.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rekeyed_generator_writes_again() -> anyhow::Result<()> {
+    let (store, remote) = (tempfile::tempdir()?, hcore::fsutil::tempdir()?);
+    let build = GENERATED.replace("@STORE@", &store.path().display().to_string());
+    let machine = |a: &str, d: &str| -> anyhow::Result<Machine> {
+        std::fs::write(store.path().join("a"), a)?;
+        std::fs::write(store.path().join("d"), d)?;
+        let root = hcore::fsutil::tempdir()?;
+        write_pkg(root.path(), &build);
+        // No host path, so that every target may upload its files.
+        let knobs = Knobs::new(vec![]);
+        Ok(Machine {
+            engine: engine(root.path(), &knobs, Some(remote.path()))?,
+            knobs,
+            _root: root,
+        })
+    };
+    machine("old", "one")?.run("//pkg:gen", false).await?;
+    machine("new", "two")?.run("//pkg:gen", false).await?;
+
+    let cold = machine("new", "one")?;
+    let rs = cold.engine.new_state();
+    let addr = parse_addr("//pkg:gen")?;
+    for (generation, settle, want, runs) in [
+        (0, None, "one", (0, 0)),
+        (1, Some("//pkg:over_a"), "two", (1, 0)),
+        (2, Some("//pkg:over_d"), "one", (1, 1)),
+    ] {
+        if let Some(settle) = settle {
+            files_of(&cold, &rs, settle).await?;
+        }
+        let opts = ResultOptions::default();
+        let hit = Arc::clone(&cold.engine).result_addr(
+            Arc::clone(&rs),
+            &addr,
+            OutputMatcher::None,
+            &opts,
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(60), hit).await??;
+        let written = std::fs::read_to_string(cold._root.path().join("pkg/gen.txt"))?;
+        assert_eq!(written, want, "at {generation}");
+        let ran = (cold.knobs.runs("a"), cold.knobs.runs("d"));
+        assert_eq!(ran, runs, "at {generation}");
+    }
+    assert_eq!(cold.knobs.runs("gen"), 0, "want hits");
+    drain(rs).await;
+    Ok(())
+}
+
 /// H8: a "hashin" target passes on what it was keyed over. A difference below
 /// it moves its own key, and so its dependents', whichever is asked for.
 #[tokio::test(flavor = "multi_thread")]

@@ -3245,6 +3245,33 @@ fn resolution_at(
     Some((cell.1, resolved.ok().flatten()))
 }
 
+/// The [`CodegenTurns`](crate::engine::request_state::CodegenTurns) number
+/// under which `addr` writes its files for `hashin`, the key it had at
+/// `generation`; `None` when they are out of date.
+///
+/// The turns before it, of keys that hashes which differ went into, are over
+/// then: a write-back under way is waited for, and one that did not start never
+/// will, so none lands on top of this one (D8).
+pub(crate) async fn codegen_turn(
+    rs: &RequestState,
+    addr: &Addr,
+    hashin: &str,
+    generation: u64,
+) -> Option<u32> {
+    let turn = rs.data.codegen_turns.enter(addr, hashin, generation)?;
+    for earlier in 0..turn {
+        // Its failure is its own frame's.
+        let _done: Result<(), _> = rs
+            .data
+            .mem_codegen_tree
+            .once((AddrKey(addr.clone()), earlier), || async {
+                anyhow::Ok(())
+            })
+            .await;
+    }
+    Some(turn)
+}
+
 /// Announce how the lookup of `addr` ended, once per target. Of a target
 /// looked up under several keys, in whichever order those end, the first
 /// outcome stands, except that a miss takes back a hit.
@@ -6715,26 +6742,13 @@ impl Engine {
             compared,
         };
         let addr = &opts.def.target.addr;
-        // The target's earlier keys, which hashes that differ went into: wait
-        // for a write-back under one, and close the cell of one that did not
-        // start, so none lands on top of this one (D8).
-        for earlier in 0..opts.generation {
-            if let Some((old, _)) = resolution_at(rs, addr, earlier)
-                && old != hashin
-            {
-                let cell = (AddrKey(addr.clone()), old);
-                // Its failure is its own frame's.
-                let _done: Result<(), _> = rs
-                    .data
-                    .mem_codegen_tree
-                    .once(cell, || async { anyhow::Ok(()) })
-                    .await;
-            }
-        }
+        let Some(turn) = codegen_turn(rs, addr, &hashin, opts.generation).await else {
+            return Ok(());
+        };
         rs.data
             .mem_codegen_tree
             .once(
-                (AddrKey(addr.clone()), hashin.clone()),
+                (AddrKey(addr.clone()), turn),
                 enclose!((rs, locked) move || async move {
                     engine
                         .materialize_codegen_inner(rs, &def, &hashin, &locked, outputs, can_cache)
@@ -7109,8 +7123,12 @@ impl Engine {
                 .is_some()
                 && rs
                     .data
-                    .mem_codegen_tree
-                    .peek(&(AddrKey(def.target.addr.clone()), hashin.to_owned()))
+                    .codegen_turns
+                    .current(&def.target.addr, hashin)
+                    .and_then(|turn| {
+                        let cell = (AddrKey(def.target.addr.clone()), turn);
+                        rs.data.mem_codegen_tree.peek(&cell)
+                    })
                     .is_none()
             {
                 return not_written(FixesNotWritten::WriteFailed);
@@ -7128,11 +7146,17 @@ impl Engine {
         let ran: Arc<std::sync::OnceLock<FailureWriteBackRan>> = Arc::default();
         let engine = Arc::clone(self);
         let def_owned = def.clone();
+        // It ran, so its key is settled: the one it has at every generation
+        // from here on.
+        let turn = codegen_turn(rs, &def.target.addr, hashin, rs.generation()).await;
+        let Some(turn) = turn else {
+            return WriteBackOnFailure::default();
+        };
         let entered = rs
             .data
             .mem_codegen_tree
             .once(
-                (AddrKey(def.target.addr.clone()), hashin.to_owned()),
+                (AddrKey(def.target.addr.clone()), turn),
                 enclose!((rs, ran) move || async move {
                     let outcome = match Arc::clone(&engine)
                         .check_in_place_inputs_unchanged(&rs, &def_owned)

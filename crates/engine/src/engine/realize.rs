@@ -691,8 +691,9 @@ mod tests {
 
     impl Published {
         /// `a` and `e` publish their hashes, and `b`, over `a`. `h`, over `a`
-        /// too, is a `"hashin"` one, and `g` is copied into the tree. The rest
-        /// are `consumers`, cached or not, each over its deps.
+        /// too, is a `"hashin"` one, `g` is copied into the tree and `i` writes
+        /// a file of it in place. The rest are `consumers`, cached or not, each
+        /// over its deps.
         fn new(consumers: &[(&str, bool, &[&str])]) -> anyhow::Result<Self> {
             let (dir, home) = (hcore::fsutil::tempdir()?, hcore::fsutil::tempdir()?);
             let run = |name: &str| {
@@ -706,8 +707,12 @@ mod tests {
             let cached = ("enabled", Value::Bool(true));
             let mut generated = target("g", run("g"), cached, &["//pkg:a"]);
             generated.codegen = Some("copy".to_string());
+            let mut rewritten = target("i", run("i"), ("enabled", Value::Bool(true)), &["//pkg:a"]);
+            rewritten.codegen = Some("in_place".to_string());
+            rewritten.out = HashMap::from([(String::new(), vec!["i.txt".to_string()])]);
             let mut targets = vec![
                 generated,
+                rewritten,
                 target("a", run("a"), hashout(), &[]),
                 target("e", run("e"), hashout(), &[]),
                 target("b", run("b"), hashout(), &["//pkg:a"]),
@@ -1023,8 +1028,8 @@ mod tests {
     }
 
     /// Nor does such a late hit write its files over those of the right key.
-    /// Nothing else stops it: the lookup under the right key cannot tell that
-    /// there will be a write-back under the wrong one.
+    /// Stopped twice: its key is known to be wrong by then, and the target's
+    /// files are at the turn of another.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_late_hit_under_an_earlier_key_writes_nothing_back() -> anyhow::Result<()> {
         let p = Published::new(&[("x", false, &["//pkg:a"])])?;
@@ -1051,6 +1056,103 @@ mod tests {
         assert_eq!(p.runs("g"), 2);
         let written = std::fs::read_to_string(p.home.path().join("pkg/o.txt"))?;
         assert_eq!(written, "over new");
+        Ok(())
+    }
+
+    /// A tree that holds the files of a key by then known to be wrong is not
+    /// up to date: an `in_place` target writes those of the right one, and a
+    /// frozen run says that they differ.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_late_hit_under_an_earlier_key_settles_no_tree() -> anyhow::Result<()> {
+        for frozen in [false, true] {
+            let p = Published::new(&[("x", false, &["//pkg:a"])])?;
+            p.makes("a", "old")?;
+            p.makes("i", "over old")?;
+            p.alone("i").await?;
+            p.forget("a").await?;
+            p.makes("a", "new")?;
+            p.makes("i", "over new")?;
+
+            let rs = p.engine.new_state();
+            let held = p.hold("i", &p.meta(&rs, "i").await?.hashin).await?;
+            let addr = hmodel::htaddr::parse_addr("//pkg:i")?;
+            let x = hmodel::htaddr::parse_addr("//pkg:x")?;
+            let opts = ResultOptions {
+                frozen,
+                ..Default::default()
+            };
+            let resolve = |addr| {
+                let (engine, rs) = (Arc::clone(&p.engine), Arc::clone(&rs));
+                engine.result_addr(rs, addr, OutputMatcher::None, &opts)
+            };
+            let late = resolve(&addr);
+            let first = async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                // As one command does: a request is frozen or not as a whole.
+                resolve(&x).await?;
+                drop(held);
+                anyhow::Ok(())
+            };
+            let both = async { tokio::join!(late, first) };
+            let (late, first) = tokio::time::timeout(Duration::from_secs(60), both).await?;
+            first?;
+            assert_eq!(late.is_err(), frozen, "frozen={frozen}");
+            assert_eq!(p.runs("i"), 2, "frozen={frozen}");
+            let written = std::fs::read_to_string(p.home.path().join("pkg/i.txt"))?;
+            let want = if frozen { "over old" } else { "over new" };
+            assert_eq!(written, want, "frozen={frozen}");
+        }
+        Ok(())
+    }
+
+    /// D8: the files in the tree are those of the last key a target gets. A
+    /// write-back under an earlier one that is under way is waited for, and one
+    /// that has not started by then never does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_earlier_write_back_never_lands_on_a_later_one() -> anyhow::Result<()> {
+        use crate::engine::result::codegen_turn;
+        let p = Published::new(&[])?;
+        let rs = p.engine.new_state();
+        let addr = hmodel::htaddr::parse_addr("//pkg:g")?;
+        let cell = |turn| (AddrKey(addr.clone()), turn);
+        let writes = &rs.data.mem_codegen_tree;
+
+        assert_eq!(codegen_turn(&rs, &addr, "a", 0).await, Some(0));
+        let (go, gate) = tokio::sync::oneshot::channel::<()>();
+        let first = writes.once(cell(0), || async move {
+            gate.await.context("the gate is gone")?;
+            Ok(())
+        });
+        let second = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let mut turn = Box::pin(codegen_turn(&rs, &addr, "b", 1));
+            let waits = tokio::time::timeout(Duration::from_millis(200), &mut turn).await;
+            go.send(()).ok().context("nobody writes")?;
+            assert!(waits.is_err(), "it does not wait for the first");
+            anyhow::Ok(turn.await)
+        };
+        let (first, second) = tokio::join!(first, second);
+        first.map_err(hcore::hmemoizer::unwrap_arc_err)?;
+        assert_eq!(second?, Some(1));
+
+        // The key of an earlier generation, late; then the same key, but the
+        // target got back to it. "b" is not written yet.
+        assert_eq!(codegen_turn(&rs, &addr, "a", 0).await, None);
+        assert_eq!(codegen_turn(&rs, &addr, "a", 2).await, Some(2));
+        let late = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let write = enclose!((late) move || async move {
+            late.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        });
+        writes
+            .once(cell(1), write)
+            .await
+            .map_err(hcore::hmemoizer::unwrap_arc_err)?;
+        assert!(!late.load(std::sync::atomic::Ordering::SeqCst));
+
+        // One turn while the key stays, whatever the generation.
+        assert_eq!(codegen_turn(&rs, &addr, "a", 3).await, Some(2));
+        assert_eq!(codegen_turn(&rs, &addr, "a", 0).await, Some(2));
         Ok(())
     }
 
