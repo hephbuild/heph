@@ -1665,6 +1665,51 @@ mod locked_tests {
         Ok(())
     }
 
+    /// The hash of a run's packed wrapper, which is what machines share for a
+    /// `cache.remote = "hashout"` target. If this fails, do not only update
+    /// the hash: bump `DRIVER_FORMAT_VERSION` and `LOCKED_FORMAT_VERSION`,
+    /// each to a number neither has had. Without that, machines on two heph
+    /// versions publish different hashes under one key.
+    ///
+    /// The store path is the only part of the wrapper that is replaced: the
+    /// fake's is in a temporary directory. The file keeps the mode and the
+    /// place the driver gave it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn format_version_pins_the_packed_hash() -> anyhow::Result<()> {
+        use hdriver_support::driver_managed::collect_outputs;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let ctoken = StdCancellationToken::new();
+        // Nothing of the file but its bytes and its executable bit counts: the
+        // second pass has the mode of another umask, another mtime, another
+        // temporary directory and another `hashin`.
+        for (hashin, other_file_metadata) in [("a", false), ("b", true)] {
+            let fake = Fake::new();
+            let def = parse(&[]).await?;
+            let (res, _, _) = run_def(&fake, &def, false, &ctoken).await;
+            res?;
+            let ws = fake.sandbox().join("ws");
+            let wrapper = ws.join("pkg/bin/rg");
+            let store = fake.store.display().to_string();
+            let text = std::fs::read_to_string(&wrapper)?;
+            assert!(text.contains(&store), "{text}");
+            std::fs::write(&wrapper, text.replace(&store, "/nix/store/abc-env"))?;
+            if other_file_metadata {
+                std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700))?;
+                std::fs::File::open(&wrapper)?.set_modified(std::time::UNIX_EPOCH)?;
+            }
+            let packed = collect_outputs(&def, hashin, &ws, &fake.sandbox(), None, &ctoken).await?;
+            let packed: Vec<_> = packed
+                .iter()
+                .map(|a| (a.group.as_str(), a.hashout.as_str()))
+                .collect();
+            assert_eq!(packed, [("rg", "5fbf9fe8664793b5")], "{hashin}");
+        }
+        assert_eq!((DRIVER_FORMAT_VERSION, LOCKED_FORMAT_VERSION), (3, 4));
+        Ok(())
+    }
+
     /// D11, D12: both nix commands of a locked target evaluate purely, an
     /// unlocked one keeps the flags it had, and refusing import-from-derivation
     /// applies to either.
