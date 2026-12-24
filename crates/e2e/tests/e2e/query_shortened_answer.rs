@@ -12,6 +12,7 @@
     reason = "restriction/style lints scoped to production code; tests are exempt"
 )]
 
+use crate::cache_credential_closure::capture_log;
 use crate::common;
 use crate::query_wait_cycle::{addr, until};
 use anyhow::Context as _;
@@ -29,6 +30,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Semaphore;
+use tracing_subscriber::filter::LevelFilter;
 
 const BOUND: Duration = Duration::from_secs(60);
 
@@ -1006,6 +1008,7 @@ const Y: &str = "//side:y";
 /// `//inner:c` leads back through `//tools:dep`, and needs `//side:y` as well,
 /// whose `get` builds `x`.
 fn ring_and_build(x: Target, more: Vec<Target>, extra: Extra) -> anyhow::Result<Graph> {
+    let built = x.addr.clone();
     let mut targets = vec![
         target(DEP, &[], &[&wanted()]),
         target(B, &[], &[&query("tree_output(inner)")]),
@@ -1014,7 +1017,7 @@ fn ring_and_build(x: Target, more: Vec<Target>, extra: Extra) -> anyhow::Result<
         x,
     ];
     targets.extend(more);
-    graph_with(targets, &[(A, B), (Y, X)], extra)
+    graph_with(targets, &[(A, B), (Y, &built)], extra)
 }
 
 /// How often each target of a request ran.
@@ -1193,29 +1196,44 @@ async fn waits_for_a_build_of(outputs: &OutputMatcher) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `//side:x`, built for someone else, itself waits for the `//tools:dep` whose
-/// look would wait for it: the look does not.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+/// `//side:waits_back`, being built for someone else, itself waits for the
+/// `//tools:dep` whose look would wait for it: the look does not.
+#[tokio::test]
 async fn a_look_gives_up_on_a_build_that_waits_for_it() -> anyhow::Result<()> {
+    // The inventory is the process's, but no other test has this target.
+    const WAITS_BACK: &str = "//side:waits_back";
     for fail_fast in MODES {
         let held = Arc::new(Semaphore::new(0));
         let extra = Extra {
-            held: vec![(addr(DEP), Arc::clone(&held))],
+            held: vec![(addr(B), Arc::clone(&held))],
             ..Extra::default()
         };
-        let graph = Arc::new(ring_and_build(target(X, &[], &[DEP]), vec![], extra)?);
+        let x = target(WAITS_BACK, &[], &[DEP]);
+        let graph = Arc::new(ring_and_build(x, vec![], extra)?);
         let rs = graph.state(fail_fast);
         let start = |target: &'static str| {
             let (graph, rs) = (Arc::clone(&graph), Arc::clone(&rs));
             tokio::spawn(async move { graph.output(&rs, target).await })
         };
-        let dep = start(DEP);
-        until("//tools:dep is resolved", || graph.gets(DEP) > 0).await?;
-        let x = start(X);
-        until("//side:x is resolved", || graph.gets(X) > 0).await?;
-        held.add_permits(1);
-        assert_eq!(dep.await??, "dep\n", "fail_fast={fail_fast}");
-        assert_eq!(x.await??, "dep\nx\n", "fail_fast={fail_fast}");
+        let (built, log) = capture_log(LevelFilter::DEBUG, async {
+            let dep = start(DEP);
+            until("the look is on its way", || graph.gets(B) > 0).await?;
+            let x = start(WAITS_BACK);
+            let in_flight = || {
+                let mut cells = hcore::hmemoizer::inventory().into_iter();
+                cells.any(|c| c.tag == "result" && c.key.contains("waits_back"))
+            };
+            until("//side:waits_back is being built", in_flight).await?;
+            held.add_permits(1);
+            anyhow::Ok((dep.await??, x.await??))
+        })
+        .await;
+        let (dep, x) = built?;
+        // Not for want of a build under way: it did wait for this one.
+        let gave_up = log.contains("a build it takes waits for this query");
+        assert!(gave_up, "fail_fast={fail_fast}: {log}");
+        assert_eq!(dep, "dep\n", "fail_fast={fail_fast}");
+        assert_eq!(x, "dep\nwaits_back\n", "fail_fast={fail_fast}");
     }
     Ok(())
 }

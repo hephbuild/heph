@@ -972,6 +972,7 @@ async fn hand_up(engine: &Arc<Engine>, rs: &RequestState, addr: &Addr) {
     // The smallest rank there is: a probe that waits on who made it is given
     // up, never a look another query made.
     let Ok(res) = hcore::hmemoizer::look(String::new, resolve).await else {
+        tracing::debug!(addr = %addr.format(), "its cycles are not known: a build it takes waits for this query");
         return;
     };
     if probe.settle_look() != LookState::Closed {
