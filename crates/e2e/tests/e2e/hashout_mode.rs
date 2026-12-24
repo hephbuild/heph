@@ -540,6 +540,257 @@ async fn settling_repeats_and_runs_each_target_once() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Each target writes what the file of its name in `@STORE@` holds, after its
+/// inputs. `a` and `b` publish their hashes, `h` is a "hashin" one.
+const VALUES: &str = r#"
+def t(name, deps = [], cache = True):
+    target(name = name, driver = "hostpaths", deps = {"in": deps}, out = name + ".txt", cache = cache,
+           run = "touch @STORE@/started_" + name + "; while [ -e @STORE@/slow_" + name + " ]; do sleep 0.05; done; " +
+                 "cat ${SRC_IN:-} @STORE@/" + name + " > $OUT")
+
+t("a", cache = {"remote": "hashout"})
+t("b", [":a"], cache = {"remote": "hashout"})
+t("h", [":a"], cache = {"remote": "hashin"})
+t("mid", [":a"])
+t("mid2", [":a"])
+t("top", [":mid"])
+t("over_b", [":b"])
+t("over_h", [":h"])
+"#;
+
+/// Machines that share a remote and what each target makes, set per machine.
+/// None declares a host path, so any target may upload its files.
+struct Values {
+    store: tempfile::TempDir,
+    remote: hcore::fsutil::TempDir,
+}
+
+impl Values {
+    fn new() -> anyhow::Result<Self> {
+        let store = tempfile::tempdir()?;
+        for name in ["a", "b", "h", "mid", "mid2", "top", "over_b", "over_h"] {
+            std::fs::write(store.path().join(name), format!("{name}\n"))?;
+        }
+        Ok(Self {
+            store,
+            remote: hcore::fsutil::tempdir()?,
+        })
+    }
+
+    /// An empty machine, on which `a` makes `a`.
+    fn machine(&self, a: &str) -> anyhow::Result<Machine> {
+        std::fs::write(self.store.path().join("a"), a)?;
+        let build = VALUES.replace("@STORE@", &self.store.path().display().to_string());
+        let root = hcore::fsutil::tempdir()?;
+        write_pkg(root.path(), &build);
+        let knobs = Knobs::new(vec![]);
+        Ok(Machine {
+            engine: engine(root.path(), &knobs, Some(self.remote.path()))?,
+            knobs,
+            _root: root,
+        })
+    }
+
+    /// An empty machine, on which `a` makes "new". The remote has `addrs` from
+    /// one where it made "old", as published.
+    async fn differing(&self, addrs: &[&str]) -> anyhow::Result<Machine> {
+        let warm = self.machine("old")?;
+        for addr in addrs {
+            warm.run(addr, false).await?;
+        }
+        self.machine("new")
+    }
+}
+
+/// One request that asks for the files of each of `addrs` in turn.
+async fn in_turn(machine: &Machine, addrs: &[&str]) -> anyhow::Result<()> {
+    let rs = machine.engine.new_state();
+    for addr in addrs {
+        files_of(machine, &rs, addr).await?;
+    }
+    drain(rs).await;
+    Ok(())
+}
+
+async fn files_of(
+    machine: &Machine,
+    rs: &Arc<heph::engine::request_state::RequestState>,
+    addr: &str,
+) -> anyhow::Result<()> {
+    let (parsed, opts) = (parse_addr(addr)?, ResultOptions::default());
+    let run =
+        Arc::clone(&machine.engine).result_addr(Arc::clone(rs), &parsed, OutputMatcher::All, &opts);
+    tokio::time::timeout(std::time::Duration::from_secs(60), run)
+        .await
+        .with_context(|| format!("{addr} hangs"))?
+        .with_context(|| addr.to_owned())
+        .map(drop)
+}
+
+/// Keyed again, a dependent is looked up again: another machine has it under
+/// the real hashes, so it does not run. A hit under both keys is one outcome,
+/// and one taken back by a miss is counted as such.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rekeyed_dependent_is_a_remote_hit() -> anyhow::Result<()> {
+    use hcore::events::{BuildEventKind as K, CacheHitKind, CacheOutcomeKind as O};
+    for (case, first, second, outcome, rebuilt) in [
+        ("hit, hit", "//pkg:mid", "//pkg:mid", O::RemoteHit, 0),
+        ("miss, hit", "//pkg:a", "//pkg:mid", O::RemoteHit, 0),
+        ("hit, miss", "//pkg:mid", "//pkg:a", O::RemoteHit, 1),
+        ("miss, miss", "//pkg:a", "//pkg:a", O::Miss, 0),
+    ] {
+        let values = Values::new()?;
+        let other = values.differing(&[first]).await?;
+        // The published hashes stay those of the first (D5).
+        other.run(second, false).await?;
+        let cold = values.machine("new")?;
+        let ran = host_paths::run(&cold.engine, "//pkg:mid").await;
+        ran.ok();
+        assert_eq!(cold.knobs.runs("a"), 1, "{case}");
+        let runs = usize::from(second == "//pkg:a");
+        assert_eq!(cold.knobs.runs("mid"), runs, "{case}");
+        assert_eq!(ran.outcomes("//pkg:mid"), [(outcome, None)], "{case}");
+        let was = CacheHitKind::Remote;
+        let taken = |e: &K| matches!(e, K::CacheHitRebuilt { addr, was: w } if addr == "//pkg:mid" && *w == was);
+        assert_eq!(ran.count(taken), rebuilt, "{case}");
+    }
+    Ok(())
+}
+
+/// I4: keys made before another target of the request finds the difference are
+/// checked and made again when their turn comes, over a cached dependent, over
+/// a target whose own key it moves, and over a "hashin" one (H8). Nothing runs
+/// twice, and the next request finds everything.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_older_than_the_difference_is_recomputed() -> anyhow::Result<()> {
+    let addrs = [
+        "//pkg:mid",
+        "//pkg:mid2",
+        "//pkg:top",
+        "//pkg:over_b",
+        "//pkg:over_h",
+    ];
+    let values = Values::new()?;
+    let cold = values
+        .differing(&["//pkg:mid", "//pkg:mid2", "//pkg:b", "//pkg:h"])
+        .await?;
+    let rs = cold.engine.new_state();
+    for addr in addrs {
+        let parsed = parse_addr(addr)?;
+        let meta = Arc::clone(&cold.engine).meta(rs.clone(), &parsed).await?;
+        assert!(!meta.realize.is_empty(), "{addr}");
+    }
+    for name in ["a", "b", "h", "mid"] {
+        assert_eq!(cold.knobs.runs(name), 0, "{name}");
+    }
+    for addr in addrs {
+        files_of(&cold, &rs, addr).await?;
+    }
+    drain(rs).await;
+    in_turn(&cold, &addrs).await?;
+    for name in ["a", "b", "h", "mid", "mid2", "top", "over_b", "over_h"] {
+        assert_eq!(cold.knobs.runs(name), 1, "{name}");
+    }
+    Ok(())
+}
+
+/// H8: a "hashin" target passes on what it was keyed over. A difference below
+/// it moves its own key, and so its dependents', whichever is asked for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chain_of_modes_rekeys() -> anyhow::Result<()> {
+    for warm in ["//pkg:h", "//pkg:over_h"] {
+        let values = Values::new()?;
+        let cold = values.differing(&[warm]).await?;
+        let before = cold.hashin("//pkg:over_h").await?;
+        assert_eq!(cold.knobs.runs("a"), 0, "{warm}");
+        in_turn(&cold, &["//pkg:over_h"]).await?;
+        assert_ne!(cold.hashin("//pkg:over_h").await?, before, "{warm}");
+        for name in ["a", "h", "over_h"] {
+            assert_eq!(cold.knobs.runs(name), 1, "{warm}: {name}");
+        }
+    }
+    Ok(())
+}
+
+/// One warning, for the target whose published hashes are wrong, however many
+/// dependents find out. `b`, published under a key it does not have here, was
+/// not shown wrong.
+#[tokio::test]
+async fn a_difference_is_one_warning() -> anyhow::Result<()> {
+    let values = Values::new()?;
+    let cold = values.differing(&["//pkg:b"]).await?;
+    let warn = tracing_subscriber::filter::LevelFilter::WARN;
+    let addrs = ["//pkg:over_b", "//pkg:mid", "//pkg:mid2"];
+    let run = in_turn(&cold, &addrs);
+    let (res, log) = crate::codegen_index_write::capture_logs(warn, run).await;
+    res?;
+    let said: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("differs from the output hashes published for it"))
+        .collect();
+    let [line] = said.as_slice() else {
+        panic!("want one warning, got {said:?}")
+    };
+    for part in ["addr=//pkg:a", "changed=output|", "--force"] {
+        assert!(line.contains(part), "{part}: {line}");
+    }
+    Ok(())
+}
+
+/// Two requests of one process and one of another, on one home, that find the
+/// difference at once: each settles its own keys, and nothing runs twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_settling_at_once_run_each_target_once() -> anyhow::Result<()> {
+    let values = Values::new()?;
+    let cold = values.differing(&["//pkg:mid", "//pkg:b"]).await?;
+    let other = Machine {
+        engine: engine(cold._root.path(), &cold.knobs, Some(values.remote.path()))?,
+        knobs: Arc::clone(&cold.knobs),
+        _root: hcore::fsutil::tempdir()?,
+    };
+    let (a, b, c) = tokio::join!(
+        in_turn(&cold, &["//pkg:top", "//pkg:over_b"]),
+        in_turn(&cold, &["//pkg:over_b", "//pkg:top"]),
+        in_turn(&other, &["//pkg:top", "//pkg:over_b"]),
+    );
+    a?;
+    b?;
+    c?;
+    for name in ["a", "b", "mid", "top", "over_b"] {
+        assert_eq!(cold.knobs.runs(name), 1, "{name}");
+    }
+    Ok(())
+}
+
+/// Cancelled while the target runs that will differ, or while the dependent
+/// keyed again does: no failure is recorded, and the next request, on the same
+/// home, builds all of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelled_while_settling() -> anyhow::Result<()> {
+    for during in ["a", "mid"] {
+        let values = Values::new()?;
+        let cold = values.differing(&["//pkg:mid"]).await?;
+        let path = |what: &str| values.store.path().join(format!("{what}_{during}"));
+        std::fs::remove_file(path("started"))?;
+        std::fs::write(path("slow"), b"")?;
+        let rs = cold.engine.new_state();
+        let cancel = async {
+            while !path("started").exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            rs.ctoken().cancel();
+        };
+        let (res, ()) = tokio::join!(files_of(&cold, &rs, "//pkg:top"), cancel);
+        assert!(res.is_err(), "{during}: the cancelled run finished");
+        assert!(rs.take_failures().is_empty(), "{during}");
+        drain(rs).await;
+        std::fs::remove_file(path("slow"))?;
+        assert_eq!(attempt(&cold.engine, "//pkg:top").await?, Ok(()));
+        assert_eq!(cold.knobs.runs("top"), 1, "{during}");
+    }
+    Ok(())
+}
+
 /// A difference in a group the dependent does not read gives it the same key
 /// again: it then runs, once.
 #[tokio::test(flavor = "multi_thread")]
