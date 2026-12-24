@@ -529,6 +529,18 @@ mod tests {
         let first = std::fs::read(bucket.join(REMOTE_KEY)).expect("written");
         publish(&writer, "o2", false).await;
         assert_eq!(std::fs::read(bucket.join(REMOTE_KEY)).expect("read"), first);
+
+        // A read-only cache beside a writable one is still left alone.
+        let (kept, written) = (dir.path().join("kept"), dir.path().join("written"));
+        let read_only = RemoteCacheDef {
+            name: "read_only".to_owned(),
+            ..remote(&kept, true, false)
+        };
+        let both = vec![read_only, remote(&written, true, true)];
+        let both = engine(&dir.path().join("c"), both);
+        publish(&both, "o1", true).await;
+        assert!(written.join(REMOTE_KEY).is_file());
+        assert!(!kept.join(REMOTE_KEY).exists(), "wrote a read-only cache");
     }
 
     /// A store that refuses reads and records writes.
