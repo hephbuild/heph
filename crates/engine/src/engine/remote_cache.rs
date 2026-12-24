@@ -4977,6 +4977,73 @@ mod tests {
         );
     }
 
+    /// Accepts a read and never answers it.
+    struct HungReadBackend;
+
+    #[async_trait]
+    impl stub::StreamStub for HungReadBackend {
+        async fn open_read(
+            &self,
+            _key: &str,
+        ) -> anyhow::Result<Option<Pin<Box<dyn AsyncRead + Send>>>> {
+            std::future::pending().await
+        }
+        async fn open_write(&self, _key: &str) -> anyhow::Result<Pin<Box<dyn AsyncWrite + Send>>> {
+            anyhow::bail!("unused")
+        }
+        async fn exists(&self, _key: &str) -> anyhow::Result<bool> {
+            anyhow::bail!("unused")
+        }
+        async fn list_names(&self, _prefix: &str) -> anyhow::Result<Vec<String>> {
+            anyhow::bail!("unused")
+        }
+    }
+
+    /// The published hashes of a target that only the second remote has, the
+    /// first being `first`, and how long finding them took.
+    async fn hashes_behind(first: impl stub::IntoBackend) -> (Option<Vec<u8>>, Duration) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let addr = addr();
+        let object = b"hashes".to_vec();
+        let key = RemoteCacheSet::key(&addr, "h", HASHES_V1);
+        let good: Arc<dyn CacheBackend> = Arc::new(MapBackend::with([(key, object)]));
+        let set = RemoteCacheSet {
+            caches: vec![
+                ConfiguredCache::new(def("first", "memory:///first", true, true), first),
+                ConfiguredCache::new(def("good", "memory:///good", true, true), good),
+            ],
+            home: dir.path().to_path_buf(),
+            config_hash: String::new(),
+            // Preset, so that no latency probe reorders them.
+            read_order: OnceCell::new_with(Some(vec![0, 1])),
+        };
+        let start = tokio::time::Instant::now();
+        let ctoken = never();
+        let found = set.fetch_hashes(&ctoken, &addr, "h", |bytes| Ok(bytes.to_vec()));
+        let found = tokio::time::timeout(METADATA_TIMEOUT * 10, found)
+            .await
+            .expect("the lookup hangs");
+        (found.map(|(hashes, _)| hashes), start.elapsed())
+    }
+
+    /// A first remote that never answers costs one metadata bound, and the
+    /// published hashes still come from the second.
+    #[tokio::test(start_paused = true)]
+    async fn hashes_are_found_behind_a_hung_remote() {
+        let (found, took) = hashes_behind(Arc::new(HungReadBackend)).await;
+        assert_eq!(found, Some(b"hashes".to_vec()));
+        let bound = METADATA_TIMEOUT..METADATA_TIMEOUT + Duration::from_secs(1);
+        assert!(bound.contains(&took), "took {took:?}");
+    }
+
+    /// A first remote that fails is no answer: the second one is asked.
+    #[tokio::test(start_paused = true)]
+    async fn hashes_are_found_behind_a_failing_remote() {
+        let (found, took) = hashes_behind(Arc::new(FailBackend)).await;
+        assert_eq!(found, Some(b"hashes".to_vec()));
+        assert!(took < METADATA_TIMEOUT, "took {took:?}");
+    }
+
     /// Backend serving a fixed key→bytes map that records the peak number of
     /// simultaneously-open reads. Each `open_read` holds its slot across a sleep
     /// so overlapping calls are observable.
