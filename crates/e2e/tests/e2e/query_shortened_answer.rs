@@ -935,6 +935,9 @@ async fn answer(graph: &Graph, rs: &Arc<RequestState>, target: &str) -> String {
         Ok(wrote) => wrote.trim_end().replace('\n', ","),
         Err(e) => {
             let e = format!("{e:#}");
+            if std::env::var_os("HEPH_SEED").is_some() {
+                println!("{target}: {e}");
+            }
             let kind = ["hung", "cyclic dependency"]
                 .into_iter()
                 .find(|k| e.contains(k));
