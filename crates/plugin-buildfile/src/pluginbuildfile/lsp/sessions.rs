@@ -19,9 +19,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-/// The poll interval while a session of this workspace is live.
+/// The poll interval while a session of this workspace is live and the
+/// window is focused.
 pub const LIVE_INTERVAL: Duration = Duration::from_secs(1);
-/// The poll interval otherwise.
+/// The poll interval otherwise. Unfocused with no session shown: no polls.
 pub const IDLE_INTERVAL: Duration = Duration::from_secs(5);
 /// How long the verdict of a read that found a session of this workspace
 /// ended or unreadable holds while neither its files nor its lock say it
@@ -154,7 +155,7 @@ impl SessionTimer {
             };
         };
         manual.record(timeout);
-        // Unfocused: only a command ends the wait.
+        // No timeout: only a command ends the wait.
         let never = crossbeam_channel::never();
         let elapse = if timeout.is_some() {
             &manual.elapse_rx
@@ -198,7 +199,8 @@ impl ManualTimer {
     }
 
     /// The next wait the poller started, in order: `Some(None)` is a wait
-    /// with no timeout (unfocused). `None` if none starts within `within`.
+    /// with no timeout (unfocused, no session shown). `None` if none starts
+    /// within `within`.
     pub fn next_wait(&self, within: Duration) -> Option<Option<Duration>> {
         let deadline = std::time::Instant::now() + within;
         let mut waits = self.waits.lock().unwrap_or_else(PoisonError::into_inner);
@@ -341,22 +343,27 @@ fn poll_loop(
     let mut sent: Vec<LspSession> = Vec::new();
     let mut focused = true;
     loop {
-        if focused {
-            let view = state.poll_at(sessions, timer.now());
-            if view.live != sent || !view.removed.is_empty() {
-                sent.clone_from(&view.live);
-                if views.send(view).is_err() {
-                    return;
-                }
+        let view = state.poll_at(sessions, timer.now());
+        if view.live != sent || !view.removed.is_empty() {
+            sent.clone_from(&view.live);
+            if views.send(view).is_err() {
+                return;
             }
         }
         // Wait for the next poll: the interval, or a regained focus.
         loop {
-            let timeout = focused.then_some(if sent.is_empty() {
-                idle_interval
+            let timeout = if focused {
+                Some(if sent.is_empty() {
+                    idle_interval
+                } else {
+                    live_interval
+                })
             } else {
-                live_interval
-            });
+                // An unfocused window can still be on screen: an item it
+                // shows must get its `end`. Not `sent`, which a failed
+                // listing empties: that one is retried.
+                state.any_live().then_some(idle_interval)
+            };
             match timer.wait(commands, timeout) {
                 Waited::Elapsed => break,
                 Waited::Closed => return,
@@ -494,6 +501,14 @@ impl PollState {
 
     fn is_ours(&self, workspace_root: Option<&str>) -> bool {
         workspace_root.is_some_and(|w| self.root.matches(w))
+    }
+
+    /// Whether a session of this workspace was live at its last read: one is
+    /// shown, or would be had the last listing not failed.
+    fn any_live(&self) -> bool {
+        self.known
+            .values()
+            .any(|k| matches!(k.read, Read::Ours { live: true }))
     }
 
     /// [`PollState::poll_at`] on the real clock.

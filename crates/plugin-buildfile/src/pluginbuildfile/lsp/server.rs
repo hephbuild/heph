@@ -60,9 +60,11 @@ pub struct RunOptions {
     pub sessions: Option<Arc<dyn LspSessions>>,
     /// What the session poller waits with.
     pub session_timer: SessionTimer,
-    /// The session poll interval while a session of this workspace is live.
+    /// The session poll interval while a session of this workspace is live
+    /// and the window is focused.
     pub session_live_interval: Duration,
-    /// The session poll interval otherwise.
+    /// The session poll interval otherwise. Unfocused with no session shown:
+    /// no polls.
     pub session_idle_interval: Duration,
     /// How long a `textDocument/codeLens` waits for its rows before
     /// answering with the cached ones and refreshing later.
@@ -783,8 +785,8 @@ impl Server<'_> {
                     self.close(p.text_document.uri);
                 }
             }
-            // The editor window gained or lost focus: sessions are polled
-            // only while it has it.
+            // The editor window gained or lost focus: without it, sessions
+            // are polled only while one is shown, and slower.
             "heph/windowFocus" => {
                 if let Ok(p) = serde_json::from_value::<WindowFocusParams>(n.params)
                     && let Some(poller) = &self.poller

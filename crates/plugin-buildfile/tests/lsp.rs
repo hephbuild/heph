@@ -4189,6 +4189,8 @@ struct FakeState {
     snapshots: std::collections::HashMap<String, usize>,
     /// The next `stat` panics, killing the poller thread.
     panic_on_stat: bool,
+    /// `stat` fails while this is set, as a listing out of descriptors does.
+    fail_stat: bool,
     /// `stat` blocks until this is cleared, as a stat on a hung mount does.
     stuck: bool,
     /// A `stat` is blocked on `stuck`, or sleeping out `stat_delay`.
@@ -4247,6 +4249,7 @@ impl LspSessions for FakeSessions {
         }
         s.stats += 1;
         self.polled.notify_all();
+        anyhow::ensure!(!s.fail_stat, "too many open files");
         Ok(s.sessions
             .iter()
             .map(|(id, (_, stamp))| {
@@ -4511,7 +4514,11 @@ fn lsp_session_poll_cadence() {
     assert_eq!(fake.stats(), 2);
 
     lsp.notify("heph/windowFocus", json!({"focused": false}));
-    assert_eq!(lsp.settle(&timer), None, "no timeout while unfocused");
+    assert_eq!(
+        lsp.settle(&timer),
+        None,
+        "no timeout while unfocused with nothing shown"
+    );
     assert_eq!(fake.stats(), 2, "losing focus polls nothing");
 
     // A session starts while the window is away: nothing reads it until
@@ -4527,6 +4534,94 @@ fn lsp_session_poll_cadence() {
     lsp.notify("heph/windowFocus", json!({"focused": true}));
     assert_eq!(lsp.settle(&timer), LIVE);
     assert_eq!(fake.stats(), 3);
+}
+
+/// An unfocused window can still be on screen (a second monitor): a session
+/// shown when focus left gets its `end` without waiting for focus.
+#[test]
+fn lsp_session_ends_while_unfocused() {
+    let fake = Arc::new(FakeSessions::default());
+    let (mut lsp, timer) = Lsp::with_sessions(&fake);
+    let root = lsp.root();
+    fake.put(session("a", &root, true, None), 1);
+    lsp.initialize_work_done();
+    assert_eq!(lsp.settle(&timer), LIVE);
+
+    lsp.notify("heph/windowFocus", json!({"focused": false}));
+    assert_eq!(
+        lsp.settle(&timer),
+        IDLE,
+        "still polled, slower, while an item is shown"
+    );
+    assert_eq!(fake.stats(), 1, "losing focus polls nothing by itself");
+
+    fake.put(session("a", &root, false, None), 2);
+    timer.elapse();
+    assert_eq!(lsp.settle(&timer), None, "nothing shown: no more polls");
+    assert_eq!(kinds(&lsp.progress_on("heph/session/a")), ["begin", "end"]);
+    assert_eq!(fake.stats(), 2);
+}
+
+/// While unfocused, polling lasts until the last item shown has ended, and
+/// regained focus polls at once and restores the live cadence.
+#[test]
+fn lsp_session_unfocused_polls_until_last_item_ends() {
+    let fake = Arc::new(FakeSessions::default());
+    let (mut lsp, timer) = Lsp::with_sessions(&fake);
+    let root = lsp.root();
+    fake.put(session("a", &root, true, None), 1);
+    fake.put(session("b", &root, true, None), 1);
+    lsp.initialize_work_done();
+    assert_eq!(lsp.settle(&timer), LIVE);
+    lsp.notify("heph/windowFocus", json!({"focused": false}));
+    assert_eq!(lsp.settle(&timer), IDLE);
+
+    fake.put(session("a", &root, false, None), 2);
+    timer.elapse();
+    assert_eq!(lsp.settle(&timer), IDLE, "b is still shown");
+    assert_eq!(kinds(&lsp.progress_on("heph/session/a")), ["begin", "end"]);
+    assert_eq!(kinds(&lsp.progress_on("heph/session/b")), ["begin"]);
+
+    lsp.notify("heph/windowFocus", json!({"focused": true}));
+    assert_eq!(lsp.settle(&timer), LIVE);
+    assert_eq!(fake.stats(), 3, "one poll on regained focus");
+
+    lsp.notify("heph/windowFocus", json!({"focused": false}));
+    assert_eq!(lsp.settle(&timer), IDLE);
+    fake.remove("b");
+    timer.elapse();
+    assert_eq!(lsp.settle(&timer), None, "the last item ended");
+    assert_eq!(kinds(&lsp.progress_on("heph/session/b")), ["begin", "end"]);
+}
+
+/// A listing that fails while unfocused does not stop the polls: the next one
+/// that succeeds shows the still running session again.
+#[test]
+fn lsp_session_unfocused_recovers_from_a_failed_listing() {
+    let fake = Arc::new(FakeSessions::default());
+    let (mut lsp, timer) = Lsp::with_sessions(&fake);
+    let root = lsp.root();
+    fake.put(session("a", &root, true, None), 1);
+    lsp.initialize_work_done();
+    assert_eq!(lsp.settle(&timer), LIVE);
+    lsp.notify("heph/windowFocus", json!({"focused": false}));
+    assert_eq!(lsp.settle(&timer), IDLE);
+
+    fake.state.lock().expect("fake lock").fail_stat = true;
+    timer.elapse();
+    assert_eq!(lsp.settle(&timer), IDLE, "retried without focus");
+
+    fake.state.lock().expect("fake lock").fail_stat = false;
+    timer.elapse();
+    assert_eq!(lsp.settle(&timer), IDLE);
+    let tokens = lsp.created_tokens();
+    let shown = tokens.last().expect("a token");
+    assert_eq!(kinds(&lsp.progress_on(shown)), ["begin"], "a is shown");
+
+    fake.put(session("a", &root, false, None), 2);
+    timer.elapse();
+    assert_eq!(lsp.settle(&timer), None);
+    assert_eq!(kinds(&lsp.progress_on(shown)), ["begin", "end"]);
 }
 
 #[test]

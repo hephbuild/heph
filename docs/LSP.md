@@ -412,7 +412,8 @@ Test Explorer tree, a QuickPick) without parsing lenses. Not gated by
 
 This workspace's heph sessions, for an editor plugin that draws a sessions
 panel. There is no change notification: the plugin asks on the LSP's own
-cadence (see "Sessions"), while its window is focused.
+cadence (see "Sessions"): while its window is focused, and while it is
+unfocused only as long as the panel shows a live session.
 
 - **Params:** none (`null` or `{}`).
 - **Result:** an array, the rows `heph session list --json` prints in this
@@ -437,9 +438,10 @@ A notification an editor plugin sends when its window gains or loses focus
 (VS Code's `window.state`, JetBrains frame activation).
 
 - **Params:** `{ "focused": <bool> }`. Malformed params are ignored.
-- The session poller stops while the window is unfocused and polls at once
-  when it regains focus. A client that never sends it counts as always
-  focused.
+- While the window is unfocused, the session poller runs only as long as a
+  session is shown, at the slower interval, and it polls at once when the
+  window regains focus (see "Sessions", "Cadence"). A client that never
+  sends it counts as always focused.
 
 ## Sessions
 
@@ -488,14 +490,19 @@ the session's directory and the LSP never writes there (I10).
 - **Cadence.** A poller thread (`heph-lsp-sessions`) polls every 1 s while a
   session of this workspace is live and every 5 s otherwise
   (`RunOptions.session_live_interval` / `session_idle_interval`, so tests set
-  them), not at all while the window is unfocused, and at once when it
-  regains focus (`heph/windowFocus`; no notification ever means focused).
-  It sends each view to the loop, which wakes on it without a client
-  message. On `shutdown` (or exit) the loop stops the poller and joins its
-  thread for up to 1 s; a thread still stuck in a read then (a hung mount) is
-  detached and left to process exit, so shutdown always completes. A poller
-  that dies (it panicked) ends every item it showed; the server carries on
-  without session progress.
+  them), and at once when the window regains focus (`heph/windowFocus`; no
+  notification ever means focused). While the window is unfocused it polls
+  every 5 s as long as a session is shown, since the window may still be on
+  screen (a second monitor) and a session that ends must get its `end`. A
+  session that starts while another is shown appears too. Once a poll finds
+  none live, or cannot read the last one, polling stops: later sessions
+  appear when focus returns, even in a run of back-to-back builds. A listing
+  that fails is retried. It sends each view to the loop, which wakes on it
+  without a client message. On `shutdown` (or exit) the loop stops the
+  poller and joins its thread for up to 1 s; a thread still stuck in a read
+  then (a hung mount) is detached and left to process exit, so shutdown
+  always completes. A poller that dies (it panicked) ends every item it
+  showed; the server carries on without session progress.
 - **Poll cost.** Each poll stats every session directory's `meta.json` and
   `status.json`, remembers each session's workspace by id, and reads
   (`SessionSource::snapshot`) only a session that is new, was live, or whose
