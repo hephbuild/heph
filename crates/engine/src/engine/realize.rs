@@ -142,8 +142,9 @@ impl RealizeSets {
     }
 }
 
-/// The targets a request realized, each pinned to what it made. Two rules make
-/// a pin say something of a key:
+/// The targets a request realized, and the `"hashout"` ones it keyed a
+/// dependent on after finding or running them here, each pinned to what it
+/// made. Two rules make a pin say something of a key:
 ///
 /// - *A pin is of the generation current when it is made.* Pins are added, and
 ///   the generation moves ([`RequestState::outdate`]), only under the lock
@@ -216,6 +217,31 @@ impl RequestState {
             Ordering::Release,
             Ordering::Relaxed,
         );
+    }
+
+    /// Pin `addr`, resolved at `generation` under `hashin`, to the hashes it
+    /// was found or run with, before a dependent is keyed on them. `false` when
+    /// the generation moved meanwhile: it is to be resolved again.
+    pub(crate) fn pin(
+        &self,
+        addr: &Addr,
+        hashin: &str,
+        hashes: &[ArtifactMeta],
+        generation: u64,
+    ) -> bool {
+        let mut done = self.data.realized.lock();
+        if self.generation() != generation {
+            return false;
+        }
+        // Once per key, however many dependents ask.
+        if done.real.get(addr).is_none_or(|r| &*r.hashin != hashin) {
+            let real = Real {
+                hashin: hashin.into(),
+                hashes: in_object_order(hashes),
+            };
+            done.real.insert(addr.clone(), real);
+        }
+        true
     }
 
     /// Whether a key made at `generation` with `set` is already known to be
@@ -1508,6 +1534,51 @@ mod tests {
     }
 
     /// I3 with a difference: the key a dependent had is not locked while what
+    /// Nor is one whose real hashes came from its local entry. `m` was keyed on
+    /// them, and waits to run while the generation moves for `e` and another
+    /// process cleans the entry of `a`: what is published for `a`, which is
+    /// something else, does not change the key. The generation moves after `a`
+    /// was found, or while it is looked up.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_target_found_here_is_not_read_later() -> anyhow::Result<()> {
+        for during in [false, true] {
+            let p = Published::new(&[("x", false, &["//pkg:e"]), ("m", true, &["//pkg:a"])])?;
+            p.publish("a", "published", "here").await?;
+            let published = p.object("a").await?;
+            p.alone("a").await?;
+            p.put_object("a", &published)?;
+            p.publish("e", "old", "new").await?;
+
+            let key = p.meta(&p.engine.new_state(), "m").await?;
+            assert!(key.realize.is_empty(), "want `a` found here");
+            let a = p.meta(&p.engine.new_state(), "a").await?.hashin;
+            let held = p.hold("m", &key.hashin).await?;
+            let looked_up = match during {
+                true => Some(p.hold("a", &a).await?),
+                false => None,
+            };
+            let rs = p.engine.new_state();
+            let run = p.resolve(&rs, "m");
+            let others = async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                p.resolve(&rs, "x").await?;
+                assert_eq!(rs.generation(), 1);
+                drop(looked_up);
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                p.forget("a").await?;
+                p.put_object("a", &published)?;
+                drop(held);
+                anyhow::Ok(())
+            };
+            let (run, others) = tokio::join!(run, others);
+            others?;
+            run.with_context(|| format!("during: {during}"))?;
+            assert_eq!(p.meta(&rs, "m").await?.hashin, key.hashin);
+            assert_eq!((p.runs("m"), rs.generation()), (1, 1), "during: {during}");
+        }
+        Ok(())
+    }
+
     /// it was keyed over runs. The dependent then runs once, under the key it
     /// gets, and nothing is stored under the one it had.
     #[tokio::test(flavor = "multi_thread")]

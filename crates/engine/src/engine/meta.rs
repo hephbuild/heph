@@ -324,11 +324,27 @@ impl Engine {
         let keyed_on = dep.dependents_key();
         match keyed_on {
             DependentsKey::Hashout => {}
-            DependentsKey::PublishedHashout => {
+            // Until the generation stands still over it, as in `realize`.
+            DependentsKey::PublishedHashout => loop {
+                let generation = rc.generation();
                 if let Some(published) = self.published_key(&rc, &dep.addr).await? {
                     return Ok(published.key);
                 }
-            }
+                let (result, realize) = Arc::clone(&self)
+                    .result_with_realize(rc.clone(), &dep.addr, OutputMatcher::None, &opts)
+                    .await?;
+                // Memoized: the result was found under it.
+                let meta = Arc::clone(&self).meta(rc.clone(), &dep.addr).await?;
+                // Real hashes, so no later key is made with read ones, even if
+                // another process removes the entry they came from.
+                if rc.pin(&dep.addr, &meta.hashin, &result.artifacts_meta, generation) {
+                    return Ok(DepKey {
+                        entries: Arc::clone(&result.artifacts_meta),
+                        keyed_on,
+                        realize,
+                    });
+                }
+            },
             DependentsKey::Hashin => {
                 return match Arc::clone(&self).meta(rc.clone(), &dep.addr).await {
                     Ok(meta) => meta.derived.with_context(|| {
