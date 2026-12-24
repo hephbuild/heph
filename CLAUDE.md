@@ -187,6 +187,16 @@ It builds `--release`, so it is slow and disk-hungry on a cold tree. Don't run i
 - **`plugingo-e2e`** runs on linux/amd64: compiled once (`Go E2E build`) and run in three shards (`Go E2E k/3`), whose run counts `Go E2E count` checks against the archive. On darwin/arm64 and linux/arm64, `Test` runs three of its test binaries (`testmain`, `devenv_host_toolchain`, `staged_toolchain`) and one test of a fourth (`split_export`'s `split_binary_with_asm_and_x_sys_links`) as Go smoke tests in the same `tst` pass: their scope keeps `plugingo-e2e`, and the `ci-go-smoke` nextest profile (`.config/nextest.toml`) filters the crate down to those.
 - **bin-e2e** runs on all three, and gates only promotion to mainline. Artifacts reach the pre-release as each build finishes.
 
+`Build`, `Test` and `Lint darwin/arm64` each run on the runner named by a repository variable, picked per job in the `gate` job (`<JOB>` is `BUILD`, `TEST` or `LINT`):
+
+| Run | Variable |
+|---|---|
+| push to `master` | `MACOS_RUNNER_MASTER_<JOB>` |
+| PR labelled `ci/premium-mac-runner-<job>` | `MACOS_RUNNER_PREMIUM_<JOB>`, for that job only |
+| any other PR, or a push to any other branch | `MACOS_RUNNER` |
+
+An unset variable falls back to `MACOS_RUNNER`, with a warning on the run; `MACOS_RUNNER` itself has no fallback. A fork's PR gets `macos-latest` for all three, whatever its labels. `Binary E2E` and `Perf` always run on `macos-latest`. The labels cost money: only the user adds them. Adding or removing one restarts the PR's CI.
+
 A red `Test darwin/arm64` or `Test linux/arm64` can be a Go smoke test: the failing test's name says so (`plugingo-e2e::testmain`, `plugingo-e2e::devenv_host_toolchain`, `plugingo-e2e::staged_toolchain`, `plugingo-e2e::split_export`).
 
 ### Credentials

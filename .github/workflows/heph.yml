@@ -167,6 +167,9 @@ jobs:
     outputs:
       run: ${{ steps.decide.outputs.run }}
       reason: ${{ steps.decide.outputs.reason }}
+      macos_runner_build: ${{ steps.macos.outputs.build }}
+      macos_runner_test: ${{ steps.macos.outputs.test }}
+      macos_runner_lint: ${{ steps.macos.outputs.lint }}
     steps:
       - name: Decide
         id: decide
@@ -222,6 +225,65 @@ jobs:
             echo "Skipping CI: $why"
             echo "::notice title=CI skipped::$why"
           fi
+
+      # The runners for `Build`, `Test` and `Lint darwin/arm64`. Repository
+      # variables, so moving between providers is a settings change. Each job is
+      # chosen independently of the others (<JOB> is BUILD, TEST or LINT):
+      #   MACOS_RUNNER_MASTER_<JOB>   pushes to master
+      #   MACOS_RUNNER_PREMIUM_<JOB>  PRs labelled `ci/premium-mac-runner-<job>`
+      #   MACOS_RUNNER                any other PR from a branch of this
+      #                               repository, and a push to any branch
+      #                               but master
+      # A fork's PR always gets GitHub's free runner, whatever its labels.
+      #
+      # An unset variable falls back to MACOS_RUNNER with a warning. MACOS_RUNNER
+      # itself has no fallback: unset it and the macOS jobs fail to start. The
+      # step never fails: a failed gate skips every job below it, and branch
+      # protection reads a skipped required check as a pass.
+      - name: Pick the macOS runners
+        id: macos
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          # False when the fork was deleted too: `head.repo` is then null.
+          SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+          PREMIUM_BUILD: ${{ contains(github.event.pull_request.labels.*.name, 'ci/premium-mac-runner-build') }}
+          PREMIUM_TEST: ${{ contains(github.event.pull_request.labels.*.name, 'ci/premium-mac-runner-test') }}
+          PREMIUM_LINT: ${{ contains(github.event.pull_request.labels.*.name, 'ci/premium-mac-runner-lint') }}
+          MACOS_RUNNER: ${{ vars.MACOS_RUNNER }}
+          MACOS_RUNNER_MASTER_BUILD: ${{ vars.MACOS_RUNNER_MASTER_BUILD }}
+          MACOS_RUNNER_MASTER_TEST: ${{ vars.MACOS_RUNNER_MASTER_TEST }}
+          MACOS_RUNNER_MASTER_LINT: ${{ vars.MACOS_RUNNER_MASTER_LINT }}
+          MACOS_RUNNER_PREMIUM_BUILD: ${{ vars.MACOS_RUNNER_PREMIUM_BUILD }}
+          MACOS_RUNNER_PREMIUM_TEST: ${{ vars.MACOS_RUNNER_PREMIUM_TEST }}
+          MACOS_RUNNER_PREMIUM_LINT: ${{ vars.MACOS_RUNNER_PREMIUM_LINT }}
+        run: |
+          set -euo pipefail
+          free=macos-latest
+
+          # pick <output> <JOB>
+          pick() {
+            local var=MACOS_RUNNER premium="PREMIUM_$2" runner
+            if [ "$EVENT" = "pull_request" ]; then
+              if [ "$SAME_REPO" != "true" ]; then
+                var=free
+              elif [ "${!premium}" = "true" ]; then
+                var="MACOS_RUNNER_PREMIUM_$2"
+              fi
+            elif [ "$REF" = "refs/heads/master" ]; then
+              var="MACOS_RUNNER_MASTER_$2"
+            fi
+            runner="${!var}"
+            if [ -z "$runner" ]; then
+              runner="$MACOS_RUNNER"
+              echo "::warning title=macOS runner::The repository variable $var is not set, so the macOS $1 job uses MACOS_RUNNER ('$runner'). If that is unset too, the job cannot start."
+            fi
+            echo "macOS $1 runner: $runner ($var)"
+            echo "$1=$runner" >> "$GITHUB_OUTPUT"
+          }
+          pick build BUILD
+          pick test TEST
+          pick lint LINT
 
   gen:
     name: Codegen
@@ -546,7 +608,7 @@ jobs:
     # `kache-pr/v3` objects expired) took 18-19 min on linux and over 30 on
     # darwin, and that has to fit with room to spare.
     timeout-minutes: 90
-    needs: [gen, govet, prerelease_create]
+    needs: [gate, gen, govet, prerelease_create]
     # heph-bench's only consumer on a PR is `perfbench`, which runs only with
     # the `ci/perf-test` label, so an unlabelled PR skips one of the build's
     # six release-LTO leaves. Every push to master builds and publishes it:
@@ -576,13 +638,10 @@ jobs:
 #            runs-on: macos-latest-large
 #            target: x86_64-apple-darwin
 
-          # macOS ARM64 (Apple Silicon). The runner label is the `MACOS_RUNNER`
-          # repository variable, so switching between the blacksmith runner and a
-          # GitHub-hosted one is a repo-settings change rather than a code change.
-          # There is no fallback: unset the variable and the job fails to start.
+          # macOS ARM64 (Apple Silicon). `gate` picks the runner.
           - os: darwin
             arch: arm64
-            runs-on: ${{ vars.MACOS_RUNNER }}
+            runs-on: ${{ needs.gate.outputs.macos_runner_build }}
             target: aarch64-apple-darwin
     steps:
       - name: Download repo
@@ -1201,7 +1260,7 @@ jobs:
     runs-on: ${{ matrix.runs-on }}
     # A backstop for a hung job, not a budget: cold, darwin took 15 min.
     timeout-minutes: 45
-    needs: gen
+    needs: [gate, gen]
     strategy:
       fail-fast: false
       matrix:
@@ -1220,7 +1279,7 @@ jobs:
 
           - os: darwin
             arch: arm64
-            runs-on: ${{ vars.MACOS_RUNNER }}
+            runs-on: ${{ needs.gate.outputs.macos_runner_lint }}
             target: aarch64-apple-darwin
     steps:
       - name: Download repo
@@ -1343,7 +1402,7 @@ jobs:
     # slower than linux/amd64. It takes 47 to 54 minutes, and 60 cut a run
     # with no failure whose change recompiled most crates (run 51050587420).
     timeout-minutes: ${{ matrix.os == 'darwin' && 75 || 45 }}
-    needs: gen
+    needs: [gate, gen]
     strategy:
       fail-fast: false
       matrix:
@@ -1371,13 +1430,10 @@ jobs:
             nextest-profile: ci-go-smoke
             go-smoke: "1"
 
-          # macOS ARM64 (Apple Silicon). The runner label is the `MACOS_RUNNER`
-          # repository variable, so switching between the blacksmith runner and a
-          # GitHub-hosted one is a repo-settings change rather than a code change.
-          # There is no fallback: unset the variable and the job fails to start.
+          # macOS ARM64 (Apple Silicon). `gate` picks the runner.
           - os: darwin
             arch: arm64
-            runs-on: ${{ vars.MACOS_RUNNER }}
+            runs-on: ${{ needs.gate.outputs.macos_runner_test }}
             target: aarch64-apple-darwin
             tst-scope: "--workspace --exclude bin-e2e"
             nextest-profile: ci-go-smoke

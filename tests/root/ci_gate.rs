@@ -848,6 +848,134 @@ fn the_gate_script_decides_who_builds() {
     }
 }
 
+/// The macOS runners each kind of run gets, from the step's own script. Each
+/// label moves only its own job and does nothing on a fork's PR, and an unset
+/// variable must fall back rather than fail: a failed gate skips the required
+/// checks, which branch protection reads as passes.
+#[test]
+fn the_gate_picks_the_macos_runners() {
+    let wf = parsed();
+    let gate = job(&wf, "gate").expect("`heph.yml` has a `gate` job");
+    let pick = steps(gate)
+        .into_iter()
+        .find(|s| field(s, "id") == "macos")
+        .expect("the `gate` job has a step with `id: macos`");
+    for (key, expr) in [
+        ("EVENT", "${{ github.event_name }}"),
+        ("REF", "${{ github.ref }}"),
+        (
+            "SAME_REPO",
+            "${{ github.event.pull_request.head.repo.full_name == github.repository }}",
+        ),
+        (
+            "PREMIUM_BUILD",
+            "${{ contains(github.event.pull_request.labels.*.name, 'ci/premium-mac-runner-build') }}",
+        ),
+        (
+            "PREMIUM_TEST",
+            "${{ contains(github.event.pull_request.labels.*.name, 'ci/premium-mac-runner-test') }}",
+        ),
+        (
+            "PREMIUM_LINT",
+            "${{ contains(github.event.pull_request.labels.*.name, 'ci/premium-mac-runner-lint') }}",
+        ),
+    ] {
+        assert_eq!(env_of(pick, key), Some(expr), "`{key}`");
+    }
+    const VARS: [&str; 7] = [
+        "MACOS_RUNNER",
+        "MACOS_RUNNER_MASTER_BUILD",
+        "MACOS_RUNNER_MASTER_TEST",
+        "MACOS_RUNNER_MASTER_LINT",
+        "MACOS_RUNNER_PREMIUM_BUILD",
+        "MACOS_RUNNER_PREMIUM_TEST",
+        "MACOS_RUNNER_PREMIUM_LINT",
+    ];
+    for var in VARS {
+        let expr = format!("${{{{ vars.{var} }}}}");
+        assert_eq!(env_of(pick, var), Some(expr.as_str()));
+    }
+    let outputs = gate.get("outputs").expect("the gate has outputs");
+    for id in ["build", "lint", "test"] {
+        assert_eq!(
+            field(outputs, &format!("macos_runner_{id}")),
+            format!("${{{{ steps.macos.outputs.{id} }}}}")
+        );
+        let j = job(&wf, id).expect("a job per macOS leg");
+        let entry = leg(j, "darwin/arm64").expect("a darwin/arm64 leg");
+        assert_eq!(
+            field(entry, "runs-on"),
+            format!("${{{{ needs.gate.outputs.macos_runner_{id} }}}}"),
+            "`{id}`"
+        );
+        assert!(
+            needs_of(j).iter().any(|n| n == "gate"),
+            "`{id}` reads needs.gate but does not need it, so its runner is empty"
+        );
+    }
+
+    // (event, ref)
+    const PUSH: (&str, &str) = ("push", "refs/heads/master");
+    const OTHER_BRANCH: (&str, &str) = ("push", "refs/heads/feat/master");
+    const TAG: (&str, &str) = ("push", "refs/tags/master");
+    const PR: (&str, &str) = ("pull_request", "refs/pull/1/merge");
+    const FREE: &str = "macos-latest";
+    const NONE: [bool; 3] = [false; 3];
+    const ALL: [bool; 3] = [true; 3];
+    let set = ["def", "m-b", "m-t", "m-l", "p-b", "p-t", "p-l"];
+    let only_default = ["def", "", "", "", "", "", ""];
+    let unset = [""; 7];
+    // ((event, ref), same repo, [build, test, lint] labels, VARS' values,
+    //  [build, test, lint] runners)
+    let cases = [
+        (PUSH, false, NONE, set, ["m-b", "m-t", "m-l"]),
+        // The master runners are for master alone.
+        (OTHER_BRANCH, false, NONE, set, ["def"; 3]),
+        (TAG, false, NONE, set, ["def"; 3]),
+        (PR, true, NONE, set, ["def"; 3]),
+        (PR, true, [true, false, false], set, ["p-b", "def", "def"]),
+        (PR, true, [false, true, false], set, ["def", "p-t", "def"]),
+        (PR, true, [false, false, true], set, ["def", "def", "p-l"]),
+        (PR, true, ALL, set, ["p-b", "p-t", "p-l"]),
+        (PR, false, NONE, set, [FREE; 3]),
+        (PR, false, ALL, set, [FREE; 3]),
+        (PUSH, false, NONE, only_default, ["def"; 3]),
+        (PR, true, ALL, only_default, ["def"; 3]),
+        // Never the free runner: only a fork gets that.
+        (PUSH, false, NONE, unset, [""; 3]),
+        (PR, true, ALL, unset, [""; 3]),
+        (PR, true, NONE, unset, [""; 3]),
+        (PR, false, ALL, unset, [FREE; 3]),
+    ];
+    for ((event, git_ref), same_repo, labels, vars, [build, test, lint]) in cases {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let output = dir.path().join("github_output");
+        let ran = std::process::Command::new("bash")
+            .args(["--noprofile", "--norc", "-e", "-o", "pipefail", "-c"])
+            .arg(field(pick, "run"))
+            .env("GITHUB_OUTPUT", &output)
+            .env("EVENT", event)
+            .env("REF", git_ref)
+            .env("SAME_REPO", same_repo.to_string())
+            .env("PREMIUM_BUILD", labels[0].to_string())
+            .env("PREMIUM_TEST", labels[1].to_string())
+            .env("PREMIUM_LINT", labels[2].to_string())
+            .envs(VARS.into_iter().zip(vars))
+            .output()
+            .expect("running the runner script with bash");
+        let what = format!(
+            "event={event} ref={git_ref} same_repo={same_repo} labels={labels:?} vars={vars:?}"
+        );
+        assert!(ran.status.success(), "{what}: the script failed: {ran:?}");
+        let written = std::fs::read_to_string(&output).expect("reading $GITHUB_OUTPUT");
+        assert_eq!(
+            written,
+            format!("build={build}\ntest={test}\nlint={lint}\n"),
+            "{what}"
+        );
+    }
+}
+
 const PLATFORMS: [&str; 3] = ["darwin/arm64", "linux/amd64", "linux/arm64"];
 
 /// The jobs this layout added hang off `gate` like every other. Also covered
@@ -1649,7 +1777,8 @@ fn a_run_uses_at_most_four_macos_jobs() {
     let is_mac = |v: &Value| {
         field(v, "os") == "darwin" || {
             let runs_on = field(v, "runs-on");
-            runs_on.contains("macos") || runs_on.contains("MACOS_RUNNER")
+            // `macos-latest`, or `needs.gate.outputs.macos_runner`.
+            runs_on.contains("macos")
         }
     };
     let mut mac_jobs = Vec::new();
