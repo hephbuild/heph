@@ -867,6 +867,12 @@ struct Scrubs {
     all: Option<Arc<crate::engine::failure_record::Scrub>>,
 }
 
+/// [`RequestStateData::mem_result`]: `(addr, outputs, is_top, generation)`.
+type ResultKey = (AddrKey, OutputMatcher, bool, u64);
+
+/// [`RequestStateData::mem_locked_result`]: `(addr, hashin, attempt)`.
+type LockedKey = (AddrKey, String, u32);
+
 /// Shared mutable state for a request — common across all child RequestStates.
 pub struct RequestStateData {
     pub engine: Weak<Engine>,
@@ -881,32 +887,43 @@ pub struct RequestStateData {
     // do not produce interchangeable results and must not share a cell. The codegen
     // tree write-back used to be the reason and no longer is — it is
     // is_top-independent and single-flights on `mem_codegen_tree`.
-    pub(crate) mem_result: Memoizer<
-        (AddrKey, OutputMatcher, bool),
-        Result<Arc<crate::engine::result::MemoResult>, ArcErr>,
-    >,
+    //
+    // The last part is the [`generation`](RequestState::generation) it was
+    // asked for at.
+    pub(crate) mem_result:
+        Memoizer<ResultKey, Result<Arc<crate::engine::result::MemoResult>, ArcErr>>,
     pub(crate) mem_execute_cache: Memoizer<(AddrKey, String), ExecuteCacheResult>,
     /// The approval of a run that needs one, keyed as the run. Apart from
     /// `mem_execute_cache` because that one computes again after a query's
     /// cycle ([`RequestState::memoized`]), and nobody is asked twice.
     pub(crate) mem_approval: Memoizer<(AddrKey, String), Result<(), ArcErr>>,
     /// Single-flights the per-addr result-LOCK + cache-fetch/execute, keyed by
-    /// `Addr` ALONE (not `is_top`/`outputs`). The `(outputs, is_top)`
+    /// `(Addr, hashin)` (not `is_top`/`outputs`, nor the generation). The
+    /// `(outputs, is_top)`
     /// `mem_result` cells all await this, share its one riding read guard (held
     /// only weakly here — the read lives as long as the artifacts carrying it;
-    /// see `result::GuardSlot`), then filter outputs on top. Keyed addr-only so
+    /// see `result::GuardSlot`), then filter outputs on top. One cell per
+    /// revision so
     /// two sibling computations of one
-    /// addr can never both hold the non-reentrant per-addr lock — the
+    /// revision can never both hold its non-reentrant lock — the
     /// self-deadlock this prevents.
-    pub(crate) mem_locked_result: Memoizer<AddrKey, Result<Arc<LockedResolution>, ArcErr>>,
-    /// Single-flights the codegen tree write-back, keyed by `Addr` alone. Every
+    ///
+    /// `None`: a miss whose key was made with hashes that differ from the real
+    /// ones, so it ran nothing. The number is how many such cells of the
+    /// revision came before: the key made again can be the same one, when the
+    /// difference is in a group the target does not read
+    /// (`Engine::resolve_locked`).
+    pub(crate) mem_locked_result:
+        Memoizer<LockedKey, Result<Option<Arc<LockedResolution>>, ArcErr>>,
+    /// Single-flights the codegen tree write-back, keyed by `(Addr, hashin)`:
+    /// a target keyed again writes its files again (D8). Every
     /// frame that resolves the target offers it — the top-level one, each
     /// dependent that reads an output group, and the `meta` walk that only hashes
     /// it — and exactly one performs it, so the tree is written once per addr per
     /// request no matter how many ways the target was reached. The in_place
     /// write-back guard and the fixpoint registration ride inside it, for the same
     /// reason: one write, one guard, one fixpoint.
-    pub(crate) mem_codegen_tree: Memoizer<AddrKey, Result<(), ArcErr>>,
+    pub(crate) mem_codegen_tree: Memoizer<(AddrKey, String), Result<(), ArcErr>>,
     /// Single-flights a credential's first fetch sandbox within the request
     /// (D34), keyed by the credential's address and its source's config key:
     /// concurrent first fetches build the tools and stage them once, on edges
@@ -938,12 +955,15 @@ pub struct RequestStateData {
     /// blob concurrently — duplicate transfer, and two writers racing on one cache
     /// key.
     pub(crate) mem_remote_blob: Memoizer<(AddrKey, String, String), Result<bool, ArcErr>>,
-    pub mem_meta: Memoizer<AddrKey, Result<ResultMeta, ArcErr>>,
+    /// By address and [`generation`](RequestState::generation).
+    pub mem_meta: Memoizer<(AddrKey, u64), Result<ResultMeta, ArcErr>>,
     /// What dependents of a `"hashout"` target are keyed on when its hashes
     /// were read from a published object, `None` when it is to be resolved:
-    /// one lookup per target.
+    /// one lookup per target and [`generation`](RequestState::generation).
     pub(crate) mem_published:
-        Memoizer<AddrKey, Result<Option<crate::engine::meta::DepKey>, ArcErr>>,
+        Memoizer<(AddrKey, u64), Result<Option<crate::engine::meta::DepKey>, ArcErr>>,
+    /// See [`RequestState::generation`].
+    pub(crate) generation: std::sync::atomic::AtomicU64,
     /// The distinct `ResultMeta::realize` sets of this request.
     pub(crate) realize_sets: crate::engine::realize::RealizeSets,
     /// The targets of some `ResultMeta::realize` this request has run, or
@@ -3258,6 +3278,7 @@ impl Engine {
             mem_result: Memoizer::with_tag_task("result", self.runtime.clone()),
             mem_meta: Memoizer::with_tag_task("meta", self.runtime.clone()),
             mem_published: Memoizer::with_tag_task("published", self.runtime.clone()),
+            generation: Default::default(),
             realize_sets: Default::default(),
             realized: Default::default(),
             mem_runner_env: Memoizer::with_tag_task("runner_env", self.runtime.clone()),

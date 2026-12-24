@@ -48,6 +48,7 @@ use crate::engine::credential_sandbox::command_program;
 use crate::engine::credential_store::unix_secs;
 use crate::engine::driver::targetdef::Input;
 use crate::engine::live_credential::{LiveCredential, LiveRun};
+use crate::engine::realize::Settled;
 use crate::engine::request_state::RequestState;
 use anyhow::Context as _;
 use futures::FutureExt as _;
@@ -2077,30 +2078,35 @@ impl Engine {
             None => crate::engine::result::OutputMatcher::All,
         };
         let opts = crate::engine::result::ResultOptions::default();
-        let result = Arc::clone(self)
-            .result_addr(rs.clone(), &ta.r#ref, outputs.clone(), &opts)
-            .await?;
-        // A target that hands out outputs realized its own set (H3). One with
-        // support files alone looks there like a caller that wants only
-        // hashes, so it is done here, as `inputs_result_exec` does for a
-        // target. That one asks per input, groups already expanded; `ta` can
-        // be a group, whose result merges its members', so outputs in it do
-        // not say that a member of support files alone was realized.
-        if rs.data.realize_sets.is_empty() || result.support_artifacts.is_empty() {
-            return Ok(result);
+        loop {
+            let generation = rs.generation();
+            let result = Arc::clone(self)
+                .result_addr(rs.clone(), &ta.r#ref, outputs.clone(), &opts)
+                .await?;
+            // A target that hands out outputs realized its own set (H3). One
+            // with support files alone looks there like a caller that wants
+            // only hashes, so it is done here, as `result_settled` does for a
+            // target. `ta` can be a group, whose result merges its members',
+            // so outputs in it do not say that a member of support files alone
+            // was realized.
+            if rs.data.realize_sets.is_empty() || result.support_artifacts.is_empty() {
+                return Ok(result);
+            }
+            let set = self.staged_realize_set(rs, ta).await?;
+            // Otherwise the set may be of newer keys than the result.
+            let same_keys = rs.generation() == generation;
+            if same_keys && !rs.unrealized(&set) {
+                return Ok(result);
+            }
+            // No read of the tool held while others build. If a `clean` or a
+            // GC removes its entry meanwhile, the second read fails with
+            // `RevisionChangedError`: rare, and the next run works.
+            drop(result);
+            if same_keys {
+                // Read again either way: under the same keys or others.
+                let (Settled::Held | Settled::Differs) = self.realize(rs, &set, generation).await?;
+            }
         }
-        let set = self.staged_realize_set(rs, ta).await?;
-        if !rs.unrealized(&set) {
-            return Ok(result);
-        }
-        // No read of the tool held while others build. If a `clean` or a GC
-        // removes its entry meanwhile, the second read fails with
-        // `RevisionChangedError`: rare, and the next run works.
-        drop(result);
-        self.realize(rs, &set).await?;
-        Arc::clone(self)
-            .result_addr(rs.clone(), &ta.r#ref, outputs, &opts)
-            .await
     }
 
     /// The targets to realize before what `ta` stages is used. A group is read
@@ -3698,18 +3704,22 @@ impl Engine {
                 // so it runs none of them. On `crs`'s edges before the
                 // flight exists, as a command's sandbox is, so the flight
                 // resolves nothing but P's own execute (I-W1).
-                let meta = Arc::clone(self)
-                    .meta(crs.clone(), target)
-                    .await
-                    .with_context(|| format!("credential {addr} via {}", source.label()))?;
-                // P is about to run (H3). For the same reason, before the
-                // flight.
-                if crs.unrealized(&meta.realize) {
-                    self.realize(crs, &meta.realize)
+                let hashin = loop {
+                    let meta = Arc::clone(self)
+                        .meta(crs.clone(), target)
                         .await
                         .with_context(|| format!("credential {addr} via {}", source.label()))?;
-                }
-                self.join_producer_flight(crs, cell, addr, res, meta.hashin)
+                    // P is about to run (H3). For the same reason, before the
+                    // flight.
+                    let settled = self
+                        .realize(crs, &meta.realize, meta.generation)
+                        .await
+                        .with_context(|| format!("credential {addr} via {}", source.label()))?;
+                    if settled == Settled::Held {
+                        break meta.hashin;
+                    }
+                };
+                self.join_producer_flight(crs, cell, addr, res, hashin)
                     .await
             }
         }
@@ -4230,18 +4240,23 @@ impl Engine {
             let resolved: Vec<(Addr, crate::engine::meta::DepKey)> = futures::stream::iter(resolve)
                 .map(|(nrs, dep)| {
                     enclose::enclose!((self => engine) async move {
-                        let key = Arc::clone(&engine)
-                            .dep_key(nrs.clone(), &dep)
-                            .await
-                            .with_context(|| format!("resolve {}", dep.addr))?;
-                        // Material is saved under what this returns, and a
-                        // store hit runs nothing that would check it: no hash
-                        // that was only read may be in it (D6).
-                        engine
-                            .realize_read(&nrs, &key.realize)
-                            .await
-                            .with_context(|| format!("resolve {}", dep.addr))?;
-                        anyhow::Ok((dep.addr.clone(), key))
+                        loop {
+                            let generation = nrs.generation();
+                            let key = Arc::clone(&engine)
+                                .dep_key(nrs.clone(), &dep)
+                                .await
+                                .with_context(|| format!("resolve {}", dep.addr))?;
+                            // Material is saved under what this returns, and a
+                            // store hit runs nothing that would check it: no
+                            // hash that was only read may be in it (D6).
+                            let settled = engine
+                                .realize_read(&nrs, &key.realize, generation)
+                                .await
+                                .with_context(|| format!("resolve {}", dep.addr))?;
+                            if settled == Settled::Held {
+                                break anyhow::Ok((dep.addr.clone(), key));
+                            }
+                        }
                     })
                 })
                 .buffer_unordered(concurrency)

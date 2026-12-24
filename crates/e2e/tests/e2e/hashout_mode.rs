@@ -360,9 +360,11 @@ async fn the_read_set_is_transitive() -> anyhow::Result<()> {
 }
 
 /// I2: hashes that turn out to be another machine's key nothing that runs and
-/// hand out no file. For now that is an error; a hit nobody reads stands (E2).
+/// hand out no file, and fail nothing: the dependent is keyed again on the
+/// real ones, once, and stored under that key alone. A hit nobody reads stands
+/// (E2).
 #[tokio::test(flavor = "multi_thread")]
-async fn a_difference_is_refused_before_use() -> anyhow::Result<()> {
+async fn a_difference_rekeys_the_consumer() -> anyhow::Result<()> {
     for (case, warm, addr) in [
         ("a miss", "//pkg:hp", "//pkg:mid"),
         ("a hit's files", "//pkg:mid", "//pkg:mid"),
@@ -375,15 +377,27 @@ async fn a_difference_is_refused_before_use() -> anyhow::Result<()> {
             hashin_mode::resolve(&cold.engine, warm).await?;
             assert_eq!(cold.runs(), 0, "{case}");
         }
+        let (unconfirmed, read) = hashin_mode::key(&cold.engine, addr).await?;
+        assert_eq!(read, ["//pkg:hp"], "{case}");
         let before = objects(fleet.remote.path())?;
-        let why = match attempt(&cold.engine, addr).await? {
-            Ok(()) => anyhow::bail!("{case}: went on"),
-            Err(why) => why,
-        };
-        let want = "the output of //pkg:hp differs from the hashes published for it";
-        assert!(why.contains(want), "{case}: {why}");
+        assert_eq!(attempt(&cold.engine, addr).await?, Ok(()), "{case}");
         assert_eq!(cold.runs(), 1, "{case}");
-        assert_eq!(objects(fleet.remote.path())?, before, "{case}: it stored");
+
+        let (confirmed, read) = hashin_mode::key(&cold.engine, addr).await?;
+        assert_eq!(read, Vec::<String>::new(), "{case}");
+        // `mid` is keyed again and makes the same bytes, so `test`, over it
+        // alone, keeps its key.
+        let same = addr == "//pkg:test";
+        assert_eq!(confirmed == unconfirmed, same, "{case}");
+        let after = objects(fleet.remote.path())?;
+        let new: Vec<_> = after.keys().filter(|k| !before.contains_key(*k)).collect();
+        assert!(
+            same || !new.iter().any(|k| k.contains(&unconfirmed)),
+            "{case}: {new:?}"
+        );
+        // The published hashes are the other machine's still (D5).
+        let changed = before.iter().find(|(k, v)| after.get(*k) != Some(*v));
+        assert_eq!(changed, None, "{case}");
     }
     Ok(())
 }
@@ -488,5 +502,58 @@ async fn hashout_keys_a_dependent_as_false_does() -> anyhow::Result<()> {
     };
     assert_eq!(hashout, off);
     assert_ne!(hashin, off, "\"hashin\" is keyed otherwise");
+    Ok(())
+}
+
+/// `a` and `b` over it make something else on each machine. `plain` is over
+/// neither, and not cached. `two` differs in the group `reads_x` leaves out.
+const DIFFER: &str = r#"
+target(name = "a", driver = "hostpaths", run = "echo $RANDOM$RANDOM$RANDOM > $OUT", out = "a.txt",
+       cache = {"remote": "hashout"})
+target(name = "b", driver = "hostpaths", deps = {"in": [":a"]},
+       run = "cat $SRC_IN > $OUT; echo $RANDOM$RANDOM$RANDOM >> $OUT", out = "b.txt",
+       cache = {"remote": "hashout"})
+target(name = "side", driver = "hostpaths", deps = {"in": [":b"]}, run = "cat $SRC_IN > $OUT",
+       out = "s.txt", cache = {"remote": False})
+target(name = "plain", driver = "hostpaths", run = "echo plain > $OUT", out = "p.txt", cache = False)
+target(name = "top", driver = "hostpaths", deps = {"in": [":side", ":plain"]},
+       run = "cat $SRC_IN > $OUT", out = "t.txt", cache = False)
+target(name = "two", driver = "hostpaths", run = "echo x > $OUT_X; echo $RANDOM$RANDOM$RANDOM > $OUT_Y",
+       out = {"x": "x.txt", "y": "y.txt"}, cache = {"remote": "hashout"})
+target(name = "reads_x", driver = "hostpaths", deps = {"in": [":two|x"]}, run = "cat $SRC_IN > $OUT",
+       out = "rx.txt", cache = {"remote": False})
+"#;
+
+/// I3, I4: a chain that differs at both levels settles, and every target runs
+/// once, the uncached one that no difference touches too.
+#[tokio::test(flavor = "multi_thread")]
+async fn settling_repeats_and_runs_each_target_once() -> anyhow::Result<()> {
+    let remote = hcore::fsutil::tempdir()?;
+    Machine::with(DIFFER, remote.path())?
+        .run("//pkg:top", false)
+        .await?;
+    let cold = Machine::with(DIFFER, remote.path())?;
+    assert_eq!(attempt(&cold.engine, "//pkg:top").await?, Ok(()));
+    for name in ["a", "b", "side", "plain", "top"] {
+        assert_eq!(cold.knobs.runs(name), 1, "{name}");
+    }
+    Ok(())
+}
+
+/// A difference in a group the dependent does not read gives it the same key
+/// again: it then runs, once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_difference_in_an_unread_group_keeps_the_key() -> anyhow::Result<()> {
+    let remote = hcore::fsutil::tempdir()?;
+    Machine::with(DIFFER, remote.path())?
+        .run("//pkg:two", false)
+        .await?;
+    let cold = Machine::with(DIFFER, remote.path())?;
+    let before = cold.hashin("//pkg:reads_x").await?;
+    assert_eq!(cold.knobs.runs("two"), 0);
+    assert_eq!(attempt(&cold.engine, "//pkg:reads_x").await?, Ok(()));
+    assert_eq!(cold.knobs.runs("two"), 1);
+    assert_eq!(cold.knobs.runs("reads_x"), 1);
+    assert_eq!(cold.hashin("//pkg:reads_x").await?, before);
     Ok(())
 }

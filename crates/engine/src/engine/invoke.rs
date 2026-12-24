@@ -32,7 +32,7 @@ use crate::engine::invoke_sandbox::{
     invoke_parent,
 };
 use crate::engine::request_state::RequestState;
-use crate::engine::result::{OutputMatcher, ResultOptions};
+use crate::engine::result::OutputMatcher;
 use anyhow::Context;
 use hcore::process::Exit;
 use hmodel::htaddr::Addr;
@@ -832,22 +832,10 @@ impl Engine {
         let fail_fast = rs.fail_fast();
         let hash_only = expanded.iter().filter(|i| !i.runtime).map(|input| {
             enclose::enclose!((Arc::clone(self) => engine, rs) async move {
-                Arc::clone(&engine)
-                    .result_addr(
-                        rs.clone(),
-                        &input.r#ref.r#ref,
-                        OutputMatcher::All,
-                        &ResultOptions::default(),
-                    )
-                    .await?;
-                // One with outputs realized its set as it handed them out
-                // (H3); one with support files alone did not.
-                if !rs.data.realize_sets.is_empty() {
-                    let meta = Arc::clone(&engine).meta(rs.clone(), &input.r#ref.r#ref);
-                    let set = meta.await?.realize;
-                    engine.realize(&rs, &set).await?;
-                }
-                anyhow::Ok(())
+                engine
+                    .result_settled(&rs, &input.r#ref.r#ref, OutputMatcher::All)
+                    .await
+                    .map(drop)
             })
         });
         let (inputs, hash_only) = futures::future::join(

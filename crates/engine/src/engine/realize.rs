@@ -29,9 +29,17 @@ use std::sync::{Arc, OnceLock};
 pub struct Unrealized {
     pub addr: Addr,
     /// The output hashes that key holds, read from an object published for the
-    /// target, in the object's order. `None` for a `"hashin"` target, whose
-    /// output no key holds.
-    pub read: Option<Arc<[ArtifactMeta]>>,
+    /// target. `None` for a `"hashin"` target, whose output no key holds.
+    pub read: Option<ReadHashes>,
+}
+
+/// Output hashes read from a published object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadHashes {
+    /// The target's own key, which the object was found under.
+    pub hashin: Arc<str>,
+    /// In the object's order.
+    pub hashes: Arc<[ArtifactMeta]>,
 }
 
 /// By address alone: two entries of one target are rare.
@@ -41,17 +49,16 @@ impl std::hash::Hash for Unrealized {
     }
 }
 
-/// What a key was made with is not what the target makes here.
-///
-/// A placeholder: such a dependent is to be keyed again from the real hashes,
-/// never failed.
-#[derive(Debug, thiserror::Error)]
-#[error(
-    "internal error: the output of {addr} differs from the hashes published for it, which its \
-     dependents were keyed on. Run it with `--force` where the cache can be written to replace them"
-)]
-pub(crate) struct PublishedHashesDiffer {
-    pub addr: Addr,
+/// What realizing a set says of the key made with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "a key made with hashes that differ must be made again"]
+pub(crate) enum Settled {
+    /// Every target of the set ran here, and made what the key holds.
+    Held,
+    /// Some target makes something else here. The request moved past the
+    /// generation the key was made at: asked again, the key is made with the
+    /// real hashes.
+    Differs,
 }
 
 /// The distinct [`ResultMeta::realize`](crate::engine::meta::ResultMeta) sets
@@ -102,7 +109,7 @@ impl RealizeSets {
         // One order, whichever deps the set came from: by address, then by
         // hashes for a target whose hashes were read twice and differ.
         set.sort_by_cached_key(|t| {
-            let read = t.read.iter().flat_map(|read| read.iter());
+            let read = t.read.iter().flat_map(|read| read.hashes.iter());
             let hashes: Vec<String> = read.map(|m| m.hashout.clone()).collect();
             (t.addr.format(), hashes)
         });
@@ -116,17 +123,76 @@ impl RealizeSets {
     }
 }
 
-/// The targets a request realized, each with its real output hashes, in the
-/// order of [`Unrealized::read`].
-pub(crate) type Realized = FxHashMap<Addr, Arc<[ArtifactMeta]>>;
+/// The targets a request realized.
+#[derive(Default)]
+pub(crate) struct Realized {
+    /// Each with its real output hashes, in the order of
+    /// [`ReadHashes::hashes`]. From then on no key of the request is made with
+    /// read ones.
+    real: FxHashMap<Addr, Arc<[ArtifactMeta]>>,
+    /// Those said to make something else than what is published for them.
+    warned: FxHashSet<Addr>,
+}
 
-/// Whether `target` was realized and what was keyed over it holds.
-fn is_settled(done: &Realized, target: &Unrealized) -> bool {
-    done.get(&target.addr)
-        .is_some_and(|real| target.read.as_ref().is_none_or(|read| read == real))
+impl Realized {
+    pub(crate) fn contains(&self, addr: &Addr) -> bool {
+        self.real.contains_key(addr)
+    }
+
+    /// What is known of a key made with `target`: `None` until it is realized.
+    fn check(&self, target: &Unrealized) -> Option<Settled> {
+        let real = self.real.get(&target.addr)?;
+        Some(match &target.read {
+            Some(read) if read.hashes != *real => Settled::Differs,
+            _ => Settled::Held,
+        })
+    }
 }
 
 impl RequestState {
+    /// Which generation of keys this request is at: 0 until hashes that were
+    /// only read turn out to differ from the real ones, then one more each
+    /// time a key made at the current one does ([`outdate`](Self::outdate)).
+    /// Keys and results are memoized per generation, lookups and runs per
+    /// `(address, hashin)`.
+    pub(crate) fn generation(&self) -> u64 {
+        self.data
+            .generation
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// A key made at `generation` holds hashes that differ from real ones
+    /// pinned in `realized` since: keys asked for from now on are made again.
+    /// Nothing when the request is past that generation already, so the
+    /// dependents that find one difference move it once.
+    fn outdate(&self, generation: u64) {
+        use std::sync::atomic::Ordering;
+        // `Release` pairs with the load above: who reads the new generation
+        // sees the pins.
+        let _past: Result<u64, u64> = self.data.generation.compare_exchange(
+            generation,
+            generation + 1,
+            Ordering::Release,
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Whether a key made at `generation` with `set` is already known to be
+    /// wrong. The request is then past that generation.
+    pub(crate) fn is_outdated(&self, set: &[Unrealized], generation: u64) -> bool {
+        if set.is_empty() {
+            return false;
+        }
+        let differs = {
+            let done = self.data.realized.lock();
+            set.iter().any(|t| done.check(t) == Some(Settled::Differs))
+        };
+        if differs {
+            self.outdate(generation);
+        }
+        differs
+    }
+
     /// Whether some target of `set` has yet to be realized by this request, or
     /// was and its hashes are not the ones `set` holds. Free for an empty set,
     /// which is every set of a workspace whose targets are all keyed on what
@@ -136,7 +202,7 @@ impl RequestState {
             return false;
         }
         let done = self.data.realized.lock();
-        set.iter().any(|target| !is_settled(&done, target))
+        set.iter().any(|t| done.check(t) != Some(Settled::Held))
     }
 }
 
@@ -147,8 +213,10 @@ impl Engine {
     /// is its usual `HashUnknownError`.
     ///
     /// Everything that runs a target or hands out files comes through here
-    /// first. The one place read hashes meet the real ones: when they differ
-    /// it is a [`PublishedHashesDiffer`].
+    /// first. The one place read hashes meet the real ones. A difference never
+    /// fails the build: the key made with `set`, at `generation`, is to be
+    /// made again ([`Settled::Differs`]). A hash-only request answers it with
+    /// `HashUnknownError`: it settles nothing.
     ///
     /// Resolved on `rs`, whose parent is the target that needs them: they are
     /// in its hashed closure, so the edges close no cycle.
@@ -156,8 +224,38 @@ impl Engine {
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         set: &[Unrealized],
-    ) -> anyhow::Result<()> {
-        self.realize_each(rs, set.iter()).await
+        generation: u64,
+    ) -> anyhow::Result<Settled> {
+        self.realize_each(rs, set.iter(), generation).await
+    }
+
+    /// The result of `addr`, which is no group, once every target its key was
+    /// made without running has run here and that key stands: for a caller
+    /// that uses what it stages even when that is support files alone, which
+    /// [`result_addr`](Self::result_addr) takes for a request for hashes.
+    ///
+    /// No read of it is held while others build. If a `clean` or a GC removes
+    /// its entry meanwhile, the second read fails with `RevisionChangedError`:
+    /// rare, and the next run works.
+    pub(crate) async fn result_settled(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        addr: &Addr,
+        outputs: OutputMatcher,
+    ) -> anyhow::Result<Arc<crate::engine::result::EResult>> {
+        let opts = ResultOptions::default();
+        loop {
+            let generation = rs.generation();
+            let (result, set) = Arc::clone(self)
+                .result_with_realize(Arc::clone(rs), addr, outputs.clone(), &opts)
+                .await?;
+            if !rs.unrealized(&set) {
+                return Ok(result);
+            }
+            drop(result);
+            // Read again either way: under the same key or another.
+            let (Settled::Held | Settled::Differs) = self.realize(rs, &set, generation).await?;
+        }
     }
 
     /// [`realize`](Self::realize) for the targets of `set` whose hashes were
@@ -166,20 +264,36 @@ impl Engine {
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         set: &[Unrealized],
-    ) -> anyhow::Result<()> {
-        self.realize_each(rs, set.iter().filter(|target| target.read.is_some()))
-            .await
+        generation: u64,
+    ) -> anyhow::Result<Settled> {
+        let read = set.iter().filter(|target| target.read.is_some());
+        self.realize_each(rs, read, generation).await
     }
 
     async fn realize_each(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         set: impl Iterator<Item = &Unrealized>,
-    ) -> anyhow::Result<()> {
-        let todo: Vec<&Unrealized> = {
+        generation: u64,
+    ) -> anyhow::Result<Settled> {
+        let mut todo: Vec<&Unrealized> = Vec::new();
+        let known = {
             let done = rs.data.realized.lock();
-            set.filter(|target| !is_settled(&done, target)).collect()
+            let mut known = Settled::Held;
+            for target in set {
+                match done.check(target) {
+                    None => todo.push(target),
+                    Some(Settled::Held) => {}
+                    Some(Settled::Differs) => known = Settled::Differs,
+                }
+            }
+            known
         };
+        // The key is wrong whatever the rest makes, and the next one may not
+        // even rest on it.
+        if known == Settled::Differs {
+            return self.differs(rs, generation, todo.first().map(|t| &t.addr));
+        }
         let opts = ResultOptions::default();
         let runs = todo.into_iter().map(|target| {
             let (engine, rs, opts) = (Arc::clone(self), Arc::clone(rs), &opts);
@@ -194,22 +308,56 @@ impl Engine {
                      before its files are used"
                 );
                 engine.refuse_realizing(&rs, addr).await?;
-                let result = engine
+                let result = Arc::clone(&engine)
                     .result_addr(Arc::clone(&rs), addr, OutputMatcher::None, opts)
                     .await?;
                 let real = in_object_order(&result.artifacts_meta);
+                // The key it was resolved under: another than the one its
+                // hashes were read under when a target below it differed too.
+                // What was published for that one was then not shown wrong.
+                let hashin = match &target.read {
+                    Some(read) if read.hashes != real => Some(
+                        Arc::clone(&engine)
+                            .meta(Arc::clone(&rs), addr)
+                            .await?
+                            .hashin,
+                    ),
+                    _ => None,
+                };
                 let mut done = rs.data.realized.lock();
-                done.insert(addr.clone(), real);
-                // The placeholder for keying the dependent again.
-                anyhow::ensure!(
-                    is_settled(&done, target),
-                    PublishedHashesDiffer { addr: addr.clone() }
-                );
-                Ok(())
+                done.real.insert(addr.clone(), Arc::clone(&real));
+                if let (Some(read), Some(hashin)) = (&target.read, hashin)
+                    && *read.hashin == *hashin
+                    && !rs.hash_only()
+                    && done.warned.insert(addr.clone())
+                {
+                    warn_published_differ(addr, &read.hashes, &real);
+                }
+                Ok(done.check(target) == Some(Settled::Differs))
             }
         });
-        crate::engine::fanout::join_all_failable(runs, rs.fail_fast()).await?;
-        Ok(())
+        let differ = crate::engine::fanout::join_all_failable(runs, rs.fail_fast()).await?;
+        if differ.contains(&true) {
+            return self.differs(rs, generation, None);
+        }
+        Ok(Settled::Held)
+    }
+
+    /// A key made at `generation` is wrong. `addr`, or the target asking, is
+    /// what a hash-only request says it does not know.
+    fn differs(
+        &self,
+        rs: &RequestState,
+        generation: u64,
+        addr: Option<&Addr>,
+    ) -> anyhow::Result<Settled> {
+        if rs.hash_only()
+            && let Some(addr) = addr.or(rs.parent())
+        {
+            return Err(crate::engine::error::HashUnknownError { addr: addr.clone() }.into());
+        }
+        rs.outdate(generation);
+        Ok(Settled::Differs)
     }
 
     /// [`refuse_unhashed_runner_env`](Self::refuse_unhashed_runner_env) for a
@@ -237,6 +385,21 @@ impl Engine {
             Err(e) => Err(self.fail_unscoped(&own, addr, e, false).await),
         }
     }
+}
+
+/// `addr` made `real` here, not the `read` hashes published for the same key.
+fn warn_published_differ(addr: &Addr, read: &[ArtifactMeta], real: &[ArtifactMeta]) {
+    let changed: Vec<String> = crate::engine::key_record::changed_groups(read, real)
+        .iter()
+        .map(|(group, kind)| format!("{}|{group}", kind.name()))
+        .collect();
+    tracing::warn!(
+        addr = %addr,
+        changed = %changed.join(", "),
+        "its output here differs from the output hashes published for it, so its dependents are \
+         looked up again under its real ones. To replace the published hashes, run it with \
+         `--force` on a machine set up like the others, where the remote cache can be written"
+    );
 }
 
 #[cfg(test)]

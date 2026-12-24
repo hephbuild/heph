@@ -446,7 +446,7 @@ impl Engine {
                             // (nothing removes it before the fill is done), so
                             // the slot can list what was written (D21).
                             let write_back = self
-                                .materialize_codegen_on_failure(&rs, def, shell, &err)
+                                .materialize_codegen_on_failure(&rs, def, hashin, shell, &err)
                                 .await;
                             let fill = crate::engine::failure_slot::Fill {
                                 addr,
@@ -1074,24 +1074,12 @@ impl Engine {
         let fail_fast = rc.fail_fast();
         let futs = inputs.iter().map(|input| {
             enclose!((self => engine, rc) async move {
-                let mut res = engine.clone().result_for(rc.clone(), &input.r#ref, &ResultOptions::default()).await?;
                 // A dep that hands out files realizes its own set first
                 // (`Engine::execute_and_cache`). One staged for its support
                 // files alone looks there like a caller that wants only
-                // hashes, so it is done here. Set by now if any dep has such
-                // a target below it: the result above keyed this one.
-                if input.output_names.is_empty() && !rc.data.realize_sets.is_empty() {
-                    let set = engine.clone().meta(rc.clone(), &input.target.addr).await?.realize;
-                    if rc.unrealized(&set) {
-                        // No read of the dep held while others build. If a
-                        // `clean` or a GC removes its entry meanwhile, the
-                        // second read fails with `RevisionChangedError`: rare,
-                        // and the next run works.
-                        drop(res);
-                        engine.realize(&rc, &set).await?;
-                        res = engine.clone().result_for(rc.clone(), &input.r#ref, &ResultOptions::default()).await?;
-                    }
-                }
+                // hashes: `result_settled` asks for it too.
+                let outputs = crate::engine::meta::matcher_for(&input.r#ref);
+                let res = engine.result_settled(&rc, &input.r#ref.r#ref, outputs).await?;
                 if input.hashed {
                     // The record's entries, from the result the key read:
                     // memoized by now.

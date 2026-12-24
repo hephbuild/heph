@@ -13,7 +13,7 @@ use crate::engine::provider::{
     TargetSpec,
 };
 use crate::engine::query::{Candidate, FamilyListing, reconcile_by_name};
-use crate::engine::realize::Unrealized;
+use crate::engine::realize::{Settled, Unrealized};
 use crate::engine::request_state::{AddrKey, RequestState};
 use crate::engine::spec::EngineTargetSpec;
 use async_recursion::async_recursion;
@@ -1983,6 +1983,8 @@ struct ExecuteOptions<'a> {
     /// [`ResultMeta::realize`](crate::engine::meta::ResultMeta): what must
     /// have run here before this target runs or hands out files.
     realize: &'a Arc<[Unrealized]>,
+    /// [`ResultMeta::generation`](crate::engine::meta::ResultMeta) of `hashin`.
+    generation: u64,
     /// Shared, not borrowed plainly: the memoizer closures below need owned,
     /// `'static` copies, and an `Arc::clone` is all that costs.
     spec: &'a Arc<TargetSpec>,
@@ -3211,11 +3213,7 @@ fn announce_culprit(
             // `ResultStart` would reopen a row that already ended. Only
             // the End, which a consumer that missed the failure (the JSON
             // fold's culprit record) still needs.
-            let opened = rs
-                .data
-                .mem_locked_result
-                .peek(&AddrKey(addr.clone()))
-                .is_some();
+            let opened = (0..=rs.generation()).any(|g| resolution_at(rs, addr, g).is_some());
             if !opened {
                 rs.emit(BuildEventKind::ResultStart {
                     addr: addr.format(),
@@ -3230,6 +3228,53 @@ fn announce_culprit(
             ));
         }
     }
+}
+
+/// The key `addr` had at `generation` of `rs`, and what its first locked cell
+/// answered: `None` when either is not known (yet), and no resolution when it
+/// failed or its key was wrong.
+fn resolution_at(
+    rs: &RequestState,
+    addr: &Addr,
+    generation: u64,
+) -> Option<(String, Option<Arc<LockedResolution>>)> {
+    let key = AddrKey(addr.clone());
+    let meta = rs.data.mem_meta.peek(&(key.clone(), generation))?.ok()?;
+    let cell = (key, meta.hashin, 0);
+    let resolved = rs.data.mem_locked_result.peek(&cell)?;
+    Some((cell.1, resolved.ok().flatten()))
+}
+
+/// Announce how the lookup of `addr` ended, once per target: a hit already
+/// announced under an earlier key of it stands when this one is a hit too, and
+/// is taken back when it is a miss.
+fn announce_outcome(
+    rs: &RequestState,
+    addr: &Addr,
+    outcome: hcore::events::CacheOutcomeKind,
+    stale: Option<&StaleReason>,
+) {
+    use crate::engine::event::BuildEventKind;
+    let earlier = (0..rs.generation())
+        .filter_map(|g| resolution_at(rs, addr, g)?.1)
+        .find(|locked| locked.hit.is_some());
+    if let Some(earlier) = earlier {
+        if outcome == hcore::events::CacheOutcomeKind::Miss
+            && let Some(was) = earlier.take_rebuilt()
+        {
+            rs.emit(BuildEventKind::CacheHitRebuilt {
+                addr: addr.format(),
+                was,
+            });
+        }
+        return;
+    }
+    rs.emit(BuildEventKind::CacheOutcome {
+        addr: addr.format(),
+        outcome,
+        reason: stale.map(StaleReason::message),
+        stale_host_path: stale.and_then(StaleReason::host_path).map(str::to_owned),
+    });
 }
 
 /// A selection's walk failing on a source file that did not evaluate (a
@@ -4141,7 +4186,9 @@ impl Engine {
         // conservative rather than collapsed — the second variant hits the on-disk
         // cache (keyed by hashin, not is_top) so it costs a re-filter, not a
         // re-execute. Collapsing it is a separate simplification.
-        let key = (AddrKey(addr.clone()), key_outputs, is_top);
+        // The generation is read before anything the cell reads: see
+        // `RequestState::generation`.
+        let key = (AddrKey(addr.clone()), key_outputs, is_top, rs.generation());
         let opts = opts.clone();
         // Filled only if this call creates the cell: the read the computation
         // ran under, passed beside the memoized value rather than inside it.
@@ -4952,7 +4999,7 @@ impl Engine {
                     let meta_fut = Arc::clone(&self).meta(rs.clone(), addr);
                     let (link_res, meta_res) = tokio::join!(link_fut, meta_fut);
                     let def = Arc::new(link_res.stage(Boundary::Link, addr)?);
-                    let meta = meta_res.stage(Boundary::Meta, addr)?;
+                    let mut meta = meta_res.stage(Boundary::Meta, addr)?;
 
                     let output_names = match outputs {
                         OutputMatcher::None => anyhow::Ok(Vec::<String>::new()),
@@ -4999,22 +5046,40 @@ impl Engine {
                         ),
                     };
 
-                    let result = self
-                        .execute_and_cache(
-                            rs.clone(),
-                            output_names,
-                            &ExecuteOptions {
-                                hashin: &meta.hashin,
-                                realize: &meta.realize,
-                                spec: &spec.spec,
-                                def: &def,
-                                force,
-                                interactive,
-                                shell,
-                                no_scratch,
-                            },
-                        )
-                        .await?;
+                    // Until the key holds no hash that differs from the real
+                    // one (I3). It ends: a target whose real hashes are known
+                    // is never read again, and each round learns of one more.
+                    let result = loop {
+                        let resolved = Arc::clone(&self)
+                            .execute_and_cache(
+                                rs.clone(),
+                                output_names.clone(),
+                                &ExecuteOptions {
+                                    hashin: &meta.hashin,
+                                    realize: &meta.realize,
+                                    generation: meta.generation,
+                                    spec: &spec.spec,
+                                    def: &def,
+                                    force,
+                                    interactive: interactive.clone(),
+                                    shell,
+                                    no_scratch,
+                                },
+                            )
+                            .await?;
+                        if let Some(result) = resolved {
+                            break result;
+                        }
+                        tracing::debug!(
+                            %addr,
+                            hashin = meta.hashin,
+                            "keyed on published hashes that differ from the real ones; keying again"
+                        );
+                        meta = Arc::clone(&self)
+                            .meta(rs.clone(), addr)
+                            .await
+                            .stage(Boundary::Meta, addr)?;
+                    };
 
                     // Telemetry: artifact count + per-artifact sizes aren't on the
                     // event stream, so record them here once the result is in hand.
@@ -5336,18 +5401,25 @@ impl Engine {
     /// See [`materialize_codegen`], which also carries the in_place write-back
     /// guard and the fixpoint registration.
     ///
+    /// `None` when `opts.hashin` was made with published hashes that differ
+    /// from the real ones: nothing ran and nothing is handed out under it. The
+    /// request is then past `opts.generation`, and the caller keys again.
+    ///
     /// [`materialize_codegen`]: Self::materialize_codegen
     async fn execute_and_cache(
         self: Arc<Self>,
         rs: Arc<RequestState>,
         outputs: Vec<String>,
         opts: &ExecuteOptions<'_>,
-    ) -> anyhow::Result<(MemoResult, Option<Arc<ResultReadGuard>>)> {
+    ) -> anyhow::Result<Option<(MemoResult, Option<Arc<ResultReadGuard>>)>> {
         let def = opts.def;
-        let (locked, handed) = self
+        let Some((locked, handed)) = self
             .clone()
             .resolve_locked(rs.clone(), &outputs, opts)
-            .await?;
+            .await?
+        else {
+            return Ok(None);
+        };
         // This caller's riding read, held across everything below (output
         // reads, codegen write-back) and handed on beside the result to the
         // caller that created this cell — never kept by the memoized value.
@@ -5385,7 +5457,11 @@ impl Engine {
                 compared = Box::pin(self.compare_write_back(&rs, opts, &locked)).await?;
             }
             if compared == Compared::Differs {
-                on_disk = Box::pin(self.realize_released(&rs, opts, &locked, &mut riding)).await?;
+                let held = Box::pin(self.realize_released(&rs, opts, &locked, &mut riding)).await?;
+                let Some(found) = held else {
+                    return Ok(None);
+                };
+                on_disk = found;
             }
         }
         // `streamed`: whether the run this caller's artifacts came from wrote to
@@ -5544,9 +5620,12 @@ impl Engine {
                             );
                             // It is about to run. Not realized yet only when
                             // support files alone were missing.
-                            if rs.unrealized(opts.realize) {
-                                Box::pin(self.realize_released(&rs, opts, &locked, &mut riding))
-                                    .await?;
+                            if rs.unrealized(opts.realize)
+                                && Box::pin(self.realize_released(&rs, opts, &locked, &mut riding))
+                                    .await?
+                                    .is_none()
+                            {
+                                return Ok(None);
                             }
                             // This addr was already announced as a cache hit; take it
                             // back, once per addr however many callers land here.
@@ -5590,6 +5669,12 @@ impl Engine {
                 }
             };
 
+        // Found out meanwhile by another dependent of what differs: what this
+        // key names is not written over what the right one does.
+        if rs.is_outdated(opts.realize, opts.generation) {
+            return Ok(None);
+        }
+
         // Codegen tree reconcile: not is_top-gated — what a codegen target says
         // the tree should hold does not depend on how the run reached it. Runs on
         // every path (a cache hit on an in_place fmt must still materialize),
@@ -5619,14 +5704,14 @@ impl Engine {
             });
         }
 
-        Ok((
+        Ok(Some((
             MemoResult {
                 eresult: Arc::new(build_eresult(cached, meta, &outputs)),
                 slot: locked.guard.clone(),
                 realize: Arc::clone(opts.realize),
             },
             riding,
-        ))
+        )))
     }
 
     /// Realize a hit's set with its read `riding` released, then take the read
@@ -5635,21 +5720,24 @@ impl Engine {
     /// replaced meanwhile fails with [`RevisionChangedError`] rather than
     /// handing out bytes this request never resolved. One it removed (a
     /// `clean`, a GC) answers [`OnDisk::Gone`]: the caller builds it again.
+    /// `None`, and no read, when the hit's key is to be made again.
     async fn realize_released(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         opts: &ExecuteOptions<'_>,
         locked: &LockedResolution,
         riding: &mut Option<Arc<ResultReadGuard>>,
-    ) -> anyhow::Result<OnDisk> {
+    ) -> anyhow::Result<Option<OnDisk>> {
         drop(riding.take());
-        self.realize(rs, opts.realize).await?;
+        if self.realize(rs, opts.realize, opts.generation).await? == Settled::Differs {
+            return Ok(None);
+        }
         let Some(slot) = &locked.guard else {
-            return Ok(OnDisk::Unchanged);
+            return Ok(Some(OnDisk::Unchanged));
         };
         let (read, on_disk) = slot.hold_or_gone(self, rs).await?;
         *riding = Some(read);
-        Ok(on_disk)
+        Ok(Some(on_disk))
     }
 
     /// What the codegen write-back of a hit whose set is not realized would
@@ -5893,13 +5981,41 @@ impl Engine {
     /// obtainable (see [`probe_remote_revision`](Self::probe_remote_revision)).
     /// That can turn a hit into a miss when the remote lists a blob it cannot
     /// serve. Either way every caller shares the one resolution.
+    ///
+    /// `None` when the key is to be made again (see
+    /// [`execute_and_cache`](Self::execute_and_cache)). A cell that answers so
+    /// says it of its creator's key: each caller settles its own set. The key
+    /// made again can be the same one, when what differs is in a group the
+    /// target does not read. Its set then holds, and the next cell of the
+    /// revision resolves it. Everyone counts from 0, so they all share it.
     async fn resolve_locked(
         self: Arc<Self>,
         rs: Arc<RequestState>,
         reads: &[String],
         opts: &ExecuteOptions<'_>,
-    ) -> anyhow::Result<(Arc<LockedResolution>, Option<Arc<ResultReadGuard>>)> {
+    ) -> anyhow::Result<Option<(Arc<LockedResolution>, Option<Arc<ResultReadGuard>>)>> {
+        for attempt in 0.. {
+            let cell = Arc::clone(&self).resolve_locked_cell(&rs, reads, opts, attempt);
+            if let Some(resolved) = cell.await? {
+                return Ok(Some(resolved));
+            }
+            let settled = Box::pin(self.realize(&rs, opts.realize, opts.generation)).await?;
+            if settled == Settled::Differs {
+                break;
+            }
+        }
+        Ok(None)
+    }
+
+    async fn resolve_locked_cell(
+        self: Arc<Self>,
+        rs: &Arc<RequestState>,
+        reads: &[String],
+        opts: &ExecuteOptions<'_>,
+        attempt: u32,
+    ) -> anyhow::Result<Option<(Arc<LockedResolution>, Option<Arc<ResultReadGuard>>)>> {
         let addr = opts.def.target.addr.clone();
+        let generation = opts.generation;
         // Filled only if this call creates the cell. See `GuardSlot`.
         let handoff = Handoff::default();
         // Owned copies so the memoizer closure is `'static`.
@@ -5924,8 +6040,9 @@ impl Engine {
 
         // Computed again only after a query's cycle, which failed the first
         // attempt before it built anything: `handoff` is then still empty.
+        let key = (AddrKey(addr), hashin.clone(), attempt);
         let resolution = rs
-            .memoized(&rs.data.mem_locked_result, AddrKey(addr.clone()), || {
+            .memoized(&rs.data.mem_locked_result, key, || {
                 enclose!((
                     self => engine, rs, handoff, hashin, realize, spec, def_owned, interactive, reads
                 ) move || async move {
@@ -5938,6 +6055,7 @@ impl Engine {
                     let opts = ExecuteOptions {
                         hashin: &hashin,
                         realize: &realize,
+                        generation,
                         spec: &spec,
                         def: &def_owned,
                         force,
@@ -5945,16 +6063,17 @@ impl Engine {
                         shell,
                         no_scratch,
                     };
-                    let (resolution, read) =
-                        engine.resolve_locked_inner(rs, &reads, &opts).await?;
-                    *handoff.lock() = read;
-                    anyhow::Ok(resolution)
+                    let resolved = engine.resolve_locked_inner(rs, &reads, &opts).await?;
+                    anyhow::Ok(resolved.map(|(resolution, read)| {
+                        *handoff.lock() = read;
+                        resolution
+                    }))
                 })
             })
             .await
             .map_err(unwrap_arc_err)?;
         let handed = handoff.lock().take();
-        Ok((resolution, handed))
+        Ok(resolution.map(|resolution| (resolution, handed)))
     }
 
     /// A local hit under `read`, from either the optimistic probe (branch A) or
@@ -6026,7 +6145,7 @@ impl Engine {
         rs: Arc<RequestState>,
         reads: &[String],
         opts: &ExecuteOptions<'_>,
-    ) -> anyhow::Result<(Arc<LockedResolution>, Option<Arc<ResultReadGuard>>)> {
+    ) -> anyhow::Result<Option<(Arc<LockedResolution>, Option<Arc<ResultReadGuard>>)>> {
         let def = opts.def;
         let can_cache = !opts.force && !opts.no_scratch && def.target.cache.enabled && !opts.shell;
         let addr = &def.target.addr;
@@ -6059,8 +6178,11 @@ impl Engine {
         if !can_cache {
             // It runs, whatever the cache holds: realize first (H3), before
             // the write lock (I3).
-            if rs.unrealized(opts.realize) {
-                Box::pin(self.realize(&rs, opts.realize)).await?;
+            if rs.unrealized(opts.realize)
+                && Box::pin(self.realize(&rs, opts.realize, opts.generation)).await?
+                    == Settled::Differs
+            {
+                return Ok(None);
             }
             let durable = def.target.cache.enabled && !opts.shell && !rs.hash_only();
             // pluginfs targets are pure, ephemeral filesystem reads (cache off):
@@ -6152,7 +6274,7 @@ impl Engine {
                 }
                 _ => (None, None),
             };
-            return Ok((
+            return Ok(Some((
                 Arc::new(LockedResolution {
                     guard,
                     executed: Some(executed),
@@ -6163,7 +6285,7 @@ impl Engine {
                     rebuilt: Default::default(),
                 }),
                 handed,
-            ));
+            )));
         }
 
         // 1. Optimistically take a plain shared read lock and probe the cache at
@@ -6192,7 +6314,8 @@ impl Engine {
             // Where its blobs live is left unresolved: a caller that needs bytes
             // and hasn't got them forces the cell, and one that only needs
             // hashouts never does.
-            return Ok(self.local_hit(&rs, addr, hashin, manifest, read).await);
+            let hit = self.local_hit(&rs, addr, hashin, manifest, read).await;
+            return Ok(Some(hit));
         }
 
         // B. Miss: a plain read cannot upgrade. Drop it and take the exclusive
@@ -6289,7 +6412,8 @@ impl Engine {
                         Contended::Hit(Err(e)) => return Err(e),
                         Contended::Hit(Ok((manifest, read))) => {
                             // Branch A, reached late.
-                            return Ok(self.local_hit(&rs, addr, hashin, manifest, read).await);
+                            let hit = self.local_hit(&rs, addr, hashin, manifest, read).await;
+                            return Ok(Some(hit));
                         }
                     }
                 }
@@ -6422,7 +6546,10 @@ impl Engine {
                             // Nobody has it: it runs. No lock is held while what
                             // it was keyed over does (I3).
                             drop(write);
-                            Box::pin(self.realize(&rs, opts.realize)).await?;
+                            let set = self.realize(&rs, opts.realize, opts.generation);
+                            if Box::pin(set).await? == Settled::Differs {
+                                return Ok(None);
+                            }
                             continue;
                         }
                         local_miss();
@@ -6434,15 +6561,11 @@ impl Engine {
                             // the cached count (TUI, GHA, telemetry) reflects remote
                             // hits, not just local ones.
                             rs.emit(crate::engine::event::BuildEventKind::RemoteCacheHit {
-                                addr: addr_s.clone(),
+                                addr: addr_s,
                                 cache: self.remote_caches.cache_name(&rev).map(str::to_owned),
                             });
-                            rs.emit(crate::engine::event::BuildEventKind::CacheOutcome {
-                                addr: addr_s,
-                                outcome: hcore::events::CacheOutcomeKind::RemoteHit,
-                                reason: None,
-                                stale_host_path: None,
-                            });
+                            let outcome = hcore::events::CacheOutcomeKind::RemoteHit;
+                            announce_outcome(&rs, addr, outcome, None);
                             // The one place the answer is already in hand: this cell
                             // just located the revision, so the lazy cell starts
                             // resolved and no caller re-fetches the manifest.
@@ -6464,15 +6587,12 @@ impl Engine {
                             }
                             // The target's outcome, remote or not, and before the
                             // build: a build that then fails still had to build.
-                            rs.emit(crate::engine::event::BuildEventKind::CacheOutcome {
-                                addr: addr_s.clone(),
-                                outcome: hcore::events::CacheOutcomeKind::Miss,
-                                reason: stale.as_ref().map(|(reason, _)| reason.message()),
-                                stale_host_path: stale
-                                    .as_ref()
-                                    .and_then(|(reason, _)| reason.host_path())
-                                    .map(str::to_owned),
-                            });
+                            announce_outcome(
+                                &rs,
+                                addr,
+                                hcore::events::CacheOutcomeKind::Miss,
+                                stale.as_ref().map(|(reason, _)| reason),
+                            );
                             let executed = self
                                 .clone()
                                 .execute_and_cache_inner(rs.clone(), opts)
@@ -6516,7 +6636,7 @@ impl Engine {
             (None, None) => anyhow::bail!("{addr}: resolved with neither a manifest nor outputs"),
         };
         let (slot, read) = GuardSlot::new(addr, hashin, resolved, read);
-        Ok((
+        Ok(Some((
             Arc::new(LockedResolution {
                 guard: Some(slot),
                 executed,
@@ -6527,7 +6647,7 @@ impl Engine {
                 rebuilt: Default::default(),
             }),
             Some(read),
-        ))
+        )))
     }
 
     /// Reconcile a codegen target's outputs with the tree, however the target was
@@ -6579,10 +6699,27 @@ impl Engine {
             cached: cached.to_vec(),
             compared,
         };
+        let addr = &opts.def.target.addr;
+        // The target's earlier keys, which hashes that differ went into: wait
+        // for a write-back under one, and close the cell of one that did not
+        // start, so none lands on top of this one (D8).
+        for earlier in 0..opts.generation {
+            if let Some((old, _)) = resolution_at(rs, addr, earlier)
+                && old != hashin
+            {
+                let cell = (AddrKey(addr.clone()), old);
+                // Its failure is its own frame's.
+                let _done: Result<(), _> = rs
+                    .data
+                    .mem_codegen_tree
+                    .once(cell, || async { anyhow::Ok(()) })
+                    .await;
+            }
+        }
         rs.data
             .mem_codegen_tree
             .once(
-                AddrKey(opts.def.target.addr.clone()),
+                (AddrKey(addr.clone()), hashin.clone()),
                 enclose!((rs, locked) move || async move {
                     engine
                         .materialize_codegen_inner(rs, &def, &hashin, &locked, outputs, can_cache)
@@ -6912,6 +7049,7 @@ impl Engine {
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         def: &LinkedTargetDef,
+        hashin: &str,
         shell: bool,
         err: &anyhow::Error,
     ) -> WriteBackOnFailure {
@@ -6957,7 +7095,7 @@ impl Engine {
                 && rs
                     .data
                     .mem_codegen_tree
-                    .peek(&AddrKey(def.target.addr.clone()))
+                    .peek(&(AddrKey(def.target.addr.clone()), hashin.to_owned()))
                     .is_none()
             {
                 return not_written(FixesNotWritten::WriteFailed);
@@ -6979,7 +7117,7 @@ impl Engine {
             .data
             .mem_codegen_tree
             .once(
-                AddrKey(def.target.addr.clone()),
+                (AddrKey(def.target.addr.clone()), hashin.to_owned()),
                 enclose!((rs, ran) move || async move {
                     let outcome = match Arc::clone(&engine)
                         .check_in_place_inputs_unchanged(&rs, &def_owned)
@@ -8025,6 +8163,12 @@ impl Engine {
         // exact hashin the NEXT run will compute.
         let fresh = self.new_nested_hash_only_state(rs, addr.clone());
         let fixpoint = match Arc::clone(&self).meta(fresh.clone(), &addr).await {
+            // Unknown, as a hash that was only read is in it: nothing is
+            // stored under such a key (I2).
+            Ok(m) if m.realize.iter().any(|t| t.read.is_some()) => {
+                tracing::debug!(%addr, "fixpoint: the recomputed key holds published hashes");
+                return Ok(());
+            }
             Ok(m) => m.hashin,
             Err(e) => {
                 // Optimization only: the primary entry is already cached.
@@ -8181,15 +8325,8 @@ impl Engine {
             // re-check all return it straight away — so the target's outcome
             // goes out with the tier event, once.
             let addr_s = addr.format();
-            rs.emit(crate::engine::event::BuildEventKind::LocalCacheHit {
-                addr: addr_s.clone(),
-            });
-            rs.emit(crate::engine::event::BuildEventKind::CacheOutcome {
-                addr: addr_s,
-                outcome: hcore::events::CacheOutcomeKind::LocalHit,
-                reason: None,
-                stale_host_path: None,
-            });
+            rs.emit(crate::engine::event::BuildEventKind::LocalCacheHit { addr: addr_s });
+            announce_outcome(rs, addr, hcore::events::CacheOutcomeKind::LocalHit, None);
         }
         Ok(probe)
     }
@@ -21391,7 +21528,7 @@ mod tests {
     async fn a_guard_that_cannot_run_is_not_a_moved_source() -> anyhow::Result<()> {
         let (root, engine, def, err) = failed_in_place_run()?;
         let got = engine
-            .materialize_codegen_on_failure(&engine.new_state(), &def, false, &err)
+            .materialize_codegen_on_failure(&engine.new_state(), &def, "h", false, &err)
             .await;
         assert_eq!(
             got.fixes,
@@ -22257,7 +22394,7 @@ mod tests {
             abandoned_after: None,
         });
         let got = engine
-            .materialize_codegen_on_failure(&engine.new_state(), &def, false, &err)
+            .materialize_codegen_on_failure(&engine.new_state(), &def, "h", false, &err)
             .await;
         assert_eq!(got.fixes, None, "{got:?}");
         assert!(got.error.is_none(), "{got:?}");

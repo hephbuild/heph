@@ -3,7 +3,7 @@ use crate::engine::driver::targetdef::path::{Content, Path};
 use crate::engine::driver::targetdef::{DependentsKey, Input, InputMode, TargetDef};
 use crate::engine::expand::{ExpandedInputs, PartialExpansion};
 use crate::engine::key_record::KeyRecord;
-use crate::engine::realize::Unrealized;
+use crate::engine::realize::{ReadHashes, Unrealized};
 use crate::engine::request_state::{AddrKey, RequestState};
 use crate::engine::result::ExtendedTargetDef;
 use crate::engine::{Engine, OutputMatcher, ResultOptions};
@@ -31,6 +31,9 @@ pub struct ResultMeta {
     /// What its dependents are keyed on, when that is its [`derived_entries`]:
     /// made once, shared by every one of them.
     pub(crate) derived: Option<DepKey>,
+    /// The request's generation when this key was asked for: every real hash
+    /// pinned by then is in it.
+    pub(crate) generation: u64,
 }
 
 /// What a dep contributes to its consumers' keys. One value: the entries and
@@ -64,10 +67,12 @@ impl Engine {
             rs.track_dep(addr).map_err(anyhow::Error::new)?;
             rs.with_parent(addr.clone())
         };
+        let generation = rs.generation();
+        let key = (AddrKey(addr.clone()), generation);
         let res = rs
-            .memoized(&rs.data.mem_meta, AddrKey(addr.clone()), || {
+            .memoized(&rs.data.mem_meta, key, || {
                 enclose!((self => engine, rs, addr) move || async move {
-                    engine.inner_meta(rs, &addr).await
+                    engine.inner_meta(rs, &addr, generation).await
                 })
             })
             .await
@@ -101,6 +106,7 @@ impl Engine {
         self: Arc<Self>,
         rs: Arc<RequestState>,
         addr: &Addr,
+        generation: u64,
     ) -> anyhow::Result<ResultMeta> {
         // _no_track: meta is invoked from inner_result_addr after parent was
         // already set to addr — tracked get_def would record addr→addr.
@@ -153,6 +159,7 @@ impl Engine {
             hashin,
             realize,
             derived,
+            generation,
         })
     }
 
@@ -278,7 +285,7 @@ impl Engine {
     /// The hashes of a target that publishes them may be ones only read, from
     /// an object ([`published_key`](Self::published_key)). They are then in
     /// the key's `realize`, and staging, which comes after that was realized,
-    /// reads the real ones here: the same, or realizing failed.
+    /// reads the real ones here: the same, or the consumer was keyed again.
     pub(crate) async fn dep_key(
         self: Arc<Self>,
         rc: Arc<RequestState>,
@@ -325,14 +332,18 @@ impl Engine {
     /// has them, no usable object is there, or its own key cannot be made
     /// (resolving it then fails under its own address).
     ///
-    /// Looked up once per request, so that every dependent keyed before the
-    /// target is realized reads the same hashes.
+    /// Looked up once per generation, so that the dependents keyed before the
+    /// target is realized read the same hashes. Never after: what is pinned is
+    /// not read again, so each target is found to differ once (I3).
     async fn published_key(
         self: &Arc<Self>,
         rc: &Arc<RequestState>,
         addr: &Addr,
     ) -> anyhow::Result<Option<DepKey>> {
-        if rc.data.realized.lock().contains_key(addr)
+        // Before the pins are looked at: the cell is then of a generation that
+        // has no pin this call did not see.
+        let generation = rc.generation();
+        if rc.data.realized.lock().contains(addr)
             || rc.shell_target().is_some_and(|shell| shell.addr == *addr)
         {
             return Ok(None);
@@ -340,7 +351,8 @@ impl Engine {
         // As `result_addr`: an edge, then the target's own state.
         rc.track_dep(addr).map_err(anyhow::Error::new)?;
         let own = rc.for_build(addr.clone(), self.has_credentialed_cache());
-        own.memoized(&own.data.mem_published, AddrKey(addr.clone()), || {
+        let key = (AddrKey(addr.clone()), generation);
+        own.memoized(&own.data.mem_published, key, || {
             enclose!((self => engine, own, addr) move || async move {
                 Ok(engine.inner_published_key(&own, &addr).await)
             })
@@ -382,7 +394,10 @@ impl Engine {
         tracing::debug!(%addr, hashin = meta.hashin, "keying dependents on published output hashes");
         let read = Unrealized {
             addr: addr.clone(),
-            read: Some(Arc::clone(&entries)),
+            read: Some(ReadHashes {
+                hashin: meta.hashin.into(),
+                hashes: Arc::clone(&entries),
+            }),
         };
         Some(DepKey {
             entries,
