@@ -875,7 +875,8 @@ pub struct RequestStateData {
     pub dep_dag: Mutex<DepDag>,
     /// Speculative `RequestState`s alive on this request — see
     /// [`RequestState::speculative_live`].
-    speculative_live: std::sync::atomic::AtomicUsize,
+    /// Each look alive holds one more of it.
+    speculative_live: Arc<()>,
     /// The queries reported to leave out a target for a cycle
     /// ([`RequestState::first_report`]). A few at most.
     reported_queries: Mutex<Vec<ReportedQuery>>,
@@ -1411,6 +1412,8 @@ struct Speculation {
     /// only the memoizer sees a cycle its waits close. This makes it search,
     /// for as long as a state of the look, and so a wait made for it, lives.
     _speculating: hcore::hmemoizer::Speculating,
+    /// See [`RequestState::speculative_live`].
+    _live: Arc<()>,
 }
 
 /// See [`RequestState::first_report`].
@@ -2831,7 +2834,6 @@ impl RequestState {
 
     fn look(&self, state: LookState, rings: Option<Mutex<Vec<Ring>>>) -> Arc<RequestState> {
         static LOOKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        self.data.speculative_live.fetch_add(1, Ordering::AcqRel);
         Arc::new(RequestState {
             data: Arc::clone(&self.data),
             skip_providers: Arc::clone(&self.skip_providers),
@@ -2843,6 +2845,7 @@ impl RequestState {
                 state: Mutex::new(state),
                 rings,
                 _speculating: hcore::hmemoizer::Speculating::new(),
+                _live: Arc::clone(&self.data.speculative_live),
             })),
             speculative_build: false,
             closure_walks: self.closure_walks.clone(),
@@ -2966,7 +2969,8 @@ impl RequestState {
         (rings, through)
     }
 
-    /// How many speculative states are alive on this request right now.
+    /// How many looks are alive on this request right now: each for as long as
+    /// any state forked under it is.
     ///
     /// The invariant `Engine::query`'s `MatchShrug` arm depends on is "at most
     /// one speculative chain at a time", and until this counter it was enforced
@@ -2975,7 +2979,8 @@ impl RequestState {
     /// walks on one request from overlapping each other, and nothing could
     /// observe it when they did. Now a test can.
     pub fn speculative_live(&self) -> usize {
-        self.data.speculative_live.load(Ordering::Acquire)
+        // Less the request's own.
+        Arc::strong_count(&self.data.speculative_live) - 1
     }
 
     /// Record that a provider waits on `addr`'s build ([`DepDag::graph_roots`]):
@@ -3265,17 +3270,6 @@ impl RequestStateData {
             // A closed receiver (consumer gone) is expected; events are
             // best-effort, so dropping the send result is intentional.
             drop(tx.send(event));
-        }
-    }
-}
-
-impl Drop for RequestState {
-    fn drop(&mut self) {
-        // Only speculative states counted up, so only they count down. A
-        // non-speculative state pays one predictable branch here; there is no
-        // atomic on that path.
-        if self.speculative.is_some() {
-            self.data.speculative_live.fetch_sub(1, Ordering::AcqRel);
         }
     }
 }
@@ -3634,7 +3628,7 @@ impl Engine {
             request_id: request_id.clone(),
             ctoken: StdCancellationToken::new(),
             dep_dag: Mutex::new(DepDag::new()),
-            speculative_live: std::sync::atomic::AtomicUsize::new(0),
+            speculative_live: Arc::default(),
             reported_queries: Mutex::default(),
             mem_execute_cache: Memoizer::with_tag_task("execute_cache", self.runtime.clone()),
             mem_approval: Memoizer::with_tag_task("approval", self.runtime.clone()),
@@ -4030,6 +4024,15 @@ mod tests {
         let child = root.with_parent(addr("a"));
         assert_eq!(root.speculative_live(), 0, "ordinary states are not chains");
         drop(child);
+
+        // What is resolved under a look is the same look, until all of it ends.
+        let look = root.speculative();
+        let (one, other) = (look.with_parent(addr("a")), look.with_parent(addr("b")));
+        assert_eq!(root.speculative_live(), 1);
+        drop((look, one));
+        assert_eq!(root.speculative_live(), 1);
+        drop(other);
+        assert_eq!(root.speculative_live(), 0);
         Ok(())
     }
 
