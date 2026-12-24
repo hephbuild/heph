@@ -339,6 +339,94 @@ fn gotool_target_launcher_builds() {
     );
 }
 
+/// **A dependency cycle through the shipped Go cdylib is reported.** `//p`'s
+/// generated source needs `//b`, which imports `//p`; `//a`, which is built,
+/// imports `//p` too. The plugin used to have `//b` wait, inside the cdylib,
+/// for what it was working out for `//a`: the host saw nobody waiting, and the
+/// run hung. `crates/plugingo-e2e/tests/shared_cell_cycle.rs` has the cases;
+/// what only runs here is the plugin with statics of its own.
+/// Needs `go` on the host, which CI's devenv provides.
+#[test]
+fn a_dependency_cycle_through_the_go_cdylib_is_reported() {
+    let Some(host_go) = host_go() else {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "go is not on PATH: the devenv shell provides it, so this test is not running in it"
+        );
+        eprintln!("skipping: go not in PATH");
+        return;
+    };
+    let dist = Dist::locate();
+    let ws = Workspace::new().expect("workspace");
+    let entry = dist.plugin_entry(ws.root(), "go").expect("go manifest");
+    ws.config(&format!(
+        "{BASE_CONFIG}{entry}    options:\n      gotool: \"//tools:go\"\n"
+    ))
+    .expect("write config");
+
+    let (goos, goarch) = common::host_os_arch();
+    let files = [
+        (
+            "BUILD",
+            format!(
+                "provider_state(\n    provider = \"go\",\n    variants = {{\"host\": {{\"goos\": \"{goos}\", \"goarch\": \"{goarch}\"}}}},\n)\n"
+            ),
+        ),
+        (
+            "tools/BUILD",
+            format!(
+                r#"target(
+    name = "go",
+    driver = "bash",
+    run = ["mkdir -p bin", "printf '#!/bin/sh\nexec \"%s\" \"$@\"\n' '{}' > bin/go", "chmod +x bin/go"],
+    out = "bin/go",
+)
+"#,
+                host_go.display()
+            ),
+        ),
+        (
+            "p/BUILD",
+            r#"provider_state(provider = "go", go_codegen_deps = ["//p:gen"])
+
+target(
+    name = "gen",
+    driver = "bash",
+    run = "echo package p > $OUT; echo const Gen = 1 >> $OUT",
+    out = "gen.go",
+    codegen = "copy",
+    deps = ["//b:build_lib@v=host"],
+)
+"#
+            .to_string(),
+        ),
+        ("go.mod", "module example.com/m\n\ngo 1.21\n".to_string()),
+        ("p/p.go", "package p\n\nconst V = Gen\n".to_string()),
+        (
+            "a/a.go",
+            "package a\n\nimport \"example.com/m/p\"\n\nconst V = p.V\n".to_string(),
+        ),
+        (
+            "b/b.go",
+            "package b\n\nimport \"example.com/m/p\"\n\nconst V = p.V\n".to_string(),
+        ),
+    ];
+    for (path, contents) in &files {
+        ws.write(path, contents)
+            .unwrap_or_else(|e| panic!("write {path}: {e:#}"));
+    }
+
+    let out = ws
+        .run(&dist, &["run", "//a:build_lib@v=host"])
+        .expect("the run ends");
+    let combined = describe(&out);
+    assert!(!out.status.success(), "a cycle cannot build: {combined}");
+    assert!(
+        combined.contains("cyclic dependency detected"),
+        "the cycle was not reported: {combined}"
+    );
+}
+
 /// The host's `go`, as an absolute path into its GOROOT, or `None` without one.
 fn host_go() -> Option<std::path::PathBuf> {
     let out = std::process::Command::new("go")
