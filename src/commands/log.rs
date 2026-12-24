@@ -8,9 +8,9 @@
 //! Without `--current` the command only reads (I10): it opens what this
 //! workspace's heph and its caches hold through [`Engine::open_log`] /
 //! [`Engine::follow_log`], and never resolves the graph, hashes, locks a
-//! target or starts a run. `--current` is [`Engine::meta`]: it may resolve,
-//! hash and build the dependencies the input hash needs, and never runs or
-//! locks the target itself.
+//! target or starts a run. `--current` is [`Engine::current_meta`]: it may
+//! resolve, hash and build the dependencies the input hash needs, and never
+//! runs or locks the target itself.
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -169,7 +169,7 @@ where
             );
         }
         let meta = Arc::clone(engine)
-            .meta(rs.clone(), addr)
+            .current_meta(rs.clone(), addr)
             .await
             .with_context(|| format!("computing the input hash of {addr}"))?;
         opts.hashin = Some(meta.hashin);

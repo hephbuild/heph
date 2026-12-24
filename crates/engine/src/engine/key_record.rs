@@ -404,10 +404,10 @@ impl Engine {
         addr: &Addr,
     ) -> anyhow::Result<KeyReport> {
         loop {
-            let meta = Arc::clone(&self).meta(rs.clone(), addr).await?;
+            let meta = Arc::clone(&self).current_meta(rs.clone(), addr).await?;
             let inputs = self.key_records(&rs, addr).await?;
-            // A dep that had to run can have shown published hashes to be
-            // wrong: the key is then made again, and so are its records.
+            // Another caller on `rs` can have shown published hashes to be
+            // wrong since: the records are then of a later key than `meta`.
             if rs.generation() == meta.generation {
                 return Ok(KeyReport {
                     hashin: meta.hashin,

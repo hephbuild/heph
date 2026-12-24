@@ -1,6 +1,6 @@
 //! `heph log`, in-process: [`heph::commands::log::show`] over a real engine.
 //! Plain `heph log` only reads what heph holds (I10); `--current` is
-//! `Engine::meta`, building the dependencies its hash needs and never the
+//! `Engine::current_meta`, building the dependencies its hash needs and never the
 //! target.
 #![expect(
     clippy::panic_in_result_fn,

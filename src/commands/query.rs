@@ -174,7 +174,7 @@ async fn query_row(
         None
     };
     let hashin = if wants.hashin && !family {
-        Some(engine.meta(rs, &addr).await?.hashin)
+        Some(engine.current_meta(rs, &addr).await?.hashin)
     } else {
         None
     };

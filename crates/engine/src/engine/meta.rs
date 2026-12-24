@@ -89,6 +89,22 @@ impl Engine {
         Ok(res)
     }
 
+    /// [`meta`](Self::meta), made again while a dep that had to run for it
+    /// shows published hashes under it to be wrong: the key the next request
+    /// finds too. For a caller that reports the key and resolves nothing after.
+    pub async fn current_meta(
+        self: Arc<Self>,
+        rs: Arc<RequestState>,
+        addr: &Addr,
+    ) -> anyhow::Result<ResultMeta> {
+        loop {
+            let meta = Arc::clone(&self).meta(rs.clone(), addr).await?;
+            if rs.generation() == meta.generation {
+                return Ok(meta);
+            }
+        }
+    }
+
     /// How many distinct targets [`meta`](Self::meta) needs the results of
     /// before it can hash `addr`: what it builds, or finds cached. A dep keyed
     /// on its `hashin` is not one: its result is not needed. A `"hashout"` one

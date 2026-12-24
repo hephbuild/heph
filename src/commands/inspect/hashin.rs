@@ -77,13 +77,13 @@ async fn execute_async(
                 }
                 return Err(missing);
             }
-            // `meta` may run provider targets, recording rich failures in `rs`;
+            // Either may run provider targets, recording rich failures in `rs`;
             // `finalize` prefers those over the returned error and prints on success.
             let res = if with_inputs {
                 Arc::clone(&engine).key_report(rs.clone(), &addr).await
             } else {
                 Arc::clone(&engine)
-                    .meta(rs.clone(), &addr)
+                    .current_meta(rs.clone(), &addr)
                     .await
                     .map(|meta| KeyReport {
                         hashin: meta.hashin,

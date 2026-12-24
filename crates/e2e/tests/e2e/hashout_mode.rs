@@ -1411,6 +1411,63 @@ async fn inspect_reports_one_key_when_hashes_differ_halfway() -> anyhow::Result<
     Ok(())
 }
 
+/// D9: whatever reports a key alone reports the one a later request finds
+/// too: `current_meta` (`heph inspect hashin`), `heph query --fields hashin`
+/// and `heph log --current`, whose refusal quotes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reported_key_is_made_again_when_hashes_differ_halfway() -> anyhow::Result<()> {
+    use heph::commands::{log, query};
+    let pair = parse_addr("//pkg:pair")?;
+    let mut wrong = Vec::new();
+    for from in ["current_meta", "query", "log"] {
+        let values = Values::new()?;
+        let cold = values.differing(&["//pkg:a"]).await?;
+        let rs = cold.engine.new_state();
+        let said = match from {
+            "current_meta" => {
+                let meta = Arc::clone(&cold.engine).current_meta(rs.clone(), &pair);
+                meta.await?.hashin
+            }
+            "query" => {
+                let out = output::JsonArgs::<query::QueryRow>::try_parse_from([
+                    "--fields",
+                    "addr,hashin",
+                ])?;
+                let mut buf = Vec::new();
+                let mut list = out
+                    .printer_to(&mut buf, output::Style::Compact)
+                    .start_list()?;
+                let addrs = futures::stream::iter([Ok(pair.clone())]);
+                query::push_json_rows(&cold.engine, &rs, &out, false, addrs, &mut list).await?;
+                list.finish(&output::never_cancelled)?;
+                String::from_utf8(buf)?
+            }
+            _ => {
+                let mut err = tempfile::tempfile()?;
+                let req = log::Request {
+                    current: true,
+                    ..Default::default()
+                };
+                let opts = heph::engine::LogOptions::default();
+                let sink = std::io::sink();
+                log::show(&cold.engine, &rs, &pair, req, opts, sink, err.try_clone()?).await?;
+                std::io::Seek::rewind(&mut err)?;
+                let mut said = String::new();
+                err.read_to_string(&mut said)?;
+                said
+            }
+        };
+        drain(rs).await;
+        assert_eq!(cold.knobs.runs("a"), 1, "{from}");
+        let later = cold.hashin("//pkg:pair").await?;
+        if !said.contains(&later) {
+            wrong.push(format!("{from}: {said}, later {later}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
 /// A difference in a group the dependent does not read gives it the same key
 /// again: it then runs, once.
 #[tokio::test(flavor = "multi_thread")]
