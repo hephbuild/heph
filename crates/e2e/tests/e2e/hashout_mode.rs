@@ -21,7 +21,8 @@ use hcore::events::BuildEventKind as K;
 use heph::engine::{Engine, OutputMatcher, ResultOptions};
 use heph::htaddr::parse_addr;
 use heph::htmatcher::Matcher;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -405,8 +406,9 @@ async fn a_difference_rekeys_the_consumer() -> anyhow::Result<()> {
 }
 
 /// I8: a forced selection that has the target runs it, and its dependents are
-/// keyed on what that made, whatever was published.
-#[tokio::test(flavor = "multi_thread")]
+/// keyed on what that made, whatever was published: nothing is compared, so
+/// nothing is said to differ.
+#[tokio::test]
 async fn a_forced_dep_is_not_read() -> anyhow::Result<()> {
     use heph::htmatcher::Matcher;
     let fleet = Fleet::disagreeing()?;
@@ -419,7 +421,8 @@ async fn a_forced_dep_is_not_read() -> anyhow::Result<()> {
     };
     let rs = cold.engine.new_state();
     let run = Arc::clone(&cold.engine).result(rs.clone(), &both, OutputMatcher::All, &opts);
-    let res = tokio::time::timeout(std::time::Duration::from_secs(60), run).await?;
+    let run = tokio::time::timeout(std::time::Duration::from_secs(60), run);
+    let (res, log) = differences(run).await;
     let failures = rs.take_failures();
     drain(rs).await;
     let failed: Vec<_> = failures
@@ -427,9 +430,24 @@ async fn a_forced_dep_is_not_read() -> anyhow::Result<()> {
         .map(|f| crate::common::failure_text(f))
         .collect();
     assert_eq!(failed, Vec::<String>::new());
-    assert_eq!(res?.ok.len(), 2);
+    assert_eq!(res??.ok.len(), 2);
     assert_eq!(cold.runs(), 1);
+    assert_eq!(log, Vec::<String>::new());
     Ok(())
+}
+
+/// `fut`, and each warning it gave of a target that differs from its published
+/// hashes. Only what the calling thread logs is seen, so the test needs the
+/// current-thread runtime.
+async fn differences<F: std::future::Future>(fut: F) -> (F::Output, Vec<String>) {
+    let warn = tracing_subscriber::filter::LevelFilter::WARN;
+    let (out, log) = crate::codegen_index_write::capture_logs(warn, fut).await;
+    let said = log
+        .lines()
+        .filter(|l| l.contains("differs from the output hashes published for it"))
+        .map(str::to_owned)
+        .collect();
+    (out, said)
 }
 
 /// `--shell=//pkg:local` on a dependent enters it, though the dependent is a hit
@@ -791,20 +809,137 @@ async fn a_chain_of_modes_rekeys() -> anyhow::Result<()> {
 async fn a_difference_is_one_warning() -> anyhow::Result<()> {
     let values = Values::new()?;
     let cold = values.differing(&["//pkg:b"]).await?;
-    let warn = tracing_subscriber::filter::LevelFilter::WARN;
     let addrs = ["//pkg:over_b", "//pkg:mid", "//pkg:mid2"];
-    let run = in_turn(&cold, &addrs);
-    let (res, log) = crate::codegen_index_write::capture_logs(warn, run).await;
+    let (res, said) = differences(in_turn(&cold, &addrs)).await;
     res?;
-    let said: Vec<&str> = log
-        .lines()
-        .filter(|l| l.contains("differs from the output hashes published for it"))
-        .collect();
     let [line] = said.as_slice() else {
         panic!("want one warning, got {said:?}")
     };
     for part in ["addr=//pkg:a", "changed=output|", "--force"] {
         assert!(line.contains(part), "{part}: {line}");
+    }
+    Ok(())
+}
+
+/// What `result` holds, its files one after the other.
+fn text_of(result: &heph::engine::EResult) -> anyhow::Result<String> {
+    let mut text = String::new();
+    for artifact in &result.artifacts {
+        for entry in artifact.walk()? {
+            if let heph::hartifactcontent::WalkEntryKind::File { mut data, .. } = entry?.kind {
+                data.read_to_string(&mut text)?;
+            }
+        }
+    }
+    Ok(text)
+}
+
+/// I4: one dependent keyed again twice. `b` was published over the old `a`, and
+/// by another machine over the new one, where it made something else than here:
+/// `a` differs first, and `b` does under the key that gives it. `mid` finds
+/// `a`'s: asked for alone, `over_b` would run `a` and `b` for its first key, and
+/// read nothing for its second.
+#[tokio::test]
+async fn a_dependent_is_keyed_again_for_each_difference() -> anyhow::Result<()> {
+    let values = Values::new()?;
+    let b = values.store.path().join("b");
+    let ours = std::fs::read(&b)?;
+    values.machine("old")?.run("//pkg:b", false).await?;
+    std::fs::write(&b, "other b\n")?;
+    values.machine("new")?.run("//pkg:b", false).await?;
+    std::fs::write(&b, ours)?;
+
+    let cold = values.machine("new")?;
+    let rs = cold.engine.new_state();
+    let (addr, opts) = (parse_addr("//pkg:over_b")?, ResultOptions::default());
+    let key = async || -> anyhow::Result<String> {
+        let meta = Arc::clone(&cold.engine).meta(rs.clone(), &addr).await?;
+        Ok(meta.hashin)
+    };
+    let run = async {
+        let mut keys = vec![key().await?];
+        files_of(&cold, &rs, "//pkg:mid").await?;
+        keys.push(key().await?);
+        assert_eq!(cold.knobs.runs("b"), 0, "want its published hashes read");
+        let files =
+            Arc::clone(&cold.engine).result_addr(rs.clone(), &addr, OutputMatcher::All, &opts);
+        let files = tokio::time::timeout(std::time::Duration::from_secs(60), files);
+        let text = text_of(&*files.await.context("over_b hangs")??)?;
+        keys.push(key().await?);
+        anyhow::Ok((text, keys))
+    };
+    let (res, said) = differences(run).await;
+    let (text, keys) = res?;
+    drain(rs).await;
+    assert_eq!(text, "newb\nover_b\n");
+    let distinct: BTreeSet<_> = keys.iter().collect();
+    assert_eq!(distinct.len(), 3, "want three keys, got {keys:?}");
+    for name in ["a", "b", "mid", "over_b"] {
+        assert_eq!(cold.knobs.runs(name), 1, "{name}");
+    }
+    let [first, second] = said.as_slice() else {
+        panic!("want two warnings, got {said:?}")
+    };
+    assert!(first.contains("addr=//pkg:a "), "{first}");
+    assert!(second.contains("addr=//pkg:b "), "{second}");
+    Ok(())
+}
+
+/// Two processes on one home, one forcing `a` and `top` and one that keyed
+/// `top` on the wrong hashes of `a`: neither waits for the other for good, and
+/// both get what `a` makes here.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forced_request_beside_one_that_settles() -> anyhow::Result<()> {
+    let limit = std::time::Duration::from_secs(60);
+    let values = Values::new()?;
+    let cold = values.differing(&["//pkg:mid"]).await?;
+    let other = engine(cold._root.path(), &cold.knobs, Some(values.remote.path()))?;
+    let top = parse_addr("//pkg:top")?;
+
+    // Keyed before the forced run can publish the real hashes.
+    let plain_rs = cold.engine.new_state();
+    let meta = Arc::clone(&cold.engine).meta(plain_rs.clone(), &top);
+    assert!(!meta.await?.realize.is_empty(), "want published hashes");
+    let settles = async {
+        let opts = ResultOptions::default();
+        let run =
+            Arc::clone(&cold.engine).result_addr(plain_rs.clone(), &top, OutputMatcher::All, &opts);
+        let res = tokio::time::timeout(limit, run)
+            .await
+            .context("the plain request hangs")??;
+        text_of(&res)
+    };
+    let forced_rs = other.new_state();
+    let forces = async {
+        let both = Matcher::Or(vec![
+            Matcher::Addr(parse_addr("//pkg:a")?),
+            Matcher::Addr(top.clone()),
+        ]);
+        let opts = ResultOptions {
+            force: true,
+            ..Default::default()
+        };
+        let run = Arc::clone(&other).result(forced_rs.clone(), &both, OutputMatcher::All, &opts);
+        let res = tokio::time::timeout(limit, run)
+            .await
+            .context("the forced request hangs")??;
+        let texts: anyhow::Result<Vec<_>> = res.ok.iter().map(|r| text_of(r)).collect();
+        let mut texts = texts?;
+        texts.sort();
+        anyhow::Ok(texts)
+    };
+    let (settled, forced) = tokio::join!(settles, forces);
+    let real = "newmid\ntop\n";
+    assert_eq!(settled?, real);
+    assert_eq!(forced?, ["new", real]);
+    drain(plain_rs).await;
+    drain(forced_rs).await;
+    // `mid` is not forced, and has one key here. The forced request runs `a`
+    // and `top` whatever is cached; the other may have run each before.
+    assert_eq!(cold.knobs.runs("mid"), 1);
+    for name in ["a", "top"] {
+        let runs = cold.knobs.runs(name);
+        assert!((1..=2).contains(&runs), "{name} ran {runs} times");
     }
     Ok(())
 }
