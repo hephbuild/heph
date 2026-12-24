@@ -24,6 +24,7 @@ use hmodel::htaddr::Addr;
 use hplugin::eresult::ArtifactMeta;
 use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 /// A target some key was made over without its having run on this machine.
@@ -178,7 +179,7 @@ impl RequestState {
     pub(crate) fn generation(&self) -> u64 {
         self.data
             .generation
-            .load(std::sync::atomic::Ordering::Acquire)
+            .load(Ordering::Acquire)
     }
 
     /// A key made at `generation` holds hashes that differ from real ones
@@ -189,7 +190,6 @@ impl RequestState {
     /// `_pins` is this request's, and so held locked: no pin is made while the
     /// generation moves ([`Realized`]).
     fn outdate(&self, _pins: &Realized, generation: u64) {
-        use std::sync::atomic::Ordering;
         // `Release` pairs with the load above, which holds no lock: who reads
         // the new generation sees the pins.
         let _past: Result<u64, u64> = self.data.generation.compare_exchange(
@@ -352,11 +352,12 @@ impl Engine {
         // The key is wrong whatever the rest makes, and the next one may not
         // even rest on it.
         if known == Settled::Differs {
-            return self.differs(rs, generation, todo.first().map(|t| &t.addr));
+            return self.differs(rs, generation);
         }
         let opts = ResultOptions::default();
+        let differs = AtomicBool::new(false);
         let runs = todo.into_iter().map(|target| {
-            let (engine, rs, opts) = (Arc::clone(self), Arc::clone(rs), &opts);
+            let (engine, rs, opts, differs) = (Arc::clone(self), Arc::clone(rs), &opts, &differs);
             let addr = &target.addr;
             async move {
                 // The one place that says why it runs: what needs it can be
@@ -401,14 +402,21 @@ impl Engine {
                     }
                     // That other key is reason enough to make the dependent's
                     // again.
-                    return Ok(settled != Some(Settled::Held));
+                    if settled != Some(Settled::Held) {
+                        differs.store(true, Ordering::Relaxed);
+                    }
+                    return Ok(());
                 }
             }
         });
-        let differ = crate::engine::fanout::join_all_failable(runs, rs.fail_fast()).await?;
-        if differ.contains(&true) {
-            return self.differs(rs, generation, None);
+        let ran = crate::engine::fanout::join_all_failable(runs, rs.fail_fast()).await;
+        // A target that failed is no answer for a key that is wrong anyway:
+        // the next one may not rest on it, and fails with it again if it does.
+        // Under `--fail-fast` the failure ends the request.
+        if differs.load(Ordering::Relaxed) && (ran.is_ok() || !rs.fail_fast()) {
+            return self.differs(rs, generation);
         }
+        ran?;
         Ok(Settled::Held)
     }
 
@@ -441,16 +449,11 @@ impl Engine {
         Ok(())
     }
 
-    /// A key made at `generation` is wrong. `addr`, or the target asking, is
-    /// what a hash-only request says it does not know.
-    fn differs(
-        &self,
-        rs: &RequestState,
-        generation: u64,
-        addr: Option<&Addr>,
-    ) -> anyhow::Result<Settled> {
+    /// A key made at `generation` is wrong. The target asking, whose key it
+    /// is, is what a hash-only request says it does not know.
+    fn differs(&self, rs: &RequestState, generation: u64) -> anyhow::Result<Settled> {
         if rs.hash_only()
-            && let Some(addr) = addr.or(rs.parent())
+            && let Some(addr) = rs.parent()
         {
             return Err(crate::engine::error::HashUnknownError { addr: addr.clone() }.into());
         }
@@ -1349,6 +1352,51 @@ mod tests {
         assert_eq!(p.runs("c"), 0, "its command started");
         run(current.hashin).await?;
         assert_eq!(p.runs("c"), 1);
+        Ok(())
+    }
+
+    /// Keep-going: a target that fails does not hide that another one of the
+    /// set differs. The key is wrong either way, and the next may not rest on
+    /// what failed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failure_hides_no_difference() -> anyhow::Result<()> {
+        let p = Published::new(&[("c", true, &["//pkg:a", "//pkg:e"])])?;
+        p.publish("a", "old", "new").await?;
+        p.publish("e", "one", "one").await?;
+        // What `e` prints is a directory now, so its run fails.
+        std::fs::remove_file(p.dir.path().join("e"))?;
+        std::fs::create_dir(p.dir.path().join("e"))?;
+        let c = hmodel::htaddr::parse_addr("//pkg:c")?;
+
+        let rs = p.engine.new_state_with_fail_fast(false).with_parent(c);
+        let key = p.meta(&rs, "c").await?;
+        assert_eq!(key.realize.len(), 2, "want both read: {:?}", key.realize);
+        let settled = p.engine.realize(&rs, &key.realize, key.generation).await?;
+        assert_eq!((settled, rs.generation()), (Settled::Differs, 1));
+        assert_eq!(p.runs("e"), 2, "it did not run again, so it did not fail");
+        // The next key rests on it still, and fails with it.
+        assert!(p.meta(&rs, "c").await.is_err());
+        Ok(())
+    }
+
+    /// A cycle met by a query's look at the target exists for that look only:
+    /// asked outside it, what is published for the target is still read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_looks_cycle_is_not_kept_as_nothing_published() -> anyhow::Result<()> {
+        let p = Published::new(&[])?;
+        p.publish("a", "old", "new").await?;
+        let a = hmodel::htaddr::parse_addr("//pkg:a")?;
+        let rs = p.engine.new_state();
+        let look = rs.speculative();
+        let cell = (AddrKey(a.clone()), rs.generation());
+        let cycle = look.memoized(&rs.data.mem_meta, cell, || {
+            enclose!((a) move || async move {
+                Err(hplugin::error::CycleError::through(a).into())
+            })
+        });
+        assert!(cycle.await.is_err());
+        assert!(p.engine.published_key(&look, &a).await?.is_none());
+        assert!(p.engine.published_key(&rs, &a).await?.is_some());
         Ok(())
     }
 

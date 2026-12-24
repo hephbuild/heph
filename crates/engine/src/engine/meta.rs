@@ -364,45 +364,46 @@ impl Engine {
         rc.track_dep(addr).map_err(anyhow::Error::new)?;
         let own = rc.for_build(addr.clone(), self.has_credentialed_cache());
         let key = (AddrKey(addr.clone()), generation);
-        own.memoized(&own.data.mem_published, key, || {
+        let published = own.memoized(&own.data.mem_published, key, || {
             enclose!((self => engine, own, addr) move || async move {
-                Ok(engine.inner_published_key(&own, &addr).await)
+                engine.inner_published_key(&own, &addr).await
             })
-        })
-        .await
-        .map_err(unwrap_arc_err)
+        });
+        // Whatever went wrong is `None`: resolving the target meets it again,
+        // and reports it as its own. Only here, so that the cell holds the
+        // error, and one that is another caller's cycle is computed again.
+        Ok(published.await.unwrap_or(None))
     }
 
-    /// Everything that goes wrong here is `None`: resolving the target meets
-    /// it again, and reports it as its own.
+    /// `None` when the target is to be resolved instead.
     async fn inner_published_key(
         self: &Arc<Self>,
         own: &Arc<RequestState>,
         addr: &Addr,
-    ) -> Option<Published> {
+    ) -> anyhow::Result<Option<Published>> {
         let def = Arc::clone(self)
             .get_def_no_track(Arc::clone(own), addr)
-            .await
-            .ok()?;
+            .await?;
         let def = &def.target_def;
         if let Some(selection) = own.selection() {
             let spec = Arc::clone(self)
                 .get_spec_no_track(Arc::clone(own), addr)
-                .await
-                .ok()?;
+                .await?;
             // Forced: its dependents are keyed on what this run makes (I8).
             if selection.effective(false, false, addr, &spec.spec, def) != (false, false) {
-                return None;
+                return Ok(None);
             }
         }
-        let meta = Arc::clone(self).meta(Arc::clone(own), addr).await.ok()?;
+        let meta = Arc::clone(self).meta(Arc::clone(own), addr).await?;
         // A live entry is resolved, which takes its lock and reports the hit.
         // One whose host path is gone is not live, but its hashes stand.
-        match self.probe_manifest_blocking(addr, &meta.hashin, None).await {
-            Ok(None | Some((_, Some(_)))) => {}
-            Ok(Some((_, None))) | Err(_) => return None,
+        let entry = self.probe_manifest_blocking(addr, &meta.hashin, None);
+        if let Some((_, None)) = entry.await? {
+            return Ok(None);
         }
-        let (entries, copy) = self.published_hashes(own, def, &meta.hashin).await?;
+        let Some((entries, copy)) = self.published_hashes(own, def, &meta.hashin).await else {
+            return Ok(None);
+        };
         tracing::debug!(%addr, hashin = meta.hashin, "keying dependents on published output hashes");
         let read = Unrealized {
             addr: addr.clone(),
@@ -411,14 +412,14 @@ impl Engine {
             hashin: meta.hashin.into(),
             read: Some(Arc::clone(&entries)),
         };
-        Some(Published {
+        Ok(Some(Published {
             key: DepKey {
                 entries,
                 keyed_on: def.dependents_key(),
                 realize: own.data.realize_sets.with(&meta.realize, read),
             },
             copy,
-        })
+        }))
     }
 }
 
