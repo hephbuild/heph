@@ -211,7 +211,7 @@ fn graph_with(
             name: Some(name),
             builds: builds
                 .iter()
-                .filter(|(a, _)| has(a))
+                .filter(|(a, _)| has(a) && name != "last")
                 .map(|(a, b)| (addr(a), addr(b)))
                 .collect(),
             on_failed_build: list_builds.map_or(extra.on_failed_build, |(.., how)| how),
@@ -524,13 +524,20 @@ fn wanted() -> String {
 /// `//tools:dep`'s query looks at `//outer:a`, whose `get` builds `//mid:b`,
 /// whose query takes `c`, which needs `//tools:dep`.
 fn ring(b_query: &str, c: Target) -> anyhow::Result<Graph> {
-    graph(
+    ring_with(b_query, c, &[], Extra::default())
+}
+
+/// [`ring`], with these labels on `//outer:a`.
+fn ring_with(b_query: &str, c: Target, a_labels: &[&str], extra: Extra) -> anyhow::Result<Graph> {
+    graph_with(
         vec![
             target(DEP, &[], &[&wanted()]),
+            target(A, a_labels, &[]),
             target(B, &[], &[&query(b_query)]),
             c,
         ],
         &[(A, B)],
+        extra,
     )
 }
 
@@ -743,6 +750,68 @@ async fn a_cycle_through_a_credential_is_kept_for_no_one_else() -> anyhow::Resul
         };
         let want = [(DEP, "dep\n"), (A, "a\n"), (B, "5\nb\n"), (C, "dep\nc\n")];
         same_in_every_order(make, &want).await.context(source)?;
+    }
+    Ok(())
+}
+
+/// A `get` told of the cycle that ended the look may make something else of
+/// it: another provider then answers for `//outer:a`, or it goes on without
+/// what it built, or its error is only text. None of that is what
+/// `//outer:a` is, so the look is made again and nothing of the first is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_get_that_goes_on_past_the_cycle_is_asked_again() -> anyhow::Result<()> {
+    for (how, fallback) in [
+        (OnFailedBuild::NotFound, true),
+        (OnFailedBuild::NotFound, false),
+        (OnFailedBuild::GoOn, false),
+        (OnFailedBuild::Text, false),
+    ] {
+        let make = || {
+            let fallback = fallback.then(|| Target {
+                run: Some("echo fallback > $OUT".into()),
+                ..target(A, &[], &[])
+            });
+            let extra = Extra {
+                on_failed_build: how,
+                last: fallback.into_iter().collect(),
+                ..Extra::default()
+            };
+            ring_with("tree_output(inner)", generator(C, &[DEP]), &[], extra)
+        };
+        // Made again, the look finds what it is for, as it did before a cycle
+        // could end it.
+        for fail_fast in MODES {
+            let extra = Extra {
+                on_failed_build: how,
+                ..Extra::default()
+            };
+            let c = generator(C, &[DEP]);
+            let graph = ring_with("tree_output(inner)", c, &["wanted"], extra)?;
+            let dep = graph.output(&graph.state(fail_fast), DEP).await?;
+            assert_eq!(dep, "a\ndep\n", "{how:?}, fail_fast={fail_fast}");
+        }
+        for fail_fast in MODES {
+            for order in orders(&RING) {
+                // The cycle then leads back to `//mid:b` itself and ends no
+                // look: what the `get` makes of it is kept, as ever.
+                if order.first().is_some_and(|(first, _)| *first == B) {
+                    continue;
+                }
+                let graph = make()?;
+                let rs = graph.state(fail_fast);
+                for (target, want) in &order {
+                    let at = || format!("{how:?}, fail_fast={fail_fast}, {order:?}: {target}");
+                    let got = graph.output(&rs, target).await.with_context(at)?;
+                    // The look made again skips `//inner:c` as ever, so
+                    // `//mid:b` can be short.
+                    assert!(
+                        got == *want || (*target == B && got == "b\n"),
+                        "{}: {got}",
+                        at()
+                    );
+                }
+            }
+        }
     }
     Ok(())
 }

@@ -12710,6 +12710,77 @@ mod tests {
         Ok(())
     }
 
+    /// Everywhere a selection resolves a candidate: one that fails with two
+    /// cycles is skipped as with one, and a failure beside a cycle fails it.
+    #[tokio::test]
+    async fn a_selection_skips_two_cycles_but_not_a_failure_beside_one() -> anyhow::Result<()> {
+        use crate::engine::discovery::Discovery;
+        use crate::engine::fault_provider::{FactsFn, FaultProvider, Faults};
+        const BAD: &str = "//pkg:bad";
+        let parse = |a: &str| hmodel::htaddr::parse_addr(a).expect("addr");
+        let label = Matcher::Label("lbl".to_owned());
+        let writes = Matcher::TreeOutputTo(PkgBuf::from("pkg/gen"));
+        let named = Matcher::Addr(parse(BAD));
+        let all = Matcher::PackagePrefix(PkgBuf::from("pkg"));
+        for (kind, skipped) in [
+            (FailKind::TwoCycles, true),
+            (FailKind::CycleAndTyped, false),
+        ] {
+            // `listed`: whether `//pkg:bad` is a candidate, or a dep of one.
+            let engine = |listed: bool| -> anyhow::Result<Arc<Engine>> {
+                let mut targets = vec![static_target("//pkg:ok", &["lbl"], &["//pkg:dep"])];
+                targets.push(static_target("//pkg:dep", &[], &[]));
+                if !listed {
+                    targets.push(codegen_target("//pkg:needs", &[], "gen", &[BAD]));
+                }
+                let lister = FaultProvider::new(
+                    vec![],
+                    Faults {
+                        vanished: listed.then(|| (parse(BAD), vec![])).into_iter().collect(),
+                        listed_facts: Some(FactsFn::new(|_, _| {
+                            Some(hplugin::provider::ListedFacts::default())
+                        })),
+                        ..Faults::default()
+                    },
+                )?;
+                let engine = engine_with_failing(BAD, kind, targets)?;
+                let mut engine = Arc::into_inner(engine).expect("its only owner");
+                engine.register_provider(move |_| Box::new(lister))?;
+                Ok(Arc::new(engine))
+            };
+            let check = |at: &str, got: anyhow::Result<Vec<Addr>>, want: &[&str]| match got {
+                Ok(got) => {
+                    assert!(skipped, "{at}: {got:?}");
+                    assert_eq!(
+                        got,
+                        want.iter().map(|a| parse(a)).collect::<Vec<_>>(),
+                        "{at}"
+                    );
+                }
+                Err(e) => assert!(!skipped, "{at}: {e:#}"),
+            };
+
+            let e = engine(true)?;
+            let rs = || e.new_state_with_fail_fast(false);
+            let query = |m| Arc::clone(&e).query(rs(), m, Discovery::Complete);
+            check("spec", query(&label).try_collect().await, &["//pkg:ok"]);
+            let got = Arc::clone(&e).query_existing(rs(), &named, Discovery::Complete);
+            check("exists", got.try_collect().await, &[]);
+            let of = parse("//pkg:dep");
+            let got = Arc::clone(&e).revdeps(rs(), of, &all, Discovery::Complete);
+            check("revdeps", got.try_collect().await, &["//pkg:ok"]);
+
+            let e = engine(false)?;
+            let got = Arc::clone(&e).query(
+                e.new_state_with_fail_fast(false),
+                &writes,
+                Discovery::Complete,
+            );
+            check("def", got.try_collect().await, &[]);
+        }
+        Ok(())
+    }
+
     // When the ONLY provider serving an addr cycles, `get_spec` hard-fails with
     // the typed `CycleError` (loud) — never deadlocks, never silently NotFound.
     #[tokio::test]

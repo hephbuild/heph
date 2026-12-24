@@ -4171,6 +4171,7 @@ mod tests {
         assert_eq!(look.settle_look(), LookState::HandedUp);
         below.redo_looks();
         assert_eq!(look.settle_look(), LookState::Redo);
+        assert!(below.under_handed_look(), "until it is made anew");
 
         let settled = root.undecided_look();
         settled.settle_look();
