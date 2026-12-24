@@ -19,6 +19,7 @@ use crate::host_paths::{Knobs, engine, write_pkg};
 use anyhow::Context as _;
 use heph::engine::{Engine, OutputMatcher, ResultOptions};
 use heph::htaddr::parse_addr;
+use heph::htmatcher::Matcher;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -184,18 +185,18 @@ target(name = "miss", driver = "bash", deps = {"in": [":tool"]}, out = "m.txt",
 const REALIZE: &str = r#"
 target(name = "hp", driver = "hostpaths", out = "o.txt", cache = {"remote": False, "key_on": "inputs"},
        run = "touch @STORE@/started; while [ -e @STORE@/slow ]; do sleep 0.05; done; echo $RANDOM$RANDOM > $OUT")
-target(name = "mid", driver = "bash", deps = {"in": ["//pkg:hp"]}, out = "m.txt",
+target(name = "mid", driver = "bash", deps = {"in": ["//pkg:hp"]}, out = "m.txt", labels = ["mids"],
        run = "test -e @STORE@/path || exit 7; echo mid > $OUT")
-target(name = "mid2", driver = "bash", deps = {"in": ["//pkg:hp"]}, out = "m2.txt",
+target(name = "mid2", driver = "bash", deps = {"in": ["//pkg:hp"]}, out = "m2.txt", labels = ["mids"],
        run = "test -e @STORE@/path || exit 7; echo mid2 > $OUT")
 target(name = "both", driver = "bash", deps = {"in": ["//pkg:mid", "//pkg:mid2"]}, out = "b.txt",
        run = "cat $SRC_IN > $OUT")
-target(name = "test", driver = "bash", deps = {"in": ["//pkg:mid"]}, out = "t.txt",
+target(name = "test", driver = "bash", deps = {"in": ["//pkg:mid"]}, out = "t.txt", labels = ["tests"],
        run = "test -e @STORE@/path || exit 7; cat $SRC_IN > $OUT")
 target(name = "g", driver = "group", deps = ["//pkg:hp"])
-target(name = "forced", driver = "group", deps = ["//pkg:test"])
 target(name = "nested", driver = "group", deps = ["//pkg:g", "//pkg:hp"], labels = ["groups"])
 target(name = "no_output", driver = "group", deps = ["//pkg:hp|nope"], labels = ["no_output"])
+target(name = "forced", driver = "group", deps = ["//pkg:test"])
 target(name = "through_group", driver = "bash", deps = {"in": ["//pkg:g"]}, out = "o.txt",
        run = "echo a > $OUT")
 target(name = "through_hash", driver = "bash", hash_deps = ["//pkg:hp"], out = "o.txt",
@@ -1123,18 +1124,49 @@ async fn in_place_realizes_before_a_change(mode: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A broken one fails only what has to run, and is the one blamed.
+/// `heph run` of the targets labelled `label`: how many resolved, else what
+/// failed, by address.
+async fn labelled(engine: &Arc<Engine>, label: &str) -> anyhow::Result<Result<usize, Vec<String>>> {
+    let rs = engine.new_state();
+    let matcher = Matcher::Label(label.to_owned());
+    let opts = ResultOptions::default();
+    let run = Arc::clone(engine).result(rs.clone(), &matcher, OutputMatcher::None, &opts);
+    let res = tokio::time::timeout(std::time::Duration::from_secs(60), run).await?;
+    let failures = rs.take_failures();
+    drain(rs).await;
+    Ok(match failures.is_empty() {
+        true => Ok(res?.ok.len()),
+        false => Err(failures.iter().map(|f| f.addr.format()).collect()),
+    })
+}
+
+/// A broken one fails only what has to run, and is the one blamed, whether
+/// the dependents are named or matched by a pattern.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_broken_one_fails_only_a_miss() -> anyhow::Result<()> {
-    let fleet = Fleet::new()?;
-    let cold = fleet.cold("x", &["//pkg:mid"]).await?;
-    cold.knobs.set_fail(true);
-    resolve(&cold.engine, "//pkg:mid").await?;
-    assert_eq!(cold.runs(), 0);
-    assert_eq!(
-        cold.files("//pkg:test", ResultOptions::default()).await?,
-        Err(vec!["//pkg:hp".to_owned()])
-    );
+    for mode in MODES {
+        for pattern in [false, true] {
+            let case = format!("{mode}, pattern={pattern}");
+            let fleet = Fleet::of(mode)?;
+            let cold = fleet.cold("x", &["//pkg:mid", "//pkg:mid2"]).await?;
+            cold.knobs.set_fail(true);
+            let hits = match pattern {
+                true => labelled(&cold.engine, "mids").await?,
+                false => {
+                    resolve(&cold.engine, "//pkg:mid").await?;
+                    resolve(&cold.engine, "//pkg:mid2").await?;
+                    Ok(2)
+                }
+            };
+            assert_eq!(hits, Ok(2), "{case}");
+            assert_eq!(cold.runs(), 0, "{case}");
+            let miss = match pattern {
+                true => labelled(&cold.engine, "tests").await?.map(drop),
+                false => cold.files("//pkg:test", ResultOptions::default()).await?,
+            };
+            assert_eq!(miss, Err(vec!["//pkg:hp".to_owned()]), "{case}");
+        }
+    }
     Ok(())
 }
 
