@@ -17,8 +17,10 @@ use crate::common::drain;
 use crate::hashin_mode::{self, Fleet};
 use crate::host_paths::{self, Knobs, engine, write_pkg};
 use anyhow::Context as _;
+use hcore::events::BuildEventKind as K;
 use heph::engine::{Engine, OutputMatcher, ResultOptions};
 use heph::htaddr::parse_addr;
+use heph::htmatcher::Matcher;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -858,6 +860,244 @@ async fn cancelled_while_settling() -> anyhow::Result<()> {
         assert_eq!(attempt(&cold.engine, "//pkg:top").await?, Ok(()));
         assert_eq!(cold.knobs.runs("top"), 1, "{during}");
     }
+    Ok(())
+}
+
+/// `heph run` of a selection, then the files of each of `then` on the same
+/// request: whether the selection resolved, and every event.
+async fn select(
+    engine: &Arc<Engine>,
+    matcher: &Matcher,
+    outputs: OutputMatcher,
+    opts: ResultOptions,
+    then: &[&str],
+) -> anyhow::Result<(bool, Vec<K>)> {
+    let limit = std::time::Duration::from_secs(60);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let rs = engine.new_state_with_events(true, Some(tx));
+    let run = Arc::clone(engine).result(rs.clone(), matcher, outputs, &opts);
+    let resolved = tokio::time::timeout(limit, run).await?.is_ok();
+    for addr in then {
+        let (addr, opts) = (parse_addr(addr)?, ResultOptions::default());
+        let files = Arc::clone(engine).result_addr(rs.clone(), &addr, OutputMatcher::All, &opts);
+        tokio::time::timeout(limit, files).await??;
+    }
+    drain(rs).await;
+    let mut events = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        events.push(event.kind);
+    }
+    Ok((resolved, events))
+}
+
+/// How `addr` counts: each outcome announced, and each hit taken back.
+fn counted(events: &[K], addr: &str) -> Vec<String> {
+    let of = |e: &K| match e {
+        K::CacheOutcome {
+            addr: a, outcome, ..
+        } if a == addr => Some(format!("{outcome:?}")),
+        K::CacheHitRebuilt { addr: a, was } if a == addr => Some(format!("not {was:?}")),
+        _ => None,
+    };
+    events.iter().filter_map(of).collect()
+}
+
+/// I8: matched by a pattern, its published hashes are a hit, from the remote
+/// and then from the copy kept here. Named, forced or asked for files it runs,
+/// as it does without a usable object, and as it does when a dependent needs
+/// its files later in the request: the hit is then taken back.
+#[tokio::test(flavor = "multi_thread")]
+async fn named_and_forced_deps_run() -> anyhow::Result<()> {
+    let hp = parse_addr("//pkg:hp")?;
+    let pattern = || Matcher::Driver("hostpaths".to_owned());
+    let named = Matcher::Or(vec![pattern(), Matcher::Addr(hp.clone())]);
+    let both = Matcher::And(vec![pattern(), Matcher::Addr(hp)]);
+    let plain = ResultOptions::default;
+    let forced = || ResultOptions {
+        force: true,
+        ..Default::default()
+    };
+    let (none, all) = (OutputMatcher::None, OutputMatcher::All);
+    let good = true;
+    for (case, matcher, outputs, opts, usable, then, runs, want) in [
+        (
+            "pattern",
+            pattern(),
+            &none,
+            plain(),
+            good,
+            vec![],
+            0,
+            vec!["RemoteHit"],
+        ),
+        (
+            "named",
+            named,
+            &none,
+            plain(),
+            good,
+            vec![],
+            1,
+            vec!["Miss"],
+        ),
+        (
+            "narrowed",
+            both,
+            &none,
+            plain(),
+            good,
+            vec![],
+            1,
+            vec!["Miss"],
+        ),
+        (
+            "files",
+            pattern(),
+            &all,
+            plain(),
+            good,
+            vec![],
+            1,
+            vec!["Miss"],
+        ),
+        (
+            "unusable",
+            pattern(),
+            &none,
+            plain(),
+            false,
+            vec![],
+            1,
+            vec!["Miss"],
+        ),
+        (
+            "needed later",
+            pattern(),
+            &none,
+            plain(),
+            good,
+            vec!["//pkg:mid"],
+            1,
+            vec!["RemoteHit", "not Remote"],
+        ),
+        // A forced run looks nothing up, so it has no outcome.
+        (
+            "forced",
+            pattern(),
+            &none,
+            forced(),
+            good,
+            vec![],
+            1,
+            vec![],
+        ),
+    ] {
+        let fleet = Fleet::of("hashout")?;
+        let cold = fleet.cold("x", &["//pkg:mid"]).await?;
+        if !usable {
+            std::fs::write(object_of(fleet.remote.path(), "hp")?, b"junk")?;
+        }
+        let ran = select(&cold.engine, &matcher, outputs.clone(), opts, &then).await?;
+        assert!(ran.0, "{case}");
+        assert_eq!(cold.runs(), runs, "{case}");
+        assert_eq!(counted(&ran.1, "//pkg:hp"), want, "{case}");
+        if case == "pattern" {
+            let ends = |e: &&K| matches!(e, K::ResultEnd { addr, error: None, .. } if addr.format() == "//pkg:hp");
+            assert_eq!(ran.1.iter().filter(ends).count(), 1);
+            let (_, again) = select(&cold.engine, &matcher, none.clone(), plain(), &[]).await?;
+            assert_eq!(cold.runs(), 0);
+            assert_eq!(counted(&again, "//pkg:hp"), ["LocalHit"]);
+        }
+    }
+    Ok(())
+}
+
+/// `pub` publishes its hashes over `gen`, which writes to the tree.
+const FROZEN: &str = r#"
+target(name = "gen", driver = "bash", run = "echo gen > $OUT", out = "gen.txt", codegen = "copy")
+target(name = "pub", driver = "hostpaths", deps = {"in": [":gen"]}, run = "cat $SRC_IN > $OUT",
+       out = "pub.txt", cache = {"remote": "hashout"})
+"#;
+
+/// Making the key of a target a pattern matched builds what it is over, and
+/// `--frozen` holds for that too: the tree is checked, not written.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_frozen_pattern_writes_nothing() -> anyhow::Result<()> {
+    let remote = hcore::fsutil::tempdir()?;
+    Machine::with(FROZEN, remote.path())?
+        .run("//pkg:pub", false)
+        .await?;
+    for frozen in [true, false] {
+        let cold = Machine::with(FROZEN, remote.path())?;
+        let opts = ResultOptions {
+            frozen,
+            ..Default::default()
+        };
+        let pattern = Matcher::Driver("hostpaths".to_owned());
+        let (ok, _) = select(&cold.engine, &pattern, OutputMatcher::None, opts, &[]).await?;
+        assert_eq!(ok, !frozen);
+        let written = cold._root.path().join("pkg/gen.txt").exists();
+        assert_eq!(written, !frozen, "frozen: {frozen}");
+        assert_eq!(cold.knobs.runs("pub"), 0, "frozen: {frozen}");
+    }
+    Ok(())
+}
+
+/// `uses` stages `slow` without being keyed on it, so nothing looked up its
+/// published hashes before it runs, which it does while `@STORE@/slow` exists.
+const RUNNING: &str = r#"
+target(name = "slow", driver = "hostpaths", out = "s.txt", cache = {"remote": "hashout"},
+       run = "touch @STORE@/started; while [ -e @STORE@/slow ]; do sleep 0.05; done; echo s > $OUT")
+target(name = "uses", driver = "bash", runtime_deps = [":slow"], run = "echo u > $OUT", out = "u.txt",
+       cache = False)
+"#;
+
+/// A target this request already runs is no hit: the selection waits for the
+/// run, and it stays the one miss it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_target_is_no_hit() -> anyhow::Result<()> {
+    let (store, remote) = (tempfile::tempdir()?, hcore::fsutil::tempdir()?);
+    let build = RUNNING.replace("@STORE@", &store.path().display().to_string());
+    Machine::with(&build, remote.path())?
+        .run("//pkg:slow", false)
+        .await?;
+    let cold = Machine::with(&build, remote.path())?;
+    let (started, slow) = (store.path().join("started"), store.path().join("slow"));
+    std::fs::remove_file(&started)?;
+    std::fs::write(&slow, b"")?;
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let rs = cold.engine.new_state_with_events(true, Some(tx));
+    let (uses, opts) = (parse_addr("//pkg:uses")?, ResultOptions::default());
+    let run = Arc::clone(&cold.engine).result_addr(rs.clone(), &uses, OutputMatcher::All, &opts);
+    let pattern = Matcher::Driver("hostpaths".to_owned());
+    let select = async {
+        while !started.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let selected =
+            Arc::clone(&cold.engine).result(rs.clone(), &pattern, OutputMatcher::None, &opts);
+        tokio::pin!(selected);
+        // Long enough for a lookup in a directory to have answered.
+        let early = std::time::Duration::from_millis(500);
+        let early = tokio::time::timeout(early, &mut selected).await.is_ok();
+        std::fs::remove_file(&slow)?;
+        if !early {
+            selected.await?;
+        }
+        anyhow::Ok(early)
+    };
+    let both = async { tokio::join!(run, select) };
+    let (ran, early) = tokio::time::timeout(std::time::Duration::from_secs(60), both).await?;
+    ran?;
+    assert!(!early?, "the selection did not wait for the run");
+    drain(rs).await;
+    let mut events = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        events.push(event.kind);
+    }
+    assert_eq!(counted(&events, "//pkg:slow"), ["Miss"]);
+    assert_eq!(cold.knobs.runs("slow"), 1);
     Ok(())
 }
 

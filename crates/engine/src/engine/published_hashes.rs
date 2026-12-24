@@ -16,6 +16,7 @@ use crate::engine::local_cache::NotFoundError;
 use crate::engine::request_state::RequestState;
 use anyhow::Context as _;
 use borsh::{BorshDeserialize, BorshSerialize};
+use hcore::events::CacheHitKind;
 use hplugin::eresult::{ArtifactMeta, MetaKind};
 use std::collections::BTreeSet;
 use std::io::Read as _;
@@ -210,7 +211,8 @@ impl Engine {
 
     /// The hashes published for `def` under `hashin`: from the local copy, else
     /// from the first readable remote that has a usable object, whose bytes
-    /// become the local copy. `None` when there is none, whatever the reason.
+    /// become the local copy, and which of the two it was. `None` when there is
+    /// none, whatever the reason.
     ///
     /// The caller has looked for a live local entry first. `rs` is the
     /// target's own state, and holds none of its locks: the remotes'
@@ -224,10 +226,10 @@ impl Engine {
         rs: &Arc<RequestState>,
         def: &Arc<TargetDef>,
         hashin: &str,
-    ) -> Option<Arc<[ArtifactMeta]>> {
+    ) -> Option<(Arc<[ArtifactMeta]>, CacheHitKind)> {
         let addr = &def.addr;
         match self.stored_hashes(def, hashin).await {
-            Ok(Some(metas)) => return Some(metas),
+            Ok(Some(metas)) => return Some((metas, CacheHitKind::Local)),
             Ok(None) => {}
             Err(e) => {
                 tracing::debug!(%addr, hashin, error = %format!("{e:#}"), "ignoring the stored output hashes");
@@ -247,7 +249,7 @@ impl Engine {
         if let Err(e) = self.store_hashes(def, hashin, bytes).await {
             tracing::warn!(%addr, error = %format!("{e:#}"), "could not store the output hashes");
         }
-        Some(metas)
+        Some((metas, CacheHitKind::Remote))
     }
 
     /// The local copy. `None` when there is none, an error when it cannot be
@@ -482,7 +484,7 @@ mod tests {
     }
 
     async fn read(engine: &Arc<Engine>) -> Option<Vec<ArtifactMeta>> {
-        let metas = engine
+        let (metas, _) = engine
             .published_hashes(&engine.new_state(), &def(&["", "lib"]), "abc")
             .await?;
         Some(metas.to_vec())
@@ -536,7 +538,7 @@ mod tests {
             let rs = two.new_hash_only_state(parse_addr("//p:t").expect("addr"), trust);
             let def = def(&["", "lib"]);
             let read = two.published_hashes(&rs, &def, "abc").await;
-            read.map(|metas| metas.to_vec())
+            read.map(|(metas, _)| metas.to_vec())
         };
         assert_eq!(hash_only().await, None);
         assert_eq!(read(&two).await, Some(sorted("o1")));

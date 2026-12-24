@@ -48,6 +48,14 @@ pub(crate) struct DepKey {
     pub realize: Arc<[Unrealized]>,
 }
 
+/// The key of a `"hashout"` target whose hashes were read from an object.
+#[derive(Clone)]
+pub(crate) struct Published {
+    pub key: DepKey,
+    /// Which copy of the object answered.
+    pub copy: hcore::events::CacheHitKind,
+}
+
 impl Engine {
     pub async fn meta(
         self: Arc<Self>,
@@ -300,8 +308,8 @@ impl Engine {
         match keyed_on {
             DependentsKey::Hashout => {}
             DependentsKey::PublishedHashout => {
-                if let Some(key) = self.published_key(&rc, &dep.addr).await? {
-                    return Ok(key);
+                if let Some(published) = self.published_key(&rc, &dep.addr).await? {
+                    return Ok(published.key);
                 }
             }
             DependentsKey::Hashin => {
@@ -339,11 +347,11 @@ impl Engine {
     /// Looked up once per generation, so that the dependents keyed before the
     /// target is realized read the same hashes. Never after: what is pinned is
     /// not read again, so each target is found to differ once (I3).
-    async fn published_key(
+    pub(crate) async fn published_key(
         self: &Arc<Self>,
         rc: &Arc<RequestState>,
         addr: &Addr,
-    ) -> anyhow::Result<Option<DepKey>> {
+    ) -> anyhow::Result<Option<Published>> {
         // Before the pins are looked at: the cell is then of a generation that
         // has no pin this call did not see.
         let generation = rc.generation();
@@ -371,7 +379,7 @@ impl Engine {
         self: &Arc<Self>,
         own: &Arc<RequestState>,
         addr: &Addr,
-    ) -> Option<DepKey> {
+    ) -> Option<Published> {
         let def = Arc::clone(self)
             .get_def_no_track(Arc::clone(own), addr)
             .await
@@ -394,7 +402,7 @@ impl Engine {
             Ok(None | Some((_, Some(_)))) => {}
             Ok(Some((_, None))) | Err(_) => return None,
         }
-        let entries = self.published_hashes(own, def, &meta.hashin).await?;
+        let (entries, copy) = self.published_hashes(own, def, &meta.hashin).await?;
         tracing::debug!(%addr, hashin = meta.hashin, "keying dependents on published output hashes");
         let read = Unrealized {
             addr: addr.clone(),
@@ -403,10 +411,13 @@ impl Engine {
             hashin: meta.hashin.into(),
             read: Some(Arc::clone(&entries)),
         };
-        Some(DepKey {
-            entries,
-            keyed_on: def.dependents_key(),
-            realize: own.data.realize_sets.with(&meta.realize, read),
+        Some(Published {
+            key: DepKey {
+                entries,
+                keyed_on: def.dependents_key(),
+                realize: own.data.realize_sets.with(&meta.realize, read),
+            },
+            copy,
         })
     }
 }

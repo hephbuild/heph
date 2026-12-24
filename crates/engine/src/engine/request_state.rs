@@ -1013,7 +1013,7 @@ pub struct RequestStateData {
     /// were read from a published object, `None` when it is to be resolved:
     /// one lookup per target and [`generation`](RequestState::generation).
     pub(crate) mem_published:
-        Memoizer<(AddrKey, u64), Result<Option<crate::engine::meta::DepKey>, ArcErr>>,
+        Memoizer<(AddrKey, u64), Result<Option<crate::engine::meta::Published>, ArcErr>>,
     /// See [`RequestState::generation`].
     pub(crate) generation: std::sync::atomic::AtomicU64,
     /// The distinct `ResultMeta::realize` sets of this request.

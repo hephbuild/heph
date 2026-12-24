@@ -3295,6 +3295,7 @@ fn announce_outcome(
     addr: &Addr,
     outcome: hcore::events::CacheOutcomeKind,
     stale: Option<&StaleReason>,
+    publishes: bool,
 ) {
     use crate::engine::event::BuildEventKind;
     use hcore::events::{CacheHitKind, CacheOutcomeKind};
@@ -3304,9 +3305,11 @@ fn announce_outcome(
         CacheOutcomeKind::Miss | CacheOutcomeKind::Unknown => None,
     };
     // A key can only change over a target keyed without having run: until
-    // there is one, nothing is recorded. Held over the events, so they go out
-    // in the order they are recorded in.
-    let mut outcomes = (!rs.data.realize_sets.is_empty()).then(|| rs.data.outcomes.lock());
+    // there is one, nothing is recorded, except for a target that `publishes`
+    // its hashes: `published_hit` may ask for it while it runs. Held over the
+    // events, so they go out in the order they are recorded in.
+    let mut outcomes =
+        (publishes || !rs.data.realize_sets.is_empty()).then(|| rs.data.outcomes.lock());
     if let Some(outcomes) = &mut outcomes {
         if let Some(announced) = outcomes.get_mut(addr) {
             if hit.is_none()
@@ -3373,25 +3376,27 @@ fn blame_walk_failure(rs: &RequestState, matcher: &Matcher, e: anyhow::Error) ->
 /// The matcher's first named address in package `pkg`, else (when `any`)
 /// its first named address: what a failed walk of `pkg` was resolving for.
 fn walk_entry(matcher: &Matcher, pkg: &str, any: bool) -> Option<Addr> {
-    fn named<'m>(m: &'m Matcher, out: &mut Vec<&'m Addr>) {
-        match m {
-            Matcher::Addr(a) => out.push(a),
-            Matcher::Or(ms) | Matcher::And(ms) => ms.iter().for_each(|m| named(m, out)),
-            Matcher::Not(_)
-            | Matcher::Label(_)
-            | Matcher::Driver(_)
-            | Matcher::Package(_)
-            | Matcher::PackagePrefix(_)
-            | Matcher::TreeOutputTo(_) => {}
-        }
-    }
     let mut addrs = Vec::new();
-    named(matcher, &mut addrs);
+    named_addrs(matcher, &mut addrs);
     addrs
         .iter()
         .find(|a| a.package.as_str() == pkg)
         .or_else(|| addrs.first().filter(|_| any))
         .map(|a| (*a).clone())
+}
+
+/// The addresses `m` selects by name, in its order. One it excludes is not.
+fn named_addrs<'m>(m: &'m Matcher, out: &mut Vec<&'m Addr>) {
+    match m {
+        Matcher::Addr(a) => out.push(a),
+        Matcher::Or(ms) | Matcher::And(ms) => ms.iter().for_each(|m| named_addrs(m, out)),
+        Matcher::Not(_)
+        | Matcher::Label(_)
+        | Matcher::Driver(_)
+        | Matcher::Package(_)
+        | Matcher::PackagePrefix(_)
+        | Matcher::TreeOutputTo(_) => {}
+    }
 }
 
 /// The address a collateral end names as `upstream_of` for `root`: the
@@ -4643,6 +4648,10 @@ impl Engine {
         // How many matched addrs were admitted: the selection's size once the
         // walk finished, which an entrypoint's refusal names (R18).
         let mut admitted = 0usize;
+        // Asked for by name, so run rather than taken from published hashes.
+        let mut named = Vec::new();
+        named_addrs(matcher, &mut named);
+        let named: rustc_hash::FxHashSet<&Addr> = named.into_iter().collect();
         loop {
             let Some(next) = matched_rx.recv().await else {
                 walk_finished = true;
@@ -4707,6 +4716,7 @@ impl Engine {
                 break;
             }
             admitted += 1;
+            let hashes_do = outputs == OutputMatcher::None && !named.contains(&addr);
             hcore::hmemoizer::join_set_spawn(
                 &mut set,
                 enclose!((self => engine, rs, opts, addr, outputs) async move {
@@ -4728,7 +4738,16 @@ impl Engine {
                         // single addr (`heph run`), and `result_addr` announces
                         // it with a `ResultEnd` the live views show. Returned
                         // from here, it reached only the end-of-run report.
-                        Ok(()) | Err(_) => engine.result_addr(rs, &addr, outputs, &opts).await,
+                        Ok(()) | Err(_) => {
+                            let hit = match hashes_do {
+                                true => engine.published_hit(&rs, &addr, &opts).await,
+                                false => None,
+                            };
+                            match hit {
+                                Some(hit) => Ok(hit),
+                                None => engine.result_addr(rs, &addr, outputs, &opts).await,
+                            }
+                        }
                     };
                     (addr, r)
                 }),
@@ -4842,6 +4861,55 @@ impl Engine {
             families_skipped,
             first_family: first_family.lock().take(),
         })
+    }
+
+    /// The hit a selection takes `addr` for when it matched it without naming
+    /// it and asks for no files: a `"hashout"` target whose hashes are
+    /// published is not run (I8). It has no artifacts, only their hashes.
+    ///
+    /// `None` when it is to be resolved as any other target, which reports
+    /// whatever went wrong here as its own: it publishes nothing usable, is
+    /// forced or entered, has a live local entry, or this request runs it. A
+    /// dependent that makes it run later takes the hit back
+    /// ([`announce_outcome`]).
+    async fn published_hit(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        addr: &Addr,
+        opts: &ResultOptions,
+    ) -> Option<Arc<EResult>> {
+        use crate::engine::event::BuildEventKind;
+        use hcore::events::{CacheHitKind, CacheOutcomeKind};
+        if opts.shell || rs.ctoken().is_cancelled() {
+            return None;
+        }
+        // Memoized: the entrypoint check read it.
+        let def = Arc::clone(self).get_def(Arc::clone(rs), addr).await.ok()?;
+        if def.target_def.dependents_key() != DependentsKey::PublishedHashout {
+            return None;
+        }
+        // As the top frame of `result_addr`: making the key can build deps.
+        rs.set_frozen(opts.frozen);
+        let published = self.published_key(rs, addr).await.ok()??;
+        // It missed, so it runs: its own scope says how that ends.
+        if rs.data.outcomes.lock().get(addr) == Some(&None) {
+            return None;
+        }
+        let outcome = match published.copy {
+            CacheHitKind::Local => CacheOutcomeKind::LocalHit,
+            CacheHitKind::Remote => CacheOutcomeKind::RemoteHit,
+            CacheHitKind::Unknown => CacheOutcomeKind::Unknown,
+        };
+        rs.emit(BuildEventKind::ResultStart {
+            addr: addr.format(),
+        });
+        announce_outcome(rs, addr, outcome, None, true);
+        rs.emit(result_end_event(rs, addr, None, EndBlame::Unknown, None));
+        Some(Arc::new(EResult {
+            artifacts: Vec::new(),
+            support_artifacts: Vec::new(),
+            artifacts_meta: published.key.entries,
+        }))
     }
 
     /// Keep-going's counterpart of [`blame_walk_failure`] (U2, D5).
@@ -6622,7 +6690,7 @@ impl Engine {
                                 cache: self.remote_caches.cache_name(&rev).map(str::to_owned),
                             });
                             let outcome = hcore::events::CacheOutcomeKind::RemoteHit;
-                            announce_outcome(&rs, addr, outcome, None);
+                            announce_outcome(&rs, addr, outcome, None, false);
                             // The one place the answer is already in hand: this cell
                             // just located the revision, so the lazy cell starts
                             // resolved and no caller re-fetches the manifest.
@@ -6649,6 +6717,7 @@ impl Engine {
                                 addr,
                                 hcore::events::CacheOutcomeKind::Miss,
                                 stale.as_ref().map(|(reason, _)| reason),
+                                def.target.dependents_key() == DependentsKey::PublishedHashout,
                             );
                             let executed = self
                                 .clone()
@@ -8380,7 +8449,8 @@ impl Engine {
             // goes out with the tier event, once.
             let addr_s = addr.format();
             rs.emit(crate::engine::event::BuildEventKind::LocalCacheHit { addr: addr_s });
-            announce_outcome(rs, addr, hcore::events::CacheOutcomeKind::LocalHit, None);
+            let outcome = hcore::events::CacheOutcomeKind::LocalHit;
+            announce_outcome(rs, addr, outcome, None, false);
         }
         Ok(probe)
     }
