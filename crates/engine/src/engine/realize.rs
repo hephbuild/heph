@@ -686,13 +686,13 @@ mod tests {
     struct Published {
         engine: Arc<Engine>,
         dir: TempDir,
-        _home: TempDir,
+        home: TempDir,
     }
 
     impl Published {
         /// `a` and `e` publish their hashes, and `b`, over `a`. `h`, over `a`
-        /// too, is a `"hashin"` one. The rest are `consumers`, cached or not,
-        /// each over its deps.
+        /// too, is a `"hashin"` one, and `g` is copied into the tree. The rest
+        /// are `consumers`, cached or not, each over its deps.
         fn new(consumers: &[(&str, bool, &[&str])]) -> anyhow::Result<Self> {
             let (dir, home) = (hcore::fsutil::tempdir()?, hcore::fsutil::tempdir()?);
             let run = |name: &str| {
@@ -703,7 +703,11 @@ mod tests {
                 )
             };
             let hashout = || ("remote", Value::String("hashout".to_string()));
+            let cached = ("enabled", Value::Bool(true));
+            let mut generated = target("g", run("g"), cached, &["//pkg:a"]);
+            generated.codegen = Some("copy".to_string());
             let mut targets = vec![
+                generated,
                 target("a", run("a"), hashout(), &[]),
                 target("e", run("e"), hashout(), &[]),
                 target("b", run("b"), hashout(), &["//pkg:a"]),
@@ -717,7 +721,7 @@ mod tests {
             Ok(Self {
                 engine: engine(&home, targets)?,
                 dir,
-                _home: home,
+                home,
             })
         }
 
@@ -746,6 +750,24 @@ mod tests {
                 .map(drop)
         }
 
+        /// `name` resolved by a request of its own, which has ended with what
+        /// it left behind: it removes a target's earlier revision once it is
+        /// over, and with it what a test published there meanwhile.
+        async fn alone(&self, name: &str) -> anyhow::Result<()> {
+            let rs = self.engine.new_state();
+            let left = rs.bg_pending();
+            let res = self.resolve(&rs, name).await;
+            drop(rs);
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while left.load(std::sync::atomic::Ordering::Acquire) > 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .context("the request leaves work behind")?;
+            res
+        }
+
         async fn meta(
             &self,
             rs: &Arc<RequestState>,
@@ -758,6 +780,11 @@ mod tests {
         /// The local entry of `name` under the key it has now is gone, and
         /// what was published for it stays.
         async fn forget(&self, name: &str) -> anyhow::Result<()> {
+            self.lose(name, true).await
+        }
+
+        /// The files of that entry are gone, and with `whole` the entry.
+        async fn lose(&self, name: &str, whole: bool) -> anyhow::Result<()> {
             let rs = self.engine.new_state();
             let hashin = self.meta(&rs, name).await?.hashin;
             let addr = hmodel::htaddr::parse_addr(&format!("//pkg:{name}"))?;
@@ -767,7 +794,9 @@ mod tests {
                 .await?
                 .context("no entry")?;
             let mut names: Vec<_> = manifest.artifacts.iter().map(|a| a.name.as_str()).collect();
-            names.push(crate::engine::local_cache::MANIFEST_V3);
+            if whole {
+                names.push(crate::engine::local_cache::MANIFEST_V3);
+            }
             self.engine.local_cache.delete_all(&addr, &hashin, &names)
         }
 
@@ -775,7 +804,7 @@ mod tests {
         /// it, and no local entry has it. A run makes `now`.
         async fn publish(&self, name: &str, value: &str, now: &str) -> anyhow::Result<()> {
             self.makes(name, value)?;
-            self.resolve(&self.engine.new_state(), name).await?;
+            self.alone(name).await?;
             self.forget(name).await?;
             self.makes(name, now)
         }
@@ -841,7 +870,7 @@ mod tests {
         p.meta(&rs, "b").await?;
         // Another process builds `b` where `a` is as published.
         p.makes("a", "old")?;
-        p.resolve(&p.engine.new_state(), "b").await?;
+        p.alone("b").await?;
         p.forget("a").await?;
         p.makes("a", "new")?;
         p.makes("b", "two")?;
@@ -855,7 +884,7 @@ mod tests {
     async fn assert_c2_keyed_again(p: &Published, unconfirmed: &str) -> anyhow::Result<()> {
         let confirmed = p.meta(&p.engine.new_state(), "c2").await?.hashin;
         assert_ne!(unconfirmed, confirmed, "`b` makes what was published");
-        p.resolve(&p.engine.new_state(), "c2").await?;
+        p.alone("c2").await?;
         assert_eq!(p.runs("c2"), 1, "it was stored under a key never confirmed");
         Ok(())
     }
@@ -903,7 +932,7 @@ mod tests {
         let p = Published::new(&[("m", true, &["//pkg:h"])])?;
         p.makes("h", "h")?;
         p.makes("a", "old")?;
-        p.resolve(&p.engine.new_state(), "h").await?;
+        p.alone("h").await?;
         p.forget("a").await?;
         // `a` runs until its value is there: `h` is realized first.
         std::fs::remove_file(p.dir.path().join("a"))?;
@@ -958,7 +987,7 @@ mod tests {
         use crate::engine::event::BuildEventKind as K;
         let p = Published::new(&[("x", false, &["//pkg:a"]), ("m", true, &["//pkg:a"])])?;
         p.makes("a", "old")?;
-        p.resolve(&p.engine.new_state(), "m").await?;
+        p.alone("m").await?;
         p.forget("a").await?;
         p.makes("a", "new")?;
 
@@ -993,6 +1022,38 @@ mod tests {
         Ok(())
     }
 
+    /// Nor does such a late hit write its files over those of the right key.
+    /// Nothing else stops it: the lookup under the right key cannot tell that
+    /// there will be a write-back under the wrong one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_late_hit_under_an_earlier_key_writes_nothing_back() -> anyhow::Result<()> {
+        let p = Published::new(&[("x", false, &["//pkg:a"])])?;
+        p.makes("a", "old")?;
+        p.makes("g", "over old")?;
+        p.alone("g").await?;
+        p.forget("a").await?;
+        p.makes("a", "new")?;
+        p.makes("g", "over new")?;
+
+        let rs = p.engine.new_state();
+        let held = p.hold("g", &p.meta(&rs, "g").await?.hashin).await?;
+        let late = p.resolve(&rs, "g");
+        let first = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            p.resolve(&rs, "x").await?;
+            p.resolve(&rs, "g").await?;
+            drop(held);
+            anyhow::Ok(())
+        };
+        let (late, first) = tokio::join!(late, first);
+        late?;
+        first?;
+        assert_eq!(p.runs("g"), 2);
+        let written = std::fs::read_to_string(p.home.path().join("pkg/o.txt"))?;
+        assert_eq!(written, "over new");
+        Ok(())
+    }
+
     /// I4: two dependents of one target, keyed on hashes read at different
     /// times that differ. Each is held to its own: one is keyed again, and
     /// both run once, under the key they have ever after.
@@ -1023,7 +1084,7 @@ mod tests {
         m2?;
         assert_eq!(p.runs("a"), before + 1);
         for name in ["m1", "m2"] {
-            p.resolve(&p.engine.new_state(), name).await?;
+            p.alone(name).await?;
             assert_eq!(p.runs(name), 1, "{name}");
         }
         Ok(())
@@ -1034,11 +1095,20 @@ mod tests {
     /// dependent again would never end.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_realized_target_is_not_read_again() -> anyhow::Result<()> {
-        let p = Published::new(&[("x", false, &["//pkg:a"]), ("m", true, &["//pkg:a"])])?;
+        let p = Published::new(&[
+            ("x", false, &["//pkg:a"]),
+            ("y", false, &["//pkg:e"]),
+            ("m", true, &["//pkg:a"]),
+        ])?;
         p.publish("a", "old", "new").await?;
+        p.publish("e", "old", "new").await?;
         let old = p.object("a").await?;
         let rs = p.engine.new_state();
         p.resolve(&rs, "x").await?;
+        // On to a generation nothing asked for what is published for `a` at:
+        // `x`, keyed again, found it cached.
+        p.resolve(&rs, "y").await?;
+        assert_eq!(rs.generation(), 2);
         p.forget("a").await?;
         p.put_object("a", &old)?;
         assert!(p.meta(&rs, "m").await?.realize.is_empty(), "read again");
@@ -1047,8 +1117,9 @@ mod tests {
         Ok(())
     }
 
-    /// I3 with a difference: neither the key a dependent had nor the one it
-    /// gets is locked while what it was keyed over runs.
+    /// I3 with a difference: the key a dependent had is not locked while what
+    /// it was keyed over runs. The dependent then runs once, under the key it
+    /// gets, and nothing is stored under the one it had.
     #[tokio::test(flavor = "multi_thread")]
     async fn settling_leaves_the_dependents_write_lock_free() -> anyhow::Result<()> {
         for (case, cached, force, files) in [
@@ -1056,11 +1127,15 @@ mod tests {
             ("forced", true, true, false),
             ("uncached", false, false, false),
             ("hit", true, false, true),
+            ("hit whose files are gone", true, false, true),
         ] {
             let p = Published::new(&[("m", cached, &["//pkg:a"])])?;
             p.makes("a", "old")?;
-            p.resolve(&p.engine.new_state(), if files { "m" } else { "a" })
-                .await?;
+            p.alone(if files { "m" } else { "a" }).await?;
+            if case == "hit whose files are gone" {
+                p.lose("m", false).await?;
+            }
+            let before = p.runs("m");
             p.forget("a").await?;
             // `a` blocks until its value is there.
             let (value, ran) = (p.dir.path().join("a"), p.runs("a"));
@@ -1097,6 +1172,18 @@ mod tests {
                 .await
                 .context(case)???;
             assert_eq!(p.runs("a"), ran + 1, "{case}");
+            assert_eq!(p.runs("m"), before + 1, "{case}");
+            let rs = p.engine.new_state();
+            let now = p.meta(&rs, "m").await?.hashin;
+            assert_ne!(now, hashin, "{case}");
+            for (key, want) in [(&now, cached), (&hashin, false)] {
+                // What it was found under stays until it is trimmed.
+                if files && *key == hashin {
+                    continue;
+                }
+                let entry = p.engine.read_manifest_blocking(rs.ctoken(), &addr, key);
+                assert_eq!(entry.await?.is_some(), want, "{case}: under {key}");
+            }
         }
         Ok(())
     }
