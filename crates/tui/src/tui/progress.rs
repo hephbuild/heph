@@ -634,8 +634,11 @@ impl BuildState {
                 if was_in_flight {
                     if error.is_some() && *cancelled {
                         // Stopped, not failed: in neither count, and not
-                        // a row of the Failed tab.
-                        self.cancelled += 1;
+                        // a row of the Failed tab. One that is a duplicate
+                        // too stopped nothing: the run may have ended well.
+                        if !duplicate {
+                            self.cancelled += 1;
+                        }
                     } else if error.is_some() {
                         self.errored += 1;
                         if upstream_of.is_none() {
@@ -5799,6 +5802,25 @@ mod tests {
         let log = ci_live_log(1, &[file.clone(), file]);
         assert_eq!(log.matches('✗').count(), 1, "{log}");
         assert!(log.contains("✗ d/BUILD"), "{log}");
+    }
+
+    /// A target only a query's look started: its row closes, and a run that
+    /// ended well still reads as one.
+    #[test]
+    fn an_end_that_is_neither_success_nor_failure_counts_as_nothing() {
+        let mut never = failed_end("//p:looked", None, true, None);
+        if let BuildEventKind::ResultEnd { duplicate, .. } = &mut never {
+            *duplicate = true;
+        }
+        let mut s = BuildState::default();
+        let start = BuildEventKind::ResultStart {
+            addr: "//p:looked".into(),
+        };
+        s.apply(&ev(0, start));
+        s.apply(&ev(1, never));
+        assert_eq!((s.completed, s.errored, s.cancelled), (0, 0, 0));
+        assert!(!s.unsuccessful());
+        assert_eq!(s.dash.in_flight_count(), 0);
     }
 
     /// A broken file announced through `//d:t1`, and `//d:t2` in the same
