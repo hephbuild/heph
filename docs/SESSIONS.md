@@ -513,10 +513,11 @@ same `FileSource` as `heph session`, and holds itself to more than a
 viewer's rules:
 
 - **Stats first.** Each poll (1 s while a session of the workspace is live,
-  5 s otherwise, none while the editor is unfocused) lists `~/.heph/sessions`
-  and stats each session's `meta.json` and `status.json`. A session is read
-  only when it is new, was live, or its files changed since a read found it
-  ended, so finished sessions cost a stat each.
+  5 s otherwise; while the editor is unfocused, 5 s as long as a session is
+  shown, then none) lists `~/.heph/sessions` and stats each session's
+  `meta.json` and `status.json`. A session is read only when it is new, was
+  live, or its files changed since a read found it ended, so finished
+  sessions cost a stat each.
 - **Reads through `SessionSource`.** `snapshot` for a session's progress,
   `list` (by the list command's own row builder) for `heph/sessions`. Never
   `events.ndjson`: progress comes from `status.json` alone, and a live
