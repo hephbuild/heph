@@ -506,7 +506,6 @@ where
     }
 
     /// Whether `key` has a cell still being computed.
-    #[cfg(test)]
     pub(crate) fn in_flight(&self, key: &K) -> bool {
         self.cache_lock(key)
             .get(key)

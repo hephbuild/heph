@@ -948,12 +948,20 @@ fn skip(rs: &RequestState, addr: &Addr, e: anyhow::Error) -> anyhow::Result<Look
 /// build met the cycle, or if it goes through a further look: which look to
 /// end is not known then.
 ///
+/// The probe goes on where the resolution at hand stopped, so it starts no
+/// build: one that nobody else needs could fail, and that would be told. If it
+/// comes to one that is neither done nor under way in this request
+/// ([`Engine::built_for_probe`]), it does not know every cycle, and `addr` is
+/// skipped here. That is so in a fail-fast request only, or if `addr` is being
+/// resolved by who asks: else each build was started before the probe.
+///
 /// What was being built when the look ended failed for that look only, so
 /// whoever asks for it next builds it again, up to the cycle or to its end.
 /// That is once per look that ends: the cost grows with the number of
 /// providers whose `get` builds on such a cycle.
 async fn hand_up(engine: &Arc<Engine>, rs: &RequestState, addr: &Addr) {
-    if !rs.look_is_open() {
+    // Under a look that is over, whatever this query answers is not kept.
+    if !rs.look_is_open() || rs.under_handed_look() {
         return;
     }
     let probe = rs.probe();
@@ -966,6 +974,10 @@ async fn hand_up(engine: &Arc<Engine>, rs: &RequestState, addr: &Addr) {
     let Ok(res) = hcore::hmemoizer::look(String::new, resolve).await else {
         return;
     };
+    if probe.settle_look() != LookState::Closed {
+        tracing::debug!(addr = %addr.format(), "its cycles are not known without a build");
+        return;
+    }
     let (rings, through) = probe.rings();
     let known = |e: &anyhow::Error| {
         only_cycles(e)
@@ -4142,6 +4154,16 @@ pub(crate) fn surface_top(is_top: bool, rs: &RequestState, e: anyhow::Error) -> 
     e
 }
 
+/// `outputs` as a memo key: distinct caller-side orderings of the same logical
+/// output set share one entry.
+fn sorted_outputs(outputs: &OutputMatcher) -> OutputMatcher {
+    let mut outputs = outputs.clone();
+    if let OutputMatcher::Exact(names) = &mut outputs {
+        names.sort();
+    }
+    outputs
+}
+
 impl Engine {
     /// Resolve a target's result.
     ///
@@ -4247,6 +4269,46 @@ impl Engine {
         e
     }
 
+    /// For a [probe](RequestState::probe), which starts no build: succeeds once
+    /// `addr` is built in this request. One that somebody else is building is
+    /// waited for: that starts nothing, and to refuse it would leave the
+    /// answer to which of the two came first. If that build waits for the
+    /// probe in turn, it is the probe that is given up ([`hand_up`]).
+    ///
+    /// Anything else gives up the probe, and fails with a cycle, as what is
+    /// skipped for one: a build that failed too, for that is not the probe's
+    /// to tell.
+    async fn built_for_probe(
+        &self,
+        rs: &Arc<RequestState>,
+        addr: &Addr,
+        outputs: &OutputMatcher,
+    ) -> anyhow::Result<()> {
+        let key = AddrKey(addr.clone());
+        let is_built = || matches!(rs.data.mem_locked_result.peek(&key), Some(Ok(_)));
+        if is_built() {
+            return Ok(());
+        }
+        // A group is not built itself: each member comes through here.
+        if let Some(Ok(def)) = rs.data.mem_def.peek(&key)
+            && def.target_def.transparent
+        {
+            return Ok(());
+        }
+        for is_top in [false, true] {
+            let key = (key.clone(), sorted_outputs(outputs), is_top);
+            rs.wait_if_in_flight(&rs.data.mem_result, key, addr).await;
+        }
+        // Asked for by other outputs.
+        rs.wait_if_in_flight(&rs.data.mem_locked_result, key.clone(), addr)
+            .await;
+        if is_built() {
+            return Ok(());
+        }
+        rs.give_up_probe();
+        Err(CycleError::through(addr.clone()).into())
+    }
+
     #[async_recursion]
     async fn result_addr_impl(
         self: Arc<Self>,
@@ -4307,6 +4369,9 @@ impl Engine {
         // Cycle check: fires for every caller (including those awaiting an in-flight future)
         // before the memoizer blocks, preventing memoizer deadlocks on dependency cycles.
         rs.track_build(addr).map_err(anyhow::Error::new)?;
+        if rs.probing() {
+            Box::pin(self.built_for_probe(&rs, addr, &outputs)).await?;
+        }
 
         // Set addr as parent so all sub-calls carry the right context for cycle detection.
         // Done outside the memoizer so context setup isn't buried in the deduplication boundary.
@@ -4332,12 +4397,6 @@ impl Engine {
                 .await;
         }
 
-        // Sort Exact output names so distinct caller-side orderings of the same
-        // logical output set share one memoizer entry.
-        let mut key_outputs = outputs.clone();
-        if let OutputMatcher::Exact(names) = &mut key_outputs {
-            names.sort();
-        }
         // `is_top` is part of the key: the same target can be reached both
         // top-level (is_top=true) and as a transparent-group member (is_top=false)
         // in one request, and a shared cell would have baked whichever frame won
@@ -4349,7 +4408,7 @@ impl Engine {
         // conservative rather than collapsed — the second variant hits the on-disk
         // cache (keyed by hashin, not is_top) so it costs a re-filter, not a
         // re-execute. Collapsing it is a separate simplification.
-        let key = (AddrKey(addr.clone()), key_outputs, is_top);
+        let key = (AddrKey(addr.clone()), sorted_outputs(&outputs), is_top);
         let opts = opts.clone();
         // Filled only if this call creates the cell: the read the computation
         // ran under, passed beside the memoized value rather than inside it.

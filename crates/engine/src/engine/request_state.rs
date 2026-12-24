@@ -1408,7 +1408,8 @@ pub(crate) enum LookState {
     Closed,
     /// It may: whether what is looked at matches is not known yet.
     Open,
-    /// It did: every query under the look fails with the cycles it meets.
+    /// It did: every query under the look fails with the cycles it meets. Of
+    /// a [probe](RequestState::probe): it was given up.
     HandedUp,
     /// It did, and then something other than a cycle came of it: what was
     /// resolved under this look says nothing, and it has to be made anew.
@@ -2840,6 +2841,30 @@ impl RequestState {
         }
     }
 
+    /// The [probe](Self::probe) this state is under, however deep.
+    fn probe_around(&self) -> Option<&Speculation> {
+        std::iter::successors(self.speculative.as_deref(), |look| look.parent.as_deref())
+            .find(|look| look.rings.is_some())
+    }
+
+    /// Whether this resolves for a [probe](Self::probe), which starts no build.
+    pub(crate) fn probing(&self) -> bool {
+        self.probe_around().is_some()
+    }
+
+    /// The probe this state is under needs a build it may not start, so it
+    /// cannot tell every cycle: it is over, as a look that was
+    /// [handed up](Self::hand_up) is. Whatever goes on under it fails, and
+    /// what a provider makes of that is not kept.
+    pub(crate) fn give_up_probe(&self) {
+        if let Some(probe) = self.probe_around() {
+            let mut state = probe.state.lock();
+            if *state == LookState::Closed {
+                *state = LookState::HandedUp;
+            }
+        }
+    }
+
     /// The look of this very state is over: how it went. One still open is
     /// closed.
     pub(crate) fn settle_look(&self) -> LookState {
@@ -2979,6 +3004,29 @@ impl RequestState {
                 _ => return res,
             }
         }
+    }
+
+    /// Wait for the computation of `key`, a cell of `addr`'s, if somebody else
+    /// is at it, however it ends. Never starts it: if it was dropped in
+    /// between, the cell gets a cycle that is marked as this look's, so
+    /// whoever else asks computes it ([`memoized`](Self::memoized)).
+    pub(crate) async fn wait_if_in_flight<K, T>(
+        &self,
+        memo: &Memoizer<K, Result<T, ArcErr>>,
+        key: K,
+        addr: &Addr,
+    ) where
+        K: std::hash::Hash + Eq + Send + Sync + 'static + std::fmt::Debug + Clone,
+        T: Clone + Send + Sync + 'static,
+    {
+        if !memo.in_flight(&key) {
+            return;
+        }
+        let waited = self.memoized(memo, key, || {
+            let addr = addr.clone();
+            move || async move { Err(CycleError::through(addr).into()) }
+        });
+        drop(waited.await);
     }
 
     /// Whether `e` is a cycle found under a look this state is not part of.

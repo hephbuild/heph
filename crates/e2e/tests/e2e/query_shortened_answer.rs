@@ -996,6 +996,212 @@ async fn a_look_adds_no_failure_to_a_fail_fast_request() -> anyhow::Result<()> {
 }
 
 const X: &str = "//side:x";
+const Y: &str = "//side:y";
+
+/// `//inner:c` leads back through `//tools:dep`, and needs `//side:y` as well,
+/// whose `get` builds `x`.
+fn ring_and_build(x: Target, more: Vec<Target>, extra: Extra) -> anyhow::Result<Graph> {
+    let mut targets = vec![
+        target(DEP, &[], &[&wanted()]),
+        target(B, &[], &[&query("tree_output(inner)")]),
+        generator(C, &[DEP, Y]),
+        target(Y, &[], &[]),
+        x,
+    ];
+    targets.extend(more);
+    graph_with(targets, &[(A, B), (Y, X)], extra)
+}
+
+/// How often each target of a request ran.
+fn runs(events: &mut Events) -> Vec<String> {
+    use heph::engine::event::BuildEventKind as Kind;
+    std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|event| match event.kind {
+            Kind::ExecuteStart { addr, .. } => Some(addr),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A fail-fast request stops at the cycle and never gets to `//side:y`. To
+/// know every cycle of `//inner:c`, the look goes on, but builds nothing for
+/// it: `//side:x`, which fails, is no one's then, and `//mid:b` is without
+/// `//inner:c`, as it is where a cycle ends no look.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_look_starts_no_build_past_the_cycle() -> anyhow::Result<()> {
+    let fails = || Target {
+        run: Some("exit 1".into()),
+        ..target(X, &[], &[])
+    };
+    let graph = ring_and_build(fails(), vec![], Extra::default())?;
+    let (rs, mut events) = graph.recorded(true);
+    assert_eq!(graph.output(&rs, DEP).await?, "dep\n");
+    assert_eq!(graph.output(&rs, B).await?, "b\n");
+    assert_eq!(rs.failures().len(), 0, "{:?}", rs.failures());
+    assert_eq!(runs(&mut events), [B, DEP]);
+
+    let (rs, mut events) = graph.recorded(true);
+    graph.output(&rs, DEP).await?;
+    assert_eq!(reported_failures(&rs, &mut events), [""; 0]);
+    Ok(())
+}
+
+/// Whatever the `get` of `//side:y` makes of the build it did not get for the
+/// look, it is asked again once `//side:y` is wanted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_build_refused_to_a_look_is_kept_for_no_one() -> anyhow::Result<()> {
+    for on_failed_build in [
+        OnFailedBuild::Fail,
+        OnFailedBuild::NotFound,
+        OnFailedBuild::GoOn,
+        OnFailedBuild::Text,
+    ] {
+        let extra = Extra {
+            on_failed_build,
+            ..Extra::default()
+        };
+        let graph = ring_and_build(target(X, &[], &[]), vec![], extra)?;
+        let (rs, mut events) = graph.recorded(true);
+        assert_eq!(graph.output(&rs, DEP).await?, "dep\n");
+        let ran = runs(&mut events);
+        assert!(!ran.contains(&X.to_owned()), "{on_failed_build:?}: {ran:?}");
+        assert_eq!(graph.output(&rs, Y).await?, "y\n", "{on_failed_build:?}");
+        let ran = runs(&mut events);
+        assert!(ran.contains(&X.to_owned()), "{on_failed_build:?}: {ran:?}");
+        assert_eq!(rs.failures().len(), 0, "{on_failed_build:?}");
+    }
+    Ok(())
+}
+
+/// What is built already is no build to start, by itself or in a group; nor is
+/// anything with keep-going, where the cycle stops nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_look_uses_what_is_built() -> anyhow::Result<()> {
+    const PART: &str = "//far:part";
+    let group = || Target {
+        driver: "group".into(),
+        run: None,
+        out: HashMap::new(),
+        ..target(X, &[], &[PART])
+    };
+    for (first, fail_fast) in [(Some(X), true), (None, false)] {
+        for (x, more) in [
+            (target(X, &[], &[]), vec![]),
+            (group(), vec![target(PART, &[], &[])]),
+        ] {
+            let graph = ring_and_build(x, more, Extra::default())?;
+            let (rs, mut events) = graph.recorded(fail_fast);
+            for target in first.into_iter().chain([DEP]) {
+                graph.output(&rs, target).await?;
+            }
+            let b = graph.output(&rs, B).await?;
+            assert_eq!(b, "dep\ny\nc\nb\n", "{first:?}, fail_fast={fail_fast}");
+            assert_eq!(reported_failures(&rs, &mut events), [""; 0]);
+        }
+    }
+    Ok(())
+}
+
+/// `//side:x` is being built for someone else, and is itself running or still
+/// waits for a dep: the look waits for it, and has the full answer. If it
+/// fails, that is not the look's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_look_waits_for_a_build_someone_else_started() -> anyhow::Result<()> {
+    const SLOW: &str = "//far:slow";
+    let gates = tempfile::tempdir()?;
+    let cases = [(X, true), (SLOW, true), (X, false), (SLOW, false)];
+    for (i, (slow, ends_well)) in cases.into_iter().enumerate() {
+        let gate = gates.path().join(i.to_string());
+        let end = if ends_well {
+            "echo slow > $OUT"
+        } else {
+            "exit 1"
+        };
+        let waits = |t: Target| Target {
+            run: Some(format!(
+                "while [ ! -e '{}' ]; do sleep 0.02; done; {end}",
+                gate.display()
+            )),
+            ..t
+        };
+        let (x, more) = match slow {
+            X => (waits(target(X, &[], &[])), vec![]),
+            _ => (target(X, &[], &[SLOW]), vec![waits(target(SLOW, &[], &[]))]),
+        };
+        let graph = Arc::new(ring_and_build(x, more, Extra::default())?);
+        let (rs, mut events) = graph.recorded(true);
+        let start = |target: &'static str| {
+            let (graph, rs) = (Arc::clone(&graph), Arc::clone(&rs));
+            tokio::spawn(async move { graph.output(&rs, target).await })
+        };
+        let x = start(X);
+        let mut ran = Vec::new();
+        tokio::time::timeout(BOUND, async {
+            while !ran.iter().any(|r| r == slow) {
+                ran.extend(runs(&mut events));
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .context("it never ran")?;
+        let dep = start(DEP);
+        // The inventory is the process's: another test's `//side` only opens
+        // the gate early.
+        let waited = || {
+            let mut cells = hcore::hmemoizer::inventory().into_iter();
+            cells.any(|c| {
+                c.tag.contains("result")
+                    && (c.key.contains("side") || c.key.contains("slow"))
+                    && c.waiters.is_some_and(|w| w > 1)
+            })
+        };
+        until("the look waits, or is over", || {
+            waited() || dep.is_finished()
+        })
+        .await?;
+        std::fs::write(&gate, "")?;
+        let at = format!("{slow} is slow, ends_well={ends_well}");
+        assert_eq!(dep.await?.with_context(|| at.clone())?, "dep\n", "{at}");
+        assert_eq!(x.await?.is_ok(), ends_well, "{at}");
+        if ends_well {
+            assert_eq!(graph.output(&rs, B).await?, "dep\ny\nc\nb\n", "{at}");
+        }
+        assert_eq!(rs.failures().len(), usize::from(!ends_well), "{at}");
+        ran.extend(runs(&mut events));
+        assert_eq!(
+            ran.iter().filter(|r| *r == X).count(),
+            usize::from(slow == X || ends_well)
+        );
+    }
+    Ok(())
+}
+
+/// `//side:x`, built for someone else, itself waits for the `//tools:dep` whose
+/// look would wait for it: the look does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_look_gives_up_on_a_build_that_waits_for_it() -> anyhow::Result<()> {
+    for fail_fast in MODES {
+        let held = Arc::new(Semaphore::new(0));
+        let extra = Extra {
+            held: vec![(addr(DEP), Arc::clone(&held))],
+            ..Extra::default()
+        };
+        let graph = Arc::new(ring_and_build(target(X, &[], &[DEP]), vec![], extra)?);
+        let rs = graph.state(fail_fast);
+        let start = |target: &'static str| {
+            let (graph, rs) = (Arc::clone(&graph), Arc::clone(&rs));
+            tokio::spawn(async move { graph.output(&rs, target).await })
+        };
+        let dep = start(DEP);
+        until("//tools:dep is resolved", || graph.gets(DEP) > 0).await?;
+        let x = start(X);
+        until("//side:x is resolved", || graph.gets(X) > 0).await?;
+        held.add_permits(1);
+        assert_eq!(dep.await??, "dep\n", "fail_fast={fail_fast}");
+        assert_eq!(x.await??, "dep\nx\n", "fail_fast={fail_fast}");
+    }
+    Ok(())
+}
 
 /// `//mid:b`'s query lists `//listed`, and that `list` builds `//side:x`,
 /// whose query meets the cycle of the look at `//outer:a`. Whatever the `list`

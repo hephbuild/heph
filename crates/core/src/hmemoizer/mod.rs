@@ -1078,6 +1078,12 @@ where
         self.inner.peek(key)
     }
 
+    /// Whether `key` is being computed right now. By the time a caller acts on
+    /// it, it may have ended.
+    pub fn in_flight(&self, key: &K) -> bool {
+        self.inner.in_flight(key)
+    }
+
     /// Remove `key` iff its computation has completed and its value satisfies
     /// `pred`, so the next call computes it again. An in-flight computation is
     /// never touched, and deciding on the stored value (not on the key alone)
