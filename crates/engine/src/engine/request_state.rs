@@ -1099,6 +1099,9 @@ pub struct RequestStateData {
     /// ([`RequestState::end_is_cancelled`]), by formatted addr: roots and
     /// what they took down. The report leaves them out.
     cancelled: Mutex<FxHashSet<String>>,
+    /// The targets that started and did not end yet, though they failed
+    /// ([`RequestState::withhold_end`]). Almost always none.
+    withheld_ends: Mutex<Vec<(Addr, Option<crate::engine::event::FetchScope>)>>,
     /// What `--fail-fast` stopped, for the report's `stopped by --fail-fast`
     /// lines. Written only under `--fail-fast`.
     fail_fast_log: Mutex<FailFastLog>,
@@ -2617,6 +2620,26 @@ impl RequestState {
         self.speculative.as_ref().map_or(0, |look| look.depth)
     }
 
+    /// Whether what this state resolves may be for a query's look only.
+    pub(crate) fn under_look(&self) -> bool {
+        self.speculative.is_some()
+    }
+
+    /// `addr` started and failed for a look only: a consumer reads the first
+    /// end of a target as its outcome, so it gets none until `addr` is built
+    /// again. If nobody does, the request's end closes it, as no failure.
+    pub(crate) fn withhold_end(&self, addr: Addr) {
+        let mut withheld = self.data.withheld_ends.lock();
+        if !withheld.iter().any(|(a, _)| *a == addr) {
+            withheld.push((addr, self.fetch_scope()));
+        }
+    }
+
+    /// `addr` ends: nothing is [withheld](Self::withhold_end) any more.
+    pub(crate) fn drop_withheld_end(&self, addr: &Addr) {
+        self.data.withheld_ends.lock().retain(|(a, _)| a != addr);
+    }
+
     /// [`Crumb::built`] of what is resolved right now, under the innermost look.
     fn head_built(&self) -> bool {
         let looks = self.looks();
@@ -3135,6 +3158,13 @@ impl RequestStateData {
 
 impl Drop for RequestStateData {
     fn drop(&mut self) {
+        for (addr, fetch) in std::mem::take(self.withheld_ends.get_mut()) {
+            self.dispatch(crate::engine::event::BuildEvent {
+                fetch,
+                at_unix_ms: crate::engine::event::now_unix_ms(),
+                kind: crate::engine::result::ended_ok(addr),
+            });
+        }
         // The pool's last change since the sampler's last tick, before the
         // stream ends: the trailing edge.
         if let Some(sampler) = self.pool_sampler.get().cloned() {
@@ -3484,6 +3514,7 @@ impl Engine {
             path_passes: std::sync::atomic::AtomicUsize::new(0),
             took_down: Mutex::new(FxHashMap::default()),
             cancelled: Mutex::new(FxHashSet::default()),
+            withheld_ends: Mutex::default(),
             fail_fast_log: Mutex::default(),
             approval,
             hash_only,

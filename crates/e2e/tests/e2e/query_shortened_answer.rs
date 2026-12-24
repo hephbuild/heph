@@ -139,6 +139,13 @@ impl Graph {
         self.ws.engine.new_state_with_fail_fast(fail_fast)
     }
 
+    /// [`state`](Self::state), and what it will emit.
+    fn recorded(&self, fail_fast: bool) -> (Arc<RequestState>, Events) {
+        let (tx, events) = tokio::sync::mpsc::unbounded_channel();
+        let engine = &self.ws.engine;
+        (engine.new_state_with_events(fail_fast, Some(tx)), events)
+    }
+
     /// Builds `target` and returns what it wrote.
     async fn output(&self, rs: &Arc<RequestState>, target: &str) -> anyhow::Result<String> {
         let (at, options) = (addr(target), ResultOptions::default());
@@ -167,8 +174,41 @@ impl Graph {
     }
 }
 
-/// `targets`, and a plain `//outer:a` if it is not one of them. `builds`: the `get` of `.0` builds `.1` first.
-/// `//outer:a` and each target whose `get` builds have a provider of their
+type Events = tokio::sync::mpsc::UnboundedReceiver<heph::engine::event::BuildEvent>;
+
+/// What a run that ended well says went wrong. The CLI prints, and exits by,
+/// the request's failures; the TUI, the line backend, `--json` and the GitHub
+/// hook count the ends that carry an error, and show what never ended.
+fn reported_failures(rs: &RequestState, events: &mut Events) -> Vec<String> {
+    use heph::engine::event::BuildEventKind as Kind;
+    let mut said: Vec<_> = rs
+        .failures()
+        .iter()
+        .map(|f| format!("recorded: {f}"))
+        .collect();
+    let mut running = std::collections::BTreeSet::new();
+    while let Ok(event) = events.try_recv() {
+        match event.kind {
+            Kind::ResultStart { addr } => drop(running.insert(addr)),
+            Kind::ResultEnd { addr, error, .. } => {
+                running.remove(&addr.format());
+                said.extend(error.map(|e| format!("{addr} ended with: {e}")));
+            }
+            Kind::ExecuteEnd { addr, error } => {
+                said.extend(error.map(|e| format!("{addr} ran into: {e}")));
+            }
+            Kind::FileFailed { file, .. } => said.push(format!("{file} failed")),
+            _ => {}
+        }
+    }
+    if !running.is_empty() {
+        said.push(format!("started and not ended: {running:?}"));
+    }
+    said
+}
+
+/// `targets`, and a plain `//outer:a` if it is not one of them. `builds`: the
+/// `get` of `.0` builds `.1` first. `//outer:a` and each target whose `get` builds have a provider of their
 /// own: a query under a `get` does not list the targets of that `get`'s
 /// provider.
 fn graph(targets: Vec<Target>, builds: &[(&str, &str)]) -> anyhow::Result<Graph> {
@@ -287,8 +327,9 @@ fn orders<T: Copy>(items: &[T]) -> Vec<Vec<T>> {
 
 /// Builds the targets of `want` one after the other in one request, in every
 /// order and in both [`MODES`], each time in a new workspace of `make`'s.
-/// Every target must write what `want` says; a failure lists each order in
-/// which one did not.
+/// Every target must write what `want` says, and none be reported as failed,
+/// not even one that failed for a look and was built again; a failure lists
+/// each order in which one did not.
 async fn same_in_every_order(
     make: impl Fn() -> anyhow::Result<Graph>,
     want: &[(&str, &str)],
@@ -297,19 +338,19 @@ async fn same_in_every_order(
     for fail_fast in MODES {
         for order in orders(want) {
             let graph = make()?;
-            let rs = graph.state(fail_fast);
+            let (rs, mut events) = graph.recorded(fail_fast);
+            let targets: Vec<_> = order.iter().map(|(t, _)| *t).collect();
+            let at = format!("fail_fast={fail_fast}, {}", targets.join(" then "));
             for (target, want) in &order {
                 let got = match graph.output(&rs, target).await {
                     Ok(got) if got == *want => continue,
                     Ok(got) => format!("wrote {got:?}, not {want:?}"),
                     Err(e) => format!("failed: {e:#}"),
                 };
-                let order: Vec<_> = order.iter().map(|(t, _)| *t).collect();
-                wrong.push(format!(
-                    "fail_fast={fail_fast}, {}: {target} {got}",
-                    order.join(" then ")
-                ));
+                wrong.push(format!("{at}: {target} {got}"));
             }
+            let reported = reported_failures(&rs, &mut events);
+            wrong.extend(reported.iter().map(|r| format!("{at}: {r}")));
         }
     }
     anyhow::ensure!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -698,8 +739,10 @@ async fn a_query_beside_the_one_that_met_the_cycle_keeps_no_short_answer() -> an
 
 /// `//mid:b` holds a credential whose source needs `//cred:t`, a tool it runs
 /// or the target that mints it, and it is `//cred:t` whose query takes
-/// `//inner:c`. The cycle passes through what the request keeps of a
-/// credential, and that it was found under a look holds there too.
+/// `//inner:c`, or that needs `//tools:dep` itself. The cycle passes through
+/// what the request keeps of a credential, and that it was found under a look
+/// holds there too. `//mid:b` has started by then: that it fails for the look
+/// is not how it ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cycle_through_a_credential_is_kept_for_no_one_else() -> anyhow::Result<()> {
     const T: &str = "//cred:t";
@@ -718,13 +761,20 @@ async fn a_cycle_through_a_credential_is_kept_for_no_one_else() -> anyhow::Resul
             r#"echo "$json" > $OUT_CREDENTIAL"#,
         ),
     ];
-    for (source, (group, file), run) in sources {
+    let needs = [
+        (query("tree_output(inner)"), "5\nb\n"),
+        (DEP.to_owned(), "4\nb\n"),
+    ];
+    let cases = sources
+        .iter()
+        .flat_map(|source| needs.iter().map(move |needs| (source, needs)));
+    for ((source, (group, file), run), (needs, b)) in cases {
         let make = || {
             let t = Target {
                 run: Some(format!("{material}; {run}")),
-                out: HashMap::from([(group.to_owned(), vec![file.to_owned()])]),
+                out: HashMap::from([((*group).to_owned(), vec![(*file).to_owned()])]),
                 cache: Some(Value::Bool(false)),
-                ..target(T, &[], &[&query("tree_output(inner)")])
+                ..target(T, &[], &[needs])
             };
             let b = Target {
                 run: Some("(echo ${#T}; echo b) > $OUT".into()),
@@ -748,8 +798,34 @@ async fn a_cycle_through_a_credential_is_kept_for_no_one_else() -> anyhow::Resul
                 },
             )
         };
-        let want = [(DEP, "dep\n"), (A, "a\n"), (B, "5\nb\n"), (C, "dep\nc\n")];
-        same_in_every_order(make, &want).await.context(source)?;
+        let want = [(DEP, "dep\n"), (A, "a\n"), (B, *b), (C, "dep\nc\n")];
+        let same = same_in_every_order(make, &want).await;
+        same.with_context(|| format!("{source}, {needs}"))?;
+
+        // Every consumer takes the first end for the outcome. There is one,
+        // also of a `//mid:b` that no one asks for after the look.
+        for asked in [&[DEP][..], &[DEP, B]] {
+            let graph = make()?;
+            let (rs, mut events) = graph.recorded(true);
+            for target in asked {
+                graph.output(&rs, target).await?;
+            }
+            drop(rs);
+            let mut ends = Vec::new();
+            let all = async {
+                while let Some(event) = events.recv().await {
+                    if let heph::engine::event::BuildEventKind::ResultEnd { addr, error, .. } =
+                        event.kind
+                        && addr.format() == B
+                    {
+                        ends.push(error);
+                    }
+                }
+            };
+            let all = tokio::time::timeout(BOUND, all).await;
+            all.context("the request does not end")?;
+            assert_eq!(ends, [None], "{asked:?}, {source}, {needs}");
+        }
     }
     Ok(())
 }

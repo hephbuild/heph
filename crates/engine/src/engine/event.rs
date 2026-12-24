@@ -182,9 +182,9 @@ impl ErrorDetail {
     }
 }
 
-/// Emits the scope's end event when it drops, built by `make_end`: held
+/// Emits the scope's end event when it drops, if `make_end` builds one: held
 /// in the scope's future, so the closure lives inline rather than boxed.
-struct EndGuard<M: FnOnce(Option<ErrorDetail>) -> BuildEventKind> {
+struct EndGuard<K: Into<Option<BuildEventKind>>, M: FnOnce(Option<ErrorDetail>) -> K> {
     data: Option<Arc<RequestStateData>>,
     make_end: Option<M>,
     error: Option<ErrorDetail>,
@@ -192,10 +192,11 @@ struct EndGuard<M: FnOnce(Option<ErrorDetail>) -> BuildEventKind> {
     fetch: Option<FetchScope>,
 }
 
-impl<M: FnOnce(Option<ErrorDetail>) -> BuildEventKind> Drop for EndGuard<M> {
+impl<K: Into<Option<BuildEventKind>>, M: FnOnce(Option<ErrorDetail>) -> K> Drop for EndGuard<K, M> {
     fn drop(&mut self) {
-        if let (Some(data), Some(make_end)) = (self.data.take(), self.make_end.take()) {
-            let kind = make_end(self.error.take());
+        if let (Some(data), Some(make_end)) = (self.data.take(), self.make_end.take())
+            && let Some(kind) = make_end(self.error.take()).into()
+        {
             data.dispatch(BuildEvent {
                 at_unix_ms: now_unix_ms(),
                 kind,
@@ -234,11 +235,12 @@ pub async fn emit_scope<T>(
 /// that leaves it where `make_end` reads it. The failure's detail is taken
 /// from the error as the body returned it, first, so a scope cancelled
 /// during that await still ends as the failure it was, without what the
-/// await would have added.
-pub async fn emit_scope_with<T, F: Future<Output = ()>>(
+/// await would have added. `make_end` may build none, for an end that is not
+/// one yet ([`RequestState::withhold_end`]).
+pub async fn emit_scope_with<T, F: Future<Output = ()>, K: Into<Option<BuildEventKind>>>(
     rs: &RequestState,
     start: BuildEventKind,
-    make_end: impl FnOnce(Option<ErrorDetail>) -> BuildEventKind + Send + 'static,
+    make_end: impl FnOnce(Option<ErrorDetail>) -> K + Send + 'static,
     on_error: impl FnOnce(anyhow::Error) -> (anyhow::Error, Option<F>),
     fut: impl Future<Output = anyhow::Result<T>>,
 ) -> anyhow::Result<T> {

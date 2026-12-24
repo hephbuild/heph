@@ -3531,6 +3531,7 @@ fn result_end_event(
     blame: EndBlame,
     log_readable: Option<bool>,
 ) -> crate::engine::event::BuildEventKind {
+    rs.drop_withheld_end(addr);
     match error {
         Some(mut d) => {
             d.upstream_of = None;
@@ -3590,21 +3591,26 @@ fn result_end_event(
                 failure,
             }
         }
-        None => crate::engine::event::BuildEventKind::ResultEnd {
-            cancelled: false,
-            duplicate: false,
-            addr: addr.clone(),
-            error: None,
-            upstream_of: None,
-            upstream_file: None,
-            path: Vec::new(),
-            exit_status: None,
-            exit_code: None,
-            log_tail: None,
-            timed_out: None,
-            left_behind: None,
-            failure: None,
-        },
+        None => ended_ok(addr.clone()),
+    }
+}
+
+/// The `ResultEnd` of a target that did not fail.
+pub(crate) fn ended_ok(addr: Addr) -> crate::engine::event::BuildEventKind {
+    crate::engine::event::BuildEventKind::ResultEnd {
+        cancelled: false,
+        duplicate: false,
+        addr,
+        error: None,
+        upstream_of: None,
+        upstream_file: None,
+        path: Vec::new(),
+        exit_status: None,
+        exit_code: None,
+        log_tail: None,
+        timed_out: None,
+        left_behind: None,
+        failure: None,
     }
 }
 
@@ -5053,6 +5059,11 @@ impl Engine {
         // is built.
         let blame: Arc<parking_lot::Mutex<EndBlame>> = Arc::default();
         let end_blame = Arc::clone(&blame);
+        // Set for a cycle met under a query's look: the query skips its
+        // candidate for it, so nobody's build failed, and this target is
+        // built again if anybody needs it.
+        let withhold: Arc<std::sync::OnceLock<()>> = Arc::default();
+        let withheld = Arc::clone(&withhold);
         let fate_rs = Arc::clone(&rs);
         let log_engine = Arc::clone(&self);
         let prime_engine = Arc::clone(&self);
@@ -5066,16 +5077,23 @@ impl Engine {
             // (root vs collateral), the exit status, the log tail and a timeout
             // belong.
             move |error| {
+                if withheld.get().is_some() {
+                    end_rs.withhold_end(end_addr);
+                    return None;
+                }
                 let blame = std::mem::take(&mut *end_blame.lock());
-                result_end_event(
+                Some(result_end_event(
                     &end_rs,
                     &end_addr,
                     error,
                     blame,
                     end_readable.get().copied(),
-                )
+                ))
             },
             |e| {
+                if fate_rs.under_look() && only_cycles(&e) {
+                    let _first: Result<(), ()> = withhold.set(());
+                }
                 let fate = failure_fate(addr, &e);
                 // A skipped target names its culprit's address (the culprit
                 // target, or the address that led into a broken file, with
