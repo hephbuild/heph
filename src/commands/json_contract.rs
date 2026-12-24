@@ -519,6 +519,7 @@ mod tests {
             "RemoteSkipped" => Derived(tool::scratch::RemoteSkipped::__OUTPUT_SHAPE),
             "LocalView" => Derived(tool::scratch::LocalView::__OUTPUT_SHAPE),
             "RemoteView" => Derived(tool::scratch::RemoteView::__OUTPUT_SHAPE),
+            "CacheOffView" => Derived(tool::scratch::CacheOffView::__OUTPUT_SHAPE),
             "PushOutcome" => Derived(tool::scratch::PushOutcome::__OUTPUT_SHAPE),
             "PullOutcome" => Derived(tool::scratch::PullOutcome::__OUTPUT_SHAPE),
             "Outcome" => Derived(crate::commands::run_json::Outcome::__OUTPUT_SHAPE),

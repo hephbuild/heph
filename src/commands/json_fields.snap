@@ -861,6 +861,11 @@ tool plugins	sources	[string]	free	default
 tool resolve-plugins	drivers	[string]	free	default
 tool resolve-plugins	providers	[string]	free	default
 tool scratch head	addr	string	free	default
+tool scratch head	caches_off	[object]	free	default
+tool scratch head	caches_off[].cache	string	free	default
+tool scratch head	caches_off[].credential	string	free	default
+tool scratch head	caches_off[].reason	string	free	default
+tool scratch head	caches_off[].remedy	[string]	free	default
 tool scratch head	lineage	string	free	default
 tool scratch head	local	[object]	free	default
 tool scratch head	local[].lineage	string	free	default
@@ -873,7 +878,6 @@ tool scratch head	remote[].generation	number?	free	default
 tool scratch head	remote[].lineage	string	free	default
 tool scratch head	remote[].produced_at	string?	free	default
 tool scratch head	remote[].producer	string?	free	default
-tool scratch head	remote_off	[string]	free	default
 tool scratch head	remote_skipped	"declared_local"	free	default
 tool scratch head	remote_skipped	"no_remote_cache"	free	default
 tool scratch head	remote_skipped	string?	free	default

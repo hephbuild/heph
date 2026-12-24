@@ -1713,8 +1713,10 @@ fn forget_scratch(engine: &Engine) -> anyhow::Result<()> {
 /// The one slot on disk, and the default lineage's directory in it.
 fn only_slot(engine: &Engine) -> anyhow::Result<(String, std::path::PathBuf)> {
     let slots = engine.scratch_slots()?;
-    assert_eq!(slots.len(), 1, "{slots:?}");
-    let slot = slots[0].slot.clone();
+    let [entry] = slots.as_slice() else {
+        panic!("one slot expected: {slots:?}");
+    };
+    let slot = entry.slot.clone();
     let dir = heph::engine::scratch_store::head_dir(&engine.home, &slot, engine.scratch_scope());
     Ok((slot, dir))
 }
@@ -1797,11 +1799,91 @@ async fn a_cold_scratch_fetches_the_caches_credential_without_a_lookup() -> anyh
     Ok(())
 }
 
-/// The error of publishing the only slot from a process of its own.
+/// A machine that never built, behind a cache holding a snapshot whose marker
+/// is `published`, and the counter of the credential's fetches.
+async fn cold_behind_a_credential(
+    server: &KvServer,
+) -> anyhow::Result<(Workspace, std::path::PathBuf)> {
+    let ws = built_behind_a_credential(vec![server.cache(true)]).await?;
+    let ran = bearer_credential(&ws);
+    let pusher = ws.reopen()?;
+    let (slot, dir) = only_slot(&pusher)?;
+    let rs = pusher.new_state();
+    pusher
+        .scratch_push(&rs, &slot, pusher.scratch_scope(), &dir, None, "run-1")
+        .await?;
+    forget_scratch(&pusher)?;
+    Ok((ws, ran))
+}
+
+/// [`uncached_target`], cached here and never looked up in the remote.
+fn local_only_target(marker: &str) -> String {
+    uncached_target(marker).replace("cache = False", r#"cache = {"remote": False}"#)
+}
+
+/// A cacheable target that looks in no remote cache takes the miss path, and
+/// its cold scratch fetches there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_locally_cached_targets_cold_scratch_fetches_the_credential() -> anyhow::Result<()> {
+    let server = KvServer::requiring_bearer(401)?;
+    let (ws, ran) = cold_behind_a_credential(&server).await?;
+    ws.write_build_file("app", &local_only_target("second"));
+    let cold = ws.reopen()?;
+    let before = lines(&ran);
+    assert_eq!(build_bounded(&cold).await?, "published");
+    assert_eq!(lines(&ran), before + 1, "one fetch");
+    Ok(())
+}
+
+/// `--no-scratch` restores nothing, so it needs nothing from the cache.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_no_scratch_run_fetches_no_credential() -> anyhow::Result<()> {
+    let server = KvServer::requiring_bearer(401)?;
+    let (ws, ran) = cold_behind_a_credential(&server).await?;
+    let before = lines(&ran);
+    for app in [uncached_target("second"), local_only_target("second")] {
+        ws.write_build_file("app", &app);
+        let e = ws.reopen()?;
+        let addr = heph::htaddr::parse_addr("//app:a")?;
+        let opts = ResultOptions {
+            no_scratch: true,
+            ..Default::default()
+        };
+        let run = Arc::clone(&e).result_addr(e.new_state(), &addr, OutputMatcher::All, &opts);
+        let r = tokio::time::timeout(CREDENTIAL_BOUND, run).await??;
+        assert_eq!(common::artifact_string(&r).trim(), "cold", "{app}");
+        assert_eq!(state(&e), Some(CacheCredentialState::NotBootstrapped));
+    }
+    assert_eq!(lines(&ran), before);
+    Ok(())
+}
+
+/// What the only slot's lineage was last published as, on this machine.
+fn local_meta(
+    engine: &Engine,
+) -> anyhow::Result<Option<heph::engine::scratch_remote::SnapshotMeta>> {
+    let (slot, _) = only_slot(engine)?;
+    Ok(heph::engine::scratch_remote::read_local_meta(
+        &engine.home,
+        &slot,
+        engine.scratch_scope(),
+    ))
+}
+
+/// The error of publishing the only slot from a process of its own, on top of
+/// what this machine last published.
 async fn push_error(engine: &Arc<Engine>) -> anyhow::Result<String> {
     let (slot, dir) = only_slot(engine)?;
+    let parent = local_meta(engine)?;
     let rs = engine.new_state();
-    let push = engine.scratch_push(&rs, &slot, engine.scratch_scope(), &dir, None, "run-1");
+    let push = engine.scratch_push(
+        &rs,
+        &slot,
+        engine.scratch_scope(),
+        &dir,
+        parent.as_ref(),
+        "run-1",
+    );
     Ok(format!(
         "{:#}",
         expect_err(push.await, "a cache whose credential fails is an error")
@@ -1824,16 +1906,22 @@ async fn a_push_names_the_credential_that_failed() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// One cache off does not keep the snapshot from the others, and is still an
-/// error: recorded as published, the cache would never get these contents.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_push_reaches_the_working_cache_and_reports_the_other() -> anyhow::Result<()> {
-    let (off, open) = (KvServer::requiring_bearer(401)?, KvServer::open()?);
+/// [`built_behind_a_credential`] with a second cache, `open`, that names none.
+async fn built_with_an_open_cache(off: &KvServer, open: &KvServer) -> anyhow::Result<Workspace> {
     let working = heph::engine::RemoteCacheDef {
         name: "open".to_owned(),
         ..open.cache(false)
     };
-    let ws = built_behind_a_credential(vec![off.cache(true), working]).await?;
+    built_behind_a_credential(vec![off.cache(true), working]).await
+}
+
+/// One cache off does not keep the snapshot from the others, and is still an
+/// error. The record it leaves matches no contents: taken for unchanged, the
+/// next push would never give the cache these.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_push_reaches_the_working_cache_and_reports_the_other() -> anyhow::Result<()> {
+    let (off, open) = (KvServer::requiring_bearer(401)?, KvServer::open()?);
+    let ws = built_with_an_open_cache(&off, &open).await?;
     let pusher = ws.reopen()?;
     let msg = push_error(&pusher).await?;
     assert!(msg.contains("published to `open` only"), "{msg}");
@@ -1841,26 +1929,60 @@ async fn a_push_reaches_the_working_cache_and_reports_the_other() -> anyhow::Res
     assert_eq!(open.objects(), 2, "the snapshot and its meta");
 
     let (slot, dir) = only_slot(&pusher)?;
-    let meta = |e: &Engine| {
-        heph::engine::scratch_remote::read_local_meta(&e.home, &slot, e.scratch_scope())
-    };
-    assert!(meta(&pusher).is_none(), "not recorded as published");
-    // Signed in, the same contents go to both.
+    let parent = local_meta(&pusher)?.expect("the partial publish is recorded");
+    assert_eq!((parent.generation, parent.content_hash.as_str()), (0, ""));
+    let published = pusher
+        .scratch_remote_head(&slot, pusher.scratch_scope(), &[])
+        .await
+        .expect("a head in the working cache");
+    assert!(
+        !published.meta.content_hash.is_empty(),
+        "what was uploaded keeps its hash"
+    );
+
+    // Signed in, the same contents go to both, as the next generation.
     bearer_credential(&ws);
     let pusher = ws.reopen()?;
-    pusher
+    let (generation, bytes) = pusher
         .scratch_push(
             &pusher.new_state(),
             &slot,
             pusher.scratch_scope(),
             &dir,
-            None,
+            Some(&parent),
             "run-2",
         )
         .await?;
+    assert_eq!(generation, 1);
+    assert!(bytes > 0, "not skipped as unchanged");
     assert_eq!(off.objects(), 2);
-    assert_eq!(open.objects(), 2, "the same snapshot, not a second one");
-    assert!(meta(&pusher).is_some());
+    assert_eq!(open.objects(), 4, "a second generation beside the first");
+    let meta = local_meta(&pusher)?.expect("recorded");
+    assert_eq!(meta.content_hash, published.meta.content_hash);
+    Ok(())
+}
+
+/// Two partial pushes in a row: the second is the newer generation, so it wins
+/// even though it is smaller. Of one generation the larger snapshot would.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_push_after_a_partial_one_supersedes_it() -> anyhow::Result<()> {
+    let (off, open) = (KvServer::requiring_bearer(401)?, KvServer::open()?);
+    let ws = built_with_an_open_cache(&off, &open).await?;
+    let pusher = ws.reopen()?;
+    let (slot, dir) = only_slot(&pusher)?;
+    std::fs::write(dir.join("bulk"), vec![0u8; 64 * 1024])?;
+    push_error(&pusher).await?;
+
+    std::fs::remove_file(dir.join("bulk"))?;
+    let pusher = ws.reopen()?;
+    push_error(&pusher).await?;
+    let head = pusher
+        .scratch_remote_head(&slot, pusher.scratch_scope(), &[])
+        .await
+        .expect("a head in the working cache");
+    assert_eq!(head.cache, "open");
+    assert_eq!(head.meta.generation, 1);
+    assert!(head.meta.bytes < 64 * 1024, "{:?}", head.meta);
     Ok(())
 }
 
@@ -1960,15 +2082,7 @@ async fn a_credentials_own_tool_runs_with_a_cold_scratch() -> anyhow::Result<()>
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_entrypoints_cold_scratch_fetches_the_credential() -> anyhow::Result<()> {
     let server = KvServer::requiring_bearer(401)?;
-    let ws = built_behind_a_credential(vec![server.cache(true)]).await?;
-    bearer_credential(&ws);
-    let pusher = ws.reopen()?;
-    let (slot, dir) = only_slot(&pusher)?;
-    let rs = pusher.new_state();
-    pusher
-        .scratch_push(&rs, &slot, pusher.scratch_scope(), &dir, None, "run-1")
-        .await?;
-    forget_scratch(&pusher)?;
+    let (ws, _ran) = cold_behind_a_credential(&server).await?;
 
     let out = ws.dir.path().join("seen");
     ws.write_build_file(

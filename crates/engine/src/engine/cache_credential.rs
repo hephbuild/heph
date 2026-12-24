@@ -1740,7 +1740,7 @@ impl Engine {
                 _ => {
                     let reason = match fetched.get(&cell.credential) {
                         Some(Some(PutBack::Cycle)) => "is needed to fetch itself",
-                        _ => "was not fetched",
+                        _ => "was not fetched; run the command again",
                     };
                     (reason.to_owned(), Vec::new())
                 }

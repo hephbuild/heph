@@ -50,6 +50,7 @@ use crate::engine::scratch_store::head_meta_path;
 use anyhow::Context as _;
 use borsh::{BorshDeserialize, BorshSerialize};
 use futures::StreamExt as _;
+use hcore::hasync::StdCancellationToken;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -86,7 +87,8 @@ pub struct SnapshotMeta {
     pub producer: String,
     /// Hash of the packed bytes. Recorded locally so a re-publish of unchanged
     /// contents can be skipped — the archive is deterministic (entries are
-    /// sorted), so identical contents hash identically.
+    /// sorted), so identical contents hash identically. Empty only in the
+    /// local record of a publish that missed a cache, which no contents match.
     pub content_hash: String,
     /// Absolute path the snapshot was produced at.
     ///
@@ -199,9 +201,36 @@ struct Packed {
     bytes: u64,
 }
 
+/// A writer that fails once `ctoken` is cancelled.
+///
+/// Packing runs as a blocking job, which outlives the future that awaits it:
+/// without this a Ctrl-C would hold the process until the archive is whole.
+struct StopOnCancel<W> {
+    inner: W,
+    ctoken: StdCancellationToken,
+}
+
+impl<W: std::io::Write> std::io::Write for StopOnCancel<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.ctoken.is_cancelled() {
+            // Not `Interrupted`, which `write_all` retries.
+            return Err(std::io::Error::other(hplugin::error::CancelledError));
+        }
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 /// Pack `dir` into a temp blob under `tmp_dir` (the engine's `remote-tmp`),
-/// hashing the archive on the way out.
-fn pack_to_temp(dir: &Path, tmp_dir: &Path) -> anyhow::Result<Packed> {
+/// hashing the archive on the way out. Fails soon after `ctoken` is cancelled.
+fn pack_to_temp(
+    dir: &Path,
+    tmp_dir: &Path,
+    ctoken: StdCancellationToken,
+) -> anyhow::Result<Packed> {
     // The guard exists before the file does, so an error past this point
     // unlinks whatever was written.
     let archive = TempBlob::new(tmp_dir);
@@ -210,10 +239,16 @@ fn pack_to_temp(dir: &Path, tmp_dir: &Path) -> anyhow::Result<Packed> {
         .create_new(true)
         .open(archive.path())
         .with_context(|| format!("create scratch snapshot temp file {:?}", archive.path()))?;
-    let out = std::io::BufWriter::with_capacity(SNAPSHOT_STREAM_BUF, file);
+    // Outside the buffer, so the token is read on every chunk the encoder
+    // emits rather than on every flush.
+    let out = StopOnCancel {
+        inner: std::io::BufWriter::with_capacity(SNAPSHOT_STREAM_BUF, file),
+        ctoken,
+    };
     let (digest, bytes) = pack(dir, out)?;
     let hash = digest.hash();
     digest
+        .inner
         .inner
         .into_inner()
         .map_err(std::io::IntoInnerError::into_error)
@@ -397,8 +432,9 @@ impl Engine {
     /// Fetches the credential of each writable cache that names one: a push
     /// runs no target, so nothing before it did. A cache whose credential
     /// fails makes the push an error naming it, after the snapshot went to
-    /// the caches that work; the publish is then not recorded locally, so a
-    /// later push sends the same contents again.
+    /// the caches that work. That partial publish is recorded locally with no
+    /// content hash: the next push is a new generation, so it wins over this
+    /// one, and is never taken for unchanged, so it reaches every cache.
     pub async fn scratch_push(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -419,13 +455,18 @@ impl Engine {
 
         let d = dir.to_path_buf();
         let tmp_dir = self.remote_tmp_dir().await?.to_path_buf();
+        let ctoken = rs.ctoken().clone();
+        let packed = hcore::blocking::run(move || pack_to_temp(&d, &tmp_dir, ctoken)).await;
+        // However the packing ended: what it failed with is the stop itself.
+        if rs.ctoken().is_cancelled() {
+            return Err(hplugin::error::CancelledError.into());
+        }
         let Packed {
             archive,
             hash,
             len: blob_len,
             bytes,
-        } = hcore::blocking::run(move || pack_to_temp(&d, &tmp_dir).map_err(std::io::Error::other))
-            .await?;
+        } = packed?;
 
         // `parent + 1` within this scope. A first publish — or one whose parent
         // came from another lineage — starts this scope at 0, because a
@@ -474,6 +515,11 @@ impl Engine {
                 .with_context(|| format!("upload scratch meta to `{name}`"))?;
         }
         if !off.is_empty() {
+            let partial = SnapshotMeta {
+                content_hash: String::new(),
+                ..meta
+            };
+            write_local_meta(&self.home, slot, scope, &partial);
             let published: Vec<String> = backends
                 .iter()
                 .map(|(name, _)| format!("`{name}`"))
@@ -717,7 +763,8 @@ mod tests {
 
         let remote_tmp = tmp.path().join("remote-tmp");
         std::fs::create_dir_all(&remote_tmp).expect("mkdir remote-tmp");
-        let packed = pack_to_temp(&src, &remote_tmp).expect("pack to temp");
+        let packed =
+            pack_to_temp(&src, &remote_tmp, StdCancellationToken::new()).expect("pack to temp");
         assert_eq!(packed.hash, digest.hash(), "same tree, same archive");
         assert_eq!(packed.len, digest.len);
         let path = packed.archive.path().to_path_buf();
@@ -745,6 +792,71 @@ mod tests {
         );
     }
 
+    /// A cancel part way stops the packing where it is, and leaves no archive.
+    #[test]
+    fn a_cancelled_packing_stops_part_way() {
+        /// Cancels once `after` bytes went through.
+        struct CancelAfter {
+            after: usize,
+            written: Arc<std::sync::atomic::AtomicUsize>,
+            ctoken: StdCancellationToken,
+        }
+        impl std::io::Write for CancelAfter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                use std::sync::atomic::Ordering::Relaxed;
+                if self.written.fetch_add(buf.len(), Relaxed) + buf.len() >= self.after {
+                    self.ctoken.cancel();
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let src = tmp.path().join("head");
+        std::fs::create_dir_all(&src).expect("mkdir");
+        let mut x = 1u32;
+        let body: Vec<u8> = (0..4 * 1024 * 1024)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x as u8
+            })
+            .collect();
+        std::fs::write(src.join("bulk"), &body).expect("write");
+
+        let written = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ctoken = StdCancellationToken::new();
+        let out = StopOnCancel {
+            inner: CancelAfter {
+                after: 256 * 1024,
+                written: Arc::clone(&written),
+                ctoken: ctoken.clone(),
+            },
+            ctoken: ctoken.clone(),
+        };
+        assert!(pack(&src, out).is_err(), "the packing must stop");
+        let written = written.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            written < body.len() / 2,
+            "stopped soon after the cancel: {written} bytes"
+        );
+
+        let remote_tmp = tmp.path().join("remote-tmp");
+        std::fs::create_dir_all(&remote_tmp).expect("mkdir remote-tmp");
+        assert!(pack_to_temp(&src, &remote_tmp, ctoken).is_err());
+        assert_eq!(
+            std::fs::read_dir(&remote_tmp)
+                .expect("ls remote-tmp")
+                .count(),
+            0,
+            "no archive is left behind",
+        );
+    }
+
     /// A heph killed between packing a snapshot and finishing its upload never
     /// drops the guard, and leaves a whole compressed cache behind. It lands
     /// under `remote-tmp`, where the age-gated sweep reclaims it like any blob
@@ -759,8 +871,9 @@ mod tests {
         std::fs::create_dir_all(&remote_tmp).expect("mkdir remote-tmp");
 
         // The kill: no destructor runs.
-        let packed =
-            std::mem::ManuallyDrop::new(pack_to_temp(&src, &remote_tmp).expect("pack to temp"));
+        let packed = std::mem::ManuallyDrop::new(
+            pack_to_temp(&src, &remote_tmp, StdCancellationToken::new()).expect("pack to temp"),
+        );
         let path = packed.archive.path().to_path_buf();
         assert!(path.exists(), "the killed run left its archive behind");
 
