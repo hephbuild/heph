@@ -16,6 +16,7 @@ use crate::engine::query::{Candidate, FamilyListing, reconcile_by_name};
 use crate::engine::realize::{Settled, Unrealized};
 use crate::engine::request_state::{AddrKey, RequestState};
 use crate::engine::spec::EngineTargetSpec;
+use crate::engine::transparent_merge::GroupRead;
 use async_recursion::async_recursion;
 use enclose::enclose;
 use hcore::hasync::Cancellable;
@@ -4030,7 +4031,9 @@ impl Engine {
     ) -> BoxedResultFuture<'a> {
         crate::engine::credential_flight::debug_assert_no_producer_flight("result_addr", addr);
         Box::pin(async move {
-            let (result, _) = self.result_addr_impl(rs, addr, outputs, opts).await?;
+            let (result, _) = self
+                .result_addr_impl(rs, addr, outputs, opts, false)
+                .await?;
             Ok(result)
         })
     }
@@ -4048,7 +4051,7 @@ impl Engine {
         opts: &'a ResultOptions,
     ) -> BoxedResultFuture<'a, (Arc<EResult>, Arc<[Unrealized]>)> {
         crate::engine::credential_flight::debug_assert_no_producer_flight("result_addr", addr);
-        Box::pin(self.result_addr_impl(rs, addr, outputs, opts))
+        Box::pin(self.result_addr_impl(rs, addr, outputs, opts, false))
     }
 
     /// A dep's result as a consumer referencing it as `r` reads it (D2): the
@@ -4066,7 +4069,32 @@ impl Engine {
     ) -> BoxedResultFuture<'a> {
         Box::pin(async move {
             let outputs = crate::engine::meta::matcher_for(r);
-            let (result, _) = self.result_addr_impl(rs, &r.r#ref, outputs, opts).await?;
+            let (result, _) = self
+                .result_addr_impl(rs, &r.r#ref, outputs, opts, false)
+                .await?;
+            Ok(result)
+        })
+    }
+
+    /// [`result_for`](Self::result_for) for the member `r` of a group that a
+    /// selection matched without naming it, and asks no files of: a
+    /// `"hashout"` member, of a nested group too, is a hit on its published
+    /// hashes ([`published_hit`](Self::published_hit)). Any other is resolved.
+    pub(crate) fn hashes_or_result_for<'a>(
+        self: Arc<Self>,
+        rs: Arc<RequestState>,
+        r: &'a crate::engine::driver::TargetAddr,
+        opts: &'a ResultOptions,
+    ) -> BoxedResultFuture<'a> {
+        Box::pin(async move {
+            let hit = self.published_hit(&rs, &r.r#ref, r.output.as_deref(), opts);
+            if let Some(hit) = hit.await {
+                return Ok(hit);
+            }
+            let outputs = crate::engine::meta::matcher_for(r);
+            let (result, _) = self
+                .result_addr_impl(rs, &r.r#ref, outputs, opts, true)
+                .await?;
             Ok(result)
         })
     }
@@ -4141,12 +4169,18 @@ impl Engine {
         e
     }
 
+    /// `hashes_do`: of a transparent group, whether its members' published
+    /// hashes stand in for them ([`hashes_or_result_for`]). Any other target
+    /// ignores it.
+    ///
+    /// [`hashes_or_result_for`]: Self::hashes_or_result_for
     async fn result_addr_impl(
         self: Arc<Self>,
         rs: Arc<RequestState>,
         addr: &Addr,
         outputs: OutputMatcher,
         opts: &ResultOptions,
+        hashes_do: bool,
     ) -> anyhow::Result<(Arc<EResult>, Arc<[Unrealized]>)> {
         if opts.shell && opts.interactive.is_none() {
             return Err(ShellNeedsSingleTarget::NotInteractive { addr: addr.clone() }.into());
@@ -4220,9 +4254,13 @@ impl Engine {
             }
         };
         if def.target_def.transparent {
-            let result = self
-                .transparent_result(rs, addr, &def, &outputs, opts, is_top)
-                .await?;
+            let read = GroupRead {
+                outputs: &outputs,
+                opts,
+                is_top,
+                hashes_do,
+            };
+            let result = self.transparent_result(rs, addr, &def, read).await?;
             return Ok((result, Arc::default()));
         }
 
@@ -4740,12 +4778,16 @@ impl Engine {
                         // from here, it reached only the end-of-run report.
                         Ok(()) | Err(_) => {
                             let hit = match hashes_do {
-                                true => engine.published_hit(&rs, &addr, &opts).await,
+                                true => engine.published_hit(&rs, &addr, None, &opts).await,
                                 false => None,
                             };
                             match hit {
                                 Some(hit) => Ok(hit),
-                                None => engine.result_addr(rs, &addr, outputs, &opts).await,
+                                None => Box::pin(
+                                    engine.result_addr_impl(rs, &addr, outputs, &opts, hashes_do),
+                                )
+                                .await
+                                .map(|(result, _)| result),
                             }
                         }
                     };
@@ -4863,29 +4905,36 @@ impl Engine {
         })
     }
 
-    /// The hit a selection takes `addr` for when it matched it without naming
-    /// it and asks for no files: a `"hashout"` target whose hashes are
-    /// published is not run (I8). It has no artifacts, only their hashes.
+    /// The hit a selection takes `addr` for when it matched it, or a group it
+    /// is in, without naming either and asks for no files: a `"hashout"`
+    /// target whose hashes are published is not run (I8). It has no artifacts,
+    /// only their hashes. `output` is the output group a group's reference to
+    /// it selects.
     ///
     /// `None` when it is to be resolved as any other target, which reports
-    /// whatever went wrong here as its own: it publishes nothing usable, is
-    /// forced or entered, has a live local entry, or this request runs it. A
-    /// dependent that makes it run later takes the hit back
+    /// whatever went wrong here as its own: it publishes nothing usable, has
+    /// no such output, is forced or entered, has a live local entry, or this
+    /// request runs it. A dependent that makes it run later takes the hit back
     /// ([`announce_outcome`]).
     async fn published_hit(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         addr: &Addr,
+        output: Option<&str>,
         opts: &ResultOptions,
     ) -> Option<Arc<EResult>> {
         use crate::engine::event::BuildEventKind;
         use hcore::events::{CacheHitKind, CacheOutcomeKind};
-        if opts.shell || rs.ctoken().is_cancelled() {
+        // A forced group's members are forced, and the selection need not
+        // have them: `published_key` asks only it.
+        if opts.shell || opts.force || opts.no_scratch || rs.ctoken().is_cancelled() {
             return None;
         }
         // Memoized: the entrypoint check read it.
         let def = Arc::clone(self).get_def(Arc::clone(rs), addr).await.ok()?;
-        if def.target_def.dependents_key() != DependentsKey::PublishedHashout {
+        if def.target_def.dependents_key() != DependentsKey::PublishedHashout
+            || output.is_some_and(|o| def.target_def.outputs.iter().all(|out| out.group != o))
+        {
             return None;
         }
         // As the top frame of `result_addr`: making the key can build deps.

@@ -3,7 +3,8 @@
 //! as that member's own reference selects it (D2), so a member `:m|y`
 //! contributes its `y` group alone, as it does to a consumer's key.
 //!
-//! Every member read goes through [`Engine::result_for`]; `tests/root`'s
+//! Every member read goes through [`Engine::result_for`], or
+//! [`Engine::hashes_or_result_for`] where hashes are enough; `tests/root`'s
 //! `consumer_reads_go_through_result_for` gate refuses a direct
 //! `result_addr` here (D9).
 
@@ -46,6 +47,17 @@ pub(crate) fn distinct_members<'a>(inputs: impl IntoIterator<Item = &'a Input>) 
     out
 }
 
+/// How a transparent target is read.
+#[derive(Clone, Copy)]
+pub(crate) struct GroupRead<'a> {
+    pub(crate) outputs: &'a OutputMatcher,
+    pub(crate) opts: &'a ResultOptions,
+    pub(crate) is_top: bool,
+    /// Whether a member's published hashes stand in for it
+    /// ([`Engine::hashes_or_result_for`]), in a nested group too.
+    pub(crate) hashes_do: bool,
+}
+
 impl Engine {
     /// The result of the transparent target `addr`, whose def is `def`: the
     /// results of the members `outputs` selects ([`select`], the function
@@ -56,10 +68,14 @@ impl Engine {
         rs: Arc<RequestState>,
         addr: &Addr,
         def: &ExtendedTargetDef,
-        outputs: &OutputMatcher,
-        opts: &ResultOptions,
-        is_top: bool,
+        read: GroupRead<'_>,
     ) -> anyhow::Result<Arc<EResult>> {
+        let GroupRead {
+            outputs,
+            opts,
+            is_top,
+            hashes_do,
+        } = read;
         let selection = match select(&def.target_def, outputs) {
             Ok(selection) => selection,
             Err(refusal) => {
@@ -163,10 +179,11 @@ impl Engine {
                     // to memoize), so a deep group chain nests one boxed
                     // poll frame per level. See the pinned 2 MiB
                     // deep_transparent_group test.
-                    crate::engine::grow_stack::grow_stack(
-                        engine.result_for(rs, &member, &opts),
-                    )
-                    .await
+                    let read = match hashes_do {
+                        true => engine.hashes_or_result_for(rs, &member, &opts),
+                        false => engine.result_for(rs, &member, &opts),
+                    };
+                    crate::engine::grow_stack::grow_stack(read).await
                 })
             })
             .collect();

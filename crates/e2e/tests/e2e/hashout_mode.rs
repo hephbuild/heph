@@ -910,6 +910,7 @@ fn counted(events: &[K], addr: &str) -> Vec<String> {
 async fn named_and_forced_deps_run() -> anyhow::Result<()> {
     let hp = parse_addr("//pkg:hp")?;
     let pattern = || Matcher::Driver("hostpaths".to_owned());
+    let groups = || Matcher::Label("groups".to_owned());
     let named = Matcher::Or(vec![pattern(), Matcher::Addr(hp.clone())]);
     let both = Matcher::And(vec![pattern(), Matcher::Addr(hp)]);
     let plain = ResultOptions::default;
@@ -991,6 +992,78 @@ async fn named_and_forced_deps_run() -> anyhow::Result<()> {
             1,
             vec![],
         ),
+        // Twice in a group, once in one nested there.
+        (
+            "in a group",
+            groups(),
+            &none,
+            plain(),
+            good,
+            vec![],
+            0,
+            vec!["RemoteHit"],
+        ),
+        (
+            "beside its group",
+            Matcher::Or(vec![pattern(), groups()]),
+            &none,
+            plain(),
+            good,
+            vec![],
+            0,
+            vec!["RemoteHit"],
+        ),
+        (
+            "in a group, needed later",
+            groups(),
+            &none,
+            plain(),
+            good,
+            vec!["//pkg:mid"],
+            1,
+            vec!["RemoteHit", "not Remote"],
+        ),
+        (
+            "in a named group",
+            Matcher::Or(vec![groups(), Matcher::Addr(parse_addr("//pkg:nested")?)]),
+            &none,
+            plain(),
+            good,
+            vec![],
+            1,
+            vec!["Miss"],
+        ),
+        (
+            "in a group, files",
+            groups(),
+            &all,
+            plain(),
+            good,
+            vec![],
+            1,
+            vec!["Miss"],
+        ),
+        (
+            "in a group, unusable",
+            groups(),
+            &none,
+            plain(),
+            false,
+            vec![],
+            1,
+            vec!["Miss"],
+        ),
+        // The selection has the group alone.
+        (
+            "in a forced group",
+            groups(),
+            &none,
+            forced(),
+            good,
+            vec![],
+            1,
+            vec![],
+        ),
     ] {
         let fleet = Fleet::of("hashout")?;
         let cold = fleet.cold("x", &["//pkg:mid"]).await?;
@@ -1009,6 +1082,20 @@ async fn named_and_forced_deps_run() -> anyhow::Result<()> {
             assert_eq!(counted(&again, "//pkg:hp"), ["LocalHit"]);
         }
     }
+    Ok(())
+}
+
+/// A group that asks its member for an output it does not have fails, though
+/// the member's hashes are published.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_output_in_a_group_is_no_hit() -> anyhow::Result<()> {
+    let fleet = Fleet::of("hashout")?;
+    let cold = fleet.cold("x", &["//pkg:mid"]).await?;
+    let matcher = Matcher::Label("no_output".to_owned());
+    let opts = ResultOptions::default();
+    let (ok, events) = select(&cold.engine, &matcher, OutputMatcher::None, opts, &[]).await?;
+    assert!(!ok);
+    assert_eq!(counted(&events, "//pkg:hp"), Vec::<String>::new());
     Ok(())
 }
 

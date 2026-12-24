@@ -194,6 +194,8 @@ target(name = "test", driver = "bash", deps = {"in": ["//pkg:mid"]}, out = "t.tx
        run = "test -e @STORE@/path || exit 7; cat $SRC_IN > $OUT")
 target(name = "g", driver = "group", deps = ["//pkg:hp"])
 target(name = "forced", driver = "group", deps = ["//pkg:test"])
+target(name = "nested", driver = "group", deps = ["//pkg:g", "//pkg:hp"], labels = ["groups"])
+target(name = "no_output", driver = "group", deps = ["//pkg:hp|nope"], labels = ["no_output"])
 target(name = "through_group", driver = "bash", deps = {"in": ["//pkg:g"]}, out = "o.txt",
        run = "echo a > $OUT")
 target(name = "through_hash", driver = "bash", hash_deps = ["//pkg:hp"], out = "o.txt",
