@@ -240,6 +240,7 @@ impl ProviderExecutor for EngineProviderExecutor {
                     &ResultOptions::default(),
                 )
                 .await
+                .map_err(as_one_cycle)
         }))
     }
 
@@ -686,6 +687,26 @@ pub(crate) async fn look_at<T>(
     }
 }
 
+/// Whether all `e` says is that there are cycles: what a query skips a
+/// candidate for, and a `get` its provider. With keep-going a target reports
+/// every dep that failed, so one that leads back in two ways fails with two
+/// cycles; a cycle beside another failure is that failure.
+pub(crate) fn only_cycles(e: &anyhow::Error) -> bool {
+    hcore::hmemoizer::only::<CycleError>(e)
+}
+
+/// `e`, what a provider's callback failed with, as one cycle if cycles are all
+/// it is: a plugin across the ABI is told of a cycle, not of an aggregate.
+fn as_one_cycle(e: anyhow::Error) -> anyhow::Error {
+    if downcast_chain_ref::<CycleError>(&e).is_some() || !only_cycles(&e) {
+        return e;
+    }
+    match hcore::hmemoizer::find::<CycleError>(&e).cloned() {
+        Some(first) => e.context(first),
+        None => e,
+    }
+}
+
 /// Whether a query-target candidate that neither its addr nor a listed No
 /// decided matches `m`: by its resolved spec, then by its parsed def if the
 /// spec shrugs. `Ok(false)` for a candidate that was never there (not found,
@@ -716,7 +737,7 @@ async fn resolved_match(
         Err(e) if crate::engine::params::refused_arg(addr, &e).is_some() => return Ok(false),
         // Cycle means this target depends (transitively) on the current query
         // caller. It cannot be a dep of the caller — skip it rather than error.
-        Err(e) if downcast_chain_ref::<CycleError>(&e).is_some() => return Ok(false),
+        Err(e) if only_cycles(&e) => return Ok(false),
         Err(e) => return Err(e),
     };
     let family = spec
@@ -764,7 +785,7 @@ async fn resolved_match(
             let def = match look_at(addr, Arc::clone(engine).get_def(spec_rs, addr)).await {
                 Ok(def) => def,
                 // Same as for the spec: a cycle back to the caller is no dep.
-                Err(e) if downcast_chain_ref::<CycleError>(&e).is_some() => return Ok(false),
+                Err(e) if only_cycles(&e) => return Ok(false),
                 Err(e) => return Err(e),
             };
             Ok(matches(&def.target_def))
@@ -8548,7 +8569,7 @@ impl Engine {
                 // Return e directly (not bail!(e)) to preserve typed-error downcast
                 // through the anyhow::Error chain — required for CycleError handling.
                 Err(GetError::Other(e)) => {
-                    if downcast_chain_ref::<CycleError>(&e).is_some() {
+                    if only_cycles(&e) {
                         pending_cycle = Some(e);
                         continue;
                     }
@@ -12255,6 +12276,10 @@ mod tests {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum FailKind {
         Cycle,
+        /// Two cycles at once, as a build it asked for reports with keep-going.
+        TwoCycles,
+        /// A cycle beside another failure.
+        CycleAndTyped,
         Typed,
     }
 
@@ -12312,6 +12337,20 @@ mod tests {
                     (true, FailKind::Cycle) => {
                         Err(GetError::Other(CycleError::through(addr).into()))
                     }
+                    (true, FailKind::TwoCycles) => Err(GetError::Other(
+                        MultiError(vec![
+                            CycleError::through(addr.clone()).into(),
+                            CycleError::through(addr).into(),
+                        ])
+                        .into(),
+                    )),
+                    (true, FailKind::CycleAndTyped) => Err(GetError::Other(
+                        MultiError(vec![
+                            CycleError::through(addr).into(),
+                            ProviderBlewUp.into(),
+                        ])
+                        .into(),
+                    )),
                     (true, FailKind::Typed) => Err(GetError::Other(ProviderBlewUp.into())),
                 }
             })
@@ -12375,6 +12414,22 @@ mod tests {
             vec!["lbl".to_string()],
             "must resolve via the non-cyclic provider"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn get_spec_falls_through_two_cycles_but_not_a_failure_beside_one() -> anyhow::Result<()>
+    {
+        let addr = hmodel::htaddr::parse_addr("//pkg:t")?;
+        for (kind, resolves) in [
+            (FailKind::TwoCycles, true),
+            (FailKind::CycleAndTyped, false),
+        ] {
+            let target = static_target("//pkg:t", &["lbl"], &[]);
+            let engine = engine_with_failing("//pkg:t", kind, vec![target])?;
+            let spec = engine.clone().get_spec(engine.new_state(), &addr).await;
+            assert_eq!(spec.is_ok(), resolves);
+        }
         Ok(())
     }
 

@@ -2,15 +2,14 @@ use std::sync::Arc;
 
 use enclose::enclose;
 use futures::{Stream, TryStreamExt};
-use hcore::hmemoizer::downcast_chain_ref;
 use hmodel::htaddr::Addr;
 use hmodel::htmatcher::Matcher;
 
 use crate::engine::Engine;
 use crate::engine::discovery::{Discovery, GapScope, Gaps, Stage, is_cancellation, provider_of};
-use crate::engine::error::CycleError;
 use crate::engine::query::skip_unresolvable;
 use crate::engine::request_state::RequestState;
+use crate::engine::result::only_cycles;
 
 impl Engine {
     /// Stream every target in `scope` that declares `target` as a direct
@@ -70,7 +69,7 @@ async fn resolve_dependent(
     // a candidate that cycles back to the query target cannot be a resolvable
     // dependent either. Skip it the way the query resolver does.
     let res = match res {
-        Err(e) if downcast_chain_ref::<CycleError>(&e).is_some() => return Ok(None),
+        Err(e) if only_cycles(&e) => return Ok(None),
         res => res,
     };
     let def = match (skip_unresolvable(&candidate, res), gaps) {

@@ -2,12 +2,12 @@ use crate::engine::Engine;
 use crate::engine::discovery::{
     Discovery, GapScope, Gaps, Stage, is_cancellation, provider_of, walked_package,
 };
-use crate::engine::error::{CancelledError, CycleError, TargetNotFoundError};
+use crate::engine::error::{CancelledError, TargetNotFoundError};
 use crate::engine::packages::merge_packages;
 use crate::engine::params::refused_arg;
 use crate::engine::provider::ListRequest;
 use crate::engine::request_state::RequestState;
-use crate::engine::result::look_at;
+use crate::engine::result::{look_at, only_cycles};
 use crate::engine::spec::EngineTargetSpec;
 use enclose::enclose;
 use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
@@ -467,7 +467,7 @@ impl Engine {
                                 // A target that refuses the candidate's args
                                 // (see `skip_unresolvable`).
                                 Err(e) if refused_arg(&addr, &e).is_some() => continue,
-                                Err(e) if downcast_chain_ref::<CycleError>(&e).is_some() => continue,
+                                Err(e) if only_cycles(&e) => continue,
                                 Err(e) => match &gaps {
                                     Some(gaps) if !is_cancellation(&rs, &e) => {
                                         skipped_any = true;
@@ -504,7 +504,7 @@ impl Engine {
                                         Ok(def) => def,
                                         // Cycle means this candidate transitively depends on the
                                         // query caller — it cannot be a result. Skip it.
-                                        Err(e) if downcast_chain_ref::<CycleError>(&e).is_some() => continue,
+                                        Err(e) if only_cycles(&e) => continue,
                                         Err(e) => match &gaps {
                                             Some(gaps) if !is_cancellation(&rs, &e) => {
                                                 skipped_any = true;
@@ -1079,7 +1079,7 @@ impl Engine {
                 dropped_unresolved(&addr);
                 Ok(None)
             }
-            Err(e) if downcast_chain_ref::<CycleError>(&e).is_some() => Ok(None),
+            Err(e) if only_cycles(&e) => Ok(None),
             Err(e) => match &gaps {
                 Some(gaps) if !is_cancellation(&rs, &e) => {
                     let provider = provider_of(&e).to_owned();
