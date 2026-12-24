@@ -38,7 +38,7 @@ time with `//tools:env|rg`.
 | `programs` | required | The programs to expose, by their name in the packages' `bin/`. |
 | `system` | the machine's | The nix system to take packages for, e.g. `"aarch64-darwin"`. |
 | `allow_import_from_derivation` | `True` | Whether evaluating the packages may build something and read the result. `False` makes nix refuse it. |
-| `cache` | see [below](#caching) | `"key_on"`, `"inputs"` or `"output"`, and `"history"`, how many revisions to keep locally. |
+| `cache` | see [below](#caching) | `{"remote": "hashin"}`, `{"remote": "hashout"}` or `{"remote": False}`, and `"history"`, how many revisions to keep locally. |
 | `resources` | 1 cpu | What the target reserves while it runs ([RESOURCES.md](../RESOURCES.md)). |
 
 ## Pinning
@@ -94,9 +94,17 @@ same, in CI too: it runs as soon as one dependent is not in the cache, or a
 cached one's files are used
 ([when exactly](../CACHE_KEYS.md#when-an-inputs-target-runs)).
 
-`{"key_on": "output"}` on a pinned target gives it the behaviour of an
-unpinned one. `{"key_on": "inputs"}` on an unpinned target is refused, with
-the pinned form to write.
+`{"remote": "hashout"}` on a pinned target sends the hashes of the scripts to
+the remote cache, without the scripts, and keys dependents on them. A machine
+that finds them there runs no nix either. Choose it to have dependents rerun
+only when a script they use changes, and to be warned when a machine gets
+other store paths than the one that published. It needs a remote cache that
+some machine writes to, and nix runs where no hashes are found
+([what happens on a difference](../CACHE_KEYS.md#when-published-hashes-differ)).
+
+`{"remote": False}` on a pinned target gives it the behaviour of an unpinned
+one. `"hashin"` and `"hashout"` on an unpinned target are refused, with the
+pinned form to write.
 
 ### Why an unpinned target still runs nix
 
@@ -121,6 +129,8 @@ has it cached stays on the commit it found then, until you run the target with
   build the same way twice. They share dependents' results all the same, and
   nothing notices ([CACHE_KEYS.md](../CACHE_KEYS.md#differences-nobody-notices)).
   Installing another nix reruns neither a pinned target nor its dependents.
+  With `"hashout"`, heph compares the scripts whenever nix runs, so it notices
+  another store path, but not other contents under the same one.
 - **Some of `nix.conf` is overridden, the rest applies.** A pinned target is
   evaluated with `--pure-eval`, with
   `allow-unsafe-native-code-during-evaluation` set to `false` and
@@ -128,8 +138,8 @@ has it cached stays on the commit it found then, until you run the target with
   packages are chosen. Everything else, such as substituters, is used as it is.
 - **Generated files can name a missing store path.** A cached
   `codegen = "copy"` output is written to the tree without running nix.
-- **Not a `runner`.** A target keyed on its inputs cannot be one. A runner
-  built with a `nix` target can.
+- **Not a `runner`.** A target in `"hashin"` or `"hashout"` mode cannot be one. A runner built
+  with a `nix` target can.
 
 ## Upgrading from a heph without `cache` on `nix`
 
