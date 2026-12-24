@@ -945,6 +945,12 @@ pub struct RequestStateData {
         Memoizer<(String, Vec<String>), Result<Arc<crate::engine::credential::Resolution>, ArcErr>>,
     pub mem_spec: Memoizer<AddrKey, Result<Arc<EngineTargetSpec>, ArcErr>>,
     pub mem_def: Memoizer<AddrKey, Result<Arc<ExtendedTargetDef>, ArcErr>>,
+    /// The parse half of a def ([`Engine::parse_def`]) of each target a query
+    /// target looked at the definition of. Only that look fills it, so a
+    /// target no query looked at keeps no second def; the def itself starts
+    /// from it, so none is parsed again. Its computation resolves no target,
+    /// so it can neither meet a cycle nor wait on another cell.
+    pub(crate) mem_parsed: Memoizer<AddrKey, Result<Arc<TargetDef>, ArcErr>>,
     pub(crate) mem_expanded_inputs:
         Memoizer<AddrKey, Result<Arc<crate::engine::expand::ExpandedInputs>, ArcErr>>,
     pub mem_packages: Memoizer<String, Result<Arc<Vec<String>>, ArcErr>>,
@@ -3246,6 +3252,7 @@ impl Engine {
             mem_credential_walk: Memoizer::with_tag_task("credential_walk", self.runtime.clone()),
             mem_spec: Memoizer::with_tag_task("spec", self.runtime.clone()),
             mem_def: Memoizer::with_tag_task("def", self.runtime.clone()),
+            mem_parsed: Memoizer::with_tag_task("parsed", self.runtime.clone()),
             mem_expanded_inputs: Memoizer::with_tag_task("expanded_inputs", self.runtime.clone()),
             mem_packages: Memoizer::with_tag_task("packages", self.runtime.clone()),
             mem_probe: Memoizer::with_tag_task("probe", self.runtime.clone()),

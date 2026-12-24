@@ -687,9 +687,16 @@ pub(crate) async fn look_at<T>(
 }
 
 /// Whether a query-target candidate that neither its addr nor a listed No
-/// decided matches `m`: by its resolved spec, then by its def if the spec
-/// shrugs. `Ok(false)` for a candidate that was never there (not found, or
-/// its target refuses its args) or that cycles back to the query's caller.
+/// decided matches `m`: by its resolved spec, then by its parsed def if the
+/// spec shrugs. `Ok(false)` for a candidate that was never there (not found,
+/// or its target refuses its args) or that cycles back to the query's caller.
+///
+/// Its deps are followed only once its parsed def matches, so nothing about
+/// the deps of a candidate that does not match can change the answer: not one
+/// that is broken, and not one that leads back to the query. The full def
+/// then has to match too, since a driver may change its outputs when given
+/// its deps' `transitive`. One that *adds* a matching output there is not
+/// taken; no driver in this repository changes any.
 ///
 /// Resolving here is a speculative inspection, not a dependency: a
 /// speculative rs means a rejected candidate leaves no edge in the shared dep
@@ -730,16 +737,37 @@ async fn resolved_match(
         // `Engine::query`.
         MatchResult::MatchShrug if family => Ok(true),
         MatchResult::MatchShrug => {
+            let matches = |def: &TargetDef| {
+                crate::engine::matcher_target::match_target(m, &spec, def) == MatchResult::MatchYes
+            };
+            let key = AddrKey(addr.clone());
+            if let Some(Ok(def)) = spec_rs.data.mem_def.peek(&key) {
+                return Ok(matches(&def.target_def));
+            }
+            let parsed = spec_rs
+                .data
+                .mem_parsed
+                .once(
+                    key,
+                    enclose!((engine, spec_rs, addr, spec) move || async move {
+                        engine.parse_def(&spec_rs, &addr, &spec).await.map(Arc::new)
+                    }),
+                )
+                .await;
+            // One that does not parse goes on to `get_def`, which fails with
+            // the error every other way to the def reports.
+            if let Ok(parsed) = parsed
+                && !matches(&parsed)
+            {
+                return Ok(false);
+            }
             let def = match look_at(addr, Arc::clone(engine).get_def(spec_rs, addr)).await {
                 Ok(def) => def,
                 // Same as for the spec: a cycle back to the caller is no dep.
                 Err(e) if downcast_chain_ref::<CycleError>(&e).is_some() => return Ok(false),
                 Err(e) => return Err(e),
             };
-            Ok(
-                crate::engine::matcher_target::match_target(m, &spec, &def.target_def)
-                    == MatchResult::MatchYes,
-            )
+            Ok(matches(&def.target_def))
         }
     }
 }
@@ -7964,6 +7992,76 @@ impl Engine {
             .stage(Boundary::GetDef, addr)
     }
 
+    /// The driver `spec` names.
+    async fn spec_driver(
+        &self,
+        rs: &RequestState,
+        addr: &Addr,
+        spec: &EngineTargetSpec,
+    ) -> anyhow::Result<&Arc<crate::engine::engine::Driver>> {
+        match self.drivers_by_name.get(&spec.driver) {
+            Some(driver) => Ok(driver),
+            None => {
+                // The failure points at the `driver` option: its index.
+                rs.load_source_index(addr).await;
+                Err(self.driver_not_found(&spec.driver))
+            }
+        }
+    }
+
+    /// The parse half of a def: what `addr`'s driver makes of `spec` on its
+    /// own. It resolves no other target, so no dep of `addr` can fail it.
+    /// `get_def_inner` makes the def from it.
+    async fn parse_def(
+        &self,
+        rs: &RequestState,
+        addr: &Addr,
+        spec: &EngineTargetSpec,
+    ) -> anyhow::Result<TargetDef> {
+        let driver = self.spec_driver(rs, addr, spec).await?;
+        let parsed = driver
+            .driver
+            .parse(
+                ParseRequest {
+                    request_id: rs.request_id().to_string(),
+                    target_spec: Arc::clone(&spec.spec),
+                },
+                rs.ctoken(),
+            )
+            .await;
+        let res = match parsed {
+            Ok(res) => res,
+            Err(e) => {
+                // A refused spec points at the option it names: its index.
+                // A cancelled parse shows no diagnostic, so loads none.
+                if !crate::engine::discovery::is_cancellation(rs, &e) {
+                    rs.load_source_index(addr).await;
+                }
+                return Err(match unknown_option_diagnostic(&e, &driver.name) {
+                    // The diagnostic says the refusal and keeps the driver's
+                    // words as hints: the chain is not shown again as causes.
+                    Some(d) => e.context(d),
+                    None => e.context(format!("{} parse", driver.name)),
+                });
+            }
+        };
+        // On the driver's inputs alone, before the engine appends its own
+        // (deferred and credential edges carry no name and would read as
+        // mixed). Defs are memoized: one scan per def.
+        let parsed_def = res.target_def;
+        check_dep_names(&parsed_def, &driver.name)?;
+        let mut def = rewrite_query_inputs(parsed_def, addr, &spec.provider);
+        // Expand the engine-baked `//@heph/introspect:outputs` magic input into
+        // one `@heph/fs` input per declared output path of this target. Done
+        // here (the single seam where `def.inputs` is finalized) so transitive
+        // collection and every downstream consumer — hashing and execution
+        // alike — see the synthesized fs inputs and never the magic addr,
+        // which no provider serves.
+        crate::engine::expand::expand_introspect_inputs(&mut def)
+            .with_context(|| format!("{addr}: expanding its introspect:outputs input"))?;
+        Ok(def)
+    }
+
     async fn get_def_inner(
         self: Arc<Self>,
         rs: Arc<RequestState>,
@@ -7986,55 +8084,12 @@ impl Engine {
             return Err(refused);
         }
 
-        let driver = match self.drivers_by_name.get(&spec.driver) {
-            Some(driver) => driver,
-            None => {
-                // The failure points at the `driver` option: its index.
-                rs.load_source_index(addr).await;
-                return Err(self.driver_not_found(&spec.driver));
-            }
+        let driver = self.spec_driver(&rs, addr, &spec).await?;
+        // A query that looked at this target has parsed it already.
+        let mut def = match rs.data.mem_parsed.peek(&AddrKey(addr.clone())) {
+            Some(Ok(parsed)) => TargetDef::clone(&parsed),
+            _ => self.parse_def(&rs, addr, &spec).await?,
         };
-
-        let parsed = driver
-            .driver
-            .parse(
-                ParseRequest {
-                    request_id: rs.request_id().to_string(),
-                    target_spec: Arc::clone(&spec.spec),
-                },
-                rs.ctoken(),
-            )
-            .await;
-        let res = match parsed {
-            Ok(res) => res,
-            Err(e) => {
-                // A refused spec points at the option it names: its index.
-                // A cancelled parse shows no diagnostic, so loads none.
-                if !crate::engine::discovery::is_cancellation(&rs, &e) {
-                    rs.load_source_index(addr).await;
-                }
-                return Err(match unknown_option_diagnostic(&e, &driver.name) {
-                    // The diagnostic says the refusal and keeps the driver's
-                    // words as hints: the chain is not shown again as causes.
-                    Some(d) => e.context(d),
-                    None => e.context(format!("{} parse", driver.name)),
-                });
-            }
-        };
-        // On the driver's inputs alone, before the engine appends its own
-        // (deferred and credential edges carry no name and would read as
-        // mixed). Defs are memoized: one scan per def.
-        let parsed_def = res.target_def;
-        check_dep_names(&parsed_def, &driver.name)?;
-        let mut def = rewrite_query_inputs(parsed_def, addr, &spec.provider);
-        // Expand the engine-baked `//@heph/introspect:outputs` magic input into
-        // one `@heph/fs` input per declared output path of this target. Done
-        // here (the single seam where `def.inputs` is finalized) so transitive
-        // collection below and every downstream consumer — hashing and
-        // execution alike — see the synthesized fs inputs and never the magic
-        // addr, which no provider serves.
-        crate::engine::expand::expand_introspect_inputs(&mut def)
-            .with_context(|| format!("{addr}: expanding its introspect:outputs input"))?;
 
         // Deferred values: every `${read://…}` in the target's *config*, at any
         // nesting depth, becomes a `hashed: true, runtime: false` input appended
@@ -12549,6 +12604,49 @@ mod tests {
             dep_strs.iter().any(|s| s.starts_with("//pkg:b")),
             "non-cyclic candidate //pkg:b must be present, got {dep_strs:?}"
         );
+        Ok(())
+    }
+
+    /// Generators of one directory that each query for the others: whoever is
+    /// asked first gets the rest. Each resolves, in every order, at once, and
+    /// where a query of another target's looked at them first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn generators_that_query_for_each_other_all_resolve() -> anyhow::Result<()> {
+        let q = "//@heph/query:q@expr=tree_output(pkg/gen),exclude_provider=__none__";
+        let addrs = ["//pkg:a", "//pkg:b", "//pkg:c", "//use:x"];
+        let engine = engine_with(vec![
+            codegen_target("//pkg:a", &[], "gen", &[q]),
+            codegen_target("//pkg:b", &[], "gen", &[q]),
+            codegen_target("//pkg:c", &[], "gen", &[q]),
+            static_target("//use:x", &[], &[q]),
+        ])?;
+        let get = |rs: &Arc<RequestState>, addr: &str| {
+            let (engine, rs) = (Arc::clone(&engine), Arc::clone(rs));
+            let addr = hmodel::htaddr::parse_addr(addr).expect("addr");
+            tokio::spawn(async move { engine.get_def(rs, &addr).await.map(drop) })
+        };
+        for fail_fast in [true, false] {
+            for first in addrs {
+                for second in addrs {
+                    let rs = engine.new_state_with_fail_fast(fail_fast);
+                    for addr in [first, second].into_iter().chain(addrs) {
+                        get(&rs, addr)
+                            .await?
+                            .with_context(|| format!("{addr}, after {first} and {second}"))?;
+                    }
+                }
+            }
+            for round in 0..200 {
+                let rs = engine.new_state_with_fail_fast(fail_fast);
+                let all = addrs.map(|addr| (addr, get(&rs, addr)));
+                for (addr, def) in all {
+                    tokio::time::timeout(std::time::Duration::from_secs(60), def)
+                        .await
+                        .with_context(|| format!("{addr} hung, round {round}"))??
+                        .with_context(|| format!("{addr}, round {round}"))?;
+                }
+            }
+        }
         Ok(())
     }
 

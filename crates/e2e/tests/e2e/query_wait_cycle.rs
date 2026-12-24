@@ -25,7 +25,7 @@ use tokio::sync::Semaphore;
 
 const BOUND: Duration = Duration::from_secs(60);
 
-fn addr(a: &str) -> Addr {
+pub(crate) fn addr(a: &str) -> Addr {
     parse_addr(a).expect("addr")
 }
 
