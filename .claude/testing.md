@@ -88,6 +88,30 @@ The default is 10 seeds. A row that moves by 2% or less needs the 100-seed run b
 believed, and a whole-pool wait is an exponential draw whose 10-seed mean is off by tens of
 seconds.
 
+`answers_over_random_graphs`, in `crates/e2e/tests/e2e/query_shortened_answer.rs`, is the third.
+It builds small random graphs of queries and of `get`s that build, full of cycles, and records what
+each target wrote: for each seed the targets in 6 orders and all at once, fail-fast and keep-going.
+It is for a change to how a query, a look or a cycle is resolved: run it on both builds and compare
+the files. It is `#[ignore]`d and must stay that way: it asserts nothing.
+
+```bash
+HEPH_SEEDS=600 HEPH_ANSWERS=/abs/path/new-1.tsv \
+  cargo test -p e2e --test e2e answers_over_random_graphs -- --ignored --nocapture
+HEPH_SEED=39 cargo test -p e2e --test e2e answers_over_random_graphs -- --ignored --nocapture
+```
+
+- `HEPH_SEEDS`: how many graphs, seeds 0 and up (2000). The same seed is the same graph everywhere.
+- `HEPH_SEED`: that one graph alone, printed, with each failure in full and what a hung build waits on.
+- `HEPH_ANSWERS`: the file to write, one line per answer: seed, fail-fast, order (or `at once`),
+  target, answer, tab-separated. `!` starts a failure.
+
+To compare two builds, put the same test file on the old one (a worktree), and run each build three
+times, alternating them: some answers depend on timing. An answer is a change only if no old run
+gave it for the same seed, mode, order and target. The one to explain is a target that had one
+answer in every order and run of the old build and has another now. A graph can hang (10 seconds
+without an answer; it is printed as `hung:`), which ends its order, so leave a graph that hung in
+any run out, and compare how often each build hangs over at least 40 runs of one seed.
+
 Anything asserting behaviour rather than measuring it is a test and belongs above.
 
 ## Test Isolation

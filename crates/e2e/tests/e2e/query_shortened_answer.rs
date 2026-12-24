@@ -231,6 +231,8 @@ struct Extra {
     held: Vec<(Addr, Arc<Semaphore>)>,
     /// `auth/BUILD`.
     auth: Option<String>,
+    /// Where the workspace is made, if not in the system's temp directory.
+    under: Option<std::path::PathBuf>,
 }
 
 fn graph_with(
@@ -276,7 +278,9 @@ fn graph_with(
     let outer = provider("outer", outer)?;
     // Asked for every target, so its log has them all.
     let rest = provider("rest", rest)?;
-    let own = std::iter::zip(["own1", "own2", "own3"], own)
+    let names = ["own1", "own2", "own3", "own4"];
+    anyhow::ensure!(own.len() <= names.len(), "a name for each provider");
+    let own = std::iter::zip(names, own)
         .map(|(name, t)| provider(name, vec![t]))
         .collect::<anyhow::Result<Vec<_>>>()?;
     let last = (!extra.last.is_empty())
@@ -289,7 +293,11 @@ fn graph_with(
         parses: Arc::clone(&parses),
         retracts: extra.retracts.map(addr),
     };
-    let mut ws = htestkit::WorkspaceBuilder::new()?
+    let ws = match &extra.under {
+        Some(under) => htestkit::WorkspaceBuilder::from_dir(tempfile::tempdir_in(under)?),
+        None => htestkit::WorkspaceBuilder::new()?,
+    };
+    let mut ws = ws
         .with_provider(move |_| Box::new(outer))
         .with_provider(move |_| Box::new(rest));
     for own in own {
@@ -1382,7 +1390,9 @@ async fn answer(graph: &Graph, rs: &Arc<RequestState>, target: &str) -> String {
 /// An instrument: the answers over random graphs, for a fixed list of seeds,
 /// written to `HEPH_ANSWERS` to be compared with those of another build.
 /// `HEPH_SEEDS` graphs (2000), each asked for its targets in 6 orders, and
-/// all at once, in both [`MODES`]. It asserts only that nothing hangs.
+/// all at once, in both [`MODES`]. It asserts nothing: a graph with a build
+/// that hung is only named, since a graph full of cycles can hang. How to use
+/// it: "Load harnesses" in `.claude/testing.md`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 12)]
 #[ignore = "an instrument, see its docs"]
 async fn answers_over_random_graphs() -> anyhow::Result<()> {
@@ -1409,10 +1419,21 @@ async fn answers_over_random_graphs() -> anyhow::Result<()> {
         }
         println!("builds: {:?}", graph.builds);
     }
+    // What a hung build still holds can write to its workspace once that is
+    // removed, so all of them go once more, together, at the end.
+    let dir = hcore::fsutil::tempdir()?;
+    let under = dir.path();
     let runs = seeds.map(|seed| async move {
         let mut lines = Vec::new();
         let made = random(seed);
         let builds: Vec<_> = made.builds.iter().map(|(a, b)| (&**a, &**b)).collect();
+        let graph = || {
+            let extra = Extra {
+                under: Some(under.to_owned()),
+                ..Extra::default()
+            };
+            graph_with(random(seed).targets, &builds, extra)
+        };
         for fail_fast in MODES {
             for round in 0..6 {
                 let mut order = made.asked.clone();
@@ -1421,7 +1442,7 @@ async fn answers_over_random_graphs() -> anyhow::Result<()> {
                     order.swap(i, r.below(i + 1));
                 }
                 order.rotate_left(round % made.asked.len());
-                let graph = graph(random(seed).targets, &builds)?;
+                let graph = graph()?;
                 let rs = graph.state(fail_fast);
                 for target in &order {
                     let got = answer(&graph, &rs, target).await;
@@ -1429,14 +1450,16 @@ async fn answers_over_random_graphs() -> anyhow::Result<()> {
                     let order = order.join(" ");
                     lines.push(format!("{seed}\t{fail_fast}\t{order}\t{target}\t{got}\n"));
                     if hung {
+                        graph.ws.engine.cancel_all_requests();
                         break;
                     }
                 }
             }
-            let graph = graph(random(seed).targets, &builds)?;
+            let graph = graph()?;
             let rs = graph.state(fail_fast);
             let all = made.asked.iter().map(|t| answer(&graph, &rs, t));
             let all = futures::future::join_all(all).await;
+            graph.ws.engine.cancel_all_requests();
             for (target, got) in made.asked.iter().zip(all) {
                 lines.push(format!("{seed}\t{fail_fast}\tat once\t{target}\t{got}\n"));
             }
@@ -1446,11 +1469,14 @@ async fn answers_over_random_graphs() -> anyhow::Result<()> {
     let mut runs = futures::stream::iter(runs).buffered(12);
     let mut out = String::new();
     while let Some(lines) = runs.next().await {
-        out.push_str(&lines?);
+        let lines = lines?;
+        for line in lines.lines().filter(|l| l.ends_with("\t!hung")) {
+            println!("hung: {}", line.replace('\t', " | "));
+        }
+        out.push_str(&lines);
     }
     if let Ok(path) = std::env::var("HEPH_ANSWERS") {
         std::fs::write(path, &out)?;
     }
-    anyhow::ensure!(!out.contains("\t!hung"), "a build hung");
     Ok(())
 }
