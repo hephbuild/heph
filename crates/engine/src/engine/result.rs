@@ -3344,6 +3344,37 @@ fn announce_outcome(
     });
 }
 
+/// [`announce_outcome`] for a hit on published hashes, which `remote` had, or
+/// the copy kept here. Matched again, through a group say, it is the same hit:
+/// nothing goes out, `RemoteCacheHit` included.
+fn announce_published_hit(rs: &RequestState, addr: &Addr, remote: Option<&str>) {
+    use crate::engine::event::BuildEventKind;
+    use hcore::events::{CacheHitKind, CacheOutcomeKind};
+    use std::collections::hash_map::Entry;
+    let (hit, outcome) = match remote {
+        None => (CacheHitKind::Local, CacheOutcomeKind::LocalHit),
+        Some(_) => (CacheHitKind::Remote, CacheOutcomeKind::RemoteHit),
+    };
+    // Held over the events, for their order, as there.
+    let mut outcomes = rs.data.outcomes.lock();
+    let Entry::Vacant(first) = outcomes.entry(addr.clone()) else {
+        return;
+    };
+    first.insert(Some(hit));
+    if let Some(cache) = remote {
+        rs.emit(BuildEventKind::RemoteCacheHit {
+            addr: addr.format(),
+            cache: Some(cache.to_owned()),
+        });
+    }
+    rs.emit(BuildEventKind::CacheOutcome {
+        addr: addr.format(),
+        outcome,
+        reason: None,
+        stale_host_path: None,
+    });
+}
+
 /// A selection's walk failing on a source file that did not evaluate (a
 /// requested target's package probed during matcher resolution): recorded
 /// against the file (U2), through the same registry as every other culprit,
@@ -4945,7 +4976,6 @@ impl Engine {
         opts: &ResultOptions,
     ) -> Option<Arc<EResult>> {
         use crate::engine::event::BuildEventKind;
-        use hcore::events::CacheOutcomeKind;
         if opts.shell || opts.no_scratch || rs.ctoken().is_cancelled() {
             return None;
         }
@@ -4959,28 +4989,14 @@ impl Engine {
         // As the top frame of `result_addr`: making the key can build deps.
         rs.set_frozen(opts.frozen);
         let published = self.published_key(rs, addr).await.ok()??;
-        let announced = rs.data.outcomes.lock().get(addr).copied();
         // It missed, so it runs: its own scope says how that ends.
-        if announced == Some(None) {
+        if matches!(rs.data.outcomes.lock().get(addr), Some(None)) {
             return None;
         }
         rs.emit(BuildEventKind::ResultStart {
             addr: addr.format(),
         });
-        let outcome = match published.remote {
-            None => CacheOutcomeKind::LocalHit,
-            Some(cache) => {
-                // Matched again, through a group say, it is the same hit.
-                if announced.is_none() {
-                    rs.emit(BuildEventKind::RemoteCacheHit {
-                        addr: addr.format(),
-                        cache: Some(cache.as_ref().to_owned()),
-                    });
-                }
-                CacheOutcomeKind::RemoteHit
-            }
-        };
-        announce_outcome(rs, addr, outcome, None, true);
+        announce_published_hit(rs, addr, published.remote.as_deref());
         rs.emit(result_end_event(rs, addr, None, EndBlame::Unknown, None));
         Some(Arc::new(EResult {
             artifacts: Vec::new(),
@@ -15629,6 +15645,41 @@ mod tests {
             "expected exactly one LocalHit outcome across both requests, got {events:?}"
         );
         assert_eq!(count_outcomes(&events), 2, "{events:?}");
+        Ok(())
+    }
+
+    /// A target matched directly and through groups at once is one hit on its
+    /// published hashes, in the remote's count too, which goes out first.
+    #[tokio::test]
+    async fn a_published_hit_matched_at_once_goes_out_once() -> anyhow::Result<()> {
+        let (engine, _home) = engine_with_home(vec![])?;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let rs = engine.new_state_with_events(true, Some(tx));
+        for n in 0..300 {
+            let addr = hmodel::htaddr::parse_addr(&format!("//pkg:t{n}"))?;
+            let at_once = std::sync::Barrier::new(4);
+            std::thread::scope(|s| {
+                for _ in 0..4 {
+                    s.spawn(|| {
+                        at_once.wait();
+                        announce_published_hit(&rs, &addr, Some("shared"));
+                    });
+                }
+            });
+            let events: Vec<BuildEventKind> = std::iter::from_fn(|| rx.try_recv().ok())
+                .map(|event| event.kind)
+                .collect();
+            assert!(
+                matches!(
+                    events.as_slice(),
+                    [
+                        BuildEventKind::RemoteCacheHit { .. },
+                        BuildEventKind::CacheOutcome { .. }
+                    ]
+                ),
+                "{addr}: {events:?}"
+            );
+        }
         Ok(())
     }
 
