@@ -342,8 +342,8 @@ impl Engine {
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         r: &TargetAddr,
-    ) -> anyhow::Result<Vec<Unrealized>> {
-        let mut set = Vec::new();
+    ) -> anyhow::Result<Arc<[Unrealized]>> {
+        let mut sets = Vec::new();
         let mut todo = vec![r.clone()];
         while let Some(r) = todo.pop() {
             let def = Arc::clone(self)
@@ -351,7 +351,7 @@ impl Engine {
                 .await?;
             if !def.target_def.transparent {
                 let meta = Arc::clone(self).meta(Arc::clone(rs), &r.r#ref).await?;
-                set.extend_from_slice(&meta.realize);
+                sets.push(meta.realize);
                 continue;
             }
             // The members were read already, so the selection holds.
@@ -359,7 +359,8 @@ impl Engine {
                 .map_err(|_refused| anyhow::anyhow!("select the members of {r}"))?;
             todo.extend(members.iter().map(|m| m.r#ref.clone()));
         }
-        Ok(set)
+        // The very set of a target that is no group.
+        Ok(rs.data.realize_sets.of_deps(sets.iter()))
     }
 
     /// [`realize`](Self::realize) for the targets of `set` whose hashes were
@@ -1533,7 +1534,6 @@ mod tests {
         Ok(())
     }
 
-    /// I3 with a difference: the key a dependent had is not locked while what
     /// Nor is one whose real hashes came from its local entry. `m` was keyed on
     /// them, and waits to run while the generation moves for `e` and another
     /// process cleans the entry of `a`: what is published for `a`, which is
@@ -1579,6 +1579,7 @@ mod tests {
         Ok(())
     }
 
+    /// I3 with a difference: the key a dependent had is not locked while what
     /// it was keyed over runs. The dependent then runs once, under the key it
     /// gets, and nothing is stored under the one it had.
     #[tokio::test(flavor = "multi_thread")]
