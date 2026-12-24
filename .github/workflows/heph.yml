@@ -235,9 +235,10 @@ jobs:
       #                               repository
       # A fork's PR always gets GitHub's free runner, whatever its labels.
       #
-      # An unset variable falls back with a warning and never fails the step: a
-      # failed gate skips every job below it, and branch protection reads a
-      # skipped required check as a pass.
+      # An unset variable falls back to MACOS_RUNNER with a warning. MACOS_RUNNER
+      # itself has no fallback: unset it and the macOS jobs fail to start. The
+      # step never fails: a failed gate skips every job below it, and branch
+      # protection reads a skipped required check as a pass.
       - name: Pick the macOS runners
         id: macos
         env:
@@ -270,8 +271,8 @@ jobs:
             fi
             runner="${!var}"
             if [ -z "$runner" ]; then
-              runner="${MACOS_RUNNER:-$free}"
-              echo "::warning title=macOS runner::The repository variable $var is not set, so the macOS $1 job runs on '$runner'."
+              runner="$MACOS_RUNNER"
+              echo "::warning title=macOS runner::The repository variable $var is not set, so the macOS $1 job uses MACOS_RUNNER ('$runner'). If that is unset too, the job cannot start."
             fi
             echo "macOS $1 runner: $runner ($var)"
             echo "$1=$runner" >> "$GITHUB_OUTPUT"

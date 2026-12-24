@@ -934,9 +934,11 @@ fn the_gate_picks_the_macos_runners() {
         (PR, false, ALL, set, [FREE; 3]),
         (PUSH, false, NONE, only_default, ["def"; 3]),
         (PR, true, ALL, only_default, ["def"; 3]),
-        (PUSH, false, NONE, unset, [FREE; 3]),
-        (PR, true, ALL, unset, [FREE; 3]),
-        (PR, true, NONE, unset, [FREE; 3]),
+        // Never the free runner: only a fork gets that.
+        (PUSH, false, NONE, unset, [""; 3]),
+        (PR, true, ALL, unset, [""; 3]),
+        (PR, true, NONE, unset, [""; 3]),
+        (PR, false, ALL, unset, [FREE; 3]),
     ];
     for (event, same_repo, labels, vars, [build, test, lint]) in cases {
         let dir = tempfile::tempdir().expect("tempdir");

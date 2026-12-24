@@ -195,7 +195,7 @@ It builds `--release`, so it is slow and disk-hungry on a cold tree. Don't run i
 | PR labelled `ci/premium-mac-runner-<job>` | `MACOS_RUNNER_PREMIUM_<JOB>`, for that job only |
 | any other PR | `MACOS_RUNNER` |
 
-An unset variable falls back to `MACOS_RUNNER`, with a warning on the run. A fork's PR gets `macos-latest` for all three, whatever its labels. `Binary E2E` and `Perf` always run on `macos-latest`. The labels cost money: only the user adds them. Adding or removing one restarts the PR's CI.
+An unset variable falls back to `MACOS_RUNNER`, with a warning on the run; `MACOS_RUNNER` itself has no fallback. A fork's PR gets `macos-latest` for all three, whatever its labels. `Binary E2E` and `Perf` always run on `macos-latest`. The labels cost money: only the user adds them. Adding or removing one restarts the PR's CI.
 
 A red `Test darwin/arm64` or `Test linux/arm64` can be a Go smoke test: the failing test's name says so (`plugingo-e2e::testmain`, `plugingo-e2e::devenv_host_toolchain`, `plugingo-e2e::staged_toolchain`, `plugingo-e2e::split_export`).
 
