@@ -747,6 +747,45 @@ async fn a_hashout_target_publishes_with_the_cache_credential() -> anyhow::Resul
     Ok(())
 }
 
+/// `--force` looks in no remote cache, but on a `"hashout"` target it is what
+/// replaces the published hashes, so it fetches the credential for them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forced_hashout_target_publishes_with_the_cache_credential() -> anyhow::Result<()> {
+    let server = KvServer::requiring_bearer(401)?;
+    let ws = Workspace::with_remote_caches(vec![server.cache(true)]);
+    let ran = bearer_credential(&ws);
+    ws.write_build_file(
+        "pkg",
+        r#"target(name = "t", driver = "bash", out = "o.txt", cache = {"remote": "hashout"},
+       run = "echo t > $OUT")
+"#,
+    );
+    let rs = ws.engine.new_state();
+    let opts = ResultOptions {
+        force: true,
+        ..Default::default()
+    };
+    let addr = heph::htaddr::parse_addr("//pkg:t")?;
+    let forced = Arc::clone(&ws.engine).result_addr(rs.clone(), &addr, OutputMatcher::All, &opts);
+    tokio::time::timeout(BOUND, forced)
+        .await
+        .context("the run hung")??;
+    tokio::time::timeout(BOUND, common::drain(rs))
+        .await
+        .context("the drain hung")?;
+
+    assert_eq!(lines(&ran), 1, "one fetch");
+    let seen = server.seen();
+    let puts: Vec<_> = seen.iter().filter(|s| s.method == "PUT").collect();
+    let [put] = puts.as_slice() else {
+        anyhow::bail!("want one upload: {seen:?}")
+    };
+    assert!(put.path.ends_with("/hashes-v1"), "{put:?}");
+    assert_eq!(put.auth.as_deref(), Some(BEARER));
+    assert!(put.status < 300, "{put:?}");
+    Ok(())
+}
+
 /// I5: a tool the credential's source runs, present only in the cache that
 /// credential unlocks, is built locally; the server sees no request before
 /// the credential was acquired.

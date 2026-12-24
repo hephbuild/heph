@@ -1427,8 +1427,9 @@ impl Engine {
     /// lookup under the write lock can use it.
     ///
     /// `remote` is whether the target needs the remote cache at all: it looks
-    /// in it, or it is about to run with a cold `remote = True` scratch
-    /// ([`Self::wants_remote_scratch`]). One that does neither never fetches.
+    /// in it, its run publishes its output hashes to it, or it is about to run
+    /// with a cold `remote = True` scratch ([`Self::wants_remote_scratch`]).
+    /// One that does none of these never fetches.
     ///
     /// The request's first such frame starts the credential's closure walk
     /// (D36), in a task of its own: the walk never runs in a target's frame,

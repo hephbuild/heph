@@ -2340,7 +2340,9 @@ builds them before anything waits on them. What never fetches it:
   `cache = {"remote": False}`, `max_age_local`, `--force`, an entrypoint),
   unless it runs with a `remote = True` [scratch](SCRATCH.md#remote) that is
   cold here: restoring that scratch needs the cache, so the target fetches
-  the credential at the same point, under the rules below.
+  the credential at the same point, under the rules below. A
+  `cache = {"remote": "hashout"}` target fetches it there too, `--force`
+  included: its run publishes its [output hashes](CACHE_KEYS.md).
 
 `heph tool scratch push`, `pull` and `head` use the caches without running a
 target, so they fetch the credential themselves: `push` for the caches with

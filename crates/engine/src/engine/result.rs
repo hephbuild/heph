@@ -6409,13 +6409,16 @@ impl Engine {
             // TODO(targetdef): expose this as an explicit flag on TargetDef
             // (e.g. `needs_lock`) instead of hardcoding the fs driver name here.
             let skip_lock = opts.spec.driver == hbuiltins::pluginfs::DRIVER_NAME;
-            // This path looks in no remote cache, but its run may restore a
-            // scratch from one. Before the write lock, as on the miss path
-            // below (D18).
-            let scratch = self
-                .wants_remote_scratch(&rs, addr, &def.target.inputs, opts.no_scratch)
-                .await;
-            self.bootstrap_cache_credentials(&rs, addr, scratch).await;
+            // This path looks in no remote cache, but its run may publish its
+            // output hashes to one, or restore a scratch from one. Before the
+            // write lock, as on the miss path below (D18).
+            let remote = (durable
+                && def.target.dependents_key() == DependentsKey::PublishedHashout
+                && self.remote_caches.has_writable())
+                || self
+                    .wants_remote_scratch(&rs, addr, &def.target.inputs, opts.no_scratch)
+                    .await;
+            self.bootstrap_cache_credentials(&rs, addr, remote).await;
             let write = if skip_lock {
                 None
             } else {
