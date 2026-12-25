@@ -11,7 +11,9 @@ A `group` target aggregates other targets' outputs. It comes in two kinds:
   it would put two different files on one path, from one dep or from two:
   give each dep a group of its own with another `prefix`, or leave one file
   out with `include`/`exclude`, or with a filter on its dep (`:d[f]`). The
-  same file reached through two deps is fine.
+  same file reached through two deps is fine. `prefix` and what `rename`
+  gives are relative to the workspace root: an absolute path, one with a
+  `..`, or an empty one is refused when the group is parsed.
 
 This page is about selecting part of a transparent group, `//p:G|x`, and
 what that does to a consumer's cache key ([CACHE_KEYS.md](CACHE_KEYS.md)).

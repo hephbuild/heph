@@ -105,6 +105,39 @@ impl PathTransform {
             && self.rename.is_none()
     }
 
+    /// This transform with each destination it names (`prefix`, the values of
+    /// `rename`) in its one spelling: no `.` component, and no repeated or
+    /// trailing slash. Every check and hash compares destinations as text, so
+    /// a transform an author wrote goes through here first.
+    ///
+    /// Fails on a destination that is absolute, has a `..`, or names nothing.
+    /// It is joined to a sandbox's root, and the first two leave it.
+    ///
+    /// `strip_prefix` and the keys of a `rename` stay as written. They only
+    /// select among emitted paths, and one that selects none is refused by
+    /// [`plan`](Self::plan).
+    pub fn with_checked_destinations(mut self) -> anyhow::Result<Self> {
+        if let Some(prefix) = &mut self.prefix {
+            *prefix = checked_destination(prefix)
+                .with_context(|| format!("`prefix` {prefix:?} is no place for a file"))?;
+        }
+        match &mut self.rename {
+            Rename::None => {}
+            Rename::Sole(dst) => {
+                *dst = checked_destination(dst)
+                    .with_context(|| format!("`rename` {dst:?} is no place for a file"))?;
+            }
+            Rename::Exact(map) => {
+                for (src, dst) in map {
+                    *dst = checked_destination(dst).with_context(|| {
+                        format!("`rename` {dst:?} (of {src:?}) is no place for a file")
+                    })?;
+                }
+            }
+        }
+        Ok(self)
+    }
+
     /// Whether this transform can give a path another place, and not only drop
     /// some.
     pub fn moves_paths(&self) -> bool {
@@ -429,6 +462,25 @@ fn compile(patterns: &[String]) -> anyhow::Result<Vec<wax::Glob<'static>>> {
 fn matches_any(globs: &[wax::Glob<'static>], path: &str) -> bool {
     use wax::Program as _;
     globs.iter().any(|g| g.is_match(path))
+}
+
+/// `dst` in its one spelling: see [`PathTransform::with_checked_destinations`].
+fn checked_destination(dst: &str) -> anyhow::Result<String> {
+    if dst.starts_with('/') {
+        anyhow::bail!("it is absolute: write it relative to the workspace root");
+    }
+    let mut parts = Vec::new();
+    for part in dst.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => anyhow::bail!("it has a `..`: write the path it leads to"),
+            part => parts.push(part),
+        }
+    }
+    if parts.is_empty() {
+        anyhow::bail!("it is empty: name a path, or drop the option");
+    }
+    Ok(parts.join("/"))
 }
 
 /// Strip `prefix` from `path` at a directory boundary, so `build/out` does not
