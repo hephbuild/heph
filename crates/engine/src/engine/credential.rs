@@ -4053,6 +4053,9 @@ impl Engine {
         }
         let producer_chain = chain.for_producer();
         for cred in creds {
+            if chain.loop_through(&cred).is_some() {
+                self.track_use(rs, producer, &cred).await?;
+            }
             let got = self
                 .acquire_credential(rs, &cred, &producer_chain)
                 .await
@@ -4076,6 +4079,55 @@ impl Engine {
             closure.keyed.insert(cred, got.key);
         }
         Ok(closure)
+    }
+
+    /// Track the edges from `rs`'s credential to `producer` and on to `cred`,
+    /// which the producer's closure uses. If `cred` is being acquired further
+    /// up, that is the `CycleError` resolving them fails with.
+    ///
+    /// Resolving them does not always meet it: a definition the request has
+    /// already is handed out with no edge tracked, and the check before a build
+    /// ([`Engine::refuse_build_cycle`]) resolves these under no credential. A
+    /// query skips a candidate for a cycle and fails with a [`CredentialLoop`],
+    /// so which one it is must not depend on who resolved them first.
+    async fn track_use(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        producer: &Addr,
+        cred: &Addr,
+    ) -> anyhow::Result<()> {
+        // Each target met, with the one that led to it.
+        let mut met: Vec<(Addr, Option<usize>)> = vec![(producer.clone(), None)];
+        let mut seen = rustc_hash::FxHashSet::from_iter([producer.clone()]);
+        let mut next = 0;
+        while let Some((node, _)) = met.get(next).cloned() {
+            let inputs = Arc::clone(self)
+                .expanded_inputs_for(rs.with_parent(node.clone()), &node)
+                .await
+                .with_context(|| format!("resolve the inputs of {node}"))?;
+            for (input, def) in inputs.with_defs() {
+                if !is_credential_input(input) {
+                    let to = &def.target_def.addr;
+                    if seen.insert(to.clone()) {
+                        met.push((to.clone(), Some(next)));
+                    }
+                } else if input.r#ref.r#ref == *cred {
+                    let up = std::iter::successors(met.get(next), |(_, by)| {
+                        by.and_then(|by| met.get(by))
+                    });
+                    let mut route: Vec<&Addr> = up.map(|(at, _)| at).collect();
+                    route.reverse();
+                    let mut at = Arc::clone(rs);
+                    for to in route {
+                        at.track_dep(to).map_err(anyhow::Error::new)?;
+                        at = at.with_parent(to.clone());
+                    }
+                    return at.track_dep(cred).map_err(anyhow::Error::new);
+                }
+            }
+            next += 1;
+        }
+        Ok(())
     }
 
     /// Every credential `producer`'s dependency closure uses — its own and
