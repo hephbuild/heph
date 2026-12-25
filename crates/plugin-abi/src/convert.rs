@@ -1414,7 +1414,6 @@ fn input_from_pb(i: pb::Input) -> anyhow::Result<Input> {
         runtime: required(i.runtime, "Input.runtime")?,
         origin: input_origin_from_pb(i.origin),
         dep_name: i.dep_name.unwrap_or_default(),
-        slot: None,
     })
 }
 
@@ -5008,7 +5007,6 @@ nested: { a: 1, b: [x, y] }
             runtime,
             origin: InputOrigin::Unspecified,
             dep_name: String::new(),
-            slot: None,
         }
     }
 

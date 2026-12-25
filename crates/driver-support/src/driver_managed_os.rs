@@ -608,7 +608,6 @@ mod tests {
                     runtime: true,
                     origin: InputOrigin::Deps,
                     dep_name: String::new(),
-                    slot: None,
                 })
                 .collect(),
             ..TargetDef::default()
@@ -688,7 +687,6 @@ mod tests {
                     runtime: true,
                     origin: InputOrigin::Unspecified,
                     dep_name: String::new(),
-                    slot: None,
                 };
                 (input, declared)
             })

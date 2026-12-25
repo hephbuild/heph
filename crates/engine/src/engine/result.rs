@@ -19740,7 +19740,6 @@ mod tests {
         }];
         let input = |addr: Addr, hashed| Input {
             dep_name: String::new(),
-            slot: None,
             r#ref: crate::engine::driver::TargetAddr {
                 r#ref: addr,
                 output: None,
@@ -19799,7 +19798,6 @@ mod tests {
         let read = glob_addr(r"app/\[slug\]/*.txt", &[]);
         let inputs = vec![Input {
             dep_name: String::new(),
-            slot: None,
             r#ref: crate::engine::driver::TargetAddr {
                 r#ref: read.clone(),
                 output: None,
@@ -20434,7 +20432,6 @@ mod tests {
                 .enumerate()
                 .map(|(i, r#ref)| Input {
                     dep_name: String::new(),
-                    slot: None,
                     r#ref,
                     mode: crate::engine::driver::targetdef::InputMode::Standard,
                     origin_id: format!("group:{i}"),

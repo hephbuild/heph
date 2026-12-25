@@ -54,7 +54,6 @@ fn introspect_input(fs_addr: Addr, template: &Input) -> Input {
         hashed: true,
         runtime: true,
         origin: template.origin,
-        slot: None,
     }
 }
 
@@ -208,7 +207,6 @@ impl ParentOverride {
             runtime: self.runtime,
             origin: self.origin,
             dep_name: self.dep_name.clone(),
-            slot: None,
         }
     }
 }
@@ -1553,7 +1551,6 @@ mod tests {
     fn input(addr: &str, origin: &str, ann: &[(&str, &str)]) -> Input {
         Input {
             dep_name: String::new(),
-            slot: None,
             r#ref: TargetAddr::parse(addr, &PkgBuf::from("")).expect("parse addr"),
             mode: InputMode::Tool,
             origin_id: origin.to_string(),

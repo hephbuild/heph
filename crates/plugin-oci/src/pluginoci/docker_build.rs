@@ -863,7 +863,6 @@ impl ManagedDriver for Driver {
                 r#ref,
                 mode: InputMode::Standard,
                 origin: InputOrigin::Unspecified,
-                slot: None,
                 origin_id: DOCKERFILE_ORIGIN.to_string(),
                 annotations: BTreeMap::new(),
                 hashed: true,
@@ -882,7 +881,6 @@ impl ManagedDriver for Driver {
                     .with_context(|| format!("parse builder-platform probe addr {probe:?}"))?,
                 mode: InputMode::Standard,
                 origin: InputOrigin::Unspecified,
-                slot: None,
                 origin_id: PLATFORM_ORIGIN.to_string(),
                 annotations: out_of_context_root(PLATFORM_ORIGIN),
                 hashed: true,
@@ -907,7 +905,6 @@ impl ManagedDriver for Driver {
                         r#ref,
                         mode: InputMode::Standard,
                         origin: InputOrigin::Unspecified,
-                        slot: None,
                         // Inside the context, under the platform's own prefix.
                         // Outside the context: unpacking two variants of one
                         // target at their shared workspace-relative path would
@@ -943,7 +940,6 @@ impl ManagedDriver for Driver {
                     r#ref,
                     mode: InputMode::Standard,
                     origin: InputOrigin::Unspecified,
-                    slot: None,
                     origin_id: context_origin(group),
                     annotations: BTreeMap::new(),
                     hashed: true,
@@ -978,7 +974,6 @@ impl ManagedDriver for Driver {
                 r#ref,
                 mode: InputMode::Standard,
                 origin: InputOrigin::Unspecified,
-                slot: None,
                 origin_id: base_origin(name),
                 annotations: out_of_context_root(&format!("base_{}", arg_key_segment(name))),
                 hashed: true,

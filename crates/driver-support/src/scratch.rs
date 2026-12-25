@@ -61,7 +61,6 @@ pub fn input(r#ref: hplugin::driver::TargetAddr, i: usize) -> hplugin::driver::t
         runtime: false,
         origin: InputOrigin::Scratch,
         dep_name: String::new(),
-        slot: Some(hplugin::driver::targetdef::InputSlot::new("scratch", "")),
     }
 }
 

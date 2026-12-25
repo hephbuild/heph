@@ -1239,40 +1239,10 @@ pub mod targetdef {
         /// field existed.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         pub dep_name: String,
-        /// Read by nothing: the cache key binds [`Input::origin_id`]. It has
-        /// no plugin wire field, and is off this type's [`Hash`] and off the
-        /// serialized def.
-        #[serde(skip)]
-        pub slot: Option<InputSlot>,
     }
 
-    /// An option and a name in it ([`Input::slot`]). Read by nothing.
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct InputSlot {
-        /// The option: `deps`, `tools`, `hash_deps`, `runner`, ….
-        pub option: std::borrow::Cow<'static, str>,
-        /// What the target calls the input in it: the name of its dep group,
-        /// empty for none. A driver whose result depends on the order of a
-        /// list gives each entry its own name, the entry's position.
-        pub name: String,
-    }
-
-    impl InputSlot {
-        /// The slot `name` of `option`.
-        pub fn new(
-            option: impl Into<std::borrow::Cow<'static, str>>,
-            name: impl Into<String>,
-        ) -> Self {
-            Self {
-                option: option.into(),
-                name: name.into(),
-            }
-        }
-    }
-
-    /// Every field but [`Input::origin`] and [`Input::slot`], in declaration
-    /// order: the bytes the derived impl wrote before those existed, so no def
-    /// hash moved.
+    /// Every field but [`Input::origin`], in declaration order: the bytes the
+    /// derived impl wrote before that field existed, so no def hash moved.
     /// Destructured, so a new field must decide here whether it reaches one.
     impl std::hash::Hash for Input {
         fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
@@ -1285,7 +1255,6 @@ pub mod targetdef {
                 runtime,
                 origin: _,
                 dep_name,
-                slot: _,
             } = self;
             r#ref.hash(state);
             mode.hash(state);
@@ -1333,15 +1302,6 @@ pub mod targetdef {
                 runtime: true,
                 origin: InputOrigin::Unspecified,
                 dep_name: String::new(),
-                slot: None,
-            }
-        }
-
-        /// This input, filling `slot`.
-        pub fn with_slot(self, slot: InputSlot) -> Self {
-            Self {
-                slot: Some(slot),
-                ..self
             }
         }
     }

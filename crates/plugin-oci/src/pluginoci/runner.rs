@@ -228,7 +228,6 @@ impl ManagedDriver for Driver {
             .into_iter()
             .map(|r#ref| Input {
                 dep_name: String::new(),
-                slot: Some(hplugin::driver::targetdef::InputSlot::new("image", "")),
                 r#ref,
                 mode: InputMode::Standard,
                 origin: InputOrigin::Unspecified,

@@ -129,10 +129,6 @@ pub fn inputs(
             runtime: false,
             origin: InputOrigin::Credentials,
             dep_name: String::new(),
-            slot: Some(hplugin::driver::targetdef::InputSlot::new(
-                "credentials",
-                "",
-            )),
         });
     }
     Ok(out)

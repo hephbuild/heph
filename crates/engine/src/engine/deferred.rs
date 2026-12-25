@@ -505,7 +505,6 @@ fn inputs_of(edges: Vec<Edge<'_>>) -> Vec<Input> {
             }
             Input {
                 dep_name: String::new(),
-                slot: None,
                 r#ref: p.addr.clone(),
                 mode: InputMode::Standard,
                 origin_id: edge.origin_id,
@@ -1495,7 +1494,6 @@ mod tests {
     fn origin_input(origin_id: &str, origin: InputOrigin) -> Input {
         Input {
             dep_name: String::new(),
-            slot: None,
             r#ref: TargetAddr::parse("//p:dep", &pkg()).expect("addr"),
             mode: InputMode::Standard,
             origin_id: origin_id.to_owned(),

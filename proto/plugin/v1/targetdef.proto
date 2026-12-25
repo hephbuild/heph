@@ -87,12 +87,6 @@ message Input {
   string dep_name = 8;
 }
 
-// Used by no message.
-message InputSlot {
-  string option = 1;
-  string name = 2;
-}
-
 // Mirrors driver::targetdef::InputOrigin. A value this build does not know is
 // not a decode error: it is read as UNSPECIFIED, "not said" (see
 // `Input.origin`).

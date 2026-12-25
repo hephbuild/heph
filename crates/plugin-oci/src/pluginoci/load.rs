@@ -532,7 +532,6 @@ impl ManagedDriver for Driver {
                 raw_def: Arc::new(def),
                 inputs: vec![Input {
                     dep_name: String::new(),
-                    slot: Some(hplugin::driver::targetdef::InputSlot::new("image", "")),
                     r#ref: image_ref,
                     mode: InputMode::Standard,
                     origin: InputOrigin::Unspecified,

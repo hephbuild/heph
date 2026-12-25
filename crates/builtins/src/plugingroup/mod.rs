@@ -41,7 +41,7 @@ use hplugin::driver::{
     ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, ParseRequest,
     ParseResponse, RunRequest, RunResponse, outputartifact,
     targetdef::{
-        Input, InputMode, InputOrigin, InputSlot, Output, SOURCE_MAP_ANNOTATION, TargetDef,
+        Input, InputMode, InputOrigin, Output, SOURCE_MAP_ANNOTATION, TargetDef,
         path::{CodegenMode, Content as PathContent, Path},
     },
 };
@@ -341,7 +341,6 @@ impl hplugin::driver::Driver for Driver {
                     runtime: true,
                     origin: InputOrigin::Deps,
                     dep_name: name.to_owned(),
-                    slot: Some(InputSlot::new("deps", name)),
                 })
             })
             .collect::<anyhow::Result<Vec<_>>>()?;

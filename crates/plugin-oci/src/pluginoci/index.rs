@@ -260,7 +260,6 @@ impl ManagedDriver for Driver {
                 r#ref,
                 mode: InputMode::Standard,
                 origin: InputOrigin::Unspecified,
-                slot: None,
                 origin_id: image_origin(i),
                 // Out of the workspace root: these are whole images, and
                 // unpacking them over the tree would put one target's layers in

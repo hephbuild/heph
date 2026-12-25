@@ -556,7 +556,6 @@ impl ManagedDriver for Driver {
                 r#ref,
                 mode: InputMode::Standard,
                 origin: InputOrigin::Unspecified,
-                slot: None,
                 origin_id,
                 annotations: BTreeMap::from([("unpack_root".to_string(), unpack_root)]),
                 hashed: true,

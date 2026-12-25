@@ -127,7 +127,6 @@ fn dep_input(
     shape: DepShape,
 ) -> hplugin::driver::targetdef::Input {
     hplugin::driver::targetdef::Input {
-        slot: None,
         dep_name: group.to_string(),
         r#ref,
         mode: hplugin::driver::targetdef::InputMode::Standard,

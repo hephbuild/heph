@@ -290,7 +290,6 @@ mod tests {
             runtime: true,
             origin: Default::default(),
             dep_name: name.to_owned(),
-            slot: None,
         }
     }
 
