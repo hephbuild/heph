@@ -3078,7 +3078,8 @@ impl RequestState {
     ///
     /// It ends. A look has one own copy of a key at most, shared by all that is
     /// resolved under it, and waits for a copy are waits like any other: one
-    /// that closes a cycle in turn is refused, and there is no third copy.
+    /// that closes a cycle in turn is refused, and there is no third copy. That
+    /// does not bound the number of looks: a query met in a copy makes its own.
     async fn memoized_or_own<K, T, F, Fut>(
         &self,
         memo: &Memoizer<K, Result<T, ArcErr>>,

@@ -721,18 +721,20 @@ pub fn walk<'a, B>(
 /// `T`", this asks "is there nothing else": one aggregate holding a `T`
 /// beside a genuine failure answers yes to the first and no here.
 pub fn only<T: std::error::Error + Send + Sync + 'static>(e: &anyhow::Error) -> bool {
+    only_where(e, &|frame| frame.downcast_ref::<T>().is_some())
+}
+
+/// [`only`], for frames that satisfy `is`.
+pub fn only_where(e: &anyhow::Error, is: &dyn Fn(ErrorFrame<'_>) -> bool) -> bool {
     for item in e.chain() {
         if let Some(shared) = item.downcast_ref::<SharedAnyhow>() {
-            return only::<T>(&shared.0);
+            return only_where(&shared.0, is);
         }
-        if (ErrorFrame { level: e, item })
-            .downcast_ref::<T>()
-            .is_some()
-        {
+        if is(ErrorFrame { level: e, item }) {
             return true;
         }
         if let Some(multi) = item.downcast_ref::<MultiError>() {
-            return !multi.0.is_empty() && multi.0.iter().all(only::<T>);
+            return !multi.0.is_empty() && multi.0.iter().all(|member| only_where(member, is));
         }
     }
     false

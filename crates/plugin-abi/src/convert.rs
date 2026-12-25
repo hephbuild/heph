@@ -2107,9 +2107,13 @@ pub fn exit_from_pb(
 }
 
 /// Whether `e` is a dependency cycle anywhere in its chain — the one error
-/// kind each side of the seam carries as a `Cycle` rather than as text.
+/// kind each side of the seam carries as a `Cycle` rather than as text. So is
+/// a wait for a memo cell of the plugin's own that was refused for a cycle: it
+/// names no target, so it crosses as a cycle with no path.
 pub fn is_cycle(e: &anyhow::Error) -> bool {
-    hcore::hmemoizer::downcast_chain_ref::<hplugin::error::CycleError>(e).is_some()
+    use hcore::hmemoizer::{WaitCycle, downcast_chain_ref};
+    downcast_chain_ref::<hplugin::error::CycleError>(e).is_some()
+        || downcast_chain_ref::<WaitCycle>(e).is_some()
 }
 
 // ---- Diagnostic (on the error payloads, since 0.22.0) ----
@@ -2254,7 +2258,10 @@ impl Typed {
     fn is(self, f: &hcore::hmemoizer::ErrorFrame<'_>) -> bool {
         match self {
             Typed::Diagnostic => f.downcast_ref::<Diagnostic>().is_some(),
-            Typed::Cycle => f.downcast_ref::<hplugin::error::CycleError>().is_some(),
+            Typed::Cycle => {
+                f.downcast_ref::<hplugin::error::CycleError>().is_some()
+                    || f.downcast_ref::<hcore::hmemoizer::WaitCycle>().is_some()
+            }
             Typed::Cancelled => {
                 f.downcast_ref::<hplugin::error::CancelledError>().is_some()
                     || f.downcast_ref::<hplugin::error::TargetFailure>()
@@ -7502,6 +7509,23 @@ nested: { a: 1, b: [x, y] }
                 "{what}"
             );
         }
+    }
+
+    /// A `get` whose wait for a cell of its plugin's own was refused met a
+    /// cycle: through the address the host asked for, for all the plugin knows.
+    #[test]
+    fn a_refused_wait_crosses_as_a_cycle_through_its_addr() {
+        let asked = hmodel::htaddr::parse_addr("//p:t").expect("addr");
+        let err = anyhow::Error::new(hcore::hmemoizer::WaitCycle).context("in get");
+        let sent = via_bytes(&get_error_to_pb(&err));
+        let hplugin::provider::GetError::Other(back) = get_error_from_pb(sent, &asked, None) else {
+            panic!("not found");
+        };
+        assert!(is_cycle(&back));
+        assert_eq!(
+            format!("{back:#}"),
+            "in get: cyclic dependency detected through //p:t"
+        );
     }
 
     /// A path one address of which holds a control character, or whose

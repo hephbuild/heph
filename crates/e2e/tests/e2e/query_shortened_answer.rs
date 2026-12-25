@@ -1767,8 +1767,29 @@ async fn a_cycle_through_a_providers_own_cell_ends_with_no_query() -> anyhow::Re
             let targets = [PX, PY, S].map(|t| target(t, &[], &[])).into();
             let graph = graph_with(targets, &[(S, PX)], extra)?;
             let got = graph.output(&graph.state(fail_fast), ask).await;
-            let err = format!("{:#}", got.expect_err("it needs itself"));
-            assert!(!err.contains("hung"), "{ask}, fail_fast={fail_fast}: {err}");
+            is_cycle(got).with_context(|| format!("{ask}, fail_fast={fail_fast}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// As above, but another provider has `//px:x` as well: the first one leaves
+/// it to that one for a cycle it meets in a cell of its own, too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cycle_through_a_providers_own_cell_is_left_to_the_next_provider() -> anyhow::Result<()> {
+    const S: &str = "//ps:s";
+    for fail_fast in MODES {
+        for (ask, want) in [(PX, "x2\n"), (PY, "y\n"), (S, "s\n")] {
+            let extra = Extra {
+                shared_build: Some((vec![addr(PX), addr(PY)], addr(S))),
+                last: vec![instead(PX, "x2")],
+                ..Extra::default()
+            };
+            let targets = [PX, PY, S].map(|t| target(t, &[], &[])).into();
+            let graph = graph_with(targets, &[(S, PX)], extra)?;
+            let at = format!("{ask}, fail_fast={fail_fast}");
+            let got = graph.output(&graph.state(fail_fast), ask).await;
+            assert_eq!(got.with_context(|| at.clone())?, want, "{at}");
         }
     }
     Ok(())
