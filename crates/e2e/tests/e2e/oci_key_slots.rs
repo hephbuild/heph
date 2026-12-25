@@ -84,9 +84,8 @@ async fn assert_stays(name: &str, before: &str, after: &str) -> anyhow::Result<(
     Ok(())
 }
 
-/// The files of each image in the OCI layout tar `bytes`, bottom layer first,
-/// behind the image's architecture: `["amd64: a b"]`.
-fn images(bytes: &[u8]) -> anyhow::Result<Vec<String>> {
+/// The members of the tar `bytes`, by name.
+fn members(bytes: &[u8]) -> anyhow::Result<HashMap<String, Vec<u8>>> {
     let mut members = HashMap::new();
     for entry in tar::Archive::new(bytes).entries()? {
         let mut entry = entry?;
@@ -95,6 +94,13 @@ fn images(bytes: &[u8]) -> anyhow::Result<Vec<String>> {
         entry.read_to_end(&mut data)?;
         members.insert(name, data);
     }
+    Ok(members)
+}
+
+/// The files of each image in the OCI layout tar `bytes`, bottom layer first,
+/// behind the image's architecture: `["amd64: a b"]`.
+fn images(bytes: &[u8]) -> anyhow::Result<Vec<String>> {
+    let members = members(bytes)?;
     let blob = |descriptor: &serde_json::Value| -> anyhow::Result<&Vec<u8>> {
         let digest = descriptor["digest"].as_str().context("no digest")?;
         members
@@ -249,6 +255,53 @@ async fn layers_trading_places_move_the_key() -> anyhow::Result<()> {
         &["amd64: two one"],
     )
     .await
+}
+
+/// The architectures an index lists, in order, in the layout tar `bytes`.
+fn listed(bytes: &[u8]) -> anyhow::Result<Vec<String>> {
+    let members = members(bytes)?;
+    let mut node: serde_json::Value =
+        serde_json::from_slice(members.get("index.json").context("no index.json")?)?;
+    // The layout's own index names the image index, which lists the images.
+    while node["manifests"][0]["platform"].is_null() {
+        let digest = node["manifests"][0]["digest"]
+            .as_str()
+            .context("no digest")?;
+        let blob = members
+            .get(&format!("blobs/{}", digest.replace(':', "/")))
+            .with_context(|| format!("no blob {digest}"))?;
+        node = serde_json::from_slice(blob)?;
+    }
+    node["manifests"]
+        .as_array()
+        .context("no manifests")?
+        .iter()
+        .map(|m| {
+            let arch = m["platform"]["architecture"].as_str();
+            arch.map(str::to_owned).context("no architecture")
+        })
+        .collect()
+}
+
+/// The index lists its images in the order of `images`, which is in its bytes,
+/// so in its digest.
+#[tokio::test]
+async fn images_trading_places_move_the_indexs_key() -> anyhow::Result<()> {
+    let text = |images: &str| {
+        [
+            one_and_two(),
+            image("amd", "amd64", "layers = [\":one\"]"),
+            image("arm", "arm64", "layers = [\":two\"]"),
+            format!("target(name = \"idx\", driver = \"oci.index\", images = [{images}])\n"),
+        ]
+        .concat()
+    };
+    let first = build(&text("\":amd\", \":arm\""), "idx").await?;
+    let second = build(&text("\":arm\", \":amd\""), "idx").await?;
+    assert_eq!(listed(&first.0)?, ["amd64", "arm64"]);
+    assert_eq!(listed(&second.0)?, ["arm64", "amd64"]);
+    assert_ne!(first.1, second.1, "the key must move");
+    Ok(())
 }
 
 #[tokio::test]
