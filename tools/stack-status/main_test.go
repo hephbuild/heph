@@ -278,16 +278,57 @@ func TestAWorkflowWithoutARunIsDoneWithout(t *testing.T) {
 // Of several runs of a workflow for one commit (an `edited` event starts
 // another), the newest counts, and a fork's never does.
 func TestTheNewestRunOfAWorkflowCounts(t *testing.T) {
-	f := stack(t)
-	f.list(darwin, "s4",
+	runs := []map[string]any{
 		prRun(20, "s4", with("head_repository", map[string]any{"full_name": "fork/r"})),
 		prRun(8, "s4"),
-		prRun(6, "s4"))
-	f.jobs(6, map[string]any{"Test darwin/arm64": "cancelled"})
-	f.jobs(20, map[string]any{"Test darwin/arm64": "failure"})
-	posts, _ := f.mirror(t)
-	if want := onBothLayers("success", "success"); !slices.Equal(posts, want) {
-		t.Fatalf("posted\n%v\nwant\n%v", posts, want)
+		prRun(6, "s4"),
+	}
+	for _, order := range []string{"newest first", "oldest first"} {
+		t.Run(order, func(t *testing.T) {
+			f := stack(t)
+			f.list(darwin, "s4", runs...)
+			f.jobs(6, map[string]any{"Test darwin/arm64": "cancelled"})
+			f.jobs(20, map[string]any{"Test darwin/arm64": "failure"})
+			posts, _ := f.mirror(t)
+			if want := onBothLayers("success", "success"); !slices.Equal(posts, want) {
+				t.Fatalf("posted\n%v\nwant\n%v", posts, want)
+			}
+		})
+		slices.Reverse(runs)
+	}
+}
+
+// The label can re-run the darwin test while this posts the cancelled one. The
+// re-run's end starts another mirror, and this one does not claim it did
+// nothing.
+func TestAMirrorThatPostedDoesNotSayNothing(t *testing.T) {
+	f := stack(t)
+	f.onFirstPost = func() {
+		f.run(prRun(8, "s4", with("run_attempt", 2), with("status", "queued")))
+	}
+	posts, out := f.mirror(t)
+	if len(posts) != 4 {
+		t.Fatalf("posted %v", posts)
+	}
+	if strings.Contains(out, "Nothing to mirror") || !strings.Contains(out, "::notice title=Stack status::Mirrored") {
+		t.Fatalf("the output denies the posts:\n%s", out)
+	}
+}
+
+// GitHub lets a skipped or neutral required check through. On a layer that
+// would be a pass nothing ran for.
+func TestAnythingButSuccessIsAFailure(t *testing.T) {
+	for conclusion, want := range map[string]string{
+		"success":   "success",
+		"failure":   "failure",
+		"cancelled": "failure",
+		"skipped":   "failure",
+		"neutral":   "failure",
+		"timed_out": "failure",
+	} {
+		if got := stateOf(conclusion); got != want {
+			t.Errorf("stateOf(%q) = %q, want %q", conclusion, got, want)
+		}
 	}
 }
 

@@ -107,6 +107,8 @@ type mirrorer struct {
 	workflows     []string
 	defaultBranch string
 	out           io.Writer
+	// posted is the runs whose results it last mirrored, nil before it has.
+	posted []attempt
 }
 
 // mirror posts the required check results of the PR that run runID is of onto
@@ -114,8 +116,12 @@ type mirrorer struct {
 func (m *mirrorer) mirror(ctx context.Context, runID string) error {
 	err := m.doMirror(ctx, runID)
 	if nothing, ok := errors.AsType[errNothing](err); ok {
-		fmt.Fprintf(m.out, "Nothing to mirror: %s\n", nothing)
-		fmt.Fprintf(m.out, "::notice title=Stack status::%s\n", nothing)
+		what := "Nothing to mirror"
+		if m.posted != nil {
+			what = "Mirrored results that have changed since, and stopped"
+		}
+		fmt.Fprintf(m.out, "%s: %s\n", what, nothing)
+		fmt.Fprintf(m.out, "::notice title=Stack status::%s: %s\n", what, nothing)
 		return nil
 	}
 	return err
@@ -145,20 +151,19 @@ func (m *mirrorer) doMirror(ctx context.Context, runID string) error {
 	// Until what was posted is what the runs say. Every round reads all of it
 	// again, the top's head included: a push while this posts has runs of its
 	// own, whose mirror this one could overwrite. ctx bounds the rounds.
-	var posted []attempt
 	for {
 		top, err := m.top(ctx, given.HeadBranch)
 		if err != nil {
 			return err
 		}
-		if posted == nil && top.Head.SHA != given.HeadSHA {
+		if m.posted == nil && top.Head.SHA != given.HeadSHA {
 			return errNothing(fmt.Sprintf("#%d has moved on to %s since run %s built %s.", top.Number, top.Head.SHA, runID, given.HeadSHA))
 		}
 		runs, err := m.finishedRuns(ctx, top, given.HeadBranch)
 		if err != nil {
 			return err
 		}
-		if posted != nil && slices.Equal(runs, posted) {
+		if m.posted != nil && slices.Equal(runs, m.posted) {
 			return nil
 		}
 		statuses, err := m.results(ctx, top, runs, contexts)
@@ -168,7 +173,7 @@ func (m *mirrorer) doMirror(ctx context.Context, runID string) error {
 		if err := m.post(ctx, top, statuses); err != nil {
 			return err
 		}
-		posted = runs
+		m.posted = runs
 	}
 }
 
