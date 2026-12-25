@@ -195,8 +195,10 @@ fn reported_failures(rs: &RequestState, events: &mut Events) -> Vec<String> {
         .map(|f| format!("recorded: {f}"))
         .collect();
     let mut running = std::collections::BTreeMap::<_, i32>::new();
+    let mut runs = std::collections::BTreeMap::<_, i32>::new();
     while let Ok(event) = events.try_recv() {
         match event.kind {
+            Kind::ExecuteStart { addr, .. } => *runs.entry(addr).or_default() += 1,
             Kind::ResultStart { addr } => *running.entry(addr).or_default() += 1,
             Kind::ResultEnd { addr, error, .. } => {
                 *running.entry(addr.format()).or_default() -= 1;
@@ -212,6 +214,11 @@ fn reported_failures(rs: &RequestState, events: &mut Events) -> Vec<String> {
     running.retain(|_, open| *open != 0);
     if !running.is_empty() {
         said.push(format!("started and not ended: {running:?}"));
+    }
+    // Two runs of a target share its sandbox directory.
+    runs.retain(|_, n| *n > 1);
+    if !runs.is_empty() {
+        said.push(format!("ran more than once: {runs:?}"));
     }
     said
 }
@@ -238,6 +245,9 @@ struct Extra {
     last_list_builds: Option<(&'static str, &'static str, OnFailedBuild)>,
     /// The `get` of `.0` waits for a permit of `.1`.
     held: Vec<(Addr, Arc<Semaphore>)>,
+    /// See [`Faults::shared_build`]: of the provider of what no `get` builds
+    /// for.
+    shared_build: Option<(Vec<Addr>, Addr)>,
     /// `auth/BUILD`.
     auth: Option<String>,
     /// Where the workspace is made, if not in the system's temp directory.
@@ -272,6 +282,7 @@ fn graph_with(
                 .filter(|(a, _)| has(&a.format()))
                 .cloned()
                 .collect(),
+            shared_build: extra.shared_build.clone().filter(|_| name == "rest"),
             facts_unknown: true,
             ..Faults::default()
         };
@@ -1399,12 +1410,13 @@ async fn a_build_started_while_its_match_is_being_resolved_gets_the_full_answer(
 /// what it has when asked for alone. It guards the interleavings that come
 /// up, no more. Of two looks in one wait cycle the one at the smallest address
 /// is given up, wanted or not, so another graph can get a short answer still.
+/// Nothing runs twice, however often it is resolved.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cycle_met_from_everywhere_at_once() -> anyhow::Result<()> {
     for round in 0..25 {
         for fail_fast in MODES {
             let graph = ring("tree_output(inner)", generator(C, &[DEP]))?;
-            let rs = graph.state(fail_fast);
+            let (rs, mut events) = graph.recorded(fail_fast);
             let built = futures::future::join_all(RING.map(|(target, want)| {
                 let (graph, rs) = (&graph, &rs);
                 async move { (target, want, graph.output(rs, target).await) }
@@ -1413,6 +1425,11 @@ async fn a_cycle_met_from_everywhere_at_once() -> anyhow::Result<()> {
                 let got = got.with_context(|| format!("round {round}, fail_fast={fail_fast}"))?;
                 assert_eq!(got, want, "{target}, round {round}, fail_fast={fail_fast}");
             }
+            let reported = reported_failures(&rs, &mut events);
+            assert!(
+                reported.is_empty(),
+                "round {round}, fail_fast={fail_fast}: {reported:?}"
+            );
         }
     }
     Ok(())
@@ -1461,17 +1478,32 @@ async fn meet(
     until("the get of //px:x began", || graph.gets(PX) > 0).await?;
     let second = start(second);
     until("the get of //py:y began", || graph.gets(PY) > 0).await?;
-    release(held, x_first).await;
+    release(held, x_first).await?;
     Ok([first.await?, second.await?])
 }
 
-/// Lets both `get`s go on. The pause only makes one interleaving likelier than
-/// the other: what a test says holds in all of them.
-async fn release([x, y]: &[Arc<Semaphore>; 2], x_first: bool) {
-    let (one, other) = if x_first { (x, y) } else { (y, x) };
+/// Lets both `get`s, which have begun, go on: the other one once the first
+/// waits for what it resolves, so that it is the other that closes the cycle.
+async fn release([x, y]: &[Arc<Semaphore>; 2], x_first: bool) -> anyhow::Result<()> {
+    let (one, other, waited_for) = if x_first {
+        (x, y, "\"y\"")
+    } else {
+        (y, x, "\"x\"")
+    };
+    // Each is computed for one waiter until then. The inventory is the
+    // process's: a test beside this one can only end the wait early.
+    let joined = || {
+        let mut cells = hcore::hmemoizer::inventory().into_iter();
+        cells.any(|c| {
+            ["spec", "def"].contains(&c.tag)
+                && c.key.contains(waited_for)
+                && c.waiters.is_some_and(|w| w > 1)
+        })
+    };
     one.add_permits(1);
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    until("the first get waits on the other", joined).await?;
     other.add_permits(1);
+    Ok(())
 }
 
 fn is_cycle(got: anyhow::Result<String>) -> anyhow::Result<()> {
@@ -1544,7 +1576,7 @@ async fn a_selection_and_a_build_that_come_into_one_cycle_end() -> anyhow::Resul
                 tokio::time::timeout(BOUND, selected).await
             });
             until("the get of //py:y began", || graph.gets(PY) > 0).await?;
-            release(&held, x_first).await;
+            release(&held, x_first).await?;
             is_cycle(x.await?).with_context(|| at.clone())?;
             let selected = selected.await?.context("the walk hung")?;
             assert_eq!(selected.with_context(|| at.clone())?, [], "{at}");
@@ -1559,13 +1591,16 @@ async fn a_selection_and_a_build_that_come_into_one_cycle_end() -> anyhow::Resul
 async fn who_comes_first_into_a_cycle_does_not_decide_who_gets_round_it() -> anyhow::Result<()> {
     let x_last = || vec![target(PX, &["part"], &[])];
     for fail_fast in MODES {
-        // Not with `//px:x` built in its own right: a cycle that a build meets
-        // is kept for the request, so what comes after it can be told of it.
+        // Not with `//px:x` built in its own right. `//py:y`'s `get` then meets
+        // `//px:x` as its own ancestor, and a cycle met by a build, unlike one
+        // met by a look, is kept as the target's answer for the request. Who
+        // asks for `//py:y` next is told of it, or its query leaves it out,
+        // also with one build strictly after the other.
         for ask in [[P, Q], [P, PY]] {
             let mut alone = Vec::new();
             for target in ask {
                 let (graph, held) = two_gets(x_last())?;
-                release(&held, true).await;
+                held.iter().for_each(|h| h.add_permits(1));
                 let got = graph.output(&graph.state(fail_fast), target).await;
                 alone.push(got.map_err(|e| format!("{e:#}")).ok());
             }
@@ -1576,6 +1611,126 @@ async fn who_comes_first_into_a_cycle_does_not_decide_who_gets_round_it() -> any
                 let got = got.map(|g| g.map_err(|e| println!("{e:#}")).ok());
                 let at = format!("fail_fast={fail_fast}, x_first={x_first}, {ask:?}");
                 assert_eq!(got.as_slice(), alone, "{at}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// No query anywhere: the `get`s of `//px:x` and `//py:y` share a memo cell of
+/// their provider's, which builds `//ps:s`, whose `get` builds `//px:x`. Whoever
+/// joins such a cell records no dependency, so the graph of dependencies does
+/// not show the cycle. Run it alone to see it hang without the fix: the looks
+/// of a test beside it, in the same process, have cycles searched for too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cycle_through_a_providers_own_cell_ends_with_no_query() -> anyhow::Result<()> {
+    const S: &str = "//ps:s";
+    for fail_fast in MODES {
+        for ask in [PX, PY, S] {
+            let extra = Extra {
+                shared_build: Some((vec![addr(PX), addr(PY)], addr(S))),
+                ..Extra::default()
+            };
+            let targets = [PX, PY, S].map(|t| target(t, &[], &[])).into();
+            let graph = graph_with(targets, &[(S, PX)], extra)?;
+            let got = graph.output(&graph.state(fail_fast), ask).await;
+            let err = format!("{:#}", got.expect_err("it needs itself"));
+            assert!(!err.contains("hung"), "{ask}, fail_fast={fail_fast}: {err}");
+        }
+    }
+    Ok(())
+}
+
+/// The target that mints a credential is run on a task of its own, whose waits
+/// nobody records, for all who use the credential at once. A cycle back to the
+/// credential is met before that: in what stages a dep of that target
+/// (`//cred:d`), or in what has to be built to know that dep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_credential_that_needs_itself_ends_for_all_who_use_it() -> anyhow::Result<()> {
+    const D: &str = "//cred:d";
+    const V: &str = "//cred:v";
+    const U: &str = "//one:u";
+    const W: &str = "//two:w";
+    const L: &str = "//look:l";
+    const G: &str = "//gen:g";
+    let uses = |at: &str| Target {
+        raw_config: HashMap::from([(
+            "credentials".to_owned(),
+            Value::List(vec![Value::String("//auth:k".into())]),
+        )]),
+        ..target(at, &[], &[])
+    };
+    // `ring`: what of `//cred:d`'s uses the credential, if anything.
+    let make = |ring: &str, held: &Arc<Semaphore>| {
+        let mint = Target {
+            run: Some(r#"echo '{"t":"x"}' > $OUT_CREDENTIAL"#.into()),
+            out: HashMap::from([("credential".to_owned(), vec!["cred.json".to_owned()])]),
+            cache: Some(Value::Bool(false)),
+            raw_config: HashMap::from([("runtime_deps".to_owned(), Value::String(D.to_owned()))]),
+            ..target("//cred:p", &[], &[])
+        };
+        let d = if ring == "run" {
+            uses(D)
+        } else {
+            target(D, &[], &[])
+        };
+        let v = if ring == "get" {
+            uses(V)
+        } else {
+            target(V, &[], &[])
+        };
+        let targets = vec![
+            mint,
+            d,
+            v,
+            uses(U),
+            uses(W),
+            target(G, &["part"], &[]),
+            target(L, &[], &[&query("//gen/... && label(part)")]),
+        ];
+        let extra = Extra {
+            auth: Some(
+                r#"target(name = "k", driver = "auth.credential", sources = ["//cred:p"],
+       present = {"env": {"T": "${t}"}})
+"#
+                .to_owned(),
+            ),
+            held: vec![(addr(D), Arc::clone(held))],
+            ..Extra::default()
+        };
+        // `//look:l`'s query looks at `//gen:g`, whose `get` builds `//two:w`.
+        graph_with(targets, &[(G, W), (D, V)], extra).map(Arc::new)
+    };
+    for fail_fast in MODES {
+        for ring in ["none", "run", "get"] {
+            for ask in [[U, W], [U, L], [L, W]] {
+                let at = format!("fail_fast={fail_fast}, {ring}, {ask:?}");
+                let mut alone = Vec::new();
+                for target in ask {
+                    let graph = make(ring, &Arc::new(Semaphore::new(1)))?;
+                    let got = graph.output(&graph.state(fail_fast), target).await;
+                    alone.push(got.map_err(|e| format!("{e:#}")));
+                }
+                let held = Arc::new(Semaphore::new(0));
+                let graph = make(ring, &held)?;
+                let rs = graph.state(fail_fast);
+                let started = ask.map(|target| {
+                    let (graph, rs) = (Arc::clone(&graph), Arc::clone(&rs));
+                    tokio::spawn(async move { graph.output(&rs, target).await })
+                });
+                // Both have begun, and neither has got past the credential.
+                until("//cred:d is resolved", || graph.gets(D) > 0).await?;
+                for user in ask.map(|t| if t == L { W } else { t }) {
+                    until("both use it", || graph.gets(user) > 0).await?;
+                }
+                held.add_permits(1);
+                for ((target, one), alone) in ask.into_iter().zip(started).zip(alone) {
+                    let got = one.await?.map_err(|e| format!("{e:#}"));
+                    if let Err(e) = &got {
+                        assert!(!e.contains("hung"), "{at}, {target}: {e}");
+                    }
+                    assert_eq!(got.ok(), alone.ok(), "{at}, {target}");
+                }
             }
         }
     }
@@ -1930,6 +2085,15 @@ async fn answer(graph: &Graph, rs: &Arc<RequestState>, target: &str) -> String {
     }
 }
 
+/// Names a target that ran more than once in the request of `rs`.
+fn twice(seed: u64, rs: &RequestState, events: &mut Events) {
+    for said in reported_failures(rs, events) {
+        if said.starts_with("ran more than once") {
+            println!("seed {seed}: {said}");
+        }
+    }
+}
+
 /// An instrument: the answers over random graphs, for a fixed list of seeds,
 /// written to `HEPH_ANSWERS` to be compared with those of another build.
 /// `HEPH_SEEDS` graphs (2000), each asked for its targets in 6 orders, and
@@ -1986,7 +2150,7 @@ async fn answers_over_random_graphs() -> anyhow::Result<()> {
                 }
                 order.rotate_left(round % made.asked.len());
                 let graph = graph()?;
-                let rs = graph.state(fail_fast);
+                let (rs, mut events) = graph.recorded(fail_fast);
                 for target in &order {
                     let got = answer(&graph, &rs, target).await;
                     let hung = got == "!hung";
@@ -1997,11 +2161,13 @@ async fn answers_over_random_graphs() -> anyhow::Result<()> {
                         break;
                     }
                 }
+                twice(seed, &rs, &mut events);
             }
             let graph = graph()?;
-            let rs = graph.state(fail_fast);
+            let (rs, mut events) = graph.recorded(fail_fast);
             let all = made.asked.iter().map(|t| answer(&graph, &rs, t));
             let all = futures::future::join_all(all).await;
+            twice(seed, &rs, &mut events);
             graph.ws.engine.cancel_all_requests();
             for (target, got) in made.asked.iter().zip(all) {
                 lines.push(format!("{seed}\t{fail_fast}\tat once\t{target}\t{got}\n"));
