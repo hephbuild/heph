@@ -68,9 +68,9 @@ pub const BUILDER_ARG: &str = "builder";
 
 /// The shared registry blob store's target name, in [`PKG`].
 ///
-/// `oci_pull` caches per target, so two images sharing a base layer download it
-/// once *per target*. Registry blobs are addressed by digest, so one store can
-/// serve every pull: an entry either matches its digest or is not used.
+/// Registry blobs are addressed by digest, so one store can hold every pull's.
+/// Nothing reads an entry it did not just download: two images sharing a base
+/// layer still download it once *per target*.
 pub const BLOBS_TARGET: &str = "blobs";
 
 /// Where the blob store mounts in a pulling target's sandbox.
@@ -215,11 +215,12 @@ impl EProvider for Provider {
                                 "env".to_string(),
                                 hcore::htvalue::Value::String(BLOBS_ENV.to_string()),
                             ),
-                            // A digest-addressed store is safe under concurrent
-                            // writers for the same reason Go's build cache is:
-                            // an entry either matches its digest or is not used,
-                            // so two pulls racing on one blob cannot produce a
-                            // wrong answer.
+                            // Safe under concurrent writers because of how
+                            // `registry::pull_blob` writes: each download has a
+                            // temp file of its own, is checked against its
+                            // digest as it streams, and is renamed into place
+                            // whole. Two pulls racing on one blob both leave
+                            // the same bytes.
                             (
                                 "access".to_string(),
                                 hcore::htvalue::Value::String("shared".to_string()),

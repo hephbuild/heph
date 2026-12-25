@@ -545,6 +545,18 @@ pub(crate) struct Pulled {
     pub pinned_ref: String,
 }
 
+/// `work`'s result, or a `CancelledError` once `ctoken` fires. Dropping `work`
+/// then is what stops its downloads and removes their temp files.
+pub(crate) async fn until_cancelled<T>(
+    work: impl Future<Output = T>,
+    ctoken: &(dyn hcore::hasync::Cancellable + Send + Sync),
+) -> anyhow::Result<T> {
+    tokio::select! {
+        done = work => Ok(done),
+        () = ctoken.cancelled() => Err(hplugin::error::CancelledError.into()),
+    }
+}
+
 /// Pull the selected platforms of `reference` into an in-memory layout.
 ///
 /// Goes through the raw manifest rather than `Client::pull`, which resolves a
@@ -573,6 +585,7 @@ pub(crate) async fn pull_layout(
 
     std::fs::create_dir_all(blob_dir)
         .with_context(|| format!("create the blob staging dir {blob_dir:?}"))?;
+    sweep_partials(blob_dir);
     let mut blobs = super::archive::Blobs::new();
 
     // An index: choose among its instances. A bare manifest: there is nothing to
@@ -586,7 +599,7 @@ pub(crate) async fn pull_layout(
             let manifest: oci_client::manifest::OciImageManifest =
                 serde_json::from_slice(&raw).context("parse image manifest")?;
             blobs.insert(digest.clone(), Blob::Bytes(raw.to_vec()));
-            pull_one(&client, &reference, &manifest, blob_dir, &mut blobs).await?;
+            pull_blobs(&client, &reference, &[manifest], blob_dir, &mut blobs).await?;
             let index = archive::oci_index(vec![archive::image_manifest_entry(
                 digest,
                 raw.len() as i64,
@@ -600,6 +613,7 @@ pub(crate) async fn pull_layout(
         }
     };
 
+    let mut manifests = Vec::with_capacity(entries.len());
     for entry in &entries {
         let by_digest: Reference = format!(
             "{}/{}@{}",
@@ -616,8 +630,9 @@ pub(crate) async fn pull_layout(
         let manifest: oci_client::manifest::OciImageManifest =
             serde_json::from_slice(&raw).context("parse a platform's manifest")?;
         blobs.insert(entry.digest.clone(), Blob::Bytes(raw.to_vec()));
-        pull_one(&client, &reference, &manifest, blob_dir, &mut blobs).await?;
+        manifests.push(manifest);
     }
+    pull_blobs(&client, &reference, &manifests, blob_dir, &mut blobs).await?;
 
     let index = archive::oci_index(entries);
     Ok(Pulled {
@@ -666,59 +681,128 @@ fn select_entries(
     Ok(out)
 }
 
-/// Fetch one manifest's config and layers, straight to disk.
+/// Blobs one pull downloads at a time, over all its platforms. What dockerd
+/// and containerd default to: enough that one large layer does not hold up the
+/// rest, few enough not to look like abuse to a registry that rate-limits.
+const BLOB_DOWNLOADS: usize = 3;
+
+/// The write buffer of one blob download. Every write to a `tokio::fs::File`
+/// is a trip through the blocking pool, so chunks are batched up to this.
+const BLOB_WRITE_BUFFER: usize = 1024 * 1024;
+
+/// Age past which a `.partial` in the blob store is no live download's: one
+/// that makes progress keeps advancing its mtime.
+const PARTIAL_SWEEP_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// Remove the temp files of pulls killed before they could remove their own.
+/// Best effort: one that stays costs disk, never a wrong pull.
+fn sweep_partials(blob_dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(blob_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let stale = path.extension().is_some_and(|e| e == "partial")
+            && entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > PARTIAL_SWEEP_AGE));
+        if stale && let Err(e) = std::fs::remove_file(&path) {
+            tracing::debug!(path = %path.display(), error = %e, "Cannot remove a stale partial blob");
+        }
+    }
+}
+
+/// Fetch the config and layers of `manifests`, straight to disk, and add them
+/// to `blobs`.
+///
+/// Each digest once: a base layer is the same blob for every architecture that
+/// inherits it.
+async fn pull_blobs(
+    client: &Client,
+    reference: &Reference,
+    manifests: &[oci_client::manifest::OciImageManifest],
+    blob_dir: &std::path::Path,
+    blobs: &mut super::archive::Blobs,
+) -> anyhow::Result<()> {
+    use futures::{StreamExt as _, TryStreamExt as _};
+
+    let wanted: std::collections::BTreeSet<String> = manifests
+        .iter()
+        .flat_map(|m| std::iter::once(&m.config).chain(&m.layers))
+        .map(|d| &d.digest)
+        .filter(|d| !blobs.contains_key(*d))
+        .cloned()
+        .collect();
+    let mut pulls = futures::stream::iter(wanted)
+        .map(|digest| pull_blob(client, reference, digest, blob_dir))
+        .buffer_unordered(BLOB_DOWNLOADS);
+    while let Some((digest, path)) = pulls.try_next().await? {
+        blobs.insert(digest, Blob::File(path));
+    }
+    Ok(())
+}
+
+/// Stream one blob into `blob_dir`, and return its digest and where it landed.
 ///
 /// Streamed rather than pulled into a `Vec<u8>`: a pull's whole job is to
 /// produce an artifact on disk, and buffering every layer first meant a
 /// multi-gigabyte base image was resident in the plugin before a single byte of
 /// it was written.
-///
-/// The chunks are written with `std::fs`, not `tokio::fs`, on purpose: a plugin
-/// cdylib's tokio is a separate runtime instance polled by host workers, so
-/// anything that reaches for a reactor or a blocking pool aborts across the ABI
-/// seam. Reading from the network is the host's socket; writing is a plain
-/// `write_all`.
-async fn pull_one(
+async fn pull_blob(
     client: &Client,
     reference: &Reference,
-    manifest: &oci_client::manifest::OciImageManifest,
+    digest: String,
     blob_dir: &std::path::Path,
-    blobs: &mut super::archive::Blobs,
-) -> anyhow::Result<()> {
-    use futures::StreamExt as _;
-    use std::io::Write as _;
+) -> anyhow::Result<(String, std::path::PathBuf)> {
+    use futures::TryStreamExt as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    use tokio::io::AsyncWriteExt as _;
 
-    let mut wanted = vec![manifest.config.digest.clone()];
-    wanted.extend(manifest.layers.iter().map(|l| l.digest.clone()));
-    for digest in wanted {
-        if blobs.contains_key(&digest) {
-            // Shared between platforms more often than not — a base layer is
-            // the same blob for every architecture that inherits it.
-            continue;
-        }
-        let path = blob_dir.join(digest.replace(':', "_"));
-        // Written to a temp name and renamed: the file is content-addressed by
-        // its digest and nothing re-verifies it, so an interrupted pull must not
-        // leave a truncated blob behind claiming to be the whole thing.
-        let tmp = path.with_extension("partial");
-        let mut file =
-            std::fs::File::create(&tmp).with_context(|| format!("create blob file {tmp:?}"))?;
-        let mut stream = client
-            .pull_blob_stream(reference, digest.as_str())
+    let path = blob_dir.join(digest.replace(':', "_"));
+    // Written to a temp name and renamed: the file is content-addressed by its
+    // digest and nothing re-verifies it, so an interrupted pull must not leave
+    // a truncated blob behind claiming to be the whole thing. It is not synced,
+    // so after a power loss a name can still lie: whoever reads an entry it did
+    // not just download must hash it first.
+    //
+    // The temp name is this download's own. `blob_dir` is shared by every pull
+    // on the machine, and two that want one layer write it at the same time:
+    // under one temp name, the first to finish renames the file the other is
+    // still writing. Dropped before the rename, the file is removed.
+    let (file, tmp) = tempfile::Builder::new()
+        .prefix("pull-")
+        .suffix(".partial")
+        // What `File::create` asks for, the umask applied; tempfile's own
+        // default is 0600.
+        .permissions(std::fs::Permissions::from_mode(0o666))
+        .tempfile_in(blob_dir)
+        .with_context(|| format!("create a blob file in {blob_dir:?}"))?
+        .into_parts();
+    let mut file =
+        tokio::io::BufWriter::with_capacity(BLOB_WRITE_BUFFER, tokio::fs::File::from_std(file));
+    let mut stream = client
+        .pull_blob_stream(reference, digest.as_str())
+        .await
+        .with_context(|| format!("pull blob {digest}"))?;
+    while let Some(chunk) = stream
+        .try_next()
+        .await
+        .with_context(|| format!("read blob {digest} from the registry"))?
+    {
+        file.write_all(&chunk)
             .await
-            .with_context(|| format!("pull blob {digest}"))?;
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.with_context(|| format!("read blob {digest} from the registry"))?;
-            file.write_all(&chunk)
-                .with_context(|| format!("write blob {digest} to {tmp:?}"))?;
-        }
-        file.flush().with_context(|| format!("flush {tmp:?}"))?;
-        drop(file);
-        std::fs::rename(&tmp, &path)
-            .with_context(|| format!("move blob {tmp:?} into place at {path:?}"))?;
-        blobs.insert(digest, Blob::File(path));
+            .with_context(|| format!("write blob {digest} to {:?}", &*tmp))?;
     }
-    Ok(())
+    // A `tokio::fs::File` reports a failed write on the next call: without
+    // this, a full disk would pass for a finished blob.
+    file.flush()
+        .await
+        .with_context(|| format!("flush blob {digest} to {:?}", &*tmp))?;
+    drop(file);
+    tmp.persist(&path)
+        .with_context(|| format!("move blob {digest} into place at {path:?}"))?;
+    Ok((digest, path))
 }
 
 /// An in-memory registry speaking enough of the distribution protocol for the
@@ -1645,5 +1729,327 @@ mod tests {
             "{:?}",
             reg.requests()
         );
+    }
+
+    /// How long a held blob response waits for the others before it is sent
+    /// anyway: a pull that never has enough downloads in flight then fails its
+    /// assertion instead of hanging.
+    const HOLD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+    #[derive(Default)]
+    struct BlobTraffic {
+        arrived: usize,
+        in_flight: usize,
+        peak: usize,
+        digests: Vec<String>,
+    }
+
+    /// A registry serving fixed manifests and blobs, which answers no blob
+    /// until `hold` of them have been asked for. So a test knows downloads
+    /// overlap, rather than hoping they do.
+    struct BlobRegistry {
+        port: u16,
+        traffic: std::sync::Arc<(std::sync::Mutex<BlobTraffic>, std::sync::Condvar)>,
+    }
+
+    impl BlobRegistry {
+        /// `manifests` by tag or digest; `blobs` by the digest they are asked
+        /// for under, which a test may make a lie.
+        fn start(
+            hold: usize,
+            manifests: std::collections::BTreeMap<String, Vec<u8>>,
+            blobs: std::collections::BTreeMap<String, Vec<u8>>,
+        ) -> Self {
+            use std::io::{BufRead as _, Write as _};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let port = listener.local_addr().expect("addr").port();
+            let traffic = std::sync::Arc::new((
+                std::sync::Mutex::new(BlobTraffic::default()),
+                std::sync::Condvar::new(),
+            ));
+            let content = std::sync::Arc::new((manifests, blobs));
+            let shared = std::sync::Arc::clone(&traffic);
+            std::thread::spawn(move || {
+                for conn in listener.incoming() {
+                    let Ok(mut conn) = conn else { return };
+                    let traffic = std::sync::Arc::clone(&shared);
+                    let content = std::sync::Arc::clone(&content);
+                    std::thread::spawn(move || {
+                        let mut rd = std::io::BufReader::new(conn.try_clone().expect("clone"));
+                        let mut line = String::new();
+                        rd.read_line(&mut line).expect("request line");
+                        let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
+                        loop {
+                            let mut h = String::new();
+                            if rd.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                                break;
+                            }
+                        }
+                        let (manifests, blobs) = &*content;
+                        let last = path.rsplit('/').next().unwrap_or("");
+                        let is_blob = path.contains("/blobs/");
+                        let (status, ctype, body) = if is_blob {
+                            let (lock, cond) = &*traffic;
+                            let mut t = lock.lock().expect("lock");
+                            t.arrived += 1;
+                            t.in_flight += 1;
+                            t.peak = t.peak.max(t.in_flight);
+                            t.digests.push(last.to_string());
+                            cond.notify_all();
+                            let (t, _) = cond
+                                .wait_timeout_while(t, HOLD_TIMEOUT, |t| t.arrived < hold)
+                                .expect("wait");
+                            drop(t);
+                            let body = blobs.get(last).cloned().unwrap_or_default();
+                            ("200 OK", "application/octet-stream".to_string(), body)
+                        } else if path.contains("/manifests/") {
+                            let body = manifests.get(last).cloned().expect("known manifest");
+                            let ctype = manifest_media_type(&body).expect("media type");
+                            ("200 OK", ctype, body)
+                        } else {
+                            ("200 OK", "application/json".to_string(), b"{}".to_vec())
+                        };
+                        if is_blob {
+                            // Before the body goes out: the client may ask for
+                            // the next blob the moment it has this one.
+                            traffic.0.lock().expect("lock").in_flight -= 1;
+                        }
+                        let head = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n\
+                             Connection: close\r\n\r\n",
+                            body.len()
+                        );
+                        // A client that gave up on the pull has hung up.
+                        drop(conn.write_all(head.as_bytes()));
+                        drop(conn.write_all(&body));
+                    });
+                }
+            });
+            Self { port, traffic }
+        }
+
+        async fn pull(&self, blob_dir: &std::path::Path) -> anyhow::Result<Pulled> {
+            pull_layout(
+                &format!("127.0.0.1:{}/acme/app:1", self.port),
+                &super::super::pull::PlatformSelect::All,
+                true,
+                blob_dir,
+                &RegistryCredentials::None,
+            )
+            .await
+        }
+
+        fn traffic(&self) -> std::sync::MutexGuard<'_, BlobTraffic> {
+            self.traffic.0.lock().expect("lock")
+        }
+    }
+
+    fn image_manifest(config: &[u8], layers: &[Vec<u8>]) -> Vec<u8> {
+        let layers: Vec<_> = layers
+            .iter()
+            .map(|l| {
+                serde_json::json!({
+                    "mediaType": "application/vnd.oci.image.layer.v1.tar",
+                    "digest": testreg::digest_of(l),
+                    "size": l.len(),
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": oci_client::manifest::OCI_IMAGE_MEDIA_TYPE,
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": testreg::digest_of(config),
+                "size": config.len(),
+            },
+            "layers": layers,
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    fn by_digest(blobs: &[Vec<u8>]) -> std::collections::BTreeMap<String, Vec<u8>> {
+        blobs
+            .iter()
+            .map(|b| (testreg::digest_of(b), b.clone()))
+            .collect()
+    }
+
+    fn file_names(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .expect("read dir")
+            .map(|e| e.expect("entry").file_name().into_string().expect("utf-8"))
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Every pull writes into one shared store, so two images with a layer in
+    /// common download it at the same time. Neither may touch the other's
+    /// half-written file.
+    #[tokio::test]
+    async fn two_pulls_of_one_blob_into_one_store_do_not_collide() {
+        let config = b"{\"shared\":true}".to_vec();
+        let reg = BlobRegistry::start(
+            2,
+            [("1".to_string(), image_manifest(&config, &[]))].into(),
+            by_digest(std::slice::from_ref(&config)),
+        );
+        let store = tempfile::tempdir().expect("tempdir");
+        let (a, b) = tokio::join!(reg.pull(store.path()), reg.pull(store.path()));
+        a.expect("first pull");
+        b.expect("second pull");
+        assert_eq!(reg.traffic().peak, 2, "the two downloads overlapped");
+        let name = testreg::digest_of(&config).replace(':', "_");
+        assert_eq!(
+            file_names(store.path()),
+            std::slice::from_ref(&name),
+            "one blob, and no leftover temp file"
+        );
+        assert_eq!(
+            std::fs::read(store.path().join(name)).expect("read"),
+            config
+        );
+    }
+
+    /// Blobs are fetched [`BLOB_DOWNLOADS`] at a time: no fewer, no more.
+    #[tokio::test]
+    async fn layers_download_in_parallel_up_to_the_bound() {
+        let config = b"{}".to_vec();
+        let layers: Vec<Vec<u8>> = (0..8u8).map(|i| vec![i; 1000 + usize::from(i)]).collect();
+        let mut all = layers.clone();
+        all.push(config.clone());
+        // Held for one more than the bound: only a pull that breaks it gets
+        // there, and the timeout releases one that does not.
+        let reg = BlobRegistry::start(
+            BLOB_DOWNLOADS + 1,
+            [("1".to_string(), image_manifest(&config, &layers))].into(),
+            by_digest(&all),
+        );
+        let store = tempfile::tempdir().expect("tempdir");
+        let pulled = reg.pull(store.path()).await.expect("pull");
+        assert_eq!(reg.traffic().peak, BLOB_DOWNLOADS);
+        for blob in &all {
+            let digest = testreg::digest_of(blob);
+            let Some(Blob::File(path)) = pulled.blobs.get(&digest) else {
+                panic!("{digest} was not pulled to a file");
+            };
+            assert_eq!(&std::fs::read(path).expect("read"), blob);
+        }
+    }
+
+    /// Ctrl-C with downloads in flight ends the pull, and drops them and their
+    /// temp files, as one failed layer does its siblings.
+    #[tokio::test]
+    async fn a_cancelled_pull_leaves_no_temp_file() {
+        let config = b"{}".to_vec();
+        let layers = [b"one".to_vec(), b"two".to_vec()];
+        let reg = BlobRegistry::start(
+            usize::MAX,
+            [("1".to_string(), image_manifest(&config, &layers))].into(),
+            by_digest(&layers),
+        );
+        let store = tempfile::tempdir().expect("tempdir");
+        let ctoken = hcore::hasync::StdCancellationToken::new();
+        let cancel_once_asked = async {
+            while reg.traffic().arrived < 3 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            assert_eq!(file_names(store.path()).len(), 3, "each has a temp file");
+            ctoken.cancel();
+        };
+        let (pulled, ()) = tokio::join!(
+            until_cancelled(reg.pull(store.path()), &ctoken),
+            cancel_once_asked
+        );
+        let err = pulled.err().expect("no blob was answered");
+        assert!(hplugin::error::is_cancelled(&err), "{err:#}");
+        assert_eq!(file_names(store.path()), Vec::<String>::new());
+    }
+
+    /// What a killed pull left goes at the next one; a live pull's temp file,
+    /// and a finished blob however old, stay.
+    #[test]
+    fn only_stale_partials_are_swept() {
+        let store = tempfile::tempdir().expect("tempdir");
+        let old = std::time::SystemTime::now() - PARTIAL_SWEEP_AGE * 2;
+        for (name, stale) in [
+            ("pull-dead.partial", true),
+            ("pull-live.partial", false),
+            ("sha256_done", true),
+        ] {
+            let file = std::fs::File::create(store.path().join(name)).expect("create");
+            if stale {
+                file.set_modified(old).expect("age");
+            }
+        }
+        sweep_partials(store.path());
+        assert_eq!(
+            file_names(store.path()),
+            ["pull-live.partial", "sha256_done"]
+        );
+    }
+
+    /// A layer two platforms share is downloaded once.
+    #[tokio::test]
+    async fn a_layer_shared_by_two_platforms_is_downloaded_once() {
+        let base = b"base layer".to_vec();
+        let (amd, arm) = (b"{\"a\":1}".to_vec(), b"{\"b\":2}".to_vec());
+        let images = [
+            ("amd64", image_manifest(&amd, std::slice::from_ref(&base))),
+            ("arm64", image_manifest(&arm, std::slice::from_ref(&base))),
+        ];
+        let entries: Vec<_> = images
+            .iter()
+            .map(|(arch, m)| {
+                serde_json::json!({
+                    "mediaType": oci_client::manifest::OCI_IMAGE_MEDIA_TYPE,
+                    "digest": testreg::digest_of(m),
+                    "size": m.len(),
+                    "platform": {"os": "linux", "architecture": arch},
+                })
+            })
+            .collect();
+        let index = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": oci_client::manifest::OCI_IMAGE_INDEX_MEDIA_TYPE,
+            "manifests": entries,
+        })
+        .to_string()
+        .into_bytes();
+        let mut manifests: std::collections::BTreeMap<_, _> = images
+            .iter()
+            .map(|(_, m)| (testreg::digest_of(m), m.clone()))
+            .collect();
+        manifests.insert("1".to_string(), index);
+        let reg = BlobRegistry::start(1, manifests, by_digest(&[base.clone(), amd, arm]));
+        let store = tempfile::tempdir().expect("tempdir");
+        let pulled = reg.pull(store.path()).await.expect("pull");
+        assert_eq!(pulled.blobs.len(), 6, "index, 2 manifests, 2 configs, base");
+        let base = testreg::digest_of(&base);
+        let asked = reg.traffic().digests.iter().filter(|d| **d == base).count();
+        assert_eq!(asked, 1);
+    }
+
+    /// A blob whose bytes are not its digest's fails the pull, and leaves
+    /// nothing in the shared store: not under its name, not half-written.
+    #[tokio::test]
+    async fn a_blob_that_is_not_its_digest_never_reaches_the_store() {
+        let config = b"{}".to_vec();
+        let digest = testreg::digest_of(&config);
+        let reg = BlobRegistry::start(
+            1,
+            [("1".to_string(), image_manifest(&config, &[]))].into(),
+            [(digest.clone(), b"tampered".to_vec())].into(),
+        );
+        let store = tempfile::tempdir().expect("tempdir");
+        let err = reg
+            .pull(store.path())
+            .await
+            .err()
+            .expect("the digest does not match");
+        assert!(format!("{err:#}").contains(&digest), "{err:#}");
+        assert_eq!(file_names(store.path()), Vec::<String>::new());
     }
 }

@@ -382,8 +382,8 @@ impl ManagedDriver for Driver {
         let out_path = req.sandbox_pkg_dir.join(out_name);
 
         // Blobs land in the shared store, so two images sharing a base layer
-        // download it once rather than once per pull target. It lives outside the
-        // package dir either way, so it is never collected as an output.
+        // keep one copy of it. It lives outside the package dir either way, so
+        // it is never collected as an output.
         let blob_dir = match req
             .request
             .scratch
@@ -404,13 +404,14 @@ impl ManagedDriver for Driver {
             &req.sandbox_dir,
             ctoken,
         )?;
-        let pulled =
-            super::registry::pull_layout(&def.src, &def.platform, def.insecure, &blob_dir, &creds)
-                .await
-                .map_err(|e| {
-                    let context = creds.failure_context(format!("pull image {}", def.src), &e);
-                    e.context(context)
-                })?;
+        let pull =
+            super::registry::pull_layout(&def.src, &def.platform, def.insecure, &blob_dir, &creds);
+        let pulled = super::registry::until_cancelled(pull, ctoken)
+            .await?
+            .map_err(|e| {
+                let context = creds.failure_context(format!("pull image {}", def.src), &e);
+                e.context(context)
+            })?;
         let super::registry::Pulled {
             index,
             blobs,
