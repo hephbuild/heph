@@ -1,6 +1,6 @@
 name: Stack status
 
-# Lets a stack merge on its top's run.
+# Lets a stack merge on its top's runs.
 #
 # `gh stack merge` merges a stack atomically, and GitHub holds every layer in it
 # to the `master` ruleset's required status checks, not only the bottom. The
@@ -12,12 +12,15 @@ name: Stack status
 # its own: one full run per layer, queued behind each other, for results the
 # top's run already gave.
 #
-# So when a top-of-stack run completes, `tools/stack-status` posts each required
-# check's result from that run as a commit status, under the same name, on
-# every middle layer whose head commit is in the top's tree. The ruleset is
-# unchanged; what satisfies it on a middle layer is the result of a run that
-# built that layer's code, with everything above it. What it vouches for and
-# what it does not is in the program's doc comment; the one thing to know here:
+# A PR's checks come from two runs, `heph.yml`'s and `test-darwin.yml`'s, which
+# finish at different times. Each completion starts a mirror; the one that finds
+# both finished has `tools/stack-status` post each required check's result as a
+# commit status, under the same name, on every middle layer whose head commit is
+# in the top's tree. The ruleset is unchanged; what satisfies it on a middle
+# layer is the result of runs that built that layer's code, with everything
+# above it. No `concurrency:` here: the program itself makes sure that of two
+# mirrors at once, none leaves an older result standing. What it vouches for and
+# what it does not is in its doc comment; the one thing to know here:
 # a layer's code is tested together with the layers above it, never alone. That
 # is the premise of building only the top, and merging a prefix of a stack
 # (`gh stack merge <middle-pr>`) relies on it too.
@@ -28,17 +31,18 @@ name: Stack status
 # program only through the API. A fork's run is ignored: no layer of this
 # repository can be under it.
 #
-# `workflow_dispatch` re-mirrors a finished run by id, for a run that completed
-# before this workflow existed or whose mirror failed.
+# `workflow_dispatch` mirrors again, given the id of either of the top's runs,
+# for runs that completed before this workflow existed or whose mirror failed.
 
 on:
   workflow_run:
-    workflows: [CI]
+    # By `name:`. `WORKFLOWS` below names the same two by file.
+    workflows: [CI, Test darwin]
     types: [completed]
   workflow_dispatch:
     inputs:
       run_id:
-        description: "Id of a completed CI run on the top of a stack"
+        description: "Id of a CI or Test darwin run on the top of a stack"
         required: true
 
 permissions:
@@ -81,4 +85,5 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          WORKFLOWS: heph.yml test-darwin.yml
         run: go run .

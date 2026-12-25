@@ -2,23 +2,33 @@
 //
 // `gh stack merge` holds every layer of a stack to the default branch's
 // required status checks. The CI gate skips the middle layers, so they have
-// none. Given a completed CI run on the top of a stack, this posts each required
-// check's result from that run, as a commit status under the same name, on
-// every middle layer whose head commit is in the tree the run built.
+// none. A PR's checks are spread over one run of each workflow in WORKFLOWS.
+// Given either of those runs on the top of a stack, this finds the latest run
+// of each for the same commit, and posts each required check's result from
+// them, as a commit status under the same name, on every middle layer whose
+// head commit is in the tree they built.
 //
-// It vouches for nothing it cannot back with that run. Nothing is posted:
+// It vouches for nothing it cannot back with those runs. Nothing is posted:
 //   - for a push, a fork's run, or a run of a commit the PR has since moved on
 //     from;
 //   - for a PR that targets the default branch, or for the bottom layer of a
 //     stack: those always build and carry their own check runs;
-//   - when a required check did not run, as on a middle layer's own (skipped)
-//     run, or a build that stopped before its matrix expanded;
-//   - on a layer whose head is not an ancestor of the commit the run built.
+//   - while one of the runs is still going: its completion starts a mirror too;
+//   - when a required check is in none of the runs, as on a middle layer's own
+//     (skipped) run, a build that stopped before its matrix expanded, or a
+//     workflow whose run does not exist yet;
+//   - on a layer whose head is not an ancestor of the commit the runs built.
 //
 // That is not a failure, and the program exits 0. Only an API error fails it.
 //
-// Environment: GH_TOKEN, GH_REPO (owner/name), RUN_ID, DEFAULT_BRANCH, and
-// GITHUB_API_URL (Actions sets it; https://api.github.com otherwise).
+// Several mirrors of one stack can be going at once, and the slowest may have
+// read the oldest results. So after posting, each reads the runs again and
+// starts over if they changed: whichever posts last has then posted the
+// current results.
+//
+// Environment: GH_TOKEN, GH_REPO (owner/name), RUN_ID, DEFAULT_BRANCH,
+// WORKFLOWS (workflow file names, space-separated), and GITHUB_API_URL (Actions
+// sets it; https://api.github.com otherwise).
 // .github/workflows/stack-status.yml runs it.
 package main
 
@@ -32,6 +42,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"time"
 )
@@ -57,7 +68,13 @@ func main() {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
-	if err := mirror(ctx, gh, env("RUN_ID"), env("DEFAULT_BRANCH"), os.Stdout); err != nil {
+	m := &mirrorer{
+		gh:            gh,
+		workflows:     strings.Fields(env("WORKFLOWS")),
+		defaultBranch: env("DEFAULT_BRANCH"),
+		out:           os.Stdout,
+	}
+	if err := m.mirror(ctx, env("RUN_ID")); err != nil {
 		fmt.Fprintf(os.Stderr, "stack-status: %v\n", err)
 		os.Exit(1)
 	}
@@ -66,7 +83,7 @@ func main() {
 // maxDepth bounds the walk down a stack, so a cycle of bases cannot spin.
 const maxDepth = 64
 
-// claContext is the one required check that is not a job of the CI run:
+// claContext is the one required check that is not a job of the runs:
 // tools/cla posts it on every PR, middle layers included, about that PR's own
 // authors. The top's says nothing about a layer's.
 const claContext = "CLA"
@@ -76,61 +93,140 @@ type errNothing string
 
 func (e errNothing) Error() string { return string(e) }
 
-// status is one required check's result in the top's run.
+// status is one required check's result in the top's runs.
 type status struct {
 	context, state, conclusion, url string
 }
 
-// mirror posts run runID's required check results onto the middle layers of
-// the stack it is the top of, and reports what it did on out as Actions
-// workflow commands.
-func mirror(ctx context.Context, gh *github, runID, defaultBranch string, out io.Writer) error {
-	err := doMirror(ctx, gh, runID, defaultBranch, out)
+// mirrorer posts the results of a stack's top onto the layers under it, and
+// reports what it did on out as Actions workflow commands.
+type mirrorer struct {
+	gh *github
+	// workflows are the files under .github/workflows whose runs hold a PR's
+	// checks.
+	workflows     []string
+	defaultBranch string
+	out           io.Writer
+}
+
+// mirror posts the required check results of the PR that run runID is of onto
+// the middle layers of the stack that PR is the top of.
+func (m *mirrorer) mirror(ctx context.Context, runID string) error {
+	err := m.doMirror(ctx, runID)
 	if nothing, ok := errors.AsType[errNothing](err); ok {
-		fmt.Fprintf(out, "Nothing to mirror: %s\n", nothing)
-		fmt.Fprintf(out, "::notice title=Stack status::%s\n", nothing)
+		fmt.Fprintf(m.out, "Nothing to mirror: %s\n", nothing)
+		fmt.Fprintf(m.out, "::notice title=Stack status::%s\n", nothing)
 		return nil
 	}
 	return err
 }
 
-func doMirror(ctx context.Context, gh *github, runID, defaultBranch string, out io.Writer) error {
-	run, err := gh.run(ctx, runID)
+func (m *mirrorer) doMirror(ctx context.Context, runID string) error {
+	given, err := m.gh.run(ctx, runID)
 	if err != nil {
 		return err
 	}
-	if run.Event != "pull_request" {
-		return errNothing(fmt.Sprintf("run %s is a %q run, not a pull request's.", runID, run.Event))
+	if given.Event != "pull_request" {
+		return errNothing(fmt.Sprintf("run %s is a %q run, not a pull request's.", runID, given.Event))
 	}
-	if run.HeadRepository.FullName != gh.repo {
-		return errNothing(fmt.Sprintf("run %s is from a fork (%s): no layer of a stack in %s can be under it.", runID, run.HeadRepository.FullName, gh.repo))
-	}
-
-	top, err := gh.prOf(ctx, run.HeadBranch)
-	if err != nil {
-		return err
-	}
-	if top == nil {
-		return errNothing(fmt.Sprintf("no single open PR has %q as its head.", run.HeadBranch))
-	}
-	if top.Head.SHA != run.HeadSHA {
-		return errNothing(fmt.Sprintf("#%d has moved on to %s since run %s built %s.", top.Number, top.Head.SHA, runID, run.HeadSHA))
-	}
-	if top.Base.Ref == defaultBranch {
-		return errNothing(fmt.Sprintf("#%d targets %q, so it carries its own checks and has no layer under it.", top.Number, defaultBranch))
+	if given.HeadRepository.FullName != m.gh.repo {
+		return errNothing(fmt.Sprintf("run %s is from a fork (%s): no layer of a stack in %s can be under it.", runID, given.HeadRepository.FullName, m.gh.repo))
 	}
 
 	// The ruleset is the list: nothing here goes stale when it changes.
-	contexts, err := gh.requiredChecks(ctx, defaultBranch)
+	contexts, err := m.gh.requiredChecks(ctx, m.defaultBranch)
 	if err != nil {
 		return err
 	}
 	if len(contexts) == 0 {
-		return errNothing(fmt.Sprintf("%q requires no status checks.", defaultBranch))
+		return errNothing(fmt.Sprintf("%q requires no status checks.", m.defaultBranch))
 	}
-	jobs, err := gh.jobs(ctx, runID)
+
+	// Until what was posted is what the runs say. Every round reads all of it
+	// again, the top's head included: a push while this posts has runs of its
+	// own, whose mirror this one could overwrite. ctx bounds the rounds.
+	var posted []attempt
+	for {
+		top, err := m.top(ctx, given.HeadBranch)
+		if err != nil {
+			return err
+		}
+		if posted == nil && top.Head.SHA != given.HeadSHA {
+			return errNothing(fmt.Sprintf("#%d has moved on to %s since run %s built %s.", top.Number, top.Head.SHA, runID, given.HeadSHA))
+		}
+		runs, err := m.finishedRuns(ctx, top, given.HeadBranch)
+		if err != nil {
+			return err
+		}
+		if posted != nil && slices.Equal(runs, posted) {
+			return nil
+		}
+		statuses, err := m.results(ctx, top, runs, contexts)
+		if err != nil {
+			return err
+		}
+		if err := m.post(ctx, top, statuses); err != nil {
+			return err
+		}
+		posted = runs
+	}
+}
+
+// top is the open PR of branch, if there can be layers under it.
+func (m *mirrorer) top(ctx context.Context, branch string) (*pull, error) {
+	top, err := m.gh.prOf(ctx, branch)
 	if err != nil {
-		return err
+		return nil, err
+	}
+	if top == nil {
+		return nil, errNothing(fmt.Sprintf("no single open PR has %q as its head.", branch))
+	}
+	if top.Base.Ref == m.defaultBranch {
+		return nil, errNothing(fmt.Sprintf("#%d targets %q, so it carries its own checks and has no layer under it.", top.Number, m.defaultBranch))
+	}
+	return top, nil
+}
+
+// attempt is one attempt of a run: a re-run keeps the id.
+type attempt struct{ id, number int64 }
+
+// finishedRuns is the latest run of each workflow for top's head commit. A
+// workflow without one is left out: the checks it would hold are then missing
+// from the results, unless another run has them.
+func (m *mirrorer) finishedRuns(ctx context.Context, top *pull, branch string) ([]attempt, error) {
+	var runs []attempt
+	for _, wf := range m.workflows {
+		id, err := m.gh.latestRun(ctx, wf, branch, top.Head.SHA)
+		if err != nil {
+			return nil, err
+		}
+		if id == 0 {
+			fmt.Fprintf(m.out, "%s has no run for %s.\n", wf, top.Head.SHA)
+			continue
+		}
+		// Read on its own: the list can lag behind the run.
+		r, err := m.gh.run(ctx, fmt.Sprint(id))
+		if err != nil {
+			return nil, err
+		}
+		if r.Status != "completed" {
+			return nil, errNothing(fmt.Sprintf("#%d's %s run %d is %s. Its completion starts another mirror.", top.Number, wf, id, r.Status))
+		}
+		runs = append(runs, attempt{id: id, number: r.RunAttempt})
+	}
+	if len(runs) == 0 {
+		return nil, errNothing(fmt.Sprintf("no run of %s for %s.", strings.Join(m.workflows, " or "), top.Head.SHA))
+	}
+	return runs, nil
+}
+
+// results is each required check's result in runs.
+func (m *mirrorer) results(ctx context.Context, top *pull, runs []attempt, contexts []string) ([]status, error) {
+	jobs := map[string]job{}
+	for _, r := range runs {
+		if err := m.gh.jobs(ctx, r.id, jobs); err != nil {
+			return nil, err
+		}
 	}
 	statuses := make([]status, 0, len(contexts))
 	for _, c := range contexts {
@@ -139,69 +235,64 @@ func doMirror(ctx context.Context, gh *github, runID, defaultBranch string, out 
 		}
 		j, ok := jobs[c]
 		if !ok {
-			return errNothing(fmt.Sprintf("run %s of #%d has no %q job: it did not build, so it vouches for nothing.", runID, top.Number, c))
+			return nil, errNothing(fmt.Sprintf("the runs of #%d have no %q job: it did not build, so they vouch for nothing.", top.Number, c))
 		}
-		statuses = append(statuses, status{context: c, state: stateOf(j.Conclusion), conclusion: conclusionOf(j.Conclusion), url: j.HTMLURL})
+		if j.Conclusion == nil {
+			return nil, errNothing(fmt.Sprintf("%q of #%d is running again. Its completion starts another mirror.", c, top.Number))
+		}
+		statuses = append(statuses, status{context: c, state: stateOf(*j.Conclusion), conclusion: *j.Conclusion, url: j.HTMLURL})
 	}
+	return statuses, nil
+}
 
-	// Down the stack, base by base, to the layer that targets the default
-	// branch. That one (the bottom) has its own run and is left alone.
+// post goes down the stack from top, base by base, to the layer that targets
+// the default branch. That one (the bottom) has its own runs and is left alone.
+func (m *mirrorer) post(ctx context.Context, top *pull, statuses []status) error {
 	base := top.Base.Ref
 	for range maxDepth {
-		if base == defaultBranch {
+		if base == m.defaultBranch {
 			return nil
 		}
-		layer, err := gh.prOf(ctx, base)
+		layer, err := m.gh.prOf(ctx, base)
 		if err != nil {
 			return err
 		}
 		if layer == nil {
-			fmt.Fprintf(out, "::warning title=Stack status::no single open PR has %q as its head; the layers under it get nothing.\n", base)
+			fmt.Fprintf(m.out, "::warning title=Stack status::no single open PR has %q as its head; the layers under it get nothing.\n", base)
 			return nil
 		}
-		if layer.Base.Ref == defaultBranch {
-			fmt.Fprintf(out, "#%d is the bottom of the stack: it builds on its own.\n", layer.Number)
+		if layer.Base.Ref == m.defaultBranch {
+			fmt.Fprintf(m.out, "#%d is the bottom of the stack: it builds on its own.\n", layer.Number)
 			return nil
 		}
-		in, rel, err := gh.contains(ctx, run.HeadSHA, layer.Head.SHA)
+		in, rel, err := m.gh.contains(ctx, top.Head.SHA, layer.Head.SHA)
 		if err != nil {
 			return err
 		}
 		if !in {
-			fmt.Fprintf(out, "::warning title=Stack status::#%d's head %s is not in the tree #%d's run built (%s): it gets nothing until a run covers it.\n", layer.Number, layer.Head.SHA, top.Number, rel)
+			fmt.Fprintf(m.out, "::warning title=Stack status::#%d's head %s is not in the tree #%d's runs built (%s): it gets nothing until a run covers it.\n", layer.Number, layer.Head.SHA, top.Number, rel)
 		} else {
 			for _, s := range statuses {
-				if err := gh.postStatus(ctx, layer.Head.SHA, s, fmt.Sprintf("#%d's run: %s", top.Number, s.conclusion)); err != nil {
+				if err := m.gh.postStatus(ctx, layer.Head.SHA, s, fmt.Sprintf("#%d's run: %s", top.Number, s.conclusion)); err != nil {
 					return err
 				}
 			}
-			fmt.Fprintf(out, "#%d (%s): %d checks from #%d's run %s.\n", layer.Number, layer.Head.SHA, len(statuses), top.Number, runID)
+			fmt.Fprintf(m.out, "#%d (%s): %d checks from #%d's runs of %s.\n", layer.Number, layer.Head.SHA, len(statuses), top.Number, top.Head.SHA)
 		}
 		base = layer.Base.Ref
 	}
-	fmt.Fprintf(out, "::warning title=Stack status::stopped after %d layers below #%d.\n", maxDepth, top.Number)
+	fmt.Fprintf(m.out, "::warning title=Stack status::stopped after %d layers below #%d.\n", maxDepth, top.Number)
 	return nil
 }
 
-// stateOf maps a job's conclusion (nil while it runs) to a commit status
-// state. Anything but success is a failure: a red check stays red on the
-// layers, so their PR pages say which run to read.
-func stateOf(conclusion *string) string {
-	switch {
-	case conclusion == nil:
-		return "pending"
-	case *conclusion == "success":
+// stateOf maps a job's conclusion to a commit status state. Anything but
+// success is a failure: a red check stays red on the layers, so their PR pages
+// say which run to read.
+func stateOf(conclusion string) string {
+	if conclusion == "success" {
 		return "success"
-	default:
-		return "failure"
 	}
-}
-
-func conclusionOf(conclusion *string) string {
-	if conclusion == nil {
-		return "pending"
-	}
-	return *conclusion
+	return "failure"
 }
 
 // github is the slice of the REST API this needs.
@@ -211,6 +302,9 @@ type github struct {
 }
 
 type workflowRun struct {
+	ID             int64  `json:"id"`
+	RunAttempt     int64  `json:"run_attempt"`
+	Status         string `json:"status"`
 	Event          string `json:"event"`
 	HeadSHA        string `json:"head_sha"`
 	HeadBranch     string `json:"head_branch"`
@@ -241,6 +335,26 @@ func (g *github) run(ctx context.Context, id string) (*workflowRun, error) {
 		return nil, fmt.Errorf("reading run %s: %w", id, err)
 	}
 	return &r, nil
+}
+
+// latestRun is the id of the newest pull_request run of a workflow file for
+// commit sha of branch, or 0 if there is none.
+func (g *github) latestRun(ctx context.Context, workflow, branch, sha string) (int64, error) {
+	var resp struct {
+		WorkflowRuns []workflowRun `json:"workflow_runs"`
+	}
+	q := url.Values{"event": {"pull_request"}, "branch": {branch}, "head_sha": {sha}, "per_page": {"100"}}
+	if err := g.get(ctx, "actions/workflows/"+url.PathEscape(workflow)+"/runs", q, &resp); err != nil {
+		return 0, fmt.Errorf("listing the runs of %s for %s: %w", workflow, sha, err)
+	}
+	var latest int64
+	for _, r := range resp.WorkflowRuns {
+		// A fork can have a branch of the same name at the same commit.
+		if r.HeadRepository.FullName == g.repo {
+			latest = max(latest, r.ID)
+		}
+	}
+	return latest, nil
 }
 
 // prOf is the open PR whose head is branch, or nil unless there is exactly one.
@@ -281,23 +395,26 @@ func (g *github) requiredChecks(ctx context.Context, branch string) ([]string, e
 	return contexts, nil
 }
 
-// jobs is the latest attempt of each of the run's jobs, by name.
-func (g *github) jobs(ctx context.Context, runID string) (map[string]job, error) {
+// jobs adds the latest attempt of each of the run's jobs to byName. Of two
+// jobs with one name, a success never hides the other.
+func (g *github) jobs(ctx context.Context, runID int64, byName map[string]job) error {
 	const perPage = 100
-	byName := map[string]job{}
 	for page := 1; ; page++ {
 		var resp struct {
 			Jobs []job `json:"jobs"`
 		}
 		q := url.Values{"filter": {"latest"}, "per_page": {fmt.Sprint(perPage)}, "page": {fmt.Sprint(page)}}
-		if err := g.get(ctx, "actions/runs/"+url.PathEscape(runID)+"/jobs", q, &resp); err != nil {
-			return nil, fmt.Errorf("listing run %s's jobs: %w", runID, err)
+		if err := g.get(ctx, fmt.Sprintf("actions/runs/%d/jobs", runID), q, &resp); err != nil {
+			return fmt.Errorf("listing run %d's jobs: %w", runID, err)
 		}
 		for _, j := range resp.Jobs {
+			if _, seen := byName[j.Name]; seen && j.Conclusion != nil && *j.Conclusion == "success" {
+				continue
+			}
 			byName[j.Name] = j
 		}
 		if len(resp.Jobs) < perPage {
-			return byName, nil
+			return nil
 		}
 	}
 }
