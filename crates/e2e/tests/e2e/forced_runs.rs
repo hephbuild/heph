@@ -662,7 +662,8 @@ async fn c2_two_forced_selections_of_a_group_both_finish() -> anyhow::Result<()>
     selections_cross(&["//p:g"], true).await
 }
 
-/// C2, `--force //p:g`: one address is enough, and so is asking for no output.
+/// C2, `--force //p:g`: one address is enough, and so is asking for no output,
+/// for which a group still hands out every member's.
 async fn single_groups_cross(reproducible: bool) -> anyhow::Result<()> {
     for outputs in [OutputMatcher::All, OutputMatcher::None] {
         let home = Home::new()?;
@@ -673,13 +674,11 @@ async fn single_groups_cross(reproducible: bool) -> anyhow::Result<()> {
 
         let (one, two) = both(one, two).await?;
         for (r, label) in [(one, "one"), (two, "two")] {
-            match (&outputs, reproducible) {
-                (OutputMatcher::None, _) => assert!(r.artifacts.is_empty()),
-                (_, true) => assert_eq!(common::artifact_string(&r), "x\ny\n"),
-                (_, false) => assert_eq!(
-                    builders(&r),
-                    [format!("x by {label}"), format!("y by {label}")]
-                ),
+            if reproducible {
+                assert_eq!(common::artifact_string(&r), "x\ny\n");
+            } else {
+                let built = [format!("x by {label}"), format!("y by {label}")];
+                assert_eq!(builders(&r), built);
             }
         }
     }

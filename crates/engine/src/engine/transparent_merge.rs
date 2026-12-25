@@ -12,7 +12,7 @@ use crate::engine::driver::targetdef::Input;
 use crate::engine::error::ShellNeedsSingleTarget;
 use crate::engine::group_select::{GroupSelectionRefused, select};
 use crate::engine::request_state::RequestState;
-use crate::engine::result::{ExtendedTargetDef, OutputMatcher, Reads, surface_top};
+use crate::engine::result::{ExtendedTargetDef, OutputMatcher, surface_top};
 use crate::engine::{EResult, Engine, ResultOptions};
 use enclose::enclose;
 use hmodel::htaddr::Addr;
@@ -50,11 +50,7 @@ impl Engine {
     /// The result of the transparent target `addr`, whose def is `def`: the
     /// results of the members `outputs` selects ([`select`], the function
     /// expansion uses, so a read takes what a consumer's records key: K4),
-    /// merged in declaration order. `reads` applies to each member.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the caller's whole frame: who asks, for what, and how it reads"
-    )]
+    /// merged in declaration order.
     pub(crate) async fn transparent_result(
         self: Arc<Self>,
         rs: Arc<RequestState>,
@@ -63,7 +59,6 @@ impl Engine {
         outputs: &OutputMatcher,
         opts: &ResultOptions,
         is_top: bool,
-        reads: Reads,
     ) -> anyhow::Result<Arc<EResult>> {
         let selection = match select(&def.target_def, outputs) {
             Ok(selection) => selection,
@@ -169,7 +164,7 @@ impl Engine {
                     // poll frame per level. See the pinned 2 MiB
                     // deep_transparent_group test.
                     crate::engine::grow_stack::grow_stack(
-                        engine.result_for_with(rs, &member, &opts, reads),
+                        engine.result_for(rs, &member, &opts),
                     )
                     .await
                 })

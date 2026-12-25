@@ -1,44 +1,27 @@
-//! Per-addr transformable reader/writer lock guarding a target's cache entry and
-//! its execute phase.
+//! The locks guarding a target's cache entries and its runs.
 //!
-//! A target's artifacts are protected by a read lock for as long as they are in
-//! use, and (re)built under an exclusive write lock. Concretely:
+//! - the **gateway** ([`TargetGuard`], exclusive) is per *target* — one per
+//!   [`Addr`]. A build holds it from before it runs until its outputs are
+//!   stored, and a delete while it deletes, so at most one request in any
+//!   process builds a given target or removes its revisions, whichever
+//!   revision that is. Readers never touch it.
+//! - the **revision** lock is per *revision* — `(addr, hashin)`, the key the
+//!   cache stores an entry under. A request holds a read ([`ResultReadGuard`])
+//!   on every revision whose artifacts it is using, and all it means is "do not
+//!   delete". Only a delete takes the write side ([`RevisionWriteGuard`]),
+//!   under the gateway and without waiting: a revision being read is skipped.
 //!
-//! - **read** — a plain shared read guard ([`ResultReadGuard`]), held for the
-//!   lifetime that artifacts are referenced. Many coexist (across requests with
-//!   the in-memory backend, across processes with the filesystem backend).
-//! - **upgradable_read** — the optimistic guard used when a build may be needed
-//!   ([`ResultUpgradableGuard`]); at most one per addr, but coexists with plain
-//!   readers, and can [`upgrade`](ResultUpgradableGuard::upgrade) to a writer.
-//! - **write** — the exclusive guard held across execute + `cache_locally`
-//!   ([`ResultWriteGuard`]); [`downgrade`](ResultWriteGuard::downgrade)s back to an
-//!   upgradable read.
+//! So **a build never waits for a reader**, not even a rebuild of the very
+//! revision being read (`--force`). It stores its outputs under names no other
+//! write uses and replaces the manifest last, so a reader's blobs stay as they
+//! were. Waiting would deadlock: a run reads what it finished while it builds
+//! the rest, so two forced runs would each hold what the other waits for. And a
+//! long-running command (`heph run //app:serve`) reads for as long as it runs.
 //!
-//! ## Two scopes: the target, and the revision
+//! What a request blocks on is thus another build of the same target, and, to
+//! read, a delete in progress.
 //!
-//! The lock is a [`TBridge`] of two halves keyed at different granularities:
-//!
-//! - the **gateway** (outer, exclusive) is per *target* — one per [`Addr`]. Every
-//!   writer and upgradable reader takes it first, so at most one request in any
-//!   process is building a given target at a time, whichever revision it is
-//!   building. Plain readers never touch it.
-//! - the **revision** lock (inner, reader/writer) is per *revision* —
-//!   `(addr, hashin)`, the same key the cache stores an entry under. It is what
-//!   a riding read holds, and what a writer must drain before replacing or
-//!   deleting that entry.
-//!
-//! Keying the riding read by revision is the point. A request holds a read on
-//! every revision whose artifacts it is still using, and a long-running
-//! command (`heph run //app:serve`) can use them for a very long time. With the inner
-//! lock per addr, a second `heph` that needed to build a *new* revision of any
-//! of those targets — one whose input changed — parked behind readers of the
-//! *old* one until the first command exited, though the two entries share no
-//! bytes. Now it waits only for a concurrent *build* of the same target (the
-//! gateway) and, for a rebuild of the very same revision (`--force`), for that
-//! revision's readers.
-//!
-//! The halves share one instance per key across every bridge composed over
-//! them ([`KeyedHandle`]), so exclusion holds in-process as well as across
+//! Exclusion holds in-process as well as across
 //! processes. The default filesystem backend serializes across *processes* via
 //! `flock(2)` lock files under `<home>/lock/` — `<addr>.outer.lock` and
 //! `<addr>.<revision>.inner.lock`; the in-memory backend serializes only within
@@ -48,9 +31,8 @@ use anyhow::Result;
 use async_trait::async_trait;
 use hcore::hasync::Cancellable;
 use hlock::hlock::{
-    Ctoken, FLock, FRWLock, FReadGuard, FWriteGuard, KeyedGuard, KeyedHandle, KeyedLock,
-    KeyedRWLock, Lock, MemGuard, MemLock, MemRWLock, MemReadGuard, MemWriteGuard, RWLock, TBridge,
-    TBridgeUpgradableGuard, TBridgeWriteGuard, TLock, TUpgradableReadGuard, TWriteGuard,
+    Ctoken, FLock, FRWLock, FReadGuard, FWriteGuard, KeyedGuard, KeyedLock, KeyedRWLock, Lock,
+    MemGuard, MemLock, MemRWLock, MemReadGuard, MemWriteGuard, RWLock,
 };
 use hmodel::htaddr::Addr;
 use std::io::Read as _;
@@ -74,11 +56,6 @@ pub struct RevisionKey {
     hashin: String,
 }
 
-type FsGateway = KeyedHandle<Addr, GatewayLock>;
-type FsRevision = KeyedHandle<RevisionKey, FRWLock>;
-type MemGateway = KeyedHandle<Addr, MemLock>;
-type MemRevision = KeyedHandle<RevisionKey, MemRWLock>;
-
 /// The per-addr gateway lock: an [`FLock`] plus one policy — **acquiring it
 /// empties the lock file.**
 ///
@@ -88,17 +65,9 @@ type MemRevision = KeyedHandle<RevisionKey, MemRWLock>;
 /// nothing sweeps `<home>/lock/`. The next exclusive acquire is the first moment
 /// anyone can clear that, so it is where the clearing belongs.
 ///
-/// This is what closes the *wide* window. [`TBridge`] takes the gateway first
-/// and only then parks on the inner lock — a wait bounded by a whole build —
-/// and [`stamp_pid`] runs after both. A waiter in another process reading the
-/// file in between now sees an empty one ("holder unknown") rather than the name
-/// of the previous, dead holder.
-///
-/// It also means the common cross-process shape — we hold the gateway and are
-/// waiting for *other* processes' read guards on the inner lock to drain —
-/// reports "holder unknown". That is the point: stamping at outer-acquire
-/// instead would make it report this very process as the holder, which is worse
-/// than admitting we do not know who is in the way.
+/// A waiter in another process reading the file between the acquire and
+/// [`stamp_pid`] sees an empty one ("holder unknown") rather than the name of
+/// the previous, dead holder.
 ///
 /// Deliberately here and not in [`FLock`]: `FLock` is also `driver-support`'s
 /// staging lock, which keeps nothing in its file and should not pay a syscall
@@ -147,30 +116,23 @@ impl Lock for GatewayLock {
 
 type FsReadGuard = KeyedGuard<RevisionKey, FRWLock, FReadGuard>;
 type MemRevReadGuard = KeyedGuard<RevisionKey, MemRWLock, MemReadGuard>;
-type FsUpgradableGuard = TBridgeUpgradableGuard<FsGateway, FsRevision>;
-type MemUpgradableGuard = TBridgeUpgradableGuard<MemGateway, MemRevision>;
-type FsWriteGuard = TBridgeWriteGuard<FsGateway, FsRevision>;
-type MemBridgeWriteGuard = TBridgeWriteGuard<MemGateway, MemRevision>;
 
 /// Plain shared read guard on one revision's cache entry. Held for as long as
 /// the artifacts are in use; the lock releases on drop. `Send + Sync` so it can
 /// ride inside an `Arc<dyn Content>` shared across tasks.
 ///
-/// Holds the revision lock only — never the target's gateway — so it blocks a
-/// writer of *this* revision and nothing else.
+/// Holds the revision lock only — never the target's gateway — so it keeps
+/// *this* revision from being deleted and does nothing else.
 #[derive(Debug)]
 pub enum ResultReadGuard {
     Fs(FsReadGuard),
     Mem(MemRevReadGuard),
 }
 
-/// The target-scoped gateway alone: "nobody else is building this target".
-///
-/// For the callers that act on a target as a whole rather than on one
-/// revision — GC, which enumerates and deletes revisions under it, and the
-/// credential path, which needs only the per-target execute exclusion. A
-/// revision is deleted through [`ResultLock::try_write_revision`], which
-/// demands this guard as proof that no build can race the delete.
+/// The target's gateway: "nobody else is building this target". A build holds
+/// it, and so do GC and `heph clean` while they delete revisions, each through
+/// [`ResultLock::try_write_revision`], which demands this guard as proof that
+/// no build can race the delete.
 #[derive(Debug)]
 pub enum TargetGuard {
     Fs(KeyedGuard<Addr, GatewayLock, FWriteGuard>),
@@ -190,51 +152,6 @@ pub enum ExecuteGuard {
 pub enum RevisionWriteGuard {
     Fs(KeyedGuard<RevisionKey, FRWLock, FWriteGuard>),
     Mem(KeyedGuard<RevisionKey, MemRWLock, MemWriteGuard>),
-}
-
-/// Upgradable read guard: the optimistic gateway holder. At most one per addr,
-/// coexists with plain readers, and can be [`upgrade`](Self::upgrade)d to a
-/// writer without risk of deadlock.
-#[derive(Debug)]
-pub enum ResultUpgradableGuard {
-    Fs(FsUpgradableGuard),
-    Mem(MemUpgradableGuard),
-}
-
-/// Exclusive write guard held across the execute + cache cycle.
-#[derive(Debug)]
-pub enum ResultWriteGuard {
-    Fs(FsWriteGuard),
-    Mem(MemBridgeWriteGuard),
-}
-
-impl ResultUpgradableGuard {
-    /// Atomically upgrade read→write. Waits for plain readers to drain but never
-    /// blocks on the gateway (already held), so it cannot deadlock against a
-    /// concurrent upgrade/downgrade. On error the lock is released.
-    pub async fn upgrade(
-        self,
-        ctoken: &(dyn Cancellable + Send + Sync),
-    ) -> Result<ResultWriteGuard> {
-        match self {
-            ResultUpgradableGuard::Fs(g) => Ok(ResultWriteGuard::Fs(g.upgrade(ctoken).await?)),
-            ResultUpgradableGuard::Mem(g) => Ok(ResultWriteGuard::Mem(g.upgrade(ctoken).await?)),
-        }
-    }
-}
-
-impl ResultWriteGuard {
-    /// Atomically downgrade write→upgradable-read. No other writer can slip in
-    /// during the transition.
-    pub async fn downgrade(
-        self,
-        ctoken: &(dyn Cancellable + Send + Sync),
-    ) -> Result<ResultUpgradableGuard> {
-        match self {
-            ResultWriteGuard::Fs(g) => Ok(ResultUpgradableGuard::Fs(g.downgrade(ctoken).await?)),
-            ResultWriteGuard::Mem(g) => Ok(ResultUpgradableGuard::Mem(g.downgrade(ctoken).await?)),
-        }
-    }
 }
 
 /// The two registries a backend draws its locks from: one gateway per target,
@@ -264,19 +181,6 @@ where
             executes: KeyedLock::new(execute),
         }
     }
-
-    /// The transformable lock over one revision: this target's gateway, that
-    /// revision's reader/writer lock.
-    fn bridge(
-        &self,
-        addr: &Addr,
-        hashin: &str,
-    ) -> TBridge<KeyedHandle<Addr, G>, KeyedHandle<RevisionKey, R>> {
-        TBridge::new(
-            self.gateways.handle(addr.clone()),
-            self.revisions.handle(revision_key(addr, hashin)),
-        )
-    }
 }
 
 fn revision_key(addr: &Addr, hashin: &str) -> RevisionKey {
@@ -286,8 +190,8 @@ fn revision_key(addr: &Addr, hashin: &str) -> RevisionKey {
     }
 }
 
-/// Keyed transformable lock: a per-target gateway over per-revision
-/// reader/writer locks (see the module doc). The filesystem backend names its
+/// A gateway per target and a reader/writer lock per revision (see the module
+/// doc). The filesystem backend names its
 /// lock files after content hashes (filesystem-safe), the in-memory backend
 /// keys async locks directly. The same key maps to the same lock across
 /// requests and — for the filesystem backend — across processes.
@@ -333,11 +237,8 @@ impl ResultLock {
     /// are cached. The sandbox directory is per addr, so two runs of one target
     /// at once would tear down each other's tree.
     ///
-    /// Separate from the gateway because one run happens *without* it: a cache
-    /// hit whose blobs turn out to be unavailable rebuilds under its riding read
-    /// of the revision, and waiting on the gateway there would deadlock against
-    /// a `--force` or `clean` of that same revision — which holds the gateway
-    /// and waits for that read. So this lock is a leaf: it is taken after every
+    /// Separate from the gateway, which a build holds while its deps resolve and
+    /// which not every run takes. This lock is a leaf: it is taken after every
     /// result lock a run needs and after the run's deps have resolved, and
     /// nothing is acquired while it is held — so it cannot take part in a cycle.
     pub async fn lock_execute(
@@ -391,72 +292,28 @@ impl ResultLock {
         }
     }
 
-    /// Acquire the upgradable read guard on revision `(addr, hashin)` — the
-    /// target's gateway plus a read on the revision — waiting until free or
-    /// `ctoken` is cancelled. On the filesystem backend the holder stamps its pid
-    /// into the gateway lock file so a *different* process blocked on the same
-    /// target can name the holder via [`holder_pid`](ResultLock::holder_pid).
-    /// Best-effort: a write failure never fails the acquire.
-    pub async fn upgradable_read(
+    /// Whether revision `(addr, hashin)` could be deleted right now, as the
+    /// guards a delete takes: `None` while the target is being built or the
+    /// revision is read.
+    #[cfg(test)]
+    pub(crate) fn try_write(
         &self,
         addr: &Addr,
         hashin: &str,
-        ctoken: &(dyn Cancellable + Send + Sync),
-    ) -> Result<ResultUpgradableGuard> {
-        match self {
-            ResultLock::Fs { locks, .. } => {
-                let guard = locks.bridge(addr, hashin).upgradable_read(ctoken).await?;
-                stamp_pid(guard.outer_guard().map(|g| g.get()));
-                Ok(ResultUpgradableGuard::Fs(guard))
-            }
-            ResultLock::Mem(locks) => Ok(ResultUpgradableGuard::Mem(
-                locks.bridge(addr, hashin).upgradable_read(ctoken).await?,
-            )),
-        }
+    ) -> Result<Option<(RevisionWriteGuard, TargetGuard)>> {
+        let Some(target) = self.try_lock_target(addr)? else {
+            return Ok(None);
+        };
+        let revision = self.try_write_revision(&target, addr, hashin)?;
+        Ok(revision.map(|revision| (revision, target)))
     }
 
-    /// Acquire the exclusive write guard on revision `(addr, hashin)`: the
-    /// target's gateway (no other build of this target, of any revision), then
-    /// the revision's write lock (its readers drained). Held across execute +
-    /// cache. Stamps pid like [`upgradable_read`](ResultLock::upgradable_read).
-    pub async fn write(
-        &self,
-        addr: &Addr,
-        hashin: &str,
-        ctoken: &(dyn Cancellable + Send + Sync),
-    ) -> Result<ResultWriteGuard> {
-        match self {
-            ResultLock::Fs { locks, .. } => {
-                let guard = locks.bridge(addr, hashin).write(ctoken).await?;
-                stamp_pid(guard.outer_guard().map(|g| g.get()));
-                Ok(ResultWriteGuard::Fs(guard))
-            }
-            ResultLock::Mem(locks) => Ok(ResultWriteGuard::Mem(
-                locks.bridge(addr, hashin).write(ctoken).await?,
-            )),
-        }
-    }
-
-    /// Non-blocking [`write`](ResultLock::write). `Ok(None)` when the target is
-    /// being built or the revision is in use.
-    pub fn try_write(&self, addr: &Addr, hashin: &str) -> Result<Option<ResultWriteGuard>> {
-        match self {
-            ResultLock::Fs { locks, .. } => match locks.bridge(addr, hashin).try_write()? {
-                Some(guard) => {
-                    stamp_pid(guard.outer_guard().map(|g| g.get()));
-                    Ok(Some(ResultWriteGuard::Fs(guard)))
-                }
-                None => Ok(None),
-            },
-            ResultLock::Mem(locks) => Ok(locks
-                .bridge(addr, hashin)
-                .try_write()?
-                .map(ResultWriteGuard::Mem)),
-        }
-    }
-
-    /// Acquire the target's gateway alone — exclusive against every build of
-    /// `addr`, in any process, and against nothing else. Stamps pid.
+    /// Acquire the target's gateway — exclusive against every build of `addr`
+    /// and every delete of its revisions, in any process, and against no
+    /// reader. On the filesystem backend the holder stamps its pid into the
+    /// lock file, so another process blocked on the same target can name it
+    /// ([`holder_pid`](ResultLock::holder_pid)). Best-effort: a failed stamp
+    /// never fails the acquire.
     pub async fn lock_target(
         &self,
         addr: &Addr,
@@ -494,10 +351,8 @@ impl ResultLock {
     /// Non-blocking exclusive hold on revision `(addr, hashin)`, for deleting it.
     /// `Ok(None)` while anything reads it — a request riding its artifacts.
     ///
-    /// `_target` is the proof that the caller holds `addr`'s gateway: every
-    /// writer takes the gateway before the revision lock, so holding it is what
-    /// rules out a build re-creating the revision mid-delete, and what keeps this
-    /// acquire in the same order as every other writer's.
+    /// `_target` is the proof that the caller holds `addr`'s gateway, which is
+    /// what rules out a build re-creating the revision mid-delete.
     pub fn try_write_revision(
         &self,
         _target: &TargetGuard,
@@ -512,28 +367,6 @@ impl ResultLock {
             ResultLock::Mem(locks) => {
                 Ok(locks.revisions.try_write(key)?.map(RevisionWriteGuard::Mem))
             }
-        }
-    }
-
-    /// Blocking [`try_write_revision`](ResultLock::try_write_revision): waits for
-    /// the revision's readers to drain. Only for an explicit, user-requested
-    /// delete (`heph clean`); the background GC paths must not park behind a
-    /// reader that may be a command running for hours.
-    pub async fn write_revision(
-        &self,
-        _target: &TargetGuard,
-        addr: &Addr,
-        hashin: &str,
-        ctoken: &(dyn Cancellable + Send + Sync),
-    ) -> Result<RevisionWriteGuard> {
-        let key = revision_key(addr, hashin);
-        match self {
-            ResultLock::Fs { locks, .. } => Ok(RevisionWriteGuard::Fs(
-                locks.revisions.write(key, ctoken).await?,
-            )),
-            ResultLock::Mem(locks) => Ok(RevisionWriteGuard::Mem(
-                locks.revisions.write(key, ctoken).await?,
-            )),
         }
     }
 
@@ -797,68 +630,31 @@ mod tests {
         assert_send_sync::<ResultReadGuard>();
     }
 
+    /// A build of a revision takes the gateway whoever reads that revision, and
+    /// new readers come and go while it runs.
     #[tokio::test]
-    async fn plain_reads_coexist_with_each_other_and_upgradable() {
+    async fn a_build_waits_for_no_reader_of_the_revision_it_rebuilds() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let lock = fs(&dir);
-
-        let _first = lock.read(&addr("a"), "h", &ct()).await.expect("first read");
-        let _second = lock
-            .read(&addr("a"), "h", &ct())
-            .await
-            .expect("second read");
-        // The optimistic gateway coexists with the plain readers.
-        let _u = lock
-            .upgradable_read(&addr("a"), "h", &ct())
-            .await
-            .expect("upgradable");
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn second_upgradable_blocks_until_first_drops() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let lock = Arc::new(fs(&dir));
-
-        let held = lock
-            .upgradable_read(&addr("a"), "h", &ct())
-            .await
-            .expect("first");
-
-        let lock2 = Arc::clone(&lock);
-        let handle = tokio::spawn(async move {
-            let tok = StdCancellationToken::new();
-            lock2
-                .upgradable_read(&addr("a"), "h", &tok)
+        for lock in both(&dir) {
+            let _first = lock.read(&addr("a"), "h", &ct()).await.expect("first read");
+            let _build = promptly(lock.lock_target(&addr("a"), &ct()))
                 .await
-                .map(|_| ())
-        });
-
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(
-            !handle.is_finished(),
-            "second gateway must block while first held"
-        );
-
-        drop(held);
-        tokio::time::timeout(Duration::from_secs(2), handle)
-            .await
-            .expect("did not hang")
-            .expect("join")
-            .expect("acquires after release");
+                .expect("the gateway is free of readers");
+            let _second = promptly(lock.read(&addr("a"), "h", &ct()))
+                .await
+                .expect("second read");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn write_excludes_plain_reads() {
+    async fn a_delete_excludes_reads() {
         let dir = tempfile::tempdir().expect("tempdir");
         let lock = Arc::new(fs(&dir));
 
         let w = lock
-            .upgradable_read(&addr("a"), "h", &ct())
-            .await
-            .expect("upgradable")
-            .upgrade(&ct())
-            .await
-            .expect("upgrade");
+            .try_write(&addr("a"), "h")
+            .expect("try_write ok")
+            .expect("free revision");
 
         let lock2 = Arc::clone(&lock);
         let handle = tokio::spawn(async move {
@@ -880,31 +676,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn downgrade_then_convert_to_plain_read() {
-        // The execute_and_cache conversion: write → downgrade → acquire a plain
-        // read while holding the gateway → drop the gateway, leaving a shared
-        // read. A fresh writer is then blocked until that read drains.
+    async fn a_build_hands_its_gateway_over_to_a_read() {
+        // A build's end: take a read while holding the gateway, then drop the
+        // gateway. A delete is refused throughout, until that read drains.
         let dir = tempfile::tempdir().expect("tempdir");
         let lock = fs(&dir);
+        let deletable = || lock.try_write(&addr("a"), "h").expect("try").is_some();
 
-        let w = lock.write(&addr("a"), "h", &ct()).await.expect("write");
-        let up = w.downgrade(&ct()).await.expect("downgrade");
+        let gateway = lock.lock_target(&addr("a"), &ct()).await.expect("gateway");
         let read = lock
             .read(&addr("a"), "h", &ct())
             .await
-            .expect("plain read coexists");
-        drop(up);
-
-        // A writer cannot proceed while the plain read is held...
-        assert!(
-            lock.write(&addr("a"), "h", &cancelled_ct()).await.is_err(),
-            "writer blocked while shared read held (cancelled wait)"
-        );
+            .expect("a read under the gateway");
+        assert!(!deletable(), "under the gateway");
+        drop(gateway);
+        assert!(!deletable(), "while read");
         drop(read);
-        // ...but succeeds once it drains.
-        lock.write(&addr("a"), "h", &ct())
-            .await
-            .expect("writer after read drains");
+        assert!(deletable(), "once the read drains");
     }
 
     #[tokio::test]
@@ -954,9 +742,9 @@ mod tests {
     async fn distinct_addrs_independent() {
         let dir = tempfile::tempdir().expect("tempdir");
         let lock = fs(&dir);
-        let _w = lock.write(&addr("a"), "h", &ct()).await.expect("a");
+        let _a = lock.try_write(&addr("a"), "h").expect("a").expect("free");
         // A different addr is independent — it acquires without blocking on `a`.
-        let _b = lock.write(&addr("b"), "h", &ct()).await.expect("b");
+        let _b = lock.try_write(&addr("b"), "h").expect("b").expect("free");
     }
 
     /// An acquire that must not wait. Not a cancelled token: the filesystem
@@ -979,59 +767,23 @@ mod tests {
         ]
     }
 
-    /// **The bug this scope split fixes.** A command riding a read on one
-    /// revision — `heph run` of a long-lived target holds one on every dep for
-    /// its whole life — must not block another command from building a *new*
-    /// revision of the same target. The two entries share no bytes.
-    #[tokio::test]
-    async fn a_reader_of_one_revision_does_not_block_a_build_of_another() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        for lock in both(&dir) {
-            let _riding = lock.read(&addr("a"), "old", &ct()).await.expect("read");
-            let w = promptly(lock.write(&addr("a"), "new", &ct()))
-                .await
-                .expect("a build of another revision must not wait on old readers");
-            // And the hand-off to its own riding read is just as free.
-            let up = w.downgrade(&ct()).await.expect("downgrade");
-            let _read = lock.read(&addr("a"), "new", &ct()).await.expect("read");
-            drop(up);
-            assert!(lock.try_write(&addr("a"), "old").expect("try").is_none());
-        }
-    }
-
     /// One build of a target at a time, whichever revision each is building:
-    /// the gateway is per target. Two builds of one addr also share its sandbox
-    /// directory, so this is correctness, not only policy.
+    /// the gateway is per target.
     #[tokio::test]
-    async fn builds_of_two_revisions_of_one_target_still_serialize() {
+    async fn builds_of_one_target_serialize() {
         let dir = tempfile::tempdir().expect("tempdir");
         for lock in both(&dir) {
-            let w = lock.write(&addr("a"), "h1", &ct()).await.expect("first");
+            let first = lock.lock_target(&addr("a"), &ct()).await.expect("first");
             assert!(
-                lock.write(&addr("a"), "h2", &cancelled_ct()).await.is_err(),
+                lock.lock_target(&addr("a"), &cancelled_ct()).await.is_err(),
                 "a second build of the target must wait (cancelled wait)"
             );
-            assert!(lock.try_write(&addr("a"), "h2").expect("try").is_none());
+            assert!(lock.try_write(&addr("a"), "h").expect("try").is_none());
             assert!(lock.try_lock_target(&addr("a")).expect("try").is_none());
-            drop(w);
-            lock.write(&addr("a"), "h2", &ct())
+            drop(first);
+            promptly(lock.lock_target(&addr("a"), &ct()))
                 .await
                 .expect("acquires once the first build releases");
-        }
-    }
-
-    /// A rebuild of the *same* revision (`--force`) still waits for its readers:
-    /// it rewrites the entry they are reading.
-    #[tokio::test]
-    async fn a_rebuild_of_the_same_revision_waits_for_its_readers() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        for lock in both(&dir) {
-            let r = lock.read(&addr("a"), "h", &ct()).await.expect("read");
-            assert!(lock.write(&addr("a"), "h", &cancelled_ct()).await.is_err());
-            drop(r);
-            lock.write(&addr("a"), "h", &ct())
-                .await
-                .expect("after drain");
         }
     }
 
@@ -1056,9 +808,7 @@ mod tests {
                     .is_some()
             );
             assert!(
-                lock.write(&addr("a"), "other", &cancelled_ct())
-                    .await
-                    .is_err(),
+                lock.lock_target(&addr("a"), &cancelled_ct()).await.is_err(),
                 "no build while the target lock is held"
             );
             promptly(lock.read(&addr("a"), "other", &ct()))
@@ -1159,37 +909,17 @@ mod tests {
         assert_eq!(lock.holder_pid(&addr("a")), None);
 
         // While the gateway is held, it carries this process's pid.
-        let held = lock
-            .upgradable_read(&addr("a"), "h", &ct())
-            .await
-            .expect("acquire");
-        assert_eq!(lock.holder_pid(&addr("a")), Some(std::process::id()));
-        drop(held);
-    }
-
-    // The two live production stamp sites. `upgradable_read` above has no
-    // production caller today, so without these the whole
-    // `outer_guard()` → `stamp_pid` → `write_contents` chain would be asserted
-    // only through a path nothing but a test walks — a mis-wired guard on either
-    // live site would ship green.
-    #[tokio::test]
-    async fn fs_holder_pid_reports_the_pid_stamped_by_write() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let lock = fs(&dir);
-
-        assert_eq!(lock.holder_pid(&addr("a")), None, "no holder yet");
-
-        let held = lock.write(&addr("a"), "h", &ct()).await.expect("write");
+        let held = lock.lock_target(&addr("a"), &ct()).await.expect("acquire");
         assert_eq!(lock.holder_pid(&addr("a")), Some(std::process::id()));
 
-        // Releasing the write unlinks the gateway file, so the holder is
-        // unknown again rather than stale.
+        // Releasing it unlinks the gateway file, so the holder is unknown
+        // again rather than stale.
         drop(held);
         assert_eq!(lock.holder_pid(&addr("a")), None, "unknown after release");
     }
 
     #[tokio::test]
-    async fn fs_holder_pid_reports_the_pid_stamped_by_try_write() {
+    async fn fs_holder_pid_reports_the_pid_stamped_by_try_lock_target() {
         let dir = tempfile::tempdir().expect("tempdir");
         let lock = fs(&dir);
 
@@ -1311,70 +1041,8 @@ mod tests {
         drop(held);
     }
 
-    // The wide window, end to end through the *shipped* `ResultLock` rather than
-    // through `GatewayLock` directly.
-    //
-    // Two `ResultLock`s on one directory model two processes. A killed
-    // predecessor's stamp is still in the gateway file; the builder takes the
-    // gateway (blanking it) and then parks on the inner lock behind the
-    // watcher's read guard — a wait bounded by a whole build. For that entire
-    // wait, `holder_pid` used to name the predecessor.
-    //
-    // This is also the only test that pins `GatewayLock` into the bridge: the
-    // two tests above construct one themselves, so reverting `FsBridge` to
-    // `TBridge<FLock, FRWLock>` leaves them green. Here the planted pid is this
-    // process's own — live, framed, and sitting under a gateway that genuinely
-    // is held — so nothing but the blank can produce the `None`.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn holder_pid_is_unknown_while_the_gateway_holder_waits_on_the_inner_lock() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let a = addr("a");
-        let watcher = fs(&dir);
-        let builder = Arc::new(fs(&dir));
-
-        std::fs::write(
-            outer_lock_path(dir.path(), &a),
-            format!("{}\n", std::process::id()),
-        )
-        .expect("stamp from a holder that is gone");
-
-        // Another process still has the artifacts open, so the inner write
-        // cannot be taken yet.
-        let reading = watcher.read(&a, "h", &ct()).await.expect("plain read");
-
-        let b = Arc::clone(&builder);
-        let handle = tokio::spawn(async move {
-            let tok = StdCancellationToken::new();
-            b.write(&addr("a"), "h", &tok).await
-        });
-
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(
-            !handle.is_finished(),
-            "the builder must still be parked on the inner lock"
-        );
-        assert_eq!(
-            watcher.holder_pid(&a),
-            None,
-            "gateway held, but its new holder has not stamped yet"
-        );
-
-        drop(reading);
-        let held = tokio::time::timeout(Duration::from_secs(5), handle)
-            .await
-            .expect("did not hang")
-            .expect("join")
-            .expect("acquires once the read drains");
-        assert_eq!(
-            builder.holder_pid(&a),
-            Some(std::process::id()),
-            "and the stamp lands once the acquire completes"
-        );
-        drop(held);
-    }
-
-    // `try_write` is a live production stamp site (the GC trim), and it reaches
-    // the gateway through `try_lock`, not `lock`. Without this the blank could
+    // `try_lock_target` is a live production stamp site (the GC trim), and it
+    // reaches the gateway through `try_lock`, not `lock`. Without this the blank could
     // be dropped from that arm and ship green.
     #[test]
     fn gateway_try_lock_blanks_a_stale_stamp_at_acquire() {

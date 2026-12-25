@@ -2239,9 +2239,9 @@ mod tests {
 
         let write = engine
             .result_lock()
-            .write(&addr, "HASHLOCK", &ctoken)
-            .await
-            .expect("write lock");
+            .try_write(&addr, "HASHLOCK")
+            .expect("write lock")
+            .expect("nobody reads the revision");
         let rs = engine.new_state();
         let bg = rs.bg_pending();
         engine.spawn_remote_upload(&rs, addr.clone(), "HASHLOCK".to_string());

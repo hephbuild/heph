@@ -1906,9 +1906,9 @@ async fn two_engines_whose_walks_need_what_the_other_reads_both_finish() -> anyh
 }
 
 /// A provider's build of a target with its cache off waits for that target's
-/// write lock, which another holder has: it is announced.
+/// lock, which another build of it has: it is announced.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_needed_cache_off_target_waiting_for_its_write_lock_is_announced() -> anyhow::Result<()> {
+async fn a_needed_cache_off_target_waiting_for_its_lock_is_announced() -> anyhow::Result<()> {
     let (ws, _counters, _cache, _dir) = setup_gen(&Gen {
         b_deps: &["//off:o"],
         build: true,
@@ -1921,14 +1921,13 @@ async fn a_needed_cache_off_target_waiting_for_its_write_lock_is_announced() -> 
     );
     let off = addr("//off:o");
     let holder = ws.engine.new_state();
-    let meta = Arc::clone(&ws.engine).meta(holder.clone(), &off).await?;
     let locks = ws.engine.result_lock();
-    let held = locks.write(&off, &meta.hashin, holder.ctoken()).await?;
+    let held = locks.lock_target(&off, holder.ctoken()).await?;
     let running = tokio::spawn({
         let engine = Arc::clone(&ws.engine);
         async move { run(&engine, "//gen:a", "//auth:cache", false).await }
     });
-    until("the wait for the write lock is announced", || {
+    until("the wait for the target's lock is announced", || {
         ws.engine.blocked_targets_for_test() == 1
     })
     .await?;

@@ -5,7 +5,7 @@ use crate::engine::error::SandboxFate;
 use crate::engine::link::{self, LinkedTargetDef, LinkedTargetDefInput};
 use crate::engine::provider::TargetSpec;
 use crate::engine::request_state::RequestState;
-use crate::engine::result::{OutputMatcher, Reads, ResultOptions};
+use crate::engine::result::{OutputMatcher, ResultOptions};
 use crate::engine::{Engine, InteractiveInner, InteractiveWrapper, TerminalUse};
 use anyhow::Context;
 use async_recursion::async_recursion;
@@ -106,21 +106,6 @@ impl Engine {
             .into());
         }
 
-        // Deferred option values. A `${read://…}` producer is already built (it
-        // is a `hashed` input, so `hashin` waited on it), and what is left here
-        // is reading its bytes; a `${runtime_read://…}` one may first be built
-        // here. So before the staged inputs are read: that build can wait for a
-        // write lock, and must not while this run holds reads (see `Reads`).
-        // Inside `execute`, so a cache hit resolves nothing.
-        hcore::hmemoizer::set_phase("execute:deferred_resolve");
-        let deferred_refs = self.deferred_refs(spec, &spec.driver)?;
-        // Read now, substituted after admission: `${resource:…}` is this run's
-        // allotment, which exists only once the reservation does.
-        let deferred_reads = self
-            .read_deferred(&rs, &def.target, &deferred_refs)
-            .await
-            .stage(Boundary::ResolveDeferred, addr)?;
-
         hcore::hmemoizer::set_phase("execute:inputs_result_exec");
         let deps_result = self
             .clone()
@@ -134,6 +119,19 @@ impl Engine {
             .resolve_scratch(&rs, addr, &def.target.inputs)
             .await
             .stage(Boundary::ResolveScratch, addr)?;
+
+        // Deferred option values. A `${read://…}` producer is already built (it
+        // is a `hashed` input, so `hashin` waited on it), and what is left here
+        // is reading its bytes; a `${runtime_read://…}` one may first be built
+        // here. Inside `execute`, so a cache hit resolves nothing.
+        hcore::hmemoizer::set_phase("execute:deferred_resolve");
+        let deferred_refs = self.deferred_refs(spec, &spec.driver)?;
+        // Read now, substituted after admission: `${resource:…}` is this run's
+        // allotment, which exists only once the reservation does.
+        let deferred_reads = self
+            .read_deferred(&rs, &def.target, &deferred_refs)
+            .await
+            .stage(Boundary::ResolveDeferred, addr)?;
 
         // Resolution (which declaration does each reference name, and is the
         // set coherent?) already happened at `get_def`; this repeats it on the
@@ -1073,18 +1071,6 @@ impl Engine {
         inputs: &[LinkedTargetDefInput],
     ) -> anyhow::Result<Vec<RunInput>> {
         let fail_fast = rc.fail_fast();
-        // The key settled every hashed input. An unhashed one can be first
-        // reached here, and be in a forced selection: settled before any input
-        // is read, so that wait holds no read lock another run waits for.
-        let forced = rc.selection().is_some();
-        let settle = ResultOptions::default();
-        let unhashed = inputs
-            .iter()
-            .filter(|input| forced && !input.hashed)
-            .map(|input| {
-                Arc::clone(&self).result_for_with(rc.clone(), &input.r#ref, &settle, Reads::Settle)
-            });
-        crate::engine::fanout::join_all_failable(unhashed, fail_fast).await?;
         let futs = inputs.iter().map(|input| {
             enclose!((self => engine, rc) async move {
                 let res = engine.clone().result_for(rc.clone(), &input.r#ref, &ResultOptions::default()).await?;

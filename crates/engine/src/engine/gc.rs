@@ -218,8 +218,8 @@ impl Engine {
     ///
     /// Shared with [`Engine::clean`]: both commands delete revisions, and only
     /// the *choice* of which ones differs. Callers must hold the addr's target
-    /// lock and this revision's write lock (`ResultLock::try_write_revision` /
-    /// `write_revision`). Parks the thread on the cache's write queue.
+    /// lock and this revision's write lock
+    /// (`ResultLock::try_write_revision`). Parks the thread on the cache's write queue.
     pub(crate) fn gc_entry(&self, addr: &Addr, hashin: &str) -> Result<Option<u64>> {
         // Listed first, so an entry stored since is never deleted unseen.
         let names = self

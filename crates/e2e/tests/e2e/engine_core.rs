@@ -587,12 +587,11 @@ async fn a_hashout_only_resolution_takes_no_lock() -> anyhow::Result<()> {
 
     let other = ws.reopen()?;
     let other_rs = other.new_state();
-    let write = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        other.result_lock().write(&addr, &hashin, other_rs.ctoken()),
-    )
-    .await
-    .expect("a hashout-only result kept a read on the revision")?;
+    let locks = other.result_lock();
+    let target = locks.lock_target(&addr, other_rs.ctoken()).await?;
+    let write = locks
+        .try_write_revision(&target, &addr, &hashin)?
+        .expect("a hashout-only result kept a read on the revision");
 
     let again = tokio::time::timeout(
         std::time::Duration::from_secs(10),
