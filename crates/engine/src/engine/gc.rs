@@ -738,8 +738,7 @@ impl Engine {
             let engine = Arc::clone(&self);
             let ctoken = rs.ctoken().clone();
             let reclaimed = hcore::blocking::run(move || {
-                engine
-                    .reclaim_superseded(superseded, TRIM_RETRY_DELAY, &|| !ctoken.is_cancelled())
+                engine.reclaim_superseded(superseded, TRIM_RETRY_DELAY, &|| !ctoken.is_cancelled())
             })
             .await;
             tracing::debug!(?reclaimed, "gc: superseded blobs");

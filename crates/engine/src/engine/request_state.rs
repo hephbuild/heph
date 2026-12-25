@@ -1346,11 +1346,9 @@ impl Drop for DeferredTrims {
                 }
                 let mut blobs = 0;
                 if !superseded.is_empty() {
-                    let reclaimed = engine.reclaim_superseded(
-                        superseded.into_iter().collect(),
-                        delay,
-                        &|| true,
-                    );
+                    let reclaimed =
+                        engine
+                            .reclaim_superseded(superseded.into_iter().collect(), delay, &|| true);
                     tracing::debug!(?reclaimed, "superseded cache blobs drained");
                     blobs = reclaimed.blobs;
                 }

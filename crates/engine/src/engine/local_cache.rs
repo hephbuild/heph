@@ -1342,10 +1342,8 @@ impl Engine {
             .with_context(|| format!("waiting for the cache write of {addr} to commit"))?;
         let (cache, a, k) = (self.local_cache.clone(), addr.clone(), key.to_owned());
         let blobs = manifest.artifacts.len();
-        hcore::blocking::run(move || {
-            Self::manifest_landed_blocking(&*cache, &a, &k, &bytes, blobs)
-        })
-        .await
+        hcore::blocking::run(move || Self::manifest_landed_blocking(&*cache, &a, &k, &bytes, blobs))
+            .await
     }
 
     /// [`manifest_landed`](Self::manifest_landed) for a blocking job: parks the

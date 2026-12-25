@@ -256,3 +256,313 @@ impl Engine {
             > max_age_ms
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::cache_test_support::{addr, present, wlock, write_revision};
+    use crate::engine::driver::{self, outputartifact};
+    use crate::engine::request_state::RequestState;
+    use crate::engine::result::{OutputMatcher, ResultOptions};
+    use crate::engine::{Config, LockBackend, MemCacheOptions};
+    use hcore::hasync::{Cancellable, StdCancellationToken};
+    use std::io::Write as _;
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    /// Above every in-memory and spill threshold of [`engine_at`].
+    const BIG: usize = 64 * 1024;
+
+    /// Every run writes other bytes, so each rebuild supersedes a blob.
+    struct ChangingDriver(AtomicU8);
+
+    #[async_trait::async_trait]
+    impl driver::Driver for ChangingDriver {
+        fn config(&self, _r: driver::ConfigRequest) -> Result<driver::ConfigResponse> {
+            Ok(driver::ConfigResponse {
+                name: "changing".to_string(),
+            })
+        }
+        fn schema(&self) -> driver::DriverSchema {
+            driver::DriverSchema::default()
+        }
+        async fn parse(
+            &self,
+            r: driver::ParseRequest,
+            _c: &(dyn Cancellable + Send + Sync),
+        ) -> Result<driver::ParseResponse> {
+            Ok(driver::ParseResponse {
+                target_def: driver::targetdef::TargetDef {
+                    addr: r.target_spec.addr.clone(),
+                    outputs: vec![driver::targetdef::Output {
+                        group: "main".to_string(),
+                        paths: vec![],
+                    }],
+                    cache: driver::targetdef::CacheConfig::on(false),
+                    hash: b"changing-def".to_vec(),
+                    ..Default::default()
+                },
+            })
+        }
+        async fn apply_transitive(
+            &self,
+            r: driver::ApplyTransitiveRequest,
+            _c: &(dyn Cancellable + Send + Sync),
+        ) -> Result<driver::ApplyTransitiveResponse> {
+            Ok(driver::ApplyTransitiveResponse {
+                target_def: r.target_def,
+            })
+        }
+        async fn run<'a, 'io>(
+            &self,
+            _r: driver::RunRequest<'a, 'io>,
+            _c: &(dyn Cancellable + Send + Sync),
+        ) -> Result<driver::RunResponse> {
+            let n = self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(driver::RunResponse {
+                artifacts: vec![outputartifact::OutputArtifact {
+                    group: "main".to_string(),
+                    name: "out".to_string(),
+                    r#type: outputartifact::Type::Output,
+                    content: outputartifact::Content::Raw(outputartifact::ContentRaw {
+                        data: vec![n; BIG],
+                        path: "out".to_string(),
+                        x: false,
+                    }),
+                    hashout: format!("out-{n}"),
+                }],
+                ..Default::default()
+            })
+        }
+        async fn run_shell<'a, 'io>(
+            &self,
+            _r: driver::RunRequest<'a, 'io>,
+            _c: &(dyn Cancellable + Send + Sync),
+        ) -> Result<driver::RunResponse> {
+            anyhow::bail!("no shell")
+        }
+    }
+
+    /// An engine over the home under `root`, as one more process has it.
+    fn engine_at(root: &Path) -> Arc<Engine> {
+        let _rt = crate::engine::test_rt_enter();
+        let mut engine = Engine::new(Config {
+            parallelism: None,
+            lock_backend: LockBackend::Fs,
+            spill_threshold_bytes: 1024,
+            mem_cache: MemCacheOptions {
+                capacity_bytes: 0,
+                ..Default::default()
+            },
+            ..Config::for_tests(root)
+        })
+        .expect("engine");
+        engine
+            .register_driver(|_| Box::new(ChangingDriver(AtomicU8::new(0))))
+            .expect("driver");
+        let provider = crate::engine::fault_provider::FaultProvider::new(
+            vec![hbuiltins::pluginstatictarget::Target {
+                addr: "//pkg:t".to_string(),
+                driver: "changing".to_string(),
+                ..Default::default()
+            }],
+            Default::default(),
+        )
+        .expect("provider");
+        engine
+            .register_provider(move |_| Box::new(provider))
+            .expect("register provider");
+        Arc::new(engine)
+    }
+
+    fn put(engine: &Engine, a: &Addr, hashin: &str, name: &str, data: &[u8]) {
+        let mut w = engine.local_cache.writer(a, hashin, name).expect("writer");
+        w.write_all(data).expect("write");
+        w.commit().expect("commit");
+    }
+
+    fn names(engine: &Engine, a: &Addr, hashin: &str) -> Vec<String> {
+        let mut names = engine
+            .local_cache
+            .list_entry_names(a, hashin)
+            .expect("list names");
+        names.sort();
+        names
+    }
+
+    fn reclaim(engine: &Engine, a: &Addr, hashin: &str) -> ReclaimReport {
+        engine.reclaim_superseded(
+            vec![(a.clone(), hashin.to_string())],
+            Duration::ZERO,
+            &|| true,
+        )
+    }
+
+    /// A revision written `now` with one superseded blob, small or spilled.
+    fn plant(engine: &Engine, a: &Addr) {
+        let now = engine.wall_clock.now_ms() * 1_000_000;
+        put(engine, a, "h1", "v3.gold.o.raw", &[1; BIG]);
+        write_revision(engine, a, "h1", now, &["o.tar"]);
+    }
+
+    #[tokio::test]
+    async fn a_busy_home_keeps_superseded_blobs_for_a_day_and_a_reader_for_ever() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (engine, other) = (engine_at(dir.path()), engine_at(dir.path()));
+        let a = addr("t");
+        plant(&engine, &a);
+        let ctoken = StdCancellationToken::new();
+        let before = names(&engine, &a, "h1");
+        let busy = ReclaimReport {
+            busy: 1,
+            ..Default::default()
+        };
+
+        let resolving = other.home_lock.resolving(&ctoken).await.expect("resolving");
+        engine.advance_wall_clock(SUPERSEDED_MAX_AGE - Duration::from_secs(60));
+        assert_eq!(reclaim(&engine, &a, "h1"), busy, "under a day");
+
+        engine.advance_wall_clock(Duration::from_secs(120));
+        let read = other.result_lock().read(&a, "h1", &ctoken).await;
+        let read = read.expect("read");
+        assert_eq!(reclaim(&engine, &a, "h1"), busy, "over a day, read");
+        drop(read);
+        let gateway = wlock(&other, &a).await;
+        assert_eq!(reclaim(&engine, &a, "h1"), busy, "over a day, being built");
+        drop(gateway);
+        assert_eq!(names(&engine, &a, "h1"), before);
+
+        let report = reclaim(&engine, &a, "h1");
+        assert_eq!((report.blobs, report.bytes), (1, BIG as u64), "{report:?}");
+        assert!(present(&engine, &a, "h1"));
+        assert_eq!(names(&engine, &a, "h1").len(), 2, "manifest and its blob");
+        drop(resolving);
+    }
+
+    #[tokio::test]
+    async fn a_free_home_still_keeps_what_is_read_or_being_built() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (engine, other) = (engine_at(dir.path()), engine_at(dir.path()));
+        let a = addr("t");
+        plant(&engine, &a);
+        let ctoken = StdCancellationToken::new();
+
+        let read = other.result_lock().read(&a, "h1", &ctoken).await;
+        let read = read.expect("read");
+        assert_eq!(reclaim(&engine, &a, "h1").busy, 1);
+        drop(read);
+        // Another engine halfway through a rebuild: its new blob is stored, its
+        // manifest is not.
+        let gateway = wlock(&other, &a).await;
+        put(&other, &a, "h1", "v3.gnew.o.raw", &[2; BIG]);
+        assert_eq!(reclaim(&engine, &a, "h1").busy, 1);
+        assert_eq!(names(&engine, &a, "h1").len(), 4, "nothing was deleted");
+        drop(gateway);
+        assert_eq!(reclaim(&engine, &a, "h1").blobs, 2);
+    }
+
+    /// What it cannot judge it leaves whole.
+    #[tokio::test]
+    async fn a_revision_it_cannot_judge_is_left_alone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = engine_at(dir.path());
+        let a = addr("t");
+        for (hashin, manifest) in [
+            ("h1", Some("manifest-v9.borsh")),
+            ("h2", Some(crate::engine::local_cache::MANIFEST_V2)),
+            ("h3", None),
+            ("h4_123", None),
+        ] {
+            put(&engine, &a, hashin, "v3.gold.o.raw", &[1; BIG]);
+            if hashin != "h3" {
+                write_revision(&engine, &a, hashin, 1, &["o.tar"]);
+            }
+            if let Some(manifest) = manifest {
+                put(&engine, &a, hashin, manifest, b"not one this heph reads");
+            }
+            let before = names(&engine, &a, hashin);
+            assert_eq!(reclaim(&engine, &a, hashin), ReclaimReport::default());
+            assert_eq!(names(&engine, &a, hashin), before, "{hashin}");
+        }
+    }
+
+    #[tokio::test]
+    async fn more_blobs_than_one_hold_takes_all_go() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = engine_at(dir.path());
+        let a = addr("t");
+        for i in 0..=HOLD_BLOBS {
+            put(&engine, &a, "h1", &format!("v3.g{i}.o.raw"), b"old");
+        }
+        write_revision(&engine, &a, "h1", 1, &["o.tar"]);
+        let report = reclaim(&engine, &a, "h1");
+        assert_eq!((report.blobs, report.busy), (HOLD_BLOBS + 1, 0));
+        assert_eq!(names(&engine, &a, "h1").len(), 2);
+    }
+
+    /// One forced build in its own request, and that request's trims.
+    async fn rebuild(engine: &Arc<Engine>, a: &Addr) {
+        let bg = hcore::pending::Pending::new_counter();
+        let lines = Engine::DEFAULT_LOG_TAIL_LINES;
+        let rs: Arc<RequestState> = engine.new_state_full(true, None, Arc::clone(&bg), lines, None);
+        let opts = ResultOptions {
+            force: true,
+            ..Default::default()
+        };
+        let result = Arc::clone(engine)
+            .result_addr(Arc::clone(&rs), a, OutputMatcher::All, &opts)
+            .await
+            .expect("build");
+        drop((result, rs));
+        tokio::time::timeout(Duration::from_secs(30), bg.wait_drained())
+            .await
+            .expect("the trims never drained");
+    }
+
+    /// The one revision of `a`, with its entries.
+    fn stored(engine: &Engine, a: &Addr) -> usize {
+        let hashins = engine.local_cache.list_target_entries(a).expect("list");
+        assert_eq!(hashins.len(), 1, "one revision, rebuilt in place");
+        names(engine, a, &hashins[0]).len()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rebuild_deletes_what_it_superseded_once_no_engine_resolves() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (engine, other) = (engine_at(dir.path()), engine_at(dir.path()));
+        let a = addr("t");
+        rebuild(&engine, &a).await;
+        assert_eq!(stored(&engine, &a), 2, "a manifest and a blob");
+
+        let ctoken = StdCancellationToken::new();
+        let resolving = other.home_lock.resolving(&ctoken).await.expect("resolving");
+        rebuild(&engine, &a).await;
+        assert_eq!(stored(&engine, &a), 3, "the old blob outlives the run");
+        drop(resolving);
+
+        rebuild(&engine, &a).await;
+        assert_eq!(stored(&engine, &a), 2, "the run after deletes both");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn heph_gc_deletes_superseded_blobs_and_counts_them() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (engine, other) = (engine_at(dir.path()), engine_at(dir.path()));
+        let a = addr("t");
+        rebuild(&engine, &a).await;
+        let ctoken = StdCancellationToken::new();
+        let resolving = other.home_lock.resolving(&ctoken).await.expect("resolving");
+        rebuild(&engine, &a).await;
+
+        let gc = |engine: &Arc<Engine>| Arc::clone(engine).gc_all(engine.new_state());
+        assert_eq!(gc(&engine).await.expect("gc").bytes_removed, 0);
+        assert_eq!(stored(&engine, &a), 3, "kept while another engine resolves");
+        drop(resolving);
+
+        let stats = gc(&engine).await.expect("gc");
+        assert!(stats.bytes_removed > 0, "{stats:?}");
+        assert_eq!((stats.revisions_removed, stats.revisions_kept), (0, 1));
+        assert_eq!(stored(&engine, &a), 2);
+    }
+}
