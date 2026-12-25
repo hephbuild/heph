@@ -251,24 +251,28 @@ impl LocalCache for LocalCacheSpill {
         // A blob lives in exactly one backend, but the deleter (GC) doesn't know
         // which — both deletes are no-ops on the absent side. The FS delete also
         // prunes now-empty revision/target dirs.
-        self.primary.delete(addr, hashin, name)?;
-        self.blobs.delete(addr, hashin, name)?;
-        Ok(())
+        //
+        // Both run whatever the first says, here and in the two below: on a
+        // full disk sqlite cannot commit, and unlinking the large blobs is
+        // what frees the space it needs.
+        let primary = self.primary.delete(addr, hashin, name);
+        let blobs = self.blobs.delete(addr, hashin, name);
+        primary.and(blobs)
     }
 
     fn delete_all(&self, addr: &Addr, hashin: &str, names: &[&str]) -> Result<()> {
         // Both backends, as `delete` does; the primary in one batch.
-        self.primary.delete_all(addr, hashin, names)?;
-        self.blobs.delete_all(addr, hashin, names)?;
-        Ok(())
+        let primary = self.primary.delete_all(addr, hashin, names);
+        let blobs = self.blobs.delete_all(addr, hashin, names);
+        primary.and(blobs)
     }
 
     /// The primary's is queued. The FS store has no queue: its files are
     /// unlinked here.
     fn queue_delete_all(&self, addr: &Addr, hashin: &str, names: &[&str]) -> Result<()> {
-        self.primary.queue_delete_all(addr, hashin, names)?;
-        self.blobs.delete_all(addr, hashin, names)?;
-        Ok(())
+        let primary = self.primary.queue_delete_all(addr, hashin, names);
+        let blobs = self.blobs.delete_all(addr, hashin, names);
+        primary.and(blobs)
     }
 
     fn list_targets(&self) -> Result<TargetStream> {
@@ -866,6 +870,37 @@ mod tests {
         assert!(!cache.exists(&a, "h", "large").expect("ex"));
         // FS revision dir pruned once its last blob is gone.
         assert!(!fs.exists(&a, "h", "large").expect("ex"));
+    }
+
+    /// A primary that cannot commit a delete, as on a full disk, does not keep
+    /// the large blobs: unlinking them is what frees the space. The failure is
+    /// still reported.
+    #[test]
+    fn a_failing_primary_does_not_keep_the_large_blobs() {
+        let dir = tempdir().expect("tempdir");
+        let (cache, sqlite, fs) = spill(dir.path(), 64);
+        let a = addr();
+        for name in ["batched", "single"] {
+            write(&cache, &a, name, &[2u8; 256]);
+            // A row of the same name, for the primary to fail on.
+            write(sqlite.as_ref(), &a, name, &[1u8; 16]);
+            assert!(sqlite.exists(&a, "h", name).expect("ex"), "barrier");
+            assert!(fs.exists(&a, "h", name).expect("ex"));
+        }
+        rusqlite::Connection::open(dir.path().join("cache.db"))
+            .expect("open")
+            .execute_batch(
+                "CREATE TRIGGER stuck BEFORE DELETE ON artifacts \
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+            )
+            .expect("trigger");
+
+        assert!(cache.delete_all(&a, "h", &["batched"]).is_err());
+        assert!(cache.delete(&a, "h", "single").is_err());
+        for name in ["batched", "single"] {
+            assert!(!fs.exists(&a, "h", name).expect("ex"), "{name}");
+            assert!(sqlite.exists(&a, "h", name).expect("ex"), "{name}");
+        }
     }
 
     /// `delete_all` reaches both backends the same way, in one call each.
