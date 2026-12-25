@@ -169,7 +169,6 @@ jobs:
       reason: ${{ steps.decide.outputs.reason }}
       macos_runner_build: ${{ steps.macos.outputs.build }}
       macos_runner_test: ${{ steps.macos.outputs.test }}
-      macos_runner_lint: ${{ steps.macos.outputs.lint }}
     steps:
       - name: Decide
         id: decide
@@ -226,9 +225,9 @@ jobs:
             echo "::notice title=CI skipped::$why"
           fi
 
-      # The runners for `Build`, `Test` and `Lint darwin/arm64`. Repository
-      # variables, so moving between providers is a settings change. Each job is
-      # chosen independently of the others (<JOB> is BUILD, TEST or LINT):
+      # The runners for `Build` and `Test darwin/arm64`. Repository variables,
+      # so moving between providers is a settings change. Each job is chosen
+      # independently of the other (<JOB> is BUILD or TEST):
       #   MACOS_RUNNER_MASTER_<JOB>   pushes to master
       #   MACOS_RUNNER_PREMIUM_<JOB>  PRs labelled `ci/premium-mac-runner-<job>`
       #   MACOS_RUNNER                any other PR from a branch of this
@@ -249,14 +248,11 @@ jobs:
           SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
           PREMIUM_BUILD: ${{ contains(github.event.pull_request.labels.*.name, 'ci/premium-mac-runner-build') }}
           PREMIUM_TEST: ${{ contains(github.event.pull_request.labels.*.name, 'ci/premium-mac-runner-test') }}
-          PREMIUM_LINT: ${{ contains(github.event.pull_request.labels.*.name, 'ci/premium-mac-runner-lint') }}
           MACOS_RUNNER: ${{ vars.MACOS_RUNNER }}
           MACOS_RUNNER_MASTER_BUILD: ${{ vars.MACOS_RUNNER_MASTER_BUILD }}
           MACOS_RUNNER_MASTER_TEST: ${{ vars.MACOS_RUNNER_MASTER_TEST }}
-          MACOS_RUNNER_MASTER_LINT: ${{ vars.MACOS_RUNNER_MASTER_LINT }}
           MACOS_RUNNER_PREMIUM_BUILD: ${{ vars.MACOS_RUNNER_PREMIUM_BUILD }}
           MACOS_RUNNER_PREMIUM_TEST: ${{ vars.MACOS_RUNNER_PREMIUM_TEST }}
-          MACOS_RUNNER_PREMIUM_LINT: ${{ vars.MACOS_RUNNER_PREMIUM_LINT }}
         run: |
           set -euo pipefail
           free=macos-latest
@@ -283,7 +279,6 @@ jobs:
           }
           pick build BUILD
           pick test TEST
-          pick lint LINT
 
   gen:
     name: Codegen
@@ -1232,8 +1227,12 @@ jobs:
   # rather than ahead of them. Folding it into the darwin Test leg (to save a
   # macOS slot) put a warm ~7 min lint on the critical path: `Test
   # darwin/arm64` took 28 min, the run 30 min, with every other check done at
-  # 19 min. A run now uses four macOS jobs (Build, Lint, Test, Binary E2E),
-  # within the free tier's five.
+  # 19 min.
+  #
+  # No leg runs on a macOS runner: those are scarce, and clippy never links, so
+  # `lint` checks aarch64-apple-darwin from Linux. `HEPH_LINT_TARGET` tells it
+  # which target; without it the darwin leg would lint Linux a second time and
+  # go green, so `tests/root/lint_gate.rs` checks it is there.
   #
   # Every leg runs the *same* `lint` script — no per-OS variant. The failure
   # being closed is a Mac developer's local `lint` disagreeing with CI in either
@@ -1270,8 +1269,6 @@ jobs:
             runs-on: ubuntu-latest
             target: x86_64-unknown-linux-gnu
 
-          # Linux runners cost no macOS slot, so linux/arm64 gets its own leg
-          # too rather than linting ahead of its tests.
           - os: linux
             arch: arm64
             runs-on: ubuntu-24.04-arm
@@ -1279,7 +1276,7 @@ jobs:
 
           - os: darwin
             arch: arm64
-            runs-on: ${{ needs.gate.outputs.macos_runner_lint }}
+            runs-on: ubuntu-latest
             target: aarch64-apple-darwin
     steps:
       - name: Download repo
@@ -1301,6 +1298,8 @@ jobs:
 
       - name: Lint
         shell: devenv shell bash -- -e {0}
+        env:
+          HEPH_LINT_TARGET: ${{ matrix.target }}
         run: lint
 
       # Also the upload barrier, which is why it is `always()` and why every
@@ -1824,10 +1823,9 @@ jobs:
   # --no-run because the tests hard-fail without a dist. A compile error here is
   # a real failure — `bin_e2e` would hit the same one 20 minutes later.
   #
-  # Linux only. A run gets four macOS jobs — Build, Lint, Test and Binary E2E
-  # darwin/arm64 — against GitHub's five concurrent macOS slots on the free
-  # tier. A darwin warm job would be a fifth; `Binary E2E darwin/arm64`
-  # compiles its own test binaries instead,
+  # Linux only. macOS runners are scarce, and a run already uses three (Build,
+  # Test and Binary E2E darwin/arm64). A darwin warm job would be a fourth;
+  # `Binary E2E darwin/arm64` compiles its own test binaries instead,
   # which with the kache restore is a minute or two.
   bin_e2e_warm:
     name: Warm Binary E2E ${{ matrix.os }}/${{ matrix.arch }}
