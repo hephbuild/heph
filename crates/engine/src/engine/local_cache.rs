@@ -4549,4 +4549,66 @@ mod tests {
         );
         Ok(())
     }
+
+    /// A resolution keeps every other process from deleting superseded blobs
+    /// for as long as it runs, and not for as long as its request lives: one
+    /// that returned, still holding its artifacts, lets them go ahead.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_home_is_held_for_a_resolution_and_not_for_its_request() -> anyhow::Result<()> {
+        use crate::engine::home_lock::HomeLock;
+        use crate::engine::result::{OutputMatcher, ResultOptions};
+        let dir = tempfile::tempdir()?;
+        let mut engine = Engine::new(Config {
+            parallelism: None,
+            ..Config::for_tests(dir.path())
+        })?;
+        engine.register_driver(|_| {
+            Box::new(FailingDriver {
+                fail: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            })
+        })?;
+        let provider = crate::engine::fault_provider::FaultProvider::new(
+            vec![hbuiltins::pluginstatictarget::Target {
+                addr: "//pkg:tgt".to_string(),
+                driver: "failing".to_string(),
+                ..Default::default()
+            }],
+            Default::default(),
+        )?;
+        engine.register_provider(move |_| Box::new(provider))?;
+        // As another process has it: its own instance over the same file.
+        engine.home_lock = HomeLock::new(crate::engine::LockBackend::Fs, &engine.home.join("lock"));
+        let other = HomeLock::new(crate::engine::LockBackend::Fs, &engine.home.join("lock"));
+        let engine = Arc::new(engine);
+        let addr = hmodel::htaddr::parse_addr("//pkg:tgt")?;
+
+        // Stops the resolution halfway: it waits here to build.
+        let ctoken = StdCancellationToken::new();
+        let gateway = engine.result_lock().lock_target(&addr, &ctoken).await?;
+        let rs = engine.new_state();
+        let resolving = tokio::spawn(enclose::enclose!((engine, rs, addr) async move {
+            engine
+                .result_addr(rs, &addr, OutputMatcher::All, &ResultOptions::default())
+                .await
+        }));
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while other.try_reclaim()?.is_some() {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            anyhow::Ok(())
+        })
+        .await
+        .context("the resolution never took the home lock")??;
+        assert!(!resolving.is_finished());
+
+        drop(gateway);
+        let result = resolving.await??;
+        assert!(
+            other.try_reclaim()?.is_some(),
+            "a request that resolved and lives on must not keep cleanup out"
+        );
+        assert_eq!(result.artifacts.len(), 1);
+        drop((result, rs));
+        Ok(())
+    }
 }

@@ -4437,6 +4437,7 @@ impl Engine {
         if rs.ctoken().is_cancelled() {
             return Err(CancelledError.into());
         }
+        let _resolving = self.resolving(&rs).await?;
 
         // Announce worker capacity once per request. Covers the single-target
         // entry (`run` of one addr) that bypasses `Engine::result`; the once-guard
@@ -4710,6 +4711,9 @@ impl Engine {
             }
             opts.interactive = None;
         }
+        // One hold for the batch: a target resolved for one selected target is
+        // staged by another later on.
+        let _resolving = self.resolving(&rs).await?;
 
         // Announce worker capacity up front so the client can paint a fixed
         // worker-slot indicator before any execute lands.

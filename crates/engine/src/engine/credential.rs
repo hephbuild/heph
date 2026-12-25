@@ -1915,6 +1915,9 @@ impl Engine {
             }
             .into());
         }
+        // Its tools' and its producer's closure are resolved here and staged
+        // later, with no consumer's resolution around them under `heph auth`.
+        let _resolving = self.resolving(rs).await?;
         let spec = Arc::clone(self).get_spec(rs.clone(), addr).await?;
         if spec.driver != DRIVER_NAME {
             anyhow::bail!("{addr} is a `{}` target, not a credential", spec.driver);
