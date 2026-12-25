@@ -1311,9 +1311,13 @@ mod tests {
 
     /// A SIGKILLed owner's `.id-x.lock` (free, its `id-x` swept) is unlinked
     /// by the sweep; one that is held, or whose `id-x` still exists, is kept,
-    /// and so is anything else hidden.
+    /// and so is anything else hidden. Runs in its own process
+    /// ([`rerun_alone`]).
     #[test]
     fn sweep_unlinks_a_stale_id_lock() -> anyhow::Result<()> {
+        if rerun_alone(STALE_ID_LOCK_TEST)? {
+            return Ok(());
+        }
         let tmp = tempfile::tempdir()?;
         let parent = tmp.path().join("p");
         // x: a dead owner's leftover tree and lock.
@@ -1438,6 +1442,7 @@ mod tests {
     const SWEEP_ALL_TEST: &str = "engine::invoke_sandbox::tests::sweep_all_finds_every_package";
     const FAILED_TEARDOWN_TEST: &str =
         "engine::invoke_sandbox::tests::invocation_failed_teardown_frees_id";
+    const STALE_ID_LOCK_TEST: &str = "engine::invoke_sandbox::tests::sweep_unlinks_a_stale_id_lock";
     const RECLAIM_TEST: &str =
         "engine::invoke_sandbox::tests::reclaim_refuses_lockless_at_once_and_stops_when_cancelled";
 
