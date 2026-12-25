@@ -23191,6 +23191,11 @@ mod tests {
 #[path = "guard_slot_tests.rs"]
 mod guard_slot_tests;
 
+/// Builds of one revision that overlap.
+#[cfg(test)]
+#[path = "rebuild_race_tests.rs"]
+mod rebuild_race_tests;
+
 /// What a build waits for before it runs.
 #[cfg(test)]
 mod build_lock_tests {
