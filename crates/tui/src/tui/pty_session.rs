@@ -23,6 +23,8 @@
 
 use std::io::{self, IsTerminal};
 use std::os::fd::{OwnedFd, RawFd};
+use std::pin::Pin;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
@@ -32,7 +34,7 @@ use hproc::pty::{
     AsyncPty, RawTerminal, caller_winsize, inherit_termios, is_foreground, open_pty, set_winsize,
     terminal_alive,
 };
-use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, Interest};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, Interest, ReadBuf};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -292,8 +294,9 @@ impl Pump {
                     }
                 }
                 () = self.output.step() => {
-                    // Nobody has the slave open, so nobody can read this. It also
-                    // narrows the window for eating a keystroke meant for the shell.
+                    // Nobody has the slave open, so nobody can read this. `Input`
+                    // looks for itself before each read; this lets go of stdin
+                    // without waiting for one.
                     if self.output.eof {
                         self.input.stdin = None;
                     }
@@ -438,7 +441,22 @@ impl Input {
                 let written = self.writer.write(pending).await;
                 written.map(|n| self.pos += n).map(|()| true)
             } else {
-                let read = stdin.read(self.buf.as_mut_slice()).await;
+                // Looked at on every wake, right before the read: a pump that was
+                // not scheduled between the tool's exit and the next line typed
+                // wakes to both at once, and that line is the shell's. Waiting
+                // for `Output::eof` or `finish` would read it first.
+                let writer = &self.writer;
+                let buf = self.buf.as_mut_slice();
+                let mut buf = ReadBuf::new(buf);
+                let read = std::future::poll_fn(|cx| {
+                    if writer.slave_closed() {
+                        return Poll::Ready(Ok(0));
+                    }
+                    Pin::new(&mut *stdin)
+                        .poll_read(cx, &mut buf)
+                        .map_ok(|()| buf.filled().len())
+                })
+                .await;
                 if read.is_err() && self.terminal.is_some_and(|fd| !is_foreground(fd)) {
                     return true;
                 }
@@ -1073,6 +1091,53 @@ mod tests {
         assert_eq!(&got, b"hi\n");
 
         drop(tool);
+        session.finish().await;
+    }
+
+    /// A line typed once the tool has gone is the shell's, even when the pump
+    /// was not scheduled in between and wakes to both at once. The test never
+    /// yields between the two, so on this one-thread runtime that is always so.
+    #[tokio::test]
+    async fn a_line_typed_after_the_tool_has_gone_is_not_read() {
+        let (sink, mut out) = duplex(64 * 1024);
+        let (mut keyboard, stdin) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        stdin.set_nonblocking(true).expect("nonblocking");
+        // The shell's descriptor of the same keyboard: what the pump leaves
+        // unread is there for it.
+        let mut shell = stdin.try_clone().expect("dup");
+        let (session, ends) = PtySession::start_with(Options {
+            stdin: Some(Box::new(
+                tokio::net::UnixStream::from_std(stdin).expect("register"),
+            )),
+            ..options(sink, LONG_LIMIT)
+        })
+        .expect("start the session");
+        let mut tool = AsyncPty::with_interest(ends.slave, Interest::READABLE).expect("register");
+
+        // The pump is running, and waiting for the keyboard.
+        keyboard.write_all(b"hi\n").expect("type");
+        let mut got = [0; 3];
+        timeout(Duration::from_secs(30), tool.read_exact(&mut got))
+            .await
+            .expect("the input arrives")
+            .expect("read the slave");
+        assert_eq!(&got, b"hi\n");
+        // Idle: the echo is out, so its next wake is for what follows.
+        let mut echo = [0; 4];
+        timeout(Duration::from_secs(30), out.read_exact(&mut echo))
+            .await
+            .expect("the echo arrives")
+            .expect("read the sink");
+        assert_eq!(&echo, b"hi\r\n");
+        sleep(Duration::from_millis(100)).await;
+
+        drop(tool);
+        keyboard.write_all(b"ls\n").expect("type");
+        // Long enough for the pump to have taken it, were it going to.
+        sleep(Duration::from_millis(100)).await;
+        let mut left = [0; 8];
+        let n = io::Read::read(&mut shell, &mut left).expect("the line is still there");
+        assert_eq!(left.get(..n), Some(b"ls\n".as_slice()));
         session.finish().await;
     }
 }

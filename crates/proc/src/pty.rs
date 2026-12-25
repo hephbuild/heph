@@ -263,6 +263,26 @@ impl AsyncPty {
     pub fn read_now(&self, buf: &mut [u8]) -> io::Result<usize> {
         read_master(self.as_raw_fd(), buf)
     }
+
+    /// Whether every descriptor of the slave is closed *now*, asked of a master.
+    /// Consumes nothing: output still queued stays readable. The kernel closes a
+    /// process's descriptors before it can be reaped, so once a tool that held
+    /// the last of them is reaped, this is `true`.
+    pub fn slave_closed(&self) -> bool {
+        let mut fd = libc::pollfd {
+            fd: self.as_raw_fd(),
+            // POSIX reports POLLHUP whatever is asked for, but macOS answers
+            // nothing at all to a `poll` that asks for nothing. POLLOUT, which
+            // an open master nearly always is, is there so that `poll` has an
+            // answer: on macOS one that finds nothing gives up the CPU even with
+            // a zero timeout, and the caller's answer is stale when it resumes.
+            events: libc::POLLHUP | libc::POLLOUT,
+            revents: 0,
+        };
+        // SAFETY: one live `pollfd`, and a count of one.
+        let rc = unsafe { libc::poll(&raw mut fd, 1, 0) };
+        rc > 0 && fd.revents & libc::POLLHUP != 0
+    }
 }
 
 /// A read of a PTY master. It returns EIO (not EOF) on Linux when the slave
@@ -495,6 +515,27 @@ mod tests {
 
         drop(writer);
         assert_eq!(master.read_now(&mut buf).expect("closed"), 0);
+    }
+
+    /// Closed means the last descriptor, and waiting output is neither taken
+    /// for a close nor consumed by the question.
+    #[tokio::test]
+    async fn slave_closed_once_the_last_descriptor_goes() {
+        let (master, slave) = open_pty().expect("open_pty");
+        let master = AsyncPty::new(master).expect("register");
+        assert!(!master.slave_closed(), "open and idle");
+
+        let other = slave.try_clone().expect("dup");
+        let mut writer = std::fs::File::from(slave);
+        io::Write::write_all(&mut writer, b"x").expect("write");
+        assert!(!master.slave_closed(), "open, with output waiting");
+        let mut buf = [0u8; 8];
+        assert_eq!(master.read_now(&mut buf).expect("the byte"), 1);
+
+        drop(writer);
+        assert!(!master.slave_closed(), "a descriptor is left");
+        drop(other);
+        assert!(master.slave_closed(), "none is");
     }
 
     #[test]
