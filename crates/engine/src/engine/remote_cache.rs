@@ -1275,8 +1275,13 @@ impl RemoteRevision {
     /// The blob holding the content of the local artifact `artifact`, or `None`
     /// if this revision has no such content: the blob is not available here.
     ///
-    /// Matched by content ([`same_artifact`]), never by name. A local manifest
-    /// and a remote one for the same `(addr, hashin)` can describe different
+    /// A local name that carries a digest names its object by itself, whatever
+    /// this manifest says: another run may have uploaded over the manifest, but
+    /// never over that object. Asking for it is one request that finds nothing
+    /// if the remote dropped it, and the bytes are checked against the digest.
+    ///
+    /// Any other is matched by content ([`same_artifact`]), never by name. A
+    /// local manifest and a remote one for the same `(addr, hashin)` can describe different
     /// runs: another machine rebuilt the target and uploaded over the entry this
     /// one mirrored. Its blobs stored under this manifest's names would be served
     /// with this manifest's hashouts. Likewise a `manifest-v1.borsh` an older
@@ -1287,14 +1292,19 @@ impl RemoteRevision {
     /// one of them, so only a remote blob of that digest may be saved under
     /// it: any other would fail every later check of the name.
     pub(crate) fn blob(&self, artifact: &ManifestArtifact) -> Option<RemoteBlob> {
-        let promised = match LocalName::parse(&artifact.name) {
-            LocalName::Digest { digest, .. } => Some(digest),
-            LocalName::Generation { .. } | LocalName::Legacy { .. } => None,
-        };
-        let found = self.manifest.artifacts.iter().find(|a| {
-            same_artifact(artifact, a)
-                && (promised.is_none() || parse_remote_entry_name(&a.name).0 == promised)
-        })?;
+        if let LocalName::Digest { digest, entry } = LocalName::parse(&artifact.name) {
+            return Some(RemoteBlob {
+                local: artifact.name.clone(),
+                remote: format!("c{digest}.{entry}"),
+                size: artifact.size,
+                encoding: artifact.encoding.clone(),
+            });
+        }
+        let found = self
+            .manifest
+            .artifacts
+            .iter()
+            .find(|a| same_artifact(artifact, a))?;
         Some(RemoteBlob {
             local: artifact.name.clone(),
             remote: found.name.clone(),
@@ -6269,8 +6279,8 @@ mod tests {
     }
 
     /// The names a build, a mirror and an older heph's mirror give one entry
-    /// all find its remote blob; any difference in the content finds none, and
-    /// neither does a digest name whose bytes the remote does not hold.
+    /// all find its remote blob; any difference in the content finds none. A
+    /// digest name finds its own object.
     #[test]
     fn a_blob_is_matched_by_its_content_not_its_name() {
         let entry = "out_a.tar.zst";
@@ -6317,15 +6327,13 @@ mod tests {
                 assert_eq!(blob.local_name(), name);
                 assert_eq!(blob.remote, remote_name, "{name}");
             }
-            // A digest name takes the bytes it promises and no others, though
-            // a re-upload stored the same content.
-            let digest = "0a".repeat(32);
-            assert_eq!(rev.blob(&local(format!("v3.c{digest}.{entry}"))), None);
-            assert_eq!(
-                rev.blob(&local(format!("v3.{}", uploaded.name))).is_some(),
-                remote_name == uploaded.name,
-                "{remote_name}"
-            );
+            // A digest name asks for the bytes it promises and no others,
+            // whatever a re-upload of the same content is stored as.
+            let promised = format!("c{}.{entry}", "0a".repeat(32));
+            for remote in [promised.as_str(), uploaded.name.as_str()] {
+                let blob = rev.blob(&local(format!("v3.{remote}"))).expect("named");
+                assert_eq!(blob.remote, remote, "{remote_name}");
+            }
 
             let a = local(Generation::fresh().name(entry));
             for (what, other) in [
@@ -6526,11 +6534,13 @@ mod tests {
     }
 
     /// A local entry mirrored from one build, its blob never fetched, while the
-    /// remote was overwritten by another build of the same revision: the blob is
-    /// not available. The other build's bytes are never stored under its name.
+    /// remote was overwritten by another build of the same revision. A digest
+    /// name's own object is still there beside the other build's, and is served;
+    /// once it is gone, or under a plain name, the blob is not available. The
+    /// other build's bytes are never stored under its name.
     #[tokio::test]
     async fn a_mirror_never_takes_the_bytes_of_a_later_upload() {
-        for plain in [false, true] {
+        for (plain, kept) in [(false, true), (false, false), (true, false)] {
             let named = |a: RemoteManifestArtifact, data: &[u8]| {
                 if plain { a } else { digest_named(a, data) }
             };
@@ -6561,12 +6571,11 @@ mod tests {
                 .expect("probe")
                 .expect("a hit");
 
-            let later = seam_backend(
-                &addr().format(),
-                "h",
-                std::slice::from_ref(&m2),
-                &[(&m2.name, b"DATA".to_vec())],
-            );
+            let mut stored = vec![(m2.name.as_str(), b"DATA".to_vec())];
+            if kept {
+                stored.push((&m1.name, b"data".to_vec()));
+            }
+            let later = seam_backend(&addr().format(), "h", std::slice::from_ref(&m2), &stored);
             *backend.objects.lock().expect("lock") = later.objects.into_inner().expect("lock");
             let rev = engine
                 .remote_caches
@@ -6575,12 +6584,23 @@ mod tests {
                 .expect("fetch manifest")
                 .expect("the later upload");
             let mirrored = manifest.artifacts.first().expect("one artifact");
-            assert_eq!(rev.blob(mirrored), None, "plain: {plain}");
-            assert_eq!(
-                stored_names(&engine),
-                [MANIFEST_CURRENT],
-                "plain: {plain}: only the mirrored manifest"
-            );
+            let served = match rev.blob(mirrored) {
+                Some(blob) => engine
+                    .pull_remote_blobs(&never(), &addr(), "h", &rev, &[blob])
+                    .await
+                    .expect("pull"),
+                None => false,
+            };
+            assert_eq!(served, kept, "plain: {plain}");
+            if kept {
+                assert_eq!(local_bytes(&engine, &mirrored.name), b"data");
+            } else {
+                assert_eq!(
+                    stored_names(&engine),
+                    [MANIFEST_CURRENT],
+                    "plain: {plain}: only the mirrored manifest"
+                );
+            }
         }
     }
 
