@@ -6,9 +6,7 @@ pub mod unpack;
 pub mod view;
 
 pub use file::FileContent;
-pub use view::{
-    PathFilter, PathMapping, PathTransform, Rename, RenamePlan, SourcePaths, ViewContent,
-};
+pub use view::{PathFilter, PathMapping, ViewContent};
 
 use std::io;
 use std::path::PathBuf;

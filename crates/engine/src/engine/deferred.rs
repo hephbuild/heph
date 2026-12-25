@@ -778,14 +778,11 @@ impl Engine {
     /// group follows it, because `|out` and `|meta` on one producer are two
     /// different values.
     ///
-    /// One producer's `hashin` does not: a relocating group's holds no package
-    /// of its deps, and its patterns match relative to that. Two such groups
-    /// are apart only by their own address, which their def hash holds and
-    /// must keep. But if one engine serves a request before and one after an
-    /// edit that moves such a dep to another package, with the same content,
-    /// the second reads the first's value. The group's hashout would
-    /// tell them apart, and it is not at hand here: the memo is asked first so
-    /// that a value already read needs no result of its producer.
+    /// That holds for a producer that only gives its dep's files other paths
+    /// too: the paths are a function of its options, in its def hash, and of
+    /// the dep's own paths, in the dep's hashout. A driver whose output
+    /// depended on anything else (an address, a package) would have to put it
+    /// in its def hash.
     ///
     /// A transparent group has no content of its own, and its `hashin` is
     /// every member's: computing it would build every member, while the read

@@ -693,7 +693,7 @@ async fn link_key_holds_the_toolchains_files_and_paths_not_its_name() -> anyhow:
 
 /// The key and the archive of a `go.compile` of `a.go` and `b.go`, in a fresh
 /// workspace: `group` declares `//lib:G` over their producers `:a` and `:b`,
-/// and `srcs` is the compile's source list.
+/// `//lib:R` is a `relocate` of `:G`, and `srcs` is the compile's source list.
 async fn compiled(group: &str, srcs: &str) -> anyhow::Result<(String, Vec<u8>)> {
     let dir = hcore::fsutil::tempdir()?;
     let root = dir.path().canonicalize()?;
@@ -718,6 +718,7 @@ async fn compiled(group: &str, srcs: &str) -> anyhow::Result<(String, Vec<u8>)> 
         "lib",
         &format!(
             "{a}{b}target(name = \"G\", driver = \"group\", {group})\n\
+             target(name = \"R\", driver = \"relocate\", dep = \":G\", include = [\"lib/*.go\"])\n\
              target(name = \"lib\", driver = \"go.compile\", p_flag = \"example.com/lib\", \
              out_file = \"lib.a\", goos = {goos}, goarch = {goarch}, go_version = {go}, \
              toolchain_probe = {probe}, deps = {{\"\": {srcs}}}, out = {{\"\": [\"lib.a\"]}})\n",
@@ -735,14 +736,13 @@ async fn compiled(group: &str, srcs: &str) -> anyhow::Result<(String, Vec<u8>)> 
 }
 
 /// The compiler writes a package's functions in the order it is given its
-/// files, and the order a relocating group lists its deps in is not in its
+/// files, and the order of the members of a relocated group is not in the
 /// consumer's key: the archive must not show it.
 #[tokio::test]
-async fn compile_ignores_the_order_inside_a_relocating_group() -> anyhow::Result<()> {
+async fn compile_ignores_the_order_inside_a_relocated_group() -> anyhow::Result<()> {
     require_go!();
-    let group = |deps: &str| format!("deps = [{deps}], include = [\"*.go\"]");
-    let ab = compiled(&group("\":a\", \":b\""), "[\":G\"]").await?;
-    let ba = compiled(&group("\":b\", \":a\""), "[\":G\"]").await?;
+    let ab = compiled("deps = [\":a\", \":b\"]", "[\":R\"]").await?;
+    let ba = compiled("deps = [\":b\", \":a\"]", "[\":R\"]").await?;
     assert_eq!(ab.0, ba.0, "the premise: the reorder keeps the key");
     assert!(ab.1 == ba.1, "one key, two archives");
     Ok(())

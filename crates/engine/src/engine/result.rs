@@ -1142,7 +1142,7 @@ impl std::io::Read for VerifyingReader {
 /// * a `Content::File` its producer flagged as a durable source reference
 ///   (e.g. `@heph/fs:file`);
 /// * a `Content::View` — a path-rewritten window onto another target's
-///   artifact (the `group` driver's relocate/filter mode). Storing it would
+///   artifact (what the `relocate` driver gives). Storing it would
 ///   duplicate every byte of the source for nothing; the source revision is
 ///   already cached, and the view is a few string operations to re-derive.
 ///

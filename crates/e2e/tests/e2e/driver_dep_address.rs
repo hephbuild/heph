@@ -179,7 +179,7 @@ fn rows() -> Vec<Row> {
         exec_row("bash"),
         row("template", json!({"src": "$0", "out": "o"})),
         row("group", json!({"deps": {"one": ["$0"], "two": ["$1"]}})).swaps(&[(0, 1)]),
-        row("group", json!({"deps": ["$0", "$1"], "prefix": "x"})).same_place(&[(0, 1)]),
+        row("relocate", json!({"dep": "$0", "prefix": "x"})),
         row(
             "archive.create",
             json!({"deps": ["$0", "$1"], "format": "tar", "out": "o.tar"}),
@@ -577,10 +577,6 @@ const NOT_DEPS: &[(&[&str], &[&str])] = &[
     (&["go.testmain"], &["mode"]),
     (&["go.toolchain"], &["sha256", "version"]),
     (
-        &["group"],
-        &["exclude", "include", "rename", "strip_prefix"],
-    ),
-    (
         &["http_fetch"],
         &["headers", "refresh", "sha256", "unpinned", "url"],
     ),
@@ -603,6 +599,10 @@ const NOT_DEPS: &[(&[&str], &[&str])] = &[
     (&["oci.pull"], &["all_platforms"]),
     (&["oci.runner"], &["run_args"]),
     (&["oci.tag"], &["tags"]),
+    (
+        &["relocate"],
+        &["exclude", "include", "rename", "strip_prefix"],
+    ),
     (
         &["scratch"],
         &["access", "max_size", "path", "remote", "version"],

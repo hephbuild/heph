@@ -63,7 +63,7 @@
 //! output.
 //!
 //! `include` ([`UnpackOptions::include`]) picks entries by path: each pattern
-//! is a glob in `group`'s `include` syntax ([`Globs`]), matched against the
+//! is a glob in `relocate`'s `include` syntax ([`Globs`]), matched against the
 //! entry's path below `dest` (after `strip_components`, `/`-separated:
 //! `./bin/tool` and `bin/./tool` are both `bin/tool`). Set, only the files,
 //! symlinks and hard links whose own path matches are extracted; directory

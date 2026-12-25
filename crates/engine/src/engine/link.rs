@@ -103,9 +103,9 @@ fn link_input(input: &Input, input_def: &Arc<TargetDef>) -> anyhow::Result<Linke
                 .filter(|p| matches!(p.content, Content::FilePath(_)))
                 .count();
             // A glob or a directory holds however many files the run
-            // produces: a filtering or relocating `group` declares only
-            // globs, an `archive.extract` only its directory. The count is
-            // checked against the artifacts instead.
+            // produces: a `relocate` declares only a glob, an
+            // `archive.extract` only its directory. The count is checked
+            // against the artifacts instead.
             if file_count == 0
                 && output
                     .paths
@@ -123,7 +123,7 @@ fn link_input(input: &Input, input_def: &Arc<TargetDef>) -> anyhow::Result<Linke
                     if file_count == 0 {
                         ""
                     } else {
-                        ": select one with a `group` whose `include` keeps only it"
+                        ": select one with a `relocate` whose `include` keeps only it"
                     },
                     hint_line(tool_hint(&input.annotations)),
                 );
@@ -165,10 +165,11 @@ pub(crate) fn check_tool_output_files(
     }
     let tool = tool.format();
     let advice = if files.is_empty() {
-        "the tool selected no file. For a `group`, its `include` matched nothing: it matches \
-         a dep's paths as the dep's definition writes them (`<out>/…`) or workspace-relative \
-         (`<package>/<out>/…`), and `heph inspect outputs` on the dep lists them"
-            .to_owned()
+        format!(
+            "the tool gives no file. A `[filter]` on the reference is matched against its paths \
+             from the workspace root (`<package>/<out>/…`), and `heph inspect outputs {tool}` \
+             lists them"
+        )
     } else {
         // Name a few, so a too-wide `include` shows what it caught.
         const SHOWN: usize = 3;
@@ -182,8 +183,8 @@ pub(crate) fn check_tool_output_files(
             write!(listed, " and {} more", files.len() - SHOWN)?;
         }
         format!(
-            "{listed}. Narrow it to one file with a group `include` or a `[filter]` on the \
-             tool reference; `heph inspect outputs {tool}` lists them"
+            "{listed}. Narrow it to one file with a `[filter]` on the tool reference, or with \
+             the `include` of a `relocate`; `heph inspect outputs {tool}` lists them"
         )
     };
     anyhow::bail!(
@@ -460,6 +461,6 @@ mod tests {
             err.starts_with("tool target '//p:t' must produce exactly 1 file, found 0: the tool"),
             "{err}"
         );
-        assert!(err.contains("`include` matched nothing"), "{err}");
+        assert!(err.contains("A `[filter]` on the reference"), "{err}");
     }
 }

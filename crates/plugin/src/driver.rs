@@ -1457,8 +1457,8 @@ pub mod targetdef {
         /// true`) and every consumer of them. Two drivers declare
         /// `collect: false` globs in another dialect, describing rather than
         /// collecting: the fs driver's glob output is its `wax` pattern
-        /// (`pluginfs`), and a relocating group's outputs are its `include`
-        /// patterns (`plugingroup`). The only reader of those is query
+        /// (`pluginfs`), and the `relocate` driver's is `**`, whatever its
+        /// options (`pluginrelocate`). The only reader of those is query
         /// selection (`matcher_target::glob_split`, which takes the leading
         /// literal components as the output's package); nothing collects,
         /// matches or ignores by them.
@@ -2102,9 +2102,9 @@ impl Resources {
     pub const MICROS_PER_CPU: u64 = hcore::capacity::MICROS_PER_CPU;
     /// What a target that declares no `cpu` reserves: one CPU.
     pub const DEFAULT_CPU_MICROS: u64 = Self::MICROS_PER_CPU;
-    /// The `cpu` an `fs` or relocating `group` driver advertises for a target
-    /// that declares none: 0, so it reserves nothing and is admitted at once,
-    /// never queueing behind a cpu request.
+    /// The `cpu` the `fs` and `relocate` drivers advertise for a target that
+    /// declares none: 0, so it reserves nothing and is admitted at once, never
+    /// queueing behind a cpu request.
     pub const VIEW_CPU: &'static str = "0";
     /// The `cpu` an IO-bound driver (`http`, an image plugin's pull, push, load, index,
     /// image and `compress = False` layer, `go.download`) advertises for a
@@ -2221,7 +2221,7 @@ impl Resources {
     /// [`MAX_POOLS`](Self::MAX_POOLS)+1th pool.
     ///
     /// For a driver whose targets cost other than the engine's default `cpu`
-    /// of one CPU (`fs` and relocating `group` advertise
+    /// of one CPU (`fs` and `relocate` advertise
     /// [`VIEW_CPU`](Self::VIEW_CPU), the IO-bound drivers
     /// [`IO_CPU`](Self::IO_CPU)).
     pub fn advertise(

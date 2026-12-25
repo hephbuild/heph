@@ -1295,6 +1295,9 @@ impl Engine {
         engine.register_plugin("group", |_| {
             Ok(PluginParts::default().with_driver(Box::new(hbuiltins::plugingroup::Driver)))
         })?;
+        engine.register_plugin("relocate", |_| {
+            Ok(PluginParts::default().with_driver(Box::new(hbuiltins::pluginrelocate::Driver)))
+        })?;
         engine.register_plugin("scratch", |_| {
             Ok(PluginParts::default().with_driver(Box::new(hbuiltins::pluginscratch::Driver)))
         })?;

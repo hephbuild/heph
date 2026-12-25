@@ -1267,7 +1267,7 @@ mod tests {
     }
 
     /// A lib, or the main package, that stages two archives is refused: the
-    /// order a relocating group lists its deps in is not in the link's key, so
+    /// order a group lists its deps in is not in the link's key, so
     /// linking the first one listed would serve a stale binary.
     #[tokio::test]
     async fn two_archives_where_one_is_expected_are_refused() {
