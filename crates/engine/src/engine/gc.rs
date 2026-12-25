@@ -233,15 +233,15 @@ impl Engine {
             .list_entry_names(addr, hashin)
             .with_context(|| format!("list the cache entry {addr} {hashin}"))?;
         if let Some(name) = names.iter().find(|n| is_unknown_manifest_name(n)) {
-            tracing::info!(%addr, hashin, name, "gc: unknown manifest, revision kept");
+            tracing::warn!(%addr, hashin, name, "kept a cached revision whose manifest is of an unknown kind");
             return Ok(None);
         }
         let known = match Self::read_all_manifests(&self.local_cache, addr, hashin) {
             Ok(manifests) => manifests.len(),
             Err(e) if e.is::<UndecodableManifest>() => {
-                tracing::info!(
+                tracing::warn!(
                     %addr, hashin, error = %format!("{e:#}"),
-                    "gc: undecodable manifest, revision kept"
+                    "kept a cached revision whose manifest cannot be decoded"
                 );
                 return Ok(None);
             }
@@ -442,7 +442,7 @@ impl Engine {
     /// arbitrarily long — on the bookkeeping lane's one FIFO thread (sandbox
     /// removals have their own lane, `sandbox_cleaner::Lane::Reclaim`), on the
     /// path that gates exit, and with no runtime to await the async
-    /// `ResultLock::write` on anyway. A skip is recoverable; an unbounded stall
+    /// `lock_target` on anyway. A skip is recoverable; an unbounded stall
     /// of every trim queued behind it, and of exit, is not. [`Engine::run_trim_batch_with_delay`] hedges
     /// the skip instead, with one immediate re-probe and one delayed retry.
     pub(crate) fn try_trim_after_write(
@@ -986,7 +986,10 @@ impl Engine {
     async fn superseded_revisions(self: &Arc<Self>, addr: &Addr) -> Vec<String> {
         let (engine, a) = (Arc::clone(self), addr.clone());
         let found = hcore::blocking::run(move || {
-            let mut hashins = engine.local_cache.list_target_entries(&a)?;
+            let mut hashins = engine
+                .local_cache
+                .list_target_entries(&a)
+                .with_context(|| format!("list the cached revisions of {a}"))?;
             let mut failed = None;
             hashins.retain(|hashin| {
                 engine.has_superseded(&a, hashin).unwrap_or_else(|e| {

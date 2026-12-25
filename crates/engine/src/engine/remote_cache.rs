@@ -2663,9 +2663,8 @@ impl Engine {
                 // and without one a `clean` in another process could delete
                 // the bytes mid-push. A rebuild cannot replace them: it names
                 // its blobs anew. Taken
-                // after the slot, so a queued push pins nothing. It may wait
-                // for the builder to downgrade its write, which it does right
-                // after this task is spawned; the builder never waits on us.
+                // after the slot, so a queued push pins nothing. Only a delete
+                // of this revision can make it wait.
                 let read = match engine.result_lock().read(&addr, &hashin, rs.ctoken()).await {
                     Ok(read) => read,
                     Err(e) => {
@@ -3111,7 +3110,7 @@ impl Engine {
     /// must stay scoped to the blobs the caller asked for.
     ///
     /// Runs under the per-addr riding **read** lock (which excludes GC's
-    /// `try_write`, so the revision cannot be reclaimed underneath). Pulls are
+    /// `try_write_revision`, so the revision cannot be reclaimed underneath). Pulls are
     /// single-flighted per blob by the caller, so two output groups needing the
     /// same support file transfer it once.
     ///
@@ -3299,7 +3298,7 @@ const DOWNLOAD_AS_PROOF_MAX_BLOBS: usize = 8;
 
 /// Whether a caller reading the groups `reads` is about to download every blob
 /// the groups `output_groups` need, and those are few and small enough to
-/// download under the write lock (see [`DOWNLOAD_AS_PROOF_MAX_BYTES`]).
+/// download under the gateway (see [`DOWNLOAD_AS_PROOF_MAX_BYTES`]).
 fn download_proves_presence(
     manifest: &Manifest,
     output_groups: &[String],

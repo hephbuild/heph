@@ -1152,7 +1152,8 @@ impl Engine {
     /// execute lock, and its own admission (cpu and a sandbox slot) — so a run
     /// holding any of its own while it acquires can wait on itself:
     ///
-    /// - the execute lock is a leaf (`ResultLock::lock_execute`): nothing of
+    /// - only admission may be waited for under the execute lock
+    ///   (`ResultLock::lock_execute`): nothing of
     ///   the target graph is acquired under it (an in-place refresh, below,
     ///   takes none), and a producer's gateway would be;
     /// - the producer, or a dep of it, waits for the sandbox slot or the cpu

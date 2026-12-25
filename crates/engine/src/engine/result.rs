@@ -5903,7 +5903,11 @@ impl Engine {
         let gateway = self.lock_for_build(rs, addr).await?;
 
         // Whoever held the gateway may have rebuilt it, or pulled the blobs.
-        let read = self.result_lock().read(addr, hashin, rs.ctoken()).await?;
+        let read = self
+            .result_lock()
+            .read(addr, hashin, rs.ctoken())
+            .await
+            .with_context(|| format!("read-locking {addr} to recheck its stored outputs"))?;
         let promised = match slot.recheck(&self).await? {
             Some(manifest) => {
                 let cached = self
@@ -5955,7 +5959,11 @@ impl Engine {
         reconcile_rebuilt_hashouts(addr, hashin, &promised, &cached)?;
         let manifest =
             manifest.with_context(|| format!("{addr}: the rebuild stored no revision"))?;
-        let read = self.result_lock().read(addr, hashin, rs.ctoken()).await?;
+        let read = self
+            .result_lock()
+            .read(addr, hashin, rs.ctoken())
+            .await
+            .with_context(|| format!("read-locking {addr} after rebuilding it"))?;
         drop(gateway);
         let served = Served {
             cached,
@@ -6218,7 +6226,7 @@ impl Engine {
     /// flock acquire here; other processes have their own `mem_locked_result`),
     /// cross-request contention (the cell is per-`RequestStateData`), and
     /// read-pinning while in use (the riding read is a real flock read —
-    /// `try_write` fails while any artifact carrying it is alive, and succeeds
+    /// `try_write_revision` fails while any artifact carrying it is alive, and succeeds
     /// once the last one drops, even though the cell lives on; see
     /// [`GuardSlot`]). Only the *duplicate* same-addr acquire is removed.
     ///
@@ -6324,7 +6332,7 @@ impl Engine {
     }
 
     /// Body of the per-addr lock dance: the optimistic read → miss → drop →
-    /// write → re-check → execute → downgrade → riding-read sequence (and the
+    /// gateway → re-check → execute → riding read → drop gateway sequence (and the
     /// non-cacheable force/shell branch). Runs once per addr per request via
     /// [`resolve_locked`].
     ///
@@ -6351,11 +6359,14 @@ impl Engine {
     ///   guarantee is now handled.
     /// - *Hazard:* that per-caller pull writes blobs into the local cache while
     ///   holding only the riding **read** lock. The read excludes every delete
-    ///   (`try_write_revision` fails while it is alive), and a pulled blob is a
-    ///   copy of the revision a manifest already fixed, so a concurrent puller
-    ///   writes identical bytes; the FS backend renames into place and the SQLite
-    ///   backend writes in one transaction, so no reader ever observes a
-    ///   half-written blob.
+    ///   (`try_write_revision` fails while it is alive), and a pulled blob is
+    ///   stored under a name only its own content is ever stored under, so a
+    ///   concurrent puller writes the same content; the FS backend renames into
+    ///   place and the SQLite backend writes in one transaction, so no reader
+    ///   ever observes a half-written blob. The exception is a revision an older
+    ///   heph stored under legacy names: one still sharing this home rebuilds
+    ///   those in place, and a late pull can land over its bytes (see
+    ///   `docs/CACHE_LOCKING.md`).
     async fn resolve_locked_inner(
         self: Arc<Self>,
         rs: Arc<RequestState>,
@@ -6430,7 +6441,11 @@ impl Engine {
                 Some(gateway) if durable => {
                     // Same gap-free hand-off as the miss path below.
                     let manifest = executed.stored(addr)?;
-                    let read = self.result_lock().read(addr, hashin, ctoken).await?;
+                    let read = self
+                        .result_lock()
+                        .read(addr, hashin, ctoken)
+                        .await
+                        .with_context(|| format!("read-locking {addr} after building it"))?;
                     drop(gateway);
                     let (slot, read) = GuardSlot::new(addr, hashin, manifest, read);
                     (Some(slot), Some(read))
@@ -6506,7 +6521,11 @@ impl Engine {
         {
             // Branch A, reached late.
             Probe::Live(manifest) => {
-                let read = self.result_lock().read(addr, hashin, ctoken).await?;
+                let read = self
+                    .result_lock()
+                    .read(addr, hashin, ctoken)
+                    .await
+                    .with_context(|| format!("read-locking {addr}, built by another run"))?;
                 drop(gateway);
                 return Ok(self.local_hit(&rs, addr, hashin, manifest, read).await);
             }
@@ -6667,7 +6686,11 @@ impl Engine {
         // Take the read while still holding the gateway (gap-free: a delete
         // needs the gateway too, so nothing can delete what we just confirmed or
         // wrote), then release the gateway. The read rides with the artifacts.
-        let read = self.result_lock().read(addr, hashin, ctoken).await?;
+        let read = self
+            .result_lock()
+            .read(addr, hashin, ctoken)
+            .await
+            .with_context(|| format!("read-locking {addr} after building or pulling it"))?;
         drop(gateway);
         // Exactly one of the two is `Some`: the remote hit, or this cell
         // executed.
@@ -8252,7 +8275,11 @@ impl Engine {
         // waited for: whoever builds the target meanwhile files its own.
         let dup = hcore::blocking::run(enclose!(
             (self => engine, addr, fixpoint, primary) move || {
-                let Some(_gateway) = engine.result_lock().try_lock_target(&addr)? else {
+                let gateway = engine
+                    .result_lock()
+                    .try_lock_target(&addr)
+                    .with_context(|| format!("locking {addr} to file its fixpoint revision"))?;
+                let Some(_gateway) = gateway else {
                     return Ok(None);
                 };
                 engine
@@ -8285,10 +8312,10 @@ impl Engine {
     /// re-reading + re-deserializing it from the cache backend.
     ///
     /// A miss emits **nothing** here: this runs twice per cold target (the
-    /// optimistic probe under the read lock, then the re-check under the write
-    /// lock), so emitting the miss inside the probe double-counted every cold
+    /// optimistic probe under the read lock, then the re-check under the
+    /// gateway), so emitting the miss inside the probe double-counted every cold
     /// target in the hit/miss stats. The caller emits `LocalCacheMiss` exactly
-    /// once, at the settled miss under the write lock — see
+    /// once, at the settled miss under the gateway — see
     /// [`resolve_locked_inner`](Self::resolve_locked_inner). Only one probe can
     /// hit (a hit returns before the second probe runs), so the hit emission
     /// stays here.

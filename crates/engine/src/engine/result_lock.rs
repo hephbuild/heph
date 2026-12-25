@@ -238,9 +238,10 @@ impl ResultLock {
     /// at once would tear down each other's tree.
     ///
     /// Separate from the gateway, which a build holds while its deps resolve and
-    /// which not every run takes. This lock is a leaf: it is taken after every
-    /// result lock a run needs and after the run's deps have resolved, and
-    /// nothing is acquired while it is held — so it cannot take part in a cycle.
+    /// which not every run takes. It is taken after every result lock a run needs
+    /// and after the run's deps have resolved. Only admission is waited for while
+    /// it is held, and every run takes the two in that order — so it cannot take
+    /// part in a cycle.
     pub async fn lock_execute(
         &self,
         addr: &Addr,
@@ -375,9 +376,8 @@ impl ResultLock {
     /// lock-wait notice.
     ///
     /// This process's own stamp never names the holder (on the filesystem
-    /// backend, where a pid means another process). A waiter that already holds
-    /// the gateway — `heph clean` waiting on one revision's readers — stamped its
-    /// own pid there, and reporting that named the waiter itself. With no other
+    /// backend, where a pid means another process): a waiter that stamped the
+    /// gateway and then waits for one revision would be named itself. With no other
     /// pid to name, the revision's readers are reported when they hold it.
     pub fn wait_holder(&self, addr: &Addr, hashin: Option<&str>) -> (Option<u32>, bool) {
         let pid = self
@@ -453,9 +453,9 @@ impl ResultLock {
     /// release the instant after — and a pid is only a hint for the user, never
     /// something the engine acts on.
     ///
-    /// What this still cannot report: a wait on the *inner* lock, which is the
-    /// common cross-process shape. Plain read guards are not stamped at all, so
-    /// "who is holding the artifacts I want to rebuild" reads as unknown. See
+    /// What this still cannot report: a wait on the *inner* lock. Plain read
+    /// guards are not stamped at all, so "who is reading the revision I want to
+    /// clean" reads as unknown. See
     /// [`GatewayLock`].
     pub fn holder_pid(&self, addr: &Addr) -> Option<u32> {
         match self {
@@ -526,8 +526,8 @@ fn inner_lock_path(dir: &Path, addr: &Addr, hashin: &str) -> PathBuf {
 /// write could still land inside the old frame. See [`read_pid`].
 ///
 /// That bounds what a *torn* read can report. Freshness is a separate question,
-/// and neither half of it is answered here: this runs only after the whole
-/// bridge acquire completes, so between the gateway acquire and this line the
+/// and neither half of it is answered here: this runs only after the gateway
+/// is acquired, so between that and this line the
 /// file holds whatever the last holder left; and a stamp outlives its writer
 /// whenever that writer is killed without running `Drop`. Both are handled at
 /// the other end — [`GatewayLock`] empties the file the moment the gateway is

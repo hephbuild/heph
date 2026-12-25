@@ -281,7 +281,11 @@ impl Engine {
                         }
                         () = tokio::time::sleep(jittered(backoff)) => {}
                     }
-                    let target = self.result_lock().lock_target(addr, rs.ctoken()).await?;
+                    let target = self
+                        .result_lock()
+                        .lock_target(addr, rs.ctoken())
+                        .await
+                        .with_context(|| format!("locking {addr} to clean it"))?;
                     // Its failure is not one to acquire a lock, which is the
                     // context the notice adds to an `Err`.
                     let pass = Arc::clone(&self).clean_pass(&rs, addr, target).await;

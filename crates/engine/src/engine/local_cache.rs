@@ -1305,7 +1305,8 @@ impl Engine {
         // Exemption: if this future is dropped mid-wait (cancellation), the
         // caller's locks go with it while the manifest is still queued, and it
         // lands later when the cache flushes on drop. It names only blobs that
-        // have landed, so whoever reads it reads a whole revision.
+        // had landed. A cleanup in between may have deleted them, as no manifest
+        // named them yet: whoever reads it then pulls or rebuilds them.
         let landed = if tmp {
             Landed {
                 written_at: None,
