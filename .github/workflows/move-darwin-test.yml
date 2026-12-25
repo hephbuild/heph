@@ -1,7 +1,8 @@
 name: Move the darwin test
 
 # `ci/premium-mac-runner-test`, added or removed, moves a pull request's
-# `Test darwin/arm64` to the other runner while it is still queued.
+# `Test darwin/arm64` to the other runner while it is still queued, and brings
+# back one that was cancelled.
 # `move-darwin-test.sh` does it, on the PR's `test-darwin.yml` run alone.
 #
 # As in `force-ci.yml`, any other label is one skipped job, under a name no
@@ -23,8 +24,8 @@ jobs:
       github.event.label.name == 'ci/premium-mac-runner-test' &&
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
-    # More than the script's own waits add up to.
-    timeout-minutes: 30
+    # 10 minutes more than the script's own limit.
+    timeout-minutes: 45
     # One mover at a time: a second one could cancel what the first restarted.
     # Never cancelled, since that could be between the cancel and the re-run.
     # GitHub keeps one pending job per group, which is enough, as a mover reads
