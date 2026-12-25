@@ -12,7 +12,7 @@ use crate::engine::provider::{
     TargetSpec,
 };
 use crate::engine::query::{Candidate, FamilyListing, reconcile_by_name};
-use crate::engine::request_state::{AddrKey, RequestState};
+use crate::engine::request_state::{AddrKey, LookState, RequestState};
 use crate::engine::spec::EngineTargetSpec;
 use async_recursion::async_recursion;
 use enclose::enclose;
@@ -30,7 +30,7 @@ use crate::engine::local_cache::{BlobResidency, CacheArtifact, Manifest, Manifes
 use crate::engine::remote_cache::RemoteRevision;
 use crate::engine::result_lock::ResultReadGuard;
 use anyhow::Context;
-use futures::{StreamExt, TryStreamExt};
+use futures::{FutureExt, StreamExt, TryStreamExt};
 use hcore::hartifactcontent::{Content, ReadSeek, WalkEntry, WalkEntryKind};
 use hmodel::htmatcher::Matcher;
 use std::future::Future;
@@ -143,6 +143,10 @@ pub(crate) struct EngineProviderExecutor {
     /// what the callback waits on, that computation waits on. Carried here
     /// for the same reason as `for_provider_list`.
     wait: hcore::hmemoizer::WaitCtx,
+    /// The first cycle a callback failed with under a look that is over
+    /// because of one ([`RequestState::hand_up`]). A provider that goes on
+    /// past it has an answer nobody may keep.
+    handed: Arc<std::sync::OnceLock<CycleError>>,
 }
 
 impl EngineProviderExecutor {
@@ -158,6 +162,7 @@ impl EngineProviderExecutor {
             skipping_rs: std::sync::OnceLock::new(),
             for_provider_list: false,
             wait: hcore::hmemoizer::WaitCtx::current(),
+            handed: Arc::default(),
         }
     }
 
@@ -176,7 +181,21 @@ impl EngineProviderExecutor {
             skipping_rs: std::sync::OnceLock::new(),
             for_provider_list: false,
             wait: hcore::hmemoizer::WaitCtx::current(),
+            handed: Arc::default(),
         }
+    }
+
+    /// `e`, what a callback failed with, as the provider is told of it.
+    fn failed(&self, e: anyhow::Error) -> anyhow::Error {
+        let e = as_one_cycle(e);
+        if only_cycles(&e)
+            && self.rs().under_handed_look()
+            && let Some(cycle) = hcore::hmemoizer::find::<CycleError>(&e)
+        {
+            // The first is kept.
+            drop(self.handed.set(cycle.clone()));
+        }
+        e
     }
 
     /// The request state callbacks run under.
@@ -211,6 +230,7 @@ impl EngineProviderExecutor {
             skipping_rs: std::sync::OnceLock::new(),
             for_provider_list: true,
             wait: hcore::hmemoizer::WaitCtx::current(),
+            handed: Arc::default(),
         }
     }
 }
@@ -240,6 +260,7 @@ impl ProviderExecutor for EngineProviderExecutor {
                     &ResultOptions::default(),
                 )
                 .await
+                .map_err(|e| self.failed(e))
         }))
     }
 
@@ -249,7 +270,11 @@ impl ProviderExecutor for EngineProviderExecutor {
     ) -> futures::future::BoxFuture<'a, anyhow::Result<()>> {
         // Edge-only: register parent → addr (the synchronous cycle check) without
         // executing. parent is already set on `rs` by the enclosing result_addr.
-        Box::pin(async move { self.rs().track_dep(addr).map_err(anyhow::Error::new) })
+        // A build's edge: what a provider notes is what it goes on to build.
+        Box::pin(async move {
+            let tracked = self.rs().track_build(addr);
+            tracked.map_err(|cycle| self.failed(cycle.into()))
+        })
     }
 
     fn states_under<'a>(
@@ -411,7 +436,10 @@ impl ProviderExecutor for EngineProviderExecutor {
         m: &'a Matcher,
         extra_skip: &'a [String],
     ) -> futures::future::BoxFuture<'a, anyhow::Result<Vec<Addr>>> {
-        Box::pin(self.wait.clone().scope_if_none(async move {
+        // What the walk's `list`s were told of, readable however it ends.
+        let listing: Arc<std::sync::OnceLock<CycleError>> = Arc::default();
+        let handed = Arc::clone(&listing);
+        let walk = self.wait.clone().scope_if_none(async move {
             // See `EngineProviderExecutor::for_list`: a provider calling back into
             // `query()` from its own `list()` would nest a K-wide walk under an
             // already-running one. Fail loudly here rather than let it silently
@@ -435,10 +463,10 @@ impl ProviderExecutor for EngineProviderExecutor {
             // (package, provider) pair — it is stateless apart from the engine
             // handle and the request. `for_list`, so a reentrant `query()` on it
             // is caught — see its doc comment.
-            let executor: Arc<dyn ProviderExecutor> = Arc::new(EngineProviderExecutor::for_list(
-                Arc::downgrade(&engine),
-                rs.clone(),
-            ));
+            let mut executor =
+                EngineProviderExecutor::for_list(Arc::downgrade(&engine), rs.clone());
+            executor.handed = Arc::clone(&handed);
+            let executor: Arc<dyn ProviderExecutor> = Arc::new(executor);
 
             // Set when the walk is abandoning; see `Engine::query`.
             let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -577,6 +605,7 @@ impl ProviderExecutor for EngineProviderExecutor {
             let trusts = rs.listed_facts_trust().trusts();
             let trusted = trusts && m.reads_listed_facts();
             let mut result = Vec::new();
+            let mut left_out = Vec::new();
             loop {
                 let mut candidates = match per_pkg.next().await {
                     None => break,
@@ -618,7 +647,15 @@ impl ProviderExecutor for EngineProviderExecutor {
                             let family = m.names_addr(&addr).then_some(false).or(listed_family);
                             let family = match family {
                                 Some(family) => family,
-                                None => spec_is_family(&engine, &rs, &addr).await,
+                                None => match spec_is_family(&engine, &rs, &addr).await {
+                                    Ok(family) => family,
+                                    // As for `resolved_match` below.
+                                    Err(e) => {
+                                        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                                        while per_pkg.next().await.is_some() {}
+                                        return Err(e);
+                                    }
+                                },
                             };
                             if family {
                                 tracing::debug!(
@@ -633,8 +670,9 @@ impl ProviderExecutor for EngineProviderExecutor {
                         // A listed Yes or a shrug: resolve.
                         MatchResult::MatchYes | MatchResult::MatchShrug => {
                             match resolved_match(&engine, &rs, m, &addr).await {
-                                Ok(true) => result.push(addr),
-                                Ok(false) => {}
+                                Ok(Looked::Match) => result.push(addr),
+                                Ok(Looked::NoMatch) => {}
+                                Ok(Looked::Skipped(ring)) => left_out.push((addr, ring)),
                                 // Same as the `Some(Err(e))` arm above: join
                                 // the package tasks before returning.
                                 Err(e) => {
@@ -648,7 +686,22 @@ impl ProviderExecutor for EngineProviderExecutor {
                 }
             }
 
+            // A `list` went on past the cycle: `result` is not kept (below).
+            if handed.get().is_none() {
+                report_left_out(&rs, m, &left_out);
+            }
             Ok(result)
+        });
+        // As in `get_spec_inner`: a `list` that was told of a cycle that ended
+        // a look listed what it lists without that look, or failed with
+        // something it made of the cycle.
+        Box::pin(walk.map(move |res| match (listing.get(), res) {
+            (None, res) => res.map_err(|e| self.failed(e)),
+            (_, Err(e)) if only_cycles(&e) => Err(self.failed(e)),
+            (Some(cycle), _) => {
+                self.rs().redo_looks();
+                Err(self.failed(cycle.clone().into()))
+            }
         }))
     }
 }
@@ -686,10 +739,38 @@ pub(crate) async fn look_at<T>(
     }
 }
 
+/// Whether all `e` says is that there are cycles: what a query skips a
+/// candidate for, and a `get` its provider. With keep-going a target reports
+/// every dep that failed, so one that leads back in two ways fails with two
+/// cycles; a cycle beside another failure is that failure.
+pub(crate) fn only_cycles(e: &anyhow::Error) -> bool {
+    hcore::hmemoizer::only::<CycleError>(e)
+}
+
+/// `e`, what a provider's callback failed with, as one cycle if cycles are all
+/// it is: a plugin across the ABI is told of a cycle, not of an aggregate.
+fn as_one_cycle(e: anyhow::Error) -> anyhow::Error {
+    if downcast_chain_ref::<CycleError>(&e).is_some() || !only_cycles(&e) {
+        return e;
+    }
+    match hcore::hmemoizer::find::<CycleError>(&e).cloned() {
+        Some(first) => e.context(first),
+        None => e,
+    }
+}
+
 /// Whether a query-target candidate that neither its addr nor a listed No
-/// decided matches `m`: by its resolved spec, then by its def if the spec
-/// shrugs. `Ok(false)` for a candidate that was never there (not found, or
-/// its target refuses its args) or that cycles back to the query's caller.
+/// decided matches `m`: by its resolved spec, then by its parsed def if the
+/// spec shrugs. No match is one that was never there (not found, or its target
+/// refuses its args); one that cycles back to the query's caller is skipped,
+/// or the look the query itself runs under is ([`hand_up`]).
+///
+/// Its deps are followed only once its parsed def matches, so nothing about
+/// the deps of a candidate that does not match can change the answer: not one
+/// that is broken, and not one that leads back to the query. The full def
+/// then has to match too, since a driver may change its outputs when given
+/// its deps' `transitive`. One that *adds* a matching output there is not
+/// taken; no driver in this repository changes any.
 ///
 /// Resolving here is a speculative inspection, not a dependency: a
 /// speculative rs means a rejected candidate leaves no edge in the shared dep
@@ -700,18 +781,230 @@ async fn resolved_match(
     rs: &RequestState,
     m: &Matcher,
     addr: &Addr,
-) -> anyhow::Result<bool> {
-    let spec_rs = rs.speculative();
-    let spec = match look_at(addr, Arc::clone(engine).get_spec(spec_rs.clone(), addr)).await {
+) -> anyhow::Result<Looked> {
+    let resolve_spec = |look: &Arc<RequestState>| {
+        look_at(addr, Arc::clone(engine).get_spec(Arc::clone(look), addr))
+    };
+    let mut look = rs.undecided_look();
+    let mut spec = resolve_spec(&look).await;
+    match (look.settle_look(), &spec) {
+        // The cycle that ended the look is why the candidate failed.
+        (LookState::HandedUp, Err(e)) if only_cycles(e) => {}
+        // It resolved without what failed for the look's sake. What is left
+        // to resolve is not under that look.
+        (LookState::HandedUp | LookState::Redo, Ok(_)) => look = rs.speculative(),
+        // Something else came of the cycle, which says nothing about the
+        // candidate: look again, and let the queries below skip as they do
+        // when this look cannot be ended. Once: that look is closed.
+        (LookState::HandedUp | LookState::Redo, Err(_)) => {
+            look = rs.speculative();
+            spec = resolve_spec(&look).await;
+        }
+        // No cycle ended it.
+        _ => {}
+    }
+    let spec_rs = look;
+    let spec = match spec {
         Ok(spec) => spec,
-        Err(e) if downcast_chain_ref::<TargetNotFoundError>(&e).is_some() => return Ok(false),
+        Err(e) if downcast_chain_ref::<TargetNotFoundError>(&e).is_some() => {
+            return Ok(Looked::NoMatch);
+        }
         // Its target refuses its args: never there either (`skip_unresolvable`).
-        Err(e) if crate::engine::params::refused_arg(addr, &e).is_some() => return Ok(false),
+        Err(e) if crate::engine::params::refused_arg(addr, &e).is_some() => {
+            return Ok(Looked::NoMatch);
+        }
         // Cycle means this target depends (transitively) on the current query
         // caller. It cannot be a dep of the caller — skip it rather than error.
-        Err(e) if downcast_chain_ref::<CycleError>(&e).is_some() => return Ok(false),
+        Err(e) if only_cycles(&e) => {
+            // One that is being resolved by who asks may have its spec already.
+            if let Some(Ok(spec)) = rs.data.mem_spec.peek(&AddrKey(addr.clone())) {
+                if own_match(engine, &spec_rs, m, addr, &spec).await == MatchResult::MatchNo {
+                    return Ok(Looked::NoMatch);
+                }
+                hand_up(engine, rs, addr).await;
+            }
+            return skip(rs, addr, e);
+        }
         Err(e) => return Err(e),
     };
+    match own_match(engine, &spec_rs, m, addr, &spec).await {
+        MatchResult::MatchYes => Ok(Looked::Match),
+        MatchResult::MatchNo => Ok(Looked::NoMatch),
+        MatchResult::MatchShrug => {
+            let def = match look_at(addr, Arc::clone(engine).get_def(spec_rs, addr)).await {
+                Ok(def) => def,
+                // Same as for the spec: a cycle back to the caller is no dep.
+                Err(e) if only_cycles(&e) => {
+                    hand_up(engine, rs, addr).await;
+                    return skip(rs, addr, e);
+                }
+                Err(e) => return Err(e),
+            };
+            Ok(
+                match crate::engine::matcher_target::match_target(m, &spec, &def.target_def) {
+                    MatchResult::MatchYes => Looked::Match,
+                    _ => Looked::NoMatch,
+                },
+            )
+        }
+    }
+}
+
+/// What a query's look at a candidate came to.
+enum Looked {
+    Match,
+    NoMatch,
+    /// Left out for this cycle, and not known to be no match.
+    Skipped(CycleError),
+}
+
+/// How many targets one [`report_left_out`] names.
+const LEFT_OUT_NAMED: usize = 10;
+
+/// Say which targets the query `m` that `rs` makes leaves out for a cycle: the
+/// one who wrote it may count on them. One line per query and request, with
+/// the cycle of the first by name: it reads the same however the walk met them.
+fn report_left_out(rs: &RequestState, m: &Matcher, left_out: &[(Addr, CycleError)]) {
+    if left_out.is_empty() {
+        return;
+    }
+    // Who a query is for is what its author knows it by, not its own address.
+    let is_query = |a: &Addr| a.package.as_str() == hplugin_query::pluginquery::PACKAGE;
+    let Some(by) = rs.ancestors().find(|a| !is_query(a)).or(rs.parent()) else {
+        return;
+    };
+    // That it is no dep of itself is no news.
+    let mut left_out: Vec<_> = left_out.iter().filter(|(a, _)| a != by).collect();
+    left_out.sort_by_cached_key(|(a, _)| a.format());
+    let Some((first, cycle)) = left_out.first() else {
+        return;
+    };
+    if !rs.first_report(by, m) {
+        return;
+    }
+    let query = hmodel::htquery::format(m);
+    let mut ring: Vec<&Addr> = cycle.path.iter().filter(|a| !is_query(a)).collect();
+    // One member is a cycle whose path is not known.
+    let ring = (ring.len() > 1).then(|| {
+        // The path ends where it starts, which is wherever it was met: told
+        // from who asks.
+        if ring.first() == ring.last() {
+            ring.pop();
+        }
+        let start = ring.iter().position(|a| *a == by).unwrap_or(0);
+        ring.rotate_left(start);
+        ring.extend(ring.first().copied());
+        let ring: Vec<String> = ring.into_iter().map(Addr::format).collect();
+        ring.join(" → ")
+    });
+    if left_out.len() == 1 {
+        let ring = ring.map_or(String::new(), |ring| format!(": {ring}"));
+        tracing::warn!(
+            "{by}: query `{query}` skips {first}, which would create a dependency cycle{ring}. If \
+             unintended, break the cycle; to silence this, exclude the target in the query"
+        );
+        return;
+    }
+    let named = left_out
+        .iter()
+        .take(LEFT_OUT_NAMED)
+        .map(|(a, _)| a.format());
+    let mut named = named.collect::<Vec<_>>().join(", ");
+    if let Some(more @ 1..) = left_out.len().checked_sub(LEFT_OUT_NAMED) {
+        named.push_str(&format!(" and {more} more"));
+    }
+    let ring = ring.map_or(String::new(), |ring| format!(". First cycle: {ring}"));
+    tracing::warn!(
+        "{by}: query `{query}` skips {} targets that would create dependency cycles: {named}{ring}. \
+         If unintended, break the cycles; to silence this, exclude the targets in the query",
+        left_out.len()
+    );
+}
+
+/// Leave out `addr`, whose resolution failed with the cycles `e`. Under a look
+/// that such a cycle ended, the query fails with `e` instead: what it would
+/// answer without `addr` is kept for the request, and is right for that look
+/// only.
+fn skip(rs: &RequestState, addr: &Addr, e: anyhow::Error) -> anyhow::Result<Looked> {
+    if rs.under_handed_look() {
+        return Err(e);
+    }
+    let cycle = hcore::hmemoizer::find::<CycleError>(&e).cloned();
+    Ok(Looked::Skipped(
+        cycle.unwrap_or_else(|| CycleError::through(addr.clone())),
+    ))
+}
+
+/// `addr` matches the query that `rs` makes, and cannot be resolved for its
+/// cycles. If each of them goes through the look `rs` is under, and who made
+/// that look does not know yet whether it wants its candidate, end that look
+/// ([`RequestState::hand_up`]): it is no dependency, while `addr` is one of
+/// whoever makes this query.
+///
+/// Asked of a [probe](RequestState::probe), which meets every cycle of
+/// `addr`'s definition again: the failure at hand may name only the first, or
+/// one another look met. A cycle that comes back to this query without that
+/// look is one in the graph, and `addr` is then skipped here. So it is if a
+/// build met the cycle, or if it goes through a further look: which look to
+/// end is not known then.
+///
+/// The probe goes on where the resolution at hand stopped, so it starts no
+/// build: one that nobody else needs could fail, and that would be told. If it
+/// comes to one that is neither done nor under way in this request
+/// ([`Engine::built_for_probe`]), it does not know every cycle, and `addr` is
+/// skipped here. That is so in a fail-fast request only, or if `addr` is being
+/// resolved by who asks: else each build was started before the probe.
+///
+/// What was being built when the look ended failed for that look only, so
+/// whoever asks for it next builds it again, up to the cycle or to its end.
+/// That is once per look that ends: the cost grows with the number of
+/// providers whose `get` builds on such a cycle.
+async fn hand_up(engine: &Arc<Engine>, rs: &RequestState, addr: &Addr) {
+    // Under a look that is over, whatever this query answers is not kept.
+    if !rs.look_is_open() || rs.under_handed_look() {
+        return;
+    }
+    let probe = rs.probe();
+    // Who asks may be resolving `addr` itself: then that is a cycle too, which
+    // the probe keeps.
+    drop(probe.track_dep(addr));
+    let resolve = Arc::clone(engine).get_def_inner(probe.with_parent(addr.clone()), addr, true);
+    // The smallest rank there is: a probe that waits on who made it is given
+    // up, never a look another query made.
+    let Ok(res) = hcore::hmemoizer::look(String::new, resolve).await else {
+        tracing::debug!(addr = %addr.format(), "its cycles are not known: a build it takes waits for this query");
+        return;
+    };
+    if probe.settle_look() != LookState::Closed {
+        tracing::debug!(addr = %addr.format(), "its cycles are not known without a build");
+        return;
+    }
+    let (rings, through) = probe.rings();
+    let known = |e: &anyhow::Error| {
+        only_cycles(e)
+            && hcore::hmemoizer::walk(e, &mut |f| match f.downcast_ref::<CycleError>() {
+                Some(c) if !rings.iter().any(|r| r.path == c.path) => {
+                    std::ops::ControlFlow::Break(())
+                }
+                _ => std::ops::ControlFlow::Continue(()),
+            })
+            .is_continue()
+    };
+    if through && res.as_ref().err().is_none_or(known) {
+        tracing::debug!(addr = %addr.format(), "the look a query runs under is ended by a cycle");
+        rs.hand_up();
+    }
+}
+
+/// Whether `addr` matches `m`, as far as its spec and its own definition say:
+/// a shrug if the full def has to.
+async fn own_match(
+    engine: &Arc<Engine>,
+    spec_rs: &Arc<RequestState>,
+    m: &Matcher,
+    addr: &Addr,
+    spec: &Arc<EngineTargetSpec>,
+) -> MatchResult {
     let family = spec
         .meta
         .as_deref()
@@ -720,36 +1013,45 @@ async fn resolved_match(
     // matches; a named one is, and its build refuses it.
     if family && !m.names_addr(addr) {
         tracing::debug!(addr = %addr.format(), "a family: skipped by a query target");
-        return Ok(false);
+        return MatchResult::MatchNo;
     }
-    match crate::engine::matcher_spec::match_spec(m, &spec) {
-        MatchResult::MatchYes => Ok(true),
-        MatchResult::MatchNo => Ok(false),
+    match crate::engine::matcher_spec::match_spec(m, spec) {
         // A family has no def to decide on (I2). It is named (an unnamed one
         // returned above), so it is a dep and its build refuses it, as in
         // `Engine::query`.
-        MatchResult::MatchShrug if family => Ok(true),
+        MatchResult::MatchShrug if family => MatchResult::MatchYes,
         MatchResult::MatchShrug => {
-            let def = match look_at(addr, Arc::clone(engine).get_def(spec_rs, addr)).await {
-                Ok(def) => def,
-                // Same as for the spec: a cycle back to the caller is no dep.
-                Err(e) if downcast_chain_ref::<CycleError>(&e).is_some() => return Ok(false),
-                Err(e) => return Err(e),
+            let matches = |def: &TargetDef| {
+                crate::engine::matcher_target::match_target(m, spec, def) == MatchResult::MatchYes
             };
-            Ok(
-                crate::engine::matcher_target::match_target(m, &spec, &def.target_def)
-                    == MatchResult::MatchYes,
-            )
+            let key = AddrKey(addr.clone());
+            if let Some(Ok(def)) = spec_rs.data.mem_def.peek(&key) {
+                return match matches(&def.target_def) {
+                    true => MatchResult::MatchYes,
+                    false => MatchResult::MatchNo,
+                };
+            }
+            let parsed = spec_rs
+                .data
+                .mem_parsed
+                .once(
+                    key,
+                    enclose!((engine, spec_rs, addr, spec) move || async move {
+                        engine.parse_def(&spec_rs, &addr, &spec).await.map(Arc::new)
+                    }),
+                )
+                .await;
+            // One that does not parse goes on to `get_def`, which fails with
+            // the error every other way to the def reports.
+            match parsed {
+                Ok(parsed) if !matches(&parsed) => MatchResult::MatchNo,
+                _ => MatchResult::MatchShrug,
+            }
         }
+        decided => decided,
     }
 }
 
-/// Whether a query-target candidate its addr selected is a family, when no
-/// listed fact said: its spec's meta, resolved speculatively as
-/// [`resolved_match`] does. A candidate that does not resolve here (one
-/// never there, a cycle back to the caller, any failure) is no family: it
-/// stays in the dep set as it did before families, and its build reports
-/// whatever is wrong with it.
 /// The declared endpoints' names for an error: `` `a`, `b` ``, or "no
 /// endpoints".
 pub(crate) fn declared_names(declared: &[hplugin::provider::EndpointSpec]) -> String {
@@ -774,12 +1076,25 @@ pub(crate) fn program_outputs<'a>(
         .collect()
 }
 
-async fn spec_is_family(engine: &Arc<Engine>, rs: &RequestState, addr: &Addr) -> bool {
-    match look_at(addr, Arc::clone(engine).get_spec(rs.speculative(), addr)).await {
+/// Whether a query-target candidate its addr selected is a family, when no
+/// listed fact said: its spec's meta, resolved speculatively as
+/// [`resolved_match`] does. A candidate that does not resolve here (one
+/// never there, a cycle back to the caller, any failure) is no family: it
+/// stays in the dep set as it did before families, and its build reports
+/// whatever is wrong with it. An error only for a cycle under a look that one
+/// ended ([`skip`]).
+async fn spec_is_family(
+    engine: &Arc<Engine>,
+    rs: &RequestState,
+    addr: &Addr,
+) -> anyhow::Result<bool> {
+    let looked = look_at(addr, Arc::clone(engine).get_spec(rs.speculative(), addr)).await;
+    Ok(match looked {
         Ok(spec) => spec
             .meta
             .as_deref()
             .is_some_and(hplugin::provider::TargetMeta::is_family),
+        Err(e) if only_cycles(&e) && rs.under_handed_look() => return Err(e),
         Err(e) => {
             tracing::debug!(
                 addr = %addr.format(),
@@ -788,7 +1103,7 @@ async fn spec_is_family(engine: &Arc<Engine>, rs: &RequestState, addr: &Addr) ->
             );
             false
         }
-    }
+    })
 }
 
 pub struct ExtendedTargetDef {
@@ -3240,7 +3555,8 @@ fn result_end_event(
             d.upstream_of = None;
             let duplicate = matches!(blame, EndBlame::Duplicate { .. });
             let (upstream_file, path, record) = match blame {
-                EndBlame::Unknown => (None, Vec::new(), None),
+                // One that is withheld has no end.
+                EndBlame::Unknown | EndBlame::Withheld => (None, Vec::new(), None),
                 EndBlame::Duplicate { file } => (file, Vec::new(), None),
                 EndBlame::Skipped { of, file } => {
                     d.upstream_of = Some(of);
@@ -3294,21 +3610,37 @@ fn result_end_event(
                 failure,
             }
         }
-        None => crate::engine::event::BuildEventKind::ResultEnd {
-            cancelled: false,
-            duplicate: false,
-            addr: addr.clone(),
-            error: None,
-            upstream_of: None,
-            upstream_file: None,
-            path: Vec::new(),
-            exit_status: None,
-            exit_code: None,
-            log_tail: None,
-            timed_out: None,
-            left_behind: None,
-            failure: None,
-        },
+        None => bare_end(addr.clone(), None),
+    }
+}
+
+/// The `ResultEnd` of a target whose end was
+/// [withheld](RequestState::withhold_end) and that nobody built after that.
+pub(crate) fn never_built(addr: Addr) -> crate::engine::event::BuildEventKind {
+    let why = "not built: a query looked at what needs it, and skipped that";
+    bare_end(addr, Some(why.to_owned()))
+}
+
+/// The `ResultEnd` of a target that did not fail: `not_built` says why there is
+/// nothing of it, if there is not.
+pub(crate) fn bare_end(
+    addr: Addr,
+    not_built: Option<String>,
+) -> crate::engine::event::BuildEventKind {
+    crate::engine::event::BuildEventKind::ResultEnd {
+        cancelled: not_built.is_some(),
+        duplicate: not_built.is_some(),
+        addr,
+        error: not_built,
+        upstream_of: None,
+        upstream_file: None,
+        path: Vec::new(),
+        exit_status: None,
+        exit_code: None,
+        log_tail: None,
+        timed_out: None,
+        left_behind: None,
+        failure: None,
     }
 }
 
@@ -3338,6 +3670,11 @@ enum EndBlame {
     /// names it in `upstream_file`, so a consumer can tell the target was
     /// skipped because of its own file.
     Duplicate { file: Option<String> },
+    /// None yet ([`RequestState::withhold_end`]): it failed for a cycle met
+    /// under a query's look. The query skips its candidate for that and says
+    /// so; nobody's build failed, and whoever needs this target builds it
+    /// again.
+    Withheld,
 }
 
 impl EndBlame {
@@ -3923,6 +4260,46 @@ impl Engine {
         e
     }
 
+    /// For a [probe](RequestState::probe), which starts no build: succeeds once
+    /// `addr` is built in this request. One that somebody else is building is
+    /// waited for: that starts nothing, and to refuse it would leave the
+    /// answer to which of the two came first. If that build waits for the
+    /// probe in turn, it is the probe that is given up ([`hand_up`]).
+    ///
+    /// Anything else gives up the probe, and fails with a cycle, as what is
+    /// skipped for one: a build that failed too, for that is not the probe's
+    /// to tell. So does one that was asked for, but whose own definition is
+    /// still being resolved: nothing says yet that it is to be built, as a
+    /// query may resolve a definition only to look at it.
+    async fn built_for_probe(&self, rs: &Arc<RequestState>, addr: &Addr) -> anyhow::Result<()> {
+        let key = AddrKey(addr.clone());
+        let is_built = || matches!(rs.data.mem_locked_result.peek(&key), Some(Ok(_)));
+        if is_built() {
+            return Ok(());
+        }
+        // A group is not built itself: each member comes through here.
+        if let Some(Ok(def)) = rs.data.mem_def.peek(&key)
+            && def.target_def.transparent
+        {
+            return Ok(());
+        }
+        // Once the probe is over nothing more is of use to it, so the table is
+        // walked once per build it waits for, and once to give up.
+        if !rs.under_handed_look() {
+            let results = &rs.data.mem_result;
+            // Whatever outputs it was asked for.
+            for key in results.in_flight_keys(|(of, ..)| *of == key) {
+                // However it ends: `is_built` says what came of it.
+                drop(results.join(&key).await);
+            }
+        }
+        if is_built() {
+            return Ok(());
+        }
+        rs.give_up_probe();
+        Err(CycleError::through(addr.clone()).into())
+    }
+
     #[async_recursion]
     async fn result_addr_impl(
         self: Arc<Self>,
@@ -3982,7 +4359,10 @@ impl Engine {
 
         // Cycle check: fires for every caller (including those awaiting an in-flight future)
         // before the memoizer blocks, preventing memoizer deadlocks on dependency cycles.
-        rs.track_dep(addr).map_err(anyhow::Error::new)?;
+        rs.track_build(addr).map_err(anyhow::Error::new)?;
+        if rs.probing() {
+            Box::pin(self.built_for_probe(&rs, addr)).await?;
+        }
 
         // Set addr as parent so all sub-calls carry the right context for cycle detection.
         // Done outside the memoizer so context setup isn't buried in the deduplication boundary.
@@ -4762,24 +5142,31 @@ impl Engine {
         let prime_engine = Arc::clone(&self);
         crate::engine::event::emit_scope_with(
             &rs,
-            crate::engine::event::BuildEventKind::ResultStart {
-                addr: addr_str.clone(),
-            },
+            (!rs.take_over_withheld(addr)).then(|| {
+                crate::engine::event::BuildEventKind::ResultStart {
+                    addr: addr_str.clone(),
+                }
+            }),
             // The one scope that carries structured detail: `ResultEnd` is where
             // a consumer learns a target's outcome, so it is where `upstream_of`
             // (root vs collateral), the exit status, the log tail and a timeout
             // belong.
             move |error| {
                 let blame = std::mem::take(&mut *end_blame.lock());
-                result_end_event(
+                if matches!(blame, EndBlame::Withheld) {
+                    end_rs.withhold_end(end_addr);
+                    return None;
+                }
+                Some(result_end_event(
                     &end_rs,
                     &end_addr,
                     error,
                     blame,
                     end_readable.get().copied(),
-                )
+                ))
             },
             |e| {
+                let withhold = only_cycles(&e) && fate_rs.under_a_targets_look();
                 let fate = failure_fate(addr, &e);
                 // A skipped target names its culprit's address (the culprit
                 // target, or the address that led into a broken file, with
@@ -4791,7 +5178,9 @@ impl Engine {
                 // end that lost it (another scope of the same target, or a
                 // dependent that announced it first) closes non-announcing.
                 let (e, fresh) = classify_failure_fresh(&fate_rs, addr, e);
-                *blame.lock() = if own && !fresh {
+                *blame.lock() = if withhold {
+                    EndBlame::Withheld
+                } else if own && !fresh {
                     EndBlame::Duplicate { file: None }
                 } else {
                     end.with_record(&fate_rs, addr)
@@ -7964,6 +8353,76 @@ impl Engine {
             .stage(Boundary::GetDef, addr)
     }
 
+    /// The driver `spec` names.
+    async fn spec_driver(
+        &self,
+        rs: &RequestState,
+        addr: &Addr,
+        spec: &EngineTargetSpec,
+    ) -> anyhow::Result<&Arc<crate::engine::engine::Driver>> {
+        match self.drivers_by_name.get(&spec.driver) {
+            Some(driver) => Ok(driver),
+            None => {
+                // The failure points at the `driver` option: its index.
+                rs.load_source_index(addr).await;
+                Err(self.driver_not_found(&spec.driver))
+            }
+        }
+    }
+
+    /// The parse half of a def: what `addr`'s driver makes of `spec` on its
+    /// own. It resolves no other target, so no dep of `addr` can fail it.
+    /// `get_def_inner` makes the def from it.
+    async fn parse_def(
+        &self,
+        rs: &RequestState,
+        addr: &Addr,
+        spec: &EngineTargetSpec,
+    ) -> anyhow::Result<TargetDef> {
+        let driver = self.spec_driver(rs, addr, spec).await?;
+        let parsed = driver
+            .driver
+            .parse(
+                ParseRequest {
+                    request_id: rs.request_id().to_string(),
+                    target_spec: Arc::clone(&spec.spec),
+                },
+                rs.ctoken(),
+            )
+            .await;
+        let res = match parsed {
+            Ok(res) => res,
+            Err(e) => {
+                // A refused spec points at the option it names: its index.
+                // A cancelled parse shows no diagnostic, so loads none.
+                if !crate::engine::discovery::is_cancellation(rs, &e) {
+                    rs.load_source_index(addr).await;
+                }
+                return Err(match unknown_option_diagnostic(&e, &driver.name) {
+                    // The diagnostic says the refusal and keeps the driver's
+                    // words as hints: the chain is not shown again as causes.
+                    Some(d) => e.context(d),
+                    None => e.context(format!("{} parse", driver.name)),
+                });
+            }
+        };
+        // On the driver's inputs alone, before the engine appends its own
+        // (deferred and credential edges carry no name and would read as
+        // mixed). Defs are memoized: one scan per def.
+        let parsed_def = res.target_def;
+        check_dep_names(&parsed_def, &driver.name)?;
+        let mut def = rewrite_query_inputs(parsed_def, addr, &spec.provider);
+        // Expand the engine-baked `//@heph/introspect:outputs` magic input into
+        // one `@heph/fs` input per declared output path of this target. Done
+        // here (the single seam where `def.inputs` is finalized) so transitive
+        // collection and every downstream consumer — hashing and execution
+        // alike — see the synthesized fs inputs and never the magic addr,
+        // which no provider serves.
+        crate::engine::expand::expand_introspect_inputs(&mut def)
+            .with_context(|| format!("{addr}: expanding its introspect:outputs input"))?;
+        Ok(def)
+    }
+
     async fn get_def_inner(
         self: Arc<Self>,
         rs: Arc<RequestState>,
@@ -7986,55 +8445,12 @@ impl Engine {
             return Err(refused);
         }
 
-        let driver = match self.drivers_by_name.get(&spec.driver) {
-            Some(driver) => driver,
-            None => {
-                // The failure points at the `driver` option: its index.
-                rs.load_source_index(addr).await;
-                return Err(self.driver_not_found(&spec.driver));
-            }
+        let driver = self.spec_driver(&rs, addr, &spec).await?;
+        // A query that looked at this target has parsed it already.
+        let mut def = match rs.data.mem_parsed.peek(&AddrKey(addr.clone())) {
+            Some(Ok(parsed)) => TargetDef::clone(&parsed),
+            _ => self.parse_def(&rs, addr, &spec).await?,
         };
-
-        let parsed = driver
-            .driver
-            .parse(
-                ParseRequest {
-                    request_id: rs.request_id().to_string(),
-                    target_spec: Arc::clone(&spec.spec),
-                },
-                rs.ctoken(),
-            )
-            .await;
-        let res = match parsed {
-            Ok(res) => res,
-            Err(e) => {
-                // A refused spec points at the option it names: its index.
-                // A cancelled parse shows no diagnostic, so loads none.
-                if !crate::engine::discovery::is_cancellation(&rs, &e) {
-                    rs.load_source_index(addr).await;
-                }
-                return Err(match unknown_option_diagnostic(&e, &driver.name) {
-                    // The diagnostic says the refusal and keeps the driver's
-                    // words as hints: the chain is not shown again as causes.
-                    Some(d) => e.context(d),
-                    None => e.context(format!("{} parse", driver.name)),
-                });
-            }
-        };
-        // On the driver's inputs alone, before the engine appends its own
-        // (deferred and credential edges carry no name and would read as
-        // mixed). Defs are memoized: one scan per def.
-        let parsed_def = res.target_def;
-        check_dep_names(&parsed_def, &driver.name)?;
-        let mut def = rewrite_query_inputs(parsed_def, addr, &spec.provider);
-        // Expand the engine-baked `//@heph/introspect:outputs` magic input into
-        // one `@heph/fs` input per declared output path of this target. Done
-        // here (the single seam where `def.inputs` is finalized) so transitive
-        // collection below and every downstream consumer — hashing and
-        // execution alike — see the synthesized fs inputs and never the magic
-        // addr, which no provider serves.
-        crate::engine::expand::expand_introspect_inputs(&mut def)
-            .with_context(|| format!("{addr}: expanding its introspect:outputs input"))?;
 
         // Deferred values: every `${read://…}` in the target's *config*, at any
         // nesting depth, becomes a `hashed: true, runtime: false` input appended
@@ -8464,14 +8880,25 @@ impl Engine {
         // provider and keep going; surface the cycle only if NO provider succeeds
         // — never deadlock, never silently drop a resolvable target.
         let mut pending_cycle: Option<anyhow::Error> = None;
+        // The cycle that ended a look this runs under, once a provider was
+        // told of it. That provider was failed for the look's sake, so if
+        // anything but the cycle comes of it (it goes on without what it
+        // asked for, or another provider answers in its place) that is not
+        // what the target is.
+        let mut handed: Option<CycleError> = None;
+        let mut went_on = false;
+        let not_kept = |cycle: CycleError| {
+            rs.redo_looks();
+            anyhow::Error::new(cycle)
+        };
         for provider in self.providers.iter() {
-            let executor: Arc<dyn ProviderExecutor> = Arc::new(EngineProviderExecutor::for_get(
+            let executor = Arc::new(EngineProviderExecutor::for_get(
                 Arc::downgrade(&self),
                 Arc::clone(rs),
                 Arc::clone(provider),
             ));
 
-            let (spec, meta) = match provider
+            let got = provider
                 .provider
                 .get(
                     GetRequest {
@@ -8482,20 +8909,36 @@ impl Engine {
                             .filter(|s| s.provider == provider.name)
                             .cloned()
                             .collect(),
-                        executor: Arc::clone(&executor),
+                        executor: Arc::clone(&executor) as Arc<dyn ProviderExecutor>,
                     },
                     rs.ctoken(),
                 )
-                .await
-            {
-                Ok(GetResponse { target_spec, meta }) => (target_spec, meta),
-                Err(GetError::NotFound) => continue,
+                .await;
+            let told = executor.handed.get();
+            if handed.is_none() {
+                handed = told.cloned();
+            }
+            let (spec, meta) = match got {
+                Ok(GetResponse { target_spec, meta }) => {
+                    if let Some(cycle) = handed {
+                        return Err(not_kept(cycle));
+                    }
+                    (target_spec, meta)
+                }
+                Err(GetError::NotFound) => {
+                    went_on |= told.is_some();
+                    continue;
+                }
                 // Return e directly (not bail!(e)) to preserve typed-error downcast
                 // through the anyhow::Error chain — required for CycleError handling.
                 Err(GetError::Other(e)) => {
-                    if downcast_chain_ref::<CycleError>(&e).is_some() {
+                    if only_cycles(&e) {
                         pending_cycle = Some(e);
                         continue;
+                    }
+                    // A plugin that made text of the cycle, for one.
+                    if let Some(cycle) = handed {
+                        return Err(not_kept(cycle));
                     }
                     // Attach the target so the failure is traceable even in
                     // non-tui output, where the addr isn't otherwise shown. The
@@ -8554,6 +8997,9 @@ impl Engine {
             }));
         }
 
+        if went_on && let Some(cycle) = handed {
+            return Err(not_kept(cycle));
+        }
         // No provider produced a spec. If one cycled, that's the meaningful
         // failure (hard fail, loud); otherwise the addr is genuinely unknown.
         if let Some(e) = pending_cycle {
@@ -12200,6 +12646,10 @@ mod tests {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum FailKind {
         Cycle,
+        /// Two cycles at once, as a build it asked for reports with keep-going.
+        TwoCycles,
+        /// A cycle beside another failure.
+        CycleAndTyped,
         Typed,
     }
 
@@ -12257,6 +12707,20 @@ mod tests {
                     (true, FailKind::Cycle) => {
                         Err(GetError::Other(CycleError::through(addr).into()))
                     }
+                    (true, FailKind::TwoCycles) => Err(GetError::Other(
+                        MultiError(vec![
+                            CycleError::through(addr.clone()).into(),
+                            CycleError::through(addr).into(),
+                        ])
+                        .into(),
+                    )),
+                    (true, FailKind::CycleAndTyped) => Err(GetError::Other(
+                        MultiError(vec![
+                            CycleError::through(addr).into(),
+                            ProviderBlewUp.into(),
+                        ])
+                        .into(),
+                    )),
                     (true, FailKind::Typed) => Err(GetError::Other(ProviderBlewUp.into())),
                 }
             })
@@ -12320,6 +12784,93 @@ mod tests {
             vec!["lbl".to_string()],
             "must resolve via the non-cyclic provider"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn get_spec_falls_through_two_cycles_but_not_a_failure_beside_one() -> anyhow::Result<()>
+    {
+        let addr = hmodel::htaddr::parse_addr("//pkg:t")?;
+        for (kind, resolves) in [
+            (FailKind::TwoCycles, true),
+            (FailKind::CycleAndTyped, false),
+        ] {
+            let target = static_target("//pkg:t", &["lbl"], &[]);
+            let engine = engine_with_failing("//pkg:t", kind, vec![target])?;
+            let spec = engine.clone().get_spec(engine.new_state(), &addr).await;
+            assert_eq!(spec.is_ok(), resolves);
+        }
+        Ok(())
+    }
+
+    /// Everywhere a selection resolves a candidate: one that fails with two
+    /// cycles is skipped as with one, and a failure beside a cycle fails it.
+    #[tokio::test]
+    async fn a_selection_skips_two_cycles_but_not_a_failure_beside_one() -> anyhow::Result<()> {
+        use crate::engine::discovery::Discovery;
+        use crate::engine::fault_provider::{FactsFn, FaultProvider, Faults};
+        const BAD: &str = "//pkg:bad";
+        let parse = |a: &str| hmodel::htaddr::parse_addr(a).expect("addr");
+        let label = Matcher::Label("lbl".to_owned());
+        let writes = Matcher::TreeOutputTo(PkgBuf::from("pkg/gen"));
+        let named = Matcher::Addr(parse(BAD));
+        let all = Matcher::PackagePrefix(PkgBuf::from("pkg"));
+        for (kind, skipped) in [
+            (FailKind::TwoCycles, true),
+            (FailKind::CycleAndTyped, false),
+        ] {
+            // `listed`: whether `//pkg:bad` is a candidate, or a dep of one.
+            let engine = |listed: bool| -> anyhow::Result<Arc<Engine>> {
+                let mut targets = vec![static_target("//pkg:ok", &["lbl"], &["//pkg:dep"])];
+                targets.push(static_target("//pkg:dep", &[], &[]));
+                if !listed {
+                    targets.push(codegen_target("//pkg:needs", &[], "gen", &[BAD]));
+                }
+                let lister = FaultProvider::new(
+                    vec![],
+                    Faults {
+                        vanished: listed.then(|| (parse(BAD), vec![])).into_iter().collect(),
+                        listed_facts: Some(FactsFn::new(|_, _| {
+                            Some(hplugin::provider::ListedFacts::default())
+                        })),
+                        ..Faults::default()
+                    },
+                )?;
+                let engine = engine_with_failing(BAD, kind, targets)?;
+                let mut engine = Arc::into_inner(engine).expect("its only owner");
+                engine.register_provider(move |_| Box::new(lister))?;
+                Ok(Arc::new(engine))
+            };
+            let check = |at: &str, got: anyhow::Result<Vec<Addr>>, want: &[&str]| match got {
+                Ok(got) => {
+                    assert!(skipped, "{at}: {got:?}");
+                    assert_eq!(
+                        got,
+                        want.iter().map(|a| parse(a)).collect::<Vec<_>>(),
+                        "{at}"
+                    );
+                }
+                Err(e) => assert!(!skipped, "{at}: {e:#}"),
+            };
+
+            let e = engine(true)?;
+            let rs = || e.new_state_with_fail_fast(false);
+            let query = |m| Arc::clone(&e).query(rs(), m, Discovery::Complete);
+            check("spec", query(&label).try_collect().await, &["//pkg:ok"]);
+            let got = Arc::clone(&e).query_existing(rs(), &named, Discovery::Complete);
+            check("exists", got.try_collect().await, &[]);
+            let of = parse("//pkg:dep");
+            let got = Arc::clone(&e).revdeps(rs(), of, &all, Discovery::Complete);
+            check("revdeps", got.try_collect().await, &["//pkg:ok"]);
+
+            let e = engine(false)?;
+            let got = Arc::clone(&e).query(
+                e.new_state_with_fail_fast(false),
+                &writes,
+                Discovery::Complete,
+            );
+            check("def", got.try_collect().await, &[]);
+        }
         Ok(())
     }
 
@@ -12549,6 +13100,49 @@ mod tests {
             dep_strs.iter().any(|s| s.starts_with("//pkg:b")),
             "non-cyclic candidate //pkg:b must be present, got {dep_strs:?}"
         );
+        Ok(())
+    }
+
+    /// Generators of one directory that each query for the others: whoever is
+    /// asked first gets the rest. Each resolves, in every order, at once, and
+    /// where a query of another target's looked at them first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn generators_that_query_for_each_other_all_resolve() -> anyhow::Result<()> {
+        let q = "//@heph/query:q@expr=tree_output(pkg/gen),exclude_provider=__none__";
+        let addrs = ["//pkg:a", "//pkg:b", "//pkg:c", "//use:x"];
+        let engine = engine_with(vec![
+            codegen_target("//pkg:a", &[], "gen", &[q]),
+            codegen_target("//pkg:b", &[], "gen", &[q]),
+            codegen_target("//pkg:c", &[], "gen", &[q]),
+            static_target("//use:x", &[], &[q]),
+        ])?;
+        let get = |rs: &Arc<RequestState>, addr: &str| {
+            let (engine, rs) = (Arc::clone(&engine), Arc::clone(rs));
+            let addr = hmodel::htaddr::parse_addr(addr).expect("addr");
+            tokio::spawn(async move { engine.get_def(rs, &addr).await.map(drop) })
+        };
+        for fail_fast in [true, false] {
+            for first in addrs {
+                for second in addrs {
+                    let rs = engine.new_state_with_fail_fast(fail_fast);
+                    for addr in [first, second].into_iter().chain(addrs) {
+                        get(&rs, addr)
+                            .await?
+                            .with_context(|| format!("{addr}, after {first} and {second}"))?;
+                    }
+                }
+            }
+            for round in 0..200 {
+                let rs = engine.new_state_with_fail_fast(fail_fast);
+                let all = addrs.map(|addr| (addr, get(&rs, addr)));
+                for (addr, def) in all {
+                    tokio::time::timeout(std::time::Duration::from_secs(60), def)
+                        .await
+                        .with_context(|| format!("{addr} hung, round {round}"))??
+                        .with_context(|| format!("{addr}, round {round}"))?;
+                }
+            }
+        }
         Ok(())
     }
 

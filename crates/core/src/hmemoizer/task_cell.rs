@@ -513,6 +513,50 @@ where
             .is_some_and(|c| c.outcome.get().is_none())
     }
 
+    /// The keys still being computed that satisfy `pred`. Walks every cell,
+    /// one shard's lock at a time.
+    pub(crate) fn in_flight_keys(&self, pred: impl Fn(&K) -> bool) -> Vec<K> {
+        let mut keys = Vec::new();
+        for shard in &self.maps.shards {
+            let cells = shard.cells();
+            let wanted = cells
+                .iter()
+                .filter(|(k, c)| c.outcome.get().is_none() && pred(k));
+            keys.extend(wanted.map(|(k, _)| k.clone()));
+        }
+        keys
+    }
+
+    /// [`process`](Self::process) for a caller that never computes: `None` if
+    /// there is no cell to wait for, and none is made then.
+    pub(crate) async fn join(&self, key: &K) -> Option<V> {
+        let cell = {
+            let cache = self.cache_lock(key);
+            let cell = cache.get(key)?;
+            if let Some(v) = cell.peek() {
+                return Some(v.clone());
+            }
+            // Under the lock, as in `process`.
+            cell.acquire_interest();
+            Arc::clone(cell)
+        };
+        // Before the wait, so it drops after it, as in `process`.
+        let mut abandon = TaskAbandonGuard {
+            inner: self,
+            key,
+            cell: Arc::clone(&cell),
+            armed: true,
+        };
+        let wait = WaitGuard::enter(|| Arc::clone(&cell) as _);
+        if let Some(wait) = &wait {
+            wait.break_cycles();
+        }
+        let out =
+            super::await_with_stall_check(wait_done(&cell, self.tag, key), key, self.tag).await;
+        abandon.armed = false;
+        Some(out)
+    }
+
     pub(crate) async fn process<F, Fut>(&self, key: K, f: F) -> V
     where
         F: FnOnce() -> Fut,

@@ -1271,6 +1271,34 @@ mod tests {
         assert_eq!(doc["failures"][0]["addr"], "//d:t1");
     }
 
+    /// A target only a query's look started ends `cancelled` and `duplicate`:
+    /// no failure, though a stop alone is one here.
+    #[test]
+    fn a_duplicate_stop_is_no_failure() {
+        for (duplicate, roots) in [(false, 1), (true, 0)] {
+            let mut t = Tally::default();
+            t.apply(&ev(
+                5,
+                BuildEventKind::ResultEnd {
+                    failure: None,
+                    duplicate,
+                    upstream_file: None,
+                    path: Vec::new(),
+                    left_behind: None,
+                    cancelled: true,
+                    timed_out: None,
+                    addr: hcore::events::test_support::addr("//a:x"),
+                    error: Some("not built".into()),
+                    upstream_of: None,
+                    exit_status: None,
+                    exit_code: None,
+                    log_tail: None,
+                },
+            ));
+            assert_eq!(t.counters().roots_total, roots, "duplicate={duplicate}");
+        }
+    }
+
     #[test]
     fn duplicate_result_end_is_not_double_counted() {
         // The result memoizer keys on `(addr, outputs, is_top)`, so one addr can

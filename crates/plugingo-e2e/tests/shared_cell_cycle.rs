@@ -336,9 +336,14 @@ async fn query_joins(plugin: Plugin) -> anyhow::Result<()> {
 /// The query's look at `//b` is the first to resolve `//p`, and meets the
 /// cycle. `//b`, and `//a` which no query looked at, are then built in their
 /// own right.
-async fn query_is_first(plugin: Plugin) -> anyhow::Result<()> {
+///
+/// With [`Lane::Label`] it is the query of `//p:_golist` that meets the cycle.
+/// It must not go on without `//p:gen`, nor go keep a listing made that way:
+/// `//p` would be compiled without its generated source. `p.go` uses what that
+/// declares, so `//p`, and what imports it, only builds with it.
+async fn query_is_first(plugin: Plugin, lane: Lane) -> anyhow::Result<()> {
     let gen_held = Arc::new(Semaphore::new(1));
-    let (ws, gets) = workspace(plugin, Kind::Lib, Lane::Explicit, QUERY, &gen_held)?;
+    let (ws, gets) = workspace(plugin, Kind::Lib, lane, QUERY, &gen_held)?;
     let rs = ws.engine.new_state();
     start(&ws, &rs, DEP).await??;
     // Nothing else has asked for it yet: `//tools:dep` needs `//p:gen` only
@@ -425,7 +430,8 @@ macro_rules! scenarios {
 
 scenarios! {
     linked_query_joins => query_joins(Plugin::Linked);
-    linked_query_is_first => query_is_first(Plugin::Linked);
+    linked_query_is_first => query_is_first(Plugin::Linked, Lane::Explicit);
+    linked_query_is_first_labelled => query_is_first(Plugin::Linked, Lane::Label);
     linked_lib_cycle_from_its_member => real_cycle_is_reported(Plugin::Linked, Kind::Lib, "b");
     linked_lib_cycle_from_another_importer => real_cycle_is_reported(Plugin::Linked, Kind::Lib, "a");
     linked_bin_cycle_from_its_member => real_cycle_is_reported(Plugin::Linked, Kind::Bin, "b");
@@ -438,7 +444,9 @@ scenarios! {
     #[ignore = "needs HEPH_GO_CDYLIB"]
     cdylib_query_joins => query_joins(Plugin::Cdylib);
     #[ignore = "needs HEPH_GO_CDYLIB"]
-    cdylib_query_is_first => query_is_first(Plugin::Cdylib);
+    cdylib_query_is_first => query_is_first(Plugin::Cdylib, Lane::Explicit);
+    #[ignore = "needs HEPH_GO_CDYLIB"]
+    cdylib_query_is_first_labelled => query_is_first(Plugin::Cdylib, Lane::Label);
     #[ignore = "needs HEPH_GO_CDYLIB"]
     cdylib_lib_cycle_from_its_member => real_cycle_is_reported(Plugin::Cdylib, Kind::Lib, "b");
     #[ignore = "needs HEPH_GO_CDYLIB"]

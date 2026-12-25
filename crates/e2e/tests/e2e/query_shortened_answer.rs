@@ -1,0 +1,1810 @@
+//! What a query answers does not go by which target of the graph is built
+//! first, nor by targets the query has no use for.
+//!
+//! A query resolves a candidate its listing does not decide, only to look at
+//! it. It decides on the candidate's spec, then on its own definition, and
+//! follows its deps only once it is known to match.
+//!
+//! In these graphs each target writes its name after what its deps wrote, so
+//! a build's output says which candidates its query took.
+#![expect(
+    clippy::panic_in_result_fn,
+    reason = "restriction/style lints scoped to production code; tests are exempt"
+)]
+
+use crate::cache_credential_closure::capture_log;
+use crate::common;
+use crate::query_wait_cycle::{addr, until};
+use anyhow::Context as _;
+use hcore::htvalue::Value;
+use heph::engine::driver_managed::{ManagedDriver, ManagedRunRequest, ManagedRunResponse};
+use heph::engine::fault_provider::{FaultProvider, Faults, GetLog, OnFailedBuild};
+use heph::engine::request_state::RequestState;
+use heph::engine::{OutputMatcher, ResultOptions};
+use heph::htaddr::Addr;
+use heph::pluginexec;
+use heph::pluginstatictarget::Target;
+use hplugin::driver::sandbox::{Env, EnvValue};
+use htestkit::Workspace;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::Semaphore;
+use tracing_subscriber::filter::LevelFilter;
+
+const BOUND: Duration = Duration::from_secs(60);
+
+const DEP: &str = "//tools:dep";
+const A: &str = "//outer:a";
+const B: &str = "//mid:b";
+const C: &str = "//inner:c";
+const D: &str = "//inner/x:d";
+
+/// Fail-fast, and keep-going (what the CLI does unless told otherwise).
+const MODES: [bool; 2] = [true, false];
+
+/// A query for what matches `expr`, whichever provider has it.
+fn query(expr: &str) -> String {
+    format!(r#"//@heph/query:q@exclude_provider=__none__,expr="{expr}""#)
+}
+
+fn target(at: &str, labels: &[&str], deps: &[&str]) -> Target {
+    let name = at.rsplit(':').next().expect("a name");
+    let read = if deps.is_empty() {
+        ""
+    } else {
+        "cat $SRC /dev/null;"
+    };
+    Target {
+        addr: at.into(),
+        driver: "bash".into(),
+        run: Some(format!("({read} echo {name}) > $OUT")),
+        out: HashMap::from([(String::new(), vec![format!("{name}.txt")])]),
+        deps: HashMap::from([(
+            String::new(),
+            deps.iter().map(|d| (*d).to_owned()).collect(),
+        )]),
+        labels: labels.iter().map(|l| (*l).to_owned()).collect(),
+        ..Default::default()
+    }
+}
+
+/// A [`target`] that writes its output into the tree: `tree_output(<its
+/// package>)` matches it, which only its definition says.
+fn generator(at: &str, deps: &[&str]) -> Target {
+    Target {
+        codegen: Some("copy".into()),
+        ..target(at, &[], deps)
+    }
+}
+
+/// The bash driver, recording each target it parses. Given its deps'
+/// `transitive`, a target of `retracts` declares no output after all.
+struct Bash {
+    bash: pluginexec::Driver,
+    parses: Arc<Mutex<Vec<Addr>>>,
+    retracts: Option<Addr>,
+}
+
+#[async_trait::async_trait]
+impl ManagedDriver for Bash {
+    fn config(
+        &self,
+        req: hplugin::driver::ConfigRequest,
+    ) -> anyhow::Result<hplugin::driver::ConfigResponse> {
+        ManagedDriver::config(&self.bash, req)
+    }
+    fn schema(&self) -> hplugin::driver::DriverSchema {
+        ManagedDriver::schema(&self.bash)
+    }
+    async fn parse(
+        &self,
+        req: hplugin::driver::ParseRequest,
+        ctoken: &(dyn hcore::hasync::Cancellable + Send + Sync),
+    ) -> anyhow::Result<hplugin::driver::ParseResponse> {
+        self.parses
+            .lock()
+            .expect("lock")
+            .push(req.target_spec.addr.clone());
+        ManagedDriver::parse(&self.bash, req, ctoken).await
+    }
+    async fn apply_transitive(
+        &self,
+        req: hplugin::driver::ApplyTransitiveRequest,
+        ctoken: &(dyn hcore::hasync::Cancellable + Send + Sync),
+    ) -> anyhow::Result<hplugin::driver::ApplyTransitiveResponse> {
+        let mut res = ManagedDriver::apply_transitive(&self.bash, req, ctoken).await?;
+        if self.retracts.as_ref() == Some(&res.target_def.addr) {
+            res.target_def.outputs.clear();
+        }
+        Ok(res)
+    }
+    async fn run<'a, 'io>(
+        &self,
+        req: ManagedRunRequest<'a, 'io>,
+        ctoken: &(dyn hcore::hasync::Cancellable + Send + Sync),
+    ) -> anyhow::Result<ManagedRunResponse> {
+        ManagedDriver::run(&self.bash, req, ctoken).await
+    }
+}
+
+/// A workspace, and what was asked of its provider and its driver.
+struct Graph {
+    ws: Workspace,
+    /// Of every target but `//outer:a`.
+    gets: Arc<GetLog>,
+    parses: Arc<Mutex<Vec<Addr>>>,
+}
+
+impl Graph {
+    fn state(&self, fail_fast: bool) -> Arc<RequestState> {
+        self.ws.engine.new_state_with_fail_fast(fail_fast)
+    }
+
+    /// [`state`](Self::state), and what it will emit.
+    fn recorded(&self, fail_fast: bool) -> (Arc<RequestState>, Events) {
+        let (tx, events) = tokio::sync::mpsc::unbounded_channel();
+        let engine = &self.ws.engine;
+        (engine.new_state_with_events(fail_fast, Some(tx)), events)
+    }
+
+    /// Builds `target` and returns what it wrote.
+    async fn output(&self, rs: &Arc<RequestState>, target: &str) -> anyhow::Result<String> {
+        self.outputs(rs, target, OutputMatcher::All).await
+    }
+
+    /// [`output`](Self::output), asked for by `outputs`.
+    async fn outputs(
+        &self,
+        rs: &Arc<RequestState>,
+        target: &str,
+        outputs: OutputMatcher,
+    ) -> anyhow::Result<String> {
+        let (at, options) = (addr(target), ResultOptions::default());
+        let build = Arc::clone(&self.ws.engine).result_addr(Arc::clone(rs), &at, outputs, &options);
+        let res = tokio::time::timeout(BOUND, build)
+            .await
+            .with_context(|| format!("{target} hung"))?
+            .with_context(|| format!("building {target}"))?;
+        Ok(common::artifact_string(&res))
+    }
+
+    fn gets(&self, target: &str) -> usize {
+        let at = addr(target);
+        self.gets.addrs().iter().filter(|a| **a == at).count()
+    }
+
+    fn parses(&self, target: &str) -> usize {
+        let at = addr(target);
+        let parses = self.parses.lock().expect("lock");
+        parses.iter().filter(|a| **a == at).count()
+    }
+}
+
+type Events = tokio::sync::mpsc::UnboundedReceiver<heph::engine::event::BuildEvent>;
+
+/// What a run that ended well says went wrong. The CLI prints, and exits by,
+/// the request's failures; the TUI, the line backend, `--json` and the GitHub
+/// hook count the ends that carry an error, and show what never ended: what
+/// started twice has to end twice.
+fn reported_failures(rs: &RequestState, events: &mut Events) -> Vec<String> {
+    use heph::engine::event::BuildEventKind as Kind;
+    let mut said: Vec<_> = rs
+        .failures()
+        .iter()
+        .map(|f| format!("recorded: {f}"))
+        .collect();
+    let mut running = std::collections::BTreeMap::<_, i32>::new();
+    while let Ok(event) = events.try_recv() {
+        match event.kind {
+            Kind::ResultStart { addr } => *running.entry(addr).or_default() += 1,
+            Kind::ResultEnd { addr, error, .. } => {
+                *running.entry(addr.format()).or_default() -= 1;
+                said.extend(error.map(|e| format!("{addr} ended with: {e}")));
+            }
+            Kind::ExecuteEnd { addr, error } => {
+                said.extend(error.map(|e| format!("{addr} ran into: {e}")));
+            }
+            Kind::FileFailed { file, .. } => said.push(format!("{file} failed")),
+            _ => {}
+        }
+    }
+    running.retain(|_, open| *open != 0);
+    if !running.is_empty() {
+        said.push(format!("started and not ended: {running:?}"));
+    }
+    said
+}
+
+/// `targets`, and a plain `//outer:a` if it is not one of them. `builds`: the
+/// `get` of `.0` builds `.1` first. `//outer:a` and each target whose `get` builds have a provider of their
+/// own: a query under a `get` does not list the targets of that `get`'s
+/// provider.
+fn graph(targets: Vec<Target>, builds: &[(&str, &str)]) -> anyhow::Result<Graph> {
+    graph_with(targets, builds, Extra::default())
+}
+
+/// What few graphs have.
+#[derive(Default)]
+struct Extra {
+    /// See [`Bash::retracts`].
+    retracts: Option<&'static str>,
+    /// What a `get` whose build fails does.
+    on_failed_build: OnFailedBuild,
+    /// The targets of a provider that is asked after every other.
+    last: Vec<Target>,
+    /// That provider's `list` of package `.0` builds `.1` first, and does `.2`
+    /// if that fails.
+    last_list_builds: Option<(&'static str, &'static str, OnFailedBuild)>,
+    /// The `get` of `.0` waits for a permit of `.1`.
+    held: Vec<(Addr, Arc<Semaphore>)>,
+    /// `auth/BUILD`.
+    auth: Option<String>,
+    /// Where the workspace is made, if not in the system's temp directory.
+    under: Option<std::path::PathBuf>,
+}
+
+fn graph_with(
+    targets: Vec<Target>,
+    builds: &[(&str, &str)],
+    extra: Extra,
+) -> anyhow::Result<Graph> {
+    // Every provider is asked for every target, but only the one that has it
+    // builds first.
+    let provider = |name: &'static str, targets: Vec<Target>| {
+        let has = |a: &str| targets.iter().any(|t| t.addr == a);
+        let list_builds = extra.last_list_builds.filter(|_| name == "last");
+        let faults = Faults {
+            list_builds: list_builds
+                .iter()
+                .map(|(package, built, _)| ((*package).to_owned(), addr(built)))
+                .collect(),
+            name: Some(name),
+            builds: builds
+                .iter()
+                .filter(|(a, _)| has(a) && name != "last")
+                .map(|(a, b)| (addr(a), addr(b)))
+                .collect(),
+            on_failed_build: list_builds.map_or(extra.on_failed_build, |(.., how)| how),
+            held_get: extra
+                .held
+                .iter()
+                .filter(|(a, _)| has(&a.format()))
+                .cloned()
+                .collect(),
+            facts_unknown: true,
+            ..Faults::default()
+        };
+        FaultProvider::new(targets, faults)
+    };
+    let (mut outer, targets): (Vec<_>, Vec<_>) = targets.into_iter().partition(|t| t.addr == A);
+    if outer.is_empty() {
+        outer.push(target(A, &[], &[]));
+    }
+    let (own, rest): (Vec<_>, Vec<_>) = targets
+        .into_iter()
+        .partition(|t| builds.iter().any(|(a, _)| t.addr == *a));
+    let outer = provider("outer", outer)?;
+    // Asked for every target, so its log has them all.
+    let rest = provider("rest", rest)?;
+    let names = ["own1", "own2", "own3", "own4"];
+    anyhow::ensure!(own.len() <= names.len(), "a name for each provider");
+    let own = std::iter::zip(names, own)
+        .map(|(name, t)| provider(name, vec![t]))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let last = (!extra.last.is_empty())
+        .then(|| provider("last", extra.last))
+        .transpose()?;
+    let gets = rest.gets();
+    let parses = Arc::<Mutex<Vec<Addr>>>::default();
+    let driver = Bash {
+        bash: pluginexec::Driver::new_bash().with_host_path(),
+        parses: Arc::clone(&parses),
+        retracts: extra.retracts.map(addr),
+    };
+    let ws = match &extra.under {
+        Some(under) => htestkit::WorkspaceBuilder::from_dir(tempfile::tempdir_in(under)?),
+        None => htestkit::WorkspaceBuilder::new()?,
+    };
+    let mut ws = ws
+        .with_provider(move |_| Box::new(outer))
+        .with_provider(move |_| Box::new(rest));
+    for own in own {
+        ws = ws.with_provider(move |_| Box::new(own));
+    }
+    if let Some(last) = last {
+        ws = ws.with_provider(move |_| Box::new(last));
+    }
+    if extra.auth.is_some() {
+        ws = ws.with_provider(|init| common::buildfile_provider(init.root.to_path_buf(), init));
+    }
+    let ws = ws.with_managed_driver(Box::new(driver)).build()?;
+    if let Some(auth) = &extra.auth {
+        ws.write_build_file("auth", auth);
+    }
+    Ok(Graph { ws, gets, parses })
+}
+
+/// Every order of `items`.
+fn orders<T: Copy>(items: &[T]) -> Vec<Vec<T>> {
+    if items.is_empty() {
+        return vec![vec![]];
+    }
+    let mut all = Vec::new();
+    for (i, first) in items.iter().enumerate() {
+        let mut rest = items.to_vec();
+        rest.remove(i);
+        for mut order in orders(&rest) {
+            order.insert(0, *first);
+            all.push(order);
+        }
+    }
+    all
+}
+
+/// Builds the targets of `want` one after the other in one request, in every
+/// order and in both [`MODES`], each time in a new workspace of `make`'s.
+/// Every target must write what `want` says, and none be reported as failed,
+/// not even one that failed for a look and was built again; a failure lists
+/// each order in which one did not.
+async fn same_in_every_order(
+    make: impl Fn() -> anyhow::Result<Graph>,
+    want: &[(&str, &str)],
+) -> anyhow::Result<()> {
+    let mut wrong = Vec::new();
+    for fail_fast in MODES {
+        for order in orders(want) {
+            let graph = make()?;
+            let (rs, mut events) = graph.recorded(fail_fast);
+            let targets: Vec<_> = order.iter().map(|(t, _)| *t).collect();
+            let at = format!("fail_fast={fail_fast}, {}", targets.join(" then "));
+            for (target, want) in &order {
+                let got = match graph.output(&rs, target).await {
+                    Ok(got) if got == *want => continue,
+                    Ok(got) => format!("wrote {got:?}, not {want:?}"),
+                    Err(e) => format!("failed: {e:#}"),
+                };
+                wrong.push(format!("{at}: {target} {got}"));
+            }
+            let reported = reported_failures(&rs, &mut events);
+            wrong.extend(reported.iter().map(|r| format!("{at}: {r}")));
+        }
+    }
+    anyhow::ensure!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// `//inner:c` leads back to the query that looks at `//outer:a`, and writes
+/// where the query of `//mid:b` does not ask: that it leads back is nothing
+/// to that query, which has all there is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rejected_candidate_that_leads_back_changes_no_answer() -> anyhow::Result<()> {
+    let make = || {
+        graph(
+            vec![
+                target(DEP, &[], &[&query("//outer/... && label(wanted)")]),
+                target(B, &[], &[&query("tree_output(inner/x)")]),
+                generator(C, &[DEP]),
+                generator(D, &[]),
+            ],
+            &[(A, B)],
+        )
+    };
+    let want = [(DEP, "dep\n"), (A, "a\n"), (B, "d\nb\n"), (C, "dep\nc\n")];
+    same_in_every_order(make, &want).await
+}
+
+/// `//mid:b` with its query for what writes under `inner/x`, and `//inner:c`,
+/// which writes elsewhere and needs `c_dep`.
+fn rejected(c_dep: &str) -> anyhow::Result<Graph> {
+    graph(
+        vec![
+            target(B, &[], &[&query("tree_output(inner/x)")]),
+            generator(C, &[c_dep]),
+            generator(D, &[]),
+            target("//far:dep", &[], &[]),
+        ],
+        &[],
+    )
+}
+
+/// A candidate the query does not take is no dep, so what is wrong with its
+/// deps is not the query's failure. It still is the candidate's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rejected_candidate_with_a_broken_dep_does_not_fail_the_query() -> anyhow::Result<()> {
+    for fail_fast in MODES {
+        for c_first in [false, true] {
+            let graph = rejected("//far:missing")?;
+            let rs = graph.state(fail_fast);
+            if c_first {
+                graph.output(&rs, C).await.expect_err("its dep is missing");
+            }
+            let b = graph.output(&rs, B).await;
+            let b = b.with_context(|| format!("fail_fast={fail_fast}, c_first={c_first}"))?;
+            assert_eq!(b, "d\nb\n");
+            graph.output(&rs, C).await.expect_err("its dep is missing");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_match_with_a_broken_dep_fails_the_query() -> anyhow::Result<()> {
+    for fail_fast in MODES {
+        let graph = graph(
+            vec![
+                target(B, &[], &[&query("tree_output(inner/x)")]),
+                generator(D, &["//far:missing"]),
+            ],
+            &[],
+        )?;
+        let err = graph.output(&graph.state(fail_fast), B).await;
+        let err = format!("{:#}", err.expect_err("a dep of its dep is missing"));
+        assert!(err.contains("//far:missing"), "{err}");
+    }
+    Ok(())
+}
+
+/// A candidate whose own definition cannot be read could be a match: the
+/// query fails, whatever the candidate would have written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_candidate_that_does_not_parse_fails_the_query() -> anyhow::Result<()> {
+    for fail_fast in MODES {
+        let c = Target {
+            codegen: Some("no such mode".into()),
+            ..generator(C, &[])
+        };
+        let graph = graph(
+            vec![target(B, &[], &[&query("tree_output(inner/x)")]), c],
+            &[],
+        )?;
+        let err = graph.output(&graph.state(fail_fast), B).await;
+        let err = format!("{:#}", err.expect_err("//inner:c does not parse"));
+        assert!(err.contains(C) && err.contains("no such mode"), "{err}");
+    }
+    Ok(())
+}
+
+/// Nothing a rejected candidate needs is resolved to reject it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_deps_of_a_rejected_candidate_are_not_resolved() -> anyhow::Result<()> {
+    for fail_fast in MODES {
+        let graph = rejected("//far:dep")?;
+        let rs = graph.state(fail_fast);
+        assert_eq!(graph.output(&rs, B).await?, "d\nb\n");
+        assert!(graph.gets(C) > 0, "the query looked at it");
+        assert_eq!(graph.gets("//far:dep"), 0);
+        assert_eq!(graph.output(&rs, C).await?, "dep\nc\n");
+    }
+    Ok(())
+}
+
+/// Deciding on a candidate's definition, taking it and building it is one
+/// parse, and so is building one that was rejected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_candidate_is_parsed_once() -> anyhow::Result<()> {
+    for fail_fast in MODES {
+        for order in orders(&[B, C, D]) {
+            let graph = rejected("//far:dep")?;
+            let rs = graph.state(fail_fast);
+            for target in &order {
+                graph.output(&rs, target).await?;
+            }
+            let parses = (graph.parses(C), graph.parses(D));
+            assert_eq!(parses, (1, 1), "fail_fast={fail_fast}, {order:?}");
+        }
+    }
+    Ok(())
+}
+
+/// A driver may change a target's outputs once it has the `transitive` of its
+/// deps. A match by what it parsed is not one if that is gone then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_match_its_driver_retracts_is_not_taken() -> anyhow::Result<()> {
+    let mut dep = target("//far:dep", &[], &[]);
+    dep.transitive.env.insert(
+        "FAR".to_owned(),
+        Env {
+            value: EnvValue::Literal("1".to_owned()),
+            hash: true,
+            append: false,
+            append_prefix: String::new(),
+        },
+    );
+    let graph = graph_with(
+        vec![
+            target(B, &[], &[&query("tree_output(inner/x)")]),
+            generator(D, &["//far:dep"]),
+            generator("//inner/x:e", &["//far:dep"]),
+            dep,
+        ],
+        &[],
+        Extra {
+            retracts: Some(D),
+            ..Extra::default()
+        },
+    )?;
+    let b = graph.output(&graph.state(true), B).await?;
+    assert_eq!(b, "dep\ne\nb\n");
+    Ok(())
+}
+
+/// `//mid:b`'s query looks at `//inner:c`, whose `get` builds `//inner:d`,
+/// which needs `//tools:dep`, whose query looks at `//outer:a`, whose `get`
+/// comes back to `//mid:b`. That last look is no dependency, so `//mid:b`
+/// gets `//inner:c`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_build_no_look_led_to_gets_the_full_answer() -> anyhow::Result<()> {
+    for fail_fast in MODES {
+        let graph = graph(
+            vec![
+                target(DEP, &[], &[&query("//outer/... && label(wanted)")]),
+                target(B, &[], &[&query("//inner/... && label(part)")]),
+                target(C, &["part"], &[]),
+                target("//inner:d", &[], &[DEP]),
+            ],
+            &[(A, B), (C, "//inner:d")],
+        )?;
+        let rs = graph.state(fail_fast);
+        assert_eq!(graph.output(&rs, B).await?, "c\nb\n");
+        assert_eq!(graph.output(&rs, DEP).await?, "dep\n");
+    }
+    Ok(())
+}
+
+/// The cycle leads back to `//mid:b` itself, so `//inner:c` can never be its
+/// dep. That it was found under a look changes nothing: it is found once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cycle_that_is_not_the_looks_is_kept() -> anyhow::Result<()> {
+    for fail_fast in MODES {
+        let graph = graph(
+            vec![
+                target(DEP, &[], &[&query("//outer/... && label(wanted)")]),
+                target(B, &[], &[&query("//inner/... && label(part)")]),
+                target(C, &["part"], &[]),
+                target("//inner:d", &[], &[B]),
+            ],
+            &[(A, B), (C, "//inner:d")],
+        )?;
+        let rs = graph.state(fail_fast);
+        assert_eq!(graph.output(&rs, DEP).await?, "dep\n");
+        let looked = graph.gets.addrs();
+        assert_eq!(graph.gets(C), 1);
+        assert_eq!(graph.output(&rs, B).await?, "b\n");
+        assert_eq!(graph.gets.addrs(), looked, "nothing was resolved again");
+    }
+    Ok(())
+}
+
+/// What `//tools:dep`'s query looks at `//outer:a` for. `//outer:a` has no
+/// label, but what it is is only known once its `get` is done.
+fn wanted() -> String {
+    query("//outer/... && label(wanted)")
+}
+
+/// `//tools:dep`'s query looks at `//outer:a`, whose `get` builds `//mid:b`,
+/// whose query takes `c`, which needs `//tools:dep`.
+fn ring(b_query: &str, c: Target) -> anyhow::Result<Graph> {
+    ring_with(b_query, c, &[], Extra::default())
+}
+
+/// [`ring`], with these labels on `//outer:a`.
+fn ring_with(b_query: &str, c: Target, a_labels: &[&str], extra: Extra) -> anyhow::Result<Graph> {
+    graph_with(
+        vec![
+            target(DEP, &[], &[&wanted()]),
+            target(A, a_labels, &[]),
+            target(B, &[], &[&query(b_query)]),
+            c,
+        ],
+        &[(A, B)],
+        extra,
+    )
+}
+
+const RING: [(&str, &str); 4] = [
+    (DEP, "dep\n"),
+    (A, "a\n"),
+    (B, "dep\nc\nb\n"),
+    (C, "dep\nc\n"),
+];
+
+/// `//mid:b` is built for `//tools:dep`'s look at `//outer:a` when it meets
+/// the cycle. It does not go on without `//inner:c`: the look ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_match_that_leads_back_by_its_def_is_in_the_answer() -> anyhow::Result<()> {
+    same_in_every_order(|| ring("tree_output(inner)", generator(C, &[DEP])), &RING).await
+}
+
+/// As above, `//inner:c` matched by its spec alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_labelled_match_that_leads_back_is_in_the_answer() -> anyhow::Result<()> {
+    same_in_every_order(
+        || ring("//inner/... && label(part)", target(C, &["part"], &[DEP])),
+        &RING,
+    )
+    .await
+}
+
+/// Two queries of `//mid:b` each meet a cycle, and `//inner:c` leads back in
+/// two ways: with keep-going, both are reported at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_cycles_in_one_target_are_as_good_as_one() -> anyhow::Result<()> {
+    const TOP: &str = "//tools:top";
+    let make = || {
+        graph(
+            vec![
+                target(DEP, &[], &[&wanted()]),
+                target(TOP, &[], &[DEP]),
+                target(
+                    B,
+                    &[],
+                    &[&query("tree_output(inner)"), &query("tree_output(side)")],
+                ),
+                generator(C, &[DEP, TOP]),
+                generator("//side:e", &[DEP]),
+            ],
+            &[(A, B)],
+        )
+    };
+    let want = [
+        (TOP, "dep\ntop\n"),
+        (DEP, "dep\n"),
+        (B, "dep\ndep\ntop\nc\ndep\ne\nb\n"),
+        (C, "dep\ndep\ntop\nc\n"),
+    ];
+    same_in_every_order(make, &want).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failure_beside_a_cycle_stays_a_failure() -> anyhow::Result<()> {
+    for first in [DEP, B, C] {
+        let graph = ring("tree_output(inner)", generator(C, &[DEP, "//far:missing"]))?;
+        let rs = graph.state(false);
+        for target in [first, B, C] {
+            let err = graph.output(&rs, target).await;
+            let err = format!("{:#}", err.expect_err("a dep is missing"));
+            // `//tools:dep` may report the cycle in place of what is beside it.
+            assert!(
+                target == DEP || err.contains("//far:missing"),
+                "{first} first, {target}: {err}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// `//inner:c` needs `//mid:b`, by its definition, so it can never be its
+/// dep, whether it leads to `//tools:dep` as well or not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_match_that_needs_who_asks_is_left_out() -> anyhow::Result<()> {
+    let make =
+        |deps: &'static [&'static str]| move || ring("tree_output(inner)", generator(C, deps));
+    let want = [(DEP, "dep\n"), (A, "a\n"), (B, "b\n"), (C, "b\nc\n")];
+    same_in_every_order(make(&[B]), &want).await?;
+    let want = [(DEP, "dep\n"), (A, "a\n"), (B, "b\n"), (C, "dep\nb\nc\n")];
+    same_in_every_order(make(&[DEP, B]), &want).await?;
+
+    let graph = make(&[B])()?;
+    let rs = graph.state(true);
+    for target in [DEP, B] {
+        graph.output(&rs, target).await?;
+    }
+    assert_eq!((graph.gets(B), graph.gets(C)), (1, 1), "resolved once");
+    Ok(())
+}
+
+/// `//mid:b` needs a group that leads back, and its query takes
+/// `//inner:c`, which needs that group: whichever meets the cycle, the other
+/// finds it in the group's cell.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cycle_found_in_a_shared_def_is_the_same_cycle() -> anyhow::Result<()> {
+    const G: &str = "//tools:group";
+    let group = || Target {
+        driver: "group".into(),
+        run: None,
+        out: HashMap::new(),
+        ..target(G, &[], &[DEP])
+    };
+    let make = || {
+        graph(
+            vec![
+                target(DEP, &[], &[&wanted()]),
+                group(),
+                target(B, &[], &[G, &query("tree_output(inner)")]),
+                generator(C, &[G]),
+            ],
+            &[(A, B)],
+        )
+    };
+    let want = [
+        (DEP, "dep\n"),
+        (A, "a\n"),
+        (B, "dep\ndep\nc\nb\n"),
+        (C, "dep\nc\n"),
+    ];
+    same_in_every_order(make, &want).await
+}
+
+/// `//mid:b` needs `//mid:s`, whose query meets the cycle, and `//mid:t`,
+/// whose query looks at `//side:e`, whose `get` builds `//mid:s` too. That
+/// `//mid:s` fails under the look says nothing about `//side:e`: `//mid:t`
+/// must not keep an answer without it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_query_beside_the_one_that_met_the_cycle_keeps_no_short_answer() -> anyhow::Result<()> {
+    const S: &str = "//mid:s";
+    const T: &str = "//mid:t";
+    const E: &str = "//side:e";
+    let make = || {
+        graph(
+            vec![
+                target(DEP, &[], &[&wanted()]),
+                target(S, &[], &[&query("tree_output(inner)")]),
+                target(T, &[], &[&query("//side/... && label(part)")]),
+                target(B, &[], &[S, T]),
+                target(E, &["part"], &[]),
+                generator(C, &[DEP]),
+            ],
+            &[(A, B), (E, S)],
+        )
+    };
+    let want = [
+        (DEP, "dep\n"),
+        (S, "dep\nc\ns\n"),
+        (T, "e\nt\n"),
+        (B, "dep\nc\ns\ne\nt\nb\n"),
+    ];
+    same_in_every_order(make, &want).await
+}
+
+/// `//mid:b` holds a credential whose source needs `//cred:t`, a tool it runs
+/// or the target that mints it, and it is `//cred:t` whose query takes
+/// `//inner:c`, or that needs `//tools:dep` itself. The cycle passes through
+/// what the request keeps of a credential, and that it was found under a look
+/// holds there too. `//mid:b` has started by then: that it fails for the look
+/// is not how it ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cycle_through_a_credential_is_kept_for_no_one_else() -> anyhow::Result<()> {
+    const T: &str = "//cred:t";
+    const TOOL: &str = "heph-e2e-ring-cli";
+    // The material is what `$SRC` holds, and a `t`: `depct` with `//inner:c`.
+    let material = r#"json="{\"t\":\"$(cat $SRC | tr -d '\n')t\"}""#;
+    let sources = [
+        (
+            format!(r#"heph.auth.exec(["{TOOL}"], fields = {{"t": "t"}}, tools = ["{T}"])"#),
+            ("", TOOL),
+            r#"printf '#!/bin/sh\nprintf %%s %s\n' "'$json'" > $OUT; chmod +x $OUT"#,
+        ),
+        (
+            format!(r#""{T}""#),
+            ("credential", "cred.json"),
+            r#"echo "$json" > $OUT_CREDENTIAL"#,
+        ),
+    ];
+    let needs = [
+        (query("tree_output(inner)"), "5\nb\n"),
+        (DEP.to_owned(), "4\nb\n"),
+    ];
+    let cases = sources
+        .iter()
+        .flat_map(|source| needs.iter().map(move |needs| (source, needs)));
+    for ((source, (group, file), run), (needs, b)) in cases {
+        let make = || {
+            let t = Target {
+                run: Some(format!("{material}; {run}")),
+                out: HashMap::from([((*group).to_owned(), vec![(*file).to_owned()])]),
+                cache: Some(Value::Bool(false)),
+                ..target(T, &[], &[needs])
+            };
+            let b = Target {
+                run: Some("(echo ${#T}; echo b) > $OUT".into()),
+                raw_config: HashMap::from([(
+                    "credentials".to_owned(),
+                    Value::List(vec![Value::String("//auth:k".into())]),
+                )]),
+                ..target(B, &[], &[])
+            };
+            let auth = format!(
+                r#"target(name = "k", driver = "auth.credential", sources = [{source}],
+       present = {{"env": {{"T": "${{t}}"}}}})
+"#
+            );
+            graph_with(
+                vec![target(DEP, &[], &[&wanted()]), b, t, generator(C, &[DEP])],
+                &[(A, B)],
+                Extra {
+                    auth: Some(auth),
+                    ..Extra::default()
+                },
+            )
+        };
+        let want = [(DEP, "dep\n"), (A, "a\n"), (B, *b), (C, "dep\nc\n")];
+        let same = same_in_every_order(make, &want).await;
+        same.with_context(|| format!("{source}, {needs}"))?;
+
+        // Every consumer takes the first end for the outcome. There is one, for
+        // the one start. A `//mid:b` that no one asks for after the look made
+        // nothing: it neither succeeded nor failed.
+        for (asked, end) in [(&[DEP][..], End::Neither), (&[DEP, B], End::Ok)] {
+            let graph = make()?;
+            let (rs, events) = graph.recorded(true);
+            for target in asked {
+                graph.output(&rs, target).await?;
+            }
+            drop(rs);
+            let seen = scopes_of(B, events).await?;
+            assert_eq!(seen, (1, vec![end]), "{asked:?}, {source}, {needs}");
+        }
+    }
+    Ok(())
+}
+
+/// How a consumer reads a `ResultEnd`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    Ok,
+    Failed,
+    /// Closes the row, and is counted as nothing.
+    Neither,
+}
+
+/// How often `target` started in a request that is over, and its ends.
+async fn scopes_of(target: &str, mut events: Events) -> anyhow::Result<(usize, Vec<End>)> {
+    use heph::engine::event::BuildEventKind as Kind;
+    let (mut starts, mut ends) = (0, Vec::new());
+    let all = async {
+        while let Some(event) = events.recv().await {
+            match event.kind {
+                Kind::ResultStart { addr } if addr == target => starts += 1,
+                Kind::ResultEnd {
+                    addr,
+                    error,
+                    cancelled,
+                    duplicate,
+                    ..
+                } if addr.format() == target => ends.push(match (error, cancelled, duplicate) {
+                    (None, ..) => End::Ok,
+                    (Some(_), true, true) => End::Neither,
+                    (Some(_), ..) => End::Failed,
+                }),
+                _ => {}
+            }
+        }
+    };
+    let all = tokio::time::timeout(BOUND, all).await;
+    all.context("the request does not end")?;
+    Ok((starts, ends))
+}
+
+/// The walk of a selection, as `heph run` makes it, looks at `//outer:a`,
+/// whose `get` builds `//mid:b`, which needs itself. No target's query is
+/// there to say what it leaves out, so the failure has to be told: `//outer:a`
+/// is missing from the selection for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_build_that_fails_for_a_selections_look_is_reported() -> anyhow::Result<()> {
+    use futures::TryStreamExt as _;
+    for fail_fast in MODES {
+        let graph = graph(
+            vec![
+                target(A, &["wanted"], &[]),
+                target(B, &[], &[X]),
+                target(X, &[], &[B]),
+            ],
+            &[(A, B)],
+        )?;
+        let (rs, events) = graph.recorded(fail_fast);
+        let wanted = heph::htmatcher::Matcher::Label("wanted".to_owned());
+        let engine = Arc::clone(&graph.ws.engine);
+        let selected = engine
+            .query(rs, &wanted, heph::engine::Discovery::Complete)
+            .try_collect::<Vec<Addr>>();
+        let selected = tokio::time::timeout(BOUND, selected).await;
+        assert_eq!(selected.context("the walk hung")??, []);
+        let seen = scopes_of(B, events).await?;
+        assert_eq!(seen, (1, vec![End::Failed]), "fail_fast={fail_fast}");
+    }
+    Ok(())
+}
+
+/// A `get` told of the cycle that ended the look may make something else of
+/// it: another provider then answers for `//outer:a`, or it goes on without
+/// what it built, or its error is only text. None of that is what
+/// `//outer:a` is, so the look is made again and nothing of the first is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_get_that_goes_on_past_the_cycle_is_asked_again() -> anyhow::Result<()> {
+    for (how, fallback) in [
+        (OnFailedBuild::NotFound, true),
+        (OnFailedBuild::NotFound, false),
+        (OnFailedBuild::GoOn, false),
+        (OnFailedBuild::Text, false),
+    ] {
+        let make = || {
+            let fallback = fallback.then(|| Target {
+                run: Some("echo fallback > $OUT".into()),
+                ..target(A, &[], &[])
+            });
+            let extra = Extra {
+                on_failed_build: how,
+                last: fallback.into_iter().collect(),
+                ..Extra::default()
+            };
+            ring_with("tree_output(inner)", generator(C, &[DEP]), &[], extra)
+        };
+        // Made again, the look finds what it is for, as it did before a cycle
+        // could end it.
+        for fail_fast in MODES {
+            let extra = Extra {
+                on_failed_build: how,
+                ..Extra::default()
+            };
+            let c = generator(C, &[DEP]);
+            let graph = ring_with("tree_output(inner)", c, &["wanted"], extra)?;
+            let dep = graph.output(&graph.state(fail_fast), DEP).await?;
+            assert_eq!(dep, "a\ndep\n", "{how:?}, fail_fast={fail_fast}");
+        }
+        for fail_fast in MODES {
+            for order in orders(&RING) {
+                // The cycle then leads back to `//mid:b` itself and ends no
+                // look: what the `get` makes of it is kept, as ever.
+                if order.first().is_some_and(|(first, _)| *first == B) {
+                    continue;
+                }
+                let graph = make()?;
+                let rs = graph.state(fail_fast);
+                for (target, want) in &order {
+                    let at = || format!("{how:?}, fail_fast={fail_fast}, {order:?}: {target}");
+                    let got = graph.output(&rs, target).await.with_context(at)?;
+                    // The look made again skips `//inner:c` as ever, so
+                    // `//mid:b` can be short.
+                    assert!(
+                        got == *want || (*target == B && got == "b\n"),
+                        "{}: {got}",
+                        at()
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `//inner:c`, met by the look at `//outer:a`, needs a group with two broken
+/// deps beside the cycle. To know every cycle, all of it is resolved, and a
+/// fail-fast request still says of the group what it says without the look.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_look_adds_no_failure_to_a_fail_fast_request() -> anyhow::Result<()> {
+    const G: &str = "//far:group";
+    let missing = ["//far:missing1", "//far:missing2"];
+    for look in [false, true] {
+        let group = Target {
+            driver: "group".into(),
+            run: None,
+            out: HashMap::new(),
+            ..target(G, &[], &missing)
+        };
+        let graph = graph(
+            vec![
+                target(DEP, &[], &[&wanted()]),
+                group,
+                target(B, &[], &[&query("tree_output(inner)")]),
+                generator(C, &[DEP, G]),
+            ],
+            &[(A, B)],
+        )?;
+        let rs = graph.state(true);
+        if look {
+            drop(graph.output(&rs, DEP).await);
+        }
+        let err = format!("{:#}", graph.output(&rs, G).await.expect_err("broken"));
+        let named = missing.iter().filter(|m| err.contains(**m)).count();
+        assert_eq!(named, 1, "after a look: {look}: {err}");
+    }
+    Ok(())
+}
+
+const X: &str = "//side:x";
+const Y: &str = "//side:y";
+
+/// `//inner:c` leads back through `//tools:dep`, and needs `//side:y` as well,
+/// whose `get` builds `x`.
+fn ring_and_build(x: Target, more: Vec<Target>, extra: Extra) -> anyhow::Result<Graph> {
+    let built = x.addr.clone();
+    let mut targets = vec![
+        target(DEP, &[], &[&wanted()]),
+        target(B, &[], &[&query("tree_output(inner)")]),
+        generator(C, &[DEP, Y]),
+        target(Y, &[], &[]),
+        x,
+    ];
+    targets.extend(more);
+    graph_with(targets, &[(A, B), (Y, &built)], extra)
+}
+
+/// How often each target of a request ran.
+fn runs(events: &mut Events) -> Vec<String> {
+    use heph::engine::event::BuildEventKind as Kind;
+    std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|event| match event.kind {
+            Kind::ExecuteStart { addr, .. } => Some(addr),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A fail-fast request stops at the cycle and never gets to `//side:y`. To
+/// know every cycle of `//inner:c`, the look goes on, but builds nothing for
+/// it: `//side:x`, which fails, is no one's then, and `//mid:b` is without
+/// `//inner:c`, as it is where a cycle ends no look.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_look_starts_no_build_past_the_cycle() -> anyhow::Result<()> {
+    let fails = || Target {
+        run: Some("exit 1".into()),
+        ..target(X, &[], &[])
+    };
+    let graph = ring_and_build(fails(), vec![], Extra::default())?;
+    let (rs, mut events) = graph.recorded(true);
+    assert_eq!(graph.output(&rs, DEP).await?, "dep\n");
+    assert_eq!(graph.output(&rs, B).await?, "b\n");
+    assert_eq!(rs.failures().len(), 0, "{:?}", rs.failures());
+    assert_eq!(runs(&mut events), [B, DEP]);
+
+    let (rs, mut events) = graph.recorded(true);
+    graph.output(&rs, DEP).await?;
+    assert_eq!(reported_failures(&rs, &mut events), [""; 0]);
+    Ok(())
+}
+
+/// Whatever the `get` of `//side:y` makes of the build it did not get for the
+/// look, it is asked again once `//side:y` is wanted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_build_refused_to_a_look_is_kept_for_no_one() -> anyhow::Result<()> {
+    for on_failed_build in [
+        OnFailedBuild::Fail,
+        OnFailedBuild::NotFound,
+        OnFailedBuild::GoOn,
+        OnFailedBuild::Text,
+    ] {
+        let extra = Extra {
+            on_failed_build,
+            ..Extra::default()
+        };
+        let graph = ring_and_build(target(X, &[], &[]), vec![], extra)?;
+        let (rs, mut events) = graph.recorded(true);
+        assert_eq!(graph.output(&rs, DEP).await?, "dep\n");
+        let ran = runs(&mut events);
+        assert!(!ran.contains(&X.to_owned()), "{on_failed_build:?}: {ran:?}");
+        assert_eq!(graph.output(&rs, Y).await?, "y\n", "{on_failed_build:?}");
+        let ran = runs(&mut events);
+        assert!(ran.contains(&X.to_owned()), "{on_failed_build:?}: {ran:?}");
+        assert_eq!(rs.failures().len(), 0, "{on_failed_build:?}");
+    }
+    Ok(())
+}
+
+/// What is built already is no build to start, by itself or in a group; nor is
+/// anything with keep-going, where the cycle stops nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_look_uses_what_is_built() -> anyhow::Result<()> {
+    const PART: &str = "//far:part";
+    let group = || Target {
+        driver: "group".into(),
+        run: None,
+        out: HashMap::new(),
+        ..target(X, &[], &[PART])
+    };
+    for (first, fail_fast) in [(Some(X), true), (None, false)] {
+        for (x, more) in [
+            (target(X, &[], &[]), vec![]),
+            (group(), vec![target(PART, &[], &[])]),
+        ] {
+            let graph = ring_and_build(x, more, Extra::default())?;
+            let (rs, mut events) = graph.recorded(fail_fast);
+            for target in first.into_iter().chain([DEP]) {
+                graph.output(&rs, target).await?;
+            }
+            let b = graph.output(&rs, B).await?;
+            assert_eq!(b, "dep\ny\nc\nb\n", "{first:?}, fail_fast={fail_fast}");
+            assert_eq!(reported_failures(&rs, &mut events), [""; 0]);
+        }
+    }
+    Ok(())
+}
+
+/// `//side:x` is being built for someone else, and is itself running or still
+/// waits for a dep: the look waits for it, and has the full answer. If it
+/// fails, that is not the look's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_look_waits_for_a_build_someone_else_started() -> anyhow::Result<()> {
+    waits_for_a_build_of(&OutputMatcher::All).await
+}
+
+/// The same, of a build that was asked for other outputs than the look asks
+/// for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_look_waits_for_a_build_someone_else_started_for_other_outputs() -> anyhow::Result<()> {
+    waits_for_a_build_of(&OutputMatcher::Exact(vec![String::new()])).await?;
+    waits_for_a_build_of(&OutputMatcher::None).await
+}
+
+async fn waits_for_a_build_of(outputs: &OutputMatcher) -> anyhow::Result<()> {
+    const SLOW: &str = "//far:slow";
+    let gates = tempfile::tempdir()?;
+    let cases = [(X, true), (SLOW, true), (X, false), (SLOW, false)];
+    for (i, (slow, ends_well)) in cases.into_iter().enumerate() {
+        let gate = gates.path().join(i.to_string());
+        let end = if ends_well {
+            "echo slow > $OUT"
+        } else {
+            "exit 1"
+        };
+        let waits = |t: Target| Target {
+            run: Some(format!(
+                "while [ ! -e '{}' ]; do sleep 0.02; done; {end}",
+                gate.display()
+            )),
+            ..t
+        };
+        let (x, more) = match slow {
+            X => (waits(target(X, &[], &[])), vec![]),
+            _ => (target(X, &[], &[SLOW]), vec![waits(target(SLOW, &[], &[]))]),
+        };
+        let graph = Arc::new(ring_and_build(x, more, Extra::default())?);
+        let (rs, mut events) = graph.recorded(true);
+        let start = |target: &'static str, outputs: &OutputMatcher| {
+            let (graph, rs, outputs) = (Arc::clone(&graph), Arc::clone(&rs), outputs.clone());
+            tokio::spawn(async move { graph.outputs(&rs, target, outputs).await })
+        };
+        let x = start(X, outputs);
+        let mut ran = Vec::new();
+        tokio::time::timeout(BOUND, async {
+            while !ran.iter().any(|r| r == slow) {
+                ran.extend(runs(&mut events));
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .context("it never ran")?;
+        let dep = start(DEP, &OutputMatcher::All);
+        // The inventory is the process's: another test's `//side` only opens
+        // the gate early.
+        let waited = || {
+            let mut cells = hcore::hmemoizer::inventory().into_iter();
+            cells.any(|c| {
+                c.tag.contains("result")
+                    && (c.key.contains("side") || c.key.contains("slow"))
+                    && c.waiters.is_some_and(|w| w > 1)
+            })
+        };
+        until("the look waits, or is over", || {
+            waited() || dep.is_finished()
+        })
+        .await?;
+        std::fs::write(&gate, "")?;
+        let at = format!("{outputs:?}: {slow} is slow, ends_well={ends_well}");
+        assert_eq!(dep.await?.with_context(|| at.clone())?, "dep\n", "{at}");
+        assert_eq!(x.await?.is_ok(), ends_well, "{at}");
+        if ends_well {
+            assert_eq!(graph.output(&rs, B).await?, "dep\ny\nc\nb\n", "{at}");
+        }
+        assert_eq!(rs.failures().len(), usize::from(!ends_well), "{at}");
+        ran.extend(runs(&mut events));
+        assert_eq!(
+            ran.iter().filter(|r| *r == X).count(),
+            usize::from(slow == X || ends_well)
+        );
+    }
+    Ok(())
+}
+
+/// `//side:waits_back`, being built for someone else, itself waits for the
+/// `//tools:dep` whose look would wait for it: the look does not.
+#[tokio::test]
+async fn a_look_gives_up_on_a_build_that_waits_for_it() -> anyhow::Result<()> {
+    // The inventory is the process's, but no other test has this target.
+    const WAITS_BACK: &str = "//side:waits_back";
+    for fail_fast in MODES {
+        let held = Arc::new(Semaphore::new(0));
+        let extra = Extra {
+            held: vec![(addr(B), Arc::clone(&held))],
+            ..Extra::default()
+        };
+        let x = target(WAITS_BACK, &[], &[DEP]);
+        let graph = Arc::new(ring_and_build(x, vec![], extra)?);
+        let rs = graph.state(fail_fast);
+        let start = |target: &'static str| {
+            let (graph, rs) = (Arc::clone(&graph), Arc::clone(&rs));
+            tokio::spawn(async move { graph.output(&rs, target).await })
+        };
+        let (built, log) = capture_log(LevelFilter::DEBUG, async {
+            let dep = start(DEP);
+            until("the look is on its way", || graph.gets(B) > 0).await?;
+            let x = start(WAITS_BACK);
+            let in_flight = || {
+                let mut cells = hcore::hmemoizer::inventory().into_iter();
+                cells.any(|c| c.tag == "result" && c.key.contains("waits_back"))
+            };
+            until("//side:waits_back is being built", in_flight).await?;
+            held.add_permits(1);
+            anyhow::Ok((dep.await??, x.await??))
+        })
+        .await;
+        let (dep, x) = built?;
+        // Not for want of a build under way: it did wait for this one.
+        let gave_up = log.contains("a build it takes waits for this query");
+        assert!(gave_up, "fail_fast={fail_fast}: {log}");
+        assert_eq!(dep, "dep\n", "fail_fast={fail_fast}");
+        assert_eq!(x, "dep\nwaits_back\n", "fail_fast={fail_fast}");
+    }
+    Ok(())
+}
+
+/// `//mid:b`'s query lists `//listed`, and that `list` builds `//side:x`,
+/// whose query meets the cycle of the look at `//outer:a`. Whatever the `list`
+/// makes of the failure, nothing of it is left once the look is over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_list_that_hides_the_cycle_fails_nothing() -> anyhow::Result<()> {
+    for how in [
+        OnFailedBuild::Fail,
+        OnFailedBuild::GoOn,
+        OnFailedBuild::Text,
+    ] {
+        let make = || {
+            graph_with(
+                vec![
+                    target(DEP, &[], &[&wanted()]),
+                    target(B, &[], &[&query("//listed/... && label(part)")]),
+                    target(X, &[], &[&query("tree_output(inner)")]),
+                    generator(C, &[DEP]),
+                ],
+                &[(A, B)],
+                Extra {
+                    last: vec![target("//listed:p", &["part"], &[])],
+                    last_list_builds: Some(("listed", X, how)),
+                    ..Extra::default()
+                },
+            )
+        };
+        let want = [(DEP, "dep\n"), (A, "a\n"), (B, "p\nb\n"), (C, "dep\nc\n")];
+        let same = same_in_every_order(make, &want).await;
+        same.with_context(|| format!("{how:?}"))?;
+    }
+    Ok(())
+}
+
+/// Graphs whose answers go by which target comes first still, each to be fixed
+/// on its own: whichever it is, everything builds, as it did. Known short:
+/// - `//mid:b` is without `//inner:c` in the first graph, unless it or
+///   `//outer:a` comes first, and in the second if `//inner:c` or `//mid:m`
+///   does;
+/// - `//mid:m` is without `//last:e` in the second if `//tools:dep` is first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cycles_that_are_still_skipped_fail_nothing() -> anyhow::Result<()> {
+    // `//inner:c` leads back through a build of its own.
+    let both_build = || {
+        graph(
+            vec![
+                target(DEP, &[], &[&wanted()]),
+                target(B, &[], &[&query("//inner/... && label(part)")]),
+                target(C, &["part"], &[]),
+                target("//inner:d", &[], &[DEP]),
+            ],
+            &[(A, B), (C, "//inner:d")],
+        )
+    };
+    builds_whoever_is_first(both_build, &[DEP, A, B, C, "//inner:d"]).await?;
+    // The cycle goes through three looks.
+    let nested = || {
+        graph(
+            vec![
+                target(DEP, &[], &[&wanted()]),
+                target(B, &[], &[&query("//inner/... && label(part)")]),
+                target(C, &["part"], &[]),
+                target("//mid:m", &[], &[&query("tree_output(last)")]),
+                generator("//last:e", &[DEP]),
+            ],
+            &[(A, B), (C, "//mid:m")],
+        )
+    };
+    builds_whoever_is_first(nested, &[DEP, A, B, C, "//mid:m"]).await?;
+    // The outer query takes `//outer:a` by its address and looks only to see
+    // whether it is a family.
+    for fail_fast in MODES {
+        let graph = graph(
+            vec![
+                target(DEP, &[], &[&query("//outer/...")]),
+                target(B, &[], &[&query("tree_output(inner)")]),
+                generator(C, &[DEP]),
+            ],
+            &[(A, B)],
+        )?;
+        let dep = graph.output(&graph.state(fail_fast), DEP).await?;
+        assert_eq!(dep, "a\ndep\n");
+    }
+    Ok(())
+}
+
+async fn builds_whoever_is_first(
+    make: impl Fn() -> anyhow::Result<Graph>,
+    targets: &[&str],
+) -> anyhow::Result<()> {
+    for fail_fast in MODES {
+        for first in 0..targets.len() {
+            let mut order = targets.to_vec();
+            order.rotate_left(first);
+            let graph = make()?;
+            let (rs, mut events) = graph.recorded(fail_fast);
+            for target in &order {
+                let built = graph.output(&rs, target).await;
+                built.with_context(|| format!("fail_fast={fail_fast}, {order:?}"))?;
+            }
+            let reported = reported_failures(&rs, &mut events);
+            anyhow::ensure!(
+                reported.is_empty(),
+                "fail_fast={fail_fast}, {order:?}: {reported:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// `//mid:b` is built in its own right while `//inner:late`, which its query
+/// takes, still waits for `//tools:dep`. Each chain then waits on the other,
+/// and it is `//tools:dep`'s look at `//outer:a` that is given up. It was so
+/// before a cycle could end a look: this guards that it stays so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_build_started_while_its_match_is_being_resolved_gets_the_full_answer()
+-> anyhow::Result<()> {
+    const LATE: &str = "//inner:late";
+    for fail_fast in MODES {
+        let held = Arc::new(Semaphore::new(0));
+        let graph = graph_with(
+            vec![
+                target(DEP, &[], &[&wanted()]),
+                target(B, &[], &[&query("tree_output(inner)")]),
+                generator(LATE, &[DEP]),
+            ],
+            &[(A, B)],
+            Extra {
+                held: vec![(addr(DEP), Arc::clone(&held))],
+                ..Extra::default()
+            },
+        )?;
+        let graph = Arc::new(graph);
+        let rs = graph.state(fail_fast);
+        let start = |target: &'static str| {
+            let (graph, rs) = (Arc::clone(&graph), Arc::clone(&rs));
+            tokio::spawn(async move { graph.output(&rs, target).await })
+        };
+        let late = start(LATE);
+        until("//tools:dep is resolved", || graph.gets(DEP) > 0).await?;
+        let b = start(B);
+        // The inventory is the process's, but no other test has this target.
+        let both_wait = || {
+            let mut cells = hcore::hmemoizer::inventory().into_iter();
+            cells.any(|c| {
+                c.tag == "def" && c.key.contains("\"late\"") && c.waiters.is_some_and(|w| w > 1)
+            })
+        };
+        until("//mid:b's query waits on its match", both_wait).await?;
+        held.add_permits(1);
+        assert_eq!(b.await??, "dep\nlate\nb\n", "fail_fast={fail_fast}");
+        assert_eq!(late.await??, "dep\nlate\n", "fail_fast={fail_fast}");
+        assert_eq!(graph.output(&rs, DEP).await?, "dep\n");
+        assert_eq!(graph.output(&rs, A).await?, "a\n");
+    }
+    Ok(())
+}
+
+/// Every target of the cycle asked for at once, in rounds: each ends with
+/// what it has when asked for alone. It guards the interleavings that come
+/// up, no more. Of two looks in one wait cycle the one at the smallest address
+/// is given up, wanted or not, so another graph can get a short answer still.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cycle_met_from_everywhere_at_once() -> anyhow::Result<()> {
+    for round in 0..25 {
+        for fail_fast in MODES {
+            let graph = ring("tree_output(inner)", generator(C, &[DEP]))?;
+            let rs = graph.state(fail_fast);
+            let built = futures::future::join_all(RING.map(|(target, want)| {
+                let (graph, rs) = (&graph, &rs);
+                async move { (target, want, graph.output(rs, target).await) }
+            }));
+            for (target, want, got) in built.await {
+                let got = got.with_context(|| format!("round {round}, fail_fast={fail_fast}"))?;
+                assert_eq!(got, want, "{target}, round {round}, fail_fast={fail_fast}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What building `targets` one after the other in one request says of queries
+/// that skip a target. Each target has to build.
+async fn said(graph: &Graph, fail_fast: bool, targets: &[&str]) -> anyhow::Result<Vec<String>> {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    let warnings = crate::group_selection::Warnings::default();
+    {
+        // Two live dispatchers, as in `group_selection_narrowing_warns`.
+        let _second = hcore::blocking::set_default(&tracing_subscriber::registry().into());
+        let _guard = hcore::blocking::set_default(
+            &tracing_subscriber::registry().with(warnings.clone()).into(),
+        );
+        let rs = graph.state(fail_fast);
+        for target in targets {
+            let built = graph.output(&rs, target).await;
+            built.with_context(|| format!("fail_fast={fail_fast}, {targets:?}"))?;
+        }
+    }
+    let warnings = warnings.0.lock().expect("lock");
+    let messages = warnings.iter().filter_map(|w| w.get("message"));
+    Ok(messages
+        .filter(|m| m.contains(": query `"))
+        .cloned()
+        .collect())
+}
+
+const ADVICE: &str = ". If unintended, break the cycle; to silence this, exclude the target in \
+                      the query";
+
+/// The same is said, once, whichever target comes first: who asks, what it
+/// does not get, and the cycle. But for `//outer:a` itself: a query under its
+/// `get` does not list what its provider has, so it never looks at it.
+#[tokio::test]
+async fn a_skipped_candidate_is_reported_in_every_order() -> anyhow::Result<()> {
+    let line = format!(
+        "//tools:dep: query `//outer/... && label(wanted)` skips //outer:a, which would create a \
+         dependency cycle: {DEP} → {A} → {B} → {C} → {DEP}{ADVICE}"
+    );
+    for fail_fast in MODES {
+        for order in orders(&[DEP, A, B, C]) {
+            if order.first() == Some(&A) {
+                continue;
+            }
+            let graph = ring("tree_output(inner)", generator(C, &[DEP]))?;
+            let said = said(&graph, fail_fast, &order).await?;
+            assert_eq!(said, [line.as_str()], "{order:?}, fail_fast={fail_fast}");
+        }
+    }
+    Ok(())
+}
+
+/// What the line advises is so: a query that excludes the target says nothing,
+/// and has the same answer.
+#[tokio::test]
+async fn excluding_a_skipped_candidate_silences_the_line() -> anyhow::Result<()> {
+    let line = format!(
+        "//tools:dep: query `tree_output(inner)` skips //inner:c, which would create a dependency \
+         cycle: {DEP} → {C} → {DEP}{ADVICE}"
+    );
+    for fail_fast in MODES {
+        for order in [[DEP, C], [C, DEP]] {
+            for (expr, line) in [
+                ("tree_output(inner)", Some(line.as_str())),
+                ("tree_output(inner) && !//inner:c", None),
+            ] {
+                let targets = vec![
+                    target(DEP, &[], &[&query(expr)]),
+                    generator(C, &[DEP]),
+                    generator("//inner:other", &[]),
+                ];
+                let graph = graph(targets, &[])?;
+                let rs = graph.state(fail_fast);
+                assert_eq!(graph.output(&rs, DEP).await?, "other\ndep\n", "{expr}");
+                let said = said(&graph, fail_fast, &order).await?;
+                let at = format!("{expr}, {order:?}, fail_fast={fail_fast}");
+                assert_eq!(said, Vec::from_iter(line), "{at}");
+            }
+        }
+    }
+    // One whose `get` leads back, skipped by its spec's look.
+    for order in [[DEP, B], [B, DEP]] {
+        let excluding = query("//outer/... && label(wanted) && !//outer:a");
+        let graph = graph(
+            vec![
+                target(DEP, &[], &[&excluding]),
+                target(B, &[], &[&query("tree_output(inner)")]),
+                generator(C, &[DEP]),
+            ],
+            &[(A, B)],
+        )?;
+        assert_eq!(said(&graph, true, &order).await?, [""; 0], "{order:?}");
+        let rs = graph.state(true);
+        assert_eq!(graph.output(&rs, B).await?, "dep\nc\nb\n");
+    }
+    Ok(())
+}
+
+/// Two candidates of one query make one line, by name: not in the order their
+/// providers list them.
+#[tokio::test]
+async fn skipped_candidates_of_one_query_share_a_line() -> anyhow::Result<()> {
+    for own in [["//own:x", "//own:y"], ["//own:y", "//own:x"]] {
+        let graph = graph(
+            vec![
+                target(DEP, &[], &[&query("//own/... && label(wanted)")]),
+                target(B, &[], &[DEP]),
+                target(own[0], &["wanted"], &[]),
+                target(own[1], &["wanted"], &[]),
+            ],
+            &[("//own:x", B), ("//own:y", B)],
+        )?;
+        assert_eq!(
+            said(&graph, true, &[DEP]).await?,
+            [
+                "//tools:dep: query `//own/... && label(wanted)` skips 2 targets that would \
+                 create dependency cycles: //own:x, //own:y. First cycle: //tools:dep → //own:x → \
+                 //mid:b → //tools:dep. If unintended, break the cycles; to silence this, exclude \
+                 the targets in the query"
+            ]
+        );
+    }
+    Ok(())
+}
+
+/// Two queries of one target that ask the same of other providers skip other
+/// targets: each has its line, and one line, whichever target comes first.
+#[tokio::test]
+async fn queries_of_different_providers_have_a_line_each() -> anyhow::Result<()> {
+    const EXPR: &str = "//own/... && label(wanted)";
+    let without = format!(r#"//@heph/query:q@exclude_provider=own1,expr="{EXPR}""#);
+    for fail_fast in MODES {
+        for order in [[DEP, B], [B, DEP]] {
+            let graph = graph(
+                vec![
+                    target(DEP, &[], &[&query(EXPR), &without]),
+                    target(B, &[], &[DEP]),
+                    target("//own:x", &["wanted"], &[]),
+                    target("//own:y", &["wanted"], &[]),
+                ],
+                &[("//own:x", B), ("//own:y", B)],
+            )?;
+            let mut said = said(&graph, fail_fast, &order).await?;
+            said.sort();
+            let at = format!("fail_fast={fail_fast}, {order:?}: {said:?}");
+            assert_eq!(said.len(), 2, "{at}");
+            assert!(said[0].contains("skips //own:y, which"), "{at}");
+            assert!(said[1].contains("skips 2 targets"), "{at}");
+        }
+    }
+    Ok(())
+}
+
+/// Nothing is said of a candidate known not to match, of a target its own
+/// query selects, nor where there is no cycle.
+#[tokio::test]
+async fn nothing_else_is_reported() -> anyhow::Result<()> {
+    for fail_fast in MODES {
+        // `//inner:c` leads back, and writes where no one asks.
+        let rejected = || {
+            graph(
+                vec![
+                    target(B, &[], &[&query("tree_output(inner/x)")]),
+                    generator(C, &[B]),
+                    generator(D, &[]),
+                ],
+                &[],
+            )
+        };
+        let itself = graph(vec![target(B, &["part"], &[&query("label(part)")])], &[])?;
+        for (graph, targets) in [
+            (rejected()?, [B, C]),
+            (rejected()?, [C, B]),
+            (itself, [B, A]),
+        ] {
+            let said = said(&graph, fail_fast, &targets).await?;
+            assert!(
+                said.is_empty(),
+                "fail_fast={fail_fast}, {targets:?}: {said:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// splitmix64: the same graphs for the same seed, everywhere.
+struct Rand(u64);
+
+impl Rand {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        ((z ^ (z >> 31)) % n as u64) as usize
+    }
+    fn chance(&mut self, percent: usize) -> bool {
+        self.below(100) < percent
+    }
+}
+
+/// A small graph: what a target declares never leads back to it, but the
+/// queries and the `get`s that build may lead anywhere.
+struct Random {
+    targets: Vec<Target>,
+    builds: Vec<(String, String)>,
+    /// All but the groups.
+    asked: Vec<String>,
+}
+
+fn random(seed: u64) -> Random {
+    let mut r = Rand(seed);
+    let n = 4 + r.below(3);
+    let at = |i: usize| match i {
+        0 => A.to_owned(),
+        i => format!("//p{i}:t{i}"),
+    };
+    let mut targets = Vec::new();
+    let mut builds = Vec::new();
+    let mut asked = Vec::new();
+    for i in 0..n {
+        let mut deps = Vec::new();
+        for j in 1..i {
+            if r.chance(35) {
+                deps.push(at(j));
+            }
+        }
+        for _ in 0..r.below(3) {
+            let of = r.below(n);
+            let package = if of == 0 {
+                "outer".to_owned()
+            } else {
+                format!("p{of}")
+            };
+            deps.push(query(&match r.below(5) {
+                0 | 1 => format!("tree_output({package})"),
+                2 | 3 => format!("//{package}/... && label(part)"),
+                _ => format!("//{package}/..."),
+            }));
+        }
+        let deps: Vec<&str> = deps.iter().map(String::as_str).collect();
+        let labels: &[&str] = if r.chance(50) { &["part"] } else { &[] };
+        let build = r.chance(if i == 0 { 90 } else { 25 });
+        let mut target = match r.chance(50) {
+            true => generator(&at(i), &deps),
+            false => target(&at(i), &[], &deps),
+        };
+        target.labels = labels.iter().map(|l| (*l).to_owned()).collect();
+        if i > 0 && !deps.is_empty() && r.chance(12) {
+            target.driver = "group".into();
+            target.run = None;
+            target.out = HashMap::new();
+            target.codegen = None;
+        } else {
+            asked.push(at(i));
+        }
+        if build && builds.len() < 4 {
+            let of = r.below(n);
+            if of != i {
+                builds.push((at(i), at(of)));
+            }
+        }
+        targets.push(target);
+    }
+    Random {
+        targets,
+        builds,
+        asked,
+    }
+}
+
+/// What `rs` gets for `target`, in a word: what it wrote, or how it failed.
+async fn answer(graph: &Graph, rs: &Arc<RequestState>, target: &str) -> String {
+    // A graph has six targets that run `echo`.
+    let mut built = Box::pin(graph.output(rs, target));
+    let built = match tokio::time::timeout(BOUND / 6, built.as_mut()).await {
+        Err(_) if std::env::var_os("HEPH_SEED").is_some() => {
+            for cell in hcore::hmemoizer::inventory() {
+                println!("stuck: {cell:?}");
+            }
+            Err(())
+        }
+        built => built.map_err(drop),
+    };
+    match built.unwrap_or_else(|_| Err(anyhow::anyhow!("hung"))) {
+        Ok(wrote) => wrote.trim_end().replace('\n', ","),
+        Err(e) => {
+            let e = format!("{e:#}");
+            if std::env::var_os("HEPH_SEED").is_some() {
+                println!("{target}: {e}");
+            }
+            let kind = ["hung", "cyclic dependency"]
+                .into_iter()
+                .find(|k| e.contains(k));
+            format!("!{}", kind.unwrap_or(e.as_str()).replace(['\n', '\t'], " "))
+        }
+    }
+}
+
+/// An instrument: the answers over random graphs, for a fixed list of seeds,
+/// written to `HEPH_ANSWERS` to be compared with those of another build.
+/// `HEPH_SEEDS` graphs (2000), each asked for its targets in 6 orders, and
+/// all at once, in both [`MODES`]. It asserts nothing: a graph with a build
+/// that hung is only named, since a graph full of cycles can hang. How to use
+/// it: "Load harnesses" in `.claude/testing.md`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 12)]
+#[ignore = "an instrument, see its docs"]
+async fn answers_over_random_graphs() -> anyhow::Result<()> {
+    use futures::StreamExt as _;
+    let seeds = std::env::var("HEPH_SEEDS").ok();
+    let seeds: u64 = seeds.map_or(Ok(2000), |s| s.parse())?;
+    let mut seeds = 0..seeds;
+    if let Ok(one) = std::env::var("HEPH_SEED") {
+        let one = one.parse()?;
+        seeds = one..one + 1;
+        let graph = random(one);
+        for t in &graph.targets {
+            let deps = t.deps.values().flatten();
+            let deps: Vec<_> = deps
+                .map(|d| d.split_once("expr=").map_or(&**d, |(_, e)| e))
+                .collect();
+            println!(
+                "{} {} {:?} tree={} <- {deps:?}",
+                t.addr,
+                t.driver,
+                t.labels,
+                t.codegen.is_some()
+            );
+        }
+        println!("builds: {:?}", graph.builds);
+    }
+    // What a hung build still holds can write to its workspace once that is
+    // removed, so all of them go once more, together, at the end.
+    let dir = hcore::fsutil::tempdir()?;
+    let under = dir.path();
+    let runs = seeds.map(|seed| async move {
+        let mut lines = Vec::new();
+        let made = random(seed);
+        let builds: Vec<_> = made.builds.iter().map(|(a, b)| (&**a, &**b)).collect();
+        let graph = || {
+            let extra = Extra {
+                under: Some(under.to_owned()),
+                ..Extra::default()
+            };
+            graph_with(random(seed).targets, &builds, extra)
+        };
+        for fail_fast in MODES {
+            for round in 0..6 {
+                let mut order = made.asked.clone();
+                let mut r = Rand(seed ^ (round as u64) << 32);
+                for i in (1..order.len()).rev() {
+                    order.swap(i, r.below(i + 1));
+                }
+                order.rotate_left(round % made.asked.len());
+                let graph = graph()?;
+                let rs = graph.state(fail_fast);
+                for target in &order {
+                    let got = answer(&graph, &rs, target).await;
+                    let hung = got == "!hung";
+                    let order = order.join(" ");
+                    lines.push(format!("{seed}\t{fail_fast}\t{order}\t{target}\t{got}\n"));
+                    if hung {
+                        graph.ws.engine.cancel_all_requests();
+                        break;
+                    }
+                }
+            }
+            let graph = graph()?;
+            let rs = graph.state(fail_fast);
+            let all = made.asked.iter().map(|t| answer(&graph, &rs, t));
+            let all = futures::future::join_all(all).await;
+            graph.ws.engine.cancel_all_requests();
+            for (target, got) in made.asked.iter().zip(all) {
+                lines.push(format!("{seed}\t{fail_fast}\tat once\t{target}\t{got}\n"));
+            }
+        }
+        anyhow::Ok(lines.concat())
+    });
+    let mut runs = futures::stream::iter(runs).buffered(12);
+    let mut out = String::new();
+    while let Some(lines) = runs.next().await {
+        let lines = lines?;
+        for line in lines.lines().filter(|l| l.ends_with("\t!hung")) {
+            println!("hung: {}", line.replace('\t', " | "));
+        }
+        out.push_str(&lines);
+    }
+    if let Ok(path) = std::env::var("HEPH_ANSWERS") {
+        std::fs::write(path, &out)?;
+    }
+    Ok(())
+}

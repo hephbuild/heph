@@ -633,6 +633,19 @@ impl Model {
                     return;
                 }
                 let was_in_flight = r.flags & IN_FLIGHT != 0;
+                // Started only for a query to look at what needs it, and never
+                // built: no stop, nor any other end. The row is back to what
+                // it was before that start, as one nobody built.
+                if error.is_some() && *cancelled && *duplicate {
+                    r.flags &= !(STARTED | OP_OPEN | IN_FLIGHT);
+                    r.waits = 0;
+                    self.open.remove(&id);
+                    if was_in_flight {
+                        self.in_flight -= 1;
+                    }
+                    self.restate(id);
+                    return;
+                }
                 r.flags = (r.flags | ENDED) & !(OP_OPEN | IN_FLIGHT);
                 if was_in_flight {
                     r.flags |= ENDED_IN_FLIGHT;
@@ -1271,6 +1284,58 @@ mod tests {
         fn below(&mut self, n: usize) -> usize {
             usize::try_from(self.next() % n as u64).unwrap_or(0)
         }
+    }
+
+    /// An end that is cancelled and a duplicate closes the row and is no end
+    /// of the target: it reads as not started, is counted as ended nowhere,
+    /// and a build of it after that is shown as any other.
+    #[test]
+    fn an_end_that_is_neither_success_nor_failure_leaves_the_row_as_not_started() {
+        let redact = Redact::default();
+        let mut m = Model::default();
+        let start = || BuildEventKind::ResultStart {
+            addr: "//p:looked".into(),
+        };
+        let end = |looked_at: bool| BuildEventKind::ResultEnd {
+            failure: None,
+            duplicate: looked_at,
+            upstream_file: None,
+            path: Vec::new(),
+            left_behind: None,
+            cancelled: looked_at,
+            addr: hcore::events::test_support::addr("//p:looked"),
+            error: looked_at.then(|| "not built".to_owned()),
+            upstream_of: None,
+            exit_status: None,
+            exit_code: None,
+            log_tail: None,
+            timed_out: None,
+        };
+        let wait = BuildEventKind::AdmissionWaitStart {
+            addr: "//p:looked".into(),
+            pool: "cpu".into(),
+            need: 2,
+            free: 1,
+            ahead: 0,
+            removals_pending: None,
+            yielding_to: None,
+        };
+        let mut apply = |kinds: Vec<BuildEventKind>| {
+            for kind in kinds {
+                let ev = BuildEvent {
+                    fetch: None,
+                    at_unix_ms: 1_000,
+                    kind,
+                };
+                m.apply(&ev, &redact);
+            }
+            let tabs = m.counts(CountScope::All);
+            (tabs.queued, tabs.ended(), tabs.all(), m.in_flight_count())
+        };
+        assert_eq!(apply(vec![start(), wait, end(true)]), (1, 0, 1, 0));
+        assert_eq!(apply(vec![start(), end(false)]), (0, 1, 1, 0));
+        // It did end by then.
+        assert_eq!(apply(vec![end(true)]), (0, 1, 1, 0));
     }
 
     /// The tabs as plain lists: each state's targets in the order they

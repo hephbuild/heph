@@ -2025,11 +2025,11 @@ impl Engine {
         }
         let memo_key = format!("{addr_s}\u{1f}{source_key}");
         let tools = tools.to_vec();
-        crs.data
-            .mem_credential_sandbox
-            .once(
-                memo_key,
-                enclose::enclose!((self => engine, crs => rs_cred, addr) move || async move {
+        crs.memoized(
+            &crs.data.mem_credential_sandbox,
+            memo_key,
+            || {
+                enclose::enclose!((self => engine, crs => rs_cred, addr, tools, source_key) move || async move {
                     let parsed = tools
                         .iter()
                         .map(|t| parse_tool(t, &addr))
@@ -2059,9 +2059,10 @@ impl Engine {
                     )
                     .await?;
                     Ok(engine.credential_cache.install_sandbox(&addr_s, &source_key, sb))
-                }),
-            )
-            .await
+                })
+            },
+        )
+        .await
             .map_err(hcore::hmemoizer::unwrap_arc_err)
     }
 
@@ -2198,10 +2199,10 @@ impl Engine {
         def: &Arc<CredentialDef>,
         chain: &Chain,
     ) -> anyhow::Result<Arc<Resolution>> {
-        crs.data
-            .mem_credential_walk
-            .once(
-                (addr.format(), chain.keys().to_vec()),
+        crs.memoized(
+            &crs.data.mem_credential_walk,
+            (addr.format(), chain.keys().to_vec()),
+            || {
                 enclose::enclose!((self => engine, crs, addr, def, chain) move || async move {
                     #[cfg(any(test, feature = "test-support"))]
                     engine
@@ -2211,10 +2212,11 @@ impl Engine {
                         .walk_and_resolve(&crs, &addr, &def, &chain)
                         .await
                         .map(Arc::new)
-                }),
-            )
-            .await
-            .map_err(hcore::hmemoizer::unwrap_arc_err)
+                })
+            },
+        )
+        .await
+        .map_err(hcore::hmemoizer::unwrap_arc_err)
     }
 
     /// Walk the chain and acquire from the first applicable source.
@@ -4053,13 +4055,14 @@ impl Engine {
         producer: &Addr,
     ) -> anyhow::Result<Vec<Addr>> {
         let found = rs
-            .data
-            .mem_producer_closure
-            .once(
+            .memoized(
+                &rs.data.mem_producer_closure,
                 crate::engine::request_state::AddrKey(producer.clone()),
-                enclose::enclose!((self => engine, rs, producer) move || async move {
-                    engine.walk_closure_credentials(&rs, &producer).await
-                }),
+                || {
+                    enclose::enclose!((self => engine, rs, producer) move || async move {
+                        engine.walk_closure_credentials(&rs, &producer).await
+                    })
+                },
             )
             .await
             .map_err(hcore::hmemoizer::unwrap_arc_err)?;

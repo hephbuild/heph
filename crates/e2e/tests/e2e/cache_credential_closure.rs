@@ -349,7 +349,7 @@ async fn capture_warnings<F: std::future::Future>(fut: F) -> (F::Output, String)
 
 /// What is logged at `level` and above while `fut` runs on this
 /// (current-thread) runtime.
-async fn capture_log<F: std::future::Future>(
+pub(crate) async fn capture_log<F: std::future::Future>(
     level: tracing_subscriber::filter::LevelFilter,
     fut: F,
 ) -> (F::Output, String) {

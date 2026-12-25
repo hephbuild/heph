@@ -107,6 +107,7 @@ mod plugin_fn_declarations;
 mod plugin_functions;
 mod provider_address_args;
 mod query;
+mod query_shortened_answer;
 mod query_wait_cycle;
 mod remote_cache;
 mod resources;

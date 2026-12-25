@@ -25,7 +25,7 @@ use tokio::sync::Semaphore;
 
 const BOUND: Duration = Duration::from_secs(60);
 
-fn addr(a: &str) -> Addr {
+pub(crate) fn addr(a: &str) -> Addr {
     parse_addr(a).expect("addr")
 }
 
@@ -117,7 +117,7 @@ fn start(
     })
 }
 
-async fn until(what: &str, ready: impl Fn() -> bool) -> anyhow::Result<()> {
+pub(crate) async fn until(what: &str, ready: impl Fn() -> bool) -> anyhow::Result<()> {
     tokio::time::timeout(BOUND, async {
         while !ready() {
             tokio::time::sleep(Duration::from_millis(5)).await;

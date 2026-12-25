@@ -9,7 +9,7 @@ use crate::engine::result::{
 };
 use crate::engine::spec::EngineTargetSpec;
 use hcore::hasync::StdCancellationToken;
-use hcore::hmemoizer::Memoizer;
+use hcore::hmemoizer::{Memoizer, MultiError, find};
 use hmodel::htaddr::{Addr, AddrInner};
 use hmodel::htpkg::PkgBuf;
 use parking_lot::Mutex;
@@ -876,6 +876,9 @@ pub struct RequestStateData {
     /// Speculative `RequestState`s alive on this request — see
     /// [`RequestState::speculative_live`].
     speculative_live: std::sync::atomic::AtomicUsize,
+    /// The queries reported to leave out a target for a cycle
+    /// ([`RequestState::first_report`]). A few at most.
+    reported_queries: Mutex<Vec<ReportedQuery>>,
     // Key includes `is_top`: a top-level frame surfaces a failure as the run's own
     // (`surface_top`) where a dependency frame reports it as collateral, so the two
     // do not produce interchangeable results and must not share a cell. The codegen
@@ -906,6 +909,11 @@ pub struct RequestStateData {
     /// request no matter how many ways the target was reached. The in_place
     /// write-back guard and the fixpoint registration ride inside it, for the same
     /// reason: one write, one guard, one fixpoint.
+    ///
+    /// Not through [`RequestState::memoized`]: the target has its result by
+    /// then, so what the guard resolves is in its cells already, and the
+    /// fixpoint resolves on a request of its own and fails nothing. No cycle
+    /// a look met can end up here.
     pub(crate) mem_codegen_tree: Memoizer<AddrKey, Result<(), ArcErr>>,
     /// Single-flights a credential's first fetch sandbox within the request
     /// (D34), keyed by the credential's address and its source's config key:
@@ -919,6 +927,11 @@ pub struct RequestStateData {
     /// handed its caches back: every target outside the credential's closure
     /// set that misses at once waits on one fetch, and a lapse lets the
     /// request fetch again (D33).
+    ///
+    /// Not through [`RequestState::memoized`]: a fetch starts once the
+    /// credential's closure walk is done, which resolved under no look all
+    /// that the fetch reaches, with every look on the way. A cycle left to
+    /// meet is one of the graph's, whoever asks.
     pub(crate) mem_cache_fetch: Memoizer<String, Result<(), ArcErr>>,
     /// Each cache credential's closure set on this request (D36), keyed by
     /// the credential. Per request, so a long-lived engine (the LSP's) walks
@@ -945,6 +958,12 @@ pub struct RequestStateData {
         Memoizer<(String, Vec<String>), Result<Arc<crate::engine::credential::Resolution>, ArcErr>>,
     pub mem_spec: Memoizer<AddrKey, Result<Arc<EngineTargetSpec>, ArcErr>>,
     pub mem_def: Memoizer<AddrKey, Result<Arc<ExtendedTargetDef>, ArcErr>>,
+    /// The parse half of a def ([`Engine::parse_def`]) of each target a query
+    /// target looked at the definition of. Only that look fills it, so a
+    /// target no query looked at keeps no second def; the def itself starts
+    /// from it, so none is parsed again. Its computation resolves no target,
+    /// so it can neither meet a cycle nor wait on another cell.
+    pub(crate) mem_parsed: Memoizer<AddrKey, Result<Arc<TargetDef>, ArcErr>>,
     pub(crate) mem_expanded_inputs:
         Memoizer<AddrKey, Result<Arc<crate::engine::expand::ExpandedInputs>, ArcErr>>,
     pub mem_packages: Memoizer<String, Result<Arc<Vec<String>>, ArcErr>>,
@@ -1080,6 +1099,9 @@ pub struct RequestStateData {
     /// ([`RequestState::end_is_cancelled`]), by formatted addr: roots and
     /// what they took down. The report leaves them out.
     cancelled: Mutex<FxHashSet<String>>,
+    /// The targets that started and did not end yet, though they failed
+    /// ([`RequestState::withhold_end`]). Almost always none.
+    withheld_ends: Mutex<Vec<(Addr, Option<crate::engine::event::FetchScope>)>>,
     /// What `--fail-fast` stopped, for the report's `stopped by --fail-fast`
     /// lines. Written only under `--fail-fast`.
     fail_fast_log: Mutex<FailFastLog>,
@@ -1359,6 +1381,11 @@ impl std::fmt::Debug for ShellTarget {
 struct Crumb {
     addr: Addr,
     parent: Option<Arc<Crumb>>,
+    /// How many looks it was made under ([`Speculation::depth`]).
+    looks: u32,
+    /// Whether it is built, or resolved for one that is, under the innermost
+    /// of those looks.
+    built: bool,
 }
 
 /// One query's look at one candidate ([`RequestState::speculative`]), and the
@@ -1366,22 +1393,61 @@ struct Crumb {
 #[derive(Debug)]
 struct Speculation {
     parent: Option<Arc<Speculation>>,
+    /// 1 for a look made under no other.
+    depth: u32,
+    state: Mutex<LookState>,
+    /// The cycles met right under it, of a [probe](RequestState::probe).
+    rings: Option<Mutex<Vec<Ring>>>,
+}
+
+/// See [`RequestState::first_report`].
+struct ReportedQuery {
+    made_by: Option<Addr>,
+    by: Addr,
+    query: hmodel::htmatcher::Matcher,
+}
+
+/// Whether a cycle a query meets under a look may end that look, rather than
+/// be skipped by the query ([`RequestState::hand_up`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LookState {
+    /// It may not: what is looked at is known to match, or nobody asked.
+    Closed,
+    /// It may: whether what is looked at matches is not known yet.
+    Open,
+    /// It did: every query under the look fails with the cycles it meets. Of
+    /// a [probe](RequestState::probe): it was given up.
+    HandedUp,
+    /// It did, and then something other than a cycle came of it: what was
+    /// resolved under this look says nothing, and it has to be made anew.
+    Redo,
+}
+
+/// A cycle met under a [probe](RequestState::probe).
+#[derive(Debug, Clone)]
+pub(crate) struct Ring {
+    pub(crate) path: Vec<Addr>,
+    /// [`Crumb::looks`] of the target it leads back to.
+    looks: u32,
+    /// Whether it was met by a build.
+    built: bool,
 }
 
 /// Rides a [`CycleError`] out of a memo cell computed under a speculative
 /// state: the cycle may be closed by the look itself, which is no dependency,
 /// so it holds for that look and nobody else ([`RequestState::memoized`]).
+/// Rides the failures a [probe](RequestState::probe) met together, too.
 /// `None`: computed under no look, whatever an inner mark says. Prints
 /// nothing: it is not a cause.
 #[derive(Debug)]
 struct FoundUnder(Option<Arc<Speculation>>);
 
 /// Mark `e`, what a memo cell computed under `look` failed with, if it is a
-/// cycle. The outermost mark is then always the cell's own; an error no look
-/// touched is left as it is.
+/// cycle or has a mark already. The outermost mark is then always the cell's
+/// own; an error no look touched is left as it is.
 fn mark_cycle(e: anyhow::Error, look: Option<Arc<Speculation>>) -> anyhow::Error {
-    use hcore::hmemoizer::find;
-    if find::<CycleError>(&e).is_none() || (look.is_none() && find::<FoundUnder>(&e).is_none()) {
+    let marked = find::<FoundUnder>(&e).is_some();
+    if !marked && (look.is_none() || find::<CycleError>(&e).is_none()) {
         return e;
     }
     e.context(FoundUnder(look))
@@ -1676,8 +1742,11 @@ impl RequestState {
         &self.data.ctoken
     }
 
+    /// Whether the first failure ends the work. Never what a
+    /// [probe](Self::probe) resolves itself: it is after every cycle.
     pub fn fail_fast(&self) -> bool {
         self.data.fail_fast
+            && (self.head_built() || self.speculative.as_ref().is_none_or(|l| l.rings.is_none()))
     }
 
     /// Whether this request's query walks trust listed facts.
@@ -2552,7 +2621,56 @@ impl RequestState {
 
     /// Returns a child RequestState sharing the same data but with a new parent.
     pub fn with_parent(&self, parent: Addr) -> Arc<RequestState> {
-        self.child(parent, self.speculative_build)
+        self.child(parent, self.speculative_build, self.head_built())
+    }
+
+    /// How many looks this state is under.
+    fn looks(&self) -> u32 {
+        self.speculative.as_ref().map_or(0, |look| look.depth)
+    }
+
+    /// Whether the innermost look this state is under is a target's query's,
+    /// which says what it leaves out: not the look of a selection's walk,
+    /// which is made for no target.
+    pub(crate) fn under_a_targets_look(&self) -> bool {
+        let looks = self.looks();
+        std::iter::successors(self.crumbs.as_deref(), |c| c.parent.as_deref())
+            .any(|c| c.looks < looks)
+    }
+
+    /// `addr` started and failed for a look only: a consumer reads the first
+    /// end of a target as its outcome, so it gets none until `addr` is built
+    /// again, by a scope that [takes this one over](Self::take_over_withheld).
+    ///
+    /// If nobody does, the request's end closes it, whether the request ran
+    /// to its end or was stopped. It is then neither a success, for it made
+    /// nothing, nor a failure, for it failed no one: the end is `cancelled`,
+    /// and `duplicate` as well, since the CI report counts a stop as the
+    /// failure it was before there was `cancelled`.
+    pub(crate) fn withhold_end(&self, addr: Addr) {
+        let withheld = (addr, self.fetch_scope());
+        self.data.withheld_ends.lock().push(withheld);
+    }
+
+    /// Whether a scope of `addr` that starts now is a
+    /// [withheld](Self::withhold_end) one going on: it has its start already,
+    /// and gets the end of the new one.
+    pub(crate) fn take_over_withheld(&self, addr: &Addr) -> bool {
+        let mut withheld = self.data.withheld_ends.lock();
+        // An end is of the fetch its start was.
+        let fetch = self.fetch.as_deref();
+        let at = withheld
+            .iter()
+            .position(|(a, f)| a == addr && f.as_ref() == fetch);
+        at.map(|at| withheld.swap_remove(at)).is_some()
+    }
+
+    /// [`Crumb::built`] of what is resolved right now, under the innermost look.
+    fn head_built(&self) -> bool {
+        let looks = self.looks();
+        self.crumbs
+            .as_ref()
+            .is_some_and(|c| c.looks == looks && c.built)
     }
 
     /// [`with_parent`](Self::with_parent) for a target being built, not only
@@ -2563,13 +2681,16 @@ impl RequestState {
         self.child(
             target,
             self.speculative_build || (self.speculative.is_some() && credentialed),
+            true,
         )
     }
 
-    fn child(&self, parent: Addr, speculative_build: bool) -> Arc<RequestState> {
+    fn child(&self, parent: Addr, speculative_build: bool, built: bool) -> Arc<RequestState> {
         let crumbs = Some(Arc::new(Crumb {
             addr: parent,
             parent: self.crumbs.clone(),
+            looks: self.looks(),
+            built,
         }));
         Arc::new(RequestState {
             data: Arc::clone(&self.data),
@@ -2668,6 +2789,27 @@ impl RequestState {
     ///
     /// [`track_dep`]: RequestState::track_dep
     pub fn speculative(&self) -> Arc<RequestState> {
+        self.look(LookState::Closed, None)
+    }
+
+    /// [`speculative`](Self::speculative) for a candidate not known to match:
+    /// a query under it may end this look with a cycle ([`hand_up`]), until
+    /// [`settle_look`] says how it went.
+    ///
+    /// [`hand_up`]: Self::hand_up
+    /// [`settle_look`]: Self::settle_look
+    pub(crate) fn undecided_look(&self) -> Arc<RequestState> {
+        self.look(LookState::Open, None)
+    }
+
+    /// [`speculative`](Self::speculative), to learn every cycle a candidate
+    /// that failed with cycles leads to ([`rings`](Self::rings)): one found
+    /// before, under a look around this one, is found again here.
+    pub(crate) fn probe(&self) -> Arc<RequestState> {
+        self.look(LookState::Closed, Some(Mutex::default()))
+    }
+
+    fn look(&self, state: LookState, rings: Option<Mutex<Vec<Ring>>>) -> Arc<RequestState> {
         self.data.speculative_live.fetch_add(1, Ordering::AcqRel);
         Arc::new(RequestState {
             data: Arc::clone(&self.data),
@@ -2675,12 +2817,130 @@ impl RequestState {
             crumbs: self.crumbs.clone(),
             speculative: Some(Arc::new(Speculation {
                 parent: self.speculative.clone(),
+                depth: self.looks() + 1,
+                state: Mutex::new(state),
+                rings,
             })),
             speculative_build: false,
             closure_walks: self.closure_walks.clone(),
             fetch: self.fetch.clone(),
             tracked: Mutex::new(FxHashSet::default()),
         })
+    }
+
+    /// The look this state is directly under may be ended by a cycle.
+    pub(crate) fn look_is_open(&self) -> bool {
+        self.speculative
+            .as_ref()
+            .is_some_and(|look| *look.state.lock() == LookState::Open)
+    }
+
+    /// End the look this state is directly under, if it is still open: the
+    /// cycle a query met goes through that look, which is no dependency, so
+    /// it is the look that is skipped and not what the query found. From here
+    /// on every query under the look fails with a cycle rather than answer
+    /// without the target ([`under_handed_look`](Self::under_handed_look)).
+    pub(crate) fn hand_up(&self) {
+        if let Some(look) = &self.speculative {
+            let mut state = look.state.lock();
+            if *state == LookState::Open {
+                *state = LookState::HandedUp;
+            }
+        }
+    }
+
+    /// The [probe](Self::probe) this state is under, however deep.
+    fn probe_around(&self) -> Option<&Speculation> {
+        std::iter::successors(self.speculative.as_deref(), |look| look.parent.as_deref())
+            .find(|look| look.rings.is_some())
+    }
+
+    /// Whether this resolves for a [probe](Self::probe), which starts no build.
+    pub(crate) fn probing(&self) -> bool {
+        self.probe_around().is_some()
+    }
+
+    /// The probe this state is under needs a build it may not start, so it
+    /// cannot tell every cycle: it is over, as a look that was
+    /// [handed up](Self::hand_up) is. Whatever goes on under it fails, and
+    /// what a provider makes of that is not kept.
+    pub(crate) fn give_up_probe(&self) {
+        if let Some(probe) = self.probe_around() {
+            let mut state = probe.state.lock();
+            if *state == LookState::Closed {
+                *state = LookState::HandedUp;
+            }
+        }
+    }
+
+    /// The look of this very state is over: how it went. One still open is
+    /// closed.
+    pub(crate) fn settle_look(&self) -> LookState {
+        let Some(look) = &self.speculative else {
+            return LookState::Closed;
+        };
+        let mut state = look.state.lock();
+        if *state == LookState::Open {
+            *state = LookState::Closed;
+        }
+        *state
+    }
+
+    fn handed_looks(&self) -> impl Iterator<Item = &Speculation> {
+        std::iter::successors(self.speculative.as_deref(), |look| look.parent.as_deref())
+            .filter(|look| matches!(*look.state.lock(), LookState::HandedUp | LookState::Redo))
+    }
+
+    /// The targets this state was forked for, the innermost first.
+    pub(crate) fn ancestors(&self) -> impl Iterator<Item = &Addr> {
+        std::iter::successors(self.crumbs.as_deref(), |c| c.parent.as_deref()).map(|c| &c.addr)
+    }
+
+    /// Whether nothing was reported yet of the query `m` that this state's
+    /// target makes for `by`. Two targets that ask the same `m` can ask other
+    /// providers.
+    pub(crate) fn first_report(&self, by: &Addr, m: &hmodel::htmatcher::Matcher) -> bool {
+        let mut reported = self.data.reported_queries.lock();
+        let made_by = self.parent();
+        let first = !reported
+            .iter()
+            .any(|r| r.made_by.as_ref() == made_by && r.by == *by && r.query == *m);
+        if first {
+            reported.push(ReportedQuery {
+                made_by: made_by.cloned(),
+                by: by.clone(),
+                query: m.clone(),
+            });
+        }
+        first
+    }
+
+    /// Whether any look this state is under was ended by a cycle: an answer
+    /// made here would be kept, and is not the answer without that look.
+    pub(crate) fn under_handed_look(&self) -> bool {
+        self.handed_looks().next().is_some()
+    }
+
+    /// Something under a look that was [handed up](Self::hand_up) went on past
+    /// the failure that comes of it: the look has to be made anew.
+    pub(crate) fn redo_looks(&self) {
+        for look in self.handed_looks() {
+            *look.state.lock() = LookState::Redo;
+        }
+    }
+
+    /// Of a [probe](Self::probe): the cycles met right under it, and whether
+    /// each of them, met by no build, leads back to whoever made the look
+    /// around the one who probes.
+    pub(crate) fn rings(&self) -> (Vec<Ring>, bool) {
+        let Some(look) = &self.speculative else {
+            return (Vec::new(), false);
+        };
+        let rings = look.rings.as_ref().map(|r| r.lock().clone());
+        let rings = rings.unwrap_or_default();
+        let through =
+            !rings.is_empty() && rings.iter().all(|r| !r.built && r.looks + 2 == look.depth);
+        (rings, through)
     }
 
     /// How many speculative states are alive on this request right now.
@@ -2735,12 +2995,22 @@ impl RequestState {
         }
         loop {
             let (look, compute) = (self.speculative.clone(), compute());
+            // Of a probe in a fail-fast request: it went on past the first
+            // failure, and all it met together is nobody else's answer.
+            let went_on = self.data.fail_fast && !self.fail_fast();
             // Both futures are boxed for their size: this one is held by every
             // caller up the stack, and the computation's first poll runs on
             // its caller's.
             let res = Box::pin(memo.once(key.clone(), move || {
                 let fut = Box::pin(compute());
-                async move { fut.await.map_err(|e| mark_cycle(e, look)) }
+                async move {
+                    fut.await.map_err(|e| {
+                        if went_on && find::<MultiError>(&e).is_some() {
+                            return e.context(FoundUnder(look));
+                        }
+                        mark_cycle(e, look)
+                    })
+                }
             }))
             .await;
             match &res {
@@ -2754,7 +3024,9 @@ impl RequestState {
     }
 
     /// Whether `e` is a cycle found under a look this state is not part of.
-    /// The outermost mark is the look the cell itself was computed under.
+    /// The outermost mark is the look the cell itself was computed under. A
+    /// [probe](Self::probe) is part of no other look: it meets each cycle
+    /// itself.
     fn is_others_cycle(&self, e: &anyhow::Error) -> bool {
         let Some(FoundUnder(Some(found))) = hcore::hmemoizer::find::<FoundUnder>(e) else {
             return false;
@@ -2763,6 +3035,9 @@ impl RequestState {
         while let Some(look) = mine {
             if Arc::ptr_eq(look, found) {
                 return false;
+            }
+            if look.rings.is_some() {
+                return true;
             }
             mine = look.parent.as_ref();
         }
@@ -2780,7 +3055,16 @@ impl RequestState {
     /// rejected candidate never pollutes it. Under a target being built from a
     /// speculative state, `addr` is recorded as a graph root (no edge).
     pub fn track_dep(&self, addr: &Addr) -> Result<(), CycleError> {
-        if self.speculative.is_some() {
+        self.track(addr, false)
+    }
+
+    /// [`track_dep`](Self::track_dep) for `addr` being built.
+    pub(crate) fn track_build(&self, addr: &Addr) -> Result<(), CycleError> {
+        self.track(addr, true)
+    }
+
+    fn track(&self, addr: &Addr, build: bool) -> Result<(), CycleError> {
+        if let Some(look) = &self.speculative {
             let mut cur = self.crumbs.as_deref();
             let mut back: Vec<&Addr> = Vec::new();
             while let Some(crumb) = cur {
@@ -2789,6 +3073,13 @@ impl RequestState {
                     // `back` runs from the parent up to `addr`'s crumb.
                     let mut path: Vec<Addr> = back.into_iter().rev().cloned().collect();
                     path.push(addr.clone());
+                    if let Some(rings) = &look.rings {
+                        rings.lock().push(Ring {
+                            path: path.clone(),
+                            looks: crumb.looks,
+                            built: build || self.head_built(),
+                        });
+                    }
                     return Err(CycleError { path });
                 }
                 cur = crumb.parent.as_deref();
@@ -2925,6 +3216,13 @@ impl RequestStateData {
 
 impl Drop for RequestStateData {
     fn drop(&mut self) {
+        for (addr, fetch) in std::mem::take(self.withheld_ends.get_mut()) {
+            self.dispatch(crate::engine::event::BuildEvent {
+                fetch,
+                at_unix_ms: crate::engine::event::now_unix_ms(),
+                kind: crate::engine::result::never_built(addr),
+            });
+        }
         // The pool's last change since the sampler's last tick, before the
         // stream ends: the trailing edge.
         if let Some(sampler) = self.pool_sampler.get().cloned() {
@@ -3228,6 +3526,7 @@ impl Engine {
             ctoken: StdCancellationToken::new(),
             dep_dag: Mutex::new(DepDag::new()),
             speculative_live: std::sync::atomic::AtomicUsize::new(0),
+            reported_queries: Mutex::default(),
             mem_execute_cache: Memoizer::with_tag_task("execute_cache", self.runtime.clone()),
             mem_approval: Memoizer::with_tag_task("approval", self.runtime.clone()),
             mem_locked_result: Memoizer::with_tag_task("locked_result", self.runtime.clone()),
@@ -3246,6 +3545,7 @@ impl Engine {
             mem_credential_walk: Memoizer::with_tag_task("credential_walk", self.runtime.clone()),
             mem_spec: Memoizer::with_tag_task("spec", self.runtime.clone()),
             mem_def: Memoizer::with_tag_task("def", self.runtime.clone()),
+            mem_parsed: Memoizer::with_tag_task("parsed", self.runtime.clone()),
             mem_expanded_inputs: Memoizer::with_tag_task("expanded_inputs", self.runtime.clone()),
             mem_packages: Memoizer::with_tag_task("packages", self.runtime.clone()),
             mem_probe: Memoizer::with_tag_task("probe", self.runtime.clone()),
@@ -3272,6 +3572,7 @@ impl Engine {
             path_passes: std::sync::atomic::AtomicUsize::new(0),
             took_down: Mutex::new(FxHashMap::default()),
             cancelled: Mutex::new(FxHashSet::default()),
+            withheld_ends: Mutex::default(),
             fail_fast_log: Mutex::default(),
             approval,
             hash_only,
@@ -3882,6 +4183,195 @@ mod tests {
             .map_err(hcore::hmemoizer::unwrap_arc_err)?;
         assert!(!cell.ask_cyclic(&beside).await);
         assert_eq!(cell.runs(), 3);
+        Ok(())
+    }
+
+    /// A probe takes no look's cycle for its own, not even that of a look
+    /// around it, and shares its own with what it resolves.
+    #[tokio::test]
+    async fn a_probe_meets_every_cycle_itself() -> anyhow::Result<()> {
+        let (_dir, engine) = test_engine()?;
+        let outer = engine.new_state().speculative();
+        let probe = outer.with_parent(addr("t")).probe();
+        let cell = Cell::new();
+        assert!(cell.ask_cyclic(&outer).await);
+        assert!(cell.ask_cyclic(&probe).await);
+        assert_eq!(cell.runs(), 2, "found again");
+        assert!(cell.ask_cyclic(&probe.with_parent(addr("c"))).await);
+        assert!(cell.ask_cyclic(&probe.speculative()).await);
+        assert_eq!(cell.runs(), 2, "once");
+        Ok(())
+    }
+
+    /// A cell that fails with what a probe met, kept by whoever computes it (a
+    /// provider with a cache of its own), has that for its answer: it is not
+    /// computed again and again to lose the probe's mark.
+    #[tokio::test]
+    async fn a_kept_failure_of_a_probe_is_an_answer() -> anyhow::Result<()> {
+        let (_dir, engine) = test_engine()?;
+        let root = engine.new_state();
+        let failed = || async {
+            let both = ["one", "two"].map(|e| anyhow::anyhow!(e));
+            Err(MultiError(Vec::from(both)).into())
+        };
+        let probed = Cell::new().ask(&root.probe(), failed).await;
+        let kept = probed.expect_err("it failed");
+        assert!(root.is_others_cycle(&kept), "it has the probe's mark");
+
+        for rs in [&root, &root.speculative()] {
+            let cell = Cell::new();
+            let (runs, kept) = (Arc::clone(&cell.runs), Arc::clone(&kept));
+            let again = move || {
+                let (runs, kept) = (Arc::clone(&runs), Arc::clone(&kept));
+                async move {
+                    anyhow::ensure!(runs.load(Ordering::SeqCst) < 10, "computed for ever");
+                    Err(hcore::hmemoizer::unwrap_arc_err(kept))
+                }
+            };
+            assert!(cell.ask(rs, again).await.is_err());
+            assert_eq!(cell.runs(), 1);
+        }
+        Ok(())
+    }
+
+    /// `asks` looks at `seen`, for which `built` is built, whose query probes.
+    #[tokio::test]
+    async fn a_probe_tells_whose_look_its_cycles_go_through() -> anyhow::Result<()> {
+        let (_dir, engine) = test_engine()?;
+        let look = engine
+            .new_state()
+            .for_build(addr("asks"), false)
+            .undecided_look();
+        let built = look
+            .with_parent(addr("seen"))
+            .for_build(addr("built"), false);
+        let through = |meet: &dyn Fn(&RequestState)| {
+            let probe = built.probe();
+            meet(&probe.with_parent(addr("match")));
+            probe.rings().1
+        };
+        let dep = |rs: &RequestState, a: &str| drop(rs.track_dep(&addr(a)));
+
+        assert!(!through(&|_| {}), "no cycle");
+        assert!(through(&|rs| dep(rs, "asks")));
+        // A cycle that comes back without the look, alone or beside one.
+        assert!(!through(&|rs| dep(rs, "built")));
+        assert!(!through(&|rs| {
+            dep(rs, "asks");
+            dep(rs, "built");
+        }));
+        // One that a build met, itself or below.
+        assert!(!through(&|rs| drop(rs.track_build(&addr("asks")))));
+        assert!(!through(&|rs| dep(&rs.for_build(addr("x"), false), "asks")));
+        // One a query below the probe met is that query's.
+        assert!(!through(&|rs| dep(&rs.speculative(), "asks")));
+
+        // And only `asks`' own look is in between.
+        let further = built.undecided_look().with_parent(addr("seen2"));
+        let probe = further.probe();
+        dep(&probe.with_parent(addr("match")), "asks");
+        assert!(!probe.rings().1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_look_is_handed_up_only_while_it_is_open() -> anyhow::Result<()> {
+        let (_dir, engine) = test_engine()?;
+        let root = engine.new_state();
+        let closed = root.speculative();
+        closed.hand_up();
+        assert!(!closed.under_handed_look());
+
+        let look = root.undecided_look();
+        let below = look.with_parent(addr("t")).speculative();
+        assert!(look.look_is_open() && !below.look_is_open());
+        look.with_parent(addr("t")).hand_up();
+        assert!(below.under_handed_look(), "whatever is under it");
+        assert!(!root.under_handed_look());
+        assert_eq!(look.settle_look(), LookState::HandedUp);
+        below.redo_looks();
+        assert_eq!(look.settle_look(), LookState::Redo);
+        assert!(below.under_handed_look(), "until it is made anew");
+
+        let settled = root.undecided_look();
+        settled.settle_look();
+        settled.hand_up();
+        assert!(!settled.under_handed_look(), "decided before");
+        Ok(())
+    }
+
+    /// Two scopes of one target, one withheld and one that ends well, in
+    /// either order, and with a third that takes the withheld one over or
+    /// not: as many ends as starts, and only what was built ends as built.
+    #[tokio::test]
+    async fn a_withheld_scope_ends_once() -> anyhow::Result<()> {
+        use crate::engine::event::{BuildEventKind, emit_scope_with};
+        let (_dir, engine) = test_engine()?;
+        for (withheld_first, again) in [(true, true), (true, false), (false, true), (false, false)]
+        {
+            let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+            let rs = engine.new_state_with_events(true, Some(tx));
+            let gates = [(); 2].map(|()| Arc::new(tokio::sync::Semaphore::new(0)));
+            let scope = |withhold: bool, gate: &Arc<tokio::sync::Semaphore>| {
+                let (rs, end_rs, gate) = (Arc::clone(&rs), Arc::clone(&rs), Arc::clone(gate));
+                let start =
+                    (!rs.take_over_withheld(&addr("t"))).then(|| BuildEventKind::ResultStart {
+                        addr: addr("t").format(),
+                    });
+                let end = move |_| {
+                    if withhold {
+                        end_rs.withhold_end(addr("t"));
+                        return None;
+                    }
+                    Some(crate::engine::result::bare_end(addr("t"), None))
+                };
+                async move {
+                    let run = async { gate.acquire().await.map(drop).map_err(Into::into) };
+                    let plain = |e| (e, None::<std::future::Ready<()>>);
+                    emit_scope_with(&rs, start, end, plain, run).await
+                }
+            };
+            let mut first = Box::pin(scope(withheld_first, &gates[0]));
+            let mut second = Box::pin(scope(!withheld_first, &gates[1]));
+            assert!(futures::poll!(first.as_mut()).is_pending());
+            assert!(futures::poll!(second.as_mut()).is_pending());
+            gates[0].add_permits(1);
+            first.await?;
+            gates[1].add_permits(1);
+            second.await?;
+            if again {
+                scope(false, &gates[0]).await?;
+            }
+            drop(rs);
+
+            let (mut starts, mut built, mut neither) = (0, 0, 0);
+            while let Ok(event) = events.try_recv() {
+                match event.kind {
+                    BuildEventKind::ResultStart { .. } => starts += 1,
+                    BuildEventKind::ResultEnd { error: None, .. } => built += 1,
+                    BuildEventKind::ResultEnd {
+                        cancelled: true,
+                        duplicate: true,
+                        ..
+                    } => neither += 1,
+                    _ => {}
+                }
+            }
+            let want = if again { (2, 2, 0) } else { (2, 1, 1) };
+            assert_eq!((starts, built, neither), want, "{withheld_first}, {again}");
+        }
+        Ok(())
+    }
+
+    /// A probe is after every cycle; what is built under it is not.
+    #[tokio::test]
+    async fn a_probe_does_not_stop_at_the_first_failure() -> anyhow::Result<()> {
+        let (_dir, engine) = test_engine()?;
+        let probe = engine.new_state().probe();
+        assert!(!probe.fail_fast());
+        assert!(!probe.with_parent(addr("t")).fail_fast());
+        assert!(probe.for_build(addr("t"), false).fail_fast());
+        assert!(probe.speculative().fail_fast());
         Ok(())
     }
 

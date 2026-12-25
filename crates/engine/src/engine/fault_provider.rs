@@ -47,6 +47,10 @@ pub struct Faults {
     /// `get` of `.0` builds `.1` through the executor first, failing if that
     /// does: the go provider's `_golist`.
     pub builds: Vec<(Addr, Addr)>,
+    /// `list` of package `.0` builds `.1` through the executor first.
+    pub list_builds: Vec<(String, Addr)>,
+    /// What a `get` or a `list` does when what it builds first fails.
+    pub on_failed_build: OnFailedBuild,
     /// `builds` calls the executor from a bare `tokio::spawn`, which inherits
     /// no task-local: a provider with tasks of its own.
     pub builds_on_own_task: bool,
@@ -129,6 +133,21 @@ pub struct Faults {
     /// refuse an arg its target declares no param for: a target listed
     /// under args nobody accepts.
     pub address_args: Option<Vec<String>>,
+}
+
+/// [`Faults::on_failed_build`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum OnFailedBuild {
+    /// It fails with that error.
+    #[default]
+    Fail,
+    /// It answers the target all the same.
+    GoOn,
+    /// It says there is no such target.
+    NotFound,
+    /// It fails with the error's text alone: a provider that formats its
+    /// errors.
+    Text,
 }
 
 /// [`Faults::source_index`]: the index of a file, called as the engine
@@ -345,6 +364,17 @@ impl Provider for FaultProvider {
             if self.hidden(&pkg) {
                 return Ok(Box::new(std::iter::empty()) as Box<dyn Iterator<Item = _> + Send>);
             }
+            for (listed, through) in &self.faults.list_builds {
+                if *listed == pkg
+                    && let Err(e) = req.executor.result(through).await
+                {
+                    match self.faults.on_failed_build {
+                        OnFailedBuild::Fail => return Err(e),
+                        OnFailedBuild::Text => anyhow::bail!("{e:#}"),
+                        OnFailedBuild::GoOn | OnFailedBuild::NotFound => {}
+                    }
+                }
+            }
             if self.faults.list_reads_states_under {
                 req.executor
                     .states_under(&req.package)
@@ -509,7 +539,16 @@ impl Provider for FaultProvider {
                 } else {
                     req.executor.result(through).await
                 };
-                built.map_err(GetError::Other)?;
+                if let Err(e) = built {
+                    match self.faults.on_failed_build {
+                        OnFailedBuild::Fail => return Err(GetError::Other(e)),
+                        OnFailedBuild::GoOn => {}
+                        OnFailedBuild::NotFound => return Err(GetError::NotFound),
+                        OnFailedBuild::Text => {
+                            return Err(GetError::Other(anyhow::anyhow!("{e:#}")));
+                        }
+                    }
+                }
             }
             if let Some((targets, through)) = &self.faults.shared_build
                 && targets.contains(&req.addr)
