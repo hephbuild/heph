@@ -436,9 +436,17 @@ impl Engine {
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
 
-        for (p, (parts, tree)) in pending.iter().zip(loaded) {
+        for (p, (parts, tree)) in pending.into_iter().zip(loaded) {
             self.insert_plugin(&p.manifest.name, manifest_source(&p.manifest), parts)?;
             self.plugin_trees.insert(p.manifest.name.clone(), tree);
+            self.plugin_files.insert(
+                p.manifest.name.clone(),
+                crate::engine::plugin_files::LoadedPlugin {
+                    manifest: p.manifest,
+                    base: p.base,
+                    platform: platform.clone(),
+                },
+            );
         }
         // Once every plugin is in: a failed load turns nothing off. Said once,
         // and only when a configured write is lost.

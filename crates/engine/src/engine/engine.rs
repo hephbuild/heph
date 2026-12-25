@@ -477,6 +477,9 @@ pub struct Engine {
     /// Each manifest plugin's asset tree, by plugin name: kept for the
     /// engine's life, so every start-up asset stays held (I5).
     pub(crate) plugin_trees: HashMap<String, Arc<crate::engine::plugin_host::PluginAssets>>,
+    /// Each manifest plugin's manifest, base and tree, for its
+    /// `//@heph/plugin/<plugin>` file targets.
+    pub(crate) plugin_files: Arc<crate::engine::plugin_files::PluginFiles>,
 
     /// Process-wide FUSE sandbox state. Mount is eager — attempted in
     /// `Engine::new` so the bridge gets a ready `LayeredFs` at
@@ -1288,6 +1291,7 @@ impl Engine {
             plugins: HashMap::new(),
             hosts: crate::engine::plugin_host::HostRegistry::with_core(),
             plugin_trees: HashMap::new(),
+            plugin_files: Arc::default(),
             fuse,
             failure_slots: crate::engine::failure_slot::FailureSlots::new(&home),
             run_logs: crate::engine::run_log::RunLogs::new(&home),
@@ -1380,6 +1384,20 @@ impl Engine {
                         .with_codegen(codegen),
                 )))
         })?;
+
+        // The engine's `//@heph/plugin/<plugin>` files, under the reserved
+        // name `plugin`, which no manifest or builtin can take.
+        {
+            use crate::engine::plugin_files::{Driver, PLUGIN_FILES_PLUGIN, Provider};
+            let files = Arc::clone(&engine.plugin_files);
+            engine.insert_checked_plugin(
+                PLUGIN_FILES_PLUGIN,
+                "the engine's plugin files".to_owned(),
+                PluginParts::default()
+                    .with_provider(Box::new(Provider::new(Arc::clone(&files))))
+                    .with_driver(Box::new(Driver::new(files))),
+            )?;
+        }
 
         Ok(engine)
     }
@@ -1661,6 +1679,17 @@ impl Engine {
         parts: PluginParts,
     ) -> anyhow::Result<()> {
         self.check_plugin_name(name, &source)?;
+        self.insert_checked_plugin(name, source, parts)
+    }
+
+    /// [`Self::insert_plugin`] past the name check: for the engine's own
+    /// component under a reserved name.
+    fn insert_checked_plugin(
+        &mut self,
+        name: &str,
+        source: String,
+        parts: PluginParts,
+    ) -> anyhow::Result<()> {
         if self.function_slot.is_sealed() {
             anyhow::bail!(
                 "{source} registered after the engine sealed its function registry; every \

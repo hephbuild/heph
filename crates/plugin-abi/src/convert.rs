@@ -3168,6 +3168,11 @@ pub fn output_artifact_to_pb(oa: &OutputArtifact) -> anyhow::Result<pb::OutputAr
              produce one",
             oa.name,
         ),
+        OaContent::InProcess(_) => anyhow::bail!(
+            "artifact '{}' is a content an in-process engine component holds, which cannot \
+             cross the plugin ABI",
+            oa.name,
+        ),
     };
     Ok(pb::OutputArtifactRef {
         group: Some(oa.group.clone()),

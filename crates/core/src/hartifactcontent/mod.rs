@@ -197,4 +197,16 @@ pub trait Content: Send + Sync {
     fn origin(&self) -> Option<Origin> {
         None
     }
+    /// Work this content's bytes wait on before they can be read: a plugin
+    /// asset not yet fetched into the plugin store, which nothing downloads
+    /// until a consumer is staged. The engine awaits it under the request's
+    /// cancellation before it stages a consumer, so a failure comes before
+    /// the consumer's run. Dropping the future stops waiting; the work may go
+    /// on for another waiter.
+    ///
+    /// `None` (the default): readable now. A content that presents another
+    /// (a view) forwards its source's.
+    fn pending(&self) -> Option<futures::future::BoxFuture<'static, anyhow::Result<()>>> {
+        None
+    }
 }

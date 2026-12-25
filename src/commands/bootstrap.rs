@@ -1511,7 +1511,8 @@ plugins:
             sorted(e.providers_by_name.keys()),
             // No `auth`: its `heph.auth.*` functions are the plugin's, so it
             // needs no provider to carry them.
-            ["buildfile", "fs", "hostbin", "query"]
+            // `plugin`: the engine's `//@heph/plugin/<plugin>` files.
+            ["buildfile", "fs", "hostbin", "plugin", "query"]
         );
         assert_eq!(
             sorted(e.drivers_by_name.keys()),
@@ -1530,6 +1531,7 @@ plugins:
                 "hostbin",
                 "http_fetch",
                 "nix",
+                "plugin",
                 "scratch",
                 "template",
                 "textfile",

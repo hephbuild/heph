@@ -1825,6 +1825,7 @@ dependencies = [
  "plugin-oci",
  "plugin-sdk",
  "plugin-stabby",
+ "plugin-store",
  "serde_json",
  "serde_yaml",
  "sha2 0.11.1",

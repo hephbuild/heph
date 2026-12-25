@@ -1230,6 +1230,9 @@ impl Content for GuardedArtifact {
     fn origin(&self) -> Option<hcore::hartifactcontent::Origin> {
         self.inner.origin()
     }
+    fn pending(&self) -> Option<futures::future::BoxFuture<'static, anyhow::Result<()>>> {
+        self.inner.pending()
+    }
 }
 
 /// One produced output of a target as it travels the result pipeline: an opaque
@@ -1275,8 +1278,8 @@ impl ResultArtifact {
     /// it on consume and fails if it diverges from the hash recorded at
     /// input-hashing time. See [`PassthroughContent`].
     ///
-    /// `is_passthrough` only ever flags a `Content::File` or a
-    /// `Content::View`; any other variant reaching here is a producer bug, so
+    /// `is_passthrough` only ever flags a `Content::File`, a `Content::View`
+    /// or a `Content::InProcess`; any other variant reaching here is a producer bug, so
     /// it falls back to carrying the raw artifact rather than panicking.
     fn passthrough(a: outputartifact::OutputArtifact) -> Self {
         let group = a.group.clone();
@@ -1293,6 +1296,9 @@ impl ResultArtifact {
             // so consumers get its header-only `entry_paths` and its
             // data-forwarding `walk` instead of the enum's generic fallbacks.
             outputartifact::Content::View(v) => v.view,
+            // Its own `hashout` is the artifact's (a plugin asset's, from
+            // its manifest): handed out as is.
+            outputartifact::Content::InProcess(c) => c.content,
             other => Arc::new(outputartifact::OutputArtifact {
                 content: other,
                 ..a
@@ -1488,7 +1494,7 @@ fn is_passthrough(use_tmp_cache: bool, content: &outputartifact::Content) -> boo
     use_tmp_cache
         && match content {
             outputartifact::Content::File(f) => f.passthrough,
-            outputartifact::Content::View(_) => true,
+            outputartifact::Content::View(_) | outputartifact::Content::InProcess(_) => true,
             _ => false,
         }
 }
@@ -4192,7 +4198,25 @@ impl Engine {
         opts: &'a ResultOptions,
     ) -> BoxedResultFuture<'a> {
         crate::engine::credential_flight::debug_assert_no_producer_flight("result_addr", addr);
-        self.result_addr_impl(rs, addr, outputs, opts)
+        if rs.parent().is_some() {
+            return self.result_addr_impl(rs, addr, outputs, opts);
+        }
+        // A requested target's own outputs are what the caller reads or
+        // materializes, so they must be readable when it gets them: a plugin
+        // asset requested itself, or through a transparent group, is fetched
+        // here. A dependency's are fetched by its consumer's `execute`, on a
+        // miss only, so a consumer's cache hit fetches nothing.
+        Box::pin(async move {
+            let res = Arc::clone(&self)
+                .result_addr_impl(Arc::clone(&rs), addr, outputs, opts)
+                .await?;
+            use crate::engine::execute::{await_pending, pending_of};
+            let pending = pending_of(res.artifacts.iter().chain(&res.support_artifacts));
+            await_pending(&rs, pending, || format!("reading the outputs of {addr}"))
+                .await
+                .map_err(|e| surface_top(true, &rs, classify_failure(&rs, addr, e)))?;
+            Ok(res)
+        })
     }
 
     /// A dep's result as a consumer referencing it as `r` reads it (D2): the

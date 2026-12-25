@@ -1119,6 +1119,12 @@ impl Engine {
         self.listing_merges
             .load(std::sync::atomic::Ordering::Relaxed)
     }
+
+    /// Test-only: what this engine did for `//@heph/plugin` files so far.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn plugin_file_counters(&self) -> crate::engine::PluginFileCounters {
+        self.plugin_files.counters()
+    }
 }
 
 /// Silent to the user by design; here for "why wasn't X selected?".

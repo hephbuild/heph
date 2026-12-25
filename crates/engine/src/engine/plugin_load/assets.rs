@@ -157,7 +157,7 @@ pub(super) fn url_manifest_variant(url: &str, checksum: &str) -> anyhow::Result<
 
 /// How a manifest variant is stored: `None` for a `local` one (used in
 /// place) and for one whose encoding this heph does not know.
-pub(super) fn stored_variant(v: &super::manifest::Variant) -> Option<Variant> {
+pub(crate) fn stored_variant(v: &super::manifest::Variant) -> Option<Variant> {
     let VariantSource::Url {
         checksum,
         executable,

@@ -1651,6 +1651,18 @@ pub mod outputartifact {
         pub view: std::sync::Arc<hcore::hartifactcontent::ViewContent>,
     }
 
+    /// A content an in-process engine component produced and owns, handed
+    /// to consumers as is: a plugin asset target's file, read from the
+    /// plugin store once fetched (see [`HContent::pending`]).
+    ///
+    /// Like a view it owns no bytes the heph cache should keep, so on the
+    /// uncached path it is a passthrough and is never written to the cache;
+    /// and like a view it is host-only, refused at the plugin ABI.
+    #[derive(Clone)]
+    pub struct ContentInProcess {
+        pub content: std::sync::Arc<dyn HContent>,
+    }
+
     #[derive(Clone)]
     pub enum Content {
         File(ContentFile),
@@ -1658,6 +1670,7 @@ pub mod outputartifact {
         TarPath(ContentPath),
         CpioPath(ContentPath),
         View(ContentView),
+        InProcess(ContentInProcess),
     }
 
     #[derive(Clone)]
@@ -1677,6 +1690,7 @@ pub mod outputartifact {
                 Content::TarPath(p) => Box::new(File::open(&p.path)?),
                 Content::CpioPath(p) => Box::new(File::open(&p.path)?),
                 Content::View(v) => v.view.reader()?,
+                Content::InProcess(c) => c.content.reader()?,
             })
         }
 
@@ -1710,6 +1724,7 @@ pub mod outputartifact {
                 #[expect(clippy::unimplemented, reason = "cpio format is not yet implemented")]
                 Content::CpioPath(_) => unimplemented!("cpio is not implemented"),
                 Content::View(v) => v.view.walk()?,
+                Content::InProcess(c) => c.content.walk()?,
             })
         }
 
@@ -1722,6 +1737,7 @@ pub mod outputartifact {
         fn entry_paths(&self) -> anyhow::Result<Vec<PathBuf>> {
             match &self.content {
                 Content::View(v) => v.view.entry_paths(),
+                Content::InProcess(c) => c.content.entry_paths(),
                 _ => self.walk()?.map(|r| r.map(|e| e.path)).collect(),
             }
         }
@@ -1729,6 +1745,15 @@ pub mod outputartifact {
         fn byte_size(&self) -> Option<u64> {
             match &self.content {
                 Content::View(v) => v.view.byte_size(),
+                Content::InProcess(c) => c.content.byte_size(),
+                _ => None,
+            }
+        }
+
+        fn pending(&self) -> Option<futures::future::BoxFuture<'static, anyhow::Result<()>>> {
+            match &self.content {
+                Content::View(v) => v.view.pending(),
+                Content::InProcess(c) => c.content.pending(),
                 _ => None,
             }
         }

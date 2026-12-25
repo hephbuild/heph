@@ -798,7 +798,8 @@ fn cache_entry_name(artifact: &outputartifact::OutputArtifact) -> String {
         // Packed on the way in, so the entry carries the container suffix.
         outputartifact::Content::Raw(_)
         | outputartifact::Content::File(_)
-        | outputartifact::Content::View(_) => {
+        | outputartifact::Content::View(_)
+        | outputartifact::Content::InProcess(_) => {
             format!("{}_{}.tar", type_prefix, artifact.name)
         }
         // Already a container on disk; copied verbatim.
@@ -983,6 +984,13 @@ impl Engine {
                     })?;
                     (size, ManifestArtifactContentType::Tar, packed_encoding.clone(), packed_name.clone())
                 }
+                // Diverted by `is_passthrough` on the uncached path, the only
+                // one its producers (the engine's plugin asset targets, never
+                // cacheable) take: it is held by the engine, not the cache.
+                outputartifact::Content::InProcess(_) => anyhow::bail!(
+                    "{addr} {name}: an in-process artifact is never written to the cache; \
+                     its target must not be cacheable"
+                ),
                 outputartifact::Content::TarPath(content) => {
                     let (size, encoding, name) = store_container(
                         &*local_cache,

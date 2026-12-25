@@ -147,11 +147,14 @@ mod host_paths;
 pub mod invoke;
 pub mod log_api;
 pub(crate) mod max_age_local;
+mod plugin_files;
 pub mod wall_clock;
 pub use log_api::{
     FollowStep, LogFollower, LogInfo, LogNotStreamed, LogOptions, LogSource, LogUnavailable,
     NoOutputYet, OpenLog,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use plugin_files::PluginFileCounters;
 pub mod output_listing;
 pub use output_listing::{FailureOutputs, ListedFile, ListedGroup, ListedKind, OutputListing};
 pub(crate) mod run_log;

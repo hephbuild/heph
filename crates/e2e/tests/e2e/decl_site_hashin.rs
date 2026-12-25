@@ -106,6 +106,16 @@ fn fixture(driver: &str) -> Option<&'static str> {
     })
 }
 
+/// Registered drivers with no fixture, and why none is needed.
+const NO_FIXTURE: &[(&str, &str)] = &[(
+    // The engine's `//@heph/plugin/<plugin>:file` targets: its def hash is
+    // `plugin` and `path` alone (`plugin_files.rs` parse), and a target of it
+    // resolves only for a plugin loaded from a manifest, which this
+    // workspace has none of.
+    "plugin",
+    "its def hash is its config alone; it needs a manifest-loaded plugin",
+)];
+
 /// What fixtures that need a target to point at point at.
 const BASE: &str = r#"target(name = "txt", driver = "textfile", text = "hi")
 "#;
@@ -285,7 +295,11 @@ async fn moved_target_same_hashin_every_registered_driver() {
     let root = dir.path();
     write(root, ".hephconfig", CONFIG);
     let registered = engine(root).driver_names();
-    let missing: Vec<&String> = registered.iter().filter(|d| fixture(d).is_none()).collect();
+    let exempt = |d: &str| NO_FIXTURE.iter().any(|(name, _why)| *name == d);
+    let missing: Vec<&String> = registered
+        .iter()
+        .filter(|d| fixture(d).is_none() && !exempt(d))
+        .collect();
     assert!(
         missing.is_empty(),
         "registered drivers with no fixture in `fixture`: {missing:?}"
