@@ -458,7 +458,8 @@ async fn a_revision_cleaned_and_rebuilt_alike_while_unused_is_served() -> anyhow
 /// The same for a non-reproducible target `--force`-rebuilt by another `heph`
 /// while the request was not using it: the key holds other outputs now.
 /// Serving them under the hashout this request already handed out would be a
-/// silently wrong build.
+/// silently wrong build. It gets its own bytes while they are there, and an
+/// error once they are not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_revision_rebuilt_differently_while_unused_is_not_served() -> anyhow::Result<()> {
     use heph::engine::ResultOptions;
@@ -511,15 +512,28 @@ async fn a_revision_rebuilt_differently_while_unused_is_not_served() -> anyhow::
     );
     drop(rebuilt);
 
-    let err = match resolve_all(&resident, &rs, &addr, &opts).await {
-        Ok(r) => panic!(
-            "served {:?} under this request's hashout (first build {first_bytes:?}, \
-             rebuild {rebuilt_bytes:?})",
-            common::artifact_string(&r)
-        ),
-        Err(e) => e,
-    };
-    assert!(is_revision_changed(&err, &addr), "got: {err:#}");
+    // The rebuild wrote beside what this request resolved, so it still reads
+    // its own bytes.
+    let again = resolve_all(&resident, &rs, &addr, &opts).await?;
+    assert_eq!(common::artifact_string(&again), first_bytes);
+    drop(again);
+
+    // Deleted, they are gone, and what is built there next is not them.
+    let stats = other
+        .clone()
+        .clean(
+            other.new_state(),
+            &heph::htmatcher::Matcher::Addr(addr.clone()),
+            heph::engine::Discovery::Complete,
+        )
+        .await?;
+    assert_eq!(stats.revisions_removed, 1, "{stats:?}");
+    drop(resolve_all(&other, &other.new_state(), &addr, &opts).await?);
+    // Its own bytes may still be in this process's memory tier.
+    match resolve_all(&resident, &rs, &addr, &opts).await {
+        Ok(r) => assert_eq!(common::artifact_string(&r), first_bytes),
+        Err(err) => assert!(is_revision_changed(&err, &addr), "got: {err:#}"),
+    }
     Ok(())
 }
 
