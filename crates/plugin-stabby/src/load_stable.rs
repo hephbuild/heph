@@ -123,7 +123,7 @@ fn plugin_abi_version(lib: &libloading::Library) -> Option<String> {
 }
 
 /// The plugin ABI versions this host loads: `^MIN_PLUGIN_ABI`. Pre-1.0 that is
-/// one minor's lane (`^0.24.0` = `>=0.24.0, <0.25.0`): a patch is additive, so
+/// one minor's lane (`^0.27.0` = `>=0.27.0, <0.28.0`): a patch is additive, so
 /// a plugin a few patches newer or older than the host loads; a minor is a
 /// break, which raises `MIN_PLUGIN_ABI` to the new `x.y.0`.
 pub fn accepted_plugin_abi() -> anyhow::Result<semver::VersionReq> {
@@ -308,11 +308,16 @@ pub fn decode_functions(
 /// `functions` is the loading engine's function slot. The plugin's create entry
 /// gets a registry handle resolving through it — this instance's own, so two
 /// engines in one process never see each other's functions.
+///
+/// `assets` answers the plugin's `ctx.asset` calls through that same handle:
+/// `None` for a library loaded with no manifest, whose every `asset` call
+/// fails saying so.
 pub fn load(
     path: &std::path::Path,
     cfg: &convert::CreateConfig,
     runtime: tokio::runtime::Handle,
     functions: Arc<FunctionSlot>,
+    assets: Option<Arc<dyn crate::host::HostAssets>>,
 ) -> anyhow::Result<LoadedComponents> {
     use crate::abi::PluginComponents;
     use anyhow::Context;
@@ -385,7 +390,7 @@ pub fn load(
         // on this engine's runtime.
         create(
             cfg,
-            crate::host::HostFunctionRegistry::wrap(functions, runtime),
+            crate::host::HostFunctionRegistry::wrap_with_assets(functions, runtime, assets),
         )
     };
     // Keep the dylib mapped for the process lifetime (the returned trait objects'
@@ -1699,26 +1704,26 @@ mod tests {
         assert!(min >= semver::Version::new(0, 23, 0), "{min}");
     }
 
-    /// `abi_lane_0_26`: this host loads the 0.26 lane (cache backends) and
-    /// nothing else. A 0.25 plugin's component bundle has no `cache_backends`
-    /// field, and a 0.27 one is a break this host cannot know. And the other
-    /// way: a 0.25 host's lane refuses this ABI, so an old heph never
-    /// misreads a 0.26 plugin's bundle.
+    /// `abi_lane_0_27`: this host loads the 0.27 lane (`ctx.asset`) and
+    /// nothing else. A 0.26 plugin's registry vtable has no `asset`, and a
+    /// 0.28 one is a break this host cannot know. And the other way: a 0.26
+    /// host's lane refuses this ABI, so an old heph never hands a 0.27
+    /// plugin a registry without `asset`.
     #[test]
-    fn abi_lane_0_26() {
+    fn abi_lane_0_27() {
         let path = std::path::Path::new("/p/libok.so");
-        for ok in ["0.26.0", "0.26.1", "0.26.9"] {
+        for ok in ["0.27.0", "0.27.1", "0.27.9"] {
             check_plugin_abi(path, Some(ok)).unwrap_or_else(|e| panic!("{ok}: {e:#}"));
         }
-        for refused in ["0.24.1", "0.25.0", "0.25.1", "0.27.0"] {
+        for refused in ["0.24.1", "0.25.1", "0.26.0", "0.26.1", "0.26.2", "0.28.0"] {
             assert!(
                 check_plugin_abi(path, Some(refused)).is_err(),
                 "{refused} must be refused"
             );
         }
-        let old_host = semver::VersionReq::parse("^0.25.0").expect("req");
+        let old_host = semver::VersionReq::parse("^0.26.0").expect("req");
         let this = semver::Version::parse(plugin_abi::ABI_SEMVER).expect("ABI_SEMVER");
-        assert!(!old_host.matches(&this), "a 0.25 host refuses {this}");
+        assert!(!old_host.matches(&this), "a 0.26 host refuses {this}");
     }
 
     /// A later minor is a break: refused, as newer than this heph.

@@ -55,7 +55,9 @@ use crate::engine::plugin_manifest::{
     AssetKind, Manifest, ManifestBase, PathKindError, Platform, PluginPath, ResolvedSource,
 };
 
+mod ctx_asset;
 mod fetches;
+pub(crate) use ctx_asset::PluginAssetReader;
 pub(crate) use fetches::AssetFetches;
 
 /// The reserved plugin name the engine registers this component under; its
@@ -242,10 +244,25 @@ pub struct PluginFileCounters {
 }
 
 impl PluginFiles {
-    pub(crate) fn insert(&self, name: String, plugin: LoadedPlugin) {
+    pub(crate) fn insert(&self, name: String, plugin: Arc<LoadedPlugin>) {
         if let Ok(mut plugins) = self.plugins.write() {
-            plugins.insert(name, Arc::new(plugin));
+            plugins.insert(name, plugin);
         }
+    }
+
+    /// Holds `variant`'s store entry, through this engine's lazy fetches
+    /// (once per engine, shared, a failure not kept). Drop the future to
+    /// stop waiting.
+    pub(crate) fn fetch(
+        &self,
+        variant: Variant,
+        source: Arc<dyn Source>,
+    ) -> anyhow::Result<BoxFuture<'static, anyhow::Result<Arc<HeldAsset>>>> {
+        let store = self
+            .store
+            .get()
+            .context("internal: manifest plugins were loaded with no plugin store")?;
+        Ok(self.fetches.ensure(store, variant, source))
     }
 
     /// The store lazy assets are fetched to: the load's. Set before the

@@ -342,6 +342,54 @@ impl SeamSpawn {
 pub struct HostFunctionRegistry {
     slot: Arc<FunctionSlot>,
     seam: SeamSpawn,
+    /// What answers `asset` for this plugin; `None` for a plugin that ships
+    /// no files (not loaded from a manifest).
+    assets: Option<Arc<dyn HostAssets>>,
+    /// The `asset` calls in flight by cancel key, and the cancels that came
+    /// before their call.
+    cancels: std::sync::Mutex<std::collections::HashMap<u64, AssetCancel>>,
+}
+
+/// One asset of the calling plugin as the host resolved it, before it
+/// crosses the seam as an [`AssetTree`](crate::abi::AssetTree).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostAssetTree {
+    /// A directory for an archive or a `local` tree; the file itself for a
+    /// file asset.
+    pub root: std::path::PathBuf,
+    /// Every regular file, sorted by relpath bytes; a file asset's one file
+    /// is named by the asset's name.
+    pub files: Vec<HostAssetFile>,
+}
+
+/// One regular file of a [`HostAssetTree`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostAssetFile {
+    pub relpath: String,
+    /// 64 lowercase hex for a stored asset; empty for a `local` one, whose
+    /// digests the plugin computes itself.
+    pub sha256: String,
+    pub executable: bool,
+}
+
+/// The host's side of a native plugin's `ctx.asset`: one per plugin
+/// instance, answering for that plugin's assets only.
+pub trait HostAssets: Send + Sync {
+    /// The plugin's asset `name`, usable for as long as the engine lives.
+    /// Dropping the future stops waiting: a shared fetch it joined goes on
+    /// while another caller waits on it.
+    fn asset(
+        &self,
+        name: &str,
+    ) -> futures::future::BoxFuture<'static, anyhow::Result<HostAssetTree>>;
+}
+
+/// An `asset` call's cancel state, by cancel key.
+enum AssetCancel {
+    /// The call is blocked on this token.
+    Waiting(hcore::hasync::StdCancellationToken),
+    /// The cancel came first: the call, when it arrives, returns `Cancelled`.
+    Early,
 }
 
 impl HostFunctionRegistry {
@@ -357,20 +405,123 @@ impl HostFunctionRegistry {
     /// spawning callback bodies on `handle` (the engine's runtime) — see
     /// [`SeamSpawn`].
     pub fn wrap(slot: Arc<FunctionSlot>, handle: tokio::runtime::Handle) -> DynFunctionRegistry {
+        Self::wrap_with_assets(slot, handle, None)
+    }
+
+    /// [`Self::wrap`], with `assets` answering the plugin's `asset` calls.
+    /// An `asset` call blocks its plugin thread on `handle` until `assets`
+    /// answers or the call is cancelled.
+    pub fn wrap_with_assets(
+        slot: Arc<FunctionSlot>,
+        handle: tokio::runtime::Handle,
+        assets: Option<Arc<dyn HostAssets>>,
+    ) -> DynFunctionRegistry {
         dynify(stabby::boxed::Box::new(HostFunctionRegistry {
             slot,
             seam: SeamSpawn::on(handle, Self::span()),
+            assets,
+            cancels: std::sync::Mutex::default(),
         }))
     }
 
     /// Runtime-less variant for in-process test harnesses: callback bodies run
     /// inline on the polling thread, which is the caller's own driver.
     pub fn wrap_inline(slot: Arc<FunctionSlot>) -> DynFunctionRegistry {
+        Self::wrap_inline_with_assets(slot, None)
+    }
+
+    /// [`Self::wrap_inline`] with `assets`: an `asset` call drives the
+    /// answer on its own thread with no runtime, so `assets` must need none.
+    pub fn wrap_inline_with_assets(
+        slot: Arc<FunctionSlot>,
+        assets: Option<Arc<dyn HostAssets>>,
+    ) -> DynFunctionRegistry {
         dynify(stabby::boxed::Box::new(HostFunctionRegistry {
             slot,
             seam: SeamSpawn::inline(Self::span()),
+            assets,
+            cancels: std::sync::Mutex::default(),
         }))
     }
+
+    fn cancels(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<u64, AssetCancel>> {
+        // Every update is one insert or remove: a panic leaves the map whole.
+        self.cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The body of `asset`: blocks until `assets` answers `name`, or the
+    /// call named `cancel_key` is cancelled.
+    fn asset_blocking(&self, name: &str, cancel_key: u64) -> anyhow::Result<HostAssetTree> {
+        use hcore::hasync::Cancellable as _;
+        let assets = self.assets.as_ref().with_context(|| {
+            format!("reading asset {name:?}: this plugin was not loaded from a manifest, so it ships no files")
+        })?;
+        let token = {
+            let mut cancels = self.cancels();
+            if let Some(AssetCancel::Early) = cancels.remove(&cancel_key) {
+                return Err(anyhow::Error::new(hplugin::error::CancelledError));
+            }
+            let token = hcore::hasync::StdCancellationToken::new();
+            cancels.insert(cancel_key, AssetCancel::Waiting(token.clone()));
+            token
+        };
+        let answer = assets.asset(name);
+        let wait = async {
+            let cancelled = token.cancelled();
+            match futures::future::select(answer, cancelled).await {
+                futures::future::Either::Left((got, _)) => got,
+                futures::future::Either::Right(((), _)) => {
+                    Err(anyhow::Error::new(hplugin::error::CancelledError))
+                }
+            }
+        };
+        let wait = tracing::Instrument::instrument(wait, self.seam.span.clone());
+        let got =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &self.seam.handle {
+                Some(handle) => handle.block_on(wait),
+                None => futures::executor::block_on(wait),
+            }));
+        self.cancels().remove(&cancel_key);
+        got.unwrap_or_else(|panic| {
+            Err(anyhow::anyhow!(
+                "reading asset {name:?} panicked in the host: {}",
+                panic_text(panic.as_ref())
+            ))
+        })
+    }
+}
+
+/// What crosses the seam for `got`: the tree, or only its error.
+fn asset_tree_to_stable(name: &str, got: anyhow::Result<HostAssetTree>) -> crate::abi::AssetTree {
+    let tree = got.and_then(|tree| {
+        let root = tree.root.to_str().with_context(|| {
+            format!(
+                "reading asset {name:?}: its path {} is not UTF-8",
+                tree.root.display()
+            )
+        })?;
+        Ok(crate::abi::AssetTree {
+            root: root.into(),
+            files: tree
+                .files
+                .iter()
+                .map(|f| crate::abi::AssetFile {
+                    relpath: f.relpath.as_str().into(),
+                    sha256: f.sha256.as_str().into(),
+                    executable: f.executable,
+                })
+                .collect(),
+            error: SVec::new(),
+        })
+    });
+    tree.unwrap_or_else(|e| crate::abi::AssetTree {
+        root: SString::new(),
+        files: SVec::new(),
+        // Typed when it is a cancel or a diagnostic.
+        error: encode_svec(&convert::error_to_pb(&e)),
+    })
 }
 
 impl StableFunctionRegistry for HostFunctionRegistry {
@@ -451,6 +602,24 @@ impl StableFunctionRegistry for HostFunctionRegistry {
             fut,
             |m| frame_bytes(error_body(m)),
         )))
+    }
+
+    extern "C" fn asset(&self, name: SString, cancel_key: u64) -> crate::abi::AssetTree {
+        let name = name.as_str();
+        asset_tree_to_stable(name, self.asset_blocking(name, cancel_key))
+    }
+
+    extern "C" fn cancel_asset(&self, cancel_key: u64) {
+        let mut cancels = self.cancels();
+        match cancels.get(&cancel_key) {
+            Some(AssetCancel::Waiting(token)) => token.cancel(),
+            Some(AssetCancel::Early) => {}
+            // Kept until its call arrives. A cancel racing a call that has
+            // just returned leaves one such entry for the handle's life.
+            None => {
+                cancels.insert(cancel_key, AssetCancel::Early);
+            }
+        }
     }
 }
 

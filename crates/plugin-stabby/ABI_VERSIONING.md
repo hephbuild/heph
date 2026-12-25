@@ -12,7 +12,7 @@ in order:
    reads the same whatever layout either side has. The host reads it before
    calling anything else in the plugin and accepts exactly the versions
    matching the caret requirement `^MIN_PLUGIN_ABI` (`crates/plugin-abi/src/lib.rs`;
-   pre-1.0, `^0.26.0` = `>=0.26.0, <0.27.0`), compared as semver. A plugin
+   pre-1.0, `^0.27.0` = `>=0.27.0, <0.28.0`), compared as semver. A plugin
    without the symbol predates 0.17.0 and is refused the same way. A plugin
    from a **later minor** is unsupported and refused: the host cannot know
    what that break changed. A later *patch* loads.
@@ -247,6 +247,21 @@ skipped in silence.
 
 ## History of breaks
 
+- **0.27.0** (break, vtable) — `ctx.asset`. `StableFunctionRegistry`, the
+  per-instance host handle `heph_plugin_create` receives, gains
+  `asset(name, cancel_key) -> AssetTree` (the calling plugin's asset, fetched
+  once per engine if lazy; blocks the calling plugin thread) and
+  `cancel_asset(cancel_key)` (releases a blocked call whose caller was
+  cancelled), appended after its existing methods, so the slots up to 0.26.2
+  keep their order. `AssetTree { root, files: [AssetFile], error }` and
+  `AssetFile { relpath, sha256, executable }` hold only `SString`, `SVec` and
+  `bool`. `CreateFn`'s Rust signature is unchanged, but its stabby layout
+  report changes with the vtable, so `get_stabbied` refuses a 0.26 plugin as
+  the semver check already does. `CreateConfig.name` (4) becomes normative:
+  the SDK's `plugin_file` builds addresses from it. `MIN_PLUGIN_ABI` rises to
+  0.27.0 and every plugin is rebuilt — BREAKING for third-party plugins. The
+  version skews 0.26.1 and 0.26.2 describe below cannot arise in this lane:
+  every host and plugin in it has both.
 - **0.26.2** (additive patch) — `ProviderExecutor::states_at`, the states one
   package declares, crosses the seam. A plugin that knows the declaring package
   had only `states_under` to ask with, which evaluates every BUILD file below it

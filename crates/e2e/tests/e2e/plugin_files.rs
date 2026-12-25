@@ -938,6 +938,330 @@ async fn requested_asset_target_is_fetched() {
     assert!(text(&err).contains("reading the outputs of"), "{err:#}");
 }
 
+/// A host running `drivers` entries that keeps the plugin's `ctx`: a
+/// [`PluginCtx`](hplugin_sdk::stabby::PluginCtx) over the registry handle a
+/// native plugin's `heph_plugin_create` receives, answering `ctx.asset` from
+/// the plugin's files as a loaded cdylib's does.
+#[derive(Default)]
+struct CtxHost {
+    ctx: std::sync::Mutex<Option<hplugin_sdk::stabby::PluginCtx>>,
+}
+
+impl PluginHost for CtxHost {
+    fn check_requires(&self, _: &str, _: &serde_json::Value) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn components(&self) -> &[ComponentKind] {
+        &[ComponentKind::Drivers]
+    }
+    fn requires_summary(&self) -> String {
+        "anything".to_owned()
+    }
+    fn instantiate(&self, init: &PluginInit, source: HostedSource) -> anyhow::Result<PluginParts> {
+        let reg = hplugin_stabby::host::HostFunctionRegistry::wrap_with_assets(
+            Arc::clone(&init.functions),
+            init.runtime.clone(),
+            Some(source.assets),
+        );
+        *self
+            .ctx
+            .lock()
+            .map_err(|err| anyhow::anyhow!("ctx lock poisoned: {err}"))? =
+            Some(hplugin_sdk::stabby::PluginCtx::new(reg));
+        Ok(PluginParts {
+            drivers: vec![PluginDriver::Managed(Box::new(
+                pluginexec::Driver::new_bash(),
+            ))],
+            ..Default::default()
+        })
+    }
+}
+
+/// An engine loading plugin `p` through [`CtxHost`] (host `ctx.c`), its
+/// store at `store`: the engine and the plugin's `ctx`.
+fn ctx_engine(fx: &Fx, store: &Path) -> (Arc<Engine>, hplugin_sdk::stabby::PluginCtx) {
+    let mut m = manifest(&fx.server.url("/"));
+    m.as_object_mut()
+        .expect("manifest object")
+        .insert("host".to_owned(), json!({"name": "ctx.c", "requires": 1}));
+    let spec = fx.spec("ctx", &m);
+    let host = Arc::new(CtxHost::default());
+    let e = fx.engine_mut(None, store, &[spec], |e| {
+        let host = Arc::clone(&host);
+        e.register_plugin("ctx", move |_| {
+            Ok(PluginParts {
+                hosts: vec![HostDef {
+                    local: "c".to_owned(),
+                    host,
+                }],
+                ..Default::default()
+            })
+        })
+        .expect("ctx host");
+    });
+    let ctx = host.ctx.lock().expect("ctx").clone().expect("instantiated");
+    (Arc::new(e), ctx)
+}
+
+/// Ten concurrent `ctx.asset("x")` make one fetch, each answered with a
+/// verified one-file tree named by the asset; a start-up asset answers with
+/// no fetch; a failed fetch is not kept, the next call retries; an archive
+/// asset reads verified.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ctx_asset_once_per_engine() {
+    let fx = Fx::new();
+    fx.server.set(
+        "/x",
+        vec![Resp::Trickle(X.to_vec(), Duration::from_millis(300))],
+    );
+    let (e, ctx) = ctx_engine(&fx, &fx.store());
+    let trees = futures::future::try_join_all((0..10).map(|_| ctx.asset("x")))
+        .await
+        .expect("x");
+    for t in &trees {
+        assert_eq!(t.name(), "x");
+        assert!(t.is_file());
+        assert_eq!(t.files().collect::<Vec<_>>(), ["x"]);
+        assert_eq!(t.read("x").expect("read x"), X);
+    }
+    assert_eq!(fx.server.hits("/x"), 1);
+    assert_eq!(e.plugin_file_counters().fetches, 1);
+
+    let lib = ctx.asset("lib").await.expect("lib");
+    assert_eq!(lib.read("lib").expect("read lib"), LIB);
+    assert_eq!(e.plugin_file_counters().fetches, 1, "a start-up asset");
+    assert_eq!(fx.server.hits("/lib"), 1, "fetched at load only");
+
+    let src = ctx.asset("src").await.expect("src");
+    assert!(!src.is_file());
+    assert_eq!(
+        src.read("scripts/build.sh").expect("read build.sh"),
+        b"build\n"
+    );
+    assert_eq!(
+        src.files().collect::<Vec<_>>(),
+        ["scripts/build.sh", "scripts/extra.txt", "scripts/sub/f"]
+    );
+
+    let err = ctx.asset("nope").await.expect_err("no such asset");
+    assert!(
+        text(&err).contains("plugin p has no asset \"nope\""),
+        "{err:#}"
+    );
+
+    // A fresh engine and store, whose first fetch of `x` fails.
+    fx.server.set(
+        "/x",
+        vec![Resp::Status("404 Not Found"), Resp::Body(X.to_vec())],
+    );
+    let hits = fx.server.hits("/x");
+    let (_e, ctx) = ctx_engine(&fx, &fx.dir.path().join("store2"));
+    ctx.asset("x").await.expect_err("the fetch fails");
+    let x = ctx.asset("x").await.expect("the next call retries");
+    assert_eq!(x.read("x").expect("read x"), X);
+    assert_eq!(fx.server.hits("/x"), hits + 2);
+}
+
+/// A cancelled `ctx.asset` caller gets `Cancelled` promptly while the shared
+/// fetch goes on for another caller; a fetch no caller waits on any more is
+/// aborted, so the next call fetches again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ctx_asset_cancelled() {
+    let fx = Fx::new();
+    fx.server.set(
+        "/x",
+        vec![Resp::Trickle(X.to_vec(), Duration::from_millis(2500))],
+    );
+    let (_e, ctx) = ctx_engine(&fx, &fx.store());
+    let waiter = tokio::spawn({
+        let ctx = ctx.clone();
+        async move { ctx.asset("x").await.map(|t| t.read("x")) }
+    });
+    // The waiter starts the fetch, so cancelling the other caller can never
+    // leave it alone on the fetch and abort it.
+    fx.server.wait_for_hits("/x", 1).await;
+    assert_eq!(fx.server.hits("/x"), 1, "the fetch is in flight");
+    let token = hcore::hasync::StdCancellationToken::new();
+    let cancelled = tokio::spawn({
+        let (ctx, token) = (ctx.clone(), token.clone());
+        async move { ctx.asset_cancellable("x", &token).await.map(|_| ()) }
+    });
+    // Time for the caller to join the fetch. Nothing observes the join, so
+    // on a slow runner it may be cancelled before it joins: the test then
+    // passes without exercising the wait, never fails.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let at = Instant::now();
+    token.cancel();
+    let err = cancelled
+        .await
+        .expect("join")
+        .expect_err("the caller is cancelled");
+    assert!(
+        at.elapsed() < Duration::from_millis(1000),
+        "{:?}",
+        at.elapsed()
+    );
+    assert!(hplugin::error::is_cancelled(&err), "{err:#}");
+    assert!(!waiter.is_finished(), "the fetch goes on");
+    let x = waiter.await.expect("join").expect("x").expect("read x");
+    assert_eq!(x, X);
+    assert_eq!(fx.server.hits("/x"), 1);
+
+    // A lone caller, cancelled: its fetch is aborted, the next call fetches.
+    fx.server.set(
+        "/x",
+        vec![
+            Resp::Trickle(X.to_vec(), Duration::from_millis(2500)),
+            Resp::Body(X.to_vec()),
+        ],
+    );
+    let (_e, ctx) = ctx_engine(&fx, &fx.dir.path().join("store2"));
+    let token = hcore::hasync::StdCancellationToken::new();
+    let lone = tokio::spawn({
+        let (ctx, token) = (ctx.clone(), token.clone());
+        async move { ctx.asset_cancellable("x", &token).await.map(|_| ()) }
+    });
+    fx.server.wait_for_hits("/x", 2).await;
+    assert_eq!(fx.server.hits("/x"), 2, "the second fetch is in flight");
+    token.cancel();
+    let err = lone.await.expect("join").expect_err("cancelled");
+    assert!(hplugin::error::is_cancelled(&err), "{err:#}");
+    // Straight away: the cancelled caller's drop took the fetch out of the
+    // registry, so this call cannot join it however slowly it is torn down.
+    let at = Instant::now();
+    let x = ctx.asset("x").await.expect("x");
+    assert_eq!(x.read("x").expect("read x"), X);
+    assert_eq!(fx.server.hits("/x"), 3, "the aborted fetch is not joined");
+    assert!(
+        at.elapsed() < Duration::from_millis(1500),
+        "{:?}",
+        at.elapsed()
+    );
+}
+
+/// The file the native plugin's target depends on.
+const DECL_PATH: &str = "src/scripts/build.sh";
+
+/// A host running `providers` entries: the plugin's provider answers one
+/// target, `//gen:c`, whose dep is the plugin's own file [`DECL_PATH`],
+/// addressed through the SDK as a native plugin addresses it.
+struct DeclHost;
+
+impl PluginHost for DeclHost {
+    fn check_requires(&self, _: &str, _: &serde_json::Value) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn components(&self) -> &[ComponentKind] {
+        &[ComponentKind::Providers]
+    }
+    fn requires_summary(&self) -> String {
+        "anything".to_owned()
+    }
+    fn instantiate(&self, init: &PluginInit, _: HostedSource) -> anyhow::Result<PluginParts> {
+        let dep = hplugin_sdk::plugin_file_in(&init.name, DECL_PATH)?;
+        let target = heph::pluginstatictarget::Target {
+            addr: "//gen:c".to_owned(),
+            driver: "bash".to_owned(),
+            run: Some("cat $SRC > $OUT".to_owned()),
+            out: std::collections::HashMap::from([(String::new(), vec!["c.txt".to_owned()])]),
+            deps: std::collections::HashMap::from([(String::new(), vec![dep.to_string()])]),
+            ..Default::default()
+        };
+        Ok(PluginParts {
+            provider: Some(Box::new(heph::pluginstatictarget::Provider::new(vec![
+                target,
+            ])?)),
+            ..Default::default()
+        })
+    }
+}
+
+/// `m` hosted by [`DeclHost`] (host `decl.q`, its `lib` a `providers`
+/// entry).
+fn decl_manifest(mut m: Value) -> Value {
+    let o = m.as_object_mut().expect("manifest object");
+    o.insert("host".to_owned(), json!({"name": "decl.q", "requires": 1}));
+    o.insert("entries".to_owned(), json!({"providers": "lib"}));
+    m
+}
+
+/// An engine loading `spec` with [`DeclHost`] registered.
+fn decl_engine(fx: &Fx, store: &Path, spec: PluginSpec) -> Arc<Engine> {
+    Arc::new(fx.engine_mut(None, store, &[spec], |e| {
+        e.register_plugin("decl", |_| {
+            Ok(PluginParts {
+                hosts: vec![HostDef {
+                    local: "q".to_owned(),
+                    host: Arc::new(DeclHost),
+                }],
+                ..Default::default()
+            })
+        })
+        .expect("decl host");
+    }))
+}
+
+/// A native plugin's dep built with `plugin_file` is the address a BUILD
+/// file names (what `heph.plugin.file` gives), and resolves to the asset's
+/// file. Its consumer's key moves with a `local` file's bytes and exec bit
+/// (I21), and with a `url` asset's checksum.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_plugin_declares_asset_dep() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let want = heph::htaddr::parse_addr(&format!("{P}\"{DECL_PATH}\"")).expect("addr");
+    assert_eq!(
+        hplugin_sdk::plugin_file_in("p", DECL_PATH).expect("plugin_file"),
+        want
+    );
+
+    // `local`: the consumer runs, and its key follows the file.
+    let fx = Fx::new();
+    let (spec, dir) = local_spec(&fx, false);
+    let path = std::path::PathBuf::from(match &spec.identifier {
+        PluginIdentifier::Path(p) => p.clone(),
+        other => panic!("{other:?}"),
+    });
+    let m: Value =
+        serde_json::from_slice(&std::fs::read(&path).expect("read manifest")).expect("json");
+    std::fs::write(&path, decl_manifest(m).to_string()).expect("write manifest");
+    let e = decl_engine(&fx, &fx.store(), spec);
+    assert_eq!(run(&e, "//gen:c").await.expect("c"), "build\n");
+    let key = hashin(&e, "//gen:c").await;
+    assert_eq!(hashin(&e, "//gen:c").await, key, "unedited, the same key");
+    let file = dir.join("tree").join(DECL_PATH.trim_start_matches("src/"));
+    std::fs::write(&file, b"build, edited\n").expect("edit");
+    let edited = hashin(&e, "//gen:c").await;
+    assert_ne!(edited, key, "the bytes move the key");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    assert_ne!(
+        hashin(&e, "//gen:c").await,
+        edited,
+        "the exec bit moves the key"
+    );
+    assert_eq!(fx.server.total(), 0, "a local plugin fetches nothing");
+
+    // `url`: the same file in a release whose archive checksum moved.
+    let fx = Fx::new();
+    let base = fx.server.url("/");
+    let mut keys = Vec::new();
+    for (tar, extra) in [("src.tar", b"e1\n"), ("src2.tar", b"e2\n")] {
+        let mut m = decl_manifest(manifest(&base));
+        m.as_object_mut()
+            .and_then(|o| o.get_mut("assets"))
+            .and_then(Value::as_object_mut)
+            .expect("assets")
+            .insert(
+                "src".to_owned(),
+                json!([{"url": format!("{base}{tar}"), "encoding": "tar",
+                        "checksum": sum(&src_tar(extra))}]),
+            );
+        let e = decl_engine(&fx, &fx.store(), fx.spec("p", &m));
+        assert_eq!(run(&e, "//gen:c").await.expect("c"), "build\n");
+        keys.push(hashin(&e, "//gen:c").await);
+    }
+    assert_ne!(keys[0], keys[1], "the checksum moves the key");
+}
+
 /// A local HTTP/1.1 server: each path answers from its list in order, the
 /// last answer repeating; an unrouted path gets a 404. It records every
 /// request's path.

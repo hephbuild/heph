@@ -26,6 +26,10 @@
 //! It also exports a third-party credential presenter, `vault` ([`Vault`]),
 //! which [`VAULT_ENV`] makes declare a name the host reserves.
 //!
+//! The sixth, `assets`, reads the plugin's own files through `ctx.asset`
+//! (ABI 0.27.0), for `plugin_dylib.rs`'s `native_plugin_reads_an_asset`;
+//! [`ABI_0_26_ENV`] makes the cdylib report ABI 0.26.1, from before it.
+//!
 //! The first driver, `tool`: its own `parse` declares the entrypoint (no exec
 //! underneath), and its `run` spawns `/bin/sh -c SCRIPT sh <args>` through the
 //! SDK's foreground spawn with everything the run's `RunOptions` carry. It is
@@ -395,6 +399,13 @@ fn old_abi() -> bool {
     std::env::var_os(OLD_ABI_ENV).is_some()
 }
 
+/// Set in heph's environment, the cdylib reports ABI 0.26.1: a plugin from
+/// before `ctx.asset` (0.27.0), which the host refuses.
+const ABI_0_26_ENV: &str = "HEPH_TEST_PLUGIN_ABI_0_26";
+
+/// The last ABI lane before `ctx.asset`.
+const ABI_0_26: &std::ffi::CStr = c"0.26.1";
+
 /// Set in heph's environment to `config`, `parse`, `apply_transitive` or
 /// `run`, the `fault` driver panics in that call, with the payload
 /// `fault: <call> exploded`: `plugin_dylib.rs`'s seam-panic rows. Set to
@@ -740,6 +751,125 @@ impl ManagedDriver for HostPaths {
     }
 }
 
+/// The `assets` driver's output, relative to the target's package.
+const ASSETS_OUT: &str = "assets.txt";
+
+/// The template file of asset `templates` the `assets` driver reads.
+const TEMPLATE: &str = "greeting.txt";
+
+/// The sixth driver, `assets`: reads the plugin's own files through
+/// `ctx.asset`, for `plugin_dylib.rs`'s `native_plugin_reads_an_asset`. Its
+/// `parse` folds the digests of `templates/greeting.txt` and of the file asset
+/// `protoc` into the def hash (never a path: a store or plugin directory is
+/// host-specific); its `run` writes `template=<greeting.txt>` and
+/// `protoc=<what protoc printed>` into `assets.txt`, running `protoc` from its
+/// asset through `execrunner`.
+struct Assets {
+    ctx: plugin_sdk::stabby::PluginCtx,
+}
+
+#[async_trait::async_trait]
+impl ManagedDriver for Assets {
+    fn config(&self, _req: ConfigRequest) -> anyhow::Result<ConfigResponse> {
+        Ok(ConfigResponse {
+            name: "assets".to_string(),
+        })
+    }
+
+    fn schema(&self) -> DriverSchema {
+        DriverSchema::default()
+    }
+
+    async fn parse(
+        &self,
+        req: ParseRequest,
+        ctoken: &(dyn Cancellable + Send + Sync),
+    ) -> anyhow::Result<ParseResponse> {
+        let addr = &req.target_spec.addr;
+        let templates = self.ctx.asset_cancellable("templates", ctoken).await?;
+        let protoc = self.ctx.asset_cancellable("protoc", ctoken).await?;
+        let mut hash = b"entrypoint-test-assets\0".to_vec();
+        hash.extend_from_slice(templates.digest_of(TEMPLATE)?.as_bytes());
+        let tool = protoc.digest("protoc")?;
+        hash.extend_from_slice(format!("\0{}\0{}", tool.sha256, tool.executable).as_bytes());
+        let pkg = addr.package.as_str();
+        let out = if pkg.is_empty() {
+            ASSETS_OUT.to_string()
+        } else {
+            format!("{pkg}/{ASSETS_OUT}")
+        };
+        Ok(ParseResponse {
+            target_def: TargetDef {
+                addr: addr.clone(),
+                outputs: vec![Output {
+                    group: String::new(),
+                    paths: vec![Path {
+                        content: Content::FilePath(out),
+                        codegen_tree: CodegenMode::None,
+                        collect: true,
+                    }],
+                }],
+                hash,
+                ..Default::default()
+            },
+        })
+    }
+
+    async fn apply_transitive(
+        &self,
+        req: ApplyTransitiveRequest,
+        _ctoken: &(dyn Cancellable + Send + Sync),
+    ) -> anyhow::Result<ApplyTransitiveResponse> {
+        Ok(ApplyTransitiveResponse {
+            target_def: req.target_def,
+        })
+    }
+
+    async fn run<'a, 'io>(
+        &self,
+        req: ManagedRunRequest<'a, 'io>,
+        ctoken: &(dyn Cancellable + Send + Sync),
+    ) -> anyhow::Result<ManagedRunResponse> {
+        let templates = self.ctx.asset_cancellable("templates", ctoken).await?;
+        let template = templates.read(TEMPLATE)?;
+        let protoc = self.ctx.asset_cancellable("protoc", ctoken).await?;
+        let spec = hproc::proc_exec::Spec {
+            program: protoc.root().to_path_buf(),
+            args: vec![],
+            env: vec![],
+            cwd: req.sandbox_ws_dir.clone(),
+            stdin: hproc::proc_exec::StdioSpec::Null,
+            stdout: hproc::proc_exec::StdioSpec::Piped,
+            stderr: hproc::proc_exec::StdioSpec::Piped,
+            setsid: false,
+            ctty: false,
+        };
+        let ran = hexecrunner::output(hexecrunner::RunnerRef::local(), spec, ctoken)
+            .await
+            .context("run protoc from its asset")?;
+        anyhow::ensure!(
+            ran.status.success(),
+            "protoc failed: {}",
+            String::from_utf8_lossy(&ran.stderr)
+        );
+        let pkg = req.request.target.addr.package.as_str();
+        let out = if pkg.is_empty() {
+            req.sandbox_ws_dir.join(ASSETS_OUT)
+        } else {
+            req.sandbox_ws_dir.join(pkg).join(ASSETS_OUT)
+        };
+        if let Some(dir) = out.parent() {
+            std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+        }
+        let mut body = b"template=".to_vec();
+        body.extend_from_slice(&template);
+        body.extend_from_slice(b"protoc=");
+        body.extend_from_slice(&ran.stdout);
+        std::fs::write(&out, body).with_context(|| format!("write {}", out.display()))?;
+        Ok(ManagedRunResponse::default())
+    }
+}
+
 /// Stable ABI create entry. The create config also records the host's
 /// capabilities for the SDK, which refuses an entrypoint on a host without
 /// them. A driver that fails to export (a `fault` whose `config()` panics)
@@ -747,8 +877,9 @@ impl ManagedDriver for HostPaths {
 #[stabby::export]
 pub extern "C" fn heph_plugin_create(
     cfg: stabby::vec::Vec<u8>,
-    _functions: DynFunctionRegistry,
+    functions: DynFunctionRegistry,
 ) -> PluginComponents {
+    let ctx = plugin_sdk::stabby::PluginCtx::new(functions);
     create_entry(&cfg, |cfg| {
         fault_at("create_panic");
         match std::env::var(FAULT_ENV).as_deref() {
@@ -762,6 +893,7 @@ pub extern "C" fn heph_plugin_create(
             named_managed_driver(&cfg.name, Stream)?,
             named_managed_driver(&cfg.name, HostPaths)?,
             named_managed_driver(&cfg.name, Fault)?,
+            named_managed_driver(&cfg.name, Assets { ctx })?,
         ]
         .into_iter()
         .collect();
@@ -792,6 +924,9 @@ pub extern "C" fn heph_plugin_create(
 pub extern "C" fn heph_plugin_abi_semver() -> *const std::ffi::c_char {
     if old_abi() {
         return OLD_ABI.as_ptr();
+    }
+    if std::env::var_os(ABI_0_26_ENV).is_some() {
+        return ABI_0_26.as_ptr();
     }
     plugin_sdk::stabby::abi_semver()
 }

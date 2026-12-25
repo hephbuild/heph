@@ -90,16 +90,18 @@ impl PluginHost for NativeHost {
                 entry.path.as_str()
             )
         })?;
-        Ok(load_library(init, &library, source.options)?.0)
+        Ok(load_library(init, &library, source.options, Some(source.assets))?.0)
     }
 }
 
 /// `dlopen`s `library` and has it create its components, with `options` as
-/// the `.hephconfig` entry's; returns them and the ABI version it exports.
+/// the `.hephconfig` entry's and `assets` answering its `ctx.asset`; returns
+/// them and the ABI version it exports.
 fn load_library(
     init: &PluginInit,
     library: &Path,
     options: crate::engine::config_yaml::Options,
+    assets: Option<Arc<dyn hplugin_stabby::host::HostAssets>>,
 ) -> anyhow::Result<(PluginParts, String)> {
     let hplugin_stabby::load_stable::LoadedComponents {
         provider,
@@ -122,6 +124,7 @@ fn load_library(
         ),
         init.runtime.clone(),
         Arc::clone(&init.functions),
+        assets,
     )
     .with_context(|| format!("load plugin library {}", library.display()))?;
     let mut parts = PluginParts {
@@ -177,7 +180,7 @@ impl crate::engine::Engine {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
         let init = self.plugin_init_payload(&name);
-        let (parts, abi) = load_library(&init, library, options)?;
+        let (parts, abi) = load_library(&init, library, options, None)?;
         let kinds: Vec<&'static str> = super::returned_kinds(&parts)
             .into_iter()
             .map(ComponentKind::key)

@@ -185,9 +185,51 @@ pub type DynExecutor = stabby::dynptr!(stabby::boxed::Box<dyn StableExecutor + S
 /// value, plus any targets / provider-state the host function declared, when
 /// the calling plugin set `accepts_declarations` — or `Error` (also before the
 /// registry is sealed, and for an unknown `(plugin, fn)`).
+///
+/// Since 0.27.0 it is also the plugin's way back into the host for its own
+/// files (`ctx.asset`): [`asset`](Self::asset) blocks the calling plugin
+/// thread until the named asset of the calling plugin is usable, and
+/// [`cancel_asset`](Self::cancel_asset) releases a blocked call whose caller
+/// was cancelled.
 #[stabby::stabby]
 pub trait StableFunctionRegistry {
     extern "C" fn call_registered<'a>(&'a self, req: SVec<u8>) -> DynFuture<'a, SVec<u8>>;
+    /// The calling plugin's asset `name`, fetched if it is a lazy one: at
+    /// most once per engine for a name, shared by concurrent callers, a
+    /// failure not kept. **Blocks** the calling thread; never call it on an
+    /// async worker. `cancel_key` names this call for
+    /// [`cancel_asset`](Self::cancel_asset): unique among the plugin's calls
+    /// in flight.
+    extern "C" fn asset(&self, name: SString, cancel_key: u64) -> AssetTree;
+    /// The caller of the `asset` call named `cancel_key` was cancelled: that
+    /// call returns `Cancelled` (the fetch it waits on goes on while another
+    /// caller waits, and is aborted when none does). A cancel that arrives
+    /// before its call is kept, and that call returns `Cancelled` at once.
+    extern "C" fn cancel_asset(&self, cancel_key: u64);
+}
+
+/// One regular file of an [`AssetTree`].
+///
+/// `relpath` is `/`-separated below the tree's root; for a file asset it is
+/// the asset's name. `sha256` is 64 lowercase hex for a stored asset (from
+/// the store's `<key>.files`), and EMPTY for a `local` asset, whose digests
+/// the SDK computes on first request.
+#[stabby::stabby]
+pub struct AssetFile {
+    pub relpath: SString,
+    pub sha256: SString,
+    pub executable: bool,
+}
+
+/// What [`StableFunctionRegistry::asset`] answers: the asset's root on disk
+/// (a directory for an archive or a `local` tree; the file itself for a file
+/// asset) and its regular files sorted by relpath bytes — or, when `error` is
+/// not empty, an encoded `plugin.v1.Error` and nothing else.
+#[stabby::stabby]
+pub struct AssetTree {
+    pub root: SString,
+    pub files: SVec<AssetFile>,
+    pub error: SVec<u8>,
 }
 
 /// An owned, ABI-stable handle to the engine's function registry — what the

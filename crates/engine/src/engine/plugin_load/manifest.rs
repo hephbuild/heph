@@ -518,18 +518,7 @@ impl fmt::Display for PublishWarning {
     }
 }
 
-/// `n` with a comma every three digits, as messages print counts.
-pub(crate) fn thousands(n: usize) -> String {
-    let digits = n.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
-}
+pub(crate) use hmodel::plugin_path::thousands;
 
 /// An object key in a JSON path: bare when plain, quoted and escaped
 /// otherwise.
