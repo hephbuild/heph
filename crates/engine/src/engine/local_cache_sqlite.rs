@@ -316,16 +316,24 @@ impl PendingTracker {
 
     /// [`wait_if_pending`](Self::wait_if_pending), for every key of a revision.
     fn wait_revision(&self, addr: &str, hashin: &str) {
-        let slots: Vec<_> = {
-            let m = self.map.lock().expect("pending tracker poisoned");
-            m.iter()
-                .filter(|(k, _)| k.0 == addr && k.1 == hashin)
-                .map(|(_, slot)| Arc::clone(slot))
-                .collect()
-        };
-        for slot in slots {
+        for slot in self.of_revision(addr, hashin) {
             slot.wait();
         }
+    }
+
+    /// The in-flight slot of every key of a revision.
+    fn of_revision(&self, addr: &str, hashin: &str) -> Vec<Arc<PendingSlot>> {
+        let m = self.map.lock().expect("pending tracker poisoned");
+        m.iter()
+            .filter(|(k, _)| k.0 == addr && k.1 == hashin)
+            .map(|(_, slot)| Arc::clone(slot))
+            .collect()
+    }
+
+    /// Every in-flight slot.
+    fn all(&self) -> Vec<Arc<PendingSlot>> {
+        let m = self.map.lock().expect("pending tracker poisoned");
+        m.values().cloned().collect()
     }
 
     /// Map holds only in-flight writes/deletes (typically empty on the read hot
@@ -645,17 +653,60 @@ impl LocalCacheSQLite {
     /// freshly built deps must be cached when the tool exits (D43). Writes
     /// queued after the call are not waited for. Awaits; never parks a worker.
     pub(crate) async fn drain_queued_writes(&self) {
-        let slots: Vec<Arc<PendingSlot>> = self
-            .pending
-            .map
-            .lock()
-            .expect("pending tracker poisoned")
-            .values()
-            .cloned()
-            .collect();
-        for slot in slots {
+        for slot in self.pending.all() {
             slot.wait_async().await;
         }
+    }
+
+    /// [`drain_queued_writes`](Self::drain_queued_writes) for a blocking job:
+    /// parks the thread.
+    pub(crate) fn drain_queued_writes_blocking(&self) {
+        for slot in self.pending.all() {
+            slot.wait();
+        }
+    }
+
+    /// Whether a write or a delete of an entry of `(addr, hashin)` is queued,
+    /// so that reading the revision would wait for its commit.
+    pub(crate) fn has_queued(&self, addr: &Addr, hashin: &str) -> bool {
+        !self
+            .pending
+            .of_revision(&Self::key(addr), hashin)
+            .is_empty()
+    }
+
+    /// Queue the delete of each of `names`, handing each one's slot to `queued`.
+    fn queue_deletes(
+        &self,
+        addr: &Addr,
+        hashin: &str,
+        names: &[&str],
+        mut queued: impl FnMut(Arc<PendingSlot>),
+    ) -> Result<()> {
+        // Nothing to delete opens no writer, as a loop of zero deletes would not.
+        if names.is_empty() {
+            return Ok(());
+        }
+        let addr_key = Self::key(addr);
+        let tx = self.writer_tx()?;
+        // A name repeated in one call is queued once: a second registration
+        // would supersede the first slot in the tracker, and only the slot the
+        // tracker holds is released if the writer thread dies.
+        let mut seen = HashSet::with_capacity(names.len());
+        for &name in names {
+            if !seen.insert(name) {
+                continue;
+            }
+            let key = (addr_key.clone(), hashin.to_string(), name.to_string());
+            let slot = self
+                .pending
+                .register_and_send(tx, key, |key, slot| {
+                    WriterCmd::Delete(DeleteJob { key, slot })
+                })
+                .context("queueing a cache delete: sqlite writer thread is gone")?;
+            queued(slot);
+        }
+        Ok(())
     }
 
     pub fn with_pipe_limit(
@@ -1725,35 +1776,8 @@ impl LocalCache for LocalCacheSQLite {
     /// them into one batch, so a revision costs one commit instead of one per
     /// artifact. Parks the thread, like [`delete`](Self::delete).
     fn delete_all(&self, addr: &Addr, hashin: &str, names: &[&str]) -> Result<()> {
-        // Nothing to delete opens no writer, as a loop of zero deletes would not.
-        if names.is_empty() {
-            return Ok(());
-        }
-        let addr_key = Self::key(addr);
-        let tx = self.writer_tx()?;
-        // A name repeated in one call is queued once: a second registration
-        // would supersede the first slot in the tracker, and only the slot the
-        // tracker holds is released if the writer thread dies.
-        let mut seen = HashSet::with_capacity(names.len());
         let mut slots = Vec::with_capacity(names.len());
-        let mut queued = Ok(());
-        for &name in names {
-            if !seen.insert(name) {
-                continue;
-            }
-            let key = (addr_key.clone(), hashin.to_string(), name.to_string());
-            match self.pending.register_and_send(tx, key, |key, slot| {
-                WriterCmd::Delete(DeleteJob { key, slot })
-            }) {
-                Some(slot) => slots.push(slot),
-                None => {
-                    queued = Err(anyhow::anyhow!(
-                        "queueing a cache delete: sqlite writer thread is gone"
-                    ));
-                    break;
-                }
-            }
-        }
+        let queued = self.queue_deletes(addr, hashin, names, |slot| slots.push(slot));
         // Waited on even when a later send failed, so whatever was queued has
         // settled before the caller sees the error — as with one delete at a
         // time, where the deletes before the failing one had landed.
@@ -1761,6 +1785,10 @@ impl LocalCache for LocalCacheSQLite {
             slot.wait();
         }
         queued
+    }
+
+    fn queue_delete_all(&self, addr: &Addr, hashin: &str, names: &[&str]) -> Result<()> {
+        self.queue_deletes(addr, hashin, names, |_| {})
     }
 
     fn seekable_reader(

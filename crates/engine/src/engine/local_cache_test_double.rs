@@ -25,6 +25,7 @@ use std::sync::Arc;
 type ReaderHook = Box<dyn Fn(&Addr, &str, &str) + Send + Sync>;
 type ExistsHook = Box<dyn Fn(&Addr, &str, &str) + Send + Sync>;
 type ListTargetEntriesHook = Box<dyn Fn(&Addr) + Send + Sync>;
+type ListEntryNamesHook = Box<dyn Fn(&Addr, &str) + Send + Sync>;
 type WriterHook = Arc<dyn Fn(&Addr, &str, &str) + Send + Sync>;
 type EntryPredicate = Box<dyn Fn(&Addr, &str, &str) -> bool + Send + Sync>;
 type ListTargetsItemHook = Arc<dyn Fn(&str) + Send + Sync>;
@@ -36,6 +37,7 @@ pub(crate) struct ForwardingCache {
     on_exists: ExistsHook,
     on_delete: DeleteHook,
     on_list_target_entries: ListTargetEntriesHook,
+    on_list_entry_names: ListEntryNamesHook,
     on_list_targets_item: Option<ListTargetsItemHook>,
     on_writer: WriterHook,
     on_writer_done: Option<WriterHook>,
@@ -51,6 +53,7 @@ impl ForwardingCache {
             on_exists: Box::new(|_, _, _| {}),
             on_delete: Box::new(|_, _, _| {}),
             on_list_target_entries: Box::new(|_| {}),
+            on_list_entry_names: Box::new(|_, _| {}),
             on_list_targets_item: None,
             on_writer: Arc::new(|_, _, _| {}),
             on_writer_done: None,
@@ -115,6 +118,16 @@ impl ForwardingCache {
         f: impl Fn(&Addr) + Send + Sync + 'static,
     ) -> Self {
         self.on_list_target_entries = Box::new(f);
+        self
+    }
+
+    /// Run `f` before every `list_entry_names` call, then forward regardless
+    /// of what it does.
+    pub(crate) fn on_list_entry_names(
+        mut self,
+        f: impl Fn(&Addr, &str) + Send + Sync + 'static,
+    ) -> Self {
+        self.on_list_entry_names = Box::new(f);
         self
     }
 
@@ -314,6 +327,17 @@ impl LocalCache for ForwardingCache {
         self.inner.delete(addr, hashin, name)
     }
 
+    fn queue_delete_all(&self, addr: &Addr, hashin: &str, names: &[&str]) -> anyhow::Result<()> {
+        for name in names {
+            (self.on_delete)(addr, hashin, name);
+            anyhow::ensure!(
+                !(self.fails_delete)(addr, hashin, name),
+                "injected: cannot delete {name}"
+            );
+        }
+        self.inner.queue_delete_all(addr, hashin, names)
+    }
+
     fn list_targets(&self) -> anyhow::Result<TargetStream> {
         let inner = self.inner.list_targets()?;
         let Some(hook) = self.on_list_targets_item.as_ref().map(Arc::clone) else {
@@ -334,6 +358,7 @@ impl LocalCache for ForwardingCache {
     }
 
     fn list_entry_names(&self, addr: &Addr, hashin: &str) -> anyhow::Result<Vec<String>> {
+        (self.on_list_entry_names)(addr, hashin);
         self.inner.list_entry_names(addr, hashin)
     }
 

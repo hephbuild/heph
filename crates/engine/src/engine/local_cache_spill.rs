@@ -263,6 +263,14 @@ impl LocalCache for LocalCacheSpill {
         Ok(())
     }
 
+    /// The primary's is queued. The FS store has no queue: its files are
+    /// unlinked here.
+    fn queue_delete_all(&self, addr: &Addr, hashin: &str, names: &[&str]) -> Result<()> {
+        self.primary.queue_delete_all(addr, hashin, names)?;
+        self.blobs.delete_all(addr, hashin, names)?;
+        Ok(())
+    }
+
     fn list_targets(&self) -> Result<TargetStream> {
         // Manifests live in the primary, so its index covers every revision.
         self.primary.list_targets()

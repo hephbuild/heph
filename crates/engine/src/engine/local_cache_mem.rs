@@ -216,6 +216,13 @@ impl LocalCache for LocalCacheMem {
         self.inner.delete_all(addr, hashin, names)
     }
 
+    fn queue_delete_all(&self, addr: &Addr, hashin: &str, names: &[&str]) -> Result<()> {
+        for name in names {
+            self.cache.remove(&KeyRef(addr, hashin, name));
+        }
+        self.inner.queue_delete_all(addr, hashin, names)
+    }
+
     fn list_targets(&self) -> Result<TargetStream> {
         // Enumeration is authoritative at the durable backend; the mem layer
         // only fronts reads, so delegate.

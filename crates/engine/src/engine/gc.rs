@@ -266,6 +266,15 @@ impl Engine {
     /// Delete `blobs` of one revision as one batch. Returns their stored bytes.
     /// Same requirements as [`gc_entry`](Self::gc_entry).
     pub(crate) fn delete_blobs(&self, addr: &Addr, hashin: &str, blobs: &[&str]) -> Result<u64> {
+        let bytes = self.stored_bytes(addr, hashin, blobs)?;
+        self.local_cache
+            .delete_all(addr, hashin, blobs)
+            .with_context(|| format!("delete cached artifacts for {addr} {hashin}"))?;
+        Ok(bytes)
+    }
+
+    /// The bytes `blobs` of one revision take in the cache.
+    pub(crate) fn stored_bytes(&self, addr: &Addr, hashin: &str, blobs: &[&str]) -> Result<u64> {
         let mut bytes = 0u64;
         for name in blobs {
             let stored = self
@@ -274,9 +283,6 @@ impl Engine {
                 .with_context(|| format!("probe cached artifact {name} for {addr}"))?;
             bytes = bytes.saturating_add(stored.unwrap_or(0));
         }
-        self.local_cache
-            .delete_all(addr, hashin, blobs)
-            .with_context(|| format!("delete cached artifacts for {addr} {hashin}"))?;
         Ok(bytes)
     }
 

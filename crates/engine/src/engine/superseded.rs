@@ -21,17 +21,30 @@
 //! revision, and stages it only now: it fails with a `RevisionChangedError`,
 //! never with other bytes.
 //!
-//! No deadlock: nothing here waits for a lock. It does wait for the cache's
-//! write queue while it holds them, which waits for no lock of ours.
+//! **What is held while the deletes commit.** The cache's write queue can stall
+//! for minutes, behind another process's `VACUUM`. So nothing waits for it under
+//! the home lock, which every resolution on the home needs: the queue is drained
+//! before, the deletes are only queued under it, and the home lock is let go of
+//! before they are waited for. The gateways and the write locks of the revisions
+//! they are in are kept until they have landed:
+//! - a request that still holds the old manifest takes a read on the revision
+//!   and looks whether its blobs remain (`GuardSlot::hold`). In another process
+//!   it would find one whose delete is still queued, and lose it under its read;
+//! - a blob mirrored from a remote is named by its digest, so a later mirror of
+//!   the revision uses the name again, and the late delete would take its blob.
+//!
+//! No deadlock: nothing here waits for a lock, and the write queue, which it
+//! waits for while it holds the last two, waits for no lock of ours.
 
 use crate::engine::Engine;
 use crate::engine::home_lock::Reclaiming;
 use crate::engine::local_cache::{
     UndecodableManifest, is_manifest_name, is_tmp_revision_key, is_unknown_manifest_name,
 };
+use crate::engine::result_lock::{RevisionWriteGuard, TargetGuard};
 use anyhow::{Context as _, Result};
 use hmodel::htaddr::Addr;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 /// How long after a revision was last written its superseded blobs may be
@@ -66,6 +79,10 @@ struct Superseded {
     /// When the newest manifest was written, in unix nanoseconds.
     written_at_nanos: i64,
 }
+
+/// The locks on what one hold queued deletes in, by target, kept until those
+/// have landed. The revisions' go before their target's.
+type Deleting = HashMap<Addr, (Vec<RevisionWriteGuard>, TargetGuard)>;
 
 /// What one try at one revision came to.
 enum Tried {
@@ -153,6 +170,10 @@ impl Engine {
         let mut queue = VecDeque::from(revisions);
         let mut busy = Vec::new();
         while !queue.is_empty() && go_on() {
+            // Before the home lock, so that what is read under it does not wait
+            // for a write this process queued.
+            self.sqlite_writes.drain_queued_writes_blocking();
+            let mut deleting = Deleting::new();
             let home = match self.home_lock.try_reclaim() {
                 Ok(home) => home,
                 Err(e) => {
@@ -172,7 +193,14 @@ impl Engine {
             {
                 // Contained, so that one revision does not lose the rest.
                 let tried = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    self.reclaim_revision(home.as_ref(), &addr, &hashin, &mut budget, report)
+                    self.reclaim_revision(
+                        home.as_ref(),
+                        &addr,
+                        &hashin,
+                        &mut budget,
+                        report,
+                        &mut deleting,
+                    )
                 }))
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("panicked")));
                 match tried {
@@ -190,6 +218,10 @@ impl Engine {
             }
             let held = home.is_some();
             drop(home);
+            if !deleting.is_empty() {
+                self.sqlite_writes.drain_queued_writes_blocking();
+                drop(deleting);
+            }
             if held && !queue.is_empty() {
                 std::thread::sleep(HOLD_PAUSE);
             }
@@ -197,8 +229,10 @@ impl Engine {
         busy
     }
 
-    /// Delete up to `budget` superseded blobs of one revision. `home` is the
-    /// home lock, `None` when it is busy: then the age rule decides.
+    /// Queue the delete of up to `budget` superseded blobs of one revision, and
+    /// put its locks in `deleting`, for the caller to keep until the deletes
+    /// have landed. `home` is the home lock, `None` when it is busy: then the
+    /// age rule decides.
     fn reclaim_revision(
         &self,
         home: Option<&Reclaiming>,
@@ -206,21 +240,40 @@ impl Engine {
         hashin: &str,
         budget: &mut usize,
         report: &mut ReclaimReport,
+        deleting: &mut Deleting,
     ) -> Result<Tried> {
-        let Some(target) = self
-            .result_lock()
-            .try_lock_target(addr)
-            .with_context(|| format!("locking {addr}"))?
+        // Held already when this hold deletes in another revision of the target.
+        let locked = match deleting.get(addr) {
+            Some(_) => None,
+            None => {
+                let Some(target) = self
+                    .result_lock()
+                    .try_lock_target(addr)
+                    .with_context(|| format!("locking {addr}"))?
+                else {
+                    return Ok(Tried::Busy);
+                };
+                Some(target)
+            }
+        };
+        let Some(target) = locked
+            .as_ref()
+            .or_else(|| deleting.get(addr).map(|(_, target)| target))
         else {
             return Ok(Tried::Busy);
         };
-        let Some(_revision) = self
+        let Some(revision) = self
             .result_lock()
-            .try_write_revision(&target, addr, hashin)
+            .try_write_revision(target, addr, hashin)
             .with_context(|| format!("locking revision {hashin} of {addr}"))?
         else {
             return Ok(Tried::Busy);
         };
+        // A cancelled build lets go of its locks with its writes still queued,
+        // and reading the revision would wait for them.
+        if self.sqlite_writes.has_queued(addr, hashin) {
+            return Ok(Tried::Busy);
+        }
         let Some(Superseded {
             mut names,
             written_at_nanos,
@@ -234,7 +287,21 @@ impl Engine {
         let unfinished = names.len() > *budget;
         names.truncate(*budget);
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
-        let bytes = self.delete_blobs(addr, hashin, &names)?;
+        let bytes = self.stored_bytes(addr, hashin, &names)?;
+        // Kept whatever comes of the queueing: part of it may have been done.
+        match locked {
+            Some(target) => {
+                deleting.insert(addr.clone(), (vec![revision], target));
+            }
+            None => {
+                if let Some((revisions, _)) = deleting.get_mut(addr) {
+                    revisions.push(revision);
+                }
+            }
+        }
+        self.local_cache
+            .queue_delete_all(addr, hashin, &names)
+            .with_context(|| format!("delete superseded blobs of {addr} {hashin}"))?;
         *budget -= names.len();
         report.blobs += names.len();
         report.bytes = report.bytes.saturating_add(bytes);
@@ -462,6 +529,124 @@ mod tests {
         assert_eq!(reclaim(&engine, &a, "h1").blobs, 2);
     }
 
+    /// [`reclaim`] on a thread of its own, for a test that holds the cache's
+    /// writes meanwhile.
+    fn reclaiming(engine: &Arc<Engine>, a: &Addr) -> std::thread::JoinHandle<ReclaimReport> {
+        let (engine, a) = (Arc::clone(engine), a.clone());
+        std::thread::spawn(move || reclaim(&engine, &a, "h1"))
+    }
+
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// While the deletes wait for their commit, as behind another process's
+    /// `VACUUM`, the home is free. The revision is not: a request that resolved
+    /// it before would find the blob, and lose it under its read.
+    #[tokio::test]
+    async fn deletes_that_wait_to_commit_hold_up_their_revision_and_not_the_home() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (engine, other) = (engine_at(dir.path()), engine_at(dir.path()));
+        let (a, b) = (addr("t"), addr("u"));
+        put(&engine, &a, "h1", "v3.gold.o.raw", b"old");
+        write_revision(&engine, &a, "h1", 1, &["o.tar"]);
+        let ctoken = StdCancellationToken::new();
+
+        let hold = engine.hold_local_cache_writes();
+        let job = reclaiming(&engine, &a);
+        wait_until("the delete was never queued", || {
+            engine.sqlite_writes.has_queued(&a, "h1")
+        });
+
+        let resolving =
+            tokio::time::timeout(Duration::from_secs(30), other.home_lock.resolving(&ctoken))
+                .await
+                .expect("a resolution waits for the commit")
+                .expect("resolving");
+        assert!(
+            other
+                .result_lock()
+                .try_write(&b, "h1")
+                .expect("try")
+                .is_some()
+        );
+        assert_eq!(names(&other, &a, "h1").len(), 3, "not landed yet");
+        let read = other.result_lock();
+        let read = read.read(&a, "h1", &ctoken);
+        let read = tokio::time::timeout(Duration::from_millis(100), read).await;
+        assert!(read.is_err(), "a read that would lose the blob");
+        let gateway = other.result_lock().try_lock_target(&a).expect("try");
+        assert!(gateway.is_none(), "a mirror could store the name again");
+
+        drop(hold);
+        assert_eq!(job.join().expect("reclaim").blobs, 1);
+        assert_eq!(names(&other, &a, "h1").len(), 2);
+        assert!(
+            other
+                .result_lock()
+                .try_write(&a, "h1")
+                .expect("try")
+                .is_some()
+        );
+        drop(resolving);
+    }
+
+    #[tokio::test]
+    async fn writes_still_queued_are_waited_for_before_the_home_is_locked() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (engine, other) = (engine_at(dir.path()), engine_at(dir.path()));
+        let a = addr("t");
+        write_revision(&engine, &a, "h1", 1, &["o.tar"]);
+
+        let hold = engine.hold_local_cache_writes();
+        put(&engine, &a, "h1", "v3.gold.o.raw", b"old");
+        // One queued since the drain is not waited for either.
+        let home = engine.home_lock.try_reclaim().expect("try").expect("free");
+        let (mut budget, mut report) = (HOLD_BLOBS, ReclaimReport::default());
+        let mut deleting = Deleting::new();
+        let tried = engine.reclaim_revision(
+            Some(&home),
+            &a,
+            "h1",
+            &mut budget,
+            &mut report,
+            &mut deleting,
+        );
+        assert!(matches!(tried, Ok(Tried::Busy)));
+        drop(home);
+
+        let job = reclaiming(&engine, &a);
+        for _ in 0..50 {
+            let free = other.home_lock.try_reclaim().expect("try");
+            assert!(free.is_some(), "locked while it waits for a write");
+            drop(free);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(!job.is_finished());
+        drop(hold);
+        assert_eq!(job.join().expect("reclaim").blobs, 1, "it sees the write");
+    }
+
+    /// Several revisions of one target in one hold share its gateway.
+    #[tokio::test]
+    async fn every_revision_of_a_target_is_cleaned_in_one_pass() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = engine_at(dir.path());
+        let a = addr("t");
+        let hashins = ["h1", "h2", "h3"];
+        for hashin in hashins {
+            put(&engine, &a, hashin, "v3.gold.o.raw", b"old");
+            write_revision(&engine, &a, hashin, 1, &["o.tar"]);
+        }
+        let revisions = hashins.map(|h| (a.clone(), h.to_string())).to_vec();
+        let report = engine.reclaim_superseded(revisions, Duration::ZERO, &|| true);
+        assert_eq!((report.blobs, report.busy), (3, 0));
+    }
+
     /// What it cannot judge it leaves whole.
     #[tokio::test]
     async fn a_revision_it_cannot_judge_is_left_alone() {
@@ -503,11 +688,15 @@ mod tests {
 
     /// One forced build in its own request, and that request's trims.
     async fn rebuild(engine: &Arc<Engine>, a: &Addr) {
+        request(engine, a, true).await;
+    }
+
+    async fn request(engine: &Arc<Engine>, a: &Addr, force: bool) {
         let bg = hcore::pending::Pending::new_counter();
         let lines = Engine::DEFAULT_LOG_TAIL_LINES;
         let rs: Arc<RequestState> = engine.new_state_full(true, None, Arc::clone(&bg), lines, None);
         let opts = ResultOptions {
-            force: true,
+            force,
             ..Default::default()
         };
         let result = Arc::clone(engine)
@@ -525,6 +714,32 @@ mod tests {
         let hashins = engine.local_cache.list_target_entries(a).expect("list");
         assert_eq!(hashins.len(), 1, "one revision, rebuilt in place");
         names(engine, a, &hashins[0]).len()
+    }
+
+    /// Looking for superseded blobs is the price of a write, not of a hit.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_warm_hit_lists_nothing() {
+        use crate::engine::local_cache_test_double::ForwardingCache;
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut engine = engine_at(dir.path());
+        let listed = Arc::new(AtomicUsize::new(0));
+        let inner = Arc::clone(&engine.local_cache);
+        let count = Arc::clone(&listed);
+        Arc::get_mut(&mut engine).expect("unshared").local_cache = Arc::new(
+            ForwardingCache::new(inner).on_list_entry_names(move |_, _| {
+                count.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        let a = addr("t");
+        request(&engine, &a, false).await;
+        let after_build = listed.load(Ordering::SeqCst);
+        assert!(after_build > 0, "the build lists what it wrote beside");
+
+        request(&engine, &a, false).await;
+        assert_eq!(listed.load(Ordering::SeqCst), after_build);
+        assert_eq!(stored(&engine, &a), 2, "it was a hit");
     }
 
     #[tokio::test(flavor = "multi_thread")]

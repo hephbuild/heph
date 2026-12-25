@@ -518,6 +518,17 @@ pub trait LocalCache: Send + Sync {
         }
         Ok(())
     }
+    /// [`delete_all`](Self::delete_all) without waiting for a commit: a later
+    /// call of this process that names one of `names` still sees the delete,
+    /// another process sees it once it lands. For a caller that must let go of
+    /// one of its locks before it waits. One that keeps no lock on the revision
+    /// until the delete has landed lets another process find the entry first.
+    ///
+    /// The default waits. A backend with a write queue overrides it, and a
+    /// decorator forwards it.
+    fn queue_delete_all(&self, addr: &Addr, hashin: &str, names: &[&str]) -> anyhow::Result<()> {
+        self.delete_all(addr, hashin, names)
+    }
     /// Stream the distinct target address keys (`Addr::format()`, parseable via
     /// `htaddr::parse_addr`) present in the cache. Streamed rather than collected
     /// because the target count can be very large; GC processes one at a time so
