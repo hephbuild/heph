@@ -2712,8 +2712,10 @@ impl GuardSlot {
         );
         hcore::blocking::run(move || {
             for name in &names {
+                // The durable tier: a blob another process deleted may still be
+                // in memory, and gone from there by the time it is read.
                 if !cache
-                    .exists(&addr, &hashin, name)
+                    .exists_durable(&addr, &hashin, name)
                     .with_context(|| format!("looking for blob {name} of {addr} {hashin}"))?
                 {
                     return Ok(false);
@@ -23183,6 +23185,11 @@ mod tests {
         }
     }
 }
+
+/// What a request that let go of its read on a revision gets back.
+#[cfg(test)]
+#[path = "guard_slot_tests.rs"]
+mod guard_slot_tests;
 
 /// What a build waits for before it runs.
 #[cfg(test)]

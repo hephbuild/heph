@@ -444,6 +444,15 @@ pub trait LocalCache: Send + Sync {
         read_unstamped(self, addr, hashin, name)
     }
     fn exists(&self, addr: &Addr, hashin: &str, name: &str) -> anyhow::Result<bool>;
+    /// [`exists`](Self::exists) asked of the durable tier alone. A memory tier
+    /// can go on answering for a blob another process deleted, and evict it
+    /// before the read that relied on the answer.
+    ///
+    /// The default is right for a backend with no memory tier above it. A
+    /// decorator forwards it to the layer it wraps.
+    fn exists_durable(&self, addr: &Addr, hashin: &str, name: &str) -> anyhow::Result<bool> {
+        self.exists(addr, hashin, name)
+    }
     /// [`exists`](Self::exists), minus the wait on the backend's write-behind
     /// queue — it reports the queue instead of blocking on it, so it is safe to
     /// call from a tokio worker. [`Engine::exists_local`] is the async wrapper

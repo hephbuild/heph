@@ -236,6 +236,10 @@ impl LocalCache for LocalCacheTmp {
         self.durable.exists(addr, hashin, name)
     }
 
+    fn exists_durable(&self, addr: &Addr, hashin: &str, name: &str) -> Result<bool> {
+        self.durable.exists_durable(addr, hashin, name)
+    }
+
     fn existence(&self, addr: &Addr, hashin: &str, name: &str) -> Result<Existence> {
         let key = Self::key(addr, hashin, name);
         // An admitted tmp entry is committed the moment `TmpWriter` inserts it —

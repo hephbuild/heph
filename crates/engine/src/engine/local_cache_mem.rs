@@ -167,6 +167,10 @@ impl LocalCache for LocalCacheMem {
         self.inner.exists(addr, hashin, name)
     }
 
+    fn exists_durable(&self, addr: &Addr, hashin: &str, name: &str) -> Result<bool> {
+        self.inner.exists_durable(addr, hashin, name)
+    }
+
     fn existence(&self, addr: &Addr, hashin: &str, name: &str) -> Result<Existence> {
         // Must mirror `exists`, not just delegate. A resident entry is readable
         // from this tier alone, and the durable row behind it can disappear

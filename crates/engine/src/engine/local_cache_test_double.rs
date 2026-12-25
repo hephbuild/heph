@@ -288,6 +288,11 @@ impl LocalCache for ForwardingCache {
         self.inner.exists(addr, hashin, name)
     }
 
+    fn exists_durable(&self, addr: &Addr, hashin: &str, name: &str) -> anyhow::Result<bool> {
+        (self.on_exists)(addr, hashin, name);
+        self.inner.exists_durable(addr, hashin, name)
+    }
+
     fn existence(&self, addr: &Addr, hashin: &str, name: &str) -> anyhow::Result<Existence> {
         self.inner.existence(addr, hashin, name)
     }
