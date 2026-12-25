@@ -12,7 +12,7 @@ in order:
    reads the same whatever layout either side has. The host reads it before
    calling anything else in the plugin and accepts exactly the versions
    matching the caret requirement `^MIN_PLUGIN_ABI` (`crates/plugin-abi/src/lib.rs`;
-   pre-1.0, `^0.26.0` = `>=0.26.0, <0.27.0`), compared as semver. A plugin
+   pre-1.0, `^0.27.0` = `>=0.27.0, <0.28.0`), compared as semver. A plugin
    without the symbol predates 0.17.0 and is refused the same way. A plugin
    from a **later minor** is unsupported and refused: the host cannot know
    what that break changed. A later *patch* loads.
@@ -246,6 +246,17 @@ against this heph, …". An *optional* entry
 skipped in silence.
 
 ## History of breaks
+
+- **0.27.0** (break, meaning) — `Input.origin_id` is keyed as it is.
+  - The id says where the run reads the input, and the host binds its bytes in
+    the target's cache key. The rules it must keep are on
+    `driver::targetdef::Input::origin_id`.
+  - `Input.dep_name` (8) replaces `Input.slot`: the name the author gave the
+    dep.
+  - stabby's check cannot see it, and nothing on the wire tells an id made to
+    the rules from an older one, so `MIN_PLUGIN_ABI` rises to 0.27.0 and every
+    plugin must be rebuilt. Rebuilding asserts that the plugin's ids keep the
+    rules.
 
 - **0.26.2** (additive patch) — `ProviderExecutor::states_at`, the states one
   package declares, crosses the seam. A plugin that knows the declaring package

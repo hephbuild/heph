@@ -2,7 +2,7 @@ use crate::engine::Engine;
 use crate::engine::deferred::declared_origin;
 use crate::engine::driver::TargetAddr;
 use crate::engine::driver::sandbox::{Sandbox, SandboxEntry};
-use crate::engine::driver::targetdef::{Input, InputMode, InputOrigin, InputSlot, TargetDef};
+use crate::engine::driver::targetdef::{Input, InputMode, InputOrigin, TargetDef};
 use crate::engine::error::{InputDefFailed, MultiError};
 use crate::engine::group_select::{GroupSelectionRefused, Selection, names_deps, select};
 use crate::engine::invoke::EntrypointAsInput;
@@ -54,7 +54,7 @@ fn introspect_input(fs_addr: Addr, template: &Input) -> Input {
         hashed: true,
         runtime: true,
         origin: template.origin,
-        slot: template.slot.clone(),
+        slot: None,
     }
 }
 
@@ -146,8 +146,6 @@ pub(crate) struct ParentOverride {
     pub runtime: bool,
     /// Where the parent was declared: a member reads as declared there too.
     pub origin: InputOrigin,
-    /// The place the parent fills: its members fill it instead.
-    pub slot: Option<InputSlot>,
 }
 
 impl ParentOverride {
@@ -161,7 +159,6 @@ impl ParentOverride {
             hashed: group.hashed,
             runtime: group.runtime,
             origin: group.origin,
-            slot: group.slot.clone(),
         }
     }
 
@@ -188,7 +185,6 @@ impl ParentOverride {
             hashed: self.hashed,
             runtime: self.runtime,
             origin: self.origin,
-            slot: self.slot.clone(),
         }
     }
 
@@ -207,7 +203,7 @@ impl ParentOverride {
             runtime: self.runtime,
             origin: self.origin,
             dep_name: String::new(),
-            slot: self.slot.clone(),
+            slot: None,
         }
     }
 }
@@ -272,54 +268,10 @@ impl ExpandedInputs {
         self.vias.get(idx).and_then(Option::as_deref)
     }
 
-    /// Each hashed input with its index in this list, as a key reads it: with
-    /// the [`Place`] it fills.
-    pub(crate) fn key_inputs(&self) -> impl Iterator<Item = (usize, KeyInput<'_>)> {
-        let mut places = Places::default();
-        self.iter()
-            .enumerate()
-            .filter(|(_, input)| input.hashed)
-            .map(move |(idx, input)| (idx, places.next(input)))
-    }
-}
-
-/// A hashed input as its consumer's key reads it
-/// ([`ExpandedInputs::key_inputs`]).
-#[derive(Clone, Copy)]
-pub(crate) struct KeyInput<'a> {
-    pub(crate) input: &'a Input,
-    pub(crate) place: Place<'a>,
-}
-
-/// Where a consumer reads a hashed input, as its key record binds it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Place<'a> {
-    /// In a slot, whatever its order there.
-    Slot(&'a InputSlot),
-    /// The driver states no slot. Its id for the input, and the input's index
-    /// among all the target's hashed inputs: any move is a miss, and so is a
-    /// rename, since the record holds the producer's address too.
-    Unstated { origin_id: &'a str, index: u64 },
-}
-
-/// Numbers a target's hashed inputs, met in order.
-#[derive(Default)]
-pub(crate) struct Places {
-    met: u64,
-}
-
-impl Places {
-    pub(crate) fn next<'a>(&mut self, input: &'a Input) -> KeyInput<'a> {
-        let index = self.met;
-        self.met += 1;
-        let place = match &input.slot {
-            None => Place::Unstated {
-                origin_id: &input.origin_id,
-                index,
-            },
-            Some(slot) => Place::Slot(slot),
-        };
-        KeyInput { input, place }
+    /// Each input the target's key reads, the hashed ones, with its index in
+    /// this list.
+    pub(crate) fn key_inputs(&self) -> impl Iterator<Item = (usize, &Input)> {
+        self.iter().enumerate().filter(|(_, input)| input.hashed)
     }
 }
 
@@ -1234,18 +1186,19 @@ mod edge_future_size_tests {
     }
 }
 
-/// What every merged transitive input's origin id starts with; see
-/// [`transitive_id`].
+/// What the id of every sandbox entry merged from a `transitive` starts with;
+/// see [`transitive_id`].
 pub(crate) const TRANSITIVE_PREFIX: &str = "_transitive_";
 
-/// The origin id the transitive declarations of a consumer's `i`th dep merge
-/// under, where `hash` is that dep's `addr.frozen_hash_str()`. `merge_sandbox`
-/// appends `_<kind>_<member id>` to it, nested once per group the input came
-/// through.
+/// The id the transitive declarations of a consumer's `i`th dep merge into its
+/// sandbox under, where `hash` is that dep's `addr.frozen_hash_str()`.
+/// `merge_sandbox` appends `_<kind>_<member id>` to it, nested once per group
+/// the entry came through.
 ///
-/// The format is frozen: the id reaches the consumer's def hash, so changing
-/// a byte of it moves the cache key of every target with a merged
-/// transitive. Nothing reads it back: who declared a merged input is
+/// It holds an address and a position, so it is no
+/// [`origin_id`](Input::origin_id) for the input a driver makes of the entry.
+/// The format is frozen all the same: a driver may fold it into the
+/// consumer's def hash. Nothing reads it back: who declared a merged input is
 /// [`MergedTransitives`]'s, recorded at the merge.
 pub(crate) fn transitive_id(hash: &str, i: usize) -> String {
     format!("{TRANSITIVE_PREFIX}{hash}_{i}")
@@ -1323,31 +1276,49 @@ impl TransitiveDecl {
     }
 }
 
-/// Who declared each input a def merged from its deps' `transitive`, keyed
-/// by the input's origin id as the merge wrote it: recorded by
-/// `collect_transitive_deps` as it merges, read by a failure of that input.
+/// Who declared each input a def merged from its deps' `transitive`, by the
+/// reference and the option it is in: recorded by `collect_transitive_deps`
+/// as it merges, read by a failure of that input. Of two deps that declare
+/// one reference, the first merged is recorded.
 ///
 /// Engine-side only, on [`ExtendedTargetDef`], beside the def the driver
 /// returned and outside it: `hashin` reads the driver name, the def's own
-/// hash and the deps' hashouts, never this, and no driver sees it. The key
-/// is the id's identity, never read for its parts.
+/// hash and the deps' hashouts, never this, and no driver sees it.
 #[derive(Debug, Default)]
 pub(crate) struct MergedTransitives {
-    by_origin_id: FxHashMap<String, TransitiveDecl>,
+    // A handful of entries, scanned only for a failure or a report.
+    entries: Vec<(TargetAddr, TransitiveDecl)>,
 }
 
 impl MergedTransitives {
     /// The record of `input`, when the def merged it from a `transitive`.
+    ///
+    /// The driver gives a merged input an id of its own, so the input is found
+    /// by what it references, and as what. One that names its option is the
+    /// target's own, whatever a `transitive` declares beside it.
     pub(crate) fn get(&self, input: &Input) -> Option<&TransitiveDecl> {
-        // No hash of the id for a def that merged nothing.
-        if self.is_empty() {
+        if input.origin != InputOrigin::Unspecified {
             return None;
         }
-        self.by_origin_id.get(&input.origin_id)
+        self.find(
+            &input.r#ref,
+            match input.mode {
+                InputMode::Tool => TransitiveOption::Tools,
+                InputMode::Standard | InputMode::Link => TransitiveOption::Deps,
+            },
+        )
     }
 
+    fn find(&self, r: &TargetAddr, option: TransitiveOption) -> Option<&TransitiveDecl> {
+        self.entries
+            .iter()
+            .find(|(at, decl)| decl.option == option && at == r)
+            .map(|(_, decl)| decl)
+    }
+
+    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
-        self.by_origin_id.is_empty()
+        self.entries.is_empty()
     }
 
     /// Merge `inbound`, the `transitive` of the consumer's dep `from`, into
@@ -1366,9 +1337,10 @@ impl MergedTransitives {
         let direct: Arc<[Addr]> = Arc::from([from.clone()]);
         // One chain per member chain of the group's, shared by its entries.
         let mut through: FxHashMap<*const Addr, Arc<[Addr]>> = FxHashMap::default();
-        let by_origin_id = &mut self.by_origin_id;
-        sb.merge_sandbox_noting(inbound, id, |merged_id, entry, inbound_id| {
-            let decl = match inner.and_then(|r| r.by_origin_id.get(inbound_id)) {
+        let entries = &mut self.entries;
+        sb.merge_sandbox_noting(inbound, id, |entry, r| {
+            let option = TransitiveOption::from(entry);
+            let decl = match inner.and_then(|inner| inner.find(r, option)) {
                 Some(inner) => TransitiveDecl {
                     via: Arc::clone(
                         through
@@ -1380,14 +1352,14 @@ impl MergedTransitives {
                                     .collect()
                             }),
                     ),
-                    option: inner.option,
+                    option,
                 },
                 None => TransitiveDecl {
                     via: Arc::clone(&direct),
-                    option: entry.into(),
+                    option,
                 },
             };
-            by_origin_id.insert(merged_id.to_owned(), decl);
+            entries.push((r.clone(), decl));
         });
     }
 }
@@ -1937,10 +1909,9 @@ mod tests {
         Ok(())
     }
 
-    /// The members of a group fill the place of the reference to it: its slot,
-    /// or none when the driver states none. Then each member's record holds
-    /// its own index and, by its own address, its producer. An unhashed input
-    /// takes no index.
+    /// The members of a group are read where the reference to it is: each has
+    /// its id and its annotations, so one in the source map puts each member
+    /// in it. An unhashed input is no key input.
     #[tokio::test]
     async fn a_groups_members_fill_its_place() -> anyhow::Result<()> {
         let (engine, _root) = engine_with(vec![
@@ -1950,38 +1921,32 @@ mod tests {
             exec_spec("//pkg:u"),
             exec_spec("//pkg:z"),
         ])?;
-        let slot = InputSlot::new("deps", "x");
-        for stated in [Some(slot.clone()), None] {
-            let dep = |addr: &str| Input {
-                slot: stated.clone(),
-                ..input(addr, addr, &[])
-            };
-            let unhashed = Input {
-                hashed: false,
-                ..dep("//pkg:u")
-            };
-            let inputs = declaring(vec![dep("//pkg:G"), unhashed, dep("//pkg:z")]);
-            let expanded = Arc::clone(&engine)
-                .expand_inputs(engine.new_state(), &inputs)
-                .await?;
-            let got: Vec<(String, Place<'_>)> = expanded
-                .key_inputs()
-                .map(|(_, key)| (key.input.r#ref.r#ref.format(), key.place))
-                .collect();
-            let want = [
-                ("//pkg:b", "//pkg:G", 0),
-                ("//pkg:a", "//pkg:G", 1),
-                ("//pkg:z", "//pkg:z", 2),
+        use crate::engine::driver::targetdef::{SOURCE_MAP_ANNOTATION, wants_source_map};
+        let group = input("//pkg:G", "g", &[(SOURCE_MAP_ANNOTATION, "true")]);
+        let unhashed = Input {
+            hashed: false,
+            ..input("//pkg:u", "u", &[])
+        };
+        let inputs = declaring(vec![group, unhashed, input("//pkg:z", "z", &[])]);
+        let expanded = Arc::clone(&engine)
+            .expand_inputs(engine.new_state(), &inputs)
+            .await?;
+        let got: Vec<_> = expanded
+            .key_inputs()
+            .map(|(idx, i)| {
+                let addr = i.r#ref.r#ref.format();
+                let mapped = wants_source_map(&i.annotations);
+                (idx, addr, i.origin_id.as_str(), mapped)
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (0, "//pkg:b".to_owned(), "g", true),
+                (1, "//pkg:a".to_owned(), "g", true),
+                (3, "//pkg:z".to_owned(), "z", false),
             ]
-            .map(|(addr, origin_id, index)| {
-                let place = match &stated {
-                    Some(_) => Place::Slot(&slot),
-                    None => Place::Unstated { origin_id, index },
-                };
-                (addr.to_string(), place)
-            });
-            assert_eq!(got, want);
-        }
+        );
         Ok(())
     }
 
@@ -2267,10 +2232,34 @@ mod tests {
 
     /// A merged transitive that does not exist is blamed on the declarer the
     /// merge recorded, under the option it recorded: never on the target it
-    /// was merged into, and never on what its origin id's text would name
-    /// (here a hash of `//pkg:decoy` and a `dep` segment).
+    /// was merged into, and never on what an id's text would name (here a hash
+    /// of `//pkg:decoy` and a `dep` segment). The driver gave the merged input
+    /// an id of its own. The same dep declared by the target itself, as one of
+    /// its `deps`, is blamed on the target.
     #[tokio::test]
     async fn a_merged_transitive_is_blamed_on_its_recorded_declarer() -> anyhow::Result<()> {
+        let merged = input("//pkg:gone", "transitive_tool|", &[]);
+        let merged = Input {
+            mode: InputMode::Tool,
+            ..merged
+        };
+        let own = Input {
+            origin: InputOrigin::Tools,
+            ..merged.clone()
+        };
+        let real = hmodel::htaddr::parse_addr("//pkg:real")?;
+        let (declarer, option) = blame_for_missing(merged).await?;
+        assert_eq!((declarer, option), (real, Some("transitive.tools")));
+        let (declarer, option) = blame_for_missing(own).await?;
+        assert_eq!(declarer, declaring(vec![]).target_def.addr);
+        assert_eq!(option, Some("tools"));
+        Ok(())
+    }
+
+    /// Who is blamed for `missing`, an input on `//pkg:gone`, and under which
+    /// option, in a target that merged that dep from the `transitive.tools` of
+    /// `//pkg:real`.
+    async fn blame_for_missing(missing: Input) -> anyhow::Result<(Addr, Option<&'static str>)> {
         let (engine, _root) = engine_with(vec![exec_spec("//pkg:ok")])?;
         let (gone, real, decoy) = (
             hmodel::htaddr::parse_addr("//pkg:gone")?,
@@ -2284,20 +2273,10 @@ mod tests {
             ..Default::default()
         });
         let id = transitive_id(&decoy.frozen_hash_str(), 0);
-        let mut merged_sb = Sandbox::default();
         let mut merged = MergedTransitives::default();
-        merged.merge(&mut merged_sb, inbound, &id, &real, None);
-        let origin_id = merged_sb
-            .tools()
-            .first()
-            .map(|t| t.id.clone())
-            .context("the merge added the tool")?;
-        let mut def = declaring(vec![
-            input("//pkg:ok", "dep|0", &[]),
-            input("//pkg:gone", &origin_id, &[]),
-        ]);
+        merged.merge(&mut Sandbox::default(), inbound, &id, &real, None);
+        let mut def = declaring(vec![input("//pkg:ok", "dep|0", &[]), missing]);
         def.merged_transitives = merged;
-        let consumer = def.target_def.addr.clone();
 
         let rs = engine.new_state_with_fail_fast(true);
         let Err(err) = Arc::clone(&engine).expand_inputs(rs, &def).await else {
@@ -2307,10 +2286,7 @@ mod tests {
             hcore::hmemoizer::downcast_chain_ref::<crate::engine::error::MissingDep>(&err)
                 .unwrap_or_else(|| panic!("want a MissingDep, got: {err:#}"));
         assert_eq!(missing.dep, gone);
-        assert_eq!(missing.declarer, real, "{err:#}");
-        assert_ne!(missing.declarer, consumer);
-        assert_eq!(missing.option, Some("transitive.tools"));
-        Ok(())
+        Ok((missing.declarer.clone(), missing.option))
     }
 
     /// O1: a missing dep whose input's builder named no option says none.
@@ -2388,33 +2364,53 @@ mod tests {
         from_plain.push_dep(dep("//x:three", "dep||0")?);
         rec.merge(&mut sb, from_plain, "cp", &consumer_dep, None);
 
-        let decl = |origin: &str| {
-            rec.get(&input("//x:any", origin, &[]))
+        // Found by what it references and as what, whatever its id is.
+        let read_as = |r: &str, mode| Input {
+            mode,
+            ..input(r, "the driver's", &[])
+        };
+        let decl = |r: &str, mode| {
+            rec.get(&read_as(r, mode))
                 .map(|d| (d.via.to_vec(), d.option))
         };
         let via_group = vec![group.clone(), member.clone()];
         assert_eq!(
-            decl("cg_dep_gm_dep_dep||0"),
+            decl("//x:one", InputMode::Standard),
             Some((via_group.clone(), TransitiveOption::Deps))
         );
         assert_eq!(
-            decl("cg_tool_gm_tool_tool||0"),
+            decl("//x:two", InputMode::Tool),
             Some((via_group, TransitiveOption::Tools))
         );
         assert_eq!(
-            decl("cp_dep_dep||0"),
+            decl("//x:three", InputMode::Link),
             Some((vec![consumer_dep], TransitiveOption::Deps))
         );
-        assert_eq!(decl("dep||0"), None, "declared, not merged");
-
-        let shared = |a: &str, b: &str| {
-            let get = |o: &str| {
-                rec.get(&input("//x:any", o, &[]))
-                    .map(|d| Arc::clone(&d.via))
-            };
-            matches!((get(a), get(b)), (Some(x), Some(y)) if Arc::ptr_eq(&x, &y))
+        for (r, mode) in [
+            ("//x:any", InputMode::Standard),
+            // Merged as the other.
+            ("//x:one", InputMode::Tool),
+            ("//x:two", InputMode::Standard),
+            // Another selection of it.
+            ("//x:one|out", InputMode::Standard),
+        ] {
+            assert_eq!(decl(r, mode), None, "{r}");
+        }
+        // The target's own dep on the same target.
+        let own = Input {
+            origin: InputOrigin::Deps,
+            ..read_as("//x:one", InputMode::Standard)
         };
-        assert!(shared("cg_dep_gm_dep_dep||0", "cg_tool_gm_tool_tool||0"));
+        assert!(rec.get(&own).is_none());
+
+        let via = |r: &str, mode| rec.get(&read_as(r, mode)).map(|d| Arc::clone(&d.via));
+        assert!(matches!(
+            (
+                via("//x:one", InputMode::Standard),
+                via("//x:two", InputMode::Tool)
+            ),
+            (Some(x), Some(y)) if Arc::ptr_eq(&x, &y)
+        ));
         Ok(())
     }
 

@@ -8,8 +8,8 @@
 //! the key itself never allocates one.
 
 use crate::engine::Engine;
-use crate::engine::driver::targetdef::{Input, InputMode};
-use crate::engine::expand::{KeyInput, Place, Via};
+use crate::engine::driver::targetdef::{Input, InputMode, wants_source_map};
+use crate::engine::expand::Via;
 use crate::engine::meta::{keyed_entries, selects};
 use crate::engine::request_state::RequestState;
 use hmodel::htaddr::Addr;
@@ -32,19 +32,21 @@ pub struct KeyReport {
 /// What one hashed input contributes to its consumer's key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, output::Shape)]
 pub struct KeyRecord {
-    /// The dep, without its selection or filters. The key holds its package
-    /// when `mode` is `tool`, all of it when `slot` is null, and otherwise
+    /// The dep, without its selection or filters. The key holds all of it
+    /// when `address_keyed`, its package when `mode` is `tool`, and otherwise
     /// nothing of it.
     pub addr: Addr,
+    /// Whether the key holds `addr` whole: the run is told which target
+    /// produced the input.
+    pub address_keyed: bool,
     /// How the consumer takes it: `standard`, `link` or `tool`.
     pub mode: KeyMode,
     /// The group this input came through, when it is a group's member or a
     /// group's inherited `transitive`; null for the target's own input.
     pub via: Option<KeyVia>,
-    /// The place it fills in the target; null when the driver states none,
-    /// and the key binds the input's position among all the hashed ones and
-    /// its address.
-    pub slot: Option<KeySlot>,
+    /// Where the run reads it: the driver's own id, whose text means nothing
+    /// outside the driver. Inputs that share one are keyed in no order.
+    pub origin_id: String,
     /// The output group the reference selects, or `all`.
     pub selection: String,
     /// The reference's filters, sorted: bound into the key.
@@ -77,37 +79,6 @@ pub struct KeyVia {
     /// group; empty when there is neither.
     pub name: String,
     pub reason: ViaReason,
-}
-
-/// The place in the target that an input's record binds.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, output::Shape)]
-pub struct KeySlot {
-    /// The option it was declared in: `deps`, `tools`, ….
-    pub option: String,
-    /// Its name in the option; empty for none.
-    pub name: String,
-}
-
-impl KeySlot {
-    fn of(place: Place<'_>) -> Option<Self> {
-        match place {
-            Place::Slot(slot) => Some(Self {
-                option: slot.option.to_string(),
-                name: slot.name.clone(),
-            }),
-            Place::Unstated { .. } => None,
-        }
-    }
-
-    /// `option.name`, or `option` when it has no name.
-    pub fn display(&self) -> String {
-        let mut s = self.option.clone();
-        if !self.name.is_empty() {
-            s.push('.');
-            s.push_str(&self.name);
-        }
-        s
-    }
 }
 
 /// Why an input is there through its group: additive only.
@@ -198,7 +169,7 @@ impl KeyRecord {
     /// keys, and what it leaves out. Fails as `keyed_entries` does, on an
     /// entry that cannot be keyed.
     pub(crate) fn of(
-        KeyInput { input, place }: KeyInput<'_>,
+        input: &Input,
         meta: &[ArtifactMeta],
         via: Option<KeyVia>,
     ) -> anyhow::Result<Self> {
@@ -245,7 +216,8 @@ impl KeyRecord {
                 InputMode::Tool => KeyMode::Tool,
             },
             via,
-            slot: KeySlot::of(place),
+            origin_id: input.origin_id.clone(),
+            address_keyed: wants_source_map(&input.annotations),
             selection: r.output.clone().unwrap_or_else(|| "all".to_owned()),
             filters_ignored_by_content: !filters.is_empty(),
             filters,
@@ -258,6 +230,18 @@ impl KeyRecord {
                 })
                 .collect(),
         })
+    }
+}
+
+impl KeyRecord {
+    /// `id=<origin_id>`, then ` address_keyed` when the key holds the address:
+    /// how a text line says where the run reads the input.
+    pub fn place(&self) -> String {
+        let mut place = format!("id={}", self.origin_id);
+        if self.address_keyed {
+            place.push_str(" address_keyed");
+        }
+        place
     }
 }
 
@@ -283,9 +267,7 @@ impl std::fmt::Display for KeyRecord {
         if let Some(via) = &self.via {
             write!(f, " (via {})", via.display())?;
         }
-        if let Some(slot) = &self.slot {
-            write!(f, " slot={}", slot.display())?;
-        }
+        write!(f, " {}", self.place())?;
         f.write_str(":")?;
         for e in &self.keyed {
             write!(f, " {}|{} {}", e.kind.name(), e.group, e.hashout)?;
@@ -369,8 +351,7 @@ impl Engine {
             .expanded_inputs_for(rs.clone(), addr)
             .await?;
         let mut inputs = Vec::new();
-        for (idx, key_input) in expanded.key_inputs() {
-            let input = key_input.input;
+        for (idx, input) in expanded.key_inputs() {
             let res = Arc::clone(&self)
                 .key_result(rs.clone(), &input.r#ref.r#ref)
                 .await?;
@@ -378,7 +359,7 @@ impl Engine {
                 Some(via) => Some(KeyVia::selected(via)),
                 None => self.inherited_via(&rs, &def, input).await?,
             };
-            inputs.push(KeyRecord::of(key_input, &res.artifacts_meta, via)?);
+            inputs.push(KeyRecord::of(input, &res.artifacts_meta, via)?);
         }
         Ok(KeyReport { hashin, inputs })
     }
@@ -457,12 +438,41 @@ mod tests {
         assert!(changed_groups(&was, &was).is_empty());
     }
 
+    /// A record says what of the input's place its key holds: always the id,
+    /// and that the address is keyed only when it is.
+    #[test]
+    fn a_record_says_what_places_it() -> anyhow::Result<()> {
+        use crate::engine::driver::TargetAddr;
+        use crate::engine::driver::targetdef::SOURCE_MAP_ANNOTATION;
+        use hmodel::htpkg::PkgBuf;
+
+        for (annotation, want) in [
+            (None, "dep //d:a selection=all id=x|y:"),
+            (
+                Some((SOURCE_MAP_ANNOTATION, "true")),
+                "dep //d:a selection=all id=x|y address_keyed:",
+            ),
+        ] {
+            let input = Input::standard(
+                TargetAddr::parse("//d:a", &PkgBuf::from(""))?,
+                InputMode::Standard,
+                "x|y".to_owned(),
+                annotation
+                    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                    .into_iter()
+                    .collect(),
+            );
+            let record = KeyRecord::of(&input, &[], None)?;
+            assert_eq!(record.to_string(), want);
+        }
+        Ok(())
+    }
+
     /// K5: a dep's support files are keyed whatever the selection, those of
     /// an unselected group included, and the record says why.
     #[test]
     fn support_files_keyed_with_their_reason() -> anyhow::Result<()> {
         use crate::engine::driver::TargetAddr;
-        use crate::engine::expand::Places;
         use hmodel::htpkg::PkgBuf;
 
         let input = Input::standard(
@@ -477,7 +487,7 @@ mod tests {
             out("3", "lib"),
             sup("4", "lib"),
         ];
-        let record = KeyRecord::of(Places::default().next(&input), &meta, None)?;
+        let record = KeyRecord::of(&input, &meta, None)?;
         let entry = |group: &str, kind, hashout: &str, reason| KeyedEntry {
             group: group.to_owned(),
             kind,

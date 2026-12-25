@@ -1,6 +1,6 @@
 use crate::engine::driver::TargetAddr;
-use crate::engine::driver::targetdef::{InputMode, TOOL_HINT_ANNOTATION};
-use crate::engine::expand::{ExpandedInputs, KeyInput, PartialExpansion, Place};
+use crate::engine::driver::targetdef::{Input, InputMode, TOOL_HINT_ANNOTATION, wants_source_map};
+use crate::engine::expand::{ExpandedInputs, PartialExpansion};
 use crate::engine::key_record::KeyRecord;
 use crate::engine::request_state::{AddrKey, RequestState};
 use crate::engine::result::ExtendedTargetDef;
@@ -107,27 +107,26 @@ impl Engine {
     /// A preamble — `k3\0`, the driver name and the def hash, each behind its
     /// u64-LE length — then one record per hashed input in `deps` (see
     /// [`write_record`]). The records are sorted bytewise, so the inputs'
-    /// order reaches the key only where no slot is stated ([`Place`]); they
-    /// are a multiset, so a dep listed twice contributes twice. All records
-    /// share one buffer, and each is streamed into the hasher in sorted order:
-    /// no copy of a hashout is made.
+    /// order never reaches the key; they are a multiset, so a dep listed twice
+    /// contributes twice. All records share one buffer, and each is streamed
+    /// into the hasher in sorted order: no copy of a hashout is made.
     ///
     /// A dep's addr reaches no key, but for a tool's package and the producer
-    /// of an input in no stated slot: under `HEPH_DEBUG_HASH` each record is
+    /// of an input in the source map: under `HEPH_DEBUG_HASH` each record is
     /// noted in the trace with the dep, its selection and every keyed entry
     /// (a note hashes nothing), so a diff of two traces says which dep, group
     /// and kind moved.
     pub(crate) fn hashin<'a>(
         &self,
         def: &ExtendedTargetDef,
-        deps: impl IntoIterator<Item = (KeyInput<'a>, &'a EResult)>,
+        deps: impl IntoIterator<Item = (&'a Input, &'a EResult)>,
     ) -> anyhow::Result<String> {
         let mut h = DebugHasher::new(Xxh3Default::new(), || {
             format!("hashin_{}", def.target_def.addr.format())
         });
 
         let mut buf: Vec<u8> = Vec::new();
-        let mut records: Vec<(Range<usize>, KeyInput<'a>, &'a EResult)> = Vec::new();
+        let mut records: Vec<(Range<usize>, &'a Input, &'a EResult)> = Vec::new();
         let mut scratch = RecordScratch::default();
         for (input, res) in deps {
             let start = buf.len();
@@ -242,10 +241,6 @@ pub(crate) fn matcher_for(r: &TargetAddr) -> OutputMatcher {
 /// The key format's tag, first in every key. Bumped when what a key means
 /// changes; `k2` and `k3` are never reused (K6).
 const KEY_FORMAT: &[u8] = b"k3\0";
-
-/// A record's first byte: the form of its [`Place`].
-const PLACE_SLOT: u8 = 0;
-const PLACE_UNSTATED: u8 = 1;
 
 /// An input's [`InputMode`].
 const MODE_STANDARD: u8 = 0;
@@ -373,9 +368,9 @@ struct RecordScratch<'a> {
 
 /// Append `input`'s key record to `buf` (K2, D4), in this order:
 ///
-/// 1. its [`Place`]: the form's byte, then the slot's option and name, or the
-///    index, the `origin_id` and the producer's whole address when no slot is
-///    stated;
+/// 1. its `origin_id`, where the run reads it; then a flag byte, and its
+///    producer's whole address when the run is told it
+///    ([`wants_source_map`]);
 /// 2. its `runtime` flag, its annotations but the tool hint, which is text for
 ///    the user, and its mode. A tool's mode is followed by its producer's
 ///    package: a tool is staged as a package directory the run is told of
@@ -390,22 +385,16 @@ struct RecordScratch<'a> {
 fn write_record<'a>(
     buf: &mut Vec<u8>,
     scratch: &mut RecordScratch<'a>,
-    KeyInput { input, place }: KeyInput<'a>,
+    input: &'a Input,
     meta: &'a [ArtifactMeta],
 ) -> anyhow::Result<()> {
     let r = &input.r#ref;
-    match place {
-        Place::Slot(slot) => {
-            buf.push(PLACE_SLOT);
-            put_bytes(buf, slot.option.as_bytes());
-            put_bytes(buf, slot.name.as_bytes());
-        }
-        Place::Unstated { origin_id, index } => {
-            buf.push(PLACE_UNSTATED);
-            buf.extend_from_slice(&index.to_le_bytes());
-            put_bytes(buf, origin_id.as_bytes());
-            put_bytes(buf, r.r#ref.format().as_bytes());
-        }
+    put_bytes(buf, input.origin_id.as_bytes());
+    if wants_source_map(&input.annotations) {
+        buf.push(1);
+        put_bytes(buf, r.r#ref.format().as_bytes());
+    } else {
+        buf.push(0);
     }
     buf.push(u8::from(input.runtime));
     let annotations = || {
@@ -470,7 +459,7 @@ fn write_record<'a>(
 /// `input`'s key record over its dep's `meta`, as a `hashin` holds it
 /// ([`write_record`]), for a key made elsewhere that must tell apart what a
 /// `hashin` does: the credential key of a producer.
-pub(crate) fn key_record(input: KeyInput<'_>, meta: &[ArtifactMeta]) -> anyhow::Result<Vec<u8>> {
+pub(crate) fn key_record(input: &Input, meta: &[ArtifactMeta]) -> anyhow::Result<Vec<u8>> {
     let mut buf = Vec::new();
     write_record(&mut buf, &mut RecordScratch::default(), input, meta)?;
     Ok(buf)
@@ -493,10 +482,10 @@ fn write_len_prefixed(h: &mut impl Hasher, bytes: &[u8]) {
 /// The `HEPH_DEBUG_HASH` note of `input`'s record: its [`KeyRecord`] (D8),
 /// which dep, how it was selected, each keyed entry's kind, group and
 /// hashout, and each group left out.
-fn describe_record(input: KeyInput<'_>, meta: &[ArtifactMeta]) -> String {
+fn describe_record(input: &Input, meta: &[ArtifactMeta]) -> String {
     match KeyRecord::of(input, meta, None) {
         Ok(record) => record.to_string(),
-        Err(e) => format!("{}: {e:#}", input.input.r#ref),
+        Err(e) => format!("{}: {e:#}", input.r#ref),
     }
 }
 
@@ -504,9 +493,7 @@ fn describe_record(input: KeyInput<'_>, meta: &[ArtifactMeta]) -> String {
 mod tests {
     use super::*;
     use crate::engine::Config;
-    use crate::engine::driver::targetdef::InputSlot;
-    use crate::engine::driver::targetdef::{CacheConfig, Input, TargetDef};
-    use crate::engine::expand::Places;
+    use crate::engine::driver::targetdef::{CacheConfig, SOURCE_MAP_ANNOTATION, TargetDef};
     use hmodel::htpkg::PkgBuf;
     use hplugin::eresult::ArtifactMeta;
     use std::collections::BTreeMap;
@@ -573,24 +560,17 @@ mod tests {
             "dep0".to_owned(),
             BTreeMap::new(),
         )
-        .with_slot(InputSlot::new("deps", ""))
-    }
-
-    /// `i` as the only hashed input of its target.
-    fn place(i: &Input) -> KeyInput<'_> {
-        Places::default().next(i)
     }
 
     /// The hashin of `def` whose hashed inputs and their results are `deps`.
     fn key_of(engine: &Engine, def: &ExtendedTargetDef, deps: &[(Input, EResult)]) -> String {
-        let mut places = Places::default();
         engine
-            .hashin(def, deps.iter().map(|(i, r)| (places.next(i), r)))
+            .hashin(def, deps.iter().map(|(i, r)| (i, r)))
             .expect("hashin")
     }
 
     /// The bytes of one key record.
-    fn record(input: KeyInput<'_>, res: &EResult) -> Vec<u8> {
+    fn record(input: &Input, res: &EResult) -> Vec<u8> {
         key_record(input, &res.artifacts_meta).expect("record")
     }
 
@@ -604,76 +584,81 @@ mod tests {
             ("k".to_owned(), "v".to_owned()),
             (TOOL_HINT_ANNOTATION.to_owned(), "install it".to_owned()),
         ]);
-        // runtime, one annotation, mode and the tool's package, selection, no
-        // filter, one entry.
-        let rest: &[u8] = b"\x01\
-            \x01\0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0k\x01\0\0\0\0\0\0\0v\
-            \x02\x03\0\0\0\0\0\0\0dep\
+        // Its annotation `k`, and after it: mode and the tool's package,
+        // selection, no filter, one entry.
+        let k: &[u8] = b"\x01\0\0\0\0\0\0\0k\x01\0\0\0\0\0\0\0v";
+        let rest: &[u8] = b"\x02\x03\0\0\0\0\0\0\0dep\
             \x01\x01\0\0\0\0\0\0\0g\
             \0\0\0\0\0\0\0\0\
             \x01\0\0\0\0\0\0\0\
             \x00\x01\0\0\0\0\0\0\0g\x02\0\0\0\0\0\0\0h1";
-        let check = |slot: Option<InputSlot>, head: &[u8]| {
-            let input = Input {
-                slot,
-                ..input.clone()
-            };
-            let mut places = Places::default();
-            places.next(&input);
-            assert_eq!(record(places.next(&input), &res), [head, rest].concat());
+        // The id, the address flag with what it announces, runtime, and the
+        // count of annotations.
+        let check = |annotation: Option<(&str, &str)>, head: &[u8]| {
+            let mut input = input.clone();
+            input
+                .annotations
+                .extend(annotation.map(|(k, v)| (k.to_owned(), v.to_owned())));
+            let got = record(&input, &res);
+            assert!(got.starts_with(head), "{annotation:?}: {got:?}");
+            assert!(got.ends_with(rest), "{annotation:?}: {got:?}");
+            got
         };
+        let plain = b"\x04\0\0\0\0\0\0\0dep0\x00\x01\x01\0\0\0\0\0\0\0";
+        assert_eq!(check(None, plain), [plain, k, rest].concat());
         check(
-            Some(InputSlot::new("tools", "t")),
-            b"\x00\x05\0\0\0\0\0\0\0tools\x01\0\0\0\0\0\0\0t",
+            Some((SOURCE_MAP_ANNOTATION, "true")),
+            b"\x04\0\0\0\0\0\0\0dep0\x01\x07\0\0\0\0\0\0\0//dep:a\x01\x02\0\0\0\0\0\0\0",
         );
+        // Asked for by no other value.
         check(
-            None,
-            b"\x01\x01\0\0\0\0\0\0\0\x04\0\0\0\0\0\0\0dep0\x07\0\0\0\0\0\0\0//dep:a",
+            Some((SOURCE_MAP_ANNOTATION, "false")),
+            b"\x04\0\0\0\0\0\0\0dep0\x00\x01\x02\0\0\0\0\0\0\0",
         );
     }
 
-    /// The key of two inputs, `a` with content `1` and `b` with content `2`,
-    /// each in the slot given.
-    fn two(engine: &Engine, a: (&str, Option<InputSlot>), b: (&str, Option<InputSlot>)) -> String {
-        let make = |(r, slot): (&str, Option<InputSlot>), content: &str| {
-            let input = Input { slot, ..input(r) };
-            (input, dep(&[content]))
-        };
-        key(engine, &[make(a, "1"), make(b, "2")])
-    }
-
-    /// A key binds which content fills which slot, and no address: trading
-    /// slots moves it, a rename does not.
-    #[test]
-    fn slots_bind_content_not_addresses() {
-        let (engine, _dir) = test_engine();
-        let slot = |name: &str| Some(InputSlot::new("deps", name));
-        let base = two(&engine, ("//p:a", slot("x")), ("//p:b", slot("y")));
-        let traded = two(&engine, ("//p:a", slot("y")), ("//p:b", slot("x")));
-        let renamed = two(&engine, ("//p:c", slot("x")), ("//q:d", slot("y")));
-        assert_ne!(base, traded);
-        assert_eq!(base, renamed);
-    }
-
-    /// The order of a slot's inputs reaches no key. That of inputs whose
-    /// driver states no slot does.
-    #[test]
-    fn order_reaches_the_key_only_without_a_slot() {
-        let (engine, _dir) = test_engine();
-        let moves = |slot: Option<InputSlot>| {
-            let pair = |r: &str, content: &str| {
-                let input = Input {
-                    slot: slot.clone(),
-                    ..input(r)
-                };
+    /// The key of the inputs `(ref, origin id, content)`, in order, each
+    /// carrying `annotation`.
+    fn key_annotated(
+        engine: &Engine,
+        annotation: Option<(&str, &str)>,
+        inputs: &[(&str, &str, &str)],
+    ) -> String {
+        let deps: Vec<_> = inputs
+            .iter()
+            .map(|(r, origin_id, content)| {
+                let mut input = input(r);
+                input.origin_id = (*origin_id).to_owned();
+                input
+                    .annotations
+                    .extend(annotation.map(|(k, v)| (k.to_owned(), v.to_owned())));
                 (input, dep(&[content]))
-            };
-            let there = key(&engine, &[pair("//p:a", "1"), pair("//p:b", "2")]);
-            let back = key(&engine, &[pair("//p:b", "2"), pair("//p:a", "1")]);
-            there != back
-        };
-        assert!(!moves(Some(InputSlot::new("deps", ""))));
-        assert!(moves(None));
+            })
+            .collect();
+        key(engine, &deps)
+    }
+
+    /// A key binds which content is read under which id, and no address:
+    /// trading ids moves it, a rename does not. The id is opaque: two that
+    /// differ in any byte are two places.
+    #[test]
+    fn ids_bind_content_not_addresses() {
+        let (engine, _dir) = test_engine();
+        let two = |a, b| key_annotated(&engine, None, &[a, b]);
+        let base = two(("//p:a", "x", "1"), ("//p:b", "y", "2"));
+        assert_ne!(base, two(("//p:a", "y", "1"), ("//p:b", "x", "2")));
+        assert_eq!(base, two(("//p:c", "x", "1"), ("//q:d", "y", "2")));
+        assert_ne!(base, two(("//p:a", "x|0", "1"), ("//p:b", "y", "2")));
+    }
+
+    /// The order of inputs that share an id reaches no key: a driver whose
+    /// result depends on it puts it in the ids.
+    #[test]
+    fn order_reaches_no_key() {
+        let (engine, _dir) = test_engine();
+        let two = |a, b| key_annotated(&engine, None, &[a, b]);
+        let (a, b) = (("//p:a", "d", "1"), ("//p:b", "d", "2"));
+        assert_eq!(two(a, b), two(b, a));
     }
 
     /// Of one content, a tool's key moves with its package, where it is
@@ -722,7 +707,7 @@ mod tests {
         let deps = [dep(&["ccc", "aaa"]), dep(&["bbb"])];
 
         let h = hashin_of(&engine, &def, &deps);
-        assert_eq!(h, "a4ab5376a112b1f6", "cache-key digest must stay stable");
+        assert_eq!(h, "656e4dc93fc14995", "cache-key digest must stay stable");
 
         // Driver name and input hashouts both fold into the key.
         assert_ne!(
@@ -747,17 +732,17 @@ mod tests {
         );
     }
 
-    /// A driver that states no slot has not said what its run sees, so its
-    /// inputs' addresses are keyed: a rename misses rather than risk a stale
-    /// result.
+    /// An input in the source map keys its producer, whose address the run is
+    /// told: a rename misses.
     #[test]
-    fn a_slotless_input_keys_its_producer() {
+    fn a_source_mapped_input_keys_its_producer() {
         let (engine, _dir) = test_engine();
-        let base = two(&engine, ("//p:a", None), ("//p:b", None));
-        let renamed = two(&engine, ("//p:c", None), ("//p:b", None));
-        let moved = two(&engine, ("//q:a", None), ("//p:b", None));
-        assert_ne!(base, renamed);
-        assert_ne!(base, moved);
+        let renamed = |annotation| {
+            key_annotated(&engine, Some(annotation), &[("//p:a", "d", "1")])
+                != key_annotated(&engine, Some(annotation), &[("//p:c", "d", "1")])
+        };
+        assert!(renamed((SOURCE_MAP_ANNOTATION, "true")));
+        assert!(!renamed((SOURCE_MAP_ANNOTATION, "false")));
     }
 
     /// Who declared a merged transitive is the engine's record beside the
@@ -794,7 +779,7 @@ mod tests {
             hashin_of(&engine, &recorded, &deps),
             hashin_of(&engine, &bare, &deps)
         );
-        assert_eq!(hashin_of(&engine, &recorded, &deps), "a4ab5376a112b1f6");
+        assert_eq!(hashin_of(&engine, &recorded, &deps), "656e4dc93fc14995");
     }
 
     /// A target with no hashed dep folds nothing after the preamble. A dep
@@ -823,7 +808,7 @@ mod tests {
 
         let forward = hashin_over(&engine, &[dep(&refs)]);
         assert_eq!(
-            forward, "43b5241eb8cd3c4a",
+            forward, "84797034ead61538",
             "a many-artifact key must not move"
         );
 
@@ -985,7 +970,7 @@ mod tests {
         // with that record.
         let dep_in = input("//dep:a");
         let dep_res = dep(&["h"]);
-        let record = record(place(&dep_in), &dep_res);
+        let record = record(&dep_in, &dep_res);
         let mut longer_hash = vec![1, 2, 3];
         longer_hash.extend_from_slice(&record);
         assert_ne!(
@@ -1058,7 +1043,7 @@ mod tests {
             .expect_err("an opaque entry is refused");
         assert!(err.to_string().contains("//dep:a"), "{err:#}");
         let err = engine
-            .hashin(&ext_def("bash", vec![1]), [(place(&i), &opaque)])
+            .hashin(&ext_def("bash", vec![1]), [(&i, &opaque)])
             .expect_err("an opaque entry fails the key");
         assert!(format!("{err:#}").contains("//dep:a"), "{err:#}");
     }

@@ -32,12 +32,15 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// the new `x.y.0`. The 0.14.0 and 0.15.0 entries below predate it — they were
 /// additive minors, and there was no version check to read them.
 ///
-/// 0.26.3 (additive, a patch): `Input.slot` (8), the place an input fills in
-/// its target, which the host binds in the target's cache key. An old plugin
-/// sends none, and the host binds the input's `origin_id` and position
-/// instead: safe, and it misses when a dep is reordered. An old host ignores
-/// the field. `MIN_PLUGIN_ABI` stays; rebuild a plugin for keys that do not
-/// move on a reorder.
+/// 0.27.0 (a break, of meaning): `Input.origin_id` says where the run reads
+/// the input, and the host binds its bytes as they are in the target's cache
+/// key (`driver::targetdef::Input::origin_id` holds the rules an id must
+/// keep). `Input.dep_name` (8) replaces `Input.slot`: the name the author gave
+/// the dep. Nothing on the wire tells an id made to the rules from an older
+/// one, so `MIN_PLUGIN_ABI` rises to 0.27.0 and an older plugin is refused at
+/// load rather than keyed on ids that promise nothing. Rebuilding a plugin
+/// asserts that its ids keep the rules: one that gives a single id to inputs
+/// whose order matters to its run gets stale results.
 ///
 /// 0.26.2 (additive, a patch): `ProviderExecutor::states_at`, the states one
 /// package declares, crosses the seam. `StableExecutor` is unchanged: a
@@ -64,9 +67,7 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// whole output is its config). Skew either way is safe: an older cdylib
 /// sends the bare address and never trips the host's check (expansion still
 /// refuses the `|group` for it), and an older host would fail to parse a
-/// `|group` a newer cdylib sends, which is a refusal too. (`Input.dep_name`,
-/// a group dep's name, deliberately has no wire field: only the in-process
-/// `group` driver names deps, and encoding a named input is refused.)
+/// `|group` a newer cdylib sends, which is a refusal too.
 ///
 /// 0.26.0 (a break): remote cache backends cross the seam. `PluginComponents`
 /// gains `cache_backends` (`NamedBackend`: a `StableCacheBackend` under its local
@@ -556,11 +557,11 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// 0.3.0: `PluginComponents` gained a `hooks` field (a layout change to the
 /// create-entry struct) for the Hook plugin kind — a hard break, so every plugin
 /// must be rebuilt against this ABI.
-pub const ABI_SEMVER: &str = "0.26.3";
+pub const ABI_SEMVER: &str = "0.27.0";
 
 /// The start of the ABI lane this host loads: a plugin is accepted iff its
 /// version matches the caret requirement `^MIN_PLUGIN_ABI` — pre-1.0, one
-/// minor (`^0.26.0` = `>=0.26.0, <0.27.0`). A patch is additive, so host and
+/// minor (`^0.27.0` = `>=0.27.0, <0.28.0`). A patch is additive, so host and
 /// plugin may differ in patch either way; a plugin from a later minor is a
 /// break the host cannot know and is refused.
 ///
@@ -569,11 +570,11 @@ pub const ABI_SEMVER: &str = "0.26.3";
 /// structural check passes it and nothing but this check refuses the old
 /// plugin. A test holds `ABI_SEMVER` inside `^MIN_PLUGIN_ABI`, so bumping one
 /// without the other fails.
-pub const MIN_PLUGIN_ABI: &str = "0.26.0";
+pub const MIN_PLUGIN_ABI: &str = "0.27.0";
 
 /// [`ABI_SEMVER`], NUL-terminated: what a plugin's `heph_plugin_abi_semver`
 /// entry returns a pointer to. Bumped with it; a test holds the two equal.
-pub const ABI_SEMVER_C: &std::ffi::CStr = c"0.26.3";
+pub const ABI_SEMVER_C: &std::ffi::CStr = c"0.27.0";
 
 /// The prefix of every `ManagedRunRequest.cancel_key`. A plugin sees cancels
 /// for request ids and for run keys through the one `cancel` entry; one with

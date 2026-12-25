@@ -8605,13 +8605,10 @@ impl Engine {
         // all. A value that shapes a run and moves no cache key is the
         // silently-wrong-build direction; carrying it here makes the producer an
         // ordinary hashed dependency of the thing that actually uses it.
-        for rc in &resolved_credentials {
-            def.inputs
-                .extend(crate::engine::deferred::inputs_for_labelled(
-                    &rc.deferred,
-                    Some(&rc.addr),
-                ));
-        }
+        def.inputs
+            .extend(crate::engine::deferred::inputs_through_credentials(
+                resolved_credentials.iter().map(|rc| rc.deferred.as_slice()),
+            ));
 
         // Validate approval notices against the finalized input set at definition
         // time — before any result resolution or execution — so a notice naming a

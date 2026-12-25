@@ -81,15 +81,13 @@ message Input {
   // value the receiver does not know: not said (an unknown value never fails
   // the decode), and a failure names no option.
   InputOrigin origin = 7;
-  // The place the input fills in the target, bound by its record in the
-  // target's cache key (since 0.26.3). Absent: the driver does not say, and
-  // the host binds `origin_id`, the input's position and its producer's
-  // address instead.
-  InputSlot slot = 8;
+  // The name the target's author gave the dep (since 0.27.0), for people and
+  // for the consumers of a transparent group, which select by it. Absent:
+  // the dep has none.
+  string dep_name = 8;
 }
 
-// Mirrors driver::targetdef::InputSlot (since 0.26.3). Every field is
-// required: one read as its default would drop something from the key.
+// Used by no message.
 message InputSlot {
   string option = 1;
   string name = 2;

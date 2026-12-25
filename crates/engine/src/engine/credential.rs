@@ -597,13 +597,13 @@ pub(crate) enum RefreshWaiter {
 
 /// One hashed input as one target reads it, the producer or an uncached
 /// input under it: what it contributes to the producer's credential key. A
-/// dep read in two slots, or by two targets, is two of these.
+/// dep read in two places, or by two targets, is two of these.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct ProducerInputKey {
     /// The target that reads it.
     consumer: String,
     /// Its key record there ([`crate::engine::meta::key_record`]), the one
-    /// the consumer's `hashin` holds: the slot it fills, how it is staged,
+    /// the consumer's `hashin` holds: where it is read, how it is staged,
     /// what is selected of it and the hashouts of that. No hashouts for a
     /// [`ProducerInputFrom::Def`], whose output keys nothing.
     record: Vec<u8>,
@@ -620,7 +620,7 @@ enum ProducerInputFrom {
     /// The hashouts in its record.
     Record,
     /// An uncached input with inputs of its own, not run: its driver and def
-    /// hash. Neither says which dep fills which slot, so each of its inputs
+    /// hash. Neither says which dep is read where, so each of its inputs
     /// is keyed beside it, as this dep reads it.
     Def { driver: String, hash: Vec<u8> },
 }
@@ -629,8 +629,8 @@ enum ProducerInputFrom {
 /// it holds. None when it has no hashed input, so such a producer keys as it
 /// did before inputs were folded.
 ///
-/// The def hash beside it holds the names of the producer's slots, not what
-/// fills them, so two deps trading places must move this part. The entries
+/// The def hash beside it holds the names the producer gives its deps, not
+/// what is read under them, so two deps trading places must move this part. The entries
 /// are hashed sorted, so the order they were met in does not reach the key,
 /// and none is dropped as a duplicate. Every field is length-prefixed, so no
 /// two lists of entries write the same bytes.
@@ -2569,7 +2569,7 @@ impl Engine {
             // delegation's. What its hashed inputs hold, and where each is
             // read, follows as `producer-inputs:<digest>`: the def hash leaves
             // out what reaches only `hashin` (a source file's content, a dep's
-            // outputs, which dep fills which slot). A producer whose closure
+            // outputs, which dep is read where). A producer whose closure
             // uses none and that has no hashed input keys as the chain alone.
             SourceRun::Producer {
                 closure, inputs, ..
@@ -4137,7 +4137,7 @@ impl Engine {
     /// output need not be a function of its inputs: what its credential's key
     /// folds beside its def hash, in no order.
     ///
-    /// Each dep is resolved once, and contributes once for every slot of
+    /// Each dep is resolved once, and contributes once for every place in
     /// every target that reads it.
     ///
     /// An input that is cacheable, or has no hashed input of its own (a
@@ -4233,7 +4233,7 @@ impl Engine {
         let mut keys = Vec::new();
         for (consumer, inputs) in &consumers {
             for (_, input) in inputs.key_inputs() {
-                let dep = &input.input.r#ref.r#ref;
+                let dep = &input.r#ref.r#ref;
                 let Held { meta, from } = held
                     .get(dep)
                     .with_context(|| format!("{consumer}: its input {dep} was not resolved"))?;

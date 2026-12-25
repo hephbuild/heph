@@ -332,7 +332,7 @@ impl ManagedDriver for GoGolistDriver {
         // producer, a group's members included: the run writes them into
         // `package_addrs.bin`.
         let dep_inputs: Vec<_> = crate::plugingo::deps::dep_inputs(&spec.deps, &pkg, |_, _| {
-            DepShape::staged(&[hdriver_support::driver_managed::SOURCE_MAP_ANNOTATION])
+            DepShape::staged(&[hplugin::driver::targetdef::SOURCE_MAP_ANNOTATION])
         })?
         .into_iter()
         .map(|input| hplugin::driver::targetdef::Input {

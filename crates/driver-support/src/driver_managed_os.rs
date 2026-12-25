@@ -7,7 +7,7 @@ use anyhow::Context;
 use hcore::hasync::Cancellable;
 use hplugin::driver::targetdef::Input;
 use hplugin::driver::{RunInput, RunRequest, RunResponse, inputartifact};
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -19,42 +19,35 @@ use std::sync::Arc;
 /// depends on what was linked before it: of two inputs sharing a directory, the
 /// first lists the directory and the second its own files. So, in this order:
 ///
-/// - the inputs that state no slot, as the target declared them: the key holds
-///   that order;
-/// - those in a slot, by content: their declared order would reach `$SRC`
+/// - the hashed inputs, by content: their declared order would reach `$SRC`
 ///   while no key holds it, and their hashouts and filters are in it;
-/// - the unhashed ones: what they link must not change what a hashed one lists.
+/// - the unhashed ones, by content too: what they link must not change what a
+///   hashed one lists.
 fn order_subtree_links(inputs: &mut [RunInput], declared: &[Input]) {
     let subtree = |i: &RunInput| {
         crate::stage::is_read_only(&i.annotations)
             && (matches!(i.artifact.r#type, inputartifact::Type::Support)
                 || !crate::stage::is_per_file(&i.annotations))
     };
-    // `(unhashed, in a slot)` by origin id, built for the first run that needs it.
-    let mut places: Option<HashMap<&str, (bool, bool)>> = None;
+    // The ids of the unhashed inputs, built for the first run that needs them.
+    let mut unhashed: Option<HashSet<&str>> = None;
     for run in inputs.chunk_by_mut(|a, b| subtree(a) == subtree(b)) {
         if run.len() > 1 && run.first().is_some_and(subtree) {
-            let places = places.get_or_insert_with(|| {
+            let unhashed = unhashed.get_or_insert_with(|| {
                 declared
                     .iter()
-                    .map(|i| (i.origin_id.as_str(), (!i.hashed, i.slot.is_some())))
+                    .filter(|i| !i.hashed)
+                    .map(|i| i.origin_id.as_str())
                     .collect()
             });
             // Stable, so equal keys keep the declared order.
             run.sort_by_cached_key(|i| {
-                let place = places
-                    .get(i.origin_id.as_str())
-                    .copied()
-                    .unwrap_or_default();
-                let content = place.1.then(|| {
-                    let mut filters = i.filters.clone();
-                    // Sorted, as in the key.
-                    filters.sort_unstable();
-                    // An input whose hashout cannot be read fails its own staging.
-                    let hashout = i.artifact.content.hashout().unwrap_or_default();
-                    (hashout, filters)
-                });
-                (place, content)
+                let mut filters = i.filters.clone();
+                // Sorted, as in the key.
+                filters.sort_unstable();
+                // An input whose hashout cannot be read fails its own staging.
+                let hashout = i.artifact.content.hashout().unwrap_or_default();
+                (unhashed.contains(i.origin_id.as_str()), hashout, filters)
             });
         }
     }
@@ -282,7 +275,7 @@ mod tests {
     use async_trait::async_trait;
     use hcore::hasync::StdCancellationToken;
     use hplugin::driver::inputartifact::{InputArtifact, Type};
-    use hplugin::driver::targetdef::{InputMode, InputOrigin, InputSlot, TargetDef};
+    use hplugin::driver::targetdef::{InputMode, InputOrigin, TargetDef};
     use hplugin::driver::{
         ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse,
         ParseRequest, ParseResponse, RunInput,
@@ -615,7 +608,7 @@ mod tests {
                     runtime: true,
                     origin: InputOrigin::Deps,
                     dep_name: String::new(),
-                    slot: Some(InputSlot::new("deps", "sdk")),
+                    slot: None,
                 })
                 .collect(),
             ..TargetDef::default()
@@ -671,12 +664,12 @@ mod tests {
         Ok(())
     }
 
-    /// The order the read-only inputs `(id, slot, hashed, filters)` are linked
-    /// in, by id. The hashout is the id without its last character.
-    fn linked(inputs: &[(&str, Option<InputSlot>, bool, &[&str])]) -> Vec<String> {
+    /// The order the read-only inputs `(id, hashed, filters)` are linked in, by
+    /// id. The hashout is the id without its last character.
+    fn linked(inputs: &[(&str, bool, &[&str])]) -> Vec<String> {
         let (mut run, declared): (Vec<RunInput>, Vec<Input>) = inputs
             .iter()
-            .map(|(id, slot, hashed, filters)| {
+            .map(|(id, hashed, filters)| {
                 let mut input = read_only_input();
                 let hashout = id.split_at(id.len() - 1).0;
                 input.artifact.content = crate::stage::tests::content(hashout, &[]);
@@ -695,7 +688,7 @@ mod tests {
                     runtime: true,
                     origin: InputOrigin::Unspecified,
                     dep_name: String::new(),
-                    slot: slot.clone(),
+                    slot: None,
                 };
                 (input, declared)
             })
@@ -704,35 +697,23 @@ mod tests {
         run.into_iter().map(|i| i.origin_id).collect()
     }
 
-    /// Only the inputs in a slot are put in another order: one that states
-    /// none, whose position the key holds, keeps the order the driver reads
-    /// its files in, the one FUSE serves them in too.
+    /// Inputs are linked by content, an order the key holds, never as they are
+    /// declared; the unhashed ones come after the hashed ones.
     #[test]
-    fn only_inputs_in_a_slot_are_linked_by_content() {
-        let slot = || Some(InputSlot::new("deps", ""));
-        assert_eq!(
-            linked(&[
-                ("h2.", slot(), true, &[]),
-                ("h9.", None, true, &[]),
-                ("h1.", slot(), true, &[]),
-                ("h3.", None, true, &[]),
-                ("h0.", None, false, &[]),
-            ]),
-            ["h9.", "h3.", "h1.", "h2.", "h0."]
-        );
+    fn inputs_are_linked_by_content_and_the_unhashed_last() {
+        for declared in [["h0.", "h2.", "h1."], ["h1.", "h2.", "h0."]] {
+            let inputs = declared.map(|id| (id, id != "h0.", &[][..]));
+            assert_eq!(linked(&inputs), ["h1.", "h2.", "h0."], "{declared:?}");
+        }
     }
 
     /// Two inputs of one content are told apart by their filters, sorted as
     /// the key sorts them: respelling a filter list must not change the order.
     #[test]
     fn equal_content_is_ordered_by_sorted_filters() {
-        let slot = || Some(InputSlot::new("deps", ""));
         for respelled in [["a", "z"], ["z", "a"]] {
             assert_eq!(
-                linked(&[
-                    ("h_m", slot(), true, &["m"]),
-                    ("h_a", slot(), true, &respelled),
-                ]),
+                linked(&[("h_m", true, &["m"]), ("h_a", true, &respelled),]),
                 ["h_a", "h_m"]
             );
         }

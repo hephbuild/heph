@@ -146,7 +146,7 @@ pub const DEFERRED_ORIGIN_PREFIX: &str = "option";
 ///
 /// `collect_transitive_deps` filters on `runtime`, and a `${src:}` input must be
 /// `runtime: true` for the artifact to reach the sandbox at all — so the
-/// exclusion needs its own mark. See [`inputs_for_labelled`].
+/// exclusion needs its own mark. See [`inputs_for`].
 pub const DEFERRED_SRC_ANNOTATION: &str = "heph.deferred.src";
 
 /// One producer a reference names, and what the author asked of it.
@@ -173,9 +173,10 @@ pub struct DeferredRef {
     /// The runtime values this text names (`${resource:…}`, `${endpoint:…}`),
     /// typed, in order of appearance: what the link-time checks read (ED16).
     pub runtime: Vec<RuntimeRef>,
-    /// Where in the config it was found, e.g. `sources[0].present.env.CLOUD_ROLE`.
-    /// Diagnostics only: it is what makes `heph inspect deps` able to say *which
-    /// field* wanted an edge.
+    /// Where in the config it was found, e.g. `sources[0].present.env.CLOUD_ROLE`,
+    /// spelled by no other field (`path_key`). Its edges' ids hold it, so it
+    /// is in the cache key, and `heph inspect deps` says *which field* wanted
+    /// an edge.
     pub path: String,
 }
 
@@ -267,7 +268,7 @@ pub fn collect(
         if let Some(v) = config.get(k)
             && any_ref(v)
         {
-            walk(v, k, pkg, &mut out)?;
+            walk(v, &path_key(k), pkg, &mut out)?;
         }
     }
     // One edge per distinct text, however many fields carry it. Sorted first,
@@ -290,6 +291,17 @@ fn any_ref(v: &Value) -> bool {
         Value::List(items) => items.iter().any(any_ref),
         Value::Map(m) => m.values().any(any_ref),
         _ => false,
+    }
+}
+
+/// A map's key as a step of a [`DeferredRef::path`]: quoted when it holds what
+/// a path is made of, so two fields never spell one path (`a: {b: …}` and
+/// `"a.b": …`), which would make them one place in the cache key.
+fn path_key(key: &str) -> std::borrow::Cow<'_, str> {
+    if key.is_empty() || key.contains(['.', '[', ']', '"', '|']) {
+        format!("{key:?}").into()
+    } else {
+        key.into()
     }
 }
 
@@ -319,7 +331,7 @@ fn walk(v: &Value, path: &str, pkg: &PkgBuf, out: &mut Vec<DeferredRef>) -> anyh
                 if let Some(item) = m.get(k)
                     && any_ref(item)
                 {
-                    walk(item, &format!("{path}.{k}"), pkg, out)?;
+                    walk(item, &format!("{path}.{}", path_key(k)), pkg, out)?;
                 }
             }
         }
@@ -383,30 +395,76 @@ fn parse_refs(s: &str, pkg: &PkgBuf, path: &str) -> anyhow::Result<Option<Deferr
     }))
 }
 
+/// The edge one producer of a target's config gets.
+struct Edge<'a> {
+    producer: &'a Producer,
+    /// Where the run reads the value: the field, by its path in the config,
+    /// and which of the field's producers it is. Two references in one field
+    /// are two places, so swapping their contents moves the key. Another field
+    /// naming the same producer reads this edge's; the def hash holds the text
+    /// of both.
+    origin_id: String,
+}
+
+/// The edges of `refs`: one per producer and kind, under the first field that
+/// names it.
+///
+/// Both the inputs and a pending `${src:}` field read their ids from here: a
+/// mismatch would leave the artifact staged and its path not found.
+///
+/// `credential` is set when the references are in the declaration of a
+/// credential the target names, not in the target's own config: the position
+/// of that credential, since its paths are into another config.
+fn edges(refs: &[DeferredRef], credential: Option<usize>) -> Vec<Edge<'_>> {
+    // Keyed on the *kind* as well as the address: each kind is its own cell.
+    // Deduping on the address alone silently dropped one of them the moment two
+    // kinds existed: `collect` sorts refs by their whole field text, so
+    // `"${read://a:b}"` sorts before `"${src://a:b}"`, the `read` edge won, and
+    // the artifact was never staged — with the winner depending on the
+    // surrounding literal characters. Keyed on `staged` alone, the same sort
+    // would let an unhashed `${runtime_read://a:b}` edge swallow the hashed
+    // `${read://a:b}` one, and the producer's content would silently leave the
+    // key of a target that asked for it to be in it (D11).
+    let mut seen: std::collections::BTreeSet<(String, &'static str)> =
+        std::collections::BTreeSet::new();
+    let from = credential.map_or_else(String::new, |n| format!("credential[{n}]|"));
+    let mut out = Vec::new();
+    for r in refs {
+        for (i, producer) in r.producers.iter().enumerate() {
+            let (kind, path) = (producer.kind, &r.path);
+            if seen.insert((producer.addr.to_string(), kind)) {
+                out.push(Edge {
+                    producer,
+                    origin_id: format!("{DEFERRED_ORIGIN_PREFIX}|{from}{kind}|{path}|{i}"),
+                });
+            }
+        }
+    }
+    out
+}
+
 /// The inputs a set of references contributes to a def.
 ///
 /// `(hashed, not staged)`. See the module docs for why `runtime: true` would be
 /// wrong in two separate ways.
 pub fn inputs_for(refs: &[DeferredRef]) -> Vec<Input> {
-    inputs_for_labelled(refs, None)
+    inputs_of(edges(refs, None))
 }
 
-/// [`inputs_for`], with the declaration the references came from.
+/// The inputs a target gets through the credentials it names: `refs` of each,
+/// in the order the target names them.
 ///
-/// `via` is set when the references were written somewhere other than this
-/// target's own config — a credential declaration it names. Without it the edge
-/// would land on the consumer carrying a path into a config the consumer does not
-/// have (`option|sources[0].present.env.CLOUD_ROLE`), which is the opposite of
-/// what an origin id is for; and two credentials with a reference at the same path
-/// would give one consumer two inputs with identical ids.
-/// The `origin_id` a reference's edge carries — and the key a pending `${src:}`
-/// entry uses to find the staged input again. One function, because a mismatch
-/// would mean the artifact was staged and the path still could not be found.
-fn origin_id_for(r: &DeferredRef, p: &Producer, via: Option<&Addr>) -> String {
-    match via {
-        Some(v) => format!("{DEFERRED_ORIGIN_PREFIX}|{v}|{}|{}", p.kind, r.path),
-        None => format!("{DEFERRED_ORIGIN_PREFIX}|{}|{}", p.kind, r.path),
-    }
+/// An edge says which credential it comes through by that one's position among
+/// those that have any, never by its address: renaming a credential, or naming
+/// one more that reads nothing, moves no key.
+pub fn inputs_through_credentials<'a>(
+    refs: impl IntoIterator<Item = &'a [DeferredRef]>,
+) -> Vec<Input> {
+    refs.into_iter()
+        .filter(|refs| refs.iter().any(|r| !r.producers.is_empty()))
+        .enumerate()
+        .flat_map(|(n, refs)| inputs_of(edges(refs, Some(n))))
+        .collect()
 }
 
 /// How a declared input's origin reads to its author: the typed
@@ -421,24 +479,11 @@ pub(crate) fn declared_origin(input: &Input) -> Option<&'static str> {
     input.origin.label()
 }
 
-pub fn inputs_for_labelled(refs: &[DeferredRef], via: Option<&Addr>) -> Vec<Input> {
-    // Keyed on the *kind* as well as the address: each kind is its own cell.
-    // Deduping on the address alone silently dropped one of them the moment two
-    // kinds existed: `collect` sorts refs by their whole field text, so
-    // `"${read://a:b}"` sorts before `"${src://a:b}"`, the `read` edge won, and
-    // the artifact was never staged — with the winner depending on the
-    // surrounding literal characters. Keyed on `staged` alone, the same sort
-    // would let an unhashed `${runtime_read://a:b}` edge swallow the hashed
-    // `${read://a:b}` one, and the producer's content would silently leave the
-    // key of a target that asked for it to be in it (D11).
-    let mut seen: std::collections::BTreeSet<(String, &'static str)> =
-        std::collections::BTreeSet::new();
-    let mut out = Vec::new();
-    for r in refs {
-        for p in &r.producers {
-            if !seen.insert((p.addr.to_string(), p.kind)) {
-                continue;
-            }
+fn inputs_of(edges: Vec<Edge<'_>>) -> Vec<Input> {
+    edges
+        .into_iter()
+        .map(|edge| {
+            let p = edge.producer;
             let staged = p.kind == SRC;
             // `${runtime_read://…}`: the fourth cell, `(not hashed, not
             // staged)`. Unhashed is the whole point (I1); unstaged, because
@@ -458,19 +503,12 @@ pub fn inputs_for_labelled(refs: &[DeferredRef], via: Option<&Addr>) -> Vec<Inpu
                 // wanted a filename from.
                 annotations.insert(DEFERRED_SRC_ANNOTATION.to_string(), String::new());
             }
-            out.push(Input {
+            Input {
                 dep_name: String::new(),
-                // The author's text names the address, and the def hash holds
-                // that text: here it is the name of the place. The selection
-                // and the filters are part of it: `|x` and `|y` of one group
-                // are read in two places.
-                slot: Some(crate::engine::driver::targetdef::InputSlot::new(
-                    if staged { "src" } else { "read" },
-                    p.addr.to_string(),
-                )),
+                slot: None,
                 r#ref: p.addr.clone(),
                 mode: InputMode::Standard,
-                origin_id: origin_id_for(r, p, via),
+                origin_id: edge.origin_id,
                 annotations,
                 hashed,
                 runtime: staged,
@@ -479,10 +517,9 @@ pub fn inputs_for_labelled(refs: &[DeferredRef], via: Option<&Addr>) -> Vec<Inpu
                     RUNTIME_READ => InputOrigin::RuntimeRead,
                     _ => InputOrigin::Read,
                 },
-            });
-        }
-    }
-    out
+            }
+        })
+        .collect()
 }
 
 impl Engine {
@@ -588,6 +625,13 @@ impl Engine {
         runtime: hplugin::driver::RuntimeValues<'_>,
     ) -> anyhow::Result<BTreeMap<String, DeferredValue>> {
         let mut values: BTreeMap<String, DeferredValue> = BTreeMap::new();
+        // The staged input of a `${src://…}` is found by the id of the edge
+        // that was made for it, which may be another field's.
+        let edges = if refs.iter().any(DeferredRef::needs_sandbox) {
+            edges(refs, None)
+        } else {
+            Vec::new()
+        };
         for r in refs {
             // A field naming a `${src://…}` cannot be finished here: the path
             // exists only once the artifact is staged, and under FUSE the
@@ -615,7 +659,12 @@ impl Engine {
                             .producers
                             .iter()
                             .filter(|p| p.kind == SRC)
-                            .map(|p| (p.addr.to_string(), origin_id_for(r, p, None)))
+                            .filter_map(|p| {
+                                edges
+                                    .iter()
+                                    .find(|e| e.producer.kind == SRC && e.producer.addr == p.addr)
+                                    .map(|e| (p.addr.to_string(), e.origin_id.clone()))
+                            })
                             .collect(),
                     },
                 );
@@ -1321,6 +1370,88 @@ mod tests {
         )
         .expect("collect");
         assert_eq!(inputs_for(&refs).len(), 1);
+    }
+
+    /// Two references in one field are read in two places: under one id,
+    /// swapping the two producers' contents would keep the consumer's key.
+    #[test]
+    fn two_references_in_one_field_have_two_ids() {
+        let refs = collect(
+            &cfg(&[("image", s("${read://infra:registry}/${read://infra:tag}"))]),
+            &pkg(),
+        )
+        .expect("collect");
+        let ids: Vec<_> = inputs_for(&refs).into_iter().map(|i| i.origin_id).collect();
+        assert_eq!(ids, ["option|read|image|0", "option|read|image|1"]);
+    }
+
+    /// Two fields never spell one path, whatever their keys hold: `a: {b}`
+    /// and `"a.b"`, a list's entry and a key that reads like one.
+    #[test]
+    fn a_field_path_names_one_field() {
+        let map = |pairs: &[(&str, Value)]| Value::Map(cfg(pairs));
+        let vars = map(&[
+            ("a.b", s("${read://p:one}")),
+            ("a", map(&[("b", s("${read://p:two}"))])),
+            ("l", Value::List(vec![s("${read://p:three}")])),
+            ("l[0]", s("${read://p:four}")),
+        ]);
+        let refs = collect(&cfg(&[("vars", vars)]), &pkg()).expect("collect");
+        let ids: std::collections::BTreeSet<_> =
+            inputs_for(&refs).into_iter().map(|i| i.origin_id).collect();
+        assert_eq!(ids.len(), 4, "{ids:?}");
+    }
+
+    /// An edge through a credential says which by its position among those
+    /// that have edges: two credentials alike but for their names stay apart,
+    /// renaming one moves nothing, nor does one without edges beside it. None
+    /// shares an id with the target's own.
+    #[test]
+    fn an_edge_through_a_credential_carries_its_position() {
+        let refs = |v: &str| collect(&cfg(&[("role", s(v))]), &pkg()).expect("collect");
+        let (one, plain, two) = (refs("${read://p:one}"), refs("x"), refs("${read://p:two}"));
+        let edges = |refs: &[&[DeferredRef]]| -> Vec<(String, String)> {
+            inputs_through_credentials(refs.iter().copied())
+                .into_iter()
+                .map(|i| (i.r#ref.to_string(), i.origin_id))
+                .collect()
+        };
+        let want = [
+            ("//p:one", "option|credential[0]|read|role|0"),
+            ("//p:two", "option|credential[1]|read|role|0"),
+        ]
+        .map(|(r, id)| (r.to_owned(), id.to_owned()));
+        assert_eq!(edges(&[&one, &two]), want);
+        assert_eq!(edges(&[&plain, &one, &plain, &two]), want);
+        assert_eq!(inputs_for(&one)[0].origin_id, "option|read|role|0");
+    }
+
+    /// One `${src://…}` in two fields is one edge, staged under one id: both
+    /// fields find the staged file by it.
+    #[test]
+    fn a_src_reference_in_two_fields_is_found_by_its_edges_id() {
+        let def = TargetDef {
+            addr: hmodel::htaddr::parse_addr("//p:t").expect("addr"),
+            ..Default::default()
+        };
+        let refs = collect(
+            &cfg(&[
+                ("a", s("${src://t:tool} build")),
+                ("b", s("run ${src://t:tool}")),
+            ]),
+            &pkg(),
+        )
+        .expect("collect");
+        let edges = inputs_for(&refs);
+        assert_eq!(edges.len(), 1);
+        let out = Engine::render_deferred(&def, &refs, &BTreeMap::new(), rt(None)).expect("render");
+        assert_eq!(out.len(), 2);
+        for (field, value) in &out {
+            let DeferredValue::NeedsSandbox { srcs, .. } = value else {
+                panic!("{field}: {value:?}");
+            };
+            assert_eq!(srcs["//t:tool"], edges[0].origin_id, "{field}");
+        }
     }
 
     /// The cell that matters. `runtime: true` would merge the producer's

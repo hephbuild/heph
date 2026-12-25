@@ -8,6 +8,7 @@ use hplugin::driver::inputartifact;
 use hplugin::driver::outputartifact::Content::TarPath;
 use hplugin::driver::outputartifact::ContentPath;
 use hplugin::driver::targetdef::path::{self, Content};
+use hplugin::driver::targetdef::wants_source_map;
 use hplugin::driver::{
     ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, DeferredValue,
     ParseRequest, ParseResponse, RunInput, RunRequest, outputartifact,
@@ -680,19 +681,6 @@ pub(crate) fn collect_write_back_inner(
     Ok(artifacts)
 }
 
-/// Input annotation key opting a dep into source_map.json generation.
-/// Absent (the default) means the input is excluded — source_map.json is
-/// only emitted for targets whose inputs explicitly request it (e.g. the
-/// go plugin's golist deps). Value must be the string `"true"`.
-pub const SOURCE_MAP_ANNOTATION: &str = "source_map";
-
-fn source_map_enabled(input: &RunInput) -> bool {
-    input
-        .annotations
-        .get(SOURCE_MAP_ANNOTATION)
-        .is_some_and(|v| v == "true")
-}
-
 /// Build the source_map.json contents from the opted-in inputs. Only inputs
 /// carrying the `source_map=true` annotation contribute; everything else is
 /// skipped so the map (and the file) stays empty by default. Returns an empty
@@ -703,7 +691,7 @@ pub(crate) fn build_source_map(
 ) -> anyhow::Result<BTreeMap<String, String>> {
     let mut source_map: BTreeMap<String, String> = BTreeMap::new();
     for managed_input in inputs {
-        if !source_map_enabled(&managed_input.input) {
+        if !wants_source_map(&managed_input.input.annotations) {
             continue;
         }
         if managed_input.unpack_root != ws_dir {
@@ -1764,6 +1752,7 @@ mod source_map_tests {
     use hcore::hasync::StdCancellationToken;
     use hmodel::htaddr::parse_addr;
     use hplugin::driver::inputartifact::{InputArtifact, Type};
+    use hplugin::driver::targetdef::SOURCE_MAP_ANNOTATION;
     use std::io::{Cursor, Read};
 
     struct TarBytes(Vec<u8>);
