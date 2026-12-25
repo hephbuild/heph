@@ -282,8 +282,9 @@ impl Drop for Live {
 /// nobody but this graph sees: while one lives, cycles are looked for.
 ///
 /// Counting the live [`look`]s is not enough: one made outside a computation
-/// is not recorded, and what a look has started outlives it if somebody else
-/// waits for it too.
+/// is not recorded, what a look has started outlives it if somebody else waits
+/// for it too, and a cell can hide a wait with no look anywhere
+/// ([`WaitCtx::speculating_elsewhere`]).
 #[derive(Debug)]
 pub struct Speculating {
     _live: Live,
@@ -391,6 +392,19 @@ impl std::fmt::Debug for WaitCtx {
 impl WaitCtx {
     pub fn current() -> Self {
         Self(current_waiter())
+    }
+
+    /// To be held by what is done for the captured computation, but in a cell
+    /// that one made for itself, where [`scope_if_none`](Self::scope_if_none)
+    /// runs it. Others wait for that cell without telling anybody, so their
+    /// waits can close a cycle that only this graph sees.
+    pub fn speculating_elsewhere(&self) -> Option<Speculating> {
+        let here = match (&self.0, current_waiter()) {
+            (Some(captured), Some(current)) => same(captured, &current),
+            (_, None) => true,
+            (None, Some(_)) => false,
+        };
+        (!here).then(Speculating::new)
     }
 
     /// Run `fut` for the computation the polling task already works for, and
@@ -859,6 +873,24 @@ mod tests {
         let _again = wait(b, a).await;
         assert!(!holds(&cycle));
         assert!(holds(&a_on_b.search(Through::Looks).expect("a cycle")));
+    }
+
+    /// What works for a computation, but in a cell of its own, has cycles
+    /// searched for; what works for it where it can be seen has not.
+    #[tokio::test]
+    async fn only_a_cell_of_ones_own_makes_a_search() {
+        let of: Arc<dyn WaitNode> = Arc::new(Node::default());
+        let ctx = scope_waiter(Arc::clone(&of), async { WaitCtx::current() }).await;
+        let asked = |on: Arc<dyn WaitNode>| {
+            let ctx = ctx.clone();
+            scope_waiter(on, async move { ctx.speculating_elsewhere().is_some() })
+        };
+        assert!(!asked(of).await);
+        assert!(asked(Arc::new(Node::default()) as _).await);
+        assert!(
+            ctx.speculating_elsewhere().is_none(),
+            "on a task of its own"
+        );
     }
 
     /// Two looks at each other: the smaller rank gives up, whichever is last.
