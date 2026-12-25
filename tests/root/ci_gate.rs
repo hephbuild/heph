@@ -1224,6 +1224,12 @@ fn the_abi_guard_checks_each_layer_of_a_stack() {
             repo.join("scripts/abi-check.sh"),
         )
         .expect("copying abi-check.sh");
+        // CI's test jobs unpack the tree from an artifact, which keeps no modes.
+        std::fs::set_permissions(
+            repo.join("scripts/abi-check.sh"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .expect("making abi-check.sh executable");
         std::fs::write(
             repo.join("crates/plugin-stabby/Cargo.toml"),
             "stabby = \"1.0\"\n",
@@ -1254,7 +1260,11 @@ fn the_abi_guard_checks_each_layer_of_a_stack() {
             .expect("running the ABI step");
         (
             done.status.success(),
-            String::from_utf8_lossy(&done.stdout).into_owned(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&done.stdout),
+                String::from_utf8_lossy(&done.stderr)
+            ),
         )
     };
     for (a_bumps, b_bumps) in [(true, true), (false, true), (true, false), (false, false)] {
