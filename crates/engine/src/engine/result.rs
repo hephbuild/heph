@@ -10448,7 +10448,7 @@ mod tests {
     fn inspect_functions_output_unchanged() {
         let root = tempdir().unwrap();
         let _rt = crate::engine::test_rt_enter();
-        // `fs` and `auth` are auto-registered by `Engine::new`.
+        // `Engine::new` registers the builtin plugins.
         let engine = Engine::new(Config {
             parallelism: None,
             ..Config::for_tests(root.path())
@@ -10481,10 +10481,11 @@ mod tests {
             lines.iter().any(|l| l.starts_with("auth.env(")),
             "the auth bundle's functions are listed: {lines:?}"
         );
+        let builtin = ["auth.", "fs.", "relocate.files("];
         assert!(
             lines
                 .iter()
-                .all(|l| l.starts_with("fs.") || l.starts_with("auth.")),
+                .all(|l| builtin.iter().any(|p| l.starts_with(p))),
             "{lines:?}"
         );
     }
