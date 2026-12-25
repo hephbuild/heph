@@ -10,6 +10,7 @@ crate-type = ["cdylib"]
 workspace = true
 
 [dependencies]
+hallocator = { package = "allocator", path = "../allocator" }
 hplugin-gh = { package = "plugin-gh", path = "../plugin-gh" }
 hplugin = { package = "plugin", path = "../plugin" }
 plugin-sdk = { path = "../plugin-sdk", features = ["stabby"] }

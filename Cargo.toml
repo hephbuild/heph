@@ -52,6 +52,7 @@ members = [
     "crates/plugin-k8s",
     "crates/plugin-k8s-cdylib",
     "crates/archive",
+    "crates/allocator",
     "crates/plugin-archive",
     "crates/plugin-oci-cdylib",
     "crates/plugin-entrypoint-test-cdylib",
@@ -249,7 +250,7 @@ libc = "0.2"
 # A synchronous action beside tokio's own signal handlers (which go through
 # it too): an entrypoint's relayed Ctrl-C recorded as a cancel, `bootstrap.rs`.
 signal-hook-registry = "1.4"
-mimalloc = { version = "0.1", default-features = false }
+hallocator = { package = "allocator", path = "crates/allocator" }
 object_store = { version = "0.14.2", features = ["http", "tokio"] }
 url = "2.5.8"
 

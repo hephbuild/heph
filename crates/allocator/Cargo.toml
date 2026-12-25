@@ -1,0 +1,17 @@
+[package]
+name = "allocator"
+version = "0.1.0"
+edition = "2024"
+
+[lints]
+workspace = true
+
+[dependencies]
+# `local_dynamic_tls`: a plugin is dlopened, and the default model draws on the
+# small thread-local reserve glibc keeps for libraries loaded after start.
+mimalloc = { version = "0.1", default-features = false, features = ["local_dynamic_tls"] }
+# `extended`: `mi_option_set`.
+libmimalloc-sys = { version = "0.1", default-features = false, features = ["extended"] }
+
+[dev-dependencies]
+libc = "0.2"

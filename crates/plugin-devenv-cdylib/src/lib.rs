@@ -32,6 +32,8 @@ pub extern "C" fn heph_plugin_create(
 // host, and a stray nix evaluation is exactly the child that must not survive.
 plugin_sdk::export_host_entries!();
 
+hallocator::install!();
+
 fn build(cfg: CreateConfig) -> anyhow::Result<PluginComponents> {
     let mut drivers = stabby::vec::Vec::new();
     // `home` is where the driver roots the store paths a runner names.

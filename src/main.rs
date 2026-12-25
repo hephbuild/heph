@@ -10,16 +10,12 @@ use tracing::{error, warn};
 use heph::diag;
 mod pprof_dump;
 
-/// Resolution is allocator-bound: a warm 85k-target `validate` spends ~15% of
-/// its on-CPU samples inside the platform allocator, spread across every worker
-/// thread. mimalloc's per-thread free lists take that traffic off the shared
-/// arena locks that libmalloc/glibc-malloc serialize on.
-///
-/// This binary only. A plugin cdylib that sets it too, as the crate builds it by
-/// default, crashes on macOS:
-/// `docs/CONCURRENCY_MEASUREMENTS.md`, section 3.
-#[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+// Resolution is allocator-bound: a warm 85k-target `validate` spends ~15% of
+// its on-CPU samples inside the platform allocator, spread across every worker
+// thread. mimalloc's per-thread free lists take that traffic off the shared
+// arena locks that libmalloc/glibc-malloc serialize on. Each shipped plugin
+// cdylib installs its own copy.
+hallocator::install!();
 
 /// SIGPIPE as the caller gave it, read before `main`: std's runtime setup
 /// ignores SIGPIPE before calling `main`, so `record_inherited` alone could

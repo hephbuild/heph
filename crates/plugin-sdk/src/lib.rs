@@ -10,6 +10,12 @@
 //! plugin author chooses how their plugin is carried:
 //! - `stabby` — in-process stable-ABI cdylib (native speed). See [`stabby`].
 //! - (future) proto/shm, wasm — sibling features, same author surface.
+//!
+//! **The allocator is the plugin's own choice.** A cdylib uses the system one
+//! unless it sets a `#[global_allocator]`, and the host does not care which:
+//! memory that crosses the seam is freed by the side that allocated it. One
+//! trap, on macOS only: two plugins that each link a default build of mimalloc
+//! corrupt each other. Building it with `CFLAGS=-DMI_HAS_TLS_SLOT=0` avoids that.
 
 /// Re-export of the author-facing contract so a plugin depends only on the SDK.
 pub use hplugin::{driver, eresult, function, hook, provider};

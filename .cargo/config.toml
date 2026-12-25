@@ -64,3 +64,13 @@ rustflags = ["--cfg", "tokio_unstable", "-Cforce-frame-pointers=yes", "-Clink-ar
 # the environment wins over this file.
 [target.aarch64-unknown-linux-gnu]
 linker = "heph-aarch64-linux-cc"
+
+# Give each mimalloc copy in a macOS process its own thread-local key.
+#
+# heph and every plugin cdylib link their own mimalloc. By default it keeps its
+# per-thread heap in hard-coded slots on macOS, which the copies would share: a
+# crash within milliseconds (`docs/CONCURRENCY_MEASUREMENTS.md`, section 3). The
+# `cc` crate adds this to any other CFLAGS; no other C we build reads it.
+# `crates/allocator` has the other half of what several copies need.
+[env]
+CFLAGS_aarch64_apple_darwin = "-DMI_HAS_TLS_SLOT=0"

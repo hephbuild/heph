@@ -54,6 +54,8 @@ pub extern "C" fn heph_plugin_create(
 // the host: it keeps writing into a sandbox the cleaner is deleting.
 plugin_sdk::export_host_entries!();
 
+hallocator::install!();
+
 fn build(cfg: CreateConfig) -> anyhow::Result<PluginComponents> {
     // The plugin's name, from its manifest.
     let plugin = cfg.name;

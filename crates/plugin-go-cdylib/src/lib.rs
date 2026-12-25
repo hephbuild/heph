@@ -38,6 +38,8 @@ pub extern "C" fn heph_plugin_create(
 // otherwise be orphaned on a hard kill of the host.
 plugin_sdk::export_host_entries!();
 
+hallocator::install!();
+
 fn build(cfg: CreateConfig) -> anyhow::Result<PluginComponents> {
     let root = cfg.root;
     let home = cfg.home;

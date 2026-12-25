@@ -35,6 +35,8 @@ pub extern "C" fn heph_plugin_create(
 // entries cost nothing to a plugin that uses none of them.
 plugin_sdk::export_host_entries!();
 
+hallocator::install!();
+
 fn build(cfg: CreateConfig) -> anyhow::Result<PluginComponents> {
     let (functions, function_handle) =
         make_plugin_functions(&cfg.name, hplugin_gcp::functions::functions(&cfg.name))?;

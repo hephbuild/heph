@@ -27,6 +27,8 @@ use plugin_sdk::stabby::{
 
 plugin_sdk::export_host_entries!();
 
+hallocator::install!();
+
 /// Stable ABI create entry. `#[stabby::export]` emits the type-report symbols the
 /// host's `get_stabbied` checks for ABI compatibility. `cfg` is the encoded
 /// create config. The plugin's function calls no other plugin's, so the

@@ -118,8 +118,30 @@ The source is in the appendix.
 **A build setting fixes it.** `MI_HAS_TLS_SLOT=0` makes that copy ask macOS for a
 thread-local key of its own (`pthread_getspecific`) instead. mimalloc's source
 says this "also works but a bit slower". The `mimalloc` crate has no feature for
-it, so it has to come through `CFLAGS`. Not yet measured: whether a plugin gains
-anything from mimalloc, with or without that cost.
+it, so it has to come through `CFLAGS`. heph's `.cargo/config.toml` sets it for the
+host and every shipped plugin.
+
+**It needs a second setting.** With a key of its own, mimalloc deletes the key in
+its exit handler, and a thread that allocates after that gets null, so Rust aborts.
+Twelve threads allocating while `main` calls `exit(0)`: 0 of 150 runs aborted, and
+40 of 40 once an exit handler held the process open for 20 ms after mimalloc's.
+Fixed slots, or mimalloc's `destroy_on_exit` option at 2 (skip the exit handler):
+0 of 40. `crates/allocator` sets the option, and its test is that program.
+
+**What it costs.** Nanoseconds per allocate-and-free of 16 to 527 bytes, median of
+7 interleaved runs on a 12-core Mac at a load of 17. The program does nothing else, so
+a build sees far less of any difference:
+
+| | 1 thread | 6 threads | freed on another thread |
+|---|---:|---:|---:|
+| system | 17.1 | 65.9 | 61.2 |
+| mimalloc, fixed slots | 4.3 | 10.4 | 31.8 |
+| mimalloc, `MI_HAS_TLS_SLOT=0` | 5.8 | 12.0 | 33.8 |
+
+The host pays the last two rows' difference on macOS, and the plugins gain the
+first and last rows'. Fixed slots in the host with `MI_HAS_TLS_SLOT=0` in the
+plugins is sound too (it is the pair tested above), but takes two cargo
+invocations, since one builds a single mimalloc.
 
 From its source, not run here: on Linux mimalloc uses an ordinary thread-local,
 hidden in each library, so two copies do not share it. A dlopened copy needs the `local_dynamic_tls` feature: the

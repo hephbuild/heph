@@ -303,6 +303,7 @@ let
     "plugin-azure"
     "plugin-azure-cdylib"
     "archive"
+    "allocator"
     "plugin-archive"
     "plugin-oci-cdylib"
     "plugin-entrypoint-test-cdylib"

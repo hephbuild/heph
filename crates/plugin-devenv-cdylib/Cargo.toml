@@ -10,6 +10,7 @@ crate-type = ["cdylib"]
 workspace = true
 
 [dependencies]
+hallocator = { package = "allocator", path = "../allocator" }
 hplugin-devenv = { package = "plugin-devenv", path = "../plugin-devenv" }
 plugin-sdk = { path = "../plugin-sdk", features = ["stabby"] }
 stabby = "72.1.16"
