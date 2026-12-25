@@ -1314,8 +1314,7 @@ pub fn listed_facts_from_pb(
 
 use hplugin::driver::targetdef::path::{CodegenMode, Content as PathContent, Path};
 use hplugin::driver::targetdef::{
-    CacheConfig, FailureOutput, Input, InputMode, InputOrigin, InputSlot, Output, ProducerShown,
-    TargetDef,
+    CacheConfig, FailureOutput, Input, InputMode, InputOrigin, InputSlot, Output, TargetDef,
 };
 
 fn input_mode_to_pb(m: &InputMode) -> pb::InputMode {
@@ -1360,33 +1359,17 @@ fn input_slot_to_pb(s: &InputSlot) -> pb::InputSlot {
     pb::InputSlot {
         option: Some(s.option.to_string()),
         name: Some(s.name.clone()),
-        ordered: Some(s.ordered),
-        shows: Some(
-            match s.shows {
-                ProducerShown::Nothing => pb::ProducerShown::Nothing,
-                ProducerShown::Package => pb::ProducerShown::Package,
-                ProducerShown::Address => pb::ProducerShown::Address,
-            }
-            .into(),
-        ),
         ..Default::default()
     }
 }
 
 /// Every field is required: a slot read with a default in place of a dropped
-/// field would leave out of the cache key something the run can see.
+/// field would merge two places the run tells apart into one in the cache key.
 fn input_slot_from_pb(s: pb::InputSlot) -> anyhow::Result<InputSlot> {
-    Ok(InputSlot {
-        option: required(s.option, "InputSlot.option")?.into(),
-        name: required(s.name, "InputSlot.name")?,
-        ordered: required(s.ordered, "InputSlot.ordered")?,
-        shows: match required(s.shows, "InputSlot.shows")? {
-            EnumValue::Known(pb::ProducerShown::Nothing) => ProducerShown::Nothing,
-            EnumValue::Known(pb::ProducerShown::Package) => ProducerShown::Package,
-            EnumValue::Known(pb::ProducerShown::Address) => ProducerShown::Address,
-            other => anyhow::bail!("InputSlot.shows: unknown value {other:?}"),
-        },
-    })
+    Ok(InputSlot::new(
+        required(s.option, "InputSlot.option")?,
+        required(s.name, "InputSlot.name")?,
+    ))
 }
 
 fn input_origin_to_pb(o: InputOrigin) -> pb::InputOrigin {
@@ -5065,10 +5048,8 @@ nested: { a: 1, b: [x, y] }
     fn input_slot_roundtrip() {
         let slots = [
             None,
-            Some(InputSlot::unordered("deps", "")),
-            Some(InputSlot::ordered("layers", "g")),
-            Some(InputSlot::unordered("tools", "t").showing(ProducerShown::Package)),
-            Some(InputSlot::unordered("deps", "src").showing(ProducerShown::Address)),
+            Some(InputSlot::new("deps", "")),
+            Some(InputSlot::new("tools", "t")),
         ];
         let mut td = full_target_def();
         td.inputs = slots
@@ -5084,7 +5065,7 @@ nested: { a: 1, b: [x, y] }
         let got: Vec<Option<InputSlot>> = back.inputs.into_iter().map(|i| i.slot).collect();
         assert_eq!(got, slots);
 
-        let full = input_slot_to_pb(&InputSlot::ordered("layers", "g"));
+        let full = input_slot_to_pb(&InputSlot::new("tools", "t"));
         let lossy = [
             (
                 "option",
@@ -5093,34 +5074,7 @@ nested: { a: 1, b: [x, y] }
                     ..full.clone()
                 },
             ),
-            (
-                "name",
-                pb::InputSlot {
-                    name: None,
-                    ..full.clone()
-                },
-            ),
-            (
-                "ordered",
-                pb::InputSlot {
-                    ordered: None,
-                    ..full.clone()
-                },
-            ),
-            (
-                "shows",
-                pb::InputSlot {
-                    shows: None,
-                    ..full.clone()
-                },
-            ),
-            (
-                "shows",
-                pb::InputSlot {
-                    shows: Some(EnumValue::Unknown(9)),
-                    ..full
-                },
-            ),
+            ("name", pb::InputSlot { name: None, ..full }),
         ];
         for (field, slot) in lossy {
             let mut wire = wire.clone();

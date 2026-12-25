@@ -8,7 +8,7 @@
 //! the key itself never allocates one.
 
 use crate::engine::Engine;
-use crate::engine::driver::targetdef::{Input, InputMode, ProducerShown};
+use crate::engine::driver::targetdef::{Input, InputMode};
 use crate::engine::expand::{KeyInput, Place, Via};
 use crate::engine::meta::{keyed_entries, selects};
 use crate::engine::request_state::RequestState;
@@ -32,7 +32,9 @@ pub struct KeyReport {
 /// What one hashed input contributes to its consumer's key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, output::Shape)]
 pub struct KeyRecord {
-    /// The dep, without its selection or filters.
+    /// The dep, without its selection or filters. The key holds its package
+    /// when `mode` is `tool`, all of it when `slot` is null, and otherwise
+    /// nothing of it.
     pub addr: Addr,
     /// How the consumer takes it: `standard`, `link` or `tool`.
     pub mode: KeyMode,
@@ -40,7 +42,8 @@ pub struct KeyRecord {
     /// group's inherited `transitive`; null for the target's own input.
     pub via: Option<KeyVia>,
     /// The place it fills in the target; null when the driver states none,
-    /// and the key binds the input's position among all the hashed ones.
+    /// and the key binds the input's position among all the hashed ones and
+    /// its address.
     pub slot: Option<KeySlot>,
     /// The output group the reference selects, or `all`.
     pub selection: String,
@@ -83,42 +86,25 @@ pub struct KeySlot {
     pub option: String,
     /// Its name in the option; empty for none.
     pub name: String,
-    /// Its index, from 0, in the slot; null when the order cannot reach the
-    /// run, so a reorder keeps the key.
-    pub position: Option<u64>,
-    /// The package or the address of its producer, when the run sees it.
-    pub producer: Option<String>,
 }
 
 impl KeySlot {
-    fn of(input: &Input, place: Place<'_>) -> Option<Self> {
-        let (slot, position) = match place {
-            Place::Unordered(slot) => (slot, None),
-            Place::Ordered(slot, position) => (slot, Some(position)),
-            Place::Unstated { .. } => return None,
-        };
-        let addr = &input.r#ref.r#ref;
-        Some(Self {
-            option: slot.option.to_string(),
-            name: slot.name.clone(),
-            position,
-            producer: match slot.shows {
-                ProducerShown::Nothing => None,
-                ProducerShown::Package => Some(format!("//{}", addr.package.as_str())),
-                ProducerShown::Address => Some(addr.format()),
-            },
-        })
+    fn of(place: Place<'_>) -> Option<Self> {
+        match place {
+            Place::Slot(slot) => Some(Self {
+                option: slot.option.to_string(),
+                name: slot.name.clone(),
+            }),
+            Place::Unstated { .. } => None,
+        }
     }
 
-    /// `option.name[position]`, each part only when there is one.
+    /// `option.name`, or `option` when it has no name.
     pub fn display(&self) -> String {
         let mut s = self.option.clone();
         if !self.name.is_empty() {
             s.push('.');
             s.push_str(&self.name);
-        }
-        if let Some(position) = self.position {
-            s.push_str(&format!("[{position}]"));
         }
         s
     }
@@ -259,7 +245,7 @@ impl KeyRecord {
                 InputMode::Tool => KeyMode::Tool,
             },
             via,
-            slot: KeySlot::of(input, place),
+            slot: KeySlot::of(place),
             selection: r.output.clone().unwrap_or_else(|| "all".to_owned()),
             filters_ignored_by_content: !filters.is_empty(),
             filters,

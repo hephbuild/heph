@@ -254,7 +254,14 @@ impl ManagedDriver for Driver {
             images.push(r#ref.to_string());
             inputs.push(Input {
                 dep_name: String::new(),
-                slot: Some(hplugin::driver::targetdef::InputSlot::ordered("images", "")),
+                // Named by its position: the index lists the images in this
+                // order, and a cache key holds no order of its own. An entry
+                // that is a `group` of several images is refused at run
+                // ([`layout_path`]).
+                slot: Some(hplugin::driver::targetdef::InputSlot::new(
+                    "images",
+                    i.to_string(),
+                )),
                 r#ref,
                 mode: InputMode::Standard,
                 origin: InputOrigin::Unspecified,
@@ -521,7 +528,20 @@ mod tests {
         let def = resp.target_def.def::<OciIndexDef>();
         // Pinned to the archive group (`|`), never the sibling `digest` one.
         assert_eq!(def.images, vec!["//app:amd64|", "//app:arm64|"]);
-        assert_eq!(resp.target_def.inputs.len(), 2);
+        // A slot each, named by its position: a cache key holds no order.
+        let slots: Vec<_> = resp
+            .target_def
+            .inputs
+            .iter()
+            .map(|i| i.slot.clone())
+            .collect();
+        let slot = |i: &str| {
+            Some(hplugin::driver::targetdef::InputSlot::new(
+                "images",
+                i.to_string(),
+            ))
+        };
+        assert_eq!(slots, [slot("0"), slot("1")]);
         let groups: Vec<&str> = resp
             .target_def
             .outputs

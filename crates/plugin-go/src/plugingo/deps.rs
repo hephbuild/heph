@@ -129,9 +129,7 @@ pub(crate) fn dep_input(
         // the order of the inputs of one dep (a transparent group's members)
         // reaches no run, since every reader sorts one dep's files by path or
         // refuses more than one ([`one_listed`]).
-        slot: Some(hplugin::driver::targetdef::InputSlot::unordered(
-            "deps", group,
-        )),
+        slot: Some(hplugin::driver::targetdef::InputSlot::new("deps", group)),
         r#ref,
         mode: hplugin::driver::targetdef::InputMode::Standard,
         origin_id: dep_origin(group, i),
@@ -233,7 +231,7 @@ impl DepGroups {
     /// An entry is sorted by path: the order a group, transparent or
     /// relocating, lists its deps in reaches the list file but not this
     /// target's key
-    /// ([`InputSlot::ordered`](hplugin::driver::targetdef::InputSlot::ordered)).
+    /// ([`InputSlot`](hplugin::driver::targetdef::InputSlot)).
     pub(crate) fn staged_paths_by_dep(
         &self,
         req: &ManagedRunRequest<'_, '_>,

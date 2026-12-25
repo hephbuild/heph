@@ -381,8 +381,6 @@ inspect hashin	inputs[].skipped[].reason	string	free	default
 inspect hashin	inputs[].slot	object?	free	default
 inspect hashin	inputs[].slot.name	string	free	default
 inspect hashin	inputs[].slot.option	string	free	default
-inspect hashin	inputs[].slot.position	number?	free	default
-inspect hashin	inputs[].slot.producer	string?	free	default
 inspect hashin	inputs[].via	object?	free	default
 inspect hashin	inputs[].via.group	string	free	default
 inspect hashin	inputs[].via.name	string	free	default

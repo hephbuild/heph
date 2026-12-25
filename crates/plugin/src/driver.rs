@@ -1203,11 +1203,12 @@ pub mod targetdef {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         pub dep_name: String,
         /// The place this input fills in the target: what tells its cache key
-        /// which content is read where. `None` when the driver does not say;
-        /// the key then binds the `origin_id`, the input's position and its
+        /// which content is read where. `None` when the driver does not say,
+        /// or when the run's result holds the producer's address; the key
+        /// then binds the `origin_id`, the input's position and its
         /// producer's address, so a rename or a reorder of the inputs misses.
-        /// The order of the artifacts inside one input still is not bound
-        /// ([`InputSlot::ordered`]) (`docs/CACHE_KEYS.md`).
+        /// The order of the artifacts inside one input is bound neither way
+        /// (`docs/CACHE_KEYS.md`).
         ///
         /// In the key record of a hashed input, so it is **off this type's
         /// [`Hash`]** and off the serialized def, like `origin`. It crosses
@@ -1224,73 +1225,31 @@ pub mod targetdef {
     /// must not move a consumer's key. (A `${read://…}` or `${src://…}` edge
     /// is the one exception: its reference, selection and filters included, is
     /// text the author wrote in the target, which the def hash holds already.)
+    ///
+    /// Several inputs can share a slot: a group's deps, or the members of a
+    /// transparent `group` listed as one. The key holds neither their order
+    /// nor the order of the files inside one input, so the run's result must
+    /// not depend on either. A driver sorts what it shows, or refuses more
+    /// than one; it never picks the first of several.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct InputSlot {
         /// The option: `deps`, `tools`, `hash_deps`, `runner`, ….
         pub option: std::borrow::Cow<'static, str>,
-        /// The name of the input's group in it, empty for none.
+        /// What the target calls the input in it: the name of its dep group,
+        /// empty for none. A driver whose result depends on the order of a
+        /// list gives each entry its own name, the entry's position.
         pub name: String,
-        /// Whether the run's result can depend on the order of the slot's
-        /// inputs, the members of a transparent group included. The key then
-        /// binds each input's position in the slot, so a reorder moves it. A
-        /// driver that leaves this off promises to sort what it shows.
-        ///
-        /// The order **inside** one input is never bound, on or off: an input
-        /// that is a relocating `group` carries the artifacts of all its deps,
-        /// in the order the group lists them, and swapping them there keeps
-        /// this target's key. So a driver must never pick the first of
-        /// several files one input produced; it sorts them, or refuses more
-        /// than one (e.g. a driver that stacks its inputs refuses an entry of
-        /// two).
-        pub ordered: bool,
-        /// How much of its producer's address the run can see through this
-        /// slot. What it sees is input, so the key binds it.
-        pub shows: ProducerShown,
-    }
-
-    /// What a run can see of the address of the target that produced an input
-    /// ([`InputSlot::shows`]).
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-    pub enum ProducerShown {
-        /// Its files and their paths only: renaming the producer keeps the
-        /// key.
-        #[default]
-        Nothing,
-        /// Its package, e.g. `$TOOL_<G>_ROOT`, or patterns matched relative
-        /// to it.
-        Package,
-        /// Its whole address, e.g. one written into an output.
-        Address,
     }
 
     impl InputSlot {
-        /// The slot `name` of `option`, whose inputs' order cannot reach the
-        /// run.
-        pub fn unordered(
+        /// The slot `name` of `option`.
+        pub fn new(
             option: impl Into<std::borrow::Cow<'static, str>>,
             name: impl Into<String>,
         ) -> Self {
             Self {
                 option: option.into(),
                 name: name.into(),
-                ordered: false,
-                shows: ProducerShown::Nothing,
-            }
-        }
-
-        /// This slot, whose inputs' producers the run sees as `shows` says.
-        pub fn showing(self, shows: ProducerShown) -> Self {
-            Self { shows, ..self }
-        }
-
-        /// The slot `name` of `option`, whose inputs' order the run can see.
-        pub fn ordered(
-            option: impl Into<std::borrow::Cow<'static, str>>,
-            name: impl Into<String>,
-        ) -> Self {
-            Self {
-                ordered: true,
-                ..Self::unordered(option, name)
             }
         }
     }

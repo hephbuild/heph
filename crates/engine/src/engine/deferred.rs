@@ -464,7 +464,7 @@ pub fn inputs_for_labelled(refs: &[DeferredRef], via: Option<&Addr>) -> Vec<Inpu
                 // that text: here it is the name of the place. The selection
                 // and the filters are part of it: `|x` and `|y` of one group
                 // are read in two places.
-                slot: Some(crate::engine::driver::targetdef::InputSlot::unordered(
+                slot: Some(crate::engine::driver::targetdef::InputSlot::new(
                     if staged { "src" } else { "read" },
                     p.addr.to_string(),
                 )),

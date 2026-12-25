@@ -439,7 +439,7 @@ pub(crate) fn layout_path(
 ///
 /// More than one is refused, never resolved by taking the first: the paths
 /// follow the order a `group` lists its deps in, which the cache key does not
-/// bind (`InputSlot::ordered`), so a swap would keep serving the old image.
+/// bind (`InputSlot`), so a swap would keep serving the old image.
 pub(crate) fn only_layout<'p>(
     paths: &'p [PathBuf],
     attr: &str,

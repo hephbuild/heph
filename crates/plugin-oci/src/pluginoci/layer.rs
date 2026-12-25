@@ -923,7 +923,7 @@ impl ManagedDriver for Driver {
                 let tar = r#ref.to_string();
                 inputs.push(Input {
                     dep_name: String::new(),
-                    slot: Some(hplugin::driver::targetdef::InputSlot::unordered("tar", "")),
+                    slot: Some(hplugin::driver::targetdef::InputSlot::new("tar", "")),
                     r#ref,
                     mode: InputMode::Standard,
                     origin: InputOrigin::Unspecified,
@@ -949,7 +949,7 @@ impl ManagedDriver for Driver {
                     srcs.push(r#ref.to_string());
                     inputs.push(Input {
                         dep_name: String::new(),
-                        slot: Some(hplugin::driver::targetdef::InputSlot::unordered("srcs", "")),
+                        slot: Some(hplugin::driver::targetdef::InputSlot::new("srcs", "")),
                         r#ref,
                         mode: InputMode::Standard,
                         origin: InputOrigin::Unspecified,
