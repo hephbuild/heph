@@ -445,11 +445,9 @@ target(
     Ok(())
 }
 
-// Two deps in one transitive group each need their own `origin_id`: it names the
-// per-input list file (`list/input_<origin_id>.list`) that the exec driver reads
-// back to build `$SRC_<group>`, and the lookup is a `find` on that id. Sharing an
-// id makes both deps append to one list file and the first input answer for both,
-// so every path lands in `$SRC_G` twice.
+// The deps of one transitive group share an `origin_id`, and so one list file that
+// holds the files of all of them. The exec driver reads that file once per id, not
+// once per dep: reading it for each would put every path in `$SRC_G` twice.
 #[tokio::test]
 async fn test_transitive_group_with_two_deps_lists_each_once() -> anyhow::Result<()> {
     let ws = Workspace::new();

@@ -197,7 +197,7 @@ async fn renaming_a_tool_keeps_the_key() -> anyhow::Result<()> {
 }
 
 /// Both the dep merged from a `transitive` and the target declaring it: the
-/// merged input's id is derived from the declarer's address.
+/// merged input's id holds the address of neither.
 #[tokio::test]
 async fn renaming_a_transitive_or_its_declarer_keeps_the_key() -> anyhow::Result<()> {
     let text = |declarer: &str, name: &str| {
@@ -237,6 +237,32 @@ async fn reordering_a_dep_list_keeps_src_and_the_key() -> anyhow::Result<()> {
         "1.txt 2.txt | 1.txt 2.txt ",
     )
     .await
+}
+
+/// Two own deps and two merged from a `transitive`, all under one name: `$SRC`
+/// and `$LIST_SRC` list each file once. The target's own inputs are told apart
+/// from the merged ones: two that trade contents move the key, although the
+/// run is shown the same files.
+#[tokio::test]
+async fn own_and_transitive_deps_of_one_name_are_told_apart() -> anyhow::Result<()> {
+    let text = |own: &str, merged: &str| {
+        [
+            leaf("own_a", own),
+            leaf("own_b", "2"),
+            leaf("merged_a", merged),
+            leaf("merged_b", "4"),
+            "target(name = \"t\", driver = \"bash\", out = \"t.txt\", run = \"printf t > $OUT\", \
+             transitive = {\"deps\": [\":merged_a\", \":merged_b\"]})\n"
+                .to_owned(),
+            using(
+                "deps = {\"\": [\":own_a\", \":own_b\"], \"t\": [\":t\"]}",
+                NAMES,
+            ),
+        ]
+        .concat()
+    };
+    let same = "1.txt 2.txt 3.txt 4.txt | 1.txt 2.txt 3.txt 4.txt ";
+    assert_moves(&text("1", "3"), &text("3", "1"), [same, same]).await
 }
 
 /// `$SRC` lists the files of a slot by path: across a dep's two outputs, a

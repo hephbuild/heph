@@ -1226,10 +1226,12 @@ pub mod targetdef {
         #[serde(skip)]
         pub origin: InputOrigin,
         /// The name the target's author gave this dep (`deps = {"lib":
-        /// [...]}`), empty when the dep is unnamed. For people, and for the
-        /// expansion of a transparent group, whose consumers select by it;
-        /// expansion clears it on every member it places. Not in the cache
-        /// key's record of the input: where the run reads it is
+        /// [...]}`), empty when the dep is unnamed. For people (an approval
+        /// notice shows a dep by it), and for the expansion of a transparent
+        /// def, whose consumers select by it: such a def names every dep or
+        /// none. A member expansion places in a consumer's inputs carries the
+        /// consumer's name for the group, not the group's own for it. Not in
+        /// the cache key's record of the input: where the run reads it is
         /// [`Input::origin_id`]'s to say.
         ///
         /// Hashed and serialized **only when non-empty**, so a def that

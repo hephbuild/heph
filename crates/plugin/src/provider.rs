@@ -96,9 +96,10 @@ pub struct ProvenanceFrame {
 
 /// Host-side approval gate for a target. When `required`, the engine pauses the
 /// target's execution for an explicit user decision (interactive Y/N in the TUI,
-/// a stdin prompt in non-TUI mode, or `--auto-approve`). `notice` lists input
-/// group names (`origin_id`s) whose rendered contents are shown to the user
-/// before they decide.
+/// a stdin prompt in non-TUI mode, or `--auto-approve`). `notice` lists the
+/// inputs whose rendered contents are shown to the user before they decide, by
+/// the name the target gives them (`plan` of `deps = {"plan": …}`), or by their
+/// option for those it does not name (`deps` of `deps = […]`).
 #[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Approval {
     pub required: bool,

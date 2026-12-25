@@ -2,7 +2,10 @@
 #
 # A target may declare `approval` to require an explicit decision before it runs:
 #   - `approval = True`                                  bare gate, no notice
-#   - `approval = {"required": True, "notice": [grp]}`   gate + show input groups
+#   - `approval = {"required": True, "notice": [name]}`  gate + show those inputs
+#
+# A notice names a dep as the target does: `plan` for `deps = {"plan": ...}`, or
+# `deps` for the unnamed ones of `deps = [...]`.
 #
 # In the interactive TUI the prompt renders on the live view ([y] approve /
 # [n] reject / enter to read the notice). In non-TUI mode the notice is logged

@@ -610,7 +610,7 @@ mod tests {
                 .target_def
                 .inputs
                 .iter()
-                .find(|i| i.origin_id == "t0")
+                .find(|i| i.r#ref == tool.r#ref)
                 .expect("the tool input");
             assert!(
                 hdriver_support::stage::is_read_only(&input.annotations),

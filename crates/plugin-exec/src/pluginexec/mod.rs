@@ -94,7 +94,8 @@ struct TargetDef {
     pub run: Vec<hplugin::driver::Deferred<String>>,
     /// Deps wired into SRC_*/LIST_* at runtime and in the cache key: the group
     /// names through the def hash, the inputs through the engine's record of
-    /// each (their slot and content, never their address or order). Built from `deps` and from transitive Deps with `hash=true, runtime=true`.
+    /// each (its `origin_id` and content, never its address or order). Built
+    /// from `deps` and from transitive Deps with `hash=true, runtime=true`.
     pub dep_group_inputs: BTreeMap<String, Vec<Input>>,
     /// Deps wired into SRC_*/LIST_* at runtime but intentionally excluded
     /// from the def hash. Built from `runtime_deps` and from transitive
@@ -300,12 +301,36 @@ fn sorted_by_group(m: HashMap<String, Vec<String>>) -> Vec<(String, Vec<String>)
 //
 // Their output is pinned by `exec_def_hash_golden_populated`.
 
+// What an input's `origin_id` starts with: `<prefix>|<group>`. The run reads
+// a group's inputs as one set, so they share an id and nothing in it says
+// where the target lists each. No prefix holds a `|`, so an id reads one way
+// whatever the group's name holds.
+//
+// Each prefix is of one kind of input, hashed or not: staging learns from the
+// id which inputs the key holds. An input merged from a dep's `transitive`
+// joins the same variables as the target's own, under a prefix of its own.
+const DEP: &str = "dep";
+const HASH_DEP: &str = "hash_dep";
+const RUNTIME_DEP: &str = "runtime_dep";
+const TOOL: &str = "tool";
+const TRANSITIVE_DEP: &str = "transitive_dep";
+const TRANSITIVE_HASH_DEP: &str = "transitive_hash_dep";
+const TRANSITIVE_RUNTIME_DEP: &str = "transitive_runtime_dep";
+/// Neither staged nor in the key.
+const TRANSITIVE_UNUSED_DEP: &str = "transitive_unused_dep";
+const TRANSITIVE_TOOL: &str = "transitive_tool";
+const TRANSITIVE_RUNTIME_TOOL: &str = "transitive_runtime_tool";
+
+/// The `origin_id` of the inputs of `group` that `prefix` is the kind of.
+fn origin_id(prefix: &str, group: &str) -> String {
+    format!("{prefix}|{group}")
+}
+
 /// The inputs a `{group: [addr]}` dep attribute declares, ordered by group.
 ///
-/// Sorted, not `HashMap` order: this is the order of `def.inputs`, and the
-/// transitive collector numbers each merged sandbox by an input's *position*
-/// in that list. The position reaches the merged dep/tool ids and the staging
-/// order, so in map order both would differ between processes.
+/// Sorted, not `HashMap` order: this is the order of `def.inputs`, which is
+/// the order they are staged in, so in map order it would differ between
+/// processes.
 pub(crate) fn build_dep_inputs(
     pkg: &hmodel::htpkg::PkgBuf,
     deps: HashMap<String, Vec<String>>,
@@ -318,7 +343,7 @@ pub(crate) fn build_dep_inputs(
     let mut out = Vec::new();
     for (k, v) in sorted_by_group(deps) {
         let read_only = read_only_groups.contains(&k);
-        for (i, v) in v.into_iter().enumerate() {
+        for v in v {
             let annotations = if read_only {
                 BTreeMap::from([(
                     hdriver_support::stage::READ_ONLY_ANNOTATION.to_string(),
@@ -338,10 +363,10 @@ pub(crate) fn build_dep_inputs(
                         },
                         k.as_str(),
                     )),
-                    dep_name: String::new(),
+                    dep_name: k.clone(),
                     r#ref: TargetAddr::parse(&v, pkg)?,
                     mode: InputMode::Standard,
-                    origin_id: format!("{}|{}|{}", origin_prefix, k, i),
+                    origin_id: origin_id(origin_prefix, &k),
                     annotations,
                     hashed,
                     runtime,
@@ -360,15 +385,15 @@ pub(crate) fn build_tool_inputs(
 ) -> anyhow::Result<Vec<(String, Input)>> {
     let mut out = Vec::new();
     for (k, v) in sorted_by_group(tools) {
-        for (i, v) in v.into_iter().enumerate() {
+        for v in v {
             out.push((
                 k.clone(),
                 Input {
                     slot: Some(InputSlot::new("tools", k.as_str())),
-                    dep_name: String::new(),
+                    dep_name: k.clone(),
                     r#ref: TargetAddr::parse(&v, pkg)?,
                     mode: InputMode::Tool,
-                    origin_id: format!("tool|{}|{}", k, i),
+                    origin_id: origin_id(TOOL, &k),
                     annotations: tool_annotations(),
                     hashed: true,
                     runtime: true,
@@ -429,10 +454,17 @@ pub(crate) fn fold_transitive_inputs(
     for tool in &sandbox.tools {
         let input = Input {
             slot: Some(InputSlot::new("tools", tool.group.as_str())),
-            dep_name: String::new(),
+            dep_name: tool.group.clone(),
             r#ref: tool.r#ref.clone(),
             mode: InputMode::Tool,
-            origin_id: tool.id.clone(),
+            origin_id: origin_id(
+                if tool.hash {
+                    TRANSITIVE_TOOL
+                } else {
+                    TRANSITIVE_RUNTIME_TOOL
+                },
+                &tool.group,
+            ),
             annotations: tool_annotations(),
             hashed: tool.hash,
             runtime: true,
@@ -448,13 +480,21 @@ pub(crate) fn fold_transitive_inputs(
     }
     for dep in &sandbox.deps {
         let input = Input {
-            // Never the target that declared it: two deps handing down the
-            // same file hand down the same input.
             slot: Some(InputSlot::new("deps", dep.group.as_str())),
-            dep_name: String::new(),
+            dep_name: dep.group.clone(),
             r#ref: dep.r#ref.clone(),
             mode: InputMode::Standard,
-            origin_id: dep.id.clone(),
+            // Never the target that declared it: two deps handing down the
+            // same file hand down the same input.
+            origin_id: origin_id(
+                match (dep.hash, dep.runtime) {
+                    (true, true) => TRANSITIVE_DEP,
+                    (true, false) => TRANSITIVE_HASH_DEP,
+                    (false, true) => TRANSITIVE_RUNTIME_DEP,
+                    (false, false) => TRANSITIVE_UNUSED_DEP,
+                },
+                &dep.group,
+            ),
             annotations: BTreeMap::new(),
             hashed: dep.hash,
             runtime: dep.runtime,
@@ -630,6 +670,36 @@ pub(crate) fn merged_dep_groups<'d>(
             .extend(inputs.iter());
     }
     merged
+}
+
+/// `inputs` by `origin_id`, in the order each id is first seen: the inputs of
+/// one id share one list file, which holds the files of all of them.
+fn by_origin<'i>(inputs: impl IntoIterator<Item = &'i Input>) -> Vec<(&'i str, Vec<&'i Input>)> {
+    // A group's inputs have a handful of ids at most, one per prefix.
+    let mut out: Vec<(&str, Vec<&Input>)> = Vec::new();
+    for input in inputs {
+        match out.iter_mut().find(|(id, _)| *id == input.origin_id) {
+            Some((_, same)) => same.push(input),
+            None => out.push((&input.origin_id, vec![input])),
+        }
+    }
+    out
+}
+
+/// The references of `inputs` for a message about all of them, the first few
+/// spelled out: a group can hold hundreds.
+fn refs_label(inputs: &[&Input]) -> String {
+    const SHOWN: usize = 3;
+    let mut label = inputs
+        .iter()
+        .take(SHOWN)
+        .map(|i| i.r#ref.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if let Some(more) = inputs.len().checked_sub(SHOWN).filter(|n| *n > 0) {
+        label.push_str(&format!(" and {more} more"));
+    }
+    label
 }
 
 fn render_shell_init(run: &[String]) -> anyhow::Result<String> {
@@ -1729,7 +1799,7 @@ impl hdriver_support::driver_managed::ManagedDriver for Driver {
         let dep_inputs = build_dep_inputs(
             &pkg,
             spec.deps,
-            "dep",
+            DEP,
             InputOrigin::Deps,
             true,
             true,
@@ -1739,7 +1809,7 @@ impl hdriver_support::driver_managed::ManagedDriver for Driver {
         let hash_dep_inputs = build_dep_inputs(
             &pkg,
             spec.hash_deps,
-            "hash_dep",
+            HASH_DEP,
             InputOrigin::HashDeps,
             true,
             false,
@@ -1749,7 +1819,7 @@ impl hdriver_support::driver_managed::ManagedDriver for Driver {
         let runtime_dep_inputs = build_dep_inputs(
             &pkg,
             spec.runtime_deps,
-            "runtime_dep",
+            RUNTIME_DEP,
             InputOrigin::RuntimeDeps,
             false,
             true,
@@ -2317,15 +2387,16 @@ impl Driver {
                 std::io::BufWriter::new(f)
             };
             let mut files: Vec<String> = Vec::new();
-            for input in inputs {
-                if let Some(m) = dep_members_of(&input.origin_id).next() {
+            for (origin_id, inputs) in by_origin(inputs.iter().copied()) {
+                if let Some(m) = dep_members_of(origin_id).next() {
                     let list_path = m.require_list_path()?;
                     // Not the list's path, which says nothing to a user.
                     let managed_list_f = std::fs::File::open(list_path)
-                        .with_context(|| format!("open the dep list of {}", input.r#ref))?;
+                        .with_context(|| format!("open the dep list of {}", refs_label(&inputs)))?;
                     for line in std::io::BufReader::new(managed_list_f).lines() {
-                        let line =
-                            line.with_context(|| format!("read the dep list of {}", input.r#ref))?;
+                        let line = line.with_context(|| {
+                            format!("read the dep list of {}", refs_label(&inputs))
+                        })?;
                         if !line.is_empty() {
                             files.push(line);
                         }
@@ -2369,9 +2440,9 @@ impl Driver {
             // never the order the tools are listed in, which the cache key
             // leaves out.
             //
-            // Multi-output tool refs produce N RunInputs sharing one
-            // origin_id; the bridge appends every output's file path to the
-            // same list file. The engine holds each output to 1 file: at link
+            // The tools of a group, and the outputs of each, are RunInputs
+            // sharing one origin_id; the bridge appends every one's file path
+            // to the same list file. The engine holds each output to 1 file: at link
             // (engine/link.rs) when its declaration counts them, else at run
             // over its artifacts (`Engine::inputs_result_exec`).
             let mut linked: std::collections::HashSet<std::ffi::OsString> =
@@ -2393,15 +2464,14 @@ impl Driver {
                 let mut group_seen: std::collections::HashSet<std::ffi::OsString> =
                     std::collections::HashSet::new();
                 let mut files: Vec<String> = Vec::new();
-                for input in inputs {
+                for (origin_id, inputs) in by_origin(inputs) {
                     // Filter to Dep-type — Support inputs that travel with the
                     // tool target's deps share its origin_id but must not be
                     // symlinked into bin/.
                     //
-                    // Every member, not the first: a `group` used as a tool
-                    // expands into members sharing its origin_id, each with its
-                    // own `source_addr`, all appending to the one list file.
-                    let mut members = dep_members_of(&input.origin_id);
+                    // Every member, not the first: each tool of the id has its
+                    // own `source_addr`, and all append to the one list file.
+                    let mut members = dep_members_of(origin_id);
                     let Some(m) = members.next() else {
                         continue;
                     };
@@ -2435,12 +2505,16 @@ impl Driver {
                     let list_path = m.require_list_path()?;
                     // Not the list's path, which says nothing to a user.
                     let list_f = std::fs::File::open(list_path).with_context(|| {
-                        format!("open the tool list of {} (group={group})", input.r#ref)
+                        format!(
+                            "open the tool list of {} (group={group})",
+                            refs_label(&inputs)
+                        )
                     })?;
                     let mut any = false;
                     for line in std::io::BufReader::new(list_f).lines() {
-                        let file_path =
-                            line.with_context(|| format!("read the tool list of {}", input.r#ref))?;
+                        let file_path = line.with_context(|| {
+                            format!("read the tool list of {}", refs_label(&inputs))
+                        })?;
                         if file_path.is_empty() {
                             continue;
                         }
@@ -2456,7 +2530,7 @@ impl Driver {
                         files.push(file_path);
                     }
                     if !any {
-                        anyhow::bail!("tool {} produced no files", input.r#ref);
+                        anyhow::bail!("tool {} produced no files", refs_label(&inputs));
                     }
                     roots.extend(
                         candidates
@@ -5649,30 +5723,143 @@ mod tests {
         Ok(())
     }
 
+    /// One id per (kind, group), whatever the group's name holds: a hashed and
+    /// an unhashed input never share one, nor a merged one and the target's
+    /// own. Every input goes by the name of its group.
+    #[test]
+    fn an_origin_id_is_of_one_kind_and_one_group() -> anyhow::Result<()> {
+        use hplugin::driver::sandbox::{Dep, Mode, Sandbox, Tool};
+        let pkg = hmodel::htpkg::PkgBuf::from("");
+        let groups = ["", "a", "a|b", "b", "dep|a", "transitive_dep|a"];
+        let declared = || -> HashMap<String, Vec<String>> {
+            groups
+                .iter()
+                .map(|g| {
+                    (
+                        (*g).to_owned(),
+                        vec!["//p:x".to_owned(), "//p:y".to_owned()],
+                    )
+                })
+                .collect()
+        };
+        let mut inputs: Vec<Input> = Vec::new();
+        for (prefix, origin, hashed, runtime) in [
+            (DEP, InputOrigin::Deps, true, true),
+            (HASH_DEP, InputOrigin::HashDeps, true, false),
+            (RUNTIME_DEP, InputOrigin::RuntimeDeps, false, true),
+        ] {
+            let built = build_dep_inputs(
+                &pkg,
+                declared(),
+                prefix,
+                origin,
+                hashed,
+                runtime,
+                &Default::default(),
+            )?;
+            inputs.extend(built.into_iter().map(|(_, i)| i));
+        }
+        inputs.extend(
+            build_tool_inputs(&pkg, declared())?
+                .into_iter()
+                .map(|(_, i)| i),
+        );
+
+        let mut sandbox = Sandbox::default();
+        let mut n = 0_usize;
+        for group in groups {
+            for hash in [true, false] {
+                for runtime in [true, false] {
+                    n += 1;
+                    sandbox.push_dep(Dep {
+                        r#ref: TargetAddr::parse(&format!("//t:d{n}"), &pkg)?,
+                        mode: Mode::None,
+                        group: group.to_owned(),
+                        runtime,
+                        hash,
+                        // What an own dep's id could look like.
+                        id: "dep|a".to_owned(),
+                    });
+                }
+                sandbox.push_tool(Tool {
+                    r#ref: TargetAddr::parse(&format!("//t:t{n}"), &pkg)?,
+                    group: group.to_owned(),
+                    hash,
+                    id: "tool|a".to_owned(),
+                });
+            }
+        }
+        fold_transitive_inputs(
+            &sandbox,
+            &mut inputs,
+            &mut BTreeMap::new(),
+            &mut BTreeMap::new(),
+            &mut BTreeMap::new(),
+        );
+
+        let mut kinds: HashMap<&str, _> = HashMap::new();
+        for i in &inputs {
+            let kind = (
+                i.origin.label(),
+                matches!(i.mode, InputMode::Tool),
+                i.hashed,
+                i.runtime,
+                i.dep_name.as_str(),
+            );
+            assert_eq!(
+                *kinds.entry(&i.origin_id).or_insert(kind),
+                kind,
+                "{}",
+                i.origin_id
+            );
+        }
+        // Own deps, hash deps, runtime deps and tools; merged deps of each
+        // (hash, runtime) and tools of each hash.
+        assert_eq!(kinds.len(), groups.len() * (4 + 4 + 2));
+        Ok(())
+    }
+
+    /// A message about a group names its first deps, and says how many more.
+    #[test]
+    fn refs_label_is_bounded() -> anyhow::Result<()> {
+        let inputs = build_tool_inputs(
+            &hmodel::htpkg::PkgBuf::from("p"),
+            HashMap::from([(
+                String::new(),
+                [":a", ":b", ":c", ":d", ":e"].map(str::to_owned).to_vec(),
+            )]),
+        )?;
+        let inputs: Vec<&Input> = inputs.iter().map(|(_, i)| i).collect();
+        assert_eq!(refs_label(&inputs[..1]), "//p:a");
+        assert_eq!(refs_label(&inputs[..3]), "//p:a, //p:b, //p:c");
+        assert_eq!(refs_label(&inputs), "//p:a, //p:b, //p:c and 2 more");
+        Ok(())
+    }
+
     const EXEC_DEF_GOLDEN_POPULATED: &str = r#"exec parse: f1fc277eba179fb9
-  dep|sdk|0 //tools/go:sdk hashed=true runtime=true {}
-  dep|srcs|0 //app:a hashed=true runtime=true {}
-  dep|srcs|1 //app:b hashed=true runtime=true {}
-  hash_dep||0 //app:hashed hashed=true runtime=false {}
-  runtime_dep||0 //app:rt hashed=false runtime=true {}
-  tool||0 //tools:jq hashed=true runtime=true {"read_only": "true", "stage_per_file": "true", "unpack_root": "tools"}
-  tool||1 //tools:yq hashed=true runtime=true {"read_only": "true", "stage_per_file": "true", "unpack_root": "tools"}
-  tool|cc|0 //toolchain:gcc hashed=true runtime=true {"read_only": "true", "stage_per_file": "true", "unpack_root": "tools"}
+  dep|sdk //tools/go:sdk hashed=true runtime=true {}
+  dep|srcs //app:a hashed=true runtime=true {}
+  dep|srcs //app:b hashed=true runtime=true {}
+  hash_dep| //app:hashed hashed=true runtime=false {}
+  runtime_dep| //app:rt hashed=false runtime=true {}
+  tool| //tools:jq hashed=true runtime=true {"read_only": "true", "stage_per_file": "true", "unpack_root": "tools"}
+  tool| //tools:yq hashed=true runtime=true {"read_only": "true", "stage_per_file": "true", "unpack_root": "tools"}
+  tool|cc //toolchain:gcc hashed=true runtime=true {"read_only": "true", "stage_per_file": "true", "unpack_root": "tools"}
   runner //tools/devenv:runner hashed=true runtime=false {}
 exec apply_transitive: f365ab36edbd818e
-  dep|sdk|0 //tools/go:sdk hashed=true runtime=true {}
-  dep|srcs|0 //app:a hashed=true runtime=true {}
-  dep|srcs|1 //app:b hashed=true runtime=true {}
-  hash_dep||0 //app:hashed hashed=true runtime=false {}
-  runtime_dep||0 //app:rt hashed=false runtime=true {}
-  tool||0 //tools:jq hashed=true runtime=true {"read_only": "true", "stage_per_file": "true", "unpack_root": "tools"}
-  tool||1 //tools:yq hashed=true runtime=true {"read_only": "true", "stage_per_file": "true", "unpack_root": "tools"}
-  tool|cc|0 //toolchain:gcc hashed=true runtime=true {"read_only": "true", "stage_per_file": "true", "unpack_root": "tools"}
+  dep|sdk //tools/go:sdk hashed=true runtime=true {}
+  dep|srcs //app:a hashed=true runtime=true {}
+  dep|srcs //app:b hashed=true runtime=true {}
+  hash_dep| //app:hashed hashed=true runtime=false {}
+  runtime_dep| //app:rt hashed=false runtime=true {}
+  tool| //tools:jq hashed=true runtime=true {"read_only": "true", "stage_per_file": "true", "unpack_root": "tools"}
+  tool| //tools:yq hashed=true runtime=true {"read_only": "true", "stage_per_file": "true", "unpack_root": "tools"}
+  tool|cc //toolchain:gcc hashed=true runtime=true {"read_only": "true", "stage_per_file": "true", "unpack_root": "tools"}
   runner //tools/devenv:runner hashed=true runtime=false {}
-  _transitive_x_0_tool_t0 //tools/node:node hashed=true runtime=true {"read_only": "true", "stage_per_file": "true", "unpack_root": "tools"}
-  _transitive_x_0_dep_d0 //lib:mods hashed=true runtime=true {}
-  _transitive_x_0_dep_d1 //lib:rt_only hashed=false runtime=true {}
-  _transitive_x_0_dep_d2 //lib:hash_only hashed=true runtime=false {}
+  transitive_tool|node //tools/node:node hashed=true runtime=true {"read_only": "true", "stage_per_file": "true", "unpack_root": "tools"}
+  transitive_dep|lib //lib:mods hashed=true runtime=true {}
+  transitive_runtime_dep|lib //lib:rt_only hashed=false runtime=true {}
+  transitive_hash_dep|lib //lib:hash_only hashed=true runtime=false {}
 exec+coreutils parse: 574b5c0f9125ac13
 exec+coreutils apply_transitive: a3774218652d6cc5
 bash parse: f1fc277eba179fb9
@@ -5813,7 +6000,7 @@ bash apply_transitive: f365ab36edbd818e
         let sdk = td
             .inputs
             .iter()
-            .find(|i| i.origin_id.starts_with("dep|gosdk|"))
+            .find(|i| i.origin_id == "dep|gosdk")
             .expect("gosdk dep input present");
         assert_eq!(
             sdk.annotations
@@ -5826,7 +6013,7 @@ bash apply_transitive: f365ab36edbd818e
         let src = td
             .inputs
             .iter()
-            .find(|i| i.origin_id.starts_with("dep|src|"))
+            .find(|i| i.origin_id == "dep|src")
             .expect("src dep input present");
         assert!(
             !src.annotations

@@ -10,6 +10,7 @@
 //! (`read_notice_from_store`). A `cache = False` input is spilled into the
 //! durable store before the gate asks, so it reads like any other.
 
+use anyhow::Context as _;
 use async_trait::async_trait;
 use hcore::approval_notice::{NoticeOrigin, NoticeRoots, NoticeSource};
 use hcore::hasync::StdCancellationToken;
@@ -236,6 +237,96 @@ async fn an_over_cap_notice_reads_truncated() -> anyhow::Result<()> {
                 .to_owned()
         )]
     );
+    Ok(())
+}
+
+/// `//p:push`, whose `deps` are `deps` and whose one notice is `notice`.
+/// `//p:both` is a group that names `:plan` and `:diff` itself, and `//p:lib`
+/// hands `:diff` down under the name `inherited`.
+fn notice_build(deps: &str, notice: &str) -> String {
+    format!(
+        r#"
+target(name = "plan", driver = "bash", run = "echo plan > $OUT", out = "plan.txt")
+target(name = "diff", driver = "bash", run = "echo diff > $OUT", out = "diff.txt")
+target(name = "both", driver = "group", deps = {{"g1": ":plan", "g2": ":diff"}})
+target(
+    name = "lib",
+    driver = "bash",
+    run = "echo lib > $OUT",
+    out = "lib.txt",
+    transitive = {{"deps": {{"inherited": ":diff"}}}},
+)
+target(
+    name = "push",
+    driver = "bash",
+    deps = {deps},
+    run = "echo pushed > $OUT",
+    out = "out.txt",
+    approval = {{"required": True, "notice": ["{notice}"]}},
+)
+"#
+    )
+}
+
+/// A notice shows what the target named so, and nothing else: every dep under
+/// a name, or every unnamed input of an option.
+#[tokio::test]
+async fn a_notice_shows_the_inputs_the_target_named_so() -> anyhow::Result<()> {
+    for (deps, notice, want) in [
+        (r#"{"plan": ":plan", "diff": ":diff"}"#, "diff", "diff\n"),
+        (r#"{"deps": ":plan", "x": ":diff"}"#, "deps", "plan\n"),
+        // A name is matched whole, whatever it holds.
+        (r#"{"a|b": ":plan", "b": ":diff"}"#, "b", "diff\n"),
+        (r#"[":plan"]"#, "deps", "plan\n"),
+        // A group's members go by the target's name for the group.
+        (r#"{"plan": ":both"}"#, "plan", "plan\ndiff\n"),
+        (r#"[":both"]"#, "deps", "plan\ndiff\n"),
+        (r#"{"plan": ":both|g2"}"#, "plan", "diff\n"),
+        // A dep handed down goes by the name it joins.
+        (r#"{"x": ":lib"}"#, "inherited", "diff\n"),
+    ] {
+        let ws = tempfile::tempdir()?;
+        let (_engine, seen) = gated_run(ws.path(), &notice_build(deps, notice), None)
+            .await
+            .with_context(|| format!("deps = {deps}, notice = {notice}"))?;
+        assert_eq!(
+            seen.texts,
+            [Some(want.to_owned())],
+            "deps = {deps}, notice = {notice}"
+        );
+    }
+    Ok(())
+}
+
+/// A notice the target named nothing by is refused, before anything runs: the
+/// driver's own id for the input (`dep|plan`) and its parts are no names.
+#[tokio::test]
+async fn a_notice_naming_no_input_is_refused() -> anyhow::Result<()> {
+    for (deps, notice) in [
+        (r#"{"plan": ":plan"}"#, "dep"),
+        (r#"{"plan": ":plan"}"#, "0"),
+        (r#"{"plan": ":plan"}"#, "dep|plan"),
+        (r#"{"plan": ":plan"}"#, "pla"),
+        // The option of a named dep is not that dep's name.
+        (r#"{"plan": ":plan"}"#, "deps"),
+        // An unnamed dep is not named by the empty name.
+        (r#"[":plan"]"#, ""),
+        // The group's own name for a member is not the target's.
+        (r#"{"plan": ":both"}"#, "g1"),
+    ] {
+        let ws = tempfile::tempdir()?;
+        let err = match gated_run(ws.path(), &notice_build(deps, notice), None).await {
+            Ok((_, seen)) => panic!(
+                "deps = {deps}: notice {notice:?} was accepted, and showed {:?}",
+                seen.texts
+            ),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(
+            err.contains(&format!("approval notice `{notice}` names no input")),
+            "deps = {deps}, notice = {notice}: {err}"
+        );
+    }
     Ok(())
 }
 

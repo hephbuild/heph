@@ -87,10 +87,12 @@ pub(crate) struct GroupSelectError {
     pub(crate) declared_names: Vec<String>,
 }
 
-/// Whether `def` names its deps: any input carries a dep name. The engine
-/// refuses a def that names some deps and not others, and a name on any def
-/// but a transparent one, right after `parse`; it appends unnamed deferred
-/// and credential edges after that check, so this asks for any, not all.
+/// Whether the transparent `def` names its deps: any input carries a dep
+/// name. The engine refuses a transparent def that names some deps and not
+/// others, right after `parse`; it appends unnamed deferred and credential
+/// edges after that check, so this asks for any, not all. On any other def a
+/// dep name is no name to select by, and its callers ask only of a
+/// transparent one.
 pub(crate) fn names_deps(def: &TargetDef) -> bool {
     def.inputs.iter().any(|input| !input.dep_name.is_empty())
 }
@@ -181,7 +183,6 @@ pub(crate) fn select<'a>(
                 // record all read this one ref.
                 let mut through = dep.clone();
                 through.r#ref.output = Some(name.to_owned());
-                through.dep_name.clear();
                 picked.push(Cow::Owned(through));
             }
         }

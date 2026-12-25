@@ -32,8 +32,8 @@ fn is_introspect_outputs(addr: &Addr) -> bool {
 /// Builds one `Input` referencing the `@heph/fs` addr `fs_addr`. The fs addr
 /// already encodes a root-relative path/pattern (see [`synthesized_fs_inputs`]).
 ///
-/// The synthesized input INHERITS the replaced magic input's `origin_id`, `mode`
-/// and `annotations`. This is load-bearing for the exec driver: `$SRC_<GROUP>` /
+/// The synthesized input INHERITS the replaced magic input's `origin_id`,
+/// `dep_name`, `mode` and `annotations`. This is load-bearing for the exec driver: `$SRC_<GROUP>` /
 /// `$LIST_<GROUP>` routing matches a target's declared `dep_group_inputs` (which
 /// still carry the magic input's origin id) against the materialized run inputs
 /// by `origin_id`. Reusing the template's origin id makes the synthesized fs
@@ -42,7 +42,7 @@ fn is_introspect_outputs(addr: &Addr) -> bool {
 /// the managed bridge merges them into one list file).
 fn introspect_input(fs_addr: Addr, template: &Input) -> Input {
     Input {
-        dep_name: String::new(),
+        dep_name: template.dep_name.clone(),
         r#ref: TargetAddr {
             r#ref: fs_addr,
             output: None,
@@ -146,6 +146,8 @@ pub(crate) struct ParentOverride {
     pub runtime: bool,
     /// Where the parent was declared: a member reads as declared there too.
     pub origin: InputOrigin,
+    /// What the consumer named the group: its members go by that name.
+    pub dep_name: String,
 }
 
 impl ParentOverride {
@@ -159,6 +161,7 @@ impl ParentOverride {
             hashed: group.hashed,
             runtime: group.runtime,
             origin: group.origin,
+            dep_name: group.dep_name.clone(),
         }
     }
 
@@ -185,14 +188,16 @@ impl ParentOverride {
             hashed: self.hashed,
             runtime: self.runtime,
             origin: self.origin,
+            dep_name: self.dep_name.clone(),
         }
     }
 
     /// A group member as this routing places it in the parent's inputs.
     ///
-    /// The member's `dep_name` is cleared: the name is the group's, read only
-    /// by expansion, and a consumer (its link, records and bridge) never sees
-    /// it, so renaming a dep swaps no visible fact.
+    /// The member goes by the name the consumer gave the group. Its own
+    /// `dep_name` is the group's, read only by expansion: a consumer (its
+    /// link, records and bridge) never sees it, so renaming a dep of the
+    /// group swaps no visible fact.
     fn apply(&self, member: &Input) -> Input {
         Input {
             r#ref: member.r#ref.clone(),
@@ -202,7 +207,7 @@ impl ParentOverride {
             hashed: self.hashed,
             runtime: self.runtime,
             origin: self.origin,
-            dep_name: String::new(),
+            dep_name: self.dep_name.clone(),
             slot: None,
         }
     }
@@ -658,7 +663,8 @@ impl Engine {
             self.input_defs(&rs, addr, selection.iter(), &group_def.merged_transitives);
         let mut ended = Ok(());
         while let Some(next) = resolved.next().await {
-            // Read before `apply` clears the member's name.
+            // The group's own name for the member, which `apply` replaces with
+            // the consumer's.
             let via = |member: &Input| match outer {
                 Some(via) => Arc::clone(via),
                 None => Arc::new(Via {
@@ -1561,20 +1567,24 @@ mod tests {
         }
     }
 
-    /// D13: a member's dep name is the group's, read only by expansion. The
-    /// member placed in the consumer's inputs carries none, so no link,
-    /// record or bridge of the consumer ever sees it.
+    /// A member's dep name is the group's, read only by expansion. The member
+    /// placed in the consumer's inputs carries the consumer's name for the
+    /// group, or none, so no link, record or bridge of the consumer ever sees
+    /// the group's.
     #[test]
-    fn apply_clears_dep_name() {
-        let parent = input("//p:G", "deps|0", &[]);
+    fn apply_carries_the_consumers_dep_name() {
         let mut member = input("//p:a", "group:0", &[]);
         member.dep_name = "lib".to_owned();
-        let routing = ParentOverride::of(&parent);
-        let placed = routing.apply(&member);
-        assert_eq!(placed.r#ref.r#ref, member.r#ref.r#ref);
-        assert!(placed.dep_name.is_empty(), "{:?}", placed.dep_name);
-        let nested = routing.nested(&member).apply(&member);
-        assert!(nested.dep_name.is_empty());
+        for name in ["plan", ""] {
+            let mut parent = input("//p:G", "x", &[]);
+            parent.dep_name = name.to_owned();
+            let routing = ParentOverride::of(&parent);
+            let placed = routing.apply(&member);
+            assert_eq!(placed.r#ref.r#ref, member.r#ref.r#ref);
+            assert_eq!(placed.dep_name, name);
+            let nested = routing.nested(&member).apply(&member);
+            assert_eq!(nested.dep_name, name);
+        }
     }
 
     fn strings(items: &[&str]) -> Value {

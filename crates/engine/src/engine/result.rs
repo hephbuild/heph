@@ -8611,10 +8611,16 @@ impl Engine {
             ));
 
         // Validate approval notices against the finalized input set at definition
-        // time — before any result resolution or execution — so a notice naming a
-        // non-existent input group fails fast and identically on every path.
-        Self::validate_approval(&spec, addr, def.inputs.iter().map(|i| i.origin_id.as_str()))
-            .with_context(|| "approval")?;
+        // time — before any result resolution or execution — so a notice naming
+        // no input fails fast and identically on every path.
+        Self::validate_approval(
+            &spec,
+            addr,
+            def.inputs
+                .iter()
+                .map(|i| crate::engine::approval::notice_name(&i.dep_name, i.origin)),
+        )
+        .with_context(|| "approval")?;
         // Same seam for `resources`: a pool the engine does not have fails at
         // definition time, on every path, and so in `heph validate`.
         def.demand = self.validate_resources(addr, &def.resources)?;
@@ -9028,28 +9034,21 @@ impl Engine {
 }
 
 /// D13: refuses a parsed def whose dep names group expansion could not read
-/// one way. Only a transparent def may name its deps ([`Input::dep_name`]),
-/// and then every dep, so `|x` on it has one meaning; its names are its
-/// inputs' distinct names ([`dep_names`](crate::engine::group_select::dep_names)).
-/// Enforced here rather than left to the group driver, since any driver can
-/// return a transparent def.
+/// one way. Any def may name its deps ([`Input::dep_name`]), but a transparent
+/// one names every dep or none, so `|x` on it has one meaning; its names are
+/// its inputs' distinct names
+/// ([`dep_names`](crate::engine::group_select::dep_names)). Enforced here
+/// rather than left to the group driver, since any driver can return a
+/// transparent def.
 ///
 /// Runs on the driver's inputs alone: the engine appends deferred and
 /// credential edges, unnamed, after it.
 fn check_dep_names(def: &TargetDef, driver: &str) -> anyhow::Result<()> {
-    let Some(named) = def.inputs.iter().find(|i| !i.dep_name.is_empty()) else {
+    if !def.transparent || !crate::engine::group_select::names_deps(def) {
         return Ok(());
-    };
-    let addr = &def.addr;
-    if !def.transparent {
-        anyhow::bail!(
-            "{addr}: driver {driver} named the dep {} \"{}\", but only a transparent def may \
-             name its deps",
-            named.r#ref,
-            named.dep_name,
-        );
     }
     if let Some(unnamed) = def.inputs.iter().find(|i| i.dep_name.is_empty()) {
+        let addr = &def.addr;
         anyhow::bail!(
             "{addr}: driver {driver} returned a transparent def that mixes named and unnamed deps \
              ({} is unnamed, the def declares [{}]); name every dep or none",
@@ -9121,15 +9120,15 @@ mod dep_name_check_tests {
         check_dep_names(&def(true, vec![]), "group").expect("no deps");
     }
 
-    /// A name is refused on any def that is not transparent. The check sees
-    /// the driver's inputs only: the engine appends its unnamed deferred and
-    /// credential edges after it (`get_def_inner`), so a named transparent
-    /// def plus those is not taken for mixed.
+    /// A def that is not transparent names any of its deps, or none: nobody
+    /// selects by them. The check sees the driver's inputs only: the engine
+    /// appends its unnamed deferred and credential edges after it
+    /// (`get_def_inner`), so a named transparent def plus those is not taken
+    /// for mixed.
     #[test]
-    fn dep_name_only_on_transparent_defs() {
-        let err = refusal(&def(false, vec![dep("//p:a", "lib")]), "exec");
-        assert!(err.contains("only a transparent def"), "{err}");
-        assert!(err.contains("exec") && err.contains("\"lib\""), "{err}");
+    fn only_a_transparent_def_names_all_or_none() {
+        let mixed = vec![dep("//p:a", "lib"), dep("//p:b", "")];
+        check_dep_names(&def(false, mixed), "exec").expect("mixed is fine");
         check_dep_names(&def(false, vec![dep("//p:a", "")]), "exec").expect("unnamed is fine");
 
         // What the engine appends after the check: an unnamed edge would read

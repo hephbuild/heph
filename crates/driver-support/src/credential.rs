@@ -33,8 +33,9 @@
 /// without it is an ordinary dependency.
 pub const CREDENTIAL_ANNOTATION: &str = "credential";
 
-/// `origin_id` prefix for credential inputs, matching the `dep|<group>|<i>` shape
-/// the other input kinds use.
+/// `origin_id` prefix for credential inputs, followed by `|` and the
+/// reference's position. A credential is unhashed, so its position reaches no
+/// cache key.
 ///
 /// Distinct from the dep prefixes so a credential can never collide with a dep
 /// group literally named `credential`, and so the id reads as what it is in
