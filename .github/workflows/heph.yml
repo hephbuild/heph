@@ -28,8 +28,12 @@ on:
   # `labeled` and `unlabeled` are left out on purpose: they cannot be filtered
   # by label name, so any label change would cancel the run in progress and
   # start over. Labels are read live by the gate instead, and so apply from the
-  # next run (a push, or "Re-run all jobs"). `ci/force-ci` alone acts without
-  # one, through `force-ci.yml`.
+  # next run (a push, or "Re-run all jobs"). Two act without one:
+  # `ci/force-ci`, through `force-ci.yml`, and `ci/premium-mac-runner-test`,
+  # through `move-darwin-test.yml`.
+  #
+  # `test-darwin.yml` has the same trigger and gate, and runs a PR's
+  # `Test darwin/arm64`.
   #
   # The ABI guard diffs against `github.base_ref` rather than a hardcoded
   # master, so it keeps working on a stacked PR and reports the ABI delta for
@@ -194,7 +198,6 @@ jobs:
             echo "force=$(has ci/force-ci)"
             echo "perf=$(has ci/perf-test)"
             echo "premium_build=$(has ci/premium-mac-runner-build)"
-            echo "premium_test=$(has ci/premium-mac-runner-test)"
           } >> "$GITHUB_OUTPUT"
 
       - name: Decide
@@ -252,15 +255,16 @@ jobs:
             echo "::notice title=CI skipped::$why"
           fi
 
-      # The runners for `Build` and `Test darwin/arm64`. Repository variables,
-      # so moving between providers is a settings change. Each job is chosen
-      # independently of the other (<JOB> is BUILD or TEST):
+      # The runners for `Build darwin/arm64`, and for `Test darwin/arm64` on a
+      # push. Repository variables, so moving between providers is a settings
+      # change. <JOB> is BUILD or TEST:
       #   MACOS_RUNNER_MASTER_<JOB>   pushes to master
-      #   MACOS_RUNNER_PREMIUM_<JOB>  PRs labelled `ci/premium-mac-runner-<job>`
+      #   MACOS_RUNNER_PREMIUM_BUILD  PRs labelled `ci/premium-mac-runner-build`
       #   MACOS_RUNNER                any other PR from a branch of this
       #                               repository, and a push to any branch
       #                               but master
-      # A fork's PR always gets GitHub's free runner, whatever its labels.
+      # A fork's PR always gets GitHub's free runner, whatever its labels. A
+      # PR's darwin test is in `test-darwin.yml`, which picks its own.
       #
       # An unset variable falls back to MACOS_RUNNER with a warning. MACOS_RUNNER
       # itself has no fallback: unset it and the macOS jobs fail to start. The
@@ -274,12 +278,10 @@ jobs:
           # False when the fork was deleted too: `head.repo` is then null.
           SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
           PREMIUM_BUILD: ${{ steps.labels.outputs.premium_build }}
-          PREMIUM_TEST: ${{ steps.labels.outputs.premium_test }}
           MACOS_RUNNER: ${{ vars.MACOS_RUNNER }}
           MACOS_RUNNER_MASTER_BUILD: ${{ vars.MACOS_RUNNER_MASTER_BUILD }}
           MACOS_RUNNER_MASTER_TEST: ${{ vars.MACOS_RUNNER_MASTER_TEST }}
           MACOS_RUNNER_PREMIUM_BUILD: ${{ vars.MACOS_RUNNER_PREMIUM_BUILD }}
-          MACOS_RUNNER_PREMIUM_TEST: ${{ vars.MACOS_RUNNER_PREMIUM_TEST }}
         run: |
           set -euo pipefail
           free=macos-latest
@@ -305,7 +307,7 @@ jobs:
             echo "$1=$runner" >> "$GITHUB_OUTPUT"
           }
           pick build BUILD
-          pick test TEST
+          if [ "$EVENT" != "pull_request" ]; then pick test TEST; fi
 
   gen:
     name: Codegen
@@ -1421,13 +1423,14 @@ jobs:
   # they launch with the dylib absent. `support_check` finds no macfuse.fs and
   # reports Unavailable, so FUSE mount tests skip. Linux exercises the real
   # pure-Rust FUSE path.
+  #
+  # The Linux legs are here for every event. darwin/arm64 is `test_darwin`
+  # below on a push, and `test-darwin.yml` on a pull request, so that a label
+  # can move it to another runner without touching this run.
   test:
     name: Test ${{ matrix.os }}/${{ matrix.arch }}
     runs-on: ${{ matrix.runs-on }}
-    # darwin is the slow one: a runner that runs the engine unit tests ~10x
-    # slower than linux/amd64. It takes 47 to 54 minutes, and 60 cut a run
-    # with no failure whose change recompiled most crates (run 51050587420).
-    timeout-minutes: ${{ matrix.os == 'darwin' && 75 || 45 }}
+    timeout-minutes: 45
     needs: [gate, gen]
     strategy:
       fail-fast: false
@@ -1455,16 +1458,9 @@ jobs:
             tst-scope: "--workspace --exclude bin-e2e"
             nextest-profile: ci-go-smoke
             go-smoke: "1"
-
-          # macOS ARM64 (Apple Silicon). `gate` picks the runner.
-          - os: darwin
-            arch: arm64
-            runs-on: ${{ needs.gate.outputs.macos_runner_test }}
-            target: aarch64-apple-darwin
-            tst-scope: "--workspace --exclude bin-e2e"
-            nextest-profile: ci-go-smoke
-            go-smoke: "1"
-    steps:
+    # `test_darwin` runs these too, and `test-darwin.yml` has a copy that
+    # `tests/root/darwin_test.rs` holds equal.
+    steps: &test_steps
       - name: Download repo
         uses: actions/download-artifact@v8
         with:
@@ -1573,6 +1569,34 @@ jobs:
           path: kache-report.json
           if-no-files-found: ignore
           retention-days: 7
+
+  # `Test darwin/arm64` for a push, which `release` waits for. A pull request's
+  # is in `test-darwin.yml`: exactly one of the two exists for any event. A
+  # one-entry matrix, so that where this is skipped it reports the unexpanded
+  # `Test ${{ matrix.os }}/${{ matrix.arch }}`, and never a `Test darwin/arm64`
+  # that branch protection would read as a pass.
+  test_darwin:
+    name: Test ${{ matrix.os }}/${{ matrix.arch }}
+    runs-on: ${{ matrix.runs-on }}
+    # A runner that runs the engine unit tests ~10x slower than linux/amd64.
+    # It takes 47 to 54 minutes, and 60 cut a run with no failure whose change
+    # recompiled most crates (run 51050587420).
+    timeout-minutes: 75
+    needs: [gate, gen]
+    if: github.event_name != 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # macOS ARM64 (Apple Silicon). `gate` picks the runner.
+          - os: darwin
+            arch: arm64
+            runs-on: ${{ needs.gate.outputs.macos_runner_test }}
+            target: aarch64-apple-darwin
+            tst-scope: "--workspace --exclude bin-e2e"
+            nextest-profile: ci-go-smoke
+            go-smoke: "1"
+    steps: *test_steps
 
   # `plugingo-e2e`, compiled once and run in shards, on linux/amd64 only.
   #
@@ -2150,7 +2174,7 @@ jobs:
   # that, and holds every other job to never promoting.
   release:
     name: Release
-    needs: [gen, manifests, lint, test, go_e2e, go_e2e_count, bin_e2e]
+    needs: [gen, manifests, lint, test, test_darwin, go_e2e, go_e2e_count, bin_e2e]
     if: github.ref == 'refs/heads/master'
     # Build/test run concurrently for every master commit (see top-level
     # concurrency), but only the latest landed commit should ever mark a
@@ -2245,7 +2269,11 @@ jobs:
 
   cleanup:
     name: Cleanup
-    needs: [gen, build, lint, test, go_e2e_build, go_e2e, go_e2e_count, bin_e2e, manifests]
+    needs: [gen, build, lint, test, test_darwin, go_e2e_build, go_e2e, go_e2e_count, bin_e2e, manifests]
+    # Spelled out because `test_darwin` is skipped on a pull request, and the
+    # default condition skips a job when anything it needs was skipped. A
+    # failure keeps the artifact, for "Re-run failed jobs".
+    if: ${{ !failure() && !cancelled() && needs.gen.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

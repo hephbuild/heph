@@ -1,0 +1,332 @@
+name: Test darwin
+
+# `Test darwin/arm64` for pull requests, in a run of its own.
+#
+# macOS runners are scarce, so the job can queue for a long time, and
+# `ci/premium-mac-runner-test` moves it to another one. A queued job's runner
+# cannot be changed: the run has to be cancelled and re-run, which in `heph.yml`
+# would throw away the rest of CI. Here the run holds little else, and
+# `move-darwin-test.yml` does it. Re-running `pick` alone re-runs `test` with
+# it and keeps `gen`.
+#
+# On a push the job is `heph.yml`'s `test_darwin`, which `release` waits for.
+# `tests/root/darwin_test.rs` holds the two to one producer per event, and
+# everything copied from `heph.yml` here equal to the original. The comments
+# are there.
+
+on:
+  # As in `heph.yml`, for the same reasons.
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+concurrency:
+  group: test-darwin-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  KACHE_MAX_SIZE: "10GiB"
+  CARGO_INCREMENTAL: "0"
+  NEXTEST_PROFILE: ci
+
+jobs:
+  # `heph.yml`'s gate, less the build's runner.
+  gate:
+    name: Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+      reason: ${{ steps.decide.outputs.reason }}
+    steps:
+      - name: Read the PR's labels and base
+        id: labels
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          SNAPSHOT: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          SNAPSHOT_BASE: ${{ github.event.pull_request.base.ref }}
+        run: |
+          set -euo pipefail
+          labels='[]'
+          base="$SNAPSHOT_BASE"
+          if [ -n "$PR" ]; then
+            if pr=$(timeout 30 gh api "repos/$GH_REPO/pulls/$PR" --jq '{labels: [.labels[].name], base: .base.ref}'); then
+              labels=$(jq -c .labels <<<"$pr")
+              base=$(jq -r .base <<<"$pr")
+            else
+              echo "::warning title=PR labels::Reading the PR failed, so this run uses the labels and base it had when it was created."
+              labels="$SNAPSHOT"
+            fi
+          fi
+          has() { jq -r --arg l "$1" 'index($l) != null' <<<"$labels"; }
+          {
+            echo "base=$base"
+            echo "force=$(has ci/force-ci)"
+            echo "perf=$(has ci/perf-test)"
+            echo "premium_build=$(has ci/premium-mac-runner-build)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Decide
+        id: decide
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ steps.labels.outputs.base }}
+          HEAD: ${{ github.event.pull_request.head.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          FORCED: ${{ steps.labels.outputs.force }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" != "pull_request" ]; then
+            run=true
+            why="event is '$EVENT', not a pull request."
+          elif [ "$BASE" = "$DEFAULT_BRANCH" ]; then
+            run=true
+            why="this PR targets '$DEFAULT_BRANCH'."
+          elif [ "$FORCED" = "true" ]; then
+            run=true
+            why="this PR carries the 'ci/force-ci' label."
+          # Asked only here, so a master-targeting PR's verdict never depends on
+          # this answer. A failed lookup builds: a wasted run is
+          # recoverable, a top of stack nobody built is not.
+          elif ! children=$(gh pr list --base "$HEAD" --state open --json number --jq 'map("#\(.number)") | join(" ")'); then
+            run=true
+            why="this PR targets '$BASE', and listing the PRs stacked on it failed, so it builds rather than risk skipping the top of the stack."
+          elif [ -z "$children" ]; then
+            run=true
+            why="this PR targets '$BASE' and nothing is stacked on it: it is the top of its stack, and its run tests every layer below it."
+          else
+            run=false
+            why="this PR targets '$BASE' and $children is stacked on it — a middle layer. The top of the stack builds this layer's changes along with its own, so read that run. This one gets its own full run once it reaches '$DEFAULT_BRANCH'. 'ci/force-ci' builds it anyway, at the cost of one more full run in the queue for the account's limited concurrent jobs."
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "reason=$why" >> "$GITHUB_OUTPUT"
+
+          # Stdout and an annotation, deliberately not a step summary. The
+          # run-page summary belongs to the `summary` job, which already
+          # reports the verdict there and would otherwise be preceded by a
+          # near-duplicate of itself. These two surfaces are the ones a
+          # non-browser reader can reach: stdout lands in `gh run view --log`,
+          # and the annotation is in the check-run API, so it survives into
+          # `gh run view` and the PR's checks page. That matters because
+          # someone — or something — reading `gh pr checks` sees eleven
+          # `skipping` rows and an exit code of 0, and needs the reason to be
+          # reachable without opening a tab.
+          if [ "$run" = "true" ]; then
+            echo "Running CI: $why"
+            echo "::notice title=CI running::$why"
+          else
+            echo "Skipping CI: $why"
+            echo "::notice title=CI skipped::$why"
+          fi
+
+  # Its own tree, not the CI run's: an artifact belongs to the run that uploaded
+  # it, and that run may still be going, or cancelled.
+  gen:
+    name: Codegen
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    outputs:
+      repo_artifact_id: ${{ steps.upload_repo.outputs.artifact-id }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Setup Nix + devenv
+        uses: ./.github/actions/setup-nix
+
+      - name: Gen
+        shell: devenv shell bash -- -e {0}
+        run: gen
+
+      - name: Upload repo
+        id: upload_repo
+        uses: actions/upload-artifact@v7
+        with:
+          name: repo
+          path: |
+            .
+            !.devenv/
+          include-hidden-files: true
+
+  # After `gen`, though it uses nothing of it: once this has run, `test` is
+  # created within seconds. Before it, a label could change with the runner
+  # picked and no job to move yet, and cancelling then would lose `gen`, without
+  # which a re-run of this job alone could not start the test.
+  #
+  # `move-darwin-test.sh` finds this job by its name.
+  pick:
+    name: Pick the macOS runner
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [gate, gen]
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      runner: ${{ steps.pick.outputs.runner }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github/workflows
+          persist-credentials: false
+
+      - name: Pick
+        id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          # False when the fork was deleted too: `head.repo` is then null.
+          SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+          MACOS_RUNNER: ${{ vars.MACOS_RUNNER }}
+          MACOS_RUNNER_PREMIUM_TEST: ${{ vars.MACOS_RUNNER_PREMIUM_TEST }}
+        run: |
+          set -euo pipefail
+          if ! runner=$(bash .github/workflows/darwin-test-runner.sh); then
+            runner="$MACOS_RUNNER"
+            echo "::warning title=macOS runner::Reading the PR's labels failed, so Test darwin/arm64 uses MACOS_RUNNER ('$runner')."
+          fi
+          echo "Test darwin/arm64 runner: $runner"
+          echo "runner=$runner" >> "$GITHUB_OUTPUT"
+
+  # A one-entry matrix, so that where this is skipped it reports the unexpanded
+  # `Test ${{ matrix.os }}/${{ matrix.arch }}`, and never a `Test darwin/arm64`
+  # that branch protection would read as a pass.
+  test:
+    name: Test ${{ matrix.os }}/${{ matrix.arch }}
+    runs-on: ${{ matrix.runs-on }}
+    timeout-minutes: 75
+    needs: [gate, gen, pick]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: darwin
+            arch: arm64
+            runs-on: ${{ needs.pick.outputs.runner }}
+            target: aarch64-apple-darwin
+            tst-scope: "--workspace --exclude bin-e2e"
+            nextest-profile: ci-go-smoke
+            go-smoke: "1"
+    steps:
+      - name: Download repo
+        uses: actions/download-artifact@v8
+        with:
+          name: repo
+          path: .
+
+      - name: Setup Nix + devenv
+        uses: ./.github/actions/setup-nix
+        with:
+          cargo-target: ${{ matrix.target }}
+          cache-suffix: "-test"
+          r2-secret: ${{ secrets.CF_SSCACHE }}
+
+      - name: Test
+        id: test
+        shell: devenv shell bash -- -e {0}
+        env:
+          RUST_BACKTRACE: "1"
+          TST_SCOPE: ${{ matrix.tst-scope }}
+          NEXTEST_PROFILE: ${{ matrix.nextest-profile }}
+          HEPH_E2E_DEVENV_GO_SMOKE: ${{ matrix.go-smoke }}
+        run: tst
+
+      - name: Summary
+        if: always()
+        env:
+          PLATFORM: ${{ matrix.os }}/${{ matrix.arch }}
+          TESTS: ${{ steps.test.outcome }}
+        run: |
+          mark() { case "$1" in success) echo "✓ passed" ;; failure) echo "✗ failed" ;; *) echo "– ${1:-not run}" ;; esac; }
+          {
+            echo "### Test $PLATFORM"
+            echo ""
+            echo "| Step | Result |"
+            echo "|---|---|"
+            echo "| tests | $(mark "$TESTS") |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: kache stats + drain uploads
+        if: always()
+        shell: devenv shell bash -- -e {0}
+        run: |
+          kache stats
+
+          # Per-crate hits and misses, each with its cache key, so a low hit
+          # rate can be traced to the crates behind it — and two attempts of
+          # one commit compared key by key. Uploaded by the next step.
+          kache report --format json -o kache-report.json || true
+          echo "::group::kache report (top misses)"
+          kache report --top 30 || true
+          echo "::endgroup::"
+
+          # Resolve the log path from the daemon itself rather than hardcoding
+          # it. Both OSes run this same step and they do not agree: Linux puts
+          # it at `~/.cache/kache/kache.log`, macOS at
+          # `~/Library/Logs/kache/kache.log` — note *Logs*, not the `Caches`
+          # directory the upstream docs name, which is where hardcoding it
+          # would have silently produced nothing on the darwin legs. The status
+          # prints a `Logs` row with the path `~`-abbreviated; `kache daemon log`
+          # only streams, which would hang the step.
+          log=$(kache daemon 2>/dev/null | awk '$1 == "Logs" {print $2; exit}') || true
+          log=${log/#\~/$HOME}
+
+          # Waits (up to 35s) for the daemon to drain its upload queue and
+          # exit. Failing means it was still uploading, and what is left dies
+          # with the runner. Stopping a daemon that is not running succeeds;
+          # on fork PRs (no `KACHE_CONFIG`, no remote) any failure is not
+          # worth a word, since there is nothing to upload.
+          kache daemon stop || {
+            [ -z "${KACHE_CONFIG:-}" ] ||
+              echo "::warning title=kache::daemon did not stop cleanly — uploads still queued are lost"
+          }
+
+          # Upload outcomes exist *only* in this log. `kache stats` reports what
+          # was read, never what was published, so without this the difference
+          # between "uploaded" and "still queued when the drain cap fired" is
+          # invisible — which is precisely the question a low hit rate on a
+          # re-run raises, and which cost a round trip to answer once already.
+          if [ -n "${log:-}" ] && [ -f "$log" ]; then
+            echo "::group::kache daemon log (tail)"
+            tail -n 200 "$log"
+            echo "::endgroup::"
+          else
+            echo "::warning title=kache::daemon log not found at '${log:-<unresolved>}' — upload outcomes are not diagnosable for this job"
+          fi
+
+      - name: Upload kache report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: kache-report-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_attempt }}
+          path: kache-report.json
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # Only after a green test: a re-run of `pick` or `test` downloads the tree.
+  cleanup:
+    name: Cleanup
+    needs: [gen, test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Delete Repo Artifact
+        uses: actions/github-script@v9
+        with:
+          script: |
+            github.rest.actions.deleteArtifact({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              artifact_id: "${{ needs.gen.outputs.repo_artifact_id }}",
+            });

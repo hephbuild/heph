@@ -6,7 +6,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output};
 
-fn load(name: &str) -> Value {
+pub(crate) fn load(name: &str) -> Value {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join(".github/workflows")
         .join(name);
@@ -14,7 +14,7 @@ fn load(name: &str) -> Value {
         .expect("a workflow parses as YAML")
 }
 
-fn at<'a>(v: &'a Value, path: &[&str]) -> &'a Value {
+pub(crate) fn at<'a>(v: &'a Value, path: &[&str]) -> &'a Value {
     path.iter().fold(v, |v, key| {
         v.get(key)
             .unwrap_or_else(|| panic!("no `{key}` in {path:?}"))
@@ -22,7 +22,7 @@ fn at<'a>(v: &'a Value, path: &[&str]) -> &'a Value {
 }
 
 /// The `run` of the step of `job` whose `key` is `value`.
-fn script<'a>(wf: &'a Value, job: &str, key: &str, value: &str) -> &'a str {
+pub(crate) fn script<'a>(wf: &'a Value, job: &str, key: &str, value: &str) -> &'a str {
     at(wf, &["jobs", job, "steps"])
         .as_sequence()
         .expect("steps are a list")
@@ -33,14 +33,14 @@ fn script<'a>(wf: &'a Value, job: &str, key: &str, value: &str) -> &'a str {
         .unwrap_or_else(|| panic!("`{job}` has no script with {key}: {value}"))
 }
 
-fn executable(path: &Path, body: &str) {
+pub(crate) fn executable(path: &Path, body: &str) {
     std::fs::write(path, body).expect("writing a fake");
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
         .expect("making a fake executable");
 }
 
 /// Runs `script` in `dir` with the fakes of `dir/bin` first on `PATH`.
-fn run(script: &str, dir: &Path, env: &[(&str, &str)]) -> Output {
+pub(crate) fn run(script: &str, dir: &Path, env: &[(&str, &str)]) -> Output {
     let mut path = dir.join("bin").into_os_string();
     path.push(":");
     path.push(std::env::var_os("PATH").unwrap_or_default());
@@ -57,13 +57,13 @@ fn run(script: &str, dir: &Path, env: &[(&str, &str)]) -> Output {
         .expect("running bash")
 }
 
-fn workdir() -> tempfile::TempDir {
+pub(crate) fn workdir() -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::create_dir(dir.path().join("bin")).expect("creating bin");
     dir
 }
 
-fn output_of(dir: &Path) -> String {
+pub(crate) fn output_of(dir: &Path) -> String {
     std::fs::read_to_string(dir.join("output")).expect("reading $GITHUB_OUTPUT")
 }
 
@@ -73,13 +73,13 @@ fn output_of(dir: &Path) -> String {
 fn the_gate_reads_labels_live() {
     let wf = load("heph.yml");
     let labels = script(&wf, "gate", "id", "labels");
-    let perf = "base=old\nforce=false\nperf=true\npremium_build=false\npremium_test=false\n";
-    let force = "base=new\nforce=true\nperf=false\npremium_build=false\npremium_test=true\n";
-    let none = "base=new\nforce=false\nperf=false\npremium_build=false\npremium_test=false\n";
-    let push = "base=\nforce=false\nperf=false\npremium_build=false\npremium_test=false\n";
+    let perf = "base=old\nforce=false\nperf=true\npremium_build=false\n";
+    let force = "base=new\nforce=true\nperf=false\npremium_build=true\n";
+    let none = "base=new\nforce=false\nperf=false\npremium_build=false\n";
+    let push = "base=\nforce=false\nperf=false\npremium_build=false\n";
     // Near misses must not match.
     let near = r#"["ci/force-ci-not", "xci/perf-test"]"#;
-    let live = r#"["ci/force-ci","ci/premium-mac-runner-test"]"#;
+    let live = r#"["ci/force-ci","ci/premium-mac-runner-build"]"#;
     let snapshot = r#"["ci/perf-test"]"#;
     // (PR number, what the API says, expected)
     let cases = [
