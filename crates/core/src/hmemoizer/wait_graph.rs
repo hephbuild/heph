@@ -48,10 +48,10 @@
 //!
 //! A search is rare, for most waits go up: what a computation starts is above
 //! it, and one that nobody waits for starts [below](below_all) all there are.
-//! It is dearest where one computation starts many that then wait for each
-//! other, those at the bottom first: each wait lifts all under it once more. A
-//! node is lifted at most once for each step of the longest way to it, so all
-//! waits in flight together cost at most their number times that length.
+//! It is dear where one computation starts many that then wait for each other,
+//! those at the bottom first: each wait lifts all under it once more. For each
+//! computation that nobody waits for, a node is lifted at most once for each
+//! step of the longest way to it from there.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -121,8 +121,9 @@ fn same(a: &Arc<dyn WaitNode>, b: &Arc<dyn WaitNode>) -> bool {
 /// Held while a wait on a node that others know of is recorded. Alone by one
 /// that has to be put in order: so none decides on a look another is giving
 /// up, or on a wait another takes back, and none is recorded meanwhile. Shared
-/// by those that go up as it is, most by far. A rank changes only while it is
-/// held alone, so such a wait is in order whatever is recorded beside it.
+/// by those that go up as it is, most by far. The rank of a node others know of
+/// changes only while it is held alone, so such a wait is in order whatever is
+/// recorded beside it.
 static JOINS: RwLock<()> = RwLock::new(());
 
 /// A rank for a computation nobody waits for, with room for all it starts:
@@ -202,7 +203,8 @@ impl WaitGuard {
         Ok(wait)
     }
 
-    /// Under [`JOINS`], which also keeps the waiter's `rank` what it is.
+    /// With [`JOINS`] held alone, which also keeps the waiter's `rank` what it
+    /// is.
     fn settle(&self, rank: i64) -> Result<(), WaitCycle> {
         if self.on.waits().lock().rank > rank {
             return Ok(());
@@ -282,7 +284,7 @@ impl WaitGuard {
 /// Nodes to lift, by the rank each has, with the one it needs.
 type ToLift = BTreeMap<(i64, usize), (Arc<dyn WaitNode>, i64)>;
 
-/// Under [`JOINS`], with no cycle to go round in: gives `node` a rank above
+/// With [`JOINS`] held alone, and no cycle to go round in: gives `node` a rank above
 /// `rank`, and what that overtakes one above that.
 fn lift_above(rank: i64, node: &Arc<dyn WaitNode>) {
     fn needs_above(rank: i64, node: &Arc<dyn WaitNode>, to_lift: &mut ToLift) {
@@ -1100,8 +1102,8 @@ mod tests {
 
     /// One node waits for a whole graph, entered from the bottom, in which each
     /// node then waits for some below: every wait goes against the order they
-    /// were made in, and lifts all under it once more. The dearest shape there
-    /// is (module docs), as large as a deep build has it.
+    /// were made in, and lifts all under it once more (module docs). As large as
+    /// a deep build has it.
     #[test]
     fn the_waits_of_one_waiter_on_a_deep_graph_are_bounded() {
         const DEEP: usize = 100;
