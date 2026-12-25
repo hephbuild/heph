@@ -18,11 +18,11 @@
 use std::sync::Arc;
 
 use hplugin::hook::Hook;
-use hplugin_gh::{ConfigErrorHook, GhOptions, GhaHook, asset_url, credential, release};
+use hplugin_gh::{ConfigErrorHook, GhOptions, GhaHook, credential, release};
 use plugin_sdk::stabby::abi::{DynFunctionRegistry, NamedHook, PluginComponents};
 use plugin_sdk::stabby::{
     CreateConfig, create_entry, encode_credential_decl, make_dyn_hook, make_plugin_functions,
-    named_managed_driver, named_presenters,
+    named_boxed_managed_driver, named_presenters,
 };
 
 plugin_sdk::export_host_entries!();
@@ -66,7 +66,9 @@ fn build(cfg: CreateConfig) -> anyhow::Result<PluginComponents> {
     let (functions, function_handle) = make_plugin_functions(&cfg.name, defs)?;
 
     let mut drivers = stabby::vec::Vec::new();
-    drivers.push(named_managed_driver(&cfg.name, asset_url::Driver)?);
+    for driver in hplugin_gh::managed_drivers() {
+        drivers.push(named_boxed_managed_driver(&cfg.name, driver)?);
+    }
 
     Ok(PluginComponents {
         hooks,

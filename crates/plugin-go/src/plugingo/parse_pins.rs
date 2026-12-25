@@ -19,6 +19,11 @@
 //! group), and with them the `hash` of `golist`, `compile` and `testmain`, which
 //! hold ids. No format version moved with it: the key format `k3` of the same
 //! change moved every key.
+//!
+//! The `hash` of each driver that stages the toolchain, and of `lint`, moved
+//! with its format version when the addresses of the toolchain and of the deps
+//! left the def hashes; so did the `raw_def` of those that kept the toolchain's
+//! address for the hash alone. [`pin`] checks that no address comes back.
 
 use super::driver_compile::GoCompileDriver;
 use super::driver_download::GoDownloadDriver;
@@ -35,6 +40,7 @@ use hdriver_support::driver_managed::ManagedDriver;
 use hmodel::htaddr::Addr;
 use hmodel::htpkg::PkgBuf;
 use hplugin::driver::ParseRequest;
+use hplugin::driver::targetdef::TargetDef;
 use hplugin::provider::TargetSpec;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -42,8 +48,8 @@ use std::sync::Arc;
 const RUNNER: &str = "//tools/devenv:runner";
 
 /// The platform the pinned SDK runs on. Its address, `os`/`arch` included,
-/// reaches the def hash, the inputs and the raw def of every driver that stages
-/// the toolchain, so a pin computed on the host's would hold on one platform.
+/// is in the inputs of every driver that stages the toolchain, so a pin
+/// computed on the host's would hold on one platform.
 const HOST: HostPlatform = HostPlatform {
     goos: "linux",
     goarch: "amd64",
@@ -72,9 +78,9 @@ fn xxh3_json(v: &(impl serde::Serialize + ?Sized)) -> u64 {
     xxhash_rust::xxh3::xxh3_64(&serde_json::to_vec(v).expect("serialize"))
 }
 
-async fn pin(driver: &impl ManagedDriver, spec: TargetSpec) -> Pin {
+async fn parse(driver: &impl ManagedDriver, spec: TargetSpec) -> TargetDef {
     let ct = hcore::hasync::StdCancellationToken::new();
-    let def = driver
+    driver
         .parse(
             ParseRequest {
                 request_id: "t".to_string(),
@@ -84,7 +90,63 @@ async fn pin(driver: &impl ManagedDriver, spec: TargetSpec) -> Pin {
         )
         .await
         .expect("parse")
-        .target_def;
+        .target_def
+}
+
+/// `spec` with every target its `deps` name moved to another package and
+/// renamed, the output group it selects kept.
+fn with_moved_deps(mut spec: TargetSpec) -> TargetSpec {
+    if let Some(Value::Map(groups)) = spec.config.get_mut("deps") {
+        for addrs in groups.values_mut() {
+            let Value::List(addrs) = addrs else {
+                panic!("a dep group is a list: {addrs:?}");
+            };
+            for addr in addrs {
+                let Value::String(raw) = addr else {
+                    panic!("a dep is a string: {addr:?}");
+                };
+                let (target, selected) = match raw.split_once('|') {
+                    Some((target, group)) => (target, format!("|{group}")),
+                    None => (raw.as_str(), String::new()),
+                };
+                let target = target.strip_prefix("//").expect("an absolute address");
+                *raw = format!("//moved/{target}_renamed{selected}");
+            }
+        }
+    }
+    spec
+}
+
+/// The def hash holds no address of a dep, nor of the toolchain: what the run
+/// sees of either is in the key through the input's record.
+async fn assert_holds_no_dep_address(driver: &impl ManagedDriver, spec: &TargetSpec) {
+    let name = &spec.driver;
+    let base = parse(driver, spec.clone()).await;
+    let moved = parse(driver, with_moved_deps(spec.clone())).await;
+    assert_eq!(moved.hash, base.hash, "{name}: a dep moved the def hash");
+    if spec.config.contains_key("go_version") {
+        let on = async |toolchain: &str| {
+            let mut spec = spec.clone();
+            spec.config.insert("go_version".to_string(), s(toolchain));
+            parse(driver, spec).await.hash
+        };
+        let target = on("//tools:go").await;
+        assert_eq!(
+            on("//sdk/new:golang").await,
+            target,
+            "{name}: the toolchain target moved the def hash"
+        );
+        // Which kind it is stays: a run reads `PATH` for all but a pinned one.
+        assert_ne!(on("host").await, target, "{name}: host or a target");
+        assert_ne!(base.hash, target, "{name}: pinned or a target");
+        assert_ne!(on("1.20.0").await, base.hash, "{name}: the pinned version");
+    }
+}
+
+/// What `driver` makes of `spec`, once [`assert_holds_no_dep_address`] holds.
+async fn pin(driver: &impl ManagedDriver, spec: TargetSpec) -> Pin {
+    assert_holds_no_dep_address(driver, &spec).await;
+    let def = parse(driver, spec).await;
     Pin {
         hash: String::from_utf8(def.hash.clone()).expect("hash is hex"),
         inputs: xxh3_json(&def.inputs),
@@ -162,10 +224,10 @@ async fn compile() {
     assert_eq!(
         pin(&driver, spec).await,
         golden(
-            "9742abe9552fd94b",
+            "3876d2cd09d382e5",
             2139656455397443645,
             10521890657529364954,
-            11694811752405077846,
+            6929904116865912943,
             &[
                 "ordered_dep|0|",
                 "ordered_dep|1|",
@@ -220,7 +282,7 @@ async fn golist() {
     assert_eq!(
         pin(&driver, spec).await,
         golden(
-            "a6be05c5c8e4d997",
+            "cd677965033ec114",
             13362641135854464002,
             14850982951679174278,
             10067372677690474052,
@@ -265,11 +327,11 @@ async fn lint() {
         ],
     );
     let driver = GoLintDriver::new().with_default_runner(Some(RUNNER.to_string()));
-    // Moved with `GO_LINT_FORMAT_VERSION` 5 (`module_dir`, -heph-module-dir).
+    // Moved with `GO_LINT_FORMAT_VERSION` 6 (no toolchain address).
     assert_eq!(
         pin(&driver, spec).await,
         golden(
-            "2788e645b4eefd22",
+            "2eff07837368ea7b",
             1247890772536014872,
             1760905735178133697,
             11916531079875452250,
@@ -355,10 +417,10 @@ async fn lint_std_facts() {
     assert_eq!(
         pin(&driver, spec).await,
         golden(
-            "7da65d82dac49af0",
+            "4b6d670d3cc4d53f",
             6324673030186227949,
             14731874694752946588,
-            15169614812831549214,
+            18085822331990674869,
             &["dep|govet_tool", "tool|go", "runner"]
         )
     );
@@ -529,10 +591,10 @@ async fn download() {
     assert_eq!(
         pin(&driver, spec).await,
         golden(
-            "fb6dd787db4c9bb6",
+            "8d213ece60624dc7",
             14776155187340786240,
             15567405449820001154,
-            2403700923670545465,
+            6734500839979433228,
             &["tool|go", "runner", "scratch|0"]
         )
     );
@@ -576,10 +638,10 @@ async fn link() {
     assert_eq!(
         pin(&driver, spec).await,
         golden(
-            "747838461db719c7",
+            "86c98655fd0306f6",
             5716814595557719309,
             6768305426914331700,
-            8555262861495075733,
+            17831427871649063360,
             &[
                 "dep|lib_example_com_app_dep",
                 "dep|lib_fmt",

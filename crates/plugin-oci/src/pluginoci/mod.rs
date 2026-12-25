@@ -218,6 +218,13 @@ pub(crate) fn parse_docker_load_ref(stdout: &str) -> anyhow::Result<String> {
     anyhow::bail!("no `Loaded image` line in docker load output: {stdout:?}")
 }
 
+/// Hashes how many deps an option lists, never which: each one's record in
+/// the key binds its `origin_id`, its selection and its content
+/// (`docs/CACHE_KEYS.md`), so renaming a producer keeps the def hash.
+fn hash_dep_count<H: std::hash::Hasher>(deps: &[String], state: &mut H) {
+    std::hash::Hash::hash(&(deps.len() as u64), state);
+}
+
 /// Pin an image dep to the archive output group (`""`). An explicit group is
 /// rejected rather than honoured: every other group on a `docker_build` target
 /// (`digest`) is a text file, and handing the archive reader a text file where

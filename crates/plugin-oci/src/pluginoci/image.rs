@@ -182,18 +182,18 @@ struct OciImageDef {
     digest_out: String,
     layout: bool,
     format: ImageFormat,
-    /// The base's normalized address, or `None`. Hashed, though the key does
-    /// not need it: see [`layers`](Self::layers).
+    /// The base's normalized address, or `None`. Only its presence is hashed:
+    /// see [`layers`](Self::layers).
     base: Option<String>,
-    /// Normalized `layers` addresses, **in order**.
+    /// Normalized `layers` addresses, **in order**, for the run's errors.
     ///
-    /// `hashin` tells two images apart without them: each input's record binds
-    /// its id (`base`, or a position in `layers`), its selected output group
-    /// and its content (`docs/CACHE_KEYS.md`). The addresses being hashed here
-    /// too costs a rebuild when a producer is renamed, no more.
+    /// Only their number is hashed. `hashin` tells two images apart without
+    /// the addresses: each input's record binds its id (`base`, or a position
+    /// in `layers`), its selected output group and its content
+    /// (`docs/CACHE_KEYS.md`).
     layers: Vec<String>,
     /// Normalized per-platform layer addresses, in platform order then list
-    /// order. Same reason.
+    /// order. The platforms are hashed with how many layers each has.
     layers_by_platform: Vec<(String, Vec<String>)>,
     /// Platforms, in order: the manifest list's entry order is its bytes.
     platforms: Vec<String>,
@@ -217,26 +217,50 @@ struct OciImageDef {
 /// 2: layers are read through their descriptor, and a dep without one is
 /// refused. The bump also evicts images cached from a non-layer dep, which a
 /// cache hit would otherwise keep serving.
-const OCI_IMAGE_FORMAT_VERSION: u32 = 2;
+///
+/// 3: the def hash no longer holds the deps' addresses.
+const OCI_IMAGE_FORMAT_VERSION: u32 = 3;
 
 impl Hash for OciImageDef {
     fn hash<H: Hasher>(&self, state: &mut H) {
+        // Every field by name, so a new one is hashed or says why not.
+        let Self {
+            out,
+            digest_out,
+            layout,
+            format,
+            base,
+            layers,
+            layers_by_platform,
+            platforms,
+            entrypoint,
+            cmd,
+            env,
+            user,
+            workdir,
+            labels,
+            exposed_ports,
+        } = self;
         OCI_IMAGE_FORMAT_VERSION.hash(state);
-        self.out.hash(state);
-        self.digest_out.hash(state);
-        self.layout.hash(state);
-        self.format.output_type().hash(state);
-        self.base.hash(state);
-        self.layers.hash(state);
-        self.layers_by_platform.hash(state);
-        self.platforms.hash(state);
-        self.entrypoint.hash(state);
-        self.cmd.hash(state);
-        self.env.hash(state);
-        self.user.hash(state);
-        self.workdir.hash(state);
-        self.labels.hash(state);
-        self.exposed_ports.hash(state);
+        out.hash(state);
+        digest_out.hash(state);
+        layout.hash(state);
+        format.output_type().hash(state);
+        base.is_some().hash(state);
+        super::hash_dep_count(layers, state);
+        (layers_by_platform.len() as u64).hash(state);
+        for (platform, layers) in layers_by_platform {
+            platform.hash(state);
+            super::hash_dep_count(layers, state);
+        }
+        platforms.hash(state);
+        entrypoint.hash(state);
+        cmd.hash(state);
+        env.hash(state);
+        user.hash(state);
+        workdir.hash(state);
+        labels.hash(state);
+        exposed_ports.hash(state);
     }
 }
 
@@ -1039,58 +1063,53 @@ mod tests {
         );
     }
 
-    /// `hashin` folds a sorted, unlabeled multiset of dep hashouts: no address,
-    /// no origin, and no output-group selector. Every one of these swaps leaves
-    /// it identical, so the def hash is the only thing standing between them and
-    /// one cache entry serving two different images.
+    /// An image of `base`, `layers` and one `(amd64, arm64)` layer pair.
+    fn image_of(
+        base: Option<&str>,
+        layers: &[&str],
+        by_platform: Option<(&str, &str)>,
+    ) -> hplugin::driver::targetdef::TargetDef {
+        use hcore::htvalue::Value;
+        let s = |v: &str| Value::String(v.to_string());
+        let mut config = vec![
+            (
+                "platforms",
+                Value::List(vec![s("linux/amd64"), s("linux/arm64")]),
+            ),
+            ("layers", Value::List(layers.iter().map(|l| s(l)).collect())),
+        ];
+        config.extend(base.map(|b| ("base", s(b))));
+        config.extend(by_platform.map(|(amd, arm)| {
+            (
+                "layers_by_platform",
+                Value::Map(HashMap::from([
+                    ("linux/amd64".to_string(), s(amd)),
+                    ("linux/arm64".to_string(), s(arm)),
+                ])),
+            )
+        }));
+        parse_image(&config).expect("parse").target_def
+    }
+
+    /// Renaming a dep, or moving it to another package, keeps the def hash.
+    /// How many deps there are, and where, does not.
     #[test]
-    fn swapping_dep_roles_changes_the_key() {
-        let base = def();
-
-        let mut ab = base.clone();
-        ab.layers = vec!["//app:a".to_string(), "//app:b".to_string()];
-        let mut ba = base.clone();
-        ba.layers = vec!["//app:b".to_string(), "//app:a".to_string()];
-        assert_ne!(
-            hash_of(&ab),
-            hash_of(&ba),
-            "layer order decides diff_ids order and which file shadows which"
+    fn the_deps_stay_out_of_the_hash() {
+        let image = image_of(Some(":base"), &[":a", ":b"], Some((":x", ":y")));
+        let renamed = image_of(
+            Some("//other:base"),
+            &[":renamed", "//other:b"],
+            Some(("//other:x", ":z")),
         );
+        assert_eq!(image.hash, renamed.hash);
 
-        let mut base_a = base.clone();
-        base_a.base = Some("//app:a".to_string());
-        base_a.layers = vec!["//app:b".to_string()];
-        let mut base_b = base.clone();
-        base_b.base = Some("//app:b".to_string());
-        base_b.layers = vec!["//app:a".to_string()];
-        assert_ne!(hash_of(&base_a), hash_of(&base_b), "base is not a layer");
-
-        let mut release = base.clone();
-        release.layers = vec!["//app:bin|release".to_string()];
-        let mut debug = base.clone();
-        debug.layers = vec!["//app:bin|debug".to_string()];
-        assert_ne!(
-            hash_of(&release),
-            hash_of(&debug),
-            "the output-group selector reaches no other part of the key"
-        );
-
-        let mut amd = base.clone();
-        amd.platforms = vec!["linux/amd64".to_string(), "linux/arm64".to_string()];
-        amd.layers_by_platform = vec![
-            ("linux/amd64".to_string(), vec!["//app:x".to_string()]),
-            ("linux/arm64".to_string(), vec!["//app:y".to_string()]),
-        ];
-        let mut swapped = amd.clone();
-        swapped.layers_by_platform = vec![
-            ("linux/amd64".to_string(), vec!["//app:y".to_string()]),
-            ("linux/arm64".to_string(), vec!["//app:x".to_string()]),
-        ];
-        assert_ne!(
-            hash_of(&amd),
-            hash_of(&swapped),
-            "which platform gets which layer is the whole point of the map"
-        );
+        for other in [
+            image_of(None, &[":a", ":b"], Some((":x", ":y"))),
+            image_of(Some(":base"), &[":a"], Some((":x", ":y"))),
+            image_of(Some(":base"), &[":a", ":b"], None),
+        ] {
+            assert_ne!(image.hash, other.hash);
+        }
     }
 
     /// Attributes that change the image must change the key; a map's iteration
@@ -1664,9 +1683,9 @@ mod tests {
         assert_eq!(strings, LAYERS_BY_PLATFORM_DEF_HASH);
     }
 
-    /// Computed at 2bc03b623 (before `heph.core.matrix`; this crate is
-    /// unchanged by it).
-    const LAYERS_BY_PLATFORM_DEF_HASH: &str = "afac9d2a322327b";
+    /// Computed at `OCI_IMAGE_FORMAT_VERSION` 3, which took the deps'
+    /// addresses out of the def hash.
+    const LAYERS_BY_PLATFORM_DEF_HASH: &str = "1b5234cb22b60bb2";
 
     /// A `base` naming a group of two images used to build on whichever the
     /// group listed first. The key does not bind that order, so swapping them

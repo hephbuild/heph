@@ -125,26 +125,36 @@ struct OciIndexDef {
     digest_out: String,
     layout: bool,
     format: ImageFormat,
-    /// Normalized `images` addresses, **in order**.
+    /// Normalized `images` addresses, **in order**, for the run's errors.
     ///
     /// Order matters: the manifest list's entry order is part of its bytes, and
-    /// therefore of the image's digest. `hashin` binds it already, with each
-    /// image's position in its id (`docs/CACHE_KEYS.md`); hashing
-    /// the addresses too makes renaming a producer rebuild, no more.
+    /// therefore of the image's digest. `hashin` binds it with each image's
+    /// position in its id (`docs/CACHE_KEYS.md`), so only their number is
+    /// hashed here.
     images: Vec<String>,
 }
 
 /// Bump to invalidate cached indexes when the emitted bytes change shape.
-const OCI_INDEX_FORMAT_VERSION: u32 = 1;
+///
+/// 2: the def hash no longer holds the images' addresses.
+const OCI_INDEX_FORMAT_VERSION: u32 = 2;
 
 impl Hash for OciIndexDef {
     fn hash<H: Hasher>(&self, state: &mut H) {
+        // Every field by name, so a new one is hashed or says why not.
+        let Self {
+            out,
+            digest_out,
+            layout,
+            format,
+            images,
+        } = self;
         OCI_INDEX_FORMAT_VERSION.hash(state);
-        self.out.hash(state);
-        self.digest_out.hash(state);
-        self.layout.hash(state);
-        self.format.output_type().hash(state);
-        self.images.hash(state);
+        out.hash(state);
+        digest_out.hash(state);
+        layout.hash(state);
+        format.output_type().hash(state);
+        super::hash_dep_count(images, state);
     }
 }
 
@@ -540,26 +550,23 @@ mod tests {
         assert_eq!(groups, vec!["", "digest"]);
     }
 
-    /// The manifest list's entry order is part of its bytes, so it is part of
-    /// the digest — and `hashin` cannot carry it: it folds a sorted, unlabeled
-    /// multiset of dep hashouts with no address and no output-group selector.
-    #[test]
-    fn the_order_and_identity_of_the_images_reach_the_key() {
-        let mut ab = bare();
-        ab.images = vec!["//app:a".to_string(), "//app:b".to_string()];
-        let mut ba = bare();
-        ba.images = vec!["//app:b".to_string(), "//app:a".to_string()];
-        assert_ne!(def_hash(&ab), def_hash(&ba), "entry order is the digest");
-
-        let mut rel = bare();
-        rel.images = vec!["//app:a|release".to_string()];
-        let mut dbg = bare();
-        dbg.images = vec!["//app:a|debug".to_string()];
-        assert_ne!(
-            def_hash(&rel),
-            def_hash(&dbg),
-            "the output-group selector reaches no other part of the key"
+    /// The def hash holds how many images there are, and no address: renaming
+    /// one, or moving it to another package, keeps it.
+    #[tokio::test]
+    async fn the_images_stay_out_of_the_hash() {
+        let parse = |list: &'static [&'static str]| async move {
+            parse_at("//app:img", cfg(&[("images", images(list))]))
+                .await
+                .expect("parse")
+                .target_def
+        };
+        let ab = parse(&[":a", ":b"]).await;
+        assert_eq!(
+            ab.hash,
+            parse(&[":renamed", "//other:b"]).await.hash,
+            "a renamed image keeps the def hash"
         );
+        assert_ne!(ab.hash, parse(&[":a"]).await.hash, "one image fewer");
 
         let mut as_layout = bare();
         as_layout.layout = true;

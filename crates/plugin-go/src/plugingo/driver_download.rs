@@ -108,8 +108,6 @@ struct GoDownloadDef {
     module: String,
     version: String,
     go_version: String,
-    /// The toolchain tool's address, formatted.
-    toolchain: String,
     /// See [`GoDownloadSpec::toolchain_probe`]. Only whether it is set reaches
     /// the hash (D35).
     toolchain_probe: Option<Deferred<String>>,
@@ -120,21 +118,30 @@ struct GoDownloadDef {
 
 /// Bump to invalidate every cached module tree when what this driver copies out
 /// of a module changes, or what the def hash covers does. 2: the toolchain is a
-/// tool input named in the hash, and the probe reference's presence is hashed.
-const GO_DOWNLOAD_FORMAT_VERSION: u32 = 2;
+/// tool input, and the probe reference's presence is hashed. 3: no address of
+/// the toolchain in the hash.
+const GO_DOWNLOAD_FORMAT_VERSION: u32 = 3;
 
 impl Hash for GoDownloadDef {
     fn hash<H: Hasher>(&self, state: &mut H) {
+        // Every field by name, so a new one is hashed or says why not.
+        let Self {
+            module,
+            version,
+            go_version,
+            toolchain_probe,
+            // A hashed input.
+            runner: _,
+        } = self;
         GO_DOWNLOAD_FORMAT_VERSION.hash(state);
-        self.module.hash(state);
-        self.version.hash(state);
-        self.go_version.hash(state);
+        module.hash(state);
+        version.hash(state);
+        crate::plugingo::toolchain::hashed_gotool(go_version).hash(state);
         // The toolchain's content reaches the key through its tool input's
         // hashout. Never the probe reference's text: it names the runner,
         // whose address is in no def hash (D35). The engine adds the
         // runtime-read marker.
-        self.toolchain.hash(state);
-        self.toolchain_probe.is_some().hash(state);
+        toolchain_probe.is_some().hash(state);
     }
 }
 
@@ -395,7 +402,7 @@ impl ManagedDriver for GoDownloadDriver {
             crate::plugingo::deps::dep_inputs(&spec.deps, &pkg, &[], |_, _| DepShape::staged(&[]))?;
 
         // The toolchain, as the tool `go`: read-only and staged per file (I3).
-        let (toolchain, toolchain_name) =
+        let toolchain =
             crate::plugingo::toolchain::action_toolchain_input(&spec.go_version, self.host)?;
         inputs.push(toolchain);
 
@@ -421,7 +428,6 @@ impl ManagedDriver for GoDownloadDriver {
             module: spec.module,
             version: spec.version,
             go_version: spec.go_version,
-            toolchain: toolchain_name,
             toolchain_probe: spec.toolchain_probe,
             runner,
         };
