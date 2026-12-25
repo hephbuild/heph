@@ -867,6 +867,9 @@ struct Scrubs {
     all: Option<Arc<crate::engine::failure_record::Scrub>>,
 }
 
+/// The credentials a cycle check met below a target.
+type CredentialsMet = Result<Arc<[Addr]>, ArcErr>;
+
 /// Shared mutable state for a request — common across all child RequestStates.
 pub struct RequestStateData {
     pub engine: Weak<Engine>,
@@ -946,8 +949,12 @@ pub struct RequestStateData {
     /// The targets whose whole graph was walked for a cycle before a build
     /// that may need them took its lock (`Engine::refuse_build_cycle`), and
     /// whether under a query's look: a look records no edge in `dep_dag`, so
-    /// its walk does not stand in for the build's own.
-    pub(crate) mem_build_graph: Memoizer<(AddrKey, bool), Result<(), ArcErr>>,
+    /// its walk does not stand in for the build's own. Answers with the
+    /// credentials met.
+    pub(crate) mem_build_graph: Memoizer<(AddrKey, bool), CredentialsMet>,
+    /// Everything a fetch of a credential can reach, by credential, for the
+    /// same check.
+    pub(crate) mem_fetch_closure: Memoizer<AddrKey, Result<Arc<FxHashSet<Addr>>, ArcErr>>,
     /// Each sign-in state's generation as this request read it, by state
     /// digest: read once per run, so every consumer keys alike (I-S7).
     pub(crate) sign_in_generations: crate::engine::credential::SignInGenerations,
@@ -3715,6 +3722,7 @@ impl Engine {
             cache_closures: Default::default(),
             mem_producer_closure: Memoizer::with_tag_task("producer_closure", self.runtime.clone()),
             mem_build_graph: Memoizer::with_tag_task("build_graph", self.runtime.clone()),
+            mem_fetch_closure: Memoizer::with_tag_task("fetch_closure", self.runtime.clone()),
             sign_in_generations: Default::default(),
             mem_remote_blob: Memoizer::with_tag_task("remote_blob", self.runtime.clone()),
             mem_result: Memoizer::with_tag_task("result", self.runtime.clone()),

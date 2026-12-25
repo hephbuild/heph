@@ -1,24 +1,48 @@
 //! Refusing a dependency cycle before a build takes its target's lock.
 //!
 //! A build holds its target's gateway while it builds what only its run needs
-//! (`runtime_deps`, a `${runtime_read://…}` producer), so it waits for those
-//! targets' gateways in turn. That ends only if the graph has no cycle. A cycle
-//! of hashed edges is met while the key is computed, before any lock. One that
-//! needs an unhashed edge is not: each run would meet it only once it had
-//! walked all the way round, and two runs that entered it at different targets
-//! would each hold what the other waits for, in two processes that cannot see
-//! each other's graph.
+//! (`runtime_deps`, a `${runtime_read://…}` producer, what a credential is
+//! fetched with), so it waits for those targets' gateways in turn. That ends
+//! only if the graph has no cycle. A cycle of hashed edges is met while the key
+//! is computed, before any lock. One that needs an unhashed edge is not: each
+//! run would meet it only once it had walked all the way round, and two runs
+//! that entered it at different targets would each hold what the other waits
+//! for, in two processes that cannot see each other's graph.
+//!
+//! **Credentials.** Which of its sources a credential uses is known only once
+//! they are probed, and a cycle through one that is not used is no error. So
+//! the request's dependency graph records no edge into a source here. Instead
+//! every source of a credential is walked once per request, and only a build
+//! that finds its own target in there has the sources probed, to follow the one
+//! that applies.
+//!
+//! What this cannot see: a loop that is closed only by two processes whose
+//! environments choose different sources of the same credentials. Neither
+//! process has the loop.
 
 use crate::engine::Engine;
-use crate::engine::credential::is_credential_input;
+use crate::engine::credential::{is_credential_input, parse_for_fetch, parse_tool, tool_inputs};
 use crate::engine::driver::targetdef::Input;
 use crate::engine::expand::ExpandedInputs;
 use crate::engine::request_state::{AddrKey, RequestState};
 use anyhow::Context as _;
 use futures::future::BoxFuture;
-use hcore::hmemoizer::unwrap_arc_err;
+use hbuiltins::plugincredential::{DRIVER_NAME, SourceDecl};
+use hcore::hmemoizer::{find, unwrap_arc_err};
 use hmodel::htaddr::Addr;
+use hplugin::error::CycleError;
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::VecDeque;
 use std::sync::Arc;
+
+/// Which of a credential's sources a walk follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sources {
+    /// Every one, probing none.
+    All,
+    /// The one that applies here, which takes its probes.
+    Used,
+}
 
 impl Engine {
     /// Fail with the cycle's `CycleError` if a build of `addr` could come to
@@ -29,11 +53,6 @@ impl Engine {
     /// unhashed inputs, and everything below them. Its hashed inputs are
     /// settled by then, and one that has to be built again makes this check
     /// itself. Costs nothing for a target with no unhashed input.
-    ///
-    /// Credentials are not entered: which of its sources a credential uses is
-    /// known only once it is resolved, and a cycle through one that is not used
-    /// is no error. Resolving one walks its producer's whole closure before it
-    /// waits for anything (`Engine::producer_closure`).
     pub(crate) async fn refuse_build_cycle(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -43,23 +62,40 @@ impl Engine {
             .expanded_inputs_for(Arc::clone(rs), addr)
             .await
             .with_context(|| format!("list the inputs of {addr}"))?;
-        self.walk_inputs(rs, &inputs, |input| !input.hashed).await
+        let credentials = self.walk_inputs(rs, &inputs, |input| !input.hashed).await?;
+        for credential in credentials.iter() {
+            // Under a provider that is building `addr` to answer that very
+            // walk: waiting for the walk would wait for this build.
+            if rs.under_closure_walk(credential) {
+                continue;
+            }
+            if self.fetch_closure(rs, credential).await?.contains(addr) {
+                return self.refuse_used_cycle(rs, addr, &inputs, credential).await;
+            }
+        }
+        Ok(())
     }
 
     /// Record the edge to each of `inputs` that `follow` keeps, which is where
-    /// a cycle is refused, then walk below it.
+    /// a cycle is refused, then walk below it. Returns the credentials met,
+    /// each once.
     async fn walk_inputs(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         inputs: &ExpandedInputs,
         follow: impl Fn(&Input) -> bool,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Arc<[Addr]>> {
+        let mut credentials = Vec::new();
         let mut below = Vec::new();
         for (input, def) in inputs.with_defs() {
-            if !follow(input) || is_credential_input(input) {
+            if !follow(input) {
                 continue;
             }
             let dep = &input.r#ref.r#ref;
+            if is_credential_input(input) {
+                credentials.push(dep.clone());
+                continue;
+            }
             // Before the walk below waits on `dep`'s cell, which a cycle
             // would have wait on itself.
             rs.track_dep(dep).map_err(anyhow::Error::new)?;
@@ -67,16 +103,21 @@ impl Engine {
                 below.push(self.walk_below(rs, dep.clone()));
             }
         }
-        futures::future::try_join_all(below).await?;
-        Ok(())
+        for found in futures::future::try_join_all(below).await? {
+            credentials.extend(found.iter().cloned());
+        }
+        let mut seen: FxHashSet<Addr> = FxHashSet::default();
+        credentials.retain(|c| seen.insert(c.clone()));
+        Ok(credentials.into())
     }
 
-    /// Walk every edge below `node`, once per request.
+    /// Walk every edge below `node`, once per request. Returns the credentials
+    /// met.
     fn walk_below(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         node: Addr,
-    ) -> BoxFuture<'static, anyhow::Result<()>> {
+    ) -> BoxFuture<'static, anyhow::Result<Arc<[Addr]>>> {
         let (engine, rs) = (Arc::clone(self), rs.with_parent(node.clone()));
         Box::pin(async move {
             let key = (AddrKey(node.clone()), rs.is_speculative());
@@ -93,11 +134,8 @@ impl Engine {
                         // The build may never need `node`'s own inputs (it may
                         // be cached). If it does, resolving it reports this.
                         Err(e) => {
-                            tracing::debug!(
-                                addr = %node, error = %format!("{e:#}"),
-                                "cycle check: inputs do not resolve, not walked"
-                            );
-                            return Ok(());
+                            not_walked(&node, &e);
+                            return Ok(Arc::default());
                         }
                     };
                     engine.walk_inputs(&rs, &inputs, |_| true).await
@@ -107,9 +145,201 @@ impl Engine {
             .map_err(unwrap_arc_err)
         })
     }
+
+    /// Everything a fetch of `credential` can reach through any of its
+    /// sources, once per request.
+    async fn fetch_closure(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        credential: &Addr,
+    ) -> anyhow::Result<Arc<FxHashSet<Addr>>> {
+        rs.memoized(
+            &rs.data.mem_fetch_closure,
+            AddrKey(credential.clone()),
+            || {
+                enclose::enclose!((self => engine, rs, credential) move || async move {
+                    let mut reached: FxHashSet<Addr> = FxHashSet::default();
+                    let mut queue = VecDeque::from([credential.clone()]);
+                    while let Some(node) = queue.pop_front() {
+                        let next = engine
+                            .build_edges(&rs, &credential, &node, Sources::All)
+                            .await?;
+                        for to in next {
+                            if reached.insert(to.clone()) {
+                                queue.push_back(to);
+                            }
+                        }
+                    }
+                    Ok(Arc::new(reached))
+                })
+            },
+        )
+        .await
+        .map_err(unwrap_arc_err)
+    }
+
+    /// Fail if a build of `addr` comes back to `addr` through the sources that
+    /// apply here. `suspect` is a credential one of whose sources does.
+    async fn refuse_used_cycle(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        addr: &Addr,
+        inputs: &ExpandedInputs,
+        suspect: &Addr,
+    ) -> anyhow::Result<()> {
+        // Each node's predecessor on the first path to it, for the report.
+        let mut via: FxHashMap<Addr, Addr> = FxHashMap::default();
+        let mut queue = VecDeque::new();
+        for (input, _) in inputs.with_defs().filter(|(i, _)| !i.hashed) {
+            let to = &input.r#ref.r#ref;
+            if via.insert(to.clone(), addr.clone()).is_none() {
+                queue.push_back(to.clone());
+            }
+        }
+        while let Some(node) = queue.pop_front() {
+            for to in self.build_edges(rs, suspect, &node, Sources::Used).await? {
+                if to == *addr {
+                    let mut path = vec![to, node];
+                    while let Some(prev) = path.last().and_then(|at| via.get(at)) {
+                        let prev = prev.clone();
+                        let closed = prev == *addr;
+                        path.push(prev);
+                        if closed {
+                            break;
+                        }
+                    }
+                    path.reverse();
+                    return Err(CycleError { path }.into());
+                }
+                if !via.contains_key(&to) {
+                    via.insert(to.clone(), node.clone());
+                    queue.push_back(to);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// What building `node`, or fetching it if it is a credential, can wait
+    /// for. The edges of `node` itself are recorded, as resolving its inputs
+    /// does; none from a credential into its sources is.
+    ///
+    /// `walking` is the credential the walk is for: a target a provider builds
+    /// to answer it is told (`RequestState::for_closure_walk`).
+    async fn build_edges(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        walking: &Addr,
+        node: &Addr,
+        sources: Sources,
+    ) -> anyhow::Result<Vec<Addr>> {
+        let unrooted = rs
+            .for_closure_walk(walking)
+            .upgrade()
+            .ok_or_else(|| anyhow::Error::new(hplugin::error::CancelledError))?;
+        let edges = async {
+            let spec = Arc::clone(self).get_spec(unrooted.clone(), node).await?;
+            if spec.driver == DRIVER_NAME {
+                return self
+                    .credential_edges(rs, &unrooted, node, &spec, sources)
+                    .await;
+            }
+            let inputs = Arc::clone(self)
+                .expanded_inputs_for(unrooted.with_parent(node.clone()), node)
+                .await?;
+            let to = inputs.with_defs().map(|(i, _)| i.r#ref.r#ref.clone());
+            Ok(to.collect())
+        };
+        or_what_a_cycle_names(node, edges.await)
+    }
+
+    async fn credential_edges(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        unrooted: &Arc<RequestState>,
+        credential: &Addr,
+        spec: &hplugin::provider::TargetSpec,
+        sources: Sources,
+    ) -> anyhow::Result<Vec<Addr>> {
+        let def = parse_for_fetch(spec).with_context(|| format!("credential {credential}"))?;
+        // Resolved for whichever source applies.
+        let mut edges: Vec<Addr> = self
+            .deferred_refs(spec, &spec.driver)?
+            .into_iter()
+            .flat_map(|r| r.producers)
+            .map(|p| p.addr.r#ref)
+            .collect();
+        let followed: Vec<&SourceDecl> = match sources {
+            Sources::All => def.sources.iter().collect(),
+            Sources::Used => self
+                .walk_chain(rs, credential, &def)
+                .await?
+                .iter()
+                .find(|step| step.skipped.is_none())
+                .and_then(|step| def.sources.get(step.index))
+                .into_iter()
+                .collect(),
+        };
+        for source in followed {
+            for named in source.runner().into_iter().chain(source.target()) {
+                edges.push(self.parse_credential_addr(named, credential)?);
+            }
+            for named in &source.credentials {
+                edges.push(self.parse_credential_addr(named, credential)?);
+            }
+            let tools = source
+                .tools()
+                .iter()
+                .map(|t| parse_tool(t, credential))
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            if tools.is_empty() {
+                continue;
+            }
+            edges.extend(tools.iter().map(|t| t.r#ref.clone()));
+            let handed_down = Arc::clone(self)
+                .collect_transitive_deps(unrooted.clone(), credential, &tool_inputs(&tools))
+                .await;
+            // One source's tools must not hide what the others reach.
+            edges.extend(or_what_a_cycle_names(
+                credential,
+                handed_down.map(|(merged, _)| {
+                    let tools = merged.tools().iter().map(|t| t.r#ref.r#ref.clone());
+                    let deps = merged.deps().iter().map(|d| d.r#ref.r#ref.clone());
+                    tools.chain(deps).collect()
+                }),
+            )?);
+        }
+        Ok(edges)
+    }
+}
+
+/// `edges`, or what is known of them when they do not resolve: the members of a
+/// cycle, which all reach each other, or nothing. A source that is not used may
+/// be broken, and resolving one that is used reports it. A cancellation, and a
+/// probe that did not answer, fail the walk.
+fn or_what_a_cycle_names(
+    node: &Addr,
+    edges: anyhow::Result<Vec<Addr>>,
+) -> anyhow::Result<Vec<Addr>> {
+    edges.or_else(|e| {
+        if hplugin::error::is_cancelled(&e)
+            || find::<crate::engine::credential::ProbeTimedOut>(&e).is_some()
+        {
+            return Err(e);
+        }
+        not_walked(node, &e);
+        Ok(find::<CycleError>(&e).map_or_else(Vec::new, |c| c.path.clone()))
+    })
+}
+
+fn not_walked(node: &Addr, e: &anyhow::Error) {
+    tracing::debug!(
+        addr = %node, error = %format!("{e:#}"),
+        "cycle check: inputs do not resolve, not walked"
+    );
 }
 
 fn is_cycle(e: &anyhow::Error) -> bool {
-    use hcore::hmemoizer::{MemoizerCycleError, find};
-    find::<hplugin::error::CycleError>(e).is_some() || find::<MemoizerCycleError>(e).is_some()
+    use hcore::hmemoizer::MemoizerCycleError;
+    find::<CycleError>(e).is_some() || find::<MemoizerCycleError>(e).is_some()
 }

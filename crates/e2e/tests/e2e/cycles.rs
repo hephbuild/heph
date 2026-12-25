@@ -113,20 +113,134 @@ async fn run(ws: &Workspace, a: &str) -> (anyhow::Error, Vec<Arc<TargetFailure>>
 /// holds every target of the cycle, so a run that took or awaited one hangs.
 #[tokio::test(flavor = "multi_thread")]
 async fn runtime_cycle_refused_before_any_lock_across_two_engines() {
-    let ws = Workspace::new();
-    let t = |name: &str, dep: &str| {
+    let build = [
+        needing("a", "b"),
+        needing("b", "c"),
+        needing("c", "d"),
+        needing("d", "a"),
+    ]
+    .join("\n");
+    assert_refused_while_held(&build, &["a", "b", "c", "d"], &["a", "c"]).await;
+}
+
+/// A target whose run needs `:<dep>`, which its key does not read.
+fn needing(name: &str, dep: &str) -> String {
+    format!(
+        r#"target(name = "{name}", driver = "bash", run = "echo ok > $OUT", out = "o.txt", runtime_deps = [":{dep}"])"#
+    )
+}
+
+/// `:a`, whose run needs the credential `:c` of `sources`.
+fn consumer_of(sources: &str) -> String {
+    format!(
+        r#"target(name = "a", driver = "bash", run = "echo ok > $OUT", out = "o.txt", credentials = [":c"])
+target(name = "c", driver = "auth.credential", sources = [{sources}],
+       present = {{"env": {{"T": "${{t}}"}}}})"#
+    )
+}
+
+/// The source running `:cli`, whose build needs nothing and which hands down
+/// `:x` as a tool, and `:x`'s own dep on the consumer.
+const TOOL_SOURCE: &str = r#"heph.auth.exec(["cli"], fields = {"t": "t"}, tools = ["//rt:cli"])"#;
+
+fn cli_handing_down(what: &str) -> String {
+    format!(
+        r#"target(name = "cli", driver = "bash", out = "cli", transitive = {{"{what}": [":x"]}},
+       run = "printf '#!/bin/sh\necho {{}}' > $OUT && chmod +x $OUT")"#
+    )
+}
+
+/// The same through what a credential's tools hand down: the build of the
+/// consumer holds its lock while the credential's tools build.
+#[tokio::test(flavor = "multi_thread")]
+async fn credential_tools_cycle_refused_before_any_lock_across_two_engines() {
+    for what in ["tools", "deps"] {
+        let build = [
+            consumer_of(TOOL_SOURCE),
+            cli_handing_down(what),
+            needing("x", "a"),
+        ]
+        .join("\n");
+        assert_refused_while_held(&build, &["a", "cli", "x"], &["a", "x"]).await;
+    }
+}
+
+/// The same through a credential's producer, which runs while its consumer
+/// holds its lock, and through a credential of that producer's.
+#[tokio::test(flavor = "multi_thread")]
+async fn credential_producer_cycle_refused_before_any_lock_across_two_engines() {
+    let mint = |more: &str| {
         format!(
-            r#"target(name = "{name}", driver = "bash", run = "echo ok > $OUT", out = "o.txt", runtime_deps = [":{dep}"])"#
+            r#"target(name = "mint", driver = "bash", cache = False, out = {{"credential": "cred.json"}},
+       run = "echo '{{}}' > cred.json", {more})"#
         )
     };
+    let direct = [
+        consumer_of(r#""//rt:mint""#),
+        mint(r#"runtime_deps = [":x"]"#),
+        needing("x", "a"),
+    ]
+    .join("\n");
+    assert_refused_while_held(&direct, &["a", "mint", "x"], &["a", "x", "mint"]).await;
+
+    let nested = [
+        consumer_of(r#""//rt:mint""#),
+        mint(r#"credentials = [":c2"]"#),
+        format!(
+            r#"target(name = "c2", driver = "auth.credential", sources = [{TOOL_SOURCE}],
+       present = {{"env": {{"T2": "${{t}}"}}}})"#
+        ),
+        cli_handing_down("tools"),
+        needing("x", "a"),
+    ]
+    .join("\n");
+    assert_refused_while_held(&nested, &["a", "mint", "cli", "x"], &["a", "x"]).await;
+}
+
+/// Only the source a credential uses is part of a cycle: one that does not
+/// apply here is never built, so a chain naming it builds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cycle_through_a_source_that_does_not_apply_is_no_error() {
+    let ws = Workspace::new();
     ws.write_build_file(
         "rt",
-        &[t("a", "b"), t("b", "c"), t("c", "d"), t("d", "a")].join("\n"),
+        &[
+            consumer_of(
+                r#"heph.auth.exec(["cli"], fields = {"t": "t"}, tools = [":cli"],
+                                  when = "env:HEPH_E2E_NEVER_SET"),
+                   heph.auth.exec(["sh", "-c", "printf '{\"t\":\"v\"}'"], fields = {"t": "t"})"#,
+            ),
+            cli_handing_down("tools"),
+            needing("x", "a"),
+        ]
+        .join("\n"),
     );
+    for name in ["//rt:a", "//rt:x"] {
+        let (target, opts) = (addr(name), ResultOptions::default());
+        let run = Arc::clone(&ws.engine).result_addr(
+            ws.engine.new_state(),
+            &target,
+            OutputMatcher::All,
+            &opts,
+        );
+        let res = tokio::time::timeout(Duration::from_secs(30), run)
+            .await
+            .unwrap_or_else(|_| panic!("{name} hung"));
+        if let Err(e) = res {
+            panic!("{name} must build: {e:#}");
+        }
+    }
+}
+
+/// Runs `entries` of `rt/BUILD`, plain and forced, while another engine holds
+/// the lock of each of `targets`: each must end in a cycle error.
+async fn assert_refused_while_held(build: &str, targets: &[&str], entries: &[&str]) {
+    let ws = Workspace::new();
+    ws.write_build_file("rt", build);
     let other = ws.reopen().expect("a second engine");
     let other_rs = other.new_state();
     let mut held = Vec::new();
-    for name in ["a", "b", "c", "d"] {
+    for name in targets {
         let target = addr(&format!("//rt:{name}"));
         held.push(
             other
@@ -138,7 +252,7 @@ async fn runtime_cycle_refused_before_any_lock_across_two_engines() {
     }
 
     for force in [false, true] {
-        for name in ["a", "c"] {
+        for name in entries {
             let target = addr(&format!("//rt:{name}"));
             let opts = ResultOptions {
                 force,

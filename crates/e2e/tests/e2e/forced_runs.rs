@@ -859,17 +859,69 @@ async fn c3_two_forced_runs_crossing_through_runtime_reads_both_finish() -> anyh
     .await
 }
 
+fn map(entries: &[(&str, Value)]) -> Value {
+    Value::Map(
+        entries
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), v.clone()))
+            .collect(),
+    )
+}
+
+/// The credential `addr`, presenting the field `t` of its one `source`.
+fn credential_from(addr: &str, source: Value) -> Target {
+    let present = map(&[("env", map(&[("T", Value::String("${t}".into()))]))]);
+    Target {
+        addr: addr.to_string(),
+        driver: "auth.credential".to_string(),
+        raw_config: HashMap::from([
+            ("sources".to_string(), Value::List(vec![source])),
+            ("present".to_string(), present),
+        ]),
+        ..Default::default()
+    }
+}
+
+/// `addr`, staging `staged` and holding `credential`.
+fn holding(addr: &str, staged: &str, credential: &str) -> Target {
+    let mut t = target(addr, &[staged], &[]);
+    t.raw_config
+        .insert("credentials".to_string(), strings(&[credential]));
+    t
+}
+
+/// C5 through a producer: the staged input is held while the target a
+/// credential is read from runs, which needs what the other run reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn c5_two_forced_runs_crossing_through_credential_producers_both_finish() -> anyhow::Result<()>
+{
+    fn producer(addr: &str, needs: &str, inputs: &str) -> Target {
+        Target {
+            run: Some(r#"echo '{"t":"material"}' > cred.json"#.to_string()),
+            out: HashMap::from([("credential".to_string(), vec!["cred.json".to_string()])]),
+            cache: Some(Value::Bool(false)),
+            ..target(addr, &[], &[needs, inputs])
+        }
+    }
+    staged_inputs_cross(
+        || {
+            vec![
+                holding("//p:a", "//p:p", "//p:cq"),
+                holding("//p:b", "//p:q", "//p:cp"),
+                credential_from("//p:cq", Value::String("//p:mq".into())),
+                credential_from("//p:cp", Value::String("//p:mp".into())),
+                producer("//p:mq", "//p:q", "//p:wa"),
+                producer("//p:mp", "//p:p", "//p:wb"),
+            ]
+        },
+        Named::Selection,
+    )
+    .await
+}
+
 /// C5: the staged input is held while a credential's tool builds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn c5_two_forced_runs_crossing_through_credential_tools_both_finish() -> anyhow::Result<()> {
-    fn map(entries: &[(&str, Value)]) -> Value {
-        Value::Map(
-            entries
-                .iter()
-                .map(|(k, v)| ((*k).to_string(), v.clone()))
-                .collect(),
-        )
-    }
     /// A credential whose one source runs `tool`, the output of `//p:<name>`,
     /// with `other` as a second tool.
     fn credential(addr: &str, tool: &str, other: &str) -> Target {
@@ -880,22 +932,7 @@ async fn c5_two_forced_runs_crossing_through_credential_tools_both_finish() -> a
             ("fields", map(&[("t", Value::String("t".into()))])),
             ("tools", strings(&[other, tool])),
         ]);
-        let present = map(&[("env", map(&[("T", Value::String("${t}".into()))]))]);
-        Target {
-            addr: addr.to_string(),
-            driver: "auth.credential".to_string(),
-            raw_config: HashMap::from([
-                ("sources".to_string(), Value::List(vec![source])),
-                ("present".to_string(), present),
-            ]),
-            ..Default::default()
-        }
-    }
-    fn holding(addr: &str, staged: &str, credential: &str) -> Target {
-        let mut t = target(addr, &[staged], &[]);
-        t.raw_config
-            .insert("credentials".to_string(), strings(&[credential]));
-        t
+        credential_from(addr, source)
     }
     staged_inputs_cross(
         || {

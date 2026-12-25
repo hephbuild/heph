@@ -743,6 +743,25 @@ pub(crate) fn parse_tool(
         .with_context(|| format!("credential {credential}: tool {raw:?} is not an address"))
 }
 
+/// `tools`, a source's, as the inputs of a target whose `tools` they were: what
+/// they hand down is collected as such a target's would be.
+pub(crate) fn tool_inputs(tools: &[hplugin::driver::TargetAddr]) -> Vec<Input> {
+    tools
+        .iter()
+        .enumerate()
+        .map(|(i, ta)| Input {
+            r#ref: ta.clone(),
+            mode: hplugin::driver::targetdef::InputMode::Tool,
+            origin_id: format!("tool{i}"),
+            annotations: BTreeMap::new(),
+            hashed: true,
+            runtime: true,
+            origin: hplugin::driver::targetdef::InputOrigin::Unspecified,
+            dep_name: String::new(),
+        })
+        .collect()
+}
+
 /// Whether `source` runs its command from `tools` rather than the host PATH.
 fn has_tools(source: &SourceDecl) -> bool {
     !source.tools().is_empty()
@@ -1256,7 +1275,11 @@ fn is_cycle(e: &anyhow::Error) -> bool {
 ///
 /// Read from the cycle's typed path, never its text: the path starts at the
 /// member the rejected edge re-entered and its next-to-last member is where
-/// that edge came from. A cycle closed anywhere else stays the dependency
+/// that edge came from. When the producer's own edges were recorded first, by
+/// the cycle check before the consumer's build (`Engine::refuse_build_cycle`),
+/// it is the credential's edge to the producer that is rejected: the path then
+/// starts at the producer, and its second member is what the producer uses. A
+/// cycle closed anywhere else stays the dependency
 /// cycle it is: one re-entering the consumer, or a credential reached
 /// through a target in the producer's closure (that target's own credential
 /// edge closes it, as `a_plain_run_of_the_producer_racing_a_consumer_is_two_cycle_errors`
@@ -1268,9 +1291,12 @@ async fn cycle_into_loop(
     e: anyhow::Error,
 ) -> anyhow::Error {
     let Some((path, closing)) = hcore::hmemoizer::find::<hplugin::error::CycleError>(&e)
-        .filter(|c| c.path.iter().rev().nth(1) == Some(producer))
-        .and_then(|c| c.path.first())
-        .and_then(|entered| chain.loop_through(entered))
+        .and_then(|c| match c.path.as_slice() {
+            [entered, .., from, _] if from == producer => Some(entered),
+            [first, used, .., _] if first == producer => Some(used),
+            _ => None,
+        })
+        .and_then(|used| chain.loop_through(used))
     else {
         return e;
     };
@@ -2110,22 +2136,8 @@ impl Engine {
     ) -> anyhow::Result<crate::engine::credential_sandbox::Transitive> {
         use crate::engine::credential_sandbox::{ToolResult, Transitive};
         use hplugin::driver::sandbox::EnvValue;
-        let inputs: Vec<Input> = tools
-            .iter()
-            .enumerate()
-            .map(|(i, ta)| Input {
-                r#ref: ta.clone(),
-                mode: hplugin::driver::targetdef::InputMode::Tool,
-                origin_id: format!("tool{i}"),
-                annotations: BTreeMap::new(),
-                hashed: true,
-                runtime: true,
-                origin: hplugin::driver::targetdef::InputOrigin::Unspecified,
-                dep_name: String::new(),
-            })
-            .collect();
         let (merged, _) = Arc::clone(self)
-            .collect_transitive_deps(rs.clone(), credential, &inputs)
+            .collect_transitive_deps(rs.clone(), credential, &tool_inputs(tools))
             .await
             .with_context(|| format!("credential {credential}: what its tools hand down"))?;
         if merged.empty() {
@@ -3965,7 +3977,10 @@ impl Engine {
         // commit `rs`'s credential → `target` to the graph, and the loop would
         // surface as a dependency cycle instead.
         let delegated = chain.loop_through(target).is_some()
-            || Arc::clone(self).get_spec(rs.clone(), target).await?.driver == DRIVER_NAME;
+            || match Arc::clone(self).get_spec(rs.clone(), target).await {
+                Ok(spec) => spec.driver == DRIVER_NAME,
+                Err(e) => return Err(cycle_into_loop(rs, target, chain, e).await),
+            };
         if delegated {
             // Delegation: take that credential's material, apply this
             // credential's presentation. `chain` already includes the delegating
