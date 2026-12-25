@@ -183,7 +183,8 @@ What differs:
   the others where they were;
 - each `include` pattern must match a file.
 
-`resources` is gone too: a group never ran, so it reserved nothing.
+`resources` on a group now fails to parse too. A group never runs, so it never
+reserved anything: drop it.
 
 A selection on a transparent group used to be ignored. Before upgrading,
 search BUILD files for `|` on references to group targets:

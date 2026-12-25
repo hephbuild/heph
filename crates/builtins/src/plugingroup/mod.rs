@@ -27,14 +27,7 @@ const DEF_FORMAT: &[u8] = b"group-def-v2\0";
 
 /// Options a group had when it could also move files. Known only to say where
 /// they went; not in the schema.
-const REMOVED_OPTIONS: [&str; 6] = [
-    "include",
-    "exclude",
-    "strip_prefix",
-    "prefix",
-    "rename",
-    "resources",
-];
+const MOVED_OPTIONS: [&str; 5] = ["include", "exclude", "strip_prefix", "prefix", "rename"];
 
 /// Config for a `group` target. `#[derive(Spec)]` provides the parser and the
 /// LSP schema.
@@ -149,7 +142,13 @@ impl hplugin::driver::Driver for Driver {
     ) -> anyhow::Result<ParseResponse> {
         let addr = &req.target_spec.addr;
         let config = &req.target_spec.config;
-        if let Some(option) = REMOVED_OPTIONS.iter().find(|o| config.contains_key(**o)) {
+        if config.contains_key("resources") {
+            anyhow::bail!(
+                "{addr}: `group` has no `resources`: a group never runs, so it reserves \
+                 nothing. Drop it."
+            );
+        }
+        if let Some(option) = MOVED_OPTIONS.iter().find(|o| config.contains_key(**o)) {
             anyhow::bail!(
                 "{addr}: `group` only collects deps; it has no `{option}`. Use \
                  driver = \"relocate\" for one dep, or heph.relocate.files(...) for several."
@@ -360,7 +359,6 @@ mod tests {
             ("strip_prefix", Value::String("build".into())),
             ("prefix", Value::String("lib".into())),
             ("rename", Value::String("bin/x".into())),
-            ("resources", Value::Map(HashMap::new())),
         ] {
             let err = try_parse(&[("deps", deps_value(&["//pkg:a"])), (option, value)])
                 .await
@@ -374,6 +372,21 @@ mod tests {
                 )
             );
         }
+    }
+
+    /// `relocate` would be no answer to `resources`: nothing runs here.
+    #[tokio::test]
+    async fn resources_on_a_group_say_it_never_runs() {
+        let resources = Value::Map(HashMap::new());
+        let err = try_parse(&[("deps", deps_value(&["//pkg:a"])), ("resources", resources)])
+            .await
+            .err()
+            .expect("refused");
+        assert_eq!(
+            format!("{err}"),
+            "//pkg:g: `group` has no `resources`: a group never runs, so it reserves nothing. \
+             Drop it."
+        );
     }
 
     /// Renaming a dep, or moving it to another package, keeps the def hash.
