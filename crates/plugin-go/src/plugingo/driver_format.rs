@@ -220,12 +220,17 @@ impl Hash for GoFormatDef {
 /// Parse the shared inputs (sources + tool + config) into engine inputs. The
 /// `config` group is unhashed-annotation-free (it is hashed like the rest so a
 /// config edit re-formats), the tool is staged read-only.
-fn parse_inputs(spec: &GoFormatSpec, pkg: &hmodel::htpkg::PkgBuf) -> anyhow::Result<Vec<Input>> {
+///
+/// Every group is a set: each source is formatted on its own.
+fn parse_inputs(
+    spec: &GoFormatSpec,
+    pkg: &hmodel::htpkg::PkgBuf,
+) -> anyhow::Result<(Vec<Input>, DepGroups)> {
     // Read-only (one shared tool) *and* per-file: whole-tree read-only staging
     // symlinks the subtree in and lists only its root directory, which
     // `single_staged_path` would then hand to exec (a directory → EACCES).
     // Per-file staging hardlinks each file and lists it, so we exec the binary.
-    dep_inputs(&spec.deps, pkg, |group, _| {
+    dep_inputs(&spec.deps, pkg, &[], |group, _| {
         if group == GOVET_TOOL_GROUP {
             DepShape::staged(&[
                 hdriver_support::stage::READ_ONLY_ANNOTATION,
@@ -311,7 +316,7 @@ impl ManagedDriver for GoFormatDriver {
         let pkg = req.target_spec.addr.package.clone();
         let spec = GoFormatSpec::from(&req.target_spec.config)
             .with_context(|| format!("parse {}", self.kind()))?;
-        let mut inputs = parse_inputs(&spec, &pkg)?;
+        let (mut inputs, deps) = parse_inputs(&spec, &pkg)?;
         let (runner, runner_input) = super::runner::parse_runner_with_default(
             &spec.runner,
             self.default_runner.as_deref(),
@@ -344,7 +349,7 @@ impl ManagedDriver for GoFormatDriver {
             module_path: spec.module_path,
             run_go: spec.run_go,
             runner,
-            deps: DepGroups::of(&spec.deps),
+            deps,
         };
         let hash = def_hash(self.kind(), &req.target_spec.addr, &def);
 
@@ -825,7 +830,7 @@ mod tests {
         let sources: Vec<String> = def
             .inputs
             .iter()
-            .filter(|i| i.origin_id.starts_with("dep||"))
+            .filter(|i| i.origin_id == crate::plugingo::deps::dep_origin(""))
             .map(|i| i.r#ref.r#ref.format())
             .collect();
         assert_eq!(sources, vec![format_sources_addr("mylib").format()]);
@@ -984,7 +989,7 @@ mod tests {
         group: &str,
         file: &std::path::Path,
     ) -> hdriver_support::driver_managed::ManagedRunInput {
-        let origin = crate::plugingo::deps::dep_origin(group, 0);
+        let origin = crate::plugingo::deps::dep_origin(group);
         let list = dir.join(format!("{}.list", origin.replace('|', "_")));
         std::fs::write(&list, format!("{}\n", file.display())).expect("write list");
         hdriver_support::driver_managed::ManagedRunInput {

@@ -224,7 +224,8 @@ struct GoCompileDef {
     embed_variant: Option<EmbedVariant>,
     /// origin_id of the `golist|pkg` input (present iff embed_variant is set).
     golist_origin_id: Option<String>,
-    /// origin_ids of the `go_embed_src` inputs (assets `go list` never saw).
+    /// origin_id of the `go_embed_src` inputs (assets `go list` never saw),
+    /// which they share; empty when there are none.
     embed_src_origin_ids: Vec<String>,
     /// Exec runner for this target's tool. Deliberately absent from `Hash` —
     /// see `plugingo::runner`: it reaches the cache key through the hashout of
@@ -321,8 +322,9 @@ impl ManagedDriver for GoCompileDriver {
 
         // Embed assets are read-only: staged once into the shared stage and
         // hardlinked in. embed_src also goes per-file so the run step can
-        // enumerate it from the list.
-        let mut inputs = dep_inputs(&spec.deps, &pkg, |group, _| match group {
+        // enumerate it from the list. The sources (`""`) are ordered: the
+        // compiler gets them in the order they are declared in.
+        let (mut inputs, deps) = dep_inputs(&spec.deps, &pkg, &[""], |group, _| match group {
             "embed_src" => DepShape::staged(&[
                 hdriver_support::stage::READ_ONLY_ANNOTATION,
                 hdriver_support::stage::STAGE_PER_FILE_ANNOTATION,
@@ -334,7 +336,6 @@ impl ManagedDriver for GoCompileDriver {
         let (toolchain, toolchain_name) =
             crate::plugingo::toolchain::action_toolchain_input(&spec.go_version, self.host)?;
         inputs.push(toolchain);
-        let deps = DepGroups::of(&spec.deps);
         let golist_origin_id = deps.origins("golist").next();
         let embed_src_origin_ids: Vec<String> = deps.origins("embed_src").collect();
 
@@ -1311,7 +1312,7 @@ mod driver_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let asset = dir.path().join("a.txt").display().to_string();
         let list = list_file(dir.path(), "embed.list", &[&asset]);
-        let origin = dep_origin("embed_src", 0);
+        let origin = dep_origin("embed_src");
         for support_first in [false, true] {
             let mut inputs = vec![input(&origin, Some(list.clone())), input(&origin, None)];
             if support_first {
@@ -1393,7 +1394,7 @@ mod driver_tests {
         let es = def
             .inputs
             .iter()
-            .find(|i| i.origin_id.starts_with("dep|embed_src|"))
+            .find(|i| i.dep_name == "embed_src")
             .expect("embed_src input present");
         assert_eq!(
             es.annotations
@@ -1410,7 +1411,7 @@ mod driver_tests {
         let d = def.def::<GoCompileDef>();
         assert_eq!(d.embed_variant, Some(EmbedVariant::Embed));
         assert!(d.golist_origin_id.is_some(), "golist origin captured");
-        assert_eq!(d.embed_src_origin_ids.len(), 1);
+        assert_eq!(d.embed_src_origin_ids, [es.origin_id.as_str()]);
     }
 
     #[tokio::test]

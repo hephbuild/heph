@@ -302,7 +302,7 @@ impl ManagedDriver for GoLinkDriver {
         let spec = GoLinkSpec::from(&req.target_spec.config).context("parse go.link config")?;
 
         // Archives and `link.deps` files are staged as they are.
-        let mut inputs = dep_inputs(&spec.deps, &pkg, |_, _| DepShape::staged(&[]))?;
+        let (mut inputs, _) = dep_inputs(&spec.deps, &pkg, &[], |_, _| DepShape::staged(&[]))?;
 
         // The toolchain, as the tool `go`: read-only and staged per file (I3).
         let (toolchain, toolchain_name) =
@@ -445,7 +445,7 @@ fn pair_archives<'d, 'l>(
 ) -> anyhow::Result<Vec<(&'d str, &'l Path)>> {
     libs.iter()
         .map(|lib| {
-            let origin = dep_origin(&import_path_to_dep_group(&lib.import_path), 0);
+            let origin = dep_origin(&import_path_to_dep_group(&lib.import_path));
             let list = lists.get(origin.as_str()).with_context(|| {
                 format!(
                     "no staged archive for {} (from {})",
@@ -594,7 +594,7 @@ impl GoLinkDriver {
         let importcfg_path = work.join("importcfg");
         std::fs::write(&importcfg_path, cfg).context("write importcfg")?;
         let main_list = lists
-            .get(dep_origin(&def.main_group(), 0).as_str())
+            .get(dep_origin(&def.main_group()).as_str())
             .with_context(|| format!("no staged archive for the main package {}", def.main_addr))?;
         let main_archive = listed_archive(main_list, &def.main_addr, &req.sandbox_ws_dir)?;
 
@@ -1022,7 +1022,7 @@ mod tests {
                 .into_iter()
                 .map(|(group, name)| {
                     let archive = self.ws().join("archives").join(format!("{name}.a"));
-                    staged(&lists, &dep_origin(&group, 0), &archive)
+                    staged(&lists, &dep_origin(&group), &archive)
                 })
                 .collect();
             let goroot = self.goroot();
@@ -1266,7 +1266,7 @@ mod tests {
                 let inputs = sb.inputs(def.def::<GoLinkDef>());
                 let list = inputs
                     .iter()
-                    .find(|m| m.input.origin_id == dep_origin(&group, 0))
+                    .find(|m| m.input.origin_id == dep_origin(&group))
                     .and_then(|m| m.list_path.clone())
                     .expect("the group's list");
                 let lines = order.map(|a| sb.ws().join(a).display().to_string());
@@ -1326,7 +1326,7 @@ mod tests {
             .collect();
         let origins: Vec<String> = libs
             .iter()
-            .map(|l| dep_origin(&import_path_to_dep_group(&l.import_path), 0))
+            .map(|l| dep_origin(&import_path_to_dep_group(&l.import_path)))
             .collect();
         let path = Path::new("/l");
         let lists: HashMap<&str, &Path> = origins.iter().map(|o| (o.as_str(), path)).collect();

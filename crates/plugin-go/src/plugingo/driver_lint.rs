@@ -79,11 +79,13 @@ pub(super) fn report_unpack_root(i: usize) -> String {
 ///   `.golangci.yml` change without staging the file (neither consumer reads it;
 ///   they only consume the analyze report).
 /// - Every other dep is staged as usual.
+/// - The reports are ordered: each is of the build at its position, and is
+///   unpacked in a directory of its own.
 fn report_consumer_inputs(
     deps: &HashMap<String, Vec<String>>,
     pkg: &hmodel::htpkg::PkgBuf,
-) -> anyhow::Result<Vec<hplugin::driver::targetdef::Input>> {
-    dep_inputs(deps, pkg, |group, i| DepShape {
+) -> anyhow::Result<(Vec<hplugin::driver::targetdef::Input>, DepGroups)> {
+    dep_inputs(deps, pkg, &["report"], |group, i| DepShape {
         annotations: if group == "report" {
             BTreeMap::from([("unpack_root".to_string(), report_unpack_root(i))])
         } else {
@@ -94,7 +96,7 @@ fn report_consumer_inputs(
 }
 
 /// Read and parse every staged `report` of a report consumer, one per analyze
-/// unit (origin `dep|report|*`), in declaration order, and keep the ones
+/// unit (the `report` deps), in declaration order, and keep the ones
 /// golangci-lint would lint ([`select_reports`]). The `i`-th report dep is of
 /// build `builds[i]` (none given: one build). `driver` names the consumer in
 /// the error when none is staged.
@@ -434,7 +436,10 @@ impl ManagedDriver for GoLintDriver {
         let pkg = req.target_spec.addr.package.clone();
         let spec = GoLintSpec::from(&req.target_spec.config).context("parse go_lint config")?;
 
-        let mut inputs = dep_inputs(&spec.deps, &pkg, |group, _| unit_dep_shape(group))?;
+        // The sources are ordered, as the compile's: the type checker gets them
+        // in the order they are declared in.
+        let (mut inputs, deps) =
+            dep_inputs(&spec.deps, &pkg, &[""], |group, _| unit_dep_shape(group))?;
 
         let (runner, runner_input) = super::runner::parse_runner_with_default(
             &spec.runner,
@@ -479,7 +484,7 @@ impl ManagedDriver for GoLintDriver {
             variant,
             import_paths: spec.import_paths,
             std_facts_imports: spec.std_facts_imports,
-            deps: DepGroups::of(&spec.deps),
+            deps,
         };
 
         let outputs = pkg_outputs(pkg.as_str(), &spec.out, &CodegenMode::None);
@@ -1543,7 +1548,7 @@ impl ManagedDriver for GoLintGateDriver {
         let pkg = req.target_spec.addr.package.clone();
         let spec = GoLintGateSpec::from(&req.target_spec.config).context("parse go_lint_gate")?;
 
-        let inputs = report_consumer_inputs(&spec.deps, &pkg)?;
+        let (inputs, deps) = report_consumer_inputs(&spec.deps, &pkg)?;
         let report_builds = report_builds(&spec.deps, spec.report_builds, "go_lint_gate")?;
 
         let hash = report_consumer_hash(
@@ -1558,7 +1563,7 @@ impl ManagedDriver for GoLintGateDriver {
                 addr: req.target_spec.addr.clone(),
                 labels: req.target_spec.labels.clone(),
                 raw_def: Arc::new(GoLintGateDef {
-                    deps: DepGroups::of(&spec.deps),
+                    deps,
                     report_builds,
                 }),
                 inputs,
@@ -1585,7 +1590,7 @@ impl ManagedDriver for GoLintGateDriver {
         req: ManagedRunRequest<'a, 'io>,
         _ctoken: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<ManagedRunResponse> {
-        // One staged report per analyze unit (origin `dep|report|*`). The gate
+        // One staged report per analyze unit (the `report` deps). The gate
         // is the union of the ones golangci-lint would lint: a finding in any
         // fails. See `gate_findings` for the dedupe, the order and the caps.
         let def = req.request.target.def_de::<GoLintGateDef>();
@@ -1807,7 +1812,7 @@ impl ManagedDriver for GoLintFixDriver {
         let pkg = req.target_spec.addr.package.clone();
         let spec = GoLintFixSpec::from(&req.target_spec.config).context("parse go_lint_fix")?;
 
-        let inputs = report_consumer_inputs(&spec.deps, &pkg)?;
+        let (inputs, deps) = report_consumer_inputs(&spec.deps, &pkg)?;
 
         // The rewritten `.go` files are `codegen=in_place` outputs: the engine
         // writes them back over the tracked source files after a top-level run.
@@ -1832,7 +1837,7 @@ impl ManagedDriver for GoLintFixDriver {
                 addr: req.target_spec.addr.clone(),
                 labels: req.target_spec.labels.clone(),
                 raw_def: Arc::new(GoLintFixDef {
-                    deps: DepGroups::of(&spec.deps),
+                    deps,
                     report_builds,
                 }),
                 inputs,
@@ -1860,7 +1865,7 @@ impl ManagedDriver for GoLintFixDriver {
         req: ManagedRunRequest<'a, 'io>,
         _ctoken: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<ManagedRunResponse> {
-        // One report per analyze unit (dep|report|*); the ones the gate keeps
+        // One report per analyze unit (the `report` deps); the ones the gate keeps
         // are merged into a single edit set per file — see `merge_report_edits`.
         let def = req.request.target.def_de::<GoLintFixDef>();
         let selected = read_reports(&def.deps, &def.report_builds, &req, "go_lint_fix")?;
@@ -2334,12 +2339,7 @@ mod tests {
             sandbox_pkg_dir: ws.to_path_buf(),
             inputs,
         };
-        let deps = DepGroups::of(
-            &groups
-                .iter()
-                .map(|g| (g.to_string(), vec![String::new()]))
-                .collect(),
-        );
+        let deps = crate::plugingo::deps::tests::sets(groups);
         let strings = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         match unit_imports(
             &req,
@@ -2363,7 +2363,7 @@ mod tests {
         std::fs::write(&archive, "").expect("write archive");
         let inputs = vec![staged_from(
             dir.path(),
-            &dep_origin(&facts, 0),
+            &dep_origin(&facts),
             "//dep:_lint-facts",
             &archive,
         )];
@@ -2387,7 +2387,7 @@ mod tests {
         std::fs::create_dir_all(&facts_dir).expect("mkdir");
         let inputs = vec![staged_from(
             dir.path(),
-            &dep_origin(STD_FACTS_GROUP, 0),
+            &dep_origin(STD_FACTS_GROUP),
             "//@heph/go/std:_lint-facts",
             &facts_dir,
         )];
@@ -3881,7 +3881,7 @@ mod tests {
             .target_def
             .inputs
             .iter()
-            .find(|i| i.origin_id.starts_with("dep|config|"))
+            .find(|i| i.dep_name == "config")
             .expect("config input present");
         assert!(cfg_input.hashed, "config must contribute to the hash");
         assert!(!cfg_input.runtime, "config must not be staged (hash-only)");
@@ -4026,7 +4026,7 @@ mod tests {
             let roots: Vec<&String> = def
                 .inputs
                 .iter()
-                .filter(|i| i.origin_id.starts_with("dep|report|"))
+                .filter(|i| i.dep_name == "report")
                 .map(|i| {
                     i.annotations
                         .get("unpack_root")
@@ -4046,7 +4046,7 @@ mod tests {
             fix.target_def
                 .inputs
                 .iter()
-                .filter(|i| i.origin_id.starts_with("dep||"))
+                .filter(|i| i.origin_id == dep_origin(""))
                 .all(|i| !i.annotations.contains_key("unpack_root")),
             "fixer sources must not be relocated"
         );
@@ -4385,7 +4385,7 @@ mod tests {
         };
         let fix_without_sources = fix
             .iter()
-            .filter(|i| !i.origin_id.starts_with("dep||"))
+            .filter(|i| i.origin_id != dep_origin(""))
             .collect();
         assert_eq!(json(gate.iter().collect()), json(fix_without_sources));
 
@@ -4402,9 +4402,9 @@ mod tests {
         assert_eq!(
             shape,
             [
-                ("dep|config|0", None, false),
-                ("dep|report|0", Some("lint_report_0"), true),
-                ("dep|report|1", Some("lint_report_1"), true),
+                ("dep|config", None, false),
+                ("ordered_dep|0|report", Some("lint_report_0"), true),
+                ("ordered_dep|1|report", Some("lint_report_1"), true),
             ]
         );
     }

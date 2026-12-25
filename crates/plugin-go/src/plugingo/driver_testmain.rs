@@ -1,4 +1,4 @@
-use crate::plugingo::deps::{DepShape, dep_input, dep_origin, read_golist};
+use crate::plugingo::deps::{DepShape, dep_inputs, dep_origin, read_golist};
 use crate::plugingo::gen_testmain::{analyze_test_main, generate_testmain};
 use crate::plugingo::parse_util::{def_hash, pkg_outputs};
 use anyhow::Context;
@@ -6,10 +6,10 @@ use async_trait::async_trait;
 use hcore::hasync::Cancellable;
 use hdriver_support::driver_managed::{ManagedDriver, ManagedRunRequest, ManagedRunResponse};
 use hplugin::driver::targetdef::path::CodegenMode;
-use hplugin::driver::targetdef::{CacheConfig, Input, TargetDef};
+use hplugin::driver::targetdef::{CacheConfig, TargetDef};
 use hplugin::driver::{
     ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, ParseRequest,
-    ParseResponse, TargetAddr,
+    ParseResponse,
 };
 use hplugin::htspec::{Spec, SpecEnum};
 use std::collections::HashMap;
@@ -108,7 +108,7 @@ impl ManagedDriver for GoTestmainDriver {
 
         let spec =
             GoTestmainSpec::from(&req.target_spec.config).context("parse go_testmain config")?;
-        let deps = spec.deps;
+        let mut deps = spec.deps;
 
         let golist_addrs = deps
             .get("golist")
@@ -118,35 +118,15 @@ impl ManagedDriver for GoTestmainDriver {
             anyhow::bail!("go_testmain: deps.golist must have at least one entry");
         }
 
-        let golist_origin_id = dep_origin("golist", 0);
+        let golist_origin_id = dep_origin("golist");
 
-        let mut inputs: Vec<Input> = Vec::new();
-        for (i, addr_str) in golist_addrs.iter().enumerate() {
-            inputs.push(dep_input(
-                TargetAddr::parse(addr_str, &pkg)
-                    .with_context(|| format!("parse golist dep addr {addr_str}"))?,
-                "golist",
-                i,
-                DepShape::staged(&[]),
-            ));
-        }
-
-        // Test source files: sandboxed inputs so the driver never reaches outside
-        // the sandbox. Each addr is a pluginfs file or a codegen TargetAddr resolved
-        // by the provider — already present in deps.test / deps.xtest at spec build time.
-        for group in ["test", "xtest"] {
-            if let Some(file_addrs) = deps.get(group) {
-                for (i, addr_str) in file_addrs.iter().enumerate() {
-                    inputs.push(dep_input(
-                        TargetAddr::parse(addr_str, &pkg)
-                            .with_context(|| format!("parse {group} src dep addr {addr_str}"))?,
-                        group,
-                        i,
-                        DepShape::staged(&[]),
-                    ));
-                }
-            }
-        }
+        // Beside the golist, the test source files: sandboxed inputs so the driver
+        // never reaches outside the sandbox. Each addr is a pluginfs file or a
+        // codegen TargetAddr resolved by the provider — already present in
+        // deps.test / deps.xtest at spec build time. The golist names the files the
+        // run reads, so the order of the deps reaches nothing.
+        deps.retain(|group, _| matches!(group.as_str(), "golist" | "test" | "xtest"));
+        let (inputs, _) = dep_inputs(&deps, &pkg, &[], |_, _| DepShape::staged(&[]))?;
 
         let def = GoTestmainDef {
             golist_origin_id,
@@ -312,7 +292,7 @@ mod tests {
             resp.target_def
                 .inputs
                 .iter()
-                .any(|i| i.origin_id == "dep|golist|0"),
+                .any(|i| i.origin_id == "dep|golist"),
             "golist input must be present"
         );
     }
@@ -370,12 +350,7 @@ mod tests {
             .iter()
             .map(|i| i.origin_id.as_str())
             .collect();
-        assert!(ids.contains(&"dep|test|0"), "missing dep|test|0 in {ids:?}");
-        assert!(ids.contains(&"dep|test|1"), "missing dep|test|1 in {ids:?}");
-        assert!(
-            ids.contains(&"dep|xtest|0"),
-            "missing dep|xtest|0 in {ids:?}"
-        );
+        assert_eq!(ids, ["dep|golist", "dep|test", "dep|test", "dep|xtest"]);
     }
 
     #[tokio::test]

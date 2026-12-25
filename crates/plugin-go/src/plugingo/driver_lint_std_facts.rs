@@ -218,7 +218,7 @@ impl ManagedDriver for GoLintStdFactsDriver {
         }
 
         // heph-govet, per-file read-only as `go.lint` stages it.
-        let mut inputs = dep_inputs(&spec.deps, &pkg, |_, _| {
+        let (mut inputs, deps) = dep_inputs(&spec.deps, &pkg, &[], |_, _| {
             DepShape::staged(&[
                 hdriver_support::stage::READ_ONLY_ANNOTATION,
                 hdriver_support::stage::STAGE_PER_FILE_ANNOTATION,
@@ -242,7 +242,7 @@ impl ManagedDriver for GoLintStdFactsDriver {
             toolchain: toolchain_name,
             toolchain_probe: spec.toolchain_probe,
             runner,
-            deps: DepGroups::of(&spec.deps),
+            deps,
         };
         let hash = def_hash("go_lint_std_facts", &req.target_spec.addr, &def);
         let outputs = vec![Output {
@@ -645,7 +645,7 @@ mod tests {
         }
         let list = dir.path().join("govet.list");
         std::fs::write(&list, format!("{}\n", govet_bin.display())).expect("write list");
-        let origin = dep_origin(GOVET_TOOL_GROUP, 0);
+        let origin = dep_origin(GOVET_TOOL_GROUP);
         let mut inputs = vec![ManagedRunInput {
             input: hplugin::driver::RunInput {
                 artifact: hplugin::driver::inputartifact::InputArtifact {

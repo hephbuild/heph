@@ -1,10 +1,14 @@
 //! The origin ids the Go drivers give their `deps` inputs, and the lookup `run`
 //! does with them.
 //!
-//! `parse` names the `i`-th dep of group `group` [`dep_origin`]`(group, i)`, and
-//! records how many deps each group declared in a [`DepGroups`] on the def. `run`
-//! rebuilds the same origins from that record and finds each input by equality,
-//! rather than decoding origin ids by prefix.
+//! A group is a set, or it is ordered. The deps of a set share one id,
+//! [`dep_origin`]`(group)`: the run reads their files by path, whichever dep
+//! staged them. A run that reads a group's deps in declared order, or tells
+//! them apart, gives each an id of its own, [`ordered_dep_origin`]`(group, i)`.
+//!
+//! `parse` records which groups are which in a [`DepGroups`] on the def. `run`
+//! rebuilds the same ids from that record and finds each input by equality,
+//! rather than decoding ids by prefix.
 
 use crate::plugingo::pkg_analysis::{GoPackage, decode_go_package};
 use crate::plugingo::toolchain::staged_listing;
@@ -13,10 +17,18 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
-/// Origin id of the `i`-th dep of group `group`. The one place it is spelled:
-/// `parse` names the input with it and `run` looks the input up by it.
-pub(crate) fn dep_origin(group: &str, i: usize) -> String {
-    format!("dep|{group}|{i}")
+/// The id every dep of the set `group` shares. The one place it is spelled:
+/// `parse` names the inputs with it and `run` looks them up by it.
+///
+/// The group comes last, here and in [`ordered_dep_origin`], and what comes
+/// before it is not the author's, so no name a group has makes two ids equal.
+pub(crate) fn dep_origin(group: &str) -> String {
+    format!("dep|{group}")
+}
+
+/// The id of the `i`-th dep of the ordered group `group`.
+pub(crate) fn ordered_dep_origin(group: &str, i: usize) -> String {
+    format!("ordered_dep|{i}|{group}")
 }
 
 /// How `parse` declares one dep: the annotations it carries and whether it is
@@ -40,14 +52,7 @@ impl DepShape {
     }
 }
 
-/// Annotation of every dep input: the index of the dep it was declared as, in
-/// its group. Nothing reads it back. It is there for the key, which holds the
-/// annotations: a run reads a group's deps in declaration order and tells them
-/// apart ([`DepGroups::staged_paths_by_dep`]). The members of a transparent
-/// group are one dep and share its index.
-const DEP_INDEX_ANNOTATION: &str = "dep_index";
-
-/// The list file of `origin`'s dep: the paths it staged, and an input that has
+/// The list file of `origin`: the paths its deps staged, and an input that has
 /// it. A support input can share its dep's origin but has no list, and which
 /// comes first is not in the key, so those are passed over.
 pub(crate) fn staged_list<'i>(
@@ -98,7 +103,7 @@ pub(crate) fn read_golist(
 ) -> anyhow::Result<GoPackage> {
     use anyhow::Context as _;
     let (_, list) = staged_list(&req.inputs, origin).context("the golist dep staged nothing")?;
-    // Every member of a transparent group shares the list: name them all.
+    // Every dep of the group shares the list: name them all.
     let producers: std::collections::BTreeSet<String> = req
         .inputs
         .iter()
@@ -114,26 +119,20 @@ pub(crate) fn read_golist(
     decode_go_package(file).with_context(|| format!("decode the package.bin of {producers}"))
 }
 
-/// The input for the `i`-th dep of `group`, origin [`dep_origin`]`(group, i)`.
-pub(crate) fn dep_input(
+/// The input for a dep of `group`, of id `origin_id`.
+fn dep_input(
     r#ref: hplugin::driver::TargetAddr,
     group: &str,
-    i: usize,
+    origin_id: String,
     shape: DepShape,
 ) -> hplugin::driver::targetdef::Input {
-    let mut annotations = shape.annotations;
-    annotations.insert(DEP_INDEX_ANNOTATION.to_string(), i.to_string());
     hplugin::driver::targetdef::Input {
-        dep_name: String::new(),
-        // Unordered: the order of the deps is in `DEP_INDEX_ANNOTATION`, and
-        // the order of the inputs of one dep (a transparent group's members)
-        // reaches no run, since every reader sorts one dep's files by path or
-        // refuses more than one ([`one_listed`]).
-        slot: Some(hplugin::driver::targetdef::InputSlot::new("deps", group)),
+        slot: None,
+        dep_name: group.to_string(),
         r#ref,
         mode: hplugin::driver::targetdef::InputMode::Standard,
-        origin_id: dep_origin(group, i),
-        annotations,
+        origin_id,
+        annotations: shape.annotations,
         hashed: true,
         runtime: shape.runtime,
         origin: hplugin::driver::targetdef::InputOrigin::Deps,
@@ -141,50 +140,78 @@ pub(crate) fn dep_input(
 }
 
 /// The inputs for a target's `deps`, resolved against `pkg`: groups in sorted
-/// order, so `HashMap` iteration order cannot reach the input list (or a def
-/// hash that folds it in), and each group's deps in declared order. `shape`
+/// order, so `HashMap` iteration order cannot reach the input list, and each
+/// group's deps in declared order. `ordered` names the groups whose deps the
+/// run reads in that order or tells apart; every other group is a set. `shape`
 /// gives the `i`-th dep of a group its [`DepShape`].
+///
+/// The [`DepGroups`] is what the run finds the inputs by.
 pub(crate) fn dep_inputs(
     deps: &HashMap<String, Vec<String>>,
     pkg: &hmodel::htpkg::PkgBuf,
+    ordered: &[&str],
     shape: impl Fn(&str, usize) -> DepShape,
-) -> anyhow::Result<Vec<hplugin::driver::targetdef::Input>> {
+) -> anyhow::Result<(Vec<hplugin::driver::targetdef::Input>, DepGroups)> {
     use anyhow::Context as _;
     let mut groups: Vec<(&String, &Vec<String>)> = deps.iter().collect();
     groups.sort_unstable_by_key(|(group, _)| *group);
     let mut out = Vec::with_capacity(groups.iter().map(|(_, addrs)| addrs.len()).sum());
+    let mut record = BTreeMap::new();
     for (group, addrs) in groups {
+        if addrs.is_empty() {
+            continue;
+        }
+        let kind = if ordered.contains(&group.as_str()) {
+            DepGroup::Ordered(addrs.len())
+        } else {
+            DepGroup::Set
+        };
+        record.insert(group.clone(), kind);
         for (i, addr) in addrs.iter().enumerate() {
             let r#ref = hplugin::driver::TargetAddr::parse(addr, pkg)
                 .with_context(|| format!("parse dep addr {addr}"))?;
-            out.push(dep_input(r#ref, group, i, shape(group, i)));
+            let origin_id = match kind {
+                DepGroup::Set => dep_origin(group),
+                DepGroup::Ordered(_) => ordered_dep_origin(group, i),
+            };
+            out.push(dep_input(r#ref, group, origin_id, shape(group, i)));
         }
     }
-    Ok(out)
+    Ok((out, DepGroups(record)))
 }
 
-/// How many deps each group of a target's `deps` declared, kept on the def so
-/// `run` can rebuild every origin `parse` handed out.
+/// How the run finds the deps of a group that declared at least one.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+enum DepGroup {
+    /// All under one id.
+    Set,
+    /// This many, each under the id of its position.
+    Ordered(usize),
+}
+
+/// The groups of a target's `deps`, kept on the def so `run` can rebuild every
+/// id `parse` handed out.
 ///
-/// Never hashed. The key holds each dep that staged something: its content, its
-/// group and, in [`DEP_INDEX_ANNOTATION`], which dep of the group it is, so
-/// moving a member from one transparent group to the next moves the key. A
-/// dep that staged nothing is not in the key and reads as an empty entry; a
-/// driver that pairs the deps with a list of its own hashes that list.
-/// `#[serde(default)]` at each use, so a def serialized before the field existed
-/// still decodes (to "no deps", which `run` reads as nothing staged).
+/// Never hashed. The key holds each dep that staged something, its content and
+/// its id, so moving a member from one transparent group to the next of an
+/// ordered group moves the key. A dep that staged nothing is not in the key and
+/// reads as an empty entry; a driver that pairs the deps with a list of its own
+/// hashes that list.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
-pub(crate) struct DepGroups(BTreeMap<String, usize>);
+pub(crate) struct DepGroups(BTreeMap<String, DepGroup>);
 
 impl DepGroups {
-    pub(crate) fn of(deps: &HashMap<String, Vec<String>>) -> Self {
-        Self(deps.iter().map(|(g, a)| (g.clone(), a.len())).collect())
-    }
-
-    /// The origins of `group`'s deps, in declaration order.
+    /// The ids of `group`'s deps, in declaration order: one for a set, however
+    /// many deps it has, and none for a group without deps.
     pub(crate) fn origins<'s>(&'s self, group: &'s str) -> impl Iterator<Item = String> + 's {
-        let n = self.0.get(group).copied().unwrap_or(0);
-        (0..n).map(move |i| dep_origin(group, i))
+        let (set, n) = match self.0.get(group) {
+            None => (false, 0),
+            Some(DepGroup::Set) => (true, 0),
+            Some(DepGroup::Ordered(n)) => (false, *n),
+        };
+        set.then(|| dep_origin(group))
+            .into_iter()
+            .chain((0..n).map(move |i| ordered_dep_origin(group, i)))
     }
 
     /// The address of the target behind `group`'s first staged dep, as the
@@ -199,14 +226,15 @@ impl DepGroups {
         })
     }
 
-    /// Every file `group`'s deps staged: the deps in declaration order (Go is
-    /// given a package's `GoFiles` before its `TestGoFiles`), each dep's files
-    /// by path.
+    /// Every file `group`'s deps staged: a set's by path; an ordered group's
+    /// dep by dep (Go is given a package's `GoFiles` before its `TestGoFiles`),
+    /// each dep's files by path.
     ///
-    /// Per origin, not per input: a dep that produces several artifacts (an fs
-    /// glob, a `group`) reaches the driver as several inputs sharing one origin,
-    /// and that origin's one list file already names every file. Reading the list
-    /// once per input yields each file once per artifact.
+    /// Per origin, not per input: the deps of a set, and the artifacts of a dep
+    /// that produces several (an fs glob, a `group`), reach the driver as
+    /// several inputs sharing one origin, and that origin's one list file
+    /// already names every file. Reading the list once per input yields each
+    /// file once per artifact.
     ///
     /// An origin with no staged input contributes nothing: the engine elides a
     /// dep that produced no artifacts (a query that matched nothing), and a
@@ -223,15 +251,15 @@ impl DepGroups {
             .collect())
     }
 
-    /// [`Self::staged_paths`], one entry per declared dep of `group`, in
-    /// declaration order: the `i`-th entry is what the `i`-th dep staged, and is
-    /// empty for a dep that staged nothing. For a driver that pairs each dep with
-    /// something its spec says about that dep.
+    /// [`Self::staged_paths`], one entry per id of `group`: for an ordered
+    /// group the `i`-th entry is what the `i`-th dep staged, and is empty for a
+    /// dep that staged nothing. For a driver that pairs each dep with something
+    /// its spec says about that dep.
     ///
     /// An entry is sorted by path: the order a group, transparent or
-    /// relocating, lists its deps in reaches the list file but not this
-    /// target's key
-    /// ([`InputSlot`](hplugin::driver::targetdef::InputSlot)).
+    /// relocating, lists its deps in, and the order of a set's deps, reach the
+    /// list file but not this target's key
+    /// ([`origin_id`](hplugin::driver::targetdef::Input::origin_id)).
     pub(crate) fn staged_paths_by_dep(
         &self,
         req: &ManagedRunRequest<'_, '_>,
@@ -262,9 +290,9 @@ impl DepGroups {
         Ok(by_dep)
     }
 
-    /// The first file `group`'s deps staged: the one path of a one-output
-    /// group (a lib archive, its facts, a tool binary). Errors when the group
-    /// staged nothing.
+    /// The first file, by path, that `group`'s deps staged: the one path of a
+    /// one-output group (a lib archive, its facts, a tool binary). Errors when
+    /// the group staged nothing.
     pub(crate) fn single_staged_path(
         &self,
         req: &ManagedRunRequest<'_, '_>,
@@ -307,7 +335,7 @@ pub(crate) mod tests {
                 "golist.list",
                 &files.each_ref().map(String::as_str),
             );
-            let e = run(dir.path(), input(&dep_origin("golist", 0), Some(list)))
+            let e = run(dir.path(), input(&dep_origin("golist"), Some(list)))
                 .expect_err("two package.bin, picked by the order they are listed in");
             let e = format!("{e:#}");
             assert!(
@@ -353,16 +381,28 @@ pub(crate) mod tests {
     }
 
     /// `single_staged_path` over `inputs`, for a def whose `lib` group
-    /// declared `n` deps.
-    fn single(inputs: Vec<ManagedRunInput>, n: usize) -> anyhow::Result<String> {
-        with_deps(inputs, n, |deps, req| deps.single_staged_path(req, "lib"))
+    /// is `group` (`None`: it declared no dep).
+    fn single(inputs: Vec<ManagedRunInput>, group: Option<DepGroup>) -> anyhow::Result<String> {
+        with_deps(inputs, group, |deps, req| {
+            deps.single_staged_path(req, "lib")
+        })
     }
 
-    /// `read` over a run given `inputs`, for a def whose `lib` group declared
-    /// `n` deps.
+    /// `groups`, each a set.
+    pub(crate) fn sets(groups: &[&str]) -> DepGroups {
+        DepGroups(
+            groups
+                .iter()
+                .map(|g| (g.to_string(), DepGroup::Set))
+                .collect(),
+        )
+    }
+
+    /// `read` over a run given `inputs`, for a def whose `lib` group is
+    /// `group`.
     fn with_deps<T>(
         inputs: Vec<ManagedRunInput>,
-        n: usize,
+        group: Option<DepGroup>,
         read: impl FnOnce(&DepGroups, &ManagedRunRequest<'_, '_>) -> T,
     ) -> T {
         let def = TargetDef::default();
@@ -374,7 +414,100 @@ pub(crate) mod tests {
             sandbox_pkg_dir: std::path::PathBuf::new(),
             inputs,
         };
-        read(&DepGroups(BTreeMap::from([("lib".to_string(), n)])), &req)
+        let deps = DepGroups(group.map(|g| ("lib".to_string(), g)).into_iter().collect());
+        read(&deps, &req)
+    }
+
+    /// The ids `parse` gives `deps`, and those `run` looks them up by.
+    fn ids(
+        deps: &[(&str, &[&str])],
+        ordered: &[&str],
+    ) -> (Vec<(String, String)>, Vec<Vec<String>>) {
+        let spec = deps
+            .iter()
+            .map(|(g, a)| (g.to_string(), a.iter().map(|a| a.to_string()).collect()))
+            .collect();
+        let pkg = hmodel::htpkg::PkgBuf::from("p");
+        let (inputs, groups) =
+            dep_inputs(&spec, &pkg, ordered, |_, _| DepShape::staged(&[])).expect("inputs");
+        let given = inputs
+            .into_iter()
+            .map(|i| (i.r#ref.r#ref.format(), i.origin_id))
+            .collect();
+        let read = deps
+            .iter()
+            .map(|(g, _)| groups.origins(g).collect())
+            .collect();
+        (given, read)
+    }
+
+    /// The deps of a set share an id, so listing them in another order gives
+    /// each the id it had; an ordered group's ids follow the order.
+    #[test]
+    fn only_an_ordered_group_puts_a_position_in_an_id() {
+        let sorted = |ordered: &[&str], addrs: &[&str]| {
+            let (mut given, _) = ids(&[("srcs", addrs)], ordered);
+            given.sort();
+            given
+        };
+        assert_eq!(
+            sorted(&[], &["//p:a", "//p:b"]),
+            sorted(&[], &["//p:b", "//p:a"])
+        );
+        assert_ne!(
+            sorted(&["srcs"], &["//p:a", "//p:b"]),
+            sorted(&["srcs"], &["//p:b", "//p:a"])
+        );
+    }
+
+    /// No group name makes the ids of two groups equal, and `run` rebuilds
+    /// every id `parse` gave out.
+    #[test]
+    fn no_two_groups_share_an_id() {
+        let names = [
+            "",
+            "a",
+            "0|a",
+            "a|0",
+            "|a",
+            "1|",
+            "dep|a",
+            "ordered_dep|0|a",
+        ];
+        let deps: Vec<(&str, &[&str])> = names
+            .iter()
+            .map(|n| (*n, &["//p:a", "//p:b"] as &[&str]))
+            .collect();
+        for ordered in [&["", "a", "a|0"] as &[&str], &["0|a", "1|"], &names, &[]] {
+            let (given, read) = ids(&deps, ordered);
+            let distinct: std::collections::BTreeSet<&String> = read.iter().flatten().collect();
+            assert_eq!(
+                distinct.len(),
+                read.iter().map(Vec::len).sum::<usize>(),
+                "{read:?}"
+            );
+            assert_eq!(distinct, given.iter().map(|(_, id)| id).collect());
+        }
+    }
+
+    /// Several deps of a set share one list, read once and by path.
+    #[test]
+    fn a_set_is_read_once_and_by_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for files in [["lib/z.go", "lib/b.go"], ["lib/b.go", "lib/z.go"]] {
+            let list = list_file(dir.path(), "set.list", &files);
+            let origin = dep_origin("lib");
+            let got = with_deps(
+                vec![
+                    input(&origin, Some(list.clone())),
+                    input(&origin, Some(list)),
+                ],
+                Some(DepGroup::Set),
+                |deps, req| deps.staged_paths(req, "lib"),
+            )
+            .expect("staged");
+            assert_eq!(got, ["lib/b.go", "lib/z.go"]);
+        }
     }
 
     /// Several inputs sharing one origin (a dep that produced several
@@ -384,14 +517,14 @@ pub(crate) mod tests {
     fn shared_origin_reads_the_list_once() {
         let dir = tempfile::tempdir().expect("tempdir");
         let list = list_file(dir.path(), "a.list", &["lib/a.a", "lib/b.a"]);
-        let origin = dep_origin("lib", 0);
+        let origin = dep_origin("lib");
         let got = single(
             vec![
                 input(&origin, None),
                 input(&origin, Some(list.clone())),
                 input(&origin, Some(list)),
             ],
-            1,
+            Some(DepGroup::Set),
         )
         .expect("staged");
         assert_eq!(got, "lib/a.a");
@@ -405,10 +538,10 @@ pub(crate) mod tests {
         let test = list_file(dir.path(), "test.list", &["lib/a_test.go"]);
         let got = with_deps(
             vec![
-                input(&dep_origin("lib", 0), Some(go)),
-                input(&dep_origin("lib", 2), Some(test)),
+                input(&ordered_dep_origin("lib", 0), Some(go)),
+                input(&ordered_dep_origin("lib", 2), Some(test)),
             ],
-            3,
+            Some(DepGroup::Ordered(3)),
             |deps, req| deps.staged_paths_by_dep(req, "lib"),
         )
         .expect("staged");
@@ -431,10 +564,10 @@ pub(crate) mod tests {
         let second = list_file(dir.path(), "second.list", &["lib/second.a"]);
         let got = single(
             vec![
-                input(&dep_origin("lib", 0), Some(empty)),
-                input(&dep_origin("lib", 2), Some(second)),
+                input(&ordered_dep_origin("lib", 0), Some(empty)),
+                input(&ordered_dep_origin("lib", 2), Some(second)),
             ],
-            3,
+            Some(DepGroup::Ordered(3)),
         )
         .expect("staged");
         assert_eq!(got, "lib/second.a");
@@ -446,9 +579,12 @@ pub(crate) mod tests {
     fn absent_origin_is_an_error() {
         let dir = tempfile::tempdir().expect("tempdir");
         let other = list_file(dir.path(), "other.list", &["other/x.a"]);
-        for n in [0, 1] {
-            let err = single(vec![input(&dep_origin("other", 0), Some(other.clone()))], n)
-                .expect_err("nothing staged for lib");
+        for group in [None, Some(DepGroup::Set)] {
+            let err = single(
+                vec![input(&dep_origin("other"), Some(other.clone()))],
+                group,
+            )
+            .expect_err("nothing staged for lib");
             assert_eq!(err.to_string(), "no staged file for dep group lib");
         }
     }
@@ -459,10 +595,13 @@ pub(crate) mod tests {
     fn an_unreadable_list_names_its_producer() {
         let dir = tempfile::tempdir().expect("tempdir");
         let gone = dir.path().join("gone.list");
-        let err = single(vec![input(&dep_origin("lib", 0), Some(gone))], 1)
-            .expect_err("the list is gone");
+        let err = single(
+            vec![input(&dep_origin("lib"), Some(gone))],
+            Some(DepGroup::Set),
+        )
+        .expect_err("the list is gone");
         let said = format!("{err:#}");
         assert!(said.contains("//dep:x"), "{said}");
-        assert!(!said.contains(&dep_origin("lib", 0)), "{said}");
+        assert!(!said.contains(&dep_origin("lib")), "{said}");
     }
 }

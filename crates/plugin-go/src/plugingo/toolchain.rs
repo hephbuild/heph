@@ -361,7 +361,7 @@ pub(crate) const GO_TOOLS_UNPACK_ROOT: &str = "gotools";
 pub(crate) const TOOLCHAIN_TOOL_GROUP: &str = "go";
 
 /// The `origin_id` of the toolchain tool input: the tool group `go` (D8).
-pub(crate) const TOOLCHAIN_TOOL_ORIGIN: &str = "tool|go|0";
+pub(crate) const TOOLCHAIN_TOOL_ORIGIN: &str = "tool|go";
 
 /// What the engine's error says when a toolchain is not one file (D19, D33):
 /// the migration from a directory output, before and after. The engine
@@ -399,7 +399,7 @@ pub(crate) fn toolchain_tool_input(
     use hplugin::driver::targetdef::{Input, InputMode, InputOrigin, TOOL_HINT_ANNOTATION};
     Input {
         dep_name: String::new(),
-        slot: Some(hplugin::driver::targetdef::InputSlot::new("go", "")),
+        slot: None,
         r#ref,
         mode: InputMode::Tool,
         origin_id: TOOLCHAIN_TOOL_ORIGIN.to_string(),
