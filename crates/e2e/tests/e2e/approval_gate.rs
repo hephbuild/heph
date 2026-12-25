@@ -81,6 +81,7 @@ fn engine(root: &Path) -> anyhow::Result<Arc<Engine>> {
         ))
     })?;
     e.register_managed_driver(|_| Box::new(pluginexec::Driver::new_bash().with_host_path()))?;
+    e.register_driver(|_| Box::new(heph::plugintemplate::Driver))?;
     let e = Arc::new(e);
     e.install_exec_runner_host();
     Ok(e)
@@ -266,6 +267,20 @@ target(
 )
 "#
     )
+}
+
+/// The one dep of a driver's own option goes by the option's name.
+#[tokio::test]
+async fn a_notice_shows_a_drivers_own_option_by_its_name() -> anyhow::Result<()> {
+    let build = r#"
+target(name = "plan", driver = "bash", run = "echo plan > $OUT", out = "plan.txt")
+target(name = "push", driver = "template", src = ":plan", out = "out.txt", vars = {},
+       approval = {"required": True, "notice": ["src"]})
+"#;
+    let ws = tempfile::tempdir()?;
+    let (_engine, seen) = gated_run(ws.path(), build, None).await?;
+    assert_eq!(seen.texts, [Some("plan\n".to_owned())]);
+    Ok(())
 }
 
 /// A notice shows what the target named so, and nothing else: every dep under

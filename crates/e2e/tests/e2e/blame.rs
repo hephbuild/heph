@@ -756,31 +756,33 @@ async fn missing_transitive_dep_blames_declarer() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `//c:y` declares `//d:missing` in its `deps` and also inherits it from
-/// `//c:lib`, which hands it down. Whichever of the two is reported, the option
-/// is the one the blamed target wrote it in: never `//c:y`'s
-/// `transitive.deps`, nor `//c:lib`'s `deps`.
+/// `//c:y` declares `//d:present|tpyo`, an output group `//d:present` has not,
+/// in its `deps`, and also inherits it from `//c:lib`, which hands it down.
+/// Each of the two mistakes is named after its own declaration.
 #[tokio::test]
-async fn missing_dep_declared_and_inherited_pairs_declarer_and_option() -> anyhow::Result<()> {
+async fn a_dep_declared_and_inherited_is_blamed_on_its_own_declaration() -> anyhow::Result<()> {
     for deps in [
-        r#"deps = ["//d:missing", "//c:lib"]"#,
-        r#"deps = ["//c:lib", "//d:missing"]"#,
+        r#"deps = ["//d:present|tpyo", "//c:lib"]"#,
+        r#"deps = ["//c:lib", "//d:present|tpyo"]"#,
     ] {
         let ws = chain_to_c("", &[("d", D_PRESENT)]);
-        let lib = t("lib", r#"transitive = {"deps": ["//d:missing"]}"#);
+        let lib = t("lib", r#"transitive = {"deps": ["//d:present|tpyo"]}"#);
         ws.write_build_file("c", &format!("{lib}\n{}", t("y", deps)));
         let r = run(&ws.engine, "//a:root").await;
-        assert!(!r.failures.is_empty(), "{deps}: {}", r.describe());
-        for f in &r.failures {
-            let m = missing_dep(f);
-            assert_eq!(m.dep.format(), "//d:missing", "{deps}");
-            let declarer = m.declarer.format();
-            m.assert_says_option(Some(match declarer.as_str() {
-                "//c:y" => "deps",
-                "//c:lib" => "transitive.deps",
-                other => panic!("{deps}: {other} declares no missing dep: {}", r.describe()),
-            }));
-        }
+        let causes = &r.assert_blames("//c:y").record.causes;
+        let mut named: Vec<&str> = causes
+            .iter()
+            .filter_map(|said| Some(said.split_once(": //d:present declares no")?.0))
+            .collect();
+        named.sort_unstable();
+        assert_eq!(
+            named,
+            [
+                r#"//c:lib: input "//d:present|tpyo" in `transitive.deps`"#,
+                r#"//c:y: input "//d:present|tpyo" in `deps`"#,
+            ],
+            "{deps}"
+        );
     }
     Ok(())
 }

@@ -338,6 +338,31 @@ target(
     }
 }
 
+/// A layer's own `srcs` entry that the member of a group beside it also hands
+/// down in its `transitive` is the layer's: a mistake in it is the layer's.
+#[tokio::test]
+async fn an_own_src_a_group_member_also_hands_down_is_the_layers() {
+    let ws = workspace();
+    ws.write_build_file(
+        "app",
+        r#"
+target(name = "file", driver = "bash", run = "echo hi > $OUT", out = "hello")
+target(name = "lib", driver = "bash", run = "echo lib > $OUT", out = "lib",
+       transitive = {"deps": [":file|tpyo"]})
+target(name = "grp", driver = "group", deps = [":lib"])
+target(name = "etc", driver = "oci.layer", srcs = [":grp", ":file|tpyo"], prefix = "/etc")
+"#,
+    );
+    let Err(err) = ws.run("//app:etc").await else {
+        panic!("`:file` declares no output group `tpyo`");
+    };
+    let err = format!("{err:#}");
+    assert!(
+        err.contains("//app:etc: input \"//app:file|tpyo\""),
+        "blames the layer: {err}"
+    );
+}
+
 /// A tar some other tool built, with its own mtimes and owners, written into
 /// the workspace as `app/rootfs.tar`. Returns its bytes.
 fn write_rootfs_tar(ws: &htestkit::Workspace) -> Vec<u8> {

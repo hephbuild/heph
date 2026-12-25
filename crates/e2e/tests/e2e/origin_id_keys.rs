@@ -324,6 +324,31 @@ async fn tools_sharing_a_name_resolve_the_same_in_any_order() -> anyhow::Result<
     assert_stays(&text("\":y\", \":x\""), &text("\":x\", \":y\""), "x").await
 }
 
+/// The target's own tool is on `PATH`, and first in `$TOOL`, whatever a dep
+/// hands down in `transitive.tools` under the same file name: in both orders
+/// of the two addresses.
+#[tokio::test]
+async fn an_own_tool_wins_over_an_inherited_one_of_its_name() {
+    for (own, inherited) in [("a", "z"), ("z", "a")] {
+        let text = [
+            say("a"),
+            say("z"),
+            format!(
+                "target(name = \"t\", driver = \"bash\", out = \"t.txt\", \
+                 run = \"printf t > $OUT\", transitive = {{\"tools\": [\":{inherited}\"]}})\n"
+            ),
+            using(
+                &format!("deps = [\":t\"], tools = [\":{own}\"]"),
+                "say > $OUT; printf ' ' >> $OUT; $TOOL >> $OUT",
+            ),
+        ]
+        .concat();
+        let ws = workspace("p", &text);
+        let built = build(&ws, "//p:use").await.expect("build :use");
+        assert_eq!(built.out, format!("{own} {own}"));
+    }
+}
+
 /// The members of a group handed down in a dep's `transitive.deps`: the
 /// consumer's `$SRC_ONE` lists them by path, so their order is not in its key.
 #[tokio::test]
@@ -515,7 +540,7 @@ async fn relocating_groups_of_one_content_are_read_apart() {
 /// `f` is now. The key of `:one`, which a `${read://…}` of it is memoized
 /// under, holds that address.
 #[tokio::test]
-async fn a_relocating_groups_key_holds_the_package_of_a_nested_member() -> anyhow::Result<()> {
+async fn a_relocating_groups_key_holds_the_package_of_a_nested_member() {
     let group = "target(name = \"g\", driver = \"group\", deps = [\"//:both\"], \
                  include = [\"**/f\"])\n";
     let text = |member: &str| {
@@ -533,12 +558,11 @@ async fn a_relocating_groups_key_holds_the_package_of_a_nested_member() -> anyho
     );
     rewrite_build(&ws, "x", group);
     rewrite_build(&ws, "x/y", group);
-    let first = build(&ws, "//p:one").await?;
+    let first = build(&ws, "//p:one").await.expect("build :one of //x:g");
     rewrite_build(&ws, "p", &text("//x/y:g"));
-    let second = build(&ws, "//p:one").await?;
+    let second = build(&ws, "//p:one").await.expect("build :one of //x/y:g");
     assert_eq!([first.out.as_str(), second.out.as_str()], ["x", "y"]);
     assert_ne!(first.hashin, second.hashin, "the key must move");
-    Ok(())
 }
 
 /// What `:show` prints of a relocating group of `//x:g`, then of `//x/y:g`,

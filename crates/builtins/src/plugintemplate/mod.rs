@@ -154,7 +154,7 @@ impl hplugin::driver::Driver for Driver {
                     hashed: true,
                     runtime: true,
                     origin: InputOrigin::Unspecified,
-                    dep_name: String::new(),
+                    dep_name: "src".to_string(),
                 }],
                 outputs: vec![Output {
                     group: String::new(),

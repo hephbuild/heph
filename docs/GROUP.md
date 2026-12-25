@@ -148,8 +148,9 @@ $SRC_SECOND`.
 
 An approval notice goes by the name of the target's own dep on the group, never
 by the group's names for its members: with `deps = {"plan": ":G"}`, `notice =
-["plan"]` shows every member of `G`. Unnamed deps (`deps = [":G"]`) go by
-`deps`.
+["plan"]` shows every member of `G`. Unnamed deps go by the option they are
+listed in: `deps` for `deps = [":G"]`, and `image`, `src` or `layers` for the
+options of that name of `oci.push`, `template` and `oci.image`.
 
 A driver that takes one thing from a dep refuses a group that hands it
 several: `oci.image`'s `base`, `oci.docker_build`'s `bases` and an entry of

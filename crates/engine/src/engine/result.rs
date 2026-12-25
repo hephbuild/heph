@@ -8488,7 +8488,7 @@ impl Engine {
         def.inputs
             .extend(crate::engine::deferred::inputs_for(&deferred_refs));
 
-        let (all_transitive, merged_transitives) = if apply_transitive {
+        let (all_transitive, mut merged_transitives) = if apply_transitive {
             let (sb, merged) = Arc::clone(&self)
                 .collect_transitive_deps(rs.clone(), addr, &def.inputs)
                 .await?;
@@ -8513,6 +8513,12 @@ impl Engine {
             Some(sb) if !sb.empty() => {
                 let parsed_resources = def.resources.clone();
                 let parsed_timeout = def.timeout;
+                let mut parsed_ids = rustc_hash::FxHashSet::default();
+                for Input { origin_id, .. } in &def.inputs {
+                    if !parsed_ids.contains(origin_id) {
+                        parsed_ids.insert(origin_id.clone());
+                    }
+                }
                 let res = driver
                     .driver
                     .apply_transitive(
@@ -8538,6 +8544,7 @@ impl Engine {
                 }
                 transitive.resources = parsed_resources;
                 transitive.timeout = parsed_timeout;
+                merged_transitives.note_inputs(&parsed_ids, &transitive.inputs);
                 transitive
             }
             _ => def,
@@ -8727,7 +8734,7 @@ impl Engine {
                     if let Some(transitive) = transitive {
                         // `frozen_hash_str` digests the whole addr and formats it, so
                         // build the id only once something will actually merge under
-                        // it. Frozen: the id reaches the consumer's def hash.
+                        // it.
                         let hash = spec.addr.frozen_hash_str();
                         let id = crate::engine::expand::transitive_id(&hash, i);
                         anyhow::Ok(Some((id, transitive, spec, group)))

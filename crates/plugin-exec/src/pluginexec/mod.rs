@@ -675,6 +675,18 @@ fn by_origin<'i>(inputs: impl IntoIterator<Item = &'i Input>) -> Vec<(&'i str, V
     out
 }
 
+/// The tools of `group` by `origin_id`, the ones that win a file name first:
+/// the target's own, then those merged from a dep's `transitive`, the hashed
+/// before the runtime-only. By kind and not by where the group lists them,
+/// which for merged tools is the order of the deps, no part of the cache key.
+fn tools_by_precedence<'i>(group: &str, tools: &'i [Input]) -> Vec<(&'i str, Vec<&'i Input>)> {
+    let kinds =
+        [TOOL, TRANSITIVE_TOOL, TRANSITIVE_RUNTIME_TOOL].map(|prefix| origin_id(prefix, group));
+    let mut by_id = by_origin(tools);
+    by_id.sort_by_key(|(id, _)| kinds.iter().position(|kind| kind == id));
+    by_id
+}
+
 /// The references of `inputs` for a message about all of them, the first few
 /// spelled out: a group can hold hundreds.
 fn refs_label(inputs: &[&Input]) -> String {
@@ -2424,9 +2436,10 @@ impl Driver {
             // inputs can produce the same filename: the same source target
             // referenced through multiple groups, distinct fs:* wrappers
             // around the same on-disk binary, or two different tools. The
-            // first group by name wins, then the smallest staged path in it,
-            // never the order the tools are listed in, which the cache key
-            // leaves out.
+            // first group by name wins, then in it the target's own tool over
+            // an inherited one (`tools_by_precedence`), then the smallest
+            // staged path: never the order the tools are listed in, which the
+            // cache key leaves out.
             //
             // The tools of a group, and the outputs of each, are RunInputs
             // sharing one origin_id; the bridge appends every one's file path
@@ -2452,7 +2465,7 @@ impl Driver {
                 let mut group_seen: std::collections::HashSet<std::ffi::OsString> =
                     std::collections::HashSet::new();
                 let mut files: Vec<String> = Vec::new();
-                for (origin_id, inputs) in by_origin(inputs) {
+                for (origin_id, inputs) in tools_by_precedence(group, inputs) {
                     // Filter to Dep-type — Support inputs that travel with the
                     // tool target's deps share its origin_id but must not be
                     // symlinked into bin/.
@@ -2498,7 +2511,7 @@ impl Driver {
                             refs_label(&inputs)
                         )
                     })?;
-                    let mut any = false;
+                    let mut id_files: Vec<String> = Vec::new();
                     for line in std::io::BufReader::new(list_f).lines() {
                         let file_path = line.with_context(|| {
                             format!("read the tool list of {}", refs_label(&inputs))
@@ -2506,7 +2519,6 @@ impl Driver {
                         if file_path.is_empty() {
                             continue;
                         }
-                        any = true;
                         // Component-wise: `exec_tools/sdk` is not a prefix of
                         // `exec_tools/sdkx/…`. List lines are absolute paths
                         // under the unpack root, in OS and FUSE staging alike.
@@ -2515,11 +2527,13 @@ impl Driver {
                                 *holds_files = true;
                             }
                         }
-                        files.push(file_path);
+                        id_files.push(file_path);
                     }
-                    if !any {
+                    if id_files.is_empty() {
                         anyhow::bail!("tool {} produced no files", refs_label(&inputs));
                     }
+                    id_files.sort_unstable();
+                    files.append(&mut id_files);
                     roots.extend(
                         candidates
                             .into_iter()
@@ -2527,7 +2541,6 @@ impl Driver {
                     );
                 }
 
-                files.sort_unstable();
                 for file_path in files {
                     let filename = std::path::Path::new(&file_path)
                         .file_name()

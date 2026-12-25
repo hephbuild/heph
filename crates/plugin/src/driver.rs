@@ -1226,8 +1226,11 @@ pub mod targetdef {
         #[serde(skip)]
         pub origin: InputOrigin,
         /// The name the target's author gave this dep (`deps = {"lib":
-        /// [...]}`), empty when the dep is unnamed. For people (an approval
-        /// notice shows a dep by it), and for the expansion of a transparent
+        /// [...]}`). Of a dep the author does not name otherwise it is the
+        /// name of the option it is in (`image`), or empty where
+        /// [`origin`](Self::origin) names that option (`deps`). For people (an
+        /// approval notice shows a dep by it, or by that option when it is
+        /// empty), and for the expansion of a transparent
         /// def, whose consumers select by it: such a def names every dep or
         /// none. A member expansion places in a consumer's inputs carries the
         /// consumer's name for the group, not the group's own for it. Not in

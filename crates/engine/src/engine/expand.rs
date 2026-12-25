@@ -1190,22 +1190,17 @@ mod edge_future_size_tests {
     }
 }
 
-/// What the id of every sandbox entry merged from a `transitive` starts with;
-/// see [`transitive_id`].
-pub(crate) const TRANSITIVE_PREFIX: &str = "_transitive_";
-
 /// The id the transitive declarations of a consumer's `i`th dep merge into its
 /// sandbox under, where `hash` is that dep's `addr.frozen_hash_str()`.
 /// `merge_sandbox` appends `_<kind>_<member id>` to it, nested once per group
 /// the entry came through.
 ///
 /// It holds an address and a position, so it is no
-/// [`origin_id`](Input::origin_id) for the input a driver makes of the entry.
-/// The format is frozen all the same: a driver may fold it into the
-/// consumer's def hash. Nothing reads it back: who declared a merged input is
-/// [`MergedTransitives`]'s, recorded at the merge.
+/// [`origin_id`](Input::origin_id) for the input a driver makes of the entry,
+/// and nothing for a driver to hash. Nothing reads it back: who declared a
+/// merged input is [`MergedTransitives`]'s, recorded at the merge.
 pub(crate) fn transitive_id(hash: &str, i: usize) -> String {
-    format!("{TRANSITIVE_PREFIX}{hash}_{i}")
+    format!("_transitive_{hash}_{i}")
 }
 
 /// The option of its declarer's `transitive` a merged input was declared
@@ -1290,39 +1285,52 @@ impl TransitiveDecl {
 /// hash and the deps' hashouts, never this, and no driver sees it.
 #[derive(Debug, Default)]
 pub(crate) struct MergedTransitives {
-    // A handful of entries, scanned only for a failure or a report.
-    entries: Vec<(TargetAddr, TransitiveDecl)>,
+    // By reference: a merge looks up each entry it adds.
+    deps: FxHashMap<TargetAddr, TransitiveDecl>,
+    tools: FxHashMap<TargetAddr, TransitiveDecl>,
+    /// The `origin_id`s only the driver's `apply_transitive` gave out.
+    ids: FxHashSet<String>,
 }
 
 impl MergedTransitives {
-    /// The record of `input`, when the def merged it from a `transitive`.
-    ///
-    /// The driver gives a merged input an id of its own, so the input is found
-    /// by what it references, and as what. One that names its option is the
-    /// target's own, whatever a `transitive` declares beside it.
-    pub(crate) fn get(&self, input: &Input) -> Option<&TransitiveDecl> {
-        if input.origin != InputOrigin::Unspecified {
-            return None;
+    /// Record which inputs of a def its driver made of the merged entries:
+    /// `inputs` are the def's after `apply_transitive`, `parsed` the
+    /// `origin_id`s it had before. A merged input never shares an id with one
+    /// the target declares itself ([`Input::origin_id`]).
+    pub(crate) fn note_inputs(&mut self, parsed: &FxHashSet<String>, inputs: &[Input]) {
+        for Input { origin_id, .. } in inputs {
+            if !parsed.contains(origin_id) && !self.ids.contains(origin_id) {
+                self.ids.insert(origin_id.clone());
+            }
         }
-        self.find(
-            &input.r#ref,
-            match input.mode {
-                InputMode::Tool => TransitiveOption::Tools,
-                InputMode::Standard | InputMode::Link => TransitiveOption::Deps,
-            },
-        )
     }
 
-    fn find(&self, r: &TargetAddr, option: TransitiveOption) -> Option<&TransitiveDecl> {
-        self.entries
-            .iter()
-            .find(|(at, decl)| decl.option == option && at == r)
-            .map(|(_, decl)| decl)
+    /// The record of `input`, when the def merged it from a `transitive`.
+    ///
+    /// Its id says that it is merged ([`note_inputs`](Self::note_inputs)), and
+    /// is the driver's own, so the record is found by what the input
+    /// references, and as what.
+    pub(crate) fn get(&self, input: &Input) -> Option<&TransitiveDecl> {
+        if !self.ids.contains(&input.origin_id) {
+            return None;
+        }
+        self.of(match input.mode {
+            InputMode::Tool => TransitiveOption::Tools,
+            InputMode::Standard | InputMode::Link => TransitiveOption::Deps,
+        })
+        .get(&input.r#ref)
+    }
+
+    fn of(&self, option: TransitiveOption) -> &FxHashMap<TargetAddr, TransitiveDecl> {
+        match option {
+            TransitiveOption::Deps => &self.deps,
+            TransitiveOption::Tools => &self.tools,
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.deps.is_empty() && self.tools.is_empty()
     }
 
     /// Merge `inbound`, the `transitive` of the consumer's dep `from`, into
@@ -1341,10 +1349,16 @@ impl MergedTransitives {
         let direct: Arc<[Addr]> = Arc::from([from.clone()]);
         // One chain per member chain of the group's, shared by its entries.
         let mut through: FxHashMap<*const Addr, Arc<[Addr]>> = FxHashMap::default();
-        let entries = &mut self.entries;
         sb.merge_sandbox_noting(inbound, id, |entry, r| {
             let option = TransitiveOption::from(entry);
-            let decl = match inner.and_then(|inner| inner.find(r, option)) {
+            let merged = match option {
+                TransitiveOption::Deps => &mut self.deps,
+                TransitiveOption::Tools => &mut self.tools,
+            };
+            if merged.contains_key(r) {
+                return;
+            }
+            let decl = match inner.and_then(|inner| inner.of(option).get(r)) {
                 Some(inner) => TransitiveDecl {
                     via: Arc::clone(
                         through
@@ -1363,7 +1377,7 @@ impl MergedTransitives {
                     option,
                 },
             };
-            entries.push((r.clone(), decl));
+            merged.insert(r.clone(), decl);
         });
     }
 }
@@ -1371,13 +1385,6 @@ impl MergedTransitives {
 #[cfg(test)]
 mod transitive_tests {
     use super::*;
-
-    /// The id reaches the def hash: a byte of change moves every consumer's
-    /// cache key.
-    #[test]
-    fn transitive_id_format_is_frozen() {
-        assert_eq!(transitive_id("ab12", 3), "_transitive_ab12_3");
-    }
 
     /// A diagnostic about an input points at the option it was declared
     /// in: one of the call's own by its origin, or `transitive` for either
@@ -2252,6 +2259,7 @@ mod tests {
         };
         let own = Input {
             origin: InputOrigin::Tools,
+            origin_id: "tool|".to_owned(),
             ..merged.clone()
         };
         let real = hmodel::htaddr::parse_addr("//pkg:real")?;
@@ -2282,6 +2290,10 @@ mod tests {
         let id = transitive_id(&decoy.frozen_hash_str(), 0);
         let mut merged = MergedTransitives::default();
         merged.merge(&mut Sandbox::default(), inbound, &id, &real, None);
+        merged.note_inputs(
+            &FxHashSet::from_iter(["tool|".to_owned()]),
+            std::slice::from_ref(&missing),
+        );
         let mut def = declaring(vec![input("//pkg:ok", "dep|0", &[]), missing]);
         def.merged_transitives = merged;
 
@@ -2371,11 +2383,19 @@ mod tests {
         from_plain.push_dep(dep("//x:three", "dep||0")?);
         rec.merge(&mut sb, from_plain, "cp", &consumer_dep, None);
 
-        // Found by what it references and as what, whatever its id is.
+        // Found by what it references and as what, under any id the driver
+        // gave out for merged entries.
         let read_as = |r: &str, mode| Input {
             mode,
             ..input(r, "the driver's", &[])
         };
+        rec.note_inputs(
+            &FxHashSet::from_iter(["own".to_owned()]),
+            &[
+                input("//x:one", "own", &[]),
+                read_as("//x:one", InputMode::Standard),
+            ],
+        );
         let decl = |r: &str, mode| {
             rec.get(&read_as(r, mode))
                 .map(|d| (d.via.to_vec(), d.option))
@@ -2403,12 +2423,9 @@ mod tests {
         ] {
             assert_eq!(decl(r, mode), None, "{r}");
         }
-        // The target's own dep on the same target.
-        let own = Input {
-            origin: InputOrigin::Deps,
-            ..read_as("//x:one", InputMode::Standard)
-        };
-        assert!(rec.get(&own).is_none());
+        // The target's own dep on the same target, which says nothing of the
+        // option it is in.
+        assert!(rec.get(&input("//x:one", "own", &[])).is_none());
 
         let via = |r: &str, mode| rec.get(&read_as(r, mode)).map(|d| Arc::clone(&d.via));
         assert!(matches!(

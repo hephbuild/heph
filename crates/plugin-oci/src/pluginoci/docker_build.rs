@@ -362,6 +362,12 @@ fn context_origin(group: &str) -> String {
     format!("context|{group}")
 }
 
+/// The `dep_name` of a dep of `group` in the option `option`: a plain list has
+/// no group name, and its deps go by the option's.
+fn name_or(group: &str, option: &str) -> String {
+    if group.is_empty() { option } else { group }.to_string()
+}
+
 /// Origin id of the image `bases` gives the build context `name`.
 fn base_origin(name: &str) -> String {
     format!("base|{name}")
@@ -486,10 +492,8 @@ struct DockerBuildDef {
 /// arg. Both change what a given input set produces.
 ///
 /// v5: `context`, `context_by_platform` and `bases` hash the target *addresses*
-/// they map each name to, not just the names. Correctness, not layout: `hashin`
-/// then folded an unlabeled multiset of dep hashouts, so swapping two groups'
-/// targets left the key untouched while changing the `SRC_*` args and the
-/// `FROM` resolution. It binds each dep's id now.
+/// they map each name to, not just the names. Which content is read under which
+/// name is in the key by itself, through each dep's id.
 const DOCKER_BUILD_FORMAT_VERSION: u32 = 5;
 
 impl Hash for DockerBuildDef {
@@ -859,7 +863,7 @@ impl ManagedDriver for Driver {
         // not have to also list it in `context` and spell the path it lands at.
         if let Some(r#ref) = dockerfile_ref {
             inputs.push(Input {
-                dep_name: String::new(),
+                dep_name: "dockerfile".to_string(),
                 r#ref,
                 mode: InputMode::Standard,
                 origin: InputOrigin::Unspecified,
@@ -901,7 +905,7 @@ impl ManagedDriver for Driver {
                     let r#ref = TargetAddr::parse(r, &pkg)?;
                     addrs.push(r#ref.to_string());
                     inputs.push(Input {
-                        dep_name: group.clone(),
+                        dep_name: name_or(group, "context_by_platform"),
                         r#ref,
                         mode: InputMode::Standard,
                         origin: InputOrigin::Unspecified,
@@ -936,7 +940,7 @@ impl ManagedDriver for Driver {
                 let r#ref = TargetAddr::parse(r, &pkg)?;
                 addrs.push(r#ref.to_string());
                 inputs.push(Input {
-                    dep_name: group.clone(),
+                    dep_name: name_or(group, "context"),
                     r#ref,
                     mode: InputMode::Standard,
                     origin: InputOrigin::Unspecified,

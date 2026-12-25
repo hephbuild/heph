@@ -531,7 +531,7 @@ impl ManagedDriver for Driver {
                 labels: req.target_spec.labels.clone(),
                 raw_def: Arc::new(def),
                 inputs: vec![Input {
-                    dep_name: String::new(),
+                    dep_name: "image".to_string(),
                     r#ref: image_ref,
                     mode: InputMode::Standard,
                     origin: InputOrigin::Unspecified,

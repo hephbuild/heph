@@ -261,7 +261,7 @@ impl ManagedDriver for Driver {
                 labels: req.target_spec.labels.clone(),
                 raw_def: Arc::new(def),
                 inputs: std::iter::once(Input {
-                    dep_name: String::new(),
+                    dep_name: "image".to_string(),
                     r#ref: image_ref,
                     mode: InputMode::Standard,
                     origin: InputOrigin::Unspecified,
@@ -394,6 +394,8 @@ mod tests {
         // Pinned to the archive group "", not all groups.
         assert_eq!(resp.target_def.inputs[0].r#ref.output.as_deref(), Some(""));
         assert_eq!(resp.target_def.inputs[0].r#ref.r#ref.format(), "//app:img");
+        // `approval = {"notice": ["image"]}` shows it by this name.
+        assert_eq!(resp.target_def.inputs[0].dep_name, "image");
         // One output, in the default group: what `${read://app:push}` reads.
         let [out] = resp.target_def.outputs.as_slice() else {
             panic!("one output, got {}", resp.target_def.outputs.len());
