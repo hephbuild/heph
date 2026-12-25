@@ -47,6 +47,10 @@
 //!
 //! A search is rare, for most waits go up: what a computation starts is above
 //! it, and one that nobody waits for starts [below](below_all) all there are.
+//! It is dearest where one computation starts many that then wait for each
+//! other, those at the bottom first: each wait lifts all under it once more. A
+//! node is lifted at most once for each step of the longest way to it, so all
+//! waits in flight together cost at most their number times that length.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -1059,7 +1063,7 @@ mod tests {
                 if made == "bottom first" {
                     chain.reverse();
                 }
-                let mut pairs: Vec<_> = chain.windows(2).collect();
+                let mut pairs: Vec<_> = std::iter::zip(&chain, chain.iter().skip(1)).collect();
                 if made == "bottom first" {
                     pairs.reverse();
                 }
@@ -1071,15 +1075,46 @@ mod tests {
                 }
                 let waits: Vec<_> = pairs
                     .iter()
-                    .map(|pair| match pair {
-                        [from, on] => join(from, on).expect("no cycle"),
-                        _ => unreachable!("windows of two"),
-                    })
+                    .map(|(from, on)| join(from, on).expect("no cycle"))
                     .collect();
                 drop(waits);
             }
         }
         let took = started.elapsed();
+        assert!(took < Duration::from_secs(30), "took {took:?}");
+    }
+
+    /// One node waits for a whole graph, entered from the bottom, in which each
+    /// node then waits for some below: every wait goes against the order they
+    /// were made in, and lifts all under it once more. The dearest shape there
+    /// is (module docs), as large as a deep build has it.
+    #[test]
+    fn the_waits_of_one_waiter_on_a_deep_graph_are_bounded() {
+        const DEEP: usize = 100;
+        const WIDE: usize = 100;
+        let started = std::time::Instant::now();
+        let mut rand = Rand(7);
+        let root = Node::first();
+        let mut waits = Vec::new();
+        let mut below: Vec<Arc<Node>> = Vec::new();
+        for _ in 0..DEEP {
+            let mut layer = Vec::new();
+            for _ in 0..WIDE {
+                let node = Arc::new(Node::default());
+                waits.push(WaitGuard::enter_for(
+                    Arc::clone(&root) as _,
+                    Arc::clone(&node) as _,
+                ));
+                for _ in 0..10.min(below.len()) {
+                    let on = below.get(rand.below(below.len())).expect("a node");
+                    waits.push(join(&node, on).expect("no cycle"));
+                }
+                layer.push(node);
+            }
+            below = layer;
+        }
+        let took = started.elapsed();
+        println!("{} waits in {took:?}", waits.len());
         assert!(took < Duration::from_secs(30), "took {took:?}");
     }
 
