@@ -27,7 +27,8 @@
 //!
 //! Entry paths are rewritten; symlink *targets* are not. A relative symlink
 //! survives a mapping that moves both its ends by the same amount, and can
-//! dangle under one that moves or drops only one of them.
+//! dangle under one that moves or drops only one of them. One the mapping
+//! would lead out of the root is an error of whoever reads the view.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -53,8 +54,35 @@ impl PathMapping {
         self.0.get(src).map(PathBuf::as_path)
     }
 
-    /// Every `(source, destination)` pair, in sorted source order. Drives the
-    /// `inspect` rendering, so a user can see where each file went.
+    /// `entry` of the source as the view presents it, `None` when the view
+    /// leaves it out. Every way a view is read goes through here.
+    ///
+    /// A relative link that climbs out of the root from its new place, and did
+    /// not from its old one, is refused: it would read the host.
+    fn rewrite(&self, mut entry: WalkEntry) -> anyhow::Result<Option<WalkEntry>> {
+        let Some(dst) = self.get(&entry.path) else {
+            return Ok(None);
+        };
+        if let WalkEntryKind::Symlink { target } = &entry.kind {
+            let climbs = |link: &Path| {
+                let from = link.parent().unwrap_or(Path::new(""));
+                crate::paths::lexical(&from.join(target)).starts_with("..")
+            };
+            if climbs(dst) && !climbs(&entry.path) {
+                anyhow::bail!(
+                    "the symlink '{}' -> '{}' is moved to '{}', from where it leads out of the \
+                     workspace: leave it out, or keep it as deep as it was",
+                    entry.path.display(),
+                    target.display(),
+                    dst.display(),
+                );
+            }
+        }
+        entry.path = dst.to_path_buf();
+        Ok(Some(entry))
+    }
+
+    /// Every `(source, destination)` pair, in sorted source order.
     pub fn pairs(&self) -> impl Iterator<Item = (&Path, &Path)> {
         self.0.iter().map(|(s, d)| (s.as_path(), d.as_path()))
     }
@@ -214,14 +242,8 @@ impl Content for ViewContent {
     /// here.
     fn walk(&self) -> anyhow::Result<Box<dyn Iterator<Item = anyhow::Result<WalkEntry>> + '_>> {
         let inner = self.source.walk().context("walk view source")?;
-        Ok(Box::new(inner.filter_map(move |entry| match entry {
-            Err(e) => Some(Err(e)),
-            Ok(entry) => self.mapping.get(&entry.path).map(|dst| {
-                Ok(WalkEntry {
-                    path: dst.to_path_buf(),
-                    kind: entry.kind,
-                })
-            }),
+        Ok(Box::new(inner.filter_map(move |entry| {
+            entry.and_then(|e| self.mapping.rewrite(e)).transpose()
         })))
     }
 
@@ -297,11 +319,11 @@ fn pack_view(
 ) -> anyhow::Result<()> {
     let mut builder = tar::Builder::new(w);
     for entry in source.walk().context("walk view source for packing")? {
-        let mut entry = entry.context("read view source entry while packing")?;
-        let Some(dst) = mapping.get(&entry.path) else {
+        let entry = entry.context("read view source entry while packing")?;
+        let Some(mut entry) = mapping.rewrite(entry)? else {
             continue;
         };
-        let dst = dst.to_path_buf();
+        let dst = entry.path;
         match &mut entry.kind {
             WalkEntryKind::File { data, x, size } => {
                 let mut header = tar::Header::new_gnu();
@@ -672,6 +694,69 @@ mod tests {
                 ("lib/server".to_string(), "elf".to_string()),
             ]
         );
+    }
+
+    /// A link that stayed inside the root where the source had it, and climbs
+    /// out of it from its new place, would read the host: `walk` and `reader`
+    /// both refuse it. One that climbs out already, or is absolute, is the
+    /// source's own.
+    #[test]
+    fn a_link_the_view_moves_out_of_the_root_is_refused() {
+        struct Link(&'static str);
+
+        impl Content for Link {
+            fn reader(&self) -> anyhow::Result<Box<dyn std::io::Read>> {
+                anyhow::bail!("not used")
+            }
+            fn walk(
+                &self,
+            ) -> anyhow::Result<Box<dyn Iterator<Item = anyhow::Result<WalkEntry>> + '_>>
+            {
+                Ok(Box::new(std::iter::once(Ok(WalkEntry {
+                    path: PathBuf::from("app/out/cur"),
+                    kind: WalkEntryKind::Symlink {
+                        target: PathBuf::from(self.0),
+                    },
+                }))))
+            }
+            fn hashout(&self) -> anyhow::Result<String> {
+                Ok("h".to_string())
+            }
+            fn entry_paths(&self) -> anyhow::Result<Vec<PathBuf>> {
+                Ok(vec![PathBuf::from("app/out/cur")])
+            }
+        }
+
+        for (target, dst, refused) in [
+            ("../../shared", "cur", true),
+            ("../x/../../shared", "bin/cur", true),
+            ("../../shared", "a/b/cur", false),
+            ("../out/x", "lib/cur", false),
+            ("x", "cur", false),
+            ("../../../shared", "cur", false),
+            ("/etc/passwd", "cur", false),
+        ] {
+            let view = ViewContent::new(Arc::new(Link(target)), mapping(&[("app/out/cur", dst)]));
+            let walked = view
+                .walk()
+                .expect("walk")
+                .collect::<anyhow::Result<Vec<_>>>()
+                .map(drop)
+                .map_err(|e| format!("{e:#}"));
+            let packed = std::io::copy(&mut view.reader().expect("reader"), &mut std::io::sink())
+                .map(drop)
+                .map_err(|e| e.to_string());
+            for (how, got) in [("walk", walked), ("reader", packed)] {
+                let Err(e) = got else {
+                    assert!(!refused, "{how}: {target} at {dst} must be refused");
+                    continue;
+                };
+                assert!(refused, "{how}: {target} at {dst}: {e}");
+                for part in ["app/out/cur", target, dst] {
+                    assert!(e.contains(part), "{how}: {part} is not in: {e}");
+                }
+            }
+        }
     }
 
     /// A failure inside the packer thread must surface as a read error, not as
