@@ -4282,7 +4282,9 @@ pub trait Driver: Send + Sync {
     /// Whether a consumer of this driver's targets gets the `transitive` of the
     /// targets' deps, as it would by depending on those directly. For a driver
     /// that re-exports what its deps are, not one that makes something of them.
-    /// False (the default): a consumer gets the target's own `transitive`.
+    /// The target's own `transitive` is added to it, and wins where both set
+    /// one variable. False (the default): a consumer gets the target's own
+    /// `transitive` alone.
     ///
     /// True makes the engine build the target's def while it builds a
     /// consumer's, so it is asked of the driver, before any def is at hand.

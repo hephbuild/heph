@@ -403,6 +403,64 @@ target(name = "again", driver = "relocate", dep = ":moved", rename = "bin/again"
     Ok(())
 }
 
+/// A `transitive` on the forwarding target itself is an ordinary target's: its
+/// consumers get it beside what the deps hand down, through a second
+/// forwarding target too.
+#[tokio::test]
+async fn a_forwarding_targets_own_transitive_reaches_its_consumers() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        PKG,
+        r#"
+target(name = "own", driver = "bash", run = "printf own > $OUT", out = "own.txt")
+target(name = "dep", driver = "bash", run = "printf dep > $OUT", out = "dep.txt")
+target(name = "lib", driver = "bash", run = "printf lib > $OUT", out = "lib.txt",
+       transitive = {"deps": {"dep": [":dep"]}, "env": {"WHO": "lib", "FROM_LIB": "yes"}})
+OWN = {"deps": {"own": [":own"]}, "env": {"WHO": "own"}}
+target(name = "moved", driver = "relocate", dep = ":lib", prefix = "x", transitive = OWN)
+target(name = "grouped", driver = "group", deps = [":lib"], transitive = OWN)
+target(name = "again", driver = "group", deps = [":moved"])
+[
+    target(
+        name = "use_" + n,
+        driver = "bash",
+        run = ['printf "%s %s %s %s" "$(cat $SRC_OWN)" "$(cat $SRC_DEP)" "$WHO" "$FROM_LIB" > $OUT'],
+        out = "out.txt",
+        deps = {"in": [":" + n]},
+    )
+    for n in ["moved", "grouped", "again"]
+]
+"#,
+    );
+    for n in ["moved", "grouped", "again"] {
+        let out = output(&ws, &format!("//reloc:use_{n}")).await?;
+        assert_eq!(out, "own dep own yes", "use_{n}");
+    }
+    Ok(())
+}
+
+/// Two relocates of each other: collecting what a dep hands down builds the
+/// dep's def, so the cycle must end in an error there rather than in a wait.
+#[tokio::test]
+async fn relocates_in_a_cycle_are_refused() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        PKG,
+        r#"
+target(name = "a", driver = "relocate", dep = ":b", prefix = "x")
+target(name = "b", driver = "relocate", dep = ":a", prefix = "x")
+target(name = "use", driver = "bash", run = "touch $OUT", out = "o", deps = [":a"])
+"#,
+    );
+    for addr in ["//reloc:a", "//reloc:use"] {
+        let err = tokio::time::timeout(std::time::Duration::from_secs(20), refusal(&ws, addr))
+            .await
+            .unwrap_or_else(|_| panic!("{addr} hung on the cycle"));
+        assert!(err.contains("cyclic dependency"), "{addr}: {err}");
+    }
+    Ok(())
+}
+
 /// Inline dep filters (`//foo:bar[…]`) accept globs, not just exact paths.
 #[tokio::test]
 async fn inline_dep_filters_accept_globs() -> anyhow::Result<()> {
