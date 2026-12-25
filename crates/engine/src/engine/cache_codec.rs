@@ -255,12 +255,15 @@ pub(crate) fn remote_entry_name(local: &str, digest: &blake3::Hash) -> String {
 }
 
 /// `(digest, entry)` of a remote blob name. The digest is `None` for the plain
-/// `<entry>` an older heph uploads, and overwrites in place.
+/// `<entry>` an older heph uploads, and overwrites in place. One that shares
+/// this home uploads a blob this version stored as `g<generation>.<entry>`: the
+/// generation says nothing there, so the entry is what follows it.
 pub(crate) fn parse_remote_entry_name(remote: &str) -> (Option<&str>, &str) {
-    match tagged(remote, 'c', DIGEST_HEX_LEN) {
-        Some((digest, entry)) => (Some(digest), entry),
-        None => (None, remote),
+    if let Some((digest, entry)) = tagged(remote, 'c', DIGEST_HEX_LEN) {
+        return (Some(digest), entry);
     }
+    let entry = tagged(remote, 'g', GENERATION_HEX_LEN).map_or(remote, |(_, entry)| entry);
+    (None, entry)
 }
 
 /// The local name a mirror of the remote blob `remote` gives it. A digest name
@@ -1248,9 +1251,13 @@ pub(crate) mod tests {
             format!("c{}.o", digest.to_uppercase()),
             format!("c{digest}0.o"),
             format!("v3.{named}"),
-            // A generation is nothing on a remote.
-            "g0123456789abcdef.o".to_owned(),
             format!("out_{named}"),
+            // Not a generation: a digit short, one over, uppercase, no entry.
+            "g0123456789abcde.o".to_owned(),
+            "g0123456789abcdef0.o".to_owned(),
+            "g0123456789ABCDEF.o".to_owned(),
+            "g0123456789abcdef.".to_owned(),
+            "g0123456789abcdef".to_owned(),
         ] {
             assert_eq!(parse_remote_entry_name(&plain), (None, plain.as_str()));
             assert_eq!(
@@ -1258,6 +1265,19 @@ pub(crate) mod tests {
                 generation.name(&plain)
             );
         }
+    }
+
+    /// An older heph uploads this version's blob under its local name without
+    /// `v3.`. The mirror gives it one generation, its own.
+    #[test]
+    fn a_generation_in_a_remote_name_is_dropped() {
+        let generation = Generation::fresh();
+        let theirs = Generation::fresh().name("out_a.tar.zst");
+        let uploaded = theirs.strip_prefix(V3_PREFIX).expect("a v3 name");
+        assert_eq!(parse_remote_entry_name(uploaded), (None, "out_a.tar.zst"));
+        let mirrored = local_entry_name_of_remote(uploaded, generation);
+        assert_eq!(mirrored, generation.name("out_a.tar.zst"));
+        assert_eq!(logical_entry_name(&mirrored), "out_a.tar.zst");
     }
 
     /// The digest covers the bytes the inner writer took, not the bytes it was

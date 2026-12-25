@@ -1282,12 +1282,19 @@ impl RemoteRevision {
     /// with this manifest's hashouts. Likewise a `manifest-v1.borsh` an older
     /// heph mirrored names bare blobs the remote no longer has. The caller
     /// rebuilds either way.
+    ///
+    /// One content can be stored as different bytes. A digest name promises
+    /// one of them, so only a remote blob of that digest may be saved under
+    /// it: any other would fail every later check of the name.
     pub(crate) fn blob(&self, artifact: &ManifestArtifact) -> Option<RemoteBlob> {
-        let found = self
-            .manifest
-            .artifacts
-            .iter()
-            .find(|a| same_artifact(artifact, a))?;
+        let promised = match LocalName::parse(&artifact.name) {
+            LocalName::Digest { digest, .. } => Some(digest),
+            LocalName::Generation { .. } | LocalName::Legacy { .. } => None,
+        };
+        let found = self.manifest.artifacts.iter().find(|a| {
+            same_artifact(artifact, a)
+                && (promised.is_none() || parse_remote_entry_name(&a.name).0 == promised)
+        })?;
         Some(RemoteBlob {
             local: artifact.name.clone(),
             remote: found.name.clone(),
@@ -6263,7 +6270,8 @@ mod tests {
     }
 
     /// The names a build, a mirror and an older heph's mirror give one entry
-    /// all find its remote blob; any difference in the content finds none.
+    /// all find its remote blob; any difference in the content finds none, and
+    /// neither does a digest name whose bytes the remote does not hold.
     #[test]
     fn a_blob_is_matched_by_its_content_not_its_name() {
         let entry = "out_a.tar.zst";
@@ -6301,11 +6309,8 @@ mod tests {
                     ],
                 },
             };
-            let digest = "0a".repeat(32);
             for name in [
                 Generation::fresh().name(entry),
-                format!("v3.{}", uploaded.name),
-                format!("v3.c{digest}.{entry}"),
                 format!("v3.{entry}"),
                 entry.to_owned(),
             ] {
@@ -6313,6 +6318,15 @@ mod tests {
                 assert_eq!(blob.local_name(), name);
                 assert_eq!(blob.remote, remote_name, "{name}");
             }
+            // A digest name takes the bytes it promises and no others, though
+            // a re-upload stored the same content.
+            let digest = "0a".repeat(32);
+            assert_eq!(rev.blob(&local(format!("v3.c{digest}.{entry}"))), None);
+            assert_eq!(
+                rev.blob(&local(format!("v3.{}", uploaded.name))).is_some(),
+                remote_name == uploaded.name,
+                "{remote_name}"
+            );
 
             let a = local(Generation::fresh().name(entry));
             for (what, other) in [
