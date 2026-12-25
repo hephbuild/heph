@@ -182,7 +182,7 @@ fn object_keys_and_manifests_are_byte_identical_across_versions() {
 /// v3 names they map to and back from.
 #[test]
 fn object_names_are_byte_identical_across_versions() {
-    use crate::engine::cache_codec::{entry_name, v3_entry_name};
+    use crate::engine::cache_codec::{Generation, entry_name};
     assert_eq!(REMOTE_MANIFEST, "manifest-v2.borsh");
     assert_eq!(REMOTE_MANIFEST_VERSION, "2.0.0");
     for (encoding, remote, local) in [
@@ -190,7 +190,10 @@ fn object_names_are_byte_identical_across_versions() {
         (ManifestArtifactEncoding::Zstd, "out.zst", "v3.out.zst"),
     ] {
         assert_eq!(entry_name("out", &encoding), remote);
-        assert_eq!(v3_entry_name("out", &encoding), local);
+        // Whatever this heph names the blob locally, one it built or one it
+        // mirrored.
+        let built = Generation::fresh().entry_name("out", &encoding);
+        assert_eq!(remote_entry_name(&built), remote);
         assert_eq!(remote_entry_name(local), remote);
         assert_eq!(local_entry_name_of_remote(remote), local);
     }

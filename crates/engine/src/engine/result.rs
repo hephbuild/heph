@@ -26,7 +26,9 @@ use hplugin::diagnostic::{Boundary, StageContext, StageFrame};
 use crate::engine::driver::sandbox::Sandbox;
 use crate::engine::expand::MergedTransitives;
 use crate::engine::link::LinkedTargetDef;
-use crate::engine::local_cache::{BlobResidency, CacheArtifact, Manifest, ManifestArtifactType};
+use crate::engine::local_cache::{
+    BlobResidency, CacheArtifact, Manifest, ManifestArtifactType, ResolvedManifest,
+};
 use crate::engine::remote_cache::RemoteRevision;
 use crate::engine::result_lock::ResultReadGuard;
 use anyhow::Context;
@@ -2185,11 +2187,11 @@ fn summarize_outputs<'a>(
 
 /// A caller's copy of a memoized `eresult`, every artifact carrying `read` —
 /// the read lock on the revision — for as long as that artifact is alive.
-fn guard_eresult(eresult: &EResult, read: &Arc<ResultReadGuard>) -> EResult {
+fn guard_eresult(eresult: &EResult, held: &Held) -> EResult {
     let wrap = |content: &Arc<dyn Content>| -> Arc<dyn Content> {
         Arc::new(GuardedArtifact {
-            inner: Arc::clone(content),
-            _lock: Arc::clone(read),
+            inner: held.current(content),
+            _lock: Arc::clone(&held.read),
         })
     };
     EResult {
@@ -2327,13 +2329,13 @@ pub(crate) enum Probe {
     Absent,
     /// A manifest whose declared host paths all exist, within its target's
     /// `max_age_local` if it has one: a local hit.
-    Live(Arc<Manifest>),
+    Live(Arc<ResolvedManifest>),
     /// A manifest that may not be served: a miss with a reason. The manifest
     /// rides along so a re-run can tell whether its outputs differ from the
     /// entry it replaces.
     Stale {
         reason: StaleReason,
-        manifest: Arc<Manifest>,
+        manifest: Arc<ResolvedManifest>,
     },
 }
 
@@ -2431,7 +2433,7 @@ pub(crate) struct LockedResolution {
     /// shared manifest instead of re-reading + re-deserializing it from the cache
     /// backend. `Some` exactly when `executed` is `None` (a pre-existing hit);
     /// `None` on the execute / force / shell paths (no pre-existing manifest).
-    manifest: Option<Arc<Manifest>>,
+    manifest: Option<Arc<ResolvedManifest>>,
     /// `manifest`'s [`Manifest::artifacts_meta`], built once with it: the
     /// revision's contribution to its dependents' keys, shared by every caller
     /// rather than rebuilt per `(outputs, is_top)` cell. `Some` exactly when
@@ -2514,13 +2516,14 @@ impl LockedResolution {
 /// been read-locked continuously since it was validated, and nothing can have
 /// changed it — and otherwise **re-acquires and revalidates**. While no read
 /// was held, another process may have `clean`ed the revision (its blobs are
-/// gone) or `--force`-rebuilt it (blobs are keyed by inputs, not content, so a
-/// non-reproducible target leaves new bytes under the old key). Either would
-/// make the memoized artifacts wrong, so the re-acquired read checks the
-/// on-disk manifest still carries exactly the hashouts this request handed
-/// out, and fails with [`RevisionChangedError`] when it does not. Hashouts, not
+/// gone) or `--force`-rebuilt it (a non-reproducible target leaves other bytes
+/// under the key). So the re-acquired read checks the on-disk manifest still
+/// carries exactly the hashouts this request handed out, and fails with
+/// [`RevisionChangedError`] when it does not. Hashouts, not
 /// `created_at_nanos`: a reproducible rebuild wrote the same bytes and must
-/// pass. Blob presence is not required — a matching manifest names the same
+/// pass. It wrote them under new names, though, and the old ones may be gone:
+/// the artifacts then read the manifest's current blobs ([`Held::current`]).
+/// Blob presence is not required — a matching manifest names the same
 /// bytes, and a partial / remote-backed cache pulls them lazily as before.
 ///
 /// The cost of that choice: a caller that finds the read lapsed pays a `flock`
@@ -2533,7 +2536,49 @@ pub(crate) struct GuardSlot {
     hashin: String,
     /// What the revision looked like when this request resolved it.
     resolved: Resolved,
-    weak: parking_lot::Mutex<Weak<ResultReadGuard>>,
+    /// The last read taken, and the manifest that replaced the resolved one by
+    /// then, if one did (see [`Held::replaced_by`]).
+    last: parking_lot::Mutex<(Weak<ResultReadGuard>, Option<Arc<ResolvedManifest>>)>,
+}
+
+/// A strong read on a revision, and where its bytes are now.
+struct Held {
+    read: Arc<ResultReadGuard>,
+    addr: Addr,
+    hashin: String,
+    /// The manifest on disk under `read`, when it is another write of the same
+    /// outputs than the one the request resolved: its blobs have other names.
+    replaced_by: Option<Arc<ResolvedManifest>>,
+    cache: Arc<dyn crate::engine::local_cache::LocalCache>,
+}
+
+impl Held {
+    /// `content`, read from the revision's current blob when a rebuild gave it
+    /// another name. Matched by hashout, which is what says two blobs hold the
+    /// same content; anything the manifest does not name is left as it is.
+    fn current(&self, content: &Arc<dyn Content>) -> Arc<dyn Content> {
+        let Some(manifest) = &self.replaced_by else {
+            return Arc::clone(content);
+        };
+        let Some(hcore::hartifactcontent::Origin::Cache { hashout, .. }) = content.origin() else {
+            return Arc::clone(content);
+        };
+        manifest
+            .artifacts
+            .iter()
+            .find(|a| a.r#type.reaches_dependents() && a.hashout == hashout)
+            .map_or_else(
+                || Arc::clone(content),
+                |a| -> Arc<dyn Content> {
+                    Arc::new(CacheArtifact::from_manifest(
+                        &self.addr,
+                        &self.hashin,
+                        a,
+                        Arc::clone(&self.cache),
+                    ))
+                },
+            )
+    }
 }
 
 /// A strong read guard on its way out of a memoizer cell to the caller that
@@ -2545,12 +2590,21 @@ type Handoff = Arc<parking_lot::Mutex<Option<Arc<ResultReadGuard>>>>;
 /// computed on the rare re-acquire ([`GuardSlot::hold`]).
 enum Resolved {
     /// A pre-existing cache hit: the manifest the probe parsed.
-    Hit(Arc<Manifest>),
+    Hit(Arc<ResolvedManifest>),
     /// This request built it: what it produced.
     Executed(Arc<ExecutedArtifacts>),
 }
 
 impl Resolved {
+    /// The manifest that names the blobs handed out. `None` for a run that
+    /// stored no revision.
+    fn manifest(&self) -> Option<&ResolvedManifest> {
+        match self {
+            Resolved::Hit(manifest) => Some(manifest),
+            Resolved::Executed(ex) => ex.manifest.as_deref(),
+        }
+    }
+
     /// The hashouts handed out — every Output and SupportFile — sorted. The
     /// same set `artifacts_meta` carries, in either case.
     fn hashouts(&self) -> Vec<&str> {
@@ -2590,20 +2644,34 @@ impl GuardSlot {
             addr: addr.clone(),
             hashin: hashin.to_owned(),
             resolved,
-            weak: parking_lot::Mutex::new(Arc::downgrade(&read)),
+            last: parking_lot::Mutex::new((Arc::downgrade(&read), None)),
         });
         (slot, read)
     }
 
-    /// A strong read on the revision: one some caller still holds, else a fresh
-    /// acquire, validated against what this request already handed out.
-    async fn hold(
+    fn held(
         &self,
         engine: &Engine,
-        rs: &Arc<RequestState>,
-    ) -> anyhow::Result<Arc<ResultReadGuard>> {
-        if let Some(read) = self.weak.lock().upgrade() {
-            return Ok(read);
+        read: Arc<ResultReadGuard>,
+        replaced_by: Option<Arc<ResolvedManifest>>,
+    ) -> Held {
+        Held {
+            read,
+            addr: self.addr.clone(),
+            hashin: self.hashin.clone(),
+            replaced_by,
+            cache: Arc::clone(&engine.local_cache),
+        }
+    }
+
+    /// A strong read on the revision: one some caller still holds, else a fresh
+    /// acquire, validated against what this request already handed out.
+    async fn hold(&self, engine: &Engine, rs: &Arc<RequestState>) -> anyhow::Result<Held> {
+        {
+            let last = self.last.lock();
+            if let Some(read) = last.0.upgrade() {
+                return Ok(self.held(engine, read, last.1.clone()));
+            }
         }
         let read = engine
             .acquire_with_notice(
@@ -2622,31 +2690,32 @@ impl GuardSlot {
             .with_context(|| format!("re-acquiring read lock for {}", self.addr))?;
         // Under the new read: nothing can change the revision from here on, so
         // one check settles it for as long as this guard lives.
-        self.validate(engine).await?;
+        let replaced_by = self.validate(engine).await?;
         let read = Arc::new(read);
-        *self.weak.lock() = Arc::downgrade(&read);
-        Ok(read)
+        *self.last.lock() = (Arc::downgrade(&read), replaced_by.clone());
+        Ok(self.held(engine, read, replaced_by))
     }
 
-    /// Whether the revision on disk is still the one this request resolved.
-    ///
-    /// From the disk: this process's memory tier keeps the manifest it read
-    /// before another process replaced it, and would vouch for blobs that are
-    /// gone or hold other bytes.
-    async fn validate(&self, engine: &Engine) -> anyhow::Result<()> {
+    /// Fail unless the revision on disk holds the outputs this request
+    /// resolved. Returns its manifest when another write stored them, under
+    /// other names.
+    async fn validate(&self, engine: &Engine) -> anyhow::Result<Option<Arc<ResolvedManifest>>> {
         let manifest = engine
-            .read_durable_manifest_blocking(&self.addr, &self.hashin)
+            .read_resolved_manifest_blocking(&self.addr, &self.hashin)
             .await
-            .with_context(|| format!("revalidating {} {}", self.addr, self.hashin))?;
-        let unchanged = manifest.is_some_and(|m| manifest_hashouts(&m) == self.resolved.hashouts());
-        if unchanged {
-            return Ok(());
-        }
-        Err(RevisionChangedError {
-            addr: self.addr.clone(),
-            hashin: self.hashin.clone(),
-        }
-        .into())
+            .with_context(|| format!("revalidating {} {}", self.addr, self.hashin))?
+            .filter(|m| manifest_hashouts(m) == self.resolved.hashouts())
+            .ok_or_else(|| RevisionChangedError {
+                addr: self.addr.clone(),
+                hashin: self.hashin.clone(),
+            })?;
+        let same_names = self.resolved.manifest().is_none_or(|r| {
+            let names = |m: &ResolvedManifest| -> std::collections::BTreeSet<String> {
+                m.artifacts.iter().map(|a| a.name.clone()).collect()
+            };
+            names(r) == names(&manifest)
+        });
+        Ok((!same_names).then(|| Arc::new(manifest)))
     }
 }
 
@@ -2716,11 +2785,11 @@ impl MemoResult {
                 ..EResult::default()
             }));
         }
-        let read = match handed {
-            Some(read) => read,
+        let held = match handed {
+            Some(read) => slot.held(engine, read, None),
             None => slot.hold(engine, rs).await?,
         };
-        Ok(Arc::new(guard_eresult(&self.eresult, &read)))
+        Ok(Arc::new(guard_eresult(&self.eresult, &held)))
     }
 }
 
@@ -2846,6 +2915,9 @@ pub(crate) struct ExecutedArtifacts {
     cached: Vec<ResultArtifact>,
     /// Every Output and SupportFile of the run, built once for the revision.
     meta: Arc<[ArtifactMeta]>,
+    /// The manifest this run wrote, naming its cached blobs. `None` when it
+    /// stored no revision a later run can read (uncacheable, forced shell).
+    manifest: Option<Arc<ResolvedManifest>>,
     /// The run wrote some of its output to the user's terminal (D6.1). A
     /// failure after the memoized execute, the codegen write-back, records it
     /// from here, as the cache store records it inside. Reaches no hash (E9).
@@ -5769,202 +5841,221 @@ impl Engine {
         // validated. Taking one anyway would cost a meta edge a `flock` and a
         // manifest read whenever the resolution's read had lapsed.
         let riding = match (&locked.guard, handed) {
-            (Some(_), Some(read)) => Some(read),
+            (Some(slot), Some(read)) => Some(slot.held(&self, read, None)),
             (Some(slot), None) if !outputs.is_empty() => Some(slot.hold(&self, &rs).await?),
             _ => None,
         };
         // `streamed`: whether the run this caller's artifacts came from wrote to
-        // the terminal. False on a hit, which ran nothing.
-        let (cached, meta, streamed): (Vec<ResultArtifact>, Arc<[ArtifactMeta]>, bool) =
-            match &locked.executed {
-                // This cell produced the artifacts; filter the full set to `outputs`.
-                // Already `ResultArtifact`s (cache-backed or passthrough).
-                Some(ex) => (ex.cached.clone(), ex.meta.clone(), ex.streamed),
-                // Pre-existing hit: read only this caller's outputs under the shared
-                // riding read. Silent — the shared cell already emitted the addr's
-                // hit/miss event; re-emitting per caller would double-count. Reuse the
-                // manifest the probe already parsed (shared across all callers of this
-                // single-flight cell) instead of re-reading + re-deserializing it;
-                // fall back to a fresh read only if it is somehow absent. A cache hit
-                // is always cache-backed (a passthrough never wrote a manifest), so
-                // every artifact maps through `from_cache`.
-                None => {
-                    // Destructured once for the whole arm: the same manifest that
-                    // decides the read below is the one the rebuild is reconciled
-                    // against, so the two can never disagree about which revision was
-                    // announced.
-                    let manifest = locked.manifest.as_deref();
-                    let res = match (manifest, &locked.manifest_meta) {
-                        (Some(manifest), Some(meta)) => {
-                            // Lazy materialization: probe just the blobs THIS caller
-                            // reads, and pull only those it doesn't already have.
-                            // A hashout-only caller needs none, so it neither probes
-                            // nor touches the network.
-                            //
-                            // An unservable blob answers `false` instead of failing —
-                            // the entry was confirmed, then the bytes went away. Both
-                            // that and a local blob that vanished fall through to
-                            // `unavailable` below.
-                            // The residency token is the only way to get
-                            // `Established`, and it means: every blob this caller
-                            // reads was just confirmed present or pulled, over exactly
-                            // the set the read below walks (`needed_artifacts` defines
-                            // both). So the read skips its own probe — which would have
-                            // nothing to learn, and on freshly pulled keys would park a
-                            // worker on the sqlite writer's next batch commit.
-                            match self
-                                .materialize_blobs(
-                                    &rs,
-                                    manifest,
-                                    &locked.remote,
-                                    def,
-                                    opts.hashin.as_str(),
-                                    &outputs,
-                                )
-                                .await?
-                            {
-                                Some(residency) => self
-                                    .artifacts_from_manifest(
-                                        rs.ctoken(),
-                                        &def.target.addr,
-                                        opts.hashin.as_str(),
-                                        manifest,
-                                        &outputs,
-                                        residency,
-                                    )
-                                    .await?
-                                    .map(|arts| (arts, Arc::clone(meta))),
-                                None => None,
-                            }
-                        }
-                        _ => {
-                            self.clone()
-                                .artifacts_from_local_cache(
+        // the terminal. False on a hit, which ran nothing. `revision`: the
+        // manifest naming those artifacts.
+        type Served = (
+            Vec<ResultArtifact>,
+            Arc<[ArtifactMeta]>,
+            bool,
+            Option<Arc<ResolvedManifest>>,
+        );
+        let (cached, meta, streamed, revision): Served = match &locked.executed {
+            // This cell produced the artifacts; filter the full set to `outputs`.
+            // Already `ResultArtifact`s (cache-backed or passthrough).
+            Some(ex) => {
+                let mut cached = ex.cached.clone();
+                if let Some(held) = &riding {
+                    for a in &mut cached {
+                        a.content = held.current(&a.content);
+                    }
+                }
+                let revision = riding
+                    .as_ref()
+                    .and_then(|held| held.replaced_by.clone())
+                    .or_else(|| ex.manifest.clone());
+                (cached, ex.meta.clone(), ex.streamed, revision)
+            }
+            // Pre-existing hit: read only this caller's outputs under the shared
+            // riding read. Silent — the shared cell already emitted the addr's
+            // hit/miss event; re-emitting per caller would double-count. Reuse the
+            // manifest the probe already parsed (shared across all callers of this
+            // single-flight cell) instead of re-reading + re-deserializing it;
+            // fall back to a fresh read only if it is somehow absent. A cache hit
+            // is always cache-backed (a passthrough never wrote a manifest), so
+            // every artifact maps through `from_cache`.
+            None => {
+                // Destructured once for the whole arm: the same manifest that
+                // decides the read below is the one the rebuild is reconciled
+                // against, so the two can never disagree about which revision was
+                // announced.
+                let revision = riding
+                    .as_ref()
+                    .and_then(|held| held.replaced_by.clone())
+                    .or_else(|| locked.manifest.clone());
+                let manifest = revision.as_deref();
+                let res = match (manifest, &locked.manifest_meta) {
+                    (Some(manifest), Some(meta)) => {
+                        // Lazy materialization: probe just the blobs THIS caller
+                        // reads, and pull only those it doesn't already have.
+                        // A hashout-only caller needs none, so it neither probes
+                        // nor touches the network.
+                        //
+                        // An unservable blob answers `false` instead of failing —
+                        // the entry was confirmed, then the bytes went away. Both
+                        // that and a local blob that vanished fall through to
+                        // `unavailable` below.
+                        // The residency token is the only way to get
+                        // `Established`, and it means: every blob this caller
+                        // reads was just confirmed present or pulled, over exactly
+                        // the set the read below walks (`needed_artifacts` defines
+                        // both). So the read skips its own probe — which would have
+                        // nothing to learn, and on freshly pulled keys would park a
+                        // worker on the sqlite writer's next batch commit.
+                        match self
+                            .materialize_blobs(
+                                &rs,
+                                manifest,
+                                &locked.remote,
+                                def,
+                                opts.hashin.as_str(),
+                                &outputs,
+                            )
+                            .await?
+                        {
+                            Some(residency) => self
+                                .artifacts_from_manifest(
                                     rs.ctoken(),
-                                    def,
-                                    opts.hashin.as_str(),
-                                    outputs.clone(),
-                                )
-                                .await?
-                        }
-                    };
-                    match res {
-                        Some((cache_arts, meta)) => (
-                            cache_arts
-                                .into_iter()
-                                .map(ResultArtifact::from_cache)
-                                .collect(),
-                            meta,
-                            false,
-                        ),
-                        // The entry was confirmed but its bytes are unavailable: a
-                        // remote object expired before the read, a transfer failed, or
-                        // a local blob went missing. Build the target instead of
-                        // failing the run — the same outcome a plain cache miss would
-                        // have had, just decided later. Debug, not warn: a shared cache
-                        // reclaiming an old revision mid-build is ordinary, and the
-                        // rebuild is the correct response.
-                        //
-                        // This executes under the riding *read* lock of the revision
-                        // rather than the gateway + write lock the miss path holds.
-                        // The *run* itself is still exclusive per addr: `execute`
-                        // takes the target's execute lock, so it cannot share the
-                        // per-addr sandbox with any other build of this target. What
-                        // remains open is the cache entry, a real, accepted exemption
-                        // rather than a proof of safety:
-                        //
-                        // - In-process, the execute memoizer collapses concurrent
-                        //   callers to one run, and `reconcile_rebuilt_hashouts` below
-                        //   catches a rebuild that disagrees with the manifest.
-                        // - Across *processes* it is not closed. Reads do not exclude
-                        //   reads, so process B can be holding its own riding read of
-                        //   this revision while A rebuilds. Blobs are keyed by
-                        //   `(addr, hashin, name)` — by inputs, NOT by content — so A's
-                        //   write lands on the same key B is reading, and
-                        //   `CacheArtifact::hashout()` reports the *manifest's* recorded
-                        //   hashout, which nothing re-verifies against the bytes. If the
-                        //   target is not reproducible, B can read A's new bytes under
-                        //   the old hashout.
-                        //
-                        // Closing that would mean taking the write lock here — and this
-                        // branch runs while THIS request holds a riding read on the
-                        // same addr, which the write acquire would block on forever
-                        // (the lock is not reentrant and a read cannot upgrade). It
-                        // would take restructuring, not a line, and that restructuring
-                        // is the per-addr write-lock cost this path exists to avoid.
-                        //
-                        // Note the frequency changed with the lazy remote lookup: the
-                        // trigger used to be "an eviction raced a concurrent build",
-                        // and is now "a needed blob is not local and cannot be
-                        // fetched" — which is every interior node of a
-                        // remote-mirrored cache during a remote outage. So two
-                        // processes concurrently rebuilding the same target is no
-                        // longer exotic. For a hermetic target that is wasted work,
-                        // not a wrong answer; the exposure is a target that is not
-                        // reproducible, which is a model violation the reconcile
-                        // below catches in-process. Accepted deliberately.
-                        None => {
-                            // A hash-only request may hash, probe and read, but must
-                            // never build: the caller it is nested inside (the in_place
-                            // write-back guard, the fixpoint recompute) is holding
-                            // guards it cannot release until this returns. Building
-                            // here would also write a revision, spawn a remote upload
-                            // and enqueue a GC on its behalf. The miss path guards this
-                            // at the lock acquire; this branch reaches
-                            // `execute_and_cache_inner` without one, so it needs its
-                            // own. Answer "unknown" and let the caller decide.
-                            if rs.hash_only() {
-                                return Err(HashUnknownError {
-                                    addr: def.target.addr.clone(),
-                                }
-                                .into());
-                            }
-                            tracing::debug!(
-                                addr = %def.target.addr,
-                                hashin = opts.hashin.as_str(),
-                                "cache entry confirmed but its artifacts are unavailable; rebuilding",
-                            );
-                            // This addr was already announced as a cache hit; take it
-                            // back, once per addr however many callers land here.
-                            // Every consumer (TUI, GHA, telemetry) moves one count
-                            // from `was` to misses.
-                            if let Some(was) = locked.take_rebuilt() {
-                                rs.emit(crate::engine::event::BuildEventKind::CacheHitRebuilt {
-                                    addr: def.target.addr.format(),
-                                    was,
-                                });
-                            }
-                            let ExecutedArtifacts {
-                                cached,
-                                meta,
-                                streamed,
-                            } = self
-                                .clone()
-                                .execute_and_cache_inner(rs.clone(), opts)
-                                .await?;
-                            // The revision was already accepted as a hit before this
-                            // rebuild, so a dependent may already have folded the
-                            // manifest's `hashout`s into its own `hashin`. If the
-                            // rebuild produced different ones, that dependent's key
-                            // now describes bytes that never existed — a silent wrong
-                            // build. Reconcile, and fail loudly if they diverge.
-                            // `Some` on every path that announced a hit. The
-                            // `artifacts_from_local_cache` fallback above is the only
-                            // way to arrive without one, and it cannot be reached for
-                            // a pre-existing hit (which always carries its manifest).
-                            if let Some(manifest) = manifest {
-                                reconcile_rebuilt_hashouts(
                                     &def.target.addr,
                                     opts.hashin.as_str(),
                                     manifest,
-                                    &cached,
-                                )?;
-                            }
-                            (cached, meta, streamed)
+                                    &outputs,
+                                    residency,
+                                )
+                                .await?
+                                .map(|arts| (arts, Arc::clone(meta))),
+                            None => None,
                         }
                     }
+                    _ => {
+                        self.clone()
+                            .artifacts_from_local_cache(
+                                rs.ctoken(),
+                                def,
+                                opts.hashin.as_str(),
+                                outputs.clone(),
+                            )
+                            .await?
+                    }
+                };
+                match res {
+                    Some((cache_arts, meta)) => (
+                        cache_arts
+                            .into_iter()
+                            .map(ResultArtifact::from_cache)
+                            .collect(),
+                        meta,
+                        false,
+                        revision,
+                    ),
+                    // The entry was confirmed but its bytes are unavailable: a
+                    // remote object expired before the read, a transfer failed, or
+                    // a local blob went missing. Build the target instead of
+                    // failing the run — the same outcome a plain cache miss would
+                    // have had, just decided later. Debug, not warn: a shared cache
+                    // reclaiming an old revision mid-build is ordinary, and the
+                    // rebuild is the correct response.
+                    //
+                    // This executes under the riding *read* lock of the revision
+                    // rather than the gateway + write lock the miss path holds.
+                    // The *run* itself is still exclusive per addr: `execute`
+                    // takes the target's execute lock, so it cannot share the
+                    // per-addr sandbox with any other build of this target. What
+                    // remains open is the manifest, an accepted exemption:
+                    //
+                    // - In-process, the execute memoizer collapses concurrent
+                    //   callers to one run, and `reconcile_rebuilt_hashouts` below
+                    //   catches a rebuild that disagrees with the manifest.
+                    // - Across *processes*, reads do not exclude reads, so process
+                    //   B can be holding its own riding read of this revision
+                    //   while A rebuilds. The rebuild's blobs have names of their
+                    //   own, so B goes on reading the bytes it resolved; but the
+                    //   manifest changes under its read.
+                    //
+                    // Closing that would mean taking the write lock here — and this
+                    // branch runs while THIS request holds a riding read on the
+                    // same addr, which the write acquire would block on forever
+                    // (the lock is not reentrant and a read cannot upgrade). It
+                    // would take restructuring, not a line, and that restructuring
+                    // is the per-addr write-lock cost this path exists to avoid.
+                    //
+                    // Note the frequency changed with the lazy remote lookup: the
+                    // trigger used to be "an eviction raced a concurrent build",
+                    // and is now "a needed blob is not local and cannot be
+                    // fetched" — which is every interior node of a
+                    // remote-mirrored cache during a remote outage. So two
+                    // processes concurrently rebuilding the same target is no
+                    // longer exotic. For a hermetic target that is wasted work,
+                    // not a wrong answer; the exposure is a target that is not
+                    // reproducible, which is a model violation the reconcile
+                    // below catches in-process. Accepted deliberately.
+                    None => {
+                        // A hash-only request may hash, probe and read, but must
+                        // never build: the caller it is nested inside (the in_place
+                        // write-back guard, the fixpoint recompute) is holding
+                        // guards it cannot release until this returns. Building
+                        // here would also write a revision, spawn a remote upload
+                        // and enqueue a GC on its behalf. The miss path guards this
+                        // at the lock acquire; this branch reaches
+                        // `execute_and_cache_inner` without one, so it needs its
+                        // own. Answer "unknown" and let the caller decide.
+                        if rs.hash_only() {
+                            return Err(HashUnknownError {
+                                addr: def.target.addr.clone(),
+                            }
+                            .into());
+                        }
+                        tracing::debug!(
+                            addr = %def.target.addr,
+                            hashin = opts.hashin.as_str(),
+                            "cache entry confirmed but its artifacts are unavailable; rebuilding",
+                        );
+                        // This addr was already announced as a cache hit; take it
+                        // back, once per addr however many callers land here.
+                        // Every consumer (TUI, GHA, telemetry) moves one count
+                        // from `was` to misses.
+                        if let Some(was) = locked.take_rebuilt() {
+                            rs.emit(crate::engine::event::BuildEventKind::CacheHitRebuilt {
+                                addr: def.target.addr.format(),
+                                was,
+                            });
+                        }
+                        let ExecutedArtifacts {
+                            cached,
+                            meta,
+                            manifest: rebuilt,
+                            streamed,
+                        } = self
+                            .clone()
+                            .execute_and_cache_inner(rs.clone(), opts)
+                            .await?;
+                        // The revision was already accepted as a hit before this
+                        // rebuild, so a dependent may already have folded the
+                        // manifest's `hashout`s into its own `hashin`. If the
+                        // rebuild produced different ones, that dependent's key
+                        // now describes bytes that never existed — a silent wrong
+                        // build. Reconcile, and fail loudly if they diverge.
+                        // `Some` on every path that announced a hit. The
+                        // `artifacts_from_local_cache` fallback above is the only
+                        // way to arrive without one, and it cannot be reached for
+                        // a pre-existing hit (which always carries its manifest).
+                        if let Some(manifest) = manifest {
+                            reconcile_rebuilt_hashouts(
+                                &def.target.addr,
+                                opts.hashin.as_str(),
+                                manifest,
+                                &cached,
+                            )?;
+                        }
+                        (cached, meta, streamed, rebuilt)
+                    }
                 }
-            };
+            }
+        };
 
         // Codegen tree reconcile: not is_top-gated — what a codegen target says
         // the tree should hold does not depend on how the run reached it. Runs on
@@ -5977,7 +6068,7 @@ impl Engine {
         // It runs outside the memoized execute, so a write-back that fails
         // after a run that streamed is marked so here, as the cache store's
         // failure is inside it (D6.1c).
-        self.materialize_codegen(&rs, opts, &locked, &cached)
+        self.materialize_codegen(&rs, opts, &locked, &cached, revision)
             .await
             .map_err(|e| crate::engine::failure_slot::RunStreamed::mark(e, streamed))?;
 
@@ -6000,7 +6091,9 @@ impl Engine {
                 eresult: Arc::new(build_eresult(cached, meta, &outputs)),
                 slot: locked.guard.clone(),
             },
-            riding,
+            // The caller re-wraps the artifacts built above, which already read
+            // the current blobs, so only the read is handed on.
+            riding.map(|held| held.read),
         ))
     }
 
@@ -6265,7 +6358,7 @@ impl Engine {
         rs: &RequestState,
         addr: &Addr,
         hashin: &str,
-        manifest: Arc<Manifest>,
+        manifest: Arc<ResolvedManifest>,
         read: ResultReadGuard,
     ) -> (Arc<LockedResolution>, Option<Arc<ResultReadGuard>>) {
         // The target resolved: its last failure is stale. Under the read.
@@ -6685,7 +6778,11 @@ impl Engine {
                         // resolved and no caller re-fetches the manifest.
                         (
                             None,
-                            Some(Arc::new(manifest)),
+                            Some(Arc::new(ResolvedManifest {
+                                manifest,
+                                name: crate::engine::local_cache::MANIFEST_CURRENT,
+                                written_at: None,
+                            })),
                             known_remote(Some(Arc::new(rev))),
                             (!rs.hash_only()).then_some(hcore::events::CacheHitKind::Remote),
                         )
@@ -6754,7 +6851,7 @@ impl Engine {
             Arc::new(LockedResolution {
                 guard: Some(slot),
                 executed,
-                manifest_meta: manifest.as_deref().map(Manifest::artifacts_meta),
+                manifest_meta: manifest.as_deref().map(|m| m.artifacts_meta()),
                 manifest,
                 remote,
                 hit,
@@ -6789,6 +6886,7 @@ impl Engine {
         opts: &ExecuteOptions<'_>,
         locked: &Arc<LockedResolution>,
         cached: &[ResultArtifact],
+        revision: Option<Arc<ResolvedManifest>>,
     ) -> anyhow::Result<()> {
         if rs.hash_only() || rs.ctoken().is_cancelled() {
             return Ok(());
@@ -6800,6 +6898,7 @@ impl Engine {
         // force/shell never cache, so they never register a fixpoint.
         let can_cache =
             !opts.force && !opts.no_scratch && opts.def.target.cache.enabled && !opts.shell;
+        let fixpoint_source = revision.filter(|_| can_cache);
         let engine = Arc::clone(self);
         let def = Arc::clone(opts.def);
         let hashin = opts.hashin.clone();
@@ -6810,7 +6909,14 @@ impl Engine {
                 AddrKey(opts.def.target.addr.clone()),
                 enclose!((rs, locked) move || async move {
                     engine
-                        .materialize_codegen_inner(rs, &def, &hashin, &locked, cached, can_cache)
+                        .materialize_codegen_inner(
+                            rs,
+                            &def,
+                            &hashin,
+                            &locked,
+                            cached,
+                            fixpoint_source,
+                        )
                         .await
                 }),
             )
@@ -6826,7 +6932,8 @@ impl Engine {
         hashin: &str,
         locked: &LockedResolution,
         mut cached: Vec<ResultArtifact>,
-        can_cache: bool,
+        // The revision a fixpoint would file: `None` files none.
+        fixpoint_source: Option<Arc<ResolvedManifest>>,
     ) -> anyhow::Result<()> {
         let frozen = rs.frozen();
         let groups = codegen_groups(def);
@@ -6915,8 +7022,11 @@ impl Engine {
         // fixpoint would recompute that same key and early-return. Skipping it
         // there saves a full input re-hash on the steady-state path (an
         // already-formatted tree), which is the common case.
-        if !frozen && can_cache && !written.is_empty() {
-            self.maybe_store_fixpoint(&rs, def, hashin, &written)
+        if !frozen
+            && !written.is_empty()
+            && let Some(source) = fixpoint_source
+        {
+            self.maybe_store_fixpoint(&rs, def, hashin, &written, source)
                 .await?;
         }
         Ok(())
@@ -7734,8 +7844,8 @@ impl Engine {
                 // read side already treats an empty-artifact manifest as a
                 // hit. Skip only the tmp/all-passthrough path
                 // (`use_tmp_cache`), which persists nothing.
-                let cached = if to_cache.is_empty() && use_tmp_cache {
-                    Ok(Vec::new())
+                let stored = if to_cache.is_empty() && use_tmp_cache {
+                    Ok((Vec::new(), None))
                 } else {
                     let write_addr = addr.format();
                     crate::engine::event::emit_scope(
@@ -7759,16 +7869,19 @@ impl Engine {
                         ),
                     )
                     .await
+                    // A tmp revision has a key no later run reads.
+                    .map(|s| (s.artifacts, (!use_tmp_cache).then_some(s.manifest)))
                 };
 
-                let out = cached
-                    .map(move |cached| {
+                let out = stored
+                    .map(move |(cached, manifest)| {
                         let mut produced = passthrough;
                         produced
                             .extend(cached.into_iter().map(ResultArtifact::from_cache));
                         ExecutedArtifacts {
                             cached: produced,
                             meta: artifacts_meta,
+                            manifest,
                             streamed,
                         }
                     })
@@ -8207,7 +8320,9 @@ impl Engine {
     /// against that post-write-back state using a *fresh* request (the `@heph/fs`
     /// inputs are cache-off and memoized per request, so a new request re-reads
     /// the just-written files and yields exactly the `hashin` the next run will
-    /// see), then duplicate this run's primary cache revision under it.
+    /// see), then duplicate `source`, the revision this run resolved and wrote
+    /// back, under it. Never the primary key read again: another run may have
+    /// replaced the revision there, with output this tree did not produce.
     ///
     /// This is faithful to how `@heph/fs` actually hashes inputs (content +
     /// exec-bit): the key is derived from the real tree, not from output content
@@ -8236,6 +8351,7 @@ impl Engine {
         def: &LinkedTargetDef,
         hashin: &str,
         written: &WrittenPaths,
+        source: Arc<ResolvedManifest>,
     ) -> anyhow::Result<()> {
         // The fresh request below runs on its own cancellation token (unlinked
         // from this build), so refuse to start once the original build is
@@ -8309,7 +8425,7 @@ impl Engine {
         let primary = hashin.to_string();
         let dup = hcore::blocking::run(enclose!(
             (self => engine, addr, fixpoint, primary) move || {
-                engine.duplicate_cache_revision(&addr, &primary, &fixpoint)
+                engine.duplicate_cache_entry(&addr, &primary, &fixpoint, &source)
             }
         ))
         .await;
@@ -8430,7 +8546,7 @@ impl Engine {
     /// an expired entry loses every manifest it has, since an older one left
     /// behind would be read next. The caller holds the entry's write lock (I5):
     /// no reader is riding it and no other writer is replacing it. Its blobs
-    /// are left to GC, or overwritten by the re-run under the same names.
+    /// are left to GC: the re-run stores its own under other names.
     async fn delete_stale_manifest(
         &self,
         addr: &Addr,
@@ -19080,6 +19196,62 @@ mod tests {
         Ok(())
     }
 
+    /// The fixpoint files the revision the run resolved, not whatever its key
+    /// holds by then: another process taking the manifest away in between
+    /// changes nothing, since the blobs it named are still the run's.
+    #[tokio::test]
+    async fn the_fixpoint_does_not_read_the_primary_key_again() -> anyhow::Result<()> {
+        let removed = SArc::new(AtomicUsize::new(0));
+        let (engine, root) = engine_with_home_fs_with(
+            vec![codegen_run_target(
+                "//pkg:fmt",
+                "in_place",
+                &["*.txt"],
+                UPPERCASE_TXT,
+            )],
+            |engine, _| {
+                use crate::engine::local_cache::LocalCache as _;
+                let db = crate::engine::local_cache::cache_db_path(&engine.home);
+                let removed = SArc::clone(&removed);
+                engine.set_codegen_written_hook(once_after_write_back(move || {
+                    let other =
+                        crate::engine::local_cache_sqlite::LocalCacheSQLite::with_pipe_limit(
+                            db.clone(),
+                            1 << 20,
+                            1,
+                        )
+                        .expect("open the database as another process");
+                    let addr = hmodel::htaddr::parse_addr("//pkg:fmt").expect("addr");
+                    for hashin in other.list_target_entries(&addr).expect("revisions") {
+                        other
+                            .delete(&addr, &hashin, crate::engine::local_cache::MANIFEST_CURRENT)
+                            .expect("delete the manifest");
+                        removed.fetch_add(1, Ordering::SeqCst);
+                    }
+                }));
+            },
+        )?;
+        let pkg_dir = root.path().join("pkg");
+        std::fs::create_dir_all(&pkg_dir)?;
+        std::fs::write(pkg_dir.join("a.txt"), b"hello")?;
+
+        let addr = hmodel::htaddr::parse_addr("//pkg:fmt")?;
+        let (first, ev1) = resolve_collecting_events(&engine, &addr).await;
+        first?;
+        assert_eq!(executions(&ev1, "//pkg:fmt"), 1, "{ev1:?}");
+        assert_eq!(removed.load(Ordering::SeqCst), 1, "the race happened");
+
+        let (second, ev2) = resolve_collecting_events(&engine, &addr).await;
+        second?;
+        assert_eq!(
+            executions(&ev2, "//pkg:fmt"),
+            0,
+            "the run's own revision was not filed at the fixpoint: {ev2:?}"
+        );
+        assert_eq!(std::fs::read(pkg_dir.join("a.txt"))?, b"HELLO\n");
+        Ok(())
+    }
+
     /// Same window, different edit: a file the write-back left alone (already
     /// formatted, so its bytes were not rewritten) is edited. The recomputed key
     /// covers the edit; the revision under it holds the pre-edit bytes. Stored,
@@ -21542,7 +21714,7 @@ mod tests {
             rebuilt: Default::default(),
         };
         Arc::clone(&engine)
-            .materialize_codegen_inner(engine.new_state(), &def, "hashin", &locked, cached, false)
+            .materialize_codegen_inner(engine.new_state(), &def, "hashin", &locked, cached, None)
             .await?;
         assert_eq!(
             std::fs::read_to_string(root.path().join("gen.txt"))?,

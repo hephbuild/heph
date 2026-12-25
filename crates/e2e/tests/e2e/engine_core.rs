@@ -409,10 +409,56 @@ async fn a_revision_cleaned_while_unused_is_not_served_from_the_request() -> any
     Ok(())
 }
 
+/// Cleaned, then rebuilt to the same bytes, by another `heph`: the rebuild
+/// stored them under new names and the ones this request resolved are gone. The
+/// outputs are the same, so the request reads the rebuilt blobs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_revision_cleaned_and_rebuilt_alike_while_unused_is_served() -> anyhow::Result<()> {
+    use heph::engine::ResultOptions;
+    use heph::htaddr::parse_addr;
+
+    let ws = Workspace::new();
+    let addr = parse_addr("//same:t")?;
+    ws.write_build_file(
+        "same",
+        r#"target(name = "t", driver = "bash", run = "printf 'v' > $OUT", out = "out.txt")"#,
+    );
+    let opts = ResultOptions::default();
+
+    // One request that built the revision, and one that hit it.
+    let builder = ws.reopen()?;
+    let builder_rs = builder.new_state();
+    drop(resolve_all(&builder, &builder_rs, &addr, &opts).await?);
+    let reader = ws.reopen()?;
+    let reader_rs = reader.new_state();
+    drop(resolve_all(&reader, &reader_rs, &addr, &opts).await?);
+
+    let other = ws.reopen()?;
+    let stats = other
+        .clone()
+        .clean(
+            other.new_state(),
+            &heph::htmatcher::Matcher::Addr(addr.clone()),
+            heph::engine::Discovery::Complete,
+        )
+        .await?;
+    assert_eq!(stats.revisions_removed, 1, "{stats:?}");
+    drop(resolve_all(&other, &other.new_state(), &addr, &opts).await?);
+
+    for (engine, rs) in [(&builder, &builder_rs), (&reader, &reader_rs)] {
+        let again = resolve_all(engine, rs, &addr, &opts).await?;
+        assert_eq!(common::artifact_string(&again), "v");
+        // A second reader joins the read the first still holds.
+        let joined = resolve_all(engine, rs, &addr, &opts).await?;
+        assert_eq!(common::artifact_string(&joined), "v");
+    }
+    Ok(())
+}
+
 /// The same for a non-reproducible target `--force`-rebuilt by another `heph`
-/// while the request was not using it: blobs are keyed by inputs, so the new
-/// bytes sit under the old key. Serving them under the hashout this request
-/// already handed out would be a silently wrong build.
+/// while the request was not using it: the key holds other outputs now.
+/// Serving them under the hashout this request already handed out would be a
+/// silently wrong build.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_revision_rebuilt_differently_while_unused_is_not_served() -> anyhow::Result<()> {
     use heph::engine::ResultOptions;

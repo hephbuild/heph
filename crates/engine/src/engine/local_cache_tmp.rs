@@ -92,6 +92,17 @@ impl LocalCacheTmp {
         (addr.format(), hashin.to_string(), name.to_string())
     }
 
+    /// The entries of a revision held in memory.
+    fn resident_names(&self, addr_key: &str, hashin: &str) -> Vec<String> {
+        self.store
+            .map
+            .read()
+            .keys()
+            .filter(|(a, h, _)| a == addr_key && h == hashin)
+            .map(|(_, _, n)| n.clone())
+            .collect()
+    }
+
     /// Spill every entry of revision `(addr, hashin)` this tier holds in memory
     /// to the durable cache — the path an entry over a limit takes — manifest
     /// last, so a reader that finds it finds the rest. A revision with nothing
@@ -106,14 +117,7 @@ impl LocalCacheTmp {
     /// Returns how many entries moved.
     pub(crate) fn persist_revision(&self, addr: &Addr, hashin: &str) -> Result<usize> {
         let addr_key = addr.format();
-        let mut names: Vec<String> = self
-            .store
-            .map
-            .read()
-            .keys()
-            .filter(|(a, h, _)| *a == addr_key && h == hashin)
-            .map(|(_, _, n)| n.clone())
-            .collect();
+        let mut names = self.resident_names(&addr_key, hashin);
         // The manifest is a revision's commit record: last.
         names.sort_by_key(|n| crate::engine::local_cache::is_manifest_name(n));
         for name in &names {
@@ -263,6 +267,13 @@ impl LocalCache for LocalCacheTmp {
 
     fn list_target_entries(&self, addr: &Addr) -> Result<Vec<String>> {
         self.durable.list_target_entries(addr)
+    }
+
+    /// What is held in memory, then what spilled: an entry is in one of them.
+    fn list_entry_names(&self, addr: &Addr, hashin: &str) -> Result<Vec<String>> {
+        let mut names = self.resident_names(&addr.format(), hashin);
+        names.extend(self.durable.list_entry_names(addr, hashin)?);
+        Ok(names)
     }
 
     /// An admitted entry lives only in `map` — there is no file anywhere, so
@@ -449,6 +460,12 @@ mod tests {
             let key = (addr.format(), hashin.to_string(), name.to_string());
             self.store.write().remove(&key);
             Ok(())
+        }
+        fn list_entry_names(&self, addr: &Addr, hashin: &str) -> Result<Vec<String>> {
+            let addr = addr.format();
+            let g = self.store.read();
+            let names = g.keys().filter(|k| k.0 == addr && k.1 == hashin);
+            Ok(names.map(|k| k.2.clone()).collect())
         }
         /// Answers a path for *any* key, whether or not it holds it. Deliberately
         /// unlike a real backend: it makes the tmp tier's residency

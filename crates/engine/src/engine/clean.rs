@@ -265,7 +265,7 @@ impl Engine {
             .local_cache
             .list_target_entries(addr)
             .with_context(|| format!("clean: list entries for {addr}"))?;
-        let removed = hashins.len();
+        let mut removed = 0;
         let mut bytes = 0u64;
         // Each revision is deleted as soon as its lock is held, so one revision
         // a long-running command is still reading does not keep the idle ones
@@ -294,7 +294,10 @@ impl Engine {
                     .with_context(|| format!("clean: drop revision of {addr_owned}"))
             })
             .await?;
-            bytes = bytes.saturating_add(freed);
+            if let Some(freed) = freed {
+                removed += 1;
+                bytes = bytes.saturating_add(freed);
+            }
         }
         drop(target);
 

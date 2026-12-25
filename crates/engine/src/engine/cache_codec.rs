@@ -4,7 +4,9 @@
 //! (level [`ZSTD_LEVEL`]) under a [`MANIFEST_V3`](crate::engine::local_cache::MANIFEST_V3)
 //! manifest. Every blob a v2 manifest names carries a suffix saying how it is
 //! stored: [`ZSTD_SUFFIX`] when compressed, [`RAW_SUFFIX`] when verbatim (see
-//! [`entry_name`]); a v3 manifest names the same, behind [`V3_PREFIX`]. The
+//! [`entry_name`]); a v3 manifest names the same, behind [`V3_PREFIX`] and the
+//! [`Generation`] of the write that stored it, so no two writes of a revision
+//! share a name. The
 //! remote stores the local bytes verbatim, under the v2 names and the v2
 //! manifest name ([`remote_entry_name`]), so a transfer in either direction
 //! neither encodes nor decodes.
@@ -130,22 +132,114 @@ pub(crate) fn entry_name(base: &str, encoding: &ManifestArtifactEncoding) -> Str
 /// rewriting a revision's v2 blobs never touches the bytes a v3 manifest names.
 pub(crate) const V3_PREFIX: &str = "v3.";
 
-/// The local entry name a blob of `base` name is stored under with `encoding`
-/// in a v3 revision: the v2 [`entry_name`] behind [`V3_PREFIX`].
-pub(crate) fn v3_entry_name(base: &str, encoding: &ManifestArtifactEncoding) -> String {
-    format!("{V3_PREFIX}{}", entry_name(base, encoding))
+/// Hex digits of a [`Generation`] in a name.
+const GENERATION_HEX_LEN: usize = 16;
+/// Hex digits of a content digest in a name (256 bits).
+const DIGEST_HEX_LEN: usize = 64;
+
+/// One write of one revision. Every blob that write stores carries it in its
+/// name, so no later write of the same revision reuses the name for other
+/// bytes: whoever holds a name keeps the bytes it resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Generation(u64);
+
+impl Generation {
+    /// A new random generation.
+    pub(crate) fn fresh() -> Self {
+        // A v4 uuid fixes four bits of its first half and two of its second,
+        // at different positions: xored, all 64 are random.
+        let (a, b) = uuid::Uuid::new_v4().as_u64_pair();
+        Self(a ^ b)
+    }
+
+    /// The local name of the blob whose [`logical_entry_name`] is `entry`, as
+    /// this generation writes it: `v3.g<generation>.<entry>`.
+    pub(crate) fn name(self, entry: &str) -> String {
+        format!("{V3_PREFIX}g{:016x}.{entry}", self.0)
+    }
+
+    /// The local name this generation gives a blob of `base` name stored with
+    /// `encoding`: [`name`](Self::name) of its [`entry_name`].
+    pub(crate) fn entry_name(self, base: &str, encoding: &ManifestArtifactEncoding) -> String {
+        self.name(&entry_name(base, encoding))
+    }
 }
 
-/// The name the remote stores the local blob `local` under. V3's names are
-/// local only: the remote keeps v2's [`entry_name`] keys, so its object keys
-/// and manifests are the same whichever version uploaded them. A v1 or v2 name
-/// is returned as is.
+/// What a local blob name says about the bytes behind it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LocalName<'a> {
+    /// `v3.g<generation>.<entry>`: written once, by one revision write.
+    Generation { entry: &'a str },
+    /// `v3.c<digest>.<entry>`: named by the digest of its stored bytes.
+    Digest { digest: &'a str, entry: &'a str },
+    /// `<entry>` or `v3.<entry>`: a name an older heph rewrites in place, so
+    /// it says nothing about which bytes it holds now.
+    Legacy { entry: &'a str },
+}
+
+impl<'a> LocalName<'a> {
+    /// Read `name`. Strict: anything that is not exactly a generation or a
+    /// digest name is [`Legacy`](Self::Legacy), the reading that promises
+    /// least. No legacy name reads as either, since one starts with its
+    /// artifact type (`out_`, `log_`, `support_`).
+    pub(crate) fn parse(name: &'a str) -> Self {
+        let Some(rest) = name.strip_prefix(V3_PREFIX) else {
+            return Self::Legacy { entry: name };
+        };
+        if let Some((_, entry)) = tagged(rest, 'g', GENERATION_HEX_LEN) {
+            return Self::Generation { entry };
+        }
+        if let Some((digest, entry)) = tagged(rest, 'c', DIGEST_HEX_LEN) {
+            return Self::Digest { digest, entry };
+        }
+        Self::Legacy { entry: rest }
+    }
+
+    /// Whether the name stands for the same bytes forever.
+    pub(crate) fn is_identity(self) -> bool {
+        match self {
+            Self::Generation { .. } | Self::Digest { .. } => true,
+            Self::Legacy { .. } => false,
+        }
+    }
+
+    /// The name without what tells one write from another.
+    pub(crate) fn entry(self) -> &'a str {
+        match self {
+            Self::Generation { entry } | Self::Digest { entry, .. } | Self::Legacy { entry } => {
+                entry
+            }
+        }
+    }
+}
+
+/// `(hex, entry)` of `<tag><hex>.<entry>`, with exactly `len` lowercase hex
+/// digits and a non-empty entry.
+fn tagged(name: &str, tag: char, len: usize) -> Option<(&str, &str)> {
+    let (hex, entry) = name.strip_prefix(tag)?.split_once('.')?;
+    let is_hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+    (hex.len() == len && hex.bytes().all(is_hex) && !entry.is_empty()).then_some((hex, entry))
+}
+
+/// The [`entry_name`] behind a local blob name, whichever write or version of
+/// heph gave it: what two names of one artifact have in common.
+pub(crate) fn logical_entry_name(local: &str) -> &str {
+    LocalName::parse(local).entry()
+}
+
+/// The name the remote stores the local blob `local` under. V3's prefix and
+/// generation are local only: the remote keeps v2's [`entry_name`] keys, so its
+/// object keys and manifests are the same whichever version uploaded them. A v1
+/// or v2 name is returned as is, and a digest stays: only the prefix is ours.
 pub(crate) fn remote_entry_name(local: &str) -> &str {
-    local.strip_prefix(V3_PREFIX).unwrap_or(local)
+    match LocalName::parse(local) {
+        LocalName::Generation { entry } | LocalName::Legacy { entry } => entry,
+        LocalName::Digest { .. } => local.strip_prefix(V3_PREFIX).unwrap_or(local),
+    }
 }
 
-/// The local v3 name of the remote blob `remote`, the inverse of
-/// [`remote_entry_name`]: what a revision mirrored from the remote names.
+/// The local v3 name of the remote blob `remote`: what a revision mirrored
+/// from the remote names. [`remote_entry_name`] gives `remote` back.
 pub(crate) fn local_entry_name_of_remote(remote: &str) -> String {
     format!("{V3_PREFIX}{remote}")
 }
@@ -966,6 +1060,86 @@ pub(crate) mod tests {
                 assert!(&got == body, "{name}: {path} bytes");
             }
         }
+    }
+
+    /// Only an exact generation or digest name says what its bytes are. A near
+    /// miss must read as legacy: taken for an identity, a name an older heph
+    /// rewrites would be served from memory after the rewrite.
+    #[test]
+    fn local_names_parse_strictly() {
+        let digest = "0a".repeat(32);
+        let entry = "out_a.tar.zst";
+        assert_eq!(
+            LocalName::parse("v3.g0123456789abcdef.out_a.tar.zst"),
+            LocalName::Generation { entry }
+        );
+        let digest_name = format!("v3.c{digest}.{entry}");
+        assert_eq!(
+            LocalName::parse(&digest_name),
+            LocalName::Digest {
+                digest: &digest,
+                entry
+            }
+        );
+
+        for (name, entry) in [
+            ("out_a.tar", "out_a.tar"),
+            ("v3.out_a.tar.zst", entry),
+            ("", ""),
+            ("v3.", ""),
+            // An output whose own name looks like a generation.
+            ("out_g0123456789abcdef.x.raw", "out_g0123456789abcdef.x.raw"),
+            // No prefix, wrong prefix.
+            (
+                "g0123456789abcdef.out_a.tar.zst",
+                "g0123456789abcdef.out_a.tar.zst",
+            ),
+            (
+                "v2.g0123456789abcdef.out_a.tar.zst",
+                "v2.g0123456789abcdef.out_a.tar.zst",
+            ),
+            // One digit short, one over, uppercase, not hex, multi-byte.
+            ("v3.g0123456789abcde.o", "g0123456789abcde.o"),
+            ("v3.g0123456789abcdef0.o", "g0123456789abcdef0.o"),
+            ("v3.g0123456789ABCDEF.o", "g0123456789ABCDEF.o"),
+            ("v3.g0123456789abcdeg.o", "g0123456789abcdeg.o"),
+            ("v3.g01234567é9abcde.o", "g01234567é9abcde.o"),
+            // No entry, no dot.
+            ("v3.g0123456789abcdef.", "g0123456789abcdef."),
+            ("v3.g0123456789abcdef", "g0123456789abcdef"),
+            // A digest of a generation's length, and the other way round.
+            ("v3.c0123456789abcdef.o", "c0123456789abcdef.o"),
+        ] {
+            let parsed = LocalName::parse(name);
+            assert_eq!(parsed, LocalName::Legacy { entry }, "{name}");
+            assert!(!parsed.is_identity(), "{name}");
+        }
+    }
+
+    /// A generation is on the local name only: it is replaced, never nested,
+    /// and the remote key is what it was before generations existed.
+    #[test]
+    fn a_generation_wraps_the_entry_name_once() {
+        let zstd = ManifestArtifactEncoding::Zstd;
+        let (a, b) = (Generation::fresh(), Generation::fresh());
+        assert_ne!(a, b);
+        let first = a.entry_name("out_a.tar", &zstd);
+        assert!(LocalName::parse(&first).is_identity(), "{first}");
+        assert_eq!(logical_entry_name(&first), "out_a.tar.zst");
+        assert_eq!(remote_entry_name(&first), "out_a.tar.zst");
+
+        let again = b.name(logical_entry_name(&first));
+        assert_eq!(again, b.entry_name("out_a.tar", &zstd));
+        assert_ne!(again, first);
+
+        // A leading zero keeps its digit.
+        assert_eq!(Generation(1).name("o"), "v3.g0000000000000001.o");
+
+        let digest = format!("c{}.out_a.tar.zst", "0a".repeat(32));
+        let mirrored = local_entry_name_of_remote(&digest);
+        assert!(LocalName::parse(&mirrored).is_identity());
+        assert_eq!(remote_entry_name(&mirrored), digest);
+        assert_eq!(logical_entry_name(&mirrored), "out_a.tar.zst");
     }
 
     #[test]

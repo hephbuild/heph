@@ -26,6 +26,7 @@ type ReaderHook = Box<dyn Fn(&Addr, &str, &str) + Send + Sync>;
 type ExistsHook = Box<dyn Fn(&Addr, &str, &str) + Send + Sync>;
 type ListTargetEntriesHook = Box<dyn Fn(&Addr) + Send + Sync>;
 type WriterHook = Arc<dyn Fn(&Addr, &str, &str) + Send + Sync>;
+type EntryPredicate = Box<dyn Fn(&Addr, &str, &str) -> bool + Send + Sync>;
 type ListTargetsItemHook = Arc<dyn Fn(&str) + Send + Sync>;
 type DeleteHook = Box<dyn Fn(&Addr, &str, &str) + Send + Sync>;
 
@@ -38,6 +39,8 @@ pub(crate) struct ForwardingCache {
     on_list_targets_item: Option<ListTargetsItemHook>,
     on_writer: WriterHook,
     on_writer_done: Option<WriterHook>,
+    fails_delete: EntryPredicate,
+    loses_write: EntryPredicate,
 }
 
 impl ForwardingCache {
@@ -51,7 +54,28 @@ impl ForwardingCache {
             on_list_targets_item: None,
             on_writer: Arc::new(|_, _, _| {}),
             on_writer_done: None,
+            fails_delete: Box::new(|_, _, _| false),
+            loses_write: Box::new(|_, _, _| false),
         }
+    }
+
+    /// Fail every `delete` `f` picks, deleting nothing.
+    pub(crate) fn fails_delete(
+        mut self,
+        f: impl Fn(&Addr, &str, &str) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.fails_delete = Box::new(f);
+        self
+    }
+
+    /// Lose every write `f` picks: it commits without an error and stores
+    /// nothing, like one in a batch the sqlite writer thread failed to commit.
+    pub(crate) fn loses_write(
+        mut self,
+        f: impl Fn(&Addr, &str, &str) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.loses_write = Box::new(f);
+        self
     }
 
     /// Run `f` before every `reader` call, then forward regardless of what it
@@ -199,6 +223,24 @@ impl Drop for DoneWriter {
     }
 }
 
+/// See [`ForwardingCache::loses_write`].
+struct LostWriter;
+
+impl io::Write for LostWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl EntryWriter for LostWriter {
+    fn commit(self: Box<Self>) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
 impl LocalCache for ForwardingCache {
     fn reader(&self, addr: &Addr, hashin: &str, name: &str) -> anyhow::Result<SizedReader> {
         (self.on_reader)(addr, hashin, name);
@@ -212,6 +254,9 @@ impl LocalCache for ForwardingCache {
         name: &str,
     ) -> anyhow::Result<Box<dyn EntryWriter>> {
         (self.on_writer)(addr, hashin, name);
+        if (self.loses_write)(addr, hashin, name) {
+            return Ok(self.on_done(addr, hashin, name, Box::new(LostWriter)));
+        }
         let inner = self.inner.writer(addr, hashin, name)?;
         Ok(self.on_done(addr, hashin, name, inner))
     }
@@ -257,6 +302,10 @@ impl LocalCache for ForwardingCache {
 
     fn delete(&self, addr: &Addr, hashin: &str, name: &str) -> anyhow::Result<()> {
         (self.on_delete)(addr, hashin, name);
+        anyhow::ensure!(
+            !(self.fails_delete)(addr, hashin, name),
+            "injected: cannot delete {name}"
+        );
         self.inner.delete(addr, hashin, name)
     }
 
@@ -277,6 +326,10 @@ impl LocalCache for ForwardingCache {
     fn list_target_entries(&self, addr: &Addr) -> anyhow::Result<Vec<String>> {
         (self.on_list_target_entries)(addr);
         self.inner.list_target_entries(addr)
+    }
+
+    fn list_entry_names(&self, addr: &Addr, hashin: &str) -> anyhow::Result<Vec<String>> {
+        self.inner.list_entry_names(addr, hashin)
     }
 
     fn seekable_reader(

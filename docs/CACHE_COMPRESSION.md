@@ -29,8 +29,13 @@ The code is `crates/engine/src/engine/cache_codec.rs`.
   delete, so a compressed blob counts its compressed bytes.
 - The spill threshold between `cache.db` and `blobs/` applies to the stored,
   compressed bytes, so more artifacts stay inline.
-- The remote stores the local bytes verbatim, under the same names, with a
-  `manifest-v2.borsh` remote manifest. Upload and download copy; neither
+- A `manifest-v3.borsh` revision (what heph writes now) names its blobs
+  `v3.g<generation>.<entry name>`. The generation is 16 random hex digits, one
+  per write of the revision, so a rebuild never writes over a blob someone may
+  be reading: only the manifest is replaced, last. The blobs it replaced stay
+  until the revision is deleted, which deletes everything stored under it.
+- The remote stores the local bytes verbatim, under the entry name alone, with
+  a `manifest-v2.borsh` remote manifest. Upload and download copy; neither
   encodes nor decodes.
 
 ## Compatibility

@@ -18,8 +18,9 @@
 //!   [`Engine::run_trim_batch_with_delay`], which retries the contended subset.
 //!
 //! Revision recency comes from each group's manifest (`created_at_nanos`,
-//! `manifest-v2.borsh` first, then an older heph's `manifest-v1.borsh`); the
-//! blobs to delete are the union of what every manifest the revision has names.
+//! newest manifest version first); the blobs to delete are all those stored
+//! under the revision, the ones a rebuild superseded or never finished
+//! included (see [`Engine::gc_entry`]).
 //!
 //! After the sweep, [`Engine::gc_all`] gives `cache.db`'s free pages back to
 //! the filesystem (see `cache_db_space`), converting a database created before
@@ -39,13 +40,15 @@ use crate::engine::Engine;
 use crate::engine::cache_db_space::{CompactAction, CompactReport};
 use crate::engine::error::TargetNotFoundError;
 use crate::engine::event::BuildEventKind;
-use crate::engine::local_cache::{Existence, MANIFEST_CURRENT};
+use crate::engine::local_cache::{
+    Existence, MANIFEST_CURRENT, UndecodableManifest, is_manifest_name, is_tmp_revision_key,
+    is_unknown_manifest_name,
+};
 use crate::engine::request_state::RequestState;
 use crate::engine::result_lock::TargetGuard;
 use anyhow::{Context, Result};
 use hcore::hmemoizer::downcast_chain_ref;
 use hmodel::htaddr::{Addr, parse_addr};
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::JoinSet;
@@ -200,35 +203,54 @@ enum Decision {
 }
 
 impl Engine {
-    /// Delete one cache revision: every artifact each of its manifests names,
-    /// then the manifests. Returns the bytes freed: the stored size of every
-    /// blob actually deleted, which for a compressed blob is less than the
-    /// manifest's decoded `size`. Best-effort if no manifest is found (still
-    /// removes the [`MANIFEST_CURRENT`] key in case of a partial write; reports 0
-    /// bytes).
+    /// Delete one cache revision: every blob stored under it, whether a manifest
+    /// names it or not, then its manifests. `Some` with the bytes freed: the
+    /// stored size of every blob deleted, which for a compressed blob is less
+    /// than the manifest's decoded `size`.
+    ///
+    /// `None` for a revision left alone, because something this version cannot
+    /// see may still need its blobs:
+    /// - a manifest it does not know the name of, or cannot decode (a newer
+    ///   heph's, sharing this cache);
+    /// - an uncacheable revision with no manifest here. Its entries over the
+    ///   memory limits are in this cache, its manifest is in the memory of the
+    ///   process that wrote it, and no lock says that process is done.
     ///
     /// Shared with [`Engine::clean`]: both commands delete revisions, and only
     /// the *choice* of which ones differs. Callers must hold the addr's target
     /// lock and this revision's write lock (`ResultLock::try_write_revision` /
-    /// `write_revision`).
-    pub(crate) fn gc_entry(&self, addr: &Addr, hashin: &str) -> Result<u64> {
-        let mut bytes = 0u64;
-        // Both manifests, not just the one reads prefer: a revision written by
-        // an older heph and by this one has two, and each names its own blobs.
-        let manifests = Self::read_all_manifests(&self.local_cache, addr, hashin)?;
-        // Each blob once, even when both manifests name it, so its bytes are
-        // counted once.
-        let mut seen = HashSet::new();
-        let blobs: Vec<&str> = manifests
+    /// `write_revision`). Parks the thread on the cache's write queue.
+    pub(crate) fn gc_entry(&self, addr: &Addr, hashin: &str) -> Result<Option<u64>> {
+        // Listed first, so an entry stored since is never deleted unseen.
+        let names = self
+            .local_cache
+            .list_entry_names(addr, hashin)
+            .with_context(|| format!("list the cache entry {addr} {hashin}"))?;
+        if let Some(name) = names.iter().find(|n| is_unknown_manifest_name(n)) {
+            tracing::info!(%addr, hashin, name, "gc: unknown manifest, revision kept");
+            return Ok(None);
+        }
+        let known = match Self::read_all_manifests(&self.local_cache, addr, hashin) {
+            Ok(manifests) => manifests.len(),
+            Err(e) if e.is::<UndecodableManifest>() => {
+                tracing::info!(
+                    %addr, hashin, error = %format!("{e:#}"),
+                    "gc: undecodable manifest, revision kept"
+                );
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
+        if known == 0 && is_tmp_revision_key(hashin) && !names.is_empty() {
+            tracing::debug!(%addr, hashin, "gc: uncacheable revision may be in use, kept");
+            return Ok(None);
+        }
+        let (manifests, blobs): (Vec<&str>, Vec<&str>) = names
             .iter()
-            .flat_map(|(_, manifest)| &manifest.artifacts)
-            .map(|a| a.name.as_str())
-            .filter(|name| seen.insert(*name))
-            .collect();
+            .map(String::as_str)
+            .partition(|name| is_manifest_name(name));
+        let mut bytes = 0u64;
         for name in &blobs {
-            // A manifest can name blobs that were never downloaded (a revision
-            // mirrored from a remote materializes lazily), so only count bytes
-            // actually reclaimed.
             let stored = self
                 .local_cache
                 .stored_size(addr, hashin, name)
@@ -240,18 +262,10 @@ impl Engine {
         self.local_cache
             .delete_all(addr, hashin, &blobs)
             .with_context(|| format!("delete cached artifacts for {addr} {hashin}"))?;
-        // The manifests found, plus `MANIFEST_CURRENT` always: the one this
-        // version writes, so the one a partial write of this version can have
-        // left behind unread. A v1 or v2 manifest is only ever written whole by
-        // an older heph, so an absent one costs no delete.
-        let found = manifests.iter().map(|(name, _)| *name);
-        let hedge = (!manifests.iter().any(|(name, _)| *name == MANIFEST_CURRENT))
-            .then_some(MANIFEST_CURRENT);
-        let manifest_names: Vec<&str> = found.chain(hedge).collect();
         self.local_cache
-            .delete_all(addr, hashin, &manifest_names)
+            .delete_all(addr, hashin, &manifests)
             .with_context(|| format!("delete manifests for {addr} {hashin}"))?;
-        Ok(bytes)
+        Ok(Some(bytes))
     }
 
     /// Clear all staged read-only inputs under `<home>/stage/`. Delegates to
@@ -291,12 +305,15 @@ impl Engine {
             with_ts.extend(hashins.iter().map(|h| (h.as_str(), 0)));
         } else {
             for hashin in hashins {
-                // A revision whose manifest is unreadable sorts oldest (ts 0) so
-                // it is the first to be reclaimed.
-                let ts = self
-                    .read_manifest(addr, hashin)?
-                    .map(|m| m.created_at_nanos)
-                    .unwrap_or(0);
+                // A revision with no manifest sorts oldest (ts 0) so it is the
+                // first to be reclaimed. So does one whose manifest does not
+                // decode, which `gc_entry` keeps: it takes no other's place in
+                // the budget.
+                let ts = match self.read_manifest(addr, hashin) {
+                    Ok(manifest) => manifest.map_or(0, |m| m.created_at_nanos),
+                    Err(e) if e.is::<UndecodableManifest>() => 0,
+                    Err(e) => return Err(e),
+                };
                 with_ts.push((hashin.as_str(), ts));
             }
             // Newest first.
@@ -324,7 +341,8 @@ impl Engine {
     }
 
     /// Delete one revision under its own write lock, taken without waiting.
-    /// `Ok(None)` when it is in use and was left alone. See
+    /// `Ok(None)` when it was left alone: in use, or for a reason of
+    /// [`gc_entry`](Self::gc_entry)'s. See
     /// [`trim_addr_history`](Self::trim_addr_history).
     fn gc_revision(&self, target: &TargetGuard, addr: &Addr, hashin: &str) -> Result<Option<u64>> {
         let Some(_revision) = self
@@ -337,7 +355,6 @@ impl Engine {
         };
         self.gc_entry(addr, hashin)
             .with_context(|| format!("drop revision {hashin} of {addr}"))
-            .map(Some)
     }
 
     /// The target's cached revisions, logged under `stage` when the read fails.
@@ -1368,6 +1385,9 @@ mod tests {
             entries.retain(|e| !q.iter().any(|(a, h)| *a == addr.format() && h == e));
             Ok(entries)
         }
+        fn list_entry_names(&self, addr: &Addr, hashin: &str) -> anyhow::Result<Vec<String>> {
+            self.inner.list_entry_names(addr, hashin)
+        }
         fn seekable_reader(
             &self,
             addr: &Addr,
@@ -2102,18 +2122,11 @@ mod tests {
     /// fault into a per-run cost that reads as flakiness.
     #[test]
     fn trim_batch_does_not_retry_a_failure() {
-        let (engine, _dir) = test_engine();
         let a = addr("t");
-        // An unreadable manifest makes `trim_addr_history` fail with the lock
-        // held — `Failed`, not `Contended`.
-        {
-            let mut w = engine
-                .local_cache
-                .writer(&a, "h1", MANIFEST_V1)
-                .expect("writer");
-            w.write_all(b"not a valid borsh manifest").expect("write");
-            w.commit().expect("commit");
-        }
+        // A blob that cannot be deleted makes `trim_addr_history` fail with the
+        // lock held — `Failed`, not `Contended`.
+        let (engine, _dir) = test_engine_over(|c| c.fails_delete(|_, hashin, _| hashin == "h1"));
+        write_revision(&engine, &a, "h1", 100, &["o.tar"]);
         write_revision(&engine, &a, "h2", 200, &["o.tar"]);
 
         let delay = Duration::from_secs(30);
@@ -2329,28 +2342,18 @@ mod tests {
 
     #[tokio::test]
     async fn gc_all_keeps_going_when_a_target_fails() {
-        let (engine, _dir) = test_engine();
+        let bad = addr("bad");
+        let (engine, _dir) = test_engine_over({
+            let bad = bad.clone();
+            move |c| c.fails_delete(move |a, _, _| *a == bad)
+        });
         // Healthy orphan: must still be reclaimed.
         let good = addr("good");
         write_revision(&engine, &good, "h1", 100, &["o.tar"]);
 
-        // Broken orphan: a corrupt manifest makes its deletion fail. The sweep
-        // must record the error and carry on, not abort.
-        let bad = addr("bad");
-        {
-            let mut w = engine
-                .local_cache
-                .writer(&bad, "h1", MANIFEST_V1)
-                .expect("writer");
-            w.write_all(b"not a valid borsh manifest").expect("write");
-            w.commit().expect("commit");
-            assert!(
-                engine
-                    .local_cache
-                    .exists(&bad, "h1", MANIFEST_V1)
-                    .expect("exists")
-            );
-        }
+        // Broken orphan: its deletion fails. The sweep must record the error
+        // and carry on, not abort.
+        write_revision(&engine, &bad, "h1", 100, &["o.tar"]);
 
         let rs = engine.new_state();
         let stats = Arc::clone(&engine)
@@ -2555,6 +2558,102 @@ mod tests {
         w.commit().expect("commit manifest");
     }
 
+    /// [`test_engine`], over its real cache wrapped by `wrap`.
+    fn test_engine_over(
+        wrap: impl FnOnce(ForwardingCache) -> ForwardingCache,
+    ) -> (Arc<Engine>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _rt = crate::engine::test_rt_enter();
+        let mut engine = Engine::new(Config {
+            parallelism: None,
+            ..Config::for_tests(dir.path())
+        })
+        .expect("engine");
+        let inner = Arc::clone(&engine.local_cache);
+        engine.local_cache = Arc::new(wrap(ForwardingCache::new(inner)));
+        (Arc::new(engine), dir)
+    }
+
+    fn put(engine: &Engine, a: &Addr, hashin: &str, name: &str, data: &[u8]) {
+        let mut w = engine.local_cache.writer(a, hashin, name).expect("writer");
+        w.write_all(data).expect("write");
+        w.commit().expect("commit");
+    }
+
+    fn names(engine: &Engine, a: &Addr, hashin: &str) -> Vec<String> {
+        let mut names = engine
+            .local_cache
+            .list_entry_names(a, hashin)
+            .expect("list names");
+        names.sort();
+        names
+    }
+
+    /// A revision with a manifest this version cannot read is kept whole: what
+    /// it names is unknown. It neither fails the target's trim nor takes the
+    /// place of a revision within the budget.
+    #[tokio::test]
+    async fn a_revision_with_an_unreadable_manifest_is_left_alone() {
+        for (manifest, bytes) in [
+            ("manifest-v4.borsh", b"a newer heph's".as_slice()),
+            (MANIFEST_V3, b"not a valid borsh manifest"),
+        ] {
+            let (engine, _dir) = test_engine();
+            let a = addr("t");
+            put(&engine, &a, "h1", "v3.g0123456789abcdef.o.raw", b"blob");
+            put(&engine, &a, "h1", manifest, bytes);
+            write_revision(&engine, &a, "h2", 100, &["o.tar"]);
+            write_revision(&engine, &a, "h3", 200, &["o.tar"]);
+            let before = names(&engine, &a, "h1");
+            assert_eq!(before.len(), 2);
+
+            assert_eq!(engine.gc_entry(&a, "h1").expect("gc_entry"), None);
+            engine.try_trim_after_write(&a, 1, "h3");
+
+            assert_eq!(names(&engine, &a, "h1"), before, "{manifest}");
+            assert!(!present(&engine, &a, "h2"), "{manifest}: h2 is trimmed");
+            assert!(present(&engine, &a, "h3"), "{manifest}: h3 is kept");
+        }
+    }
+
+    /// An uncacheable run's spilled blobs are in the durable cache while its
+    /// manifest is in that run's memory: no other process can tell them from an
+    /// orphan's, so they are kept. Persisted, it is a revision like any other.
+    #[test]
+    fn an_uncacheable_revision_without_a_manifest_is_left_alone() {
+        let (engine, _dir) = test_engine();
+        let a = addr("t");
+        put(&engine, &a, "h1_123", "v3.g0123456789abcdef.o.raw", b"blob");
+        assert_eq!(engine.gc_entry(&a, "h1_123").expect("gc_entry"), None);
+        assert_eq!(names(&engine, &a, "h1_123").len(), 1);
+
+        write_revision(&engine, &a, "h1_123", 100, &["o.tar"]);
+        assert_eq!(engine.gc_entry(&a, "h1_123").expect("gc_entry"), Some(8));
+        assert!(names(&engine, &a, "h1_123").is_empty());
+    }
+
+    /// Everything stored under a revision goes with it, named or not and in
+    /// either backend; and a revision of large blobs alone, cut short before
+    /// its manifest, is found and collected.
+    #[tokio::test]
+    async fn blobs_no_manifest_names_are_collected() {
+        let (engine, _dir) = test_engine_spill(16);
+        let a = addr("t");
+        let large = [7u8; 64];
+        put(&engine, &a, "h1", "v3.g0123456789abcdef.o.raw", &large);
+        put(&engine, &a, "h1", "v3.g0123456789abcdef.p.raw", b"p");
+        write_revision(&engine, &a, "h1", 100, &["o.tar"]);
+        put(&engine, &a, "h0", "v3.g0123456789abcdef.o.raw", &large);
+        write_revision(&engine, &a, "h2", 200, &["o.tar"]);
+
+        assert_eq!(engine.gc_entry(&a, "h1").expect("gc_entry"), Some(69));
+        assert!(names(&engine, &a, "h1").is_empty());
+
+        engine.try_trim_after_write(&a, 1, "h2");
+        assert!(names(&engine, &a, "h0").is_empty(), "FS-only orphan");
+        assert!(present(&engine, &a, "h2"));
+    }
+
     /// GC reports what it frees on disk: the stored, compressed bytes of a
     /// `Zstd` blob, not the decoded `size` its manifest records.
     #[test]
@@ -2591,7 +2690,7 @@ mod tests {
 
         let bytes = engine.gc_entry(&a, "h1").expect("gc_entry");
 
-        assert_eq!(bytes, stored, "GC reports the stored bytes it freed");
+        assert_eq!(bytes, Some(stored), "GC reports the stored bytes it freed");
         assert!(!present(&engine, &a, "h1"));
         assert!(!engine.local_cache.exists(&a, "h1", name).expect("exists"));
     }
@@ -2723,7 +2822,7 @@ mod tests {
 
         let bytes = engine.gc_entry(&a, "h1").expect("gc_entry");
 
-        assert_eq!(bytes, stored, "each blob's stored bytes, once");
+        assert_eq!(bytes, Some(stored), "each blob's stored bytes, once");
         for name in [MANIFEST_V1, MANIFEST_V2, shared, own] {
             assert!(
                 !engine.local_cache.exists(&a, "h1", name).expect("exists"),
@@ -2805,8 +2904,8 @@ mod tests {
         assert_eq!(barrier_reads.load(Ordering::SeqCst), 1);
         assert!(!present(&counting, &a, "h1"), "stale revision trimmed");
 
-        // A v3 write cut short after its blob: no manifest is found, and the
-        // hedge deletes the v3 manifest key anyway.
+        // A v3 write cut short after its blob: no manifest names it, and it is
+        // deleted all the same.
         let deleted = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let hdir = tempfile::tempdir().expect("tempdir");
         let mut hedged = {
@@ -2838,8 +2937,8 @@ mod tests {
         hedged.gc_entry(&a, "h3").expect("gc_entry");
         assert_eq!(
             *deleted.lock().expect("lock"),
-            vec![MANIFEST_V3.to_owned()],
-            "the hedge deletes the v3 manifest key, and only that"
+            vec!["v3.o.tar.zst".to_owned()],
+            "the blob no manifest names, and only that"
         );
     }
 

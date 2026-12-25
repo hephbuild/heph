@@ -314,6 +314,20 @@ impl PendingTracker {
         }
     }
 
+    /// [`wait_if_pending`](Self::wait_if_pending), for every key of a revision.
+    fn wait_revision(&self, addr: &str, hashin: &str) {
+        let slots: Vec<_> = {
+            let m = self.map.lock().expect("pending tracker poisoned");
+            m.iter()
+                .filter(|(k, _)| k.0 == addr && k.1 == hashin)
+                .map(|(_, slot)| Arc::clone(slot))
+                .collect()
+        };
+        for slot in slots {
+            slot.wait();
+        }
+    }
+
     /// Map holds only in-flight writes/deletes (typically empty on the read hot
     /// path), so a borrowed scan beats allocating an owned `Key` tuple purely to
     /// call `get`.
@@ -1674,6 +1688,20 @@ impl LocalCache for LocalCacheSQLite {
             .with_context(|| format!("listing entries for {addr}"))?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .with_context(|| format!("collecting entries for {addr}"))
+    }
+
+    fn list_entry_names(&self, addr: &Addr, hashin: &str) -> Result<Vec<String>> {
+        let key = Self::key(addr);
+        self.pending.wait_revision(&key, hashin);
+        let conn = self.read_conn()?;
+        let mut stmt = conn
+            .prepare_cached("SELECT name FROM artifacts WHERE addr=?1 AND hashin=?2")
+            .context("preparing list_entry_names query")?;
+        let rows = stmt
+            .query_map([key.as_str(), hashin], |row| row.get::<_, String>(0))
+            .with_context(|| format!("listing the entry names of {addr} {hashin}"))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .with_context(|| format!("collecting the entry names of {addr} {hashin}"))
     }
 
     fn delete(&self, addr: &Addr, hashin: &str, name: &str) -> Result<()> {

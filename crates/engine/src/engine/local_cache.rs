@@ -210,15 +210,52 @@ impl From<ManifestV2> for Manifest {
 }
 
 /// Decode the bytes of the manifest called `name`. The one place that knows
-/// which layout each name has: every reader goes through it.
+/// which layout each name has: every reader goes through it. Bytes that do not
+/// decode fail with an [`UndecodableManifest`].
 pub(crate) fn decode_manifest(name: &str, bytes: &[u8]) -> anyhow::Result<Manifest> {
     match name {
-        MANIFEST_V3 => borsh::from_slice::<Manifest>(bytes).context("decode a manifest-v3"),
-        MANIFEST_V2 | MANIFEST_V1 => borsh::from_slice::<ManifestV2>(bytes)
-            .map(Manifest::from)
-            .with_context(|| format!("decode a {name}")),
+        MANIFEST_V3 => borsh::from_slice::<Manifest>(bytes),
+        MANIFEST_V2 | MANIFEST_V1 => borsh::from_slice::<ManifestV2>(bytes).map(Manifest::from),
         _ => anyhow::bail!("{name} is not a manifest name"),
     }
+    .with_context(|| UndecodableManifest(name.to_owned()))
+}
+
+/// A manifest's bytes were read but are not one: corrupt, or of a layout this
+/// version does not know. Typed so that gc can tell it from a failed read.
+#[derive(Debug, thiserror::Error)]
+#[error("cannot decode {0}")]
+pub(crate) struct UndecodableManifest(String);
+
+/// A revision's manifest as it was resolved — read from the durable tier or
+/// written by this run — with what only its store entry says about it. Whoever
+/// holds one can name every blob of that revision without reading its key
+/// again, which another run may have replaced since.
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedManifest {
+    pub(crate) manifest: Manifest,
+    /// The name it is stored under, one of [`MANIFESTS`]: it says how the
+    /// blobs it names are named.
+    pub(crate) name: &'static str,
+    /// When this heph wrote it, in unix milliseconds; `None` for an older
+    /// heph's, for one mirrored from a remote, and for one that did not land.
+    pub(crate) written_at: Option<i64>,
+}
+
+impl std::ops::Deref for ResolvedManifest {
+    type Target = Manifest;
+
+    fn deref(&self) -> &Manifest {
+        &self.manifest
+    }
+}
+
+/// What [`Engine::cache_locally_with_host_paths`] stored.
+pub(crate) struct StoredRevision {
+    /// In the order the artifacts were given.
+    pub(crate) artifacts: Vec<CacheArtifact>,
+    /// The manifest naming them.
+    pub(crate) manifest: Arc<ResolvedManifest>,
 }
 
 pub struct SizedReader {
@@ -472,6 +509,16 @@ pub trait LocalCache: Send + Sync {
     fn list_target_entries(&self, _addr: &Addr) -> anyhow::Result<Vec<String>> {
         Ok(Vec::new())
     }
+    /// Every entry `(addr, hashin)` holds, blobs and manifests alike, once
+    /// each, in no particular order: what gc deletes. It names what no manifest
+    /// does — the blobs of a rebuild that replaced or never wrote one.
+    ///
+    /// Writes of the revision this process queued are waited out first, so it
+    /// may park the thread, like [`delete`](Self::delete).
+    ///
+    /// **Required, deliberately.** An empty default would make a decorator that
+    /// forgets to forward it a cache gc frees nothing from, silently.
+    fn list_entry_names(&self, addr: &Addr, hashin: &str) -> anyhow::Result<Vec<String>>;
     /// Returns a seekable reader when the cache backend supports `O(1)`
     /// pread (sqlite blob, on-disk file). Defaults to `Ok(None)` so backends
     /// can opt in. Used by the FUSE sandbox path to index and read tar
@@ -551,8 +598,9 @@ pub(crate) const MANIFEST_V2_VERSION: &str = "2.0.0";
 
 /// Name of the manifest of a revision that records the host paths its outputs
 /// name ([`Manifest::host_paths`]). Its blobs have their own names
-/// ([`cache_codec::v3_entry_name`]), never a v2 one, so an older heph
-/// rewriting the same key cannot change the bytes behind a v3 `hashout`.
+/// ([`cache_codec::V3_PREFIX`]), never a v2 one, so an older heph rewriting the
+/// same key cannot change the bytes behind a v3 `hashout`; and each write names
+/// them anew ([`cache_codec::Generation`]), so neither can this one.
 pub(crate) const MANIFEST_V3: &str = "manifest-v3.borsh";
 
 /// `Manifest::version` of a [`MANIFEST_V3`] manifest. Informational, like
@@ -587,6 +635,25 @@ pub(crate) fn cache_blobs_dir(home: &std::path::Path) -> std::path::PathBuf {
 /// Whether `name` is a manifest rather than an artifact blob.
 pub(crate) fn is_manifest_name(name: &str) -> bool {
     MANIFESTS.contains(&name)
+}
+
+/// Whether `name` is a manifest of a version this one does not know. Every
+/// manifest is a `manifest-*`, and no blob is: a blob name starts with its
+/// artifact type or with [`cache_codec::V3_PREFIX`].
+pub(crate) fn is_unknown_manifest_name(name: &str) -> bool {
+    name.starts_with("manifest-") && !is_manifest_name(name)
+}
+
+/// The key of a `tmp` revision of `hashin`: unique, so never a cache hit.
+fn tmp_revision_key(hashin: &str, nanos: u128) -> String {
+    format!("{hashin}_{nanos}")
+}
+
+/// Whether `key` is a [`tmp_revision_key`] rather than an input hash, which has
+/// no `_`.
+pub(crate) fn is_tmp_revision_key(key: &str) -> bool {
+    key.rsplit_once('_')
+        .is_some_and(|(_, nanos)| !nanos.is_empty() && nanos.bytes().all(|b| b.is_ascii_digit()))
 }
 
 #[derive(Clone)]
@@ -713,6 +780,9 @@ impl hartifactcontent::Content for CacheArtifact {
         Some(self.size)
     }
 
+    /// The path holds the blob's name, which differs on every write of the
+    /// same bytes: a consumer opens it and must not record it (in an output, a
+    /// hash, or a stage key).
     fn file_path(&self) -> Option<std::path::PathBuf> {
         if self.encoding != ManifestArtifactEncoding::None {
             return None;
@@ -785,8 +855,9 @@ fn local_pack_slots() -> usize {
         .unwrap_or(8)
 }
 
-/// The cache entry name an artifact's blob is stored under. One place, used by
-/// both the write arms and `cache_locally`'s duplicate check, so the two cannot
+/// The base of the cache entry name an artifact's blob is stored under, before
+/// its encoding's suffix and its write's generation. One place, used by both
+/// the write arms and `cache_locally`'s duplicate check, so the two cannot
 /// drift.
 fn cache_entry_name(artifact: &outputartifact::OutputArtifact) -> String {
     let type_prefix = match artifact.r#type {
@@ -849,11 +920,16 @@ fn write_packed(
 /// can still be adopted); any other is compressed into the writer, which is a
 /// copy by construction. With `compress` false (a `tmp` revision) it is stored
 /// verbatim without a scan. Returns the decoded size, the encoding, and the
-/// entry name the blob landed under.
+/// entry name the blob landed under, `generation`'s.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one call per container kind, every argument distinct"
+)]
 fn store_container(
     cache: &dyn LocalCache,
     addr: &Addr,
     hashin: &str,
+    generation: cache_codec::Generation,
     base_name: &str,
     content: &outputartifact::ContentPath,
     content_type: &ManifestArtifactContentType,
@@ -872,7 +948,7 @@ fn store_container(
     } else {
         ManifestArtifactEncoding::None
     };
-    let name = cache_codec::v3_entry_name(base_name, &encoding);
+    let name = generation.entry_name(base_name, &encoding);
 
     if encoding == ManifestArtifactEncoding::None
         && content.owned
@@ -894,12 +970,13 @@ fn store_container(
 }
 
 impl Engine {
-    pub async fn cache_artifact_locally(
+    /// Store one artifact of the revision write `generation`.
+    async fn cache_artifact_locally(
         &self,
-        _ctoken: &dyn Cancellable,
         cache: &Arc<dyn LocalCache>,
         addr: &Addr,
         hashin: &str,
+        generation: cache_codec::Generation,
         artifact: outputartifact::OutputArtifact,
         compress: bool,
     ) -> anyhow::Result<(CacheArtifact, ManifestArtifact)> {
@@ -932,7 +1009,7 @@ impl Engine {
             } else {
                 ManifestArtifactEncoding::None
             };
-            let packed_name = cache_codec::v3_entry_name(&base_name, &packed_encoding);
+            let packed_name = generation.entry_name(&base_name, &packed_encoding);
             let open_writer = |name: &str| -> anyhow::Result<Box<dyn EntryWriter>> {
                 cache_codec::open_writer(&*local_cache, &addr, &hashin, name, &packed_encoding)
             };
@@ -988,6 +1065,7 @@ impl Engine {
                         &*local_cache,
                         &addr,
                         &hashin,
+                        generation,
                         &base_name,
                         &content,
                         &ManifestArtifactContentType::Tar,
@@ -1000,6 +1078,7 @@ impl Engine {
                         &*local_cache,
                         &addr,
                         &hashin,
+                        generation,
                         &base_name,
                         &content,
                         &ManifestArtifactContentType::Cpio,
@@ -1040,20 +1119,26 @@ impl Engine {
     ) -> anyhow::Result<Vec<CacheArtifact>> {
         self.cache_locally_with_host_paths(ctoken, addr, hashin, artifacts, &[], tmp)
             .await
+            .map(|stored| stored.artifacts)
     }
 
     /// Persist `artifacts` for `addr` under the input hash `hashin`, as a
     /// [`MANIFEST_CURRENT`] revision recording `host_paths`, the host paths its
     /// outputs name.
-    pub async fn cache_locally_with_host_paths(
+    ///
+    /// Every blob gets a name no other write uses, so a revision already there
+    /// stays whole until the manifest replaces it, and its blobs stay readable
+    /// after. An error leaves the old revision in place, and at most blobs no
+    /// manifest names, which gc deletes.
+    pub(crate) async fn cache_locally_with_host_paths(
         &self,
-        ctoken: &dyn Cancellable,
+        _ctoken: &dyn Cancellable,
         addr: &Addr,
         hashin: &str,
         artifacts: Vec<outputartifact::OutputArtifact>,
         host_paths: &[hplugin::driver::HostPath],
         tmp: bool,
-    ) -> anyhow::Result<Vec<CacheArtifact>> {
+    ) -> anyhow::Result<StoredRevision> {
         // Two artifacts mapping to one cache entry name used to resolve
         // deterministically (sequential loop — last one won); under the
         // concurrent fan-out the winner would be pool scheduling, i.e. the
@@ -1089,10 +1174,11 @@ impl Engine {
                 .duration_since(time::UNIX_EPOCH)
                 .expect("Time went backwards")
                 .as_nanos();
-            format!("{hashin}_{nanos}")
+            tmp_revision_key(hashin, nanos)
         } else {
             hashin.to_string()
         };
+        let generation = cache_codec::Generation::fresh();
 
         // `tmp` (uncacheable/shell) revisions get a unique `{hashin}_{nanos}` key
         // and are never read back across runs, so route them to the mem-only
@@ -1130,7 +1216,7 @@ impl Engine {
         let written = crate::engine::fanout::join_all_failable(
             artifacts.into_iter().map(|artifact| async move {
                 let name = artifact.name.clone();
-                self.cache_artifact_locally(ctoken, cache, addr, key_ref, artifact, !tmp)
+                self.cache_artifact_locally(cache, addr, key_ref, generation, artifact, !tmp)
                     .await
                     .with_context(|| format!("cache artifact {name} for {addr}"))
             }),
@@ -1148,70 +1234,112 @@ impl Engine {
             host_paths: host_paths.iter().map(|p| p.as_str().to_owned()).collect(),
         };
 
+        // Every blob durable before the manifest is queued. `commit` only
+        // *queues* onto the sqlite writer thread, which completes the slots of a
+        // batch it failed to commit as well (see `writer_loop`), so waiting out
+        // the queue is not enough: each blob is looked up. The names are this
+        // write's alone, so nothing older can answer for them. A `tmp` revision
+        // is never read back across processes, so it does not wait.
+        if !tmp {
+            for artifact in &manifest.artifacts {
+                anyhow::ensure!(
+                    self.exists_local(addr, &key, &artifact.name)
+                        .await
+                        .with_context(|| {
+                            format!("waiting for the cache write of {} to commit", artifact.name)
+                        })?,
+                    "the local cache did not store {} of {addr}: its write failed \
+                     (is the disk full?)",
+                    artifact.name
+                );
+            }
+        }
+
         // Manifest strictly last — it is the revision's commit record, so a
-        // reader that finds it finds every artifact it names, or degrades to a
-        // miss (same invariant as the remote cache's manifest-last upload). The
-        // one exemption: the sqlite writer thread batches transactions, and a
-        // failed *earlier* batch completes its slots and moves on — {manifest
-        // committed, blob absent} is reachable there, and is exactly the state a
-        // remote-mirrored revision starts in; the residency probe
-        // (`missing_local_blobs`) covers both by degrading the hit to a miss.
-        // Written only when every artifact write above succeeded, and written
-        // inline: it lands in the sqlite cache's spooled writer (a memcpy plus a
-        // channel send to the writer thread), so queueing it behind the blocking
-        // pool's tar jobs would only delay the moment dependents can read this
-        // result.
+        // reader that finds it finds every artifact it names (same invariant as
+        // the remote cache's manifest-last upload). Written inline: it lands in
+        // the sqlite cache's spooled writer (a memcpy plus a channel send to the
+        // writer thread), so queueing it behind the blocking pool's tar jobs
+        // would only delay the moment dependents can read this result.
+        let bytes =
+            borsh::to_vec(&manifest).with_context(|| format!("encode the manifest for {addr}"))?;
         let mut manifest_writer = cache
             .writer(addr, &key, MANIFEST_CURRENT)
             .with_context(|| format!("open manifest writer for {addr}"))?;
-        borsh::to_writer(&mut manifest_writer, &manifest)
+        io::Write::write_all(&mut manifest_writer, &bytes)
             .with_context(|| format!("write manifest for {addr}"))?;
         manifest_writer
             .commit()
             .with_context(|| format!("commit manifest for {addr}"))?;
 
-        // Durable before returning. `commit` only *queues* onto the sqlite
-        // writer thread, and the caller holds this revision's write lock — which
-        // it releases (or downgrades to a riding read) right after. The
-        // in-process reader covers a queued write through the backend's pending
-        // map, but another `heph` cannot see that map: once the lock is gone it
-        // reads the committed state, i.e. the revision as it was *before* this
-        // write. For a `--force` rebuild of a non-reproducible target that is a
-        // silent wrong build — its `GuardSlot` revalidation passes against the
-        // old manifest, then the new blobs land under the read lock it believes
-        // protects the old ones. A miss is no better: a second process probes,
-        // finds nothing, and rebuilds over a revision this one already handed
-        // out. So the lock must not outlive the write's invisibility, the same
-        // rule `LocalCache::delete` keeps by parking until its batch commits.
-        //
-        // The manifest is the last write this call queued, and the writer thread
-        // drains its queue in order, so once it is *processed* every blob write
-        // ahead of it has been too. Processed, not committed: the writer
-        // completes a failed batch's slots as well (see `writer_loop`), and a
-        // manifest from an older revision under the same key also answers
-        // "present" here. A write error can therefore still leave a mixed
-        // revision; that is a known gap, not something this wait closes. A `tmp`
-        // revision is never read back across processes, so it does not wait.
+        // Durable before returning: the caller holds this target's locks and
+        // releases them right after, and another `heph` cannot see this
+        // process's queue. Once the locks are gone it reads the committed state,
+        // which would be the revision as it was *before* this write: a second
+        // process probes, finds nothing, and rebuilds a revision this one
+        // already handed out. The same rule `LocalCache::delete` keeps by
+        // parking until its batch commits.
         //
         // Exemption: if this future is dropped mid-wait (cancellation), the
-        // caller's write lock goes with it while the manifest is still queued,
-        // and it lands later when the cache flushes on drop. The window is the
-        // shutdown of a cancelled build.
-        if !tmp
-            && !self
-                .exists_local(addr, &key, MANIFEST_CURRENT)
-                .await
-                .with_context(|| format!("waiting for the cache write of {addr} to commit"))?
-        {
-            // The writer thread dropped the batch (it logs why). Nothing reads
-            // a revision with no manifest, so a later probe misses and rebuilds.
-            tracing::warn!(%addr, hashin, "cache write did not land; the revision is not cached");
-        }
+        // caller's locks go with it while the manifest is still queued, and it
+        // lands later when the cache flushes on drop. It names only blobs that
+        // have landed, so whoever reads it reads a whole revision.
+        let written_at = if tmp {
+            None
+        } else {
+            self.manifest_landed(addr, &key, bytes).await?
+        };
 
         // Remote push happens on a background task driven from the execute path
         // (see `Engine::spawn_remote_upload`), not here — it must not block the
         // build's critical path on the network.
-        Ok(res_artifacts)
+        Ok(StoredRevision {
+            artifacts: res_artifacts,
+            manifest: Arc::new(ResolvedManifest {
+                manifest,
+                name: MANIFEST_CURRENT,
+                written_at,
+            }),
+        })
+    }
+
+    /// Wait until the manifest `bytes` just queued for `(addr, key)` is the
+    /// durable one, and return its write time.
+    ///
+    /// Compared whole, because a failed write leaves the manifest of the
+    /// revision it meant to replace, which would answer an existence probe. The
+    /// failure is logged, not returned: this write's blobs have landed and
+    /// serve this run, and the key still holds a whole older revision or none,
+    /// so a later run hits that or rebuilds.
+    async fn manifest_landed(
+        &self,
+        addr: &Addr,
+        key: &str,
+        bytes: Vec<u8>,
+    ) -> anyhow::Result<Option<i64>> {
+        // Suspends on the write queue, so the blocking read below does not park
+        // a pool thread on it.
+        self.exists_local(addr, key, MANIFEST_CURRENT)
+            .await
+            .with_context(|| format!("waiting for the cache write of {addr} to commit"))?;
+        let (cache, a, k) = (self.local_cache.clone(), addr.clone(), key.to_owned());
+        let landed = hcore::blocking::run(move || {
+            let entry = cache.read_stamped(&a, &k, MANIFEST_CURRENT)?;
+            anyhow::Ok(entry.filter(|e| e.bytes == bytes))
+        })
+        .await
+        .with_context(|| format!("reading back the manifest of {addr} {key}"))?;
+        match landed {
+            Some(entry) => Ok(entry.written_at),
+            None => {
+                // The writer thread dropped the batch (it logs why).
+                tracing::warn!(
+                    %addr, hashin = key,
+                    "cache write did not land; the revision is not cached"
+                );
+                Ok(None)
+            }
+        }
     }
 
     /// The `Log` artifact of the local cache entry for `addr` at `hashin`, as a
@@ -1256,46 +1384,21 @@ impl Engine {
         addr: &Addr,
         hashin: &str,
     ) -> anyhow::Result<Option<Manifest>> {
-        Ok(Self::read_newest_manifest(cache, addr, hashin)?.map(|(_, m)| m))
+        Ok(Self::read_newest_manifest(cache, addr, hashin)?.map(|m| m.manifest))
     }
 
-    /// [`read_manifest_from`](Self::read_manifest_from), plus the name of the
-    /// manifest it read, which says how the blobs it names are named.
+    /// The newest manifest `(addr, hashin)` has, with its name and write time.
     fn read_newest_manifest(
         cache: &Arc<dyn LocalCache>,
         addr: &Addr,
         hashin: &str,
-    ) -> anyhow::Result<Option<(&'static str, Manifest)>> {
+    ) -> anyhow::Result<Option<ResolvedManifest>> {
         // Newest first: a revision both an older heph and this one wrote has
         // both manifests, each naming its own blobs, and either is complete.
         for name in MANIFESTS {
             if let Some(m) = Self::read_named_manifest(cache, addr, hashin, name)? {
-                return Ok(Some((name, m)));
+                return Ok(Some(m));
             }
-        }
-        Ok(None)
-    }
-
-    /// [`read_newest_manifest`](Self::read_newest_manifest) through
-    /// [`LocalCache::read_stamped`]: the manifest and its `written_at`, read
-    /// together from the durable tier, so the write time judged is the one of
-    /// the bytes served — never a memory tier's copy of an older write paired
-    /// with a newer write's stamp.
-    fn read_newest_manifest_stamped(
-        cache: &Arc<dyn LocalCache>,
-        addr: &Addr,
-        hashin: &str,
-    ) -> anyhow::Result<Option<(&'static str, Manifest, Option<i64>)>> {
-        for name in MANIFESTS {
-            let Some(entry) = cache
-                .read_stamped(addr, hashin, name)
-                .with_context(|| format!("read {name} for {addr} {hashin}"))?
-            else {
-                continue;
-            };
-            let manifest = decode_manifest(name, &entry.bytes)
-                .with_context(|| format!("deserialize manifest for {addr} {hashin}"))?;
-            return Ok(Some((name, manifest, entry.written_at)));
         }
         Ok(None)
     }
@@ -1306,56 +1409,43 @@ impl Engine {
         cache: &Arc<dyn LocalCache>,
         addr: &Addr,
         hashin: &str,
-    ) -> anyhow::Result<Vec<(&'static str, Manifest)>> {
+    ) -> anyhow::Result<Vec<ResolvedManifest>> {
         let mut out = Vec::new();
         for name in MANIFESTS {
-            if let Some(m) = Self::read_named_manifest(cache, addr, hashin, name)? {
-                out.push((name, m));
-            }
+            out.extend(Self::read_named_manifest(cache, addr, hashin, name)?);
         }
         Ok(out)
     }
 
+    /// The one read behind every manifest read. Through
+    /// [`LocalCache::read_stamped`], so always from the durable tier — another
+    /// process may have replaced the manifest since this one last read it —
+    /// and with the write time of the very bytes it returns.
     fn read_named_manifest(
         cache: &Arc<dyn LocalCache>,
         addr: &Addr,
         hashin: &str,
-        name: &str,
-    ) -> anyhow::Result<Option<Manifest>> {
-        let sized = match cache.reader(addr, hashin, name) {
-            Ok(s) => s,
-            Err(e) if e.is::<NotFoundError>() => return Ok(None),
-            Err(e) => {
-                return Err(e).with_context(|| format!("read {name} for {addr} {hashin}"));
-            }
+        name: &'static str,
+    ) -> anyhow::Result<Option<ResolvedManifest>> {
+        let Some(entry) = cache
+            .read_stamped(addr, hashin, name)
+            .with_context(|| format!("read {name} for {addr} {hashin}"))?
+        else {
+            return Ok(None);
         };
-        let manifest = match &sized.bytes {
-            // Already in memory (an inline sqlite blob, a mem-tier hit): decode
-            // it where it is rather than draining a copy.
-            Some(bytes) => decode_manifest(name, bytes),
-            None => {
-                let mut buf = Vec::with_capacity(sized.size as usize);
-                sized
-                    .reader
-                    .take(sized.size)
-                    .read_to_end(&mut buf)
-                    .with_context(|| format!("read manifest bytes for {addr} {hashin}"))?;
-                decode_manifest(name, &buf)
-            }
-        }
-        .with_context(|| format!("deserialize manifest for {addr} {hashin}"))?;
-        Ok(Some(manifest))
+        let manifest = decode_manifest(name, &entry.bytes)
+            .with_context(|| format!("deserialize manifest for {addr} {hashin}"))?;
+        Ok(Some(ResolvedManifest {
+            manifest,
+            name,
+            written_at: entry.written_at,
+        }))
     }
 
-    /// Copy a complete cache revision (manifest + every blob) from `src_key` to
-    /// `dst_key`. Returns `false` (no-op) when the keys are equal or the source
-    /// manifest is absent. Used by the in_place fixpoint path to register the
-    /// just-written entry under the key a subsequent run will compute.
-    ///
-    /// The duplicate keeps the source's `written_at` (none if it has none):
-    /// it is the same content, so `max_age_local` ages it from when that
-    /// content was written, not from the copy (D27). Source manifest and stamp
-    /// are read together ([`LocalCache::read_stamped`]).
+    /// [`duplicate_cache_entry`](Self::duplicate_cache_entry) of whatever
+    /// revision `src_key` holds. `false` (no-op) when the keys are equal or it
+    /// holds none.
+    #[cfg(test)]
     pub(crate) fn duplicate_cache_revision(
         &self,
         addr: &Addr,
@@ -1365,53 +1455,65 @@ impl Engine {
         if src_key == dst_key {
             return Ok(false);
         }
-        let Some((manifest_name, manifest, written_at)) =
-            Self::read_newest_manifest_stamped(&self.local_cache, addr, src_key)?
-        else {
+        let Some(source) = Self::read_newest_manifest(&self.local_cache, addr, src_key)? else {
             return Ok(false);
         };
-        self.duplicate_cache_entry(addr, src_key, dst_key, manifest_name, &manifest, written_at)?;
+        self.duplicate_cache_entry(addr, src_key, dst_key, &source)?;
         Ok(true)
     }
 
-    /// The name a blob of a `manifest_name` revision has in a
-    /// [`MANIFEST_V3`] one. A v3 manifest names only v3 names: a v1 blob's bare
-    /// name gets its encoding's suffix, and a v2 name gets the v3 prefix.
-    fn v3_blob_name(manifest_name: &str, artifact: &ManifestArtifact) -> String {
+    /// The name a blob of a `manifest_name` revision has in the duplicate
+    /// `generation` writes: its own entry name, with the encoding suffix a v1
+    /// blob's bare name lacks, under the new generation in place of whatever
+    /// told its write apart.
+    fn duplicate_blob_name(
+        generation: cache_codec::Generation,
+        manifest_name: &str,
+        artifact: &ManifestArtifact,
+    ) -> String {
         match manifest_name {
-            MANIFEST_V1 => cache_codec::v3_entry_name(&artifact.name, &artifact.encoding),
-            // A v2 name is the remote's name, so v3's is the same mapping.
-            MANIFEST_V2 => cache_codec::local_entry_name_of_remote(&artifact.name),
-            _ => artifact.name.clone(),
+            MANIFEST_V1 => generation.entry_name(&artifact.name, &artifact.encoding),
+            _ => generation.name(cache_codec::logical_entry_name(&artifact.name)),
         }
     }
 
-    /// Copy the blobs named in `manifest` from `src_key` to `dst_key`, then write
-    /// `manifest` (rewritten with `hashin = dst_key`) under `dst_key` as a
-    /// [`MANIFEST_CURRENT`], with the source's host paths. Blob bytes are copied
-    /// verbatim so the duplicate decodes to the primary; only the manifest's
-    /// `hashin` differs so a reader keyed by `dst_key` sees a consistent
-    /// revision.
+    /// Register the revision `source` of `src_key` under `dst_key` too: copy
+    /// the blobs it names, then write it (rewritten with `hashin = dst_key`) as
+    /// a [`MANIFEST_CURRENT`], with the source's host paths. Used by the
+    /// in_place fixpoint path to file the revision this run resolved under the
+    /// key a subsequent run will compute.
     ///
-    /// `manifest_name` is the name `manifest` was read from. A v3 manifest names
-    /// only v3 blobs (an older heph's names are its own), so each blob of a v1
-    /// or v2 source is copied to its [`v3_blob_name`](Self::v3_blob_name), and
-    /// the duplicate records that name.
+    /// `source` is what the caller resolved, never `src_key` read again:
+    /// another run may have replaced the revision there since, and its output
+    /// does not answer a key computed from this run's tree.
     ///
-    /// The duplicate manifest is written with `written_at`, the source's write
-    /// time, so the copy is as old as its content.
-    fn duplicate_cache_entry(
+    /// Blob bytes are copied verbatim so the duplicate decodes to the primary;
+    /// only the manifest's `hashin` differs so a reader keyed by `dst_key` sees
+    /// a consistent revision. Each is a new blob under a new generation: see
+    /// [`duplicate_blob_name`](Self::duplicate_blob_name).
+    ///
+    /// The duplicate keeps the source's `written_at` (none if it has none): it
+    /// is the same content, so `max_age_local` ages it from when that content
+    /// was written, not from the copy (D27).
+    ///
+    /// Parks the thread on the cache's write queue: call it from a blocking job.
+    pub(crate) fn duplicate_cache_entry(
         &self,
         addr: &Addr,
         src_key: &str,
         dst_key: &str,
-        manifest_name: &str,
-        manifest: &Manifest,
-        written_at: Option<i64>,
+        source: &ResolvedManifest,
     ) -> anyhow::Result<()> {
+        let ResolvedManifest {
+            manifest,
+            name: manifest_name,
+            written_at,
+        } = source;
+        let generation = cache_codec::Generation::fresh();
+        let mut copied = Vec::with_capacity(manifest.artifacts.len());
         let mut dup_artifacts = Vec::with_capacity(manifest.artifacts.len());
         for artifact in &manifest.artifacts {
-            let dst_name = Self::v3_blob_name(manifest_name, artifact);
+            let dst_name = Self::duplicate_blob_name(generation, manifest_name, artifact);
             let mut reader = match self.local_cache.reader(addr, src_key, &artifact.name) {
                 Ok(r) => r.reader,
                 // A remote hit's log is fetched only when someone reads it,
@@ -1442,10 +1544,22 @@ impl Engine {
             writer
                 .commit()
                 .with_context(|| format!("commit blob {dst_name} for {addr} into {dst_key}"))?;
+            copied.push(dst_name.clone());
             dup_artifacts.push(ManifestArtifact {
                 name: dst_name,
                 ..artifact.clone()
             });
+        }
+        // Landed before the manifest is queued, as in
+        // `cache_locally_with_host_paths`. After the loop, so the copies share
+        // the writer's batches.
+        for name in &copied {
+            anyhow::ensure!(
+                self.local_cache
+                    .exists(addr, dst_key, name)
+                    .with_context(|| format!("waiting for blob {name} of {addr} {dst_key}"))?,
+                "the local cache did not store {name} of {addr} {dst_key}: its write failed"
+            );
         }
 
         // Stamp the duplicate with a freshly-sampled, strictly-newer timestamp.
@@ -1469,7 +1583,7 @@ impl Engine {
         };
         let mut manifest_writer = self
             .local_cache
-            .writer_at(addr, dst_key, MANIFEST_CURRENT, written_at)
+            .writer_at(addr, dst_key, MANIFEST_CURRENT, *written_at)
             .with_context(|| format!("open manifest writer for {addr} {dst_key}"))?;
         borsh::to_writer(&mut manifest_writer, &dup_manifest)
             .with_context(|| format!("write manifest for {addr} {dst_key}"))?;
@@ -1502,22 +1616,16 @@ impl Engine {
         hcore::blocking::run(move || Self::read_manifest_from(&local_cache, &addr, &hashin)).await
     }
 
-    /// [`read_manifest_blocking`](Self::read_manifest_blocking), past the memory
-    /// tier: what the revision holds now, whichever process wrote it.
-    pub(crate) async fn read_durable_manifest_blocking(
+    /// [`read_manifest_blocking`](Self::read_manifest_blocking), with what the
+    /// store entry says about the manifest.
+    pub(crate) async fn read_resolved_manifest_blocking(
         &self,
         addr: &Addr,
         hashin: &str,
-    ) -> anyhow::Result<Option<Manifest>> {
+    ) -> anyhow::Result<Option<ResolvedManifest>> {
         let (local_cache, addr, hashin) =
             (self.local_cache.clone(), addr.clone(), hashin.to_string());
-        hcore::blocking::run(move || {
-            Ok(
-                Self::read_newest_manifest_stamped(&local_cache, &addr, &hashin)?
-                    .map(|(_, manifest, _)| manifest),
-            )
-        })
-        .await
+        hcore::blocking::run(move || Self::read_newest_manifest(&local_cache, &addr, &hashin)).await
     }
 
     /// [`read_manifest_blocking`](Self::read_manifest_blocking), plus why the
@@ -1526,29 +1634,22 @@ impl Engine {
     /// with `max_age`, the manifest's `written_at` is too old for it (D27). An
     /// empty host-path list and no max age cost nothing past the read.
     ///
-    /// A target with `max_age` reads its manifest and `written_at` together
-    /// from the durable tier ([`LocalCache::read_stamped`]), skipping the
-    /// memory tier: one durable read per probe, so the age judged is the one
-    /// of the manifest served. Every other target keeps the memory tier.
+    /// The manifest and its `written_at` come from one durable read, so the age
+    /// judged is the one of the manifest served.
     pub(crate) async fn probe_manifest_blocking(
         &self,
         addr: &Addr,
         hashin: &str,
         max_age: Option<MaxAgeProbe>,
-    ) -> anyhow::Result<Option<(Manifest, Option<crate::engine::result::StaleReason>)>> {
+    ) -> anyhow::Result<Option<(ResolvedManifest, Option<crate::engine::result::StaleReason>)>>
+    {
         use crate::engine::host_paths::Liveness;
         use crate::engine::result::StaleReason;
         let (local_cache, addr, hashin) =
             (self.local_cache.clone(), addr.clone(), hashin.to_string());
         let clock = self.wall_clock.clone();
         hcore::blocking::run(move || {
-            let read = match max_age {
-                Some(_) => Self::read_newest_manifest_stamped(&local_cache, &addr, &hashin)?
-                    .map(|(_, manifest, written_at)| (manifest, written_at)),
-                None => Self::read_manifest_from(&local_cache, &addr, &hashin)?
-                    .map(|manifest| (manifest, None)),
-            };
-            let Some((manifest, written_at)) = read else {
+            let Some(manifest) = Self::read_newest_manifest(&local_cache, &addr, &hashin)? else {
                 return Ok(None);
             };
             if let Liveness::Stale { path } =
@@ -1561,7 +1662,7 @@ impl Engine {
                 request_start_ms,
             }) = max_age
                 && let Err(expired) = crate::engine::max_age_local::check(
-                    written_at,
+                    manifest.written_at,
                     request_start_ms,
                     clock.now_ms(),
                     max_age,
@@ -2296,9 +2397,13 @@ mod tests {
             .read_manifest(&addr, "HASHIN_ORDER")
             .expect("read manifest")
             .expect("manifest present");
-        let names: Vec<_> = manifest.artifacts.iter().map(|a| a.name.as_str()).collect();
+        let names: Vec<_> = manifest
+            .artifacts
+            .iter()
+            .map(|a| cache_codec::logical_entry_name(&a.name))
+            .collect();
         // Raw artifacts are packed by heph and always compressed.
-        let expected: Vec<_> = (0..16).map(|i| format!("v3.out_a{i:02}.tar.zst")).collect();
+        let expected: Vec<_> = (0..16).map(|i| format!("out_a{i:02}.tar.zst")).collect();
         assert_eq!(
             names,
             expected.iter().map(String::as_str).collect::<Vec<_>>()
@@ -2728,7 +2833,8 @@ mod tests {
             ManifestArtifactEncoding::None
         );
         assert_eq!(
-            manifest.artifacts[0].name, "v3.out_out.tar.raw",
+            cache_codec::logical_entry_name(&manifest.artifacts[0].name),
+            "out_out.tar.raw",
             "a verbatim blob is adopted under its V3 name"
         );
     }
@@ -2839,7 +2945,11 @@ mod tests {
             let read = Engine::read_named_manifest(&cache, &addr, "H", MANIFEST_V3)
                 .expect("read")
                 .expect("present");
-            assert_eq!(borsh::to_vec(&read).expect("encode"), encoded, "{path}");
+            assert_eq!(
+                borsh::to_vec(&read.manifest).expect("encode"),
+                encoded,
+                "{path}"
+            );
         }
     }
 
@@ -2956,7 +3066,10 @@ mod tests {
             .expect("cache_locally");
 
         assert_eq!(arts[0].encoding, ManifestArtifactEncoding::Zstd);
-        assert_eq!(arts[0].name, "v3.out_out.tar.zst");
+        assert_eq!(
+            cache_codec::logical_entry_name(&arts[0].name),
+            "out_out.tar.zst"
+        );
         assert_eq!(arts[0].size, bytes.len() as u64, "the decoded size");
         assert!(src.exists(), "a compressed container is copied, not moved");
         let stored = engine
@@ -3119,7 +3232,10 @@ mod tests {
             .expect("extra present");
 
         assert_eq!(extra_arts.len(), 1);
-        assert_eq!(extra_arts[0].name, primary_arts[0].name);
+        assert_eq!(
+            cache_codec::logical_entry_name(&extra_arts[0].name),
+            cache_codec::logical_entry_name(&primary_arts[0].name)
+        );
         assert_eq!(extra_arts[0].hashout, primary_arts[0].hashout);
 
         // Blob bytes under the derived key match the primary's exactly.
@@ -3167,7 +3283,6 @@ mod tests {
             .cache_locally(&ctoken, &addr, "H", vec![raw_artifact("a", b"old")], false)
             .await
             .expect("cache_locally");
-        // The read fills the memory tier with the old manifest.
         let old = engine
             .read_manifest(&addr, "H")
             .expect("read")
@@ -3193,15 +3308,16 @@ mod tests {
         // Waits out the other process's queued write.
         assert!(other.exists(&addr, "H", MANIFEST_CURRENT).expect("exists"));
 
-        // The setup holds: the memory tier still serves the old manifest.
+        // Every manifest read is durable: this process read the old one above,
+        // and does not keep it (I6).
         assert_eq!(
             engine
                 .read_manifest(&addr, "H")
                 .expect("read")
                 .expect("present")
                 .created_at_nanos,
-            old.created_at_nanos,
-            "the memory tier holds the older write"
+            newer.created_at_nanos,
+            "a read serves the manifest another process wrote"
         );
 
         let (served, stale) = engine
@@ -3437,12 +3553,16 @@ mod tests {
             .expect("src");
         let dup = Engine::read_all_manifests(&engine.local_cache, &addr, "FIXPOINTKEY")
             .expect("read dup manifests");
-        let [(dup_name, dup)] = dup.as_slice() else {
+        let [dup] = dup.as_slice() else {
             panic!("expected exactly one manifest for the duplicate");
         };
-        assert_eq!(*dup_name, MANIFEST_V3);
+        assert_eq!(dup.name, MANIFEST_V3);
         assert_eq!(dup.version, MANIFEST_V3_VERSION);
-        assert_eq!(dup.artifacts[0].name, src.artifacts[0].name);
+        // A generation of its own, in place of the source's rather than on it.
+        let (dup_blob, src_blob) = (&dup.artifacts[0].name, &src.artifacts[0].name);
+        assert_ne!(dup_blob, src_blob);
+        assert_eq!(cache_codec::logical_entry_name(dup_blob), "out_a.tar.zst");
+        assert_eq!(cache_codec::logical_entry_name(src_blob), "out_a.tar.zst");
         assert_eq!(dup.artifacts[0].encoding, ManifestArtifactEncoding::Zstd);
 
         let primary = decoded_output(&engine, &def, "PRIMARYHASH").await;
@@ -3466,6 +3586,222 @@ mod tests {
         drain_reader(hartifactcontent::Content::reader(&arts[0]).expect("reader"))
     }
 
+    /// Incompressible, so its stored blob is as large as asked for.
+    fn noise(seed: u64, len: usize) -> Vec<u8> {
+        let mut x = seed | 1;
+        std::iter::repeat_with(|| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x.to_le_bytes()[0]
+        })
+        .take(len)
+        .collect()
+    }
+
+    /// A reader that opened a revision's blob, or only knows its name, reads
+    /// the bytes it resolved to the end across a committed rebuild to other
+    /// bytes. In both backends, over the memory tier's per-entry limit.
+    #[tokio::test]
+    async fn a_rebuild_leaves_the_resolved_bytes_readable() {
+        let ctoken = StdCancellationToken::new();
+        let len = 3 << 20;
+        for threshold in [u64::MAX, 1 << 20] {
+            let (engine, _dir) = test_engine_spilling_at(threshold);
+            let addr = test_addr();
+            let def = linked_def(&addr);
+            let first = engine
+                .cache_locally(
+                    &ctoken,
+                    &addr,
+                    "H",
+                    vec![raw_artifact("a", &noise(1, len))],
+                    false,
+                )
+                .await
+                .expect("first");
+            let want = drain_reader(hartifactcontent::Content::reader(&first[0]).expect("reader"));
+
+            let mut open = hartifactcontent::Content::reader(&first[0]).expect("open");
+            let mut head = vec![0; 1000];
+            io::Read::read_exact(&mut open, &mut head).expect("head");
+
+            engine
+                .cache_locally(
+                    &ctoken,
+                    &addr,
+                    "H",
+                    vec![raw_artifact("a", &noise(2, len))],
+                    false,
+                )
+                .await
+                .expect("rebuild");
+            assert_ne!(decoded_output(&engine, &def, "H").await, want);
+
+            head.extend(drain_reader(open));
+            assert!(head == want, "{threshold}: the open reader changed bytes");
+            let again = drain_reader(hartifactcontent::Content::reader(&first[0]).expect("reopen"));
+            assert!(again == want, "{threshold}: the name changed bytes");
+        }
+    }
+
+    /// A write that did not land — here lost without an error, as in a batch
+    /// the sqlite writer failed to commit — leaves the old revision whole. A
+    /// lost blob fails the write before any manifest is queued, and what did
+    /// land is collected with the revision; a lost manifest is not taken for
+    /// the one already there.
+    #[tokio::test]
+    async fn a_lost_write_leaves_the_old_revision_whole() {
+        for lost in ["out_b", MANIFEST_CURRENT] {
+            let (mut engine, _dir) = test_engine();
+            let ctoken = StdCancellationToken::new();
+            let addr = test_addr();
+            let def = linked_def(&addr);
+            let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            engine.local_cache = Arc::new(
+                crate::engine::local_cache_test_double::ForwardingCache::new(Arc::clone(
+                    &engine.local_cache,
+                ))
+                .loses_write(enclose!((armed) move |_, _, name| {
+                    armed.load(std::sync::atomic::Ordering::SeqCst) && name.contains(lost)
+                })),
+            );
+            let both = |v: &[u8]| vec![raw_artifact("a", v), raw_artifact("b", v)];
+            engine
+                .cache_locally(&ctoken, &addr, "H", both(b"old"), false)
+                .await
+                .expect("first");
+            let old = engine
+                .read_manifest(&addr, "H")
+                .expect("read")
+                .expect("old");
+            let bytes = decoded_output(&engine, &def, "H").await;
+
+            armed.store(true, std::sync::atomic::Ordering::SeqCst);
+            let rebuilt = engine
+                .cache_locally_with_host_paths(&ctoken, &addr, "H", both(b"new"), &[], false)
+                .await;
+            match rebuilt {
+                Err(e) => {
+                    assert_eq!(lost, "out_b", "{e:#}");
+                    assert!(format!("{e:#}").contains("did not store"), "{e:#}");
+                }
+                Ok(stored) => {
+                    assert_eq!(lost, MANIFEST_CURRENT, "a lost blob must fail the write");
+                    assert_eq!(stored.manifest.written_at, None);
+                    // This run still reads what it built.
+                    let own = hartifactcontent::Content::reader(&stored.artifacts[0]);
+                    assert_ne!(drain_reader(own.expect("own blob")), bytes);
+                }
+            }
+
+            let now = engine
+                .read_manifest(&addr, "H")
+                .expect("read")
+                .expect("now");
+            assert_eq!(now.created_at_nanos, old.created_at_nanos, "{lost}");
+            assert_eq!(decoded_output(&engine, &def, "H").await, bytes, "{lost}");
+            let stored = engine.local_cache.list_entry_names(&addr, "H");
+            assert!(stored.expect("names").len() > 3, "{lost}: orphans landed");
+            engine.gc_entry(&addr, "H").expect("gc").expect("collected");
+            let left = engine.local_cache.list_entry_names(&addr, "H");
+            assert_eq!(left.expect("names"), Vec::<String>::new(), "{lost}");
+        }
+    }
+
+    /// A duplicate holds the revision it was given, though its key was rebuilt
+    /// to other bytes since.
+    #[tokio::test]
+    async fn a_duplicate_holds_the_revision_it_was_given() {
+        let (engine, _dir) = test_engine();
+        let ctoken = StdCancellationToken::new();
+        let addr = test_addr();
+        let def = linked_def(&addr);
+        let ours = engine
+            .cache_locally_with_host_paths(
+                &ctoken,
+                &addr,
+                "P",
+                vec![raw_artifact("a", b"ours")],
+                &[],
+                false,
+            )
+            .await
+            .expect("ours");
+        let want = decoded_output(&engine, &def, "P").await;
+        engine
+            .cache_locally(
+                &ctoken,
+                &addr,
+                "P",
+                vec![raw_artifact("a", b"theirs")],
+                false,
+            )
+            .await
+            .expect("theirs");
+
+        engine
+            .duplicate_cache_entry(&addr, "P", "F", &ours.manifest)
+            .expect("duplicate");
+        assert_eq!(decoded_output(&engine, &def, "F").await, want);
+        assert_ne!(decoded_output(&engine, &def, "P").await, want);
+    }
+
+    /// A revision under yesterday's `v3.<entry>` names is a hit, and a rebuild
+    /// writes beside its blobs rather than over them.
+    #[tokio::test]
+    async fn a_revision_with_plain_v3_names_hits_and_rebuilds() {
+        let (engine, _dir) = test_engine();
+        let ctoken = StdCancellationToken::new();
+        let addr = test_addr();
+        let def = linked_def(&addr);
+        engine
+            .cache_locally(&ctoken, &addr, "H", vec![raw_artifact("a", b"old")], false)
+            .await
+            .expect("store");
+        // Rename the blob to what the previous heph called it.
+        let mut manifest = engine.read_manifest(&addr, "H").expect("read").expect("m");
+        let want = decoded_output(&engine, &def, "H").await;
+        let plain = "v3.out_a.tar.zst";
+        let current = std::mem::replace(&mut manifest.artifacts[0].name, plain.to_string());
+        let blob = engine
+            .local_cache
+            .reader(&addr, "H", &current)
+            .expect("blob");
+        for (name, bytes) in [
+            (plain, drain_reader(blob.reader)),
+            (MANIFEST_V3, borsh::to_vec(&manifest).expect("encode")),
+        ] {
+            let mut w = engine.local_cache.writer(&addr, "H", name).expect("writer");
+            io::Write::write_all(&mut w, &bytes).expect("write");
+            w.commit().expect("commit");
+        }
+        engine
+            .local_cache
+            .delete(&addr, "H", &current)
+            .expect("delete");
+        assert_eq!(decoded_output(&engine, &def, "H").await, want);
+
+        engine
+            .cache_locally(&ctoken, &addr, "H", vec![raw_artifact("a", b"new")], false)
+            .await
+            .expect("rebuild");
+        assert_ne!(decoded_output(&engine, &def, "H").await, want);
+        assert!(
+            engine
+                .local_cache
+                .exists(&addr, "H", plain)
+                .expect("exists")
+        );
+        engine.gc_entry(&addr, "H").expect("gc").expect("collected");
+        assert!(
+            !engine
+                .local_cache
+                .exists(&addr, "H", plain)
+                .expect("exists")
+        );
+    }
+
     /// Duplicating a v1 revision writes a v3 one: every blob is copied to its
     /// v3 name, since a v3 manifest naming a bare or a v2 blob would name an
     /// older heph's key.
@@ -3486,10 +3822,10 @@ mod tests {
 
         let dup = Engine::read_all_manifests(&engine.local_cache, &addr, "FIXPOINTKEY")
             .expect("read dup manifests");
-        let [(dup_name, dup)] = dup.as_slice() else {
+        let [dup] = dup.as_slice() else {
             panic!("expected exactly one manifest for the duplicate");
         };
-        assert_eq!(*dup_name, MANIFEST_V3);
+        assert_eq!(dup.name, MANIFEST_V3);
         assert_eq!(dup.version, MANIFEST_V3_VERSION);
         for a in &dup.artifacts {
             assert!(
@@ -3505,7 +3841,10 @@ mod tests {
             .await
             .expect("read duplicate")
             .expect("duplicate present");
-        assert_eq!(arts[0].name, "v3.out_a.tar.raw");
+        assert_eq!(
+            cache_codec::logical_entry_name(&arts[0].name),
+            "out_a.tar.raw"
+        );
         assert_eq!(
             drain_reader(hartifactcontent::Content::reader(&arts[0]).expect("reader")),
             tar
@@ -3559,7 +3898,7 @@ mod tests {
         let def = linked_def(&addr);
         plant_v2_fixture(&engine);
 
-        let (name, manifest) =
+        let ResolvedManifest { name, manifest, .. } =
             Engine::read_newest_manifest(&engine.local_cache, &addr, V2_FIXTURE_HASHIN)
                 .expect("read")
                 .expect("v2 manifest present");
@@ -3622,9 +3961,10 @@ mod tests {
 
         let all = Engine::read_all_manifests(&engine.local_cache, &addr, V2_FIXTURE_HASHIN)
             .expect("read manifests");
-        let [(MANIFEST_V3, v3), (MANIFEST_V2, v2)] = all.as_slice() else {
-            panic!("expected a v3 and a v2 manifest, newest first");
+        let [v3, v2] = all.as_slice() else {
+            panic!("expected two manifests");
         };
+        assert_eq!([v3.name, v2.name], [MANIFEST_V3, MANIFEST_V2]);
         assert_eq!(v3.host_paths.len(), 1);
         for a in &v3.artifacts {
             assert!(a.name.starts_with(cache_codec::V3_PREFIX), "{}", a.name);
@@ -3635,11 +3975,10 @@ mod tests {
             );
         }
 
-        let (name, newest) =
-            Engine::read_newest_manifest(&engine.local_cache, &addr, V2_FIXTURE_HASHIN)
-                .expect("read")
-                .expect("present");
-        assert_eq!(name, MANIFEST_V3);
+        let newest = Engine::read_newest_manifest(&engine.local_cache, &addr, V2_FIXTURE_HASHIN)
+            .expect("read")
+            .expect("present");
+        assert_eq!(newest.name, MANIFEST_V3);
         assert_eq!(newest.host_paths, v3.host_paths);
         let out = decoded_output(&engine, &def, V2_FIXTURE_HASHIN).await;
         assert!(
@@ -3688,7 +4027,7 @@ mod tests {
                 .await
                 .expect("cache_locally");
 
-            let (name, manifest) =
+            let ResolvedManifest { name, manifest, .. } =
                 Engine::read_newest_manifest(&engine.local_cache, &addr, "ROUNDTRIP")
                     .expect("read")
                     .expect("present");
@@ -3737,13 +4076,13 @@ mod tests {
                 .duplicate_cache_revision(&addr, "PRIMARYHASH", "FIXPOINTKEY")
                 .expect("duplicate")
         );
-        let (name, dup) = Engine::read_newest_manifest(&engine.local_cache, &addr, "FIXPOINTKEY")
+        let dup = Engine::read_newest_manifest(&engine.local_cache, &addr, "FIXPOINTKEY")
             .expect("read")
             .expect("duplicate present");
-        assert_eq!(name, MANIFEST_V3);
+        assert_eq!(dup.name, MANIFEST_V3);
         assert_eq!(dup.host_paths, want);
 
-        let arts = engine
+        let stored = engine
             .cache_locally_with_host_paths(
                 &ctoken,
                 &addr,
@@ -3756,8 +4095,9 @@ mod tests {
             .expect("cache_locally tmp");
         // A tmp revision is keyed `{hashin}_{nanos}`; its artifacts carry the
         // key, which is what the approval gate hands `persist_revision`.
-        let key = arts[0].hashin.as_str();
-        assert_ne!(key, "TMPHASH", "a tmp revision gets a unique key");
+        let key = stored.artifacts[0].hashin.as_str();
+        assert!(is_tmp_revision_key(key), "a tmp revision gets a unique key");
+        assert!(!is_tmp_revision_key("TMPHASH"));
         assert!(
             engine.read_manifest(&addr, key).expect("read").is_none(),
             "a tmp revision is not durable yet"
@@ -3766,10 +4106,10 @@ mod tests {
             .local_cache_tmp
             .persist_revision(&addr, key)
             .expect("persist");
-        let (name, persisted) = Engine::read_newest_manifest(&engine.local_cache, &addr, key)
+        let persisted = Engine::read_newest_manifest(&engine.local_cache, &addr, key)
             .expect("read")
             .expect("persisted");
-        assert_eq!(name, MANIFEST_V3);
+        assert_eq!(persisted.name, MANIFEST_V3);
         assert_eq!(persisted.host_paths, want);
     }
 
@@ -3786,11 +4126,17 @@ mod tests {
                 .duplicate_cache_revision(&addr, V2_FIXTURE_HASHIN, "FIXPOINTKEY")
                 .expect("duplicate")
         );
-        let (name, dup) = Engine::read_newest_manifest(&engine.local_cache, &addr, "FIXPOINTKEY")
+        let dup = Engine::read_newest_manifest(&engine.local_cache, &addr, "FIXPOINTKEY")
             .expect("read")
             .expect("duplicate present");
-        assert_eq!(name, MANIFEST_V3);
-        assert_eq!(dup.artifacts[0].name, "v3.out_a.tar.zst");
+        assert_eq!(dup.name, MANIFEST_V3);
+        let blob = cache_codec::LocalName::parse(&dup.artifacts[0].name);
+        assert_eq!(
+            blob,
+            cache_codec::LocalName::Generation {
+                entry: "out_a.tar.zst"
+            }
+        );
         assert!(dup.host_paths.is_empty());
         assert_eq!(
             decoded_output(&engine, &def, "FIXPOINTKEY").await,
@@ -3905,6 +4251,9 @@ mod tests {
         }
         fn delete(&self, _: &Addr, _: &str, _: &str) -> anyhow::Result<()> {
             Ok(())
+        }
+        fn list_entry_names(&self, _: &Addr, _: &str) -> anyhow::Result<Vec<String>> {
+            Ok(Vec::new())
         }
     }
 
@@ -4165,29 +4514,11 @@ mod tests {
             engine.read_manifest(&addr, &hashin)?.is_none(),
             "a failed run filed a manifest"
         );
-        for (name, r#type) in [
-            ("out", outputartifact::Type::Output),
-            ("report", outputartifact::Type::Output),
-            ("log.txt", outputartifact::Type::Log),
-        ] {
-            let base = cache_entry_name(&sandbox_file(
-                "main",
-                name,
-                r#type,
-                std::path::Path::new("/x"),
-            ));
-            // Under either name a blob could land under: raw, or compressed.
-            for encoding in [
-                ManifestArtifactEncoding::None,
-                ManifestArtifactEncoding::Zstd,
-            ] {
-                let entry = cache_codec::v3_entry_name(&base, &encoding);
-                assert!(
-                    !engine.local_cache.exists(&addr, &hashin, &entry)?,
-                    "a failed run stored blob {entry}"
-                );
-            }
-        }
+        assert_eq!(
+            engine.local_cache.list_entry_names(&addr, &hashin)?,
+            Vec::<String>::new(),
+            "a failed run stored blobs"
+        );
 
         // Control: the same target passing files its manifest at that key, so
         // the absence above was looked for in the right place.
@@ -4206,11 +4537,11 @@ mod tests {
         let names: Vec<(&str, &str)> = manifest
             .artifacts
             .iter()
-            .map(|a| (a.group.as_str(), a.name.as_str()))
+            .map(|a| (a.group.as_str(), cache_codec::logical_entry_name(&a.name)))
             .collect();
         assert_eq!(
             names,
-            [("main", "v3.out_out.tar.zst")],
+            [("main", "out_out.tar.zst")],
             "only what the pass returned"
         );
         Ok(())
