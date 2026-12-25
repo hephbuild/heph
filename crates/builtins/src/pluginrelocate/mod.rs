@@ -14,8 +14,8 @@
 //! when no path moves (`include` alone): a view is built from its files' paths,
 //! and so is its hashout.
 //!
-//! [`functions()`] is `heph.relocate.files(...)`, which declares one of these per
-//! dep and a `group` of them.
+//! [`functions()`] is `heph.relocate.files(...)`, which declares these over many
+//! deps.
 
 mod functions;
 mod mapping;

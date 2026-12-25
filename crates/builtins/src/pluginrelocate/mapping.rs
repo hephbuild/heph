@@ -24,11 +24,8 @@ pub(super) struct Options {
 }
 
 impl Options {
-    /// Refuse a literal `{package}`, which only the function replaces: in a
-    /// pattern it would be a choice of the one name `package`, and in a path a
-    /// directory of that name. The function escapes the braces of a package it
-    /// puts in a pattern, so its patterns pass.
-    pub(super) fn refuse_placeholder(&self) -> anyhow::Result<()> {
+    /// The first option with a `{package}` in it, and what it is set to.
+    pub(super) fn placeholder(&self) -> Option<(&'static str, &String)> {
         let paths = [
             ("strip_prefix", &self.strip_prefix),
             ("prefix", &self.prefix),
@@ -39,7 +36,7 @@ impl Options {
             Rename::Sole(dst) => vec![dst],
             Rename::Exact(map) => map.iter().flat_map(|(src, dst)| [src, dst]).collect(),
         };
-        let written = patterns
+        patterns
             .into_iter()
             .flat_map(|(option, values)| values.iter().map(move |v| (option, v)))
             .chain(
@@ -47,22 +44,28 @@ impl Options {
                     .into_iter()
                     .flat_map(|(option, value)| value.iter().map(move |v| (option, v))),
             )
-            .chain(rename.into_iter().map(|v| ("rename", v)));
-        for (option, value) in written {
-            if value.contains(PLACEHOLDER) {
-                anyhow::bail!(
-                    "`{option}` {value:?}: only heph.relocate.files replaces `{PLACEHOLDER}`. \
-                     Write the dep's package out here (a directory really called \
-                     `{PLACEHOLDER}` cannot be written in a relocate)"
-                );
-            }
+            .chain(rename.into_iter().map(|v| ("rename", v)))
+            .find(|(_, value)| value.contains(PLACEHOLDER))
+    }
+
+    /// Refuse a literal `{package}`, which only the function replaces: in a
+    /// pattern it would be a choice of the one name `package`, and in a path a
+    /// directory of that name. The function escapes the braces of a package it
+    /// puts in a pattern, so its patterns pass.
+    pub(super) fn refuse_placeholder(&self) -> anyhow::Result<()> {
+        if let Some((option, value)) = self.placeholder() {
+            anyhow::bail!(
+                "`{option}` {value:?}: only heph.relocate.files replaces `{PLACEHOLDER}`. Write \
+                 the dep's package out here (a directory really called `{PLACEHOLDER}` cannot \
+                 be written in a relocate)"
+            );
         }
         Ok(())
     }
 
     /// These options with each path in its one spelling. Everything that can be
     /// refused without the dep's files is refused here.
-    pub(super) fn checked(mut self) -> anyhow::Result<Self> {
+    pub(super) fn checked(self) -> anyhow::Result<Self> {
         if self == Self::default() {
             anyhow::bail!(
                 "no option is set, so it would change nothing: depend on the target directly, \
@@ -71,6 +74,11 @@ impl Options {
         }
         compile("include", &self.include)?;
         compile("exclude", &self.exclude)?;
+        self.checked_paths()
+    }
+
+    /// [`checked`](Self::checked), but for the patterns.
+    pub(super) fn checked_paths(mut self) -> anyhow::Result<Self> {
         for (option, value) in [
             ("strip_prefix", &mut self.strip_prefix),
             ("prefix", &mut self.prefix),
@@ -236,7 +244,10 @@ impl Options {
     }
 }
 
-fn compile(option: &str, patterns: &[String]) -> anyhow::Result<Vec<wax::Glob<'static>>> {
+pub(super) fn compile(
+    option: &str,
+    patterns: &[String],
+) -> anyhow::Result<Vec<wax::Glob<'static>>> {
     patterns
         .iter()
         .map(|p| {

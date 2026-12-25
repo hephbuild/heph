@@ -1,19 +1,21 @@
 //! `heph.relocate.files(...)`: the files of many deps at other paths, under one
 //! name.
 //!
-//! It declares a `relocate` per dep and a `group` of them, what a BUILD file
-//! would write by hand. `{package}` stands for each dep's own package, spelled
-//! out in what is declared, so the driver never sees it: where it puts a file
-//! stays a function of the paths and the options alone.
+//! It puts the deps in buckets, and declares one `relocate` per bucket: what is
+//! in a bucket is one set of files, so a file two of its deps reach is one
+//! file. There is a bucket per name of `deps`, and, only if an option uses
+//! `{package}`, one per package. The package is spelled out in what is
+//! declared, so the driver never sees `{package}`: where it puts a file stays a
+//! function of the paths and the options alone.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use anyhow::{Context as _, bail};
 use async_trait::async_trait;
 use hcore::htvalue::Value;
 use hcore::htvalue::signature::{FnSignature, ParamType};
-use hmodel::htaddr::{self, Addr};
+use hmodel::htaddr;
 use hmodel::htpkg::PkgBuf;
 use hplugin::driver::{Resources, TargetAddr};
 use hplugin::function::{
@@ -22,12 +24,16 @@ use hplugin::function::{
 };
 use hplugin::htspec::Spec;
 
-use super::mapping::Options;
+use super::mapping::{Options, compile};
 use super::rename::Rename;
 use crate::plugingroup::{self, GroupDeps};
 
 /// Stands for the package of each dep.
 pub(super) const PLACEHOLDER: &str = "{package}";
+
+/// The first component of the packages that are the host's own (`@heph/fs`,
+/// `@heph/bin`), where no BUILD file is.
+const BUILTIN: &str = "@heph";
 
 /// The arguments of `files`. The function's signature and its hover doc derive
 /// from this struct.
@@ -36,27 +42,35 @@ struct FilesArgs {
     /// The target name; the function returns `//<pkg>:<name>`.
     #[spec(required)]
     name: String,
-    /// The targets whose files get new paths: a list, or a dict naming them
-    /// (`{"lib": [...]}`) so that `:<name>|lib` takes one name's.
+    /// The targets whose files get new paths: a list, which is one set of
+    /// files, or a dict of several (`{"lib": [...]}`) so that `:<name>|lib`
+    /// takes one name's.
     #[spec(required)]
     deps: HashMap<String, Vec<String>>,
     /// Glob patterns of the files to keep, matched against each path from the
-    /// workspace root. Each must match a file of every dep.
+    /// workspace root. Each must match a file of every set.
     include: Vec<String>,
-    /// Glob patterns of the files to leave out, applied after `include`.
+    /// Glob patterns of the files to leave out, applied after `include`. Each
+    /// must match a file of every set, unless it starts with `**`.
     exclude: Vec<String>,
-    /// Leading directory removed from each path (`{package}/out`).
+    /// Leading directory removed from each path (`{package}/out`). Every file
+    /// that is left must be under it.
     #[spec(ty = ParamType::String)]
     strip_prefix: Option<String>,
     /// Directory the files are put under, after `strip_prefix`
     /// (`etc/{package}`).
     #[spec(ty = ParamType::String)]
     prefix: Option<String>,
-    /// With one dep only: the new path of its one file that is left, or a dict
+    /// With one set only: the new path of its one file that is left, or a dict
     /// of exact paths to new ones.
     rename: Rename,
     /// What each `relocate` reserves while it runs. Default: nothing.
     resources: Resources,
+    /// Labels of the target called `name`.
+    labels: Vec<String>,
+    /// Description of the target called `name`.
+    #[spec(ty = ParamType::String)]
+    doc: Option<String>,
 }
 
 /// The functions of the `relocate` plugin.
@@ -72,9 +86,10 @@ pub fn functions() -> Vec<PluginFnDef> {
             returns: ParamType::String,
         },
         doc: format!(
-            "Give the files of many targets new paths, without copying them: declares a \
-             `relocate` per dep and a `group` called `name` of them; returns its address. \
-             `{PLACEHOLDER}` in a path option is the package of each dep.\n\n{}",
+            "Give the files of many targets new paths, without copying them, under one target \
+             called `name`; returns its address. The deps are one set of files. A dict of deps \
+             makes one set per name, and `{PLACEHOLDER}` in a path option, which stands for the \
+             package of each dep, one set per package.\n\n{}",
             spec_params_doc(&FilesArgs::schema())
         ),
         func: Arc::new(Files),
@@ -100,6 +115,8 @@ fn files(pkg: &str, args: &FnArgs) -> anyhow::Result<FnOutcome> {
         prefix,
         rename,
         resources,
+        labels,
+        doc,
     } = FilesArgs::from(&args.named)?;
     // Decoded, so that a bad one fails here, but forwarded as it was written.
     let resources = args
@@ -125,108 +142,103 @@ fn files(pkg: &str, args: &FnArgs) -> anyhow::Result<FnOutcome> {
     .checked()?;
 
     let base = PkgBuf::from(pkg);
-    let members = deps
-        .iter()
-        .map(|(key, dep)| {
-            let addr = TargetAddr::parse(dep, &base)
-                .with_context(|| format!("`deps`: parsing {dep:?}"))?;
-            Ok((key, dep, addr))
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    let Some((first_key, first_dep, first)) = members.first() else {
+    let placeholder = options.placeholder();
+    let mut buckets: BTreeMap<(&str, Option<String>), Vec<&str>> = BTreeMap::new();
+    for (key, dep) in deps.iter() {
+        let addr = TargetAddr::parse(dep, &base)
+            .with_context(|| format!("`deps`: parsing {dep:?}"))?
+            .r#ref;
+        let package = &addr.package;
+        if let Some((option, value)) = placeholder
+            && package.components().next() == Some(BUILTIN)
+        {
+            bail!(
+                "`{option}` {value:?}: `{PLACEHOLDER}` would be \"{package}\" for the dep \
+                 {dep:?}, which is not where its files are (a `glob()` or a `file()` is a target \
+                 of `@heph/fs`). Write the package out instead of `{PLACEHOLDER}`"
+            );
+        }
+        let package = placeholder.map(|_| package.as_str().to_owned());
+        buckets.entry((key, package)).or_default().push(dep);
+    }
+    let Some(((first, _), _)) = buckets.first_key_value() else {
         bail!("`deps` is empty: it needs at least one dep");
     };
-    let named = !first_key.is_empty();
-    let distinct = members
-        .iter()
-        .map(|(_, _, addr)| addr)
-        .collect::<HashSet<_>>()
-        .len();
-    if distinct > 1 && options.rename != Rename::None {
+    if buckets.len() > 1 && options.rename != Rename::None {
         bail!(
-            "`rename` places the files of one dep, and `deps` has {distinct}: give the one it is \
-             for a target of its own (driver = \"relocate\"), and put that in a `group` with this \
-             one"
+            "`rename` places the files of one set, and `deps` makes {}: one per name of a dict, \
+             and one per package if an option uses `{PLACEHOLDER}`. Call the function once for \
+             each, or give a list and write the package out",
+            buckets.len()
         );
     }
+    let sole = buckets.len() == 1 && first.is_empty();
 
     let mut outcome = FnOutcome::from(Value::String(format!("//{pkg}:{name}")));
-    if distinct == 1
-        && !named
-        && let Some(options) = for_dep(&options, first_dep, first)?
-    {
-        outcome.declare_target(relocate(name, first_dep, options, resources));
-        return Ok(outcome);
-    }
-
-    // One `relocate` per dep, however often it is listed: two would put each
-    // of its files on one path twice, from two producers.
-    let mut declared: HashMap<&TargetAddr, String> = HashMap::new();
-    let mut grouped: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
-    for (key, dep, addr) in &members {
-        let member = match declared.get(addr) {
-            Some(member) => member.clone(),
-            None => {
-                let member = match for_dep(&options, dep, addr)? {
-                    Some(options) => {
-                        let target = member_name(&name, declared.len(), &addr.r#ref);
-                        let member = format!(":{target}");
-                        outcome.declare_target(relocate(target, dep, options, resources));
-                        member
-                    }
-                    None => (*dep).to_owned(),
-                };
-                declared.insert(addr, member.clone());
-                member
+    let mut members: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for (n, ((key, package), deps)) in buckets.iter().enumerate() {
+        let members = members.entry(key).or_default();
+        let options = match package {
+            Some(package) => for_package(&options, package)
+                .with_context(|| format!("for the deps of package {package:?}"))?,
+            None => options.clone(),
+        };
+        // Emptied with the root package: the files stay where they are.
+        if options == Options::default() {
+            members.extend(deps.iter().map(|dep| (*dep).to_owned()));
+            continue;
+        }
+        let part = format!("{name}_relocate_{n}");
+        let dep = match deps.as_slice() {
+            [dep] => (*dep).to_owned(),
+            deps => {
+                outcome.declare_target(group(format!("{part}_deps"), strings(deps)));
+                format!(":{part}_deps")
             }
         };
-        grouped.entry(key).or_default().push(Value::String(member));
+        let relocate = |name| relocate(name, dep, options, resources);
+        if sole {
+            let top = relocate(name);
+            outcome.declare_target(DeclaredTarget { labels, doc, ..top });
+            return Ok(outcome);
+        }
+        members.push(format!(":{part}"));
+        outcome.declare_target(relocate(part));
     }
-    let deps = if named {
-        Value::Map(
-            grouped
-                .into_iter()
-                .map(|(key, members)| (key.to_owned(), Value::List(members)))
-                .collect(),
-        )
-    } else {
-        Value::List(grouped.into_values().flatten().collect())
+    let deps = match members.get("") {
+        Some(deps) => strings(deps),
+        None => map(members.iter().map(|(key, deps)| (*key, strings(deps)))),
     };
-    outcome.declare_target(DeclaredTarget {
+    let top = group(name, deps);
+    outcome.declare_target(DeclaredTarget { labels, doc, ..top });
+    Ok(outcome)
+}
+
+fn strings<S: ToString>(items: &[S]) -> Value {
+    Value::List(items.iter().map(|s| Value::String(s.to_string())).collect())
+}
+
+fn map<K: ToString>(entries: impl IntoIterator<Item = (K, Value)>) -> Value {
+    Value::Map(
+        entries
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect(),
+    )
+}
+
+fn group(name: String, deps: Value) -> DeclaredTarget {
+    DeclaredTarget {
         name,
         driver: plugingroup::DRIVER_NAME.to_string(),
         config: [("deps".to_string(), deps)].into(),
         ..Default::default()
-    });
-    Ok(outcome)
-}
-
-/// The name of the `relocate` of the `n`th distinct dep, `dep`:
-/// `etc_relocate_0_app_conf` for `//app:conf`. The number alone keeps two of
-/// them apart; the rest is for the reader, with what a name or a reference to
-/// it could not hold (`/`, `[`) replaced.
-fn member_name(name: &str, n: usize, dep: &Addr) -> String {
-    let mut member = format!("{name}_relocate_{n}");
-    for part in dep
-        .package
-        .as_str()
-        .split('/')
-        .chain([dep.name.as_str()])
-        .filter(|part| !part.is_empty())
-    {
-        member.push('_');
-        member.extend(part.chars().map(|c| match c {
-            '-' | '.' | '_' => c,
-            c if c.is_alphanumeric() => c,
-            _ => '_',
-        }));
     }
-    member
 }
 
 fn relocate(
     name: String,
-    dep: &str,
+    dep: String,
     options: Options,
     resources: Option<&Value>,
 ) -> DeclaredTarget {
@@ -239,12 +251,9 @@ fn relocate(
         prefix,
         rename,
     } = options;
-    let patterns = |patterns: Vec<String>| {
-        (!patterns.is_empty())
-            .then(|| Value::List(patterns.into_iter().map(Value::String).collect()))
-    };
+    let patterns = |patterns: Vec<String>| (!patterns.is_empty()).then(|| strings(&patterns));
     let config = [
-        ("dep", Some(Value::String(dep.to_owned()))),
+        ("dep", Some(Value::String(dep))),
         ("include", patterns(include)),
         ("exclude", patterns(exclude)),
         ("strip_prefix", strip_prefix.map(Value::String)),
@@ -254,11 +263,10 @@ fn relocate(
             match rename {
                 Rename::None => None,
                 Rename::Sole(dst) => Some(Value::String(dst)),
-                Rename::Exact(map) => Some(Value::Map(
-                    map.into_iter()
-                        .map(|(src, dst)| (src, Value::String(dst)))
-                        .collect(),
-                )),
+                Rename::Exact(paths) => {
+                    let paths = paths.into_iter();
+                    Some(map(paths.map(|(src, dst)| (src, Value::String(dst)))))
+                }
             },
         ),
         ("resources", resources.cloned()),
@@ -274,49 +282,45 @@ fn relocate(
     }
 }
 
-/// `options` with `{package}` replaced by the package of `dep`, at `addr`.
-/// `None` when that leaves none set: the dep's files stay where they are.
-fn for_dep(options: &Options, dep: &str, addr: &TargetAddr) -> anyhow::Result<Option<Options>> {
-    let package = addr.r#ref.package.as_str();
+/// `options`, checked, with `{package}` replaced by `package`. One that is
+/// then empty is not set.
+fn for_package(options: &Options, package: &str) -> anyhow::Result<Options> {
     let in_glob = escape_glob(package);
-    let patterns = |patterns: &[String]| -> Vec<String> {
-        patterns
-            .iter()
-            .filter(|p| !(package.is_empty() && *p == PLACEHOLDER))
-            .map(|p| replace_package(p, &in_glob))
-            .collect()
+    let patterns = |option: &str, patterns: &[String]| -> anyhow::Result<Vec<String>> {
+        let mut replaced = patterns.to_vec();
+        for pattern in &mut replaced {
+            if pattern.contains(PLACEHOLDER) {
+                *pattern = replace_package(pattern, &in_glob);
+                compile(option, std::slice::from_ref(pattern))?;
+            }
+        }
+        replaced.retain(|pattern| !pattern.is_empty());
+        Ok(replaced)
     };
     let path = |path: &str| replace_package(path, package);
     let dir = |dir: &Option<String>| dir.as_deref().map(path).filter(|dir| !dir.is_empty());
-    let replaced = || {
-        let rename = match &options.rename {
-            Rename::None => Rename::None,
-            Rename::Sole(dst) => Rename::Sole(path(dst)),
-            Rename::Exact(map) => {
-                let mut replaced = BTreeMap::new();
-                for (src, dst) in map {
-                    let src = path(src);
-                    if replaced.contains_key(&src) {
-                        bail!("`rename` has the key {src:?} twice");
-                    }
-                    replaced.insert(src, path(dst));
+    let rename = match &options.rename {
+        Rename::None => Rename::None,
+        Rename::Sole(dst) => Rename::Sole(path(dst)),
+        Rename::Exact(paths) => {
+            let mut replaced = BTreeMap::new();
+            for (src, dst) in paths {
+                let src = path(src);
+                if replaced.insert(src.clone(), path(dst)).is_some() {
+                    bail!("`rename` has the key {src:?} twice");
                 }
-                Rename::Exact(replaced)
             }
-        };
-        let replaced = Options {
-            include: patterns(&options.include),
-            exclude: patterns(&options.exclude),
-            strip_prefix: dir(&options.strip_prefix),
-            prefix: dir(&options.prefix),
-            rename,
-        };
-        if replaced == Options::default() {
-            return Ok(None);
+            Rename::Exact(replaced)
         }
-        replaced.checked().map(Some)
     };
-    replaced().with_context(|| format!("for {dep:?}, whose `{PLACEHOLDER}` is {package:?}"))
+    Options {
+        include: patterns("include", &options.include)?,
+        exclude: patterns("exclude", &options.exclude)?,
+        strip_prefix: dir(&options.strip_prefix),
+        prefix: dir(&options.prefix),
+        rename,
+    }
+    .checked_paths()
 }
 
 /// `template` with each `{package}` replaced. An empty `package`, the root's,
@@ -360,16 +364,11 @@ mod tests {
     }
 
     fn list(items: &[&str]) -> Value {
-        Value::List(items.iter().map(|v| s(v)).collect())
+        strings(items)
     }
 
     fn dict(entries: &[(&str, Value)]) -> Value {
-        Value::Map(
-            entries
-                .iter()
-                .map(|(k, v)| ((*k).to_string(), v.clone()))
-                .collect(),
-        )
+        map(entries.iter().cloned())
     }
 
     fn call(pkg: &str, deps: Value, options: &[(&str, Value)]) -> anyhow::Result<FnOutcome> {
@@ -390,20 +389,21 @@ mod tests {
         )
     }
 
-    /// What `call` in `//pkg` declares: each target's name, driver and config.
-    /// The host's own drivers must take every one of them.
-    async fn declared(
+    /// What `call` in `//<pkg>` declares, `name` last. The host's own drivers
+    /// must take every one of them.
+    async fn declared_in(
+        pkg: &str,
         deps: Value,
         options: &[(&str, Value)],
     ) -> Vec<(String, String, HashMap<String, Value>)> {
-        let outcome = call("pkg", deps, options).expect("declared");
-        assert_eq!(outcome.value(), &s("//pkg:etc"));
+        let outcome = call(pkg, deps, options).expect("declared");
+        assert_eq!(outcome.value(), &s(&format!("//{pkg}:etc")));
         let mut targets = Vec::new();
         for t in outcome.targets() {
             let req = ParseRequest {
                 request_id: "test".to_string(),
                 target_spec: Arc::new(TargetSpec {
-                    addr: htaddr::parse_addr(&format!("//pkg:{}", t.name)).expect("addr"),
+                    addr: htaddr::parse_addr(&format!("//{pkg}:{}", t.name)).expect("addr"),
                     driver: t.driver.clone(),
                     config: t.config.clone(),
                     ..Default::default()
@@ -421,6 +421,13 @@ mod tests {
         targets
     }
 
+    async fn declared(
+        deps: Value,
+        options: &[(&str, Value)],
+    ) -> Vec<(String, String, HashMap<String, Value>)> {
+        declared_in("pkg", deps, options).await
+    }
+
     fn target(
         name: &str,
         driver: &str,
@@ -434,6 +441,21 @@ mod tests {
                 .map(|(k, v)| ((*k).to_string(), v.clone()))
                 .collect(),
         )
+    }
+
+    /// The group `name` of `deps`.
+    fn grouped(name: &str, deps: Value) -> (String, String, HashMap<String, Value>) {
+        target(name, "group", &[("deps", deps)])
+    }
+
+    /// The `relocate` `name` of `dep`, with one option.
+    fn moved(
+        name: &str,
+        dep: &str,
+        option: &str,
+        value: &str,
+    ) -> (String, String, HashMap<String, Value>) {
+        target(name, "relocate", &[("dep", s(dep)), (option, s(value))])
     }
 
     fn error(pkg: &str, deps: Value, options: &[(&str, Value)]) -> String {
@@ -454,138 +476,245 @@ mod tests {
         config
     }
 
-    #[tokio::test]
-    async fn a_relocate_per_dep_and_a_group_of_them() {
-        let resources = dict(&[("cpu", Value::Int(1))]);
+    #[test]
+    fn the_function_is_documented() {
+        let functions = functions();
+        let [files] = functions.as_slice() else {
+            panic!("one function");
+        };
+        let named: Vec<&str> = files.signature.named.iter().map(|p| p.name).collect();
         assert_eq!(
-            declared(
-                list(&["//a:cfg", "//b/c:cfg|x[*.yml]", ":own"]),
-                &[
-                    ("strip_prefix", s("{package}/out")),
-                    ("prefix", s("etc/{package}")),
-                    ("exclude", s("**/*.md")),
-                    ("resources", resources.clone()),
-                ],
-            )
-            .await,
+            named,
             [
-                ("//a:cfg", "etc_relocate_0_a_cfg", "a"),
-                ("//b/c:cfg|x[*.yml]", "etc_relocate_1_b_c_cfg", "b/c"),
-                (":own", "etc_relocate_2_pkg_own", "pkg"),
+                "deps",
+                "doc",
+                "exclude",
+                "include",
+                "labels",
+                "name",
+                "prefix",
+                "rename",
+                "resources",
+                "strip_prefix"
             ]
-            .map(|(dep, name, package)| target(
-                name,
-                "relocate",
-                &[
-                    ("dep", s(dep)),
-                    ("exclude", list(&["**/*.md"])),
-                    ("strip_prefix", s(&format!("{package}/out"))),
-                    ("prefix", s(&format!("etc/{package}"))),
-                    ("resources", resources.clone()),
-                ]
-            ))
-            .into_iter()
-            .chain([target(
-                "etc",
-                "group",
-                &[(
-                    "deps",
-                    list(&[
-                        ":etc_relocate_0_a_cfg",
-                        ":etc_relocate_1_b_c_cfg",
-                        ":etc_relocate_2_pkg_own",
-                    ])
-                )]
-            )])
-            .collect::<Vec<_>>()
         );
+        for name in named {
+            assert!(files.doc.contains(&format!("`{name}`")), "{name}");
+        }
     }
 
-    /// One dep needs no group, however often and however it is written; under a
-    /// name it does, for `:etc|lib` to work.
+    /// One dep is relocated itself; several are through a group, references as
+    /// they were written.
     #[tokio::test]
-    async fn one_dep_is_one_relocate() {
+    async fn a_list_is_one_relocate() {
         let prefix = [("prefix", s("lib"))];
         for deps in [
-            list(&["//pkg:t"]),
-            s("//pkg:t"),
-            list(&["//pkg:t", ":t"]),
-            dict(&[("", list(&["//pkg:t"]))]),
+            list(&["//a:t|x[*.so]"]),
+            s("//a:t|x[*.so]"),
+            dict(&[("", list(&["//a:t|x[*.so]"]))]),
         ] {
             assert_eq!(
                 declared(deps, &prefix).await,
-                [target(
-                    "etc",
-                    "relocate",
-                    &[("dep", s("//pkg:t")), ("prefix", s("lib"))]
-                )]
+                [moved("etc", "//a:t|x[*.so]", "prefix", "lib")]
             );
         }
+        for pkg in ["pkg", ""] {
+            let deps = list(&["//b:t|x[*.so]", ":t", "//@heph/fs:glob@p=conf/*", "//b:t"]);
+            assert_eq!(
+                declared_in(pkg, deps.clone(), &prefix).await,
+                [
+                    grouped("etc_relocate_0_deps", deps),
+                    moved("etc", ":etc_relocate_0_deps", "prefix", "lib"),
+                ]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dict_is_a_relocate_per_name() {
         assert_eq!(
-            declared(dict(&[("lib", list(&[":t"]))]), &prefix).await,
+            declared(
+                dict(&[("z", list(&["//a:t", "//b:t"])), ("lib", list(&["//a:t"]))]),
+                &[("prefix", s("lib"))]
+            )
+            .await,
             [
-                target(
-                    "etc_relocate_0_pkg_t",
-                    "relocate",
-                    &[("dep", s(":t")), ("prefix", s("lib"))]
-                ),
-                target(
+                moved("etc_relocate_0", "//a:t", "prefix", "lib"),
+                grouped("etc_relocate_1_deps", list(&["//a:t", "//b:t"])),
+                moved("etc_relocate_1", ":etc_relocate_1_deps", "prefix", "lib"),
+                grouped(
                     "etc",
-                    "group",
-                    &[("deps", dict(&[("lib", list(&[":etc_relocate_0_pkg_t"]))]))]
+                    dict(&[
+                        ("lib", list(&[":etc_relocate_0"])),
+                        ("z", list(&[":etc_relocate_1"])),
+                    ])
+                ),
+            ]
+        );
+        // One name needs the group too, for `:etc|lib` to work.
+        assert_eq!(
+            declared(dict(&[("lib", s(":t"))]), &[("prefix", s("lib"))]).await,
+            [
+                moved("etc_relocate_0", ":t", "prefix", "lib"),
+                grouped("etc", dict(&[("lib", list(&[":etc_relocate_0"]))])),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn package_makes_a_relocate_per_package() {
+        let prefix = [("prefix", s("etc/{package}"))];
+        // One package is one relocate, called from the root too.
+        assert_eq!(
+            declared_in("", list(&["//a:t", "./a:u"]), &prefix).await,
+            [
+                grouped("etc_relocate_0_deps", list(&["//a:t", "./a:u"])),
+                moved("etc", ":etc_relocate_0_deps", "prefix", "etc/a"),
+            ]
+        );
+        assert_eq!(
+            declared(list(&[":own", "//b/c:t|x", "//a:t", "//b/c:u"]), &prefix).await,
+            [
+                moved("etc_relocate_0", "//a:t", "prefix", "etc/a"),
+                grouped("etc_relocate_1_deps", list(&["//b/c:t|x", "//b/c:u"])),
+                moved(
+                    "etc_relocate_1",
+                    ":etc_relocate_1_deps",
+                    "prefix",
+                    "etc/b/c"
+                ),
+                moved("etc_relocate_2", ":own", "prefix", "etc/pkg"),
+                grouped(
+                    "etc",
+                    list(&[":etc_relocate_0", ":etc_relocate_1", ":etc_relocate_2"])
+                ),
+            ]
+        );
+        // In a dict, per name and package.
+        assert_eq!(
+            declared(
+                dict(&[("y", list(&["//b:t", "//a:t"])), ("x", list(&["//a:t"]))]),
+                &prefix
+            )
+            .await,
+            [
+                moved("etc_relocate_0", "//a:t", "prefix", "etc/a"),
+                moved("etc_relocate_1", "//a:t", "prefix", "etc/a"),
+                moved("etc_relocate_2", "//b:t", "prefix", "etc/b"),
+                grouped(
+                    "etc",
+                    dict(&[
+                        ("x", list(&[":etc_relocate_0"])),
+                        ("y", list(&[":etc_relocate_1", ":etc_relocate_2"])),
+                    ])
                 ),
             ]
         );
     }
 
-    /// By name, whatever the map's order; a dep under two names is one
-    /// `relocate`, and names that look alike do not clash.
+    /// Every `relocate` has the options that need no package, and `resources`.
     #[tokio::test]
-    async fn named_deps_keep_their_names() {
-        let targets = declared(
-            dict(&[
-                ("z", list(&["//a:t", "//a:t|x"])),
-                ("lib", list(&["//b:t", "//a:t"])),
-            ]),
-            &[("prefix", s("lib"))],
-        )
-        .await;
-        let names: Vec<&str> = targets.iter().map(|(name, _, _)| name.as_str()).collect();
-        assert_eq!(
-            names,
-            [
-                "etc_relocate_0_b_t",
-                "etc_relocate_1_a_t",
-                "etc_relocate_2_a_t",
-                "etc"
-            ]
-        );
-        assert_eq!(
-            targets.last().expect("the group").2["deps"],
-            dict(&[
-                ("lib", list(&[":etc_relocate_0_b_t", ":etc_relocate_1_a_t"])),
-                ("z", list(&[":etc_relocate_1_a_t", ":etc_relocate_2_a_t"])),
-            ])
-        );
+    async fn every_relocate_has_the_options() {
+        let shared = [
+            ("exclude", list(&["**/*.md"])),
+            ("resources", dict(&[("cpu", Value::Int(1))])),
+        ];
+        let mut options = shared.to_vec();
+        options.push(("strip_prefix", s("{package}/out")));
+        let targets = declared(list(&["//a:t", "//b:t"]), &options).await;
+        for (target, package) in targets.iter().zip(["a", "b"]) {
+            for (option, value) in &shared {
+                assert_eq!(target.2.get(*option), Some(value), "{option}");
+            }
+            assert_eq!(target.2["strip_prefix"], s(&format!("{package}/out")));
+        }
     }
 
-    /// A dep's name may hold what a reference to the declared target could not.
+    /// Whatever the order of the dict, which arrives as a `HashMap`.
     #[tokio::test]
-    async fn a_generated_name_is_one_a_reference_can_hold() {
-        let targets = declared(
-            list(&["//a:b[x][y]", "//a:é-1.so", "//@heph/fs:file@f=a/b.txt"]),
-            &[("prefix", s("lib"))],
-        )
-        .await;
-        let names: Vec<&str> = targets.iter().map(|(name, _, _)| name.as_str()).collect();
+    async fn what_is_declared_does_not_depend_on_map_order() {
+        let names = ["h", "c", "a", "j", "e", "b", "i", "d", "g", "f"];
+        let deps = || {
+            let mut entries = names.map(|n| (n, list(&["//b:t", "//a:t"]))).to_vec();
+            entries.push(("k", list(&["//a:t", "//a:u"])));
+            dict(&entries)
+        };
+        let options = [("prefix", s("{package}"))];
+        let first = declared(deps(), &options).await;
+        for _ in 0..8 {
+            assert_eq!(declared(deps(), &options).await, first);
+        }
+        let mut distinct: Vec<&String> = first.iter().map(|(name, _, _)| name).collect();
+        distinct.sort();
+        distinct.dedup();
+        assert_eq!(distinct.len(), first.len());
+    }
+
+    #[test]
+    fn labels_and_doc_are_those_of_name_alone() {
+        for (deps, count) in [
+            (list(&["//a:t"]), 1),
+            (list(&["//a:t", "//b:t"]), 2),
+            (dict(&[("x", list(&["//a:t", "//b:t"]))]), 3),
+        ] {
+            for (labels, want) in [(s("a"), vec!["a"]), (list(&["a", "b"]), vec!["a", "b"])] {
+                let options = [("prefix", s("x")), ("labels", labels), ("doc", s("Conf."))];
+                let outcome = call("pkg", deps.clone(), &options).expect("declared");
+                assert_eq!(outcome.targets().len(), count);
+                for t in outcome.targets() {
+                    let (labels, doc) = match t.name == "etc" {
+                        true => (want.clone(), Some("Conf.")),
+                        false => (vec![], None),
+                    };
+                    assert_eq!(t.labels, labels, "{}", t.name);
+                    assert_eq!(t.doc.as_deref(), doc, "{}", t.name);
+                }
+            }
+        }
+    }
+
+    /// A `rename` is of one set of files, however many deps make it.
+    #[tokio::test]
+    async fn rename_places_the_files_of_one_set() {
+        let paths = dict(&[("a/x", s("x")), ("b/x", s("y"))]);
+        for rename in [s("bin/x"), paths] {
+            let targets = declared(list(&["//a:t", "//b:t"]), &[("rename", rename.clone())]).await;
+            assert_eq!(targets.last().expect("etc").2["rename"], rename);
+        }
+        for (deps, rename) in [
+            (list(&["//a:t", "//b:t"]), "{package}/x"),
+            (dict(&[("x", s("//a:t")), ("y", s("//a:t"))]), "x"),
+        ] {
+            let err = error("pkg", deps, &[("rename", s(rename))]);
+            for part in [
+                "`rename` places the files of one set, and `deps` makes 2",
+                "Call the function once for each, or give a list and write the package out",
+            ] {
+                assert!(err.contains(part), "{part} is not in: {err}");
+            }
+        }
+    }
+
+    /// The package of a `glob()` is not where its files are.
+    #[test]
+    fn package_of_a_builtin_dep_is_refused() {
+        for dep in ["//@heph/fs:glob@p=conf/*", "//@heph/bin:sh"] {
+            for deps in [list(&["//a:t", dep]), dict(&[("x", list(&[dep]))])] {
+                let err = error("pkg", deps, &[("include", s("{package}/*"))]);
+                for part in [
+                    "`include` \"{package}/*\"",
+                    dep,
+                    "Write the package out instead of `{package}`",
+                ] {
+                    assert!(err.contains(part), "{part} is not in: {err}");
+                }
+            }
+        }
+        // By component: this one is the user's.
+        let options = [("prefix", s("{package}"))];
         assert_eq!(
-            names,
-            [
-                "etc_relocate_0_a_b_x_",
-                "etc_relocate_1_a_é-1.so",
-                "etc_relocate_2__heph_fs_file",
-                "etc"
-            ]
+            expanded("//@hephaestus/x:t", &options)["prefix"],
+            s("@hephaestus/x")
         );
     }
 
@@ -717,23 +846,22 @@ mod tests {
         }
     }
 
-    /// A dep that no option is left for is a member itself.
+    /// Deps that no option is left for are members themselves.
     #[tokio::test]
-    async fn a_dep_with_nothing_to_move_is_a_member_itself() {
+    async fn deps_with_nothing_to_move_are_members_themselves() {
         for option in ["strip_prefix", "prefix", "include", "exclude"] {
             let options = [(option, s("{package}"))];
+            let members = |deps: &[&str]| grouped("etc", list(deps));
             assert_eq!(
-                declared(list(&["//:t|x", "//a:t"]), &options).await.last(),
-                Some(&target(
-                    "etc",
-                    "group",
-                    &[("deps", list(&["//:t|x", ":etc_relocate_1_a_t"]))]
-                )),
+                declared(list(&["//:t|x", "//a:t", "//:u"]), &options)
+                    .await
+                    .last(),
+                Some(&members(&["//:t|x", "//:u", ":etc_relocate_1"])),
                 "{option}"
             );
             assert_eq!(
-                declared(list(&["//:t"]), &options).await,
-                [target("etc", "group", &[("deps", list(&["//:t"]))])],
+                declared(list(&["//:t", "//:u"]), &options).await,
+                [members(&["//:t", "//:u"])],
                 "{option}"
             );
         }
@@ -770,16 +898,6 @@ mod tests {
             (two(), vec![("rename", dict(&[]))], "no option is set"),
             (
                 two(),
-                vec![("rename", s("bin/x"))],
-                "`rename` places the files of one dep, and `deps` has 2",
-            ),
-            (
-                two(),
-                vec![("rename", dict(&[("a/x", s("x"))]))],
-                "a target of its own (driver = \"relocate\")",
-            ),
-            (
-                two(),
                 vec![("prefix", s("../{package}"))],
                 "`prefix` \"../{package}\" is no path in a sandbox: it has a `..`",
             ),
@@ -795,7 +913,7 @@ mod tests {
             (
                 list(&["//:t"]),
                 vec![("rename", s("{package}"))],
-                "for \"//:t\", whose `{package}` is \"\": `rename` \"\" is no path",
+                "for the deps of package \"\": `rename` \"\" is no path",
             ),
             (
                 list(&["//a:t"]),

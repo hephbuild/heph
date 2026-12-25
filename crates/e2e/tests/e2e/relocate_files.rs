@@ -10,6 +10,7 @@
 
 use crate::common;
 
+use anyhow::Context as _;
 use common::Workspace;
 use futures::TryStreamExt as _;
 use heph::engine::Discovery;
@@ -90,63 +91,95 @@ etc = heph.relocate.files(
     Ok(())
 }
 
-/// The targets it declares are the package's, as if written there.
+/// The targets it declares are the package's, as if written there, and a label
+/// finds the one the caller named.
 #[tokio::test]
 async fn the_declared_targets_are_listed() -> anyhow::Result<()> {
     let ws = workspace(
-        r#"heph.relocate.files(name = "etc", deps = ["//a:conf", "//b/c:conf"], prefix = "etc")"#,
+        r#"heph.relocate.files(name = "etc", deps = ["//a:conf", "//b/c:conf"], prefix = "etc",
+                               labels = ["conf"], doc = "The configuration.")"#,
         "[]",
     );
-    let mut listed: Vec<String> = Arc::clone(&ws.engine)
-        .query(
-            ws.engine.new_state(),
-            &Matcher::Package(PkgBuf::from("dist")),
-            Discovery::Complete,
-        )
-        .map_ok(|addr| addr.format())
-        .try_collect()
-        .await?;
-    listed.retain(|addr| addr.contains(":etc"));
-    listed.sort();
-    assert_eq!(
-        listed,
-        [
-            "//dist:etc",
-            "//dist:etc_relocate_0_a_conf",
-            "//dist:etc_relocate_1_b_c_conf",
-        ]
-    );
+    for (matcher, want) in [
+        (
+            Matcher::Package(PkgBuf::from("dist")),
+            vec!["//dist:etc", "//dist:etc_relocate_0_deps"],
+        ),
+        (Matcher::Label("conf".to_string()), vec!["//dist:etc"]),
+    ] {
+        let mut listed: Vec<String> = Arc::clone(&ws.engine)
+            .query(ws.engine.new_state(), &matcher, Discovery::Complete)
+            .map_ok(|addr| addr.format())
+            .try_collect()
+            .await?;
+        listed.retain(|addr| addr.contains(":etc"));
+        listed.sort();
+        assert_eq!(listed, want, "{matcher:?}");
+    }
     Ok(())
 }
 
-/// Named deps are selected as a group's are, one alone too. A dep under two
-/// names reaches a consumer of both as one file.
+/// Named deps are selected as a group's are, one alone too, and a list, being
+/// one `relocate`, takes a filter.
 #[tokio::test]
-async fn named_deps_are_selected_by_name() -> anyhow::Result<()> {
+async fn a_consumer_takes_a_part() -> anyhow::Result<()> {
+    let (a, c) = ("etc/a/out/a.yml=a.yml", "etc/b/c/out/c.yml=c.yml");
+    let dict = r#"{"x": ["//a:conf"], "y": ["//b/c:conf"]}"#;
     for (deps, selected, want) in [
+        (dict, ":etc|x", vec![a]),
+        (dict, ":etc", vec![a, c]),
+        (r#"{"x": ["//a:conf"]}"#, ":etc|x", vec![a]),
         (
-            r#"{"x": ["//a:conf"], "y": ["//b/c:conf", "//a:conf"]}"#,
-            r#"[":etc|x"]"#,
-            vec!["etc/a/out/a.yml=a.yml"],
-        ),
-        (
-            r#"{"x": ["//a:conf"], "y": ["//b/c:conf", "//a:conf"]}"#,
-            r#"[":etc"]"#,
-            vec!["etc/a/out/a.yml=a.yml", "etc/b/c/out/c.yml=c.yml"],
-        ),
-        (
-            r#"{"x": ["//a:conf"]}"#,
-            r#"[":etc|x"]"#,
-            vec!["etc/a/out/a.yml=a.yml"],
+            r#"["//a:conf", "//b/c:conf"]"#,
+            ":etc[etc/b/c/out/c.yml]",
+            vec![c],
         ),
     ] {
         let ws = workspace(
             &format!(r#"heph.relocate.files(name = "etc", deps = {deps}, prefix = "etc")"#),
-            selected,
+            &format!(r#"["{selected}"]"#),
         );
-        let mut got = consumed(&ws).await?;
+        assert_eq!(consumed(&ws).await?, want, "{selected} of {deps}");
+    }
+    Ok(())
+}
+
+/// Two deps may reach one file: it is no collision with itself.
+#[tokio::test]
+async fn deps_may_overlap() -> anyhow::Result<()> {
+    for (deps, want) in [
+        (
+            r#"[glob("conf/*"), file("conf/a")]"#,
+            vec!["etc/dist/conf/a=a", "etc/dist/conf/b=b"],
+        ),
+        (
+            r#"[":t", ":group_with_t"]"#,
+            vec!["etc/dist/x=x", "etc/dist/y=y"],
+        ),
+        (r#"[":t", ":t|x"]"#, vec!["etc/dist/x=x", "etc/dist/y=y"]),
+        (r#"[":t|x", "//dist:t|x"]"#, vec!["etc/dist/x=x"]),
+        (
+            r#"[":t[dist/x]", ":group_with_t|only"]"#,
+            vec!["etc/dist/x=x", "etc/dist/y=y"],
+        ),
+    ] {
+        let ws = workspace(
+            &format!(
+                r#"
+target(name = "t", driver = "bash", out = {{"x": "x", "y": "y"}},
+       run = "printf x > $OUT_X; printf y > $OUT_Y")
+target(name = "group_with_t", driver = "group", deps = {{"only": [":t"]}})
+heph.relocate.files(name = "etc", deps = {deps}, prefix = "etc")
+"#
+            ),
+            r#"[":etc"]"#,
+        );
+        ws.write_file("dist/conf/a", "a");
+        ws.write_file("dist/conf/b", "b");
+        let mut got = consumed(&ws).await.with_context(|| deps.to_string())?;
+        // `$SRC` lists a file once per artifact it is in.
         got.dedup();
-        assert_eq!(got, want, "{selected} of {deps}");
+        assert_eq!(got, want, "{deps}");
     }
     Ok(())
 }
@@ -177,25 +210,45 @@ async fn a_root_dep_with_nothing_to_strip_keeps_its_paths() -> anyhow::Result<()
     Ok(())
 }
 
-/// Two deps that put a file on one path: the consumer's sandbox refuses them,
-/// whichever comes first.
+/// Two files on one path, whichever dep comes first: the `relocate` refuses
+/// them in one set. In two it is the consumer's sandbox, which does not take
+/// one file from two sets either.
 #[tokio::test]
-async fn two_deps_on_one_path_are_refused() -> anyhow::Result<()> {
-    for deps in [r#"["//a:t", "//b:t"]"#, r#"["//b:t", "//a:t"]"#] {
+async fn two_files_on_one_path_are_refused() {
+    let one_set = [
+        "path collision",
+        "'a/out/same' of //a:t",
+        "'b/out/same' of //b:t",
+    ];
+    let two_sets = [
+        "output collision",
+        "//dist:etc_relocate_0",
+        "//dist:etc_relocate_1",
+    ];
+    let onto_x = r#"rename = {"a/out/same": "x", "b/out/same": "x"}"#;
+    let by_package = r#"strip_prefix = "{package}""#;
+    for (deps, option, want) in [
+        (r#"["//a:t", "//b:t"]"#, onto_x, one_set),
+        (r#"["//b:t", "//a:t"]"#, onto_x, one_set),
+        (r#"["//a:t", "//b:t"]"#, by_package, two_sets),
+        (r#"["//b:t", "//a:t"]"#, by_package, two_sets),
+        (
+            r#"{"x": ["//a:t"], "y": ["//a:t"]}"#,
+            r#"prefix = "etc""#,
+            two_sets,
+        ),
+    ] {
         let ws = workspace(
-            &format!(
-                r#"heph.relocate.files(name = "etc", deps = {deps}, strip_prefix = "{{package}}")"#
-            ),
+            &format!(r#"heph.relocate.files(name = "etc", deps = {deps}, {option})"#),
             r#"[":etc"]"#,
         );
         ws.write_build_file("a", &conf("t", "same"));
         ws.write_build_file("b", &conf("t", "same"));
         let err = refusal(&ws, "//dist:consumer").await;
-        for part in ["output collision", "out/same", "a_t", "b_t"] {
+        for part in want {
             assert!(err.contains(part), "{deps}: {part} is not in: {err}");
         }
     }
-    Ok(())
 }
 
 /// A name the package already declares is the ordinary duplicate, and a bad
@@ -213,16 +266,13 @@ heph.relocate.files(name = "etc", deps = ["//a:conf"], prefix = "etc")
         (
             r#"
 heph.relocate.files(name = "etc", deps = ["//a:conf", "//b/c:conf"], prefix = "etc")
-target(name = "etc_relocate_0_a_conf", driver = "group", deps = [])
+target(name = "etc_relocate_0_deps", driver = "group", deps = [])
 "#,
-            [
-                "//dist:etc_relocate_0_a_conf is declared twice",
-                "dist/BUILD",
-            ],
+            ["//dist:etc_relocate_0_deps is declared twice", "dist/BUILD"],
         ),
         (
-            r#"heph.relocate.files(name = "etc", deps = ["//a:conf", "//b/c:conf"], rename = "x")"#,
-            ["heph.relocate.files", "`rename` places the files of one"],
+            r#"heph.relocate.files(name = "etc", deps = [glob("*")], prefix = "{package}")"#,
+            ["heph.relocate.files", "Write the package out"],
         ),
     ] {
         let err = refusal(&workspace(build, "[]"), "//dist:consumer").await;
@@ -232,35 +282,42 @@ target(name = "etc_relocate_0_a_conf", driver = "group", deps = [])
     }
 }
 
-/// Another name for a dep moves the names of what is declared, and no path:
-/// the consumer stays cached.
+/// Another name for a dep moves no path: the consumer stays cached, whatever
+/// the function declares for these deps.
 #[tokio::test]
 async fn renaming_a_dep_keeps_the_consumer_cached() -> anyhow::Result<()> {
-    let build = |dep: &str| {
-        format!(
-            r#"
-heph.relocate.files(name = "etc", deps = ["//a:{dep}", "//b/c:conf"], prefix = "etc")
+    for (deps, prefix) in [
+        (r#"["//a:DEP", "//b/c:conf"]"#, "etc"),
+        (r#"["//a:DEP", "//b/c:conf"]"#, "etc/{package}"),
+        (r#"{"x": ["//a:DEP"], "y": ["//b/c:conf"]}"#, "etc"),
+    ] {
+        let ws = workspace("", "[]");
+        let mut hashins = Vec::new();
+        for (dep, file) in [("conf", "a.yml"), ("settings", "a.yml"), ("conf", "z.yml")] {
+            let deps = deps.replace("DEP", dep);
+            ws.write_build_file("a", &conf(dep, file));
+            ws.write_build_file(
+                "dist",
+                &format!(
+                    r#"
+heph.relocate.files(name = "etc", deps = {deps}, prefix = "{prefix}")
 target(name = "consumer", driver = "bash", deps = [":etc"], out = "r.txt", run = "cat $SRC > $OUT")
 "#
-        )
-    };
-    let ws = workspace("", "[]");
-    let mut hashins = Vec::new();
-    for (dep, file) in [("conf", "a.yml"), ("settings", "a.yml"), ("conf", "z.yml")] {
-        ws.write_build_file("a", &conf(dep, file));
-        ws.write_build_file("dist", &build(dep));
-        let engine = ws.reopen()?;
-        let meta = Arc::clone(&engine)
-            .meta(engine.new_state(), &parse_addr("//dist:consumer")?)
-            .await?;
-        hashins.push(meta.hashin);
+                ),
+            );
+            let engine = ws.reopen()?;
+            let meta = Arc::clone(&engine)
+                .meta(engine.new_state(), &parse_addr("//dist:consumer")?)
+                .await?;
+            hashins.push(meta.hashin);
+        }
+        assert_eq!(hashins.first(), hashins.get(1), "{deps}: the dep's name");
+        assert_ne!(hashins.first(), hashins.get(2), "{deps}: its file");
     }
-    assert_eq!(hashins.first(), hashins.get(1), "the dep's name");
-    assert_ne!(hashins.first(), hashins.get(2), "its file");
     Ok(())
 }
 
-/// What a dep hands down passes through its `relocate` and the group, at its
+/// What a dep hands down passes through the group and the `relocate`, at its
 /// own path.
 #[tokio::test]
 async fn a_deps_transitive_reaches_the_consumer() -> anyhow::Result<()> {

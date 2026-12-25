@@ -39,8 +39,8 @@ target(
     rename = "share/lib.txt",
 )
 
-# Several targets moved the same way: `:etc` is a `group` of one `relocate` per
-# dep, and `{package}` is each dep's own package.
+# Several targets moved the same way: `{package}` is each dep's own package, and
+# `:etc` is a `group` of one `relocate` per package.
 #
 #   relocate/app.conf      ->  release/etc/relocate/app.conf
 #   relocate/web/web.conf  ->  release/etc/relocate/web/web.conf

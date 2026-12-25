@@ -57,36 +57,54 @@ etc = heph.relocate.files(
 )
 ```
 
-It declares a `relocate` per dep and a `group` called `name` of them, and
-returns the group's address, here `//pkg:etc`. `a/out/a.yml` is then
-`etc/a/a.yml`, and `b/c/out/c.yml` is `etc/b/c/c.yml`.
+It returns the address of the target called `name`, here `//pkg:etc`.
+`a/out/a.yml` is then `etc/a/a.yml`, and `b/c/out/c.yml` is `etc/b/c/c.yml`.
 
-The arguments are the driver's options, applied to each dep on its own (each
-`include` pattern must match a file of every dep), except:
+The deps are put in **sets**, and each set is relocated as one `group` of them
+would be:
+
+- a list is one set;
+- a dict is a set per name;
+- if an option uses `{package}`, each of these is split into a set per package.
+
+Inside a set, two deps may reach the same file (`[glob("conf/*"),
+file("conf/a")]`), and two different files on one path are refused. An option
+is judged on the whole set: an `include` pattern must match a file of each
+set, not of each dep.
+
+The arguments are the driver's options, except:
 
 | Argument | |
 |---|---|
 | `name` | Required. |
 | `deps` | Required: a list, or a dict naming the deps as [`group`](GROUP.md#named-deps) takes, so that `:etc\|lib` works. |
-| `rename` | With one dep only: it places the files of one target. |
+| `rename` | With one set only, of any number of deps. For several, call the function once for each. |
+| `labels`, `doc` | Those of the target called `name`, and of no other. |
 
 **`{package}`** in `include`, `exclude`, `strip_prefix`, `prefix` and `rename`
 is the package of each dep as `deps` names it: `b/c` for `//b/c:conf`, the
-package of the BUILD file for `:conf`, `@heph/fs` for a `glob()` or a `file()`.
+package of the BUILD file for `:conf`.
 
-- For a dep of the root package it is empty and takes one `/` with it:
+- For the deps of the root package it is empty and takes one `/` with it:
   `etc/{package}/x` is `etc/x`. An option that is then empty is not set for
-  that dep, and a dep with no option left is a member of the group itself. A
+  them, and with no option left they are members of `name` themselves. A
   `rename` destination that is then empty is an error.
+- A dep in one of the `@heph` packages is refused with it. A `glob()` or a
+  `file()` is a target of `@heph/fs`, which is not where its files are: write
+  the package out (`strip_prefix = "app/conf"`).
 - In a pattern it matches the package literally, `app/[slug]` included. A
   package with a `\` in its name is refused there: no pattern can hold one.
 - It is reserved. `{package,x}` is still a choice of two names.
 
-The declared targets are ordinary ones, called
-`<name>_relocate_<n>_<package>_<dep>`: `//pkg:etc_relocate_0_a_conf` and
-`//pkg:etc_relocate_1_b_c_conf` here. `<n>` is the dep's position (dict names
-sorted), so depend on `:etc`, not on them. A dep listed twice is declared
-once. With one dep in a list there is no group: `name` is the `relocate`.
+**One file in two sets** (under two dict names, or reached from the deps of two
+packages) comes from two targets, so a consumer that takes both sets is
+refused if it lands on one path. Take one name (`:etc|lib`), or put the deps
+that share files in one set.
+
+A list that is one set makes `name` a `relocate`, so `:etc[etc/a.yml]` works
+on it. Otherwise `name` is a `group` of a `relocate` per set. The other targets
+the function declares are ordinary ones whose names start with
+`<name>_relocate_`. The names can change: depend on `:etc`, not on them.
 
 ## Errors
 
@@ -103,8 +121,8 @@ When the BUILD file's target is parsed (`heph query`, `heph validate`):
   names nothing (`""`, `"."`). `./a//b/` is `a/b`.
 
 `heph.relocate.files` replaces `{package}` and refuses the rest of these when
-the BUILD file is evaluated, and also no deps, a dict name with none, and
-`rename` with several.
+the BUILD file is evaluated, and also no deps, a dict name with none, `rename`
+with several sets, and `{package}` with a `glob()` or a `file()`.
 
 When it runs, with the first few of the dep's paths:
 
