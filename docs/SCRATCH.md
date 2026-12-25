@@ -436,7 +436,9 @@ BUILD file.
   is the price of per-module isolation.
 - **`plugin-oci`** — one registry blob store shared by every pull. Blobs are
   content-addressed by digest, so one store holds amd64 and arm64 layers side by
-  side and travels between machines unchanged.
+  side and travels between machines unchanged. A pull re-hashes an entry before
+  using it instead of downloading. The one thing a loss can cost besides time: a
+  layer the registry has since deleted.
 
 A plugin emitting a scratch spec for another crate's driver should have a test
 that **parses** it. A declaration rejects unknown fields, so an emitted field the

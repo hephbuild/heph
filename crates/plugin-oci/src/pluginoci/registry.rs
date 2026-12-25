@@ -713,8 +713,8 @@ fn sweep_partials(blob_dir: &std::path::Path) {
     }
 }
 
-/// Fetch the config and layers of `manifests`, straight to disk, and add them
-/// to `blobs`.
+/// Add the config and layers of `manifests` to `blobs`: from `blob_dir` if an
+/// earlier pull left them there intact, else fetched straight to disk.
 ///
 /// Each digest once: a base layer is the same blob for every architecture that
 /// inherits it.
@@ -743,7 +743,39 @@ async fn pull_blobs(
     Ok(())
 }
 
-/// Stream one blob into `blob_dir`, and return its digest and where it landed.
+/// Whether `path` holds exactly the blob `digest` names.
+///
+/// Hashed every time: a name in the store is not proof (see [`pull_blob`]). A
+/// file that fails, or cannot be read, is downloaded again and replaced.
+///
+/// So the store never changes a pull's bytes. It can make one succeed where an
+/// empty store fails: when the registry still serves the manifest, but no longer
+/// a layer this machine has.
+async fn holds_blob(path: &std::path::Path, digest: &str) -> bool {
+    // The digest is the registry's word, and names the file: one that is not
+    // plain hex could point outside the store.
+    let Some(want) = digest.strip_prefix("sha256:") else {
+        return false;
+    };
+    if want.len() != 64 || !want.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let file = path.to_path_buf();
+    let hashed = tokio::task::spawn_blocking(move || {
+        hfetch::sha256_hex_of(std::fs::File::open(file)?).map(|(hex, _)| hex)
+    })
+    .await;
+    match hashed {
+        Ok(Ok(got)) if got == want => true,
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => false,
+        other => {
+            tracing::debug!(path = %path.display(), found = ?other, "Stored blob is not usable, downloading it again");
+            false
+        }
+    }
+}
+
+/// Put one blob in `blob_dir`, and return its digest and where it is.
 ///
 /// Streamed rather than pulled into a `Vec<u8>`: a pull's whole job is to
 /// produce an artifact on disk, and buffering every layer first meant a
@@ -760,11 +792,13 @@ async fn pull_blob(
     use tokio::io::AsyncWriteExt as _;
 
     let path = blob_dir.join(digest.replace(':', "_"));
-    // Written to a temp name and renamed: the file is content-addressed by its
-    // digest and nothing re-verifies it, so an interrupted pull must not leave
-    // a truncated blob behind claiming to be the whole thing. It is not synced,
-    // so after a power loss a name can still lie: whoever reads an entry it did
-    // not just download must hash it first.
+    if holds_blob(&path, &digest).await {
+        tracing::debug!(digest, "Blob is already in the store");
+        return Ok((digest, path));
+    }
+    // Written to a temp name and renamed, so an interrupted pull leaves no
+    // truncated blob under a digest's name. It is not synced, so after a power
+    // loss a name can still lie, which is why `holds_blob` hashes.
     //
     // The temp name is this download's own. `blob_dir` is shared by every pull
     // on the machine, and two that want one layer write it at the same time:
@@ -1989,6 +2023,83 @@ mod tests {
             file_names(store.path()),
             ["pull-live.partial", "sha256_done"]
         );
+    }
+
+    /// The next pull, of another image, downloads only what the store lacks.
+    #[tokio::test]
+    async fn a_stored_layer_is_not_downloaded_again() {
+        let config = b"{}".to_vec();
+        let (base, app) = (b"base".to_vec(), b"app".to_vec());
+        let store = tempfile::tempdir().expect("tempdir");
+        let serve = |layers: &[Vec<u8>]| {
+            let mut blobs = by_digest(layers);
+            blobs.extend(by_digest(std::slice::from_ref(&config)));
+            BlobRegistry::start(
+                0,
+                [("1".to_string(), image_manifest(&config, layers))].into(),
+                blobs,
+            )
+        };
+        let first = serve(std::slice::from_ref(&base));
+        first.pull(store.path()).await.expect("first pull");
+
+        let second = serve(&[base.clone(), app.clone()]);
+        let pulled = second.pull(store.path()).await.expect("second pull");
+        assert_eq!(second.traffic().digests, [testreg::digest_of(&app)]);
+        for content in [&config, &base, &app] {
+            let Some(Blob::File(path)) = pulled.blobs.get(&testreg::digest_of(content)) else {
+                panic!("the pull lacks a blob");
+            };
+            assert_eq!(&std::fs::read(path).expect("blob"), content);
+        }
+    }
+
+    /// A store entry that is not what its name says is replaced, not used:
+    /// truncated, or of the right length with other bytes.
+    #[tokio::test]
+    async fn a_damaged_stored_layer_is_downloaded_again() {
+        let config = b"{}".to_vec();
+        let layer = b"layer".to_vec();
+        for damaged in [&b"lay"[..], b"LAYER", b""] {
+            let mut blobs = by_digest(std::slice::from_ref(&layer));
+            blobs.extend(by_digest(std::slice::from_ref(&config)));
+            let reg = BlobRegistry::start(
+                0,
+                [(
+                    "1".to_string(),
+                    image_manifest(&config, std::slice::from_ref(&layer)),
+                )]
+                .into(),
+                blobs,
+            );
+            let store = tempfile::tempdir().expect("tempdir");
+            let entry = store
+                .path()
+                .join(testreg::digest_of(&layer).replace(':', "_"));
+            std::fs::write(&entry, damaged).expect("plant");
+            reg.pull(store.path()).await.expect("pull");
+            assert_eq!(std::fs::read(&entry).expect("entry"), layer);
+        }
+    }
+
+    /// A digest is only looked up when it cannot name a file outside the store.
+    #[tokio::test]
+    async fn a_malformed_digest_is_never_looked_up() {
+        let store = tempfile::tempdir().expect("tempdir");
+        let good = testreg::digest_of(b"x");
+        let file = store.path().join("file");
+        std::fs::write(&file, b"x").expect("write");
+        assert!(holds_blob(&file, &good).await);
+        let hex = good.strip_prefix("sha256:").expect("sha256");
+        for bad in [
+            hex.to_string(),
+            format!("sha512:{hex}"),
+            format!("sha256:{}", hex.to_uppercase()),
+            format!("sha256:../{hex}"),
+            "sha256:".to_string(),
+        ] {
+            assert!(!holds_blob(&file, &bad).await, "{bad}");
+        }
     }
 
     /// A layer two platforms share is downloaded once.
