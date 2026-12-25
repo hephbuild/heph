@@ -1,171 +1,248 @@
-// pluginmanifest generates a heph plugin distribution manifest (`*-plugin.json`)
-// — `{ name, version, artifacts: [{ os, arch, path|url }] }` — so neither the CI
-// workflow nor the devenv `gen-example` script has to hand-roll JSON.
+// pluginmanifest writes a native heph plugin's manifest (`manifest: 1`), so
+// neither the CI workflow nor the devenv install scripts hand-roll JSON.
+//
+// What the manifest promises is read from the built library, never written by
+// hand: `<heph> tool probe-native <library>` reports the plugin ABI the
+// library exports (the `core.native` host's `requires`) and the component
+// kinds its `create` returns (the `entries`, each naming the `lib` asset). So
+// neither can drift from the library.
 //
 // Two modes:
 //
-//	# one local artifact for the build host (devenv gen-example). `-host-path` is
-//	# the sibling basename heph resolves against the manifest dir; `-checksum-from`
-//	# points at the actual file on disk to hash (here the install dir):
-//	go run . -name go -host-path heph-go-plugin.dylib \
-//	    -checksum-from ~/.heph/plugins/go/heph-go-plugin.dylib \
+//	# A release: every `<prefix>_<os>_<arch>.{so,dylib}` in a dir becomes one
+//	# `lib` variant, its url relative (the files are published beside the
+//	# manifest). A `.zst` beside a library is published too, and the variant
+//	# names it (`encoding: zstd`); without one the variant is the plain file.
+//	# The probe loads this machine's library from the dir.
+//	go run . -heph ./heph -name go -version "$V" -options '{"gotool":"host"}' \
+//	    -from-dir dist -prefix heph-go-plugin -out dist/heph-go-plugin.json
+//
+//	# A local install (devenv install-<name>-plugin): one `local` variant for
+//	# this machine, the library beside the manifest, used in place. Only a
+//	# `path:` entry in .hephconfig may name such a manifest.
+//	go run . -heph ./heph -name go -local heph-go-plugin.dylib \
 //	    -out ~/.heph/plugins/go/heph-go-plugin.json
 //
-//	# every per-os/arch artifact in a release dir, by URL (CI upload_artifacts):
-//	go run . -name go -version "$V" -prefix heph-go-plugin \
-//	    -from-dir dist -url-base "$BASE" -out dist/heph-go-plugin.json
-//
 // `os`/`arch` use Go's runtime spelling (darwin/linux, amd64/arm64), which is
-// exactly the manifest spelling heph's resolver matches against.
+// the manifest's.
+//
+// The manifest's own checksum, the value a `.hephconfig` `url:` entry pins as
+// `checksum:`, goes to `<out>.sha256` and to stderr.
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
 )
 
-type artifact struct {
-	OS   string `json:"os"`
-	Arch string `json:"arch"`
-	Path string `json:"path,omitempty"`
-	URL  string `json:"url,omitempty"`
-	// Checksum of the artifact bytes (`sha256:<hex>`), matched by heph's resolver
-	// against the downloaded/local cdylib before it is loaded.
-	Checksum string `json:"checksum,omitempty"`
-	// Compressed copies of the artifact. A heph that decodes an encoding fetches
-	// that copy instead of `url` (falling back to `url` on a 404); an older heph
-	// ignores the field and fetches `url`.
-	Compressed []compressed `json:"compressed,omitempty"`
-}
+// libAsset is the asset every entry names: the library.
+const libAsset = "lib"
 
-// compressed is one compressed copy of an artifact. Its checksum is of the
-// compressed bytes, checked before they are decoded; the artifact's own
-// checksum still checks the decoded ones.
-type compressed struct {
-	Encoding string `json:"encoding"`
-	URL      string `json:"url"`
-	Checksum string `json:"checksum"`
-}
-
-// zstdSuffix is the suffix CI gives the zstd-compressed copy of an artifact.
+// zstdSuffix is the suffix CI gives the zstd-compressed copy of a library.
 const zstdSuffix = ".zst"
 
+type host struct {
+	Name     string `json:"name"`
+	Requires string `json:"requires"`
+}
+
+// variant is one `lib` variant: a url (with its checksum and encoding) or,
+// for a local install, a file beside the manifest.
+type variant struct {
+	OS       string `json:"os"`
+	Arch     string `json:"arch"`
+	Encoding string `json:"encoding,omitempty"`
+	Checksum string `json:"checksum,omitempty"`
+	URL      string `json:"url,omitempty"`
+	Local    string `json:"local,omitempty"`
+}
+
 type manifest struct {
-	Name      string     `json:"name"`
-	Version   string     `json:"version"`
-	Artifacts []artifact `json:"artifacts"`
+	Manifest int                  `json:"manifest"`
+	Name     string               `json:"name"`
+	Version  string               `json:"version"`
+	Host     host                 `json:"host"`
+	Entries  map[string]string    `json:"entries"`
+	Assets   map[string][]variant `json:"assets"`
+}
+
+// probe is what `heph tool probe-native` prints.
+type probe struct {
+	ABI   string   `json:"abi"`
+	Kinds []string `json:"kinds"`
+}
+
+type config struct {
+	heph    string
+	options string
+	name    string
+	version string
+	fromDir string
+	prefix  string
+	local   string
+	out     string
 }
 
 func main() {
-	name := flag.String("name", "", "plugin name (manifest `name`)")
-	version := flag.String("version", "dev", "plugin version")
-	out := flag.String("out", "", "output file (default stdout)")
-	hostPath := flag.String("host-path", "", "single-artifact mode: the artifact `path` recorded in the manifest (resolved by heph relative to the manifest dir, so normally just the sibling basename)")
-	checksumFrom := flag.String("checksum-from", "", "single-artifact mode: local file to read for the checksum (defaults to -host-path). Use when the dylib lives elsewhere than the host-path the manifest should record, e.g. an install dir distinct from this tool's cwd")
-	fromDir := flag.String("from-dir", "", "scan mode: dir of <prefix>_<os>_<arch>.{so,dylib} artifacts")
-	prefix := flag.String("prefix", "", "scan mode: artifact filename prefix (e.g. heph-go-plugin)")
-	urlBase := flag.String("url-base", "", "scan mode: URL base each artifact is published under")
+	var c config
+	flag.StringVar(&c.heph, "heph", "", "the heph binary whose `tool probe-native` reads the library (required)")
+	flag.StringVar(&c.options, "options", "", "the plugin's options as JSON, for a library whose create needs some (e.g. go's {\"gotool\":\"host\"})")
+	flag.StringVar(&c.name, "name", "", "plugin name (manifest `name`)")
+	flag.StringVar(&c.version, "version", "dev", "plugin version")
+	flag.StringVar(&c.fromDir, "from-dir", "", "release mode: dir of <prefix>_<os>_<arch>.{so,dylib} libraries")
+	flag.StringVar(&c.prefix, "prefix", "", "release mode: library filename prefix (e.g. heph-go-plugin)")
+	flag.StringVar(&c.local, "local", "", "local mode: the library's file name beside the manifest")
+	flag.StringVar(&c.out, "out", "", "output file (default stdout)")
 	flag.Parse()
 
-	if *name == "" {
-		fatal("missing -name")
+	b, err := generate(c)
+	if err != nil {
+		fatal("%v", err)
+	}
+	if err := write(c.out, b); err != nil {
+		fatal("%v", err)
+	}
+}
+
+// generate builds the manifest bytes for c.
+func generate(c config) ([]byte, error) {
+	if c.name == "" {
+		return nil, fmt.Errorf("missing -name")
+	}
+	if c.heph == "" {
+		return nil, fmt.Errorf("missing -heph: the manifest's requires and entries are read from the library through it")
 	}
 
-	var arts []artifact
+	var lib []variant
+	var probed string
 	switch {
-	case *hostPath != "":
-		// The manifest records `host-path` verbatim (heph resolves it relative to
-		// the manifest dir), but the checksum must come from a file that actually
-		// exists at generation time — which may be a different location (e.g. the
-		// install dir, while host-path is just the sibling basename). Default the
-		// checksum source to host-path for the simple same-dir case.
-		csFrom := *checksumFrom
-		if csFrom == "" {
-			csFrom = *hostPath
+	case c.local != "" && c.fromDir != "":
+		return nil, fmt.Errorf("-local and -from-dir are exclusive")
+	case c.local != "":
+		if strings.ContainsRune(c.local, '/') {
+			return nil, fmt.Errorf("-local %q: the library must sit beside the manifest", c.local)
 		}
-		arts = []artifact{{OS: runtime.GOOS, Arch: runtime.GOARCH, Path: *hostPath, Checksum: checksumFile(csFrom)}}
-	case *fromDir != "":
-		if *prefix == "" || *urlBase == "" {
-			fatal("-from-dir requires -prefix and -url-base")
+		if c.out == "" || c.out == "-" {
+			return nil, fmt.Errorf("-local needs -out: the library is found beside it")
 		}
-		arts = scan(*fromDir, *prefix, *urlBase)
-		if len(arts) == 0 {
-			fatal("no %s_<os>_<arch>.{so,dylib} artifacts found in %s", *prefix, *fromDir)
+		lib = []variant{{OS: runtime.GOOS, Arch: runtime.GOARCH, Local: c.local}}
+		probed = filepath.Join(filepath.Dir(c.out), c.local)
+	case c.fromDir != "":
+		if c.prefix == "" {
+			return nil, fmt.Errorf("-from-dir requires -prefix")
+		}
+		var err error
+		lib, probed, err = scan(c.fromDir, c.prefix)
+		if err != nil {
+			return nil, err
 		}
 	default:
-		fatal("need -host-path or -from-dir")
+		return nil, fmt.Errorf("need -local or -from-dir")
 	}
 
-	b, err := json.MarshalIndent(manifest{Name: *name, Version: *version, Artifacts: arts}, "", "  ")
+	p, err := runProbe(c.heph, c.options, probed)
 	if err != nil {
-		fatal("marshal: %v", err)
+		return nil, err
 	}
-	b = append(b, '\n')
-
-	// Checksum of the exact manifest bytes, for consumers to pin in their
-	// `.hephconfig` as `plugins[].checksum`. Emitted as a `<out>.sha256` sidecar
-	// (released alongside the manifest) and echoed to stderr.
-	manifestSum := "sha256:" + hex.EncodeToString(sha256Bytes(b))
-	fmt.Fprintf(os.Stderr, "pluginmanifest: manifest checksum %s\n", manifestSum)
-
-	if *out == "" || *out == "-" {
-		os.Stdout.Write(b)
-		return
+	if len(p.Kinds) == 0 {
+		return nil, fmt.Errorf("%s creates no components", probed)
 	}
-	if dir := filepath.Dir(*out); dir != "" {
+	entries := make(map[string]string, len(p.Kinds))
+	for _, k := range p.Kinds {
+		entries[k] = libAsset
+	}
+
+	m := manifest{
+		Manifest: 1,
+		Name:     c.name,
+		Version:  c.version,
+		Host:     host{Name: "core.native", Requires: p.ABI},
+		Entries:  entries,
+		Assets:   map[string][]variant{libAsset: lib},
+	}
+	b, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("marshal: %w", err)
+	}
+	return append(b, '\n'), nil
+}
+
+// runProbe asks heph what the library at lib exports.
+func runProbe(heph, options, lib string) (probe, error) {
+	args := []string{"tool", "probe-native"}
+	if options != "" {
+		args = append(args, "--options", options)
+	}
+	args = append(args, lib)
+	cmd := exec.Command(heph, args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return probe{}, fmt.Errorf("%s %s: %w\n%s", heph, strings.Join(args, " "), err, stderr.String())
+	}
+	var p probe
+	if err := json.Unmarshal(out, &p); err != nil {
+		return probe{}, fmt.Errorf("reading the probe of %s: %w (got %q)", lib, err, out)
+	}
+	if p.ABI == "" {
+		return probe{}, fmt.Errorf("the probe of %s reports no ABI (got %q)", lib, out)
+	}
+	return p, nil
+}
+
+// write writes b to out (stdout for "" or "-"), and the `<out>.sha256`
+// sidecar with the manifest's own checksum.
+func write(out string, b []byte) error {
+	sum := "sha256:" + hex.EncodeToString(sha256Bytes(b))
+	fmt.Fprintf(os.Stderr, "pluginmanifest: manifest checksum %s\n", sum)
+	if out == "" || out == "-" {
+		_, err := os.Stdout.Write(b)
+		return err
+	}
+	if dir := filepath.Dir(out); dir != "" {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
-			fatal("mkdir %s: %v", dir, err)
+			return fmt.Errorf("mkdir %s: %w", dir, err)
 		}
 	}
-	if err := os.WriteFile(*out, b, 0o644); err != nil {
-		fatal("write %s: %v", *out, err)
+	if err := os.WriteFile(out, b, 0o644); err != nil {
+		return fmt.Errorf("write %s: %w", out, err)
 	}
-	if err := os.WriteFile(*out+".sha256", []byte(manifestSum+"\n"), 0o644); err != nil {
-		fatal("write %s.sha256: %v", *out, err)
+	if err := os.WriteFile(out+".sha256", []byte(sum+"\n"), 0o644); err != nil {
+		return fmt.Errorf("write %s.sha256: %w", out, err)
 	}
+	return nil
 }
 
-// checksumFile returns the `sha256:<hex>` digest of the file at path.
-func checksumFile(path string) string {
-	data, err := os.ReadFile(path)
+// scan finds `<prefix>_<os>_<arch>.{so,dylib}` in dir: one variant per
+// platform, sorted by platform, each url relative to the manifest. It returns
+// the plain library of this machine's platform too, for the probe.
+func scan(dir, prefix string) ([]variant, string, error) {
+	des, err := os.ReadDir(dir)
 	if err != nil {
-		fatal("read %s for checksum: %v", path, err)
+		return nil, "", fmt.Errorf("read dir %s: %w", dir, err)
 	}
-	return "sha256:" + hex.EncodeToString(sha256Bytes(data))
-}
-
-func sha256Bytes(data []byte) []byte {
-	sum := sha256.Sum256(data)
-	return sum[:]
-}
-
-// scan finds `<prefix>_<os>_<arch>.{so,dylib}` files in dir and maps each to a
-// URL under base. Sorted for a deterministic manifest. Each artifact keeps its
-// native cdylib extension (Linux `.so` / macOS `.dylib`); the manifest records
-// each one's URL explicitly, so the host resolver never has to guess the suffix.
-func scan(dir, prefix, base string) []artifact {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		fatal("read dir %s: %v", dir, err)
-	}
-	base = strings.TrimRight(base, "/")
 	pre := prefix + "_"
-	var arts []artifact
-	for _, e := range entries {
-		fn := e.Name()
+	var lib []variant
+	var probed string
+	for _, de := range des {
+		fn := de.Name()
 		mid, ok := strings.CutPrefix(fn, pre)
 		if !ok {
 			continue
 		}
-		// Native cdylib extension per OS: `.so` (Linux) / `.dylib` (macOS).
+		// Native extension per OS: `.so` (Linux) / `.dylib` (macOS). A `.zst`
+		// ends in neither, so it is never a library of its own.
 		var found bool
 		for _, ext := range []string{".so", ".dylib"} {
 			if mid, found = strings.CutSuffix(mid, ext); found {
@@ -179,26 +256,64 @@ func scan(dir, prefix, base string) []artifact {
 		if !ok || goos == "" || arch == "" {
 			continue
 		}
-		art := artifact{OS: goos, Arch: arch, URL: base + "/" + fn, Checksum: checksumFile(filepath.Join(dir, fn))}
-		// A `<artifact>.zst` beside it is published too: list it as a compressed
-		// copy. Absent (a local build, an older pipeline), the artifact is plain only.
-		if zst := filepath.Join(dir, fn+zstdSuffix); fileExists(zst) {
-			art.Compressed = []compressed{{Encoding: "zstd", URL: base + "/" + fn + zstdSuffix, Checksum: checksumFile(zst)}}
+		path := filepath.Join(dir, fn)
+		v := variant{OS: goos, Arch: arch}
+		zst := path + zstdSuffix
+		exists, err := fileExists(zst)
+		if err != nil {
+			return nil, "", err
 		}
-		arts = append(arts, art)
+		if exists {
+			v.Encoding = "zstd"
+			v.URL = fn + zstdSuffix
+			v.Checksum, err = checksumFile(zst)
+		} else {
+			v.URL = fn
+			v.Checksum, err = checksumFile(path)
+		}
+		if err != nil {
+			return nil, "", err
+		}
+		lib = append(lib, v)
+		if goos == runtime.GOOS && arch == runtime.GOARCH {
+			probed = path
+		}
 	}
-	sort.Slice(arts, func(i, j int) bool {
-		return arts[i].OS+"/"+arts[i].Arch < arts[j].OS+"/"+arts[j].Arch
+	if len(lib) == 0 {
+		return nil, "", fmt.Errorf("no %s_<os>_<arch>.{so,dylib} libraries in %s", prefix, dir)
+	}
+	if probed == "" {
+		return nil, "", fmt.Errorf("no %s_%s_%s library in %s: the probe loads this machine's", prefix, runtime.GOOS, runtime.GOARCH, dir)
+	}
+	sort.Slice(lib, func(i, j int) bool {
+		return lib[i].OS+"/"+lib[i].Arch < lib[j].OS+"/"+lib[j].Arch
 	})
-	return arts
+	return lib, probed, nil
 }
 
-func fileExists(path string) bool {
-	info, err := os.Stat(path)
-	if err != nil && !os.IsNotExist(err) {
-		fatal("stat %s: %v", path, err)
+// checksumFile returns the `sha256:<hex>` digest of the file at path.
+func checksumFile(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("read %s for checksum: %w", path, err)
 	}
-	return err == nil && info.Mode().IsRegular()
+	return "sha256:" + hex.EncodeToString(sha256Bytes(data)), nil
+}
+
+func sha256Bytes(data []byte) []byte {
+	sum := sha256.Sum256(data)
+	return sum[:]
+}
+
+func fileExists(path string) (bool, error) {
+	info, err := os.Stat(path)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("stat %s: %w", path, err)
+	}
+	return info.Mode().IsRegular(), nil
 }
 
 func fatal(format string, a ...any) {

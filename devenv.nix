@@ -223,13 +223,21 @@ let
   # `install-<p>-plugin`: build plugin `p`'s cdylib and install it, with a
   # manifest, into the user-global ~/.heph dir, so an installed `heph3` can load
   # it from any workspace via
-  # `plugins: - { identifier: { path: ~/.heph/plugins/go/heph-go-plugin.json } }`.
+  # `plugins: - path: ~/.heph/plugins/go/heph-go-plugin.json`.
   # Always a release build — it's a runtime artifact. The cdylib keeps its
-  # native extension (.so on Linux, .dylib on macOS); the manifest (one host
-  # artifact, path = the sibling cdylib) is emitted by tools/pluginmanifest.
+  # native extension (.so on Linux, .dylib on macOS). The `manifest: 1` beside
+  # it (one `local` variant for this machine, naming the sibling cdylib) is
+  # written by this tree's tools/pluginmanifest, whose `requires` and `entries`
+  # come from this tree's (debug) heph probing the installed library: `heph
+  # tool probe-native`. A `local` asset is only accepted from a `path:` entry.
+  # The go library's `create` needs `gotool`; its kinds do not depend on it.
+  installPluginOptions = p:
+    lib.optionalString (p == "go") "-options '{\"gotool\":\"host\"}' ";
   installPlugin = p: ''
     cargo build --release -p plugin-${p}-cdylib
+    cargo build -p heph --bin heph
     target="$(target-dir .)"
+    root="$(dirname "$(cargo locate-project --workspace --message-format plain)")"
     if [ "$(uname -s)" = "Darwin" ]; then
       lib="$target/release/libplugin_${p}_cdylib.dylib"
       name="heph-${p}-plugin.dylib"
@@ -242,12 +250,9 @@ let
     mkdir -p "$dest"
     cp "$lib" "$dest/$name.new"
     mv -f "$dest/$name.new" "$dest/$name"
-    # `-host-path` is the sibling basename recorded in the manifest (heph
-    # resolves it against the manifest dir); `-checksum-from` is the real file
-    # to hash — the just-installed dylib at $dest, which is NOT under this tool's
-    # cwd, so the two must be passed separately.
-    ( cd "$DEVENV_ROOT/tools/pluginmanifest" \
-        && go run . -name ${p} -host-path "$name" -checksum-from "$dest/$name" -out "$dest/heph-${p}-plugin.json" )
+    ( cd "$root/tools/pluginmanifest" \
+        && go run . -heph "$target/debug/heph" -name ${p} ${installPluginOptions p}-local "$name" \
+             -out "$dest/heph-${p}-plugin.json" )
     echo "installed ${p} plugin -> $dest"
   '';
   installPluginScripts = lib.listToAttrs (map (p:
@@ -1014,9 +1019,10 @@ in
   # whose `.hephconfig2` names the go, devenv and oci plugins by path).
   #
   # Which plugins it installs is whatever the release published, not a list kept
-  # here — a new plugin needs no change. The released manifests reference their
-  # cdylibs by `url` + `sha256`, so nothing is downloaded per-platform here:
-  # heph pulls and verifies the one matching the host on first load.
+  # here — a new plugin needs no change. A released manifest names its cdylibs
+  # by urls relative to itself, so the one this host selects (the `.zst`) is
+  # downloaded beside the installed manifest, verified against its checksum;
+  # heph copies it into its plugin store on first load.
   #
   #   install-release-plugins                 # from `heph version`
   #   install-release-plugins --bin heph3     # ask a different binary

@@ -86,7 +86,7 @@ use hplugin::credential::source::MaterialKindDecl;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{OnceCell, Semaphore};
 use tracing::{debug, info, warn};
@@ -1374,6 +1374,9 @@ pub struct RemoteCacheSet {
     /// Readable cache indices, fastest-first. Computed once (probe or load from
     /// disk) on first read.
     read_order: OnceCell<Vec<usize>>,
+    /// Set when a loaded plugin turned every write off for this engine (D30):
+    /// why, as the one line that says so. Reads are unaffected.
+    writes_blocked: OnceLock<String>,
 }
 
 impl RemoteCacheSet {
@@ -1548,6 +1551,7 @@ impl RemoteCacheSet {
             home,
             config_hash,
             read_order: OnceCell::new(),
+            writes_blocked: OnceLock::new(),
         }))
     }
 
@@ -1572,6 +1576,7 @@ impl RemoteCacheSet {
             home,
             config_hash: String::new(),
             read_order: OnceCell::new(),
+            writes_blocked: OnceLock::new(),
         })
     }
 
@@ -1598,6 +1603,7 @@ impl RemoteCacheSet {
             home,
             config_hash: String::new(),
             read_order: OnceCell::new(),
+            writes_blocked: OnceLock::new(),
         })
     }
 
@@ -1632,7 +1638,7 @@ impl RemoteCacheSet {
     pub fn writable_backends(&self) -> Vec<(String, Arc<dyn CacheBackend>)> {
         self.caches
             .iter()
-            .filter(|c| c.def.write && !c.awaiting_credential())
+            .filter(|c| self.writes_to(c) && !c.awaiting_credential())
             .map(|c| (c.def.name.clone(), Arc::clone(&c.backend)))
             .collect()
     }
@@ -1702,7 +1708,27 @@ impl RemoteCacheSet {
     }
 
     pub(crate) fn has_writable(&self) -> bool {
-        self.caches.iter().any(|c| c.def.write)
+        self.caches.iter().any(|c| self.writes_to(c))
+    }
+
+    /// Whether this engine writes to `cache`: its definition allows it and no
+    /// plugin has turned writes off.
+    fn writes_to(&self, cache: &ConfiguredCache) -> bool {
+        cache.def.write && self.writes_blocked.get().is_none()
+    }
+
+    /// Turns every write off for the rest of this engine's life, saying `why`.
+    /// Returns whether a write was configured to be turned off; the first
+    /// reason stands.
+    pub(crate) fn block_writes(&self, why: String) -> bool {
+        let had_writes = self.has_writable();
+        let _first = self.writes_blocked.set(why);
+        had_writes
+    }
+
+    /// Why writes are off, if a plugin turned them off (D30).
+    pub fn writes_blocked(&self) -> Option<&str> {
+        self.writes_blocked.get().map(String::as_str)
     }
 
     /// Whether any cache is readable — the gate for the download/read path.
@@ -1762,7 +1788,7 @@ impl RemoteCacheSet {
                 name: c.def.name.clone(),
                 uri: c.def.uri.clone(),
                 readable: c.def.read,
-                writable: c.def.write,
+                writable: self.writes_to(c),
                 latency,
             }
         });
@@ -1906,7 +1932,10 @@ impl RemoteCacheSet {
     ) {
         // Skip caches the breaker has already tripped — no point hitting (or
         // re-logging) a cache that's down.
-        let writers = self.caches.iter().filter(|c| c.def.write && !c.broken());
+        let writers = self
+            .caches
+            .iter()
+            .filter(|c| self.writes_to(c) && !c.broken());
         let per_cache = writers.map(|cache| async move {
             // Collected eagerly rather than left as a lazy `Map`: feeding a
             // closure-returning-async-block straight into `stream::iter` makes
@@ -3731,6 +3760,7 @@ mod tests {
             home,
             config_hash: String::new(),
             read_order: OnceCell::new(),
+            writes_blocked: OnceLock::new(),
         })
     }
 
@@ -4545,6 +4575,7 @@ mod tests {
             home: dir.path().to_path_buf(),
             config_hash: String::new(),
             read_order: OnceCell::new(),
+            writes_blocked: OnceLock::new(),
         });
 
         // More blob pulls than there are bulk slots, so the bulk half is
@@ -4667,6 +4698,7 @@ mod tests {
             home: dir.path().to_path_buf(),
             config_hash: String::new(),
             read_order: OnceCell::new(),
+            writes_blocked: OnceLock::new(),
         });
 
         let reads: Vec<_> = (0..CONCURRENCY)
@@ -4908,6 +4940,7 @@ mod tests {
             home,
             config_hash: String::new(),
             read_order: OnceCell::new(),
+            writes_blocked: OnceLock::new(),
         })
     }
 
@@ -5853,6 +5886,7 @@ mod tests {
             home: dir.path().to_path_buf(),
             config_hash: String::new(),
             read_order: OnceCell::new(),
+            writes_blocked: OnceLock::new(),
         };
 
         let blobs: Vec<(String, PathBuf)> = (0..BLOBS)

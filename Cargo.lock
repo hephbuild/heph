@@ -444,7 +444,6 @@ dependencies = [
  "clap",
  "core",
  "heph",
- "hex",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -487,6 +486,7 @@ dependencies = [
  "sha2 0.11.1",
  "tempfile",
  "vt100",
+ "zstd",
 ]
 
 [[package]]
@@ -1130,6 +1130,7 @@ dependencies = [
  "tokio",
  "tracing",
  "unicode-normalization",
+ "url",
  "wax",
  "xxhash-rust",
 ]
@@ -1945,6 +1946,7 @@ dependencies = [
  "plugin-exec",
  "plugin-query",
  "plugin-stabby",
+ "plugin-store",
  "proc",
  "quick_cache",
  "r2d2",
@@ -1955,6 +1957,7 @@ dependencies = [
  "rustc-hash",
  "rustix",
  "sandboxfuse",
+ "semver",
  "serde",
  "serde_json",
  "serde_yaml",

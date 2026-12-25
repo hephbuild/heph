@@ -1756,6 +1756,23 @@ impl Hook for ConfigErrorHook {
     }
 }
 
+/// The `gha` hook while `hook.enable` is false: it does nothing. A plugin's
+/// manifest lists the component kinds its library creates, and the engine
+/// holds the plugin to exactly those (I14), so the cdylib returns a hook
+/// whatever its options say. This is that hook when the options say off.
+#[derive(Debug, Default)]
+pub struct OffHook;
+
+impl Hook for OffHook {
+    fn name(&self) -> String {
+        "gha".to_string()
+    }
+
+    fn on_event(&self, _ev: &BuildEvent) {}
+
+    fn on_close(&self) {}
+}
+
 impl Inner {
     /// Start live updates, once, on the build's first event.
     ///

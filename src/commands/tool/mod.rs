@@ -8,6 +8,7 @@ mod config_schema;
 mod coreutils;
 pub mod gc;
 pub mod plugins;
+mod probe_native;
 mod resolve_plugins;
 pub(crate) mod scratch;
 mod telemetry;
@@ -146,9 +147,10 @@ pub enum ToolCommands {
     BuildLsp(build_lsp::Args),
     /// Download + verify every configured plugin is loadable
     ///
-    /// Resolves each `plugins:` entry: built-ins are instantiated and each
-    /// `path:`/`url:` plugin's cdylib is fetched (to `~/.heph/plugins`) and
-    /// load-checked over the stable ABI. Fails if any plugin can't be loaded.
+    /// Resolves each `plugins:` entry: built-ins are instantiated, and each
+    /// `path:`/`url:` plugin's manifest is read, its start-up assets fetched
+    /// into the plugin store (`~/.heph/plugins/store`) and its hosts
+    /// instantiate it. Fails if any plugin can't be loaded.
     ///
     /// Example: `heph tool resolve-plugins --force`
     #[command(name = "resolve-plugins")]
@@ -162,6 +164,10 @@ pub enum ToolCommands {
     ///
     /// Example: `heph tool plugins --json`
     Plugins(plugins::Args),
+    /// Print a built plugin library's ABI version and component kinds as
+    /// JSON (release tooling: `tools/pluginmanifest`).
+    #[command(name = "probe-native", hide = true)]
+    ProbeNative(probe_native::Args),
     /// Inspect anonymous usage telemetry
     ///
     /// What heph reports, and how to turn it off, is in docs/TELEMETRY.md.
@@ -208,6 +214,7 @@ impl ToolCommands {
                 resolve_plugins::execute(args, sink, session, global)
             }
             ToolCommands::Plugins(args) => plugins::execute(args, sink, session, global),
+            ToolCommands::ProbeNative(args) => probe_native::execute(args),
             ToolCommands::Telemetry(args) => args.execute(),
         }
     }

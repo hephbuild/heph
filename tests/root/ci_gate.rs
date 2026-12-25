@@ -1726,6 +1726,37 @@ fn heph_govet_race_skipped_tests_run_in_the_parity_step() {
     );
 }
 
+/// A plugin manifest's `requires` and `entries` are read from the built
+/// library, by a heph that can load it on the runner that writes the
+/// manifests: the `manifests` job runs on linux/amd64, downloads that
+/// platform's heph, and hands it to `tools/pluginmanifest` as `-heph`, for
+/// every plugin in `CDYLIB_PLUGINS`.
+#[test]
+fn plugin_manifests_are_probed_from_the_built_library() {
+    let wf = parsed();
+    let manifests = job(&wf, "manifests").expect("a `manifests` job");
+    assert_eq!(
+        field(manifests, "runs-on"),
+        "ubuntu-latest",
+        "the probe loads the linux/amd64 library, so the job must run there"
+    );
+    let downloads_heph = steps(manifests).into_iter().any(|s| {
+        field(s, "uses").starts_with("actions/download-artifact")
+            && s.get("with")
+                .map(|w| field(w, "name") == "heph_linux_amd64")
+                .unwrap_or(false)
+    });
+    assert!(downloads_heph, "`manifests` downloads heph_linux_amd64");
+    let run = field(
+        step_running(manifests, "go run . -heph").expect("a step running pluginmanifest -heph"),
+        "run",
+    );
+    assert!(
+        run.contains("for p in $CDYLIB_PLUGINS; do") && run.contains("-name \"$p\""),
+        "a manifest is generated for every plugin in CDYLIB_PLUGINS:\n{run}"
+    );
+}
+
 /// Without the upload secret (a fork PR) publishing is skipped, not failed:
 /// `prerelease_create` reports `publish=false`, every upload step is
 /// conditional on it, and the token lives only in step-level env (accepted

@@ -32,6 +32,12 @@ hplugin-exec = { package = "plugin-exec", path = "../plugin-exec" }
 hplugin-query = { package = "plugin-query", path = "../plugin-query" }
 hplugin-stabby = { package = "plugin-stabby", path = "../plugin-stabby", features = ["host"] }
 hplugin-abi = { package = "plugin-abi", path = "../plugin-abi", features = ["convert"] }
+# The content-addressed store manifest plugins' assets are fetched into and
+# held from (`plugin_host::TreeHold`).
+hplugin-store = { package = "plugin-store", path = "../plugin-store" }
+# `core.native` judges a manifest's `requires` with the load-time ABI
+# predicate (`load_stable::accepted_plugin_abi`, a `semver::VersionReq`).
+semver = "1"
 htelemetry = { package = "telemetry", path = "../telemetry" }
 # `derive(Record)` on `file_view::FileView`, the one `inspect file` document.
 # Named `output`, unaliased: the derive emits `::output::…` paths.
@@ -65,9 +71,7 @@ r2d2 = "0.8"
 r2d2_sqlite = "0.37"
 rayon = "1.12.0"
 # Two jobs, one client crate:
-#  - `blocking`: downloading `url:` plugin manifests/cdylibs. Blocking runs on
-#    its own thread so it is safe to call from inside the async runtime (see
-#    plugin_load::download_plugin).
+#  - `blocking`: the credential chain's HTTP calls (see credential.rs).
 #  - `http2` + `stream`: the client we inject into object_store's store builders
 #    so cache transfers negotiate HTTP/2 via ALPN and fall back to HTTP/1.1,
 #    instead of object_store's HTTP/1.1-only default that storms connections

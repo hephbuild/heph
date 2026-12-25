@@ -80,6 +80,11 @@ pub const NO_JSON: &[Exempt] = &[
                  the codegen commands replace it",
     },
     Exempt {
+        path: "tool probe-native",
+        refusal: Refusal::NoFlags,
+        reason: "hidden; its output is always one JSON object, which tools/pluginmanifest reads",
+    },
+    Exempt {
         path: "__auth-helper",
         refusal: Refusal::BeforeClap,
         reason: "hidden; its stdout is whichever credential-helper protocol its presenter speaks",

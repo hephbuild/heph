@@ -145,6 +145,10 @@ pub struct PluginParts {
     pub sources: Vec<Arc<dyn hplugin::credential::source::CredentialSource>>,
     /// Remote cache backends, each serving the URI schemes it declares.
     pub cache_backends: Vec<Arc<dyn hplugin::cache_backend::CacheBackendFactory>>,
+    /// Hosts that run manifest plugins' entries, each reachable as
+    /// `<plugin>.<local>`. Only a builtin may return them: a plugin loaded
+    /// from a manifest that does is refused.
+    pub hosts: Vec<crate::engine::plugin_host::HostDef>,
 }
 
 impl PluginParts {
@@ -222,6 +226,9 @@ pub struct PluginInfo {
     pub presenters: Vec<String>,
     /// The full name of each credential source it contributed.
     pub sources: Vec<String>,
+    /// The hosts it registered, as manifests name them: `<plugin>.<local>`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<String>,
 }
 
 /// One remote cache backend in [`PluginInfo::cache_backends`].
@@ -465,6 +472,11 @@ pub struct Engine {
     /// Every registered plugin, by name: where it came from (for the
     /// duplicate-name error, which names both sources) and its components.
     pub(crate) plugins: HashMap<String, PluginInfo>,
+    /// Every registered plugin host by full name, `core.native` first.
+    pub(crate) hosts: crate::engine::plugin_host::HostRegistry,
+    /// Each manifest plugin's asset tree, by plugin name: kept for the
+    /// engine's life, so every start-up asset stays held (I5).
+    pub(crate) plugin_trees: HashMap<String, Arc<crate::engine::plugin_host::PluginAssets>>,
 
     /// Process-wide FUSE sandbox state. Mount is eager — attempted in
     /// `Engine::new` so the bridge gets a ready `LayeredFs` at
@@ -1274,6 +1286,8 @@ impl Engine {
             timeout_grace: crate::engine::run_timeout::GRACE,
             plugin_factories: HashMap::new(),
             plugins: HashMap::new(),
+            hosts: crate::engine::plugin_host::HostRegistry::with_core(),
+            plugin_trees: HashMap::new(),
             fuse,
             failure_slots: crate::engine::failure_slot::FailureSlots::new(&home),
             run_logs: crate::engine::run_log::RunLogs::new(&home),
@@ -1529,7 +1543,7 @@ impl Engine {
     /// The [`PluginInit`] context handed to every plugin constructor (direct
     /// registration or factory): the plugin's name, the workspace root, the
     /// engine's skip dirs/globs, and its function slot.
-    fn plugin_init_payload(&self, name: &str) -> PluginInit {
+    pub(crate) fn plugin_init_payload(&self, name: &str) -> PluginInit {
         PluginInit {
             name: name.to_string(),
             root: self.cfg.root.clone(),
@@ -1599,15 +1613,9 @@ impl Engine {
         &self.failure_slots
     }
 
-    /// This engine's function slot — what a cdylib's registry handle resolves
-    /// through.
-    pub(crate) fn function_slot(&self) -> Arc<FunctionSlot> {
-        Arc::clone(&self.function_slot)
-    }
-
     /// Refuses `name` if it breaks the naming rule, is reserved, or is already
     /// taken by a registered plugin or a pending builtin factory.
-    fn check_plugin_name(&self, name: &str, source: &str) -> anyhow::Result<()> {
+    pub(crate) fn check_plugin_name(&self, name: &str, source: &str) -> anyhow::Result<()> {
         validate_plugin_name(name).with_context(|| format!("registering {source}"))?;
         let existing = self
             .plugins
@@ -1669,6 +1677,7 @@ impl Engine {
             credential_decl,
             sources,
             cache_backends,
+            hosts,
         } = parts;
         if !cache_backends.is_empty() && self.remote_caches.is_finished() {
             anyhow::bail!(
@@ -1702,6 +1711,18 @@ impl Engine {
                 );
             }
             credential_sources.push((component, s));
+        }
+
+        let mut host_names: Vec<String> = Vec::with_capacity(hosts.len());
+        for def in &hosts {
+            let full = resolve_component_name(name, &def.local, "host")?;
+            if host_names.contains(&full) || self.hosts.get(&full).is_some() {
+                anyhow::bail!(
+                    "plugin {name:?} registers host {full:?} twice; give each host of one \
+                     plugin its own local name"
+                );
+            }
+            host_names.push(full);
         }
 
         let provider = match provider {
@@ -1808,6 +1829,7 @@ impl Engine {
                 .collect(),
             presenters: presenters.components().map(str::to_owned).collect(),
             sources: credential_sources.iter().map(|(c, _)| c.clone()).collect(),
+            hosts: host_names.clone(),
         };
         info.drivers.sort();
         info.functions.sort();
@@ -1815,6 +1837,7 @@ impl Engine {
         info.cache_backends.sort_by(|a, b| a.name.cmp(&b.name));
         info.presenters.sort();
         info.sources.sort();
+        info.hosts.sort();
 
         // All or nothing, and refused before any other part lands. `get_mut`
         // fails only once the registry has been handed out, which sealing does.
@@ -1847,6 +1870,9 @@ impl Engine {
             self.drivers_by_name.insert(driver.name.clone(), driver);
         }
         self.hooks.extend(hooks);
+        for (full, def) in host_names.into_iter().zip(hosts) {
+            self.hosts.insert(full, def.host)?;
+        }
         self.presenters.insert(presenters);
         self.remote_caches.kinds = self.presenters.kinds().to_vec();
         self.remote_caches.cache_backends.insert(cache_backends);
