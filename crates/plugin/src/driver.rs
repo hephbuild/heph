@@ -812,22 +812,25 @@ pub mod targetdef {
         /// What the target's dependents are keyed on. Read it through
         /// [`TargetDef::dependents_key`]. Never in the target's own hash.
         /// Absent from `inspect def` at its default.
-        #[serde(skip_serializing_if = "DependentsKey::is_default")]
+        #[serde(rename = "key_on", skip_serializing_if = "DependentsKey::is_default")]
         pub dependents_key: DependentsKey,
     }
 
-    /// What the dependents of a target are keyed on.
+    /// What the dependents of a target are keyed on. Printed as a BUILD file
+    /// writes it.
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
     #[serde(rename_all = "snake_case")]
     pub enum DependentsKey {
         /// The hashes of its real output: it must have run, or be a cache
         /// hit, before a dependent has a key.
         #[default]
+        #[serde(rename = "output")]
         Hashout,
         /// Its own `hashin`, standing in for its output hashes
-        /// (`cache.remote = "hashin"`): a dependent has a key without it. The
+        /// (`cache.key_on = "inputs"`): a dependent has a key without it. The
         /// target says that its output is a function of its `hashin` alone,
         /// and nothing checks that.
+        #[serde(rename = "inputs")]
         Hashin,
     }
 
@@ -1061,8 +1064,6 @@ pub mod targetdef {
             }
             let why = if !self.cache.enabled {
                 "local caching is off for it, so its output is never kept here"
-            } else if self.cache.remote_enabled {
-                "its files go to the remote cache, which already carries their hashes"
             } else if self.cache.max_age_local.is_some() {
                 "`max_age_local` says its output changes with time, and nothing would tell its \
                  dependents"
@@ -1076,7 +1077,7 @@ pub mod targetdef {
             } else {
                 return Ok(());
             };
-            anyhow::bail!("`cache.remote = \"hashin\"` cannot be used here: {why}")
+            anyhow::bail!("`cache.key_on = \"inputs\"` cannot be used here: {why}")
         }
 
         pub fn def<T: 'static>(&self) -> &T {
@@ -1370,7 +1371,7 @@ pub mod targetdef {
         /// target's config names it (the nix driver's `nix`).
         ///
         /// The host reads this one too. An unhashed input of a target with
-        /// `cache.remote = "hashin"` is refused unless it has this origin, by
+        /// `cache.key_on = "inputs"` is refused unless it has this origin, by
         /// which the driver states that the output does not depend on it.
         /// Still never part of a hash.
         Driver,

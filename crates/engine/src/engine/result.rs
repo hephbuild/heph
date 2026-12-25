@@ -2051,7 +2051,7 @@ impl StaleReason {
 /// The log names each output group and kind whose entries moved (D8): what
 /// a dependent's key reads, so what makes it rebuild.
 ///
-/// The dependents of a "hashin" target do not rebuild: it is a warning then,
+/// The dependents of a `cache.key_on = "inputs"` target do not rebuild: it is a warning then,
 /// and no event says they do (H5).
 fn report_stale_rebuild(
     rs: &RequestState,
@@ -2078,11 +2078,11 @@ fn report_stale_rebuild(
     }
 }
 
-/// H5: the output of `addr`, a "hashin" target, `changed` in a re-run, and
+/// H5: the output of `addr`, an "inputs" target, `changed` in a re-run, and
 /// nothing else will say that its dependents do not follow. `path` is the gone
 /// host path that made it run again, if one did.
 ///
-/// Its author may never have written `"hashin"`, which a driver can default
+/// Its author may never have written `"inputs"`, which a driver can default
 /// to, so the warning says what the mode does and does not blame them for it.
 fn warn_dependents_kept(addr: &str, path: Option<&str>, changed: &str) {
     tracing::warn!(
@@ -2091,7 +2091,7 @@ fn warn_dependents_kept(addr: &str, path: Option<&str>, changed: &str) {
         changed = %changed,
         "ran again and its output changed, but its dependents keep their results: they are keyed \
          on its inputs, not on its output. Run them with `--force` to rebuild them, or, if its \
-         output is meant to vary, set `cache = {{\"remote\": False}}` on it"
+         output is meant to vary, set `\"key_on\": \"output\"` in `cache` on it"
     );
 }
 
@@ -6076,7 +6076,7 @@ impl Engine {
                     .await?,
                 )
             };
-            // The entry a durable re-run of a "hashin" target is about to
+            // The entry a durable re-run of an "inputs" target is about to
             // replace, read under the write lock: its dependents are not
             // keyed on its output, so nothing else would say that it moved
             // (H5). Only a warning rests on it, so an entry that cannot be
@@ -8395,7 +8395,7 @@ impl Engine {
                 .extend_from_slice(crate::engine::deferred::RUNTIME_READ_DEF_HASH_MARKER);
         }
         // On the final def: what a dep's `transitive` brings in, and what the
-        // engine appended, can go against "hashin" as well as what the driver
+        // engine appended, can go against "inputs" as well as what the driver
         // parsed.
         crate::engine::hashin_mode::check(
             &def,
@@ -16905,7 +16905,7 @@ mod tests {
         Ok(())
     }
 
-    /// H5: a "hashin" target that runs again, forced or because a host path is
+    /// H5: an "inputs" target that runs again, forced or because a host path is
     /// gone, and whose output changed warns once that its dependents keep
     /// their results; nothing says that they rebuild. Unchanged, or in the
     /// default mode when forced, it says nothing.
@@ -16967,10 +16967,10 @@ mod tests {
                     "{case}: no next step: {log}"
                 );
                 assert!(
-                    log.contains("set `cache = {\"remote\": False}` on it"),
+                    log.contains("set `\"key_on\": \"output\"` in `cache` on it"),
                     "{case}: no way out: {log}"
                 );
-                assert!(!log.contains("hashin\""), "{case}: {log}");
+                assert!(!log.contains("\"inputs\""), "{case}: {log}");
             }
             while let Ok(ev) = rx.try_recv() {
                 assert!(

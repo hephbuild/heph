@@ -1153,7 +1153,7 @@ target(name = "k", driver = "bash", out = "k.txt", deps = {"lib": [":G|lib"], "o
             "selection": selection,
             "filters": [],
             "filters_ignored_by_content": false,
-            "keyed_on": "hashout",
+            "keyed_on": "output",
             "keyed": keyed.iter().map(|(group, reason)| serde_json::json!({
                 "group": group, "kind": "output", "reason": reason,
             })).collect::<Vec<_>>(),

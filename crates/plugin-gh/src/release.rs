@@ -36,7 +36,7 @@ use hplugin::function::{
     DeclaredTarget, FnArgs, FnCallContext, FnOutcome, PluginFn, PluginFnDef, spec_params,
     spec_params_doc,
 };
-use hplugin::htspec::{FromSpecValue, Spec, TargetSpecCache};
+use hplugin::htspec::{FromSpecValue, KEY_ON_INPUTS, Spec, TargetSpecCache};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use std::collections::HashMap;
 use std::num::NonZeroU64;
@@ -524,20 +524,27 @@ fn patterns_value(patterns: Vec<String>) -> Value {
 fn cache_value(c: TargetSpecCache) -> Value {
     // Destructured, so a field added to `TargetSpecCache` fails to compile
     // here instead of being dropped on the way to the declared targets.
-    // `remote` and `dependents_key` are the two halves of the one `remote` key.
     let TargetSpecCache {
         local,
-        remote: _,
+        remote,
         history,
         max_age_local,
-        dependents_key: _,
+        dependents_key,
     } = c;
     let mut map: std::collections::HashMap<String, Value> = [
         ("enabled".to_string(), Value::Bool(local)),
-        ("remote".to_string(), c.remote_value().to_value()),
+        ("remote".to_string(), Value::Bool(remote)),
         ("history".to_string(), Value::Int(i64::from(history))),
     ]
     .into();
+    // Only when it is not the default: a host that predates it refuses the
+    // unknown key.
+    if dependents_key == DependentsKey::Hashin {
+        map.insert(
+            "key_on".to_string(),
+            Value::String(KEY_ON_INPUTS.to_owned()),
+        );
+    }
     // Exact as declared: a parsed max age is whole seconds, which the duration
     // grammar reads back. `remote` is already false beside it.
     if let Some(age) = max_age_local {
@@ -1480,7 +1487,7 @@ mod tests {
         };
         let hashin = TargetSpecCache {
             dependents_key: DependentsKey::Hashin,
-            ..tsc(true, false, 1)
+            ..tsc(true, true, 1)
         };
         let hour = hplugin::driver::MaxAgeLocal::from_millis(3_600_000).unwrap();
         let aged = TargetSpecCache {
@@ -1529,10 +1536,10 @@ mod tests {
                 "max_age_local: forwarded, remote off",
             ),
             (
-                Some(map(&[("remote", s("hashin"))])),
+                Some(map(&[("key_on", s("inputs"))])),
                 tsc(true, false, 1),
                 Some(hashin),
-                "hashin: never on the release JSON, which changes under one hashin",
+                "key_on inputs: never on the release JSON, which changes under one hashin",
             ),
         ];
         for (passed, release, rest, why) in rows {

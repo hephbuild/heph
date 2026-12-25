@@ -1698,7 +1698,7 @@ impl hdriver_support::driver_managed::ManagedDriver for Driver {
             ] {
                 anyhow::ensure!(
                     !set,
-                    "`cache.remote = \"hashin\"` cannot go with `{field}`: the run can read it, no \
+                    "`cache.key_on = \"inputs\"` cannot go with `{field}`: the run can read it, no \
                      cache key holds it, and dependents would keep results built from an old \
                      value. Drop one"
                 );
@@ -3732,23 +3732,24 @@ mod tests {
         sb
     }
 
-    /// H7: `"hashin"` is refused beside each field a build can read and no
+    /// H7: `"inputs"` is refused beside each field a build can read and no
     /// `hashin` holds, and it never reaches the target's own def hash.
     #[tokio::test]
     async fn hashin_mode_refusals() -> anyhow::Result<()> {
         use hcore::htvalue::Value;
         use hplugin::driver::targetdef::DependentsKey;
         let s = |v: &str| Value::String(v.to_string());
-        let cache = |remote: Value| {
+        let cache = |key_on: &str| {
             (
                 "cache".to_string(),
-                Value::Map(HashMap::from([("remote".to_string(), remote)])),
+                Value::Map(HashMap::from([("key_on".to_string(), s(key_on))])),
             )
         };
-        let hashin = parse_with(HashMap::from([cache(s("hashin"))])).await?;
+        let hashin = parse_with(HashMap::from([cache("inputs")])).await?;
         assert_eq!(hashin.dependents_key(), DependentsKey::Hashin);
+        assert!(hashin.cache.remote_enabled, "its files are still shared");
         hashin.check_dependents_key()?;
-        let off = parse_with(HashMap::from([cache(Value::Bool(false))])).await?;
+        let off = parse_with(HashMap::from([cache("output")])).await?;
         assert_eq!(hashin.hash, off.hash, "the knob is not hashed");
 
         for (field, value) in [
@@ -3760,8 +3761,8 @@ mod tests {
             ("runtime_pass_env", Value::List(vec![s("HOME")])),
         ] {
             let row = (field.to_string(), value);
-            parse_with(HashMap::from([cache(Value::Bool(false)), row.clone()])).await?;
-            let err = parse_with(HashMap::from([cache(s("hashin")), row]))
+            parse_with(HashMap::from([cache("output"), row.clone()])).await?;
+            let err = parse_with(HashMap::from([cache("inputs"), row]))
                 .await
                 .err()
                 .with_context(|| format!("{field} must be refused"))?;

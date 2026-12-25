@@ -52,7 +52,7 @@ consumer even when the bytes it produces overall are the same.
   record whatever the selection, whether or not this target stages them.
   `--inputs` reports them with `reason: support_always_keyed`.
 
-## What dependents are keyed on: `cache.remote`
+## What dependents are keyed on: `cache.key_on`
 
 The `hashout`s above are hashes of the dep's real output, so a target has no
 key until its deps have run or been found in a cache. That is a problem for a
@@ -61,24 +61,34 @@ dep whose files only work on the machine that made them, such as a
 machine has to run the dep, even one that would then find all of its
 dependents in the remote cache.
 
-`cache = {"remote": …}` on a target decides both things: whether its files go
-to the remote cache, and what its dependents are keyed on.
+Two independent settings in a target's `cache` decide this:
 
-| `remote` | Sent to the remote cache | Dependents are keyed on | On a machine with an empty cache whose dependents are in the remote cache |
-|---|---|---|---|
-| `True` (the default) | the files | the real output's hashes | the target is a remote hit |
-| `False` | nothing | the real output's hashes | the target runs, to find out the dependents' keys |
-| `"hashin"` | nothing | the target's own `hashin` | the target does not run |
+- `remote`: whether its files go to the remote cache. `True` by default.
+- `key_on`: what its dependents are keyed on. `"output"`, the default, is the
+  real output's hashes. `"inputs"` is the target's own `hashin`, which heph
+  knows without the target.
 
-The value is not in the target's own key. Changing it between `"hashin"` and
-the other two re-keys the target's dependents once.
+On a machine with an empty cache whose dependents are in the remote cache:
 
-**Use `"hashin"` only on a target whose output is fully decided by its hashed
+| | `"key_on": "output"` | `"key_on": "inputs"` |
+|---|---|---|
+| `"remote": True` | the target is a remote hit, for its hashes only | the target is not looked at |
+| `"remote": False` | the target **runs**, to find out the dependents' keys | the target is not looked at |
+
+So a target whose files work on one machine only wants
+`cache = {"remote": False, "key_on": "inputs"}`. Where the files are shared,
+`"inputs"` saves little: it is for a target whose entries may be gone from the
+remote cache, or that is slow to run.
+
+`key_on` is not in the target's own key. Changing it re-keys the target's
+dependents once.
+
+**Use `"inputs"` only on a target whose output is fully decided by its hashed
 inputs.** You state that by writing it, and nothing checks it. A target that
 fetches "latest", reads the clock or depends on something installed on the
-machine keeps `False`.
+machine keeps `"output"`.
 
-### What a `"hashin"` dep contributes
+### What an `"inputs"` dep contributes
 
 Its keyed entries are one per output group, plus one for its support files.
 Each is derived from its `hashin`, the group, the paths it declares for them,
@@ -88,11 +98,11 @@ target ran here.
 
 Compared with keying on the output, a change to the target reruns every
 dependent, also when the new output has the same bytes.
-`heph inspect hashin --inputs` marks these deps with `keyed_on=hashin`.
+`heph inspect hashin --inputs` marks these deps with `keyed_on=inputs`.
 
-### When a `"hashin"` target runs
+### When an `"inputs"` target runs
 
-It runs, or is found in the local cache, before anything that needs its files:
+It runs, or is found in a cache, before anything that needs its files:
 
 - before a target that has it among its hashed deps runs, also when it is only
   reached through deps that are cached themselves;
@@ -106,7 +116,7 @@ A cache hit whose files nobody asks for does not run it. Neither does writing
 a cached `codegen = "copy"` output to the tree, so a generated file that names
 a path on the machine that made it can name one that does not exist here.
 
-### What `"hashin"` refuses
+### What `"inputs"` refuses
 
 heph refuses it, at definition time, where dependents could go stale or the
 output would not be kept:
@@ -124,12 +134,12 @@ One case is refused later, because only the runner's output shows it: a target
 under a [runner](EXEC_RUNNERS.md) whose config has a `runtime_pass_env`,
 whether the target or the driver's `runner:` option names it. It is refused
 before its command starts, and before a dependent runs, also when the target
-itself is cached from a time when it had another `remote`. Drop the variables from the
-runner, or set `cache = {"remote": False}` on the target.
+itself is cached from a time when it had another `key_on`. Drop the variables
+from the runner, or set `"key_on": "output"` in the target's `cache`.
 
 heph does not check the `path:` option of the `exec` and `bash` drivers. The
 host directories it names are on the target's `PATH`, and what is in them
-reaches no key. Do not use `"hashin"` on a target whose output depends on a
+reaches no key. Do not use `"inputs"` on a target whose output depends on a
 program found there.
 
 A target also cannot use one as its `runner`, directly or through a group: the
@@ -144,7 +154,7 @@ runner's `fingerprint` would reach no key
 - **On one machine.** If a rerun (`--force`, or an entry whose host path is
   gone) gives another output, heph warns, names the groups that changed, and
   the dependents keep their results. To rebuild one, run it with `--force`. If
-  the output is meant to vary, set `cache = {"remote": False}` on the target.
+  the output is meant to vary, set `"key_on": "output"` in its `cache`.
 - **Within one request.** If an output already in use has to be rebuilt before
   the request ends and comes out different, the build fails, as it does for
   any target. The next run works.

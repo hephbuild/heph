@@ -36,9 +36,9 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// what a target's dependents are keyed on. Absent or unknown is its real
 /// output hashes, as before; `HASHIN` (1) is its own `hashin`; 2 is reserved
 /// and refused. The skew, both ways: a 0.26.2 plugin sends none. A 0.26.4
-/// plugin on an older host has it dropped at decode, so the target behaves as
-/// `cache.remote = False`, which it also sends: a slower cold build, never a
-/// wrong one. No plugin must be rebuilt.
+/// plugin on an older host has it dropped at decode, so dependents are keyed on
+/// the real output hashes: a slower cold build, never a wrong one. No plugin
+/// must be rebuilt.
 ///
 /// Also in 0.26.4: `INPUT_ORIGIN_DRIVER` (11), an input the driver adds
 /// itself. An older peer reads it as `Unspecified`, which only a host that

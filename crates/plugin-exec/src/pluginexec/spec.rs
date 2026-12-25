@@ -417,16 +417,16 @@ mod tests {
     }
 
     #[test]
-    fn cache_remote_hashin_reaches_the_spec() {
+    fn cache_key_on_inputs_reaches_the_spec() {
         let spec = make_spec([(
             "cache",
             Value::Map(HashMap::from([(
-                "remote".to_string(),
-                Value::String("hashin".to_string()),
+                "key_on".to_string(),
+                Value::String("inputs".to_string()),
             )])),
         )])
         .unwrap();
-        assert!(spec.cache.local && !spec.cache.remote);
+        assert!(spec.cache.local && spec.cache.remote);
         assert_eq!(
             spec.cache.dependents_key,
             hplugin::driver::targetdef::DependentsKey::Hashin

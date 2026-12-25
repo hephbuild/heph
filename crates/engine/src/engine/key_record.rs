@@ -47,11 +47,11 @@ pub struct KeyRecord {
     /// whole selected artifacts (an edit elsewhere in them reruns).
     pub filters_ignored_by_content: bool,
     /// What the dep's entries are made of: its real output hashes, or, for a
-    /// `cache.remote = "hashin"` dep, its own `hashin`. Absent (an older
-    /// heph's output) means `hashout`.
+    /// `cache.key_on = "inputs"` dep, its own `hashin`. Absent (an older
+    /// heph's output) means `output`.
     pub keyed_on: KeyedOn,
     /// Each entry of the dep's result the key reads, sorted by
-    /// `(group, kind, hashout)`. With `keyed_on` `hashin` each `hashout`
+    /// `(group, kind, hashout)`. With `keyed_on` `inputs` each `hashout`
     /// stands in for the real one.
     pub keyed: Vec<KeyedEntry>,
     /// Each output group of the dep the key does not read, sorted.
@@ -67,33 +67,33 @@ pub enum KeyMode {
     Tool,
 }
 
-/// What a dep's key entries are made of: [`DependentsKey`], as a record says
-/// it.
+/// What a dep's key entries are made of: [`DependentsKey`], in the words of
+/// `cache.key_on`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, output::Shape)]
 #[serde(rename_all = "snake_case")]
 pub enum KeyedOn {
     /// The hashes of its real output.
-    Hashout,
+    Output,
     /// Its own `hashin`: a change of its output alone reruns no dependent.
-    Hashin,
+    Inputs,
 }
 
 impl From<DependentsKey> for KeyedOn {
     fn from(key: DependentsKey) -> Self {
         match key {
-            DependentsKey::Hashout => Self::Hashout,
-            DependentsKey::Hashin => Self::Hashin,
+            DependentsKey::Hashout => Self::Output,
+            DependentsKey::Hashin => Self::Inputs,
         }
     }
 }
 
 impl KeyedOn {
-    /// What a text listing adds to the dep's line: nothing for `hashout`, the
+    /// What a text listing adds to the dep's line: nothing for `output`, the
     /// usual case.
     pub fn text(self) -> &'static str {
         match self {
-            Self::Hashout => "",
-            Self::Hashin => " keyed_on=hashin",
+            Self::Output => "",
+            Self::Inputs => " keyed_on=inputs",
         }
     }
 }

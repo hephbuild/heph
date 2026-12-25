@@ -369,8 +369,8 @@ inspect hashin	inputs[].keyed[].reason	"all_groups"	free	default
 inspect hashin	inputs[].keyed[].reason	"selected_group"	free	default
 inspect hashin	inputs[].keyed[].reason	"support_always_keyed"	free	default
 inspect hashin	inputs[].keyed[].reason	string	free	default
-inspect hashin	inputs[].keyed_on	"hashin"	free	default
-inspect hashin	inputs[].keyed_on	"hashout"	free	default
+inspect hashin	inputs[].keyed_on	"inputs"	free	default
+inspect hashin	inputs[].keyed_on	"output"	free	default
 inspect hashin	inputs[].keyed_on	string	free	default
 inspect hashin	inputs[].mode	"link"	free	default
 inspect hashin	inputs[].mode	"standard"	free	default

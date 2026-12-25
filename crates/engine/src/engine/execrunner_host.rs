@@ -346,7 +346,7 @@ impl Engine {
     /// The other refusals of `hashin_mode::check` are made on the def. This
     /// one is in the runner's output, so it waits until the target is about
     /// to run, or to be realized for a dependent: a hit may have been built
-    /// before the target said `"hashin"`, which is not in its key. The runner
+    /// before the target said `"inputs"`, which is not in its key. The runner
     /// is a hashed input, so it is built by now. Answered once per request,
     /// and free for a target with no runner or another mode.
     ///
@@ -385,11 +385,11 @@ impl Engine {
                 continue;
             }
             anyhow::bail!(
-                "{}: `cache.remote = \"hashin\"` cannot go with the runner {runner}, whose \
+                "{}: `cache.key_on = \"inputs\"` cannot go with the runner {runner}, whose \
                  `runtime_pass_env` passes {}: the run can read the host's value, no cache key \
                  holds it, and dependents would keep results built from an old value. Drop {} \
-                 from the runner's `runtime_pass_env`, or set `cache = {{\"remote\": False}}` on \
-                 the target",
+                 from the runner's `runtime_pass_env`, or set `\"key_on\": \"output\"` in `cache` \
+                 on the target",
                 target.addr,
                 names.join(", "),
                 if names.len() == 1 { "it" } else { "them" },
@@ -566,7 +566,7 @@ mod tests {
         Ok(())
     }
 
-    /// Both of the host's reads refuse a runner in "hashin" mode, direct or a
+    /// Both of the host's reads refuse a runner keyed on its inputs, direct or a
     /// member of a group, whatever the driver labelled the input (H7). A
     /// runner merely built with such a target is read.
     #[tokio::test]
@@ -574,7 +574,7 @@ mod tests {
         use hbuiltins::pluginstatictarget::{Provider, Target};
         use hcore::htvalue::Value;
 
-        let runner = |name: &str, remote: Value, deps: &[&str]| {
+        let runner = |name: &str, key_on: &str, deps: &[&str]| {
             Target {
             addr: format!("//t:{name}"),
             driver: "bash".to_string(),
@@ -587,7 +587,10 @@ mod tests {
                 .iter()
                 .map(|d| ("in".to_string(), vec![(*d).to_string()]))
                 .collect(),
-            cache: Some(Value::Map(HashMap::from([("remote".to_string(), remote)]))),
+            cache: Some(Value::Map(HashMap::from([(
+                "key_on".to_string(),
+                Value::String(key_on.to_string()),
+            )]))),
             ..Default::default()
         }
         };
@@ -601,8 +604,8 @@ mod tests {
             ..Default::default()
         };
         let provider = Provider::new(vec![
-            runner("r", Value::String("hashin".to_string()), &[]),
-            runner("built_with", Value::Bool(true), &["//t:r"]),
+            runner("r", "inputs", &[]),
+            runner("built_with", "output", &["//t:r"]),
             group,
         ])?;
         let root = hcore::fsutil::tempdir()?;

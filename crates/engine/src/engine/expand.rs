@@ -964,8 +964,8 @@ impl std::fmt::Display for RunnerGroupSelection {
 
 impl std::error::Error for RunnerGroupSelection {}
 
-/// The refusal of a runner `input` that is, or is a group of, the "hashin"
-/// target `keyed` (H7).
+/// The refusal of a runner `input` that is, or is a group of, `keyed`, a
+/// target keyed on its inputs (H7).
 async fn hashin_runner(
     rs: &RequestState,
     declarer: &Addr,
@@ -983,11 +983,11 @@ async fn hashin_runner(
     .into()
 }
 
-/// A runner that is a `cache.remote = "hashin"` target, or a group with one
+/// A runner that is a `cache.key_on = "inputs"` target, or a group with one
 /// among its members (H7).
 ///
 /// A consumer's key moves with its environment because it holds the runner's
-/// output, and so its `fingerprint`. A "hashin" target's dependents are keyed
+/// output, and so its `fingerprint`. Such a target's dependents are keyed
 /// on its `hashin` instead, so the fingerprint would reach no key. Refused at
 /// expansion (naming the consumer) and again by the runner host (which knows
 /// no consumer), so the refusal does not rest on the driver labelling the
@@ -997,9 +997,9 @@ async fn hashin_runner(
 pub(crate) struct HashinRunner {
     /// The target naming the runner; `None` at the runner host.
     pub(crate) consumer: Option<Addr>,
-    /// The runner as named: the "hashin" target, or a group reaching it.
+    /// The runner as named: the target below, or a group reaching it.
     pub(crate) runner: Addr,
-    /// The "hashin" target.
+    /// The target keyed on its inputs.
     pub(crate) keyed: Addr,
     /// Where the consumer names the runner, when its provider reports a
     /// source.
@@ -1023,8 +1023,8 @@ impl std::fmt::Display for HashinRunner {
         }
         write!(
             f,
-            "sets `cache.remote = \"hashin\"`: its dependents are not keyed on its output, so \
-             they would not see its `fingerprint` change; set `cache = {{\"remote\": False}}` on \
+            "has `cache.key_on = \"inputs\"`: its dependents are not keyed on its output, so they \
+             would not see its `fingerprint` change; set `\"key_on\": \"output\"` in `cache` on \
              \"{keyed}\""
         )
     }

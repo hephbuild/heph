@@ -1,7 +1,7 @@
-//! `cache.remote = "hashin"` over the real engine and BUILD files (spec
-//! "published output hashes", H1 to H7): a target whose files stay off the
-//! remote cache and whose dependents are keyed on its `hashin`, so a machine
-//! that has their results never runs it.
+//! `cache.key_on = "inputs"` over the real engine and BUILD files (spec
+//! "published output hashes", H1 to H7): a target whose dependents are keyed
+//! on its `hashin`, so a machine that has their results never runs it. Most
+//! here also have `"remote": False`, as files that work on one machine need.
 //!
 //! `//pkg:hp` runs under the counting `hostpaths` driver of [`host_paths`],
 //! standing in for nix: it declares a host path, and each run writes a new
@@ -25,7 +25,7 @@ use std::sync::Arc;
 /// `mid` reads `hp`; `top` reads `mid`.
 const BUILD: &str = r#"
 target(name = "hp", driver = "hostpaths", run = "echo $RANDOM$RANDOM$RANDOM > $OUT",
-       out = "o.txt", cache = {"remote": "hashin"})
+       out = "o.txt", cache = {"remote": False, "key_on": "inputs"})
 target(name = "mid", driver = "bash", deps = {"in": ["//pkg:hp"]},
        run = "cat $SRC_IN > /dev/null; echo mid > $OUT", out = "m.txt")
 target(name = "top", driver = "bash", deps = {"in": ["//pkg:mid"]},
@@ -94,8 +94,8 @@ async fn key_records_say_what_a_dep_is_keyed_on() -> anyhow::Result<()> {
     let knobs = knobs(root.path());
     let engine = engine(root.path(), &knobs, None)?;
     for (addr, runs, keyed_on, text) in [
-        ("//pkg:mid", 0, "hashin", " selection=all keyed_on=hashin:"),
-        ("//pkg:top", 1, "hashout", " selection=all:"),
+        ("//pkg:mid", 0, "inputs", " selection=all keyed_on=inputs:"),
+        ("//pkg:top", 1, "output", " selection=all:"),
     ] {
         let rs = engine.new_state();
         let report = Arc::clone(&engine)
@@ -139,11 +139,50 @@ async fn a_cold_hit_does_not_run_a_hashin_target() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `remote` and `key_on` are independent. A target keyed on its inputs whose
+/// files are shared is not run by a cold machine: not to key a dependent that
+/// is a hit, and not for one that misses, which gets the files instead.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_inputs_target_still_shares_its_files() -> anyhow::Result<()> {
+    let (store, remote) = (hcore::fsutil::tempdir()?, hcore::fsutil::tempdir()?);
+    let ran = store.path().join("ran");
+    let build = r#"
+target(name = "tool", driver = "bash", out = "tool.txt", cache = {"key_on": "inputs"},
+       run = "echo x >> @RAN@; echo tool > $OUT")
+target(name = "hit", driver = "bash", deps = {"in": [":tool"]}, out = "h.txt",
+       run = "cat $SRC_IN > $OUT")
+target(name = "miss", driver = "bash", deps = {"in": [":tool"]}, out = "m.txt",
+       run = "test \"$(cat $SRC_IN)\" = tool && echo miss > $OUT")
+"#
+    .replace("@RAN@", &ran.display().to_string());
+    let runs = || std::fs::read_to_string(&ran).map(|s| s.lines().count());
+
+    let warm = hcore::fsutil::tempdir()?;
+    write_pkg(warm.path(), &build);
+    let engine_at = |root: &Path| engine(root, &knobs(root), Some(remote.path()));
+    let warm_engine = engine_at(warm.path())?;
+    resolve(&warm_engine, "//pkg:hit").await?;
+    assert_eq!(runs()?, 1);
+
+    let cold = hcore::fsutil::tempdir()?;
+    write_pkg(cold.path(), &build);
+    let cold_engine = engine_at(cold.path())?;
+    assert_eq!(
+        key(&cold_engine, "//pkg:hit").await?,
+        key(&warm_engine, "//pkg:hit").await?
+    );
+    resolve(&cold_engine, "//pkg:hit").await?;
+    let res = files(&cold_engine, "//pkg:miss", ResultOptions::default()).await?;
+    assert_eq!(res, Ok(()));
+    assert_eq!(runs()?, 1, "the files were on the remote cache");
+    Ok(())
+}
+
 /// Targets built with `hp` whose runs work only where its host path is, as a
 /// binary linked against a store path does: each checks for `@STORE@/path`.
 /// `hp` blocks, once started, while `@STORE@/slow` exists.
 const REALIZE: &str = r#"
-target(name = "hp", driver = "hostpaths", out = "o.txt", cache = {"remote": "hashin"},
+target(name = "hp", driver = "hostpaths", out = "o.txt", cache = {"remote": False, "key_on": "inputs"},
        run = "touch @STORE@/started; while [ -e @STORE@/slow ]; do sleep 0.05; done; echo $RANDOM$RANDOM > $OUT")
 target(name = "mid", driver = "bash", deps = {"in": ["//pkg:hp"]}, out = "m.txt",
        run = "test -e @STORE@/path || exit 7; echo mid > $OUT")
@@ -201,14 +240,14 @@ target(name = "cred_dep", driver = "auth.credential", ttl = "1h", present = {"en
        sources = [heph.auth.exec(["cli_dep"], fields = {"token": "t"}, tools = ["//pkg:cli_dep"])])
 target(name = "support_hash", driver = "bash", hash_deps = ["//pkg:hp"], support_files = ["sh.txt"],
        run = "test -e @STORE@/path || exit 7; echo support > sh.txt")
-target(name = "local", driver = "bash", out = "l.txt", cache = {"remote": "hashin"}, run = "echo l > $OUT")
+target(name = "local", driver = "bash", out = "l.txt", cache = {"remote": False, "key_on": "inputs"}, run = "echo l > $OUT")
 target(name = "over_local", driver = "bash", deps = {"in": ["//pkg:local"]}, out = "ol.txt",
        run = "cat $SRC_IN > $OUT")
 target(name = "hp_ab", driver = "hostpaths", out = {"a": "a.txt", "b": "b.txt"},
-       cache = {"remote": "hashin"}, run = "echo a > $OUT_A; echo b > $OUT_B")
+       cache = {"remote": False, "key_on": "inputs"}, run = "echo a > $OUT_A; echo b > $OUT_B")
 target(name = "by_group", driver = "bash", deps = {"in": ["//pkg:hp_ab|a"]}, out = "o.txt",
        run = "test -e a.txt && test ! -e b.txt && echo x > $OUT")
-target(name = "hp_tool", driver = "hostpaths", out = "hp_tool", cache = {"remote": "hashin"},
+target(name = "hp_tool", driver = "hostpaths", out = "hp_tool", cache = {"remote": False, "key_on": "inputs"},
        run = "printf '#!/bin/sh\necho tool\n' > $OUT; chmod +x $OUT")
 target(name = "tools", driver = "group", deps = ["//pkg:hp_tool"])
 target(name = "by_tool", driver = "bash", tools = ["//pkg:tools"], out = "o.txt",
@@ -413,21 +452,21 @@ async fn a_runners_closure_is_its_consumers() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `r` is a runner in "hashin" mode; `c` names it, `via_group` a group of it.
+/// `r` is a runner keyed on its inputs; `c` names it, `via_group` a group of it.
 const RUNNER: &str = r#"
-target(name = "r", driver = "bash", out = "runner.json", cache = {"remote": "hashin"},
+target(name = "r", driver = "bash", out = "runner.json", cache = {"remote": False, "key_on": "inputs"},
        run = """echo '{"version": 1, "fingerprint": "fp", "runner": "wrap", "config": {}}' > $OUT""")
 target(name = "g", driver = "group", deps = [":r"])
 target(name = "c", driver = "bash", runner = ":r", out = "o.txt", run = "echo c > $OUT")
 target(name = "via_group", driver = "bash", runner = ":g", out = "o.txt", run = "echo c > $OUT")
 "#;
 
-/// H7: a runner in "hashin" mode is refused, named or through a group, before
+/// H7: a runner keyed on its inputs is refused, named or through a group, before
 /// anything runs: its `fingerprint` would reach no consumer's key. The
 /// refusal points at the consumer's `runner` option.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hashin_runner_is_refused() -> anyhow::Result<()> {
-    let why = r#"sets `cache.remote = "hashin"`: its dependents are not keyed on its output, so they would not see its `fingerprint` change; set `cache = {"remote": False}` on "//pkg:r""#;
+    let why = r#"has `cache.key_on = "inputs"`: its dependents are not keyed on its output, so they would not see its `fingerprint` change; set `"key_on": "output"` in `cache` on "//pkg:r""#;
     for (addr, at, runner) in [
         ("//pkg:c", "pkg/BUILD:5:", r#""//pkg:r""#),
         (
@@ -449,7 +488,7 @@ async fn a_hashin_runner_is_refused() -> anyhow::Result<()> {
             )
             .await;
         let err = match res {
-            Ok(_) => anyhow::bail!("{addr} built under a \"hashin\" runner"),
+            Ok(_) => anyhow::bail!("{addr} built under a runner keyed on its inputs"),
             Err(e) => format!("{e:#}"),
         };
         let failed: Vec<_> = rs.take_failures().iter().map(|f| f.addr.format()).collect();
@@ -462,7 +501,7 @@ async fn a_hashin_runner_is_refused() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `@CACHE@` is `{"remote": "hashin"}`, then `{"remote": False}`.
+/// `@CACHE@` is `{"key_on": "inputs"}`, then `{"key_on": "output"}`.
 const UNHASHED: &str = r#"
 target(name = "lib", driver = "hostpaths", out = "l.txt", run = "echo l > $OUT",
        transitive = {"runtime_pass_env": ["HOME"]})
@@ -481,10 +520,10 @@ target(name = "gen", driver = "hostpaths", codegen = "copy", out = "gen.txt", ru
 target(name = "hashed", driver = "hostpaths", deps = [":keyed"], out = "o6.txt", run = "echo o > $OUT", cache = @CACHE@)
 "#;
 
-/// H7: whatever driver it is, a "hashin" target is refused beside a value its
+/// H7: whatever driver it is, an "inputs" target is refused beside a value its
 /// run reads and no key holds, wherever that comes from, and beside a codegen
 /// output, before anything runs. The refusal names the value, where it was
-/// declared and what to write. With `False` each of them is accepted, and a
+/// declared and what to write. With "output" each of them is accepted, and a
 /// `transitive` that is all hashed is accepted in both modes.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hashin_target_with_an_unhashed_value_is_refused() -> anyhow::Result<()> {
@@ -510,9 +549,9 @@ async fn a_hashin_target_with_an_unhashed_value_is_refused() -> anyhow::Result<(
     for hashin in [true, false] {
         let root = hcore::fsutil::tempdir()?;
         let cache = if hashin {
-            r#"{"remote": "hashin"}"#
+            r#"{"key_on": "inputs"}"#
         } else {
-            r#"{"remote": False}"#
+            r#"{"key_on": "output"}"#
         };
         write_pkg(root.path(), &UNHASHED.replace("@CACHE@", cache));
         let knobs = knobs(root.path());
@@ -615,7 +654,7 @@ async fn a_credentials_tool_ignores_a_groups_other_members() -> anyhow::Result<(
     acquires_realized("//pkg:cred_named", &["//pkg:cli_x"]).await
 }
 
-/// H2, H3: one output group of a "hashin" target, and one that is a tool
+/// H2, H3: one output group of an "inputs" target, and one that is a tool
 /// through a group, on a cold hit, for its files, and on a miss.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_selected_group_and_a_grouped_tool_are_realized() -> anyhow::Result<()> {
@@ -749,17 +788,17 @@ target(name = "r", driver = "bash", out = "runner.json",
 target(name = "r_ok", driver = "bash", out = "runner.json",
        run = """echo '{"version": 1, "fingerprint": "fp", "runner": "wrap", "config": {}}' > $OUT""")
 target(name = "own", driver = "hostpaths", runner = ":r", out = "o.txt", run = "echo o > $OUT",
-       cache = {"remote": "hashin"})
+       cache = {"remote": False, "key_on": "inputs"})
 target(name = "default", driver = "hostpaths", out = "o.txt", run = "echo o > $OUT",
-       cache = {"remote": "hashin"})
+       cache = {"remote": False, "key_on": "inputs"})
 target(name = "ok", driver = "hostpaths", runner = ":r_ok", out = "o.txt", run = "echo o > $OUT",
-       cache = {"remote": "hashin"})
+       cache = {"remote": False, "key_on": "inputs"})
 target(name = "plain", driver = "hostpaths", runner = ":r", out = "o.txt", run = "echo o > $OUT",
        cache = {"remote": False})
 "#;
 
 /// H7: a runner that passes host variables through puts values no hash holds
-/// in the run, so a "hashin" target is refused before it starts, whether it
+/// in the run, so an "inputs" target is refused before it starts, whether it
 /// names the runner or the driver's `runner:` option does.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_runner_passing_host_variables_is_refused() -> anyhow::Result<()> {
@@ -804,7 +843,7 @@ async fn a_runner_passing_host_variables_is_refused() -> anyhow::Result<()> {
             "the runner //pkg:r,",
             "`XR_A`, `XR_B`",
             "Drop them",
-            r#"`cache = {"remote": False}`"#,
+            r#"`"key_on": "output"` in `cache`"#,
         ] {
             assert!(why.contains(part), "{addr}: missing {part}\n{why}");
         }
@@ -812,30 +851,30 @@ async fn a_runner_passing_host_variables_is_refused() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// H7: `cache.remote` is not in a target's key, so one built with `False`
-/// under such a runner is a local hit once it says "hashin". It is refused all
+/// H7: `cache.key_on` is not in a target's key, so one built with "output"
+/// under such a runner is a local hit once it says "inputs". It is refused all
 /// the same before a dependent runs over it, and is the one blamed.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hit_older_than_hashin_is_refused_under_such_a_runner() -> anyhow::Result<()> {
     let root = hcore::fsutil::tempdir()?;
     let knobs = knobs(root.path());
-    let build = |remote: &str| {
+    let build = |key_on: &str| {
         format!(
             r#"{RUNNER_ENV}
 target(name = "x", driver = "hostpaths", runner = ":r", out = "o.txt", run = "echo o > $OUT",
-       cache = {{"remote": {remote}}})
+       cache = {{"remote": False, "key_on": "{key_on}"}})
 target(name = "dep", driver = "hostpaths", deps = {{"in": [":x"]}}, out = "d.txt",
        run = "cat $SRC_IN > $OUT")
 "#
         )
     };
-    write_pkg(root.path(), &build("False"));
+    write_pkg(root.path(), &build("output"));
     resolve(&engine(root.path(), &knobs, None)?, "//pkg:x").await?;
     assert_eq!(knobs.runs("x"), 1);
 
-    write_pkg(root.path(), &build(r#""hashin""#));
+    write_pkg(root.path(), &build("inputs"));
     let engine = engine(root.path(), &knobs, None)?;
-    // Still the entry `False` left: nothing runs, so nothing is refused.
+    // Still the entry "output" left: nothing runs, so nothing is refused.
     resolve(&engine, "//pkg:x").await?;
     assert_eq!(knobs.runs("x"), 1, "want a local hit");
 
@@ -858,7 +897,7 @@ target(name = "dep", driver = "hostpaths", deps = {{"in": [":x"]}}, out = "d.txt
     Ok(())
 }
 
-/// The debug log says why a "hashin" target runs: which target needs it, here
+/// The debug log says why an "inputs" target runs: which target needs it, here
 /// one that only reads it through a cached dep.
 #[tokio::test]
 async fn realizing_says_which_target_needs_it() -> anyhow::Result<()> {
@@ -1132,7 +1171,7 @@ async fn a_stale_entry_removed_while_realizing_is_still_the_reason() -> anyhow::
     let (store, remote) = (hcore::fsutil::tempdir()?, hcore::fsutil::tempdir()?);
     let root = hcore::fsutil::tempdir()?;
     let build = r#"
-target(name = "hp", driver = "hostpaths", out = "o.txt", cache = {"remote": "hashin"},
+target(name = "hp", driver = "hostpaths", out = "o.txt", cache = {"remote": False, "key_on": "inputs"},
        run = "touch @STORE@/started; while [ -e @STORE@/slow ]; do sleep 0.05; done; echo hp > $OUT")
 target(name = "st", driver = "hostpaths", hash_deps = ["//pkg:hp"], out = "s.txt",
        run = "echo st > $OUT")

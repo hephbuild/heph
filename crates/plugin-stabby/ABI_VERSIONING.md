@@ -248,7 +248,7 @@ skipped in silence.
 ## History of breaks
 
 - **0.26.4** (additive patch) — `CacheConfig.dependents_key`, what a target's
-  dependents are keyed on (`cache.remote = "hashin"`). An older host drops it
+  dependents are keyed on (`cache.key_on = "inputs"`). An older host drops it
   and keys them on the real output hashes; an older plugin sends none, which
   means the same. An unknown value is read as absent; `PUBLISHED_HASHOUT` is
   reserved and refused. Also `INPUT_ORIGIN_DRIVER`, an input the driver adds

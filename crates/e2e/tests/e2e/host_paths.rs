@@ -143,7 +143,7 @@ impl ManagedDriver for HostPaths {
         ctoken: &(dyn hcore::hasync::Cancellable + Send + Sync),
     ) -> anyhow::Result<hplugin::driver::ParseResponse> {
         let mut res = ManagedDriver::parse(&self.bash, req, ctoken).await?;
-        // A "hashin" target's stays off: it is part of the mode.
+        // A target keyed on its inputs keeps what it says.
         if let Some(remote) = *self.knobs.remote.lock().expect("remote")
             && res.target_def.dependents_key() == DependentsKey::Hashout
         {

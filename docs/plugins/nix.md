@@ -38,7 +38,7 @@ time with `//tools:env|rg`.
 | `programs` | required | The programs to expose, by their name in the packages' `bin/`. |
 | `system` | the machine's | The nix system to take packages for, e.g. `"aarch64-darwin"`. |
 | `allow_import_from_derivation` | `True` | Whether evaluating the packages may build something and read the result. `False` makes nix refuse it. |
-| `cache` | see [below](#caching) | `{"remote": "hashin"}` or `{"remote": False}`, and `"history"`, how many revisions to keep locally. |
+| `cache` | see [below](#caching) | `"key_on"`, `"inputs"` or `"output"`, and `"history"`, how many revisions to keep locally. |
 | `resources` | 1 cpu | What the target reserves while it runs ([RESOURCES.md](../RESOURCES.md)). |
 
 ## Pinning
@@ -72,31 +72,31 @@ take a hash, such as `pkgs.fetchFromGitHub`, are fine.
 Two commands show where a target stands. `heph log //tools:rg` prints the log
 of an unpinned target's last run, which has the
 [line to paste](#why-an-unpinned-target-still-runs-nix).
-`heph inspect hashin --inputs` on a dependent says `keyed_on=hashin` for a
+`heph inspect hashin --inputs` on a dependent says `keyed_on=inputs` for a
 pinned one.
 
 ## Caching
 
-`cache` takes a dict with `remote` and `history` only; local caching is always
-on. The scripts name paths in this machine's nix store, which another machine
-may not have, so they never go to the remote cache and `{"remote": True}` is
-refused. What `remote` chooses is
-[what dependents are keyed on](../CACHE_KEYS.md#what-dependents-are-keyed-on-cacheremote):
+`cache` takes a dict with `key_on` and `history`; local caching is always on.
+The scripts name paths in this machine's nix store, which another machine may
+not have, so they never go to the remote cache: `"remote": False` changes
+nothing, and `"remote": True` is refused. `key_on` chooses
+[what dependents are keyed on](../CACHE_KEYS.md#what-dependents-are-keyed-on-cachekey_on):
 
-| `nixpkgs` | Default | Dependents are keyed on | nix runs |
+| `nixpkgs` | Default `key_on` | Dependents are keyed on | nix runs |
 |---|---|---|---|
-| pinned | `"hashin"` | the `nix` target's options | only where something that needs the program runs, or its files are used |
-| unpinned | `False` | the scripts it wrote | on every machine that needs a dependent |
+| pinned | `"inputs"` | the `nix` target's options | only where something that needs the program runs, or its files are used |
+| unpinned | `"output"` | the scripts it wrote | on every machine that needs a dependent |
 
 So with a pinned commit, a machine whose dependents are all in the remote
 cache runs no nix and downloads no packages. Keep nix installed there all the
 same, in CI too: it runs as soon as one dependent is not in the cache, or a
 cached one's files are used
-([when exactly](../CACHE_KEYS.md#when-a-hashin-target-runs)).
+([when exactly](../CACHE_KEYS.md#when-an-inputs-target-runs)).
 
-`{"remote": False}` on a pinned target gives it the behaviour of an unpinned
-one. `{"remote": "hashin"}` on an unpinned target is refused, with the pinned
-form to write.
+`{"key_on": "output"}` on a pinned target gives it the behaviour of an
+unpinned one. `{"key_on": "inputs"}` on an unpinned target is refused, with
+the pinned form to write.
 
 ### Why an unpinned target still runs nix
 
@@ -128,8 +128,8 @@ has it cached stays on the commit it found then, until you run the target with
   packages are chosen. Everything else, such as substituters, is used as it is.
 - **Generated files can name a missing store path.** A cached
   `codegen = "copy"` output is written to the tree without running nix.
-- **Not a `runner`.** A target in `"hashin"` mode cannot be one. A runner built
-  with a `nix` target can.
+- **Not a `runner`.** A target keyed on its inputs cannot be one. A runner
+  built with a `nix` target can.
 
 ## Upgrading from a heph without `cache` on `nix`
 

@@ -23,10 +23,10 @@ use std::sync::{Arc, OnceLock};
 
 /// What each target of a request adds to the
 /// [`ResultMeta::realize`](crate::engine::meta::ResultMeta) of whatever is
-/// keyed over it. Allocated by the first `"hashin"` target keyed: until then
-/// every question costs one atomic load.
+/// keyed over it. Allocated by the first `"inputs"` target keyed (one with
+/// `cache.key_on = "inputs"`): until then every question costs one atomic load.
 ///
-/// No `"hashin"` target of a closure can be missed. `Engine::inner_meta` is
+/// No `"inputs"` target of a closure can be missed. `Engine::inner_meta` is
 /// the one place a key is made, and it records what the target adds before it
 /// returns, so before that target's `mem_meta` cell completes. It asks
 /// [`of_inputs`](Self::of_inputs) once it holds the key of every hashed input,
@@ -47,7 +47,7 @@ struct Sets {
 }
 
 impl RealizeSets {
-    /// Whether no target of this request is a `"hashin"` one, or was keyed
+    /// Whether no target of this request is an `"inputs"` one, or was keyed
     /// over one, among those keyed so far.
     pub(crate) fn is_empty(&self) -> bool {
         self.0.get().is_none()
@@ -92,7 +92,7 @@ impl RealizeSets {
         }
     }
 
-    /// `addr` is a `"hashin"` target whose set is `realize`: it adds itself
+    /// `addr` is an `"inputs"` target whose set is `realize`: it adds itself
     /// too.
     pub(crate) fn record_hashin(&self, addr: &Addr, realize: &[Addr]) {
         let sets = self.0.get_or_init(Default::default);
@@ -124,7 +124,7 @@ impl RealizeSets {
 impl RequestState {
     /// Whether some target of `set` has yet to be realized by this request.
     /// Free for an empty set, which is every set of a workspace with no
-    /// `"hashin"` target.
+    /// `"inputs"` target.
     pub(crate) fn unrealized(&self, set: &[Addr]) -> bool {
         if set.is_empty() {
             return false;
@@ -178,7 +178,7 @@ impl Engine {
     /// [`refuse_unhashed_runner_env`](Self::refuse_unhashed_runner_env) for a
     /// target about to be realized, blamed on it. Its run asks too, but a
     /// local hit has none, and the entry can be older than the target's
-    /// `"hashin"`.
+    /// `"inputs"`.
     async fn refuse_realizing(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -233,7 +233,7 @@ mod tests {
     }
 
     fn hashin() -> (&'static str, Value) {
-        ("remote", Value::String("hashin".to_string()))
+        ("key_on", Value::String("inputs".to_string()))
     }
 
     fn engine(
@@ -249,7 +249,7 @@ mod tests {
         Ok(Arc::new(engine))
     }
 
-    /// What dependents read of a "hashin" target is made once per request:
+    /// What dependents read of an "inputs" target is made once per request:
     /// its entries, and the sets they inherit, equal ones being one
     /// allocation. A target over none of them records nothing.
     #[tokio::test(flavor = "multi_thread")]
@@ -414,7 +414,7 @@ mod tests {
         }
     }
 
-    /// I3: the consumer's write lock is free while the "hashin" target it was
+    /// I3: the consumer's write lock is free while the "inputs" target it was
     /// keyed over runs for it, whether the consumer is about to run on a miss
     /// or runs whatever the cache holds.
     #[tokio::test(flavor = "multi_thread")]
