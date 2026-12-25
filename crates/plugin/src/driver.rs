@@ -376,7 +376,8 @@ pub mod sandbox {
     use crate::driver::TargetAddr;
     use serde::{Deserialize, Serialize};
     use smart_default::SmartDefault;
-    use std::collections::{BTreeSet, HashMap};
+    use std::collections::btree_map::Entry;
+    use std::collections::{BTreeMap, HashMap};
 
     #[derive(Default, Clone, Debug, Serialize, Deserialize)]
     pub struct Sandbox {
@@ -386,12 +387,12 @@ pub mod sandbox {
         pub tools: Vec<Tool>,
         pub deps: Vec<Dep>,
         pub env: HashMap<String, Env>,
-        // Membership indexes for O(log n) dedup. Derived from tools/deps; not
-        // serialized so wire format and hashin bytes are unchanged.
+        // Where each entry is in tools/deps, for O(log n) dedup. Derived from
+        // them; not serialized so wire format and hashin bytes are unchanged.
         #[serde(skip)]
-        tool_keys: BTreeSet<String>,
+        tool_keys: BTreeMap<String, usize>,
         #[serde(skip)]
-        dep_keys: BTreeSet<String>,
+        dep_keys: BTreeMap<String, usize>,
     }
 
     fn tool_key(t: &Tool) -> String {
@@ -406,22 +407,43 @@ pub mod sandbox {
 
     impl Sandbox {
         /// Append a tool, deduped by `(r#ref, group)`. Returns true if inserted.
+        ///
+        /// A duplicate leaves the first one where it is, under its id, and
+        /// makes it hashed if either is: an unhashed entry never keeps a
+        /// hashed one out of the key.
         pub fn push_tool(&mut self, t: Tool) -> bool {
-            if self.tool_keys.insert(tool_key(&t)) {
-                self.tools.push(t);
-                true
-            } else {
-                false
+            match self.tool_keys.entry(tool_key(&t)) {
+                Entry::Vacant(e) => {
+                    e.insert(self.tools.len());
+                    self.tools.push(t);
+                    true
+                }
+                Entry::Occupied(e) => {
+                    if let Some(kept) = self.tools.get_mut(*e.get()) {
+                        kept.hash |= t.hash;
+                    }
+                    false
+                }
             }
         }
 
-        /// Append a dep, deduped by `(r#ref, group, mode)`. Returns true if inserted.
+        /// Append a dep, deduped by `(r#ref, group, mode)`. Returns true if
+        /// inserted. A duplicate is merged as [`push_tool`](Self::push_tool)
+        /// does, `runtime` too.
         pub fn push_dep(&mut self, d: Dep) -> bool {
-            if self.dep_keys.insert(dep_key(&d)) {
-                self.deps.push(d);
-                true
-            } else {
-                false
+            match self.dep_keys.entry(dep_key(&d)) {
+                Entry::Vacant(e) => {
+                    e.insert(self.deps.len());
+                    self.deps.push(d);
+                    true
+                }
+                Entry::Occupied(e) => {
+                    if let Some(kept) = self.deps.get_mut(*e.get()) {
+                        kept.hash |= d.hash;
+                        kept.runtime |= d.runtime;
+                    }
+                    false
+                }
             }
         }
 
@@ -607,6 +629,52 @@ pub mod sandbox {
             assert!(sb.push_dep(dep("//pkg:d", "", Mode::None, "a")));
             assert!(sb.push_dep(dep("//pkg:d", "", Mode::Link, "b")));
             assert_eq!(sb.deps().len(), 2);
+        }
+
+        /// One entry declared twice does all that either asks for, whichever
+        /// comes first: a hashed one is never hidden by an unhashed one. It
+        /// stays the first in place and id, and what it is noted under.
+        #[test]
+        fn a_duplicate_adds_what_it_asks_for() {
+            let flags = [(true, false), (false, true)];
+            for (first, second) in [(flags[0], flags[1]), (flags[1], flags[0])] {
+                let mut sb = Sandbox::default();
+                let mut noted = Vec::new();
+                for (id, (hash, runtime)) in [("a", first), ("b", second)] {
+                    let mut inbound = Sandbox::default();
+                    inbound.push_tool(Tool {
+                        hash,
+                        ..tool("//pkg:t", "", "t")
+                    });
+                    inbound.push_dep(Dep {
+                        hash,
+                        runtime,
+                        ..dep("//pkg:d", "", Mode::None, "d")
+                    });
+                    inbound.push_dep(Dep {
+                        hash: false,
+                        runtime: false,
+                        ..dep("//pkg:other", "", Mode::None, "o")
+                    });
+                    sb.merge_sandbox_noting(inbound, id, |merged, _, _| {
+                        noted.push(merged.to_owned());
+                    });
+                }
+                assert_eq!(sb.tools(), [tool("//pkg:t", "", "a_tool_t")], "{first:?}");
+                assert_eq!(
+                    sb.deps(),
+                    [
+                        dep("//pkg:d", "", Mode::None, "a_dep_d"),
+                        Dep {
+                            hash: false,
+                            runtime: false,
+                            ..dep("//pkg:other", "", Mode::None, "a_dep_o")
+                        },
+                    ],
+                    "{first:?}"
+                );
+                assert_eq!(noted, ["a_tool_t", "a_dep_d", "a_dep_o"]);
+            }
         }
 
         // Regression: two direct deps each declaring the same transitive tool

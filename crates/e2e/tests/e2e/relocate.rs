@@ -463,6 +463,69 @@ target(name = "again", driver = "group", deps = [":moved"])
     Ok(())
 }
 
+/// A dep hands `:h` down outside the key, and the forwarding target's own
+/// `transitive` lists it in the key: it is in the consumer's key. No BUILD file
+/// can say the first, a provider can.
+#[tokio::test]
+async fn a_dep_handed_down_unhashed_does_not_hide_the_same_one_hashed() -> anyhow::Result<()> {
+    use heph::htpkg::PkgBuf;
+    use heph::htvalue::Value;
+    use heph::pluginstatictarget::Target;
+    use hplugin::driver::TargetAddr;
+    use hplugin::driver::sandbox::{Dep, Sandbox};
+    use std::collections::HashMap;
+
+    let handing_down = |hash: bool| -> anyhow::Result<Sandbox> {
+        let mut sandbox = Sandbox::default();
+        sandbox.push_dep(Dep {
+            r#ref: TargetAddr::parse("//p:h", &PkgBuf::from("p"))?,
+            group: "h".to_string(),
+            runtime: true,
+            hash,
+            id: "dep|h|0".to_string(),
+            ..Default::default()
+        });
+        Ok(sandbox)
+    };
+    let bash = |name: &str, run: &str| Target {
+        addr: format!("//p:{name}"),
+        driver: "bash".to_string(),
+        run: Some(run.to_string()),
+        out: HashMap::from([(String::new(), vec![format!("{name}.txt")])]),
+        ..Default::default()
+    };
+    let key = async |content: &str, own: bool| {
+        let ws = Workspace::with_static(vec![
+            bash("h", &format!("printf {content} > $OUT")),
+            Target {
+                transitive: handing_down(false)?,
+                ..bash("lib", "printf lib > $OUT")
+            },
+            Target {
+                addr: "//p:moved".to_string(),
+                driver: "relocate".to_string(),
+                raw_config: [("dep", ":lib"), ("prefix", "x")]
+                    .map(|(k, v)| (k.to_string(), Value::String(v.to_string())))
+                    .into(),
+                transitive: match own {
+                    true => handing_down(true)?,
+                    false => Sandbox::default(),
+                },
+                ..Default::default()
+            },
+            Target {
+                deps: HashMap::from([("in".to_string(), vec![":moved".to_string()])]),
+                ..bash("use", "cat $SRC_H > $OUT")
+            },
+        ])?;
+        assert_eq!(output(&ws, "//p:use").await?, content);
+        hashin(&ws, "//p:use").await
+    };
+    assert_eq!(key("one", false).await?, key("two", false).await?);
+    assert_ne!(key("one", true).await?, key("two", true).await?);
+    Ok(())
+}
+
 /// Two relocates of each other: collecting what a dep hands down builds the
 /// dep's def, so the cycle must end in an error there rather than in a wait.
 #[tokio::test]
