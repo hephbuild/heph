@@ -6,14 +6,20 @@
     reason = "restriction/style lints scoped to production code; tests are exempt"
 )]
 
-use crate::common::Workspace;
+use crate::common::{self, Workspace};
+use anyhow::Context as _;
 use hcore::hmemoizer::downcast_chain_ref;
+use heph::engine::fault_provider::{FaultProvider, Faults, GetLog};
 use heph::engine::{Engine, OutputMatcher, ResultOptions};
 use heph::htaddr::{Addr, parse_addr};
 use heph::htmatcher::Matcher;
+use heph::pluginstatictarget::Target;
 use hplugin::error::{CycleError, TargetFailure};
+use htestkit::WorkspaceBuilder;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Semaphore;
 
 fn addr(a: &str) -> Addr {
     parse_addr(a).unwrap_or_else(|e| panic!("parse {a}: {e:#}"))
@@ -382,4 +388,128 @@ async fn cycle_reported_once_with_whole_path() {
         let shown = format!("{err:#}");
         assert_eq!(shown.matches("cyclic").count(), 1, "{a}: {shown}");
     }
+}
+
+/// `rt/BUILD` for [`crossed_walks`]: `:t` uses `:ca` and `:cb`. `:ca`'s first
+/// source is never used, but may be until it is probed, and reaches `//gen:ta`.
+/// `:r1` and `:r2`, which `get` of `//gen:ta` and of `//gen:tb` builds, each
+/// use the credential the other one's walk is for.
+fn crossed_build(cb: &str) -> String {
+    format!(
+        r#"UNUSED = lambda via: [
+    heph.auth.exec(["heph-e2e-no-such-program"], fields = {{"t": "t"}}, credentials = [via]),
+    heph.auth.exec(["sh", "-c", "printf '{{\"t\":\"v\"}}'"], fields = {{"t": "t"}}),
+]
+[target(name = n, driver = "auth.credential", sources = s, present = {{"env": {{v: "${{t}}"}}}})
+ for n, v, s in [
+    ("ca", "A", UNUSED(":ca2")),
+    ("ca2", "A2", [heph.auth.exec(["ta"], fields = {{"t": "t"}}, tools = ["//gen:ta"])]),
+    ("cb", "B", {cb}),
+    ("cb2", "B2", [heph.auth.exec(["tb"], fields = {{"t": "t"}}, tools = ["//gen:tb"])]),
+]]
+[target(name = n, driver = "bash", run = "echo ok > $OUT", out = n + ".txt", credentials = c)
+ for n, c in [("t", [":ca", ":cb"]), ("r1", [":cb"]), ("r2", [":ca"])]]
+{x}"#,
+        x = needing("x", "t"),
+    )
+}
+
+/// An engine builder over [`crossed_build`], with `//gen:ta` and `//gen:tb`,
+/// whose `get`s wait for a permit of `held`. `//gen:tb` needs `:x`, so `:t`.
+fn crossed_walks(held: &Arc<Semaphore>) -> anyhow::Result<(WorkspaceBuilder, Arc<GetLog>)> {
+    let tool = |name: &str, deps: &[&str]| Target {
+        addr: format!("//gen:{name}"),
+        driver: "bash".into(),
+        run: Some("printf '#!/bin/sh\necho {}' > $OUT && chmod +x $OUT".into()),
+        out: HashMap::from([(String::new(), vec![name.to_owned()])]),
+        deps: HashMap::from([(
+            String::new(),
+            deps.iter().map(|d| (*d).to_owned()).collect(),
+        )]),
+        ..Default::default()
+    };
+    let provider = FaultProvider::new(
+        vec![tool("ta", &[]), tool("tb", &["//rt:x"])],
+        Faults {
+            builds: vec![
+                (addr("//gen:ta"), addr("//rt:r1")),
+                (addr("//gen:tb"), addr("//rt:r2")),
+            ],
+            held_get: ["//gen:ta", "//gen:tb"]
+                .map(|a| (addr(a), Arc::clone(held)))
+                .to_vec(),
+            ..Faults::default()
+        },
+    )?;
+    let gets = provider.gets();
+    let builder = WorkspaceBuilder::new()?
+        .with_provider(|init| common::buildfile_provider(init.root.to_path_buf(), init))
+        .with_provider(move |_| Box::new(provider))
+        .with_managed_driver(Box::new(
+            heph::pluginexec::Driver::new_bash().with_host_path(),
+        ));
+    Ok((builder, gets))
+}
+
+/// Build `//rt:t` of [`crossed_build`], letting the two `get`s go on only once
+/// both walks wait in one. Another engine holds the locks of `held`.
+async fn build_crossed(cb: &str, held: &[&str]) -> anyhow::Result<anyhow::Result<()>> {
+    let gate = Arc::new(Semaphore::new(0));
+    let (builder, gets) = crossed_walks(&gate)?;
+    let ws = builder.build()?;
+    ws.write_build_file("rt", &crossed_build(cb));
+    let other = crossed_walks(&gate)?.0.build_beside(&ws)?;
+    let other_rs = other.new_state();
+    let mut locks = Vec::new();
+    for name in held {
+        let lock = other.result_lock();
+        locks.push(lock.lock_target(&addr(name), other_rs.ctoken()).await?);
+    }
+
+    let (target, opts) = (addr("//rt:t"), ResultOptions::default());
+    let run = Arc::clone(&ws.engine).result_addr(
+        ws.engine.new_state(),
+        &target,
+        OutputMatcher::All,
+        &opts,
+    );
+    let release = async {
+        while gets
+            .addrs()
+            .iter()
+            .filter(|a| a.package.as_str() == "gen")
+            .count()
+            < 2
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        gate.add_permits(1);
+    };
+    let both = async { tokio::join!(run, release).0 };
+    let res = tokio::time::timeout(Duration::from_secs(30), both)
+        .await
+        .context("//rt:t hung")?;
+    drop(locks);
+    Ok(res.map(drop))
+}
+
+/// The walks of `:t`'s two credentials each build, in a provider's `get`, a
+/// target that uses the other credential, so neither ends while both nested
+/// builds wait for one. A cycle below the tool one walk was stuck at is still
+/// refused before any lock.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cycle_below_two_walks_that_wait_on_each_other_is_refused() -> anyhow::Result<()> {
+    let cb = r#"[heph.auth.exec(["tb"], fields = {"t": "t"}, tools = ["//gen:tb"])]"#;
+    let Err(e) = build_crossed(cb, &["//rt:t", "//rt:x", "//gen:tb"]).await? else {
+        anyhow::bail!("//rt:t must fail on its cycle");
+    };
+    let shown = format!("{e:#}");
+    anyhow::ensure!(shown.contains("cyclic"), "{shown}");
+    Ok(())
+}
+
+/// The same walks, but no source that is used comes back to `:t`.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_walks_that_wait_on_each_other_do_not_stop_a_build() -> anyhow::Result<()> {
+    build_crossed(r#"UNUSED(":cb2")"#, &[]).await?
 }

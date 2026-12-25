@@ -19,7 +19,21 @@
 //! credential whose sources name no target (`auth.env`, a command on `PATH`)
 //! cannot be part of a loop, and only its declaration is read.
 //!
-//! What this cannot see is a loop that neither of two processes has whole:
+//! **A walk that waits for the build.** Resolving a target can take a build: a
+//! provider may build one to answer a `get`. If that one uses the credential
+//! being walked, directly or by way of another credential's walk, neither the
+//! walk nor the build can end first. The build then goes on without that walk
+//! ([`Engine::refuse_build_cycle`]). The walk itself is not cut short: the
+//! build answers the `get`, and the walk goes on below it. So every build no
+//! walk waits for still checks itself against each closure whole, and that is
+//! where a loop such a build is part of is refused.
+//!
+//! What this cannot see is a loop that no build of either process checks:
+//!
+//! - in each of two processes, a walk waits for a build of a different target
+//!   of the loop, and each of the two builds went on without that walk;
+//!
+//! or one that neither process has whole:
 //!
 //! - their environments choose different sources of the same credentials;
 //! - they loaded different BUILD files. An edit that reverses an unhashed edge
@@ -37,7 +51,7 @@ use futures::StreamExt as _;
 use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
 use hbuiltins::plugincredential::{DRIVER_NAME, SourceDecl};
-use hcore::hmemoizer::{find, unwrap_arc_err};
+use hcore::hmemoizer::{MemoizerCycleError, WaitCycle, find, look, unwrap_arc_err};
 use hmodel::htaddr::Addr;
 use hplugin::error::CycleError;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -77,9 +91,22 @@ impl Engine {
             // Under a provider that is building `addr` to answer that very
             // walk: waiting for the walk would wait for this build.
             .filter(|credential| !rs.under_closure_walk(credential))
+            // The same through other walks or other builds shows only as a
+            // wait that closes a cycle, which `look` gives up.
             .map(|credential| async move {
-                let closure = self.fetch_closure(rs, credential).await?;
-                anyhow::Ok(closure.contains(addr).then_some(credential))
+                let rank = enclose::enclose!((addr, credential) move || {
+                    format!("{} {}", addr.format(), credential.format())
+                });
+                match look(rank, self.fetch_closure(rs, credential)).await {
+                    Ok(closure) => anyhow::Ok(closure?.contains(addr).then_some(credential)),
+                    Err(WaitCycle) => {
+                        tracing::debug!(
+                            %addr, %credential,
+                            "cycle check: the credential's walk waits for this build, skipped"
+                        );
+                        Ok(None)
+                    }
+                }
             })
             .collect();
         while let Some(suspect) = closures.next().await {
@@ -353,13 +380,16 @@ fn union(own: Vec<Addr>, mut below: Vec<Arc<[Addr]>>) -> Arc<[Addr]> {
 /// `edges`, or what is known of them when they do not resolve: the members of a
 /// cycle, which all reach each other, or nothing. A source that is not used may
 /// be broken, and resolving one that is used reports it. A cancellation, and a
-/// probe that did not answer, fail the walk.
+/// probe that did not answer, fail the walk. So does a wait the memoizer's
+/// debug detector refused (`HEPH_DEBUG_MEMOIZER_CYCLE=1`): it says who was
+/// waiting then, nothing of `node`, and a walk that succeeds is kept.
 fn or_what_a_cycle_names(
     node: &Addr,
     edges: anyhow::Result<Vec<Addr>>,
 ) -> anyhow::Result<Vec<Addr>> {
     edges.or_else(|e| {
         if hplugin::error::is_cancelled(&e)
+            || find::<MemoizerCycleError>(&e).is_some()
             || find::<crate::engine::credential::ProbeTimedOut>(&e).is_some()
         {
             return Err(e);
@@ -377,6 +407,5 @@ fn not_walked(node: &Addr, e: &anyhow::Error) {
 }
 
 fn is_cycle(e: &anyhow::Error) -> bool {
-    use hcore::hmemoizer::MemoizerCycleError;
     find::<CycleError>(e).is_some() || find::<MemoizerCycleError>(e).is_some()
 }
