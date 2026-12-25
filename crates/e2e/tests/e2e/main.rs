@@ -74,6 +74,7 @@ mod failure_secrets;
 mod failure_slot;
 mod file_targets;
 mod force;
+mod forced_runs;
 mod fs_glob;
 mod gh_release_asset;
 mod glob_metachar_package;
