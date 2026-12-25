@@ -727,6 +727,66 @@ fn the_lint_gate_runs_on_every_supported_platform() {
     }
 }
 
+/// Each lint leg must tell `lint` which target it is for.
+///
+/// `Lint darwin/arm64` runs on Linux. Without `HEPH_LINT_TARGET` it would lint
+/// the runner's own platform, a second time, and go green with macOS-only code
+/// clippy-linted nowhere. The coordinates checked above are only names, so the
+/// triple behind each is checked here.
+#[test]
+fn every_lint_leg_lints_the_target_it_is_named_for() {
+    let workflow = std::fs::read_to_string(repo_root().join(".github/workflows/heph.yml"))
+        .expect("read .github/workflows/heph.yml");
+    let jobs = workflow_jobs(&workflow);
+    let legs = lint_legs(&jobs);
+    let mut targets = Vec::new();
+    for (id, body) in jobs.iter().filter(|(id, _)| legs.contains(id)) {
+        let body = without_comments(body);
+        let lint_step = job_steps(&body)
+            .into_iter()
+            .find(|step| job_run_steps(step).contains(&"lint"))
+            .unwrap_or_else(|| panic!("`{id}` has a step running the `lint` script"));
+        assert!(
+            lint_step
+                .lines()
+                .any(|line| line.trim() == "HEPH_LINT_TARGET: ${{ matrix.target }}"),
+            "the Lint step of `{id}` does not pass its leg's target, so \
+             `lint` checks the runner's platform instead.\n{lint_step}"
+        );
+        for entry in matrix_include(&body) {
+            let get = |k: &str| {
+                entry
+                    .iter()
+                    .find(|(key, _)| key == k)
+                    .map(|(_, value)| value.clone())
+                    .unwrap_or_default()
+            };
+            targets.push((format!("{}/{}", get("os"), get("arch")), get("target")));
+        }
+    }
+    targets.sort();
+    let expected = [
+        ("darwin/arm64", "aarch64-apple-darwin"),
+        ("linux/amd64", "x86_64-unknown-linux-gnu"),
+        ("linux/arm64", "aarch64-unknown-linux-gnu"),
+    ]
+    .map(|(coord, target)| (coord.to_string(), target.to_string()));
+    assert_eq!(targets, expected);
+
+    // The script's half: it must hand the target to cargo.
+    let devenv = std::fs::read_to_string(repo_root().join("devenv.nix")).expect("read devenv.nix");
+    let lint = devenv_script(&devenv, "lint");
+    for line in [
+        "target=\"''${HEPH_LINT_TARGET:-$host}\"",
+        "export CARGO_BUILD_TARGET=\"$target\"",
+    ] {
+        assert!(
+            lint.lines().any(|l| l.trim() == line),
+            "`lint` no longer runs `{line}`, so HEPH_LINT_TARGET selects nothing"
+        );
+    }
+}
+
 /// A lint leg must not be able to conclude `success` without linting.
 ///
 /// The aggregator can only be as good as the legs' own conclusions, and there

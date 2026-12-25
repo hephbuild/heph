@@ -901,28 +901,22 @@ fn the_gate_picks_the_macos_runners() {
             "PREMIUM_TEST",
             "${{ contains(github.event.pull_request.labels.*.name, 'ci/premium-mac-runner-test') }}",
         ),
-        (
-            "PREMIUM_LINT",
-            "${{ contains(github.event.pull_request.labels.*.name, 'ci/premium-mac-runner-lint') }}",
-        ),
     ] {
         assert_eq!(env_of(pick, key), Some(expr), "`{key}`");
     }
-    const VARS: [&str; 7] = [
+    const VARS: [&str; 5] = [
         "MACOS_RUNNER",
         "MACOS_RUNNER_MASTER_BUILD",
         "MACOS_RUNNER_MASTER_TEST",
-        "MACOS_RUNNER_MASTER_LINT",
         "MACOS_RUNNER_PREMIUM_BUILD",
         "MACOS_RUNNER_PREMIUM_TEST",
-        "MACOS_RUNNER_PREMIUM_LINT",
     ];
     for var in VARS {
         let expr = format!("${{{{ vars.{var} }}}}");
         assert_eq!(env_of(pick, var), Some(expr.as_str()));
     }
     let outputs = gate.get("outputs").expect("the gate has outputs");
-    for id in ["build", "lint", "test"] {
+    for id in ["build", "test"] {
         assert_eq!(
             field(outputs, &format!("macos_runner_{id}")),
             format!("${{{{ steps.macos.outputs.{id} }}}}")
@@ -946,34 +940,33 @@ fn the_gate_picks_the_macos_runners() {
     const TAG: (&str, &str) = ("push", "refs/tags/master");
     const PR: (&str, &str) = ("pull_request", "refs/pull/1/merge");
     const FREE: &str = "macos-latest";
-    const NONE: [bool; 3] = [false; 3];
-    const ALL: [bool; 3] = [true; 3];
-    let set = ["def", "m-b", "m-t", "m-l", "p-b", "p-t", "p-l"];
-    let only_default = ["def", "", "", "", "", "", ""];
-    let unset = [""; 7];
-    // ((event, ref), same repo, [build, test, lint] labels, VARS' values,
-    //  [build, test, lint] runners)
+    const NONE: [bool; 2] = [false; 2];
+    const ALL: [bool; 2] = [true; 2];
+    let set = ["def", "m-b", "m-t", "p-b", "p-t"];
+    let only_default = ["def", "", "", "", ""];
+    let unset = [""; 5];
+    // ((event, ref), same repo, [build, test] labels, VARS' values,
+    //  [build, test] runners)
     let cases = [
-        (PUSH, false, NONE, set, ["m-b", "m-t", "m-l"]),
+        (PUSH, false, NONE, set, ["m-b", "m-t"]),
         // The master runners are for master alone.
-        (OTHER_BRANCH, false, NONE, set, ["def"; 3]),
-        (TAG, false, NONE, set, ["def"; 3]),
-        (PR, true, NONE, set, ["def"; 3]),
-        (PR, true, [true, false, false], set, ["p-b", "def", "def"]),
-        (PR, true, [false, true, false], set, ["def", "p-t", "def"]),
-        (PR, true, [false, false, true], set, ["def", "def", "p-l"]),
-        (PR, true, ALL, set, ["p-b", "p-t", "p-l"]),
-        (PR, false, NONE, set, [FREE; 3]),
-        (PR, false, ALL, set, [FREE; 3]),
-        (PUSH, false, NONE, only_default, ["def"; 3]),
-        (PR, true, ALL, only_default, ["def"; 3]),
+        (OTHER_BRANCH, false, NONE, set, ["def"; 2]),
+        (TAG, false, NONE, set, ["def"; 2]),
+        (PR, true, NONE, set, ["def"; 2]),
+        (PR, true, [true, false], set, ["p-b", "def"]),
+        (PR, true, [false, true], set, ["def", "p-t"]),
+        (PR, true, ALL, set, ["p-b", "p-t"]),
+        (PR, false, NONE, set, [FREE; 2]),
+        (PR, false, ALL, set, [FREE; 2]),
+        (PUSH, false, NONE, only_default, ["def"; 2]),
+        (PR, true, ALL, only_default, ["def"; 2]),
         // Never the free runner: only a fork gets that.
-        (PUSH, false, NONE, unset, [""; 3]),
-        (PR, true, ALL, unset, [""; 3]),
-        (PR, true, NONE, unset, [""; 3]),
-        (PR, false, ALL, unset, [FREE; 3]),
+        (PUSH, false, NONE, unset, [""; 2]),
+        (PR, true, ALL, unset, [""; 2]),
+        (PR, true, NONE, unset, [""; 2]),
+        (PR, false, ALL, unset, [FREE; 2]),
     ];
-    for ((event, git_ref), same_repo, labels, vars, [build, test, lint]) in cases {
+    for ((event, git_ref), same_repo, labels, vars, [build, test]) in cases {
         let dir = tempfile::tempdir().expect("tempdir");
         let output = dir.path().join("github_output");
         let ran = std::process::Command::new("bash")
@@ -985,7 +978,6 @@ fn the_gate_picks_the_macos_runners() {
             .env("SAME_REPO", same_repo.to_string())
             .env("PREMIUM_BUILD", labels[0].to_string())
             .env("PREMIUM_TEST", labels[1].to_string())
-            .env("PREMIUM_LINT", labels[2].to_string())
             .envs(VARS.into_iter().zip(vars))
             .output()
             .expect("running the runner script with bash");
@@ -994,11 +986,7 @@ fn the_gate_picks_the_macos_runners() {
         );
         assert!(ran.status.success(), "{what}: the script failed: {ran:?}");
         let written = std::fs::read_to_string(&output).expect("reading $GITHUB_OUTPUT");
-        assert_eq!(
-            written,
-            format!("build={build}\ntest={test}\nlint={lint}\n"),
-            "{what}"
-        );
+        assert_eq!(written, format!("build={build}\ntest={test}\n"), "{what}");
     }
 }
 
@@ -1792,21 +1780,16 @@ fn publishing_is_skipped_not_failed_without_the_secret() {
     }
 }
 
-/// A run uses at most four macOS jobs — Build, Lint, Test and Binary E2E — so
-/// one run fits GitHub's five concurrent macOS slots. It used five or six,
-/// which queued its own jobs. Three, with Lint folded into Test, put lint on
-/// the darwin critical path. `perfbench` is excluded: it runs only on master
-/// pushes or with `ci/perf-test`.
+/// A run uses exactly three macOS jobs: Build, Test and Binary E2E. macOS
+/// runners are scarce, so what can run on Linux does: Lint checks darwin from
+/// there. `perfbench` is excluded: it runs only on master pushes or with
+/// `ci/perf-test`.
 #[test]
-fn a_run_uses_at_most_four_macos_jobs() {
+fn a_run_uses_three_macos_jobs() {
     let wf = parsed();
-    let is_mac = |v: &Value| {
-        field(v, "os") == "darwin" || {
-            let runs_on = field(v, "runs-on");
-            // `macos-latest`, or `needs.gate.outputs.macos_runner`.
-            runs_on.contains("macos")
-        }
-    };
+    // `macos-latest`, or `needs.gate.outputs.macos_runner_<job>`. By runner,
+    // not by `os: darwin`: a leg can check darwin from Linux.
+    let is_mac = |v: &Value| field(v, "runs-on").contains("macos");
     let mut mac_jobs = Vec::new();
     for id in job_ids(&wf).into_iter().filter(|id| id != "perfbench") {
         let Some(j) = job(&wf, &id) else { continue };
@@ -1823,11 +1806,11 @@ fn a_run_uses_at_most_four_macos_jobs() {
             None => {}
         }
     }
-    assert!(
-        mac_jobs.len() <= 4,
-        "a run starts {} macOS jobs ({mac_jobs:?}); the free tier runs five at \
-         once, so a run would queue behind its own jobs",
-        mac_jobs.len()
+    mac_jobs.sort();
+    assert_eq!(
+        mac_jobs,
+        ["bin_e2e", "build", "test"],
+        "the jobs that take a macOS runner; run a new one on Linux if it can"
     );
 }
 

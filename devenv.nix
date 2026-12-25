@@ -337,6 +337,15 @@ let
   ];
   clippyExcludes = lib.concatMapStringsSep " " (c: "--exclude ${c}") clippyExcludeNames;
 
+  # What `lint` shows fuser's build script when it lints darwin from Linux:
+  # the script only asks pkg-config whether macFUSE's `fuse` exists, and
+  # nixpkgs' `macfuse-stubs` is darwin-only. No `Libs:`, since nothing links.
+  darwinFusePc = pkgs.writeTextDir "fuse.pc" ''
+    Name: fuse
+    Description: macFUSE stand-in for linting aarch64-apple-darwin from Linux
+    Version: 2.9.9
+  '';
+
   # Paths `rsync-to` leaves behind: build state, caches and VCS metadata.
   rsyncExcludes = [
     ".heph/"
@@ -443,6 +452,18 @@ in
     pkgs.lld
     (pkgs.writeShellScriptBin "heph-aarch64-linux-cc" ''
       exec cc -fuse-ld=lld -B${pkgs.lld}/bin "$@"
+    '')
+    # The C toolchain `lint` hands to build scripts when it lints
+    # aarch64-apple-darwin from Linux (see `scripts.lint`). Compile only: zig
+    # ships darwin's libc headers, not its frameworks, and nothing here links.
+    (pkgs.writeShellScriptBin "heph-aarch64-darwin-cc" ''
+      exec cargo-zigbuild zig cc -- -target aarch64-macos "$@"
+    '')
+    (pkgs.writeShellScriptBin "heph-aarch64-darwin-c++" ''
+      exec cargo-zigbuild zig c++ -- -target aarch64-macos "$@"
+    '')
+    (pkgs.writeShellScriptBin "heph-aarch64-darwin-ar" ''
+      exec cargo-zigbuild zig ar -- "$@"
     '')
   ];
 
@@ -648,10 +669,19 @@ in
   #     compiled and linted, never executed. `crates/sandboxfuse`'s
   #     `fuse_sandbox_is_a_default_feature` asserts the feature *is* on, so a
   #     test leg would need that test `#[cfg]`-split first.
-  #   - CI lints all three supported platforms: `linux/amd64` in its own Lint
-  #     job, `darwin/arm64` and `linux/arm64` as the first step of their Test
-  #     legs. Both axes are covered, so an `#[expect(clippy::…)]` that is
-  #     unfulfilled only on `aarch64-unknown-linux-gnu` is caught there.
+  #   - CI lints all three supported platforms, one Lint job each, so an
+  #     `#[expect(clippy::…)]` that is unfulfilled only on
+  #     `aarch64-unknown-linux-gnu` is caught there.
+  #   - `Lint darwin/arm64` runs on Linux, so a proc-macro's or a build
+  #     script's own macOS-only code (they compile for the host) is linted only
+  #     by a `lint` run on a Mac.
+  #
+  # `HEPH_LINT_TARGET` names the target triple to lint; unset, it is the host.
+  # CI sets it on every leg. The one cross direction supported is
+  # aarch64-apple-darwin from Linux: clippy never links, so all it needs beyond
+  # rustc's darwin std is a C compiler for the build scripts (aws-lc-sys, ring,
+  # zstd-sys, …), which zig provides. Any other mismatch is an error, never a
+  # quiet lint of the host.
   #
   # The selection flags are written out in both scripts, except the feature-off
   # passes' excludes, which come from `clippyExcludeNames` (`${clippyExcludes}`).
@@ -660,6 +690,28 @@ in
   # interpolation hole rather than the flags guards nothing.
   scripts.lint.exec = ''
     set -euo pipefail
+    host="$(rustc -vV | sed -n 's/^host: //p')"
+    target="''${HEPH_LINT_TARGET:-$host}"
+    if [ "$target" != "$host" ]; then
+      case "$host:$target" in
+        *-linux-gnu:aarch64-apple-darwin) ;;
+        *)
+          echo "error: lint cannot target '$target' from '$host'; the only cross lint is aarch64-apple-darwin from Linux" >&2
+          exit 1
+          ;;
+      esac
+      export CARGO_BUILD_TARGET="$target"
+      export CC_aarch64_apple_darwin=heph-aarch64-darwin-cc
+      export CXX_aarch64_apple_darwin=heph-aarch64-darwin-c++
+      export AR_aarch64_apple_darwin=heph-aarch64-darwin-ar
+      # Read by the cc crate, which otherwise asks `xcrun`.
+      export MACOSX_DEPLOYMENT_TARGET=11.0
+      # Only the stand-in is visible, so no build script finds a Linux library.
+      export PKG_CONFIG_ALLOW_CROSS_aarch64_apple_darwin=1
+      export PKG_CONFIG_PATH_aarch64_apple_darwin=${darwinFusePc}
+      export PKG_CONFIG_LIBDIR_aarch64_apple_darwin=${darwinFusePc}
+    fi
+    echo "> lint $target (on $host)"
     echo '> clippy'
     cargo clippy --workspace --all-targets --locked -- -D warnings
     echo '> clippy --all-features'
