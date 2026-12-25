@@ -778,6 +778,15 @@ impl Engine {
     /// group follows it, because `|out` and `|meta` on one producer are two
     /// different values.
     ///
+    /// One producer's `hashin` does not: a relocating group's holds no package
+    /// of a nested transparent group's members, and its patterns match
+    /// relative to that. Two such groups are apart, each by its own address in
+    /// its def hash. But if one engine serves a request before and one after
+    /// an edit that moves such a member to another package, with the same
+    /// content, the second reads the first's value. The group's hashout would
+    /// tell them apart, and it is not at hand here: the memo is asked first so
+    /// that a value already read needs no result of its producer.
+    ///
     /// A transparent group has no content of its own, and its `hashin` is
     /// every member's: computing it would build every member, while the read
     /// ([`result_for`](Self::result_for), the transparent merge) builds only
