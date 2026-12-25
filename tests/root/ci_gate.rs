@@ -990,6 +990,26 @@ fn go_e2e_jobs_are_behind_the_gate() {
     }
 }
 
+/// `cleanup` deletes the tree every job starts from, so it waits for each job a
+/// re-run could still need, and keeps the tree when one failed or was cancelled.
+#[test]
+fn cleanup_keeps_the_tree_a_rerun_needs() {
+    let wf = parsed();
+    let cleanup = job(&wf, "cleanup").expect("a `cleanup` job");
+    assert_eq!(
+        field(cleanup, "if"),
+        "${{ !cancelled() && needs.gen.result == 'success' \
+         && !contains(needs.*.result, 'failure') \
+         && !contains(needs.*.result, 'cancelled') }}"
+    );
+    // `needs.*` is the direct ones. A job behind a failed one is `skipped`,
+    // which the condition lets through. A failed `gate` skips `gen`.
+    let mut before = needs_closure(&wf, "cleanup");
+    before.remove("gate");
+    let direct: BTreeSet<String> = needs_of(cleanup).into_iter().collect();
+    assert_eq!(direct, before, "`cleanup` does not see these jobs fail");
+}
+
 /// Lint runs on every supported platform, each leg in the `lint` job, and no
 /// test job lints.
 ///

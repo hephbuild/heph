@@ -255,6 +255,11 @@ jobs:
             echo "::notice title=CI skipped::$why"
           fi
 
+      # Not in `Decide`, which `test-darwin.yml` has a copy of.
+      - name: Say where the darwin test is
+        if: github.event_name == 'pull_request' && steps.decide.outputs.run == 'true'
+        run: echo "::notice title=Test darwin/arm64::On a pull request, this check runs in the 'Test darwin' workflow, not in this run."
+
       # The runners for `Build darwin/arm64`, and for `Test darwin/arm64` on a
       # push. Repository variables, so moving between providers is a settings
       # change. <JOB> is BUILD or TEST:
@@ -348,6 +353,8 @@ jobs:
             .
             !.devenv/
           include-hidden-files: true
+          # For a run whose `cleanup` never deletes it.
+          retention-days: 7
 
   # `heph-govet` — the go/analysis unitchecker + formatter binary the go plugin's
   # lint/format targets exec. It is heph's own tool, not the user's: a workspace
@@ -2229,6 +2236,7 @@ jobs:
         # base is always a branch of *this* repo — one `env:` is cheaper than
         # relying on that staying true.
         env:
+          EVENT: ${{ github.event_name }}
           GATE_RUN: ${{ needs.gate.outputs.run }}
           GATE_REASON: ${{ needs.gate.outputs.reason }}
           GATE_RESULT: ${{ needs.gate.result }}
@@ -2266,14 +2274,20 @@ jobs:
           else
             echo "**Release:** [$VERSION]($RELEASE_URL) — partial: the plugin manifests job concluded \`${MANIFESTS:-not run}\`, so some platform's build did not finish" >> $GITHUB_STEP_SUMMARY
           fi
+          if [ "$EVENT" = "pull_request" ]; then
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "**Test darwin/arm64:** not in this run; on a pull request it runs in the \`Test darwin\` workflow" >> $GITHUB_STEP_SUMMARY
+          fi
 
   cleanup:
     name: Cleanup
-    needs: [gen, build, lint, test, test_darwin, go_e2e_build, go_e2e, go_e2e_count, bin_e2e, manifests]
+    # Every job before these too: one that fails leaves the jobs after it
+    # skipped, not failed.
+    needs: [gen, govet, prerelease_create, build, lint, test, test_darwin, go_e2e_build, go_e2e, go_e2e_count, bin_e2e_warm, bin_e2e, manifests]
     # Spelled out because `test_darwin` is skipped on a pull request, and the
-    # default condition skips a job when anything it needs was skipped. A
-    # failure keeps the artifact, for "Re-run failed jobs".
-    if: ${{ !failure() && !cancelled() && needs.gen.result == 'success' }}
+    # default condition skips a job when anything it needs was skipped. A failed
+    # or cancelled job keeps the artifact, for "Re-run failed jobs".
+    if: ${{ !cancelled() && needs.gen.result == 'success' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

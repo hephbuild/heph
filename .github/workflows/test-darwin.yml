@@ -156,6 +156,7 @@ jobs:
             .
             !.devenv/
           include-hidden-files: true
+          retention-days: 7
 
   # After `gen`, though it uses nothing of it: once this has run, `test` is
   # created within seconds. Before it, a label could change with the runner
