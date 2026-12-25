@@ -83,13 +83,8 @@ no outputs of its own to filter.
 ## `--copy-out`
 
 `heph run //p:etc --copy-out DIR` puts the files of every member in `DIR`, as
-it does those of several selected targets. Two different files on one path, or
-a file under the path of another (`etc` and `etc/x`), are an error that names
-the path and the targets, and nothing is copied. A file reached twice is one
-file, and so are two with the same bytes and exec bit, or two links with the
-same target. Files that an earlier run left in `DIR` are overwritten. Paths
-that differ only by case (`README` and `readme`) are not refused here: on a
-case-insensitive disk, the macOS default, one replaces the other.
+for any selection of several targets: two different files on one path are an
+error, and nothing is copied.
 
 ## Error texts
 
@@ -198,8 +193,8 @@ What differs:
 - a `[filter]` works on a reference to a `relocate` (`:yq[bin/yq]`), and not
   on one to a `group`.
 
-`resources` on a group now fails to parse too. A group never runs, so it never
-reserved anything: drop it. Any of these options set to nothing (`prefix =
+`resources` on a group now fails to parse too: move it to the `relocate`; on a
+group that only collects, drop it. Any of these options set to nothing (`prefix =
 None`, `include = []`) still parses.
 
 A selection on a transparent group used to be ignored. Before upgrading,

@@ -109,45 +109,27 @@ the function declares are ordinary ones whose names start with
 ## Errors
 
 An option that applies to nothing is an error, so a typo or a dep that moved
-its files does not pass unseen.
+its files does not pass unseen. The one exemption is an `exclude` pattern that
+starts with `**` (`**/*.md`).
 
-When the BUILD file's target is parsed (`heph query`, `heph validate`):
+What the BUILD file alone shows to be wrong fails when the target is parsed
+(`heph query`, `heph validate`). What takes the dep's files fails when the
+`relocate` runs, and the error lists the first few of their paths. Beyond what
+the options say:
 
-- no `dep`, or no option set at all: depend on the target directly;
-- a string `rename` with `strip_prefix` or `prefix`;
-- a pattern that is not a valid glob;
-- a `{package}` in any option: only `heph.relocate.files` replaces it;
-- a `strip_prefix`, `prefix` or destination that is absolute, has a `..`, or
-  names nothing (`""`, `"."`). `./a//b/` is `a/b`.
+- **Two files on one path**, or one under the path of another (`etc` and
+  `etc/x`), are refused. One file reached twice, through two members of a
+  `group`, is one file.
+- **Two new paths that differ only by case** or Unicode normalization
+  (`README` and `readme`, `Lib/x` and `lib/y`) are one path on macOS and two on
+  Linux, so they are refused on both. A dep that already has such a pair can
+  still be relocated.
+- **A dep that gives its files no content hash** is refused: the new paths
+  would be in no consumer's key.
 
-`heph.relocate.files` replaces `{package}` and refuses the rest of these when
-the BUILD file is evaluated, and also no deps, a dict name with none, `rename`
-with several sets, and `{package}` with a `glob()` or a `file()`.
-
-When it runs, with the first few of the dep's paths:
-
-- the dep has no output file, or `exclude` leaves none;
-- an `include` or `exclude` pattern that matches none of the paths the dep
-  emits. An `exclude` pattern that starts with `**` (`**/*.md`) may;
-- a file that is left, and that `rename` does not place, is not under
-  `strip_prefix`;
-- a string `rename` with several files left;
-- a dict `rename` key that is not a path the dep emits, or that
-  `include`/`exclude` leave out;
-- `strip_prefix` or `prefix` set while `rename` places every file;
-- two different files on one path, or one under the path of another (`etc`
-  and `etc/x`). One file reached twice, through two members of a `group`, is
-  one file;
-- two new paths, of files or of their directories, that differ only by case or
-  Unicode normalization (`README` and `readme`, `Lib/x` and `lib/y`): they are
-  one path on macOS and two on Linux, so they are refused on both. A dep that
-  already has such a pair can still be relocated;
-- an output path that is not UTF-8;
-- a dep that gives its files no content hash: the new paths would be in no
-  consumer's key.
-
-Two `relocate`s that put a file on one path are each fine. The target that
-depends on both is refused, as for any two deps.
+These hold within one `relocate`. A target that takes two of them is refused if
+they put different files on one path, as for any two deps. If their paths differ
+only by case it is not refused, also as for any two deps.
 
 ## What does not move
 
