@@ -21,6 +21,7 @@ use super::sessions::{LspSessions, PollCommand, Poller, SessionTimer, WorkspaceR
 use super::site::{self, AstState, Resolution, Site};
 use super::symbols;
 use hplugin::lsp::{FileTargetsError, FileTargetsQuery, LspEngine};
+use hplugin::provider::TargetMeta;
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, RequestId, Response};
 use lsp_types::{
     CompletionItem, CompletionOptions, CompletionParams, CompletionResponse, CompletionTriggerKind,
@@ -1475,10 +1476,12 @@ impl Server<'_> {
 
     /// `heph/packageTargets`: every provider's targets in the package a file
     /// or folder URI names (a folder is the package directory, a file its
-    /// parent), as `{ package, targets: ["//pkg:name", …] }`, sorted. The
-    /// package need not have a BUILD file. A URI that names no package under
-    /// the root is `InvalidParams`; a listing that fails is an error, never
-    /// an empty list. See `docs/LSP.md`, "Custom requests".
+    /// parent), as `{ package, targets: ["//pkg:name", …], rows: [{ addr,
+    /// title, doc }, …] }`, both sorted by address. `title` and `doc` read as
+    /// a `heph/fileTargets` row's do. The package need not have a BUILD file.
+    /// A URI that names no package under the root is `InvalidParams`; a
+    /// listing that fails is an error, never an empty list. See
+    /// `docs/LSP.md`, "Custom requests".
     fn package_targets(&self, req: &Request) -> Result<Value, Response> {
         let params: PackageTargetsParams = parse(req)?;
         let invalid = |message: String| {
@@ -1502,11 +1505,11 @@ impl Server<'_> {
                 root.display()
             ))
         })?;
-        let names = self
+        let listed = self
             .backend
             .context
             .listing()
-            .try_targets(&package)
+            .listed(&package)
             .map_err(|e| {
                 Response::new_err(
                     req.id.clone(),
@@ -1514,8 +1517,29 @@ impl Server<'_> {
                     format!("listing //{package}: {e:#}"),
                 )
             })?;
-        let targets: Vec<String> = names.iter().map(|n| format!("//{package}:{n}")).collect();
-        Ok(serde_json::json!({ "package": package, "targets": targets }))
+        let targets: Vec<String> = listed
+            .names
+            .iter()
+            .map(|n| format!("//{package}:{n}"))
+            .collect();
+        let rows: Vec<Value> = listed
+            .names
+            .iter()
+            .zip(&targets)
+            .map(|(name, addr)| {
+                let meta = listed.metas.get(name).map(|m| &**m);
+                let body = meta
+                    .and_then(|m| m.doc.as_ref())
+                    .map(|d| &**d.body())
+                    .filter(|body| !body.is_empty());
+                serde_json::json!({
+                    "addr": addr,
+                    "title": TargetMeta::title(meta, name),
+                    "doc": body,
+                })
+            })
+            .collect();
+        Ok(serde_json::json!({ "package": package, "targets": targets, "rows": rows }))
     }
 
     /// Move the session progress items the client shows to `view`.

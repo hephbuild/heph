@@ -4082,8 +4082,54 @@ fn package_targets_of_a_folder_with_no_build_file() {
     let uri = lsp.uri("gen/x");
     assert_eq!(
         lsp.request("heph/packageTargets", json!({"uri": uri})),
-        json!({"package": "gen/x", "targets": ["//gen/x:a", "//gen/x:b"]})
+        json!({
+            "package": "gen/x",
+            "targets": ["//gen/x:a", "//gen/x:b"],
+            "rows": [
+                {"addr": "//gen/x:a", "title": "a", "doc": null},
+                {"addr": "//gen/x:b", "title": "b", "doc": null},
+            ],
+        })
     );
+}
+
+/// Each row carries its target's title and doc body, from the one listing
+/// the addresses came from. A one-line doc has no body, a doc whose first
+/// line is a bare heading marker is titled by the target's name, and a meta
+/// with no doc reads as no meta.
+#[test]
+fn package_targets_carries_each_title_and_doc() {
+    let mut lsp = Lsp::start();
+    lsp.listed
+        .add("gen/x", &["full", "marker", "one_line", "params_only"]);
+    let no_doc = TargetMeta::check(&MetaDecl {
+        params: vec![("p".to_string(), Some("v".to_string()))],
+        ..MetaDecl::default()
+    })
+    .expect("a valid meta")
+    .meta
+    .expect("a declared meta");
+    for (name, meta) in [
+        ("full", meta("Seed the db\n\nTakes a minute.\nTwice.", &[])),
+        ("marker", meta("#\nOnly a body.", &[])),
+        ("one_line", meta("Run it", &[])),
+        ("params_only", Arc::new(no_doc)),
+    ] {
+        lsp.attached.set_meta("gen/x", name, meta);
+    }
+    std::fs::create_dir_all(lsp.root().join("gen/x")).expect("mkdir");
+    let uri = lsp.uri("gen/x");
+    let result = lsp.request("heph/packageTargets", json!({"uri": uri}));
+    assert_eq!(
+        result["rows"],
+        json!([
+            {"addr": "//gen/x:full", "title": "Seed the db", "doc": "Takes a minute.\nTwice."},
+            {"addr": "//gen/x:marker", "title": "marker", "doc": "Only a body."},
+            {"addr": "//gen/x:one_line", "title": "Run it", "doc": null},
+            {"addr": "//gen/x:params_only", "title": "params_only", "doc": null},
+        ])
+    );
+    assert_eq!(lsp.listed.target_calls(), 1, "one listing answers it all");
 }
 
 /// A file names its directory's package: the BUILD file's targets and every
@@ -4097,7 +4143,14 @@ fn package_targets_of_a_file_in_a_build_package() {
     let uri = lsp.uri("app/notes.txt");
     assert_eq!(
         lsp.request("heph/packageTargets", json!({"uri": uri})),
-        json!({"package": "app", "targets": ["//app:gen", "//app:x"]})
+        json!({
+            "package": "app",
+            "targets": ["//app:gen", "//app:x"],
+            "rows": [
+                {"addr": "//app:gen", "title": "gen", "doc": null},
+                {"addr": "//app:x", "title": "x", "doc": null},
+            ],
+        })
     );
 }
 
