@@ -19083,6 +19083,126 @@ mod tests {
         Ok(())
     }
 
+    /// `//pkg:fmt` over `pkg/a.txt`, whose first run is over when `between` has
+    /// run between its write-back and its fixpoint copy, with another engine on
+    /// the same home and the key of the revision just written.
+    async fn first_fmt_run_with(
+        between: impl Fn(&Arc<Engine>, &str) + Send + Sync + 'static,
+    ) -> anyhow::Result<(Arc<Engine>, tempfile::TempDir)> {
+        let (engine, root) = engine_with_home_fs_with(
+            vec![codegen_run_target(
+                "//pkg:fmt",
+                "in_place",
+                &["*.txt"],
+                UPPERCASE_TXT,
+            )],
+            |engine, root| {
+                let other = Arc::new(Engine::new(Config::for_tests(root)).expect("other"));
+                engine.set_codegen_written_hook(once_after_write_back(move || {
+                    let hashins = other
+                        .local_cache
+                        .list_target_entries(&fmt_addr())
+                        .expect("revisions");
+                    assert_eq!(hashins.len(), 1, "only the run's own so far");
+                    between(&other, &hashins[0]);
+                }));
+            },
+        )?;
+        std::fs::create_dir_all(root.path().join("pkg"))?;
+        std::fs::write(root.path().join("pkg/a.txt"), b"hello")?;
+        let addr = fmt_addr();
+        let run = resolve_collecting_events(&engine, &addr);
+        let (first, ev) = tokio::time::timeout(std::time::Duration::from_secs(30), run)
+            .await
+            .context("the first run did not end")?;
+        first?;
+        assert_eq!(executions(&ev, "//pkg:fmt"), 1, "{ev:?}");
+        Ok((engine, root))
+    }
+
+    fn fmt_addr() -> Addr {
+        hmodel::htaddr::parse_addr("//pkg:fmt").expect("addr")
+    }
+
+    /// Another process rebuilds the source key, to other bytes, before the
+    /// fixpoint is copied from it: what is filed is still this run's output, so
+    /// the next run hits it and leaves the tree alone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_fixpoint_copied_beside_a_rebuild_of_its_source_holds_this_runs_bytes()
+    -> anyhow::Result<()> {
+        let (engine, root) = first_fmt_run_with(|other, hashin| {
+            let theirs = outputartifact::OutputArtifact {
+                group: String::new(),
+                name: "theirs".to_string(),
+                r#type: outputartifact::Type::Output,
+                content: outputartifact::Content::Raw(outputartifact::ContentRaw {
+                    data: b"THEIRS\n".to_vec(),
+                    path: "pkg/a.txt".to_string(),
+                    x: false,
+                }),
+                hashout: "theirs".to_string(),
+            };
+            // The hook is sync, on a runtime's thread.
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    let _gateway = other
+                        .result_lock()
+                        .try_lock_target(&fmt_addr())
+                        .expect("gateway")
+                        .expect("the run let go of its gateway");
+                    tokio::runtime::Runtime::new()
+                        .expect("runtime")
+                        .block_on(other.cache_locally(
+                            &StdCancellationToken::new(),
+                            &fmt_addr(),
+                            hashin,
+                            vec![theirs],
+                            false,
+                        ))
+                        .expect("rebuild");
+                });
+            });
+        })
+        .await?;
+
+        let (second, ev) = resolve_collecting_events(&engine, &fmt_addr()).await;
+        second?;
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("pkg/a.txt"))?,
+            "HELLO\n",
+            "the fixpoint holds the rebuild's bytes"
+        );
+        assert_eq!(executions(&ev, "//pkg:fmt"), 0, "no fixpoint: {ev:?}");
+        Ok(())
+    }
+
+    /// While another process builds the target, the fixpoint is neither waited
+    /// for nor written: the run ends, and the next one executes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_fixpoint_while_the_target_is_being_built() -> anyhow::Result<()> {
+        let building = SArc::new(std::sync::Mutex::new(None));
+        let (engine, _root) = first_fmt_run_with({
+            let building = SArc::clone(&building);
+            move |other, _| {
+                let gateway = other
+                    .result_lock()
+                    .try_lock_target(&fmt_addr())
+                    .expect("gateway")
+                    .expect("the run let go of its gateway");
+                *building.lock().expect("building") = Some(gateway);
+            }
+        })
+        .await?;
+        let stored = engine.local_cache.list_target_entries(&fmt_addr())?;
+        assert_eq!(stored.len(), 1, "written beside the target's build");
+        drop(building.lock().expect("building").take());
+
+        let (second, ev) = resolve_collecting_events(&engine, &fmt_addr()).await;
+        second?;
+        assert_eq!(executions(&ev, "//pkg:fmt"), 1, "{ev:?}");
+        Ok(())
+    }
+
     /// Same window, different edit: a file the write-back left alone (already
     /// formatted, so its bytes were not rewritten) is edited. The recomputed key
     /// covers the edit; the revision under it holds the pre-edit bytes. Stored,
