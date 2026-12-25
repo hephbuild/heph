@@ -1897,8 +1897,7 @@ async fn two_requests_whose_walks_need_what_the_other_reads_both_finish() -> any
 }
 
 /// The same cycle between two engines on one home, as two `heph` processes
-/// are: only the lock files are common to them, so each announces its own
-/// blocked rebuild to its own lookups.
+/// are: only the lock files are common to them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_engines_whose_walks_need_what_the_other_reads_both_finish() -> anyhow::Result<()> {
     a_lock_cycle_between_two_requests(true).await

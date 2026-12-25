@@ -292,16 +292,15 @@ impl Ran {
 /// drained. A failure carries the root causes the request recorded, as the
 /// CLI renders them.
 async fn run(engine: &Arc<Engine>, addr: &str) -> Ran {
+    run_with(engine, addr, &ResultOptions::default()).await
+}
+
+async fn run_with(engine: &Arc<Engine>, addr: &str, opts: &ResultOptions) -> Ran {
     let addr = parse_addr(addr).expect("parse addr");
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let rs = engine.new_state_with_events(false, Some(tx));
     let res = Arc::clone(engine)
-        .result_addr(
-            rs.clone(),
-            &addr,
-            OutputMatcher::All,
-            &ResultOptions::default(),
-        )
+        .result_addr(rs.clone(), &addr, OutputMatcher::All, opts)
         .await
         .map_err(|err| {
             let causes: Vec<String> = rs
@@ -665,6 +664,16 @@ target(name = "hp", driver = "hostpaths", run = "sleep 0.5; echo $RANDOM$RANDOM$
 /// again because its path is there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn host_path_back_mid_rerun_is_not_a_hit() -> anyhow::Result<()> {
+    late_request_waits_for_the_rerun(false).await
+}
+
+/// The same when the re-run is a forced one, which looks for no entry itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn host_path_back_mid_forced_rerun_is_not_a_hit() -> anyhow::Result<()> {
+    late_request_waits_for_the_rerun(true).await
+}
+
+async fn late_request_waits_for_the_rerun(force: bool) -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let store = tempfile::tempdir()?;
     let path = store.path().join("env");
@@ -686,18 +695,22 @@ target(name = "hp", driver = "hostpaths", out = "o.txt", cache = {{"remote": Fal
     std::fs::remove_file(&go)?;
     std::fs::remove_file(&path)?;
 
-    let spawn = || {
+    let spawn = |force| {
         let engine = Arc::clone(&engine);
-        tokio::spawn(async move { run(&engine, "//pkg:hp").await })
+        let opts = ResultOptions {
+            force,
+            ..Default::default()
+        };
+        tokio::spawn(async move { run_with(&engine, "//pkg:hp", &opts).await })
     };
-    let rebuilding = spawn();
+    let rebuilding = spawn(force);
     tokio::time::timeout(std::time::Duration::from_secs(60), async {
         while !path.exists() {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
     })
     .await?;
-    let mut late = spawn();
+    let mut late = spawn(false);
     let early = tokio::time::timeout(std::time::Duration::from_millis(500), &mut late).await;
     std::fs::write(&go, b"")?;
     assert!(early.is_err(), "the late request took the stale entry");

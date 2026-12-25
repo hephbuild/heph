@@ -1879,19 +1879,34 @@ async fn a_credential_that_needs_itself_ends_for_all_who_use_it() -> anyhow::Res
         )]),
         ..target(at, &[], &[])
     };
-    // `ring`: what of `//cred:d`'s uses the credential, if anything.
+    let uses_only = |credential: &str| {
+        let of = Value::List(vec![Value::String(credential.to_owned())]);
+        ("credentials".to_owned(), of)
+    };
+    // `ring`: what of `//cred:d`'s uses the credential, if anything. Or the
+    // minting target does itself (`own`), or `//cred:d` uses another
+    // credential, whose minting target does (`two`).
     let make = |ring: &str, held: &Arc<Semaphore>| {
-        let mint = Target {
+        let mint = |at: &str, config: Vec<(String, Value)>| Target {
             run: Some(r#"echo '{"t":"x"}' > $OUT_CREDENTIAL"#.into()),
             out: HashMap::from([("credential".to_owned(), vec!["cred.json".to_owned()])]),
             cache: Some(Value::Bool(false)),
-            raw_config: HashMap::from([("runtime_deps".to_owned(), Value::String(D.to_owned()))]),
-            ..target("//cred:p", &[], &[])
+            raw_config: HashMap::from_iter(config),
+            ..target(at, &[], &[])
         };
-        let d = if ring == "run" {
-            uses(D)
-        } else {
-            target(D, &[], &[])
+        let mut config = vec![("runtime_deps".to_owned(), Value::String(D.to_owned()))];
+        if ring == "own" {
+            config.push(uses_only("//auth:k"));
+        }
+        let mint_k = mint("//cred:p", config);
+        let mint_j = mint("//cred:q", vec![uses_only("//auth:k")]);
+        let d = match ring {
+            "run" => uses(D),
+            "two" => Target {
+                raw_config: HashMap::from([uses_only("//auth:j")]),
+                ..target(D, &[], &[])
+            },
+            _ => target(D, &[], &[]),
         };
         let v = if ring == "get" {
             uses(V)
@@ -1899,7 +1914,8 @@ async fn a_credential_that_needs_itself_ends_for_all_who_use_it() -> anyhow::Res
             target(V, &[], &[])
         };
         let targets = vec![
-            mint,
+            mint_k,
+            mint_j,
             d,
             v,
             uses(U),
@@ -1911,6 +1927,8 @@ async fn a_credential_that_needs_itself_ends_for_all_who_use_it() -> anyhow::Res
             auth: Some(
                 r#"target(name = "k", driver = "auth.credential", sources = ["//cred:p"],
        present = {"env": {"T": "${t}"}})
+target(name = "j", driver = "auth.credential", sources = ["//cred:q"],
+       present = {"env": {"J": "${t}"}})
 "#
                 .to_owned(),
             ),
@@ -1921,7 +1939,7 @@ async fn a_credential_that_needs_itself_ends_for_all_who_use_it() -> anyhow::Res
         graph_with(targets, &[(G, W), (D, V)], extra).map(Arc::new)
     };
     for fail_fast in MODES {
-        for ring in ["none", "run", "get"] {
+        for ring in ["none", "run", "get", "own", "two"] {
             for ask in [[U, W], [U, L], [L, W]] {
                 let at = format!("fail_fast={fail_fast}, {ring}, {ask:?}");
                 let mut alone = Vec::new();

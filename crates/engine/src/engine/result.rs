@@ -6432,6 +6432,20 @@ impl Engine {
                 // cache-off), failing `r lint //...` on already-linted trees.
                 Some(self.lock_for_build(&rs, addr).await?)
             };
+            // This run looks for no hit, but others do meanwhile, and after it
+            // if it fails: a stale entry goes first here too. One that cannot
+            // be read is what `--force` may be here to replace.
+            if durable && gateway.is_some() {
+                let max_age = def.target.cache.max_age_local;
+                match self.probe_entry(&rs, addr, hashin, max_age).await {
+                    Ok(Probe::Stale { .. }) => self.delete_stale_entry(addr, hashin).await?,
+                    Ok(_) => {}
+                    Err(e) => tracing::debug!(
+                        %addr, hashin, error = %format!("{e:#}"),
+                        "forced run: the entry it replaces cannot be read"
+                    ),
+                }
+            }
             let executed = Arc::new(
                 self.clone()
                     .execute_and_cache_inner(rs.clone(), opts)
@@ -6530,18 +6544,11 @@ impl Engine {
                 return Ok(self.local_hit(&rs, addr, hashin, manifest, read).await);
             }
             probe @ (Probe::Absent | Probe::Stale { .. }) => {
-                // A stale entry (I5, D27) is a miss with a reason. One whose
-                // host path is gone loses its manifest here, before the re-run:
-                // the re-run may bring the path back long before it is done, or
-                // fail after it did, and the entry would read as live again.
-                // The gateway is enough for that: whoever resolved the entry
-                // reads its blobs, which stay. An expired entry is left as it
-                // is, since nothing makes it young again.
+                // A stale entry (I5, D27) is a miss with a reason, and is gone
+                // before its re-run (see `delete_stale_entry`).
                 let stale = match probe {
                     Probe::Stale { reason, manifest } => {
-                        if matches!(reason, StaleReason::HostPathGone { .. }) {
-                            self.delete_stale_manifest(addr, hashin).await?;
-                        }
+                        self.delete_stale_entry(addr, hashin).await?;
                         Some((reason, manifest))
                     }
                     _ => None,
@@ -8380,21 +8387,7 @@ impl Engine {
         hashin: &str,
         max_age: Option<hplugin::driver::MaxAgeLocal>,
     ) -> anyhow::Result<Probe> {
-        let max_age = max_age.map(|max_age| crate::engine::local_cache::MaxAgeProbe {
-            max_age,
-            request_start_ms: rs.data.started_at_ms,
-        });
-        let probe = match self.probe_manifest_blocking(addr, hashin, max_age).await? {
-            None => Probe::Absent,
-            Some((manifest, None)) => Probe::Live(Arc::new(manifest)),
-            Some((manifest, Some(reason))) => {
-                tracing::debug!(%addr, hashin, ?reason, "local cache entry is stale");
-                Probe::Stale {
-                    reason,
-                    manifest: Arc::new(manifest),
-                }
-            }
-        };
+        let probe = self.probe_entry(rs, addr, hashin, max_age).await?;
         if matches!(probe, Probe::Live(_)) && !rs.hash_only() {
             // Every `Live` returned here settles the cell as a local hit — the
             // optimistic probe and the re-check under the gateway both return
@@ -8414,14 +8407,46 @@ impl Engine {
         Ok(probe)
     }
 
-    /// Delete the manifest of an entry whose host path is gone, so that nothing
-    /// takes it for a hit once the path is back (I5). Only a v3 manifest
-    /// declares host paths. The caller holds the target's gateway. The blobs
-    /// stay, for a request that already resolved the entry.
-    async fn delete_stale_manifest(&self, addr: &Addr, hashin: &str) -> anyhow::Result<()> {
-        use crate::engine::local_cache::MANIFEST_V3;
+    /// [`probe_cache_manifest`](Self::probe_cache_manifest) without the events:
+    /// what the entry is, whoever asks.
+    async fn probe_entry(
+        &self,
+        rs: &RequestState,
+        addr: &Addr,
+        hashin: &str,
+        max_age: Option<hplugin::driver::MaxAgeLocal>,
+    ) -> anyhow::Result<Probe> {
+        let max_age = max_age.map(|max_age| crate::engine::local_cache::MaxAgeProbe {
+            max_age,
+            request_start_ms: rs.data.started_at_ms,
+        });
+        Ok(
+            match self.probe_manifest_blocking(addr, hashin, max_age).await? {
+                None => Probe::Absent,
+                Some((manifest, None)) => Probe::Live(Arc::new(manifest)),
+                Some((manifest, Some(reason))) => {
+                    tracing::debug!(%addr, hashin, ?reason, "local cache entry is stale");
+                    Probe::Stale {
+                        reason,
+                        manifest: Arc::new(manifest),
+                    }
+                }
+            },
+        )
+    }
+
+    /// Delete a stale entry before its re-run (I5, D27), so that nothing takes
+    /// it for a hit again: a re-run may bring a host path back long before it
+    /// is done, or fail after it did, and an entry dated ahead of the clock
+    /// comes of age. Every manifest goes: an older one left behind would be
+    /// read next, and declares no host path.
+    ///
+    /// The caller holds the target's gateway, which is enough: the blobs stay,
+    /// for a request that already resolved the entry.
+    async fn delete_stale_entry(&self, addr: &Addr, hashin: &str) -> anyhow::Result<()> {
+        use crate::engine::local_cache::MANIFESTS;
         let (cache, a, h) = (self.local_cache.clone(), addr.clone(), hashin.to_owned());
-        hcore::blocking::run(move || cache.delete_all(&a, &h, &[MANIFEST_V3]))
+        hcore::blocking::run(move || cache.delete_all(&a, &h, &MANIFESTS))
             .await
             .with_context(|| format!("deleting the stale cache entry of {addr}"))
     }
@@ -17415,11 +17440,23 @@ mod tests {
         Ok(())
     }
 
-    /// I5: a stale entry's manifest is deleted before its re-run. A re-run that
-    /// brings the path back and then fails leaves the entry absent, so the next
-    /// run misses instead of taking the old entry for a hit.
+    /// I5: a stale entry is deleted before its re-run, forced or not. A re-run
+    /// that brings the path back and then fails leaves the entry absent, so the
+    /// next run misses instead of taking the old entry for a hit.
     #[tokio::test]
     async fn stale_rerun_failing_after_a_blob_leaves_no_entry() -> anyhow::Result<()> {
+        for (force, older) in [(false, false), (true, false), (false, true)] {
+            stale_rerun_leaves_no_entry(force, older)
+                .await
+                .with_context(|| format!("force={force}, older={older}"))?;
+        }
+        Ok(())
+    }
+
+    /// `older`: an older heph wrote the revision as well, in a manifest that
+    /// declares no host path.
+    async fn stale_rerun_leaves_no_entry(force: bool, older: bool) -> anyhow::Result<()> {
+        use crate::engine::local_cache::{MANIFEST_V2, MANIFEST_V2_VERSION, ManifestV2};
         let store = tempdir()?;
         let path = store.path().join("x");
         let count = SArc::new(AtomicUsize::new(0));
@@ -17430,15 +17467,33 @@ mod tests {
         let (engine, _home, addr) = host_path_engine(driver)?;
 
         run_host_path_target(&engine, engine.new_state(), &addr).await?;
-        assert_eq!(
-            manifests_of(&engine, &addr)?.len(),
-            1,
-            "the first run wrote"
-        );
+        let first = manifests_of(&engine, &addr)?;
+        assert_eq!(first.len(), 1, "the first run wrote");
+        if older {
+            let first = first.into_iter().next().context("the first manifest")?;
+            let v2 = ManifestV2 {
+                version: MANIFEST_V2_VERSION.to_string(),
+                target: first.target,
+                created_at_nanos: first.created_at_nanos,
+                hashin: first.hashin.clone(),
+                artifacts: first.artifacts,
+            };
+            let mut w = engine
+                .local_cache
+                .writer(&addr, &first.hashin, MANIFEST_V2)?;
+            borsh::to_writer(&mut w, &v2)?;
+            w.commit()?;
+        }
         std::fs::remove_file(&path)?;
 
-        let err = run_host_path_target(&engine, engine.new_state(), &addr)
+        let opts = ResultOptions {
+            force,
+            ..Default::default()
+        };
+        let err = Arc::clone(&engine)
+            .result_addr(engine.new_state(), &addr, OutputMatcher::All, &opts)
             .await
+            .map(drop)
             .expect_err("the re-run's second artifact cannot be written");
         assert!(format!("{err:#}").contains("broken"), "{err:#}");
         assert_eq!(count.load(Ordering::SeqCst), 2, "the stale entry re-ran");
