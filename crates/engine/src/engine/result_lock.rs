@@ -322,7 +322,7 @@ impl ResultLock {
         match self {
             ResultLock::Fs { locks, .. } => {
                 let guard = locks.gateways.lock(addr.clone(), ctoken).await?;
-                stamp_pid(Some(guard.get()));
+                stamp_pid(guard.get());
                 Ok(TargetGuard::Fs(guard))
             }
             ResultLock::Mem(locks) => Ok(TargetGuard::Mem(
@@ -337,7 +337,7 @@ impl ResultLock {
         match self {
             ResultLock::Fs { locks, .. } => match locks.gateways.try_lock(addr.clone())? {
                 Some(guard) => {
-                    stamp_pid(Some(guard.get()));
+                    stamp_pid(guard.get());
                     Ok(Some(TargetGuard::Fs(guard)))
                 }
                 None => Ok(None),
@@ -537,16 +537,7 @@ fn inner_lock_path(dir: &Path, addr: &Addr, hashin: &str) -> PathBuf {
 /// is a second, independent check rather than a belt on the first.
 ///
 /// [`holder_pid`]: ResultLock::holder_pid
-fn stamp_pid(gateway: Option<&FWriteGuard>) {
-    debug_assert!(
-        gateway.is_some(),
-        "pid stamp with no held gateway guard: the guard owns the gateway for \
-         its whole observable lifetime"
-    );
-    let Some(gateway) = gateway else {
-        tracing::debug!("gateway guard unavailable for pid stamp");
-        return;
-    };
+fn stamp_pid(gateway: &FWriteGuard) {
     let stamp = format!("{}\n", std::process::id());
     if let Err(err) = gateway.write_contents(stamp.as_bytes()) {
         tracing::debug!(error = %err, "stamping pid into gateway lock file");
@@ -1117,7 +1108,7 @@ mod tests {
         std::fs::remove_file(&path).expect("unlink held lock file");
         std::fs::write(&path, b"decoy").expect("decoy");
 
-        stamp_pid(Some(&held));
+        stamp_pid(&held);
 
         let expected = format!("{}\n", std::process::id());
         let mut buf = vec![0u8; expected.len()];

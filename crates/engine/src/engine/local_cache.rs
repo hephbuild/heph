@@ -1,7 +1,6 @@
 use crate::engine::Engine;
 use crate::engine::cache_codec;
 use crate::engine::driver::outputartifact;
-use crate::engine::link::LinkedTargetDef;
 use crate::engine::result::ArtifactMeta;
 use anyhow::Context;
 use borsh::{BorshDeserialize, BorshSerialize};
@@ -1144,13 +1143,13 @@ impl Engine {
     #[cfg(test)]
     pub async fn cache_locally(
         &self,
-        ctoken: &dyn Cancellable,
+        _ctoken: &dyn Cancellable,
         addr: &Addr,
         hashin: &str,
         artifacts: Vec<outputartifact::OutputArtifact>,
         tmp: bool,
     ) -> anyhow::Result<Vec<CacheArtifact>> {
-        self.cache_locally_with_host_paths(ctoken, addr, hashin, artifacts, &[], tmp)
+        self.cache_locally_with_host_paths(addr, hashin, artifacts, &[], tmp)
             .await
             .map(|stored| stored.artifacts)
     }
@@ -1165,7 +1164,6 @@ impl Engine {
     /// manifest names, which gc deletes.
     pub(crate) async fn cache_locally_with_host_paths(
         &self,
-        _ctoken: &dyn Cancellable,
         addr: &Addr,
         hashin: &str,
         artifacts: Vec<outputartifact::OutputArtifact>,
@@ -1493,7 +1491,7 @@ impl Engine {
 
     /// [`read_manifest`](Self::read_manifest) against a cache handle rather than
     /// `&self`, so it can be moved into a blocking job (which must be `'static`
-    /// — see [`read_manifest_blocking`](Self::read_manifest_blocking)).
+    /// — see [`read_resolved_manifest_blocking`](Self::read_resolved_manifest_blocking)).
     pub(crate) fn read_manifest_from(
         cache: &Arc<dyn LocalCache>,
         addr: &Addr,
@@ -1711,30 +1709,28 @@ impl Engine {
         Self::manifest_landed_blocking(&*self.local_cache, addr, dst_key, &bytes, copied.len())
     }
 
-    /// Async wrapper over the sync [`read_manifest`](Self::read_manifest) for the
-    /// result hot path. The backend `reader` + `borsh::from_slice` is the expensive
-    /// half of a cache lookup, so its result is stashed and reused across the
-    /// presence-probe and the per-caller output read (see `LockedResolution::manifest`).
-    ///
-    /// Through `hcore::blocking::run` (see `hcore::blocking` for why not
-    /// inline): this runs once per target on the hot path, and a backend read
-    /// plus a borsh parse is more than a runtime worker should disappear into.
+    /// Async wrapper over the sync [`read_manifest`](Self::read_manifest).
+    #[cfg(test)]
     pub(crate) async fn read_manifest_blocking(
         &self,
         _ctoken: &dyn Cancellable,
         addr: &Addr,
         hashin: &str,
     ) -> anyhow::Result<Option<Manifest>> {
-        // Cloned rather than borrowed: a pool job outlives a dropped caller future
-        // (cancellation), so it cannot borrow the caller's frame. An `Addr` plus a
-        // hash is a handful of small strings — cheap next to the read itself.
         let (local_cache, addr, hashin) =
             (self.local_cache.clone(), addr.clone(), hashin.to_string());
         hcore::blocking::run(move || Self::read_manifest_from(&local_cache, &addr, &hashin)).await
     }
 
-    /// [`read_manifest_blocking`](Self::read_manifest_blocking), with what the
-    /// store entry says about the manifest.
+    /// The manifest of `(addr, hashin)`, with what the store entry says about
+    /// it, for the result hot path. The backend `reader` + `borsh::from_slice`
+    /// is the expensive half of a cache lookup, so its result is stashed and
+    /// reused across the presence-probe and the per-caller output read (see
+    /// `GuardSlot`).
+    ///
+    /// Through `hcore::blocking::run` (see `hcore::blocking` for why not
+    /// inline): this runs once per target on the hot path, and a backend read
+    /// plus a borsh parse is more than a runtime worker should disappear into.
     pub(crate) async fn read_resolved_manifest_blocking(
         &self,
         addr: &Addr,
@@ -1745,7 +1741,7 @@ impl Engine {
         hcore::blocking::run(move || Self::read_newest_manifest(&local_cache, &addr, &hashin)).await
     }
 
-    /// [`read_manifest_blocking`](Self::read_manifest_blocking), plus why the
+    /// [`read_resolved_manifest_blocking`](Self::read_resolved_manifest_blocking), plus why the
     /// entry may not be served, in the same blocking job (I4): the read that
     /// decides a local hit. A host path it declares is gone; or, for a target
     /// with `max_age`, the manifest's `written_at` is too old for it (D27). An
@@ -1999,10 +1995,11 @@ impl Engine {
 
     /// This caller's artifacts of the revision `hashin`, read from its
     /// manifest, and the revision's metas ([`Manifest::artifacts_meta`]).
+    #[cfg(test)]
     pub async fn artifacts_from_local_cache(
         &self,
         ctoken: &dyn Cancellable,
-        def: &LinkedTargetDef,
+        def: &crate::engine::link::LinkedTargetDef,
         hashin: &str,
         outputs: Vec<String>,
     ) -> anyhow::Result<Option<(Vec<CacheArtifact>, Arc<[ArtifactMeta]>)>> {
@@ -3799,7 +3796,7 @@ mod tests {
 
             armed.store(true, std::sync::atomic::Ordering::SeqCst);
             let rebuilt = engine
-                .cache_locally_with_host_paths(&ctoken, &addr, "H", both(b"new"), &[], false)
+                .cache_locally_with_host_paths(&addr, "H", both(b"new"), &[], false)
                 .await;
             match rebuilt {
                 Err(e) => {
@@ -3877,14 +3874,7 @@ mod tests {
         let addr = test_addr();
         let def = linked_def(&addr);
         let ours = engine
-            .cache_locally_with_host_paths(
-                &ctoken,
-                &addr,
-                "P",
-                vec![raw_artifact("a", b"ours")],
-                &[],
-                false,
-            )
+            .cache_locally_with_host_paths(&addr, "P", vec![raw_artifact("a", b"ours")], &[], false)
             .await
             .expect("ours");
         let want = decoded_output(&engine, &def, "P").await;
@@ -4102,13 +4092,11 @@ mod tests {
     #[tokio::test]
     async fn v3_and_v2_both_present_reads_v3() {
         let (engine, dir) = test_engine();
-        let ctoken = StdCancellationToken::new();
         let addr = test_addr();
         let def = linked_def(&addr);
         plant_v2_fixture(&engine);
         engine
             .cache_locally_with_host_paths(
-                &ctoken,
                 &addr,
                 V2_FIXTURE_HASHIN,
                 vec![raw_artifact("a", b"v3 bytes, not the fixture's")],
@@ -4167,7 +4155,6 @@ mod tests {
             ("sqlite", test_engine()),
             ("spill", test_engine_spilling_at(1)),
         ] {
-            let ctoken = StdCancellationToken::new();
             let addr = test_addr();
             let paths = hplugin::driver::HostPath::list([
                 dir.path().join("b").to_str().expect("utf-8"),
@@ -4176,7 +4163,6 @@ mod tests {
             .expect("paths");
             engine
                 .cache_locally_with_host_paths(
-                    &ctoken,
                     &addr,
                     "ROUNDTRIP",
                     vec![raw_artifact("a", &[5u8; 4096])],
@@ -4214,14 +4200,12 @@ mod tests {
     #[tokio::test]
     async fn duplicate_and_persist_carry_host_paths() {
         let (engine, dir) = test_engine();
-        let ctoken = StdCancellationToken::new();
         let addr = test_addr();
         let paths = [host_path(dir.path(), "store")];
         let want = vec![paths[0].as_str().to_owned()];
 
         engine
             .cache_locally_with_host_paths(
-                &ctoken,
                 &addr,
                 "PRIMARYHASH",
                 vec![raw_artifact("a", b"dup me")],
@@ -4243,7 +4227,6 @@ mod tests {
 
         let stored = engine
             .cache_locally_with_host_paths(
-                &ctoken,
                 &addr,
                 "TMPHASH",
                 vec![raw_artifact("a", b"persist me")],
@@ -4314,7 +4297,6 @@ mod tests {
         let (engine, dir) = engine_with_remote(&remote_uri);
         engine
             .cache_locally_with_host_paths(
-                &ctoken,
                 &addr,
                 "HOSTLOCAL",
                 vec![raw_artifact("a", b"host-local payload")],

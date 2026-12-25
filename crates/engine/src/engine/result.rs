@@ -2359,17 +2359,10 @@ pub(crate) struct LockedResolution {
     /// remote cache pulls just the blobs each caller asked for rather than every
     /// output group (the lazy-pull invariant this preserves).
     executed: Option<Arc<ExecutedArtifacts>>,
-    /// The parsed manifest of a pre-existing cache hit, captured once by the
-    /// presence-probe and reused by every `(outputs, is_top)` caller in
-    /// [`execute_and_cache`] — so each caller filters its own outputs from this
-    /// shared manifest instead of re-reading + re-deserializing it from the cache
-    /// backend. `Some` exactly when `executed` is `None` (a pre-existing hit);
-    /// `None` on the execute / force / shell paths (no pre-existing manifest).
-    manifest: Option<Arc<ResolvedManifest>>,
-    /// `manifest`'s [`Manifest::artifacts_meta`], built once with it: the
-    /// revision's contribution to its dependents' keys, shared by every caller
-    /// rather than rebuilt per `(outputs, is_top)` cell. `Some` exactly when
-    /// `manifest` is.
+    /// The [`Manifest::artifacts_meta`] of a pre-existing hit's manifest, which
+    /// `guard` holds: the revision's contribution to its dependents' keys,
+    /// built once and shared by every caller rather than rebuilt per
+    /// `(outputs, is_top)` cell. `Some` exactly when `executed` is `None`.
     manifest_meta: Option<Arc<[ArtifactMeta]>>,
     /// The remote revision this hit's blobs can be pulled from — resolved
     /// **lazily**, by the first caller that finds a blob it needs is not local.
@@ -2556,12 +2549,12 @@ fn manifest_outputs(manifest: &Manifest) -> Vec<DependentOutput<'_>> {
 
 /// Whether both manifests name the same blobs, holding the same content.
 fn same_blobs(a: &Manifest, b: &Manifest) -> bool {
-    let blobs = |m: &'_ Manifest| -> std::collections::BTreeSet<[String; 3]> {
+    fn blobs(m: &Manifest) -> std::collections::BTreeSet<[&str; 3]> {
         m.artifacts
             .iter()
-            .map(|a| [a.name.clone(), a.group.clone(), a.hashout.clone()])
+            .map(|a| [a.name.as_str(), a.group.as_str(), a.hashout.as_str()])
             .collect()
-    };
+    }
     blobs(a) == blobs(b)
 }
 
@@ -5783,48 +5776,33 @@ impl Engine {
             // riding read. Silent — the shared cell already emitted the addr's
             // hit/miss event; re-emitting per caller would double-count. Reuse the
             // manifest the probe already parsed (shared across all callers of this
-            // single-flight cell) instead of re-reading + re-deserializing it;
-            // fall back to a fresh read only if it is somehow absent. A cache hit
-            // is always cache-backed (a passthrough never wrote a manifest), so
-            // every artifact maps through `from_cache`.
+            // single-flight cell) instead of re-reading + re-deserializing it.
             None => {
-                let revision = riding
-                    .as_ref()
-                    .map(|held| Arc::clone(&held.manifest))
-                    .or_else(|| locked.guard.as_ref().map(|slot| slot.manifest()))
-                    .or_else(|| locked.manifest.clone());
-                let res = match (&revision, &locked.manifest_meta) {
-                    (Some(manifest), Some(meta)) => self
-                        .read_revision(
-                            &rs,
-                            def,
-                            opts.hashin.as_str(),
-                            &locked.remote,
-                            manifest,
-                            &outputs,
-                        )
-                        .await?
-                        .map(|arts| (arts, Arc::clone(meta))),
-                    _ => self
-                        .clone()
-                        .artifacts_from_local_cache(
-                            rs.ctoken(),
-                            def,
-                            opts.hashin.as_str(),
-                            outputs.clone(),
-                        )
-                        .await?
-                        .map(|(arts, meta)| {
-                            let arts = arts.into_iter().map(ResultArtifact::from_cache);
-                            (arts.collect(), meta)
-                        }),
+                let (Some(slot), Some(meta)) = (&locked.guard, &locked.manifest_meta) else {
+                    anyhow::bail!(
+                        "{}: a cache hit with no revision to read",
+                        def.target.addr.format()
+                    );
                 };
-                match res {
-                    Some((cached, meta)) => Served {
+                let manifest = riding
+                    .as_ref()
+                    .map_or_else(|| slot.manifest(), |held| Arc::clone(&held.manifest));
+                let read = self
+                    .read_revision(
+                        &rs,
+                        def,
+                        opts.hashin.as_str(),
+                        &locked.remote,
+                        &manifest,
+                        &outputs,
+                    )
+                    .await?;
+                match read {
+                    Some(cached) => Served {
                         cached,
-                        meta,
+                        meta: Arc::clone(meta),
                         streamed: false,
-                        revision,
+                        revision: Some(manifest),
                     },
                     // The entry was confirmed but its bytes are unavailable: a
                     // remote object expired before the read, a transfer failed, or
@@ -6328,13 +6306,13 @@ impl Engine {
     ) -> (Arc<LockedResolution>, Option<Arc<ResultReadGuard>>) {
         // The target resolved: its last failure is stale. Under the read.
         rs.clear_failure(&self.failure_slots, addr).await;
-        let (slot, read) = GuardSlot::new(addr, hashin, Arc::clone(&manifest), read);
+        let meta = manifest.artifacts_meta();
+        let (slot, read) = GuardSlot::new(addr, hashin, manifest, read);
         (
             Arc::new(LockedResolution {
                 guard: Some(slot),
                 executed: None,
-                manifest_meta: Some(manifest.artifacts_meta()),
-                manifest: Some(manifest),
+                manifest_meta: Some(meta),
                 remote: RemoteCell::new(),
                 // Announced only outside a hash-only request (see
                 // `probe_cache_manifest`), so only then is it a hit to take back.
@@ -6463,7 +6441,6 @@ impl Engine {
                 Arc::new(LockedResolution {
                     guard,
                     executed: Some(executed),
-                    manifest: None,
                     manifest_meta: None,
                     remote: known_remote(None),
                     hit: None,
@@ -6694,9 +6671,10 @@ impl Engine {
         drop(gateway);
         // Exactly one of the two is `Some`: the remote hit, or this cell
         // executed.
-        let resolved = match (&executed, &manifest) {
+        let manifest_meta = manifest.as_deref().map(|m| m.artifacts_meta());
+        let resolved = match (&executed, manifest) {
             (Some(ex), _) => ex.stored(addr)?,
-            (None, Some(m)) => Arc::clone(m),
+            (None, Some(m)) => m,
             (None, None) => anyhow::bail!("{addr}: resolved with neither a manifest nor outputs"),
         };
         let (slot, read) = GuardSlot::new(addr, hashin, resolved, read);
@@ -6704,8 +6682,7 @@ impl Engine {
             Arc::new(LockedResolution {
                 guard: Some(slot),
                 executed,
-                manifest_meta: manifest.as_deref().map(|m| m.artifacts_meta()),
-                manifest,
+                manifest_meta,
                 remote,
                 hit,
                 rebuilt: Default::default(),
@@ -6814,7 +6791,7 @@ impl Engine {
             {
                 Some((arts, held)) => {
                     cached.extend(arts);
-                    _read = held;
+                    _read = Some(held);
                 }
                 // The revision is cached but its bytes are gone (evicted remote,
                 // failed transfer). The frame that actually reads those outputs
@@ -7220,24 +7197,19 @@ impl Engine {
         hashin: &str,
         locked: &LockedResolution,
         outputs: &[String],
-    ) -> anyhow::Result<Option<(Vec<ResultArtifact>, Option<Held>)>> {
-        // No manifest means this resolution executed (a settled miss, or an
-        // uncacheable force/shell run), and an execute hands back the *full* output
-        // set — so a caller that got here with something missing cannot exist, and
-        // there is nothing to read a manifest for.
-        let Some(resolved) = &locked.manifest else {
+    ) -> anyhow::Result<Option<(Vec<ResultArtifact>, Held)>> {
+        // An execute hands back the *full* output set, so a caller that got
+        // here with something missing cannot exist, and there is nothing to
+        // read. A hit always has a guard.
+        let (None, Some(slot)) = (&locked.executed, &locked.guard) else {
             return Ok(None);
         };
         // The frame may hold no read (a `meta` edge), so the revision may have
         // been replaced since it was resolved. The caller keeps this one for as
         // long as it reads the artifacts.
-        let held = match &locked.guard {
-            Some(slot) => Some(slot.hold(self, rs).await?),
-            None => None,
-        };
-        let manifest = held.as_ref().map_or(resolved, |held| &held.manifest);
+        let held = slot.hold(self, rs).await?;
         let arts = self
-            .read_revision(rs, def, hashin, &locked.remote, manifest, outputs)
+            .read_revision(rs, def, hashin, &locked.remote, &held.manifest, outputs)
             .await?;
         Ok(arts.map(|arts| (arts, held)))
     }
@@ -7708,7 +7680,6 @@ impl Engine {
                             }
                         },
                         engine.cache_locally_with_host_paths(
-                            rs.ctoken(),
                             &addr,
                             &hashin,
                             to_cache,
@@ -16129,7 +16100,6 @@ mod tests {
         let cell = |hit| LockedResolution {
             guard: None,
             executed: None,
-            manifest: None,
             manifest_meta: None,
             remote: RemoteCell::new(),
             hit,
@@ -21541,7 +21511,6 @@ mod tests {
         let locked = LockedResolution {
             guard: None,
             executed: None,
-            manifest: None,
             manifest_meta: None,
             remote: RemoteCell::new(),
             hit: None,
