@@ -42,6 +42,7 @@
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::engine::runtime_load::{POLL_DELAY_VAR, RuntimeLoad};
 use hcore::events::{BuildEvent, BuildEventKind};
 
 /// Op kinds tracked separately. Deliberately coarse: the paragraph needs to name
@@ -815,6 +816,7 @@ impl DiagState {
             workers: self.worker_permits(),
             pools: self.pools(),
             delta: None,
+            runtime: None,
             stuck: Vec::new(),
         })
     }
@@ -872,6 +874,8 @@ pub struct StallReport {
     pub workers: Option<WorkerPermits>,
     /// The admission pools, once an admission has built them.
     pub pools: Option<crate::engine::resource_pool::ResourceSnapshot>,
+    /// The host runtime's load. Filled in by [`Watchdog`], like `stuck`.
+    pub runtime: Option<RuntimeLoad>,
     /// Incomplete memoizer cells. Filled in by [`Watchdog`] after `evaluate`,
     /// which stays pure — see its docs.
     pub stuck: Vec<hcore::hmemoizer::StuckCell>,
@@ -1193,6 +1197,27 @@ fn render_pools(p: &crate::engine::resource_pool::ResourceSnapshot, now: Instant
     out
 }
 
+/// The host runtime's lines: whether anything ready is waiting for a worker.
+fn render_runtime(rt: &RuntimeLoad) -> String {
+    let delay = match &rt.poll_delay {
+        Some(d) => d.to_string(),
+        None if cfg!(tokio_unstable) => format!("not measured (re-run with {POLL_DELAY_VAR}=1)"),
+        None => "not available in this build".to_string(),
+    };
+    let mut out = format!(
+        "  runtime      {} workers; tasks: {} alive, {} ready with no worker\n",
+        rt.workers, rt.tasks, rt.queued
+    );
+    if let Some(b) = &rt.blocking {
+        out.push_str(&format!(
+            "  blocking     {} threads ({} idle); jobs queued: {}\n",
+            b.threads, b.idle, b.queued
+        ));
+    }
+    out.push_str(&format!("  poll delay   {delay}\n"));
+    out
+}
+
 pub fn render_stall(r: &StallReport) -> String {
     let mut out = String::new();
     // The build, on the first line, always. Every one of these reports is read
@@ -1254,6 +1279,10 @@ pub fn render_stall(r: &StallReport) -> String {
 
     if let Some(p) = &r.pools {
         out.push_str(&render_pools(p, Instant::now()));
+    }
+
+    if let Some(rt) = &r.runtime {
+        out.push_str(&render_runtime(rt));
     }
 
     if let Some((n, oldest, pid)) = r.lock_waits {
@@ -1563,9 +1592,11 @@ fn sample_once(
 }
 
 impl Watchdog {
+    /// `runtime` is the runtime the work runs on, read when a report fires.
     pub fn spawn(
         state: std::sync::Arc<DiagState>,
         threshold: Duration,
+        runtime: tokio::runtime::RuntimeMetrics,
         emit: impl Fn(&StallReport, &hcore::hmemoizer::ReportSnapshot) + Send + 'static,
     ) -> Self {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1608,6 +1639,7 @@ impl Watchdog {
                                 open: open - prev_open,
                             });
                         }
+                        report.runtime = Some(RuntimeLoad::sample(&runtime));
                         // Collected here rather than in `evaluate` so that stays
                         // pure and testable by passing a time: this walks live
                         // maps and formats keys, which is affordable once a stall
@@ -2007,6 +2039,65 @@ mod tests {
             s.evaluate(T.as_millis() as u64 * QUIET_EXEC_FACTOR, T)
                 .is_some(),
             "still reported at exactly the longer clock"
+        );
+    }
+
+    /// The watchdog reads the runtime it was given when it fires.
+    #[test]
+    fn a_fired_report_carries_the_runtime_it_watches() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(3)
+            .build()
+            .expect("runtime");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _watchdog = Watchdog::spawn(state(), Duration::ZERO, rt.metrics(), move |r, _| {
+            // The watchdog's thread can outlive the test, and its receiver.
+            let _sent = tx.send(r.runtime.as_ref().map(|l| l.workers));
+        });
+        let seen = rx.recv_timeout(Duration::from_secs(30)).expect("fired");
+        assert_eq!(seen, Some(3));
+    }
+
+    /// The runtime's own lines: tasks ready with no worker to run them, which
+    /// no other line can show, and how to measure the delay when it was not.
+    #[test]
+    fn the_report_says_whether_the_runtime_is_starved() {
+        let s = state();
+        s.op_start(Op::Result, "//a:b", 0);
+        let mut r = s.evaluate(61_000, T).expect("stalled");
+        let mut load = RuntimeLoad {
+            workers: 12,
+            tasks: 340,
+            queued: 7,
+            blocking: Some(crate::engine::runtime_load::BlockingLoad {
+                threads: 24,
+                idle: 3,
+                queued: 1,
+            }),
+            poll_delay: None,
+        };
+        r.runtime = Some(load.clone());
+        let text = render_stall(&r);
+        assert!(
+            text.contains(
+                "  runtime      12 workers; tasks: 340 alive, 7 ready with no worker\n  \
+                 blocking     24 threads (3 idle); jobs queued: 1\n  \
+                 poll delay   not measured (re-run with HEPH_POLL_DELAY_TRACE=1)\n"
+            ),
+            "{text}"
+        );
+        let ms = Duration::from_millis;
+        load.poll_delay = Some(crate::engine::runtime_load::PollDelay {
+            polls: 9,
+            p50: ms(0)..ms(1),
+            p99: ms(1)..ms(20),
+            max: ms(1)..ms(20),
+        });
+        r.runtime = Some(load);
+        let text = render_stall(&r);
+        assert!(
+            text.contains("  poll delay   p50 <1.0ms, p99 <20.0ms, max <20.0ms over 9 polls\n"),
+            "{text}"
         );
     }
 

@@ -2059,6 +2059,7 @@ async fn execute_async(
         hengine::engine::diag::Watchdog::spawn(
             std::sync::Arc::clone(hengine::engine::diag::global()),
             threshold,
+            tokio::runtime::Handle::current().metrics(),
             move |report, snapshot| {
                 // Best-effort and first: the paragraph points at this file, and
                 // a hang that ends with the process being killed takes every

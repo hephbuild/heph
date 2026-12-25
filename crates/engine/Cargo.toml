@@ -100,7 +100,9 @@ smallvec = "1.16"
 stacker = "0.1"
 strsim = "0.11.1"
 tar = "0.4"
-tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "io-util", "io-std", "process", "macros", "sync", "signal", "fs", "time", "tracing", "net"] }
+# `schedule-latency`: what `runtime_load` reads. It only compiles the recording
+# in; a runtime still has to ask for it.
+tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "io-util", "io-std", "process", "macros", "sync", "signal", "fs", "time", "tracing", "net", "schedule-latency"] }
 tokio-util = { version = "0.7.20", features = ["io", "io-util"] }
 tracing = "0.1"
 url = "2.5.8"
