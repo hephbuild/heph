@@ -105,6 +105,12 @@ impl PathTransform {
             && self.rename.is_none()
     }
 
+    /// Whether this transform can give a path another place, and not only drop
+    /// some.
+    pub fn moves_paths(&self) -> bool {
+        self.strip_prefix.is_some() || self.prefix.is_some() || !self.rename.is_none()
+    }
+
     /// Whether `strip_prefix`/`prefix` would be dead config.
     ///
     /// [`Rename::Sole`] fixes the destination of the only surviving file, so a

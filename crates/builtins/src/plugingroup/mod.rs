@@ -25,15 +25,17 @@
 //! change which dep hashouts get folded in. A path transform changes no dep's
 //! hashout, so a transparent one would be invisible to the cache and a consumer
 //! would happily reuse an entry built against the pre-relocation layout. Being
-//! a real target is what puts the transform in the consumer's key, via the
-//! group's own def hash and its artifacts' derived hashouts.
+//! a real target is what puts the paths the transform gives in the consumer's
+//! key, through the hashouts of the group's views.
 
+use crate::pluginfs::is_fs_addr;
 use anyhow::Context as _;
 use async_trait::async_trait;
 use hcore::hartifactcontent::{
     Content as _, PathTransform, Rename, RenamePlan, SourcePaths, ViewContent,
 };
 use hcore::hasync::Cancellable;
+use hmodel::htaddr::Addr;
 use hplugin::driver::TargetAddr;
 use hplugin::driver::{
     ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, ParseRequest,
@@ -44,6 +46,7 @@ use hplugin::driver::{
     },
 };
 use hplugin::htspec::Spec;
+use std::collections::HashMap;
 use std::sync::Arc;
 use xxhash_rust::xxh3::Xxh3;
 
@@ -211,6 +214,58 @@ fn dep_package(input: &hplugin::driver::RunInput) -> Option<String> {
     (!pkg.is_empty()).then(|| pkg.to_string())
 }
 
+/// Refuse two files that `views`, each with the dep it is of, put on one path.
+///
+/// A consumer stages every view of a group as that group's own output, so its
+/// own collision check cannot see two deps here: the later of the two files
+/// would win, by the order of a list that no key holds.
+///
+/// The rule is the one a sandbox has for two producers (`OutputClaims::claim`
+/// in `driver-support`): one file that is reached twice is fine. That is one
+/// source path of one target, or of two fs targets, which only expose the
+/// workspace. A support file keeps its path, and an output can still be moved
+/// onto it.
+///
+/// No bytes are read, and the outputs are listed already. The support files
+/// are listed only where one can collide, and a consumer that stages the view
+/// uses that listing.
+fn refuse_collisions(
+    transform: &PathTransform,
+    views: &[(&Addr, Arc<ViewContent>)],
+) -> anyhow::Result<()> {
+    let one_dep = views
+        .windows(2)
+        .all(|w| matches!(w, [(a, _), (b, _)] if a == b));
+    if one_dep && (views.len() < 2 || !transform.moves_paths()) {
+        return Ok(());
+    }
+
+    let mut placed: HashMap<&std::path::Path, (&Addr, &std::path::Path)> = HashMap::new();
+    for (dep, view) in views {
+        let mapping = view
+            .mapping()
+            .with_context(|| format!("listing paths of dep '{dep}'"))?;
+        for (src, dst) in mapping.pairs() {
+            let Some((other, other_src)) = placed.insert(dst, (dep, src)) else {
+                continue;
+            };
+            let same_target = other == *dep || (is_fs_addr(other) && is_fs_addr(dep));
+            if other_src == src && same_target {
+                continue;
+            }
+            anyhow::bail!(
+                "path collision: '{}' of {other} and '{}' of {dep} both land on '{}' — \
+                 put the two deps in groups of their own, each with another `prefix`, or \
+                 leave one of the files out",
+                other_src.display(),
+                src.display(),
+                dst.display(),
+            );
+        }
+    }
+    Ok(())
+}
+
 pub struct Driver;
 
 #[async_trait]
@@ -271,13 +326,15 @@ impl hplugin::driver::Driver for Driver {
                     dep_name: name.to_owned(),
                     // An aggregate group's slot reaches no key: its members
                     // fill the consumer's. A relocating one's reaches its own
-                    // `hashin`, which leaves out what else decides its paths:
-                    // the package each dep's patterns match relative to.
-                    // Nothing is stored under that `hashin` (the group is
-                    // never cached), its consumers key on its views, and the
-                    // memo of `${read://…}` values, which holds an uncached
-                    // producer's `hashin`, tells two groups apart by the
-                    // address in their def hash (below).
+                    // `hashin`, which can leave out what else decides its
+                    // paths: the package each dep's patterns match relative
+                    // to. The def hash (below) holds the addresses written
+                    // here, but not those of a nested aggregate group's
+                    // members. No revision is stored under that `hashin` (the
+                    // group is never cached), and its consumers key on its
+                    // views' hashouts, which hold the paths. Only the memo of
+                    // `${read://…}` values is under it: `Engine::read_key`
+                    // says what that leaves.
                     slot: Some(InputSlot::new("deps", name)),
                 })
             })
@@ -419,6 +476,7 @@ impl hplugin::driver::Driver for Driver {
         let mut sources = sources.into_iter();
 
         let mut artifacts = Vec::with_capacity(req.inputs.len());
+        let mut views = Vec::with_capacity(req.inputs.len());
         for (i, input) in req.inputs.iter().enumerate() {
             match input.artifact.r#type {
                 // Support files are an all-or-nothing per-dep set that
@@ -445,6 +503,7 @@ impl hplugin::driver::Driver for Driver {
                     let hashout = view.hashout().with_context(|| {
                         format!("hashout of support artifact from '{}'", input.source_addr)
                     })?;
+                    views.push((&input.source_addr, Arc::clone(&view)));
                     artifacts.push(outputartifact::OutputArtifact {
                         group: String::new(),
                         name: format!("support_{i}"),
@@ -481,6 +540,7 @@ impl hplugin::driver::Driver for Driver {
                     let hashout = view
                         .hashout()
                         .with_context(|| format!("hashout of view over '{}'", input.source_addr))?;
+                    views.push((&input.source_addr, Arc::clone(&view)));
                     artifacts.push(outputartifact::OutputArtifact {
                         group: String::new(),
                         name: format!("view_{i}"),
@@ -493,6 +553,9 @@ impl hplugin::driver::Driver for Driver {
                 }
             }
         }
+
+        refuse_collisions(transform, &views)
+            .with_context(|| format!("group {}", req.target.addr.format()))?;
 
         Ok(RunResponse {
             artifacts,
@@ -516,6 +579,7 @@ mod tests {
     use hcore::htvalue::Value;
     use hmodel::htaddr::parse_addr;
     use hplugin::driver::Driver as EDriver;
+    use hplugin::driver::inputartifact::Type as InputType;
     use hplugin::provider::TargetSpec;
     use std::collections::HashMap;
 
@@ -1131,22 +1195,35 @@ mod tests {
         def: &TargetDef,
         deps: &[Arc<FakeArtifact>],
     ) -> anyhow::Result<RunResponse> {
-        let inputs: Vec<hplugin::driver::RunInput> = deps
+        let inputs = deps
             .iter()
-            .enumerate()
-            .map(|(i, dep)| hplugin::driver::RunInput {
-                artifact: hplugin::driver::inputartifact::InputArtifact {
-                    r#type: hplugin::driver::inputartifact::Type::Dep,
-                    origin_id: format!("dep{i}"),
-                    content: Arc::clone(dep) as Arc<dyn hcore::hartifactcontent::Content>,
-                },
-                origin_id: format!("dep{i}"),
-                source_addr: parse_addr("//pkg:a").expect("addr"),
-                filters: vec![],
-                annotations: Default::default(),
-            })
+            .map(|dep| input("//pkg:a", InputType::Dep, dep))
             .collect();
+        run_group_inputs(def, inputs).await
+    }
 
+    fn input(
+        addr: &str,
+        r#type: InputType,
+        content: &Arc<FakeArtifact>,
+    ) -> hplugin::driver::RunInput {
+        hplugin::driver::RunInput {
+            artifact: hplugin::driver::inputartifact::InputArtifact {
+                r#type,
+                origin_id: addr.to_owned(),
+                content: Arc::clone(content) as Arc<dyn hcore::hartifactcontent::Content>,
+            },
+            origin_id: addr.to_owned(),
+            source_addr: parse_addr(addr).expect("addr"),
+            filters: vec![],
+            annotations: Default::default(),
+        }
+    }
+
+    async fn run_group_inputs(
+        def: &TargetDef,
+        inputs: Vec<hplugin::driver::RunInput>,
+    ) -> anyhow::Result<RunResponse> {
         let request_id = "test".to_string();
         let mut req = RunRequest::new(&request_id, def, std::path::PathBuf::new());
         req.inputs = inputs;
@@ -1394,5 +1471,112 @@ mod tests {
             msg.contains("//pkg:g"),
             "error should name the group: {msg}"
         );
+    }
+
+    /// Run a group that strips `out` over one-file deps `(addr, type, path)`:
+    /// the error, or `None` where the run is accepted.
+    async fn strip_out(deps: &[(&str, InputType, &str)]) -> Option<String> {
+        let def = parse_group(&[("strip_prefix", Value::String("out".into()))]).await;
+        let inputs = deps
+            .iter()
+            .map(|(addr, r#type, path)| input(addr, *r#type, &Arc::new(FakeArtifact::new(&[path]))))
+            .collect();
+        run_group_inputs(&def, inputs)
+            .await
+            .err()
+            .map(|e| format!("{e:#}"))
+    }
+
+    /// Two deps on one path fail in both orders, whichever would have won.
+    #[tokio::test]
+    async fn deps_landing_on_one_path_are_refused() {
+        let a = ("//a:cfg", InputType::Dep, "a/out/cfg");
+        let b = ("//b:cfg", InputType::Dep, "b/out/cfg");
+        for deps in [[a, b], [b, a]] {
+            let msg = strip_out(&deps).await.expect("a collision");
+            for part in [
+                "group //pkg:g",
+                "'a/out/cfg' of //a:cfg",
+                "'b/out/cfg' of //b:cfg",
+                "land on 'cfg'",
+                "`prefix`",
+            ] {
+                assert!(msg.contains(part), "{part} is not in: {msg}");
+            }
+        }
+    }
+
+    /// Two targets that emit the same path are two files, moved or not.
+    #[tokio::test]
+    async fn one_path_of_two_targets_is_refused() {
+        let msg = strip_out(&[
+            ("//a:x", InputType::Dep, "a/out/cfg"),
+            ("//a:y", InputType::Dep, "a/out/cfg"),
+        ])
+        .await
+        .expect("a collision");
+        assert!(msg.contains("//a:x") && msg.contains("//a:y"), "{msg}");
+    }
+
+    /// One dep listed twice, or two views of the same workspace file, is one
+    /// file on its one path.
+    #[tokio::test]
+    async fn one_file_reached_twice_is_accepted() {
+        for [first, second] in [
+            ["//a:cfg", "//a:cfg"],
+            ["//@heph/fs:file@f=out/cfg", "//@heph/fs:glob@p=out"],
+        ] {
+            let refused = strip_out(&[
+                (first, InputType::Dep, "out/cfg"),
+                (second, InputType::Dep, "out/cfg"),
+            ])
+            .await;
+            assert_eq!(refused, None, "{first} and {second}");
+        }
+    }
+
+    /// Two workspace files are two files, though one provider exposes both.
+    #[tokio::test]
+    async fn two_workspace_files_on_one_path_are_refused() {
+        let msg = strip_out(&[
+            ("//@heph/fs:file@f=out/cfg", InputType::Dep, "out/cfg"),
+            ("//@heph/fs:file@f=cfg", InputType::Dep, "cfg"),
+        ])
+        .await
+        .expect("a collision");
+        assert!(msg.contains("'cfg' of //@heph/fs:file@f=cfg"), "{msg}");
+    }
+
+    /// A support file keeps its path, and an output of the same dep can be
+    /// moved onto it.
+    #[tokio::test]
+    async fn an_output_moved_onto_a_support_file_is_refused() {
+        let output = ("//a:t", InputType::Dep, "a/out/cfg");
+        let msg = strip_out(&[output, ("//a:t", InputType::Support, "cfg")])
+            .await
+            .expect("a collision");
+        assert!(msg.contains("'a/out/cfg' of //a:t"), "{msg}");
+
+        let refused = strip_out(&[output, ("//a:t", InputType::Support, "a/out/cfg")]).await;
+        assert_eq!(refused, None, "the support file is where the output was");
+    }
+
+    /// Support files can be many. A group that only drops files of one dep
+    /// cannot make two meet, so it does not list them.
+    #[tokio::test]
+    async fn support_files_are_listed_only_where_they_can_collide() {
+        let listed = async |key: &str, value: &str| {
+            let def = parse_group(&[(key, Value::String(value.into()))]).await;
+            let support = Arc::new(FakeArtifact::new(&["lib"]));
+            let output = Arc::new(FakeArtifact::new(&["bin"]));
+            let inputs = vec![
+                input("//a:t", InputType::Dep, &output),
+                input("//a:t", InputType::Support, &support),
+            ];
+            run_group_inputs(&def, inputs).await.expect("run");
+            support.listed.load(std::sync::atomic::Ordering::Relaxed)
+        };
+        assert_eq!(listed("include", "bin").await, 0);
+        assert_eq!(listed("prefix", "x").await, 1);
     }
 }
