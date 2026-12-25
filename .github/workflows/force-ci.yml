@@ -1,0 +1,66 @@
+name: Force CI
+
+# `ci/force-ci` builds a middle layer of a stack that `heph.yml`'s gate skips.
+#
+# Its own workflow because GitHub cannot filter `labeled` by label name: with
+# the trigger in `heph.yml`, every label change on a PR cancelled its CI and
+# started it over. Here any other label is one skipped job, under a name no
+# ruleset requires. Never make "Re-run CI" a required check: skipped passes.
+#
+# The gate reads labels live, so re-running the PR's CI run is enough for it to
+# see this one, added or removed. A PR that targets the default branch always
+# builds, so the label does nothing there.
+
+on:
+  pull_request:
+    types: [labeled, unlabeled]
+
+permissions:
+  actions: write
+  pull-requests: read
+
+jobs:
+  rerun:
+    name: Re-run CI
+    if: >-
+      github.event.label.name == 'ci/force-ci' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.ref != github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency: force-ci-${{ github.event.pull_request.number }}
+    steps:
+      - name: Re-run the PR's CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          # A push since the label has its own run, whose gate reads the label.
+          # Re-running the older commit's would cancel it: same concurrency group.
+          stop_if_moved() {
+            local head
+            head=$(gh pr view "$PR" --json headRefOid --jq .headRefOid)
+            if [ "$head" != "$SHA" ]; then
+              echo "::notice::The PR is now at $head, which has a run of its own."
+              exit 0
+            fi
+          }
+          stop_if_moved
+          run=$(gh run list --workflow heph.yml --event pull_request \
+            --branch "$BRANCH" --commit "$SHA" --limit 1 \
+            --json databaseId --jq '.[0].databaseId // empty')
+          if [ -z "$run" ]; then
+            echo "::notice::No CI run for $SHA yet. Its gate will read the label when it starts."
+            exit 0
+          fi
+          status() { gh run view "$run" --json status --jq .status; }
+          if [ "$(status)" != completed ]; then
+            gh run cancel "$run" || true
+            until [ "$(status)" = completed ]; do sleep 5; done
+          fi
+          stop_if_moved
+          gh run rerun "$run"

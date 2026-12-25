@@ -21,11 +21,13 @@
 //!
 //!   - a new job added with no `needs:` builds on every stacked PR forever,
 //!     and no check ever complains;
-//!   - dropping `labeled` from the trigger list leaves `ci/force-ci` inert —
-//!     the label is accepted, and simply never starts a run;
-//!   - dropping `unlabeled` means taking the label off a middle layer no
-//!     longer stops its build, which keeps a whole run in the queue for the
-//!     account's limited concurrent jobs;
+//!   - losing `force-ci.yml`, or its `labeled`/`unlabeled` triggers, leaves
+//!     `ci/force-ci` inert: the label is accepted and never starts a run, or
+//!     taking it off never stops one;
+//!   - `labeled` back in `heph.yml`'s trigger makes every label change cancel
+//!     the run in progress and start it over;
+//!   - a job that reads labels from `github.event` sees, on a re-run, those the
+//!     PR had when the run was created, so `force-ci.yml` would re-run a skip;
 //!   - a gate script that decides wrongly — skips a master PR or the top of a
 //!     stack, builds a middle layer — which `the_gate_script_decides_*` runs
 //!     case by case rather than reading;
@@ -273,11 +275,7 @@ fn the_gate_decides_on_the_base_branch_and_the_force_label() {
     );
 }
 
-/// Labelling a PR, and retargeting one, must each be able to start a run.
-///
-/// `labeled`: without it, labelling a stacked PR does nothing at all — the
-/// label sticks, no run is queued, and the only way to build the PR is to push
-/// to it, which is precisely what someone reaching for the label is avoiding.
+/// Retargeting a PR starts a run, and labelling one does not.
 ///
 /// `edited`: without it, GitHub's automatic retarget of a child PR onto master
 /// (when the base merges) queues nothing, and the child keeps the `skipped`
@@ -286,7 +284,7 @@ fn the_gate_decides_on_the_base_branch_and_the_force_label() {
 /// never built. This is the single assertion the gate's safety argument rests
 /// on that is not enforced anywhere else in the tree.
 #[test]
-fn a_label_or_a_retarget_can_start_a_run() {
+fn a_retarget_starts_a_run_and_a_label_does_not() {
     let workflow = workflow();
     let trigger = without_comments(&pull_request_trigger(&workflow));
     let types = trigger
@@ -296,12 +294,10 @@ fn a_label_or_a_retarget_can_start_a_run() {
         .unwrap_or_else(|| {
             panic!(
                 "`on.pull_request` declares no `types:`, so it uses the default \
-                 (opened/synchronize/reopened) and the `ci/force-ci` label \
-                 cannot start a run"
+                 (opened/synchronize/reopened) and a retarget cannot start a \
+                 run"
             )
         });
-    // Whole tokens: `unlabeled` contains `labeled`, so a substring check would
-    // pass with `labeled` itself gone.
     let listed: Vec<&str> = types
         .trim_start_matches("types:")
         .trim()
@@ -311,16 +307,10 @@ fn a_label_or_a_retarget_can_start_a_run() {
         .collect();
     let types = listed.join(", ");
     assert!(
-        listed.contains(&"labeled"),
-        "`on.pull_request.types` omits `labeled`, so adding `ci/force-ci` to a \
-         stacked PR queues nothing. Found: {types}"
-    );
-    assert!(
-        listed.contains(&"unlabeled"),
-        "`on.pull_request.types` omits `unlabeled`, so removing `ci/force-ci` \
-         from a stacked PR leaves its forced run building to completion, \
-         holding a whole run's worth of the account's concurrent jobs. \
-         Found: {types}"
+        !listed.contains(&"labeled") && !listed.contains(&"unlabeled"),
+        "`on.pull_request.types` lists a label event, so any label change \
+         cancels the PR's run and starts it over. `ci/force-ci` has its own \
+         workflow, `force-ci.yml`. Found: {types}"
     );
     assert!(
         listed.contains(&"edited"),
@@ -721,10 +711,14 @@ fn the_gate_script_decides_who_builds() {
         .expect("the `gate` job has a step with `id: decide`");
     assert_eq!(
         env_of(decide, "FORCED"),
-        Some("${{ contains(github.event.pull_request.labels.*.name, 'ci/force-ci') }}"),
-        "`FORCED` must be exactly whether the PR's *current* labels include \
-         `ci/force-ci` — on `unlabeled` too, where the payload's label list \
-         no longer has it."
+        Some("${{ steps.labels.outputs.force }}"),
+        "`FORCED` must be the label as it is now, not as the event had it"
+    );
+    assert_eq!(
+        env_of(decide, "BASE"),
+        Some("${{ steps.labels.outputs.base }}"),
+        "`BASE` must be the base as it is now: a re-run replays the old event, \
+         and would skip a PR that was retargeted at master since"
     );
     assert_eq!(
         env_of(decide, "HEAD"),
@@ -893,14 +887,8 @@ fn the_gate_picks_the_macos_runners() {
             "SAME_REPO",
             "${{ github.event.pull_request.head.repo.full_name == github.repository }}",
         ),
-        (
-            "PREMIUM_BUILD",
-            "${{ contains(github.event.pull_request.labels.*.name, 'ci/premium-mac-runner-build') }}",
-        ),
-        (
-            "PREMIUM_TEST",
-            "${{ contains(github.event.pull_request.labels.*.name, 'ci/premium-mac-runner-test') }}",
-        ),
+        ("PREMIUM_BUILD", "${{ steps.labels.outputs.premium_build }}"),
+        ("PREMIUM_TEST", "${{ steps.labels.outputs.premium_test }}"),
     ] {
         assert_eq!(env_of(pick, key), Some(expr), "`{key}`");
     }
@@ -1839,7 +1827,7 @@ fn master_always_builds_heph_bench() {
         "BUILD_BENCH is not true for every push: {inner}"
     );
     assert!(
-        arms.iter().any(|a| a.contains("'ci/perf-test'")),
+        arms.contains(&"needs.gate.outputs.perf == 'true'"),
         "BUILD_BENCH must be true for a PR labelled ci/perf-test, which runs \
          perfbench against this build: {inner}"
     );
@@ -1856,9 +1844,15 @@ fn master_always_builds_heph_bench() {
     );
     let perf = job(&wf, "perfbench").expect("a `perfbench` job");
     assert!(
-        field(perf, "if").contains("'ci/perf-test'"),
+        field(perf, "if").contains("needs.gate.outputs.perf == 'true'"),
         "perfbench and BUILD_BENCH key on the same label"
     );
+    for (id, j) in [("build", build), ("perfbench", perf)] {
+        assert!(
+            needs_of(j).iter().any(|n| n == "gate"),
+            "`{id}` reads needs.gate but does not need it, so the label is never seen"
+        );
+    }
 }
 
 fn workflow_script(name: &str) -> std::path::PathBuf {
