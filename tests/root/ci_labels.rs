@@ -145,38 +145,87 @@ fn only_force_ci_reruns_ci() {
     assert!(!cond.contains("||"), "every condition must hold: {cond}");
 
     let rerun = script(&wf, "rerun", "name", "Re-run the PR's CI");
-    // (the run's id, its status at first, the PR's head when first asked and
-    // after a cancel, the gh calls that change something)
+    // A PR's CI is two runs: 9 is heph.yml's, 10 is test-darwin.yml's.
+    // (each run's status, "" for no such run; the PR's head when first asked
+    // and after a cancel; the gh command that fails; the gh calls that change
+    // something, per run; whether the job is green)
+    let both = ["cancel rerun", "cancel rerun"];
     let cases = [
-        ("9", "completed", ["abc"; 2], "run rerun 9\n"),
+        (["completed"; 2], ["abc"; 2], "", ["rerun"; 2], true),
+        (["in_progress"; 2], ["abc"; 2], "", both, true),
         (
-            "9",
-            "in_progress",
+            ["completed", "in_progress"],
             ["abc"; 2],
-            "run cancel 9\nrun rerun 9\n",
+            "",
+            ["rerun", "cancel rerun"],
+            true,
         ),
-        ("", "", ["abc"; 2], ""),
+        ([""; 2], ["abc"; 2], "", [""; 2], true),
+        // One run missing or failing does not stop the other.
+        (["", "completed"], ["abc"; 2], "", ["", "rerun"], true),
+        (["completed", ""], ["abc"; 2], "", ["rerun", ""], true),
+        (["completed"; 2], ["abc"; 2], "rerun 9", ["rerun"; 2], false),
+        (
+            ["completed"; 2],
+            ["abc"; 2],
+            "rerun 10",
+            ["rerun"; 2],
+            false,
+        ),
+        (
+            ["completed"; 2],
+            ["abc"; 2],
+            "list heph.yml",
+            ["", "rerun"],
+            false,
+        ),
         // A push in between has its own run, which a re-run would cancel.
-        ("9", "completed", ["def"; 2], ""),
-        ("9", "in_progress", ["abc", "def"], "run cancel 9\n"),
+        (["completed"; 2], ["def"; 2], "", [""; 2], true),
+        (
+            ["in_progress", ""],
+            ["abc", "def"],
+            "",
+            ["cancel", ""],
+            true,
+        ),
+        (
+            ["", "in_progress"],
+            ["abc", "def"],
+            "",
+            ["", "cancel"],
+            true,
+        ),
     ];
-    for (id, status, [head, later], calls) in cases {
+    for (statuses, [head, later], broken, calls, green) in cases {
+        let what = format!("{statuses:?} {head} {later} {broken:?}");
         let dir = workdir();
-        std::fs::write(dir.path().join("head"), head).expect("writing the head");
-        std::fs::write(dir.path().join("status"), status).expect("writing the status");
-        std::fs::write(dir.path().join("calls"), "").expect("writing the calls");
+        let file = |name: &str, body: &str| {
+            std::fs::write(dir.path().join(name), body).expect("writing the fake's state");
+        };
+        file("head", head);
+        for (id, status) in ["9", "10"].iter().zip(statuses) {
+            file(&format!("status-{id}"), status);
+            file(&format!("calls-{id}"), "");
+        }
+        // `gh run list --workflow <workflow> …`, `gh run <verb> <id> …`.
         executable(
             &dir.path().join("bin/gh"),
             r#"#!/bin/sh
 [ "$1" = pr ] && exec cat "$HOME/head"
+case "$2 $4" in
+  "list heph.yml") id=9 ;;
+  "list test-darwin.yml") id=10 ;;
+  list*) exit 1 ;;
+  *) id=$3 ;;
+esac
+case "$2" in cancel | rerun) echo "$2" >> "$HOME/calls-$id" ;; esac
+[ -n "$BROKEN" ] && case "$BROKEN" in "$2 $3" | "$2 $4") exit 1 ;; esac
 case "$2" in
-  list) echo "$RUN" ;;
-  view) cat "$HOME/status" ;;
+  list) [ ! -s "$HOME/status-$id" ] || echo "$id" ;;
+  view) cat "$HOME/status-$id" ;;
   cancel)
-    echo "$*" >> "$HOME/calls"
-    echo completed > "$HOME/status"
-    echo "$LATER" > "$HOME/head" ;;
-  rerun) echo "$*" >> "$HOME/calls" ;;
+    echo "$LATER" > "$HOME/head"
+    echo completed > "$HOME/status-$id" ;;
 esac
 "#,
         );
@@ -184,15 +233,18 @@ esac
             rerun,
             dir.path(),
             &[
-                ("RUN", id),
+                ("BROKEN", broken),
                 ("LATER", later),
                 ("PR", "7"),
                 ("BRANCH", "feat/x"),
                 ("SHA", "abc"),
             ],
         );
-        assert!(ran.status.success(), "run={id:?} {status}: {ran:?}");
-        let made = std::fs::read_to_string(dir.path().join("calls")).expect("reading the calls");
-        assert_eq!(made, calls, "run={id:?} {status}");
+        assert_eq!(ran.status.success(), green, "{what}: {ran:?}");
+        let made = ["9", "10"].map(|id| {
+            let calls = std::fs::read_to_string(dir.path().join(format!("calls-{id}")));
+            calls.expect("reading the calls").trim().replace('\n', " ")
+        });
+        assert_eq!(made, calls, "{what}: {ran:?}");
     }
 }

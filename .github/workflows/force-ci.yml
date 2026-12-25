@@ -7,8 +7,9 @@ name: Force CI
 # started it over. Here any other label is one skipped job, under a name no
 # ruleset requires. Never make "Re-run CI" a required check: skipped passes.
 #
-# The gate reads labels live, so re-running the PR's CI run is enough for it to
-# see this one, added or removed. A PR that targets the default branch always
+# A PR's CI is two runs, `heph.yml`'s and `test-darwin.yml`'s, each behind a
+# gate of its own. The gates read labels live, so re-running both is enough for
+# them to see this one, added or removed. A PR that targets the default branch always
 # builds, so the label does nothing there.
 
 on:
@@ -49,18 +50,34 @@ jobs:
               exit 0
             fi
           }
-          stop_if_moved
-          run=$(gh run list --workflow heph.yml --event pull_request \
-            --branch "$BRANCH" --commit "$SHA" --limit 1 \
-            --json databaseId --jq '.[0].databaseId // empty')
-          if [ -z "$run" ]; then
-            echo "::notice::No CI run for $SHA yet. Its gate will read the label when it starts."
-            exit 0
-          fi
-          status() { gh run view "$run" --json status --jq .status; }
-          if [ "$(status)" != completed ]; then
-            gh run cancel "$run" || true
-            until [ "$(status)" = completed ]; do sleep 5; done
-          fi
-          stop_if_moved
-          gh run rerun "$run"
+          status() { gh run view "$1" --json status --jq .status; }
+          rerun() {
+            local run
+            stop_if_moved
+            run=$(gh run list --workflow "$1" --event pull_request \
+              --branch "$BRANCH" --commit "$SHA" --limit 1 \
+              --json databaseId --jq '.[0].databaseId // empty')
+            if [ -z "$run" ]; then
+              echo "::notice::No $1 run for $SHA yet. Its gate will read the label when it starts."
+              exit 0
+            fi
+            if [ "$(status "$run")" != completed ]; then
+              gh run cancel "$run" || true
+              until [ "$(status "$run")" = completed ]; do sleep 5; done
+            fi
+            stop_if_moved
+            gh run rerun "$run"
+          }
+          # Each in a subshell of its own, so that neither one's failure or
+          # `exit` stops the other. In the background, because `rerun || …`
+          # would turn `set -e` off inside it.
+          pids=()
+          for workflow in heph.yml test-darwin.yml; do
+            rerun "$workflow" &
+            pids+=("$!")
+          done
+          failed=0
+          for pid in "${pids[@]}"; do
+            wait "$pid" || failed=1
+          done
+          exit "$failed"

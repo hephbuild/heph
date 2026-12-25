@@ -33,6 +33,7 @@ mod codegen_removed_cli;
 mod config_schema_cli;
 mod coreutils_cli;
 mod darwin_linker;
+mod darwin_mover;
 mod darwin_test;
 mod dev_debuginfo;
 mod endpoint_cli;

@@ -1,0 +1,53 @@
+name: Move the darwin test
+
+# `ci/premium-mac-runner-test`, added or removed, moves a pull request's
+# `Test darwin/arm64` to the other runner while it is still queued.
+# `move-darwin-test.sh` does it, on the PR's `test-darwin.yml` run alone.
+#
+# As in `force-ci.yml`, any other label is one skipped job, under a name no
+# ruleset may require.
+
+on:
+  pull_request:
+    types: [labeled, unlabeled]
+
+permissions:
+  actions: write
+  contents: read
+  pull-requests: read
+
+jobs:
+  move:
+    name: Move Test darwin
+    if: >-
+      github.event.label.name == 'ci/premium-mac-runner-test' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    # More than the script's own waits add up to.
+    timeout-minutes: 30
+    # One mover at a time: a second one could cancel what the first restarted.
+    # Never cancelled, since that could be between the cancel and the re-run.
+    # GitHub keeps one pending job per group, which is enough, as a mover reads
+    # the labels when it runs. The label is in the name so that another label's
+    # skipped job cannot take that place.
+    concurrency:
+      group: move-darwin-test-${{ github.event.pull_request.number }}-${{ github.event.label.name }}
+      cancel-in-progress: false
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github/workflows
+          persist-credentials: false
+
+      - name: Move
+        id: move
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+          MACOS_RUNNER: ${{ vars.MACOS_RUNNER }}
+          MACOS_RUNNER_PREMIUM_TEST: ${{ vars.MACOS_RUNNER_PREMIUM_TEST }}
+        run: bash .github/workflows/move-darwin-test.sh
