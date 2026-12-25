@@ -8179,9 +8179,9 @@ impl Engine {
         }
 
         // Validate approval notices against the finalized input set at definition
-        // time — before any result resolution or execution — so a notice naming a
-        // non-existent input group fails fast and identically on every path.
-        Self::validate_approval(&spec, addr, def.inputs.iter().map(|i| i.origin_id.as_str()))
+        // time — before any result resolution or execution — so a notice naming
+        // no input fails fast and identically on every path.
+        Self::validate_approval(&spec, addr, def.inputs.iter().map(|i| i.slot.as_ref()))
             .with_context(|| "approval")?;
         // Same seam for `resources`: a pool the engine does not have fails at
         // definition time, on every path, and so in `heph validate`.

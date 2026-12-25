@@ -17,6 +17,7 @@
 //! Diagnostics only: none of it reaches a hash, a sandbox, an env or an argv.
 
 use crate::engine::Engine;
+use crate::engine::driver::targetdef::InputSlot;
 use crate::engine::link::LinkedTargetDef;
 use crate::engine::local_cache::{
     CacheArtifact, LocalCache, MANIFEST_CURRENT, ManifestArtifactType,
@@ -66,35 +67,72 @@ pub trait ApprovalHandler: Send + Sync {
     ) -> anyhow::Result<bool>;
 }
 
-/// Whether an input belongs to the notice group `name`. An input's `origin_id`
-/// is driver-encoded as `|`-delimited tokens with the declared group name as one
-/// segment (e.g. `dep|plan|0` for the `plan` dep group), so a notice can name the
-/// whole id or any segment.
-fn input_in_group(origin_id: &str, name: &str) -> bool {
-    origin_id == name || origin_id.split('|').any(|seg| seg == name)
+/// What a notice calls the input in `slot`: the name the target gave it, or
+/// the option it is in when it has none.
+fn notice_name(slot: &InputSlot) -> &str {
+    if slot.name.is_empty() {
+        &slot.option
+    } else {
+        &slot.name
+    }
+}
+
+/// Whether the notice `name` shows the input in `slot`. An input whose driver
+/// states no slot has no name to a target's author, so no notice shows it: its
+/// `origin_id` is the driver's own, and never read for one.
+fn notice_shows(slot: Option<&InputSlot>, name: &str) -> bool {
+    slot.is_some_and(|slot| notice_name(slot) == name)
+}
+
+/// The error on a notice that shows none of the inputs in `slots`, with the
+/// names that would.
+fn no_such_notice<'a>(
+    name: &str,
+    addr: &Addr,
+    slots: impl Iterator<Item = Option<&'a InputSlot>>,
+) -> anyhow::Error {
+    let mut names = std::collections::BTreeSet::new();
+    let mut unnamed = 0_usize;
+    for slot in slots {
+        match slot {
+            Some(slot) => {
+                names.insert(notice_name(slot));
+            }
+            None => unnamed += 1,
+        }
+    }
+    let mut msg = format!("approval notice `{name}` names no input of {addr}");
+    if !names.is_empty() {
+        let names: Vec<String> = names.into_iter().map(|n| format!("`{n}`")).collect();
+        msg.push_str(&format!("; it can name {}", names.join(", ")));
+    }
+    if unnamed > 0 {
+        msg.push_str(&format!(
+            "; the target's driver gives {unnamed} of its inputs no name a notice can use \
+             (a plugin does once rebuilt with a current SDK)"
+        ));
+    }
+    anyhow::anyhow!(msg)
 }
 
 impl Engine {
-    /// Validate that every `approval.notice` name resolves to at least one input
-    /// group of the target. Called from `get_def_inner` once the def's input set
-    /// is finalized — so a notice naming a group that does not exist fails at
-    /// definition time, before any result resolution or execution, and the error
-    /// is the same on every path (cache hit or miss). `origin_ids` are the
-    /// inputs' driver-encoded ids (see [`input_in_group`]).
+    /// Validate that every `approval.notice` name shows at least one input of
+    /// the target. Called from `get_def_inner` once the def's input set is
+    /// finalized — so a notice naming nothing fails at definition time, before
+    /// any result resolution or execution, and the error is the same on every
+    /// path (cache hit or miss). `slots` are the inputs' (see
+    /// [`notice_shows`]).
     pub(crate) fn validate_approval<'a>(
         spec: &TargetSpec,
         addr: &Addr,
-        origin_ids: impl Iterator<Item = &'a str> + Clone,
+        slots: impl Iterator<Item = Option<&'a InputSlot>> + Clone,
     ) -> anyhow::Result<()> {
         if !spec.approval.required {
             return Ok(());
         }
         for name in &spec.approval.notice {
-            if !origin_ids.clone().any(|oid| input_in_group(oid, name)) {
-                anyhow::bail!(
-                    "approval notice references `{name}`, which is not an input group of {}",
-                    addr.format()
-                );
+            if !slots.clone().any(|slot| notice_shows(slot, name)) {
+                return Err(no_such_notice(name, addr, slots));
             }
         }
         Ok(())
@@ -165,9 +203,8 @@ impl Engine {
         Ok(())
     }
 
-    /// Resolve every input group whose `origin_id` matches `name` (see
-    /// [`input_in_group`]) and return where each of their artifacts is kept,
-    /// in order. The notice name is validated up front by
+    /// Resolve every input the notice `name` shows (see [`notice_shows`]) and
+    /// return where each of their artifacts is kept, in order. The notice name is validated up front by
     /// [`Self::validate_approval`]; an empty match here would mean the input
     /// set changed between link and execute, which is still surfaced as an
     /// error.
@@ -187,13 +224,11 @@ impl Engine {
         let inputs: Vec<_> = def
             .inputs
             .iter()
-            .filter(|i| input_in_group(&i.origin_id, name))
+            .filter(|i| notice_shows(i.slot.as_ref(), name))
             .collect();
         if inputs.is_empty() {
-            anyhow::bail!(
-                "approval notice references `{name}`, which is not an input group of {}",
-                def.target.addr.format()
-            );
+            let slots = def.inputs.iter().map(|i| i.slot.as_ref());
+            return Err(no_such_notice(name, &def.target.addr, slots));
         }
 
         let mut sources = Vec::new();
@@ -517,7 +552,7 @@ impl CappedText {
 
 #[cfg(test)]
 mod tests {
-    use super::{CappedText, input_in_group};
+    use super::{CappedText, InputSlot, no_such_notice, notice_shows};
 
     fn render(cap: usize, files: &[(&str, &[u8])]) -> String {
         let mut text = CappedText::new(cap);
@@ -630,20 +665,26 @@ mod tests {
         );
     }
 
+    /// A driver that states no slot gave its input no name: no notice shows it,
+    /// not even one spelling its id, and the refusal says why.
     #[test]
-    fn group_matches_origin_id_segment() {
-        // Driver-encoded ids: the group name is one `|`-delimited segment.
-        assert!(input_in_group("dep|plan|0", "plan"));
-        assert!(input_in_group("tool|gosdk|2", "gosdk"));
-        // Whole-id match (drivers that use the bare group as origin_id).
-        assert!(input_in_group("plan", "plan"));
-    }
+    fn no_notice_shows_an_input_without_a_slot() {
+        assert!(!notice_shows(None, "plan"));
+        assert!(!notice_shows(None, ""));
 
-    #[test]
-    fn group_rejects_non_segment_match() {
-        // A substring that is not a full segment must not match.
-        assert!(!input_in_group("dep|planning|0", "plan"));
-        assert!(!input_in_group("dep|plan|0", "dep|plan"));
-        assert!(!input_in_group("dep|plan|0", "missing"));
+        let plan = InputSlot::new("deps", "plan");
+        let tool = InputSlot::new("tools", "");
+        let slots = [Some(&plan), None, Some(&tool), Some(&plan)];
+        let push = hmodel::htaddr::parse_addr("//p:push").expect("addr");
+        assert_eq!(
+            no_such_notice("diff", &push, slots.into_iter()).to_string(),
+            "approval notice `diff` names no input of //p:push; it can name `plan`, `tools`; \
+             the target's driver gives 1 of its inputs no name a notice can use \
+             (a plugin does once rebuilt with a current SDK)"
+        );
+        assert_eq!(
+            no_such_notice("diff", &push, std::iter::empty()).to_string(),
+            "approval notice `diff` names no input of //p:push"
+        );
     }
 }

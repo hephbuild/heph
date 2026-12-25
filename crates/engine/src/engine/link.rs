@@ -1,7 +1,7 @@
 use crate::engine::Engine;
 use crate::engine::driver::TargetAddr;
 use crate::engine::driver::targetdef::{
-    Input, InputMode, TOOL_HINT_ANNOTATION, TargetDef, path::Content,
+    Input, InputMode, InputSlot, TOOL_HINT_ANNOTATION, TargetDef, path::Content,
 };
 use crate::engine::request_state::RequestState;
 use anyhow::Context as _;
@@ -15,6 +15,9 @@ pub struct LinkedTargetDefInput {
     pub target: Arc<TargetDef>,
     pub output_names: Vec<String>,
     pub origin_id: String,
+    /// The place the input fills in the target, when its driver says: the
+    /// name an approval notice shows it by.
+    pub slot: Option<InputSlot>,
     /// The input's reference as written: the dep, its selection and its
     /// filters, which staging hands the run and its key record holds.
     pub r#ref: TargetAddr,
@@ -135,6 +138,7 @@ fn link_input(input: &Input, input_def: &Arc<TargetDef>) -> anyhow::Result<Linke
         target: Arc::clone(input_def),
         output_names,
         origin_id: input.origin_id.clone(),
+        slot: input.slot.clone(),
         r#ref: input.r#ref.clone(),
         hashed: input.hashed,
         annotations: input.annotations.clone(),
