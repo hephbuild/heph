@@ -37,7 +37,10 @@ reported", which is not a pass. An empty list for either workflow is not one eit
 Wait with one `gh run watch <run-id> --exit-status` per run, using `run_in_background`, never a sleep
 loop. Read each result from `gh run view <run-id> --json conclusion,jobs`, not from the watcher alone. A
 `Test darwin` run that ends `cancelled` may have been cancelled to move it to another runner
-(`ci/premium-mac-runner-test`): it is re-run under the same id, so watch it again.
+(`ci/premium-mac-runner-test`): it is re-run under the same id, so watch it again. If it is not
+re-running, look at the `move-darwin-test.yml` runs: a later label change can replace that workflow's
+red row on the PR with a skipped one. With no failed run there, GitHub cancelled the test itself, as it
+often does with a macOS job it cannot place: re-run it as in step 3.
 
 If the runs were skipped, the PR is a middle layer of a stack: its base is not `master`, and another
 open PR is stacked on it. The `gate` job's notice names that PR. Its run builds this layer's
@@ -64,7 +67,11 @@ which reads as a pass.
 
 1. **Stacked base.** `gh pr view --json baseRefName`. If the base is not `master`, run `gh pr checks <base-pr>`.
    If the same job is red there, the failure is **INHERITED**. Say so; the fix belongs in the base.
-2. **Known flakes.** If the signature matches, rerun the failed jobs with `gh run rerun "$RUN" --failed`:
+2. **Known flakes.** If the signature matches, rerun the failed jobs with `gh run rerun "$RUN" --failed`.
+   In a `Test darwin` run that keeps the runner picked before. To pick again (the labels changed, or the
+   test was cancelled for want of a runner), re-run the pick, which takes the test with it:
+   `gh run rerun --job "$(gh run view "$RUN" --json jobs --jq '.jobs[] | select(.name == "Pick the macOS runner").databaseId')"`.
+   Never change a label for it: the premium ones cost money, and only the user adds them.
 
    | Signature | Where | What it is |
    |---|---|---|

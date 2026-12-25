@@ -205,8 +205,10 @@ An unset variable falls back to `MACOS_RUNNER`, with a warning on the run; `MACO
 | Label | When it applies |
 |---|---|
 | `ci/perf-test`, `ci/premium-mac-runner-build` | from the next `CI` run: a push, or "Re-run all jobs". The gate reads labels when it runs, and "Re-run failed jobs" does not run it again |
-| `ci/premium-mac-runner-test` | at once, if `Test darwin/arm64` is still queued: `move-darwin-test.yml` cancels and re-runs the `Test darwin` run and nothing else. A test that is already running is left alone |
+| `ci/premium-mac-runner-test` | at once, if `Test darwin/arm64` is queued or was cancelled: `move-darwin-test.yml` re-runs it on the runner the labels now ask for, and leaves the `CI` run alone. A test that is running, passed or failed is left as it is |
 | `ci/force-ci` | at once: `force-ci.yml` re-runs both workflows (see "Stacked PRs") |
+
+GitHub often cancels a macOS job it cannot place; adding or removing `ci/premium-mac-runner-test` brings it back. For a **failed** darwin test, re-run the `Pick the macOS runner` job (`gh run rerun --job <job-id>`), which picks again and re-runs the test. "Re-run failed jobs" keeps the runner picked before. If a cancelled test is not re-running, look at the `move-darwin-test.yml` runs: a later label change can replace that workflow's red row on the PR with a skipped one.
 
 A red `Test darwin/arm64` or `Test linux/arm64` can be a Go smoke test: the failing test's name says so (`plugingo-e2e::testmain`, `plugingo-e2e::devenv_host_toolchain`, `plugingo-e2e::staged_toolchain`, `plugingo-e2e::split_export`).
 
