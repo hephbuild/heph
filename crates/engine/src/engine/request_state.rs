@@ -943,6 +943,11 @@ pub struct RequestStateData {
     /// request keys on one walk. Per request, so an edited BUILD file is
     /// walked again.
     pub(crate) mem_producer_closure: Memoizer<AddrKey, Result<Arc<[Addr]>, ArcErr>>,
+    /// The targets whose whole graph was walked for a cycle before a build
+    /// that may need them took its lock (`Engine::refuse_build_cycle`), and
+    /// whether under a query's look: a look records no edge in `dep_dag`, so
+    /// its walk does not stand in for the build's own.
+    pub(crate) mem_build_graph: Memoizer<(AddrKey, bool), Result<(), ArcErr>>,
     /// Each sign-in state's generation as this request read it, by state
     /// digest: read once per run, so every consumer keys alike (I-S7).
     pub(crate) sign_in_generations: crate::engine::credential::SignInGenerations,
@@ -2983,6 +2988,11 @@ impl RequestState {
         Arc::strong_count(&self.data.speculative_live) - 1
     }
 
+    /// Whether this state is part of a query's look, which records no edge.
+    pub(crate) fn is_speculative(&self) -> bool {
+        self.speculative.is_some()
+    }
+
     /// Record that a provider waits on `addr`'s build ([`DepDag::graph_roots`]):
     /// from here on, `addr` and all it depends on never wait on a cache
     /// credential's closure walk, which may be waiting on that provider.
@@ -3671,6 +3681,7 @@ impl Engine {
             mem_cache_fetch: Memoizer::with_tag_task("cache_fetch", self.runtime.clone()),
             cache_closures: Default::default(),
             mem_producer_closure: Memoizer::with_tag_task("producer_closure", self.runtime.clone()),
+            mem_build_graph: Memoizer::with_tag_task("build_graph", self.runtime.clone()),
             sign_in_generations: Default::default(),
             mem_remote_blob: Memoizer::with_tag_task("remote_blob", self.runtime.clone()),
             mem_result: Memoizer::with_tag_task("result", self.runtime.clone()),

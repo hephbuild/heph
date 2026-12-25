@@ -6467,6 +6467,7 @@ impl Engine {
             let write = if skip_lock {
                 None
             } else {
+                self.refuse_build_cycle(&rs, addr).await?;
                 // Hash-only requests may take THIS write lock, unlike the
                 // cacheable paths below. The self-deadlock they guard against
                 // needs the outer request to be riding a read guard on the
@@ -6584,6 +6585,7 @@ impl Engine {
                 .wants_remote_scratch(&rs, addr, &def.target.inputs, opts.no_scratch)
                 .await;
         self.bootstrap_cache_credentials(&rs, addr, remote).await;
+        self.refuse_build_cycle(&rs, addr).await?;
         // The write lock, without queueing behind readers of a revision that
         // has become a hit since the probe. A blocking `write` waits for every
         // reader to drain, and a reader may be a long-running consumer riding

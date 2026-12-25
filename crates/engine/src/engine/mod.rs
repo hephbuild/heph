@@ -28,6 +28,7 @@ pub use hconfig::{FuseConfig, FuseMode, get_cwd, get_root};
 mod plugin_load;
 pub use plugin_load::{clear_plugin_cache, sweep_checksum_stamps};
 pub mod approval;
+mod build_cycle;
 pub mod diag;
 pub mod execrunner_host;
 pub use approval::{ApprovalHandler, ApprovalNotice, ApprovalRequest, read_notice_from_store};

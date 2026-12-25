@@ -106,6 +106,64 @@ async fn run(ws: &Workspace, a: &str) -> (anyhow::Error, Vec<Arc<TargetFailure>>
     (err, rs.take_failures())
 }
 
+/// A cycle through `runtime_deps` alone is refused before the build takes any
+/// target's lock. No key reads such an edge, so nothing meets the cycle while
+/// hashing; met halfway, by a run already holding some of its targets, it
+/// would wait forever on another run holding the rest. Here another engine
+/// holds every target of the cycle, so a run that took or awaited one hangs.
+#[tokio::test(flavor = "multi_thread")]
+async fn runtime_cycle_refused_before_any_lock_across_two_engines() {
+    let ws = Workspace::new();
+    let t = |name: &str, dep: &str| {
+        format!(
+            r#"target(name = "{name}", driver = "bash", run = "echo ok > $OUT", out = "o.txt", runtime_deps = [":{dep}"])"#
+        )
+    };
+    ws.write_build_file(
+        "rt",
+        &[t("a", "b"), t("b", "c"), t("c", "d"), t("d", "a")].join("\n"),
+    );
+    let other = ws.reopen().expect("a second engine");
+    let other_rs = other.new_state();
+    let mut held = Vec::new();
+    for name in ["a", "b", "c", "d"] {
+        let target = addr(&format!("//rt:{name}"));
+        held.push(
+            other
+                .result_lock()
+                .lock_target(&target, other_rs.ctoken())
+                .await
+                .expect("a free target lock"),
+        );
+    }
+
+    for force in [false, true] {
+        for name in ["a", "c"] {
+            let target = addr(&format!("//rt:{name}"));
+            let opts = ResultOptions {
+                force,
+                ..ResultOptions::default()
+            };
+            let matcher = Matcher::Addr(target.clone());
+            let run = Arc::clone(&ws.engine).result(
+                ws.engine.new_state(),
+                &matcher,
+                OutputMatcher::All,
+                &opts,
+            );
+            let res = tokio::time::timeout(Duration::from_secs(30), run)
+                .await
+                .unwrap_or_else(|_| panic!("{target} (force: {force}) waited for a lock"));
+            let Err(e) = res else {
+                panic!("{target} (force: {force}) must fail on its cycle");
+            };
+            let shown = format!("{e:#}");
+            assert!(shown.contains("cyclic"), "{target}: {shown}");
+        }
+    }
+    drop(held);
+}
+
 /// GRAPH-05/07: a cycle is one record, against the requested target, whose
 /// text names the whole cycle once; a self-cycle is recorded the same way,
 /// so it is counted as failed rather than shown as done.
