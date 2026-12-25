@@ -326,9 +326,9 @@ struct GoLintDef {
 /// at the module root whatever the config enables.
 const GO_LINT_FORMAT_VERSION: u32 = 5;
 
-/// Hash `items` as a sorted view, with its length: the provider's import
-/// walks dedup through per-process-randomized sets, so iteration order must
-/// not reach a key.
+/// Hash `items` as a sorted view, with its length: their order means nothing
+/// to the output, so it must not reach a key, though the provider's own order
+/// is deterministic.
 pub(super) fn hash_sorted<H: Hasher>(items: &[String], state: &mut H) {
     let mut sorted: Vec<&str> = items.iter().map(String::as_str).collect();
     sorted.sort_unstable();
@@ -357,9 +357,7 @@ impl Hash for GoLintDef {
         // and module path already determine it, so it costs no extra miss.
         self.module_dir.hash(state);
         self.variant.as_str().hash(state);
-        // Order-invariant, exactly as `go_compile` does: the closure walk dedups
-        // through a per-process-randomized HashSet, so hash a sorted view or the
-        // cache key flips every run.
+        // Order-invariant, exactly as `go_compile` does.
         hash_sorted(&self.import_paths, state);
         // Which imports read the std facts directory: the directory is one
         // input, so the files read from it are named here.
