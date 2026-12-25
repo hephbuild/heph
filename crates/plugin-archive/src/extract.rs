@@ -79,10 +79,10 @@ struct ExtractSpec {
     /// --strip-components`. An entry with no more components than this is
     /// skipped; an archive from which nothing remains is an error.
     strip_components: u32,
-    /// Glob patterns (a string or a list, the syntax of `group`'s `include`)
-    /// over each entry's path after `strip_components`: only the files and
-    /// links that match one are extracted, and each pattern must match one.
-    /// Empty (the default): every entry.
+    /// Glob patterns (a string or a list, the syntax of `relocate`'s
+    /// `include`) over each entry's path after `strip_components`: only the
+    /// files and links that match one are extracted, and each pattern must
+    /// match one. Empty (the default): every entry.
     include: Vec<String>,
     /// Glob patterns (`include`'s syntax and refusals) naming the extracted
     /// files that are the target's support files rather than its output:

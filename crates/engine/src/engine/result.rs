@@ -1149,7 +1149,8 @@ pub struct ExtendedTargetDef {
 /// `errors` stays empty.
 #[derive(Default)]
 pub struct BatchResult {
-    pub ok: Vec<Arc<EResult>>,
+    /// Each selected target that has a result, in the order they finished.
+    pub ok: Vec<(Addr, Arc<EResult>)>,
     pub errors: Vec<(Addr, anyhow::Error)>,
     /// The families the selection skipped (I2): matched, but not built.
     pub families_skipped: usize,
@@ -1477,7 +1478,7 @@ impl std::io::Read for VerifyingReader {
 /// * a `Content::File` its producer flagged as a durable source reference
 ///   (e.g. `@heph/fs:file`);
 /// * a `Content::View` — a path-rewritten window onto another target's
-///   artifact (the `group` driver's relocate/filter mode). Storing it would
+///   artifact (what the `relocate` driver gives). Storing it would
 ///   duplicate every byte of the source for nothing; the source revision is
 ///   already cached, and the view is a few string operations to re-derive.
 ///
@@ -4514,7 +4515,7 @@ impl Engine {
         joined: Result<(Addr, anyhow::Result<Arc<EResult>>), tokio::task::JoinError>,
         fail_fast: bool,
         rs: &Arc<RequestState>,
-        ok: &mut Vec<Arc<EResult>>,
+        ok: &mut Vec<(Addr, Arc<EResult>)>,
         errors: &mut Vec<(Addr, anyhow::Error)>,
         fatal: &mut Option<anyhow::Error>,
     ) {
@@ -4532,7 +4533,7 @@ impl Engine {
             }
         };
         match res {
-            Ok(v) => ok.push(v),
+            Ok(v) => ok.push((addr, v)),
             Err(e) if hplugin::error::is_cancelled(&e) => {
                 // Cancellation is stop-fallout, not a genuine failure: the token
                 // is cancelled, so we surface a single `CancelledError` after
@@ -4659,7 +4660,7 @@ impl Engine {
         // running children) and we keep draining until they have all stopped by
         // themselves, then return this error.
         let mut fatal: Option<anyhow::Error> = None;
-        let mut ok: Vec<Arc<EResult>> = vec![];
+        let mut ok: Vec<(Addr, Arc<EResult>)> = vec![];
         let mut errors: Vec<(Addr, anyhow::Error)> = vec![];
 
         // See `top_level_spawn_limit`. A finished task's result stays in the
@@ -8701,24 +8702,30 @@ impl Engine {
                         }
                     };
 
-                    // For transparent targets (groups), use the pre-computed applied_transitive
-                    // which already recursively aggregates all nested deps' transitives.
-                    // For all other targets, use spec.transitive directly.
-                    // Important: avoid calling get_def on non-transparent targets here — get_def
-                    // calls collect_transitive_deps which would re-enter the mem_def memoizer
-                    // and deadlock on cyclic dep graphs.
-                    // A group's members declared what it merged: its def's
-                    // record says which, for this merge's own.
-                    let mut group = None;
-                    let transitive = if spec.driver == hbuiltins::plugingroup::DRIVER_NAME {
-                        let dep_def = Arc::clone(&engine)
-                            .get_def(rs.clone(), &input_ref.r#ref)
-                            .await
-                            .with_context(|| format!("get def for group: {:?}", input_ref))?;
-                        let transitive = dep_def.applied_transitive.clone();
-                        group = Some(dep_def);
-                        transitive
-                    } else if spec.transitive.empty() {
+                    // What a target of a forwarding driver hands down is what its
+                    // def merged from its own deps, so its def is built here, by
+                    // the tracked `get_def`: a cycle through such targets is its
+                    // `CycleError`, not a wait on the def being built. Any other
+                    // dep needs its spec alone, so its def is not asked for.
+                    let forwards = engine
+                        .drivers_by_name
+                        .get(&spec.driver)
+                        .is_some_and(|d| d.driver.forwards_transitive());
+                    let forwarding = if forwards {
+                        Some(
+                            Arc::clone(&engine)
+                                .get_def(rs.clone(), &input_ref.r#ref)
+                                .await
+                                .with_context(|| {
+                                    format!("get def for the transitive of {input_ref:?}")
+                                })?,
+                        )
+                    } else {
+                        None
+                    };
+                    let forwarded = forwarding.filter(|def| def.applied_transitive.is_some());
+                    // The target's own, whether or not it forwards.
+                    let own = if spec.transitive.empty() {
                         // Nothing to contribute. Checked before the clone because
                         // `transitive` is an opt-in BUILD-file feature
                         // (`target(..., transitive = {...})`) that most targets never
@@ -8733,16 +8740,15 @@ impl Engine {
                         Some(spec.transitive.clone())
                     };
 
-                    if let Some(transitive) = transitive {
-                        // `frozen_hash_str` digests the whole addr and formats it, so
-                        // build the id only once something will actually merge under
-                        // it.
-                        let hash = spec.addr.frozen_hash_str();
-                        let id = crate::engine::expand::transitive_id(&hash, i);
-                        anyhow::Ok(Some((id, transitive, spec, group)))
-                    } else {
-                        anyhow::Ok(None)
+                    if forwarded.is_none() && own.is_none() {
+                        return anyhow::Ok(None);
                     }
+                    // `frozen_hash_str` digests the whole addr and formats it, so
+                    // build the id only once something will actually merge under
+                    // it.
+                    let hash = spec.addr.frozen_hash_str();
+                    let id = crate::engine::expand::transitive_id(&hash, i);
+                    anyhow::Ok(Some((id, forwarded, own, spec)))
                 })
             });
 
@@ -8752,14 +8758,18 @@ impl Engine {
 
         let mut sb = Sandbox::default();
         let mut merged = MergedTransitives::default();
-        for (id, transitive, spec, group) in results.into_iter().flatten() {
-            merged.merge(
-                &mut sb,
-                transitive,
-                &id,
-                &spec.addr,
-                group.as_deref().map(|g| &g.merged_transitives),
-            );
+        for (id, forwarded, own, spec) in results.into_iter().flatten() {
+            // The deps declared what a forwarding target merged: its def's
+            // record says which. Its own comes after, so it wins a variable.
+            if let Some(def) = &forwarded
+                && let Some(transitive) = def.applied_transitive.clone()
+            {
+                let declared = Some(&def.merged_transitives);
+                merged.merge(&mut sb, transitive, &id, &spec.addr, declared);
+            }
+            if let Some(own) = own {
+                merged.merge(&mut sb, own, &id, &spec.addr, None);
+            }
         }
 
         Ok((sb, merged))
@@ -10994,7 +11004,7 @@ mod tests {
     fn inspect_functions_output_unchanged() {
         let root = tempdir().unwrap();
         let _rt = crate::engine::test_rt_enter();
-        // `fs` and `auth` are auto-registered by `Engine::new`.
+        // `Engine::new` registers the builtin plugins.
         let engine = Engine::new(Config {
             parallelism: None,
             ..Config::for_tests(root.path())
@@ -11027,10 +11037,11 @@ mod tests {
             lines.iter().any(|l| l.starts_with("auth.env(")),
             "the auth bundle's functions are listed: {lines:?}"
         );
+        let builtin = ["auth.", "fs.", "relocate.files("];
         assert!(
             lines
                 .iter()
-                .all(|l| l.starts_with("fs.") || l.starts_with("auth.")),
+                .all(|l| builtin.iter().any(|p| l.starts_with(p))),
             "{lines:?}"
         );
     }

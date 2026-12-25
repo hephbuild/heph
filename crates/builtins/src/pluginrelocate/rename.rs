@@ -1,36 +1,36 @@
-//! The shared `rename` target attribute.
-//!
-//! A driver that lets a target place its selected outputs exposes a `rename`
-//! field of type [`Rename`]. It accepts either form:
+//! The `rename` option, in its two forms:
 //!
 //! ```python
-//! rename = "bin/myserver"                        # the selected output goes here
+//! rename = "bin/myserver"                        # the one file left goes here
 //! rename = {"app/build/out/server": "bin/srv"}   # these exact paths go here
 //! ```
-//!
-//! The string form exists so an author never has to know where a dependency
-//! emitted its outputs: it renames whatever survives `include`/`exclude`, which
-//! must be exactly one file. The dict form is the precise escape hatch for
-//! moving several files at once, and its keys are matched exactly against
-//! emitted paths.
-//!
-//! Defined here, next to [`TargetSpecCache`](super::TargetSpecCache), so every
-//! driver that grows a `rename` knob parses it identically.
 
-use hcore::hartifactcontent::Rename;
 use hcore::htvalue::Value;
 use hcore::htvalue::signature::ParamType;
 
 use crate::htspec::FromSpecValue;
 
+/// Where `rename` puts files. The string form needs no emitted path, so it
+/// keeps working when the dep writes elsewhere; the dict form names each.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, serde::Serialize)]
+pub(super) enum Rename {
+    #[default]
+    None,
+    /// Destination of the one file that is left.
+    Sole(String),
+    /// Emitted path → destination. Ordered: it is hashed.
+    Exact(std::collections::BTreeMap<String, String>),
+}
+
 impl FromSpecValue for Rename {
     fn from_spec_value(v: &Value) -> anyhow::Result<Self> {
-        // Hand-parsed, so the shared decoder's reservation does not run here — and
-        // a `rename` is a *selector* over emitted paths, which is the class a
-        // deferred value may never shape. Latent today (no driver has both a
-        // `Deferred` field and a `rename`), and the point of writing it down is
-        // that the next one that does would otherwise open it silently.
+        // Hand-parsed, so the shared decoder's refusal of a deferred value does
+        // not run here, and a `rename` decides which path a file gets: each
+        // string is checked by itself.
         match v {
+            // What an argument left out of a function call arrives as.
+            Value::Null() => Ok(Rename::None),
+            Value::Map(m) if m.is_empty() => Ok(Rename::None),
             Value::String(s) => {
                 crate::htspec::reject_deferred_reference(s)?;
                 Ok(Rename::Sole(s.clone()))
@@ -72,21 +72,12 @@ mod tests {
     /// value — so it may never carry a deferred reference.
     #[test]
     fn a_deferred_reference_is_refused_in_either_form() {
-        assert!(parse(Value::String("${read://a:b}".into())).is_err());
-        assert!(
-            parse(Value::Map(
-                [("src".to_string(), Value::String("${read://a:b}".into()))]
-                    .into_iter()
-                    .collect()
-            ))
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn absent_is_the_default() {
-        assert_eq!(Rename::default(), Rename::None);
-        assert!(Rename::default().is_none());
+        let reference = Value::String("${read://a:b}".into());
+        let dict = Value::Map([("src".to_string(), reference.clone())].into());
+        for form in [reference, dict] {
+            let err = parse(form).expect_err("refused");
+            assert!(format!("{err:#}").contains("deferred value"), "{err:#}");
+        }
     }
 
     #[test]
@@ -111,11 +102,8 @@ mod tests {
     }
 
     #[test]
-    fn empty_dict_is_an_empty_exact_map() {
-        assert_eq!(
-            parse(Value::Map(Default::default())).unwrap(),
-            Rename::Exact(BTreeMap::new())
-        );
+    fn empty_dict_is_no_rename() {
+        assert_eq!(parse(Value::Map(Default::default())).unwrap(), Rename::None);
     }
 
     #[test]
@@ -131,8 +119,9 @@ mod tests {
 
     #[test]
     fn other_shapes_are_rejected() {
-        assert!(parse(Value::Bool(true)).is_err());
-        assert!(parse(Value::List(vec![])).is_err());
+        for shape in [Value::Bool(true), Value::List(vec![])] {
+            parse(shape).expect_err("neither a string nor a dict");
+        }
     }
 
     /// The schema drives LSP completion, so it must advertise both forms.

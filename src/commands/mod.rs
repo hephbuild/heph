@@ -4,6 +4,7 @@ pub mod auth_helper;
 pub mod bootstrap;
 pub mod cli_typo;
 pub mod completion;
+mod copy_out;
 pub mod errors;
 pub mod gendocs;
 mod global;

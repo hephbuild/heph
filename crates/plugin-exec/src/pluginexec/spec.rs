@@ -115,9 +115,9 @@ pub(crate) struct TargetSpec {
     /// in package `cli` with `out = "greet"` and `support_files = "lib/"`
     /// ships a launcher that reads
     /// `cat "$HEPH_TOOLS_DIR/cli/lib/data.txt"`. Tools a tool brings through
-    /// its `transitive` tools are staged in the same tree. A relocating
-    /// `group` (`prefix`, `strip_prefix`, `rename`), a workspace source file
-    /// and a host binary are not under a package of their own there.
+    /// its `transitive` tools are staged in the same tree. The files of a
+    /// `relocate` that moves them, a workspace source file and a host binary
+    /// are not under a package of their own there.
     ///
     /// Set for a target with tools, and unset when none of them staged a file
     /// (an empty `group`). A target without tools gets nothing from heph and
