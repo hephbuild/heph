@@ -279,10 +279,12 @@ fn golden_key_for_a_producer_source() {
 const GOLDEN_PRODUCER: &str = "637d8e2f1fb54ced";
 
 /// A producer whose dependency closure uses credentials folds each one's key
-/// after the chain's, as `producer-credential:<addr>:<key>` by address. It
+/// after the chain's, as `producer-credential:<addr>:<key>:<digest>` by
+/// address, the digest over its presentation and the targets that use it. It
 /// moved once, on purpose, from [`GOLDEN_PRODUCER`]'s shape (the chain's keys
-/// alone), when those credentials joined the key (D22). A producer whose
-/// closure uses none keeps [`GOLDEN_PRODUCER`].
+/// alone), when those credentials joined the key (D22), and again, on
+/// purpose, when that digest did. A producer whose closure uses none keeps
+/// [`GOLDEN_PRODUCER`].
 #[test]
 fn golden_key_for_a_producer_whose_closure_uses_credentials() {
     let config = producer_config_key(config_of(&s("//auth:minted")), "bash", &[0xde, 0xad]);
@@ -291,13 +293,23 @@ fn golden_key_for_a_producer_whose_closure_uses_credentials() {
         crate::engine::credential_store::resolution_key(
             "//auth:cred",
             &config,
-            &[super::producer_credential_parent(&cred, g_key)],
+            &[super::producer_credential_parent(
+                &cred,
+                g_key,
+                PRESENT,
+                &[used_by("//auth:mint", 0)],
+            )],
         )
     };
     let key = key_under("0123456789abcdef");
     assert_eq!(
-        super::producer_credential_parent(&cred, "0123456789abcdef"),
-        "producer-credential://auth:g:0123456789abcdef"
+        super::producer_credential_parent(
+            &cred,
+            "0123456789abcdef",
+            PRESENT,
+            &[used_by("//auth:mint", 0)]
+        ),
+        GOLDEN_PRODUCER_CREDENTIAL_PARENT
     );
     assert_eq!(
         key, GOLDEN_PRODUCER_WITH_CREDENTIAL,
@@ -311,15 +323,70 @@ fn golden_key_for_a_producer_whose_closure_uses_credentials() {
     assert_ne!(key, key_under("fedcba9876543210"), "another identity there");
 }
 
-// Captured when a producer's closure credentials joined its key.
-const GOLDEN_PRODUCER_WITH_CREDENTIAL: &str = "ad9ba7f9dbfac655";
+/// How `//auth:g` is presented in these rows.
+const PRESENT: &str = r#"{"env":{"G":"${token}"},"files":{},"helper":null}"#;
+
+fn used_by(consumer: &str, position: usize) -> super::CredentialUse {
+    super::CredentialUse {
+        consumer: consumer.to_string(),
+        position,
+        origin_id: format!("credential|{position}"),
+    }
+}
+
+// Captured when what uses each of a producer's closure credentials joined its
+// key.
+const GOLDEN_PRODUCER_CREDENTIAL_PARENT: &str =
+    "producer-credential://auth:g:0123456789abcdef:d8dd9640e6a20648";
+const GOLDEN_PRODUCER_WITH_CREDENTIAL: &str = "34b4ad652978f955";
+
+/// What a closure credential's part of the key tells apart, and what it does
+/// not: the order the walk met its uses in.
+#[test]
+fn a_closure_credentials_part_binds_each_use_and_no_order() {
+    let cred = hmodel::htaddr::parse_addr("//auth:g").expect("addr");
+    let part = |present: &str, uses: &[super::CredentialUse]| {
+        super::producer_credential_parent(&cred, "0123456789abcdef", present, uses)
+    };
+    let (mint, dep) = (used_by("//auth:mint", 0), used_by("//auth:dep", 0));
+    let both = part(PRESENT, &[mint.clone(), dep.clone()]);
+    assert_eq!(
+        both,
+        part(PRESENT, &[dep.clone(), mint.clone()]),
+        "the order the uses were met in is not keyed"
+    );
+    let named = super::CredentialUse {
+        origin_id: "push_credential|0".to_string(),
+        ..mint.clone()
+    };
+    // Bytes moved from one field to the next.
+    let shifted = super::CredentialUse {
+        consumer: "//auth:min".to_string(),
+        origin_id: "tcredential|0".to_string(),
+        ..mint.clone()
+    };
+    let parts = [
+        both,
+        part(PRESENT, &[]),
+        part(PRESENT, std::slice::from_ref(&mint)),
+        part(PRESENT, std::slice::from_ref(&dep)),
+        part(PRESENT, &[used_by("//auth:mint", 1)]),
+        part(PRESENT, &[named]),
+        part(PRESENT, &[shifted]),
+        part("null", &[mint]),
+    ];
+    let distinct: std::collections::BTreeSet<&String> = parts.iter().collect();
+    assert_eq!(distinct.len(), parts.len(), "each keys apart: {parts:#?}");
+}
 
 /// A producer with hashed inputs folds `producer-inputs:<digest>` of what
 /// they hold last, after its closure's credentials. It moved once, on
 /// purpose, from [`GOLDEN_PRODUCER_WITH_CREDENTIAL`]'s shape, when the
 /// inputs joined the key; a producer with no hashed input keeps that shape.
 /// It moved again, on purpose, when each input started being keyed by where
-/// it is read as well as by what it holds.
+/// it is read as well as by what it holds, and once more with
+/// [`GOLDEN_PRODUCER_WITH_CREDENTIAL`]: one whose closure uses no credential
+/// did not move then.
 /// The parts are fixed values here; what resolves them is tested end to end
 /// (`crates/e2e/tests/credential.rs`, `editing_a_producers_source_file_…`,
 /// and `crates/e2e/tests/e2e/credential_producer_key.rs`).
@@ -360,7 +427,12 @@ fn golden_key_for_a_producer_with_hashed_inputs() {
     );
     let part = producer_inputs_part(inputs).expect("hashed inputs give a part");
     assert_eq!(part, GOLDEN_PRODUCER_INPUTS_PART, "the inputs digest moved");
-    let credential = super::producer_credential_parent(&cred, "0123456789abcdef");
+    let credential = super::producer_credential_parent(
+        &cred,
+        "0123456789abcdef",
+        PRESENT,
+        &[used_by("//auth:mint", 0)],
+    );
     let key = crate::engine::credential_store::resolution_key(
         "//auth:cred",
         &config,
@@ -379,7 +451,8 @@ fn golden_key_for_a_producer_with_hashed_inputs() {
 
 // Captured when a producer's inputs started being keyed by where each is read.
 const GOLDEN_PRODUCER_INPUTS_PART: &str = "producer-inputs:c5a937d42ad13669";
-const GOLDEN_PRODUCER_WITH_INPUTS: &str = "32e7ead1780bad7a";
+// Captured when what uses each of its closure's credentials joined its key.
+const GOLDEN_PRODUCER_WITH_INPUTS: &str = "d95acee826fe0586";
 
 /// D21: every `heph.auth.*` presentation preset, on a source, keeps its key
 /// bytes, and so does every kind of literal presentation. The vendor
