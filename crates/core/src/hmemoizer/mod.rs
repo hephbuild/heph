@@ -1097,6 +1097,14 @@ where
         self.inner.evict_if(key, pred);
     }
 
+    /// `value`, computed elsewhere, as the value of `key`: unless it has one
+    /// that `over` does not give up. Returns the one it has then, which is the
+    /// same for all who ask, now or later. A computation of `key` that is
+    /// under way ends here, and whoever waits for it gets that value.
+    pub fn settle(&self, key: &K, value: V, over: impl FnOnce(&V) -> bool) -> V {
+        self.inner.settle(key, value, over)
+    }
+
     pub async fn process<F, Fut>(&self, key: K, f: F) -> V
     where
         F: FnOnce() -> Fut,
@@ -1639,6 +1647,59 @@ mod tests {
     impl Drop for DropFlag {
         fn drop(&mut self) {
             self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// A value from elsewhere ends a computation still running, for all who
+    /// wait for it, and what that held is let go. One that is there stays.
+    #[tokio::test]
+    async fn a_key_is_settled_once() {
+        let m: Memoizer<&str, u32> = Memoizer::with_tag_task("settle-test", test_handle());
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let held = DropFlag(Arc::clone(&dropped));
+        let mut first = Box::pin(m.process("k", move || async move {
+            let _held = held;
+            futures::future::pending::<u32>().await
+        }));
+        let mut second = Box::pin(m.process("k", || async { 7 }));
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(futures::poll!(&mut second).is_pending());
+        assert_eq!(m.settle(&"k", 1, |_| true), 1);
+        assert_eq!((first.await, second.await), (1, 1));
+        eventually("the body is dropped", || dropped.load(Ordering::SeqCst)).await;
+
+        assert_eq!(m.settle(&"k", 2, |_| false), 1);
+        assert_eq!(m.process("k", || async { 7 }).await, 1);
+        assert_eq!(m.settle(&"k", 3, |there| *there == 1), 3);
+        assert_eq!(m.peek(&"k"), Some(3));
+        assert_eq!(m.settle(&"unasked", 4, |_| false), 4);
+        assert_eq!(m.process("unasked", || async { 7 }).await, 4);
+    }
+
+    /// Whether the value comes before the computation's own or after, all get
+    /// the same one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_value_settled_as_the_computation_ends_is_one_value() {
+        for _ in 0..500 {
+            let m: Arc<Memoizer<&str, u32>> =
+                Arc::new(Memoizer::with_tag_task("settle-race-test", test_handle()));
+            let compute = || async {
+                tokio::task::yield_now().await;
+                1
+            };
+            let asked = [(), ()].map(|()| {
+                let m = Arc::clone(&m);
+                tokio::spawn(async move { m.process("k", compute).await })
+            });
+            let settled = {
+                let m = Arc::clone(&m);
+                tokio::spawn(async move { m.settle(&"k", 2, |_| false) })
+            };
+            let settled = settled.await.expect("settles");
+            for asked in asked {
+                assert_eq!(asked.await.expect("computes"), settled);
+            }
+            assert_eq!(m.peek(&"k"), Some(settled));
         }
     }
 

@@ -15,7 +15,9 @@
 //! map (the `cancel_abandoned` protocol carried over from the poll cell, with
 //! `abort()` in place of take-future-and-drop), and a later caller builds a
 //! fresh cell. A task publishes only into its own cell, so a publish that
-//! races eviction lands in an unreachable cell and is harmless.
+//! races eviction lands in an unreachable cell and is harmless. A value from
+//! elsewhere can end a cell too ([`TaskInner::settle`]): its task then has
+//! nothing left to publish, and is aborted.
 //!
 //! ## The arbiter lock
 //!
@@ -152,6 +154,9 @@ impl<V: Send + Sync> WaitNode for TaskCell<V> {
     fn waits(&self) -> &Waits {
         &self.waits
     }
+    fn is_over(&self) -> bool {
+        self.outcome.get().is_some()
+    }
 }
 
 /// What the current task computes.
@@ -205,6 +210,20 @@ pub(crate) async fn scope_waiter<F: Future>(waiter: Arc<dyn WaitNode>, fut: F) -
 }
 
 impl<V> TaskCell<V> {
+    fn new(restarts: u32, inline: bool) -> Self {
+        Self {
+            outcome: OnceLock::new(),
+            notify: tokio::sync::Notify::new(),
+            interest: AtomicUsize::new(0),
+            task: Mutex::new(None),
+            created: Instant::now(),
+            restarts,
+            inline: AtomicBool::new(inline),
+            abandoned: OnceLock::new(),
+            waits: Waits::default(),
+        }
+    }
+
     pub(crate) fn peek(&self) -> Option<&V> {
         self.outcome.get().and_then(|o| o.as_ref().ok())
     }
@@ -482,6 +501,46 @@ where
         }
     }
 
+    /// `v` becomes the value of `key`, if it has none yet or one that `over`
+    /// gives up. Returns the value it has then. A computation still running is
+    /// not waited for: whoever waits for it gets this value, and it is aborted
+    /// as if nobody wanted it any more.
+    ///
+    /// The value is decided under the arbiter lock, as `publish` does it, so
+    /// there is one, whoever is first.
+    pub(crate) fn settle(&self, key: &K, v: V, over: impl FnOnce(&V) -> bool) -> V {
+        let shard = self.maps.shard(key);
+        let mut cache = shard.cells();
+        let running = match cache.get(key) {
+            Some(cell) => match cell.outcome.get() {
+                Some(Ok(there)) if !over(there) => return there.clone(),
+                Some(_) => None,
+                None => Some(Arc::clone(cell)),
+            },
+            None => None,
+        };
+        let Some(cell) = running else {
+            let cell = TaskCell::new(0, false);
+            let _new = cell.outcome.set(Ok(v.clone()));
+            cache.insert(key.clone(), Arc::new(cell));
+            return v;
+        };
+        let _first_publish = cell.outcome.set(Ok(v.clone()));
+        // No grave: the cell is done, so no other body for `key` is started.
+        // `None` while the body is still polled inline: it is dropped after.
+        let task = cell.task_slot().take();
+        drop(cache);
+        cell.notify.notify_waiters();
+        // In this order, as in `cancel_abandoned`.
+        cell.abandoned
+            .get_or_init(StdCancellationToken::new)
+            .cancel();
+        if let Some(task) = task {
+            task.abort();
+        }
+        v
+    }
+
     /// Lock the arbiter shard owning `key` (see [`Shard::cells`]).
     ///
     /// Borrowed-key generic like `HashMap::get`, so the hit path need not build
@@ -630,17 +689,7 @@ where
             let fut = f();
             let grave = shard.graves().remove(&key);
             let restarts = grave.as_ref().map_or(0, |g| g.restarts + 1);
-            let cell = Arc::new(TaskCell {
-                outcome: OnceLock::new(),
-                notify: tokio::sync::Notify::new(),
-                interest: AtomicUsize::new(0),
-                task: Mutex::new(None),
-                created: Instant::now(),
-                restarts,
-                inline: AtomicBool::new(inline_first()),
-                abandoned: OnceLock::new(),
-                waits: Waits::default(),
-            });
+            let cell = Arc::new(TaskCell::new(restarts, inline_first()));
             cell.acquire_interest();
             // Before the body is first polled, which may be right below. A
             // new cell waits on nothing yet, so this closes no cycle.
@@ -728,8 +777,15 @@ where
                     // polls immediately on spawn — so whatever it registered
                     // against the no-op waker is re-registered against the real
                     // one before anything could wake it.
-                    let _arbiter = self.cache_lock(&key);
-                    spawn_body(&self.handle, &cell, body_fut);
+                    let arbiter = self.cache_lock(&key);
+                    if cell.outcome.get().is_some() {
+                        // Settled meanwhile. Dropped outside the lock: what
+                        // the body holds may take it.
+                        drop(arbiter);
+                        drop(body_fut);
+                    } else {
+                        spawn_body(&self.handle, &cell, body_fut);
+                    }
                 }
                 // The body panicked on this stack rather than inside a task.
                 // Dropping `body_fut` ran `BodyTask::drop`, which poisons the

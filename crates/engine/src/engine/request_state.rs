@@ -1476,6 +1476,11 @@ fn mark_cycle(e: anyhow::Error, look: Option<Arc<Speculation>>) -> anyhow::Error
     e.context(FoundUnder::new(look.as_ref()))
 }
 
+/// Whether `e` holds for the look it was found under only.
+fn found_under_a_look(e: &anyhow::Error) -> bool {
+    matches!(find::<FoundUnder>(e), Some(FoundUnder(Some(_))))
+}
+
 impl std::fmt::Display for FoundUnder {
     fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         Ok(())
@@ -3057,9 +3062,19 @@ impl RequestState {
     /// [`memoized`](Self::memoized), where a second computation does no harm.
     /// If the request's one waits for this state's target, that says nothing
     /// yet of the answer: a provider that meets the cycle leaves `key` to the
-    /// next one, but which of the two chains meets it is a matter of who came
-    /// first. So this state computes `key` for itself, meets the cycle where it
-    /// would have met it alone, and gets the same answer.
+    /// next one. So this state computes `key` for itself, and meets the cycle
+    /// on its own way.
+    ///
+    /// What comes of it is then the request's answer ([`Memoizer::settle`]),
+    /// as if this state had been the first to ask: the computation it could not
+    /// wait for ends, and whoever waits for that gets this answer. So a key has
+    /// one answer in a request, and nothing can be made of another, be it a
+    /// definition, a key of the cache or an output. A cycle found under a look
+    /// is no answer, here as everywhere, and stays with that look.
+    ///
+    /// Which of two chains is refused is a matter of timing. If a target can be
+    /// answered in more than one way, so is the answer it gets, as it depends
+    /// on who asks first when they ask one after the other.
     ///
     /// It ends. A look has one own copy of a key at most, shared by all that is
     /// resolved under it, and waits for a copy are waits like any other: one
@@ -3108,11 +3123,19 @@ impl RequestState {
                     let copy = match own {
                         Some(own) => {
                             let look = self.speculative.as_ref().map_or(0, |look| look.id);
-                            Box::pin(own.try_once((look, key), marked())).await
+                            Box::pin(own.try_once((look, key.clone()), marked())).await
                         }
                         None => Err(refused),
                     };
-                    return copy.unwrap_or_else(|refused| Err(Arc::new(self.cycle_of(refused))));
+                    return match copy {
+                        Err(refused) => Err(Arc::new(self.cycle_of(refused))),
+                        Ok(Err(e)) if found_under_a_look(&e) => Err(e),
+                        Ok(res) => memo.settle(
+                            &key,
+                            res,
+                            |there| matches!(there, Err(e) if self.is_others_cycle(e)),
+                        ),
+                    };
                 }
             };
             match &res {

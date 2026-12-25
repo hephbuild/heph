@@ -51,6 +51,10 @@ pub struct Faults {
     pub list_builds: Vec<(String, Addr)>,
     /// What a `get` or a `list` does when what it builds first fails.
     pub on_failed_build: OnFailedBuild,
+    /// A `get` of `.0` that goes on past a failed build answers what the
+    /// provider has as `.1`: a provider that makes do without what it could
+    /// not build.
+    pub without_build: Vec<(Addr, Addr)>,
     /// `builds` calls the executor from a bare `tokio::spawn`, which inherits
     /// no task-local: a provider with tasks of its own.
     pub builds_on_own_task: bool,
@@ -487,10 +491,11 @@ impl Provider for FaultProvider {
 
     fn get<'a>(
         &'a self,
-        req: GetRequest,
+        mut req: GetRequest,
         ctoken: &'a (dyn Cancellable + Send + Sync),
     ) -> BoxFuture<'a, Result<GetResponse, GetError>> {
         Box::pin(async move {
+            let mut answer = None;
             let _in_flight = InFlight::enter(&self.gets, &req.addr);
             if let Some((addrs, barrier)) = &self.faults.rendezvous
                 && addrs.contains(&req.addr)
@@ -542,7 +547,10 @@ impl Provider for FaultProvider {
                 if let Err(e) = built {
                     match self.faults.on_failed_build {
                         OnFailedBuild::Fail => return Err(GetError::Other(e)),
-                        OnFailedBuild::GoOn => {}
+                        OnFailedBuild::GoOn => {
+                            let mut without = self.faults.without_build.iter();
+                            answer = without.find(|(a, _)| *a == req.addr).map(|(_, b)| b);
+                        }
                         OnFailedBuild::NotFound => return Err(GetError::NotFound),
                         OnFailedBuild::Text => {
                             return Err(GetError::Other(anyhow::anyhow!("{e:#}")));
@@ -571,7 +579,11 @@ impl Provider for FaultProvider {
                 }
             }
             let addr = req.addr.clone();
+            if let Some(answer) = answer {
+                req.addr = answer.clone();
+            }
             let mut res = self.inner.get(req, ctoken).await?;
+            res.target_spec.addr = addr.clone();
             if let Some((_, source)) = self.faults.sources.iter().find(|(a, _)| *a == addr) {
                 res.target_spec.source = Some(source.clone());
             }

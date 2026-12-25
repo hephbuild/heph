@@ -238,6 +238,8 @@ struct Extra {
     retracts: Option<&'static str>,
     /// What a `get` whose build fails does.
     on_failed_build: OnFailedBuild,
+    /// See [`Faults::without_build`]; `.1` is in the provider of `.0`.
+    without_build: Vec<(&'static str, Target)>,
     /// The targets of a provider that is asked after every other.
     last: Vec<Target>,
     /// That provider's `list` of package `.0` builds `.1` first, and does `.2`
@@ -257,8 +259,13 @@ struct Extra {
 fn graph_with(
     targets: Vec<Target>,
     builds: &[(&str, &str)],
-    extra: Extra,
+    mut extra: Extra,
 ) -> anyhow::Result<Graph> {
+    let mut made_do = std::mem::take(&mut extra.without_build);
+    let without: Vec<_> = made_do
+        .iter()
+        .map(|(a, b)| (addr(a), addr(&b.addr)))
+        .collect();
     // Every provider is asked for every target, but only the one that has it
     // builds first.
     let provider = |name: &'static str, targets: Vec<Target>| {
@@ -282,6 +289,7 @@ fn graph_with(
                 .filter(|(a, _)| has(&a.format()))
                 .cloned()
                 .collect(),
+            without_build: without.clone(),
             shared_build: extra.shared_build.clone().filter(|_| name == "rest"),
             facts_unknown: true,
             ..Faults::default()
@@ -301,7 +309,11 @@ fn graph_with(
     let names = ["own1", "own2", "own3", "own4"];
     anyhow::ensure!(own.len() <= names.len(), "a name for each provider");
     let own = std::iter::zip(names, own)
-        .map(|(name, t)| provider(name, vec![t]))
+        .map(|(name, t)| {
+            let others = made_do.extract_if(.., |(a, _)| *a == t.addr);
+            let others: Vec<_> = others.map(|(_, b)| b).collect();
+            provider(name, std::iter::once(t).chain(others).collect())
+        })
         .collect::<anyhow::Result<Vec<_>>>()?;
     let last = (!extra.last.is_empty())
         .then(|| provider("last", extra.last))
@@ -1444,11 +1456,17 @@ const Q: &str = "//two:q";
 /// its semaphore first. `//one:p`'s query looks at the one, `//two:q`'s at the
 /// other. `last` are the targets of a provider asked after every other.
 fn two_gets(last: Vec<Target>) -> anyhow::Result<(Arc<Graph>, [Arc<Semaphore>; 2])> {
+    two_gets_with(Extra {
+        last,
+        ..Extra::default()
+    })
+}
+
+fn two_gets_with(extra: Extra) -> anyhow::Result<(Arc<Graph>, [Arc<Semaphore>; 2])> {
     let held = [PX, PY].map(|_| Arc::new(Semaphore::new(0)));
     let extra = Extra {
         held: std::iter::zip([PX, PY].map(addr), held.clone()).collect(),
-        last,
-        ..Extra::default()
+        ..extra
     };
     let targets = vec![
         target(PX, &["part"], &[]),
@@ -1614,6 +1632,121 @@ async fn who_comes_first_into_a_cycle_does_not_decide_who_gets_round_it() -> any
             }
         }
     }
+    Ok(())
+}
+
+/// `at` as somebody else than its first provider answers it: it writes `wrote`.
+fn instead(at: &str, wrote: &str) -> Target {
+    Target {
+        run: Some(format!("echo {wrote} > $OUT")),
+        out: HashMap::from([(String::new(), vec![format!("{wrote}.txt")])]),
+        ..target(at, &["part"], &[])
+    }
+}
+
+/// Fails unless `target` has the same one of `answers` in the request of `rs`,
+/// or none, whether its spec, its definition or its output is asked.
+async fn has_one_answer(
+    graph: &Graph,
+    rs: &Arc<RequestState>,
+    target: &str,
+    answers: [&str; 2],
+) -> anyhow::Result<()> {
+    let (engine, at) = (&graph.ws.engine, addr(target));
+    let spec = Arc::clone(engine).get_spec(Arc::clone(rs), &at).await;
+    let def = Arc::clone(engine).get_def(Arc::clone(rs), &at).await;
+    let output = graph.output(rs, target).await;
+    let (Ok(spec), Ok(def), Ok(output)) = (&spec, &def, &output) else {
+        let fails = [spec.is_err(), def.is_err(), output.is_err()];
+        anyhow::ensure!(fails == [true; 3], "{target}: only some fail: {fails:?}");
+        return Ok(());
+    };
+    let paths = def.target_def.outputs.iter().flat_map(|o| &o.paths);
+    let paths: Vec<_> = paths.map(|p| &p.content).collect();
+    let says = [
+        ("spec", format!("{:?}", spec.spec.config)),
+        ("def", format!("{paths:?}")),
+        ("output", output.replace('\n', ".txt")),
+    ];
+    let which = says.map(|(what, said)| {
+        let one = answers.iter().find(|a| said.contains(&format!("{a}.txt")));
+        (what, one)
+    });
+    let [(_, first), ..] = which;
+    let same = first.is_some() && which.iter().all(|(_, a)| *a == first);
+    anyhow::ensure!(same, "{target}: {which:?}");
+    Ok(())
+}
+
+/// `//px:x` and `//py:y` can each be answered without the other, but not as
+/// they are with it. Whichever answer an address gets, the whole request has
+/// that one, and what is built then is what one of the two builds gives if it
+/// is over before the other starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_address_has_one_answer_in_a_request() -> anyhow::Result<()> {
+    let both = || [(PX, instead("//px:x", "x2")), (PY, instead("//py:y", "y2"))];
+    let make = |variant: &str| {
+        two_gets_with(match variant {
+            // Another provider has them too.
+            "both" => Extra {
+                last: both().into_iter().map(|(_, t)| t).collect(),
+                ..Extra::default()
+            },
+            "x" => Extra {
+                last: vec![instead(PX, "x2")],
+                ..Extra::default()
+            },
+            // Their own provider does without.
+            _ => Extra {
+                on_failed_build: OnFailedBuild::GoOn,
+                without_build: both()
+                    .map(|(at, t)| {
+                        let addr = format!("{at}-without");
+                        (at, Target { addr, ..t })
+                    })
+                    .into(),
+                ..Extra::default()
+            },
+        })
+    };
+    let mut wrong = Vec::new();
+    for fail_fast in MODES {
+        for variant in ["both", "x", "goes on"] {
+            for ask in [[P, Q], [P, PY], [PX, Q]] {
+                let at = format!("fail_fast={fail_fast}, {variant}, {ask:?}");
+                let mut in_turn = Vec::new();
+                for order in [[0, 1], [1, 0]] {
+                    let (graph, held) = make(variant)?;
+                    held.iter().for_each(|h| h.add_permits(1));
+                    let rs = graph.state(fail_fast);
+                    let mut got = [const { None }; 2];
+                    for i in order {
+                        let (Some(target), Some(got)) = (ask.get(i), got.get_mut(i)) else {
+                            anyhow::bail!("two targets");
+                        };
+                        *got = graph.output(&rs, target).await.ok();
+                    }
+                    in_turn.push(got);
+                }
+                for x_first in [true, false] {
+                    let (graph, held) = make(variant)?;
+                    let rs = graph.state(fail_fast);
+                    let got = meet(&graph, &rs, &held, ask, x_first).await?;
+                    let got = got.map(Result::ok);
+                    let at = format!("{at}, x_first={x_first}");
+                    if !in_turn.contains(&got) {
+                        wrong.push(format!("{at}: {got:?}, in turn {in_turn:?}"));
+                    }
+                    for (target, answers) in [(PX, ["x", "x2"]), (PY, ["y", "y2"])] {
+                        if let Err(e) = has_one_answer(&graph, &rs, target, answers).await {
+                            wrong.push(format!("{at}: {e:#}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    anyhow::ensure!(wrong.is_empty(), "{}", wrong.join("\n"));
     Ok(())
 }
 

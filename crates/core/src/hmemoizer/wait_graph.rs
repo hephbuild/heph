@@ -82,6 +82,12 @@ pub(crate) trait WaitNode: Send + Sync {
     fn as_look(&self) -> Option<&dyn GiveUp> {
         None
     }
+    /// Whether nobody waits for this node any more, or is about to stop: a
+    /// cell with a value, whose body is still being taken down. What such a
+    /// body waits for holds nobody up.
+    fn is_over(&self) -> bool {
+        false
+    }
 }
 
 /// A wait that can be given up.
@@ -195,7 +201,7 @@ impl WaitGuard {
         let passes = |n: &Arc<dyn WaitNode>| match n.as_look() {
             // One given up is on its way out.
             Some(look) => through == Through::Looks && !look.given_up(),
-            None => true,
+            None => !n.is_over(),
         };
         if !passes(&self.waiter) {
             return None;
@@ -254,7 +260,9 @@ type Cycle = Vec<(Arc<dyn WaitNode>, u64)>;
 fn holds(cycle: &Cycle) -> bool {
     cycle.iter().all(|(from, serial)| {
         let still = |(_, w): (usize, &Wait)| w.serial == *serial;
-        !from.as_look().is_some_and(GiveUp::given_up) && from.waits().lock().waits.iter().any(still)
+        !from.is_over()
+            && !from.as_look().is_some_and(GiveUp::given_up)
+            && from.waits().lock().waits.iter().any(still)
     })
 }
 
@@ -873,6 +881,29 @@ mod tests {
         let _again = wait(b, a).await;
         assert!(!holds(&cycle));
         assert!(holds(&a_on_b.search(Through::Looks).expect("a cycle")));
+    }
+
+    /// A cell settled from elsewhere holds nobody up, whatever its body still
+    /// waits for until it is taken down: a wait on it is not refused for that.
+    #[tokio::test]
+    async fn a_cell_that_is_over_is_in_no_cycle() {
+        #[derive(Default)]
+        struct Over(Waits);
+        impl WaitNode for Over {
+            fn waits(&self) -> &Waits {
+                &self.0
+            }
+            fn is_over(&self) -> bool {
+                true
+            }
+        }
+        let _live = Speculating::new();
+        let cell: Arc<dyn WaitNode> = Arc::new(Node::default());
+        let over: Arc<dyn WaitNode> = Arc::new(Over::default());
+        let enter = async { WaitGuard::enter(|| Arc::clone(&cell)) };
+        let _on_cell = scope_waiter(Arc::clone(&over), enter).await;
+        let join = async { WaitGuard::join(|| Arc::clone(&over)) };
+        assert!(scope_waiter(cell.clone(), join).await.is_ok());
     }
 
     /// What works for a computation, but in a cell of its own, has cycles
