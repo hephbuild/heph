@@ -875,7 +875,8 @@ pub struct RequestStateData {
     pub dep_dag: Mutex<DepDag>,
     /// Speculative `RequestState`s alive on this request — see
     /// [`RequestState::speculative_live`].
-    speculative_live: std::sync::atomic::AtomicUsize,
+    /// Each look alive holds one more of it.
+    speculative_live: Arc<()>,
     /// The queries reported to leave out a target for a cycle
     /// ([`RequestState::first_report`]). A few at most.
     reported_queries: Mutex<Vec<ReportedQuery>>,
@@ -958,6 +959,8 @@ pub struct RequestStateData {
         Memoizer<(String, Vec<String>), Result<Arc<crate::engine::credential::Resolution>, ArcErr>>,
     pub mem_spec: Memoizer<AddrKey, Result<Arc<EngineTargetSpec>, ArcErr>>,
     pub mem_def: Memoizer<AddrKey, Result<Arc<ExtendedTargetDef>, ArcErr>>,
+    own_spec: OwnCopies<AddrKey, Arc<EngineTargetSpec>>,
+    own_def: OwnCopies<AddrKey, Arc<ExtendedTargetDef>>,
     /// The parse half of a def ([`Engine::parse_def`]) of each target a query
     /// target looked at the definition of. Only that look fills it, so a
     /// target no query looked at keeps no second def; the def itself starts
@@ -1388,16 +1391,25 @@ struct Crumb {
     built: bool,
 }
 
+/// What a look computed for itself where it could not wait for the request's
+/// one computation, which waits for it in turn ([`RequestState::memoized_or_own`]).
+/// By the look's [`Speculation::id`], 0 for what no look led to.
+type OwnCopies<K, T> = Memoizer<(u64, K), Result<T, ArcErr>>;
+
 /// One query's look at one candidate ([`RequestState::speculative`]), and the
 /// look it was made under. Told apart by address.
 #[derive(Debug)]
 struct Speculation {
+    /// Of no other look in the process, and never 0.
+    id: u64,
     parent: Option<Arc<Speculation>>,
     /// 1 for a look made under no other.
     depth: u32,
     state: Mutex<LookState>,
     /// The cycles met right under it, of a [probe](RequestState::probe).
     rings: Option<Mutex<Vec<Ring>>>,
+    /// See [`RequestState::speculative_live`].
+    _live: Arc<()>,
 }
 
 /// See [`RequestState::first_report`].
@@ -1438,9 +1450,16 @@ pub(crate) struct Ring {
 /// so it holds for that look and nobody else ([`RequestState::memoized`]).
 /// Rides the failures a [probe](RequestState::probe) met together, too.
 /// `None`: computed under no look, whatever an inner mark says. Prints
-/// nothing: it is not a cause.
+/// nothing: it is not a cause. Weak: an error is kept for the request, and
+/// the look is over long before.
 #[derive(Debug)]
-struct FoundUnder(Option<Arc<Speculation>>);
+struct FoundUnder(Option<Weak<Speculation>>);
+
+impl FoundUnder {
+    fn new(look: Option<&Arc<Speculation>>) -> Self {
+        Self(look.map(Arc::downgrade))
+    }
+}
 
 /// Mark `e`, what a memo cell computed under `look` failed with, if it is a
 /// cycle or has a mark already. The outermost mark is then always the cell's
@@ -1450,7 +1469,12 @@ fn mark_cycle(e: anyhow::Error, look: Option<Arc<Speculation>>) -> anyhow::Error
     if !marked && (look.is_none() || find::<CycleError>(&e).is_none()) {
         return e;
     }
-    e.context(FoundUnder(look))
+    e.context(FoundUnder::new(look.as_ref()))
+}
+
+/// Whether `e` holds for the look it was found under only.
+fn found_under_a_look(e: &anyhow::Error) -> bool {
+    matches!(find::<FoundUnder>(e), Some(FoundUnder(Some(_))))
 }
 
 impl std::fmt::Display for FoundUnder {
@@ -2810,16 +2834,18 @@ impl RequestState {
     }
 
     fn look(&self, state: LookState, rings: Option<Mutex<Vec<Ring>>>) -> Arc<RequestState> {
-        self.data.speculative_live.fetch_add(1, Ordering::AcqRel);
+        static LOOKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Arc::new(RequestState {
             data: Arc::clone(&self.data),
             skip_providers: Arc::clone(&self.skip_providers),
             crumbs: self.crumbs.clone(),
             speculative: Some(Arc::new(Speculation {
+                id: LOOKS.fetch_add(1, Ordering::Relaxed),
                 parent: self.speculative.clone(),
                 depth: self.looks() + 1,
                 state: Mutex::new(state),
                 rings,
+                _live: Arc::clone(&self.data.speculative_live),
             })),
             speculative_build: false,
             closure_walks: self.closure_walks.clone(),
@@ -2943,7 +2969,8 @@ impl RequestState {
         (rings, through)
     }
 
-    /// How many speculative states are alive on this request right now.
+    /// How many looks are alive on this request right now: each for as long as
+    /// any state forked under it is.
     ///
     /// The invariant `Engine::query`'s `MatchShrug` arm depends on is "at most
     /// one speculative chain at a time", and until this counter it was enforced
@@ -2952,7 +2979,8 @@ impl RequestState {
     /// walks on one request from overlapping each other, and nothing could
     /// observe it when they did. Now a test can.
     pub fn speculative_live(&self) -> usize {
-        self.data.speculative_live.load(Ordering::Acquire)
+        // Less the request's own.
+        Arc::strong_count(&self.data.speculative_live) - 1
     }
 
     /// Record that a provider waits on `addr`'s build ([`DepDag::graph_roots`]):
@@ -2977,9 +3005,91 @@ impl RequestState {
     /// found under a look this state is not part of is not its answer, and it
     /// computes its own. That ends: a cell this call creates runs under this
     /// very state.
+    ///
+    /// If somebody computes `key` already and waits for this state's target in
+    /// turn, neither would ever end. That is a cycle through this target, and
+    /// fails as one: for this caller, not for who computes `key`.
+    ///
+    /// That is what comes of asking for `key` first, with nothing else under
+    /// way: it leads to this target, which then asks for its own ancestor, and
+    /// is told the same. Of a build's cells this holds for every input, also
+    /// one that is only hashed or only there at run, which no definition
+    /// waits for: a build has no way round an input. A `get` that builds may
+    /// have one, and takes it when it is told of the cycle.
     pub(crate) async fn memoized<K, T, F, Fut>(
         &self,
         memo: &Memoizer<K, Result<T, ArcErr>>,
+        key: K,
+        compute: impl Fn() -> F,
+    ) -> Result<T, ArcErr>
+    where
+        K: std::hash::Hash + Eq + Send + Sync + 'static + std::fmt::Debug + Clone,
+        T: Clone + Send + Sync + 'static,
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = anyhow::Result<T>> + Send + 'static,
+    {
+        self.memoized_or_own(memo, None, key, compute).await
+    }
+
+    /// The spec of `addr`, computed by `compute` if nobody has.
+    pub(crate) async fn memoized_spec<F, Fut>(
+        &self,
+        addr: &Addr,
+        compute: impl Fn() -> F,
+    ) -> Result<Arc<EngineTargetSpec>, ArcErr>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = anyhow::Result<Arc<EngineTargetSpec>>> + Send + 'static,
+    {
+        let (memo, own) = (&self.data.mem_spec, &self.data.own_spec);
+        self.memoized_or_own(memo, Some(own), AddrKey(addr.clone()), compute)
+            .await
+    }
+
+    /// [`memoized_spec`](Self::memoized_spec), of the definition.
+    pub(crate) async fn memoized_def<F, Fut>(
+        &self,
+        addr: &Addr,
+        compute: impl Fn() -> F,
+    ) -> Result<Arc<ExtendedTargetDef>, ArcErr>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = anyhow::Result<Arc<ExtendedTargetDef>>> + Send + 'static,
+    {
+        let (memo, own) = (&self.data.mem_def, &self.data.own_def);
+        self.memoized_or_own(memo, Some(own), AddrKey(addr.clone()), compute)
+            .await
+    }
+
+    /// [`memoized`](Self::memoized), where a second computation does no harm.
+    /// If the request's one waits for this state's target, that says nothing
+    /// yet of the answer: a provider that meets the cycle leaves `key` to the
+    /// next one. So this state computes `key` for itself, and meets the cycle
+    /// on its own way.
+    ///
+    /// What comes of it is then the request's answer ([`Memoizer::settle`]),
+    /// as if this state had been the first to ask: the computation it could not
+    /// wait for ends, and whoever waits for that gets this answer. So a key has
+    /// one answer in a request, and nothing can be made of another, be it a
+    /// definition, a key of the cache or an output. A cycle found under a look
+    /// is no answer, here as everywhere, and stays with that look.
+    ///
+    /// Which of two chains is refused is a matter of timing. If a target can be
+    /// answered in more than one way, so is the answer it gets, as it depends
+    /// on who asks first when they ask one after the other. Two chains of one
+    /// look that share an own copy add nothing to that. The copy fails with a
+    /// cycle only if `key` leads to a target that leads back to `key`: whoever
+    /// asks for `key`, it meets that cycle too, unless a target of it can be
+    /// answered in more than one way.
+    ///
+    /// It ends. A look has one own copy of a key at most, shared by all that is
+    /// resolved under it, and waits for a copy are waits like any other: one
+    /// that closes a cycle in turn is refused, and there is no third copy. That
+    /// does not bound the number of looks: a query met in a copy makes its own.
+    async fn memoized_or_own<K, T, F, Fut>(
+        &self,
+        memo: &Memoizer<K, Result<T, ArcErr>>,
+        own: Option<&OwnCopies<K, T>>,
         key: K,
         compute: impl Fn() -> F,
     ) -> Result<T, ArcErr>
@@ -2993,26 +3103,48 @@ impl RequestState {
         if let Some(Ok(v)) = memo.peek(&key) {
             return Ok(v);
         }
-        loop {
+        // Of a probe in a fail-fast request: it went on past the first
+        // failure, and all it met together is nobody else's answer.
+        let went_on = self.data.fail_fast && !self.fail_fast();
+        let marked = || {
             let (look, compute) = (self.speculative.clone(), compute());
-            // Of a probe in a fail-fast request: it went on past the first
-            // failure, and all it met together is nobody else's answer.
-            let went_on = self.data.fail_fast && !self.fail_fast();
-            // Both futures are boxed for their size: this one is held by every
-            // caller up the stack, and the computation's first poll runs on
-            // its caller's.
-            let res = Box::pin(memo.once(key.clone(), move || {
+            move || {
                 let fut = Box::pin(compute());
                 async move {
                     fut.await.map_err(|e| {
                         if went_on && find::<MultiError>(&e).is_some() {
-                            return e.context(FoundUnder(look));
+                            return e.context(FoundUnder::new(look.as_ref()));
                         }
                         mark_cycle(e, look)
                     })
                 }
-            }))
-            .await;
+            }
+        };
+        loop {
+            // Both futures are boxed for their size: this one is held by every
+            // caller up the stack, and the computation's first poll runs on
+            // its caller's.
+            let res = match Box::pin(memo.try_once(key.clone(), marked())).await {
+                Ok(res) => res,
+                Err(refused) => {
+                    let copy = match own {
+                        Some(own) => {
+                            let look = self.speculative.as_ref().map_or(0, |look| look.id);
+                            Box::pin(own.try_once((look, key.clone()), marked())).await
+                        }
+                        None => Err(refused),
+                    };
+                    return match copy {
+                        Err(refused) => Err(Arc::new(self.cycle_of(refused))),
+                        Ok(Err(e)) if found_under_a_look(&e) => Err(e),
+                        Ok(res) => memo.settle(
+                            &key,
+                            res,
+                            |there| matches!(there, Err(e) if self.is_others_cycle(e)),
+                        ),
+                    };
+                }
+            };
             match &res {
                 Err(e) if self.is_others_cycle(e) => {
                     // Only this error: another caller may have recomputed.
@@ -3020,6 +3152,18 @@ impl RequestState {
                 }
                 _ => return res,
             }
+        }
+    }
+
+    /// A wait for this state's target that was refused, as the cycle it is.
+    fn cycle_of(&self, refused: hcore::hmemoizer::WaitCycle) -> anyhow::Error {
+        match self.parent() {
+            Some(at) => {
+                tracing::debug!(%at, "what computes it waits for this very wait: a cycle");
+                CycleError::through(at.clone()).into()
+            }
+            // Nothing waits on what no target asked for.
+            None => refused.into(),
         }
     }
 
@@ -3033,7 +3177,7 @@ impl RequestState {
         };
         let mut mine = self.speculative.as_ref();
         while let Some(look) = mine {
-            if Arc::ptr_eq(look, found) {
+            if std::ptr::eq(Arc::as_ptr(look), found.as_ptr()) {
                 return false;
             }
             if look.rings.is_some() {
@@ -3156,17 +3300,6 @@ impl RequestStateData {
             // A closed receiver (consumer gone) is expected; events are
             // best-effort, so dropping the send result is intentional.
             drop(tx.send(event));
-        }
-    }
-}
-
-impl Drop for RequestState {
-    fn drop(&mut self) {
-        // Only speculative states counted up, so only they count down. A
-        // non-speculative state pays one predictable branch here; there is no
-        // atomic on that path.
-        if self.speculative.is_some() {
-            self.data.speculative_live.fetch_sub(1, Ordering::AcqRel);
         }
     }
 }
@@ -3525,7 +3658,7 @@ impl Engine {
             request_id: request_id.clone(),
             ctoken: StdCancellationToken::new(),
             dep_dag: Mutex::new(DepDag::new()),
-            speculative_live: std::sync::atomic::AtomicUsize::new(0),
+            speculative_live: Arc::default(),
             reported_queries: Mutex::default(),
             mem_execute_cache: Memoizer::with_tag_task("execute_cache", self.runtime.clone()),
             mem_approval: Memoizer::with_tag_task("approval", self.runtime.clone()),
@@ -3545,6 +3678,8 @@ impl Engine {
             mem_credential_walk: Memoizer::with_tag_task("credential_walk", self.runtime.clone()),
             mem_spec: Memoizer::with_tag_task("spec", self.runtime.clone()),
             mem_def: Memoizer::with_tag_task("def", self.runtime.clone()),
+            own_spec: Memoizer::with_tag_task("own_spec", self.runtime.clone()),
+            own_def: Memoizer::with_tag_task("own_def", self.runtime.clone()),
             mem_parsed: Memoizer::with_tag_task("parsed", self.runtime.clone()),
             mem_expanded_inputs: Memoizer::with_tag_task("expanded_inputs", self.runtime.clone()),
             mem_packages: Memoizer::with_tag_task("packages", self.runtime.clone()),
@@ -3919,6 +4054,15 @@ mod tests {
         let child = root.with_parent(addr("a"));
         assert_eq!(root.speculative_live(), 0, "ordinary states are not chains");
         drop(child);
+
+        // What is resolved under a look is the same look, until all of it ends.
+        let look = root.speculative();
+        let (one, other) = (look.with_parent(addr("a")), look.with_parent(addr("b")));
+        assert_eq!(root.speculative_live(), 1);
+        drop((look, one));
+        assert_eq!(root.speculative_live(), 1);
+        drop(other);
+        assert_eq!(root.speculative_live(), 0);
         Ok(())
     }
 

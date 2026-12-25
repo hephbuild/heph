@@ -15,7 +15,9 @@
 //! map (the `cancel_abandoned` protocol carried over from the poll cell, with
 //! `abort()` in place of take-future-and-drop), and a later caller builds a
 //! fresh cell. A task publishes only into its own cell, so a publish that
-//! races eviction lands in an unreachable cell and is harmless.
+//! races eviction lands in an unreachable cell and is harmless. A value from
+//! elsewhere can end a cell too ([`TaskInner::settle`]): its task then has
+//! nothing left to publish, and is aborted.
 //!
 //! ## The arbiter lock
 //!
@@ -65,7 +67,7 @@ use std::time::Instant;
 use futures::FutureExt as _;
 use rustc_hash::FxHashMap;
 
-use super::wait_graph::{WaitGuard, WaitNode, Waits};
+use super::wait_graph::{WaitCycle, WaitGuard, WaitNode, Waits};
 use crate::hasync::StdCancellationToken;
 
 /// One memoized computation. `Running` while the spawned task lives; `Done`
@@ -152,6 +154,9 @@ impl<V: Send + Sync> WaitNode for TaskCell<V> {
     fn waits(&self) -> &Waits {
         &self.waits
     }
+    fn is_out(&self) -> bool {
+        self.outcome.get().is_some()
+    }
 }
 
 /// What the current task computes.
@@ -205,6 +210,20 @@ pub(crate) async fn scope_waiter<F: Future>(waiter: Arc<dyn WaitNode>, fut: F) -
 }
 
 impl<V> TaskCell<V> {
+    fn new(restarts: u32, inline: bool) -> Self {
+        Self {
+            outcome: OnceLock::new(),
+            notify: tokio::sync::Notify::new(),
+            interest: AtomicUsize::new(0),
+            task: Mutex::new(None),
+            created: Instant::now(),
+            restarts,
+            inline: AtomicBool::new(inline),
+            abandoned: OnceLock::new(),
+            waits: Waits::default(),
+        }
+    }
+
     pub(crate) fn peek(&self) -> Option<&V> {
         self.outcome.get().and_then(|o| o.as_ref().ok())
     }
@@ -482,6 +501,69 @@ where
         }
     }
 
+    /// `v` becomes the value of `key`, if it has none yet or one that `over`
+    /// gives up. Returns the value it has then. A computation still running is
+    /// not waited for: whoever waits for it gets this value, and it is aborted
+    /// as if nobody wanted it any more.
+    ///
+    /// Why that is safe:
+    ///
+    /// - One value. It is decided under the arbiter lock, as in `publish`:
+    ///   the first one there stays, and all who come later are given it, a
+    ///   second caller of this and the computation itself included. So a value
+    ///   handed out is never replaced, but by one `over` gives up.
+    /// - Nothing needed is lost. What the body does is for its value, which is
+    ///   there now. It is taken down as an abandoned one is, a thing it can
+    ///   meet at any time: its waits, permits and scopes end with its future,
+    ///   and what it computed through is abandoned in turn only if nobody else
+    ///   waits for it. That can be the caller itself, if all who wanted it did
+    ///   so for `key`.
+    /// - All are woken: who waited before by the notification, who comes later
+    ///   finds the value.
+    /// - No second body beside it: if the value is evicted while the body is
+    ///   still being taken down, the next one waits for that at its grave. Not
+    ///   so one that is in its first poll, on its caller's stack: it is dropped
+    ///   when that ends, so this is for a `key` whose computation does no harm
+    ///   beside another.
+    pub(crate) fn settle(&self, key: &K, v: V, over: impl FnOnce(&V) -> bool) -> V {
+        let shard = self.maps.shard(key);
+        let mut cache = shard.cells();
+        let running = match cache.get(key) {
+            Some(cell) => match cell.outcome.get() {
+                Some(Ok(there)) if !over(there) => return there.clone(),
+                Some(_) => None,
+                None => Some(Arc::clone(cell)),
+            },
+            None => None,
+        };
+        let Some(cell) = running else {
+            let cell = TaskCell::new(0, false);
+            let _new = cell.outcome.set(Ok(v.clone()));
+            cache.insert(key.clone(), Arc::new(cell));
+            return v;
+        };
+        let _first_publish = cell.outcome.set(Ok(v.clone()));
+        // From here on as in `cancel_abandoned`. `None` while the body is still
+        // polled inline: it is dropped after.
+        let task = cell.task_slot().take();
+        let abort = task.map(|handle| {
+            let abort = handle.abort_handle();
+            let restarts = cell.restarts;
+            let grave = Grave { handle, restarts };
+            shard.graves().insert(key.clone(), grave);
+            abort
+        });
+        drop(cache);
+        cell.notify.notify_waiters();
+        cell.abandoned
+            .get_or_init(StdCancellationToken::new)
+            .cancel();
+        if let Some(abort) = abort {
+            abort.abort();
+        }
+        v
+    }
+
     /// Lock the arbiter shard owning `key` (see [`Shard::cells`]).
     ///
     /// Borrowed-key generic like `HashMap::get`, so the hit path need not build
@@ -513,6 +595,14 @@ where
             .is_some_and(|c| c.outcome.get().is_none())
     }
 
+    /// Whether `key` has a cell that waits, itself or in a look.
+    #[cfg(test)]
+    pub(crate) fn waits(&self, key: &K) -> bool {
+        self.cache_lock(key)
+            .get(key)
+            .is_some_and(|c| !c.waits.is_empty())
+    }
+
     /// The keys still being computed that satisfy `pred`. Walks every cell,
     /// one shard's lock at a time.
     pub(crate) fn in_flight_keys(&self, pred: impl Fn(&K) -> bool) -> Vec<K> {
@@ -528,7 +618,8 @@ where
     }
 
     /// [`process`](Self::process) for a caller that never computes: `None` if
-    /// there is no cell to wait for, and none is made then.
+    /// there is no cell to wait for, and none is made then; nor is there one
+    /// if the wait is refused.
     pub(crate) async fn join(&self, key: &K) -> Option<V> {
         let cell = {
             let cache = self.cache_lock(key);
@@ -547,17 +638,38 @@ where
             cell: Arc::clone(&cell),
             armed: true,
         };
-        let wait = WaitGuard::enter(|| Arc::clone(&cell) as _);
-        if let Some(wait) = &wait {
-            wait.break_cycles();
-        }
+        let _wait = WaitGuard::join(&cell).ok()?;
         let out =
             super::await_with_stall_check(wait_done(&cell, self.tag, key), key, self.tag).await;
         abandon.armed = false;
         Some(out)
     }
 
+    /// [`try_process`](Self::try_process) for a caller that has no use for a
+    /// refused wait: it panics as for a cell with no value, which [`catch_poison`]
+    /// makes an error of.
+    #[expect(
+        clippy::panic,
+        reason = "as in `wait_done`: loud, where the wait would last forever"
+    )]
     pub(crate) async fn process<F, Fut>(&self, key: K, f: F) -> V
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = V> + Send + 'static,
+    {
+        match self.try_process(key, f).await {
+            Ok(v) => v,
+            Err(refused) => std::panic::panic_any(PoisonPanic {
+                tag: self.tag,
+                msg: refused.to_string(),
+            }),
+        }
+    }
+
+    /// The value of `key`, computed by `f` if nobody has. [`WaitCycle`] if
+    /// somebody is computing it, and waits on this caller: the wait is
+    /// refused, nothing of it is left, and `key`'s cell does not know.
+    pub(crate) async fn try_process<F, Fut>(&self, key: K, f: F) -> Result<V, WaitCycle>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = V> + Send + 'static,
@@ -581,7 +693,7 @@ where
             // is noise next to the task spawn it sits in front of.
             if let Some(existing) = cache.get(&key) {
                 if let Some(v) = existing.peek() {
-                    return v.clone();
+                    return Ok(v.clone());
                 }
                 // Under the lock, so a cancellation racing us either sees
                 // this interest and stands down, or already evicted the
@@ -600,21 +712,11 @@ where
             let fut = f();
             let grave = shard.graves().remove(&key);
             let restarts = grave.as_ref().map_or(0, |g| g.restarts + 1);
-            let cell = Arc::new(TaskCell {
-                outcome: OnceLock::new(),
-                notify: tokio::sync::Notify::new(),
-                interest: AtomicUsize::new(0),
-                task: Mutex::new(None),
-                created: Instant::now(),
-                restarts,
-                inline: AtomicBool::new(inline_first()),
-                abandoned: OnceLock::new(),
-                waits: Waits::default(),
-            });
+            let cell = Arc::new(TaskCell::new(restarts, inline_first()));
             cell.acquire_interest();
             // Before the body is first polled, which may be right below. A
             // new cell waits on nothing yet, so this closes no cycle.
-            _wait = WaitGuard::enter(|| Arc::clone(&cell) as _);
+            _wait = WaitGuard::enter(&cell);
             let body = BodyTask {
                 cell: Arc::clone(&cell),
                 maps: Arc::clone(&self.maps),
@@ -698,8 +800,15 @@ where
                     // polls immediately on spawn — so whatever it registered
                     // against the no-op waker is re-registered against the real
                     // one before anything could wake it.
-                    let _arbiter = self.cache_lock(&key);
-                    spawn_body(&self.handle, &cell, body_fut);
+                    let arbiter = self.cache_lock(&key);
+                    if cell.outcome.get().is_some() {
+                        // Settled meanwhile. Dropped outside the lock: what
+                        // the body holds may take it.
+                        drop(arbiter);
+                        drop(body_fut);
+                    } else {
+                        spawn_body(&self.handle, &cell, body_fut);
+                    }
                 }
                 // The body panicked on this stack rather than inside a task.
                 // Dropping `body_fut` ran `BodyTask::drop`, which poisons the
@@ -721,15 +830,12 @@ where
             armed: true,
         };
         if joined {
-            _wait = WaitGuard::enter(|| Arc::clone(&cell) as _);
-            if let Some(wait) = &_wait {
-                wait.break_cycles();
-            }
+            _wait = WaitGuard::join(&cell)?;
         }
         let out =
             super::await_with_stall_check(wait_done(&cell, self.tag, &key), &key, self.tag).await;
         abandon.armed = false;
-        out
+        Ok(out)
     }
 
     /// Evict-and-abort, unless somebody wants the cell after all. The decision
@@ -862,11 +968,13 @@ where
         // decision (module docs). Also drops the task's own handle: a `Done`
         // cell holds no dead task harness. (Dropping one's own JoinHandle is a
         // detach, which is exactly right — the task is finishing.)
-        {
+        // A value that comes after a settled one is dropped past the lock.
+        let _first_publish = {
             let _arbiter = self.maps.shard(&self.key).cells();
-            let _first_publish = self.cell.outcome.set(Ok(v));
+            let first = self.cell.outcome.set(Ok(v));
             *self.cell.task_slot() = None;
-        }
+            first
+        };
         self.cell.notify.notify_waiters();
         // `self` drops disarmed: the outcome is set, so `Drop` won't poison.
         // The consumed grave (if any) is gone — nothing to re-park.

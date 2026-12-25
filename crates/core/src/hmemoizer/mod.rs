@@ -721,18 +721,20 @@ pub fn walk<'a, B>(
 /// `T`", this asks "is there nothing else": one aggregate holding a `T`
 /// beside a genuine failure answers yes to the first and no here.
 pub fn only<T: std::error::Error + Send + Sync + 'static>(e: &anyhow::Error) -> bool {
+    only_where(e, &|frame| frame.downcast_ref::<T>().is_some())
+}
+
+/// [`only`], for frames that satisfy `is`.
+pub fn only_where(e: &anyhow::Error, is: &dyn Fn(ErrorFrame<'_>) -> bool) -> bool {
     for item in e.chain() {
         if let Some(shared) = item.downcast_ref::<SharedAnyhow>() {
-            return only::<T>(&shared.0);
+            return only_where(&shared.0, is);
         }
-        if (ErrorFrame { level: e, item })
-            .downcast_ref::<T>()
-            .is_some()
-        {
+        if is(ErrorFrame { level: e, item }) {
             return true;
         }
         if let Some(multi) = item.downcast_ref::<MultiError>() {
-            return !multi.0.is_empty() && multi.0.iter().all(only::<T>);
+            return !multi.0.is_empty() && multi.0.iter().all(|member| only_where(member, is));
         }
     }
     false
@@ -1097,6 +1099,14 @@ where
         self.inner.evict_if(key, pred);
     }
 
+    /// `value`, computed elsewhere, as the value of `key`: unless it has one
+    /// that `over` does not give up. Returns the one it has then, which is the
+    /// same for all who ask, now or later. A computation of `key` that is
+    /// under way ends here, and whoever waits for it gets that value.
+    pub fn settle(&self, key: &K, value: V, over: impl FnOnce(&V) -> bool) -> V {
+        self.inner.settle(key, value, over)
+    }
+
     pub async fn process<F, Fut>(&self, key: K, f: F) -> V
     where
         F: FnOnce() -> Fut,
@@ -1291,7 +1301,26 @@ where
     /// are NOT cached — they are context-dependent (only valid for the current call
     /// chain). The cache entry is evicted before returning so a future, non-cyclic
     /// caller can compute the real result.
+    ///
+    /// A wait that would never end (see [`try_once`](Self::try_once)) is an
+    /// error too, a [`WaitCycle`]: this caller's alone, never the cell's.
     pub async fn once<F, Fut>(&self, key: K, f: F) -> Result<T, Arc<anyhow::Error>>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = anyhow::Result<T>> + Send + 'static,
+    {
+        let done = self.try_once(key, f).await;
+        done.unwrap_or_else(|refused| Err(Arc::new(refused.into())))
+    }
+
+    /// [`once`](Self::once) for a caller that has something else to do if the
+    /// value waits on it in turn: its wait is then refused, and `key` is still
+    /// being computed for whoever else asked.
+    pub async fn try_once<F, Fut>(
+        &self,
+        key: K,
+        f: F,
+    ) -> Result<Result<T, Arc<anyhow::Error>>, WaitCycle>
     where
         F: FnOnce() -> Fut + Send + 'static,
         Fut: Future<Output = anyhow::Result<T>> + Send + 'static,
@@ -1314,12 +1343,12 @@ where
         // and bail before we'd re-enter our own in-flight future.
         if let Some(reentry) = check_recursion(tag, key_hash) {
             let stack = format_frame_stack(&reentry);
-            return Err(Arc::new(anyhow::Error::new(MemoizerCycleError {
+            return Ok(Err(Arc::new(anyhow::Error::new(MemoizerCycleError {
                 tag,
                 key: debug_key.to_string(),
                 kind: CycleKind::SelfRecursion,
                 stack,
-            })));
+            }))));
         }
 
         let cell_id: CellId = (tag, key_hash);
@@ -1375,12 +1404,12 @@ where
                         if let Some(p) = parent {
                             wg.remove_wait(p, cell_id);
                         }
-                        return Err(Arc::new(anyhow::Error::new(MemoizerCycleError {
+                        return Ok(Err(Arc::new(anyhow::Error::new(MemoizerCycleError {
                             tag,
                             key: debug_key.to_string(),
                             kind: CycleKind::CrossTask,
                             stack,
-                        })));
+                        }))));
                     }
                 }
             }
@@ -1435,7 +1464,7 @@ where
             phases().lock().expect("phases mutex poisoned").remove(&me);
         }
 
-        if let Err(arc) = &result
+        if let Ok(Err(arc)) = &result
             && downcast_chain_ref::<MemoizerCycleError>(arc).is_some()
         {
             self.evict_cached_cycle_error(&key_for_evict);
@@ -1446,7 +1475,8 @@ where
     /// The value of `key` if somebody computed it, or once whoever is
     /// computing it has; `None` if nobody is. Never computes it, and leaves
     /// nothing behind. The wait is one like any other: a [`look`] that it
-    /// closes a cycle with is given up.
+    /// closes a cycle with is given up, and with no look in it the wait is
+    /// refused, which is `None` as well.
     pub async fn join(&self, key: &K) -> Option<Result<T, Arc<anyhow::Error>>> {
         task_cell::catch_poison(async { self.inner.join(key).await.transpose() })
             .await
@@ -1460,12 +1490,26 @@ where
     /// target instead of unwinding into a cdylib seam, where an unwind is an
     /// abort. Any non-poison panic is resumed, so the debug-only stall panic
     /// stays loud.
-    async fn process_result<F, Fut>(&self, key: K, f: F) -> Result<T, Arc<anyhow::Error>>
+    async fn process_result<F, Fut>(
+        &self,
+        key: K,
+        f: F,
+    ) -> Result<Result<T, Arc<anyhow::Error>>, WaitCycle>
     where
         F: FnOnce() -> Fut + Send + 'static,
         Fut: Future<Output = Result<T, Arc<anyhow::Error>>> + Send + 'static,
     {
-        task_cell::catch_poison(self.process(key, f)).await
+        let done = task_cell::catch_poison(async {
+            match self.inner.try_process(key, f).await {
+                Ok(done) => done.map(Ok),
+                Err(refused) => Ok(Err(refused)),
+            }
+        });
+        match done.await {
+            Ok(Ok(v)) => Ok(Ok(v)),
+            Ok(Err(refused)) => Err(refused),
+            Err(e) => Ok(Err(e)),
+        }
     }
 
     /// Evict `key` iff its cell completed with a cycle error.
@@ -1605,6 +1649,80 @@ mod tests {
     impl Drop for DropFlag {
         fn drop(&mut self) {
             self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// A value from elsewhere ends a computation still running, for all who
+    /// wait for it, and what that held is let go. One that is there stays.
+    #[tokio::test]
+    async fn a_key_is_settled_once() {
+        let m: Memoizer<&str, u32> = Memoizer::with_tag_task("settle-test", test_handle());
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let held = DropFlag(Arc::clone(&dropped));
+        let mut first = Box::pin(m.process("k", move || async move {
+            let _held = held;
+            futures::future::pending::<u32>().await
+        }));
+        let mut second = Box::pin(m.process("k", || async { 7 }));
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(futures::poll!(&mut second).is_pending());
+        assert_eq!(m.settle(&"k", 1, |_| true), 1);
+        assert_eq!((first.await, second.await), (1, 1));
+        eventually("the body is dropped", || dropped.load(Ordering::SeqCst)).await;
+
+        assert_eq!(m.settle(&"k", 2, |_| false), 1);
+        assert_eq!(m.process("k", || async { 7 }).await, 1);
+        assert_eq!(m.settle(&"k", 3, |there| *there == 1), 3);
+        assert_eq!(m.peek(&"k"), Some(3));
+        assert_eq!(m.settle(&"unasked", 4, |_| false), 4);
+        assert_eq!(m.process("unasked", || async { 7 }).await, 4);
+    }
+
+    /// A computation ended by [`Memoizer::settle`] is over before another for
+    /// its key begins, as after an abandoned one.
+    #[tokio::test]
+    async fn a_settled_computation_has_no_other_beside_it() {
+        let m: Memoizer<&str, u32> = Memoizer::with_tag_task("settle-grave-test", test_handle());
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let held = DropFlag(Arc::clone(&dropped));
+        let mut first = Box::pin(m.process("k", move || async move {
+            let _held = held;
+            futures::future::pending::<u32>().await
+        }));
+        assert!(futures::poll!(&mut first).is_pending());
+        m.settle(&"k", 1, |_| false);
+        m.evict_if(&"k", |_| true);
+        let over = m.process(
+            "k",
+            || async move { u32::from(dropped.load(Ordering::SeqCst)) },
+        );
+        assert_eq!(over.await, 1);
+    }
+
+    /// Whether the value comes before the computation's own or after, all get
+    /// the same one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_value_settled_as_the_computation_ends_is_one_value() {
+        for _ in 0..500 {
+            let m: Arc<Memoizer<&str, u32>> =
+                Arc::new(Memoizer::with_tag_task("settle-race-test", test_handle()));
+            let compute = || async {
+                tokio::task::yield_now().await;
+                1
+            };
+            let asked = [(), ()].map(|()| {
+                let m = Arc::clone(&m);
+                tokio::spawn(async move { m.process("k", compute).await })
+            });
+            let settled = {
+                let m = Arc::clone(&m);
+                tokio::spawn(async move { m.settle(&"k", 2, |_| false) })
+            };
+            let settled = settled.await.expect("settles");
+            for asked in asked {
+                assert_eq!(asked.await.expect("computes"), settled);
+            }
+            assert_eq!(m.peek(&"k"), Some(settled));
         }
     }
 

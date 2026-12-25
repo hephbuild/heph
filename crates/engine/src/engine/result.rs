@@ -187,7 +187,8 @@ impl EngineProviderExecutor {
 
     /// `e`, what a callback failed with, as the provider is told of it.
     fn failed(&self, e: anyhow::Error) -> anyhow::Error {
-        let e = as_one_cycle(e);
+        // A `list` can wait for a cell of its provider's, like a `get`.
+        let e = as_one_cycle(refused_wait_as_cycle(e, self.rs().parent()));
         if only_cycles(&e)
             && self.rs().under_handed_look()
             && let Some(cycle) = hcore::hmemoizer::find::<CycleError>(&e)
@@ -724,7 +725,8 @@ impl ProviderExecutor for EngineProviderExecutor {
 /// - With two looks in one cycle, or cycles that share a look, timing decides
 ///   which cycles come to exist, and so which candidates are skipped.
 ///
-/// A cycle with no look in it is not broken.
+/// In a cycle with no look in it, one wait is refused instead
+/// ([`RequestState::memoized_or_own`]).
 pub(crate) async fn look_at<T>(
     addr: &Addr,
     resolve: impl Future<Output = anyhow::Result<T>>,
@@ -745,6 +747,24 @@ pub(crate) async fn look_at<T>(
 /// cycles; a cycle beside another failure is that failure.
 pub(crate) fn only_cycles(e: &anyhow::Error) -> bool {
     hcore::hmemoizer::only::<CycleError>(e)
+}
+
+/// `e`, what a provider failed `at` with, as the cycle it is if a wait for a
+/// memo cell of the provider's own was refused: the memoizer knows of no
+/// target. Beside another failure it is that failure, as for [`only_cycles`].
+fn refused_wait_as_cycle(e: anyhow::Error, at: Option<&Addr>) -> anyhow::Error {
+    use hcore::hmemoizer::{ErrorFrame, WaitCycle};
+    let refused = |f: &ErrorFrame<'_>| f.downcast_ref::<WaitCycle>().is_some();
+    let is = |f: ErrorFrame<'_>| refused(&f) || f.downcast_ref::<CycleError>().is_some();
+    match at {
+        Some(at)
+            if hcore::hmemoizer::find::<WaitCycle>(&e).is_some()
+                && hcore::hmemoizer::only_where(&e, &is) =>
+        {
+            e.context(CycleError::through(at.clone()))
+        }
+        _ => e,
+    }
 }
 
 /// `e`, what a provider's callback failed with, as one cycle if cycles are all
@@ -8332,7 +8352,7 @@ impl Engine {
         rs: Arc<RequestState>,
         addr: &Addr,
     ) -> anyhow::Result<Arc<ExtendedTargetDef>> {
-        rs.memoized(&rs.data.mem_def, AddrKey(addr.clone()), || {
+        rs.memoized_def(addr, || {
             enclose!((self => engine, rs, addr) move || async move {
                 engine.get_def_inner(rs, &addr, true).await.stage(Boundary::GetDef, &addr)
             })
@@ -8769,7 +8789,7 @@ impl Engine {
         rs: Arc<RequestState>,
         addr: &Addr,
     ) -> anyhow::Result<Arc<EngineTargetSpec>> {
-        rs.memoized(&rs.data.mem_spec, AddrKey(addr.clone()), || {
+        rs.memoized_spec(addr, || {
             enclose!((self => engine, rs, addr) move || async move {
                 engine.get_spec_inner(&rs, &addr).await
             })
@@ -8932,6 +8952,7 @@ impl Engine {
                 // Return e directly (not bail!(e)) to preserve typed-error downcast
                 // through the anyhow::Error chain — required for CycleError handling.
                 Err(GetError::Other(e)) => {
+                    let e = refused_wait_as_cycle(e, Some(addr));
                     if only_cycles(&e) {
                         pending_cycle = Some(e);
                         continue;
