@@ -23,6 +23,11 @@ use std::sync::Arc;
 ///   while no key holds it, and their hashouts and filters are in it;
 /// - the unhashed ones, by content too: what they link must not change what a
 ///   hashed one lists.
+///
+/// An input is taken for unhashed when an unhashed one is declared under its
+/// id. The inputs an introspect dep under `runtime_deps` expands to are hashed
+/// and share an id with unhashed ones, so they are linked among those. Only
+/// the order of the links is affected, never what is keyed or staged.
 fn order_subtree_links(inputs: &mut [RunInput], declared: &[Input]) {
     let subtree = |i: &RunInput| {
         crate::stage::is_read_only(&i.annotations)

@@ -231,9 +231,7 @@ impl KeyRecord {
                 .collect(),
         })
     }
-}
 
-impl KeyRecord {
     /// `id=<origin_id>`, then ` address_keyed` when the key holds the address:
     /// how a text line says where the run reads the input.
     pub fn place(&self) -> String {

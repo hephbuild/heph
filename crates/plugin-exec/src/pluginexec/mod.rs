@@ -306,9 +306,12 @@ fn sorted_by_group(m: HashMap<String, Vec<String>>) -> Vec<(String, Vec<String>)
 // where the target lists each. No prefix holds a `|`, so an id reads one way
 // whatever the group's name holds.
 //
-// Each prefix is of one kind of input, hashed or not: staging learns from the
-// id which inputs the key holds. An input merged from a dep's `transitive`
-// joins the same variables as the target's own, under a prefix of its own.
+// This driver gives each prefix to one kind of input, hashed or not: staging
+// learns from the id which inputs the key holds. There is one exception, made
+// after `parse`: an introspect dep under `runtime_deps` expands to hashed
+// inputs of the same id. It only affects the order in which read-only inputs
+// are linked. An input merged from a dep's `transitive` joins the same
+// variables as the target's own, under a prefix of its own.
 const DEP: &str = "dep";
 const HASH_DEP: &str = "hash_dep";
 const RUNTIME_DEP: &str = "runtime_dep";

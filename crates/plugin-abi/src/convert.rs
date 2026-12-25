@@ -1401,14 +1401,15 @@ fn input_origin_from_pb(o: Option<EnumValue<pb::InputOrigin>>) -> InputOrigin {
 }
 
 /// `hashed` and `runtime` are required: either decoding a dropped flag as
-/// `false` would silently change what the cache key covers. `origin` is
-/// optional and never fails the decode: it is display only. An absent
+/// `false` would silently change what the cache key covers. So is a non-empty
+/// `origin_id`: dropped, it would put every input of the target under one id,
+/// and the key would no longer say which is read where. `origin` is optional and never fails the decode: it is display only. An absent
 /// `dep_name` is an unnamed dep.
 fn input_from_pb(i: pb::Input) -> anyhow::Result<Input> {
     Ok(Input {
         r#ref: target_addr_field(i.r#ref, "Input.ref")?,
         mode: input_mode_from_pb(i.mode)?,
-        origin_id: i.origin_id.unwrap_or_default(),
+        origin_id: required(i.origin_id.filter(|id| !id.is_empty()), "Input.origin_id")?,
         annotations: i.annotations.into_iter().collect(),
         hashed: required(i.hashed, "Input.hashed")?,
         runtime: required(i.runtime, "Input.runtime")?,
@@ -5015,7 +5016,7 @@ nested: { a: 1, b: [x, y] }
     /// it does, and decodes unnamed.
     #[test]
     fn input_dep_name_and_origin_id_roundtrip() {
-        let sent = [("dep|a|b", ""), ("", "lib"), ("\u{1f}\0é", "0")];
+        let sent = [("dep|a|b", ""), ("|", "lib"), ("\u{1f}\0é", "0")];
         let mut td = full_target_def();
         td.inputs = sent
             .iter()
@@ -6311,6 +6312,11 @@ nested: { a: 1, b: [x, y] }
                 td(|p| p.inputs[0].r#ref.get_or_insert_default().r#ref = MessageField::none()),
             ),
             ("Input.mode", td(|p| p.inputs[0].mode = None)),
+            ("Input.origin_id", td(|p| p.inputs[0].origin_id = None)),
+            (
+                "Input.origin_id",
+                td(|p| p.inputs[0].origin_id = Some(String::new())),
+            ),
             ("Input.hashed", td(|p| p.inputs[0].hashed = None)),
             ("Input.runtime", td(|p| p.inputs[0].runtime = None)),
             ("Path.content", td(|p| p.outputs[0].paths[0].content = None)),

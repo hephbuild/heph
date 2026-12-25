@@ -14,7 +14,7 @@ use hplugin::driver::{
     ParseRequest, ParseResponse, RunInput, RunRequest, outputartifact,
 };
 use hplugin::provider::TargetSpec;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -685,6 +685,10 @@ pub(crate) fn collect_write_back_inner(
 /// carrying the `source_map=true` annotation contribute; everything else is
 /// skipped so the map (and the file) stays empty by default. Returns an empty
 /// map when no input opts in — callers skip writing the file in that case.
+///
+/// A file two sources expose (which only the fs provider's may, see
+/// [`OutputClaims::claim`]) maps to the first address in sorted order: the key
+/// holds both addresses, not the order of the inputs.
 pub(crate) fn build_source_map(
     inputs: &[ManagedRunInput],
     ws_dir: &Path,
@@ -720,7 +724,14 @@ pub(crate) fn build_source_map(
             if !filters.matches(&rel) {
                 continue;
             }
-            source_map.insert(rel.to_string_lossy().into_owned(), source_addr_str.clone());
+            source_map
+                .entry(rel.to_string_lossy().into_owned())
+                .and_modify(|held| {
+                    if source_addr_str < *held {
+                        held.clone_from(&source_addr_str);
+                    }
+                })
+                .or_insert_with(|| source_addr_str.clone());
         }
     }
     Ok(source_map)
@@ -798,11 +809,13 @@ pub fn ws_dir(sandbox_dir: &Path) -> PathBuf {
 }
 
 /// Where each Dep input's list file goes: `list/input_<n>.list`, one per
-/// `origin_id`, numbered in input order.
+/// `origin_id`, numbered in the order of the ids: the run can list the
+/// directory, and no cache key holds the order the inputs arrive in. The
+/// `origin_id` itself stays out of the name, since it is the driver's own.
 ///
-/// The `origin_id` itself stays out of the name: the run can list the
-/// directory, and the id of an input merged from a dep's `transitive` derives
-/// from that dep's address, which no cache key holds.
+/// The order of the lines inside a list is not part of any contract: the
+/// inputs of one origin append to it as they are staged, which the key does
+/// not hold either. A driver sorts what it shows its run.
 #[derive(Debug, Clone)]
 pub struct ListPaths {
     dir: PathBuf,
@@ -811,14 +824,16 @@ pub struct ListPaths {
 
 impl ListPaths {
     pub fn new<'i>(dir: PathBuf, inputs: impl IntoIterator<Item = &'i RunInput>) -> Self {
-        let mut by_origin: HashMap<String, usize> = HashMap::new();
-        for input in inputs {
-            if matches!(input.artifact.r#type, inputartifact::Type::Dep)
-                && !by_origin.contains_key(&input.origin_id)
-            {
-                by_origin.insert(input.origin_id.clone(), by_origin.len());
-            }
-        }
+        let origins: BTreeSet<&str> = inputs
+            .into_iter()
+            .filter(|i| matches!(i.artifact.r#type, inputartifact::Type::Dep))
+            .map(|i| i.origin_id.as_str())
+            .collect();
+        let by_origin = origins
+            .into_iter()
+            .enumerate()
+            .map(|(n, id)| (id.to_owned(), n))
+            .collect();
         Self { dir, by_origin }
     }
 
@@ -1807,11 +1822,11 @@ mod source_map_tests {
         }
     }
 
-    /// One list file per origin, numbered as the origins are first met; the
-    /// inputs of an origin share theirs, and a support input neither has one
-    /// nor takes a number.
+    /// One list file per origin, numbered in the order of the ids; the inputs
+    /// of an origin share theirs, and a support input neither has one nor takes
+    /// a number.
     #[test]
-    fn list_files_are_numbered_by_origin_in_input_order() {
+    fn list_files_are_numbered_by_sorted_origin() {
         let of = |origin: &str, r#type: Type| {
             let mut input = make_input(origin, "//pkg:t", &[]).input;
             input.artifact.r#type = r#type;
@@ -1831,7 +1846,7 @@ mod source_map_tests {
             .map(|i| lists.path_for(i).expect("laid out"))
             .collect();
         let n = |n: usize| Some(PathBuf::from(format!("/list/input_{n}.list")));
-        assert_eq!(got, [None, n(0), n(1), n(0), None, n(2)]);
+        assert_eq!(got, [None, n(2), n(0), n(2), None, n(1)]);
 
         // An input that was not laid out is an error naming its producer, not
         // its origin id.
@@ -1876,6 +1891,19 @@ mod source_map_tests {
             m.get("pkg/resources/mock-data/x.json").map(String::as_str),
             Some("//pkg:_schemas"),
         );
+    }
+
+    /// Two sources of the fs provider may expose one file. The key holds both
+    /// addresses and not their order, so the order must not choose the one the
+    /// map names.
+    #[test]
+    fn build_source_map_does_not_depend_on_the_order_of_the_inputs() {
+        let input = |addr: &str| make_input("dep|f", addr, &[("pkg/a.txt", "a")]);
+        let map = |addrs: [&str; 2]| {
+            build_source_map(&addrs.map(input), Path::new("/ws")).expect("build_source_map")
+        };
+        let (file, glob) = ("//@heph/fs:file@p=a.txt", "//@heph/fs:glob@p=x");
+        assert_eq!(map([file, glob]), map([glob, file]));
     }
 
     #[test]

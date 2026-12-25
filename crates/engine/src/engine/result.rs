@@ -8430,7 +8430,7 @@ impl Engine {
         // (deferred and credential edges carry no name and would read as
         // mixed). Defs are memoized: one scan per def.
         let parsed_def = res.target_def;
-        check_dep_names(&parsed_def, &driver.name)?;
+        check_inputs(&parsed_def, &driver.name)?;
         let mut def = rewrite_query_inputs(parsed_def, addr, &spec.provider);
         // Expand the engine-baked `//@heph/introspect:outputs` magic input into
         // one `@heph/fs` input per declared output path of this target. Done
@@ -9040,9 +9040,11 @@ impl Engine {
     }
 }
 
-/// D13: refuses a parsed def whose dep names group expansion could not read
-/// one way. Any def may name its deps ([`Input::dep_name`]), but a transparent
-/// one names every dep or none, so `|x` on it has one meaning; its names are
+/// Refuses a parsed def with an input that has no [`Input::origin_id`]: the
+/// cache key could not say where the run reads it.
+///
+/// D13: also one whose dep names group expansion could not read one way. Any
+/// def may name its deps ([`Input::dep_name`]), but a transparent one names every dep or none, so `|x` on it has one meaning; its names are
 /// its inputs' distinct names
 /// ([`dep_names`](crate::engine::group_select::dep_names)). Enforced here
 /// rather than left to the group driver, since any driver can return a
@@ -9050,7 +9052,14 @@ impl Engine {
 ///
 /// Runs on the driver's inputs alone: the engine appends deferred and
 /// credential edges, unnamed, after it.
-fn check_dep_names(def: &TargetDef, driver: &str) -> anyhow::Result<()> {
+fn check_inputs(def: &TargetDef, driver: &str) -> anyhow::Result<()> {
+    if let Some(i) = def.inputs.iter().find(|i| i.origin_id.is_empty()) {
+        let addr = &def.addr;
+        anyhow::bail!(
+            "{addr}: driver {driver} returned its input {} with no origin_id",
+            i.r#ref
+        );
+    }
     if !def.transparent || !crate::engine::group_select::names_deps(def) {
         return Ok(());
     }
@@ -9068,7 +9077,7 @@ fn check_dep_names(def: &TargetDef, driver: &str) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod dep_name_check_tests {
-    use super::check_dep_names;
+    use super::check_inputs;
     use crate::engine::driver::TargetAddr;
     use crate::engine::driver::targetdef::{Input, InputMode, TargetDef};
     use hmodel::htpkg::PkgBuf;
@@ -9077,11 +9086,22 @@ mod dep_name_check_tests {
         let mut i = Input::standard(
             TargetAddr::parse(addr, &PkgBuf::from("")).expect("addr"),
             InputMode::Standard,
-            String::new(),
+            "id".to_owned(),
             Default::default(),
         );
         i.dep_name = name.to_owned();
         i
+    }
+
+    #[test]
+    fn an_input_without_an_origin_id_is_refused() {
+        let mut d = def(false, vec![dep("//p:a", ""), dep("//p:b", "")]);
+        d.inputs[1].origin_id.clear();
+        let err = refusal(&d, "exec");
+        assert_eq!(
+            err,
+            "//p:G: driver exec returned its input //p:b with no origin_id"
+        );
     }
 
     fn def(transparent: bool, inputs: Vec<Input>) -> TargetDef {
@@ -9094,7 +9114,7 @@ mod dep_name_check_tests {
     }
 
     fn refusal(d: &TargetDef, driver: &str) -> String {
-        check_dep_names(d, driver).expect_err("refused").to_string()
+        check_inputs(d, driver).expect_err("refused").to_string()
     }
 
     /// A transparent def names every dep or none; the mixed refusal lists
@@ -9121,10 +9141,10 @@ mod dep_name_check_tests {
         );
 
         let all_named = def(true, vec![dep("//p:b", "lib"), dep("//p:a", "data")]);
-        check_dep_names(&all_named, "group").expect("all named");
+        check_inputs(&all_named, "group").expect("all named");
         let none_named = def(true, vec![dep("//p:a", ""), dep("//p:b", "")]);
-        check_dep_names(&none_named, "group").expect("none named");
-        check_dep_names(&def(true, vec![]), "group").expect("no deps");
+        check_inputs(&none_named, "group").expect("none named");
+        check_inputs(&def(true, vec![]), "group").expect("no deps");
     }
 
     /// A def that is not transparent names any of its deps, or none: nobody
@@ -9135,15 +9155,15 @@ mod dep_name_check_tests {
     #[test]
     fn only_a_transparent_def_names_all_or_none() {
         let mixed = vec![dep("//p:a", "lib"), dep("//p:b", "")];
-        check_dep_names(&def(false, mixed), "exec").expect("mixed is fine");
-        check_dep_names(&def(false, vec![dep("//p:a", "")]), "exec").expect("unnamed is fine");
+        check_inputs(&def(false, mixed), "exec").expect("mixed is fine");
+        check_inputs(&def(false, vec![dep("//p:a", "")]), "exec").expect("unnamed is fine");
 
         // What the engine appends after the check: an unnamed edge would read
         // as mixed, which is why the check runs before it.
         let mut parsed = def(true, vec![dep("//p:a", "lib")]);
-        check_dep_names(&parsed, "group").expect("named transparent def");
+        check_inputs(&parsed, "group").expect("named transparent def");
         parsed.inputs.push(dep("//p:read", ""));
-        assert!(check_dep_names(&parsed, "group").is_err());
+        assert!(check_inputs(&parsed, "group").is_err());
     }
 }
 

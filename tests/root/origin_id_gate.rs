@@ -46,6 +46,11 @@ const OPERATIONS: &[&str] = &[
     ".find(",
     ".rfind(",
     ".contains(",
+    ".trim_start_matches",
+    ".trim_end_matches",
+    ".get(",
+    ".chars()",
+    ".replace(",
     "[",
 ];
 
@@ -130,6 +135,11 @@ fn every_way_of_taking_an_id_apart_is_seen() {
         "origin_id.strip_prefix(\"dep|\")",
         "i.origin_id.find('|')",
         "i.origin_id.contains(\"dep\")",
+        "i.origin_id.trim_start_matches(\"dep|\")",
+        "i.origin_id.trim_end_matches(char::is_numeric)",
+        "i.origin_id.get(4..)",
+        "i.origin_id.chars().skip(4)",
+        "i.origin_id.replace('|', \" \")",
         "&i.origin_id[4..]",
         "i.origin_id.as_str().split('|')",
         "i.origin_id\n    .as_ref()\n    // the group\n    .splitn(3, '|')",

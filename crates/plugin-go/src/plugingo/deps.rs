@@ -52,17 +52,25 @@ impl DepShape {
     }
 }
 
-/// The list file of `origin`: the paths its deps staged, and an input that has
-/// it. A support input can share its dep's origin but has no list, and which
-/// comes first is not in the key, so those are passed over.
-pub(crate) fn staged_list<'i>(
-    inputs: &'i [ManagedRunInput],
-    origin: &str,
-) -> Option<(&'i ManagedRunInput, &'i Path)> {
+/// The list file of `origin`: the paths its deps staged. A support input can
+/// share its dep's origin but has no list, and which comes first is not in the
+/// key, so those are passed over.
+pub(crate) fn staged_list<'i>(inputs: &'i [ManagedRunInput], origin: &str) -> Option<&'i Path> {
     inputs
         .iter()
         .filter(|m| m.input.origin_id == origin)
-        .find_map(|m| Some((m, m.list_path.as_deref()?)))
+        .find_map(|m| m.list_path.as_deref())
+}
+
+/// The targets whose files [`staged_list`] names, for a message: every dep of
+/// the origin that has a list shares that one.
+fn listed_producers(inputs: &[ManagedRunInput], origin: &str) -> String {
+    let producers: std::collections::BTreeSet<String> = inputs
+        .iter()
+        .filter(|m| m.input.origin_id == origin && m.list_path.is_some())
+        .map(|m| m.input.source_addr.format())
+        .collect();
+    producers.into_iter().collect::<Vec<_>>().join(", ")
 }
 
 /// The one file of `list` that `wanted` accepts, where a run reads exactly one
@@ -102,15 +110,8 @@ pub(crate) fn read_golist(
     origin: &str,
 ) -> anyhow::Result<GoPackage> {
     use anyhow::Context as _;
-    let (_, list) = staged_list(&req.inputs, origin).context("the golist dep staged nothing")?;
-    // Every dep of the group shares the list: name them all.
-    let producers: std::collections::BTreeSet<String> = req
-        .inputs
-        .iter()
-        .filter(|m| m.input.origin_id == origin)
-        .map(|m| m.input.source_addr.format())
-        .collect();
-    let producers = producers.into_iter().collect::<Vec<_>>().join(", ");
+    let list = staged_list(&req.inputs, origin).context("the golist dep staged nothing")?;
+    let producers = listed_producers(&req.inputs, origin);
     let path = one_listed(list, &producers, &req.sandbox_ws_dir, "package.bin", |p| {
         p.file_name().is_some_and(|n| n == "package.bin")
     })?;
@@ -268,17 +269,17 @@ impl DepGroups {
         let mut by_dep: Vec<Vec<String>> = Vec::new();
         for origin in self.origins(group) {
             let mut out: Vec<String> = Vec::new();
-            let Some((m, list_path)) = staged_list(&req.inputs, &origin) else {
+            let Some(list_path) = staged_list(&req.inputs, &origin) else {
                 by_dep.push(out);
                 continue;
             };
-            // Named by its producer, never by the list's path, which is
-            // internal to the sandbox and says nothing about the dep (O1).
-            let producer = m.input.source_addr.format();
+            // Named by its producers, never by the list's path, which is
+            // internal to the sandbox and says nothing about the deps (O1).
+            let producers = || listed_producers(&req.inputs, &origin);
             let f = std::fs::File::open(list_path)
-                .with_context(|| format!("open the dep list of {producer}"))?;
+                .with_context(|| format!("open the dep list of {}", producers()))?;
             for line in std::io::BufReader::new(f).lines() {
-                let line = line.with_context(|| format!("read the dep list of {producer}"))?;
+                let line = line.with_context(|| format!("read the dep list of {}", producers()))?;
                 if !line.is_empty() {
                     out.push(line);
                 }
@@ -602,5 +603,29 @@ pub(crate) mod tests {
         let said = format!("{err:#}");
         assert!(said.contains("//dep:x"), "{said}");
         assert!(!said.contains(&dep_origin("lib")), "{said}");
+    }
+
+    /// The deps of a set share one list, so an unreadable one names them all,
+    /// each once, and not a dep that staged only support files.
+    #[test]
+    fn an_unreadable_list_names_every_dep_of_a_set() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let gone = dir.path().join("gone.list");
+        let from = |addr: &str, list: Option<PathBuf>| {
+            let mut i = input(&dep_origin("lib"), list);
+            i.input.source_addr = hmodel::htaddr::parse_addr(addr).expect("addr");
+            i
+        };
+        let err = single(
+            vec![
+                from("//dep:b", Some(gone.clone())),
+                from("//dep:a", Some(gone.clone())),
+                from("//dep:b", Some(gone)),
+                from("//dep:support", None),
+            ],
+            Some(DepGroup::Set),
+        )
+        .expect_err("the list is gone");
+        assert_eq!(err.to_string(), "open the dep list of //dep:a, //dep:b");
     }
 }

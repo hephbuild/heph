@@ -291,9 +291,11 @@ impl Hash for GolistDefHash<'_> {
         // Flips the `go list` command line, and with it which fields come back
         // populated — so it must key the cache.
         def.with_test.hash(state);
-        // A slice hashes exactly as the `Vec` the def used to hold did (length
-        // prefix, then each element), so the def hash did not move.
-        dep_inputs.hash(state);
+        // Sorted: `go list` reads the staged tree, so the order the deps are
+        // listed in changes nothing.
+        let mut sorted: Vec<&Input> = dep_inputs.iter().collect();
+        sorted.sort_by_cached_key(|i| (i.origin_id.as_str(), i.r#ref.to_string()));
+        sorted.hash(state);
         def.thirdparty_download_addr.hash(state);
         def.firstparty.hash(state);
         // The toolchain's content reaches the key through its tool input's
@@ -1394,6 +1396,30 @@ mod tests {
         // Verify it's sorted by group name (asrc < modfiles < zsrc).
         assert_eq!(ids_a, vec!["dep|asrc", "dep|modfiles", "dep|zsrc"]);
         assert_eq!(resp_a.target_def.hash, resp_b.target_def.hash);
+    }
+
+    /// The deps of a group are a set: listing them in another order keeps the
+    /// def hash. What each dep is, its output and filters included, does not.
+    #[tokio::test]
+    async fn the_order_of_a_groups_deps_is_not_in_the_def_hash() {
+        let ct = noop_ctoken();
+        let hash = |deps: Vec<&'static str>| {
+            let req = make_parse_request("mylib", "example.com/mylib", vec![("srcfiles", deps)]);
+            let ct = &ct;
+            async move {
+                let resp = driver().parse(req, ct).await.expect("parse");
+                resp.target_def.hash
+            }
+        };
+        let listed = hash(vec!["//mylib:a", "//mylib:b|x", "//mylib:b|y[*.go]"]).await;
+        assert_eq!(
+            listed,
+            hash(vec!["//mylib:b|y[*.go]", "//mylib:b|x", "//mylib:a"]).await
+        );
+        assert_ne!(
+            listed,
+            hash(vec!["//mylib:a", "//mylib:b|x", "//mylib:b|y"]).await
+        );
     }
 
     #[tokio::test]

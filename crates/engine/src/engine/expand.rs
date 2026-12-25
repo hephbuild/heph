@@ -40,6 +40,10 @@ fn is_introspect_outputs(addr: &Addr) -> bool {
 /// files surface through the same `SRC`/`LIST` group the user declared the
 /// `//@heph/introspect:outputs` dep under (multiple paths share one origin id, so
 /// the managed bridge merges them into one list file).
+///
+/// It is always hashed, whatever the template is: under an option whose inputs
+/// are not, it shares an id with unhashed inputs. A driver that tells hashed
+/// inputs from the id may only use that to order them.
 fn introspect_input(fs_addr: Addr, template: &Input) -> Input {
     Input {
         dep_name: template.dep_name.clone(),

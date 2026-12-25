@@ -156,3 +156,13 @@ its **build** sandbox, under the same `SRC_*`/`LIST_*` variables as `deps`.
 A build step that reads one is not keyed, so **a change to a runtime dep does
 not rebuild the target**. If the build reads it, declare it in `deps` (or
 `hash_deps`) instead.
+
+**The path a read-only input resolves to is unkeyed.** A dep under
+`read_only_deps` and a tool's support files can be links into a shared stage
+directory, whose path holds the address of the target that produced them. The
+key holds the content and not that address, so renaming the producer changes
+where the link points and keeps the consumer cached. The path inside the
+sandbox does not change. A run that resolves the link (`realpath`,
+`readlink -f`) and writes the result into its output was never reproducible:
+that path also holds heph's home, which differs between checkouts and machines.
+Write the path the target was given instead.
