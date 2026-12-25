@@ -389,16 +389,33 @@ async fn a_tools_package_is_in_the_key_but_not_its_name() -> anyhow::Result<()> 
     .await
 }
 
-/// A relocating group matches its patterns relative to each dep's package. The
-/// dep comes through an aggregate group, because a relocating group's own def
-/// hash holds the addresses it lists.
+/// Two relocating groups of the same content that keep another file of it,
+/// each matching `f` relative to its dep's package, which no key record
+/// holds. One request reads both, and each gives its own value: a read is
+/// memoized under its producer's key, where the group's address tells the two
+/// apart.
 #[tokio::test]
-async fn a_relocated_deps_package_is_in_the_key_but_not_its_name() -> anyhow::Result<()> {
-    assert_package_is_keyed("**/f", |dep| {
-        format!(
-            "target(name = \"G\", driver = \"group\", deps = [\"{dep}\"])\n\
-             target(name = \"use\", driver = \"group\", deps = [\":G\"], include = [\"f\"])\n"
-        )
-    })
-    .await
+async fn relocating_groups_of_one_content_are_read_apart() {
+    let group = "target(name = \"g\", driver = \"group\", deps = [\"//:both\"], \
+                 include = [\"**/f\"])\n";
+    let beside = [
+        (
+            "",
+            "target(name = \"both\", driver = \"bash\", out = [\"x/f\", \"x/y/f\"], \
+             run = \"mkdir -p x/y; printf x > x/f; printf y > x/y/f\")\n",
+        ),
+        ("x", group),
+        ("x/y", group),
+    ];
+    let text = [
+        "target(name = \"one\", driver = \"group\", deps = [\"//x:g\"], include = [\"f\"])\n",
+        "target(name = \"two\", driver = \"group\", deps = [\"//x/y:g\"], include = [\"f\"])\n",
+        "target(name = \"use\", driver = \"bash\", out = \"o\", \
+         run = \"printf %s ${read://p:one}${read://p:two} > $OUT\")\n",
+    ]
+    .concat();
+    let [read, _] = both_beside(&beside, &text, &text)
+        .await
+        .expect("build :use");
+    assert_eq!(read.0, "xy");
 }

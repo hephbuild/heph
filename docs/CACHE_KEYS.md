@@ -17,12 +17,13 @@ hashed input, sorted. A record holds:
 
 - the input's **slot**: the option it was declared in and its name there
   (`deps`' `one`). A group's members fill the slot of the reference to the
-  group. For a slot whose order the run can see (an image's `layers`), also
-  the input's position in it;
-- the producer's package or address, only when the run can see it: a tool's
-  package is `$TOOL_<G>_ROOT`, and `go.golist` writes addresses to its output;
+  group. The order of the inputs in a slot is in no record. A driver whose
+  result depends on an order names each entry by its position (`oci.image`'s
+  `layers`: `0`, `1`, …);
 - whether it is staged, its mode (`standard`, `link` or `tool`), and the
   driver's annotations on it, but the hint shown when a tool is missing;
+- for a tool, its producer's package, which is part of where it is staged:
+  `$TOOL_<G>_ROOT` is that package's directory;
 - the output group the reference selects (`//p:a|lib`), or "all";
 - the reference's filters (`//p:a[*.txt]`), sorted;
 - the dep's **keyed entries**, sorted: every support file of the dep, plus the
@@ -47,10 +48,12 @@ consumer even when the bytes it produces overall are the same.
   the selection for `hash_deps`, runners and Go deps, whose drivers leave the
   selection out of their def hash.
 - **A record says where its content is read.** Two inputs that trade slots
-  move the key. A driver states each input's slot (`Input.slot`). For a
-  plugin that states none, the record binds the input's `origin_id`, its
-  index among the hashed inputs and its producer's address instead, so any
-  reorder and any rename misses.
+  move the key. A driver states each input's slot (`Input.slot`). Where it
+  states none, the record binds the input's `origin_id`, its index among the
+  hashed inputs and its producer's address instead, so any reorder and any
+  rename misses. That is right for a run that writes its producers' addresses
+  into its output (`go.golist`'s deps), and safe for a plugin that does not
+  say.
 - **A selection names a declared group (K3).** `//p:a|tpyo` on a dep that
   declares no output group `tpyo` is refused when the target's inputs are
   expanded, for every kind of input (`deps`, `tools`, `hash_deps`, a deferred

@@ -269,16 +269,16 @@ impl hplugin::driver::Driver for Driver {
                     runtime: true,
                     origin: InputOrigin::Deps,
                     dep_name: name.to_owned(),
-                    // A relocating group's patterns match relative to each
-                    // dep's package, and its views come out in dep order. An
-                    // aggregate one's slot reaches no key: its members fill
-                    // the consumer's.
-                    slot: Some(if relocating {
-                        use hplugin::driver::targetdef::ProducerShown;
-                        InputSlot::ordered("deps", name).showing(ProducerShown::Package)
-                    } else {
-                        InputSlot::unordered("deps", name)
-                    }),
+                    // An aggregate group's slot reaches no key: its members
+                    // fill the consumer's. A relocating one's reaches its own
+                    // `hashin`, which leaves out what else decides its paths:
+                    // the package each dep's patterns match relative to.
+                    // Nothing is stored under that `hashin` (the group is
+                    // never cached), its consumers key on its views, and the
+                    // memo of `${read://…}` values, which holds an uncached
+                    // producer's `hashin`, tells two groups apart by the
+                    // address in their def hash (below).
+                    slot: Some(InputSlot::new("deps", name)),
                 })
             })
             .collect::<anyhow::Result<Vec<_>>>()?;

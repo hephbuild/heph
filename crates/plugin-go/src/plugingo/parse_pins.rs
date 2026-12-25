@@ -33,7 +33,7 @@ use hdriver_support::driver_managed::ManagedDriver;
 use hmodel::htaddr::Addr;
 use hmodel::htpkg::PkgBuf;
 use hplugin::driver::ParseRequest;
-use hplugin::driver::targetdef::{InputSlot, ProducerShown};
+use hplugin::driver::targetdef::InputSlot;
 use hplugin::provider::TargetSpec;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -73,10 +73,10 @@ fn golden(
     }
 }
 
-/// One unordered slot per `(option, name)`, whose producers the run cannot see.
+/// One slot per `(option, name)`.
 fn slots(of: &[(&'static str, &str)]) -> Vec<Option<InputSlot>> {
     of.iter()
-        .map(|(option, name)| Some(InputSlot::unordered(*option, *name)))
+        .map(|(option, name)| Some(InputSlot::new(*option, *name)))
         .collect()
 }
 
@@ -229,10 +229,9 @@ async fn golist() {
     // tool hint (D19), which is off every hash. `hash` and `inputs` moved when
     // the pin stopped taking the SDK's platform from the machine running it
     // (`HOST`); no production hash did. `hash` moved with 21 (`GoVersion`).
-    // The deps' slots show their producers' addresses, which the run writes to
-    // `package_addrs.bin`.
-    let dep = |name: &str| Some(InputSlot::unordered("deps", name).showing(ProducerShown::Address));
-    let mut want_slots = vec![dep("modfiles"), dep("srcfiles"), dep("srcfiles")];
+    // The deps state no slot, which keys their producers' addresses: the run
+    // writes them to `package_addrs.bin`.
+    let mut want_slots = vec![None, None, None];
     want_slots.extend(slots(&[("runner", ""), ("go", ""), ("scratch", "")]));
     assert_eq!(
         pin(&driver, spec).await,

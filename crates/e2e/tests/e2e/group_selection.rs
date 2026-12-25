@@ -1150,8 +1150,6 @@ target(name = "k", driver = "bash", out = "k.txt", deps = {"lib": [":G|lib"], "o
             "slot": {
                 "option": "deps",
                 "name": if via.is_null() { "own" } else { "lib" },
-                "position": null,
-                "producer": null,
             },
             "selection": selection,
             "filters": [],

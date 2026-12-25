@@ -142,7 +142,8 @@ $SRC_SECOND`.
 
 A driver that takes one thing from a dep refuses a group that hands it
 several: `oci.image`'s `base`, `oci.docker_build`'s `bases` and an entry of
-`oci.index`'s `images` each take one image.
+`oci.index`'s `images` each take one image, and an entry of `oci.image`'s
+`layers` takes one layer.
 
 `heph inspect hashin --inputs //p:app` shows each member with the group and
 name it was selected through (`via`).

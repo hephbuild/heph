@@ -76,6 +76,19 @@ fn layer_origin(platform: Option<&str>, i: usize) -> String {
     }
 }
 
+/// The slot of the layer at `i`: its position is its name, since the order of
+/// the layers changes the image and a cache key holds no order of its own.
+/// The position ends the name, so no two of a platform's entries share one.
+///
+/// An entry that is a `group` of several layers puts them all in one slot,
+/// and nothing would say in what order: [`select_layer`] refuses it.
+fn layer_slot(platform: Option<&str>, i: usize) -> InputSlot {
+    match platform {
+        None => InputSlot::new("layers", i.to_string()),
+        Some(p) => InputSlot::new("layers_by_platform", format!("{p}#{i}")),
+    }
+}
+
 /// Assembles an image from target outputs — no Dockerfile, no docker, no
 /// execution. Use `docker_build` when the image needs to run commands (`RUN`,
 /// package installs, multi-stage).
@@ -564,17 +577,13 @@ impl ManagedDriver for Driver {
             Some(b) => Some(push_dep(
                 b,
                 BASE_ORIGIN.to_string(),
-                InputSlot::unordered("base", ""),
+                InputSlot::new("base", ""),
             )?),
             None => None,
         };
         let mut layers = Vec::new();
         for (i, l) in spec.layers.iter().enumerate() {
-            layers.push(push_dep(
-                l,
-                layer_origin(None, i),
-                InputSlot::ordered("layers", ""),
-            )?);
+            layers.push(push_dep(l, layer_origin(None, i), layer_slot(None, i))?);
         }
         let mut layers_by_platform = Vec::new();
         for (platform, (_, list)) in &pbp {
@@ -583,7 +592,7 @@ impl ManagedDriver for Driver {
                 normalized.push(push_dep(
                     l,
                     layer_origin(Some(platform), i),
-                    InputSlot::ordered("layers_by_platform", platform.to_string()),
+                    layer_slot(Some(platform), i),
                 )?);
             }
             layers_by_platform.push((platform.clone(), normalized));
@@ -1729,5 +1738,47 @@ mod tests {
             err.contains("\"linux/amd64\" and \"linux/x86_64\" name the same platform"),
             "names both spellings: {err}"
         );
+    }
+
+    /// Each layer has a slot of its own, named by its position: a cache key
+    /// holds no order, so two layers in one slot could trade places and be
+    /// served the old image.
+    #[test]
+    fn a_layers_slot_is_its_position() {
+        use hcore::htvalue::Value;
+        let s = |v: &str| Value::String(v.to_string());
+        let resp = parse_image(&[
+            (
+                "platforms",
+                Value::List(vec![s("linux/amd64"), s("linux/arm64")]),
+            ),
+            ("layers", Value::List(vec![s(":a"), s(":b")])),
+            (
+                "layers_by_platform",
+                Value::Map(HashMap::from([
+                    ("linux/amd64".to_string(), Value::List(vec![s(":c")])),
+                    (
+                        "linux/arm64".to_string(),
+                        Value::List(vec![s(":d"), s(":c")]),
+                    ),
+                ])),
+            ),
+        ])
+        .expect("parse");
+        let got: Vec<(String, Option<InputSlot>)> = resp
+            .target_def
+            .inputs
+            .iter()
+            .map(|i| (i.r#ref.r#ref.name.to_string(), i.slot.clone()))
+            .collect();
+        let want = [
+            ("a", "layers", "0"),
+            ("b", "layers", "1"),
+            ("c", "layers_by_platform", "linux/amd64#0"),
+            ("d", "layers_by_platform", "linux/arm64#0"),
+            ("c", "layers_by_platform", "linux/arm64#1"),
+        ]
+        .map(|(dep, option, name)| (dep.to_string(), Some(InputSlot::new(option, name))));
+        assert_eq!(got, want);
     }
 }

@@ -328,17 +328,16 @@ impl ManagedDriver for GoGolistDriver {
 
         // Parse deps (srcfiles, modfiles). Source deps keep the source-map
         // annotation so golist can map codegen output back to its target.
-        // `package_addrs.bin` holds the address of each file's producer, a
-        // group's members included, so the key does too.
+        // They state no slot, so the key holds the address of each one's
+        // producer, a group's members included: the run writes them into
+        // `package_addrs.bin`.
         let dep_inputs: Vec<_> = crate::plugingo::deps::dep_inputs(&spec.deps, &pkg, |_, _| {
             DepShape::staged(&[hdriver_support::driver_managed::SOURCE_MAP_ANNOTATION])
         })?
         .into_iter()
-        .map(|mut input| {
-            input.slot = input
-                .slot
-                .map(|slot| slot.showing(hplugin::driver::targetdef::ProducerShown::Address));
-            input
+        .map(|input| hplugin::driver::targetdef::Input {
+            slot: None,
+            ..input
         })
         .collect();
 

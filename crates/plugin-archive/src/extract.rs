@@ -422,7 +422,7 @@ impl ManagedDriver for Driver {
                 }),
                 inputs: vec![Input {
                     dep_name: String::new(),
-                    slot: Some(hplugin::driver::targetdef::InputSlot::unordered("src", "")),
+                    slot: Some(hplugin::driver::targetdef::InputSlot::new("src", "")),
                     r#ref: src,
                     mode: InputMode::Standard,
                     origin: InputOrigin::Unspecified,

@@ -26,6 +26,11 @@ const EXEMPT: &[(&str, &str)] = &[
         "its `slot` is a sandbox pool reservation, not an input's",
     ),
     (
+        "crates/plugin-go/src/plugingo/driver_golist.rs",
+        "its run writes the address of each dep's producer into `package_addrs.bin`, so the key \
+         must hold it",
+    ),
+    (
         "crates/plugin-entrypoint-test-cdylib/src/lib.rs",
         "a test plugin, standing in for a third-party one that states no slot",
     ),
@@ -80,10 +85,10 @@ fn every_first_party_input_states_its_slot() {
         offenders.is_empty(),
         "these build an `Input` with no slot, so renaming or reordering a dep of their targets \
          misses the cache:\n  {}\n\nWrite the `Input {{ … }}` out with \
-         `slot: Some(InputSlot::unordered(\"<option>\", \"<name in it>\"))`. If the run can see \
-         the order of the slot's inputs, use `InputSlot::ordered`; if it can see its producer's \
-         package or address, add `.showing(ProducerShown::…)`. If the input reaches no cache \
-         key, add the file to EXEMPT with the reason.",
+         `slot: Some(InputSlot::new(\"<option>\", \"<name in it>\"))`. If the run's result depends \
+         on the order of a list, name each entry by its position. If the run writes its \
+         producer's address, or the input reaches no cache key, add the file to EXEMPT with the \
+         reason.",
         offenders.join("\n  ")
     );
 }

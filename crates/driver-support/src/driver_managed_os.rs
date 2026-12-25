@@ -19,10 +19,10 @@ use std::sync::Arc;
 /// depends on what was linked before it: of two inputs sharing a directory, the
 /// first lists the directory and the second its own files. So, in this order:
 ///
-/// - the inputs whose order the key holds (an ordered slot, or none stated),
-///   as the target declared them: the driver reads their files in that order;
-/// - those of unordered slots, by content: their declared order would reach
-///   `$SRC` while no key holds it, and their hashouts and filters are in it;
+/// - the inputs that state no slot, as the target declared them: the key holds
+///   that order;
+/// - those in a slot, by content: their declared order would reach `$SRC`
+///   while no key holds it, and their hashouts and filters are in it;
 /// - the unhashed ones: what they link must not change what a hashed one lists.
 fn order_subtree_links(inputs: &mut [RunInput], declared: &[Input]) {
     let subtree = |i: &RunInput| {
@@ -30,17 +30,14 @@ fn order_subtree_links(inputs: &mut [RunInput], declared: &[Input]) {
             && (matches!(i.artifact.r#type, inputartifact::Type::Support)
                 || !crate::stage::is_per_file(&i.annotations))
     };
-    // `(unhashed, unordered)` by origin id, built for the first run that needs it.
+    // `(unhashed, in a slot)` by origin id, built for the first run that needs it.
     let mut places: Option<HashMap<&str, (bool, bool)>> = None;
     for run in inputs.chunk_by_mut(|a, b| subtree(a) == subtree(b)) {
         if run.len() > 1 && run.first().is_some_and(subtree) {
             let places = places.get_or_insert_with(|| {
                 declared
                     .iter()
-                    .map(|i| {
-                        let unordered = i.slot.as_ref().is_some_and(|s| !s.ordered);
-                        (i.origin_id.as_str(), (!i.hashed, unordered))
-                    })
+                    .map(|i| (i.origin_id.as_str(), (!i.hashed, i.slot.is_some())))
                     .collect()
             });
             // Stable, so equal keys keep the declared order.
@@ -618,7 +615,7 @@ mod tests {
                     runtime: true,
                     origin: InputOrigin::Deps,
                     dep_name: String::new(),
-                    slot: Some(InputSlot::unordered("deps", "sdk")),
+                    slot: Some(InputSlot::new("deps", "sdk")),
                 })
                 .collect(),
             ..TargetDef::default()
@@ -707,32 +704,29 @@ mod tests {
         run.into_iter().map(|i| i.origin_id).collect()
     }
 
-    /// Only the inputs of an unordered slot are put in another order: one
-    /// whose position the key holds keeps the order the driver reads its files
-    /// in, the one FUSE serves them in too.
+    /// Only the inputs in a slot are put in another order: one that states
+    /// none, whose position the key holds, keeps the order the driver reads
+    /// its files in, the one FUSE serves them in too.
     #[test]
-    fn only_unordered_slots_are_linked_by_content() {
-        let ordered = || Some(InputSlot::ordered("layers", ""));
-        let unordered = || Some(InputSlot::unordered("deps", ""));
-        for slot in [ordered(), None] {
-            assert_eq!(
-                linked(&[
-                    ("h2.", unordered(), true, &[]),
-                    ("h9.", slot.clone(), true, &[]),
-                    ("h1.", unordered(), true, &[]),
-                    ("h3.", slot.clone(), true, &[]),
-                    ("h0.", slot, false, &[]),
-                ]),
-                ["h9.", "h3.", "h1.", "h2.", "h0."]
-            );
-        }
+    fn only_inputs_in_a_slot_are_linked_by_content() {
+        let slot = || Some(InputSlot::new("deps", ""));
+        assert_eq!(
+            linked(&[
+                ("h2.", slot(), true, &[]),
+                ("h9.", None, true, &[]),
+                ("h1.", slot(), true, &[]),
+                ("h3.", None, true, &[]),
+                ("h0.", None, false, &[]),
+            ]),
+            ["h9.", "h3.", "h1.", "h2.", "h0."]
+        );
     }
 
     /// Two inputs of one content are told apart by their filters, sorted as
     /// the key sorts them: respelling a filter list must not change the order.
     #[test]
     fn equal_content_is_ordered_by_sorted_filters() {
-        let slot = || Some(InputSlot::unordered("deps", ""));
+        let slot = || Some(InputSlot::new("deps", ""));
         for respelled in [["a", "z"], ["z", "a"]] {
             assert_eq!(
                 linked(&[

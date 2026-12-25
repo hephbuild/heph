@@ -294,11 +294,8 @@ pub(crate) struct KeyInput<'a> {
 /// Where a consumer reads a hashed input, as its key record binds it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Place<'a> {
-    /// In a slot whose order the run cannot see.
-    Unordered(&'a InputSlot),
-    /// In a slot whose order it can: at this index among the slot's hashed
-    /// inputs.
-    Ordered(&'a InputSlot, u64),
+    /// In a slot, whatever its order there.
+    Slot(&'a InputSlot),
     /// The driver states no slot. Its id for the input, and the input's index
     /// among all the target's hashed inputs: any move is a miss, and so is a
     /// rename, since the record holds the producer's address too.
@@ -307,14 +304,12 @@ pub(crate) enum Place<'a> {
 
 /// Numbers a target's hashed inputs, met in order.
 #[derive(Default)]
-pub(crate) struct Places<'a> {
+pub(crate) struct Places {
     met: u64,
-    /// How many of each ordered slot, by `(option, name)`.
-    in_slot: FxHashMap<(&'a str, &'a str), u64>,
 }
 
-impl<'a> Places<'a> {
-    pub(crate) fn next(&mut self, input: &'a Input) -> KeyInput<'a> {
+impl Places {
+    pub(crate) fn next<'a>(&mut self, input: &'a Input) -> KeyInput<'a> {
         let index = self.met;
         self.met += 1;
         let place = match &input.slot {
@@ -322,16 +317,7 @@ impl<'a> Places<'a> {
                 origin_id: &input.origin_id,
                 index,
             },
-            Some(slot) if slot.ordered => {
-                let next = self
-                    .in_slot
-                    .entry((slot.option.as_ref(), slot.name.as_str()))
-                    .or_default();
-                let position = *next;
-                *next += 1;
-                Place::Ordered(slot, position)
-            }
-            Some(slot) => Place::Unordered(slot),
+            Some(slot) => Place::Slot(slot),
         };
         KeyInput { input, place }
     }
@@ -1951,40 +1937,12 @@ mod tests {
         Ok(())
     }
 
-    /// The places [`ExpandedInputs::key_inputs`] gives `inputs`, as
-    /// `(address, slot option, slot name, position)`.
-    async fn places(
-        engine: &Arc<Engine>,
-        inputs: Vec<Input>,
-    ) -> anyhow::Result<Vec<(String, String, String, u64)>> {
-        let expanded = Arc::clone(engine)
-            .expand_inputs(engine.new_state(), &declaring(inputs))
-            .await?;
-        expanded
-            .key_inputs()
-            .map(|(idx, key)| {
-                let addr = expanded[idx].r#ref.r#ref.format();
-                let Place::Ordered(slot, position) = key.place else {
-                    anyhow::bail!("{addr} is not in an ordered slot: {:?}", key.place);
-                };
-                Ok((addr, slot.option.to_string(), slot.name.clone(), position))
-            })
-            .collect()
-    }
-
-    /// `addr` in the ordered slot `name` of `option`.
-    fn ordered(addr: &str, option: &'static str, name: &str) -> Input {
-        Input {
-            slot: Some(InputSlot::ordered(option, name)),
-            ..input(addr, &format!("{option}|{name}|{addr}"), &[])
-        }
-    }
-
-    /// `layers = [":G", ":z"]`: the members of `G` take the positions, in the
-    /// order `G` lists them, and what follows the group counts on from them.
-    /// An unhashed input takes none.
+    /// The members of a group fill the place of the reference to it: its slot,
+    /// or none when the driver states none. Then each member's record holds
+    /// its own index and, by its own address, its producer. An unhashed input
+    /// takes no index.
     #[tokio::test]
-    async fn an_ordered_slot_counts_the_members_of_a_group() -> anyhow::Result<()> {
+    async fn a_groups_members_fill_its_place() -> anyhow::Result<()> {
         let (engine, _root) = engine_with(vec![
             group_spec("//pkg:G", &["//pkg:b", "//pkg:a"]),
             exec_spec("//pkg:a"),
@@ -1992,44 +1950,38 @@ mod tests {
             exec_spec("//pkg:u"),
             exec_spec("//pkg:z"),
         ])?;
-        let unhashed = Input {
-            hashed: false,
-            ..ordered("//pkg:u", "layers", "")
-        };
-        let got = places(
-            &engine,
-            vec![
-                ordered("//pkg:G", "layers", ""),
-                unhashed,
-                ordered("//pkg:z", "layers", ""),
-            ],
-        )
-        .await?;
-        let want = [("//pkg:b", 0), ("//pkg:a", 1), ("//pkg:z", 2)]
-            .map(|(a, n)| (a.to_string(), "layers".to_string(), String::new(), n));
-        assert_eq!(got, want);
-        Ok(())
-    }
-
-    /// Each ordered slot counts from 0, told apart by its option and by its
-    /// name, however their inputs are interleaved.
-    #[tokio::test]
-    async fn ordered_slots_count_independently() -> anyhow::Result<()> {
-        let (engine, _root) = engine_with(vec![exec_spec("//pkg:a"), exec_spec("//pkg:b")])?;
-        let declared = [
-            ("//pkg:a", "layers", "", 0),
-            ("//pkg:a", "by_platform", "amd64", 0),
-            ("//pkg:b", "layers", "", 1),
-            ("//pkg:a", "by_platform", "arm64", 0),
-            ("//pkg:b", "by_platform", "amd64", 1),
-        ];
-        let got = places(
-            &engine,
-            declared.map(|(a, o, n, _)| ordered(a, o, n)).to_vec(),
-        )
-        .await?;
-        let want = declared.map(|(a, o, n, i)| (a.to_string(), o.to_string(), n.to_string(), i));
-        assert_eq!(got, want);
+        let slot = InputSlot::new("deps", "x");
+        for stated in [Some(slot.clone()), None] {
+            let dep = |addr: &str| Input {
+                slot: stated.clone(),
+                ..input(addr, addr, &[])
+            };
+            let unhashed = Input {
+                hashed: false,
+                ..dep("//pkg:u")
+            };
+            let inputs = declaring(vec![dep("//pkg:G"), unhashed, dep("//pkg:z")]);
+            let expanded = Arc::clone(&engine)
+                .expand_inputs(engine.new_state(), &inputs)
+                .await?;
+            let got: Vec<(String, Place<'_>)> = expanded
+                .key_inputs()
+                .map(|(_, key)| (key.input.r#ref.r#ref.format(), key.place))
+                .collect();
+            let want = [
+                ("//pkg:b", "//pkg:G", 0),
+                ("//pkg:a", "//pkg:G", 1),
+                ("//pkg:z", "//pkg:z", 2),
+            ]
+            .map(|(addr, origin_id, index)| {
+                let place = match &stated {
+                    Some(_) => Place::Slot(&slot),
+                    None => Place::Unstated { origin_id, index },
+                };
+                (addr.to_string(), place)
+            });
+            assert_eq!(got, want);
+        }
         Ok(())
     }
 
