@@ -93,6 +93,63 @@ stance, the macOS `proc_exec` condvar loops, and the TUI's
 tick-as-only-unlosable-wake reasoning. The `hcore::blocking` pool itself is
 justified independently (no-runtime-context at the plugin seam, see above).
 
+## 3. A plugin cdylib cannot use a default mimalloc build on macOS (2026-12-25)
+
+**Question.** Only the `heph` binary sets `mimalloc` (`src/main.rs`). A cdylib
+links its own allocator, so every plugin runs on the system one. Should each set
+mimalloc too?
+
+**On macOS it crashes.** mimalloc keeps its per-thread heap in *hard-coded*
+thread-local slots there (108 and 109 in v3, 89 in v2: `MI_TLS_MODEL_FIXED_SLOT`
+in its `prim.h`). Two copies in one process, the host's and the plugin's, read
+and write each other's heap pointer on every thread both run on.
+
+**Method.** A host binary and a cdylib, both release builds with `mimalloc`
+0.1.52 (libmimalloc-sys 0.1.49, v3.3.2), on macOS 27.2 arm64. Eight host threads call into the cdylib,
+which allocates, calls back into the host (which allocates and frees), and frees.
+The source is in the appendix.
+
+| Plugin's allocator | Runs | Result |
+|---|---:|---|
+| system | 8 | all pass |
+| mimalloc | 8 | all crash (SIGSEGV or SIGBUS) |
+| mimalloc, built with `-DMI_HAS_TLS_SLOT=0` | 5 | all pass |
+
+**A build setting fixes it.** `MI_HAS_TLS_SLOT=0` makes that copy ask macOS for a
+thread-local key of its own (`pthread_getspecific`) instead. mimalloc's source
+says this "also works but a bit slower". The `mimalloc` crate has no feature for
+it, so it has to come through `CFLAGS`. Not yet measured: whether a plugin gains
+anything from mimalloc, with or without that cost.
+
+From its source, not run here: on Linux mimalloc uses an ordinary thread-local,
+hidden in each library, so two copies do not share it. A dlopened copy needs the `local_dynamic_tls` feature: the
+default `initial-exec` model draws on a small reserve glibc keeps for libraries
+loaded after start.
+
+## 4. Lower priority for child processes: no effect seen on macOS (2026-12-25)
+
+**Question.** heph fills every core with compilers. If its own runtime workers
+wait behind them for a core, running children at a lower priority would help.
+
+**Method.** A tokio 1.54.1 runtime with one worker per core drives a 1 ms
+heartbeat while 24 CPU-bound children run through it on 12 cores, at `nice 0` or
+`nice 10`. Six interleaved rounds after a warm-up, on macOS 27.2 arm64, while other
+builds kept the machine at a load of 28 to 40. Median of the six, with the range:
+
+| | `nice 0` | `nice 10` |
+|---|---:|---:|
+| wall time (ms) | 1440 (1404–1557) | 1460 (1388–1613) |
+| heartbeat p50 (ms) | 2.5 | 2.5 |
+| heartbeat p99 (ms) | 9.0 (7.8–11.2) | 8.8 (4.5–12.0) |
+| wakes over 10 ms, of about 520 | 5 (4–8) | 5 (3–9) |
+
+**Verdict: inconclusive**, so heph leaves children at its own priority. No
+difference showed, but the other builds ran at normal priority and competed with
+the runtime either way, which could hide one. An idle machine would settle it.
+The delays are real: about 1% of wakes come over 10 ms late. Linux schedules
+differently and was not measured. `HEPH_LT_BURN` and `HEPH_LT_NICE` on the
+`cache_load` harness run the same comparison through the real engine.
+
 ## Appendix: waker stress reproducer
 
 `Cargo.toml`:
@@ -112,3 +169,41 @@ debug = true
 
 `src/main.rs`: see `docs/waker_repro.rs` (checked in next to this file, exactly
 as run).
+
+## Appendix: two mimallocs in one process
+
+The cdylib (`crate-type = ["cdylib"]`), built with and without its `mi` feature:
+
+```rust
+#[cfg(feature="mi")]
+#[global_allocator]
+static G: mimalloc::MiMalloc = mimalloc::MiMalloc;
+type Cb = extern "C" fn(usize) -> usize;
+/// Allocates here, calls back into the host (which allocates and frees), then frees here.
+#[unsafe(no_mangle)]
+pub extern "C" fn work(n: usize, cb: Cb) -> usize {
+    let mut keep: Vec<Vec<u8>> = Vec::new();
+    for i in 0..n { keep.push(vec![(i % 251) as u8; 16 + (i * 37) % 3000]); if i % 8 == 0 { cb(i); } if i % 3 == 0 { keep.swap_remove(i % keep.len()); } }
+    keep.iter().map(|v| { assert!(v.iter().all(|b| *b == v[0]), "plugin memory corrupted"); v.len() }).sum()
+}
+```
+
+The host, given the cdylib's path:
+
+```rust
+#[global_allocator]
+static G: mimalloc::MiMalloc = mimalloc::MiMalloc;
+extern "C" fn cb(i: usize) -> usize { let v = vec![i as u8; 64 + i % 900]; std::hint::black_box(&v); v.len() }
+fn main() {
+    let lib = Box::leak(Box::new(unsafe { libloading::Library::new(std::env::args().nth(1).unwrap()) }.unwrap()));
+    let work: libloading::Symbol<extern "C" fn(usize, extern "C" fn(usize) -> usize) -> usize> = unsafe { lib.get(b"work") }.unwrap();
+    let work = *work;
+    let hs: Vec<_> = (0..8).map(|_| std::thread::spawn(move || {
+        let mut mine: Vec<Vec<u8>> = Vec::new(); let mut t = 0;
+        for r in 0..50 { mine.push(vec![r as u8; 500 + r]); t += work(2000, cb); }
+        for (r, v) in mine.iter().enumerate() { assert!(v.iter().all(|b| *b == r as u8), "host memory corrupted"); }
+        t })).collect();
+    let t: usize = hs.into_iter().map(|h| h.join().unwrap()).sum();
+    println!("ok {t}");
+}
+```

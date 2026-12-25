@@ -14,6 +14,10 @@ mod pprof_dump;
 /// its on-CPU samples inside the platform allocator, spread across every worker
 /// thread. mimalloc's per-thread free lists take that traffic off the shared
 /// arena locks that libmalloc/glibc-malloc serialize on.
+///
+/// This binary only. A plugin cdylib that sets it too, as the crate builds it by
+/// default, crashes on macOS:
+/// `docs/CONCURRENCY_MEASUREMENTS.md`, section 3.
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
