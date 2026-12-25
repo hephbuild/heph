@@ -68,6 +68,10 @@ impl Waits {
         // nothing.
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.lock().waits.is_empty()
+    }
 }
 
 /// An in-flight cell, or a [`look`].
@@ -142,7 +146,7 @@ impl WaitGuard {
         // completes a cycle is always a joined wait. The last joined wait of
         // the cycle to pass its fence sees every other edge, `on`'s own
         // outgoing one included, and does not return here.
-        if self.on.waits().lock().waits.is_empty() {
+        if self.on.waits().is_empty() {
             return Ok(self);
         }
         // One search at a time, so none decides on a look another is giving
@@ -492,6 +496,16 @@ mod tests {
         .await;
     }
 
+    /// Until the cell of `key` waits for another.
+    async fn waits(m: &Memo, key: &'static str) {
+        bounded(async {
+            while !m.inner.waits(&key) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+    }
+
     /// A computation that is no cell, to read the waits of.
     #[derive(Default)]
     struct Node(Waits);
@@ -601,13 +615,13 @@ mod tests {
             let q = looker(&m, "q", "x", &look_gate);
             let x = needer(&m, "x", "q", &need_gate);
             in_flight(&m, &["q", "x"]).await;
-            let (first, last) = if look_first {
-                (&look_gate, &need_gate)
+            let ((first, waiting), last) = if look_first {
+                ((&look_gate, "q"), &need_gate)
             } else {
-                (&need_gate, &look_gate)
+                ((&need_gate, "x"), &look_gate)
             };
             first.add_permits(1);
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            waits(&m, waiting).await;
             last.add_permits(1);
             assert_eq!(bounded(q).await.expect("q"), "gave up");
             assert_eq!(bounded(x).await.expect("x"), "x(gave up)");
@@ -661,13 +675,13 @@ mod tests {
             });
             let x = needer(&m, "x", "q", &need_gate);
             in_flight(&m, &["q", "x"]).await;
-            let (first, last) = if look_first {
-                (&look_gate, &need_gate)
+            let ((first, waiting), last) = if look_first {
+                ((&look_gate, "q"), &need_gate)
             } else {
-                (&need_gate, &look_gate)
+                ((&need_gate, "x"), &look_gate)
             };
             first.add_permits(1);
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            waits(&m, waiting).await;
             last.add_permits(1);
             assert_eq!(bounded(q).await.expect("q"), "gave up");
             assert_eq!(bounded(x).await.expect("x"), "x(gave up)");
@@ -701,7 +715,8 @@ mod tests {
         in_flight(&m, &["q"]).await;
         let y = needer(&m, "y", "q", &open);
         in_flight(&m, &["y"]).await;
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        waits(&m, "q").await;
+        waits(&m, "y").await;
         slow.add_permits(1);
         assert_eq!(bounded(q).await.expect("q"), "saw x(fresh)");
         assert_eq!(bounded(x).await.expect("x"), "x(fresh)");
@@ -725,6 +740,8 @@ mod tests {
             let gate = Arc::new(Semaphore::new(0));
             let (memo, held, refused) = (Arc::clone(&m), Arc::clone(&gate), Arc::clone(&refused));
             let (key, on) = (*key, on.to_vec());
+            let asked = Arc::new(Semaphore::new(0));
+            let asks = Arc::clone(&asked);
             let task = tokio::spawn(async move {
                 let inner = Arc::clone(&memo);
                 let body = move || async move {
@@ -732,7 +749,15 @@ mod tests {
                     let needed = on
                         .iter()
                         .map(|on| inner.try_once(on, || async { anyhow::Ok("fresh".to_owned()) }));
-                    for got in futures::future::join_all(needed).await {
+                    let mut needed = futures::future::join_all(needed);
+                    // Every wait is made, or refused, by the first poll.
+                    let first = futures::poll!(&mut needed);
+                    asks.add_permits(1);
+                    let all = match first {
+                        std::task::Poll::Ready(all) => all,
+                        std::task::Poll::Pending => needed.await,
+                    };
+                    for got in all {
                         match got {
                             Ok(got) => assert_eq!(got.expect("computes"), "done"),
                             Err(WaitCycle) => drop(refused.fetch_add(1, Ordering::SeqCst)),
@@ -743,15 +768,16 @@ mod tests {
                 memo.once(key, body).await.expect("computes")
             });
             in_flight(&m, &[key]).await;
-            cells.push((task, gate));
+            cells.push((task, gate, asked));
         }
         for i in order {
-            cells.get(*i).expect("a cell").1.add_permits(1);
+            let (_, gate, asked) = cells.get(*i).expect("a cell");
+            gate.add_permits(1);
             if !together {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                bounded(asked.acquire()).await.expect("open").forget();
             }
         }
-        for (task, _) in cells {
+        for (task, ..) in cells {
             assert_eq!(bounded(task).await.expect("ends"), "done");
         }
         refused.load(Ordering::SeqCst)
@@ -844,9 +870,13 @@ mod tests {
             let a = looker(&m, "a", "b", &ga);
             let b = looker(&m, "b", "a", &gb);
             in_flight(&m, &["a", "b"]).await;
-            let (first, last) = if a_first { (&ga, &gb) } else { (&gb, &ga) };
+            let ((first, waiting), last) = if a_first {
+                ((&ga, "a"), &gb)
+            } else {
+                ((&gb, "b"), &ga)
+            };
             first.add_permits(1);
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            waits(&m, waiting).await;
             last.add_permits(1);
             // `b`'s look is ranked "a".
             assert_eq!(bounded(b).await.expect("b"), "gave up");

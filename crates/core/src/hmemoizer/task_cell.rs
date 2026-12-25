@@ -513,6 +513,14 @@ where
             .is_some_and(|c| c.outcome.get().is_none())
     }
 
+    /// Whether `key` has a cell that waits, itself or in a look.
+    #[cfg(test)]
+    pub(crate) fn waits(&self, key: &K) -> bool {
+        self.cache_lock(key)
+            .get(key)
+            .is_some_and(|c| !c.waits.is_empty())
+    }
+
     /// The keys still being computed that satisfy `pred`. Walks every cell,
     /// one shard's lock at a time.
     pub(crate) fn in_flight_keys(&self, pred: impl Fn(&K) -> bool) -> Vec<K> {
