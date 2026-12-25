@@ -71,8 +71,9 @@ pub struct CleanStats {
     pub revisions_removed: usize,
     /// Total bytes freed (summed from the manifests of the deleted revisions).
     pub bytes_removed: u64,
-    /// Selected targets whose deletion failed. Each is logged and the run keeps
-    /// going — one unwritable entry never aborts the rest.
+    /// Selected targets with a revision that could not be deleted. Each is
+    /// logged and the run keeps going — one unwritable entry never aborts the
+    /// rest, and what else the target lost is in the counts above.
     pub errored: usize,
     /// `<home>/runs/<id>/` run-log directories of hephs that ended without
     /// removing them (their `lock` was free). Swept whatever the selection:
@@ -85,6 +86,13 @@ pub struct CleanStats {
 struct TargetOutcome {
     removed: usize,
     bytes: u64,
+}
+
+impl TargetOutcome {
+    fn add(&mut self, more: &Self) {
+        self.removed += more.removed;
+        self.bytes = self.bytes.saturating_add(more.bytes);
+    }
 }
 
 impl Engine {
@@ -163,8 +171,9 @@ impl Engine {
                 let engine = Arc::clone(&self);
                 let crs = rs.clone();
                 async move {
-                    let out = engine.clean_addr(crs, &addr).await;
-                    (addr, out)
+                    let mut total = TargetOutcome::default();
+                    let res = engine.clean_addr(crs, &addr, &mut total).await;
+                    (addr, total, res)
                 }
             },
             |joined| fold_clean_outcome(joined, rs, &mut stats),
@@ -241,17 +250,21 @@ impl Engine {
     /// delete, so it never pays for the lock's file open/`unlink`/close. Skipping
     /// deletes nothing, so it needs no lock to be correct; the authoritative
     /// enumeration is re-taken under the lock below.
+    ///
+    /// A revision that cannot be deleted does not keep the others. What was
+    /// deleted is added to `total`, on an error too.
     async fn clean_addr(
         self: Arc<Self>,
         rs: Arc<RequestState>,
         addr: &Addr,
-    ) -> Result<TargetOutcome> {
+        total: &mut TargetOutcome,
+    ) -> Result<()> {
         let pre = self
             .local_cache
             .list_target_entries(addr)
             .with_context(|| format!("clean: list entries for {addr}"))?;
         if pre.is_empty() {
-            return Ok(TargetOutcome::default());
+            return Ok(());
         }
 
         // The target's gateway: no build of it can start, so the pass's listing
@@ -265,7 +278,7 @@ impl Engine {
             )
             .await?;
         let mut pass = Arc::clone(&self).clean_pass(&rs, addr, target).await?;
-        let mut total = pass.outcome;
+        total.add(&pass.outcome);
 
         // An explicit clean deletes what it was asked to, so it waits for the
         // readers of a revision in use, but holding nothing: a reader may itself
@@ -300,10 +313,11 @@ impl Engine {
             pass = self
                 .acquire_with_notice(&rs, addr, Some(&in_use), retried)
                 .await??;
-            total.removed += pass.outcome.removed;
-            total.bytes = total.bytes.saturating_add(pass.outcome.bytes);
+            total.add(&pass.outcome);
         }
-        Ok(total)
+        // The last pass tried every revision still there, so an earlier one's
+        // failure that did not last is not reported.
+        pass.failed.map_or(Ok(()), Err)
     }
 
     /// List `addr`'s revisions and delete each one nothing reads. Never waits
@@ -329,28 +343,57 @@ impl Engine {
                 .with_context(|| format!("clean: list entries for {addr}"))?;
             for hashin in hashins {
                 if ctoken.is_cancelled() {
-                    return Err(anyhow::Error::new(hplugin::error::CancelledError));
+                    pass.in_use = None;
+                    pass.failed = Some(anyhow::Error::new(hplugin::error::CancelledError));
+                    break;
                 }
-                let Some(_revision) = self
-                    .result_lock()
-                    .try_write_revision(&target, &addr, &hashin)
-                    .with_context(|| format!("clean: lock revision {hashin} of {addr}"))?
-                else {
-                    pass.in_use.get_or_insert(hashin);
-                    continue;
-                };
-                let freed = self
-                    .gc_entry(&addr, &hashin)
-                    .with_context(|| format!("clean: drop revision of {addr}"))?;
-                if let Some(freed) = freed {
-                    pass.outcome.removed += 1;
-                    pass.outcome.bytes = pass.outcome.bytes.saturating_add(freed);
+                match self.clean_revision(&target, &addr, &hashin) {
+                    Ok(Revision::InUse) => {
+                        pass.in_use.get_or_insert(hashin);
+                    }
+                    Ok(Revision::Kept) => {}
+                    Ok(Revision::Deleted { bytes }) => {
+                        pass.outcome.removed += 1;
+                        pass.outcome.bytes = pass.outcome.bytes.saturating_add(bytes);
+                    }
+                    Err(e) if pass.failed.is_none() => pass.failed = Some(e),
+                    Err(e) => {
+                        // Not a warning: a pass is repeated while a reader is
+                        // waited for.
+                        tracing::debug!(%addr, hashin, error = %format!("{e:#}"), "clean: another revision failed, continuing");
+                    }
                 }
             }
             Ok(pass)
         })
         .await
     }
+
+    /// Delete one revision, unless something reads it.
+    fn clean_revision(&self, target: &TargetGuard, addr: &Addr, hashin: &str) -> Result<Revision> {
+        let Some(_revision) = self
+            .result_lock()
+            .try_write_revision(target, addr, hashin)
+            .with_context(|| format!("clean: lock revision {hashin} of {addr}"))?
+        else {
+            return Ok(Revision::InUse);
+        };
+        let freed = self
+            .gc_entry(addr, hashin)
+            .with_context(|| format!("clean: drop revision {hashin} of {addr}"))?;
+        Ok(freed.map_or(Revision::Kept, |bytes| Revision::Deleted { bytes }))
+    }
+}
+
+/// What [`Engine::clean_revision`] did.
+enum Revision {
+    /// Left alone: something reads it.
+    InUse,
+    /// Left alone: not one this heph may delete ([`Engine::gc_entry`]).
+    Kept,
+    Deleted {
+        bytes: u64,
+    },
 }
 
 /// The first and the longest pause between two passes over a target with a
@@ -364,6 +407,9 @@ struct CleanPass {
     outcome: TargetOutcome,
     /// The first revision left alone because something reads it.
     in_use: Option<String>,
+    /// The first revision that could not be deleted. The others were still
+    /// tried, and the next pass tries this one again.
+    failed: Option<anyhow::Error>,
 }
 
 /// `d` scaled by a random factor in [0.5, 1.5), so two cleans waiting for the
@@ -378,23 +424,22 @@ fn jittered(d: Duration) -> Duration {
 /// per target — including failures — so the TUI's explored count advances in
 /// step with the work.
 fn fold_clean_outcome(
-    joined: std::result::Result<(Addr, Result<TargetOutcome>), tokio::task::JoinError>,
+    joined: std::result::Result<(Addr, TargetOutcome, Result<()>), tokio::task::JoinError>,
     rs: &RequestState,
     stats: &mut CleanStats,
 ) {
     match joined {
-        Ok((_, Ok(o))) => {
+        Ok((addr, o, res)) => {
             if o.removed > 0 {
                 stats.targets_cleaned += 1;
             }
             stats.revisions_removed += o.removed;
             stats.bytes_removed = stats.bytes_removed.saturating_add(o.bytes);
+            if let Err(e) = res {
+                tracing::warn!(%addr, error = %format!("{e:#}"), "clean: target failed, continuing");
+                stats.errored += 1;
+            }
             emit_target_swept(rs, o.removed, o.bytes);
-        }
-        Ok((addr, Err(e))) => {
-            tracing::warn!(%addr, error = %format!("{e:#}"), "clean: target failed, continuing");
-            stats.errored += 1;
-            emit_target_swept(rs, 0, 0);
         }
         Err(join_err) => {
             tracing::warn!(error = %join_err, "clean: target task panicked, continuing");
@@ -450,6 +495,34 @@ mod tests {
                 .exists(&a, "h3", "out_x.tar")
                 .expect("exists")
         );
+    }
+
+    #[tokio::test]
+    async fn a_revision_that_cannot_be_deleted_keeps_no_other() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut engine = Engine::new(Config::for_tests(dir.path())).expect("engine");
+        engine.local_cache = Arc::new(
+            ForwardingCache::new(Arc::clone(&engine.local_cache))
+                .fails_delete(|_, hashin, _| hashin == "h2"),
+        );
+        let engine = Arc::new(engine);
+        let a = addr("t");
+        for (at, hashin) in (100..).zip(["h1", "h2", "h3"]) {
+            write_revision(&engine, &a, hashin, at, &["out.tar"]);
+        }
+
+        let stats = Arc::clone(&engine)
+            .clean(engine.new_state(), &everything(), Discovery::Complete)
+            .await
+            .expect("clean");
+
+        assert_eq!(
+            ["h1", "h2", "h3"].map(|h| present(&engine, &a, h)),
+            [false, true, false]
+        );
+        assert_eq!((stats.targets_cleaned, stats.revisions_removed), (1, 2));
+        assert!(stats.bytes_removed > 0);
+        assert_eq!(stats.errored, 1, "the failure is still reported");
     }
 
     #[tokio::test]
