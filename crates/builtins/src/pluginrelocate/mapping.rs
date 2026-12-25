@@ -2,6 +2,7 @@
 //! paths and the target's options. It never sees a package, an address or the
 //! order of anything.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Context as _;
@@ -25,9 +26,6 @@ impl Options {
     /// These options with each path in its one spelling. Everything that can be
     /// refused without the dep's files is refused here.
     pub(super) fn checked(mut self) -> anyhow::Result<Self> {
-        if matches!(&self.rename, Rename::Exact(map) if map.is_empty()) {
-            self.rename = Rename::None;
-        }
         if self == Self::default() {
             anyhow::bail!(
                 "no option is set, so it would change nothing: depend on the target directly, \
@@ -73,67 +71,30 @@ impl Options {
     /// out is absent. An option that applies to none of them is an error, but
     /// for `exclude`.
     pub(super) fn place<'p>(
-        &self,
+        &'p self,
         paths: &BTreeSet<&'p str>,
-    ) -> anyhow::Result<BTreeMap<&'p str, String>> {
+    ) -> anyhow::Result<BTreeMap<&'p str, Cow<'p, str>>> {
         if paths.is_empty() {
             anyhow::bail!("the dep has no output file to relocate");
         }
         let left = self.filter(paths)?;
 
-        let mut placed = BTreeMap::new();
-        match &self.rename {
-            Rename::None => {}
-            Rename::Sole(dst) => {
-                let mut files = left.iter();
-                let (Some(only), None) = (files.next(), files.next()) else {
-                    anyhow::bail!(
-                        "a string `rename` places one file, and {} are left: {}. Narrow them \
-                         with `include`/`exclude`, use a dict to name each path, or move them \
-                         together with `strip_prefix`/`prefix`",
-                        left.len(),
-                        sample(&left),
-                    );
-                };
-                placed.insert(*only, dst.clone());
-            }
-            Rename::Exact(map) => {
-                for (key, dst) in map {
-                    let Some(path) = paths.get(key.as_str()) else {
-                        anyhow::bail!(
-                            "`rename` key {key:?} is not a path the dep emits; it emits: {}",
-                            sample(paths),
-                        );
-                    };
-                    if !left.contains(path) {
-                        anyhow::bail!(
-                            "`rename` key {key:?} is left out by `include`/`exclude`: keep it \
-                             there, or drop the key"
-                        );
-                    }
-                    placed.insert(*path, dst.clone());
-                }
-            }
-        }
+        self.check_rename(paths, &left)?;
 
-        let rest: BTreeSet<&'p str> = left
-            .into_iter()
-            .filter(|path| !placed.contains_key(path))
-            .collect();
-        if rest.is_empty() {
-            for (option, set) in [
-                ("strip_prefix", self.strip_prefix.is_some()),
-                ("prefix", self.prefix.is_some()),
-            ] {
-                if set {
-                    anyhow::bail!(
-                        "`{option}` applies to no file: `rename` places every one that is left"
-                    );
-                }
-            }
-        }
+        let mut placed = BTreeMap::new();
         let mut unstripped = BTreeSet::new();
-        for path in rest {
+        let mut renamed_all = true;
+        for path in left {
+            let renamed = match &self.rename {
+                Rename::None => None,
+                Rename::Sole(dst) => Some(dst),
+                Rename::Exact(map) => map.get(path),
+            };
+            if let Some(dst) = renamed {
+                placed.insert(path, Cow::Borrowed(dst.as_str()));
+                continue;
+            }
+            renamed_all = false;
             let stripped = match &self.strip_prefix {
                 None => path,
                 // At a `/`, so `a/out` is no prefix of `a/output/x`.
@@ -149,10 +110,20 @@ impl Options {
                 },
             };
             let dst = match &self.prefix {
-                None => stripped.to_owned(),
-                Some(prefix) => format!("{prefix}/{stripped}"),
+                None => Cow::Borrowed(stripped),
+                Some(prefix) => Cow::Owned(format!("{prefix}/{stripped}")),
             };
             placed.insert(path, dst);
+        }
+        for (option, set) in [
+            ("strip_prefix", self.strip_prefix.is_some()),
+            ("prefix", self.prefix.is_some()),
+        ] {
+            if renamed_all && set {
+                anyhow::bail!(
+                    "`{option}` applies to no file: `rename` places every one that is left"
+                );
+            }
         }
         if !unstripped.is_empty() {
             anyhow::bail!(
@@ -163,6 +134,36 @@ impl Options {
             );
         }
         Ok(placed)
+    }
+
+    /// Refuse a `rename` that does not fit the files that are `left` of
+    /// `paths`.
+    fn check_rename(&self, paths: &BTreeSet<&str>, left: &BTreeSet<&str>) -> anyhow::Result<()> {
+        match &self.rename {
+            Rename::Sole(_) if left.len() != 1 => anyhow::bail!(
+                "a string `rename` places one file, and {} are left: {}. Narrow them with \
+                 `include`/`exclude`, use a dict to name each path, or move them together with \
+                 `strip_prefix`/`prefix`",
+                left.len(),
+                sample(left),
+            ),
+            Rename::None | Rename::Sole(_) => {}
+            Rename::Exact(map) => {
+                if let Some(key) = map.keys().find(|key| !left.contains(key.as_str())) {
+                    if paths.contains(key.as_str()) {
+                        anyhow::bail!(
+                            "`rename` key {key:?} is left out by `include`/`exclude`: keep it \
+                             there, or drop the key"
+                        );
+                    }
+                    anyhow::bail!(
+                        "`rename` key {key:?} is not a path the dep emits; it emits: {}",
+                        sample(paths),
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The paths `include` and `exclude` leave.
@@ -178,14 +179,12 @@ impl Options {
                 );
             }
         }
-        let left: BTreeSet<&str> = paths
-            .iter()
-            .copied()
-            .filter(|path| include.is_empty() || include.iter().any(|g| g.is_match(*path)))
-            .filter(|path| !exclude.iter().any(|g| g.is_match(*path)))
-            .collect();
+        let mut included = paths.clone();
+        included.retain(|path| include.is_empty() || include.iter().any(|g| g.is_match(*path)));
+        let mut left = included.clone();
+        left.retain(|path| !exclude.iter().any(|g| g.is_match(*path)));
         if left.is_empty() {
-            anyhow::bail!("`exclude` leaves no file of: {}", sample(paths));
+            anyhow::bail!("`exclude` leaves no file of: {}", sample(&included));
         }
         Ok(left)
     }

@@ -116,21 +116,31 @@ When it runs, with the first few of the dep's paths:
 - `strip_prefix` or `prefix` set while `rename` places every file;
 - two different files on one path, or one under the path of another (`etc`
   and `etc/x`). One file reached twice, through two members of a `group`, is
-  one file.
+  one file;
+- two new paths, of files or of their directories, that differ only by case or
+  Unicode normalization (`README` and `readme`, `Lib/x` and `lib/y`): they are
+  one path on macOS and two on Linux, so they are refused on both. A dep that
+  already has such a pair can still be relocated;
+- an output path that is not UTF-8;
+- a dep that gives its files no content hash: the new paths would be in no
+  consumer's key.
 
 Two `relocate`s that put a file on one path are each fine. The target that
 depends on both is refused, as for any two deps.
 
 ## What does not move
 
-- **Support files** keep their paths: no option applies to them, and
-  `include` does not leave them out. They count when two files land on one
-  path.
+- **Support files** keep their paths: no option applies to them, so neither
+  `include` nor `exclude` leaves them out. They count when two files land on
+  one path.
 - **Symlinks are not rewritten.** A relative link that pointed at another of
-  the dep's files dangles unless the two move together.
+  the dep's files dangles unless the two move together. One that pointed
+  inside the workspace and climbs out of it from its new path is an error of
+  the target that reads the files.
 - **What the dep hands down in `transitive`** reaches the consumers of the
   `relocate`, at its own paths: a relocated tool keeps the tools and the
-  environment it needs.
+  environment it needs. A `transitive` on the `relocate` itself is added to
+  it, and wins where both set one variable.
 
 A `relocate` of one file is a tool like the target that made it, run by its
 new file name. How many files it gives is known once it has run, so a

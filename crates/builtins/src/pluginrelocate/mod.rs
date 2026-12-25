@@ -10,6 +10,10 @@
 //! dep's hashout, so a consumer would reuse what it built with the old paths.
 //! As a real target, its views' hashouts carry the paths into the key.
 //!
+//! Each run lists every artifact of the dep once, support files included even
+//! when no path moves (`include` alone): a view is built from its files' paths,
+//! and so is its hashout.
+//!
 //! [`functions()`] is `heph.relocate.files(...)`, which declares one of these per
 //! dep and a `group` of them.
 
@@ -25,7 +29,7 @@ mod tests;
 use crate::pluginfs::is_fs_addr;
 use anyhow::Context as _;
 use async_trait::async_trait;
-use hcore::hartifactcontent::{Content as _, PathFilter, PathMapping, ViewContent};
+use hcore::hartifactcontent::{Content, PathFilter, PathMapping, ViewContent};
 use hcore::hasync::Cancellable;
 use hcore::htvalue::signature::ParamType;
 use hmodel::htaddr::Addr;
@@ -38,9 +42,10 @@ use hplugin::driver::{
     },
 };
 use hplugin::htspec::Spec;
+use hwalk::codegen_index::fold;
 use mapping::Options;
 use rename::Rename;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use xxhash_rust::xxh3::Xxh3;
@@ -84,14 +89,15 @@ struct RelocateSpec {
     resources: hplugin::driver::Resources,
 }
 
-#[derive(serde::Serialize)]
-struct RelocateDef {
-    options: Options,
-}
-
-/// The listed files of one of the dep's artifacts.
-struct Listed<'a> {
-    producer: &'a Addr,
+/// One of the dep's artifacts, owned so that a blocking job can hold it.
+struct Source {
+    producer: Addr,
+    /// Support files, which no option applies to.
+    support: bool,
+    content: Arc<dyn Content>,
+    /// The dep reference's `[filter]`.
+    filters: Vec<String>,
+    /// Its files, once listed.
     paths: Vec<PathBuf>,
 }
 
@@ -142,7 +148,131 @@ fn refuse_collisions<'a>(
         }
         above = Some((*dst, file));
     }
+    refuse_case_clashes(&placed)
+}
+
+/// Whether `a` and `b` part at two names that differ only by case or Unicode
+/// normalization: one path on macOS, two on Linux.
+fn case_clash(a: &Path, b: &Path) -> bool {
+    a.iter().zip(b).find(|(a, b)| a != b).is_some_and(|(a, b)| {
+        fold::fold_bytes(a.as_encoded_bytes()) == fold::fold_bytes(b.as_encoded_bytes())
+    })
+}
+
+/// Refuse a [`case_clash`] of two new paths, files or directories, whose
+/// sources do not clash that way: the same tree everywhere or an error
+/// everywhere. One hash per path; paths are folded only when two hashes meet.
+fn refuse_case_clashes(placed: &BTreeMap<&Path, (&Addr, &Path)>) -> anyhow::Result<()> {
+    if placed.iter().all(|(dst, (_, src))| dst == src) {
+        return Ok(());
+    }
+    // Fold key of a file or directory → its spelling, and the file it is of.
+    let mut seen = HashMap::new();
+    for (dst, (producer, src)) in placed {
+        for path in dst.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+            let key = fold::fold_hash(path.as_os_str().as_encoded_bytes());
+            let (spelled, other, other_producer, other_src) =
+                *seen.entry(key).or_insert((path, *dst, *producer, *src));
+            if spelled == path && other != *dst {
+                // What is above it has been seen with it.
+                break;
+            }
+            if case_clash(dst, other) && !case_clash(src, other_src) {
+                anyhow::bail!(
+                    "'{}' of {other_producer} lands on '{}' and '{}' of {producer} on '{}': two \
+                     paths that differ only by case or Unicode normalization are one path on \
+                     macOS and two on Linux. Place one elsewhere with `rename`, or leave one out",
+                    other_src.display(),
+                    other.display(),
+                    src.display(),
+                    dst.display(),
+                );
+            }
+        }
+    }
     Ok(())
+}
+
+/// The views of `sources`, one per artifact with a file left, at the paths
+/// `options` gives. Blocking: it lists each artifact, once.
+fn views(
+    options: &Options,
+    mut sources: Vec<Source>,
+) -> anyhow::Result<Vec<outputartifact::OutputArtifact>> {
+    for source in &mut sources {
+        source.paths = source
+            .content
+            .entry_paths()
+            .with_context(|| format!("listing the files of {}", source.producer))?;
+        if !source.support {
+            let filter = PathFilter::new(&source.filters);
+            source.paths.retain(|path| filter.matches(path));
+        }
+    }
+
+    // Support files keep their paths, so only the outputs are placed.
+    let mut outputs = BTreeSet::new();
+    for source in sources.iter().filter(|s| !s.support) {
+        for path in &source.paths {
+            outputs.insert(
+                path.to_str()
+                    .with_context(|| format!("{path:?} of {} is not UTF-8", source.producer))?,
+            );
+        }
+    }
+    let placed = options.place(&outputs)?;
+
+    let mapped: Vec<(&Source, PathMapping)> = sources
+        .iter()
+        .map(|source| {
+            let new_path = |path: &PathBuf| match source.support {
+                true => Some(path.clone()),
+                false => Some(PathBuf::from(placed.get(path.to_str()?)?.as_ref())),
+            };
+            let pairs = source.paths.iter();
+            let mapping = pairs.filter_map(|p| Some((p.clone(), new_path(p)?)));
+            (source, mapping.collect())
+        })
+        .collect();
+    refuse_collisions(mapped.iter().flat_map(|(source, mapping)| {
+        mapping
+            .pairs()
+            .map(move |(src, dst)| (&source.producer, src, dst))
+    }))?;
+
+    let mut artifacts = Vec::with_capacity(mapped.len());
+    for (i, (source, mapping)) in mapped.into_iter().enumerate() {
+        // An artifact with no file left gives nothing, so what is in it
+        // moves no consumer's key.
+        if mapping.is_empty() {
+            continue;
+        }
+        let (name, r#type) = match source.support {
+            true => ("support", outputartifact::Type::SupportFile),
+            false => ("view", outputartifact::Type::Output),
+        };
+        let view = Arc::new(ViewContent::new(Arc::clone(&source.content), mapping));
+        // The view's own hashout, not its source's: the engine hands the
+        // view itself to consumers, and their `hashin` is keyed on this.
+        let hashout = view
+            .hashout()
+            .with_context(|| format!("hashout of a view of {}", source.producer))?;
+        if hashout.is_empty() {
+            anyhow::bail!(
+                "{} gives its files no content hash, so their new paths would be in no \
+                 consumer's cache key",
+                source.producer
+            );
+        }
+        artifacts.push(outputartifact::OutputArtifact {
+            group: String::new(),
+            name: format!("{name}_{i}"),
+            r#type,
+            hashout,
+            content: outputartifact::Content::View(outputartifact::ContentView { view }),
+        });
+    }
+    Ok(artifacts)
 }
 
 pub struct Driver;
@@ -178,15 +308,13 @@ impl hplugin::driver::Driver for Driver {
         let dep = TargetAddr::parse(&spec.dep, &addr.package)
             .with_context(|| format!("relocate {addr}: parsing `dep` {:?}", spec.dep))?;
 
-        let def = RelocateDef { options };
-        // Every field by name, so a new one is hashed or says why not.
-        let RelocateDef { options } = &def;
         let mut h = Xxh3::new();
         h.update(DEF_FORMAT);
         h.update(addr.format().as_bytes());
         h.update(b"\0");
-        // `Xxh3` is a `Hasher` whose `write` is `update`.
-        std::hash::Hash::hash(options, &mut h);
+        // `Xxh3` is a `Hasher` whose `write` is `update`. `Options` derives
+        // `Hash`, so a new option is hashed.
+        std::hash::Hash::hash(&options, &mut h);
         // Not the dep's address: its record in `hashin` binds its content and
         // paths, and a rename of the dep that moves neither moves no key.
         let hash = format!("{:016x}", h.digest()).into_bytes();
@@ -195,7 +323,7 @@ impl hplugin::driver::Driver for Driver {
             target_def: TargetDef {
                 addr: addr.clone(),
                 labels: req.target_spec.labels.clone(),
-                raw_def: Arc::new(def),
+                raw_def: Arc::new(options),
                 inputs: vec![Input {
                     r#ref: dep,
                     mode: InputMode::Standard,
@@ -256,91 +384,25 @@ impl hplugin::driver::Driver for Driver {
     ) -> anyhow::Result<RunResponse> {
         // `def` (in-process downcast), not `def_de`: a view could not cross the
         // plugin ABI anyway.
-        let options = &req.target.def::<RelocateDef>().options;
-        let addr = &req.target.addr;
-
-        let mut listed = Vec::with_capacity(req.inputs.len());
-        for input in &req.inputs {
-            let producer = &input.source_addr;
-            let mut paths = input
-                .artifact
-                .content
-                .entry_paths()
-                .with_context(|| format!("relocate {addr}: listing the files of {producer}"))?;
-            if matches!(input.artifact.r#type, inputartifact::Type::Dep) {
-                let filter = PathFilter::new(&input.filters);
-                paths.retain(|path| filter.matches(path));
-            }
-            listed.push(Listed { producer, paths });
-        }
-
-        // Support files keep their paths, so only the outputs are placed.
-        let mut outputs = BTreeSet::new();
-        for (input, dep) in req.inputs.iter().zip(&listed) {
-            if matches!(input.artifact.r#type, inputartifact::Type::Dep) {
-                for path in &dep.paths {
-                    outputs.insert(path.to_str().with_context(|| {
-                        format!("relocate {addr}: {path:?} of {} is not UTF-8", dep.producer)
-                    })?);
-                }
-            }
-        }
-        let placed = options
-            .place(&outputs)
-            .with_context(|| format!("relocate {addr}"))?;
-
-        let mappings: Vec<PathMapping> = req
+        let options = req.target.def::<Options>().clone();
+        let addr = req.target.addr.clone();
+        let sources = req
             .inputs
             .iter()
-            .zip(&listed)
-            .map(|(input, dep)| {
-                let paths = dep.paths.iter();
-                match input.artifact.r#type {
-                    inputartifact::Type::Support => paths.map(|p| (p.clone(), p.clone())).collect(),
-                    inputartifact::Type::Dep => paths
-                        .filter_map(|p| Some((p.clone(), placed.get(p.to_str()?)?.into())))
-                        .collect(),
-                }
+            .map(|input| Source {
+                producer: input.source_addr.clone(),
+                support: matches!(input.artifact.r#type, inputartifact::Type::Support),
+                content: Arc::clone(&input.artifact.content),
+                filters: input.filters.clone(),
+                paths: Vec::new(),
             })
             .collect();
-        refuse_collisions(listed.iter().zip(&mappings).flat_map(|(dep, mapping)| {
-            mapping
-                .pairs()
-                .map(move |(src, dst)| (dep.producer, src, dst))
-        }))
-        .with_context(|| format!("relocate {addr}"))?;
-
-        let mut artifacts = Vec::with_capacity(req.inputs.len());
-        for (i, (input, mapping)) in req.inputs.iter().zip(mappings).enumerate() {
-            // An artifact with no file left gives nothing, so what is in it
-            // moves no consumer's key.
-            if mapping.is_empty() {
-                continue;
-            }
-            let (name, r#type) = match input.artifact.r#type {
-                inputartifact::Type::Support => ("support", outputartifact::Type::SupportFile),
-                inputartifact::Type::Dep => ("view", outputartifact::Type::Output),
-            };
-            let view = Arc::new(ViewContent::new(
-                Arc::clone(&input.artifact.content),
-                mapping,
-            ));
-            // The view's own hashout, not its source's: the engine hands the
-            // view itself to consumers, and their `hashin` is keyed on this.
-            let hashout = view.hashout().with_context(|| {
-                format!(
-                    "relocate {addr}: hashout of a view of {}",
-                    input.source_addr
-                )
-            })?;
-            artifacts.push(outputartifact::OutputArtifact {
-                group: String::new(),
-                name: format!("{name}_{i}"),
-                r#type,
-                hashout,
-                content: outputartifact::Content::View(outputartifact::ContentView { view }),
-            });
-        }
+        // Listing an artifact scans it in the cache and can wait for a write
+        // to it, which must park no runtime worker.
+        let artifacts = hcore::blocking::run(move || {
+            views(&options, sources).with_context(|| format!("relocate {addr}"))
+        })
+        .await?;
         Ok(RunResponse {
             artifacts,
             ..Default::default()

@@ -52,18 +52,33 @@ async fn try_parse(options: &[(&str, Value)]) -> anyhow::Result<TargetDef> {
     parse_at("//pkg:r", &config).await
 }
 
-/// A dep's artifact that counts how often it is listed and refuses to be read.
+/// A dep's artifact that counts how often it is listed, and how often it is
+/// listed or hashed outside a blocking job, and refuses to be read.
 struct Artifact {
     paths: Vec<String>,
+    hashout: &'static str,
     listed: AtomicUsize,
+    on_a_worker: AtomicUsize,
 }
 
 impl Artifact {
     fn new(paths: &[&str]) -> Arc<Self> {
+        Self::hashed("dephash", paths)
+    }
+
+    fn hashed(hashout: &'static str, paths: &[&str]) -> Arc<Self> {
         Arc::new(Self {
             paths: paths.iter().map(|p| (*p).to_string()).collect(),
+            hashout,
             listed: AtomicUsize::new(0),
+            on_a_worker: AtomicUsize::new(0),
         })
+    }
+
+    fn note_thread(&self) {
+        if !hcore::blocking::in_blocking_job() {
+            self.on_a_worker.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -84,9 +99,11 @@ impl Content for Artifact {
         })))
     }
     fn hashout(&self) -> anyhow::Result<String> {
-        Ok("dephash".to_string())
+        self.note_thread();
+        Ok(self.hashout.to_string())
     }
     fn entry_paths(&self) -> anyhow::Result<Vec<PathBuf>> {
+        self.note_thread();
         self.listed.fetch_add(1, Ordering::Relaxed);
         Ok(self.paths.iter().map(PathBuf::from).collect())
     }
@@ -376,6 +393,72 @@ async fn each_artifact_is_one_view_listed_once() {
     for artifact in &artifacts {
         assert_eq!(artifact.listed.load(Ordering::Relaxed), 1);
     }
+}
+
+/// Listing an artifact scans it in the cache, and can wait for a write to it,
+/// so it must hold no runtime worker (`in_blocking_job` is the witness).
+#[tokio::test]
+async fn the_dep_is_listed_and_hashed_off_the_workers() {
+    let def = try_parse(&[("prefix", s("lib"))]).await.expect("parse");
+    let artifacts = [Artifact::new(&["a"]), Artifact::new(&["share/s"])];
+    let inputs = vec![
+        input("//a:t", Dep, &artifacts[0]),
+        input("//a:t", Support, &artifacts[1]),
+    ];
+    run(&def, inputs).await.expect("run");
+    for artifact in &artifacts {
+        assert_eq!(artifact.listed.load(Ordering::Relaxed), 1);
+        assert_eq!(artifact.on_a_worker.load(Ordering::Relaxed), 0);
+    }
+}
+
+/// With no hashout of the source, the view's would be empty too, and the paths
+/// would be in no consumer's key.
+#[tokio::test]
+async fn a_dep_without_a_hashout_is_refused() {
+    let def = try_parse(&[("prefix", s("lib"))]).await.expect("parse");
+    let inputs = vec![input("//a:t", Dep, &Artifact::hashed("", &["a"]))];
+    let err = run(&def, inputs).await.err().expect("refused");
+    let err = format!("{err:#}");
+    for part in ["relocate //pkg:r", "//a:t", "no content hash"] {
+        assert!(err.contains(part), "{part} is not in: {err}");
+    }
+}
+
+/// Paths that differ only by case or Unicode normalization are one path on
+/// macOS and two on Linux. A relocate makes no such pair, on any platform, of
+/// files or of directories; one the dep already has is left as it is.
+#[tokio::test]
+async fn a_case_clash_the_dep_does_not_have_is_refused() {
+    let clash = [("a/x", "etc/README"), ("b/x", "etc/readme")];
+    for (renames, files) in [
+        (&clash[..], &["a/x", "b/x"][..]),
+        // é, composed and not.
+        (&[("a/x", "\u{e9}"), ("b/x", "e\u{301}")], &["a/x", "b/x"]),
+        // Onto a file that stays, and onto a directory of one.
+        (&[("a/x", "ETC")], &["a/x", "etc"]),
+        (&[("a/x", "ETC")], &["a/x", "etc/y"]),
+        (&[("a/x", "Lib/x")], &["a/x", "lib/y"]),
+    ] {
+        let err = relocate(&[("rename", dict(renames))], files)
+            .await
+            .expect_err("refused");
+        for part in ["only by case or Unicode normalization", files[0], "//a:t"] {
+            assert!(err.contains(part), "{renames:?}: {part} is not in: {err}");
+        }
+    }
+
+    for files in [&["p/README", "p/readme"][..], &["p/Lib/x", "p/lib/y"]] {
+        relocate(&[("strip_prefix", s("p"))], files)
+            .await
+            .expect("the dep has the two already");
+    }
+    // Names that only fold alike in a locale are two names everywhere.
+    let files = &["a/x", "b/x"];
+    let two_names = dict(&[("a/x", "\u{df}"), ("b/x", "ss")]);
+    relocate(&[("rename", two_names)], files)
+        .await
+        .expect("placed");
 }
 
 /// R4, over all the files of the dep: of one artifact, of two members of a

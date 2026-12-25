@@ -24,14 +24,13 @@ pub(super) enum Rename {
 
 impl FromSpecValue for Rename {
     fn from_spec_value(v: &Value) -> anyhow::Result<Self> {
-        // Hand-parsed, so the shared decoder's reservation does not run here — and
-        // a `rename` is a *selector* over emitted paths, which is the class a
-        // deferred value may never shape. Latent today (no driver has both a
-        // `Deferred` field and a `rename`), and the point of writing it down is
-        // that the next one that does would otherwise open it silently.
+        // Hand-parsed, so the shared decoder's refusal of a deferred value does
+        // not run here, and a `rename` decides which path a file gets: each
+        // string is checked by itself.
         match v {
             // What an argument left out of a function call arrives as.
             Value::Null() => Ok(Rename::None),
+            Value::Map(m) if m.is_empty() => Ok(Rename::None),
             Value::String(s) => {
                 crate::htspec::reject_deferred_reference(s)?;
                 Ok(Rename::Sole(s.clone()))
@@ -103,11 +102,8 @@ mod tests {
     }
 
     #[test]
-    fn empty_dict_is_an_empty_exact_map() {
-        assert_eq!(
-            parse(Value::Map(Default::default())).unwrap(),
-            Rename::Exact(BTreeMap::new())
-        );
+    fn empty_dict_is_no_rename() {
+        assert_eq!(parse(Value::Map(Default::default())).unwrap(), Rename::None);
     }
 
     #[test]
