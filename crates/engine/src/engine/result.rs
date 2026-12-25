@@ -17298,18 +17298,16 @@ mod tests {
     }
 
     /// A stale entry another request is still reading (its result held, so a
-    /// riding read on the entry) cannot be rebuilt until that read is
-    /// released: the second request waits on the write lock, re-probing the
-    /// entry as stale each time it looks. The wait is announced once it
-    /// outlasts `RESULT_LOCK_NOTICE` (in-use by readers), and cancelling the
-    /// waiter ends it at once, as a cancellation, without running anything.
+    /// riding read on the entry) is rebuilt at once, and that request goes on
+    /// reading the bytes it was given.
     #[tokio::test]
-    async fn a_stale_wait_on_a_held_entry_is_announced_and_cancellable() -> anyhow::Result<()> {
+    async fn a_stale_entry_is_rebuilt_while_it_is_read() -> anyhow::Result<()> {
         let store = tempdir()?;
         let path = store.path().join("x");
         let count = SArc::new(AtomicUsize::new(0));
         let mut driver = HostPathDriver::new(count.clone(), vec![path.clone()]);
         driver.create = true;
+        driver.vary_hashout = true;
         let (engine, _home, addr) = host_path_engine(driver)?;
 
         let held = engine
@@ -17323,54 +17321,30 @@ mod tests {
             .await?;
         std::fs::remove_file(&path)?;
 
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let rs = engine.new_state_with_events(true, Some(tx));
-        let waiter = tokio::spawn({
-            let (engine, rs, addr) = (engine.clone(), rs.clone(), addr.clone());
-            async move { run_host_path_target(&engine, rs, &addr).await }
-        });
+        let read = |r: &EResult| -> anyhow::Result<Vec<u8>> {
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut r.artifacts[0].reader()?, &mut bytes)?;
+            Ok(bytes)
+        };
+        let before = read(&held)?;
 
-        let announced = tokio::time::timeout(Duration::from_secs(30), async {
-            while let Some(ev) = rx.recv().await {
-                if let BuildEventKind::ResultLockWaitStart {
-                    addr: a,
-                    in_use_by_readers,
-                    ..
-                } = ev.kind
-                    && a == addr.format()
-                {
-                    return Some(in_use_by_readers);
-                }
-            }
-            None
-        })
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            run_host_path_target(&engine, engine.new_state(), &addr),
+        )
         .await
-        .expect("the wait is announced");
-        assert_eq!(announced, Some(true), "the wait names the entry's readers");
-
-        rs.ctoken().cancel();
-        let res = tokio::time::timeout(Duration::from_secs(10), waiter)
-            .await
-            .expect("a cancelled wait returns promptly")
-            .expect("waiter task");
-        let err = res.expect_err("a cancelled wait fails");
-        // The lock wait reports a plain "cancelled" under its own context; the
-        // engine classifies it by the request's token (`is_cancellation`).
-        assert!(
-            format!("{err:#}").ends_with("cancelled"),
-            "expected a cancellation, got: {err:#}"
-        );
-        assert_eq!(count.load(Ordering::SeqCst), 1, "the waiter ran nothing");
-        drop(held);
+        .expect("a rebuild waited for the entry's reader")?;
+        assert_eq!(count.load(Ordering::SeqCst), 2, "the stale entry re-ran");
+        assert_eq!(read(&held)?, before, "the reader keeps its bytes");
         Ok(())
     }
 
-    /// I5: a stale entry's manifest is deleted under the write lock before its
-    /// re-run. A re-run that commits a blob and then fails leaves the entry
-    /// absent, so the next run misses — not the old manifest naming the new
-    /// bytes, live again once the path is back.
+    /// A re-run of a stale entry stores its blobs beside the old ones and
+    /// replaces the manifest last. One that commits a blob and then fails
+    /// leaves the old entry whole: a hit on its own bytes once the path is
+    /// back, never the old manifest naming the new bytes.
     #[tokio::test]
-    async fn stale_rerun_failing_after_a_blob_leaves_no_entry() -> anyhow::Result<()> {
+    async fn stale_rerun_failing_after_a_blob_leaves_the_old_entry() -> anyhow::Result<()> {
         let store = tempdir()?;
         let path = store.path().join("x");
         let count = SArc::new(AtomicUsize::new(0));
@@ -17381,11 +17355,8 @@ mod tests {
         let (engine, _home, addr) = host_path_engine(driver)?;
 
         run_host_path_target(&engine, engine.new_state(), &addr).await?;
-        assert_eq!(
-            manifests_of(&engine, &addr)?.len(),
-            1,
-            "the first run wrote"
-        );
+        let first = manifests_of(&engine, &addr)?;
+        assert_eq!(first.len(), 1, "the first run wrote");
         std::fs::remove_file(&path)?;
 
         let err = run_host_path_target(&engine, engine.new_state(), &addr)
@@ -17394,14 +17365,14 @@ mod tests {
         assert!(format!("{err:#}").contains("broken"), "{err:#}");
         assert_eq!(count.load(Ordering::SeqCst), 2, "the stale entry re-ran");
         assert!(path.exists(), "the re-run brought the path back");
-        assert!(
-            manifests_of(&engine, &addr)?.is_empty(),
-            "the stale manifest is gone and the failed re-run committed none"
+        assert_eq!(
+            manifests_of(&engine, &addr)?.len(),
+            1,
+            "the failed re-run replaced nothing"
         );
 
-        // Absent, not live: the next run misses and runs again.
-        drop(run_host_path_target(&engine, engine.new_state(), &addr).await);
-        assert_eq!(count.load(Ordering::SeqCst), 3, "the next run missed");
+        run_host_path_target(&engine, engine.new_state(), &addr).await?;
+        assert_eq!(count.load(Ordering::SeqCst), 2, "the old entry is a hit");
         Ok(())
     }
 
