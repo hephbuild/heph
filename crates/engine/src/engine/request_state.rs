@@ -8,6 +8,7 @@ use crate::engine::result::{
     ExecutedArtifacts, ExtendedTargetDef, LockedResolution, OutputMatcher,
 };
 use crate::engine::spec::EngineTargetSpec;
+use crate::engine::superseded::BusyHome;
 use hcore::hasync::StdCancellationToken;
 use hcore::hmemoizer::{Memoizer, MultiError, find};
 use hmodel::htaddr::{Addr, AddrInner};
@@ -1239,6 +1240,57 @@ struct DeferredTrims {
     /// Against the 25ms production value that check is one loaded runner away
     /// from passing for the wrong reason; against a second it is unambiguous.
     retry_delay_nanos: std::sync::atomic::AtomicU64,
+    /// Set as the request ends, when it leaves superseded blobs to delete.
+    cleanup: CleanupToken,
+}
+
+/// Stops the deletion of a request's superseded blobs on a Ctrl-C.
+///
+/// Not the request's own token, which its end cancels and unregisters: that
+/// deletion starts after it. This one takes its place among the engine's
+/// [`request_ctokens`](Engine::request_ctokens) until it drops. The default is
+/// registered nowhere.
+#[derive(Default)]
+struct CleanupToken {
+    ctoken: StdCancellationToken,
+    registered: Option<(Weak<Engine>, String)>,
+}
+
+impl CleanupToken {
+    /// Take over from `request`, the token of the ending request `id`: called
+    /// before that is cancelled for the end. Registered first and then compared,
+    /// so that no Ctrl-C falls between the two tokens.
+    fn take_over(engine: &Weak<Engine>, id: &str, request: &StdCancellationToken) -> Self {
+        let ctoken = StdCancellationToken::new();
+        let key = format!("{id} cleanup");
+        if let Some(engine) = engine.upgrade()
+            && let Ok(mut tokens) = engine.request_ctokens.lock()
+        {
+            tokens.insert(key.clone(), ctoken.clone());
+        }
+        if request.is_cancelled() {
+            ctoken.cancel();
+        }
+        Self {
+            ctoken,
+            registered: Some((Weak::clone(engine), key)),
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.ctoken.is_cancelled()
+    }
+}
+
+impl Drop for CleanupToken {
+    fn drop(&mut self) {
+        if let Some((engine, key)) = self.registered.take()
+            && let Some(engine) = engine.upgrade()
+            && let Ok(mut tokens) = engine.request_ctokens.lock()
+        {
+            tokens.remove(&key);
+        }
+    }
 }
 
 impl DeferredTrims {
@@ -1265,6 +1317,7 @@ impl Drop for DeferredTrims {
         // This request's own holds of the home lock are gone by now: each lives
         // in the frame of a resolution, which holds the request too.
         let superseded = std::mem::take(&mut *self.superseded.lock());
+        let cleanup = std::mem::take(&mut self.cleanup);
         if trims.is_empty() && superseded.is_empty() {
             return;
         }
@@ -1300,7 +1353,10 @@ impl Drop for DeferredTrims {
         // removal, and process exit (gated on `bg_pending`, which both lanes
         // feed) would pay the rmdir drain *plus* the trim instead of the max of
         // the two. The retry's one sleep rides in the bookkeeping lane too, so it
-        // never delays a reclaim.
+        // never delays a reclaim. Neither does what follows the trims, deleting
+        // superseded blobs: that has a retry sleep of its own, one pause per 64
+        // blobs, and waits for its deletes to commit. It ends at a home that is
+        // busy twice, and between two holds once the run is cancelled.
         //
         // The retries run *inside* this job, so the `bg_pending` slot taken by
         // `enqueue` is still held across them and the process cannot exit
@@ -1353,9 +1409,12 @@ impl Drop for DeferredTrims {
                 }
                 let mut blobs = 0;
                 if !superseded.is_empty() {
-                    let reclaimed =
-                        engine
-                            .reclaim_superseded(superseded.into_iter().collect(), delay, &|| true);
+                    let reclaimed = engine.reclaim_superseded(
+                        superseded.into_iter().collect(),
+                        BusyHome::Leave,
+                        delay,
+                        &|| !cleanup.is_cancelled(),
+                    );
                     tracing::debug!(?reclaimed, "superseded cache blobs drained");
                     blobs = reclaimed.blobs;
                 }
@@ -3418,6 +3477,10 @@ impl Drop for RequestStateData {
             }
             self.trail_removals(&sampler);
         }
+        if !self.deferred_trims.superseded.lock().is_empty() {
+            self.deferred_trims.cleanup =
+                CleanupToken::take_over(&self.engine, &self.request_id, &self.ctoken);
+        }
         self.ctoken.cancel();
         // Signal end-of-stream to each hook so it can flush its final state. The
         // host awaits the actual flush separately, at command teardown
@@ -3776,6 +3839,7 @@ impl Engine {
                 retry_delay_nanos: std::sync::atomic::AtomicU64::new(
                     crate::engine::gc::TRIM_RETRY_DELAY.as_nanos() as u64,
                 ),
+                cleanup: CleanupToken::default(),
             },
         });
 

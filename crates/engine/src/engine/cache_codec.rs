@@ -132,24 +132,43 @@ pub(crate) fn entry_name(base: &str, encoding: &ManifestArtifactEncoding) -> Str
 /// rewriting a revision's v2 blobs never touches the bytes a v3 manifest names.
 pub(crate) const V3_PREFIX: &str = "v3.";
 
-/// Hex digits of a [`Generation`] in a name.
+/// Hex digits of a [`Generation`] in a name: the first
+/// [`GENERATION_TIME_HEX_LEN`] are its time, the rest are random.
 const GENERATION_HEX_LEN: usize = 16;
+const GENERATION_TIME_HEX_LEN: usize = 8;
 /// Hex digits of a content digest in a name (256 bits).
 const DIGEST_HEX_LEN: usize = 64;
 
 /// One write of one revision. Every blob that write stores carries it in its
 /// name, so no later write of the same revision reuses the name for other
 /// bytes: whoever holds a name keeps the bytes it resolved.
+///
+/// The high half is when the write began, in unix seconds, which is what ages a
+/// superseded blob ([`superseded`](crate::engine::superseded)); the low half
+/// is random.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Generation(u64);
 
 impl Generation {
-    /// A new random generation.
+    /// A new generation, of this moment.
     pub(crate) fn fresh() -> Self {
-        // A v4 uuid fixes four bits of its first half and two of its second,
-        // at different positions: xored, all 64 are random.
-        let (a, b) = uuid::Uuid::new_v4().as_u64_pair();
-        Self(a ^ b)
+        let now = crate::engine::wall_clock::unix_ms(std::time::SystemTime::now()) / 1000;
+        // A clock the field cannot hold reads as 1970, which ages nothing.
+        Self::at(u32::try_from(now).unwrap_or(0))
+    }
+
+    /// A new generation written at `unix_secs`.
+    pub(crate) fn at(unix_secs: u32) -> Self {
+        // A v4 uuid's first 32 bits are all random.
+        let random = uuid::Uuid::new_v4().as_fields().0;
+        Self((u64::from(unix_secs) << 32) | u64::from(random))
+    }
+
+    /// When the blob `name` was written, in unix seconds, if its name says.
+    pub(crate) fn time_in(name: &str) -> Option<u32> {
+        let rest = name.strip_prefix(V3_PREFIX)?;
+        let (hex, _) = tagged(rest, 'g', GENERATION_HEX_LEN)?;
+        u32::from_str_radix(hex.get(..GENERATION_TIME_HEX_LEN)?, 16).ok()
     }
 
     /// The local name of the blob whose [`logical_entry_name`] is `entry`, as
@@ -1188,6 +1207,26 @@ pub(crate) mod tests {
         assert!(LocalName::parse(&mirrored).is_identity());
         assert_eq!(logical_entry_name(&mirrored), "out_a.tar.zst");
         assert_eq!(remote_entry_name(&mirrored, &hash), uploaded);
+    }
+
+    /// A generation's name says when it was written; no other name does.
+    #[test]
+    fn a_generation_name_carries_its_time() {
+        let (a, b) = (Generation::at(0x6500_0001), Generation::at(0x6500_0001));
+        assert_ne!(a, b, "two writes of one second");
+        assert!(a.name("o").starts_with("v3.g65000001"), "{}", a.name("o"));
+        assert_eq!(Generation::time_in(&a.name("o")), Some(0x6500_0001));
+        assert_eq!(Generation::time_in(&Generation::at(0).name("o")), Some(0));
+
+        let before = std::time::SystemTime::now();
+        let fresh = Generation::time_in(&Generation::fresh().name("o")).expect("a time");
+        let before = crate::engine::wall_clock::unix_ms(before) / 1000;
+        assert!((before..before + 60).contains(&i64::from(fresh)));
+
+        let digest = format!("v3.c{}.o", "0a".repeat(32));
+        for name in ["out_a.tar", "v3.out_a.tar", "v3.g65000001.o", &digest] {
+            assert_eq!(Generation::time_in(name), None, "{name}");
+        }
     }
 
     /// Only an exact digest name is verified and mirrored as an identity. A

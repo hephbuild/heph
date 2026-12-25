@@ -12,14 +12,24 @@
 //! 2. the target's gateway: nothing is writing the revision;
 //! 3. the revision's write lock: nothing reads it.
 //!
-//! **The age rule.** A `heph run` of a server is a resolution until the server
-//! exits, and would keep every superseded blob of the home for as long. So when
-//! the home lock is busy, and only then, blobs whose revision was last written
-//! more than [`SUPERSEDED_MAX_AGE`] ago are deleted without it. The other two
-//! locks are still required, so no blob in use is deleted. What it can cost is
-//! a resolution that folded a hashout into a key over a day ago, let go of the
-//! revision, and stages it only now: it fails with a `RevisionChangedError`,
-//! never with other bytes.
+//! **The age rule**, of `heph gc` only. A `heph run` of a server is a resolution
+//! until the server exits, and would keep every superseded blob of the home for
+//! as long. So when `heph gc` finds the home lock busy, it deletes without it
+//! the blobs written more than [`SUPERSEDED_MAX_AGE`] ago, each judged by its
+//! own time ([`Generation::time_in`]). The other two locks are still required,
+//! so no blob is deleted under a read. What it can cost: the age is the blob's,
+//! not how long ago it was superseded, so a resolution still in progress that
+//! resolved a blob over a day old, and let go of the revision, loses it when
+//! the revision is rebuilt before the bytes are staged, however recent both
+//! are. It fails with a `RevisionChangedError`, never with other bytes.
+//!
+//! The job a rebuild leaves behind does not apply it. It gives up on a home
+//! that stays busy, before it looks at any revision: that would be work at the
+//! end of every run beside a server, and it holds up the exit.
+//!
+//! **A delete that did not happen**, as on a full disk, is found by listing the
+//! revision once the deletes were waited for. The revision counts as failed, is
+//! not tried again in the same pass, and only what is gone counts as freed.
 //!
 //! **What is held while the deletes commit.** The cache's write queue can stall
 //! for minutes, behind another process's `VACUUM`. So nothing waits for it under
@@ -37,6 +47,7 @@
 //! waits for while it holds the last two, waits for no lock of ours.
 
 use crate::engine::Engine;
+use crate::engine::cache_codec::Generation;
 use crate::engine::home_lock::Reclaiming;
 use crate::engine::local_cache::{
     UndecodableManifest, is_manifest_name, is_tmp_revision_key, is_unknown_manifest_name,
@@ -47,9 +58,22 @@ use hmodel::htaddr::Addr;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
-/// How long after a revision was last written its superseded blobs may be
-/// deleted while the home is busy. See the module doc.
+/// How long after a superseded blob was written `heph gc` may delete it while
+/// the home is busy. See the module doc.
 pub(crate) const SUPERSEDED_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// 2025-01-01, in unix milliseconds. No blob is older: a time before it is a
+/// clock that was wrong.
+const EARLIEST_PLAUSIBLE_MS: i64 = 1_735_689_600_000;
+
+/// What a reclaim does while something resolves on the home.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BusyHome {
+    /// Nothing: it leaves every revision for later.
+    Leave,
+    /// Delete the blobs over [`SUPERSEDED_MAX_AGE`] old.
+    DeleteOld,
+}
 
 /// The most blobs deleted, and about the longest spent, in one hold of the home
 /// lock: every resolution that starts meanwhile waits for it.
@@ -63,10 +87,11 @@ const HOLD_PAUSE: Duration = Duration::from_millis(10);
 /// What an [`Engine::reclaim_superseded`] did.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct ReclaimReport {
-    /// Blobs deleted, and their stored bytes.
+    /// Blobs that are gone, and the bytes they took.
     pub blobs: usize,
     pub bytes: u64,
-    /// Revisions left as they are because something may still use their blobs.
+    /// Revisions left with superseded blobs for later: something may still use
+    /// them, or the run was cancelled first.
     pub busy: usize,
     /// Revisions that failed; each is logged.
     pub failed: usize,
@@ -76,13 +101,24 @@ pub(crate) struct ReclaimReport {
 #[derive(Debug)]
 struct Superseded {
     names: Vec<String>,
-    /// When the newest manifest was written, in unix nanoseconds.
-    written_at_nanos: i64,
+    /// When the newest manifest was written, in unix milliseconds: the age of
+    /// a blob whose name does not say its own.
+    manifest_ms: i64,
 }
 
-/// The locks on what one hold queued deletes in, by target, kept until those
-/// have landed. The revisions' go before their target's.
-type Deleting = HashMap<Addr, (Vec<RevisionWriteGuard>, TargetGuard)>;
+/// The deletes one hold queued in one revision, and the lock on it.
+struct Deletes {
+    hashin: String,
+    /// Each blob, with its stored bytes.
+    blobs: Vec<(String, u64)>,
+    /// Queueing them failed, perhaps halfway.
+    error: Option<anyhow::Error>,
+    _revision: RevisionWriteGuard,
+}
+
+/// What one hold queued, by target, with the locks on it, kept until the
+/// deletes have settled. The revisions' go before their target's.
+type Deleting = HashMap<Addr, (Vec<Deletes>, TargetGuard)>;
 
 /// What one try at one revision came to.
 enum Tried {
@@ -123,7 +159,7 @@ impl Engine {
             Err(e) if e.is::<UndecodableManifest>() => return Ok(None),
             Err(e) => return Err(e),
         };
-        let Some(written_at_nanos) = manifests.iter().map(|m| m.created_at_nanos).max() else {
+        let Some(manifest_nanos) = manifests.iter().map(|m| m.created_at_nanos).max() else {
             return Ok(None);
         };
         let named: HashSet<&str> = manifests
@@ -133,37 +169,39 @@ impl Engine {
         names.retain(|n| !is_manifest_name(n) && !named.contains(n.as_str()));
         Ok((!names.is_empty()).then_some(Superseded {
             names,
-            written_at_nanos,
+            manifest_ms: manifest_nanos / 1_000_000,
         }))
     }
 
     /// Delete the superseded blobs of each of `revisions` nothing may still
-    /// want, in holds of the home lock that are bounded and apart. One that is
-    /// busy is tried once more, `retry` later, and then left for the next
-    /// rebuild of it or the next `heph gc`. Stops early, between two holds, once
-    /// `go_on` says so.
+    /// want, in holds of the home lock that are bounded and apart. What is
+    /// busy, the whole home under [`BusyHome::Leave`], is tried once more,
+    /// `retry` later, and then left for the next rebuild of it or the next
+    /// `heph gc`. Stops early, between two holds, once `go_on` says so.
     ///
     /// Parks the thread: call it from a blocking job.
     pub(crate) fn reclaim_superseded(
         &self,
         revisions: Vec<(Addr, String)>,
+        busy_home: BusyHome,
         retry: Duration,
         go_on: &dyn Fn() -> bool,
     ) -> ReclaimReport {
         let mut report = ReclaimReport::default();
-        let mut busy = self.reclaim_pass(revisions, &mut report, go_on);
+        let mut busy = self.reclaim_pass(revisions, busy_home, &mut report, go_on);
         if !busy.is_empty() && go_on() {
             std::thread::sleep(retry);
-            busy = self.reclaim_pass(busy, &mut report, go_on);
+            busy = self.reclaim_pass(busy, busy_home, &mut report, go_on);
         }
         report.busy = busy.len();
         report
     }
 
-    /// One try at each of `revisions`. Returns the busy ones.
+    /// One try at each of `revisions`. Returns those left for later.
     fn reclaim_pass(
         &self,
         revisions: Vec<(Addr, String)>,
+        busy_home: BusyHome,
         report: &mut ReclaimReport,
         go_on: &dyn Fn() -> bool,
     ) -> Vec<(Addr, String)> {
@@ -173,6 +211,10 @@ impl Engine {
             // Before the home lock, so that what is read under it does not wait
             // for a write this process queued.
             self.sqlite_writes.drain_queued_writes_blocking();
+            // That can take minutes.
+            if !go_on() {
+                break;
+            }
             let mut deleting = Deleting::new();
             let home = match self.home_lock.try_reclaim() {
                 Ok(home) => home,
@@ -185,6 +227,9 @@ impl Engine {
                     return busy;
                 }
             };
+            if home.is_none() && busy_home == BusyHome::Leave {
+                break;
+            }
             let until = Instant::now() + HOLD_TIME;
             let mut budget = HOLD_BLOBS;
             while budget > 0
@@ -193,14 +238,7 @@ impl Engine {
             {
                 // Contained, so that one revision does not lose the rest.
                 let tried = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    self.reclaim_revision(
-                        home.as_ref(),
-                        &addr,
-                        &hashin,
-                        &mut budget,
-                        report,
-                        &mut deleting,
-                    )
+                    self.reclaim_revision(home.as_ref(), &addr, &hashin, &mut budget, &mut deleting)
                 }))
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("panicked")));
                 match tried {
@@ -220,26 +258,85 @@ impl Engine {
             drop(home);
             if !deleting.is_empty() {
                 self.sqlite_writes.drain_queued_writes_blocking();
-                drop(deleting);
+                let failed = self.settle_deletes(deleting, report);
+                // Tried again they would fail again, for ever.
+                let keep = |(addr, hashin): &(Addr, String)| {
+                    !failed.iter().any(|(a, h)| a == addr && h == hashin)
+                };
+                queue.retain(keep);
+                busy.retain(keep);
             }
             if held && !queue.is_empty() {
                 std::thread::sleep(HOLD_PAUSE);
             }
         }
+        busy.extend(queue);
         busy
     }
 
+    /// Count what the deletes of one hold, waited for by now, came to, and let
+    /// go of their locks. Returns the revisions where one did not happen.
+    fn settle_deletes(
+        &self,
+        deleting: Deleting,
+        report: &mut ReclaimReport,
+    ) -> Vec<(Addr, String)> {
+        let mut failed = Vec::new();
+        for (addr, (revisions, _target)) in deleting {
+            for Deletes {
+                hashin,
+                mut blobs,
+                error,
+                _revision,
+            } in revisions
+            {
+                let wanted = blobs.len();
+                let left = self
+                    .local_cache
+                    .list_entry_names(&addr, &hashin)
+                    .with_context(|| format!("list the cache entry {addr} {hashin}"));
+                let error = match left {
+                    Ok(left) => {
+                        blobs.retain(|(name, _)| !left.contains(name));
+                        error.or_else(|| {
+                            let left = wanted - blobs.len();
+                            (left > 0).then(|| {
+                                anyhow::anyhow!("{left} of {wanted} deletes did not commit")
+                            })
+                        })
+                    }
+                    Err(e) => {
+                        blobs.clear();
+                        Some(e)
+                    }
+                };
+                let bytes = blobs.iter().map(|(_, bytes)| bytes).sum::<u64>();
+                report.blobs += blobs.len();
+                report.bytes = report.bytes.saturating_add(bytes);
+                tracing::debug!(%addr, hashin, blobs = blobs.len(), bytes, "superseded blobs deleted");
+                if let Some(e) = error {
+                    tracing::warn!(
+                        %addr, hashin, error = %format!("{e:#}"),
+                        "superseded cache blobs were not cleaned up"
+                    );
+                    report.failed += 1;
+                    failed.push((addr.clone(), hashin));
+                }
+            }
+        }
+        failed
+    }
+
     /// Queue the delete of up to `budget` superseded blobs of one revision, and
-    /// put its locks in `deleting`, for the caller to keep until the deletes
-    /// have landed. `home` is the home lock, `None` when it is busy: then the
-    /// age rule decides.
+    /// put them in `deleting` with its locks, for the caller to keep until the
+    /// deletes have settled. `home` is the home lock, `None` when it is busy:
+    /// then the age rule decides.
     fn reclaim_revision(
         &self,
         home: Option<&Reclaiming>,
         addr: &Addr,
         hashin: &str,
         budget: &mut usize,
-        report: &mut ReclaimReport,
         deleting: &mut Deleting,
     ) -> Result<Tried> {
         // Held already when this hold deletes in another revision of the target.
@@ -276,52 +373,70 @@ impl Engine {
         }
         let Some(Superseded {
             mut names,
-            written_at_nanos,
+            manifest_ms,
         }) = self.superseded(addr, hashin)?
         else {
             return Ok(Tried::Done);
         };
-        if home.is_none() && !self.past_superseded_max_age(written_at_nanos) {
+        let all = names.len();
+        if home.is_none() {
+            let now_ms = self.wall_clock.now_ms();
+            names.retain(|name| {
+                let own = Generation::time_in(name).map(|secs| i64::from(secs) * 1000);
+                past_max_age(own.unwrap_or(manifest_ms), now_ms)
+            });
+        }
+        let left_young = names.len() < all;
+        if names.is_empty() {
             return Ok(Tried::Busy);
         }
         let unfinished = names.len() > *budget;
         names.truncate(*budget);
-        let names: Vec<&str> = names.iter().map(String::as_str).collect();
-        let bytes = self.stored_bytes(addr, hashin, &names)?;
-        // Kept whatever comes of the queueing: part of it may have been done.
+        let mut blobs = Vec::with_capacity(names.len());
+        for name in names {
+            let bytes = self.stored_bytes(addr, hashin, &[&name])?;
+            blobs.push((name, bytes));
+        }
+        *budget -= blobs.len();
+        let names: Vec<&str> = blobs.iter().map(|(name, _)| name.as_str()).collect();
+        let error = self
+            .local_cache
+            .queue_delete_all(addr, hashin, &names)
+            .with_context(|| format!("delete superseded blobs of {addr} {hashin}"))
+            .err();
+        // Whatever came of the queueing: part of it may have been done.
+        let deletes = Deletes {
+            hashin: hashin.to_string(),
+            blobs,
+            error,
+            _revision: revision,
+        };
         match locked {
             Some(target) => {
-                deleting.insert(addr.clone(), (vec![revision], target));
+                deleting.insert(addr.clone(), (vec![deletes], target));
             }
             None => {
                 if let Some((revisions, _)) = deleting.get_mut(addr) {
-                    revisions.push(revision);
+                    revisions.push(deletes);
                 }
             }
         }
-        self.local_cache
-            .queue_delete_all(addr, hashin, &names)
-            .with_context(|| format!("delete superseded blobs of {addr} {hashin}"))?;
-        *budget -= names.len();
-        report.blobs += names.len();
-        report.bytes = report.bytes.saturating_add(bytes);
-        tracing::debug!(%addr, hashin, blobs = names.len(), bytes, "superseded blobs deleted");
         Ok(if unfinished {
             Tried::Unfinished
+        } else if left_young {
+            Tried::Busy
         } else {
             Tried::Done
         })
     }
+}
 
-    /// Whether `written_at_nanos` is over [`SUPERSEDED_MAX_AGE`] ago. A time in
-    /// the future is not.
-    fn past_superseded_max_age(&self, written_at_nanos: i64) -> bool {
-        let max_age_ms = i64::try_from(SUPERSEDED_MAX_AGE.as_millis()).unwrap_or(i64::MAX);
-        self.wall_clock
-            .now_ms()
-            .saturating_sub(written_at_nanos / 1_000_000)
-            > max_age_ms
-    }
+/// Whether what was written at `written_ms` is over [`SUPERSEDED_MAX_AGE`] old.
+/// Not when the time cannot be right: in the future, or before
+/// [`EARLIEST_PLAUSIBLE_MS`].
+fn past_max_age(written_ms: i64, now_ms: i64) -> bool {
+    let max_age_ms = i64::try_from(SUPERSEDED_MAX_AGE.as_millis()).unwrap_or(i64::MAX);
+    written_ms >= EARLIEST_PLAUSIBLE_MS && now_ms.saturating_sub(written_ms) > max_age_ms
 }
 
 #[cfg(test)]
@@ -461,6 +576,7 @@ mod tests {
     fn reclaim(engine: &Engine, a: &Addr, hashin: &str) -> ReclaimReport {
         engine.reclaim_superseded(
             vec![(a.clone(), hashin.to_string())],
+            BusyHome::DeleteOld,
             Duration::ZERO,
             &|| true,
         )
@@ -475,7 +591,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_busy_home_keeps_superseded_blobs_for_a_day_and_a_reader_for_ever() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let (engine, other) = (engine_at(dir.path()), engine_at(dir.path()));
         let a = addr("t");
         plant(&engine, &a);
@@ -509,7 +625,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_free_home_still_keeps_what_is_read_or_being_built() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let (engine, other) = (engine_at(dir.path()), engine_at(dir.path()));
         let a = addr("t");
         plant(&engine, &a);
@@ -549,7 +665,7 @@ mod tests {
     /// it before would find the blob, and lose it under its read.
     #[tokio::test]
     async fn deletes_that_wait_to_commit_hold_up_their_revision_and_not_the_home() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let (engine, other) = (engine_at(dir.path()), engine_at(dir.path()));
         let (a, b) = (addr("t"), addr("u"));
         put(&engine, &a, "h1", "v3.gold.o.raw", b"old");
@@ -597,7 +713,7 @@ mod tests {
 
     #[tokio::test]
     async fn writes_still_queued_are_waited_for_before_the_home_is_locked() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let (engine, other) = (engine_at(dir.path()), engine_at(dir.path()));
         let a = addr("t");
         write_revision(&engine, &a, "h1", 1, &["o.tar"]);
@@ -606,16 +722,8 @@ mod tests {
         put(&engine, &a, "h1", "v3.gold.o.raw", b"old");
         // One queued since the drain is not waited for either.
         let home = engine.home_lock.try_reclaim().expect("try").expect("free");
-        let (mut budget, mut report) = (HOLD_BLOBS, ReclaimReport::default());
-        let mut deleting = Deleting::new();
-        let tried = engine.reclaim_revision(
-            Some(&home),
-            &a,
-            "h1",
-            &mut budget,
-            &mut report,
-            &mut deleting,
-        );
+        let (mut budget, mut deleting) = (HOLD_BLOBS, Deleting::new());
+        let tried = engine.reclaim_revision(Some(&home), &a, "h1", &mut budget, &mut deleting);
         assert!(matches!(tried, Ok(Tried::Busy)));
         drop(home);
 
@@ -634,7 +742,7 @@ mod tests {
     /// Several revisions of one target in one hold share its gateway.
     #[tokio::test]
     async fn every_revision_of_a_target_is_cleaned_in_one_pass() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let engine = engine_at(dir.path());
         let a = addr("t");
         let hashins = ["h1", "h2", "h3"];
@@ -643,14 +751,15 @@ mod tests {
             write_revision(&engine, &a, hashin, 1, &["o.tar"]);
         }
         let revisions = hashins.map(|h| (a.clone(), h.to_string())).to_vec();
-        let report = engine.reclaim_superseded(revisions, Duration::ZERO, &|| true);
+        let report =
+            engine.reclaim_superseded(revisions, BusyHome::Leave, Duration::ZERO, &|| true);
         assert_eq!((report.blobs, report.busy), (3, 0));
     }
 
     /// What it cannot judge it leaves whole.
     #[tokio::test]
     async fn a_revision_it_cannot_judge_is_left_alone() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let engine = engine_at(dir.path());
         let a = addr("t");
         for (hashin, manifest) in [
@@ -674,7 +783,7 @@ mod tests {
 
     #[tokio::test]
     async fn more_blobs_than_one_hold_takes_all_go() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let engine = engine_at(dir.path());
         let a = addr("t");
         for i in 0..=HOLD_BLOBS {
@@ -684,6 +793,166 @@ mod tests {
         let report = reclaim(&engine, &a, "h1");
         assert_eq!((report.blobs, report.busy), (HOLD_BLOBS + 1, 0));
         assert_eq!(names(&engine, &a, "h1").len(), 2);
+    }
+
+    /// `blobs` superseded blobs of 3 bytes in `h1` of `a`.
+    fn plant_many(engine: &Engine, a: &Addr, blobs: usize) {
+        for i in 0..blobs {
+            put(engine, a, "h1", &format!("v3.g{i}.o.raw"), b"old");
+        }
+        write_revision(engine, a, "h1", 1, &["o.tar"]);
+    }
+
+    /// Deletes that never commit, as on a full disk, in a revision with more
+    /// than one hold's worth: retried, they would keep the run from exiting.
+    #[tokio::test]
+    async fn a_failed_delete_is_counted_once_and_does_not_stop_the_rest() {
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
+        let engine = engine_at(dir.path());
+        let (a, b) = (addr("stuck"), addr("u"));
+        plant_many(&engine, &a, HOLD_BLOBS + 1);
+        plant_many(&engine, &b, 1);
+        let db = engine.home.join("cache").join("cache.db");
+        rusqlite::Connection::open(db)
+            .expect("open cache.db")
+            .execute_batch(
+                "CREATE TRIGGER stuck BEFORE DELETE ON artifacts \
+                 WHEN OLD.addr LIKE '%stuck%' \
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+            )
+            .expect("trigger");
+
+        let revisions = [&a, &b].map(|a| (a.clone(), "h1".to_string())).to_vec();
+        let job = std::thread::spawn({
+            let engine = Arc::clone(&engine);
+            move || engine.reclaim_superseded(revisions, BusyHome::Leave, Duration::ZERO, &|| true)
+        });
+        wait_until("it retries for ever", || job.is_finished());
+        let expected = ReclaimReport {
+            blobs: 1,
+            bytes: 3,
+            busy: 0,
+            failed: 1,
+        };
+        assert_eq!(job.join().expect("reclaim"), expected);
+        assert_eq!(names(&engine, &a, "h1").len(), HOLD_BLOBS + 3);
+        assert_eq!(names(&engine, &b, "h1").len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_run_stops_between_two_holds() {
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
+        let engine = engine_at(dir.path());
+        let a = addr("t");
+        plant_many(&engine, &a, 2 * HOLD_BLOBS + 1);
+        let before = names(&engine, &a, "h1").len();
+        // Cancelled while the first hold deletes.
+        let report = engine.reclaim_superseded(
+            vec![(a.clone(), "h1".to_string())],
+            BusyHome::Leave,
+            Duration::ZERO,
+            &|| names(&engine, &a, "h1").len() == before,
+        );
+        assert!((1..=HOLD_BLOBS).contains(&report.blobs), "{report:?}");
+        assert_eq!((report.busy, report.failed), (1, 0));
+        assert_eq!(names(&engine, &a, "h1").len(), before - report.blobs);
+    }
+
+    /// The cleanup starts once its request is gone, and with it the token a
+    /// Ctrl-C would have reached.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ctrl_c_reaches_the_cleanup_before_and_after_its_request_ends() {
+        for before in [true, false] {
+            let dir = hcore::fsutil::tempdir().expect("tempdir");
+            let engine = engine_at(dir.path());
+            let a = addr("t");
+            rebuild(&engine, &a).await;
+
+            let bg = hcore::pending::Pending::new_counter();
+            let lines = Engine::DEFAULT_LOG_TAIL_LINES;
+            let rs = engine.new_state_full(true, None, Arc::clone(&bg), lines, None);
+            let opts = ResultOptions {
+                force: true,
+                ..Default::default()
+            };
+            let result = Arc::clone(&engine)
+                .result_addr(Arc::clone(&rs), &a, OutputMatcher::All, &opts)
+                .await
+                .expect("build");
+            // A queued write keeps the cleanup from its first hold.
+            let hold = engine.hold_local_cache_writes();
+            put(&engine, &addr("u"), "h1", "o.tar", b"queued");
+            if before {
+                engine.cancel_all_requests();
+            }
+            drop((result, rs));
+            if !before {
+                engine.cancel_all_requests();
+            }
+            drop(hold);
+            tokio::time::timeout(Duration::from_secs(30), bg.wait_drained())
+                .await
+                .expect("the cleanup never drained");
+            assert_eq!(stored(&engine, &a), 3, "cancelled before: {before}");
+            let tokens = engine.request_ctokens.lock().expect("tokens").len();
+            assert_eq!(tokens, 0, "the cleanup's token goes with it");
+        }
+    }
+
+    /// Each blob is judged by its own age, not by its revision's, and only by
+    /// `heph gc`: the job of a run looks at nothing beside a busy home.
+    #[tokio::test]
+    async fn beside_a_busy_home_only_gc_deletes_and_only_what_is_old() {
+        use crate::engine::local_cache_test_double::ForwardingCache;
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
+        let (mut engine, other) = (engine_at(dir.path()), engine_at(dir.path()));
+        let listed = Arc::new(AtomicUsize::new(0));
+        let inner = Arc::clone(&engine.local_cache);
+        let count = Arc::clone(&listed);
+        Arc::get_mut(&mut engine).expect("unshared").local_cache = Arc::new(
+            ForwardingCache::new(inner).on_list_entry_names(move |_, _| {
+                count.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        let a = addr("t");
+        let now_ms = engine.wall_clock.now_ms();
+        let now = u32::try_from(now_ms / 1000).expect("seconds");
+        let day = 24 * 60 * 60;
+        let written = |at: u32| Generation::at(at).name("o.raw");
+        let old = written(now - day - 60);
+        let kept = [
+            written(now - day + 600),
+            // Clocks that were wrong.
+            written(now + 2 * day),
+            written(0),
+            // No time of its own: the manifest's, which is now.
+            format!("v3.c{}.o.raw", "0a".repeat(32)),
+        ];
+        for name in kept.iter().chain([&old]) {
+            put(&engine, &a, "h1", name, b"old");
+        }
+        write_revision(&engine, &a, "h1", now_ms * 1_000_000, &["o.tar"]);
+        let ctoken = StdCancellationToken::new();
+        let resolving = other.home_lock.resolving(&ctoken).await.expect("resolving");
+
+        let busy = ReclaimReport {
+            busy: 1,
+            ..Default::default()
+        };
+        let revision = vec![(a.clone(), "h1".to_string())];
+        let run = engine.reclaim_superseded(revision, BusyHome::Leave, Duration::ZERO, &|| true);
+        assert_eq!(run, busy);
+        assert_eq!(listed.load(Ordering::SeqCst), 0, "it looked at a revision");
+
+        let gc = reclaim(&engine, &a, "h1");
+        assert_eq!((gc.blobs, gc.bytes, gc.busy), (1, 3, 1), "{gc:?}");
+        let left = names(&engine, &a, "h1");
+        assert!(!left.contains(&old));
+        assert!(kept.iter().all(|name| left.contains(name)), "{left:?}");
+        drop(resolving);
+        assert_eq!(reclaim(&engine, &a, "h1").blobs, kept.len());
     }
 
     /// One forced build in its own request, and that request's trims.
@@ -722,7 +991,7 @@ mod tests {
         use crate::engine::local_cache_test_double::ForwardingCache;
         use std::sync::atomic::AtomicUsize;
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let mut engine = engine_at(dir.path());
         let listed = Arc::new(AtomicUsize::new(0));
         let inner = Arc::clone(&engine.local_cache);
@@ -744,7 +1013,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_rebuild_deletes_what_it_superseded_once_no_engine_resolves() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let (engine, other) = (engine_at(dir.path()), engine_at(dir.path()));
         let a = addr("t");
         rebuild(&engine, &a).await;
@@ -762,7 +1031,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn heph_gc_deletes_superseded_blobs_and_counts_them() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let (engine, other) = (engine_at(dir.path()), engine_at(dir.path()));
         let a = addr("t");
         rebuild(&engine, &a).await;
@@ -773,6 +1042,11 @@ mod tests {
         let gc = |engine: &Arc<Engine>| Arc::clone(engine).gc_all(engine.new_state());
         assert_eq!(gc(&engine).await.expect("gc").bytes_removed, 0);
         assert_eq!(stored(&engine, &a), 3, "kept while another engine resolves");
+        engine.advance_wall_clock(SUPERSEDED_MAX_AGE + Duration::from_secs(60));
+        assert!(gc(&engine).await.expect("gc").bytes_removed > 0);
+        assert_eq!(stored(&engine, &a), 2, "for a day");
+        rebuild(&engine, &a).await;
+        assert_eq!(stored(&engine, &a), 3, "a run leaves its own to gc");
         drop(resolving);
 
         let stats = gc(&engine).await.expect("gc");

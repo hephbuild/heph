@@ -49,6 +49,7 @@ use crate::engine::local_cache::{
 };
 use crate::engine::request_state::RequestState;
 use crate::engine::result_lock::TargetGuard;
+use crate::engine::superseded::BusyHome;
 use anyhow::{Context, Result};
 use hcore::hmemoizer::downcast_chain_ref;
 use hmodel::htaddr::{Addr, parse_addr};
@@ -553,8 +554,10 @@ impl Engine {
     ///    time.
     ///
     /// Never a loop, and never a blocking `write`: either would trade a
-    /// recoverable skip for an unbounded stall of every queued sandbox rmdir on
-    /// the thread that gates process exit.
+    /// recoverable skip for an unbounded stall of the bookkeeping lane, which
+    /// gates process exit. The same job then deletes superseded blobs, which
+    /// does loop and waits for its deletes to commit: what bounds that, and
+    /// what stops it, is [`Engine::reclaim_superseded`]'s to say.
     ///
     /// `delay` is [`TRIM_RETRY_DELAY`] in production, carried in by the request
     /// (`DeferredTrims::retry_delay_nanos`) rather than read from the constant
@@ -744,7 +747,12 @@ impl Engine {
             let engine = Arc::clone(&self);
             let ctoken = rs.ctoken().clone();
             let reclaimed = hcore::blocking::run(move || {
-                engine.reclaim_superseded(superseded, TRIM_RETRY_DELAY, &|| !ctoken.is_cancelled())
+                engine.reclaim_superseded(
+                    superseded,
+                    BusyHome::DeleteOld,
+                    TRIM_RETRY_DELAY,
+                    &|| !ctoken.is_cancelled(),
+                )
             })
             .await;
             tracing::debug!(?reclaimed, "gc: superseded blobs");

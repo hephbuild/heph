@@ -506,7 +506,8 @@ pub trait LocalCache: Send + Sync {
     }
     fn delete(&self, addr: &Addr, hashin: &str, name: &str) -> anyhow::Result<()>;
     /// [`delete`](Self::delete) every one of `names` in `(addr, hashin)`, in
-    /// order; every delete has landed when this returns `Ok`.
+    /// order; every delete has landed when this returns `Ok`, and an `Err` says
+    /// at least one has not.
     ///
     /// The default deletes one at a time. A backend whose delete waits on a
     /// commit (the sqlite one) overrides it to queue them all and then wait on
@@ -523,6 +524,8 @@ pub trait LocalCache: Send + Sync {
     /// another process sees it once it lands. For a caller that must let go of
     /// one of its locks before it waits. One that keeps no lock on the revision
     /// until the delete has landed lets another process find the entry first.
+    /// Nothing reports a queued delete that did not commit: list the revision
+    /// once the queue has drained to know.
     ///
     /// The default waits. A backend with a write queue overrides it, and a
     /// decorator forwards it.
