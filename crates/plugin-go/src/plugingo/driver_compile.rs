@@ -1395,7 +1395,7 @@ mod driver_tests {
         let es = def
             .inputs
             .iter()
-            .find(|i| i.dep_name == "embed_src")
+            .find(|i| i.origin_id == crate::plugingo::deps::dep_origin("embed_src"))
             .expect("embed_src input present");
         assert_eq!(
             es.annotations

@@ -88,7 +88,9 @@ a stale result, with no error.
    sandbox `Dep.id` or `Tool.id`.
 
 `Input.dep_name` is not the place: it is the name the target's author gave the
-dep, for messages, and is in no record.
+dep, for approval notices and for selecting from a group, and is in no record.
+Only a driver built into heph sets it. A def from a plugin's driver that names
+an input is refused.
 
 What the builtin drivers do:
 

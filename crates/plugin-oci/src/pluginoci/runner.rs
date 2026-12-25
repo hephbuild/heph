@@ -227,7 +227,7 @@ impl ManagedDriver for Driver {
         let inputs = image_target
             .into_iter()
             .map(|r#ref| Input {
-                dep_name: "image".to_string(),
+                dep_name: String::new(),
                 r#ref,
                 mode: InputMode::Standard,
                 origin: InputOrigin::Unspecified,

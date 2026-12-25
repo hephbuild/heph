@@ -120,15 +120,14 @@ pub(crate) fn read_golist(
     decode_go_package(file).with_context(|| format!("decode the package.bin of {producers}"))
 }
 
-/// The input for a dep of `group`, of id `origin_id`.
+/// The input for the dep `ref`, of id `origin_id`.
 fn dep_input(
     r#ref: hplugin::driver::TargetAddr,
-    group: &str,
     origin_id: String,
     shape: DepShape,
 ) -> hplugin::driver::targetdef::Input {
     hplugin::driver::targetdef::Input {
-        dep_name: group.to_string(),
+        dep_name: String::new(),
         r#ref,
         mode: hplugin::driver::targetdef::InputMode::Standard,
         origin_id,
@@ -174,7 +173,7 @@ pub(crate) fn dep_inputs(
                 DepGroup::Set => dep_origin(group),
                 DepGroup::Ordered(_) => ordered_dep_origin(group, i),
             };
-            out.push(dep_input(r#ref, group, origin_id, shape(group, i)));
+            out.push(dep_input(r#ref, origin_id, shape(group, i)));
         }
     }
     Ok((out, DepGroups(record)))

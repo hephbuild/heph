@@ -2291,7 +2291,7 @@ mod tests {
 
     const V: &str = crate::plugingo::toolchain::DEFAULT_GO_VERSION;
 
-    use crate::plugingo::deps::dep_origin;
+    use crate::plugingo::deps::{dep_origin, ordered_dep_origin};
 
     /// The input of origin `origin`, produced by `producer`, its list file
     /// naming `file`.
@@ -3881,7 +3881,7 @@ mod tests {
             .target_def
             .inputs
             .iter()
-            .find(|i| i.dep_name == "config")
+            .find(|i| i.origin_id == dep_origin("config"))
             .expect("config input present");
         assert!(cfg_input.hashed, "config must contribute to the hash");
         assert!(!cfg_input.runtime, "config must not be staged (hash-only)");
@@ -4022,11 +4022,12 @@ mod tests {
             .await
             .unwrap();
 
+        let reports = [0, 1].map(|i| ordered_dep_origin("report", i));
         for (what, def) in [("gate", &gate.target_def), ("fix", &fix.target_def)] {
             let roots: Vec<&String> = def
                 .inputs
                 .iter()
-                .filter(|i| i.dep_name == "report")
+                .filter(|i| reports.contains(&i.origin_id))
                 .map(|i| {
                     i.annotations
                         .get("unpack_root")

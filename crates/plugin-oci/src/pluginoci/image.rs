@@ -542,43 +542,41 @@ impl ManagedDriver for Driver {
         );
 
         let mut inputs = Vec::new();
-        let mut push_dep =
-            |addr_str: &str, option: &str, origin_id: String| -> anyhow::Result<String> {
-                let r#ref = TargetAddr::parse(addr_str, &pkg)
-                    .with_context(|| format!("parse target address {addr_str:?}"))?;
-                let normalized = r#ref.to_string();
-                // Out of the workspace root: a base layout is hundreds of
-                // megabytes and has no business being unpacked over the tree. A
-                // number names it, not the id: a platform is not always a valid
-                // file name.
-                let unpack_root = format!("oci_dep_{}", inputs.len());
-                inputs.push(Input {
-                    dep_name: option.to_string(),
-                    r#ref,
-                    mode: InputMode::Standard,
-                    origin: InputOrigin::Unspecified,
-                    origin_id,
-                    annotations: BTreeMap::from([("unpack_root".to_string(), unpack_root)]),
-                    hashed: true,
-                    runtime: true,
-                });
-                Ok(normalized)
-            };
+        let mut push_dep = |addr_str: &str, origin_id: String| -> anyhow::Result<String> {
+            let r#ref = TargetAddr::parse(addr_str, &pkg)
+                .with_context(|| format!("parse target address {addr_str:?}"))?;
+            let normalized = r#ref.to_string();
+            // Out of the workspace root: a base layout is hundreds of
+            // megabytes and has no business being unpacked over the tree. A
+            // number names it, not the id: a platform is not always a valid
+            // file name.
+            let unpack_root = format!("oci_dep_{}", inputs.len());
+            inputs.push(Input {
+                dep_name: String::new(),
+                r#ref,
+                mode: InputMode::Standard,
+                origin: InputOrigin::Unspecified,
+                origin_id,
+                annotations: BTreeMap::from([("unpack_root".to_string(), unpack_root)]),
+                hashed: true,
+                runtime: true,
+            });
+            Ok(normalized)
+        };
 
         let base = match &spec.base {
-            Some(b) => Some(push_dep(b, "base", BASE_ORIGIN.to_string())?),
+            Some(b) => Some(push_dep(b, BASE_ORIGIN.to_string())?),
             None => None,
         };
         let mut layers = Vec::new();
         for (i, l) in spec.layers.iter().enumerate() {
-            layers.push(push_dep(l, "layers", layer_origin(None, i))?);
+            layers.push(push_dep(l, layer_origin(None, i))?);
         }
         let mut layers_by_platform = Vec::new();
         for (platform, (_, list)) in &pbp {
             let mut normalized = Vec::new();
             for (i, l) in list.iter().enumerate() {
-                let origin_id = layer_origin(Some(platform), i);
-                normalized.push(push_dep(l, "layers_by_platform", origin_id)?);
+                normalized.push(push_dep(l, layer_origin(Some(platform), i))?);
             }
             layers_by_platform.push((platform.clone(), normalized));
         }

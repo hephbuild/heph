@@ -1226,16 +1226,21 @@ pub mod targetdef {
         #[serde(skip)]
         pub origin: InputOrigin,
         /// The name the target's author gave this dep (`deps = {"lib":
-        /// [...]}`). Of a dep the author does not name otherwise it is the
-        /// name of the option it is in (`image`), or empty where
-        /// [`origin`](Self::origin) names that option (`deps`). For people (an
-        /// approval notice shows a dep by it, or by that option when it is
-        /// empty), and for the expansion of a transparent
-        /// def, whose consumers select by it: such a def names every dep or
-        /// none. A member expansion places in a consumer's inputs carries the
-        /// consumer's name for the group, not the group's own for it. Not in
-        /// the cache key's record of the input: where the run reads it is
+        /// [...]}`), or the name of the driver's own option it is in (`src`).
+        /// Empty for a dep with no name, which goes by the option
+        /// [`origin`](Self::origin) gives, if any (`deps`).
+        ///
+        /// An approval notice shows an input by it, or by that option when it
+        /// is empty. Expansion of a transparent def selects by it: such a def
+        /// names every dep or none. A member that expansion places in a
+        /// consumer's inputs carries the consumer's name for the group, not
+        /// the group's own name for the member. It is not in the cache key's
+        /// record of the input: where the run reads the input is
         /// [`Input::origin_id`]'s to say.
+        ///
+        /// In-process only: it has no plugin wire field, and encoding a named
+        /// input for the seam is refused rather than dropping the name. The
+        /// inputs of a plugin's driver have no names.
         ///
         /// Hashed and serialized **only when non-empty**, so a def that
         /// names no dep hashes and serializes byte-for-byte as before the

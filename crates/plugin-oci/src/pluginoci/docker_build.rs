@@ -362,12 +362,6 @@ fn context_origin(group: &str) -> String {
     format!("context|{group}")
 }
 
-/// The `dep_name` of a dep of `group` in the option `option`: a plain list has
-/// no group name, and its deps go by the option's.
-fn name_or(group: &str, option: &str) -> String {
-    if group.is_empty() { option } else { group }.to_string()
-}
-
 /// Origin id of the image `bases` gives the build context `name`.
 fn base_origin(name: &str) -> String {
     format!("base|{name}")
@@ -863,7 +857,7 @@ impl ManagedDriver for Driver {
         // not have to also list it in `context` and spell the path it lands at.
         if let Some(r#ref) = dockerfile_ref {
             inputs.push(Input {
-                dep_name: "dockerfile".to_string(),
+                dep_name: String::new(),
                 r#ref,
                 mode: InputMode::Standard,
                 origin: InputOrigin::Unspecified,
@@ -905,7 +899,7 @@ impl ManagedDriver for Driver {
                     let r#ref = TargetAddr::parse(r, &pkg)?;
                     addrs.push(r#ref.to_string());
                     inputs.push(Input {
-                        dep_name: name_or(group, "context_by_platform"),
+                        dep_name: String::new(),
                         r#ref,
                         mode: InputMode::Standard,
                         origin: InputOrigin::Unspecified,
@@ -940,7 +934,7 @@ impl ManagedDriver for Driver {
                 let r#ref = TargetAddr::parse(r, &pkg)?;
                 addrs.push(r#ref.to_string());
                 inputs.push(Input {
-                    dep_name: name_or(group, "context"),
+                    dep_name: String::new(),
                     r#ref,
                     mode: InputMode::Standard,
                     origin: InputOrigin::Unspecified,
@@ -974,7 +968,7 @@ impl ManagedDriver for Driver {
             let r#ref = TargetAddr::parse(image, &pkg)?;
             bases.push((name.clone(), r#ref.to_string()));
             inputs.push(Input {
-                dep_name: name.clone(),
+                dep_name: String::new(),
                 r#ref,
                 mode: InputMode::Standard,
                 origin: InputOrigin::Unspecified,
@@ -2309,14 +2303,11 @@ exit 0
                 ]),
             )
             .await;
-            let inputs: std::collections::BTreeSet<(String, String, String)> = resp
+            let inputs: std::collections::BTreeSet<(String, String)> = resp
                 .target_def
                 .inputs
                 .iter()
-                .map(|i| {
-                    let name = i.r#ref.r#ref.name.to_string();
-                    (name, i.origin_id.clone(), i.dep_name.clone())
-                })
+                .map(|i| (i.r#ref.r#ref.name.to_string(), i.origin_id.clone()))
                 .collect();
             (resp.target_def.hash, inputs)
         };
@@ -2324,13 +2315,13 @@ exit 0
         let (hash, inputs) = of([":a", ":b"]).await;
         assert_eq!((hash, inputs.clone()), of([":b", ":a"]).await);
         let want = [
-            ("a", "context_by_platform|11|linux/arm64|bin", "bin"),
-            ("a", "context|lib", "lib"),
-            ("b", "context_by_platform|11|linux/arm64|bin", "bin"),
-            ("b", "context|lib", "lib"),
-            ("base", "base|alpine", "alpine"),
+            ("a", "context_by_platform|11|linux/arm64|bin"),
+            ("a", "context|lib"),
+            ("b", "context_by_platform|11|linux/arm64|bin"),
+            ("b", "context|lib"),
+            ("base", "base|alpine"),
         ]
-        .map(|(dep, id, name)| (dep.to_string(), id.to_string(), name.to_string()));
+        .map(|(dep, id)| (dep.to_string(), id.to_string()));
         assert_eq!(inputs, want.into());
     }
 

@@ -251,7 +251,6 @@ skipped in silence.
   - The id says where the run reads the input, and the host binds its bytes in
     the target's cache key. The rules it must keep are on
     `driver::targetdef::Input::origin_id`.
-  - `Input.dep_name` (8) carries the name the author gave the dep.
   - stabby's check cannot see it, and nothing on the wire tells an id made to
     the rules from an older one, so `MIN_PLUGIN_ABI` rises to 0.27.0 and every
     plugin must be rebuilt. Rebuilding asserts that the plugin's ids keep the
@@ -294,10 +293,10 @@ skipped in silence.
   ref and refuses one with a group, since a runner is read whole. Skew either
   way is safe: an older cdylib sends the bare address and never trips the
   host's check (expansion still refuses the `|group`), and an older host
-  fails to parse a `|group` from a newer cdylib, a refusal as well. A group
-  dep's name (`Input.dep_name` on the Rust type) has no wire field: only the
-  in-process `group` driver names deps, and `target_def_to_pb` refuses a
-  named input rather than drop the name.
+  fails to parse a `|group` from a newer cdylib, a refusal as well. A dep's
+  name (`Input.dep_name` on the Rust type) has no wire field: only in-process
+  drivers name deps, and `target_def_to_pb` refuses a named input rather than
+  drop the name.
 - **0.26.0** (break, layout) — remote cache backends, and a presenter's
   HTTP listener.
   `PluginComponents` gains `cache_backends` (`NamedBackend`: a

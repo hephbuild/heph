@@ -35,8 +35,7 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// 0.27.0 (a break, of meaning): `Input.origin_id` says where the run reads
 /// the input, and the host binds its bytes as they are in the target's cache
 /// key (`driver::targetdef::Input::origin_id` holds the rules an id must
-/// keep). `Input.dep_name` (8) carries the name the author gave the dep.
-/// Nothing on the wire tells an id made to the rules from an older
+/// keep). Nothing on the wire tells an id made to the rules from an older
 /// one, so `MIN_PLUGIN_ABI` rises to 0.27.0 and an older plugin is refused at
 /// load rather than keyed on ids that promise nothing. Rebuilding a plugin
 /// asserts that its ids keep the rules: one that gives a single id to inputs
@@ -67,7 +66,9 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// whole output is its config). Skew either way is safe: an older cdylib
 /// sends the bare address and never trips the host's check (expansion still
 /// refuses the `|group` for it), and an older host would fail to parse a
-/// `|group` a newer cdylib sends, which is a refusal too.
+/// `|group` a newer cdylib sends, which is a refusal too. (`Input.dep_name`,
+/// a dep's name, deliberately has no wire field: only in-process drivers name
+/// deps, and encoding a named input is refused.)
 ///
 /// 0.26.0 (a break): remote cache backends cross the seam. `PluginComponents`
 /// gains `cache_backends` (`NamedBackend`: a `StableCacheBackend` under its local

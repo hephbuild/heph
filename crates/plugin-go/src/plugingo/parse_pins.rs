@@ -163,7 +163,7 @@ async fn compile() {
         pin(&driver, spec).await,
         golden(
             "9742abe9552fd94b",
-            9837782836377314450,
+            2139656455397443645,
             10521890657529364954,
             11694811752405077846,
             &[
@@ -220,8 +220,8 @@ async fn golist() {
     assert_eq!(
         pin(&driver, spec).await,
         golden(
-            "9a42ea5db93ad734",
-            1572646768715774152,
+            "a6be05c5c8e4d997",
+            13362641135854464002,
             14850982951679174278,
             10067372677690474052,
             &[
@@ -270,7 +270,7 @@ async fn lint() {
         pin(&driver, spec).await,
         golden(
             "2788e645b4eefd22",
-            14568734895573166571,
+            1247890772536014872,
             1760905735178133697,
             11916531079875452250,
             &[
@@ -319,7 +319,7 @@ async fn lint_facts() {
         pin(&driver, spec).await,
         golden(
             "29ff301c5f5c804c",
-            8684259714693476241,
+            17775197695660789327,
             13400901634279069699,
             6499587937982863148,
             &[
@@ -356,7 +356,7 @@ async fn lint_std_facts() {
         pin(&driver, spec).await,
         golden(
             "7da65d82dac49af0",
-            10382595335100435466,
+            6324673030186227949,
             14731874694752946588,
             15169614812831549214,
             &["dep|govet_tool", "tool|go", "runner"]
@@ -393,7 +393,7 @@ async fn lint_gate() {
         pin(&GoLintGateDriver::new(), spec).await,
         golden(
             "8b1a0743a988b02a",
-            17645463148369840335,
+            13753831968713311870,
             9444422325801888874,
             2119275398982815444,
             REPORT_IDS
@@ -415,7 +415,7 @@ async fn lint_fix() {
         pin(&GoLintFixDriver::new(), spec).await,
         golden(
             "8b1a0743a988b02a",
-            17645463148369840335,
+            13753831968713311870,
             7464485803555944410,
             2119275398982815444,
             REPORT_IDS
@@ -446,7 +446,7 @@ async fn lint_inspect() {
         pin(&driver, spec).await,
         golden(
             "a9dfc29a36c2e8a2",
-            14330427597744523922,
+            8245645976752040948,
             8416522964742841179,
             1815768191593274430,
             &[
@@ -484,7 +484,7 @@ async fn format() {
         pin(&driver, format_spec("go_format")).await,
         golden(
             "6f840dba3c8960a2",
-            3271411673629936521,
+            17387409079030362943,
             9887955642903338788,
             12625720049536090569,
             FORMAT_IDS
@@ -499,7 +499,7 @@ async fn format_check() {
         pin(&driver, format_spec("go_format_check")).await,
         golden(
             "b826610abe9904c0",
-            3271411673629936521,
+            17387409079030362943,
             9444422325801888874,
             7776065526241545597,
             FORMAT_IDS
@@ -577,7 +577,7 @@ async fn link() {
         pin(&driver, spec).await,
         golden(
             "747838461db719c7",
-            2663423181225757953,
+            5716814595557719309,
             6768305426914331700,
             8555262861495075733,
             &[
@@ -614,7 +614,7 @@ async fn testmain() {
         golden(
             // Moved by GO_TESTMAIN_FORMAT_VERSION 4 (D16's check after the run).
             "1e26741c47d062a4",
-            16596567172605529736,
+            10405318663693461409,
             15317576171529450432,
             14639456915884861670,
             &[

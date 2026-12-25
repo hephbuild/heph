@@ -82,10 +82,6 @@ message Input {
   // value the receiver does not know: not said (an unknown value never fails
   // the decode), and a failure names no option.
   InputOrigin origin = 7;
-  // The name the target's author gave the dep (since 0.27.0), for people and
-  // for the consumers of a transparent group, which select by it. Absent:
-  // the dep has none.
-  string dep_name = 8;
 }
 
 // Mirrors driver::targetdef::InputOrigin. A value this build does not know is

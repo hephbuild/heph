@@ -99,7 +99,8 @@ pub struct ProvenanceFrame {
 /// a stdin prompt in non-TUI mode, or `--auto-approve`). `notice` lists the
 /// inputs whose rendered contents are shown to the user before they decide, by
 /// the name the target gives them (`plan` of `deps = {"plan": …}`), or by their
-/// option for those it does not name (`deps` of `deps = […]`).
+/// option for those it does not name (`deps` of `deps = […]`). The inputs of a
+/// plugin's driver have no names, only the option when the driver gives it.
 #[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Approval {
     pub required: bool,

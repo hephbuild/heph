@@ -1350,7 +1350,6 @@ fn input_to_pb(i: &Input) -> pb::Input {
             InputOrigin::Unspecified => None,
             o => Some(input_origin_to_pb(o).into()),
         },
-        dep_name: (!i.dep_name.is_empty()).then(|| i.dep_name.clone()),
         ..Default::default()
     }
 }
@@ -1403,8 +1402,9 @@ fn input_origin_from_pb(o: Option<EnumValue<pb::InputOrigin>>) -> InputOrigin {
 /// `hashed` and `runtime` are required: either decoding a dropped flag as
 /// `false` would silently change what the cache key covers. So is a non-empty
 /// `origin_id`: dropped, it would put every input of the target under one id,
-/// and the key would no longer say which is read where. `origin` is optional and never fails the decode: it is display only. An absent
-/// `dep_name` is an unnamed dep.
+/// and the key would no longer say which is read where. `origin` is optional
+/// and never fails the decode: it is display only. `dep_name` has no wire
+/// field (see [`target_def_to_pb`]), so a decoded input is unnamed.
 fn input_from_pb(i: pb::Input) -> anyhow::Result<Input> {
     Ok(Input {
         r#ref: target_addr_field(i.r#ref, "Input.ref")?,
@@ -1414,7 +1414,7 @@ fn input_from_pb(i: pb::Input) -> anyhow::Result<Input> {
         hashed: required(i.hashed, "Input.hashed")?,
         runtime: required(i.runtime, "Input.runtime")?,
         origin: input_origin_from_pb(i.origin),
-        dep_name: i.dep_name.unwrap_or_default(),
+        dep_name: String::new(),
     })
 }
 
@@ -1720,7 +1720,20 @@ fn resources_to_pb(r: &Resources) -> buffa::__private::HashMap<String, String> {
         .collect()
 }
 
+/// Refuses an input with a `dep_name`: the name has no wire field. Only an
+/// in-process driver names its inputs, and no def of one crosses the seam. A
+/// cdylib driver that set a name would have it dropped, and nothing would
+/// find the input by it; failing here says so instead.
 pub fn target_def_to_pb(td: &TargetDef) -> anyhow::Result<pb::TargetDef> {
+    if let Some(named) = td.inputs.iter().find(|i| !i.dep_name.is_empty()) {
+        anyhow::bail!(
+            "{}: input {} is named {:?}, but a dep name does not cross the plugin seam; \
+             only an in-process driver may name deps",
+            td.addr.format(),
+            named.r#ref,
+            named.dep_name,
+        );
+    }
     Ok(pb::TargetDef {
         addr: addr_to_pb(&td.addr).into(),
         labels: td.labels.clone(),
@@ -5011,29 +5024,21 @@ nested: { a: 1, b: [x, y] }
         }
     }
 
-    /// A dep's name and its `origin_id` cross the seam as they are, whatever
-    /// the id holds. An unnamed dep sends no field, as a plugin that predates
-    /// it does, and decodes unnamed.
+    /// An `origin_id` crosses the seam as it is, whatever it holds.
     #[test]
-    fn input_dep_name_and_origin_id_roundtrip() {
-        let sent = [("dep|a|b", ""), ("|", "lib"), ("\u{1f}\0é", "0")];
+    fn input_origin_id_roundtrip() {
+        let sent = ["dep|a|b", "|", "\u{1f}\0é"];
         let mut td = full_target_def();
         td.inputs = sent
             .iter()
-            .map(|(origin_id, dep_name)| Input {
+            .map(|origin_id| Input {
                 origin_id: (*origin_id).to_owned(),
-                dep_name: (*dep_name).to_owned(),
                 ..input(InputMode::Standard, true, true)
             })
             .collect();
         let wire = target_def_to_pb(&td).expect("encode");
-        assert_eq!(wire.inputs[0].dep_name, None);
         let back = target_def_from_pb(via_bytes(&wire)).expect("decode");
-        let got: Vec<_> = back
-            .inputs
-            .iter()
-            .map(|i| (i.origin_id.as_str(), i.dep_name.as_str()))
-            .collect();
+        let got: Vec<_> = back.inputs.iter().map(|i| i.origin_id.as_str()).collect();
         assert_eq!(got, sent);
     }
 
@@ -5264,6 +5269,23 @@ nested: { a: 1, b: [x, y] }
         );
         assert_eq!(back.hash, vec![0xde, 0xad, 0, 1]);
         assert!(!back.inputs[1].hashed && !back.inputs[2].runtime);
+    }
+
+    /// A dep name has no wire field: a def that names a dep is refused at
+    /// encode, never sent with the name dropped (which would make `:G|x`
+    /// select nothing named `x`).
+    #[test]
+    fn a_named_input_is_refused_at_encode() {
+        let mut td = full_target_def();
+        td.inputs[1].dep_name = "lib".to_string();
+        let err = target_def_to_pb(&td).expect_err("a named input crossed the seam");
+        let text = format!("{err:#}");
+        assert!(
+            text.ends_with(
+                r#" is named "lib", but a dep name does not cross the plugin seam; only an in-process driver may name deps"#
+            ),
+            "{text}"
+        );
     }
 
     /// D7: `failure_outputs` (field 14) crosses both ways, every path kind and

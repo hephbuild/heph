@@ -149,8 +149,12 @@ $SRC_SECOND`.
 An approval notice goes by the name of the target's own dep on the group, never
 by the group's names for its members: with `deps = {"plan": ":G"}`, `notice =
 ["plan"]` shows every member of `G`. Unnamed deps go by the option they are
-listed in: `deps` for `deps = [":G"]`, and `image`, `src` or `layers` for the
-options of that name of `oci.push`, `template` and `oci.image`.
+listed in: `deps` for `deps = [":G"]`, and `src` for `template`'s `src`.
+
+Only a dep of a driver built into heph (`exec`, `bash`, `template`) has a name.
+A dep of a plugin's driver goes by its option when the driver reports one
+(`deps` for a Go target), and no notice can show it otherwise: `image` of
+`oci.push` and `layers` of `oci.image` are refused.
 
 A driver that takes one thing from a dep refuses a group that hands it
 several: `oci.image`'s `base`, `oci.docker_build`'s `bases` and an entry of
