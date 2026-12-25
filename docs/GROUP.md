@@ -80,6 +80,15 @@ before, it was ignored and every output group was staged
 A filter on a group reference (`:G[f]`, `:G|x[f]`) is refused: the group has
 no outputs of its own to filter.
 
+## `--copy-out`
+
+`heph run //p:etc --copy-out DIR` puts the files of every member in `DIR`, as
+it does those of several selected targets. Two different files on one path, or
+a file under the path of another (`etc` and `etc/x`), are an error that names
+the path and the targets, and nothing is copied. A file reached twice is one
+file, and so are two with the same bytes and exec bit, or two links with the
+same target. Files that an earlier run left in `DIR` are overwritten.
+
 ## Error texts
 
 Agents match on these; their wording is pinned by tests.

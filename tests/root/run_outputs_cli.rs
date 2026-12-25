@@ -47,7 +47,20 @@ impl Ws {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        let out = Command::new(PathBuf::from(env!("CARGO_BIN_EXE_heph")))
+        let out = self.try_run(args);
+        assert!(out.status.success(), "heph {args:?}: {}", describe(&out));
+        out
+    }
+
+    /// The stderr of a `heph` that must fail.
+    fn refused(&self, args: &[&str]) -> String {
+        let out = self.try_run(args);
+        assert!(!out.status.success(), "heph {args:?}: {}", describe(&out));
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    }
+
+    fn try_run(&self, args: &[&str]) -> Output {
+        Command::new(PathBuf::from(env!("CARGO_BIN_EXE_heph")))
             .args(args)
             .current_dir(self.dir.path())
             .env("HOME", self.home.path())
@@ -56,9 +69,7 @@ impl Ws {
             .env("HEPH_DISABLE_TELEMETRY", "1")
             .stdin(Stdio::null())
             .output()
-            .expect("run heph");
-        assert!(out.status.success(), "heph {args:?}: {}", describe(&out));
-        out
+            .expect("run heph")
     }
 
     /// Drops the local cache: the next run starts as a fresh CI runner does,
@@ -104,6 +115,82 @@ fn describe(out: &Output) -> String {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     )
+}
+
+/// Targets whose outputs meet at one path, `f` or one under it.
+const CLASHING: &str = r#"
+target(name = "a", driver = "bash", run = "printf a > $OUT", out = "f")
+target(name = "twin", driver = "bash", run = "printf a > $OUT; true", out = "f")
+target(name = "b", driver = "bash", run = "printf b > $OUT", out = "f")
+target(name = "exe", driver = "bash", run = "printf a > $OUT; chmod +x $OUT", out = "f")
+target(name = "link", driver = "bash", run = "printf t > t; ln -s t f", out = ["f", "t"])
+target(name = "link_twin", driver = "bash", run = "printf t > t; ln -s t f; true", out = ["f", "t"])
+target(name = "under", driver = "bash", run = "printf u > $OUT", out = "f/x")
+target(name = "other", driver = "bash", run = "printf o > $OUT", out = "o")
+target(name = "ab", driver = "group", deps = [":a", ":b"])
+target(name = "a_other", driver = "group", deps = [":a", ":other"])
+"#;
+
+fn clashing() -> Ws {
+    let ws = Ws::new();
+    std::fs::write(ws.dir.path().join("BUILD"), CLASHING).expect("write BUILD");
+    ws
+}
+
+/// Two different files on one path: `--copy-out` would keep the one it copied
+/// last. It is refused before anything is written, with the path and the
+/// selected targets.
+#[test]
+fn copy_out_refuses_two_files_on_one_path() {
+    let ws = clashing();
+    for (selection, named) in [
+        ("//:ab", ["//:ab (made by //:a)", "//:ab (made by //:b)"]),
+        ("//:a || //:b", ["//:a", "//:b"]),
+        // The same bytes, but for the exec bit; a link and a file.
+        ("//:a || //:exe", ["//:a", "//:exe"]),
+        ("//:a || //:link", ["//:a", "//:link"]),
+        ("//:a || //:under", ["//:a", "//:under"]),
+    ] {
+        let err = ws.refused(&["run", "-e", selection, "--copy-out", "out"]);
+        assert!(err.contains("--copy-out"), "{selection}: {err}");
+        assert!(err.contains("'f'"), "{selection}: {err}");
+        for target in named {
+            assert!(err.contains(target), "{selection}: {target} in {err}");
+        }
+        assert!(
+            !ws.dir.path().join("out").exists(),
+            "{selection}: nothing is written"
+        );
+    }
+}
+
+/// One file reached twice, and two files that are the same, are one file. What
+/// an earlier copy left is overwritten.
+#[test]
+fn copy_out_takes_one_file_reached_twice() {
+    let ws = clashing();
+    let out = ws.dir.path().join("out");
+    std::fs::create_dir(&out).expect("mkdir out");
+    std::fs::write(out.join("f"), "stale").expect("write stale");
+    ws.run(&[
+        "run",
+        "-e",
+        "//:a || //:twin || //:a_other",
+        "--copy-out",
+        "out",
+    ]);
+    assert_eq!(std::fs::read_to_string(out.join("f")).expect("f"), "a");
+    assert_eq!(std::fs::read_to_string(out.join("o")).expect("o"), "o");
+
+    ws.run(&[
+        "run",
+        "-e",
+        "//:link || //:link_twin",
+        "--copy-out",
+        "links",
+    ]);
+    let link = std::fs::read_link(ws.dir.path().join("links/f")).expect("a link");
+    assert_eq!(link, Path::new("t"));
 }
 
 /// A plain `heph run` on a remote hit does not open the output blob, and

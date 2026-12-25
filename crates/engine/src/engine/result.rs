@@ -814,7 +814,8 @@ pub struct ExtendedTargetDef {
 /// `errors` stays empty.
 #[derive(Default)]
 pub struct BatchResult {
-    pub ok: Vec<Arc<EResult>>,
+    /// Each selected target that has a result, in the order they finished.
+    pub ok: Vec<(Addr, Arc<EResult>)>,
     pub errors: Vec<(Addr, anyhow::Error)>,
     /// The families the selection skipped (I2): matched, but not built.
     pub families_skipped: usize,
@@ -4114,7 +4115,7 @@ impl Engine {
         joined: Result<(Addr, anyhow::Result<Arc<EResult>>), tokio::task::JoinError>,
         fail_fast: bool,
         rs: &Arc<RequestState>,
-        ok: &mut Vec<Arc<EResult>>,
+        ok: &mut Vec<(Addr, Arc<EResult>)>,
         errors: &mut Vec<(Addr, anyhow::Error)>,
         fatal: &mut Option<anyhow::Error>,
     ) {
@@ -4132,7 +4133,7 @@ impl Engine {
             }
         };
         match res {
-            Ok(v) => ok.push(v),
+            Ok(v) => ok.push((addr, v)),
             Err(e) if hplugin::error::is_cancelled(&e) => {
                 // Cancellation is stop-fallout, not a genuine failure: the token
                 // is cancelled, so we surface a single `CancelledError` after
@@ -4259,7 +4260,7 @@ impl Engine {
         // running children) and we keep draining until they have all stopped by
         // themselves, then return this error.
         let mut fatal: Option<anyhow::Error> = None;
-        let mut ok: Vec<Arc<EResult>> = vec![];
+        let mut ok: Vec<(Addr, Arc<EResult>)> = vec![];
         let mut errors: Vec<(Addr, anyhow::Error)> = vec![];
 
         // See `top_level_spawn_limit`. A finished task's result stays in the
@@ -8296,7 +8297,8 @@ impl Engine {
                     }
                     // `frozen_hash_str` digests the whole addr and formats it, so
                     // build the id only once something will actually merge under
-                    // it. Frozen: the id reaches the consumer's def hash.
+                    // it. No key of an in-tree driver holds the id: see
+                    // `transitive_id` for whose may.
                     let hash = spec.addr.frozen_hash_str();
                     let id = crate::engine::expand::transitive_id(&hash, i);
                     anyhow::Ok(Some((id, forwarded, own, spec)))
