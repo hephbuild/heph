@@ -68,9 +68,9 @@ pub const BUILDER_ARG: &str = "builder";
 
 /// The shared registry blob store's target name, in [`PKG`].
 ///
-/// Registry blobs are addressed by digest, so one store can hold every pull's.
-/// Nothing reads an entry it did not just download: two images sharing a base
-/// layer still download it once *per target*.
+/// `oci_pull` caches per target, so two images sharing a base layer would
+/// download it once each. Registry blobs are addressed by digest, so one store
+/// serves every pull: an entry is used only if it hashes to its digest.
 pub const BLOBS_TARGET: &str = "blobs";
 
 /// Where the blob store mounts in a pulling target's sandbox.

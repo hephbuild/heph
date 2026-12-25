@@ -382,7 +382,7 @@ impl ManagedDriver for Driver {
         let out_path = req.sandbox_pkg_dir.join(out_name);
 
         // Blobs land in the shared store, so two images sharing a base layer
-        // keep one copy of it. It lives outside the package dir either way, so
+        // download it once. It lives outside the package dir either way, so
         // it is never collected as an output.
         let blob_dir = match req
             .request
