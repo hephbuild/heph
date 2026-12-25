@@ -137,6 +137,12 @@ impl Engine {
         Ok(self.superseded(addr, hashin)?.is_some())
     }
 
+    /// `has_superseded`, for tests outside this crate.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn stores_superseded(&self, addr: &Addr, hashin: &str) -> Result<bool> {
+        self.has_superseded(addr, hashin)
+    }
+
     /// `None` when there is nothing to delete, or it cannot be told: an
     /// uncacheable revision, whose manifest may be in another process's memory;
     /// one with no manifest, which is `gc_entry`'s to judge; or one with a

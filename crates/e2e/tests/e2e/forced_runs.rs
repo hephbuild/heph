@@ -528,6 +528,24 @@ async fn finish<T>(run: JoinHandle<anyhow::Result<T>>) -> anyhow::Result<T> {
         .context("the run never finished")??
 }
 
+/// `heph run --force <addr>`, to the end of its process: its result let go of
+/// and its background jobs, the cleanup of what it superseded among them, over.
+/// Returns who built what it read.
+async fn force_to_the_end(engine: &Arc<Engine>, addr: &'static str) -> anyhow::Result<Vec<String>> {
+    let rs = engine.new_state();
+    let run = {
+        let (engine, rs) = (Arc::clone(engine), Arc::clone(&rs));
+        tokio::spawn(async move {
+            engine
+                .result_addr(rs, &parse_addr(addr)?, OutputMatcher::All, &forced())
+                .await
+        })
+    };
+    let read = builders(&*finish(run).await?);
+    common::drain(rs).await;
+    Ok(read)
+}
+
 /// Both runs' results, each finished while the other's were still held: a
 /// result is only let go of by the caller. A failure adds what each run said it
 /// waits for, which no assertion depends on.
@@ -1351,7 +1369,13 @@ async fn a_target_forced_between_a_hashout_and_its_staging_stages_the_keyed_byte
         let mut one = start_addr(&one, "//p:c", OutputMatcher::All, plain());
         one.finished("//p:p").await?;
         slow.reached("the key of c, waiting for slow").await?;
-        let new_p = finish(start_addr(&two, "//p:p", OutputMatcher::All, forced()).run).await?;
+        assert_eq!(force_to_the_end(&two, "//p:p").await?, ["p by two"]);
+        // Its cleanup is over, and left what `one` resolved.
+        let p = revision(&two, "//p:p").await?;
+        assert!(
+            two.stores_superseded(&parse_addr(p.addr)?, &p.hashin)?,
+            "the old p was deleted while a run resolves, cached before: {cached_before}"
+        );
         slow.open();
 
         let c = finish(one.run)
@@ -1359,7 +1383,6 @@ async fn a_target_forced_between_a_hashout_and_its_staging_stages_the_keyed_byte
             .with_context(|| format!("the consumer, p cached before: {cached_before}"))?;
         let resolved = if cached_before { "seed" } else { "one" };
         assert_eq!(builders(&c), [format!("p by {resolved}")]);
-        assert_eq!(builders(&new_p), ["p by two"]);
 
         // `c` was not cached under the key the new `p` gives it.
         let later = home.engine("later", targets(), Setup::default())?;
@@ -1398,10 +1421,11 @@ async fn a_forced_run_hands_out_what_it_built_after_another_replaced_it() -> any
     Ok(())
 }
 
-/// A request that let go of `x` and asks for it again gets what it resolved, or
-/// is told that is gone: never the bytes another run wrote since.
+/// A request that let go of `x` and asks for it again after another run replaced
+/// it, and cleaned up what it replaced, is told so: it is not served the bytes
+/// written since.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_released_output_replaced_since_is_never_served_as_the_new_bytes() -> anyhow::Result<()> {
+async fn a_released_output_replaced_since_is_a_changed_revision() -> anyhow::Result<()> {
     let home = Home::new()?;
     home.seed("seed", x_y_and_group(), &["//p:x"]).await?;
     let one = home.engine("one", x_y_and_group(), Setup::default())?;
@@ -1416,11 +1440,13 @@ async fn a_released_output_replaced_since_is_never_served_as_the_new_bytes() -> 
         }))
     };
     assert_eq!(builders(&*read().await?), ["x by seed"]);
-    let new_x = finish(start_addr(&two, "//p:x", OutputMatcher::All, forced()).run).await?;
-    assert_eq!(builders(&new_x), ["x by two"]);
+    assert_eq!(force_to_the_end(&two, "//p:x").await?, ["x by two"]);
+    // Nothing was resolving, so the old bytes are gone.
+    let x = revision(&two, "//p:x").await?;
+    assert!(!two.stores_superseded(&parse_addr(x.addr)?, &x.hashin)?);
 
     match read().await {
-        Ok(r) => assert_eq!(builders(&r), ["x by seed"]),
+        Ok(r) => anyhow::bail!("served {:?}", builders(&r)),
         Err(e) => assert!(is_revision_changed(&e), "{e:#}"),
     }
     Ok(())
