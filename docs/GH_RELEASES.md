@@ -27,7 +27,7 @@ gh = heph.gh.release_asset(
 | `extract` | `False` | Unpack the asset. |
 | `format` | inferred | Archive format, with `extract` only: `tar`, `tar.gz` (`.tgz`), `tar.xz` (`.txz`), `tar.zst` (`.tzst`), `zip`, or `gz` (`.gz`: one gzipped file, not a tar). Inferred from `asset`'s suffix, case-insensitively, the longest suffix winning (`x.tar.gz` is a `tar.gz`, `x.gz` a `gz`); an unknown suffix needs `format =`. |
 | `strip_components` | `0` | With `extract` only: leading path components dropped, as `tar --strip-components`. Usually `1` for a GitHub tarball, which holds one top-level directory. Refused with a `gz` asset, which is one file. |
-| `include` | every entry | With `extract` only: glob patterns, a string or a list, in the syntax of `group`'s `include`, over each unpacked path after `strip_components` (`bin/tool`). Only the files and links that match one are extracted, and each pattern must match one. See [Picking the binary](#picking-the-binary). |
+| `include` | every entry | With `extract` only: glob patterns, a string or a list, in the syntax of `relocate`'s `include`, over each unpacked path after `strip_components` (`bin/tool`). Only the files and links that match one are extracted, and each pattern must match one. See [Picking the binary](#picking-the-binary). |
 | `max_bytes` | 4 GiB | With `extract` only: the most bytes the archive may decode to for its entries, written or (in a tar, an entry `include` leaves out) read past. |
 | `max_entries` | 1,000,000 | With `extract` only: the most entries the archive may hold. |
 | `executable` | `False` | `True` marks the fetched file executable, or with `extract` every unpacked file, for any format: a `gz` records no mode, and neither does a zip built on Windows. With `extract` only, a list of glob patterns (a string or a list, `include`'s syntax) marks only the unpacked files that match one. The bit is only ever added. |
@@ -166,10 +166,10 @@ heph.gh.release_asset(name = "protoc", repo = "protocolbuffers/protobuf",
 # pass it as `protoc -I "$HEPH_TOOLS_DIR/p/protoc/include" …`
 ```
 
-To pick a file out of a target that is not an extract, use a `group`
-([ARCHIVE.md](ARCHIVE.md)). Its `include` matches a dep's paths
-workspace-relative, `<package>/<out>/…` (`p/gh/bin/gh`), or package-relative
-(`gh/bin/gh`); `heph inspect outputs //p:gh` lists them. The one-file check
+To pick a file out of a target that is not an extract, use a `relocate`
+([RELOCATE.md](RELOCATE.md)). Its `include` matches the dep's paths from the
+workspace root, `<package>/<out>/…` (`p/gh/bin/gh`); `heph inspect outputs
+//p:gh` lists them. The one-file check
 happens when the consumer runs, not at `heph query` or `heph validate`.
 
 ## Pinning: `sha256`

@@ -481,7 +481,7 @@ and CLIs that read this are on [the `oci` page](oci.md#recipes).
 - The plugin is not configured:
 
   ```
-  auth/BUILD:…: heph.gh.cli_token: no plugin named "gh"; plugins with functions: auth, fs.
+  auth/BUILD:…: heph.gh.cli_token: no plugin named "gh"; plugins with functions: auth, fs, relocate.
   A plugin's functions exist once the workspace configures it: add its entry to `plugins:` in
   `.hephconfig`. See `heph inspect functions`
   ```

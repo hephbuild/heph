@@ -637,7 +637,7 @@ the BUILD file is refused at evaluation, naming the plugin and saying to add
 its entry:
 
 ```
-auth/BUILD:3:18-36: heph.aws.sso_profile: no plugin named "aws"; plugins with functions: auth, fs.
+auth/BUILD:3:18-36: heph.aws.sso_profile: no plugin named "aws"; plugins with functions: auth, fs, relocate.
 A plugin's functions exist once the workspace configures it: add its entry to `plugins:` in
 `.hephconfig`. See `heph inspect functions`
 ```
