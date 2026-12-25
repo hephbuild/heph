@@ -188,7 +188,7 @@ mod tests {
         );
     }
 
-    /// The text says a dep is keyed on its `hashin`, or where the hashes of a
+    /// The text says a dep is keyed on its inputs, or where the hashes of a
     /// `"hashout"` one came from, and leaves the line of any other as it was.
     #[test]
     fn the_text_says_what_is_unusual_about_a_dep() {
@@ -209,15 +209,15 @@ mod tests {
         write_inputs(
             &mut out,
             &[
-                record("//a:x", KeyedOn::Hashin, None),
-                record("//a:y", KeyedOn::Hashout, None),
-                record("//a:z", KeyedOn::Hashout, Some(HashesFrom::Published)),
+                record("//a:x", KeyedOn::Inputs, None),
+                record("//a:y", KeyedOn::Output, None),
+                record("//a:z", KeyedOn::Output, Some(HashesFrom::Published)),
             ],
         )
         .unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "//a:x selection=all keyed_on=hashin\n//a:y selection=all\n\
+            "//a:x selection=all keyed_on=inputs\n//a:y selection=all\n\
              //a:z selection=all hashes_from=published\n"
         );
     }

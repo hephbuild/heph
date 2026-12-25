@@ -1025,7 +1025,8 @@ pub struct RequestStateData {
     /// The targets of some `ResultMeta::realize` this request has run, or
     /// found in the local cache (see the `realize` module).
     pub(crate) realized: Mutex<crate::engine::realize::Realized>,
-    /// Whether the runner of a `"hashin"` target may run it
+    /// Whether the runner of a target whose dependents need no run of it may
+    /// run it
     /// (`Engine::refuse_unhashed_runner_env`), asked once per target however
     /// many dependents realize it at once. No entry for one without a runner.
     pub(crate) mem_runner_env: Memoizer<AddrKey, Result<(), ArcErr>>,

@@ -3629,9 +3629,10 @@ impl Engine {
                     let meta = Arc::clone(self).meta(crs.clone(), target).await;
                     let meta = meta.with_context(via)?;
                     // P is about to run (H3). For the same reason, before the
-                    // flight. Only `"hashin"` targets are left: phase B, on
-                    // this request, settled every hash P's key could have read
-                    // (`producer_input_keys`), so the first key stands.
+                    // flight. Only targets keyed on their inputs are left:
+                    // phase B, on this request, settled every hash P's key
+                    // could have read (`producer_input_keys`), so the first
+                    // key stands.
                     let settled = self.realize(crs, &meta.realize, meta.generation).await;
                     if settled.with_context(via)? == Settled::Held {
                         break meta.hashin;

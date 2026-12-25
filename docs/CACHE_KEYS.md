@@ -63,47 +63,60 @@ dependents in the remote cache.
 
 Two independent settings in a target's `cache` decide this:
 
-| `remote` | Sent to the remote cache | Dependents are keyed on | On a machine with an empty cache whose dependents are in the remote cache |
-|---|---|---|---|
-| `True` (the default) | the files | the real output's hashes | the target is a remote hit |
-| `False` | nothing | the real output's hashes | the target runs, to find out the dependents' keys |
-| `"hashin"` | nothing | the target's own `hashin` | the target does not run |
-| `"hashout"` | the output's hashes, without the files | the real output's hashes | the target does not run, once another machine has published its hashes |
+- `remote`: what of it goes to the remote cache. `True`, the default, is its
+  files. `False` is nothing. `"hashout"` is the hashes of its output, without
+  the files.
+- `key_on`: what its dependents are keyed on. `"output"`, the default, is the
+  real output's hashes. `"inputs"` is the target's own `hashin`, which heph
+  knows without the target.
 
-The value is not in the target's own key. Changing it between `"hashin"` and
-the other three re-keys the target's dependents once.
+On a machine with an empty cache whose dependents are in the remote cache:
+
+| | `"key_on": "output"` | `"key_on": "inputs"` |
+|---|---|---|
+| `"remote": True` | the target is a remote hit, for its hashes only | the target is not looked at |
+| `"remote": False` | the target **runs**, to find out the dependents' keys | the target is not looked at |
+| `"remote": "hashout"` | the target does not run, once another machine has published its hashes | refused: nobody would read the hashes |
+
+Neither setting is in the target's own key. Changing `key_on` re-keys the
+target's dependents once. Changing `remote` re-keys nothing.
 
 So changing a target to `"hashout"` does not rerun it, and only a run
 publishes: a machine that already has the target cached sends nothing. After
 the change, run `heph run --force //p:t` once, on a machine that can write to
 the remote cache.
 
-**Use `"hashin"` or `"hashout"` only on a target whose output is fully decided
-by its hashed inputs.** You state that by writing it. With `"hashin"` nothing
-checks it; with `"hashout"` heph compares when the target runs. A target that
+**Use `"inputs"` or `"hashout"` only on a target whose output is fully decided
+by its hashed inputs.** You state that by writing it. With `"inputs"` nothing
+checks it. With `"hashout"` heph compares when the target runs. A target that
 fetches "latest", reads the clock or depends on something installed on the
-machine keeps `"output"`.
+machine keeps `"key_on": "output"`, with `"remote"` `True` or `False`.
 
 ### Which one to choose
 
-Keep the default unless the files only work on the machine that made them. A
-`nix` target pinned to a commit already defaults to `"hashin"`.
+Keep the defaults unless the files only work on the machine that made them. A
+`nix` target pinned to a commit already defaults to `"key_on": "inputs"`, and
+its files are never sent.
 
-- **`True`** when the files work on any machine. The cost is their upload and
-  download.
-- **`False`** when they do not, and the output can change while the inputs
-  stay the same. The cost is a run on every machine that needs a dependent.
-- **`"hashin"`** when the inputs decide the output. It needs no lookup and no
-  machine that publishes. The cost: every change to the target reruns every
-  dependent, and a machine that makes something else is
-  [never noticed](#differences-nobody-notices).
-- **`"hashout"`** when the inputs decide the output, and you want dependents to
-  rerun only when the bytes they read change, or want a difference between
-  machines [noticed](#when-published-hashes-differ). The cost: a small lookup
-  per target, a remote cache that some machine writes to, and a run wherever
-  no hashes are found.
+- **The defaults** when the files work on any machine. The cost is their
+  upload and download.
+- **`{"remote": False}`** when they do not, and the output can change while
+  the inputs stay the same. The cost is a run on every machine that needs a
+  dependent.
+- **`{"remote": False, "key_on": "inputs"}`** when they do not, and the inputs
+  decide the output. It needs no lookup and no machine that publishes. The
+  cost: every change to the target reruns every dependent, and a machine that
+  makes something else is [never noticed](#differences-nobody-notices).
+- **`{"remote": "hashout"}`** when the inputs decide the output, and you want
+  dependents to rerun only when the bytes they read change, or want a
+  difference between machines [noticed](#when-published-hashes-differ). The
+  cost: a small lookup per target, a remote cache that some machine writes to,
+  and a run wherever no hashes are found.
+- **`{"key_on": "inputs"}`**, with the files shared, saves little. It is for a
+  target whose entries may be gone from the remote cache, or that is slow to
+  run.
 
-### What a `"hashin"` dep contributes
+### What an `"inputs"` dep contributes
 
 Its keyed entries are one per output group, plus one for its support files.
 Each is derived from its `hashin`, the group, the paths it declares for them,
@@ -119,8 +132,8 @@ dependent, also when the new output has the same bytes.
 
 From its entry in the local cache, if it has one. Otherwise from the hashes a
 run published: a copy kept on this machine, then the remote caches. If there
-are none, or they cannot be read, the target runs as with `False`; that is
-never an error. `heph inspect hashin --inputs` on a dependent says which it
+are none, or they cannot be read, the target runs as with `"remote": False`.
+That is never an error. `heph inspect hashin --inputs` on a dependent says which it
 was, with `hashes_from=local`, `published` or `run`. It needs the hashes too,
 so with none published it runs the target itself.
 
@@ -140,10 +153,10 @@ Only a run publishes hashes. A local hit sends nothing, and a target with no
 outputs has none to send. Hashes already on the remote cache stay as they are,
 unless the target runs with `--force`.
 
-### When a `"hashin"` or `"hashout"` target runs
+### When an `"inputs"` or `"hashout"` target runs
 
-This is about a `"hashin"` target, and a `"hashout"` one whose published hashes
-were used. It runs, or is found in the local cache, before anything that needs
+This is about an `"inputs"` target, and a `"hashout"` one whose published
+hashes were used. It runs, or is found in a cache, before anything that needs
 its files:
 
 - before a target that has it among its hashed deps runs, also when it is only
@@ -154,8 +167,8 @@ its files:
   tree, and before a frozen run reports a difference;
 - when you ask for it by name.
 
-A pattern such as `//...`, or a label, runs a `"hashin"` target it matches. A
-`"hashout"` one it counts as a hit on the published hashes, without running
+A pattern such as `//...`, or a label, runs an `"inputs"` target it matches,
+unless that is in a cache. A `"hashout"` one it counts as a hit on the published hashes, without running
 it, unless you force it or ask for its files. The members of a transparent
 `group` it matches are treated the same way, so a cached one does not run the
 targets it was built with.
@@ -164,10 +177,13 @@ A cache hit whose files nobody asks for does not run it. Neither does writing
 a cached `codegen = "copy"` output to the tree, so a generated file that names
 a path on the machine that made it can name one that does not exist here.
 
-### What `"hashin"` and `"hashout"` refuse
+### What `"inputs"` and `"hashout"` refuse
 
-Either is refused at definition time where dependents could go stale or the
-output would not be kept:
+They do not go together: dependents would be keyed on the target's inputs, so
+nobody would read the hashes it publishes. Drop one.
+
+Either is also refused at definition time where dependents could go stale or
+the output would not be kept:
 
 - with local caching off (`"enabled": False`), or with `max_age_local`;
 - on a target with a codegen output;
@@ -182,12 +198,13 @@ One case is refused later, because only the runner's output shows it: a target
 under a [runner](EXEC_RUNNERS.md) whose config has a `runtime_pass_env`,
 whether the target or the driver's `runner:` option names it. It is refused
 before its command starts, and before a dependent runs, also when the target
-itself is cached from a time when it had another `key_on`. Drop the variables
-from the runner, or set `"key_on": "output"` in the target's `cache`.
+itself is cached from a time when it had other settings. Drop the variables
+from the runner, or change the target's `cache`: `"key_on": "output"` in place
+of `"inputs"`, `"remote": False` in place of `"hashout"`.
 
 heph does not check the `path:` option of the `exec` and `bash` drivers. The
 host directories it names are on the target's `PATH`, and what is in them
-reaches no key. Do not use either mode on a target whose output depends on a
+reaches no key. Do not use either on a target whose output depends on a
 program found there.
 
 A target also cannot use one as its `runner`, directly or through a group: its
@@ -221,7 +238,7 @@ output.
 
 ### Differences nobody notices
 
-The first two are about `"hashin"`, the last about any target.
+The first two are about `"key_on": "inputs"`, the last about any target.
 
 - **Between machines.** If the target gives one output on one machine and
   another elsewhere, both machines still compute the same keys and share the

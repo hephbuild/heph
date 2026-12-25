@@ -1,6 +1,6 @@
 //! A transparent group a pattern matches, when no files are asked for: its
 //! members are cached or built as if the pattern had matched them, and their
-//! files are not fetched. The `"hashin"` and `"hashout"` side of it is in
+//! files are not fetched. The `"inputs"` and `"hashout"` side of it is in
 //! [`hashin_mode`](super::hashin_mode) and [`hashout_mode`](super::hashout_mode).
 
 #![expect(

@@ -321,11 +321,11 @@ hashing it in iteration order would move the def hash on every run.
 output groups don't reach a consumer's key, so every reader of a dep goes
 through `Engine::result_for` (a gate test holds it) — and `runtime_deps` are
 staged into the build sandbox unkeyed. `heph inspect hashin --inputs` says why.
-A dep with `cache.remote = "hashin"` or `"hashout"` can be keyed without having
-run here, so any new path that runs a target or hands out its files must call
-`Engine::realize` first, and never while holding that target's write lock.
-When it answers `Settled::Differs`, a `"hashout"` dep's published hashes were
-wrong: make the key again before going on.
+A dep with `cache.key_on = "inputs"` or `cache.remote = "hashout"` can be keyed
+without having run here, so any new path that runs a target or hands out its
+files must call `Engine::realize` first, and never while holding that target's
+write lock. When it answers `Settled::Differs`, a `"hashout"` dep's published
+hashes were wrong: make the key again before going on.
 
 ### Archives
 

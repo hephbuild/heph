@@ -816,8 +816,8 @@ pub mod targetdef {
         pub dependents_key: DependentsKey,
     }
 
-    /// What the dependents of a target are keyed on. Printed as a BUILD file
-    /// writes it.
+    /// What the dependents of a target are keyed on. Printed as `cache.key_on`
+    /// writes it, or `published_hashout` for `cache.remote = "hashout"`.
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
     #[serde(rename_all = "snake_case")]
     pub enum DependentsKey {
@@ -840,18 +840,51 @@ pub mod targetdef {
     }
 
     impl DependentsKey {
-        /// The `cache.remote` value that asks for it; `None` for the default,
-        /// which `True` and `False` both give.
-        pub fn remote_value(self) -> Option<&'static str> {
+        /// The mode it is when dependents can have a key without the target
+        /// having run here; `None` for the default.
+        pub fn unrun(self) -> Option<UnrunKey> {
             match self {
                 Self::Hashout => None,
-                Self::Hashin => Some(crate::htspec::REMOTE_HASHIN),
-                Self::PublishedHashout => Some(crate::htspec::REMOTE_HASHOUT),
+                Self::Hashin => Some(UnrunKey::Inputs),
+                Self::PublishedHashout => Some(UnrunKey::PublishedHashout),
             }
         }
 
         fn is_default(&self) -> bool {
             *self == Self::default()
+        }
+    }
+
+    /// A [`DependentsKey`] that dependents can have without the target having
+    /// run here. Displayed as the setting a BUILD file asks for it with, in
+    /// backquotes: every message that refuses or explains one is written with
+    /// this and [`Self::way_out`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum UnrunKey {
+        /// [`DependentsKey::Hashin`].
+        Inputs,
+        /// [`DependentsKey::PublishedHashout`].
+        PublishedHashout,
+    }
+
+    impl UnrunKey {
+        /// What to set on the target instead, after "set": it is then keyed on
+        /// its real output, and runs wherever a dependent's key is needed.
+        pub fn way_out(self) -> &'static str {
+            match self {
+                Self::Inputs => "`\"key_on\": \"output\"` in `cache`",
+                Self::PublishedHashout => "`cache = {\"remote\": False}`",
+            }
+        }
+    }
+
+    impl std::fmt::Display for UnrunKey {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            use crate::htspec::{KEY_ON_INPUTS, REMOTE_HASHOUT};
+            match self {
+                Self::Inputs => write!(f, "`cache.key_on = \"{KEY_ON_INPUTS}\"`"),
+                Self::PublishedHashout => write!(f, "`cache.remote = \"{REMOTE_HASHOUT}\"`"),
+            }
         }
     }
 
@@ -1075,11 +1108,13 @@ pub mod targetdef {
         /// [`DependentsKey::PublishedHashout`] where they cannot hold, for
         /// any driver. The caller names the target.
         pub fn check_dependents_key(&self) -> anyhow::Result<()> {
-            let Some(mode) = self.cache.dependents_key.remote_value() else {
+            let Some(mode) = self.cache.dependents_key.unrun() else {
                 return Ok(());
             };
             let why = if !self.cache.enabled {
                 "local caching is off for it, so its output is never kept here"
+            } else if mode == UnrunKey::PublishedHashout && self.cache.remote_enabled {
+                "its files go to the remote cache, which already carries their hashes"
             } else if self.cache.max_age_local.is_some() {
                 "`max_age_local` says its output changes with time, and nothing would tell its \
                  dependents"
@@ -1093,7 +1128,7 @@ pub mod targetdef {
             } else {
                 return Ok(());
             };
-            anyhow::bail!("`cache.remote = \"{mode}\"` cannot be used here: {why}")
+            anyhow::bail!("{mode} cannot be used here: {why}")
         }
 
         pub fn def<T: 'static>(&self) -> &T {
@@ -1387,7 +1422,8 @@ pub mod targetdef {
         /// target's config names it (the nix driver's `nix`).
         ///
         /// The host reads this one too. An unhashed input of a target with
-        /// `cache.key_on = "inputs"` is refused unless it has this origin, by
+        /// `cache.key_on = "inputs"` or `cache.remote = "hashout"` is refused
+        /// unless it has this origin, by
         /// which the driver states that the output does not depend on it.
         /// Still never part of a hash.
         Driver,

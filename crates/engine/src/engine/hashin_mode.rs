@@ -1,7 +1,7 @@
-//! What a target with `cache.remote = "hashin"` or `"hashout"` may not have
-//! (H7). Its dependents get a key without it running, from its `hashin` or
-//! from hashes found under it, so a value its run reads and no `hashin` holds
-//! could change its output with nothing telling them.
+//! What a target with `cache.key_on = "inputs"` or `cache.remote = "hashout"`
+//! may not have (H7). Its dependents get a key without it running, from its
+//! `hashin` or from hashes found under it, so a value its run reads and no
+//! `hashin` holds could change its output with nothing telling them.
 //!
 //! The engine asks this of every driver's final def. What only the driver can
 //! see (exec's own `runtime_env` and `runtime_pass_env`) the driver refuses.
@@ -22,7 +22,7 @@ pub(crate) fn check(
     declared: &MergedTransitives,
     refs: &[DeferredRef],
 ) -> anyhow::Result<()> {
-    let Some(mode) = def.dependents_key().remote_value() else {
+    let Some(mode) = def.dependents_key().unrun() else {
         return Ok(());
     };
     def.check_dependents_key()?;
@@ -34,9 +34,9 @@ pub(crate) fn check(
         return Ok(());
     };
     anyhow::bail!(
-        "`cache.remote = \"{mode}\"` cannot go with {what}: the run can read it, no cache key \
-         holds it, and dependents would keep results built from an old value. {instead}, or set \
-         `\"key_on\": \"output\"` in `cache`"
+        "{mode} cannot go with {what}: the run can read it, no cache key holds it, and dependents \
+         would keep results built from an old value. {instead}, or set {}",
+        mode.way_out()
     )
 }
 

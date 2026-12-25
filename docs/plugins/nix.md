@@ -38,7 +38,7 @@ time with `//tools:env|rg`.
 | `programs` | required | The programs to expose, by their name in the packages' `bin/`. |
 | `system` | the machine's | The nix system to take packages for, e.g. `"aarch64-darwin"`. |
 | `allow_import_from_derivation` | `True` | Whether evaluating the packages may build something and read the result. `False` makes nix refuse it. |
-| `cache` | see [below](#caching) | `{"remote": "hashin"}`, `{"remote": "hashout"}` or `{"remote": False}`, and `"history"`, how many revisions to keep locally. |
+| `cache` | see [below](#caching) | `"key_on"`, `"inputs"` or `"output"`; `"remote"`, `"hashout"` or `False`; and `"history"`, how many revisions to keep locally. |
 | `resources` | 1 cpu | What the target reserves while it runs ([RESOURCES.md](../RESOURCES.md)). |
 
 ## Pinning
@@ -77,10 +77,11 @@ pinned one.
 
 ## Caching
 
-`cache` takes a dict with `key_on` and `history`; local caching is always on.
-The scripts name paths in this machine's nix store, which another machine may
-not have, so they never go to the remote cache: `"remote": False` changes
-nothing, and `"remote": True` is refused. `key_on` chooses
+`cache` takes a dict with `key_on`, `remote` and `history`; local caching is
+always on. The scripts name paths in this machine's nix store, which another
+machine may not have, so they never go to the remote cache: `"remote": False`
+changes nothing, and `"remote": True` is refused. `"remote": "hashout"` sends
+[their hashes](#sharing-the-hashes-of-the-scripts). `key_on` chooses
 [what dependents are keyed on](../CACHE_KEYS.md#what-dependents-are-keyed-on-cachekey_on):
 
 | `nixpkgs` | Default `key_on` | Dependents are keyed on | nix runs |
@@ -92,7 +93,13 @@ So with a pinned commit, a machine whose dependents are all in the remote
 cache runs no nix and downloads no packages. Keep nix installed there all the
 same, in CI too: it runs as soon as one dependent is not in the cache, or a
 cached one's files are used
-([when exactly](../CACHE_KEYS.md#when-a-hashin-or-hashout-target-runs)).
+([when exactly](../CACHE_KEYS.md#when-an-inputs-or-hashout-target-runs)).
+
+`{"key_on": "output"}` on a pinned target gives it the behaviour of an
+unpinned one. `{"key_on": "inputs"}` on an unpinned target is refused, with
+the pinned form to write.
+
+### Sharing the hashes of the scripts
 
 `{"remote": "hashout"}` on a pinned target sends the hashes of the scripts to
 the remote cache, without the scripts, and keys dependents on them. A machine
@@ -107,9 +114,8 @@ Switching to `"hashout"` does not run nix where the target is already cached,
 and only a run publishes. Run `heph run --force //p:t` once, on a machine that
 can write to the remote cache.
 
-`{"remote": False}` on a pinned target gives it the behaviour of an unpinned
-one. `"hashin"` and `"hashout"` on an unpinned target are refused, with the
-pinned form to write.
+`"hashout"` is refused on an unpinned target, with the pinned form to write,
+and beside `"key_on": "inputs"`, under which nobody would read the hashes.
 
 ### Why an unpinned target still runs nix
 
@@ -143,8 +149,8 @@ has it cached stays on the commit it found then, until you run the target with
   packages are chosen. Everything else, such as substituters, is used as it is.
 - **Generated files can name a missing store path.** A cached
   `codegen = "copy"` output is written to the tree without running nix.
-- **Not a `runner`.** A target in `"hashin"` or `"hashout"` mode cannot be one. A runner built
-  with a `nix` target can.
+- **Not a `runner`.** A target with `"key_on": "inputs"` or
+  `"remote": "hashout"` cannot be one. A runner built with a `nix` target can.
 
 ## Upgrading from a heph without `cache` on `nix`
 

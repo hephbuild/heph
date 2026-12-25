@@ -86,8 +86,8 @@ pub enum KeyedOn {
 impl From<DependentsKey> for KeyedOn {
     fn from(key: DependentsKey) -> Self {
         match key {
-            DependentsKey::Hashout | DependentsKey::PublishedHashout => Self::Hashout,
-            DependentsKey::Hashin => Self::Hashin,
+            DependentsKey::Hashout | DependentsKey::PublishedHashout => Self::Output,
+            DependentsKey::Hashin => Self::Inputs,
         }
     }
 }

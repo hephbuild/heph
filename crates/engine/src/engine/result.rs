@@ -2067,8 +2067,8 @@ impl StaleReason {
 /// The log names each output group and kind whose entries moved (D8): what
 /// a dependent's key reads, so what makes it rebuild.
 ///
-/// The dependents of a `cache.key_on = "inputs"` target do not rebuild: it is a warning then,
-/// and no event says they do (H5).
+/// The dependents of a `cache.key_on = "inputs"` target do not rebuild: it is
+/// a warning then, and no event says they do (H5).
 fn report_stale_rebuild(
     rs: &RequestState,
     target: &TargetDef,
@@ -2107,7 +2107,8 @@ fn warn_dependents_kept(addr: &str, path: Option<&str>, changed: &str) {
         changed = %changed,
         "ran again and its output changed, but its dependents keep their results: they are keyed \
          on its inputs, not on its output. Run them with `--force` to rebuild them, or, if its \
-         output is meant to vary, set `\"key_on\": \"output\"` in `cache` on it"
+         output is meant to vary, set {} on it",
+        crate::engine::driver::targetdef::UnrunKey::Inputs.way_out()
     );
 }
 

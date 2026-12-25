@@ -9,7 +9,7 @@
 
 use crate::engine::Engine;
 use crate::engine::driver::TargetAddr;
-use crate::engine::driver::targetdef::{Input, InputOrigin, TargetDef};
+use crate::engine::driver::targetdef::{Input, InputOrigin, TargetDef, UnrunKey};
 use crate::engine::expand::{HashinRunner, RunnerGroupSelection, keyed_unrun};
 use crate::engine::request_state::{AddrKey, RequestState};
 use crate::engine::result::ResultOptions;
@@ -164,8 +164,8 @@ pub(crate) fn names_a_runner(target: &TargetDef) -> bool {
     inputs.any(|i| i.origin == InputOrigin::Runner)
 }
 
-/// Refuse the runner at `addr` when its dependents are keyed on its `hashin`,
-/// or it is a group of such a target (H7, [`HashinRunner`]), whatever the
+/// Refuse the runner at `addr` when its dependents can have a key without it
+/// having run here, or it is a group of such a target (H7, [`HashinRunner`]), whatever the
 /// driver labelled the input that names it.
 ///
 /// Call it once the runner's result is in: the defs read here are then the
@@ -339,14 +339,14 @@ impl Engine {
         false
     }
 
-    /// Refuse `target`, a "hashin" or "hashout" one, under a runner that reads
-    /// host variables at each spawn (H7): its run sees them, and no hash holds
-    /// them.
+    /// Refuse `target`, one whose dependents need no run of it ([`UnrunKey`]),
+    /// under a runner that reads host variables at each spawn (H7): its run
+    /// sees them, and no hash holds them.
     ///
     /// The other refusals of `hashin_mode::check` are made on the def. This
     /// one is in the runner's output, so it waits until the target is about
     /// to run, or to be realized for a dependent: a hit may have been built
-    /// before the target said `"inputs"`, which is not in its key. The runner
+    /// before the target was given its mode, which is not in its key. The runner
     /// is a hashed input, so it is built by now. Answered once per request,
     /// and free for a target with no runner or another mode.
     ///
@@ -356,7 +356,7 @@ impl Engine {
         rs: &Arc<RequestState>,
         target: &Arc<TargetDef>,
     ) -> anyhow::Result<()> {
-        let Some(mode) = target.dependents_key().remote_value() else {
+        let Some(mode) = target.dependents_key().unrun() else {
             return Ok(());
         };
         if !names_a_runner(target) {
@@ -378,7 +378,7 @@ impl Engine {
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         target: &TargetDef,
-        mode: &str,
+        mode: UnrunKey,
     ) -> anyhow::Result<()> {
         let runners = target.inputs.iter();
         for input in runners.filter(|i| i.origin == InputOrigin::Runner) {
@@ -389,14 +389,14 @@ impl Engine {
                 continue;
             }
             anyhow::bail!(
-                "{}: `cache.remote = \"{mode}\"` cannot go with the runner {runner}, whose \
-                 `runtime_pass_env` passes {}: the run can read the host's value, no cache key \
-                 holds it, and dependents would keep results built from an old value. Drop {} \
-                 from the runner's `runtime_pass_env`, or set `\"key_on\": \"output\"` in `cache` \
-                 on the target",
+                "{}: {mode} cannot go with the runner {runner}, whose `runtime_pass_env` passes \
+                 {}: the run can read the host's value, no cache key holds it, and dependents \
+                 would keep results built from an old value. Drop {} from the runner's \
+                 `runtime_pass_env`, or set {} on the target",
                 target.addr,
                 names.join(", "),
                 if names.len() == 1 { "it" } else { "them" },
+                mode.way_out(),
             );
         }
         Ok(())

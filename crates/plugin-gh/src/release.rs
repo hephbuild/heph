@@ -524,21 +524,22 @@ fn patterns_value(patterns: Vec<String>) -> Value {
 fn cache_value(c: TargetSpecCache) -> Value {
     // Destructured, so a field added to `TargetSpecCache` fails to compile
     // here instead of being dropped on the way to the declared targets.
+    // `remote_value` reads `remote` with `dependents_key`.
     let TargetSpecCache {
         local,
-        remote,
+        remote: _,
         history,
         max_age_local,
         dependents_key,
     } = c;
     let mut map: std::collections::HashMap<String, Value> = [
         ("enabled".to_string(), Value::Bool(local)),
-        ("remote".to_string(), Value::Bool(remote)),
+        ("remote".to_string(), c.remote_value().to_value()),
         ("history".to_string(), Value::Int(i64::from(history))),
     ]
     .into();
-    // Only when it is not the default: a host that predates it refuses the
-    // unknown key.
+    // Only `"inputs"`: a host that predates the key refuses it, and `remote`
+    // already says `"hashout"`.
     if dependents_key == DependentsKey::Hashin {
         map.insert(
             "key_on".to_string(),

@@ -167,7 +167,8 @@ message CacheConfig {
   uint64 max_age_local_ms = 4;
   // What the target's dependents are keyed on (since 0.26.4). Absent,
   // UNSPECIFIED or a value the host does not know is the hashes of its real
-  // output, as before. Independent of `remote_enabled`. Never in the target's
+  // output, as before. Independent of `remote_enabled`, except that
+  // PUBLISHED_HASHOUT is refused unless that is false. Never in the target's
   // own hash.
   DependentsKey dependents_key = 5;
 }

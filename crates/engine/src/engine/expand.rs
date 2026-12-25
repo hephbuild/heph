@@ -2,7 +2,7 @@ use crate::engine::Engine;
 use crate::engine::deferred::declared_origin;
 use crate::engine::driver::TargetAddr;
 use crate::engine::driver::sandbox::{Sandbox, SandboxEntry};
-use crate::engine::driver::targetdef::{Input, InputMode, InputOrigin, TargetDef};
+use crate::engine::driver::targetdef::{Input, InputMode, InputOrigin, TargetDef, UnrunKey};
 use crate::engine::error::{InputDefFailed, MultiError};
 use crate::engine::group_select::{GroupSelectionRefused, Selection, names_deps, select};
 use crate::engine::invoke::EntrypointAsInput;
@@ -965,13 +965,13 @@ impl std::fmt::Display for RunnerGroupSelection {
 impl std::error::Error for RunnerGroupSelection {}
 
 /// The refusal of a runner `input` that is, or is a group of, `keyed`, a
-/// target keyed on its inputs (H7).
+/// target whose dependents need no run of it (H7).
 async fn hashin_runner(
     rs: &RequestState,
     declarer: &Addr,
     merged: &MergedTransitives,
     input: &Input,
-    (keyed, mode): (Addr, &'static str),
+    (keyed, mode): (Addr, UnrunKey),
 ) -> anyhow::Error {
     let at = InputDeclAt::of(rs, declarer, merged, input).await;
     HashinRunner {
@@ -984,8 +984,8 @@ async fn hashin_runner(
     .into()
 }
 
-/// A runner that is a `cache.remote = "hashin"` or `"hashout"` target, or a
-/// group with one among its members (H7).
+/// A runner that is a `cache.key_on = "inputs"` or `cache.remote = "hashout"`
+/// target, or a group with one among its members (H7).
 ///
 /// A consumer's key moves with its environment because it holds the runner's
 /// output, and so its `fingerprint`. Such a target's dependents are keyed
@@ -1000,10 +1000,10 @@ pub(crate) struct HashinRunner {
     pub(crate) consumer: Option<Addr>,
     /// The runner as named: the target below, or a group reaching it.
     pub(crate) runner: Addr,
-    /// The "hashin" or "hashout" target.
+    /// The target whose dependents need no run of it.
     pub(crate) keyed: Addr,
-    /// Its `cache.remote`.
-    pub(crate) mode: &'static str,
+    /// What makes it one.
+    pub(crate) mode: UnrunKey,
     /// Where the consumer names the runner, when its provider reports a
     /// source.
     pub(crate) at: Option<hplugin::provider::DeclAt>,
@@ -1025,27 +1025,33 @@ impl std::fmt::Display for HashinRunner {
         if runner != keyed {
             write!(f, "is a group of \"{keyed}\", which ")?;
         }
-        let why = if *mode == hplugin::htspec::REMOTE_HASHIN {
-            "its dependents are not keyed on its output, so they would not see its `fingerprint` \
-             change"
-        } else {
-            "its dependents can be keyed on hashes another machine published, so they could miss \
-             a change of its `fingerprint`"
+        let (has, why) = match mode {
+            // A driver can default to it: nobody need have set it.
+            UnrunKey::Inputs => (
+                "has",
+                "its dependents are not keyed on its output, so they would not see its \
+                 `fingerprint` change",
+            ),
+            UnrunKey::PublishedHashout => (
+                "sets",
+                "its dependents can be keyed on hashes another machine published, so they could \
+                 miss a change of its `fingerprint`",
+            ),
         };
         write!(
             f,
-            "sets `cache.remote = \"{mode}\"`: {why}; set `cache = {{\"remote\": False}}` on \
-             \"{keyed}\""
+            "{has} {mode}: {why}; set {} on \"{keyed}\"",
+            mode.way_out()
         )
     }
 }
 
 impl std::error::Error for HashinRunner {}
 
-/// `def`'s address and `cache.remote` value when its dependents can get a key
-/// without it having run here: `"hashin"` and `"hashout"`.
-pub(crate) fn keyed_unrun(def: &TargetDef) -> Option<(Addr, &'static str)> {
-    let mode = def.dependents_key().remote_value()?;
+/// `def`'s address and mode when its dependents can get a key without it
+/// having run here.
+pub(crate) fn keyed_unrun(def: &TargetDef) -> Option<(Addr, UnrunKey)> {
+    let mode = def.dependents_key().unrun()?;
     Some((def.addr.clone(), mode))
 }
 

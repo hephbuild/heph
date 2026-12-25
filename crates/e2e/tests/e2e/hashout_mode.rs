@@ -308,22 +308,22 @@ async fn a_live_local_entry_wins_over_an_object() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `a` and `b` over it publish their hashes, `h` over `a` is a "hashin" one.
+/// `a` and `b` over it publish their hashes, `h` over `a` is an "inputs" one.
 const CHAIN: &str = r#"
 target(name = "a", driver = "hostpaths", run = "echo a > $OUT", out = "a.txt",
        cache = {"remote": "hashout"})
 target(name = "b", driver = "hostpaths", deps = {"in": [":a"]}, run = "cat $SRC_IN > $OUT",
        out = "b.txt", cache = {"remote": "hashout"})
 target(name = "h", driver = "hostpaths", deps = {"in": [":a"]}, run = "cat $SRC_IN > $OUT",
-       out = "h.txt", cache = {"remote": "hashin"})
+       out = "h.txt", cache = {"remote": False, "key_on": "inputs"})
 target(name = "over_b", driver = "bash", deps = {"in": [":b"]}, run = "cat $SRC_IN > $OUT", out = "ob.txt")
 target(name = "top", driver = "bash", deps = {"in": [":over_b"]}, run = "cat $SRC_IN > $OUT", out = "t.txt")
 target(name = "over_h", driver = "bash", deps = {"in": [":h"]}, run = "cat $SRC_IN > $OUT", out = "oh.txt")
 "#;
 
 /// The read set is transitive: through a cached dep, through another target
-/// whose hashes were read, and through a "hashin" one (H8). Each entry has the
-/// hashes the key used, and none for a "hashin" target.
+/// whose hashes were read, and through an "inputs" one (H8). Each entry has the
+/// hashes the key used, and none for an "inputs" target.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_read_set_is_transitive() -> anyhow::Result<()> {
     let remote = hcore::fsutil::tempdir()?;
@@ -495,7 +495,7 @@ async fn a_shell_in_the_dep_is_entered() -> anyhow::Result<()> {
 /// the store then has the material and the producer does not run.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_producer_settles_before_its_key() -> anyhow::Result<()> {
-    for (mode, runs) in [("hashin", 1), ("hashout", 2)] {
+    for (mode, runs) in [("inputs", 1), ("hashout", 2)] {
         let fleet = Fleet::of(mode)?;
         let cold = fleet.cold("x", &["//pkg:mid"]).await?;
         let cred = "//pkg:cred";
@@ -514,15 +514,15 @@ async fn a_producer_settles_before_its_key() -> anyhow::Result<()> {
 async fn hashout_keys_a_dependent_as_false_does() -> anyhow::Result<()> {
     let remote = hcore::fsutil::tempdir()?;
     let mut keys = Vec::new();
-    for mode in ["False", "\"hashout\"", "\"hashin\""] {
+    for mode in ["False", "\"hashout\"", "False, \"key_on\": \"inputs\""] {
         let machine = Machine::new(mode, remote.path())?;
         keys.push(machine.hashin("//pkg:over_fixed").await?);
     }
-    let [off, hashout, hashin] = keys.as_slice() else {
+    let [off, hashout, inputs] = keys.as_slice() else {
         anyhow::bail!("three modes")
     };
     assert_eq!(hashout, off);
-    assert_ne!(hashin, off, "\"hashin\" is keyed otherwise");
+    assert_ne!(inputs, off, "\"inputs\" is keyed otherwise");
     Ok(())
 }
 
@@ -562,7 +562,7 @@ async fn settling_repeats_and_runs_each_target_once() -> anyhow::Result<()> {
 }
 
 /// Each target writes what the file of its name in `@STORE@` holds, after its
-/// inputs. `a` and `b` publish their hashes, `h` is a "hashin" one.
+/// inputs. `a` and `b` publish their hashes, `h` is an "inputs" one.
 const VALUES: &str = r#"
 def t(name, deps = [], cache = True):
     target(name = name, driver = "hostpaths", deps = {"in": deps}, out = name + ".txt", cache = cache,
@@ -571,7 +571,7 @@ def t(name, deps = [], cache = True):
 
 t("a", cache = {"remote": "hashout"})
 t("b", [":a"], cache = {"remote": "hashout"})
-t("h", [":a"], cache = {"remote": "hashin"})
+t("h", [":a"], cache = {"remote": False, "key_on": "inputs"})
 t("mid", [":a"])
 t("mid2", [":a"])
 t("top", [":mid"])
@@ -685,7 +685,7 @@ async fn a_rekeyed_dependent_is_a_remote_hit() -> anyhow::Result<()> {
 
 /// I4: keys made before another target of the request finds the difference are
 /// checked and made again when their turn comes, over a cached dependent, over
-/// a target whose own key it moves, and over a "hashin" one (H8). Nothing runs
+/// a target whose own key it moves, and over an "inputs" one (H8). Nothing runs
 /// twice, and the next request finds everything.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_key_older_than_the_difference_is_recomputed() -> anyhow::Result<()> {
@@ -787,7 +787,7 @@ async fn a_rekeyed_generator_writes_again() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// H8: a "hashin" target passes on what it was keyed over. A difference below
+/// H8: an "inputs" target passes on what it was keyed over. A difference below
 /// it moves its own key, and so its dependents', whichever is asked for.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_chain_of_modes_rekeys() -> anyhow::Result<()> {

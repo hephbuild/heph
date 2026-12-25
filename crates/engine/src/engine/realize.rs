@@ -7,9 +7,10 @@
 //! a `/nix/store` path). [`ResultMeta::realize`](crate::engine::meta::ResultMeta)
 //! says which targets those are.
 //!
-//! For a `"hashin"` one nothing is compared afterwards: no key holds its
-//! output. For a `"hashout"` one the key holds hashes that were only read, so
-//! they are compared with the real ones (I2), each target's own (I4).
+//! For a `cache.key_on = "inputs"` one nothing is compared afterwards: no key
+//! holds its output. For a `cache.remote = "hashout"` one the key holds hashes
+//! that were only read, so they are compared with the real ones (I2), each
+//! target's own (I4).
 //!
 //! Never while holding the write lock of the target whose closure it is (I3).
 
@@ -21,6 +22,7 @@ use crate::engine::request_state::RequestState;
 use crate::engine::{Engine, OutputMatcher, ResultOptions};
 use anyhow::Context as _;
 use hmodel::htaddr::Addr;
+use hplugin::driver::targetdef::UnrunKey;
 use hplugin::eresult::ArtifactMeta;
 use parking_lot::Mutex;
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
@@ -37,7 +39,7 @@ pub struct Unrealized {
     pub hashin: Arc<str>,
     /// The output hashes the key made over it holds, read from the object
     /// published under `hashin`, in the object's order. `None` for a
-    /// `"hashin"` target, whose output no key holds.
+    /// `cache.key_on = "inputs"` target, whose output no key holds.
     pub read: Option<Arc<[ArtifactMeta]>>,
 }
 
@@ -281,8 +283,9 @@ impl RequestState {
 }
 
 impl Engine {
-    /// Run, or find in the local cache, every target of `set` this request has
-    /// not realized yet. Each fails under its own address, so it is the one
+    /// Run, or find in the cache, every target of `set` this request has not
+    /// realized yet. A remote hit does for a `cache.key_on = "inputs"` target
+    /// that shares its files: it says they work on any machine. Each fails under its own address, so it is the one
     /// blamed. A hash-only request runs nothing: a target that is not cached
     /// is its usual `HashUnknownError`.
     ///
@@ -517,8 +520,7 @@ impl Engine {
 
     /// [`refuse_unhashed_runner_env`](Self::refuse_unhashed_runner_env) for a
     /// target about to be realized, blamed on it. Its run asks too, but a
-    /// local hit has none, and the entry can be older than the target's
-    /// `"inputs"`.
+    /// cache hit has none, and the entry can be older than the target's mode.
     async fn refuse_realizing(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -555,7 +557,8 @@ fn warn_published_differ(addr: &Addr, read: &[ArtifactMeta], real: &[ArtifactMet
          dependents are looked up again under the output made here. If the published hashes are \
          stale, run `heph run --force {addr}` where the remote cache can be written. If this \
          machine differs from the others (another version of a tool, say), align it. If the \
-         output always varies, set `cache = {{\"remote\": False}}` on the target"
+         output always varies, set {} on the target",
+        UnrunKey::PublishedHashout.way_out()
     );
 }
 
@@ -632,7 +635,7 @@ mod tests {
         Ok(())
     }
 
-    /// What dependents read of a "hashin" target is made once per request:
+    /// What dependents read of an "inputs" target is made once per request:
     /// its entries, and the sets they inherit, equal ones being one
     /// allocation. A target over none of them records nothing.
     #[tokio::test(flavor = "multi_thread")]
@@ -857,7 +860,7 @@ mod tests {
 
     impl Published {
         /// `a` and `e` publish their hashes, and `b`, over `a`. `h`, over `a`
-        /// too, is a `"hashin"` one, `g` is copied into the tree and `i` writes
+        /// too, is an `"inputs"` one, `g` is copied into the tree and `i` writes
         /// a file of it in place. `all` is a group of `b`. The rest are `consumers`, cached or not, each
         /// over its deps.
         fn new(consumers: &[(&str, bool, &[&str])]) -> anyhow::Result<Self> {

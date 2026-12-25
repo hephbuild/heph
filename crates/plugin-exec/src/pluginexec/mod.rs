@@ -1690,7 +1690,7 @@ impl hdriver_support::driver_managed::ManagedDriver for Driver {
 
         // H7: a build can read each of these and no `hashin` holds them, so
         // its output is not a function of its `hashin`.
-        if let Some(mode) = spec.cache.dependents_key.remote_value() {
+        if let Some(mode) = spec.cache.dependents_key.unrun() {
             for (field, set) in [
                 ("runtime_deps", !spec.runtime_deps.is_empty()),
                 ("runtime_env", !spec.runtime_env.is_empty()),
@@ -1698,9 +1698,8 @@ impl hdriver_support::driver_managed::ManagedDriver for Driver {
             ] {
                 anyhow::ensure!(
                     !set,
-                    "`cache.remote = \"{mode}\"` cannot go with `{field}`: the run can read it, no \
-                     cache key holds it, and dependents would keep results built from an old \
-                     value. Drop one"
+                    "{mode} cannot go with `{field}`: the run can read it, no cache key holds it, \
+                     and dependents would keep results built from an old value. Drop one"
                 );
             }
         }
@@ -3732,29 +3731,34 @@ mod tests {
         sb
     }
 
-    /// H7: `"inputs"` is refused beside each field a build can read and no
-    /// `hashin` holds, and it never reaches the target's own def hash.
+    /// H7: `"inputs"` and `"hashout"` are refused beside each field a build can
+    /// read and no `hashin` holds, and never reach the target's own def hash.
     #[tokio::test]
     async fn hashin_mode_refusals() -> anyhow::Result<()> {
         use hcore::htvalue::Value;
         use hplugin::driver::targetdef::DependentsKey;
         let s = |v: &str| Value::String(v.to_string());
-        let cache = |key_on: &str| {
+        let cache = |key: &str, value: &str| {
             (
                 "cache".to_string(),
-                Value::Map(HashMap::from([("key_on".to_string(), s(key_on))])),
+                Value::Map(HashMap::from([(key.to_string(), s(value))])),
             )
         };
-        let hashin = parse_with(HashMap::from([cache("inputs")])).await?;
+        let hashin = parse_with(HashMap::from([cache("key_on", "inputs")])).await?;
         assert_eq!(hashin.dependents_key(), DependentsKey::Hashin);
         assert!(hashin.cache.remote_enabled, "its files are still shared");
         hashin.check_dependents_key()?;
-        let off = parse_with(HashMap::from([cache("output")])).await?;
+        let off = parse_with(HashMap::from([cache("key_on", "output")])).await?;
         assert_eq!(hashin.hash, off.hash, "the knob is not hashed");
-        let hashout = parse_with(HashMap::from([cache(s("hashout"))])).await?;
+        let mut hashout = parse_with(HashMap::from([cache("remote", "hashout")])).await?;
         assert_eq!(hashout.dependents_key(), DependentsKey::PublishedHashout);
         hashout.check_dependents_key()?;
         assert_eq!(hashout.hash, off.hash, "the knob is not hashed");
+        // From another driver: files on the remote carry their hashes already.
+        hashout.cache.remote_enabled = true;
+        let err = hashout.check_dependents_key().expect_err("files shared");
+        assert!(err.to_string().contains("remote cache"), "{err}");
+        hashout.cache.remote_enabled = false;
 
         for (field, value) in [
             ("runtime_deps", Value::List(vec![s("//a:b")])),
@@ -3765,13 +3769,13 @@ mod tests {
             ("runtime_pass_env", Value::List(vec![s("HOME")])),
         ] {
             let row = (field.to_string(), value);
-            parse_with(HashMap::from([cache(Value::Bool(false)), row.clone()])).await?;
-            for mode in ["hashin", "hashout"] {
-                let err = parse_with(HashMap::from([cache(s(mode)), row.clone()]))
+            parse_with(HashMap::from([cache("key_on", "output"), row.clone()])).await?;
+            for (key, value) in [("key_on", "inputs"), ("remote", "hashout")] {
+                let err = parse_with(HashMap::from([cache(key, value), row.clone()]))
                     .await
                     .err()
                     .with_context(|| format!("{field} must be refused"))?;
-                let want = format!("`cache.remote = \"{mode}\"` cannot go with `{field}`");
+                let want = format!("`cache.{key} = \"{value}\"` cannot go with `{field}`");
                 assert!(format!("{err:#}").contains(&want), "{err:#}");
             }
         }
