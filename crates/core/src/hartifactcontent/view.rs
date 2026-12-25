@@ -607,7 +607,8 @@ impl ViewContent {
     /// [`RenamePlan`] passes each listing back here, so a tar-backed source is
     /// scanned once per build rather than twice.
     ///
-    /// `src` must be `source`'s own listing, and it fixes the view's package.
+    /// `src` must be `source`'s own listing, and it fixes the view's package. A
+    /// path the caller left out of it is not in the view.
     /// Fails exactly where [`mapping`](Self::mapping) would: on a collision.
     pub fn with_source_paths(
         source: std::sync::Arc<dyn Content>,

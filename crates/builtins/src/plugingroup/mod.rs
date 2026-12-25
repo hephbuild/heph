@@ -32,7 +32,7 @@ use crate::pluginfs::is_fs_addr;
 use anyhow::Context as _;
 use async_trait::async_trait;
 use hcore::hartifactcontent::{
-    Content as _, PathTransform, Rename, RenamePlan, SourcePaths, ViewContent,
+    Content as _, PathFilter, PathTransform, Rename, RenamePlan, SourcePaths, ViewContent,
 };
 use hcore::hasync::Cancellable;
 use hmodel::htaddr::Addr;
@@ -458,14 +458,16 @@ impl hplugin::driver::Driver for Driver {
                 input.artifact.r#type,
                 hplugin::driver::inputartifact::Type::Dep
             ) {
-                sources.push(SourcePaths::new(
-                    dep_package(input),
-                    input
-                        .artifact
-                        .content
-                        .entry_paths()
-                        .with_context(|| format!("listing paths of dep '{}'", input.source_addr))?,
-                ));
+                let mut paths = input
+                    .artifact
+                    .content
+                    .entry_paths()
+                    .with_context(|| format!("listing paths of dep '{}'", input.source_addr))?;
+                // `:dep[filter]`: what the filter leaves out is not the
+                // group's to relocate, so it is in no view.
+                let filters = PathFilter::new(&input.filters);
+                paths.retain(|path| filters.matches(path));
+                sources.push(SourcePaths::new(dep_package(input), paths));
             }
         }
         let plan = transform
@@ -1504,6 +1506,29 @@ mod tests {
                 assert!(msg.contains(part), "{part} is not in: {msg}");
             }
         }
+    }
+
+    /// `//a:t[a/out/x]` gives the group `x` and nothing else, so the file it
+    /// left out neither lands nor collides.
+    #[tokio::test]
+    async fn a_filter_on_a_dep_narrows_what_is_relocated() {
+        let def = parse_group(&[("strip_prefix", Value::String("out".into()))]).await;
+        let filtered = |addr: &str, paths: &[&str], filter: &str| {
+            let mut dep = input(addr, InputType::Dep, &Arc::new(FakeArtifact::new(paths)));
+            dep.filters = vec![filter.to_owned()];
+            dep
+        };
+        let inputs = vec![
+            filtered("//a:t", &["a/out/x", "a/out/y"], "a/out/x"),
+            filtered("//b:t", &["b/out/x", "b/out/y"], "**/y"),
+        ];
+        let resp = run_group_inputs(&def, inputs).await.expect("run");
+        let paths: Vec<_> = resp
+            .artifacts
+            .iter()
+            .flat_map(|a| hcore::hartifactcontent::Content::entry_paths(a).expect("paths"))
+            .collect();
+        assert_eq!(paths, ["x", "y"].map(std::path::PathBuf::from));
     }
 
     /// Two targets that emit the same path are two files, moved or not.

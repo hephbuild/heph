@@ -10,8 +10,8 @@ A `group` target aggregates other targets' outputs. It comes in two kinds:
   output group of its own (`example/group/BUILD` has examples). It fails when
   it would put two different files on one path, from one dep or from two:
   give each dep a group of its own with another `prefix`, or leave one file
-  out with `include`/`exclude`. The same file reached through two deps is
-  fine.
+  out with `include`/`exclude`, or with a filter on its dep (`:d[f]`). The
+  same file reached through two deps is fine.
 
 This page is about selecting part of a transparent group, `//p:G|x`, and
 what that does to a consumer's cache key ([CACHE_KEYS.md](CACHE_KEYS.md)).
