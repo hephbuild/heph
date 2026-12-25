@@ -208,7 +208,7 @@ pub type PluginFactory =
     Box<dyn FnOnce(&PluginInit, &Options) -> anyhow::Result<PluginParts> + Send + Sync>;
 
 /// One registered plugin and the full name of each component it contributed —
-/// what `heph tool plugins` lists.
+/// what `heph tool plugin list` lists.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct PluginInfo {
     pub name: String,
@@ -1921,7 +1921,7 @@ impl Engine {
     }
 
     /// Every registered plugin with the full names of its components, sorted
-    /// by plugin name. Surfaced via `heph tool plugins`.
+    /// by plugin name. Surfaced via `heph tool plugin list`.
     pub fn plugins(&self) -> Vec<&PluginInfo> {
         let mut plugins: Vec<&PluginInfo> = self.plugins.values().collect();
         plugins.sort_by(|a, b| a.name.cmp(&b.name));
@@ -2738,7 +2738,7 @@ mod tests {
             assert_eq!(info.functions, vec!["heph.bundle.from_opts"]);
         }
 
-        /// `heph tool plugins` lists each cache backend under its full name
+        /// `heph tool plugin list` lists each cache backend under its full name
         /// with the schemes it declared, and each presenter and source.
         #[tokio::test]
         async fn plugin_info_lists_backends_presenters_and_sources() {

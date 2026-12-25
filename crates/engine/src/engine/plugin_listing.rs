@@ -1,0 +1,151 @@
+//! What a manifest plugin is beyond its components, for `heph tool plugin
+//! list`: its version, where its manifest is pinned, the hosts it runs on and
+//! the state of each asset. Read from the manifest kept at load and the
+//! plugin store; nothing is fetched.
+
+use std::path::Path;
+
+use super::Engine;
+use super::plugin_load::stored_variant;
+use super::plugin_manifest::{Manifest, ManifestBase, Platform, ResolvedSource};
+
+/// A manifest plugin as `tool plugin list` shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestPluginInfo {
+    /// The plugin's own version, as its manifest writes it.
+    pub version: String,
+    /// Where `.hephconfig` pins the manifest: a `url:` without userinfo or
+    /// query, or a `path:` relative to the workspace root when under it.
+    pub manifest: String,
+    /// Whether its assets are `local`, used in place and live.
+    pub local: bool,
+    /// One row per host it runs on, by name.
+    pub hosts: Vec<HostInfo>,
+    /// One row per asset, by name.
+    pub assets: Vec<AssetInfo>,
+}
+
+/// A host a manifest plugin runs on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostInfo {
+    /// `<plugin>.<local>`, as the manifest names it.
+    pub name: String,
+    /// What the plugin needs from it, in the host's own format.
+    pub requires: serde_json::Value,
+    /// The `entries` kinds it runs, sorted by name.
+    pub provides: Vec<&'static str>,
+}
+
+/// One asset of a manifest plugin, on this platform.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetInfo {
+    pub name: String,
+    /// Named by `entries`, so fetched at load; lazy otherwise.
+    pub startup: bool,
+    /// Whether the selected variant is in the plugin store; `None` for a
+    /// `local` asset, used in place.
+    pub fetched: Option<bool>,
+    /// The selected variant's resolved url without userinfo or query (a
+    /// relative url in a `path:` manifest: the file it names); `None` for a
+    /// `local` asset or when no variant serves this platform.
+    pub url: Option<String>,
+    /// The selected variant's platform, `None` for a platform-less one.
+    pub platform: Option<String>,
+}
+
+impl Engine {
+    /// `name`'s manifest details, when it is a loaded manifest plugin. Holds
+    /// each stored asset's entry for a moment to tell whether it is fetched;
+    /// fetches nothing.
+    pub fn manifest_plugin_info(&self, name: &str) -> Option<ManifestPluginInfo> {
+        let loaded = self.plugin_files.get(name)?;
+        let store = self.plugin_files.store();
+        Some(describe(
+            &loaded.manifest,
+            &loaded.base,
+            &loaded.platform,
+            &self.cfg.root,
+            |variant| {
+                let store = store?;
+                Some(matches!(store.hold(variant, &|| false), Ok(Some(_))))
+            },
+        ))
+    }
+}
+
+/// `m`'s details on `platform`, `fetched` answering whether a stored variant
+/// is in the store (`None`: there is no store to ask).
+pub fn describe(
+    m: &Manifest,
+    base: &ManifestBase,
+    platform: &Platform,
+    root: &Path,
+    is_fetched: impl Fn(&hplugin_store::Variant) -> Option<bool>,
+) -> ManifestPluginInfo {
+    let hosts = m
+        .hosts()
+        .into_iter()
+        .map(|h| {
+            let mut provides: Vec<&'static str> = h.entries.iter().map(|e| e.kind.key()).collect();
+            provides.sort_unstable();
+            HostInfo {
+                name: h.host.name.clone(),
+                requires: h.host.requires.clone(),
+                provides,
+            }
+        })
+        .collect();
+    let startup = m.startup_assets();
+    let mut local = false;
+    let assets = m
+        .assets
+        .keys()
+        .map(|name| {
+            let selected = m.select_asset(name, platform, base).ok();
+            let platform = selected
+                .as_ref()
+                .and_then(|s| s.variant.platform.as_ref())
+                .map(Platform::to_string);
+            let stored = || {
+                let variant = stored_variant(selected.as_ref()?.variant)?;
+                Some(is_fetched(&variant).unwrap_or(false))
+            };
+            let (url, fetched) = match selected.as_ref().map(|s| &s.source) {
+                Some(ResolvedSource::Local { .. }) => {
+                    local = true;
+                    (None, None)
+                }
+                Some(ResolvedSource::Url(url)) => (Some(url.shown()), stored()),
+                Some(ResolvedSource::File { path, .. }) => (Some(shown_path(path, root)), stored()),
+                None => (None, Some(false)),
+            };
+            AssetInfo {
+                name: name.clone(),
+                startup: startup.contains(name.as_str()),
+                fetched,
+                url,
+                platform,
+            }
+        })
+        .collect();
+    let manifest = match base {
+        ManifestBase::Url(_) => base.shown(),
+        ManifestBase::Path(path) => shown_path(path, root),
+    };
+    ManifestPluginInfo {
+        version: m.version.clone(),
+        manifest,
+        local,
+        hosts,
+        assets,
+    }
+}
+
+/// `path` relative to the workspace root when under it, so the listing reads
+/// the same in every checkout; as is otherwise.
+fn shown_path(path: &Path, root: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .display()
+        .to_string()
+}

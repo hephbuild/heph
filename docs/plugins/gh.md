@@ -28,7 +28,7 @@ It is not built into heph. `<version>` is a heph release, and the
 release publishes beside the manifest. A local build is named with `path:` to
 its manifest instead of `url:`.
 
-`heph tool plugins` lists it once it loads, with its functions
+`heph tool plugin list` lists it once it loads, with its functions
 (`heph.gh.cli_token`, …), and `heph inspect functions` prints each one's
 documentation.
 
@@ -464,7 +464,7 @@ and CLIs that read this are on [the `oci` page](oci.md#recipes).
   //auth:github` prints the whole chain: each source, why it was skipped (with
   the fix on the next line), which applies, what it yields, and one
   `presented by gh.git, which accepts basic, bearer` line per presenter.
-  `heph tool plugins` shows whether `gh` loaded. The sources are labelled
+  `heph tool plugin list` shows whether `gh` loaded. The sources are labelled
   `env(GITHUB_TOKEN)` (`job_token`), `exec(gh from //tools:gh)`
   (`cli_token`) and `http($ACTIONS_ID_TOKEN_REQUEST_URL&audience=…)`
   (`actions_id_token`, and `oidc("gh.actions")`, which is it).
@@ -491,13 +491,13 @@ and CLIs that read this are on [the `oci` page](oci.md#recipes).
 
   ```
   `when = "ci:gh.actions"`: no registered CI detector `gh.actions` (registered: none);
-  a plugin registers one, and `heph tool plugins` lists the configured plugins
+  a plugin registers one, and `heph tool plugin list` lists the configured plugins
   ```
   ```
   heph.auth.oidc("gh.actions"): `gh.actions` would be the `gh` plugin's, and this workspace
   configures no plugin `gh` with identity-token providers: add its entry (`path:` or `url:` of
-  its manifest) to `plugins:` in `.hephconfig`. The providers are auth.generic; `heph tool
-  plugins` lists the configured plugins
+  its manifest) to `plugins:` in `.hephconfig`. The providers are auth.generic;
+  `heph tool plugin list` lists the configured plugins
   ```
   <!-- tested: crates/e2e/tests/credential.rs::{ci_gh_actions_without_the_gh_plugin_is_refused_at_parse, a_github_actions_oidc_without_the_gh_plugin_is_refused_naming_it} -->
 

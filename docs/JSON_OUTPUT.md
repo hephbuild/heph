@@ -220,8 +220,8 @@ meant to branch on, which each command's doc names.
 
 | Shape | Commands |
 |---|---|
-| list | `query`; `run` (below); `inspect packages`, `labels`, `hashout`, `deps`, `revdeps`, `path`, `states`, `functions`; `auth status`, `auth login`; `session list`; `tool plugins`, `tool cache measure-latency`, `tool scratch ls`, `push`, `pull` |
-| record | `version`, `validate`; `inspect hashin`, `outputs`, `failure` (`null` when none), `file`; `auth explain`, `auth logout`; `session show`, `session inflight`; `tool gc`, `clean`, `build-fmt`, `resolve-plugins`, `telemetry status`, `coreutils list`, `coreutils which`, `scratch head`, `path`, `rm`; every `tool codegen` command; `tool build-lsp --explain` |
+| list | `query`; `run` (below); `inspect packages`, `labels`, `hashout`, `deps`, `revdeps`, `path`, `states`, `functions`; `auth status`, `auth login`; `session list`; `tool plugin list`, `tool cache measure-latency`, `tool scratch ls`, `push`, `pull` |
+| record | `version`, `validate`; `inspect hashin`, `outputs`, `failure` (`null` when none), `file`; `auth explain`, `auth logout`; `session show`, `session inflight`; `tool gc`, `clean`, `build-fmt`, `resolve-plugins`, `plugin pack`, `plugin check`, `telemetry status`, `coreutils list`, `coreutils which`, `scratch head`, `path`, `rm`; every `tool codegen` command; `tool build-lsp --explain` |
 | always JSON, unstable | `inspect spec`, `inspect def` |
 | always JSON | `tool config-schema` |
 
@@ -721,21 +721,27 @@ recorded failure. Before contract 2, `query` and
 `inspect revdeps` printed `[]`, and `inspect failure` printed `null`, and
 each exited 0 for a missing target.
 
-### `heph tool plugins`
+### `heph tool plugin list`
 
 One element per registered plugin, sorted by name; each component under the
 full name it is reachable by (`<plugin>` or `<plugin>.<local>`), each list
-sorted.
+sorted. `heph tool plugins`, which printed the same rows up to `sources`, is
+removed.
 
 | Field | Meaning |
 |---|---|
-| `name`, `source` | the plugin's name, and where it came from (`builtin plugin "fs"`, or a cdylib's path and manifest). `source`'s wording is not contract |
+| `name`, `source` | the plugin's name, and where it came from (`builtin plugin "fs"`, or a manifest plugin's name, version and manifest). `source`'s wording is not contract |
 | `provider` | its provider; null when it has none |
 | `drivers`, `runners` | its drivers and exec runners |
 | `functions` | its functions, as a source file calls them: `heph.<plugin>.<fn>` |
 | `hooks` | how many hooks it registered |
 | `cache_backends` | its remote cache backends, each `{name, schemes, https_hosts}`: `schemes` are the URI schemes it serves, without `://` (`["s3", "s3a"]`). A cache whose URI has one of them needs this plugin in `plugins:`. `https_hosts` are the `https://` hosts it claims, each `{suffix, hosts}`: the host suffix, and the patterns (`*` a run within one label, `**` any run, `{name}` a non-empty one) of the hosts under it that are claimed. A cache on a claimed host is refused, naming the URI on the backend's scheme |
 | `presenters`, `sources` | its credential presenters and credential sources (see `docs/CREDENTIALS.md`) |
+| `version` | a manifest plugin's own version; null for a builtin |
+| `hosts` | each host its entries run on, sorted by name, `{name, requires, provides}`: the host's `<plugin>.<local>` name, what the plugin requires of it in the host's own format (any JSON value), and the `entries` kinds it runs. Empty for a builtin |
+| `manifest` | where `.hephconfig` pins its manifest: a url without userinfo or query, or a path relative to the workspace root; null for a builtin |
+| `assets` | each asset by name, `{name, startup, fetched, url, platform}`: named by `entries` and fetched at load, or lazy; whether it is in the plugin store (null for a `local` asset); the resolved url without userinfo or query (null for a `local` asset); the selected variant's platform, `linux/amd64` (null for a platform-less one). Empty for a builtin |
+| `local` | whether its assets are `local`: used in place, and live |
 
 `cache_backends` (with its `https_hosts`), `presenters` and `sources` were
 added in contract 2; a plugin with none has an empty list. The command works while a configured
@@ -792,6 +798,7 @@ These have no output flags; `--json`, `--fields` or `--jq` on them exits 2.
 | `heph log` | its output is the log's bytes | `heph inspect failure --json` for the log's path |
 | `heph session attach` | a terminal UI | `heph session show --json` |
 | `heph inspect deps -i` | a terminal UI | `heph inspect deps --json` |
+| `heph tool plugin add` | its result is the `.hephconfig` entry it writes | `heph tool plugin list --json` shows the plugin after |
 | `heph tool completions` | its output is a shell script | |
 | `heph tool coreutils run` | its output is the applet's; after the applet's name every argument is the applet's | |
 | `heph tool build-lsp` (server) | it speaks JSON-RPC on stdio | `--explain … --json` |

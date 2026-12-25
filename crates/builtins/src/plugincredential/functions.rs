@@ -363,7 +363,7 @@ impl PluginFn for Oidc {
             anyhow::bail!(
                 "heph.auth.oidc names no identity-token provider: name one, as in \
                  `heph.auth.oidc(\"{example}\", audience = …)`; the providers are {}. A \
-                 plugin's provider is `<plugin>.<name>`; `heph tool plugins` lists the \
+                 plugin's provider is `<plugin>.<name>`; `heph tool plugin list` lists the \
                  configured plugins",
                 providers(&registry)
             );
@@ -410,7 +410,7 @@ impl Oidc {
                 )
             };
             anyhow::bail!(
-                "heph.auth.oidc({reference:?}): {why}. The providers are {}; `heph tool plugins` \
+                "heph.auth.oidc({reference:?}): {why}. The providers are {}; `heph tool plugin list` \
                  lists the configured plugins",
                 providers(&registry)
             );
@@ -470,7 +470,7 @@ fn oidc_def(functions: Arc<FunctionSlot>) -> PluginFnDef {
               `provider` is required, and named as every plugin component is: \
               `auth.generic` (a token named by variable or file), or `<plugin>.<name>`, a \
               provider a configured plugin declares, whose function this calls with the same \
-              arguments; `heph tool plugins` lists the configured plugins."
+              arguments; `heph tool plugin list` lists the configured plugins."
             .to_string(),
         func: Arc::new(Oidc { functions }),
     }
@@ -1303,7 +1303,7 @@ mod tests {
             "heph.auth.oidc(\"idp.fixture_ci\"): `idp.fixture_ci` would be the `idp` plugin's",
             "to `plugins:` in `.hephconfig`",
             "The providers are auth.generic;",
-            "heph tool plugins",
+            "heph tool plugin list",
         ] {
             assert!(msg.contains(want), "{want:?} missing from: {msg}");
         }

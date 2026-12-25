@@ -29,6 +29,8 @@ pub mod plugin_host;
 mod plugin_load;
 pub use hplugin_store::Removal as PluginStoreRemoval;
 pub use plugin_load::manifest as plugin_manifest;
+pub use plugin_load::pack as plugin_pack;
+pub use plugin_load::remote as plugin_remote;
 pub use plugin_load::{PluginLoad, remove_legacy_plugin_cache};
 pub mod approval;
 pub mod diag;
@@ -148,6 +150,7 @@ pub mod invoke;
 pub mod log_api;
 pub(crate) mod max_age_local;
 mod plugin_files;
+pub mod plugin_listing;
 pub mod wall_clock;
 pub use log_api::{
     FollowStep, LogFollower, LogInfo, LogNotStreamed, LogOptions, LogSource, LogUnavailable,

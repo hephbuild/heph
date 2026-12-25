@@ -380,7 +380,7 @@ Which CI system a job runs in is not the core's to know:
 
   ```
   `when = "ci:gh.actions"`: no registered CI detector `gh.actions` (registered: none);
-  a plugin registers one, and `heph tool plugins` lists the configured plugins
+  a plugin registers one, and `heph tool plugin list` lists the configured plugins
   ```
 
   Two plugins registering one name is refused when the second registers.
@@ -675,7 +675,7 @@ providers there are:
 ```
 heph.auth.oidc names no identity-token provider: name one, as in
 `heph.auth.oidc("auth.generic", audience = …)`; the providers are auth.generic, gh.actions.
-A plugin's provider is `<plugin>.<name>`; `heph tool plugins` lists the configured plugins
+A plugin's provider is `<plugin>.<name>`; `heph tool plugin list` lists the configured plugins
 ```
 
 So does a reference no configured plugin declares, saying which half is
@@ -684,8 +684,8 @@ missing — the plugin, or the provider in a plugin that is configured:
 ```
 heph.auth.oidc("gh.actions"): `gh.actions` would be the `gh` plugin's, and this workspace
 configures no plugin `gh` with identity-token providers: add its entry (`path:` or `url:` of
-its manifest) to `plugins:` in `.hephconfig`. The providers are auth.generic; `heph tool
-plugins` lists the configured plugins
+its manifest) to `plugins:` in `.hephconfig`. The providers are auth.generic;
+`heph tool plugin list` lists the configured plugins
 ```
 
 The reference is the function's argument only: the source it returns
@@ -1152,7 +1152,7 @@ presenter takes.
 
 The presenter still checks its own config when the credential is parsed, so
 a missing setting or a value it cannot render fails there, in the
-presenter's words, on every machine. `heph tool plugins` lists the
+presenter's words, on every machine. `heph tool plugin list` lists the
 presenters a workspace has. Errors name what to write instead:
 
 - no `presenter` key, an empty one, or a value that is neither a string nor a
@@ -2213,7 +2213,7 @@ plugin may claim one of them. Any other scheme is served by whichever plugin
 registers it: a plugin listed in `plugins:` declares the URI schemes its cache
 backend serves, and each scheme belongs to one plugin (two plugins declaring
 the same scheme is an error naming both). heph links no object store of its
-own. `heph tool plugins` lists the configured plugins and the schemes each
+own. `heph tool plugin list` lists the configured plugins and the schemes each
 one's backends serve (`--json`: `cache_backends[].schemes`).
 
 The plugins heph releases that serve a scheme, each page with the cache's
@@ -2253,7 +2253,7 @@ when the engine starts, since a plain HTTP cache would reach it without
 signing, and the error gives the rewritten URI:
 
 ```
-remote cache uri https://<bucket>.s3.<region>.amazonaws.com/<path> is a cloud object store's own host over https://, which a plain HTTP cache would reach without signing: write it as `s3://<bucket>/<path>`, which the cache backend `aws.s3` serves (`heph tool plugins` lists the schemes each configured plugin serves; see "Who serves a cache's scheme" in docs/CREDENTIALS.md)
+remote cache uri https://<bucket>.s3.<region>.amazonaws.com/<path> is a cloud object store's own host over https://, which a plain HTTP cache would reach without signing: write it as `s3://<bucket>/<path>`, which the cache backend `aws.s3` serves (`heph tool plugin list` lists the schemes each configured plugin serves; see "Who serves a cache's scheme" in docs/CREDENTIALS.md)
 ```
 <!-- tested: crates/e2e/tests/e2e/cache_backend_plugin.rs::a_cloud_store_host_behind_https_is_refused_by_its_plugin -->
 
@@ -2261,7 +2261,7 @@ Without the plugin, the same URI is a plain HTTP cache, sent unsigned. A
 401 or 403 on an `https://` cache with no `credential:` turns it off for the
 run with a warning that adds: if the host is a cloud object store, write the
 URI on the scheme its plugin serves and add that plugin to `plugins:`. Each
-plugin's page lists the hosts it claims, and `heph tool plugins` shows them
+plugin's page lists the hosts it claims, and `heph tool plugin list` shows them
 under each configured backend: one `https` line per suffix, with the
 patterns of the hosts under it that are claimed (`--json`:
 `cache_backends[].https_hosts[]`, each `{suffix, hosts}`).
@@ -2271,13 +2271,13 @@ no configured plugin serves stops the command when the engine starts, with no
 flag to skip it; remove the cache from `caches:` to build without it:
 
 ```
-remote cache `shared` uses the scheme `s3://`, which no configured plugin provides: add the plugin that provides `s3://` to `plugins:` in `.hephconfig` (its environment variables are read by that plugin once it is configured), or remove the cache `shared` from `caches:` (`heph tool plugins` lists what each configured plugin provides; see "Who serves a cache's scheme" in docs/CREDENTIALS.md)
+remote cache `shared` uses the scheme `s3://`, which no configured plugin provides: add the plugin that provides `s3://` to `plugins:` in `.hephconfig` (its environment variables are read by that plugin once it is configured), or remove the cache `shared` from `caches:` (`heph tool plugin list` lists what each configured plugin provides; see "Who serves a cache's scheme" in docs/CREDENTIALS.md)
 ```
 
 The commands that use no remote cache leave such a cache out with a warning
 instead, and keep every other cache: `heph query`, every `heph auth` command,
 `heph inspect labels`, `path`, `revdeps`, `file` and `failure`, `heph log`,
-`heph tool plugins` and `heph tool build-lsp`. Every other command that builds
+`heph tool plugin list` and `heph tool build-lsp`. Every other command that builds
 an engine refuses to start (`heph validate` included). `heph validate --json`
 reports the refusal typed: one problem with `check` `config`, about
 `.hephconfig`, whose `add_cache_plugin` hint is the remedy (`docs/JSON_OUTPUT.md`).

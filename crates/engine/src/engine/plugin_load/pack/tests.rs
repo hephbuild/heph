@@ -1,0 +1,185 @@
+use super::*;
+
+const FUNCTIONS: &str = "def app(name):\n    pass\n";
+
+/// A development plugin `p` in a fresh directory: `src/` holding
+/// `functions.star`, and `plugin.json` naming `assets` (JSON text).
+fn dev(assets: &str) -> (hcore::fsutil::TempDir, PathBuf) {
+    let dir = hcore::fsutil::tempdir().expect("tempdir");
+    let root = dir.path().join("p");
+    std::fs::create_dir_all(root.join("src")).expect("mkdir");
+    std::fs::write(root.join("src/functions.star"), FUNCTIONS).expect("write");
+    std::fs::write(
+        root.join("plugin.json"),
+        format!(
+            r#"{{"manifest": 1, "name": "p", "version": "1.0.0",
+                "host": {{"name": "buildfile.starlark", "requires": 1}},
+                "entries": {{"functions": "src/functions.star"}},
+                "assets": {assets}}}"#
+        ),
+    )
+    .expect("write manifest");
+    (dir, root)
+}
+
+fn opts(root: &Path) -> PackOptions {
+    PackOptions {
+        out: root.join("dist"),
+        dir_encoding: DirEncoding::TarZstd,
+        base_url: None,
+    }
+}
+
+/// A symlink, or two names one case-insensitive filesystem holds as one
+/// file, in a `local` directory fails `pack`, and nothing is written.
+#[test]
+fn plugin_pack_refuses_tree_rules() {
+    let (_dir, root) = dev(r#"{"src": [{"local": "src"}]}"#);
+    std::os::unix::fs::symlink("functions.star", root.join("src/link.star")).expect("symlink");
+    let err = pack(&root.join("plugin.json"), &opts(&root))
+        .expect_err("a symlink is refused")
+        .to_string();
+    assert!(
+        err.contains("asset src (")
+            && err.ends_with(
+                "is a symlink at link.star; plugin trees hold regular files and directories only"
+            ),
+        "{err}"
+    );
+    assert!(!root.join("dist").exists(), "nothing written");
+
+    // `ı` folds to `i` under the tree rules but not on APFS, so both files
+    // exist on every platform this runs on.
+    let (_dir, root) = dev(r#"{"src": [{"local": "src"}]}"#);
+    std::fs::write(root.join("src/i.star"), "").expect("write");
+    std::fs::write(root.join("src/\u{131}.star"), "").expect("write");
+    let err = pack(&root.join("plugin.json"), &opts(&root))
+        .expect_err("a case collision is refused")
+        .to_string();
+    assert!(err.contains("asset src ("), "{err}");
+    assert!(!root.join("dist").exists(), "nothing written");
+}
+
+/// A packed directory parses back with every file checksummed, `entries`
+/// as written, and leaves the manifest and the output out of a `.` tree.
+#[test]
+fn pack_publishes_dot_without_manifest_or_output() {
+    let (_dir, root) = dev(r#"{"src": [{"local": "."}]}"#);
+    std::fs::write(
+        root.join("plugin.json"),
+        r#"{"manifest": 1, "name": "p", "version": "1.0.0",
+            "host": {"name": "buildfile.starlark", "requires": 1},
+            "entries": {"functions": "src/src/functions.star"},
+            "assets": {"src": [{"local": "."}]}}"#,
+    )
+    .expect("write manifest");
+    std::fs::create_dir_all(root.join("dist")).expect("mkdir");
+    std::fs::write(root.join("dist/stale"), "x").expect("write");
+    let packed = pack(&root.join("plugin.json"), &opts(&root)).expect("packs");
+    assert_eq!(packed.manifest, root.join("dist/p-plugin.json"));
+    let names: Vec<String> = packed
+        .files
+        .iter()
+        .map(|f| {
+            f.path
+                .file_name()
+                .expect("name")
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(
+        names,
+        ["p-src.tar.zst", "p-plugin.json", "p-plugin.json.sha256"]
+    );
+    let text = std::fs::read_to_string(&packed.manifest).expect("read");
+    let doc: Value = serde_json::from_str(&text).expect("json");
+    assert_eq!(doc["entries"]["functions"], "src/src/functions.star");
+    assert_eq!(doc["assets"]["src"][0]["url"], "p-src.tar.zst");
+    assert_eq!(doc["assets"]["src"][0]["encoding"], "tar+zstd");
+    assert_eq!(
+        std::fs::read_to_string(root.join("dist/p-plugin.json.sha256")).expect("read"),
+        format!("{}\n", sha256_bytes(text.as_bytes()))
+    );
+
+    let tar = zstd::decode_all(File::open(root.join("dist/p-src.tar.zst")).expect("open"))
+        .expect("unzstd");
+    let mut entries: Vec<String> = tar::Archive::new(tar.as_slice())
+        .entries()
+        .expect("entries")
+        .map(|e| {
+            e.expect("entry")
+                .path()
+                .expect("path")
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    entries.sort_unstable();
+    assert_eq!(entries, ["src/functions.star"]);
+}
+
+/// A native plugin whose `entries` name every credential and cache kind
+/// (`presenters`, `sources`, `cache_backends`) publishes them as written,
+/// and the published manifest parses back with each kind on its host.
+#[test]
+fn pack_keeps_credential_and_cache_entries() {
+    let dir = hcore::fsutil::tempdir().expect("tempdir");
+    let root = dir.path().join("p");
+    std::fs::create_dir_all(&root).expect("mkdir");
+    std::fs::write(root.join("libp.so"), b"not a library").expect("write lib");
+    std::fs::write(
+        root.join("plugin.json"),
+        r#"{"manifest": 1, "name": "p", "version": "1.0.0",
+            "host": {"name": "core.native", "requires": "0.27.0"},
+            "entries": {"cache_backends": "lib", "presenters": "lib",
+                        "sources": "lib", "drivers": "lib"},
+            "assets": {"lib": [{"local": "libp.so"}]}}"#,
+    )
+    .expect("write manifest");
+    let packed = pack(&root.join("plugin.json"), &opts(&root)).expect("packs");
+    let text = std::fs::read_to_string(&packed.manifest).expect("read");
+    let doc: Value = serde_json::from_str(&text).expect("json");
+    assert_eq!(
+        doc["entries"],
+        serde_json::json!({"cache_backends": "lib", "presenters": "lib",
+                           "sources": "lib", "drivers": "lib"})
+    );
+    let parsed = manifest::parse_manifest_bytes(
+        text.as_bytes(),
+        &packed.manifest.display().to_string(),
+        ManifestOrigin::Path,
+    )
+    .expect("the published manifest parses");
+    let mut kinds: Vec<(&str, &str)> = parsed
+        .entries
+        .iter()
+        .map(|e| (e.kind.key(), e.host.name.as_str()))
+        .collect();
+    kinds.sort_unstable();
+    assert_eq!(
+        kinds,
+        [
+            ("cache_backends", "core.native"),
+            ("drivers", "core.native"),
+            ("presenters", "core.native"),
+            ("sources", "core.native"),
+        ]
+    );
+}
+
+/// Two outputs with one file name are refused, naming both assets.
+#[test]
+fn pack_refuses_output_collision() {
+    let (_dir, root) = dev(r#"{"src": [{"local": "src"}],
+            "b": [{"local": "b", "os": "linux", "arch": "amd64"}],
+            "b_linux_amd64": [{"local": "b"}]}"#);
+    std::fs::write(root.join("b"), "b").expect("write");
+    let err = pack(&root.join("plugin.json"), &opts(&root))
+        .expect_err("collision")
+        .to_string();
+    assert_eq!(
+        err,
+        "pack: assets b and b_linux_amd64 both write p-b_linux_amd64.zst; rename one"
+    );
+}

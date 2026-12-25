@@ -354,6 +354,29 @@ the function only *declares* targets and must stay pure (no network, no
 environment), and `asset_url` refusing a URL outside `api_url` is a security
 property: the credentials are sent to whatever URL it writes.
 
+### Hosted plugins
+
+Every `path:`/`url:` plugin is a manifest (`manifest: 1`): a name, a
+version, `assets` (each a set of per-platform variants fetched by `url` with a
+mandatory `checksum`, or `local` in place) and `entries` naming the host that
+runs each component: `core.native` (the engine's cdylib loader) or
+`buildfile.starlark` (Starlark plugins, functions only). The parser is
+`crates/engine/src/engine/plugin_load/manifest.rs`, loading and hosts
+`plugin_load.rs`/`plugin_host.rs`, the content-addressed store
+`crates/plugin-store` (`~/.heph/plugins/store`), `//@heph/plugin` asset
+targets `plugin_files.rs`, the Starlark host
+`crates/plugin-buildfile/src/pluginbuildfile/scripted.rs`, and the CLI
+`heph tool plugin list|pack|add|check` (`src/commands/tool/plugin/`).
+
+Read `docs/PLUGINS.md` before touching it. The one thing to know going in:
+**nothing about where or how a plugin was installed reaches a hash**: not its
+version, url (as written or resolved), store key or store path. A plugin
+function's output is hashed as the targets it declares, and the one
+plugin-derived identity is a `//@heph/plugin` asset target's hashout, which
+binds the file's out path to the store-key preimage taken from the manifest
+(checksum, encoding, executable, unpack versions), never to the url or the
+downloaded bytes. A mirrored release must not miss; a re-published asset must.
+
 ### Failure outputs
 
 A failed target's slot (`<home>/failures/<addr-key>/`) holds its `log.txt`, its

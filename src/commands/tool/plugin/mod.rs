@@ -1,0 +1,90 @@
+//! `heph tool plugin list|pack|add|check`: the one command group for
+//! plugins (D26). `heph tool plugins` is removed, with no alias (D46).
+
+pub mod add;
+pub mod check;
+pub mod list;
+pub mod pack;
+
+use crate::tui::session::SessionSlot;
+use clap::Subcommand;
+use std::sync::Arc;
+
+use crate::commands::GlobalOptions;
+use crate::tui::LogSink;
+
+#[derive(clap::Args)]
+pub struct PluginArgs {
+    #[command(subcommand)]
+    pub command: PluginCommands,
+}
+
+#[derive(Subcommand)]
+pub enum PluginCommands {
+    /// List the loaded plugins, their components, hosts and assets
+    ///
+    /// Prints every registered plugin (builtins and the `plugins:` entries)
+    /// with where it came from, then each provider, driver, function and exec
+    /// runner it contributes, under the name a BUILD file uses: a driver as
+    /// `driver = "<plugin>.<local>"`, a function as `heph.<plugin>.<fn>`. A
+    /// manifest plugin also shows its version, each host with the kinds it
+    /// runs, and each asset as start-up or lazy and fetched or not; a
+    /// `local` plugin shows `local (live)`.
+    ///
+    /// Example: `heph tool plugin list --json`
+    List(list::Args),
+    /// Publish a development manifest's local assets beside a url manifest
+    ///
+    /// Reads the development manifest in `<dir>` (its one `plugin.json` or
+    /// `<name>-plugin.json`, or the file given) and writes, into `--out`
+    /// (default `dist` beside the manifest), every `local` asset under its
+    /// own name, `<plugin>-<asset>[_<os>_<arch>].<ext>`: a directory as
+    /// `tar+zstd` (`--encoding tar` for uncompressed), held to every tree
+    /// rule, a file as `zstd` with `executable` from its mode. Then the
+    /// published manifest, `<plugin>-plugin.json`, all-`url` with relative
+    /// urls (absolute under `--base-url`), and its checksum in
+    /// `<plugin>-plugin.json.sha256`. Nothing is written unless every check
+    /// passes. Upload the files together with the manifest.
+    ///
+    /// Example: `heph tool plugin pack plugins/node --json`
+    Pack(pack::Args),
+    /// Install a published plugin: pin its manifest in `.hephconfig`
+    ///
+    /// Fetches the manifest at `<MANIFEST_URL>`, and no asset, and checks it
+    /// against this heph: each host is known and accepts its `requires`, and
+    /// every start-up asset has a variant for this platform. Prints the
+    /// plugin's name, version and what each host provides, and that
+    /// installing it trusts its author with code execution; then appends a
+    /// `url:` entry with the manifest's checksum to `plugins:`. A plugin
+    /// already loaded, or a manifest it refuses, writes nothing.
+    ///
+    /// Example: `heph tool plugin add https://example.com/v1/node-plugin.json`
+    Add(add::Args),
+    /// Check a plugin's manifest, then load it and evaluate every module
+    ///
+    /// Runs everything `pack` checks (the known `os`, `arch` and `encoding`
+    /// lists included) on a plugin directory, its manifest or a published
+    /// manifest's url, and lists the platforms each asset covers. Then loads
+    /// the plugin into an empty workspace, fetching a `url` manifest's
+    /// start-up assets and no other, and evaluates every module of a
+    /// Starlark plugin; the first error names its `@<name>/<relpath>:<line>`.
+    ///
+    /// Example: `heph tool plugin check plugins/node --json`
+    Check(check::Args),
+}
+
+impl PluginArgs {
+    pub fn execute(
+        &self,
+        sink: LogSink,
+        session: &Arc<SessionSlot>,
+        global: &GlobalOptions,
+    ) -> anyhow::Result<()> {
+        match &self.command {
+            PluginCommands::List(a) => list::execute(a, sink, session, global),
+            PluginCommands::Pack(a) => pack::execute(a),
+            PluginCommands::Add(a) => add::execute(a, sink, session, global),
+            PluginCommands::Check(a) => check::execute(a),
+        }
+    }
+}

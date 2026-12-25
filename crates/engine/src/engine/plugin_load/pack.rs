@@ -1,0 +1,547 @@
+//! `heph tool plugin pack`: a development manifest's `local` assets
+//! published as files beside an all-`url` manifest, ready to upload
+//! together (D21, D44).
+//!
+//! - Each `local` variant becomes one file named
+//!   `<plugin>-<asset>[_<os>_<arch>].<ext>`: a directory as `tar+zstd` (or
+//!   `tar`), held to every tree rule, a file as `zstd` with `executable` from
+//!   its mode.
+//! - The published manifest is `<plugin>-plugin.json`, with relative urls
+//!   (absolute ones under `--base-url`), encodings and checksums filled in,
+//!   at `manifest: 1`; its own checksum goes to `<plugin>-plugin.json.sha256`.
+//! - `host` and `entries` are copied as written, so an entry keeps its form.
+//! - Everything is checked before the first file is written: the parse, the
+//!   publisher's lists ([`Manifest::check_publishable`]), the tree rules, the
+//!   output names, and the published manifest itself, parsed back.
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+
+use anyhow::Context as _;
+use hplugin_store::{MAX_ASSET_BYTES, MAX_ASSET_ENTRIES, NodeKind, TreeViolation, check_tree};
+use serde_json::{Map, Value};
+
+use super::manifest::{
+    self, Encoding, FORMAT_VERSION, Manifest, ManifestBase, ManifestOrigin, Platform, VariantSource,
+};
+
+/// How `pack` writes a `local` directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DirEncoding {
+    /// `tar+zstd`, the default.
+    #[default]
+    TarZstd,
+    /// `tar`, uncompressed.
+    Tar,
+}
+
+impl DirEncoding {
+    fn encoding(self) -> Encoding {
+        match self {
+            Self::TarZstd => Encoding::TarZstd,
+            Self::Tar => Encoding::Tar,
+        }
+    }
+}
+
+/// Where and how `pack` writes.
+#[derive(Debug, Clone)]
+pub struct PackOptions {
+    /// The directory the published manifest and its files go to.
+    pub out: PathBuf,
+    pub dir_encoding: DirEncoding,
+    /// Absolute urls under this base instead of relative ones.
+    pub base_url: Option<String>,
+}
+
+/// One file `pack` wrote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackedFile {
+    pub path: PathBuf,
+    /// What it is: an asset variant, the manifest, or its checksum.
+    pub role: PackedRole,
+}
+
+/// What a [`PackedFile`] holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PackedRole {
+    Asset {
+        name: String,
+        platform: Option<Platform>,
+        encoding: Encoding,
+        checksum: String,
+    },
+    Manifest {
+        checksum: String,
+    },
+    Checksum,
+}
+
+/// What `pack` wrote.
+#[derive(Debug)]
+pub struct Packed {
+    pub name: String,
+    pub version: String,
+    /// The published manifest.
+    pub manifest: PathBuf,
+    /// Its own checksum, the value a `.hephconfig` `url:` entry pins.
+    pub checksum: String,
+    /// Every file written, assets first in name and platform order, then the
+    /// manifest and its checksum.
+    pub files: Vec<PackedFile>,
+    /// Publisher warnings (plain `http`) on the published manifest.
+    pub warnings: Vec<String>,
+}
+
+/// The development manifest `pack` and `check` read for `path`: the file
+/// itself, or in a directory the one file named `plugin.json` or
+/// `*-plugin.json`.
+pub fn find_manifest(path: &Path) -> anyhow::Result<PathBuf> {
+    let meta = std::fs::metadata(path).with_context(|| format!("reading {}", path.display()))?;
+    if !meta.is_dir() {
+        return Ok(path.to_path_buf());
+    }
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(path).with_context(|| format!("listing {}", path.display()))? {
+        let entry = entry.with_context(|| format!("listing {}", path.display()))?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let is_manifest = name == "plugin.json" || name.ends_with("-plugin.json");
+        if is_manifest && entry.file_type().is_ok_and(|t| t.is_file()) {
+            found.push(name.to_owned());
+        }
+    }
+    found.sort_unstable();
+    match found.as_slice() {
+        [one] => Ok(path.join(one)),
+        [] => anyhow::bail!(
+            "{} holds no plugin manifest (plugin.json or <name>-plugin.json); pass the manifest \
+             file",
+            path.display()
+        ),
+        many => anyhow::bail!(
+            "{} holds {} plugin manifests ({}); pass the one to use",
+            path.display(),
+            many.len(),
+            many.join(", ")
+        ),
+    }
+}
+
+/// One output `pack` plans: a `local` variant and the file it becomes.
+#[derive(Debug)]
+struct Planned {
+    asset: String,
+    platform: Option<Platform>,
+    source: PathBuf,
+    encoding: Encoding,
+    executable: bool,
+    file: String,
+    /// A directory's files, `(relpath, path)`, sorted by relpath.
+    members: Vec<(String, PathBuf)>,
+}
+
+/// `<plugin>-<asset>[_<os>_<arch>].<ext>`.
+pub fn asset_file_name(
+    plugin: &str,
+    asset: &str,
+    platform: Option<&Platform>,
+    encoding: Encoding,
+) -> String {
+    let ext = match encoding {
+        Encoding::Zstd => "zst",
+        Encoding::TarZstd => "tar.zst",
+        Encoding::Tar => "tar",
+        Encoding::Identity => "bin",
+        Encoding::Gzip => "gz",
+        Encoding::TarGzip => "tar.gz",
+        Encoding::Zip => "zip",
+    };
+    match platform {
+        Some(p) => format!("{plugin}-{asset}_{}_{}.{ext}", p.os, p.arch),
+        None => format!("{plugin}-{asset}.{ext}"),
+    }
+}
+
+/// `<plugin>-plugin.json`.
+pub fn manifest_file_name(plugin: &str) -> String {
+    format!("{plugin}-plugin.json")
+}
+
+fn prefix(m: &Manifest) -> String {
+    format!("plugin {:?} (manifest {})", m.name, m.src)
+}
+
+/// Publishes the development manifest at `manifest_path` (see the module
+/// docs). Nothing is written unless every check passes.
+pub fn pack(manifest_path: &Path, opts: &PackOptions) -> anyhow::Result<Packed> {
+    // Absolute, so a `local: "."` beside a bare `plugin.json` has a parent.
+    let manifest_path = &std::path::absolute(manifest_path)
+        .with_context(|| format!("resolving {}", manifest_path.display()))?;
+    let src = manifest_path.display().to_string();
+    let bytes =
+        std::fs::read(manifest_path).with_context(|| format!("reading plugin manifest {src}"))?;
+    let m = manifest::parse_manifest_bytes(&bytes, &src, ManifestOrigin::Path)?;
+    m.check_publishable(None)?;
+    let raw: Map<String, Value> =
+        serde_json::from_slice(&bytes).with_context(|| format!("reading plugin manifest {src}"))?;
+
+    // Left out of a `local: "."` tree: the manifest and pack's own output.
+    let excluded: Vec<PathBuf> = [manifest_path, opts.out.as_path()]
+        .into_iter()
+        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .collect();
+    let plan = plan(&m, manifest_path, opts.dir_encoding, &excluded)?;
+
+    let out_manifest = opts.out.join(manifest_file_name(&m.name));
+    let url_of = |file: &str| match &opts.base_url {
+        Some(base) => format!("{}/{file}", base.trim_end_matches('/')),
+        None => file.to_owned(),
+    };
+    // The published manifest, checked before anything is written: the
+    // checksums are placeholders until the files exist.
+    let placeholder = format!("sha256:{}", "0".repeat(64));
+    let draft = published(&raw, &plan, &url_of, |_| placeholder.as_str())?;
+    check_published(&draft, &out_manifest)?;
+
+    std::fs::create_dir_all(&opts.out)
+        .with_context(|| format!("creating {}", opts.out.display()))?;
+    let mut files = Vec::with_capacity(plan.len() + 2);
+    let mut checksums = Vec::with_capacity(plan.len());
+    for p in &plan {
+        let path = opts.out.join(&p.file);
+        write_asset(p, &path).with_context(|| {
+            format!(
+                "{}: writing asset {} to {}",
+                prefix(&m),
+                p.asset,
+                path.display()
+            )
+        })?;
+        let checksum = sha256_file(&path)?;
+        checksums.push(checksum.clone());
+        files.push(PackedFile {
+            path,
+            role: PackedRole::Asset {
+                name: p.asset.clone(),
+                platform: p.platform.clone(),
+                encoding: p.encoding,
+                checksum,
+            },
+        });
+    }
+    let text = published(&raw, &plan, &url_of, |i| {
+        checksums
+            .get(i)
+            .map_or(placeholder.as_str(), String::as_str)
+    })?;
+    let warnings = check_published(&text, &out_manifest)?;
+    std::fs::write(&out_manifest, &text)
+        .with_context(|| format!("writing {}", out_manifest.display()))?;
+    let checksum = sha256_bytes(text.as_bytes());
+    let sidecar = opts
+        .out
+        .join(format!("{}.sha256", manifest_file_name(&m.name)));
+    std::fs::write(&sidecar, format!("{checksum}\n"))
+        .with_context(|| format!("writing {}", sidecar.display()))?;
+    files.push(PackedFile {
+        path: out_manifest.clone(),
+        role: PackedRole::Manifest {
+            checksum: checksum.clone(),
+        },
+    });
+    files.push(PackedFile {
+        path: sidecar,
+        role: PackedRole::Checksum,
+    });
+    Ok(Packed {
+        name: m.name.clone(),
+        version: m.version.clone(),
+        manifest: out_manifest,
+        checksum,
+        files,
+        warnings,
+    })
+}
+
+/// Every output, in asset and platform order, with its tree listed and
+/// checked; refuses a url asset, a variant set mixing files and
+/// directories, and two outputs with one file name.
+fn plan(
+    m: &Manifest,
+    manifest_path: &Path,
+    dir_encoding: DirEncoding,
+    excluded: &[PathBuf],
+) -> anyhow::Result<Vec<Planned>> {
+    let mut plan = Vec::new();
+    let mut names: BTreeMap<String, &str> = BTreeMap::new();
+    for (name, asset) in &m.assets {
+        let mut kind = None;
+        for variant in asset.variants() {
+            let VariantSource::Local { path } = &variant.source else {
+                anyhow::bail!(
+                    "{}: asset {name} has a url; pack publishes a development manifest, whose \
+                     assets are all local",
+                    prefix(m)
+                );
+            };
+            let source = manifest::url::resolve_local(path, manifest_path);
+            let meta = std::fs::symlink_metadata(&source).with_context(|| {
+                format!("{}: local asset {name} ({})", prefix(m), source.display())
+            })?;
+            let is_dir = if meta.is_dir() {
+                true
+            } else if meta.is_file() {
+                false
+            } else {
+                anyhow::bail!(
+                    "{}: local asset {name} ({}) is not a regular file or a directory",
+                    prefix(m),
+                    source.display()
+                );
+            };
+            if kind.is_some_and(|k| k != is_dir) {
+                anyhow::bail!(
+                    "{}: asset {name} mixes a file and a directory across its variants; the \
+                     variants of an asset are all files or all directories",
+                    prefix(m)
+                );
+            }
+            kind = Some(is_dir);
+            let (encoding, executable, members) = if is_dir {
+                let members = list_tree(&source, excluded).map_err(|e| match e {
+                    ListError::Tree(v) => {
+                        anyhow::anyhow!("{}: asset {name} ({}) {v}", prefix(m), source.display())
+                    }
+                    ListError::Other(e) => {
+                        e.context(format!("{}: listing asset {name}", prefix(m)))
+                    }
+                })?;
+                (dir_encoding.encoding(), false, members)
+            } else {
+                use std::os::unix::fs::PermissionsExt as _;
+                if meta.len() > MAX_ASSET_BYTES {
+                    anyhow::bail!(
+                        "{}: asset {name} ({}) is over 2 GiB, the most an asset holds",
+                        prefix(m),
+                        source.display()
+                    );
+                }
+                (
+                    Encoding::Zstd,
+                    meta.permissions().mode() & 0o111 != 0,
+                    Vec::new(),
+                )
+            };
+            let file = asset_file_name(&m.name, name, variant.platform.as_ref(), encoding);
+            if let Some(first) = names.insert(file.clone(), name) {
+                anyhow::bail!("pack: assets {first} and {name} both write {file}; rename one");
+            }
+            plan.push(Planned {
+                asset: name.clone(),
+                platform: variant.platform.clone(),
+                source,
+                encoding,
+                executable,
+                file,
+                members,
+            });
+        }
+    }
+    Ok(plan)
+}
+
+#[derive(Debug)]
+enum ListError {
+    Tree(TreeViolation),
+    Other(anyhow::Error),
+}
+
+impl From<std::io::Error> for ListError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Other(e.into())
+    }
+}
+
+/// Lists the directory `root`, never following a link, leaving out
+/// `excluded` (canonical paths), and checks it against the tree rules and
+/// the asset caps. Returns its files, sorted by relpath.
+fn list_tree(root: &Path, excluded: &[PathBuf]) -> Result<Vec<(String, PathBuf)>, ListError> {
+    let canon = std::fs::canonicalize(root)?;
+    let mut nodes: Vec<(String, NodeKind)> = Vec::new();
+    let mut files = Vec::new();
+    let mut bytes: u64 = 0;
+    let mut stack: Vec<(PathBuf, String)> = vec![(canon, String::new())];
+    while let Some((dir, rel)) = stack.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if excluded.contains(&path) {
+                continue;
+            }
+            let os_name = entry.file_name();
+            let Some(name) = os_name.to_str() else {
+                return Err(ListError::Tree(TreeViolation::NotUtf8 {
+                    raw: os_name.as_encoded_bytes().to_vec(),
+                }));
+            };
+            let relpath = if rel.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{rel}/{name}")
+            };
+            let meta = std::fs::symlink_metadata(&path)?;
+            let ty = meta.file_type();
+            let kind = if ty.is_file() {
+                bytes = bytes.saturating_add(meta.len());
+                files.push((relpath.clone(), path.clone()));
+                NodeKind::File
+            } else if ty.is_dir() {
+                stack.push((path, relpath.clone()));
+                NodeKind::Dir
+            } else if ty.is_symlink() {
+                NodeKind::Symlink
+            } else {
+                NodeKind::Other
+            };
+            nodes.push((relpath, kind));
+        }
+    }
+    check_tree(nodes.iter().map(|(n, k)| (n.as_str(), *k))).map_err(ListError::Tree)?;
+    if nodes.len() as u64 > MAX_ASSET_ENTRIES {
+        return Err(ListError::Other(anyhow::anyhow!(
+            "holds {} entries; an asset holds at most {}",
+            nodes.len(),
+            manifest::thousands(usize::try_from(MAX_ASSET_ENTRIES).unwrap_or(usize::MAX))
+        )));
+    }
+    if bytes > MAX_ASSET_BYTES {
+        return Err(ListError::Other(anyhow::anyhow!(
+            "holds over 2 GiB; an asset holds at most 2 GiB"
+        )));
+    }
+    files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    Ok(files)
+}
+
+fn write_asset(p: &Planned, path: &Path) -> anyhow::Result<()> {
+    let out = File::create(path).with_context(|| format!("creating {}", path.display()))?;
+    match p.encoding {
+        Encoding::Zstd => {
+            let mut input =
+                File::open(&p.source).with_context(|| format!("reading {}", p.source.display()))?;
+            let mut enc = zstd::stream::Encoder::new(BufWriter::new(out), archive::ZSTD_LEVEL)
+                .context("opening the zstd stream")?;
+            std::io::copy(&mut input, &mut enc)
+                .with_context(|| format!("compressing {}", p.source.display()))?;
+            enc.finish()
+                .context("finishing the zstd stream")?
+                .flush()
+                .context("flushing")?;
+        }
+        Encoding::TarZstd | Encoding::Tar => {
+            let format = if p.encoding == Encoding::Tar {
+                archive::Format::Tar
+            } else {
+                archive::Format::TarZst
+            };
+            let members = p
+                .members
+                .iter()
+                .map(|(rel, source)| archive::Member {
+                    name: PathBuf::from(rel),
+                    source: source.clone(),
+                })
+                .collect();
+            archive::write(
+                BufWriter::new(out),
+                format,
+                members,
+                archive::WriteOptions { mtime: 0 },
+                &|| false,
+            )?
+            .flush()
+            .context("flushing")?;
+        }
+        other => anyhow::bail!("pack writes no {} asset", other.as_str()),
+    }
+    Ok(())
+}
+
+/// The published manifest: `host` and `entries` as written, every asset
+/// as its planned files with `checksum(i)` for the `i`th.
+fn published<'c>(
+    raw: &Map<String, Value>,
+    plan: &[Planned],
+    url_of: &dyn Fn(&str) -> String,
+    checksum: impl Fn(usize) -> &'c str,
+) -> anyhow::Result<String> {
+    let mut assets: Map<String, Value> = Map::new();
+    for (i, p) in plan.iter().enumerate() {
+        let mut v = Map::new();
+        v.insert("url".to_owned(), Value::from(url_of(&p.file)));
+        v.insert("checksum".to_owned(), Value::from(checksum(i)));
+        v.insert("encoding".to_owned(), Value::from(p.encoding.as_str()));
+        if p.executable {
+            v.insert("executable".to_owned(), Value::Bool(true));
+        }
+        if let Some(platform) = &p.platform {
+            v.insert("os".to_owned(), Value::from(platform.os.as_str()));
+            v.insert("arch".to_owned(), Value::from(platform.arch.as_str()));
+        }
+        if let Value::Array(variants) = assets
+            .entry(p.asset.clone())
+            .or_insert_with(|| Value::Array(Vec::new()))
+        {
+            variants.push(Value::Object(v));
+        }
+    }
+    let mut top = Map::new();
+    top.insert("manifest".to_owned(), Value::from(FORMAT_VERSION));
+    for key in ["name", "version", "host", "entries"] {
+        if let Some(v) = raw.get(key) {
+            top.insert(key.to_owned(), v.clone());
+        }
+    }
+    top.insert("assets".to_owned(), Value::Object(assets));
+    let mut text = serde_json::to_string_pretty(&Value::Object(top))
+        .context("writing the published manifest")?;
+    text.push('\n');
+    Ok(text)
+}
+
+/// The published manifest parsed back as a `path:` manifest at `at` and
+/// held to the publisher's lists: its warnings.
+fn check_published(text: &str, at: &Path) -> anyhow::Result<Vec<String>> {
+    let shown = at.display().to_string();
+    let m = manifest::parse_manifest_bytes(text.as_bytes(), &shown, ManifestOrigin::Path)?;
+    let warnings = m.check_publishable(Some(&ManifestBase::Path(at.to_path_buf())))?;
+    Ok(warnings.iter().map(ToString::to_string).collect())
+}
+
+fn sha256_bytes(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    format!("sha256:{}", hex::encode(sha2::Sha256::digest(bytes)))
+}
+
+fn sha256_file(path: &Path) -> anyhow::Result<String> {
+    use sha2::Digest as _;
+    let mut f = File::open(path).with_context(|| format!("reading {}", path.display()))?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = f
+            .read(&mut buf)
+            .with_context(|| format!("reading {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(buf.get(..n).unwrap_or_default());
+    }
+    Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
+}
+
+#[cfg(test)]
+mod tests;

@@ -350,9 +350,13 @@ inspect file	skipped[].reason	"rows_truncated"	free	default
 inspect file	skipped[].reason	"value_unaddressable"	free	default
 inspect file	skipped[].reason	string	free	default
 inspect file	with_entries	number	free	default
+inspect functions	host	string?	free	default
+inspect functions	local	bool	free	default
 inspect functions	name	string	free	default
 inspect functions	plugin	string	free	default
 inspect functions	signature	string	free	default
+inspect functions	source	string?	free	default
+inspect functions	version	string?	free	default
 inspect hashin	addr	string	free	default
 inspect hashin	hashin	string	free	default
 inspect hashin	inputs	[object]?	free	default
@@ -845,21 +849,59 @@ tool gc	run_log_dirs_removed	number	free	default
 tool gc	scratch_bytes_removed	number?	free	default
 tool gc	scratch_caches_removed	number?	free	default
 tool gc	stage_entries_removed	number	free	default
-tool plugins	cache_backends	[object]	free	default
-tool plugins	cache_backends[].https_hosts	[object]	free	default
-tool plugins	cache_backends[].https_hosts[].hosts	[string]	free	default
-tool plugins	cache_backends[].https_hosts[].suffix	string	free	default
-tool plugins	cache_backends[].name	string	free	default
-tool plugins	cache_backends[].schemes	[string]	free	default
-tool plugins	drivers	[string]	free	default
-tool plugins	functions	[string]	free	default
-tool plugins	hooks	number	free	default
-tool plugins	name	string	free	default
-tool plugins	presenters	[string]	free	default
-tool plugins	provider	string?	free	default
-tool plugins	runners	[string]	free	default
-tool plugins	source	string	free	default
-tool plugins	sources	[string]	free	default
+tool plugin check	assets	[object]	free	default
+tool plugin check	assets[].name	string	free	default
+tool plugin check	assets[].platforms	[string]	free	default
+tool plugin check	assets[].startup	bool	free	default
+tool plugin check	checksum	string?	free	default
+tool plugin check	error	object?	free	default
+tool plugin check	error.at	string?	free	default
+tool plugin check	error.message	string	free	default
+tool plugin check	error.module	string?	free	default
+tool plugin check	manifest	string	free	default
+tool plugin check	name	string	free	default
+tool plugin check	version	string	free	default
+tool plugin check	warnings	[string]	free	default
+tool plugin list	assets	[object]	free	default
+tool plugin list	assets[].fetched	bool?	free	default
+tool plugin list	assets[].name	string	free	default
+tool plugin list	assets[].platform	string?	free	default
+tool plugin list	assets[].startup	bool	free	default
+tool plugin list	assets[].url	string?	free	default
+tool plugin list	cache_backends	[object]	free	default
+tool plugin list	cache_backends[].https_hosts	[object]	free	default
+tool plugin list	cache_backends[].https_hosts[].hosts	[string]	free	default
+tool plugin list	cache_backends[].https_hosts[].suffix	string	free	default
+tool plugin list	cache_backends[].name	string	free	default
+tool plugin list	cache_backends[].schemes	[string]	free	default
+tool plugin list	drivers	[string]	free	default
+tool plugin list	functions	[string]	free	default
+tool plugin list	hooks	number	free	default
+tool plugin list	hosts	[object]	free	default
+tool plugin list	hosts[].name	string	free	default
+tool plugin list	hosts[].provides	[string]	free	default
+tool plugin list	hosts[].requires	any	free	default
+tool plugin list	local	bool	free	default
+tool plugin list	manifest	string?	free	default
+tool plugin list	name	string	free	default
+tool plugin list	presenters	[string]	free	default
+tool plugin list	provider	string?	free	default
+tool plugin list	runners	[string]	free	default
+tool plugin list	source	string	free	default
+tool plugin list	sources	[string]	free	default
+tool plugin list	version	string?	free	default
+tool plugin pack	checksum	string	free	default
+tool plugin pack	files	[object]	free	default
+tool plugin pack	files[].asset	string?	free	default
+tool plugin pack	files[].checksum	string?	free	default
+tool plugin pack	files[].encoding	string?	free	default
+tool plugin pack	files[].kind	string	free	default
+tool plugin pack	files[].path	string	free	default
+tool plugin pack	files[].platform	string?	free	default
+tool plugin pack	manifest	string	free	default
+tool plugin pack	name	string	free	default
+tool plugin pack	version	string	free	default
+tool plugin pack	warnings	[string]	free	default
 tool resolve-plugins	drivers	[string]	free	default
 tool resolve-plugins	held_assets	[string]	free	default
 tool resolve-plugins	providers	[string]	free	default

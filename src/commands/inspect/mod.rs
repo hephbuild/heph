@@ -3,7 +3,7 @@ pub(crate) mod deps;
 mod deps_explorer;
 pub mod failure;
 pub mod file;
-mod functions;
+pub mod functions;
 mod hashin;
 mod hashout;
 mod labels;
@@ -246,9 +246,11 @@ pub enum InspectCommands {
     /// List plugin-exposed functions (`heph.<plugin>.<fn>`)
     ///
     /// Prints every function registered by a plugin for use in BUILD files,
-    /// in `heph.<plugin>.<function>` form, one per line.
+    /// in `heph.<plugin>.<function>` form, one per line. `--json` adds the
+    /// plugin's version, the host that runs the function and where a
+    /// Starlark function is defined (`@<plugin>/<relpath>:<line>`).
     ///
-    /// Example: `heph inspect functions`
+    /// Example: `heph inspect functions --json`
     Functions(functions::Args),
 }
 
