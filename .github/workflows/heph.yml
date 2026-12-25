@@ -169,16 +169,22 @@ jobs:
           elif [ "$SAME_REPO" != "true" ]; then
             run=true
             why="this PR comes from a fork, so nothing can be stacked on it."
+          # A back-merge. Every PR that targets the default branch would look
+          # stacked on it.
+          elif [ "$HEAD" = "$DEFAULT_BRANCH" ]; then
+            run=true
+            why="this PR merges '$DEFAULT_BRANCH' into '$BASE': it is not a layer of a stack."
           # A fork's PR is not a layer: `stack-status` never mirrors a fork's
           # run, so skipping for one would leave this PR with no result at all.
-          # A failed lookup builds: a wasted run is recoverable, a top of stack
+          # Neither is a back-merge of the default branch into this one. A
+          # failed lookup builds: a wasted run is recoverable, a top of stack
           # nobody built is not.
-          elif ! children=$(gh pr list --base "$HEAD" --state open --json number,isCrossRepository --jq 'map(select(.isCrossRepository | not) | "#\(.number)") | join(" ")'); then
+          elif ! children=$(gh pr list --base "$HEAD" --state open --json number,isCrossRepository,headRefName --jq 'map(select((.isCrossRepository | not) and .headRefName != env.DEFAULT_BRANCH) | "#\(.number)") | join(" ")'); then
             run=true
             why="listing the PRs stacked on this one failed, so it builds rather than risk skipping the top of a stack."
           elif [ -n "$children" ]; then
             run=false
-            why="$children is stacked on this PR, and only the top of a stack builds. The top's tree holds this layer's changes, so read that run; when it completes, its required checks are posted here. 'ci/force-ci' builds this layer anyway, at the cost of one more full run in the queue for the account's limited concurrent jobs."
+            why="$children is stacked on this PR, and only the top of a stack builds. The top's tree holds this layer's changes, so read that run; the required checks it passes are posted here, if it was built on this commit ('gh stack sync' rebases it if not). 'ci/force-ci' builds this layer anyway, at the cost of one more full run in the queue for the account's limited concurrent jobs."
           elif [ "$BASE" = "$DEFAULT_BRANCH" ]; then
             run=true
             why="this PR targets '$DEFAULT_BRANCH' and nothing is stacked on it."
@@ -214,23 +220,35 @@ jobs:
       # kept. Runs are matched by repository too, because a fork's branch can
       # have the same name.
       #
+      # The event can be old: this job may have waited for a runner while the
+      # PR was closed or retargeted, and the PR it was stacked on, now on its
+      # own, is building. So the walk starts from what the PR is now.
+      #
       # Best effort, and it must never fail the gate (see "Pick the macOS
-      # runners"): an uncancelled run only costs time.
+      # runners"): an uncancelled run only costs time. Its own timeout, because
+      # `continue-on-error` does not cover the job's.
       - name: Cancel the runs of the layers below
         id: cancel
         if: >-
           github.event_name == 'pull_request' &&
           github.event.pull_request.base.ref != github.event.repository.default_branch &&
+          github.event.pull_request.head.ref != github.event.repository.default_branch &&
           github.event.pull_request.head.repo.full_name == github.repository
         continue-on-error: true
+        timeout-minutes: 2
         env:
-          BASE: ${{ github.event.pull_request.base.ref }}
+          NUMBER: ${{ github.event.pull_request.number }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          layer="$BASE"
+          live=$(gh pr view "$NUMBER" --json state,baseRefName --jq '"\(.state) \(.baseRefName)"')
+          read -r state layer <<<"$live"
+          if [ "$state" != "OPEN" ]; then
+            echo "This PR is $state: nothing is stacked below it any more."
+            exit 0
+          fi
           # Bounded, so a cycle of bases cannot spin.
           for _ in $(seq 64); do
             [ "$layer" != "$DEFAULT_BRANCH" ] || break
@@ -1205,11 +1223,13 @@ jobs:
 
   abi:
     name: ABI guard
-    # PR-only: it diffs the branch against the default branch, not the PR's
-    # base. Only the top of a stack builds, so its run is the one look at the
-    # ABI delta of every layer below it. Pure git + bash, so it skips the
-    # devenv toolchain and runs in seconds; it rides the same gate as
-    # everything else rather than being a lone check on a skipped stacked PR.
+    # PR-only: it diffs the branch against the PR base. Only the top of a stack
+    # builds, so its run checks every layer below too, each against its own
+    # base: layers can merge one at a time, and one diff of the whole stack
+    # would let a version bump in one layer hide a missing one under it. Pure
+    # git + bash, so it skips the devenv toolchain and runs in seconds; it
+    # rides the same gate as everything else rather than being a lone check on
+    # a skipped stacked PR.
     needs: gate
     if: github.event_name == 'pull_request' && needs.gate.outputs.run == 'true'
     runs-on: ubuntu-latest
@@ -1218,10 +1238,31 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
         with:
-          # Full history so merge-base with the default branch resolves.
+          # Full history and every branch, so each layer's merge-base resolves.
           fetch-depth: 0
       - name: Check plugin ABI version
-        run: scripts/abi-check.sh "origin/${{ github.event.repository.default_branch }}"
+        env:
+          BASE: ${{ github.event.pull_request.base.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          head=HEAD
+          base="$BASE"
+          failed=0
+          # Bounded, so a cycle of bases cannot spin.
+          for _ in $(seq 64); do
+            echo "== $head against $base"
+            scripts/abi-check.sh "origin/$base" "$head" || failed=1
+            [ "$base" != "$DEFAULT_BRANCH" ] || exit "$failed"
+            head="origin/$base"
+            next=$(gh pr list --head "$base" --state open --json baseRefName,isCrossRepository --jq 'map(select(.isCrossRepository | not)) | .[0].baseRefName // empty')
+            # A base with no PR of its own: what it adds is still unreviewed.
+            base="${next:-$DEFAULT_BRANCH}"
+          done
+          echo "::error::the bases of this stack never reach $DEFAULT_BRANCH"
+          exit 1
 
   # The gate check-builds every workspace member's libs *and* test targets,
   # three times (default features, --all-features, --no-default-features),

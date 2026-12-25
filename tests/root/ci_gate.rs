@@ -600,11 +600,146 @@ fn coords(job: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// What the fake `gh` answers when the gate lists the PRs stacked on this one.
+/// A `gh` serving PRs and runs from JSON files next to it, through the *real*
+/// `jq` and the script's own `--jq` filter, on only the `--json` fields the
+/// script asked for. So a filter that keeps the wrong PR or run, or reads a
+/// field it never requested, fails a test here. Needs `jq` on `PATH`, as the
+/// runners have.
+const FAKE_GH: &str = r##"#!/usr/bin/env bash
+set -euo pipefail
+here=$(dirname "$0")
+printf '%s\n' "$@" >> "$here/args"
+[ ! -e "$here/fail" ] || exit 1
+filter=. fields="" base="" head="" branch=""
+args=("$@")
+for ((i = 0; i < $#; i++)); do
+  case "${args[i]}" in
+  --jq) filter="${args[i + 1]}" ;;
+  --json) fields="${args[i + 1]}" ;;
+  --base) base="${args[i + 1]}" ;;
+  --head) head="${args[i + 1]}" ;;
+  branch=*) branch="${args[i]#branch=}" ;;
+  esac
+done
+only='with_entries(select(.key as $k | $fields | split(",") | index($k)))'
+case "$1 $2" in
+"pr list")
+  jq --arg fields "$fields" --arg base "$base" --arg head "$head" \
+    "map(select(.state == \"OPEN\" and (\$base == \"\" or .baseRefName == \$base) and (\$head == \"\" or .headRefName == \$head)) | $only)" \
+    "$here/prs.json" | jq -r "$filter"
+  ;;
+"pr view")
+  jq --arg fields "$fields" --argjson n "$3" "map(select(.number == \$n))[0] | $only" \
+    "$here/prs.json" | jq -r "$filter"
+  ;;
+"api --method")
+  jq --arg branch "$branch" '{workflow_runs: map(select(.head_branch == $branch))}' \
+    "$here/runs.json" | jq -r "$filter"
+  ;;
+"run cancel")
+  echo "$3" >> "$here/cancelled"
+  [ ! -e "$here/cancel_fails" ]
+  ;;
+*)
+  echo "unexpected: gh $*" >&2
+  exit 1
+  ;;
+esac
+"##;
+
+/// A directory holding [`FAKE_GH`] as `gh` and what it serves.
+struct FakeGh(tempfile::TempDir);
+
+impl FakeGh {
+    fn new(prs: &[String], runs: &[String]) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fake = Self(tempfile::tempdir().expect("tempdir"));
+        fake.write("prs.json", &format!("[{}]", prs.join(",")));
+        fake.write("runs.json", &format!("[{}]", runs.join(",")));
+        fake.write("gh", FAKE_GH);
+        std::fs::set_permissions(fake.path("gh"), std::fs::Permissions::from_mode(0o755))
+            .expect("making the fake gh executable");
+        fake
+    }
+
+    fn path(&self, name: &str) -> std::path::PathBuf {
+        self.0.path().join(name)
+    }
+
+    fn write(&self, name: &str, text: &str) {
+        std::fs::write(self.path(name), text).unwrap_or_else(|e| panic!("writing {name}: {e}"));
+    }
+
+    /// The lines of a file the fake or the script wrote, none if it did not.
+    fn lines(&self, name: &str) -> Vec<String> {
+        std::fs::read_to_string(self.path(name))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// `script`, to be run as Actions would (`bash -e -o pipefail`), with
+    /// `env` as its whole environment and this `gh` first on `PATH`.
+    fn command(&self, script: &str, env: &[(&str, &str)]) -> std::process::Command {
+        self.write("step.sh", script);
+        let mut path = std::ffi::OsString::from(self.0.path());
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        let mut cmd = std::process::Command::new("bash");
+        cmd.args(["--noprofile", "--norc", "-e", "-o", "pipefail"])
+            .arg(self.path("step.sh"))
+            .env_clear()
+            .env("PATH", path)
+            .env("GITHUB_OUTPUT", self.path("github_output"))
+            .env("GH_REPO", "owner/repo")
+            .envs(env.iter().copied());
+        cmd
+    }
+}
+
+/// An open PR of this repository, as `gh pr list --json` has it.
+fn pr(number: u32, head: &str, base: &str) -> String {
+    pr_with(number, head, base, "OPEN", false, &[])
+}
+
+fn pr_with(
+    number: u32,
+    head: &str,
+    base: &str,
+    state: &str,
+    fork: bool,
+    labels: &[&str],
+) -> String {
+    serde_json::json!({
+        "number": number,
+        "headRefName": head,
+        "baseRefName": base,
+        "state": state,
+        "isCrossRepository": fork,
+        "labels": labels.iter().map(|l| serde_json::json!({ "name": l })).collect::<Vec<_>>(),
+    })
+    .to_string()
+}
+
+/// A run of the workflow, as the REST API has it.
+fn ci_run(id: u32, branch: &str, status: &str, repo: &str) -> String {
+    serde_json::json!({
+        "id": id,
+        "head_branch": branch,
+        "status": status,
+        "head_repository": { "full_name": repo },
+    })
+    .to_string()
+}
+
+/// What GitHub knows of the PRs stacked on this one. PRs that are based on its
+/// branch and are not layers (a fork's, a closed one, a back-merge) are always
+/// there too.
 #[derive(Debug, Clone, Copy)]
 enum Lookup {
-    /// `gh` prints this (what the real one prints after `--jq`: `#12 #34`, or
-    /// nothing for no children).
+    /// These are stacked on it: `#12 #34`, or nothing.
     Children(&'static str),
     /// `gh` exits 1, as on an API outage or a token without `pull-requests`.
     Fails,
@@ -615,60 +750,50 @@ enum Lookup {
 struct GateRun {
     run: String,
     reason: String,
-    /// The fake `gh`'s argv, one per line, or `None` when it was never called.
-    gh_args: Option<String>,
+    /// The fake `gh`'s argv, or nothing when it was never called.
+    gh_args: Vec<String>,
 }
 
-/// Runs the gate's `Decide` step as Actions would (`bash -e -o pipefail`),
-/// with `env` as its whole environment and a fake `gh` first on `PATH`.
-fn run_gate(script: &str, env: &[(&str, &str)], lookup: Lookup) -> GateRun {
-    use std::os::unix::fs::PermissionsExt;
-
-    let dir = tempfile::tempdir().expect("tempdir");
-    let output = dir.path().join("github_output");
-    let gh_args = dir.path().join("gh_args");
-    let bin = dir.path().join("bin");
-    std::fs::create_dir(&bin).expect("creating the fake gh's directory");
-    let gh = bin.join("gh");
-    std::fs::write(
-        &gh,
-        "#!/bin/sh\n\
-         printf '%s\\n' \"$@\" > \"$FAKE_GH_ARGS\"\n\
-         [ -n \"$FAKE_GH_FAIL\" ] && exit 1\n\
-         printf '%s' \"$FAKE_GH_CHILDREN\"\n",
-    )
-    .expect("writing the fake gh");
-    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755))
-        .expect("making the fake gh executable");
-    let script_path = dir.path().join("decide.sh");
-    std::fs::write(&script_path, script).expect("writing the gate script");
-
-    let mut path = std::ffi::OsString::from(&bin);
-    path.push(":");
-    path.push(std::env::var_os("PATH").unwrap_or_default());
-    let mut cmd = std::process::Command::new("bash");
-    cmd.args(["--noprofile", "--norc", "-e", "-o", "pipefail"])
-        .arg(&script_path)
-        .env_clear()
-        .env("PATH", path)
-        .env("GITHUB_OUTPUT", &output)
-        .env("FAKE_GH_ARGS", &gh_args)
-        .envs(env.iter().copied());
-    match lookup {
-        Lookup::Children(children) => cmd.env("FAKE_GH_CHILDREN", children),
-        Lookup::Fails => cmd.env("FAKE_GH_FAIL", "1"),
-    };
-    let status = cmd.output().expect("running the gate script with bash");
+/// Runs the gate's `Decide` step for the PR whose head is `head`.
+fn run_gate(
+    script: &str,
+    head: &str,
+    default: &str,
+    env: &[(&str, &str)],
+    lookup: Lookup,
+) -> GateRun {
+    let mut prs = vec![
+        pr_with(90, "patch-1", head, "OPEN", true, &[]),
+        pr_with(91, "feat/closed", head, "CLOSED", false, &[]),
+        pr(92, default, head),
+        pr(93, "feat/elsewhere", "feat/another"),
+    ];
+    if let Lookup::Children(children) = lookup {
+        prs.extend(children.split_whitespace().map(|n| {
+            let n = n.trim_start_matches('#').parse().expect("a PR number");
+            pr(n, &format!("feat/child-{n}"), head)
+        }));
+    }
+    let gh = FakeGh::new(&prs, &[]);
+    if matches!(lookup, Lookup::Fails) {
+        gh.write("fail", "");
+    }
+    let done = gh
+        .command(script, env)
+        .env("HEAD", head)
+        .env("DEFAULT_BRANCH", default)
+        .output()
+        .expect("running the gate script with bash");
     assert!(
-        status.status.success(),
+        done.status.success(),
         "the gate script failed for {env:?}: {}",
-        String::from_utf8_lossy(&status.stderr)
+        String::from_utf8_lossy(&done.stderr)
     );
-    let written = std::fs::read_to_string(&output).expect("reading $GITHUB_OUTPUT");
+    let written = gh.lines("github_output");
     // A missing key reads as "", which the caller's assertions reject.
     let out = |key: &str| {
         written
-            .lines()
+            .iter()
             .find_map(|l| l.strip_prefix(key)?.strip_prefix('='))
             .unwrap_or_default()
             .to_string()
@@ -676,7 +801,7 @@ fn run_gate(script: &str, env: &[(&str, &str)], lookup: Lookup) -> GateRun {
     GateRun {
         run: out("run"),
         reason: out("reason"),
-        gh_args: std::fs::read_to_string(&gh_args).ok(),
+        gh_args: gh.lines("args"),
     }
 }
 
@@ -724,10 +849,21 @@ fn the_gate_script_decides_who_builds() {
         Some("${{ github.event.pull_request.head.ref }}"),
         "the PRs stacked on this one are the ones based on its *head* branch"
     );
-    assert_eq!(
-        env_of(decide, "SAME_REPO"),
-        Some("${{ github.event.pull_request.head.repo.full_name == github.repository }}"),
-    );
+    for (key, expr) in [
+        ("EVENT", "${{ github.event_name }}"),
+        ("BASE", "${{ github.event.pull_request.base.ref }}"),
+        (
+            "DEFAULT_BRANCH",
+            "${{ github.event.repository.default_branch }}",
+        ),
+        (
+            "SAME_REPO",
+            "${{ github.event.pull_request.head.repo.full_name == github.repository }}",
+        ),
+        ("GH_REPO", "${{ github.repository }}"),
+    ] {
+        assert_eq!(env_of(decide, key), Some(expr), "`{key}`");
+    }
     assert_eq!(
         gate.get("permissions")
             .and_then(|p| p.get("pull-requests"))
@@ -830,15 +966,13 @@ fn the_gate_script_decides_who_builds() {
         let same_repo = if fork { "false" } else { "true" };
         let got = run_gate(
             script,
+            "feat/this",
+            default,
             &[
                 ("EVENT", event),
                 ("BASE", base),
-                ("HEAD", "feat/this"),
-                ("DEFAULT_BRANCH", default),
                 ("FORCED", forced_s),
                 ("SAME_REPO", same_repo),
-                ("GH_TOKEN", "fake"),
-                ("GH_REPO", "owner/repo"),
             ],
             lookup,
         );
@@ -856,25 +990,17 @@ fn the_gate_script_decides_who_builds() {
         );
         assert!(!reason.is_empty(), "{what}: the gate gave no reason");
         assert_eq!(
-            gh_args.is_some(),
+            !gh_args.is_empty(),
             asks,
             "{what}: the gate {} GitHub for the PRs stacked on it",
             if asks { "should ask" } else { "must not ask" }
         );
-        if let Some(args) = gh_args {
-            let args: Vec<&str> = args.lines().collect();
+        if asks {
             assert!(
-                args.windows(2).any(|w| w == ["--base", "feat/this"])
-                    && args.windows(2).any(|w| w == ["--state", "open"]),
+                gh_args.windows(2).any(|w| w == ["--base", "feat/this"])
+                    && gh_args.windows(2).any(|w| w == ["--state", "open"]),
                 "{what}: the gate must list the *open* PRs based on its head \
-                 branch. It ran: gh {args:?}"
-            );
-            assert!(
-                args.iter()
-                    .any(|a| a.contains("select(.isCrossRepository | not)")),
-                "{what}: a fork's PR based on this branch is not a layer, and \
-                 its run is never mirrored. Counting it would let anyone stop \
-                 this PR's CI. It ran: gh {args:?}"
+                 branch. It ran: gh {gh_args:?}"
             );
         }
         if !builds {
@@ -887,6 +1013,21 @@ fn the_gate_script_decides_who_builds() {
             );
         }
     }
+
+    // Every PR that targets master is "based on" a back-merge's head.
+    let back_merge = run_gate(
+        script,
+        "master",
+        "master",
+        &[
+            ("EVENT", "pull_request"),
+            ("BASE", "feat/base"),
+            ("FORCED", "false"),
+            ("SAME_REPO", "true"),
+        ],
+        Lookup::Children("#2 #3"),
+    );
+    assert_eq!(back_merge.run, "true", "{}", back_merge.reason);
 }
 
 /// The jobs whose checks the `master` ruleset requires.
@@ -918,57 +1059,47 @@ fn a_skipped_required_job_reports_no_required_check() {
     }
 }
 
-/// Runs the gate's cancel step for a PR based on `b3` in the stack
-/// master ← b1 (#1) ← b2 (#2, `ci/force-ci`) ← b3 (#3), where each layer has
-/// runs `<n>1` and `<n>2` going. Returns the ids it cancelled and whether the
-/// script succeeded.
-fn run_cancel(script: &str, cancel_fails: bool) -> (Vec<String>, bool) {
-    use std::os::unix::fs::PermissionsExt;
-
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cancelled = dir.path().join("cancelled");
-    let gh = dir.path().join("gh");
-    std::fs::write(
-        &gh,
-        "#!/bin/sh\n\
-         case \"$1 $2 $*\" in\n\
-         'pr list '*'--head b1 '*) echo '1 false master' ;;\n\
-         'pr list '*'--head b2 '*) echo '2 true b1' ;;\n\
-         'pr list '*'--head b3 '*) echo '3 false b2' ;;\n\
-         'api '*'branch=b1 '*) printf '11\\n12\\n' ;;\n\
-         'api '*'branch=b2 '*) printf '21\\n22\\n' ;;\n\
-         'api '*'branch=b3 '*) printf '31\\n32\\n' ;;\n\
-         'run cancel '*) echo \"$3\" >> \"$FAKE_CANCELLED\"; [ -z \"$FAKE_CANCEL_FAILS\" ] ;;\n\
-         *) echo \"unexpected: gh $*\" >&2; exit 1 ;;\n\
-         esac\n",
-    )
-    .expect("writing the fake gh");
-    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755))
-        .expect("making the fake gh executable");
-    let script_path = dir.path().join("cancel.sh");
-    std::fs::write(&script_path, script).expect("writing the cancel script");
-
-    let mut path = std::ffi::OsString::from(dir.path());
-    path.push(":");
-    path.push(std::env::var_os("PATH").unwrap_or_default());
-    let out = std::process::Command::new("bash")
-        .args(["--noprofile", "--norc", "-e", "-o", "pipefail"])
-        .arg(&script_path)
-        .env_clear()
-        .env("PATH", path)
-        .env("BASE", "b3")
-        .env("DEFAULT_BRANCH", "master")
-        .env("GH_REPO", "owner/repo")
-        .env("FAKE_CANCELLED", &cancelled)
-        .env("FAKE_CANCEL_FAILS", if cancel_fails { "1" } else { "" })
+/// Runs the gate's cancel step for #4 in the stack
+/// master ← b1 (#1) ← b2 (#2, `ci/force-ci`) ← b3 (#3) ← b4 (#4, `this`).
+/// Every branch has runs `<n>1` in progress and `<n>2` queued, `<n>3`
+/// completed, and `<n>4` of a fork's branch of the same name, whose PR is
+/// listed first. Returns the ids it cancelled.
+fn run_cancel(script: &str, this: String, b2_open: bool, cancel_fails: bool) -> Vec<String> {
+    let mut prs = vec![
+        pr_with(80, "b3", "master", "OPEN", true, &[]),
+        pr(1, "b1", "master"),
+        pr(3, "b3", "b2"),
+        this,
+    ];
+    if b2_open {
+        let labels = ["ci/perf-test", "ci/force-ci"];
+        prs.push(pr_with(2, "b2", "b1", "OPEN", false, &labels));
+    }
+    let runs: Vec<String> = (1..=4)
+        .flat_map(|n| {
+            let branch = format!("b{n}");
+            [
+                ci_run(n * 10 + 1, &branch, "in_progress", "owner/repo"),
+                ci_run(n * 10 + 2, &branch, "queued", "owner/repo"),
+                ci_run(n * 10 + 3, &branch, "completed", "owner/repo"),
+                ci_run(n * 10 + 4, &branch, "in_progress", "fork/repo"),
+            ]
+        })
+        .collect();
+    let gh = FakeGh::new(&prs, &runs);
+    if cancel_fails {
+        gh.write("cancel_fails", "");
+    }
+    let done = gh
+        .command(script, &[("NUMBER", "4"), ("DEFAULT_BRANCH", "master")])
         .output()
         .expect("running the cancel script with bash");
-    let ids = std::fs::read_to_string(&cancelled)
-        .unwrap_or_default()
-        .lines()
-        .map(str::to_string)
-        .collect();
-    (ids, out.status.success())
+    assert!(
+        done.status.success(),
+        "the cancel script failed: {}",
+        String::from_utf8_lossy(&done.stderr)
+    );
+    gh.lines("cancelled")
 }
 
 /// Stacking a PR on another cancels every run below it, the bottom's included,
@@ -993,10 +1124,26 @@ fn the_gate_cancels_the_runs_below_a_stacked_pr() {
         Some(true),
         "a failed cancel only costs time; a failed gate skips the whole run"
     );
+    assert!(
+        cancel.get("timeout-minutes").and_then(Value::as_u64) < Some(5),
+        "`continue-on-error` does not cover the job's 5 minutes, so a stalled \
+         call needs a shorter limit of its own"
+    );
+    for (key, expr) in [
+        ("NUMBER", "${{ github.event.pull_request.number }}"),
+        (
+            "DEFAULT_BRANCH",
+            "${{ github.event.repository.default_branch }}",
+        ),
+        ("GH_REPO", "${{ github.repository }}"),
+    ] {
+        assert_eq!(env_of(cancel, key), Some(expr), "`{key}`");
+    }
     let cond = field(cancel, "if");
     for part in [
         "github.event_name == 'pull_request'",
         "base.ref != github.event.repository.default_branch",
+        "head.ref != github.event.repository.default_branch",
         "head.repo.full_name == github.repository",
     ] {
         assert!(
@@ -1006,39 +1153,122 @@ fn the_gate_cancels_the_runs_below_a_stacked_pr() {
     }
     let script = field(cancel, "run");
     assert!(
-        script.contains("workflows/heph.yml/runs")
-            && script.contains(".head_repository.full_name == env.GH_REPO"),
-        "only this workflow's runs, and never a fork's whose branch has the \
-         same name"
+        script.contains("workflows/heph.yml/runs"),
+        "only this workflow's runs"
     );
 
+    let this = || pr(4, "b4", "b3");
     // #2 is forced, and the walk goes on past it.
-    let want = ["31", "32", "11", "12"];
     assert_eq!(
-        run_cancel(script, false),
-        (want.map(str::to_string).to_vec(), true)
+        run_cancel(script, this(), true, false),
+        ["31", "32", "11", "12"]
     );
     // A run that has just finished cannot be cancelled; the rest still are.
     assert_eq!(
-        run_cancel(script, true),
-        (want.map(str::to_string).to_vec(), true)
+        run_cancel(script, this(), true, true),
+        ["31", "32", "11", "12"]
+    );
+    // The chain ends at a base with no open PR.
+    assert_eq!(run_cancel(script, this(), false, false), ["31", "32"]);
+    // What this PR is now, not what the event said it was: #3 may be on its
+    // own by the time a runner picks this up, and nothing would restart it.
+    let closed = pr_with(4, "b4", "b3", "CLOSED", false, &[]);
+    assert!(run_cancel(script, closed, true, false).is_empty());
+    assert!(run_cancel(script, pr(4, "b4", "master"), true, false).is_empty());
+    assert_eq!(
+        run_cancel(script, pr(4, "b4", "b1"), true, false),
+        ["11", "12"]
     );
 }
 
-/// Only the top of a stack runs the ABI guard, so it must look at every layer
-/// below it too: a diff against the PR's own base would leave them unchecked.
+/// Only the top of a stack runs the ABI guard, so it checks every layer below
+/// too, each against its own base. Layers can merge one at a time: a bump in
+/// `b` must not hide the one `a`, under it, forgot.
 #[test]
-fn the_abi_guard_covers_the_whole_stack() {
+fn the_abi_guard_checks_each_layer_of_a_stack() {
     let wf = parsed();
     let abi = job(&wf, "abi").expect("`heph.yml` has an `abi` job");
-    assert!(
-        step_running_exactly(
-            abi,
-            "scripts/abi-check.sh \"origin/${{ github.event.repository.default_branch }}\""
-        )
-        .is_some(),
-        "the ABI guard diffs against the default branch"
+    let step = step_running(abi, "scripts/abi-check.sh").expect("`abi` runs abi-check.sh");
+    assert_eq!(
+        env_of(step, "BASE"),
+        Some("${{ github.event.pull_request.base.ref }}")
     );
+    let script = field(step, "run");
+
+    // Whether the guard passes on `b`, stacked on `a`, when each layer changes
+    // the ABI surface and bumps the version or not.
+    let passes = |a_bumps: bool, b_bumps: bool| {
+        let gh = FakeGh::new(&[pr(1, "a", "master"), pr(2, "b", "a")], &[]);
+        let repo = gh.path("repo");
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(["-c", "commit.gpgsign=false", "-C"])
+                .arg(&repo)
+                .args(args)
+                .output()
+                .expect("running git");
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let version = repo.join("crates/plugin-abi/src/lib.rs");
+        let surface = repo.join("crates/plugin-stabby/src/abi.rs");
+        for file in [&version, &surface, &repo.join("scripts/abi-check.sh")] {
+            std::fs::create_dir_all(file.parent().expect("a parent")).expect("mkdir");
+        }
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/abi-check.sh"),
+            repo.join("scripts/abi-check.sh"),
+        )
+        .expect("copying abi-check.sh");
+        std::fs::write(
+            repo.join("crates/plugin-stabby/Cargo.toml"),
+            "stabby = \"1.0\"\n",
+        )
+        .expect("writing the stabby pin");
+        git(&["init", "-q"]);
+        let mut semver = 1;
+        for (branch, bumps) in [("master", false), ("a", a_bumps), ("b", b_bumps)] {
+            semver += u32::from(bumps);
+            std::fs::write(
+                &version,
+                format!("pub const ABI_SEMVER: &str = \"0.{semver}.0\";\n"),
+            )
+            .expect("writing the version");
+            std::fs::write(&surface, format!("// {branch}\n")).expect("writing the surface");
+            git(&["add", "-A"]);
+            git(&["commit", "-q", "-m", branch]);
+            git(&[
+                "update-ref",
+                &format!("refs/remotes/origin/{branch}"),
+                "HEAD",
+            ]);
+        }
+        let done = gh
+            .command(script, &[("BASE", "a"), ("DEFAULT_BRANCH", "master")])
+            .current_dir(&repo)
+            .output()
+            .expect("running the ABI step");
+        (
+            done.status.success(),
+            String::from_utf8_lossy(&done.stdout).into_owned(),
+        )
+    };
+    for (a_bumps, b_bumps) in [(true, true), (false, true), (true, false), (false, false)] {
+        let (passed, out) = passes(a_bumps, b_bumps);
+        assert_eq!(
+            passed,
+            a_bumps && b_bumps,
+            "a bumps: {a_bumps}, b bumps: {b_bumps}\n{out}"
+        );
+        assert!(
+            out.contains("== HEAD against a") && out.contains("== origin/a against master"),
+            "each layer against its own base:\n{out}"
+        );
+    }
 }
 
 /// The macOS runners each kind of run gets, from the step's own script. Each

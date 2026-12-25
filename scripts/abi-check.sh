@@ -12,12 +12,14 @@
 # crates/plugin-stabby/ABI_VERSIONING.md. This script enforces the mechanical
 # part: surface changed => version must move.
 #
-# Usage: scripts/abi-check.sh [base-ref]
+# Usage: scripts/abi-check.sh [base-ref] [head-ref]
 #   base-ref defaults to origin/master (override in CI with the PR base).
+#   head-ref defaults to HEAD (CI checks each layer of a stack by its branch).
 
 set -euo pipefail
 
 base_ref="${1:-origin/master}"
+head_ref="${2:-HEAD}"
 doc="crates/plugin-stabby/ABI_VERSIONING.md"
 
 # The version constant and the native stabby surface. ANY content change to a
@@ -67,12 +69,12 @@ wire_paths=(
 
 # Resolve the merge-base so we compare only what this branch introduced, not
 # unrelated commits that landed on the base since it forked.
-if ! base_sha=$(git merge-base "$base_ref" HEAD 2>/dev/null); then
+if ! base_sha=$(git merge-base "$base_ref" "$head_ref" 2>/dev/null); then
   echo "abi-check: cannot resolve merge-base with '$base_ref'; skipping" >&2
   exit 0
 fi
 
-changed=$(git diff --name-only "$base_sha" HEAD)
+changed=$(git diff --name-only "$base_sha" "$head_ref")
 
 matches() { # path, pattern...  -> true if path appears in $changed
   local p
@@ -101,9 +103,9 @@ read_stabby() { # ref
 }
 
 base_version=$(read_version "$base_sha")
-head_version=$(read_version HEAD)
+head_version=$(read_version "$head_ref")
 base_stabby=$(read_stabby "$base_sha")
-head_stabby=$(read_stabby HEAD)
+head_stabby=$(read_stabby "$head_ref")
 
 reasons=()
 if matches "${hard_paths[@]}"; then
@@ -117,7 +119,7 @@ fi
 # in place before any plugin is released) carries `ABI-BREAK-ACK` in a commit
 # message on the branch. See ABI_VERSIONING.md.
 ack=""
-if git log --format='%B' "$base_sha"..HEAD 2>/dev/null | grep -q 'ABI-BREAK-ACK'; then
+if git log --format='%B' "$base_sha..$head_ref" 2>/dev/null | grep -q 'ABI-BREAK-ACK'; then
   ack=1
 fi
 

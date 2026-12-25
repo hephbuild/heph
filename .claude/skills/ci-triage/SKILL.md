@@ -50,7 +50,7 @@ which reads as a pass.
 ## 3. Classify, in this order
 
 1. **Stacked base.** `gh pr view --json baseRefName`. If the base is not `master`, this run tested every layer
-   below too, and its results are copied onto them: a red job on the base PR is this same run, not evidence.
+   below too, and is the only run they have: the checks on the base PR are copies of it, not evidence.
    Compare the failing test and the code it covers with `git diff origin/<base>...HEAD`. If this layer
    touches neither and a lower one does, the failure is **INHERITED**. Name that layer; the fix belongs there.
 2. **Known flakes.** If the signature matches, rerun the failed jobs with `gh run rerun "$RUN" --failed`:

@@ -181,17 +181,18 @@ func (f *fakeGitHub) mirror(t *testing.T) ([]post, string) {
 	return posts, out.String()
 }
 
-// both is the two required checks on each of the layers shas.
-func both(test, lint string, shas ...string) []post {
+// passed is a pass of each of the required checks on each of the layers shas.
+func passed(checks []string, shas ...string) []post {
 	var posts []post
 	for _, sha := range shas {
-		posts = append(posts,
-			post{sha, "Lint darwin/arm64", lint, "#4's run: " + lint, "https://ci/Lint darwin/arm64"},
-			post{sha, "Test linux/amd64", test, "#4's run: " + test, "https://ci/Test linux/amd64"},
-		)
+		for _, c := range checks {
+			posts = append(posts, post{sha, c, "success", "#4's run: success", "https://ci/" + c})
+		}
 	}
 	return posts
 }
+
+var both = []string{"Lint darwin/arm64", "Test linux/amd64"}
 
 // The top's green run makes every layer below it carry each required check,
 // green, the bottom included, and leaves the top (its own checks) alone. A
@@ -199,7 +200,7 @@ func both(test, lint string, shas ...string) []post {
 func TestTheTopsRunReachesEveryLayerBelow(t *testing.T) {
 	f := stack(t)
 	posts, _ := f.mirror(t)
-	if want := both("success", "success", "s1", "s2", "s3"); !slices.Equal(posts, want) {
+	if want := passed(both, "s1", "s2", "s3"); !slices.Equal(posts, want) {
 		t.Fatalf("posted\n%v\nwant\n%v", posts, want)
 	}
 	if len(f.checkRuns) != 0 {
@@ -212,7 +213,7 @@ func TestABottomDirectlyUnderTheTop(t *testing.T) {
 	f := stack(t)
 	f.pr(4, "b1", "s4")
 	posts, _ := f.mirror(t)
-	if want := both("success", "success", "s1"); !slices.Equal(posts, want) {
+	if want := passed(both, "s1"); !slices.Equal(posts, want) {
 		t.Fatalf("posted\n%v\nwant\n%v", posts, want)
 	}
 }
@@ -249,27 +250,90 @@ func TestACancelledCheckIsReplacedByTheTopsPass(t *testing.T) {
 	}
 }
 
-// A red check in the top's run is red on the layers too, not left pending:
-// the PR page then says which run to read.
-func TestAFailedCheckIsMirroredAsAFailure(t *testing.T) {
-	f := stack(t)
-	f.jobs(map[string]any{"Test linux/amd64": "failure", "Lint darwin/arm64": "success"})
-	posts, _ := f.mirror(t)
-	want := both("failure", "success", "s1", "s2", "s3")
-	if !slices.Equal(posts, want) {
-		t.Fatalf("posted\n%v\nwant\n%v", posts, want)
+// A check the top did not pass is left missing on the layers, which blocks
+// them. Nothing but a pass is ever posted, not even on a layer that passed the
+// check by itself: a status cannot be deleted, so a failed one would block that
+// layer for good once it is taken off the stack. The log names the check.
+func TestOnlyPassesArePosted(t *testing.T) {
+	for what, conclusion := range map[string]any{
+		"failed": "failure", "cancelled": "cancelled", "skipped": "skipped", "still running": nil,
+	} {
+		t.Run(what, func(t *testing.T) {
+			f := stack(t)
+			f.jobs(map[string]any{"Test linux/amd64": conclusion, "Lint darwin/arm64": "success"})
+			f.own("s1", own{"Test linux/amd64", "success"})
+			posts, out := f.mirror(t)
+			if want := passed([]string{"Lint darwin/arm64"}, "s1", "s2", "s3"); !slices.Equal(posts, want) {
+				t.Fatalf("posted\n%v\nwant\n%v", posts, want)
+			}
+			if !strings.Contains(out, `"Test linux/amd64" is`) {
+				t.Fatalf("the log does not name the check that blocks the layers:\n%s", out)
+			}
+		})
 	}
 }
 
-// Dispatched on a run still going: its checks are pending, and pending is
-// what the layers get.
-func TestAnUnfinishedCheckIsPending(t *testing.T) {
+// How a layer's head relates to the commit that was built, in the compare
+// API's words. Only a tree that holds the layer vouches for it.
+func TestWhichTreesHoldALayer(t *testing.T) {
+	for status, holds := range map[string]bool{
+		"ahead": true, "identical": true, "behind": false, "diverged": false,
+	} {
+		t.Run(status, func(t *testing.T) {
+			f := stack(t)
+			f.compare("s1", status)
+			posts, out := f.mirror(t)
+			want := passed(both, "s2", "s3")
+			if holds {
+				want = passed(both, "s1", "s2", "s3")
+			}
+			if !slices.Equal(posts, want) {
+				t.Fatalf("posted\n%v\nwant\n%v", posts, want)
+			}
+			if warned := strings.Contains(out, "#1's head s1 is not in the tree"); warned == holds {
+				t.Fatalf("warned = %v\n%s", warned, out)
+			}
+		})
+	}
+}
+
+// A base with no open PR ends the walk: the layers above it got theirs.
+func TestABrokenChainStopsThere(t *testing.T) {
 	f := stack(t)
-	f.jobs(map[string]any{"Test linux/amd64": nil, "Lint darwin/arm64": "success"})
-	posts, _ := f.mirror(t)
-	want := both("pending", "success", "s1", "s2", "s3")
-	if !slices.Equal(posts, want) {
+	f.fixtures["pulls?head=o:b2"] = []any{}
+	posts, out := f.mirror(t)
+	if want := passed(both, "s3"); !slices.Equal(posts, want) {
 		t.Fatalf("posted\n%v\nwant\n%v", posts, want)
+	}
+	if !strings.Contains(out, `::warning title=Stack status::no single open PR has "b2"`) {
+		t.Fatalf("no warning:\n%s", out)
+	}
+}
+
+// A cancelled check on the second page of a layer's check runs is replaced.
+func TestCheckRunsArePaged(t *testing.T) {
+	f := stack(t)
+	var filler []own
+	for i := range 100 {
+		filler = append(filler, own{fmt.Sprintf("filler %d", i), "success"})
+	}
+	f.own("s1", filler...)
+	f.fixtures["commits/s1/check-runs?page=2"] = map[string]any{"check_runs": []any{
+		map[string]any{"id": 900, "name": "Test linux/amd64", "conclusion": "cancelled"},
+	}}
+	f.mirror(t)
+	if want := []string{"s1 Test linux/amd64 success"}; !slices.Equal(f.checkRuns, want) {
+		t.Fatalf("posted check runs %q, want %q", f.checkRuns, want)
+	}
+}
+
+// A failure of the layer's own blocks it whatever the top says, so the log
+// says which job to rerun.
+func TestALayersOwnFailureIsNamed(t *testing.T) {
+	f := stack(t)
+	f.own("s1", own{"Test linux/amd64", "failure"})
+	if _, out := f.mirror(t); !strings.Contains(out, `#1's own "Test linux/amd64" concluded failure`) {
+		t.Fatalf("no warning:\n%s", out)
 	}
 }
 
@@ -279,7 +343,7 @@ func TestALayerOutsideTheTopsTreeGetsNothing(t *testing.T) {
 	f := stack(t)
 	f.compare("s3", "diverged")
 	posts, out := f.mirror(t)
-	if want := both("success", "success", "s1", "s2"); !slices.Equal(posts, want) {
+	if want := passed(both, "s1", "s2"); !slices.Equal(posts, want) {
 		t.Fatalf("posted\n%v\nwant\n%v", posts, want)
 	}
 	if !strings.Contains(out, "#3's head s3 is not in the tree") {
@@ -360,21 +424,31 @@ func TestARunThatVouchesForNothingPostsNothing(t *testing.T) {
 }
 
 // An API error fails the mirror rather than reading as "nothing to mirror".
+// The posts too: without `checks: write` a check run is a 403.
 func TestAnAPIErrorFails(t *testing.T) {
-	f := stack(t)
-	delete(f.fixtures, "compare/s3...s4")
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.Contains(r.URL.Path, "/compare/") {
-			http.Error(w, "boom", http.StatusBadGateway)
-			return
-		}
-		f.ServeHTTP(w, r)
-	}))
-	defer srv.Close()
-	gh := &github{api: srv.URL, repo: repo, token: "tok", client: srv.Client()}
-	var out strings.Builder
-	err := mirror(context.Background(), gh, "7", "master", &out)
-	if err == nil || !strings.Contains(err.Error(), "502") {
-		t.Fatalf("mirror = %v, want the 502\n%s", err, out.String())
+	for what, broken := range map[string]struct{ method, path string }{
+		"compare":          {http.MethodGet, "/compare/"},
+		"a layer's checks": {http.MethodGet, "/check-runs"},
+		"post a status":    {http.MethodPost, "/statuses/"},
+		"post a check run": {http.MethodPost, "/check-runs"},
+	} {
+		t.Run(what, func(t *testing.T) {
+			f := stack(t)
+			f.own("s3", own{"Test linux/amd64", "cancelled"})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == broken.method && strings.Contains(r.URL.Path, broken.path) {
+					http.Error(w, "boom", http.StatusForbidden)
+					return
+				}
+				f.ServeHTTP(w, r)
+			}))
+			defer srv.Close()
+			gh := &github{api: srv.URL, repo: repo, token: "tok", client: srv.Client()}
+			var out strings.Builder
+			err := mirror(context.Background(), gh, "7", "master", &out)
+			if err == nil || !strings.Contains(err.Error(), "403") {
+				t.Fatalf("mirror = %v, want the 403\n%s", err, out.String())
+			}
+		})
 	}
 }

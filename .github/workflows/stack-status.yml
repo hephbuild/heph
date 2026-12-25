@@ -11,8 +11,8 @@ name: Stack status
 # checks are not "skipped", they are missing, and it stays blocked.
 #
 # So when a top-of-stack run completes, `tools/stack-status` posts each required
-# check's result from that run as a commit status, under the same name, on
-# every lower layer whose head commit is in the top's tree. The ruleset is
+# check that run passed as a commit status, under the same name, on every lower
+# layer whose head commit is in the top's tree. The ruleset is
 # unchanged; what satisfies it on a lower layer is the result of a run that
 # built that layer's code, with everything above it. A check the layer's own run
 # was cancelled on, because another PR was stacked on it mid-build, is replaced
