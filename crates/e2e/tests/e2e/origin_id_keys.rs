@@ -11,7 +11,7 @@
     reason = "restriction/style lints scoped to production code; tests are exempt"
 )]
 
-use crate::group_scoped_keys::{Built, build, build_all, rewrite_build, workspace};
+use crate::group_scoped_keys::{build, build_all, rewrite_build, workspace};
 use anyhow::Context as _;
 
 /// Build `//p:use` of `before`, then of `after`, in one workspace: the output
@@ -406,9 +406,9 @@ async fn reordering_a_transitive_groups_tools_keeps_the_winner_and_the_key() -> 
 /// same `files` of `x/f` and `x/y/f`, so a consumer can tell them apart only
 /// by the package of the target it named.
 async fn assert_package_is_keyed(files: &str, text: impl Fn(&str) -> String) -> anyhow::Result<()> {
-    let group = |name: &str| {
+    let kept = |name: &str| {
         format!(
-            "target(name = \"{name}\", driver = \"group\", deps = [\"//:both\"], \
+            "target(name = \"{name}\", driver = \"relocate\", dep = \"//:both\", \
              include = [\"{files}\"])\n"
         )
     };
@@ -418,8 +418,8 @@ async fn assert_package_is_keyed(files: &str, text: impl Fn(&str) -> String) -> 
             "target(name = \"both\", driver = \"bash\", out = [\"x/f\", \"x/y/f\"], \
              run = \"mkdir -p x/y; printf x > x/f; printf y > x/y/f; chmod +x x/f x/y/f\")\n",
         ),
-        ("x", &[group("g"), group("renamed")].concat()),
-        ("x/y", &group("g")),
+        ("x", &[kept("g"), kept("renamed")].concat()),
+        ("x/y", &kept("g")),
     ];
 
     let [x, y] = both_beside(&beside, &text("//x:g"), &text("//x/y:g")).await?;
@@ -445,171 +445,174 @@ async fn a_tools_package_is_in_the_key_but_not_its_name() -> anyhow::Result<()> 
     .await
 }
 
-/// `//x:g` and `//x/y:g` re-export the same two files, and `:one` and `:two`
-/// each keep the one their pattern names in its dep's package. The two views
-/// have one source and one transform, and only the package tells them apart.
+/// `//:both`, which makes `x/f` holding `x` and `x/y/f` holding `y`.
+const BOTH: &str = "target(name = \"both\", driver = \"bash\", out = [\"x/f\", \"x/y/f\"], \
+                    run = \"mkdir -p x/y; printf x > x/f; printf y > x/y/f\")\n";
+
+/// Two `relocate`s of one content, each giving another file of it, or the same
+/// two files the other way round. A consumer swapped from one to the other is
+/// another build.
 #[tokio::test]
-async fn switching_to_a_relocating_group_of_another_package_moves_the_key() {
-    let group = "target(name = \"g\", driver = \"group\", deps = [\"//:both\"], \
-                 include = [\"**/f\"])\n";
-    let beside = [
+async fn swapping_two_relocates_of_one_content_moves_the_key() {
+    for (one, two, want) in [
+        // The two differ in their options...
         (
-            "",
-            "target(name = \"both\", driver = \"bash\", out = [\"x/f\", \"x/y/f\"], \
-             run = \"mkdir -p x/y; printf x > x/f; printf y > x/y/f\")\n",
+            r#"dep = "//:both", include = ["x/f"], rename = "f""#,
+            r#"dep = "//:both", include = ["x/y/f"], rename = "f""#,
+            ["x", "y"],
         ),
-        ("x", group),
-        ("x/y", group),
-    ];
-    let text = |dep: &str| {
-        [
-            "target(name = \"one\", driver = \"group\", deps = [\"//x:g\"], include = [\"f\"])\n",
-            "target(name = \"two\", driver = \"group\", deps = [\"//x/y:g\"], include = [\"f\"])\n",
-            &using(&format!("deps = [\"{dep}\"]"), "cat $SRC > $OUT"),
-        ]
-        .concat()
-    };
-    let [one, two] = both_beside(&beside, &text(":one"), &text(":two"))
-        .await
-        .expect("build :use twice");
-    assert_eq!([one.0.as_str(), two.0.as_str()], ["x", "y"]);
-    assert_ne!(one.1, two.1, "the key must move");
+        // ...or in the reference to the dep alone.
+        (
+            r#"dep = "//:both[x/f]", rename = "f""#,
+            r#"dep = "//:both[x/y/f]", rename = "f""#,
+            ["x", "y"],
+        ),
+        (
+            r#"dep = "//:both", rename = {"x/f": "a", "x/y/f": "b"}"#,
+            r#"dep = "//:both", rename = {"x/f": "b", "x/y/f": "a"}"#,
+            ["xy", "yx"],
+        ),
+    ] {
+        let text = |dep: &str| {
+            [
+                format!("target(name = \"one\", driver = \"relocate\", {one})\n"),
+                format!("target(name = \"two\", driver = \"relocate\", {two})\n"),
+                using(&format!("deps = [\"{dep}\"]"), "cat $SRC > $OUT"),
+            ]
+            .concat()
+        };
+        let [first, second] = both_beside(&[("", BOTH)], &text(":one"), &text(":two"))
+            .await
+            .expect("build :use twice");
+        assert_eq!([first.0.as_str(), second.0.as_str()], want, "{one}");
+        assert_ne!(first.1, second.1, "{one}: the key must move");
+    }
 }
 
-/// `:g` puts the two `cfg` files of different content on one path. Which of
-/// them a consumer read depended on the order of the list, which no key
-/// holds, so a swap was served the other order's build.
+/// Two `cfg` files of different content on one path: which of them a consumer
+/// read would depend on the order of a list, which no key holds. Refused in
+/// either order, by the `relocate` whose dep is a group of the two, and by the
+/// sandbox of a consumer of two `relocate`s.
 #[tokio::test]
-async fn deps_a_group_relocates_onto_one_path_are_refused_in_any_order() {
+async fn files_relocated_onto_one_path_are_refused_in_any_order() {
     let cfg = |text: &str| {
         format!(
             "target(name = \"cfg\", driver = \"bash\", out = \"out/cfg\", \
-             run = \"printf {text} > $OUT\")\n"
+             run = \"printf {text} > $OUT\")\n\
+             target(name = \"etc\", driver = \"relocate\", dep = \":cfg\", rename = \"etc/cfg\")\n"
         )
     };
-    let text = |deps: &str| {
+    let members = |deps: &str| {
         format!(
-            "target(name = \"g\", driver = \"group\", deps = [{deps}], strip_prefix = \"out\")\n{}",
-            using("deps = [\":g\"]", "cat $SRC > $OUT"),
+            "target(name = \"g\", driver = \"group\", deps = [{deps}])\n\
+             target(name = \"r\", driver = \"relocate\", dep = \":g\", \
+             rename = {{\"a/out/cfg\": \"etc/cfg\", \"b/out/cfg\": \"etc/cfg\"}})\n{}",
+            using("deps = [\":r\"]", "cat $SRC > $OUT"),
         )
     };
-    let ws = workspace("p", &text("\"//a:cfg\", \"//b:cfg\""));
-    rewrite_build(&ws, "a", &cfg("a"));
-    rewrite_build(&ws, "b", &cfg("b"));
-    let first = build(&ws, "//p:use").await.map(|b| b.out);
-    rewrite_build(&ws, "p", &text("\"//b:cfg\", \"//a:cfg\""));
-    let swapped = build(&ws, "//p:use").await.map(|b| b.out);
-    let (Err(first), Err(swapped)) = (&first, &swapped) else {
-        panic!("both orders must be refused, got {first:?} then {swapped:?}");
-    };
-    for err in [first, swapped] {
-        let err = format!("{err:#}");
-        for part in ["//p:g", "//a:cfg", "//b:cfg", "a/out/cfg", "b/out/cfg"] {
-            assert!(err.contains(part), "{part} is not in: {err}");
+    let relocates = |deps: &str| using(&format!("deps = [{deps}]"), "cat $SRC > $OUT");
+    for (texts, parts) in [
+        (
+            [
+                members("\"//a:cfg\", \"//b:cfg\""),
+                members("\"//b:cfg\", \"//a:cfg\""),
+            ],
+            [
+                "//p:r",
+                "//a:cfg",
+                "//b:cfg",
+                "a/out/cfg",
+                "b/out/cfg",
+                "etc/cfg",
+            ]
+            .as_slice(),
+        ),
+        (
+            [
+                relocates("\"//a:etc\", \"//b:etc\""),
+                relocates("\"//b:etc\", \"//a:etc\""),
+            ],
+            ["//a:etc", "//b:etc", "etc/cfg"].as_slice(),
+        ),
+    ] {
+        for text in texts {
+            let ws = workspace("p", &text);
+            rewrite_build(&ws, "a", &cfg("a"));
+            rewrite_build(&ws, "b", &cfg("b"));
+            let err = match build(&ws, "//p:use").await {
+                Ok(built) => panic!("must be refused, built {:?} of: {text}", built.out),
+                Err(err) => format!("{err:#}"),
+            };
+            for part in parts {
+                assert!(err.contains(part), "{part} is not in: {err}");
+            }
         }
     }
 }
 
-/// Two relocating groups of the same content that keep another file of it,
-/// each matching `f` relative to its dep's package. One request reads both,
-/// and each gives its own value: a read is memoized under its producer's key,
-/// and a relocating group's holds its deps' addresses.
+/// One request reads two `relocate`s of one content, each giving another file
+/// of it, and gets the value of each: a read is memoized under its producer's
+/// key, which the `relocate`'s address and options are in.
 #[tokio::test]
-async fn relocating_groups_of_one_content_are_read_apart() {
-    let group = "target(name = \"g\", driver = \"group\", deps = [\"//:both\"], \
-                 include = [\"**/f\"])\n";
-    let beside = [
-        (
-            "",
-            "target(name = \"both\", driver = \"bash\", out = [\"x/f\", \"x/y/f\"], \
-             run = \"mkdir -p x/y; printf x > x/f; printf y > x/y/f\")\n",
-        ),
-        ("x", group),
-        ("x/y", group),
-    ];
-    let text = [
-        "target(name = \"one\", driver = \"group\", deps = [\"//x:g\"], include = [\"f\"])\n",
-        "target(name = \"two\", driver = \"group\", deps = [\"//x/y:g\"], include = [\"f\"])\n",
-        "target(name = \"use\", driver = \"bash\", out = \"o\", \
-         run = \"printf %s ${read://p:one}${read://p:two} > $OUT\")\n",
-    ]
-    .concat();
-    let [read, _] = both_beside(&beside, &text, &text)
-        .await
-        .expect("build :use");
-    assert_eq!(read.0, "xy");
+async fn relocates_of_one_content_are_read_apart() {
+    for [one, two] in [
+        [
+            r#"dep = "//:both", include = ["x/f"], prefix = "l""#,
+            r#"dep = "//:both", include = ["x/y/f"], prefix = "l""#,
+        ],
+        [
+            r#"dep = "//:both[x/f]", prefix = "l""#,
+            r#"dep = "//:both[x/y/f]", prefix = "l""#,
+        ],
+    ] {
+        let text = [
+            format!("target(name = \"one\", driver = \"relocate\", {one})\n"),
+            format!("target(name = \"two\", driver = \"relocate\", {two})\n"),
+            "target(name = \"use\", driver = \"bash\", out = \"o\", \
+             run = \"printf %s ${read://p:one}${read://p:two} > $OUT\")\n"
+                .to_owned(),
+        ]
+        .concat();
+        let [read, _] = both_beside(&[("", BOTH)], &text, &text)
+            .await
+            .expect("build :use");
+        assert_eq!(read.0, "xy", "{one}");
+    }
 }
 
-/// `:one` relocates the aggregate `:n`, whose member moves to another
-/// package: the same content, so only the member's address says which file
-/// `f` is now. The key of `:one`, which a `${read://…}` of it is memoized
-/// under, holds that address.
-#[tokio::test]
-async fn a_relocating_groups_key_holds_the_package_of_a_nested_member() {
-    let group = "target(name = \"g\", driver = \"group\", deps = [\"//:both\"], \
-                 include = [\"**/f\"])\n";
+/// `:show` prints the files of `:r`, a `relocate` of the group `:n`, whose
+/// member is `//x:t` and then `//x/y:t`, both the target `t`. What it prints
+/// each time, and whether the keys of `:r` and of `:show` are the same.
+async fn moved_to_another_package(
+    t: &str,
+    options: &str,
+) -> anyhow::Result<([String; 2], [bool; 2])> {
     let text = |member: &str| {
         format!(
             "target(name = \"n\", driver = \"group\", deps = [\"{member}\"])\n\
-             target(name = \"one\", driver = \"group\", deps = [\":n\"], include = [\"f\"])\n"
+             target(name = \"r\", driver = \"relocate\", dep = \":n\", {options})\n\
+             target(name = \"show\", driver = \"bash\", out = \"o.out\", deps = [\":r\"], \
+             run = \"for f in $SRC; do cat $f; printf ' %s ' ${{f##*/ws/}}; done > $OUT\")\n"
         )
     };
-    let ws = workspace("p", &text("//x:g"));
-    rewrite_build(
-        &ws,
-        "",
-        "target(name = \"both\", driver = \"bash\", out = [\"x/f\", \"x/y/f\"], \
-         run = \"mkdir -p x/y; printf x > x/f; printf y > x/y/f\")\n",
-    );
-    rewrite_build(&ws, "x", group);
-    rewrite_build(&ws, "x/y", group);
-    let first = build(&ws, "//p:one").await.expect("build :one of //x:g");
-    rewrite_build(&ws, "p", &text("//x/y:g"));
-    let second = build(&ws, "//p:one").await.expect("build :one of //x/y:g");
-    assert_eq!([first.out.as_str(), second.out.as_str()], ["x", "y"]);
-    assert_ne!(first.hashin, second.hashin, "the key must move");
-}
-
-/// What `:show` prints of a relocating group of `//x:g`, then of `//x/y:g`,
-/// and the key of `:show` in both. The two re-export the same `x/f` and
-/// `x/y/f`, so only the package of the group's dep differs.
-async fn moved_to_another_package(transform: &str) -> anyhow::Result<[(String, String); 2]> {
-    let reexport = "target(name = \"g\", driver = \"group\", deps = [\"//:both\"], \
-                    include = [\"**/f\"])\n";
-    let text = |dep: &str| {
-        format!(
-            "target(name = \"t\", driver = \"group\", deps = [\"{dep}\"], {transform})\n\
-             target(name = \"show\", driver = \"bash\", out = \"o.out\", deps = [\":t\"], \
-             run = \"cat $SRC > $OUT\")\n"
-        )
+    let ws = workspace("p", &text("//x:t"));
+    rewrite_build(&ws, "", BOTH);
+    rewrite_build(&ws, "x", t);
+    rewrite_build(&ws, "x/y", t);
+    let addrs = ["//p:r", "//p:show"];
+    let first = build_all(&ws, &addrs).await?;
+    rewrite_build(&ws, "p", &text("//x/y:t"));
+    let second = build_all(&ws, &addrs).await?;
+    let ([r, show], [r2, show2]) = (first.as_slice(), second.as_slice()) else {
+        anyhow::bail!("two targets, built twice");
     };
-    let ws = workspace("p", &text("//x:g"));
-    rewrite_build(
-        &ws,
-        "",
-        "target(name = \"both\", driver = \"bash\", out = [\"x/f\", \"x/y/f\"], \
-         run = \"mkdir -p x/y; printf x > x/f; printf y > x/y/f\")\n",
-    );
-    rewrite_build(&ws, "x", reexport);
-    rewrite_build(&ws, "x/y", reexport);
-    let first = build(&ws, "//p:show").await?;
-    rewrite_build(&ws, "p", &text("//x/y:g"));
-    let second = build(&ws, "//p:show").await?;
-    Ok([(first.out, first.hashin), (second.out, second.hashin)])
+    Ok((
+        [show.out.clone(), show2.out.clone()],
+        [r.hashin == r2.hashin, show.hashin == show2.hashin],
+    ))
 }
 
-/// The group's patterns match relative to its dep's package, so moving the dep
-/// can select another file of the same content.
-#[tokio::test]
-async fn moving_a_relocated_dep_moves_the_consumers_key_with_the_paths() {
-    let [x, y] = moved_to_another_package("include = [\"f\"]")
-        .await
-        .expect("build :show twice");
-    assert_eq!([x.0.as_str(), y.0.as_str()], ["x", "y"]);
-    assert_ne!(x.1, y.1, "the key must move");
-}
-
-/// The group drops the output `x`, and re-exports it once `x` is a support
+/// The `relocate` drops the output `x`, and re-exports it once `x` is a support
 /// file: its view adds no moved path either way, and only the second one
 /// stages `x` beside the tool.
 #[tokio::test]
@@ -623,7 +626,7 @@ cat > y <<'EOF'
 if [ -e "$(dirname "$(readlink -f "$0")")/x" ]; then printf with; else printf without; fi
 EOF
 chmod +x y""")
-target(name = "g", driver = "group", deps = [":t"], include = ["y"])
+target(name = "g", driver = "relocate", dep = ":t", include = ["p/y"])
 {}"#,
             using("tools = [\":g\"]", "y > $OUT"),
         )
@@ -636,16 +639,26 @@ target(name = "g", driver = "group", deps = [":t"], include = ["y"])
     .await
 }
 
-/// Where the paths come out the same the consumer cannot see the move, even
-/// under a transform that could have shown it.
+/// A dep that emits the same paths from another package is relocated to the
+/// same files, whatever the option: a pattern or a prefix is never relative to
+/// the dep's package. So neither the `relocate`'s key nor its consumer's holds
+/// the package, and both stay.
 #[tokio::test]
-async fn moving_a_relocated_dep_keeps_the_consumers_key_with_the_paths() {
-    for transform in ["prefix = \"lib\"", "include = [\"**/f\"]"] {
-        let [x, y] = moved_to_another_package(transform)
+async fn moving_a_relocated_dep_keeps_the_keys_with_the_paths() {
+    let t =
+        "target(name = \"t\", driver = \"relocate\", dep = \"//:both\", include = [\"**/f\"])\n";
+    for (options, want) in [
+        ("prefix = \"lib\"", "x lib/x/f y lib/x/y/f "),
+        ("strip_prefix = \"x\"", "x f y y/f "),
+        ("include = [\"x/f\"]", "x x/f "),
+        ("exclude = [\"x/f\"]", "y x/y/f "),
+        ("rename = {\"x/f\": \"g\"}", "x g y x/y/f "),
+    ] {
+        let (outs, same_keys) = moved_to_another_package(t, options)
             .await
             .expect("build :show twice");
-        assert_eq!([x.0.as_str(), y.0.as_str()], ["xy", "xy"], "{transform}");
-        assert_eq!(x.1, y.1, "{transform}: the key must stay");
+        assert_eq!(outs, [want, want], "{options}");
+        assert_eq!(same_keys, [true, true], "{options}: the keys must stay");
     }
 }
 
@@ -658,6 +671,18 @@ async fn a_text_file_that_moves_a_piece_of_its_path_into_its_text_moves_the_key(
             + &using("deps = [\":t\"]", "cat $SRC > $OUT")
     };
     assert_moves(&text("A", "q/p/z"), &text("Ap/q/", "z"), ["A", "Ap/q/"]).await
+}
+
+/// A dep that emits other paths from another package: the `relocate` gives
+/// them, and its key and its consumer's move.
+#[tokio::test]
+async fn moving_a_relocated_dep_moves_the_keys_with_the_paths() {
+    let t = "target(name = \"t\", driver = \"bash\", out = \"f\", run = \"printf t > $OUT\")\n";
+    let (outs, same_keys) = moved_to_another_package(t, "prefix = \"lib\"")
+        .await
+        .expect("build :show twice");
+    assert_eq!(outs, ["t lib/x/f ", "t lib/x/y/f "]);
+    assert_eq!(same_keys, [false, false], "the keys must move");
 }
 
 /// A target `name` writing `text` to `file`.
@@ -677,18 +702,24 @@ fn shown(driver: &str, args: &str, show: &str) -> String {
     )
 }
 
-/// What `:show` prints of `before` and of `after`, and whether the key of
-/// `:use` is the same in both.
+/// What `:show` prints of `before` and of `after`, and whether the keys are the
+/// same in both: that of `:use` and that of its consumer `:show`, which stay or
+/// move together.
 async fn show_both(before: &str, after: &str) -> anyhow::Result<([String; 2], bool)> {
     let ws = workspace("p", before);
     let addrs = ["//p:use", "//p:show"];
-    let mut first = build_all(&ws, &addrs).await?;
+    let first = build_all(&ws, &addrs).await?;
     rewrite_build(&ws, "p", after);
-    let mut second = build_all(&ws, &addrs).await?;
-    let last = |built: &mut Vec<Built>| built.pop().context("no build of :show");
-    let outs = [last(&mut first)?.out, last(&mut second)?.out];
-    let keys = [last(&mut first)?.hashin, last(&mut second)?.hashin];
-    Ok((outs, keys[0] == keys[1]))
+    let second = build_all(&ws, &addrs).await?;
+    let ([used, show], [used2, show2]) = (first.as_slice(), second.as_slice()) else {
+        anyhow::bail!("two targets, built twice");
+    };
+    let same = used.hashin == used2.hashin;
+    anyhow::ensure!(
+        same == (show.hashin == show2.hashin),
+        "only one of the two keys moved; :use kept its own: {same}"
+    );
+    Ok(([show.out.clone(), show2.out.clone()], same))
 }
 
 /// An `archive.create` of the two deps, and the content of each member in
@@ -814,39 +845,35 @@ async fn rendering_another_template_moves_the_key() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A relocating group of the deps, and the content of each file in path order.
-fn relocated(deps: &str) -> String {
-    shown(
-        "group",
-        &format!("deps = [{deps}], prefix = \"lib\""),
-        "cat $SRC",
-    )
+/// A `relocate` of a group `g` of the deps, and the content of each file in
+/// path order.
+fn relocated(g: &str, deps: &str) -> String {
+    [
+        format!("target(name = \"{g}\", driver = \"group\", deps = [{deps}])\n"),
+        shown(
+            "relocate",
+            &format!("dep = \":{g}\", prefix = \"lib\""),
+            "cat $SRC",
+        ),
+    ]
+    .concat()
 }
 
-/// The group's own key holds its deps' addresses, since its patterns match
-/// relative to their packages. Its consumer's holds the paths it gives, which
-/// a rename leaves as they are.
+/// The dep, a group, is renamed along with its members, whose names then sort
+/// the other way round.
 #[tokio::test]
-async fn renaming_a_relocated_dep_keeps_the_consumers_key() -> anyhow::Result<()> {
-    let text = |one: &str, two: &str| {
+async fn renaming_a_relocated_dep_keeps_the_key() -> anyhow::Result<()> {
+    let text = |g: &str, one: &str, two: &str| {
         [
             leaf_at(one, "one.txt", "1"),
             leaf_at(two, "two.txt", "2"),
-            relocated(&format!("\":{one}\", \":{two}\"")),
+            relocated(g, &format!("\":{one}\", \":{two}\"")),
         ]
         .concat()
     };
-    let ws = workspace("p", &text("a", "b"));
-    let addrs = ["//p:use", "//p:show"];
-    let first = build_all(&ws, &addrs).await?;
-    rewrite_build(&ws, "p", &text("z", "y"));
-    let second = build_all(&ws, &addrs).await?;
-    let ([group, show], [group2, show2]) = (first.as_slice(), second.as_slice()) else {
-        anyhow::bail!("two targets, built twice");
-    };
-    assert_eq!([show.out.as_str(), show2.out.as_str()], ["12", "12"]);
-    assert_ne!(group.hashin, group2.hashin, "the group's key must move");
-    assert_eq!(show.hashin, show2.hashin, "the consumer's key must stay");
+    let (outs, same_key) = show_both(&text("g", "a", "b"), &text("h", "z", "y")).await?;
+    assert_eq!(outs, ["12", "12"]);
+    assert!(same_key, "the key must stay");
     Ok(())
 }
 
@@ -856,7 +883,7 @@ async fn relocated_deps_trading_contents_move_the_key() -> anyhow::Result<()> {
         [
             leaf_at("a", "one.txt", one),
             leaf_at("b", "two.txt", two),
-            relocated("\":a\", \":b\""),
+            relocated("g", "\":a\", \":b\""),
         ]
         .concat()
     };

@@ -99,6 +99,7 @@ fn fixture(driver: &str) -> Option<&'static str> {
         "oci.load" | "oci.runner" => r#"image = "//base:txt""#,
         "oci.push" => r#"image = "//base:txt", ref = "example.com/x:1""#,
         "oci.tag" => r#"ref = "example.com/x:1", tags = ["a"]"#,
+        "relocate" => r#"dep = "//base:txt", prefix = "x""#,
         "scratch" => "",
         "template" => r#"src = "//base:txt""#,
         "textfile" => r#"text = "hi""#,
