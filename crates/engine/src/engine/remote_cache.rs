@@ -2916,8 +2916,8 @@ impl Engine {
     /// [`RemoteRevision`], which callers keep to pull their own outputs on demand
     /// via [`Self::pull_remote_blobs`].
     ///
-    /// Must be called under the per-addr **write** lock: it writes the manifest
-    /// into the local cache, and the write lock excludes GC and other writers.
+    /// Must be called under the target's gateway: it writes the manifest into
+    /// the local cache, and the gateway excludes GC and other writers.
     ///
     /// The mirrored manifest may name blobs that are not local yet — it
     /// records the revision's identity and hashouts, not its residency. Every

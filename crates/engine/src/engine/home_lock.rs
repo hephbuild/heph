@@ -11,8 +11,8 @@
 //!   uses is what keeps those;
 //! - whoever deletes superseded blobs holds it exclusively
 //!   ([`HomeLock::try_reclaim`]), only ever by try, and for one bounded chunk.
-//!   The one exception is `heph gc`, which deletes blobs superseded over a day
-//!   ago even while the home is busy: see
+//!   The one exception is `heph gc`, which deletes superseded blobs written
+//!   over a day ago even while the home is busy: see
 //!   [`superseded`](crate::engine::superseded).
 //!
 //! No deadlock: the exclusive side never waits for a lock while it holds this
