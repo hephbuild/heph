@@ -1457,8 +1457,15 @@ jobs:
         # `HEPH_E2E_DEVENV_GO_SMOKE` opts `devenv_host_toolchain` in, and
         # nothing else: `HEPH_E2E_DEVENV` would also start `crates/e2e`'s
         # devenv suite, which CI does not run.
+        #
+        # `RUST_LIB_BACKTRACE=0`: a panic prints its backtrace, but an
+        # `anyhow::Error` does not record one. `RUST_BACKTRACE` alone makes
+        # every error created walk the stack, in passing tests too, and on macOS
+        # that walk is slow: a typical e2e test took 0.5s instead of 0.07s, and
+        # a 500-deep chain 1.5s instead of 0.1s (up to 113s on the runner).
         env:
           RUST_BACKTRACE: "1"
+          RUST_LIB_BACKTRACE: "0"
           TST_SCOPE: ${{ matrix.tst-scope }}
           NEXTEST_PROFILE: ${{ matrix.nextest-profile }}
           HEPH_E2E_DEVENV_GO_SMOKE: ${{ matrix.go-smoke }}
@@ -1728,6 +1735,8 @@ jobs:
         shell: devenv shell bash -- -e {0}
         env:
           RUST_BACKTRACE: "1"
+          # See the `test` job's `Test` step.
+          RUST_LIB_BACKTRACE: "0"
           SHARD: ${{ matrix.shard }}
           FILTER: ${{ matrix.filter }}
         run: |

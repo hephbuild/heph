@@ -1318,6 +1318,23 @@ fn ci_runs_the_nextest_ci_profile() {
     );
 }
 
+/// The test steps print a panic's backtrace but record none in an error:
+/// `RUST_BACKTRACE` alone makes every `anyhow::Error` walk the stack, in
+/// passing tests too, which made macOS e2e tests several times slower.
+#[test]
+fn test_steps_record_no_backtrace_in_errors() {
+    let wf = parsed();
+    let test = job(&wf, "test").expect("a `test` job");
+    let shards = job(&wf, "go_e2e").expect("a `go_e2e` job");
+    for step in [
+        step_running_exactly(test, "tst").expect("`test` runs `tst`"),
+        step_running(shards, "nextest run").expect("`go_e2e` runs nextest"),
+    ] {
+        assert_eq!(env_of(step, "RUST_BACKTRACE"), Some("1"));
+        assert_eq!(env_of(step, "RUST_LIB_BACKTRACE"), Some("0"));
+    }
+}
+
 /// Jobs whose result says something about the code rather than about the
 /// artifacts. Publishing must never wait on one of them.
 const CHECK_JOBS: [&str; 8] = [
