@@ -34,9 +34,23 @@ The code is `crates/engine/src/engine/cache_codec.rs`.
   per write of the revision, so a rebuild never writes over a blob someone may
   be reading: only the manifest is replaced, last. The blobs it replaced stay
   until the revision is deleted, which deletes everything stored under it.
-- The remote stores the local bytes verbatim, under the entry name alone, with
-  a `manifest-v2.borsh` remote manifest. Upload and download copy; neither
-  encodes nor decodes.
+- The remote stores the local bytes verbatim, with a `manifest-v2.borsh` remote
+  manifest. Upload and download copy; neither encodes nor decodes.
+- A remote blob is named `c<digest>.<entry name>`, the digest being the BLAKE3
+  of its stored bytes in 64 lowercase hex digits. In a bucket, the object is
+  `<package>/<name>/<hashin>/c<digest>.<entry name>`; a name over 96 bytes is
+  cut there and gets a hash, like every key segment. So an upload never writes
+  different bytes over an object: only the manifest is overwritten, last. A
+  revision built differently on two machines leaves the blobs of both behind,
+  and nothing in heph deletes a remote object: expire them with a lifecycle
+  rule.
+- A download is checked against the digest in the name; bytes that differ are a
+  miss, never stored. A local entry finds its blob on the remote by content
+  (type, group, entry name, hashout, size, encoding, container format), not by
+  name. When the remote entry was replaced by another build, nothing matches and
+  the target is rebuilt.
+- A mirrored revision names a digest-named blob `v3.<remote name>` locally. A
+  plain-named one, from an older heph, takes a generation of the mirror's own.
 
 ## Compatibility
 
@@ -59,6 +73,11 @@ versions can share a cache directory or a bucket.
   target.
 - On the remote, v1 (gzip) entries are not read. A fallback would add a round
   trip to every miss. The remote is cold once after an upgrade.
+- A heph that reads v2 remote manifests but predates digest names reads a
+  digest-named entry: it fetches whatever name the manifest gives, without
+  checking the digest. It uploads plain `<entry name>` blobs, which it overwrites
+  in place. This version reads those too, checking only their size, so an entry
+  two older hephs upload at once can still mix two builds.
 
 ## What a compressed blob gives up
 

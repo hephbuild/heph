@@ -2025,10 +2025,14 @@ mod tests {
         );
 
         // Pulling that one blob is what puts bytes in B's local cache.
-        engine_b
-            .pull_remote_blobs(&ctoken, &addr, "HASHIN1", &rev, &[blob_name])
-            .await
-            .expect("pull");
+        let blob = rev.blob(&manifest.artifacts[0]).expect("a remote blob");
+        assert!(
+            engine_b
+                .pull_remote_blobs(&ctoken, &addr, "HASHIN1", &rev, &[blob])
+                .await
+                .expect("pull"),
+            "the blob is served"
+        );
 
         // The blob is now served from B's *local* cache, byte-identical.
         let (arts, _) = engine_b
@@ -2321,17 +2325,16 @@ mod tests {
 
         // Expire every blob object, leaving the manifest behind.
         let needed = vec!["out".to_string()];
-        let (manifest, _) = engine_a
+        let (_, rev) = engine_a
             .probe_remote_revision(&ctoken, &addr, "HASHEVICT", &needed, &[])
             .await
             .expect("probe")
             .expect("remote hit while intact");
-        // The probe returns the mirrored local manifest, whose V3 names are
-        // local only: the remote keys its objects by V2's name.
-        let blob_names: Vec<String> = manifest
+        let blob_names: Vec<String> = rev
+            .manifest
             .artifacts
             .iter()
-            .map(|a| crate::engine::cache_codec::remote_entry_name(&a.name).to_string())
+            .map(|a| a.name.clone())
             .collect();
         let removed = evict_objects(remote.path(), &blob_names);
         assert!(removed > 0, "test must actually evict a blob");

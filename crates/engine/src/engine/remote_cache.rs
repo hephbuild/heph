@@ -30,6 +30,18 @@
 //! blobs verbatim and spend no CPU on encoding. Entries an older heph wrote
 //! (`manifest-v1.borsh`, gzip) are not read.
 //!
+//! **Only the manifest is overwritten.** A blob's object name carries the digest
+//! of its bytes (`c<digest>.<entry>`, see
+//! [`remote_entry_name`](crate::engine::cache_codec::remote_entry_name)), so two
+//! uploads of one revision never write different bytes to one object, whichever
+//! manifest ends up last names blobs that are all its own, and a download
+//! whose bytes do not hash to the name is a miss. The digest differs between
+//! two builds of the same output, so nothing looks a blob up by name across
+//! manifests: a local artifact is matched with the remote entry describing the
+//! same content ([`RemoteRevision::blob`]). A manifest an older heph uploaded
+//! names plain `<entry>` objects, which that heph overwrites in place; those are
+//! still read, unverified.
+//!
 //! **Streaming.** No blob is ever held whole in memory. Each blob moves through a
 //! temp file: on upload the engine copies the local blob into a temp file
 //! (synchronous, on the blocking pool — see [`run_codec`]) and the set streams
@@ -64,7 +76,10 @@ use crate::engine::Engine;
 use crate::engine::cache_backend_registry::{
     CORE_SCHEMES, CacheBackendRegistry, MissingBackend, MissingCacheBackend,
 };
-use crate::engine::cache_codec::{self, local_entry_name_of_remote, remote_entry_name};
+use crate::engine::cache_codec::{
+    self, DigestWriter, Generation, LocalName, local_entry_name_of_remote, logical_entry_name,
+    parse_remote_entry_name, remote_entry_name,
+};
 use crate::engine::cache_credential::{CacheCredentialCell, CacheCredentialState, CacheNeed};
 use crate::engine::local_cache::{
     MANIFEST_CURRENT, MANIFEST_V3_VERSION, Manifest, ManifestArtifact, ManifestArtifactContentType,
@@ -1185,6 +1200,8 @@ pub(crate) struct RemoteManifest {
 pub(crate) struct RemoteManifestArtifact {
     pub hashout: String,
     pub group: String,
+    /// The object's name: `c<digest>.<entry>`, or the plain `<entry>` an older
+    /// heph uploads. That heph reads either as an opaque name.
     pub name: String,
     /// Decoded (local) byte size — what the artifact unpacks to.
     pub size: u64,
@@ -1203,10 +1220,42 @@ const REMOTE_MANIFEST_VERSION: &str = "2.0.0";
 /// The object name of a revision's manifest on the remote. Its own constant,
 /// not the local [`MANIFEST_CURRENT`]: the local manifest moved to v3 (host
 /// paths, v3 blob names) while the remote format did not, so every heph reads
-/// and writes the remote under the same keys. The blob keys stay v2's
-/// [`entry_name`](crate::engine::cache_codec::entry_name) too (see
-/// [`remote_entry_name`]).
+/// and writes the remote manifest under the same key. The blobs are read under
+/// whatever name it gives them (see [`remote_entry_name`]), so naming them by
+/// digest needed no new version.
 pub(crate) const REMOTE_MANIFEST: &str = "manifest-v2.borsh";
+
+/// Whether the local artifact `a` and the remote one `b` are the same content:
+/// everything the two manifests say about it, except how each names the blob.
+///
+/// The hashout is what ties them: with the names alone, an entry another run
+/// of the same inputs uploaded would pass for this one's.
+pub(crate) fn same_artifact(a: &ManifestArtifact, b: &RemoteManifestArtifact) -> bool {
+    a.r#type == b.r#type
+        && a.group == b.group
+        && logical_entry_name(&a.name) == parse_remote_entry_name(&b.name).1
+        && a.hashout == b.hashout
+        && a.size == b.size
+        && a.encoding == b.encoding
+        && a.content_type == b.content_type
+}
+
+/// One blob to transfer from a [`RemoteRevision`]: the object that holds it and
+/// the local name it is stored under. Only [`RemoteRevision::blob`] makes one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RemoteBlob {
+    local: String,
+    remote: String,
+    size: u64,
+    encoding: ManifestArtifactEncoding,
+}
+
+impl RemoteBlob {
+    /// The name the blob is stored under locally.
+    pub(crate) fn local_name(&self) -> &str {
+        &self.local
+    }
+}
 
 /// A revision *located* on one remote cache — the decision half of a remote hit.
 ///
@@ -1223,35 +1272,28 @@ pub(crate) struct RemoteRevision {
 }
 
 impl RemoteRevision {
-    /// Whether this revision's manifest names a blob called `name`.
+    /// The blob holding the content of the local artifact `artifact`, or `None`
+    /// if this revision has no such content: the blob is not available here.
     ///
-    /// A local manifest and a remote one for the same `(addr, hashin)` can name
-    /// different blobs: a `manifest-v1.borsh` an older heph mirrored names bare
-    /// blobs, while the remote now holds a v2 revision whose names are suffixed.
-    /// The caller checks this before pulling, and rebuilds when it is `false`.
-    ///
-    /// `name` is the local name: a v3 one is compared under its
-    /// [`remote_entry_name`].
-    pub(crate) fn names_blob(&self, name: &str) -> bool {
-        let remote = remote_entry_name(name);
-        self.manifest.artifacts.iter().any(|a| a.name == remote)
-    }
-
-    /// The artifact entry for the local name `name`, or an error if the manifest
-    /// never named it — a caller asking for a blob outside the revision is a
-    /// bug, not a miss.
-    fn artifact(&self, name: &str) -> anyhow::Result<&RemoteManifestArtifact> {
-        let remote = remote_entry_name(name);
-        self.manifest
+    /// Matched by content ([`same_artifact`]), never by name. A local manifest
+    /// and a remote one for the same `(addr, hashin)` can describe different
+    /// runs: another machine rebuilt the target and uploaded over the entry this
+    /// one mirrored. Its blobs stored under this manifest's names would be served
+    /// with this manifest's hashouts. Likewise a `manifest-v1.borsh` an older
+    /// heph mirrored names bare blobs the remote no longer has. The caller
+    /// rebuilds either way.
+    pub(crate) fn blob(&self, artifact: &ManifestArtifact) -> Option<RemoteBlob> {
+        let found = self
+            .manifest
             .artifacts
             .iter()
-            .find(|a| a.name == remote)
-            .with_context(|| {
-                format!(
-                    "remote manifest for {} does not name blob {name}",
-                    self.manifest.target
-                )
-            })
+            .find(|a| same_artifact(artifact, a))?;
+        Some(RemoteBlob {
+            local: artifact.name.clone(),
+            remote: found.name.clone(),
+            size: found.size,
+            encoding: found.encoding.clone(),
+        })
     }
 }
 
@@ -1712,7 +1754,8 @@ impl RemoteCacheSet {
 
     /// Object key for a cached blob: the target address rendered as a path, so a
     /// bucket browses like the source tree — `//pkg/path:name@v=x` with `hashin`
-    /// `abc` and artifact `out.tar` becomes `pkg/path/name@v=x/abc/out.tar`.
+    /// `abc` and object `manifest-v2.borsh` becomes
+    /// `pkg/path/name@v=x/abc/manifest-v2.borsh`, its blobs beside it.
     ///
     /// Readability never costs uniqueness: [`key_segment`] keeps a segment
     /// verbatim only when it is unambiguously safe, otherwise it appends a hash
@@ -1893,7 +1936,7 @@ impl RemoteCacheSet {
     }
 
     /// Stream a full revision to every writable cache. `blobs` gives each
-    /// artifact's name and the temp file holding its bytes as the local cache
+    /// artifact's remote name and the temp file holding its bytes as the local cache
     /// stores them. Within a cache all blobs upload concurrently and the manifest is
     /// written *last*; across caches the work runs in parallel. Best-effort: a
     /// failing cache logs a warning and does not fail the build.
@@ -2076,7 +2119,7 @@ impl RemoteCacheSet {
         self.caches.get(rev.cache_idx).map(|c| c.def.name.as_str())
     }
 
-    /// Whether `rev`'s cache still holds every one of `names` — presence only, no
+    /// Whether `rev`'s cache still holds every one of `blobs` — presence only, no
     /// bytes transferred.
     ///
     /// This is what keeps a lazy pull fail-*soft*. The hit is decided from the
@@ -2097,18 +2140,15 @@ impl RemoteCacheSet {
     /// that is tens of thousands of round trips, every one of them on the critical
     /// path under a per-addr lock, which is enough to make a healthy cache look
     /// broken. Listing keeps the fail-soft guarantee at O(1) per revision.
-    ///
-    /// `names` are local names, looked up under their [`remote_entry_name`];
-    /// so is [`Self::fetch_blob`]'s `name`.
     pub(crate) async fn blobs_exist(
         &self,
         ctoken: &dyn Cancellable,
         rev: &RemoteRevision,
         addr: &Addr,
         hashin: &str,
-        names: &[String],
+        blobs: &[RemoteBlob],
     ) -> bool {
-        if names.is_empty() {
+        if blobs.is_empty() {
             return true;
         }
         let Some(cache) = self.caches.get(rev.cache_idx) else {
@@ -2133,16 +2173,17 @@ impl RemoteCacheSet {
         };
         cache.note_ok();
         // Compare in key space: the listing returns the segment `Self::key` wrote,
-        // which is `key_segment` of the blob's remote name, not the local name.
+        // which is `key_segment` of the blob's remote name, not the name itself.
         let present: std::collections::HashSet<&str> = present.iter().map(String::as_str).collect();
-        names
+        blobs
             .iter()
-            .all(|name| present.contains(key_segment(remote_entry_name(name)).as_str()))
+            .all(|blob| present.contains(key_segment(&blob.remote).as_str()))
     }
 
-    /// Stream one blob of `rev` from the cache that served its manifest into a
-    /// temp file under `dest_dir`, as stored (the engine copies it verbatim into
-    /// the local cache — see [`Engine::pull_remote_blobs`]).
+    /// Stream one blob of `rev`, by its remote `name`, from the cache that
+    /// served its manifest into a temp file under `dest_dir`, as stored (the
+    /// engine checks it and copies it verbatim into the local cache — see
+    /// [`Engine::pull_remote_blobs`]).
     ///
     /// `Ok(None)` when the cache no longer has the object, the transfer failed
     /// (already noted on the cache), or the request was cancelled — all of which
@@ -2211,7 +2252,7 @@ impl RemoteCacheSet {
         name: &str,
         dest_dir: &Path,
     ) -> anyhow::Result<Option<TempBlob>> {
-        let key = Self::key(addr, hashin, remote_entry_name(name));
+        let key = Self::key(addr, hashin, name);
         // Every early exit below — and every point the caller can drop this
         // future — unlinks the partial temp through `TempBlob`'s drop.
         let temp = TempBlob::new(dest_dir);
@@ -2284,19 +2325,24 @@ async fn read_small_inner(cache: &ConfiguredCache, key: &str) -> anyhow::Result<
     Ok(got)
 }
 
-/// Copy `reader` verbatim into a new file at `dest`.
-fn copy_to_file(mut reader: impl std::io::Read, dest: &Path) -> anyhow::Result<()> {
-    let mut file =
+/// Copy `reader` verbatim into a new file at `dest`: the digest of the bytes
+/// copied.
+fn copy_to_file(mut reader: impl std::io::Read, dest: &Path) -> anyhow::Result<blake3::Hash> {
+    let file =
         std::fs::File::create(dest).with_context(|| format!("create temp {}", dest.display()))?;
+    let mut file = DigestWriter::new(file);
     std::io::copy(&mut reader, &mut file).context("copy")?;
-    Ok(())
+    Ok(file.digest())
 }
 
-/// Copy the file at `src` verbatim into `writer`: the bytes copied.
-fn copy_file_to(src: &Path, mut writer: impl std::io::Write) -> anyhow::Result<u64> {
+/// Copy the file at `src` verbatim into `writer`: how many bytes, and their
+/// digest.
+fn copy_file_to(src: &Path, writer: impl std::io::Write) -> anyhow::Result<(u64, blake3::Hash)> {
     let mut file =
         std::fs::File::open(src).with_context(|| format!("open temp {}", src.display()))?;
-    std::io::copy(&mut file, &mut writer).context("copy")
+    let mut writer = DigestWriter::new(writer);
+    let copied = std::io::copy(&mut file, &mut writer).context("copy")?;
+    Ok((copied, writer.digest()))
 }
 
 /// How long a download may go without its file growing before the host fails
@@ -2333,6 +2379,9 @@ pub(crate) enum SeamRefusal {
         expected: u64,
         actual: u64,
     },
+    /// A blob's bytes do not hash to the digest in its name.
+    #[error("blob {name} holds bytes whose digest is {actual}")]
+    BlobDigest { name: String, actual: String },
     /// The download's file did not grow for [`DOWNLOAD_STALL_TIMEOUT`].
     #[error("no bytes arrived for {}s", .0.as_secs())]
     Stalled(Duration),
@@ -2604,8 +2653,9 @@ impl Engine {
                 // The upload reads the revision's manifest and blobs, so it
                 // holds its own read on the revision for exactly that long —
                 // the build's read lives only as long as the build's artifacts,
-                // and without one a `clean` or a `--force` rebuild in another
-                // process could delete or replace the bytes mid-push. Taken
+                // and without one a `clean` in another process could delete
+                // the bytes mid-push. A rebuild cannot replace them: it names
+                // its blobs anew. Taken
                 // after the slot, so a queued push pins nothing. It may wait
                 // for the builder to downgrade its write, which it does right
                 // after this task is spawned; the builder never waits on us.
@@ -2735,7 +2785,8 @@ impl Engine {
         // on that thread and never crosses an await). The local cache already
         // chose each blob's encoding when it wrote it (see `cache_codec`), so
         // the remote takes the stored bytes verbatim, and the remote manifest
-        // records the local encoding: no blob is encoded here.
+        // records the local encoding: no blob is encoded here. The copy also
+        // hashes them, which is what the blob's remote name is made of.
         //
         // One `run_codec` **per artifact**, not one for the whole revision: a
         // single closure over every artifact holds one [`CODEC_SLOTS`] permit for
@@ -2744,7 +2795,8 @@ impl Engine {
         let copies: Vec<_> = manifest
             .artifacts
             .iter()
-            .map(|a| {
+            .enumerate()
+            .map(|(i, a)| {
                 let (local_cache, addr, hashin, tmp_dir) = (
                     self.local_cache.clone(),
                     addr.clone(),
@@ -2764,9 +2816,9 @@ impl Engine {
                         // returns is then dropped with the unwanted answer.
                         let temp = TempBlob::new(&tmp_dir);
                         let reader = sized.reader.take(sized.size);
-                        copy_to_file(reader, temp.path())
+                        let digest = copy_to_file(reader, temp.path())
                             .with_context(|| format!("copy local blob {name}"))?;
-                        Ok((name, temp))
+                        Ok((i, remote_entry_name(&name, &digest), temp))
                     })
                     .await
                 }
@@ -2774,11 +2826,13 @@ impl Engine {
             .collect();
         // Bounded so a revision with thousands of artifacts doesn't open a temp
         // file per artifact at once; `CODEC_SLOTS` bounds the CPU underneath.
-        // Unordered: each copy is named, so nothing needs them in manifest order.
-        let prepared: Vec<(String, TempBlob)> = stream::iter(copies)
+        // Unordered, so a slow copy holds none back, then sorted back into
+        // manifest order.
+        let mut prepared: Vec<(usize, String, TempBlob)> = stream::iter(copies)
             .buffer_unordered(REVISION_BLOB_CONCURRENCY)
             .try_collect()
             .await?;
+        prepared.sort_unstable_by_key(|(i, ..)| *i);
 
         // Build the remote manifest from the local one, in its order, each
         // artifact keeping the encoding its blob is stored in, under its remote
@@ -2790,10 +2844,11 @@ impl Engine {
             artifacts: manifest
                 .artifacts
                 .iter()
-                .map(|a| RemoteManifestArtifact {
+                .zip(&prepared)
+                .map(|(a, (_, name, _))| RemoteManifestArtifact {
                     hashout: a.hashout.clone(),
                     group: a.group.clone(),
-                    name: remote_entry_name(&a.name).to_owned(),
+                    name: name.clone(),
                     size: a.size,
                     r#type: a.r#type.clone(),
                     content_type: a.content_type.clone(),
@@ -2806,12 +2861,7 @@ impl Engine {
 
         let temps: Vec<(String, PathBuf)> = prepared
             .iter()
-            .map(|(name, temp)| {
-                (
-                    remote_entry_name(name).to_owned(),
-                    temp.path().to_path_buf(),
-                )
-            })
+            .map(|(_, name, temp)| (name.clone(), temp.path().to_path_buf()))
             .collect();
         self.remote_caches
             .put_revision(addr, hashin, &manifest_bytes, &temps)
@@ -2876,16 +2926,16 @@ impl Engine {
         let local_manifest = local_manifest_from_remote(&rev.manifest, hashin);
         // Resolve groups to blob names through the same "needed" rule the read
         // path uses, so presence is checked against exactly what will be read.
-        let needed: Vec<String> = Self::needed_artifacts(&local_manifest, output_groups)
-            .map(|a| a.name.clone())
-            .collect();
-        // No manifest vouched for this entry, so nothing says which revision a
-        // blob already under one of these names came from: a store cut short, or
-        // a rebuild that failed, may have left it. Reads go by name alone, so
-        // mirroring the manifest would serve that blob under this revision's
-        // `hashout`.
+        let needed: Vec<RemoteBlob> = Self::needed_artifacts(&local_manifest, output_groups)
+            .map(|a| {
+                rev.blob(a)
+                    .with_context(|| format!("{addr}: a mirrored blob is not its remote's"))
+            })
+            .collect::<anyhow::Result<_>>()?;
+        // No manifest vouched for this entry, and reads go by name alone, so
+        // mirroring the manifest adopts any blob already under one of its names.
         if !self
-            .delete_unvouched_blobs(addr, hashin, &local_manifest)
+            .found_blobs_verify(addr, hashin, &local_manifest)
             .await?
         {
             return Ok(None);
@@ -2931,94 +2981,104 @@ impl Engine {
         Ok(Some((local_manifest, rev)))
     }
 
-    /// Delete every local blob that `manifest` names. Called under the write
-    /// lock, for an entry that has no local manifest. `false` if one is still
-    /// there after: the sqlite writer drops a batch it cannot commit (a full
-    /// disk) and logs it, so a delete can return without having landed.
-    async fn delete_unvouched_blobs(
+    /// Whether every blob already stored under a name `manifest` gives holds the
+    /// bytes the name says. Called for an entry that has no manifest this heph
+    /// reads.
+    ///
+    /// Only a digest name can be found: any other is of this mirror's own fresh
+    /// generation. It is there because an earlier mirror was cut short, or
+    /// because a newer heph's manifest names it. An older heph stores such a
+    /// blob without checking it, hence the check here.
+    ///
+    /// Never a delete: someone else may be reading the blob, and a revision
+    /// whose name holds the wrong bytes can only be a miss. The build it leads
+    /// to names its own.
+    async fn found_blobs_verify(
         &self,
         addr: &Addr,
         hashin: &str,
         manifest: &Manifest,
     ) -> anyhow::Result<bool> {
-        let names: Vec<String> = manifest.artifacts.iter().map(|a| a.name.clone()).collect();
+        let named: Vec<(String, String)> = manifest
+            .artifacts
+            .iter()
+            .filter_map(|a| match LocalName::parse(&a.name) {
+                LocalName::Digest { digest, .. } => Some((a.name.clone(), digest.to_owned())),
+                LocalName::Generation { .. } | LocalName::Legacy { .. } => None,
+            })
+            .collect();
+        if named.is_empty() {
+            return Ok(true);
+        }
         let (cache, a, h) = (self.local_cache.clone(), addr.clone(), hashin.to_owned());
         // One job for the lot: a wide revision is many lookups.
         hcore::blocking::run(move || {
-            let stray = || -> anyhow::Result<Vec<&str>> {
-                let mut found = Vec::new();
-                for name in &names {
-                    if cache
-                        .exists(&a, &h, name)
-                        .with_context(|| format!("probe local blob {name}"))?
-                    {
-                        found.push(name.as_str());
-                    }
+            for (name, digest) in &named {
+                if !cache
+                    .exists(&a, &h, name)
+                    .with_context(|| format!("probe local blob {name}"))?
+                {
+                    continue;
                 }
-                Ok(found)
-            };
-            let found = stray()?;
-            if found.is_empty() {
-                return anyhow::Ok(true);
+                let mut stored = cache
+                    .reader(&a, &h, name)
+                    .with_context(|| format!("open local blob {name}"))?;
+                let mut hashed = DigestWriter::new(std::io::sink());
+                std::io::copy(&mut stored.reader, &mut hashed)
+                    .with_context(|| format!("read local blob {name}"))?;
+                let actual = hashed.digest().to_hex();
+                if actual.as_str() != digest {
+                    warn!(
+                        addr = %a, hashin = %h, blob = name, actual = actual.as_str(),
+                        "a cached blob does not hold the bytes its name says; \
+                         not using the remote entry that names it"
+                    );
+                    return Ok(false);
+                }
             }
-            debug!(addr = %a, hashin = %h, blobs = ?found, "deleting local blobs no manifest names");
-            cache.delete_all(&a, &h, &found)?;
-            Ok(stray()?.is_empty())
+            anyhow::Ok(true)
         })
         .await
-        .with_context(|| format!("clearing the local entry of {addr} {hashin}"))
+        .with_context(|| format!("checking the local entry of {addr} {hashin}"))
     }
 
-    /// Delete `names` from the local entry, behind every write queued before.
-    async fn delete_local_blobs(
-        &self,
-        addr: &Addr,
-        hashin: &str,
-        names: Vec<String>,
-    ) -> anyhow::Result<()> {
-        let (cache, a, h) = (self.local_cache.clone(), addr.clone(), hashin.to_owned());
-        hcore::blocking::run(move || {
-            let names: Vec<&str> = names.iter().map(String::as_str).collect();
-            cache.delete_all(&a, &h, &names)
-        })
-        .await
-        .with_context(|| format!("deleting local blobs of {addr} {hashin}"))
-    }
-
-    /// Download `names` into the local cache as the proof that the remote can
+    /// Download `blobs` into the local cache as the proof that the remote can
     /// serve them: `true` once all are stored, `false` when one is not
     /// obtainable.
     ///
-    /// Runs under the per-addr **write** lock with no manifest mirrored yet, so
-    /// whatever it stores must be all of it or nothing: every blob is
-    /// downloaded to a temp file first, so an expired blob, a dead remote or a
-    /// cancellation stores nothing. The stores then all run to their end, one
-    /// that fails deleting what the others wrote, so none lands after the lock
-    /// is gone.
+    /// Every blob is downloaded to a temp file before any is stored, so an
+    /// expired blob, a dead remote or a cancellation stores nothing.
     ///
-    /// Exemption: this future dropped, or the process killed, during the
-    /// stores. [`Self::delete_unvouched_blobs`] clears what that leaves before
-    /// a manifest is mirrored over it, but a store still queued can land after
-    /// the lock is gone, over what another process builds meanwhile: the
-    /// window [`cache_locally`](Self::cache_locally) accepts too.
+    /// A blob refused, or a store that fails, can leave the others' behind, and
+    /// a store still queued when this future is dropped can land later. Neither
+    /// is undone: each blob is under a name that stands for its bytes, so it is
+    /// never served for others, and a digest name may be one another process
+    /// reads. They go with the revision, whose every entry is listed when it is
+    /// deleted.
     async fn download_as_proof(
         &self,
         ctoken: &dyn Cancellable,
         addr: &Addr,
         hashin: &str,
         rev: &RemoteRevision,
-        names: &[String],
+        blobs: &[RemoteBlob],
     ) -> anyhow::Result<bool> {
-        if names.is_empty() {
+        if blobs.is_empty() {
             return Ok(true);
         }
         let tmp_dir = self.remote_tmp_dir().await?;
         // Unbounded: `download_proves_presence` caps how many there are.
-        let fetches: Vec<_> = names
+        let fetches: Vec<_> = blobs
             .iter()
-            .map(|name| {
-                self.remote_caches
-                    .fetch_small_blob(ctoken, rev, addr, hashin, name, tmp_dir)
+            .map(|blob| {
+                self.remote_caches.fetch_small_blob(
+                    ctoken,
+                    rev,
+                    addr,
+                    hashin,
+                    &blob.remote,
+                    tmp_dir,
+                )
             })
             .collect();
         // Raced against cancellation as a whole: the wait for a request slot
@@ -3036,26 +3096,22 @@ impl Engine {
             return Ok(false);
         };
 
-        let stores: Vec<_> = names
+        let stores: Vec<_> = blobs
             .iter()
             .zip(temps)
-            .map(|(name, temp)| self.store_remote_blob(addr, hashin, rev, name, temp))
+            .map(|(blob, temp)| self.store_remote_blob(addr, hashin, rev, blob, temp))
             .collect();
-        let stored: anyhow::Result<Vec<bool>> = join_all(stores).await.into_iter().collect();
-        if matches!(&stored, Ok(all) if all.iter().all(|ok| *ok)) {
-            return Ok(true);
-        }
-        let deleted = self.delete_local_blobs(addr, hashin, names.to_vec()).await;
-        // The store's own error is the one to report.
-        stored?;
-        deleted?;
-        Ok(false)
+        let stored: Vec<bool> = join_all(stores)
+            .await
+            .into_iter()
+            .collect::<anyhow::Result<_>>()?;
+        Ok(stored.into_iter().all(|ok| ok))
     }
 
-    /// Pull exactly `names` from `rev` into the local cache, decoding each blob
-    /// per its on-remote encoding. Nothing else transfers — this is where a lazy
-    /// read materializes, so it must stay scoped to the blobs the caller asked
-    /// for.
+    /// Pull exactly `blobs` of `rev` into the local cache, each stored verbatim
+    /// under the local name it was matched for ([`RemoteRevision::blob`]).
+    /// Nothing else transfers — this is where a lazy read materializes, so it
+    /// must stay scoped to the blobs the caller asked for.
     ///
     /// Runs under the per-addr riding **read** lock (which excludes GC's
     /// `try_write`, so the revision cannot be reclaimed underneath). Pulls are
@@ -3063,8 +3119,8 @@ impl Engine {
     /// same support file transfer it once.
     ///
     /// `Ok(false)` when the remote could not serve one of them — the object was
-    /// evicted between the presence check and the read, or its transfer failed.
-    /// That is **not** an error: the caller falls back to executing the target,
+    /// evicted between the presence check and the read, its transfer failed, or
+    /// its bytes are not the ones its name and its manifest entry describe. That is **not** an error: the caller falls back to executing the target,
     /// exactly as it would have on a plain cache miss. Only genuinely fatal
     /// failures (local temp/codec I/O) and cancellation propagate as `Err`.
     pub(crate) async fn pull_remote_blobs(
@@ -3073,9 +3129,9 @@ impl Engine {
         addr: &Addr,
         hashin: &str,
         rev: &RemoteRevision,
-        names: &[String],
+        blobs: &[RemoteBlob],
     ) -> anyhow::Result<bool> {
-        if names.is_empty() {
+        if blobs.is_empty() {
             return Ok(true);
         }
         let tmp_dir = self.remote_tmp_dir().await?;
@@ -3084,9 +3140,9 @@ impl Engine {
         // asks for many output groups must not open every stream at once.
         // Unordered, so one slow blob does not keep the next from a free slot.
         // Collected eagerly — see the note in `put_revision`.
-        let pulls: Vec<_> = names
+        let pulls: Vec<_> = blobs
             .iter()
-            .map(|name| self.pull_remote_blob(ctoken, addr, hashin, rev, name, tmp_dir))
+            .map(|blob| self.pull_remote_blob(ctoken, addr, hashin, rev, blob, tmp_dir))
             .collect();
         let served: Vec<bool> = stream::iter(pulls)
             .buffer_unordered(REVISION_BLOB_CONCURRENCY)
@@ -3111,14 +3167,12 @@ impl Engine {
         addr: &Addr,
         hashin: &str,
         rev: &RemoteRevision,
-        name: &str,
+        blob: &RemoteBlob,
         tmp_dir: &Path,
     ) -> anyhow::Result<bool> {
-        // Only a blob the revision names is fetched.
-        rev.artifact(name)?;
         let Some(temp) = self
             .remote_caches
-            .fetch_blob(ctoken, rev, addr, hashin, name, tmp_dir)
+            .fetch_blob(ctoken, rev, addr, hashin, &blob.remote, tmp_dir)
             .await?
         else {
             if ctoken.is_cancelled() {
@@ -3129,40 +3183,47 @@ impl Engine {
             debug!(
                 %addr,
                 hashin,
-                blob = name,
+                blob = blob.remote,
                 "remote cache could not serve blob; rebuilding target",
             );
             return Ok(false);
         };
-        self.store_remote_blob(addr, hashin, rev, name, temp).await
+        self.store_remote_blob(addr, hashin, rev, blob, temp).await
     }
 
-    /// Check a downloaded blob against `rev`'s manifest and copy it verbatim
-    /// into the local cache. `Ok(false)` if the check refuses it, held against
-    /// the cache. The copy runs to its end once queued, whatever the caller does.
+    /// Check a downloaded blob against its name and its entry in `rev`'s
+    /// manifest, and copy it verbatim into the local cache. `Ok(false)` if a
+    /// check refuses it, held against the cache. The copy runs to its end once
+    /// queued, whatever the caller does.
     async fn store_remote_blob(
         &self,
         addr: &Addr,
         hashin: &str,
         rev: &RemoteRevision,
-        name: &str,
+        blob: &RemoteBlob,
         temp: TempBlob,
     ) -> anyhow::Result<bool> {
-        let artifact = rev.artifact(name)?;
-        let expected = artifact.size;
-        let encoding = artifact.encoding.clone();
+        let RemoteBlob {
+            local,
+            remote,
+            size: expected,
+            encoding,
+        } = blob.clone();
         let local_cache = self.local_cache.clone();
         let addr_owned = addr.clone();
         let hashin_owned = hashin.to_string();
-        let name_owned = name.to_string();
         // Stored verbatim: the remote holds the bytes in the encoding the local
         // manifest (mirrored from the remote one) records, so nothing decodes.
         //
         // D31: the blob's decoded size must be the manifest entry's, checked
         // before anything is committed. A zstd blob's from its seek table (no
         // decode pass); a raw one's counted on the copy, its writer dropped
-        // uncommitted on a mismatch. The outer error is the local side's,
-        // fatal; the inner one a refusal, a miss held against the cache.
+        // uncommitted on a mismatch. So is one whose bytes do not hash to the
+        // digest in its remote name. A plain name (an older heph's) has none:
+        // that heph overwrites the object in place, and only the size check
+        // stands between a rewrite and this entry. The outer error is the
+        // local side's, fatal; the inner one a refusal, a miss held against
+        // the cache.
         let checked = run_codec(
             "download copy",
             move || -> anyhow::Result<Result<(), anyhow::Error>> {
@@ -3170,7 +3231,7 @@ impl Engine {
                 // ends — whether it ran, or was dropped un-run because the caller
                 // went away before the pool picked the job up.
                 let size_refusal = |actual| SeamRefusal::BlobSize {
-                    name: name_owned.clone(),
+                    name: remote.clone(),
                     expected,
                     actual,
                 };
@@ -3183,23 +3244,31 @@ impl Engine {
                         Ok(d) => return Ok(Err(size_refusal(d.decoded_len()).into())),
                         Err(e) => {
                             return Ok(Err(e.context(format!(
-                                "read the seek table of downloaded blob {name_owned}"
+                                "read the seek table of downloaded blob {remote}"
                             ))));
                         }
                     }
                 }
                 let mut w = local_cache
-                    .writer(&addr_owned, &hashin_owned, &name_owned)
-                    .with_context(|| {
-                        format!("open local writer for downloaded blob {name_owned}")
-                    })?;
-                let copied = copy_file_to(temp.path(), &mut w)
-                    .with_context(|| format!("write downloaded blob {name_owned}"))?;
+                    .writer(&addr_owned, &hashin_owned, &local)
+                    .with_context(|| format!("open local writer for downloaded blob {local}"))?;
+                let (copied, digest) = copy_file_to(temp.path(), &mut w)
+                    .with_context(|| format!("write downloaded blob {local}"))?;
                 if encoding != ManifestArtifactEncoding::Zstd && copied != expected {
                     return Ok(Err(size_refusal(copied).into()));
                 }
+                let digest = digest.to_hex();
+                if let (Some(named), _) = parse_remote_entry_name(&remote)
+                    && named != digest.as_str()
+                {
+                    return Ok(Err(SeamRefusal::BlobDigest {
+                        name: remote.clone(),
+                        actual: digest.to_string(),
+                    }
+                    .into()));
+                }
                 w.commit()
-                    .with_context(|| format!("commit downloaded blob {name_owned}"))?;
+                    .with_context(|| format!("commit downloaded blob {local}"))?;
                 Ok(Ok(()))
             },
         )
@@ -3210,7 +3279,7 @@ impl Engine {
                 self.remote_caches.note_err(
                     rev,
                     "blob check",
-                    &refusal.context(format!("check remote blob {name} of {addr}")),
+                    &refusal.context(format!("check remote blob {} of {addr}", blob.remote)),
                 );
                 Ok(false)
             }
@@ -3258,13 +3327,15 @@ fn download_proves_presence(
 
 /// The local view of a remote manifest: a [`MANIFEST_CURRENT`] revision with the
 /// same artifacts and encodings, since a download stores the remote bytes
-/// verbatim, each under its local v3 name
-/// ([`local_entry_name_of_remote`]).
+/// verbatim, each under its local v3 name ([`local_entry_name_of_remote`]). Plain
+/// remote names share one fresh generation, so two calls name them differently:
+/// this makes the manifest to mirror, not one to compare with.
 ///
 /// It declares no host paths: the remote carries none (an entry that declares
 /// some is never uploaded), so a mirrored revision is served without a liveness
 /// check.
-pub(crate) fn local_manifest_from_remote(remote: &RemoteManifest, hashin: &str) -> Manifest {
+fn local_manifest_from_remote(remote: &RemoteManifest, hashin: &str) -> Manifest {
+    let generation = Generation::fresh();
     Manifest {
         version: MANIFEST_V3_VERSION.to_string(),
         target: remote.target.clone(),
@@ -3276,7 +3347,7 @@ pub(crate) fn local_manifest_from_remote(remote: &RemoteManifest, hashin: &str) 
             .map(|a| ManifestArtifact {
                 hashout: a.hashout.clone(),
                 group: a.group.clone(),
-                name: local_entry_name_of_remote(&a.name),
+                name: local_entry_name_of_remote(&a.name, generation),
                 size: a.size,
                 r#type: a.r#type.clone(),
                 content_type: a.content_type.clone(),
@@ -4393,12 +4464,19 @@ mod tests {
                 version: REMOTE_MANIFEST_VERSION.to_string(),
                 target: addr.format(),
                 hashin: "h".to_string(),
-                artifacts: Vec::new(),
+                artifacts: names
+                    .iter()
+                    .map(String::as_str)
+                    .chain(["absent.tar"])
+                    .map(|name| remote_artifact(name, 1, ManifestArtifactEncoding::None))
+                    .collect(),
             },
         };
+        let blobs = all_blobs(&rev);
+        let (_absent, present) = blobs.split_last().expect("blobs");
 
         assert!(
-            set.blobs_exist(&never(), &rev, &addr, "h", &names).await,
+            set.blobs_exist(&never(), &rev, &addr, "h", present).await,
             "every listed blob is present"
         );
         assert_eq!(
@@ -4417,9 +4495,7 @@ mod tests {
         );
 
         // A revision missing even one blob is not servable.
-        let mut missing = names.clone();
-        missing.push("absent.tar".to_string());
-        assert!(!set.blobs_exist(&never(), &rev, &addr, "h", &missing).await);
+        assert!(!set.blobs_exist(&never(), &rev, &addr, "h", &blobs).await);
     }
 
     /// `AsyncRead` that holds a request permit for its whole lifetime — how
@@ -5183,10 +5259,10 @@ mod tests {
             .await
             .expect("fetch manifest")
             .expect("hit");
-        let names: Vec<String> = artifacts.iter().map(|a| a.name.clone()).collect();
+        let blobs = all_blobs(&rev);
         let served = tokio::time::timeout(
             Duration::from_secs(30),
-            engine.pull_remote_blobs(&never(), &addr, "h", &rev, &names),
+            engine.pull_remote_blobs(&never(), &addr, "h", &rev, &blobs),
         )
         .await
         .expect("the pull must not wait on its first blob to start the rest")
@@ -5256,7 +5332,7 @@ mod tests {
                 .map(|a| RemoteManifestArtifact {
                     hashout: a.hashout.clone(),
                     group: a.group.clone(),
-                    name: remote_entry_name(&a.name).to_string(),
+                    name: remote_entry_name(&a.name, &blake3::hash(&local_bytes(&engine, &a.name))),
                     size: a.size,
                     r#type: a.r#type.clone(),
                     content_type: a.content_type.clone(),
@@ -5960,14 +6036,47 @@ mod tests {
         }
     }
 
-    /// Two 4-byte outputs in one group, and the local names of their blobs.
+    /// `artifact` under the name an upload of `stored` gives it.
+    fn digest_named(artifact: RemoteManifestArtifact, stored: &[u8]) -> RemoteManifestArtifact {
+        RemoteManifestArtifact {
+            name: remote_entry_name(&artifact.name, &blake3::hash(stored)),
+            ..artifact
+        }
+    }
+
+    /// Two 4-byte outputs in one group, each `data`, as an upload names them,
+    /// and the local names of their mirrored blobs.
     fn two_blobs() -> (Vec<RemoteManifestArtifact>, Vec<String>) {
-        let artifacts: Vec<_> = (0..2).map(probe_artifact).collect();
-        let local = artifacts
-            .iter()
-            .map(|a| local_entry_name_of_remote(&a.name))
+        let artifacts: Vec<_> = (0..2)
+            .map(|i| digest_named(probe_artifact(i), b"data"))
             .collect();
+        let local = artifacts.iter().map(|a| format!("v3.{}", a.name)).collect();
         (artifacts, local)
+    }
+
+    /// Every blob of `rev`, each under the local name a mirror gives it.
+    fn all_blobs(rev: &RemoteRevision) -> Vec<RemoteBlob> {
+        local_manifest_from_remote(&rev.manifest, "h")
+            .artifacts
+            .iter()
+            .map(|a| rev.blob(a).expect("a mirror matches its remote"))
+            .collect()
+    }
+
+    /// The names stored locally under `addr()`/`h`, manifests and blobs.
+    fn stored_names(engine: &crate::engine::Engine) -> Vec<String> {
+        engine
+            .local_cache
+            .list_entry_names(&addr(), "h")
+            .expect("list entry")
+    }
+
+    /// The bytes of the only entry stored locally under `addr()`/`h`.
+    fn one_stored(engine: &crate::engine::Engine) -> Vec<u8> {
+        match stored_names(engine).as_slice() {
+            [name] => local_bytes(engine, name),
+            names => panic!("expected one entry, got {names:?}"),
+        }
     }
 
     async fn probe(
@@ -5996,18 +6105,25 @@ mod tests {
         got
     }
 
-    /// Downloads that stand in for the listing store every blob or none: a
-    /// blob that is gone, and one whose size is not the manifest's, are misses
-    /// that leave nothing of the revision behind.
+    /// A blob that is gone, or whose bytes are not the ones its entry and its
+    /// name describe, makes the download prove nothing: a miss, with no
+    /// manifest mirrored and the bad bytes never stored.
     #[tokio::test]
-    async fn a_download_that_proves_nothing_stores_nothing() {
+    async fn a_download_that_proves_nothing_is_a_miss() {
         let (artifacts, local) = two_blobs();
-        let good = || ("blob-0", b"data".to_vec());
+        let [first, second] = artifacts.as_slice() else {
+            panic!("two artifacts");
+        };
+        let good = || (first.name.as_str(), b"data".to_vec());
         for (case, blobs) in [
             ("expired", vec![good()]),
             (
                 "wrong size",
-                vec![good(), ("blob-1", b"longer data".to_vec())],
+                vec![good(), (second.name.as_str(), b"longer data".to_vec())],
+            ),
+            (
+                "wrong digest",
+                vec![good(), (second.name.as_str(), b"DATA".to_vec())],
             ),
         ] {
             let dir = hcore::fsutil::tempdir().expect("tempdir");
@@ -6018,10 +6134,14 @@ mod tests {
                 .await
                 .expect("probe");
             assert!(found.is_none(), "{case}: must be a miss");
-            for name in &local {
-                assert!(!cached(&engine, name), "{case}: {name} was left behind");
-            }
+            assert!(!cached(&engine, &local[1]), "{case}: the bad blob");
             assert!(!cached(&engine, MANIFEST_CURRENT), "{case}: manifest");
+            // The good blob may stay: its name says what it holds. One that is
+            // gone is known before any is stored.
+            if cached(&engine, &local[0]) {
+                assert_ne!(case, "expired");
+                assert_eq!(local_bytes(&engine, &local[0]), b"data", "{case}");
+            }
         }
     }
 
@@ -6046,7 +6166,7 @@ mod tests {
         }
         let backend = Arc::new(SlowHeadBackend {
             objects,
-            head: RemoteCacheSet::key(&addr, "h", "blob-0"),
+            head: RemoteCacheSet::key(&addr, "h", &artifacts[0].name),
             others_opened: tokio::sync::watch::Sender::new(0),
             // Never reached: the head blob hangs.
             others: usize::MAX,
@@ -6073,49 +6193,438 @@ mod tests {
         }
     }
 
-    /// A blob already under a name the manifest uses, in an entry no manifest
-    /// vouched for, may be of another revision. Mirroring the manifest must not
-    /// adopt it, whichever way the hit was proven.
-    #[tokio::test]
-    async fn a_mirrored_manifest_never_adopts_a_blob_it_found() {
+    fn put_local(engine: &crate::engine::Engine, name: &str, bytes: &[u8]) {
         use std::io::Write as _;
+        let mut w = engine
+            .local_cache
+            .writer(&addr(), "h", name)
+            .expect("writer");
+        w.write_all(bytes).expect("write");
+        w.commit().expect("commit");
+    }
+
+    /// A blob already under a digest name the manifest gives, in an entry no
+    /// manifest vouched for, is adopted when it holds the bytes the name says.
+    /// When it does not, the remote entry is a miss. Either way the blob is
+    /// not touched: a reader may hold it.
+    #[tokio::test]
+    async fn a_mirrored_manifest_adopts_only_a_blob_that_verifies() {
         let (artifacts, local) = two_blobs();
+        let blobs: Vec<_> = artifacts
+            .iter()
+            .map(|a| (a.name.as_str(), b"data".to_vec()))
+            .collect();
+        for reads in [vec![], vec!["out".to_owned()]] {
+            for (found, hit) in [(b"data", true), (b"old!", false)] {
+                let dir = hcore::fsutil::tempdir().expect("tempdir");
+                let backend: Arc<dyn CacheBackend> =
+                    Arc::new(seam_backend(&addr().format(), "h", &artifacts, &blobs));
+                let engine =
+                    engine_with_set(dir.path(), set_with(backend, dir.path().to_path_buf()));
+                put_local(&engine, &local[0], found);
+
+                let located = probe(&engine, &never(), &reads).await.expect("probe");
+                assert_eq!(located.is_some(), hit, "{reads:?}");
+                assert_eq!(cached(&engine, MANIFEST_CURRENT), hit, "{reads:?}");
+                assert_eq!(local_bytes(&engine, &local[0]), found, "{reads:?}");
+            }
+        }
+    }
+
+    /// A plain-named remote entry (an older heph's) is mirrored under a
+    /// generation of its own, so nothing already stored can pass for its blobs
+    /// and nothing it stores can replace someone's.
+    #[tokio::test]
+    async fn a_plain_named_remote_is_mirrored_under_a_fresh_generation() {
+        let artifacts: Vec<_> = (0..2).map(probe_artifact).collect();
         let blobs = [("blob-0", b"data".to_vec()), ("blob-1", b"data".to_vec())];
         for reads in [vec![], vec!["out".to_owned()]] {
             let dir = hcore::fsutil::tempdir().expect("tempdir");
             let backend: Arc<dyn CacheBackend> =
                 Arc::new(seam_backend(&addr().format(), "h", &artifacts, &blobs));
             let engine = engine_with_set(dir.path(), set_with(backend, dir.path().to_path_buf()));
-            let mut w = engine
-                .local_cache
-                .writer(&addr(), "h", &local[0])
-                .expect("writer");
-            w.write_all(b"old!").expect("write");
-            w.commit().expect("commit");
+            let strays = ["v3.blob-0", "blob-0", "v3.g0123456789abcdef.blob-0"];
+            for stray in strays {
+                put_local(&engine, stray, b"old!");
+            }
 
             let (manifest, rev) = probe(&engine, &never(), &reads)
                 .await
                 .expect("probe")
                 .expect("a hit");
-            let out = ["out".to_owned()];
-            let missing = engine
-                .missing_local_blobs(&never(), &addr(), "h", &manifest, &out)
-                .await
-                .expect("missing");
-            if reads.is_empty() {
-                assert_eq!(missing, local, "the stray blob counts as missing");
+            for (a, entry) in manifest.artifacts.iter().zip(["blob-0", "blob-1"]) {
+                assert_eq!(LocalName::parse(&a.name), LocalName::Generation { entry });
+                assert!(!strays.contains(&a.name.as_str()), "{}", a.name);
+                let blob = rev.blob(a).expect("still there");
+                assert_eq!(cached(&engine, &a.name), !reads.is_empty());
                 assert!(
                     engine
-                        .pull_remote_blobs(&never(), &addr(), "h", &rev, &missing)
+                        .pull_remote_blobs(&never(), &addr(), "h", &rev, &[blob])
                         .await
                         .expect("pull")
                 );
-            } else {
-                assert!(missing.is_empty(), "the proof stored them: {missing:?}");
+                assert_eq!(local_bytes(&engine, &a.name), b"data", "{reads:?}");
             }
-            for name in &local {
-                assert_eq!(local_bytes(&engine, name), b"data", "{name}, {reads:?}");
+            for stray in strays {
+                assert_eq!(local_bytes(&engine, stray), b"old!", "{stray}");
             }
+        }
+    }
+
+    /// The names a build, a mirror and an older heph's mirror give one entry
+    /// all find its remote blob; any difference in the content finds none.
+    #[test]
+    fn a_blob_is_matched_by_its_content_not_its_name() {
+        let entry = "out_a.tar.zst";
+        let uploaded = digest_named(
+            sized_artifact(entry, 4, ManifestArtifactEncoding::Zstd),
+            b"data",
+        );
+        let local = |name: String| {
+            let mut m = local_manifest_from_remote(
+                &RemoteManifest {
+                    version: REMOTE_MANIFEST_VERSION.to_string(),
+                    target: addr().format(),
+                    hashin: "h".to_string(),
+                    artifacts: vec![uploaded.clone()],
+                },
+                "h",
+            );
+            let mut a = m.artifacts.remove(0);
+            a.name = name;
+            a
+        };
+        for remote_name in [uploaded.name.as_str(), entry] {
+            let rev = RemoteRevision {
+                cache_idx: 0,
+                manifest: RemoteManifest {
+                    version: REMOTE_MANIFEST_VERSION.to_string(),
+                    target: addr().format(),
+                    hashin: "h".to_string(),
+                    artifacts: vec![
+                        sized_artifact("out_b.tar.zst", 4, ManifestArtifactEncoding::Zstd),
+                        RemoteManifestArtifact {
+                            name: remote_name.to_owned(),
+                            ..uploaded.clone()
+                        },
+                    ],
+                },
+            };
+            let digest = "0a".repeat(32);
+            for name in [
+                Generation::fresh().name(entry),
+                format!("v3.{}", uploaded.name),
+                format!("v3.c{digest}.{entry}"),
+                format!("v3.{entry}"),
+                entry.to_owned(),
+            ] {
+                let blob = rev.blob(&local(name.clone())).expect("matched");
+                assert_eq!(blob.local_name(), name);
+                assert_eq!(blob.remote, remote_name, "{name}");
+            }
+
+            let a = local(Generation::fresh().name(entry));
+            for (what, other) in [
+                (
+                    "hashout",
+                    ManifestArtifact {
+                        hashout: "another".to_owned(),
+                        ..a.clone()
+                    },
+                ),
+                (
+                    "group",
+                    ManifestArtifact {
+                        group: "g2".to_owned(),
+                        ..a.clone()
+                    },
+                ),
+                (
+                    "type",
+                    ManifestArtifact {
+                        r#type: ManifestArtifactType::Log,
+                        ..a.clone()
+                    },
+                ),
+                (
+                    "size",
+                    ManifestArtifact {
+                        size: 5,
+                        ..a.clone()
+                    },
+                ),
+                (
+                    "encoding",
+                    ManifestArtifact {
+                        encoding: ManifestArtifactEncoding::None,
+                        ..a.clone()
+                    },
+                ),
+                (
+                    "content type",
+                    ManifestArtifact {
+                        content_type: ManifestArtifactContentType::Cpio,
+                        ..a.clone()
+                    },
+                ),
+                // A v1 entry an older heph mirrored names the bare base.
+                (
+                    "name",
+                    ManifestArtifact {
+                        name: "out_a.tar".to_owned(),
+                        ..a.clone()
+                    },
+                ),
+            ] {
+                assert_eq!(rev.blob(&other), None, "another {what}");
+            }
+        }
+    }
+
+    /// An older heph mirrors a remote name behind `v3.` and maps it back by
+    /// stripping that alone. A digest name survives it, so that heph pulls what
+    /// this one uploads.
+    #[test]
+    fn an_older_heph_maps_a_digest_name_back_to_its_object() {
+        let (artifacts, local) = two_blobs();
+        for (a, local) in artifacts.iter().zip(local) {
+            assert_eq!(local.strip_prefix("v3."), Some(a.name.as_str()));
+        }
+        // And what an older heph mirrored is what this one would name it.
+        let mirrored = local_manifest_from_remote(
+            &RemoteManifest {
+                version: REMOTE_MANIFEST_VERSION.to_string(),
+                target: addr().format(),
+                hashin: "h".to_string(),
+                artifacts: artifacts.clone(),
+            },
+            "h",
+        );
+        for (a, m) in artifacts.iter().zip(mirrored.artifacts) {
+            assert_eq!(m.name.strip_prefix("v3."), Some(a.name.as_str()));
+        }
+    }
+
+    /// A [`MapBackend`] whose manifest writes wait to be let through.
+    struct HeldManifest {
+        inner: Arc<MapBackend>,
+        reached: tokio::sync::Semaphore,
+        release: tokio::sync::Semaphore,
+    }
+
+    #[async_trait]
+    impl CacheBackend for HeldManifest {
+        async fn get_to_file(&self, key: &str, dest: &Path) -> anyhow::Result<Option<u64>> {
+            self.inner.get_to_file(key, dest).await
+        }
+        async fn put_from_file(&self, key: &str, src: &Path) -> anyhow::Result<()> {
+            self.inner.put_from_file(key, src).await
+        }
+        async fn read_small(&self, key: &str) -> anyhow::Result<Option<Vec<u8>>> {
+            self.inner.read_small(key).await
+        }
+        async fn write_small(&self, key: &str, bytes: &[u8]) -> anyhow::Result<()> {
+            self.reached.add_permits(1);
+            let _go = self.release.acquire().await.context("closed")?;
+            self.inner.write_small(key, bytes).await
+        }
+        async fn exists(&self, key: &str) -> anyhow::Result<bool> {
+            self.inner.exists(key).await
+        }
+        async fn list_names(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
+            self.inner.list_names(prefix).await
+        }
+    }
+
+    /// Build a revision of `addr()`/`h` whose one output is `data`.
+    async fn build(engine: &crate::engine::Engine, data: &str) {
+        use crate::engine::driver::outputartifact;
+        engine
+            .cache_locally(
+                &never(),
+                &addr(),
+                "h",
+                vec![outputartifact::OutputArtifact {
+                    group: "out".to_owned(),
+                    name: "a".to_owned(),
+                    r#type: outputartifact::Type::Output,
+                    content: outputartifact::Content::Raw(outputartifact::ContentRaw {
+                        data: data.as_bytes().to_vec(),
+                        path: "a.txt".to_owned(),
+                        x: false,
+                    }),
+                    hashout: format!("hashout of {data}"),
+                }],
+                false,
+            )
+            .await
+            .expect("cache_locally");
+    }
+
+    /// The bytes of the one blob `engine` has stored for `addr()`/`h`.
+    async fn built_blob(engine: &crate::engine::Engine) -> (String, Vec<u8>) {
+        let manifest = engine
+            .read_manifest_blocking(&never(), &addr(), "h")
+            .await
+            .expect("read manifest")
+            .expect("a manifest");
+        let a = manifest.artifacts.first().expect("one artifact");
+        (a.hashout.clone(), local_bytes(engine, &a.name))
+    }
+
+    /// Two machines built one revision differently and upload at once: one
+    /// whole upload lands between the other's blobs and its manifest. Whichever
+    /// manifest ends up last, its hashouts and its blobs are one build's.
+    #[tokio::test]
+    async fn concurrent_uploads_of_two_builds_leave_one_consistent_revision() {
+        let shared = Arc::new(MapBackend::default());
+        let slow = Arc::new(HeldManifest {
+            inner: Arc::clone(&shared),
+            reached: Semaphore::new(0),
+            release: Semaphore::new(0),
+        });
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
+        let engine_over = |name: &str, backend: Arc<dyn CacheBackend>| {
+            let home = dir.path().join(name);
+            engine_with_set(&home, set_with(backend, home.clone()))
+        };
+        let first = engine_over("first", slow.clone());
+        let second = engine_over("second", shared.clone());
+        build(&first, "one").await;
+        // The same length, so only the bytes tell them apart.
+        build(&second, "two").await;
+        let (one, two) = (built_blob(&first).await, built_blob(&second).await);
+        assert_ne!(one, two);
+
+        let reader = |name: &'static str| {
+            let engine = engine_over(name, shared.clone());
+            async move {
+                probe(&engine, &never(), &["out".to_owned()])
+                    .await
+                    .expect("probe")
+                    .expect("a hit");
+                built_blob(&engine).await
+            }
+        };
+        let addr = addr();
+        let race = async {
+            tokio::join!(first.upload_to_remote(&addr, "h"), async {
+                let _reached = slow.reached.acquire().await.expect("open");
+                second.upload_to_remote(&addr, "h").await;
+                assert_eq!(reader("mid").await, two, "the whole upload is served");
+                slow.release.add_permits(1);
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(30), race)
+            .await
+            .expect("both uploads end");
+        assert_eq!(reader("after").await, one, "the last manifest's own blobs");
+    }
+
+    /// A local entry mirrored from one build, its blob never fetched, while the
+    /// remote was overwritten by another build of the same revision: the blob is
+    /// not available. The other build's bytes are never stored under its name.
+    #[tokio::test]
+    async fn a_mirror_never_takes_the_bytes_of_a_later_upload() {
+        for plain in [false, true] {
+            let named = |a: RemoteManifestArtifact, data: &[u8]| {
+                if plain { a } else { digest_named(a, data) }
+            };
+            let m1 = named(probe_artifact(0), b"data");
+            let m2 = named(
+                RemoteManifestArtifact {
+                    hashout: "another build's".to_owned(),
+                    ..probe_artifact(0)
+                },
+                b"DATA",
+            );
+            let dir = hcore::fsutil::tempdir().expect("tempdir");
+            let backend = Arc::new(seam_backend(
+                &addr().format(),
+                "h",
+                std::slice::from_ref(&m1),
+                &[(&m1.name, b"data".to_vec())],
+            ));
+            let engine = engine_with_set(
+                dir.path(),
+                set_with(
+                    backend.clone() as Arc<dyn CacheBackend>,
+                    dir.path().to_path_buf(),
+                ),
+            );
+            let (manifest, _) = probe(&engine, &never(), &[])
+                .await
+                .expect("probe")
+                .expect("a hit");
+
+            let later = seam_backend(
+                &addr().format(),
+                "h",
+                std::slice::from_ref(&m2),
+                &[(&m2.name, b"DATA".to_vec())],
+            );
+            *backend.objects.lock().expect("lock") = later.objects.into_inner().expect("lock");
+            let rev = engine
+                .remote_caches
+                .fetch_manifest(&never(), &addr(), "h")
+                .await
+                .expect("fetch manifest")
+                .expect("the later upload");
+            let mirrored = manifest.artifacts.first().expect("one artifact");
+            assert_eq!(rev.blob(mirrored), None, "plain: {plain}");
+            assert_eq!(
+                stored_names(&engine),
+                [MANIFEST_CURRENT],
+                "plain: {plain}: only the mirrored manifest"
+            );
+        }
+    }
+
+    /// Bytes that do not hash to the digest in the blob's name are refused
+    /// before the local cache commits them, raw and zstd, right size or not.
+    #[tokio::test]
+    async fn a_blob_whose_digest_differs_is_refused() {
+        let zstd = zstd_stored(b"data");
+        let mut other_zstd = zstd_stored(b"DATA");
+        assert_ne!(zstd, other_zstd);
+        for (named_for, served, encoding, ok) in [
+            (
+                b"data".to_vec(),
+                b"data".to_vec(),
+                ManifestArtifactEncoding::None,
+                true,
+            ),
+            (
+                b"data".to_vec(),
+                b"DATA".to_vec(),
+                ManifestArtifactEncoding::None,
+                false,
+            ),
+            (
+                zstd.clone(),
+                zstd.clone(),
+                ManifestArtifactEncoding::Zstd,
+                true,
+            ),
+            (
+                zstd.clone(),
+                std::mem::take(&mut other_zstd),
+                ManifestArtifactEncoding::Zstd,
+                false,
+            ),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let a = digest_named(sized_artifact("b", 4, encoding), &named_for);
+            let backend = seam_backend(
+                &addr().format(),
+                "h",
+                std::slice::from_ref(&a),
+                &[(&a.name, served)],
+            );
+            let (all_served, engine, failures) = pull_all(dir.path(), backend).await;
+            assert_eq!(all_served, ok);
+            assert_eq!(cached(&engine, &format!("v3.{}", a.name)), ok);
+            assert_eq!(failures, usize::from(!ok), "held against the cache");
         }
     }
 
@@ -6124,7 +6633,10 @@ mod tests {
     #[tokio::test]
     async fn a_download_as_proof_does_not_wait_behind_bulk_transfers() {
         let (artifacts, local) = two_blobs();
-        let blobs = [("blob-0", b"data".to_vec()), ("blob-1", b"data".to_vec())];
+        let blobs: Vec<_> = artifacts
+            .iter()
+            .map(|a| (a.name.as_str(), b"data".to_vec()))
+            .collect();
         let dir = hcore::fsutil::tempdir().expect("tempdir");
         let backend: Arc<dyn CacheBackend> =
             Arc::new(seam_backend(&addr().format(), "h", &artifacts, &blobs));
@@ -6274,14 +6786,8 @@ mod tests {
             .await
             .expect("fetch manifest")
             .expect("the manifest is served");
-        let names: Vec<String> = rev
-            .manifest
-            .artifacts
-            .iter()
-            .map(|a| a.name.clone())
-            .collect();
         let served = engine
-            .pull_remote_blobs(&never(), &addr, "h", &rev, &names)
+            .pull_remote_blobs(&never(), &addr, "h", &rev, &all_blobs(&rev))
             .await
             .expect("pull");
         let failures = engine
@@ -6352,7 +6858,7 @@ mod tests {
         let (served, engine, failures) = pull_all(dir.path(), backend).await;
         assert!(!served, "a failed transfer is a miss");
         assert!(
-            !cached(&engine, "blob-0"),
+            stored_names(&engine).is_empty(),
             "nothing reaches the local cache"
         );
         assert_eq!(failures, 1, "the failure is held against the cache");
@@ -6379,7 +6885,7 @@ mod tests {
         let (served, engine, failures) = pull_all(dir.path(), backend).await;
         assert!(!served, "a short blob is a miss");
         assert!(
-            !cached(&engine, "blob-0"),
+            stored_names(&engine).is_empty(),
             "the writer is dropped uncommitted"
         );
         assert_eq!(failures, 1, "the refusal is held against the cache");
@@ -6398,7 +6904,7 @@ mod tests {
         );
         let (served, engine, failures) = pull_all(dir.path(), backend).await;
         assert!(!served, "a long raw blob is a miss");
-        assert!(!cached(&engine, "blob-0"));
+        assert!(stored_names(&engine).is_empty());
         assert_eq!(failures, 1);
 
         let dir = tempfile::tempdir().expect("tempdir");
@@ -6412,7 +6918,7 @@ mod tests {
         );
         let (served, engine, failures) = pull_all(dir.path(), backend).await;
         assert!(!served, "a zstd blob decoding past its entry is a miss");
-        assert!(!cached(&engine, "big"));
+        assert!(stored_names(&engine).is_empty());
         assert_eq!(failures, 1);
 
         // The same blob under an honest entry is served: the check reads the
@@ -6427,7 +6933,7 @@ mod tests {
         );
         let (served, engine, failures) = pull_all(dir.path(), backend).await;
         assert!(served, "an honest zstd blob is served");
-        assert!(cached(&engine, "big"));
+        assert_eq!(one_stored(&engine), zstd_stored(&body));
         assert_eq!(failures, 0);
     }
 
@@ -6441,11 +6947,7 @@ mod tests {
         let (served, engine, failures) = pull_all(dir.path(), backend).await;
         assert!(served, "an empty blob is served");
         assert_eq!(failures, 0);
-        let r = engine
-            .local_cache
-            .reader(&addr(), "h", "empty")
-            .expect("the empty blob is cached");
-        assert_eq!(r.size, 0);
+        assert!(one_stored(&engine).is_empty(), "the empty blob is cached");
     }
 
     /// A manifest read under one target's key that names another target, or
@@ -6528,8 +7030,8 @@ mod tests {
         );
         backend.report_extra = 1;
         let (served, engine, failures) = pull_all(dir.path(), backend).await;
+        assert!(stored_names(&engine).is_empty());
         assert!(!served, "a miss");
-        assert!(!cached(&engine, "blob-0"));
         assert_eq!(failures, 1, "held against the cache");
     }
 

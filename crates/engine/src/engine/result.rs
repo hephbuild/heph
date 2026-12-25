@@ -29,7 +29,7 @@ use crate::engine::link::LinkedTargetDef;
 use crate::engine::local_cache::{
     BlobResidency, CacheArtifact, Manifest, ManifestArtifactType, ResolvedManifest,
 };
-use crate::engine::remote_cache::RemoteRevision;
+use crate::engine::remote_cache::{RemoteBlob, RemoteRevision};
 use crate::engine::result_lock::ResultReadGuard;
 use anyhow::Context;
 use futures::{FutureExt, StreamExt, TryStreamExt};
@@ -2899,11 +2899,11 @@ async fn pull_one_remote_blob(
     rev: Arc<RemoteRevision>,
     addr: Addr,
     hashin: String,
-    name: String,
+    blob: RemoteBlob,
 ) -> anyhow::Result<bool> {
     let ctoken = rs.ctoken().clone_arc();
     engine
-        .pull_remote_blobs(ctoken.as_ref(), &addr, &hashin, &rev, &[name])
+        .pull_remote_blobs(ctoken.as_ref(), &addr, &hashin, &rev, &[blob])
         .await
 }
 
@@ -6139,21 +6139,28 @@ impl Engine {
         let Some(rev) = self.remote_revision(rs, remote, def, hashin).await? else {
             return Ok(None);
         };
-        // The local manifest and the remote one can disagree on blob names: a
-        // `manifest-v1.borsh` an older heph mirrored names bare blobs, and the
-        // remote now holds a v2 revision of the same hashin under suffixed
-        // names. Such a blob is unobtainable, not a bug: rebuild.
-        if let Some(name) = missing.iter().find(|name| !rev.names_blob(name)) {
-            tracing::debug!(
-                %addr,
-                hashin,
-                blob = %name,
-                "remote revision does not name a blob the local manifest needs; rebuilding"
-            );
-            return Ok(None);
+        // The remote may hold another run's revision of this hashin by now, or
+        // the local manifest be a v1 an older heph mirrored, whose blobs the
+        // remote no longer has. Such a blob is unobtainable, not a bug: rebuild.
+        let missing: std::collections::HashSet<&str> = missing.iter().map(String::as_str).collect();
+        let mut blobs = Vec::with_capacity(missing.len());
+        for artifact in &manifest.artifacts {
+            if !missing.contains(artifact.name.as_str()) {
+                continue;
+            }
+            let Some(blob) = rev.blob(artifact) else {
+                tracing::debug!(
+                    %addr,
+                    hashin,
+                    blob = %artifact.name,
+                    "remote revision does not hold a blob the local manifest needs; rebuilding"
+                );
+                return Ok(None);
+            };
+            blobs.push(blob);
         }
         Ok(self
-            .pull_missing_blobs(rs, addr, hashin, rev, missing)
+            .pull_missing_blobs(rs, addr, hashin, rev, blobs)
             .await?
             .then_some(BlobResidency::Established))
     }
@@ -6219,7 +6226,7 @@ impl Engine {
         addr: &Addr,
         hashin: &str,
         rev: &Arc<RemoteRevision>,
-        missing: Vec<String>,
+        missing: Vec<RemoteBlob>,
     ) -> anyhow::Result<bool> {
         let addr_s = addr.format();
         let hashin = hashin.to_string();
@@ -6234,16 +6241,19 @@ impl Engine {
             },
             async {
                 let mut pulls = Vec::with_capacity(missing.len());
-                for name in &missing {
-                    let key = (AddrKey(addr.clone()), hashin.clone(), name.clone());
+                for blob in missing {
+                    let key = (
+                        AddrKey(addr.clone()),
+                        hashin.clone(),
+                        blob.local_name().to_owned(),
+                    );
                     let engine = Arc::clone(self);
                     let rs_owned = Arc::clone(rs);
                     let rev = Arc::clone(rev);
                     let addr = addr.clone();
                     let hashin = hashin.clone();
-                    let name = name.clone();
                     pulls.push(rs.data.mem_remote_blob.once(key, move || {
-                        pull_one_remote_blob(engine, rs_owned, rev, addr, hashin, name)
+                        pull_one_remote_blob(engine, rs_owned, rev, addr, hashin, blob)
                     }));
                 }
                 // Bounded: one in-flight pull holds a temp file plus a live
@@ -12018,7 +12028,7 @@ mod tests {
                 .artifacts
                 .iter()
                 .map(|a| {
-                    let v2_name = crate::engine::cache_codec::remote_entry_name(&a.name);
+                    let v2_name = crate::engine::cache_codec::logical_entry_name(&a.name);
                     let bare = crate::engine::cache_codec::V2_SUFFIXES
                         .iter()
                         .find_map(|s| v2_name.strip_suffix(s))

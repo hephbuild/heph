@@ -7,9 +7,9 @@
 //! [`entry_name`]); a v3 manifest names the same, behind [`V3_PREFIX`] and the
 //! [`Generation`] of the write that stored it, so no two writes of a revision
 //! share a name. The
-//! remote stores the local bytes verbatim, under the v2 names and the v2
-//! manifest name ([`remote_entry_name`]), so a transfer in either direction
-//! neither encodes nor decodes.
+//! remote stores the local bytes verbatim, each blob under its v2 name behind
+//! the digest of those bytes ([`remote_entry_name`]), with a v2 manifest, so a
+//! transfer in either direction neither encodes nor decodes.
 //!
 //! Why new names rather than a new value in the existing `encoding` field: a
 //! heph that predates compression reads `manifest-v1.borsh`, ignores
@@ -227,21 +227,65 @@ pub(crate) fn logical_entry_name(local: &str) -> &str {
     LocalName::parse(local).entry()
 }
 
-/// The name the remote stores the local blob `local` under. V3's prefix and
-/// generation are local only: the remote keeps v2's [`entry_name`] keys, so its
-/// object keys and manifests are the same whichever version uploaded them. A v1
-/// or v2 name is returned as is, and a digest stays: only the prefix is ours.
-pub(crate) fn remote_entry_name(local: &str) -> &str {
-    match LocalName::parse(local) {
-        LocalName::Generation { entry } | LocalName::Legacy { entry } => entry,
-        LocalName::Digest { .. } => local.strip_prefix(V3_PREFIX).unwrap_or(local),
+/// The name an upload gives the local blob `local`, whose stored bytes hash to
+/// `digest`: `c<digest>.<entry>`. The digest makes the remote name an identity
+/// too: two builds of one revision never write different bytes to one object,
+/// and a download can tell whether it got the bytes it asked for.
+pub(crate) fn remote_entry_name(local: &str, digest: &blake3::Hash) -> String {
+    format!("c{}.{}", digest.to_hex(), logical_entry_name(local))
+}
+
+/// `(digest, entry)` of a remote blob name. The digest is `None` for the plain
+/// `<entry>` an older heph uploads, and overwrites in place.
+pub(crate) fn parse_remote_entry_name(remote: &str) -> (Option<&str>, &str) {
+    match tagged(remote, 'c', DIGEST_HEX_LEN) {
+        Some((digest, entry)) => (Some(digest), entry),
+        None => (None, remote),
     }
 }
 
-/// The local v3 name of the remote blob `remote`: what a revision mirrored
-/// from the remote names. [`remote_entry_name`] gives `remote` back.
-pub(crate) fn local_entry_name_of_remote(remote: &str) -> String {
-    format!("{V3_PREFIX}{remote}")
+/// The local name a mirror of the remote blob `remote` gives it. A digest name
+/// is an identity here as it is there: `v3.<remote>`. A plain one is not, so
+/// it takes `generation`, the mirror's own.
+pub(crate) fn local_entry_name_of_remote(remote: &str, generation: Generation) -> String {
+    match parse_remote_entry_name(remote) {
+        (Some(_), _) => format!("{V3_PREFIX}{remote}"),
+        (None, entry) => generation.name(entry),
+    }
+}
+
+/// Passes writes through and hashes what was written: the digest a remote blob
+/// name carries, computed on the copy that moves the blob anyway.
+#[derive(Debug)]
+pub(crate) struct DigestWriter<W> {
+    inner: W,
+    hasher: blake3::Hasher,
+}
+
+impl<W: io::Write> DigestWriter<W> {
+    pub(crate) fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hasher: blake3::Hasher::new(),
+        }
+    }
+
+    /// The digest of everything written so far.
+    pub(crate) fn digest(&self) -> blake3::Hash {
+        self.hasher.finalize()
+    }
+}
+
+impl<W: io::Write> io::Write for DigestWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hasher.update(buf.get(..n).unwrap_or(buf));
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 /// A pair of bases among one target's artifacts that an older heph and this one
@@ -1117,7 +1161,7 @@ pub(crate) mod tests {
     }
 
     /// A generation is on the local name only: it is replaced, never nested,
-    /// and the remote key is what it was before generations existed.
+    /// by a digest on upload and by another generation in a copy.
     #[test]
     fn a_generation_wraps_the_entry_name_once() {
         let zstd = ManifestArtifactEncoding::Zstd;
@@ -1126,7 +1170,9 @@ pub(crate) mod tests {
         let first = a.entry_name("out_a.tar", &zstd);
         assert!(LocalName::parse(&first).is_identity(), "{first}");
         assert_eq!(logical_entry_name(&first), "out_a.tar.zst");
-        assert_eq!(remote_entry_name(&first), "out_a.tar.zst");
+        let hash = blake3::hash(b"stored");
+        let uploaded = remote_entry_name(&first, &hash);
+        assert_eq!(uploaded, format!("c{}.out_a.tar.zst", hash.to_hex()));
 
         let again = b.name(logical_entry_name(&first));
         assert_eq!(again, b.entry_name("out_a.tar", &zstd));
@@ -1135,11 +1181,67 @@ pub(crate) mod tests {
         // A leading zero keeps its digit.
         assert_eq!(Generation(1).name("o"), "v3.g0000000000000001.o");
 
-        let digest = format!("c{}.out_a.tar.zst", "0a".repeat(32));
-        let mirrored = local_entry_name_of_remote(&digest);
+        // A mirror keeps a digest name, and uploading that mirror again gives
+        // the name it came from.
+        let mirrored = local_entry_name_of_remote(&uploaded, a);
+        assert_eq!(mirrored, format!("v3.{uploaded}"));
         assert!(LocalName::parse(&mirrored).is_identity());
-        assert_eq!(remote_entry_name(&mirrored), digest);
         assert_eq!(logical_entry_name(&mirrored), "out_a.tar.zst");
+        assert_eq!(remote_entry_name(&mirrored, &hash), uploaded);
+    }
+
+    /// Only an exact digest name is verified and mirrored as an identity. A
+    /// near miss is a plain name, which an older heph overwrites in place.
+    #[test]
+    fn remote_names_parse_strictly() {
+        let digest = "0a".repeat(32);
+        let named = format!("c{digest}.out_a.tar.zst");
+        assert_eq!(
+            parse_remote_entry_name(&named),
+            (Some(digest.as_str()), "out_a.tar.zst")
+        );
+        let generation = Generation::fresh();
+        for plain in [
+            "out_a.tar.zst".to_owned(),
+            String::new(),
+            format!("c{digest}"),
+            format!("c{digest}."),
+            format!("c{}.o", digest.to_uppercase()),
+            format!("c{digest}0.o"),
+            format!("v3.{named}"),
+            // A generation is nothing on a remote.
+            "g0123456789abcdef.o".to_owned(),
+            format!("out_{named}"),
+        ] {
+            assert_eq!(parse_remote_entry_name(&plain), (None, plain.as_str()));
+            assert_eq!(
+                local_entry_name_of_remote(&plain, generation),
+                generation.name(&plain)
+            );
+        }
+    }
+
+    /// The digest covers the bytes the inner writer took, not the bytes it was
+    /// offered.
+    #[test]
+    fn a_digest_writer_hashes_what_was_written() {
+        use std::io::Write as _;
+        struct Short(Vec<u8>);
+        impl std::io::Write for Short {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let n = buf.len().min(3);
+                self.0.extend_from_slice(&buf[..n]);
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut short = Short(Vec::new());
+        let mut w = DigestWriter::new(&mut short);
+        w.write_all(b"eight by").expect("write");
+        assert_eq!(w.digest(), blake3::hash(b"eight by"));
+        assert_eq!(short.0, b"eight by");
     }
 
     #[test]

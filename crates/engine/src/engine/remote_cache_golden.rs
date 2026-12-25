@@ -8,6 +8,10 @@
 //! it may be regenerated from newer code. A diff here is a format change, not
 //! a fixture to refresh.
 //!
+//! An upload has since moved to digest-named blobs, which N-1 reads as opaque
+//! names ([`an_upload_writes_digest_named_blobs_and_a_v2_manifest`] pins them). The
+//! N-1 fixtures stay as they are: they are what older hephs still write.
+//!
 //! The fixture revision is consistent the way a real one is (each blob's
 //! decoded size is the manifest's, the manifest names the target and `hashin`
 //! it is stored under, one blob is empty), so the checks core adds on what a
@@ -178,24 +182,35 @@ fn object_keys_and_manifests_are_byte_identical_across_versions() {
     );
 }
 
-/// The remote names of the manifest and of each blob encoding, and the local
-/// v3 names they map to and back from.
+/// The remote name of the manifest, and of a blob whichever local name it is
+/// uploaded from: one this heph built, one it mirrored, one an older heph
+/// named. The digest of `hello` is the C `libblake3`'s.
 #[test]
 fn object_names_are_byte_identical_across_versions() {
-    use crate::engine::cache_codec::{Generation, entry_name};
+    use crate::engine::cache_codec::entry_name;
+    const HELLO: &str = "ea8f163db38682925e4491c5e58d4bb3506ef8c14eb78a86e908c5624a67200f";
     assert_eq!(REMOTE_MANIFEST, "manifest-v2.borsh");
     assert_eq!(REMOTE_MANIFEST_VERSION, "2.0.0");
-    for (encoding, remote, local) in [
-        (ManifestArtifactEncoding::None, "out.raw", "v3.out.raw"),
-        (ManifestArtifactEncoding::Zstd, "out.zst", "v3.out.zst"),
+    let digest = blake3::hash(b"hello");
+    for (encoding, entry) in [
+        (ManifestArtifactEncoding::None, "out.raw"),
+        (ManifestArtifactEncoding::Zstd, "out.zst"),
     ] {
-        assert_eq!(entry_name("out", &encoding), remote);
-        // Whatever this heph names the blob locally, one it built or one it
-        // mirrored.
-        let built = Generation::fresh().entry_name("out", &encoding);
-        assert_eq!(remote_entry_name(&built), remote);
-        assert_eq!(remote_entry_name(local), remote);
-        assert_eq!(local_entry_name_of_remote(remote), local);
+        assert_eq!(entry_name("out", &encoding), entry);
+        let want = format!("c{HELLO}.{entry}");
+        for local in [
+            Generation::fresh().entry_name("out", &encoding),
+            format!("v3.c{HELLO}.{entry}"),
+            format!("v3.{entry}"),
+            entry.to_owned(),
+        ] {
+            assert_eq!(remote_entry_name(&local, &digest), want, "{local}");
+        }
+        // Verbatim in an object key.
+        assert_eq!(
+            RemoteCacheSet::key(&mk_addr("p", "t", &[]), "h", &want),
+            format!("p/t/h/{want}")
+        );
     }
 }
 
@@ -294,6 +309,92 @@ fn manifest_bytes_are_byte_identical_across_versions() {
     assert_eq!(decoder.decoded_len(), 5);
     let out = zstd::decode_all(&stored[..]).expect("decode zstd");
     assert_eq!(out, b"hello");
+}
+
+/// The digest of each fixture blob's stored bytes, by entry name, from the C
+/// `libblake3`: another implementation than the one the upload uses.
+const BLOB_DIGESTS: &[(&str, &str)] = &[
+    (
+        "log.raw",
+        "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+    ),
+    (
+        "out.zst",
+        "a03fdbe92d4a63b399c7de34a18fbea1c3846f0cd2cd96c2f1ad7f369e088b2b",
+    ),
+    (
+        "sf.raw",
+        "7fdb0d63a7f44dc0431de4bf2d02f56a8844a181eee8a92c3d9c118ed6b1e7b8",
+    ),
+];
+
+/// [`MANIFEST`] as this heph uploads it: the same bytes but for the three names.
+const DIGEST_MANIFEST: &str = "05000000322e302e30050000002f2f703a740600000061626331323303000000020000006831000000004900000063613033666462653932643461363362333939633764653334613138666265613163333834366630636432636439366332663161643766333639653038386232622e6f75742e7a73740500000000000000000002020000006832040000006c6f67734900000063616631333439623966356639613161366130343034646561333664636339343939626362323563396164633131326237636339613933636165343166333236322e6c6f672e726177000000000000000001010002000000683301000000674800000063376664623064363361376634346463303433316465346266326430326635366138383434613138316565653861393263336439633131386564366231653762382e73662e7261770700000000000000020000";
+
+/// What an upload writes, exactly: each blob's stored bytes under
+/// `c<digest>.<entry>`, and the v2 manifest naming them, whatever the local
+/// names are. Two uploads from different generations are the same objects.
+#[tokio::test]
+async fn an_upload_writes_digest_named_blobs_and_a_v2_manifest() {
+    use std::io::Write as _;
+    let dir = hcore::fsutil::tempdir().expect("tempdir");
+    let remote = dir.path().join("remote");
+    std::fs::create_dir_all(&remote).expect("mkdir remote");
+    let mut engine = Arc::new(
+        crate::engine::Engine::new(crate::engine::Config::for_tests(dir.path().join("engine")))
+            .expect("engine"),
+    );
+    Arc::get_mut(&mut engine)
+        .expect("engine must not be shared yet")
+        .remote_caches = RemoteCacheSet::new(
+        &[def("golden", &format!("file://{}", remote.display()))],
+        dir.path().join("home"),
+    )
+    .expect("build set")
+    .into();
+    let addr = mk_addr("p", "t", &[]);
+
+    let mut want: Vec<(String, Vec<u8>)> = BLOB_DIGESTS
+        .iter()
+        .map(|(entry, digest)| {
+            let (_, bytes) = fixture_objects()
+                .into_iter()
+                .find(|(key, _)| key.ends_with(entry))
+                .expect("a fixture blob");
+            (format!("p/t/abc123/c{digest}.{entry}"), bytes)
+        })
+        .collect();
+    want.push((
+        "p/t/abc123/manifest-v2.borsh".to_owned(),
+        hex::decode(DIGEST_MANIFEST).expect("hex"),
+    ));
+    want.sort();
+
+    for _ in 0..2 {
+        // As a build stores it: each call names the blobs by a new generation.
+        let local = local_manifest_from_remote(&fixture_manifest(), "abc123");
+        let put = |name: &str, bytes: &[u8]| {
+            let mut w = engine
+                .local_cache
+                .writer(&addr, "abc123", name)
+                .expect("local writer");
+            w.write_all(bytes).expect("write");
+            w.commit().expect("commit");
+        };
+        for (a, remote) in local.artifacts.iter().zip(fixture_manifest().artifacts) {
+            let (_, bytes) = fixture_objects()
+                .into_iter()
+                .find(|(key, _)| key.ends_with(&remote.name))
+                .expect("a fixture blob");
+            put(&a.name, &bytes);
+        }
+        put(
+            MANIFEST_CURRENT,
+            &borsh::to_vec(&local).expect("serialize local manifest"),
+        );
+        engine.upload_to_remote(&addr, "abc123").await;
+        assert_eq!(walk(&remote), want);
+    }
 }
 
 /// The per-scheme object path of a key: the URI's path is the prefix, the key
@@ -422,11 +523,11 @@ async fn a_put_to_a_memory_cache_writes_n_minus_1_objects() {
 /// `objects`, placed in a `file://` cache as N-1 laid them out, pulled
 /// through [`Engine::pull_remote_blobs`] into a fresh local cache: the path a
 /// remote hit takes, D31's size checks included. Returns whether every blob
-/// was served, the engine, and the local names of the revision's blobs.
+/// was served, the engine, and the revision's blobs.
 async fn pull_n_minus_1_revision(
     dir: &Path,
     objects: &[(&str, Vec<u8>)],
-) -> (bool, Arc<crate::engine::Engine>, Vec<String>) {
+) -> (bool, Arc<crate::engine::Engine>, Vec<RemoteBlob>) {
     let remote = dir.join("remote");
     for (key, bytes) in objects {
         let path = remote.join(key);
@@ -457,11 +558,10 @@ async fn pull_n_minus_1_revision(
         hex::encode(borsh::to_vec(&rev.manifest).expect("encode")),
         MANIFEST
     );
-    let local: Vec<String> = rev
-        .manifest
+    let local: Vec<RemoteBlob> = local_manifest_from_remote(&rev.manifest, "abc123")
         .artifacts
         .iter()
-        .map(|a| local_entry_name_of_remote(&a.name))
+        .map(|a| rev.blob(a).expect("a mirror matches its remote"))
         .collect();
     assert!(
         engine
@@ -490,7 +590,13 @@ async fn n_minus_1_objects_read_back() {
     let (served, engine, local) = pull_n_minus_1_revision(dir.path(), &objects).await;
     assert!(served, "every blob N-1 wrote passes the pull's checks");
     let addr = mk_addr("p", "t", &[]);
-    for name in &local {
+    for blob in &local {
+        let name = blob.local_name();
+        // A plain name an older heph may overwrite is no identity here.
+        assert!(
+            matches!(LocalName::parse(name), LocalName::Generation { .. }),
+            "{name}"
+        );
         // `exists`, not `exists_committed`: the local cache writes behind, and
         // this waits for the pull's commit to land.
         assert!(
@@ -500,7 +606,7 @@ async fn n_minus_1_objects_read_back() {
                 .expect("local exists"),
             "{name} is committed to the local cache"
         );
-        let key = format!("p/t/abc123/{}", remote_entry_name(name));
+        let key = format!("p/t/abc123/{}", blob.remote);
         let (_, want) = objects
             .iter()
             .find(|(k, _)| *k == key)
