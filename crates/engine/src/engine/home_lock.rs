@@ -11,6 +11,8 @@
 //!   uses is what keeps those;
 //! - whoever deletes superseded blobs holds it exclusively
 //!   ([`HomeLock::try_reclaim`]), only ever by try, and for one bounded chunk.
+//!   Blobs superseded over a day ago are the exception: see
+//!   [`superseded`](crate::engine::superseded).
 //!
 //! No deadlock: the exclusive side never waits for a lock while it holds this
 //! one, and the shared side is refused only by it. A resolution nested in
@@ -114,10 +116,6 @@ impl HomeLock {
     /// Hold the lock exclusively, to delete superseded blobs. `None` while any
     /// process is resolving, this one included, and for a home that cannot be
     /// written.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "taken by the reclaim of superseded blobs")
-    )]
     pub(crate) fn try_reclaim(&self) -> Result<Option<Reclaiming>> {
         match self {
             Self::Fs(lock) => match lock.try_write() {

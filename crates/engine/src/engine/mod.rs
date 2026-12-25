@@ -172,6 +172,7 @@ mod expand;
 pub mod fanout;
 pub use clean::CleanStats;
 mod gc;
+mod superseded;
 pub use gc::GcStats;
 pub mod gitignore;
 mod grow_stack;

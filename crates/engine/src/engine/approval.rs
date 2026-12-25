@@ -211,7 +211,7 @@ impl Engine {
                         addr.format()
                     )
                 })?;
-                self.persist_origin(&origin)
+                self.persist_origin(&origin, rs.ctoken())
                     .await
                     .with_context(|| format!("storing notice input {}", addr.format()))?;
                 sources.push(NoticeSource {
@@ -227,14 +227,35 @@ impl Engine {
     /// names into the durable cache, then wait its manifest out of the write
     /// queue. A source file is the workspace's own and is only checked
     /// present.
-    async fn persist_origin(&self, origin: &Origin) -> anyhow::Result<()> {
+    async fn persist_origin(
+        &self,
+        origin: &Origin,
+        ctoken: &(dyn hcore::hasync::Cancellable + Send + Sync),
+    ) -> anyhow::Result<()> {
         match origin {
             Origin::Cache { addr, revision, .. } => {
                 let addr = parse_addr(addr).with_context(|| format!("parsing {addr}"))?;
                 let tmp = Arc::clone(&self.local_cache_tmp);
-                let (a, r) = (addr.clone(), revision.clone());
-                // Off the workers: it moves bytes into the durable cache.
-                hcore::blocking::run(move || tmp.persist_revision(&a, &r)).await?;
+                if tmp.is_resident(&addr, revision) {
+                    // Its durable write goes under the target's gateway like
+                    // any other. Waiting for it cannot deadlock: the input is
+                    // resolved, so what holds it is a build of a dep of the
+                    // target asking, as when that dep was resolved.
+                    let gateway = self
+                        .result_lock()
+                        .lock_target(&addr, ctoken)
+                        .await
+                        .with_context(|| format!("locking {addr}"))?;
+                    let (a, r) = (addr.clone(), revision.clone());
+                    // Off the workers: it moves bytes into the durable cache.
+                    // The gateway goes with it, so it covers the write even
+                    // when this future is dropped.
+                    hcore::blocking::run(move || {
+                        let _gateway = gateway;
+                        tmp.persist_revision(&a, &r)
+                    })
+                    .await?;
+                }
                 // The manifest is a revision's last write, so once it is
                 // committed so are its blobs.
                 if !self.exists_local(&addr, revision, MANIFEST_CURRENT).await? {
@@ -248,7 +269,7 @@ impl Engine {
                 }
                 Ok(())
             }
-            Origin::View { source, .. } => Box::pin(self.persist_origin(source)).await,
+            Origin::View { source, .. } => Box::pin(self.persist_origin(source, ctoken)).await,
         }
     }
 
@@ -618,7 +639,7 @@ mod tests {
             panic!("a cache artifact's origin is a cache revision: {origin:?}");
         };
         engine
-            .persist_origin(&origin)
+            .persist_origin(&origin, &StdCancellationToken::new())
             .await
             .expect("persist_origin finds the v3 revision");
         assert!(

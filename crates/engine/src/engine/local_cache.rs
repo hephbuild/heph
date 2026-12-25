@@ -256,6 +256,19 @@ pub(crate) struct StoredRevision {
     pub(crate) artifacts: Vec<CacheArtifact>,
     /// The manifest naming them.
     pub(crate) manifest: Arc<ResolvedManifest>,
+    /// The key stores blobs this write's manifest does not name, or did when it
+    /// was written: see [`Landed::superseded`].
+    pub(crate) superseded: bool,
+}
+
+/// What became of a manifest that was queued for a durable revision.
+#[derive(Debug)]
+pub(crate) struct Landed {
+    /// Its write time, `None` when it did not land.
+    pub(crate) written_at: Option<i64>,
+    /// Blobs may be left under the key that no manifest of it names: an earlier
+    /// build's, or this write's own when its manifest did not land.
+    pub(crate) superseded: bool,
 }
 
 pub struct SizedReader {
@@ -1284,10 +1297,13 @@ impl Engine {
         // caller's locks go with it while the manifest is still queued, and it
         // lands later when the cache flushes on drop. It names only blobs that
         // have landed, so whoever reads it reads a whole revision.
-        let written_at = if tmp {
-            None
+        let landed = if tmp {
+            Landed {
+                written_at: None,
+                superseded: false,
+            }
         } else {
-            self.manifest_landed(addr, &key, bytes).await?
+            self.manifest_landed(addr, &key, bytes, &manifest).await?
         };
 
         // Remote push happens on a background task driven from the execute path
@@ -1298,13 +1314,14 @@ impl Engine {
             manifest: Arc::new(ResolvedManifest {
                 manifest,
                 name: MANIFEST_CURRENT,
-                written_at,
+                written_at: landed.written_at,
             }),
+            superseded: landed.superseded,
         })
     }
 
-    /// Wait until the manifest `bytes` just queued for `(addr, key)` is the
-    /// durable one, and return its write time.
+    /// Wait until `manifest`, just queued as `bytes` for `(addr, key)`, is the
+    /// durable one.
     ///
     /// Compared whole, because a failed write leaves the manifest of the
     /// revision it meant to replace, which would answer an existence probe. The
@@ -1316,30 +1333,58 @@ impl Engine {
         addr: &Addr,
         key: &str,
         bytes: Vec<u8>,
-    ) -> anyhow::Result<Option<i64>> {
+        manifest: &Manifest,
+    ) -> anyhow::Result<Landed> {
         // Suspends on the write queue, so the blocking read below does not park
         // a pool thread on it.
         self.exists_local(addr, key, MANIFEST_CURRENT)
             .await
             .with_context(|| format!("waiting for the cache write of {addr} to commit"))?;
         let (cache, a, k) = (self.local_cache.clone(), addr.clone(), key.to_owned());
-        let landed = hcore::blocking::run(move || {
-            let entry = cache.read_stamped(&a, &k, MANIFEST_CURRENT)?;
-            anyhow::Ok(entry.filter(|e| e.bytes == bytes))
+        let blobs = manifest.artifacts.len();
+        hcore::blocking::run(move || {
+            Self::manifest_landed_blocking(&*cache, &a, &k, &bytes, blobs)
         })
         .await
-        .with_context(|| format!("reading back the manifest of {addr} {key}"))?;
-        match landed {
-            Some(entry) => Ok(entry.written_at),
-            None => {
-                // The writer thread dropped the batch (it logs why).
-                tracing::warn!(
-                    %addr, hashin = key,
-                    "cache write did not land; the revision is not cached"
-                );
-                Ok(None)
+    }
+
+    /// [`manifest_landed`](Self::manifest_landed) for a blocking job: parks the
+    /// thread on the cache's write queue. `blobs` is how many the manifest names.
+    fn manifest_landed_blocking(
+        cache: &dyn LocalCache,
+        addr: &Addr,
+        key: &str,
+        bytes: &[u8],
+        blobs: usize,
+    ) -> anyhow::Result<Landed> {
+        let entry = cache
+            .read_stamped(addr, key, MANIFEST_CURRENT)
+            .with_context(|| format!("reading back the manifest of {addr} {key}"))?
+            .filter(|e| e.bytes == bytes);
+        let Some(entry) = entry else {
+            // The writer thread dropped the batch (it logs why).
+            tracing::warn!(
+                %addr, hashin = key,
+                "cache write did not land; the revision is not cached"
+            );
+            return Ok(Landed {
+                written_at: None,
+                superseded: true,
+            });
+        };
+        // Its blobs and itself are the whole revision, unless something was
+        // there before. A failed listing only leaves that to `heph gc`.
+        let superseded = match cache.list_entry_names(addr, key) {
+            Ok(names) => names.len() > blobs.saturating_add(1),
+            Err(e) => {
+                tracing::debug!(%addr, hashin = key, error = %format!("{e:#}"), "listing a stored revision");
+                false
             }
-        }
+        };
+        Ok(Landed {
+            written_at: entry.written_at,
+            superseded,
+        })
     }
 
     /// The `Log` artifact of the local cache entry for `addr` at `hashin`, as a
@@ -1496,14 +1541,16 @@ impl Engine {
     /// is the same content, so `max_age_local` ages it from when that content
     /// was written, not from the copy (D27).
     ///
-    /// Parks the thread on the cache's write queue: call it from a blocking job.
+    /// Callers must hold `addr`'s gateway, like every write of a durable
+    /// revision, and a read of `src_key`. Parks the thread on the cache's write
+    /// queue: call it from a blocking job.
     pub(crate) fn duplicate_cache_entry(
         &self,
         addr: &Addr,
         src_key: &str,
         dst_key: &str,
         source: &ResolvedManifest,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Landed> {
         let ResolvedManifest {
             manifest,
             name: manifest_name,
@@ -1585,13 +1632,17 @@ impl Engine {
             .local_cache
             .writer_at(addr, dst_key, MANIFEST_CURRENT, *written_at)
             .with_context(|| format!("open manifest writer for {addr} {dst_key}"))?;
-        borsh::to_writer(&mut manifest_writer, &dup_manifest)
+        let bytes = borsh::to_vec(&dup_manifest)
+            .with_context(|| format!("encode the manifest for {addr} {dst_key}"))?;
+        io::Write::write_all(&mut manifest_writer, &bytes)
             .with_context(|| format!("write manifest for {addr} {dst_key}"))?;
         manifest_writer
             .commit()
             .with_context(|| format!("commit manifest for {addr} {dst_key}"))?;
 
-        Ok(())
+        // Durable before the caller lets go of the gateway, for the reason
+        // `cache_locally_with_host_paths` gives.
+        Self::manifest_landed_blocking(&*self.local_cache, addr, dst_key, &bytes, copied.len())
     }
 
     /// Async wrapper over the sync [`read_manifest`](Self::read_manifest) for the

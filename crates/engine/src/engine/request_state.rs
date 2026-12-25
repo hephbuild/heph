@@ -1211,6 +1211,12 @@ struct DeferredTrims {
     /// `cache.history` is doubled. Both are documented at their own sites; if
     /// either changes, this is one of the places that finds out.
     trims: Mutex<FxHashMap<Addr, PendingTrim>>,
+    /// Revisions this request wrote over an earlier build of them, whose blobs
+    /// are due (see [`superseded`](crate::engine::superseded)). Kept apart from
+    /// `trims`: they are due whatever the history budget, and a fixpoint is a
+    /// second revision of its addr. Run after the trims, which may delete the
+    /// revision whole.
+    superseded: Mutex<FxHashSet<(Addr, String)>>,
     /// Set by the `heph gc` sweep for its own phase-1 resolution state. That
     /// sweep *is* the authoritative trim: letting phase 1 also submit background
     /// trims would race phase 2's write locks, make `GcStats` report whichever
@@ -1237,12 +1243,22 @@ impl DeferredTrims {
             .lock()
             .insert(addr.clone(), PendingTrim { keep, hashin });
     }
+
+    fn push_superseded(&self, addr: &Addr, hashin: String) {
+        if self.suppressed.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        self.superseded.lock().insert((addr.clone(), hashin));
+    }
 }
 
 impl Drop for DeferredTrims {
     fn drop(&mut self) {
         let trims = std::mem::take(&mut *self.trims.lock());
-        if trims.is_empty() {
+        // This request's own holds of the home lock are gone by now: each lives
+        // in the frame of a resolution, which holds the request too.
+        let superseded = std::mem::take(&mut *self.superseded.lock());
+        if trims.is_empty() && superseded.is_empty() {
             return;
         }
         let Some(engine) = self.engine.upgrade() else {
@@ -1328,11 +1344,21 @@ impl Drop for DeferredTrims {
                         "deferred cache-history trims failed; those targets keep their stale revisions",
                     );
                 }
-                // The trim freed pages inside cache.db; give them back to the
+                let mut blobs = 0;
+                if !superseded.is_empty() {
+                    let reclaimed = engine.reclaim_superseded(
+                        superseded.into_iter().collect(),
+                        delay,
+                        &|| true,
+                    );
+                    tracing::debug!(?reclaimed, "superseded cache blobs drained");
+                    blobs = reclaimed.blobs;
+                }
+                // Either freed pages inside cache.db; give them back to the
                 // filesystem when due. In this job, not a thread of its own, so
                 // the `bg_pending` slot covers it like the retries above; it is
                 // bounded by its time budget and never fails the run.
-                if report.removed > 0 {
+                if report.removed > 0 || blobs > 0 {
                     engine.reclaim_cache_db_after_trim();
                 }
                 Ok(())
@@ -1822,6 +1848,15 @@ impl RequestState {
             return;
         }
         self.data.deferred_trims.push(addr, keep, hashin);
+    }
+
+    /// Record that this request's write of `(addr, hashin)` left superseded
+    /// blobs, to be deleted once it is gone, after its history trims. Refused
+    /// for a hash-only request, like [`defer_trim`](Self::defer_trim).
+    pub(crate) fn defer_superseded(&self, addr: &Addr, hashin: String) {
+        if !self.hash_only() {
+            self.data.deferred_trims.push_superseded(addr, hashin);
+        }
     }
 
     /// Stop this request recording post-write trims. Used by the `heph gc`
@@ -3730,6 +3765,7 @@ impl Engine {
                 engine: Arc::downgrade(self),
                 bg_pending,
                 trims: Mutex::new(FxHashMap::default()),
+                superseded: Mutex::default(),
                 suppressed: std::sync::atomic::AtomicBool::new(false),
                 retry_delay_nanos: std::sync::atomic::AtomicU64::new(
                     crate::engine::gc::TRIM_RETRY_DELAY.as_nanos() as u64,

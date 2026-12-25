@@ -7715,8 +7715,13 @@ impl Engine {
                         ),
                     )
                     .await
-                    // A tmp revision has a key no later run reads.
-                    .map(|s| (s.artifacts, (!use_tmp_cache).then_some(s.manifest)))
+                    .map(|s| {
+                        if s.superseded {
+                            rs.defer_superseded(&addr, hashin.clone());
+                        }
+                        // A tmp revision has a key no later run reads.
+                        (s.artifacts, (!use_tmp_cache).then_some(s.manifest))
+                    })
                 };
 
                 let out = stored
@@ -8269,17 +8274,32 @@ impl Engine {
         // Blob copy is synchronous IO — run it off the async poll like every
         // other cache write (see `cache_artifact_locally`).
         let primary = hashin.to_string();
+        // Under the gateway, like every durable write, and taken inside the job
+        // so that it covers the write even when this future is dropped. Never
+        // waited for: whoever builds the target meanwhile files its own.
         let dup = hcore::blocking::run(enclose!(
             (self => engine, addr, fixpoint, primary) move || {
-                engine.duplicate_cache_entry(&addr, &primary, &fixpoint, &source)
+                let Some(_gateway) = engine.result_lock().try_lock_target(&addr)? else {
+                    return Ok(None);
+                };
+                engine
+                    .duplicate_cache_entry(&addr, &primary, &fixpoint, &source)
+                    .map(Some)
             }
         ))
         .await;
-        if let Err(e) = dup {
+        match dup {
+            Ok(Some(landed)) if landed.superseded => rs.defer_superseded(&addr, fixpoint),
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                tracing::debug!(%addr, "fixpoint: the target is being built; not stored");
+            }
             // Best-effort: the primary cache entry is already written, so a
             // failure here just means the next run re-executes instead of
             // hitting the fixpoint. Never fail a successful build over it.
-            tracing::debug!(error = %format!("{e:#}"), %addr, "fixpoint: duplicate cache revision failed");
+            Err(e) => {
+                tracing::debug!(error = %format!("{e:#}"), %addr, "fixpoint: duplicate cache revision failed");
+            }
         }
         Ok(())
     }

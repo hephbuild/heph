@@ -22,6 +22,9 @@
 //! under the revision, the ones a rebuild superseded or never finished
 //! included (see [`Engine::gc_entry`]).
 //!
+//! The blobs a rebuild superseded in a revision that stays are deleted after
+//! either, under the stricter rules of [`superseded`](crate::engine::superseded).
+//!
 //! After the sweep, [`Engine::gc_all`] gives `cache.db`'s free pages back to
 //! the filesystem (see `cache_db_space`), converting a database created before
 //! incremental auto-vacuum with a full `VACUUM`. That conversion rewrites the
@@ -189,6 +192,8 @@ struct TargetOutcome {
     kept: usize,
     bytes: u64,
     orphan: bool,
+    /// The kept revisions with superseded blobs, for the pass after the sweep.
+    superseded: Vec<String>,
 }
 
 /// What phase 1 decided for a target; applied under its lock in phase 2.
@@ -249,23 +254,30 @@ impl Engine {
             .iter()
             .map(String::as_str)
             .partition(|name| is_manifest_name(name));
+        // Blobs before manifests, each as one batch: a manifest's presence
+        // still implies its blobs until the manifest itself is gone.
+        let bytes = self.delete_blobs(addr, hashin, &blobs)?;
+        self.local_cache
+            .delete_all(addr, hashin, &manifests)
+            .with_context(|| format!("delete manifests for {addr} {hashin}"))?;
+        Ok(Some(bytes))
+    }
+
+    /// Delete `blobs` of one revision as one batch. Returns their stored bytes.
+    /// Same requirements as [`gc_entry`](Self::gc_entry).
+    pub(crate) fn delete_blobs(&self, addr: &Addr, hashin: &str, blobs: &[&str]) -> Result<u64> {
         let mut bytes = 0u64;
-        for name in &blobs {
+        for name in blobs {
             let stored = self
                 .local_cache
                 .stored_size(addr, hashin, name)
                 .with_context(|| format!("probe cached artifact {name} for {addr}"))?;
             bytes = bytes.saturating_add(stored.unwrap_or(0));
         }
-        // Blobs before manifests, each as one batch: a manifest's presence
-        // still implies its blobs until the manifest itself is gone.
         self.local_cache
-            .delete_all(addr, hashin, &blobs)
+            .delete_all(addr, hashin, blobs)
             .with_context(|| format!("delete cached artifacts for {addr} {hashin}"))?;
-        self.local_cache
-            .delete_all(addr, hashin, &manifests)
-            .with_context(|| format!("delete manifests for {addr} {hashin}"))?;
-        Ok(Some(bytes))
+        Ok(bytes)
     }
 
     /// Clear all staged read-only inputs under `<home>/stage/`. Delegates to
@@ -694,6 +706,7 @@ impl Engine {
             }
             !skip
         });
+        let mut superseded: Vec<(Addr, String)> = Vec::new();
         bounded_join(
             applied,
             self.fan_out,
@@ -701,13 +714,38 @@ impl Engine {
                 let engine = Arc::clone(&self);
                 let crs = rs.clone();
                 async move {
-                    let out = engine.gc_apply(crs, &addr, decision).await;
+                    let mut out = Arc::clone(&engine).gc_apply(crs, &addr, decision).await;
+                    if let Ok(out) = &mut out
+                        && out.kept > 0
+                    {
+                        out.superseded = engine.superseded_revisions(&addr).await;
+                    }
                     (addr, out)
                 }
             },
-            |joined| fold_gc_outcome(joined, &rs, &mut stats),
+            |joined| {
+                if let Ok((addr, Ok(out))) = &joined {
+                    superseded.extend(out.superseded.iter().map(|h| (addr.clone(), h.clone())));
+                }
+                fold_gc_outcome(joined, &rs, &mut stats);
+            },
         )
         .await;
+
+        // One pass at a time, whatever the fan-out: each hold keeps every
+        // resolution on this home waiting.
+        if !superseded.is_empty() {
+            let engine = Arc::clone(&self);
+            let ctoken = rs.ctoken().clone();
+            let reclaimed = hcore::blocking::run(move || {
+                engine
+                    .reclaim_superseded(superseded, TRIM_RETRY_DELAY, &|| !ctoken.is_cancelled())
+            })
+            .await;
+            tracing::debug!(?reclaimed, "gc: superseded blobs");
+            stats.bytes_removed = stats.bytes_removed.saturating_add(reclaimed.bytes);
+            stats.errored += reclaimed.failed;
+        }
 
         // Prune the shared filesystem-walk cache: drop rows untouched past the
         // TTL and rows whose path no longer exists. Best-effort — a prune failure
@@ -930,6 +968,31 @@ impl Engine {
         }
     }
 
+    /// The revisions of `addr` that keep superseded blobs. A failure is logged:
+    /// the next sweep looks again.
+    async fn superseded_revisions(self: &Arc<Self>, addr: &Addr) -> Vec<String> {
+        let (engine, a) = (Arc::clone(self), addr.clone());
+        let found = hcore::blocking::run(move || {
+            let mut hashins = engine.local_cache.list_target_entries(&a)?;
+            let mut failed = None;
+            hashins.retain(|hashin| {
+                engine.has_superseded(&a, hashin).unwrap_or_else(|e| {
+                    failed = Some(e);
+                    false
+                })
+            });
+            if let Some(e) = failed {
+                tracing::warn!(addr = %a, error = %format!("{e:#}"), "gc: looking for superseded blobs");
+            }
+            anyhow::Ok(hashins)
+        })
+        .await;
+        found.unwrap_or_else(|e| {
+            tracing::warn!(%addr, error = %format!("{e:#}"), "gc: looking for superseded blobs");
+            Vec::new()
+        })
+    }
+
     /// Phase 2: apply a resolved [`Decision`].
     ///
     /// First does a *cheap, unlocked* revision count. A target that is already
@@ -970,8 +1033,7 @@ impl Engine {
             return Ok(TargetOutcome {
                 removed: 0,
                 kept,
-                bytes: 0,
-                orphan: false,
+                ..TargetOutcome::default()
             });
         }
 
@@ -1014,6 +1076,7 @@ impl Engine {
                     kept,
                     bytes,
                     orphan: kept == 0,
+                    superseded: Vec::new(),
                 })
             }
             Decision::Trim(history) => {
@@ -1026,6 +1089,7 @@ impl Engine {
                     kept,
                     bytes,
                     orphan: false,
+                    superseded: Vec::new(),
                 })
             }
             // Skipped targets never reach phase 2 (filtered in gc_all).

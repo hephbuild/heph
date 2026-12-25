@@ -105,10 +105,13 @@ impl LocalCacheTmp {
 
     /// Spill every entry of revision `(addr, hashin)` this tier holds in memory
     /// to the durable cache — the path an entry over a limit takes — manifest
-    /// last, so a reader that finds it finds the rest. A revision with nothing
-    /// in memory (it spilled already, or it is not a tmp revision) is left
-    /// alone. Each entry stays readable throughout: it is queued on the
-    /// durable cache before it leaves the map.
+    /// last, once the rest has landed, so a reader that finds it finds the
+    /// rest. A revision with nothing in memory (it spilled already, or it is
+    /// not a tmp revision) is left alone. Each entry stays readable throughout,
+    /// and after an error: none leaves the map before all have landed.
+    ///
+    /// Callers hold `addr`'s gateway when [`is_resident`](Self::is_resident).
+    /// Parks the thread on the cache's write queue: call it from a blocking job.
     ///
     /// What the approval gate calls on a notice input, so another process can
     /// read it ([`crate::engine::approval`]). The key is unchanged, so the
@@ -117,20 +120,44 @@ impl LocalCacheTmp {
     /// Returns how many entries moved.
     pub(crate) fn persist_revision(&self, addr: &Addr, hashin: &str) -> Result<usize> {
         let addr_key = addr.format();
-        let mut names = self.resident_names(&addr_key, hashin);
+        let names = self.resident_names(&addr_key, hashin);
         // The manifest is a revision's commit record: last.
-        names.sort_by_key(|n| crate::engine::local_cache::is_manifest_name(n));
+        let (manifests, blobs): (Vec<&String>, Vec<&String>) = names
+            .iter()
+            .partition(|n| crate::engine::local_cache::is_manifest_name(n));
+        for batch in [blobs, manifests] {
+            for name in &batch {
+                let key = Self::key(addr, hashin, name);
+                let Some(buf) = self.store.map.read().get(&key).cloned() else {
+                    continue;
+                };
+                spill(&self.durable, addr, hashin, name, &buf)?;
+            }
+            // After the batch, so that its entries share the writer's
+            // transactions. `commit` only queues, and a failed write is
+            // reported nowhere else.
+            for name in &batch {
+                anyhow::ensure!(
+                    self.durable
+                        .exists(addr, hashin, name)
+                        .with_context(|| format!("waiting for {name} of {addr} to be stored"))?,
+                    "the local cache did not store {name} of {addr}: its write failed \
+                     (is the disk full?)"
+                );
+            }
+        }
+        let mut map = self.store.map.write();
         for name in &names {
-            let key = (addr_key.clone(), hashin.to_string(), name.clone());
-            let Some(buf) = self.store.map.read().get(&key).cloned() else {
-                continue;
-            };
-            spill(&self.durable, addr, hashin, name, &buf)?;
-            if let Some(v) = self.store.map.write().remove(&key) {
+            if let Some(v) = map.remove(&Self::key(addr, hashin, name)) {
                 self.store.used.fetch_sub(v.len() as u64, Ordering::Relaxed);
             }
         }
         Ok(names.len())
+    }
+
+    /// Whether any entry of revision `(addr, hashin)` is held in memory.
+    pub(crate) fn is_resident(&self, addr: &Addr, hashin: &str) -> bool {
+        !self.resident_names(&addr.format(), hashin).is_empty()
     }
 }
 
