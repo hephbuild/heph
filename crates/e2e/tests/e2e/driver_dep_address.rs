@@ -27,12 +27,16 @@
 //!   image, so the row sets one;
 //! - the text of a `${read://…}` or `${src://…}` reference in an option.
 //!
+//! One driver has deps whose addresses are in the key on purpose, though not in
+//! the def hash: `go.golist`, whose run writes them to its output, states no
+//! slot for them. Its row lists those deps, and holds the rest of its inputs to
+//! the rules above.
+//!
 //! What this cannot see: it never runs a driver. One whose run writes a dep's
-//! address or package to its output, while its input's slot says
-//! `shows: Nothing`, passes here and serves the old address after a rename.
-//! `tests/root/input_slot_gate.rs` holds each input to state a slot, not to
-//! state the right `shows`: a run that reads `source_addr` for more than an
-//! error message must say so with `InputSlot::showing`.
+//! address or package to its output, while its input states a slot, passes
+//! here and serves the old address after a rename. A run that reads
+//! `source_addr` for more than an error message must state no slot, and be
+//! listed in `tests/root/input_slot_gate.rs`.
 
 #![expect(
     clippy::panic_in_result_fn,
@@ -68,9 +72,10 @@ struct Row {
     same_place: &'static [(usize, usize)],
     /// The deps whose content is in no key by design.
     unkeyed: Vec<usize>,
-    /// Why the run sees its deps' addresses, so that a rename moves the key.
-    /// Even then they stay out of the def hash.
-    shows_address: Option<&'static str>,
+    /// The deps whose driver states no slot, because its run writes their
+    /// addresses to its output: renaming one moves the key. Even then the
+    /// address stays out of the def hash.
+    no_slot: &'static [usize],
 }
 
 fn row(driver: &'static str, config: serde_json::Value) -> Row {
@@ -80,7 +85,7 @@ fn row(driver: &'static str, config: serde_json::Value) -> Row {
         swaps: Vec::new(),
         same_place: &[],
         unkeyed: Vec::new(),
-        shows_address: None,
+        no_slot: &[],
     }
 }
 
@@ -174,7 +179,7 @@ fn rows() -> Vec<Row> {
         exec_row("bash"),
         row("template", json!({"src": "$0", "out": "o"})),
         row("group", json!({"deps": {"one": ["$0"], "two": ["$1"]}})).swaps(&[(0, 1)]),
-        row("group", json!({"deps": ["$0", "$1"], "prefix": "x"})).swaps(&[(0, 1)]),
+        row("group", json!({"deps": ["$0", "$1"], "prefix": "x"})).same_place(&[(0, 1)]),
         row(
             "archive.create",
             json!({"deps": ["$0", "$1"], "format": "tar", "out": "o.tar"}),
@@ -221,7 +226,7 @@ fn rows() -> Vec<Row> {
         row("oci.load", json!({"image": "$0", "tag": "a:b"})),
         row("oci.runner", json!({"image": "$0"})),
         Row {
-            shows_address: Some("the run writes the address of each file's target"),
+            no_slot: &[0, 1, 2],
             ..row(
                 "go.golist",
                 json!({
@@ -825,13 +830,24 @@ impl Bench {
         }
 
         let renamed = |i| format!("//d:renamed{i}");
-        let stays = self.keys(row, Box::new(renamed)).await?.1 == key;
-        match row.shows_address {
-            None if !stays => wrong.push("renaming the deps moves the key".to_owned()),
-            Some(why) if stays => wrong.push(format!(
-                "renaming the deps keeps the key, so drop `shows_address` ({why})"
-            )),
-            _ => {}
+        let no_slot = row.no_slot;
+        let with_slot = move |i| {
+            if no_slot.contains(&i) {
+                dep(i)
+            } else {
+                renamed(i)
+            }
+        };
+        if self.keys(row, Box::new(with_slot)).await?.1 != key {
+            wrong.push("renaming the deps moves the key".to_owned());
+        }
+        for &i in no_slot {
+            let only = move |j| if j == i { renamed(j) } else { dep(j) };
+            if self.keys(row, Box::new(only)).await?.1 == key {
+                wrong.push(format!(
+                    "renaming ${i} keeps the key, so drop it from `no_slot`"
+                ));
+            }
         }
 
         let swapped = |(a, b): (usize, usize)| -> Naming {
