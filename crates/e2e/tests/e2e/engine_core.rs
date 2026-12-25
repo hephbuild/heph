@@ -510,13 +510,15 @@ async fn a_revision_rebuilt_differently_while_unused_is_not_served() -> anyhow::
         rebuilt_bytes, first_bytes,
         "the target must not be reproducible for this test to mean anything"
     );
-    drop(rebuilt);
 
     // The rebuild wrote beside what this request resolved, so it still reads
-    // its own bytes.
+    // its own bytes. `rebuilt` is held meanwhile: nothing resolves between this
+    // request's two resolutions, so the forced run's cleanup may delete the
+    // replaced blobs there, but not from a revision that is being read.
     let again = resolve_all(&resident, &rs, &addr, &opts).await?;
     assert_eq!(common::artifact_string(&again), first_bytes);
     drop(again);
+    drop(rebuilt);
 
     // Deleted, they are gone, and what is built there next is not them.
     let stats = other
