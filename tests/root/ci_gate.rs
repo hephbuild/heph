@@ -1286,8 +1286,9 @@ fn go_e2e_drops_no_doctests() {
     );
 }
 
-/// Every nextest run in CI uses the `ci` profile: a per-test timeout, so a
-/// hang is a named TIMEOUT, and no retries, so a flake is a failure.
+/// Every nextest run in CI uses the `ci` profile: a per-test timeout of at
+/// most a minute, so a hang is a named TIMEOUT soon after it starts, and no
+/// retries, so a flake is a failure.
 #[test]
 fn ci_runs_the_nextest_ci_profile() {
     let wf = parsed();
@@ -1312,9 +1313,22 @@ fn ci_runs_the_nextest_ci_profile() {
         settings.contains(&"retries = 0"),
         "the ci profile retries nothing: {settings:?}"
     );
+    // Without `terminate-after`, nextest only reports a hung test as slow and
+    // waits for it.
+    let limit = settings
+        .iter()
+        .find_map(|l| {
+            l.strip_prefix("slow-timeout = { period = \"")?
+                .strip_suffix(" }")?
+                .split_once("s\", terminate-after = ")
+        })
+        .and_then(|(period, periods)| {
+            Some(period.parse::<u64>().ok()? * periods.parse::<u64>().ok()?)
+        })
+        .unwrap_or_else(|| panic!("the ci profile kills a hung test: {settings:?}"));
     assert!(
-        settings.iter().any(|l| l.starts_with("slow-timeout")),
-        "the ci profile has a slow-timeout: {settings:?}"
+        limit <= 60,
+        "a test gets a minute by default, not {limit}s: a slower one is an override"
     );
 }
 

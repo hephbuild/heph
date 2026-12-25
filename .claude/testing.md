@@ -25,7 +25,7 @@ A new integration test file in `crates/e2e/tests/` goes in `tests/e2e/` and gets
 
 Every test runs on all three platforms, except `plugingo-e2e`: it runs on linux/amd64 only, sharded, apart from two smoke tests on the other two.
 
-Tests run under cargo-nextest, one process per test, with a 10-minute kill in CI (`.config/nextest.toml`); a `static` lock that serialised tests within one binary serialises nothing there.
+Tests run under cargo-nextest, one process per test. CI kills a test after 1 minute (2 on macOS, 10 in `plugingo-e2e`; `.config/nextest.toml` has the few exceptions). A `static` lock that serialised tests within one binary serialises nothing there.
 
 ### The `crates/bin-e2e` bar
 

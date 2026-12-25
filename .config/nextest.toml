@@ -3,14 +3,19 @@
 
 # The profile CI selects with `NEXTEST_PROFILE=ci`.
 #
-# A test still running after 120s is reported as slow, and killed after five
-# periods (10 min) with nextest's TIMEOUT status — a hung test becomes a named
-# failure instead of a job that runs into its `timeout-minutes` with no clue
-# which test it was waiting on.
+# A test still running after one `period` is reported as slow, and killed after
+# `terminate-after` of them with nextest's TIMEOUT status: a hung test becomes a
+# named failure instead of a job that runs into its `timeout-minutes` with no
+# clue which test it was waiting on.
+#
+# The limit is one minute. Over three CI runs per Linux arch (2026-12-25) the
+# slowest test outside `plugingo-e2e` took 34s. The overrides below are the only
+# exceptions, each sized from measured times; the first one that matches a test
+# wins. A new test that needs more is a test to make faster, not a new override.
 #
 # No retries, on purpose: a flake must show up as a failure, not be absorbed.
 [profile.ci]
-slow-timeout = { period = "120s", terminate-after = 5 }
+slow-timeout = { period = "30s", terminate-after = 2 }
 retries = 0
 fail-fast = false
 # Print a failing test's output where it fails and again in the final summary,
@@ -30,6 +35,29 @@ failure-output = "immediate-final"
 filter = 'package(plugingo-e2e) & binary(build) & test(=link_is_byte_identical_across_sandbox_roots)'
 slow-timeout = { period = "120s", terminate-after = 10 }
 priority = 100
+
+# The rest of `plugingo-e2e` gets 10 minutes: its tests build the Go std, some
+# of them more than once. Half take over a minute on linux/amd64 (slowest: 399s),
+# and `testmain` takes up to 401s on the macOS runner.
+[[profile.ci.overrides]]
+filter = 'package(plugingo-e2e)'
+slow-timeout = { period = "120s", terminate-after = 5 }
+
+# Four minutes on macOS for three tests that come near its two-minute limit:
+# - the two 500-deep chains take 2 to 6s in most runs and 100 to 113s in some,
+#   for a reason not yet known (under 1s on Linux);
+# - `failure_memory_slope_bounded` takes 68 to 88s.
+[[profile.ci.overrides]]
+platform = 'cfg(target_os = "macos")'
+filter = 'package(e2e) & (test(=blame::deep_chain_error_size_is_constant) | test(=run_json::long_chain_elided_in_text_and_skipped_json) | test(=failure_memory_slope_bounded))'
+slow-timeout = { period = "60s", terminate-after = 4 }
+
+# Two minutes for everything else on macOS, whose runner is several times
+# slower: the slowest test there takes 80s.
+[[profile.ci.overrides]]
+platform = 'cfg(target_os = "macos")'
+filter = 'all()'
+slow-timeout = { period = "30s", terminate-after = 4 }
 
 # The `ci` profile for the `Test` jobs that do not run all of `plugingo-e2e`
 # (darwin/arm64, linux/arm64): their scope keeps the crate, and this filter
