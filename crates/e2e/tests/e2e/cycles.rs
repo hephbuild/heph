@@ -8,7 +8,7 @@
 
 use crate::common::Workspace;
 use hcore::hmemoizer::downcast_chain_ref;
-use heph::engine::{OutputMatcher, ResultOptions};
+use heph::engine::{Engine, OutputMatcher, ResultOptions};
 use heph::htaddr::{Addr, parse_addr};
 use heph::htmatcher::Matcher;
 use hplugin::error::{CycleError, TargetFailure};
@@ -123,6 +123,59 @@ async fn runtime_cycle_refused_before_any_lock_across_two_engines() {
     assert_refused_while_held(&build, &["a", "b", "c", "d"], &["a", "c"]).await;
 }
 
+/// The same through `${runtime_read://…}`: the producer is built while the
+/// reader holds its lock.
+#[tokio::test(flavor = "multi_thread")]
+async fn runtime_read_cycle_refused_before_any_lock_across_two_engines() {
+    let reading = |name: &str, dep: &str| {
+        format!(
+            r#"target(name = "{name}", driver = "bash", out = "o.txt",
+       run = 'printf "${{runtime_read://rt:{dep}}}" > $OUT')"#
+        )
+    };
+    let build = [reading("a", "b"), reading("b", "c"), reading("c", "a")].join("\n");
+    assert_refused_while_held(&build, &["a", "b", "c"], &["a", "b"]).await;
+}
+
+/// The same for a cache hit whose blobs turn out to be gone, which is rebuilt.
+/// `:a` was built before `:x`, which its credential's tool hands down, came to
+/// need it. No key reads that, and hashing `:a` walks no credential, so it is
+/// still a hit.
+#[tokio::test(flavor = "multi_thread")]
+async fn credential_cycle_refused_when_a_hit_has_to_be_rebuilt() {
+    // Large enough, compressed too, for the cache to store it as a file.
+    let declared = format!(
+        r##"target(name = "a", driver = "bash", out = "o.txt", credentials = [":c"],
+       run = "head -c 20000000 /dev/urandom > $OUT")
+target(name = "c", driver = "auth.credential", sources = [{TOOL_SOURCE}],
+       present = {{"env": {{"T": "${{t}}"}}}})
+target(name = "cli", driver = "bash", out = "cli", transitive = {{"tools": [":x"]}},
+       run = """printf "#!/bin/sh\necho '{{\\"t\\":\\"v\\"}}'\n" > $OUT && chmod +x $OUT""")"##
+    );
+    let leaf = r#"target(name = "x", driver = "bash", run = "echo ok > $OUT", out = "o.txt")"#;
+    let ws = Workspace::new();
+    ws.write_build_file("rt", &[&declared, leaf].join("\n"));
+    ws.run_drained("//rt:a").await.expect("no cycle yet");
+    let built = key_of_a(&ws.engine).await;
+
+    ws.write_build_file("rt", &[declared, needing("x", "a")].join("\n"));
+    let rebuilt = ws.reopen().expect("an engine that reads the edit");
+    // Only what is stored as a file: the manifest is a row, and stays.
+    let blobs = ws.local_cache_dir().join("blobs/rt/__target_a");
+    std::fs::remove_dir_all(blobs).expect("the output is a file, removed");
+
+    assert_eq!(built, key_of_a(&rebuilt).await, ":a must still be a hit");
+
+    assert_engine_refuses_while_held(&ws, &rebuilt, &["a", "cli", "x"], &["a"], &[false]).await;
+}
+
+async fn key_of_a(engine: &Arc<Engine>) -> String {
+    let meta = Arc::clone(engine)
+        .meta(engine.new_state(), &addr("//rt:a"))
+        .await;
+    meta.expect("the key of :a").hashin.clone()
+}
+
 /// A target whose run needs `:<dep>`, which its key does not read.
 fn needing(name: &str, dep: &str) -> String {
     format!(
@@ -142,6 +195,14 @@ target(name = "c", driver = "auth.credential", sources = [{sources}],
 /// The source running `:cli`, whose build needs nothing and which hands down
 /// `:x` as a tool, and `:x`'s own dep on the consumer.
 const TOOL_SOURCE: &str = r#"heph.auth.exec(["cli"], fields = {"t": "t"}, tools = ["//rt:cli"])"#;
+
+/// The credential `:c2`, which a source of another credential needs.
+fn nested_credential() -> String {
+    format!(
+        r#"target(name = "c2", driver = "auth.credential", sources = [{TOOL_SOURCE}],
+       present = {{"env": {{"T2": "${{t}}"}}}})"#
+    )
+}
 
 fn cli_handing_down(what: &str) -> String {
     format!(
@@ -186,10 +247,7 @@ async fn credential_producer_cycle_refused_before_any_lock_across_two_engines() 
     let nested = [
         consumer_of(r#""//rt:mint""#),
         mint(r#"credentials = [":c2"]"#),
-        format!(
-            r#"target(name = "c2", driver = "auth.credential", sources = [{TOOL_SOURCE}],
-       present = {{"env": {{"T2": "${{t}}"}}}})"#
-        ),
+        nested_credential(),
         cli_handing_down("tools"),
         needing("x", "a"),
     ]
@@ -201,15 +259,31 @@ async fn credential_producer_cycle_refused_before_any_lock_across_two_engines() 
 /// apply here is never built, so a chain naming it builds.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cycle_through_a_source_that_does_not_apply_is_no_error() {
+    // Known without a probe.
+    assert_builds_past_source(
+        r#"heph.auth.exec(["cli"], fields = {"t": "t"}, tools = [":cli"],
+                          when = "env:HEPH_E2E_NEVER_SET")"#,
+    )
+    .await;
+    // Known only by probing it: its program is not on the host.
+    assert_builds_past_source(
+        r#"heph.auth.exec(["heph-e2e-no-such-program"], fields = {"t": "t"}, credentials = [":c2"])"#,
+    )
+    .await;
+}
+
+/// `:a` and `:x`, whose runs need each other through `source` of `:c`, build
+/// with the source below it.
+async fn assert_builds_past_source(source: &str) {
     let ws = Workspace::new();
     ws.write_build_file(
         "rt",
         &[
-            consumer_of(
-                r#"heph.auth.exec(["cli"], fields = {"t": "t"}, tools = [":cli"],
-                                  when = "env:HEPH_E2E_NEVER_SET"),
-                   heph.auth.exec(["sh", "-c", "printf '{\"t\":\"v\"}'"], fields = {"t": "t"})"#,
-            ),
+            consumer_of(&format!(
+                r#"{source},
+                   heph.auth.exec(["sh", "-c", "printf '{{\"t\":\"v\"}}'"], fields = {{"t": "t"}})"#,
+            )),
+            nested_credential(),
             cli_handing_down("tools"),
             needing("x", "a"),
         ]
@@ -237,6 +311,18 @@ async fn a_cycle_through_a_source_that_does_not_apply_is_no_error() {
 async fn assert_refused_while_held(build: &str, targets: &[&str], entries: &[&str]) {
     let ws = Workspace::new();
     ws.write_build_file("rt", build);
+    let engine = Arc::clone(&ws.engine);
+    assert_engine_refuses_while_held(&ws, &engine, targets, entries, &[false, true]).await;
+}
+
+/// [`assert_refused_while_held`] on `engine` of `ws`, for each of `forces`.
+async fn assert_engine_refuses_while_held(
+    ws: &Workspace,
+    engine: &Arc<Engine>,
+    targets: &[&str],
+    entries: &[&str],
+    forces: &[bool],
+) {
     let other = ws.reopen().expect("a second engine");
     let other_rs = other.new_state();
     let mut held = Vec::new();
@@ -251,7 +337,7 @@ async fn assert_refused_while_held(build: &str, targets: &[&str], entries: &[&st
         );
     }
 
-    for force in [false, true] {
+    for &force in forces {
         for name in entries {
             let target = addr(&format!("//rt:{name}"));
             let opts = ResultOptions {
@@ -259,12 +345,8 @@ async fn assert_refused_while_held(build: &str, targets: &[&str], entries: &[&st
                 ..ResultOptions::default()
             };
             let matcher = Matcher::Addr(target.clone());
-            let run = Arc::clone(&ws.engine).result(
-                ws.engine.new_state(),
-                &matcher,
-                OutputMatcher::All,
-                &opts,
-            );
+            let run =
+                Arc::clone(engine).result(engine.new_state(), &matcher, OutputMatcher::All, &opts);
             let res = tokio::time::timeout(Duration::from_secs(30), run)
                 .await
                 .unwrap_or_else(|_| panic!("{target} (force: {force}) waited for a lock"));

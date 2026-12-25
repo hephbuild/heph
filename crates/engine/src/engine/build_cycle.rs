@@ -12,13 +12,20 @@
 //! **Credentials.** Which of its sources a credential uses is known only once
 //! they are probed, and a cycle through one that is not used is no error. So
 //! the request's dependency graph records no edge into a source here. Instead
-//! every source of a credential is walked once per request, and only a build
-//! that finds its own target in there has the sources probed, to follow the one
-//! that applies.
+//! the sources that could apply are walked, once per request, and only a build
+//! that finds its own target in there has them probed, to follow the one that
+//! applies. A source that cannot apply is never walked: one whose `when` does
+//! not hold here, and one declared below a source that always applies. A
+//! credential whose sources name no target (`auth.env`, a command on `PATH`)
+//! cannot be part of a loop, and only its declaration is read.
 //!
-//! What this cannot see: a loop that is closed only by two processes whose
-//! environments choose different sources of the same credentials. Neither
-//! process has the loop.
+//! What this cannot see is a loop that neither of two processes has whole:
+//!
+//! - their environments choose different sources of the same credentials;
+//! - they loaded different BUILD files. An edit that reverses an unhashed edge
+//!   between their starts leaves one with `a → b` and the other with `b → a`,
+//!   and each may hold the gateway the other waits for. Stopping either one
+//!   ends it.
 
 use crate::engine::Engine;
 use crate::engine::credential::{is_credential_input, parse_for_fetch, parse_tool, tool_inputs};
@@ -26,7 +33,9 @@ use crate::engine::driver::targetdef::Input;
 use crate::engine::expand::ExpandedInputs;
 use crate::engine::request_state::{AddrKey, RequestState};
 use anyhow::Context as _;
+use futures::StreamExt as _;
 use futures::future::BoxFuture;
+use futures::stream::FuturesUnordered;
 use hbuiltins::plugincredential::{DRIVER_NAME, SourceDecl};
 use hcore::hmemoizer::{find, unwrap_arc_err};
 use hmodel::htaddr::Addr;
@@ -38,8 +47,8 @@ use std::sync::Arc;
 /// Which of a credential's sources a walk follows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Sources {
-    /// Every one, probing none.
-    All,
+    /// Every one that could apply here, probing none.
+    Candidates,
     /// The one that applies here, which takes its probes.
     Used,
 }
@@ -63,14 +72,20 @@ impl Engine {
             .await
             .with_context(|| format!("list the inputs of {addr}"))?;
         let credentials = self.walk_inputs(rs, &inputs, |input| !input.hashed).await?;
-        for credential in credentials.iter() {
+        let mut closures: FuturesUnordered<_> = credentials
+            .iter()
             // Under a provider that is building `addr` to answer that very
             // walk: waiting for the walk would wait for this build.
-            if rs.under_closure_walk(credential) {
-                continue;
-            }
-            if self.fetch_closure(rs, credential).await?.contains(addr) {
-                return self.refuse_used_cycle(rs, addr, &inputs, credential).await;
+            .filter(|credential| !rs.under_closure_walk(credential))
+            .map(|credential| async move {
+                let closure = self.fetch_closure(rs, credential).await?;
+                anyhow::Ok(closure.contains(addr).then_some(credential))
+            })
+            .collect();
+        while let Some(suspect) = closures.next().await {
+            if let Some(suspect) = suspect? {
+                // Follows every input of `addr`, so it settles the others too.
+                return self.refuse_used_cycle(rs, addr, &inputs, suspect).await;
             }
         }
         Ok(())
@@ -86,7 +101,7 @@ impl Engine {
         follow: impl Fn(&Input) -> bool,
     ) -> anyhow::Result<Arc<[Addr]>> {
         let mut credentials = Vec::new();
-        let mut below = Vec::new();
+        let below = FuturesUnordered::new();
         for (input, def) in inputs.with_defs() {
             if !follow(input) {
                 continue;
@@ -103,12 +118,8 @@ impl Engine {
                 below.push(self.walk_below(rs, dep.clone()));
             }
         }
-        for found in futures::future::try_join_all(below).await? {
-            credentials.extend(found.iter().cloned());
-        }
-        let mut seen: FxHashSet<Addr> = FxHashSet::default();
-        credentials.retain(|c| seen.insert(c.clone()));
-        Ok(credentials.into())
+        let below: Vec<Arc<[Addr]>> = futures::TryStreamExt::try_collect(below).await?;
+        Ok(union(credentials, below))
     }
 
     /// Walk every edge below `node`, once per request. Returns the credentials
@@ -146,8 +157,9 @@ impl Engine {
         })
     }
 
-    /// Everything a fetch of `credential` can reach through any of its
-    /// sources, once per request.
+    /// Everything a fetch of `credential` can reach through any source that
+    /// could apply here, once per request: every consumer of the credential
+    /// asks it about its own address, so it is walked whole.
     async fn fetch_closure(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -159,14 +171,18 @@ impl Engine {
             || {
                 enclose::enclose!((self => engine, rs, credential) move || async move {
                     let mut reached: FxHashSet<Addr> = FxHashSet::default();
-                    let mut queue = VecDeque::from([credential.clone()]);
-                    while let Some(node) = queue.pop_front() {
-                        let next = engine
-                            .build_edges(&rs, &credential, &node, Sources::All)
-                            .await?;
-                        for to in next {
+                    let edges_of = |node: Addr| {
+                        enclose::enclose!((engine, rs, credential) async move {
+                            engine
+                                .build_edges(&rs, &credential, &node, Sources::Candidates)
+                                .await
+                        })
+                    };
+                    let mut walking = FuturesUnordered::from_iter([edges_of(credential.clone())]);
+                    while let Some(next) = walking.next().await {
+                        for to in next? {
                             if reached.insert(to.clone()) {
-                                queue.push_back(to);
+                                walking.push(edges_of(to));
                             }
                         }
                     }
@@ -270,7 +286,7 @@ impl Engine {
             .map(|p| p.addr.r#ref)
             .collect();
         let followed: Vec<&SourceDecl> = match sources {
-            Sources::All => def.sources.iter().collect(),
+            Sources::Candidates => self.candidate_sources(&def).collect(),
             Sources::Used => self
                 .walk_chain(rs, credential, &def)
                 .await?
@@ -311,6 +327,27 @@ impl Engine {
         }
         Ok(edges)
     }
+}
+
+/// The members of `own` and of each of `below`, each once. Most nodes add
+/// nothing to what one of their inputs met, and share that input's set.
+fn union(own: Vec<Addr>, mut below: Vec<Arc<[Addr]>>) -> Arc<[Addr]> {
+    below.sort_unstable_by_key(|set| std::cmp::Reverse(set.len()));
+    let mut sets = below.into_iter();
+    let largest = sets.next().unwrap_or_default();
+    let mut seen: FxHashSet<&Addr> = largest.iter().collect();
+    let rest: Vec<Arc<[Addr]>> = sets
+        .filter(|set| !set.is_empty() && !Arc::ptr_eq(set, &largest))
+        .collect();
+    let added: Vec<&Addr> = own
+        .iter()
+        .chain(rest.iter().flat_map(|set| set.iter()))
+        .filter(|c| seen.insert(c))
+        .collect();
+    if added.is_empty() {
+        return Arc::clone(&largest);
+    }
+    largest.iter().chain(added).cloned().collect()
 }
 
 /// `edges`, or what is known of them when they do not resolve: the members of a

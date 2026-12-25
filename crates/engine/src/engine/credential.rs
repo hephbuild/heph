@@ -3131,6 +3131,26 @@ impl Engine {
         Ok(out)
     }
 
+    /// The sources of `def` a walk of its chain could choose here, in order,
+    /// without probing any: not one whose `when` is unmet, nor one below a
+    /// target source whose `when` holds, which always applies.
+    pub(crate) fn candidate_sources<'d>(
+        &self,
+        def: &'d CredentialDef,
+    ) -> impl Iterator<Item = &'d SourceDecl> {
+        let detectors = self.presenters.reservations().ci_detectors();
+        let mut settled = false;
+        def.sources
+            .iter()
+            .filter(move |source| {
+                let when = source.when.as_ref();
+                when.is_none_or(|when| when.unmet(&host_env, detectors).is_none())
+            })
+            .take_while(move |source| {
+                !std::mem::replace(&mut settled, source.component().is_none())
+            })
+    }
+
     /// `Ok(None)` = applicable. `Ok(Some(skip))` = skipped, with the reason.
     ///
     /// A source whose `when` holds has its own `runner` resolved into
