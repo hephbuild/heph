@@ -111,6 +111,8 @@ impl Driver for Saying {
         Ok(ParseResponse {
             target_def: TargetDef {
                 addr: req.target_spec.addr.clone(),
+                // Named for `resources_gate`, which cannot tell this file is tests.
+                resources: Default::default(),
                 outputs: GROUPS
                     .iter()
                     .map(|g| Output {
