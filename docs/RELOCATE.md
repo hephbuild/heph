@@ -98,16 +98,18 @@ When the BUILD file's target is parsed (`heph query`, `heph validate`):
 - no `dep`, or no option set at all: depend on the target directly;
 - a string `rename` with `strip_prefix` or `prefix`;
 - a pattern that is not a valid glob;
+- a `{package}` in any option: only `heph.relocate.files` replaces it;
 - a `strip_prefix`, `prefix` or destination that is absolute, has a `..`, or
   names nothing (`""`, `"."`). `./a//b/` is `a/b`.
 
-`heph.relocate.files` refuses these when the BUILD file is evaluated, and also
+`heph.relocate.files` refuses the others when the BUILD file is evaluated, and also
 no deps, a dict name with none, and `rename` with several.
 
 When it runs, with the first few of the dep's paths:
 
 - the dep has no output file, or `exclude` leaves none;
-- an `include` pattern that matches no file. An `exclude` pattern may;
+- an `include` or `exclude` pattern that matches none of the paths the dep
+  emits. An `exclude` pattern that starts with `**` (`**/*.md`) may;
 - a file that is left, and that `rename` does not place, is not under
   `strip_prefix`;
 - a string `rename` with several files left;
@@ -158,3 +160,6 @@ them cached too ([CACHE_KEYS.md](CACHE_KEYS.md)).
 The dep's content counts as a whole: when one file of an artifact changes, the
 consumers of the others in it rerun, even if `include` left the changed file
 out. Select an output group (`dep = ":bin|x"`) to depend on that group alone.
+
+Working out the paths needs the dep's files on this machine: with a remote
+cache, a fresh machine downloads the dep even when every consumer is a hit.

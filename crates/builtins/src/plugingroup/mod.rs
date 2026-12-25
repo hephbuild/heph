@@ -8,6 +8,7 @@
 use anyhow::Context as _;
 use async_trait::async_trait;
 use hcore::hasync::Cancellable;
+use hcore::htvalue::Value;
 use hplugin::driver::TargetAddr;
 use hplugin::driver::{
     ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, ParseRequest,
@@ -15,6 +16,8 @@ use hplugin::driver::{
     targetdef::{Input, InputMode, InputOrigin, InputSlot, TargetDef},
 };
 use hplugin::htspec::Spec;
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::Arc;
 use xxhash_rust::xxh3::Xxh3;
 
@@ -29,6 +32,28 @@ const DEF_FORMAT: &[u8] = b"group-def-v2\0";
 /// they went; not in the schema.
 const MOVED_OPTIONS: [&str; 5] = ["include", "exclude", "strip_prefix", "prefix", "rename"];
 
+/// `config` less each option a group no longer has that is set to nothing
+/// (`prefix = None`, `include = []`), as a macro that passes every option
+/// through leaves the ones it does not use.
+fn without_unset(config: &HashMap<String, Value>) -> Cow<'_, HashMap<String, Value>> {
+    let unset = |(option, value): (&String, &Value)| {
+        let empty = match value {
+            Value::Null() => true,
+            Value::String(s) => s.is_empty(),
+            Value::List(l) => l.is_empty(),
+            Value::Map(m) => m.is_empty(),
+            Value::Bool(_) | Value::Int(_) | Value::Uint(_) | Value::Float(_) => false,
+        };
+        empty && (option == "resources" || MOVED_OPTIONS.contains(&option.as_str()))
+    };
+    if !config.iter().any(unset) {
+        return Cow::Borrowed(config);
+    }
+    let mut config = config.clone();
+    config.retain(|option, value| !unset((option, value)));
+    Cow::Owned(config)
+}
+
 /// Config for a `group` target. `#[derive(Spec)]` provides the parser and the
 /// LSP schema.
 #[derive(Spec)]
@@ -37,7 +62,7 @@ struct GroupSpec {
     /// A list, or a dict naming them (`{"lib": [...], "data": [...]}`) so a
     /// consumer takes one name's deps with `:group|lib`. A name with no deps is
     /// refused.
-    deps: std::collections::HashMap<String, Vec<String>>,
+    deps: HashMap<String, Vec<String>>,
 }
 
 /// A group's deps in the order it emits them: by name, then by position. A
@@ -55,9 +80,7 @@ fn unselectable(c: char) -> bool {
 }
 
 impl GroupDeps {
-    pub(crate) fn new(
-        deps: std::collections::HashMap<String, Vec<String>>,
-    ) -> anyhow::Result<Self> {
+    pub(crate) fn new(deps: HashMap<String, Vec<String>>) -> anyhow::Result<Self> {
         // Sorted here, never in map order: the names reach the def hash and
         // the order inputs are emitted in.
         let by_name: std::collections::BTreeMap<String, Vec<String>> = deps.into_iter().collect();
@@ -141,7 +164,7 @@ impl hplugin::driver::Driver for Driver {
         _ctoken: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<ParseResponse> {
         let addr = &req.target_spec.addr;
-        let config = &req.target_spec.config;
+        let config = without_unset(&req.target_spec.config);
         if config.contains_key("resources") {
             anyhow::bail!(
                 "{addr}: `group` has no `resources`: a group never runs, so it reserves \
@@ -154,7 +177,7 @@ impl hplugin::driver::Driver for Driver {
                  driver = \"relocate\" for one dep, or heph.relocate.files(...) for several."
             );
         }
-        let spec = GroupSpec::from(config).context("parse group config")?;
+        let spec = GroupSpec::from(&config).context("parse group config")?;
         let deps = GroupDeps::new(spec.deps).context("group config: `deps`")?;
         if let Some(name) = deps.empty_name() {
             anyhow::bail!(
@@ -243,11 +266,9 @@ impl hplugin::driver::Driver for Driver {
 mod tests {
     use super::*;
     use hcore::hasync::StdCancellationToken;
-    use hcore::htvalue::Value;
     use hmodel::htaddr::parse_addr;
     use hplugin::driver::Driver as EDriver;
     use hplugin::provider::TargetSpec;
-    use std::collections::HashMap;
 
     fn deps_value(addrs: &[&str]) -> Value {
         Value::List(
@@ -349,13 +370,12 @@ mod tests {
         assert!(format!("{err:#}").contains("foo"), "{err:#}");
     }
 
-    /// Each option that moved to `relocate` is refused with where it went,
-    /// whatever it is set to.
+    /// Each option that moved to `relocate` is refused with where it went.
     #[tokio::test]
     async fn a_removed_option_points_to_relocate() {
         for (option, value) in [
             ("include", deps_value(&["*.so"])),
-            ("exclude", deps_value(&[])),
+            ("exclude", deps_value(&["*.md"])),
             ("strip_prefix", Value::String("build".into())),
             ("prefix", Value::String("lib".into())),
             ("rename", Value::String("bin/x".into())),
@@ -374,10 +394,36 @@ mod tests {
         }
     }
 
+    /// A macro that passes every option through sets the unused ones to nothing.
+    #[tokio::test]
+    async fn a_removed_option_set_to_nothing_is_not_set() {
+        let plain = parse_deps(deps_value(&["//pkg:a", "//pkg:b"]))
+            .await
+            .expect("parse");
+        for (option, value) in [
+            ("include", deps_value(&[])),
+            ("exclude", Value::Null()),
+            ("strip_prefix", Value::String(String::new())),
+            ("prefix", Value::Null()),
+            ("rename", Value::Map(HashMap::new())),
+            ("resources", Value::Map(HashMap::new())),
+            ("resources", Value::Null()),
+        ] {
+            let deps = deps_value(&["//pkg:a", "//pkg:b"]);
+            let def = try_parse(&[("deps", deps), (option, value)])
+                .await
+                .expect(option);
+            assert_eq!(def.hash, plain.hash, "{option}");
+            assert_eq!(shape(&def), shape(&plain), "{option}");
+        }
+        let err = try_parse(&[("foo", Value::Null())]).await.err();
+        assert!(err.is_some(), "an unknown option is still refused");
+    }
+
     /// `relocate` would be no answer to `resources`: nothing runs here.
     #[tokio::test]
     async fn resources_on_a_group_say_it_never_runs() {
-        let resources = Value::Map(HashMap::new());
+        let resources = Value::Map([("cpu".to_string(), Value::Int(0))].into());
         let err = try_parse(&[("deps", deps_value(&["//pkg:a"])), ("resources", resources)])
             .await
             .err()

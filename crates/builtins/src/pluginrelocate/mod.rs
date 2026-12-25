@@ -68,7 +68,8 @@ struct RelocateSpec {
     /// pattern that matches none is an error.
     include: Vec<String>,
     /// Glob patterns of the files to leave out, matched like `include` and
-    /// applied after it. One that matches nothing is fine.
+    /// applied after it. One that matches no path the dep emits is an error,
+    /// unless it starts with `**` (`**/*.md`).
     exclude: Vec<String>,
     /// Leading directory removed from each path, from the workspace root
     /// (`tools/out`). Every file that is left and that `rename` does not place
@@ -302,9 +303,11 @@ impl hplugin::driver::Driver for Driver {
             strip_prefix: spec.strip_prefix,
             prefix: spec.prefix,
             rename: spec.rename,
-        }
-        .checked()
-        .with_context(|| format!("relocate {addr}"))?;
+        };
+        let options = options
+            .refuse_placeholder()
+            .and_then(|()| options.checked())
+            .with_context(|| format!("relocate {addr}"))?;
         let dep = TargetAddr::parse(&spec.dep, &addr.package)
             .with_context(|| format!("relocate {addr}: parsing `dep` {:?}", spec.dep))?;
 

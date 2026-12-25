@@ -27,7 +27,7 @@ use super::rename::Rename;
 use crate::plugingroup::{self, GroupDeps};
 
 /// Stands for the package of each dep.
-const PLACEHOLDER: &str = "{package}";
+pub(super) const PLACEHOLDER: &str = "{package}";
 
 /// The arguments of `files`. The function's signature and its hover doc derive
 /// from this struct.

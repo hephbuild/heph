@@ -170,9 +170,18 @@ async fn options_place_files() {
     for (options, files, want) in [
         (vec![("include", list(&["**"]))], yq, vec![yq[1], yq[0]]),
         (vec![("include", list(&["**/yq*"]))], yq, vec![yq[0]]),
-        // A defensive pattern is normal.
+        // A defensive `**` pattern is normal.
         (
             vec![("exclude", list(&["**/*.md", "**/*.txt"]))],
+            yq,
+            vec![yq[0]],
+        ),
+        // It matches a file, though one that `include` left out before it.
+        (
+            vec![
+                ("include", list(&["**/yq"])),
+                ("exclude", list(&["a/out/*.md"])),
+            ],
             yq,
             vec![yq[0]],
         ),
@@ -223,6 +232,13 @@ async fn an_option_that_applies_to_nothing_is_refused() {
             vec![("exclude", list(&["**"]))],
             two,
             "`exclude` leaves no file of: a/out/x, a/output/y",
+        ),
+        // Written from the dep's package, as a `group` once took it.
+        (
+            vec![("exclude", list(&["**/z", "out/*"]))],
+            two,
+            "`exclude` \"out/*\" matches no file. It is matched against each path as the dep \
+             emits it, from the workspace root: a/out/x, a/output/y",
         ),
         // One of them is under it; `a/output` is not `a/out`.
         (
@@ -297,6 +313,36 @@ async fn a_path_outside_the_sandbox_is_refused_at_parse() {
                 assert!(msg.contains(part), "{option} {value:?}: {part} in {msg}");
             }
         }
+    }
+}
+
+/// Only the function replaces `{package}`. In a pattern it would be a choice of
+/// one name, `package`. The function's own patterns escape it.
+#[tokio::test]
+async fn a_literal_package_placeholder_is_refused_at_parse() {
+    for (option, value) in [
+        ("include", list(&["**/x", "{package}/*"])),
+        ("exclude", list(&["{{package},x}/*"])),
+        ("strip_prefix", s("{package}/out")),
+        ("prefix", s("etc/{package}")),
+        ("rename", s("bin/{package}")),
+        ("rename", dict(&[("{package}/x", "x")])),
+        ("rename", dict(&[("a/x", "{package}/x")])),
+    ] {
+        let err = try_parse(&[(option, value.clone())])
+            .await
+            .err()
+            .expect("refused");
+        let msg = format!("{err:#}");
+        let want = "only heph.relocate.files replaces `{package}`";
+        for part in ["relocate //pkg:r", &format!("`{option}`"), want] {
+            assert!(msg.contains(part), "{option} {value:?}: {part} in {msg}");
+        }
+    }
+    for value in [r"\{package\}/*", "{package,x}/*"] {
+        try_parse(&[("include", list(&[value]))])
+            .await
+            .expect(value);
     }
 }
 

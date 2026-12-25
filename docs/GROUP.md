@@ -87,7 +87,9 @@ it does those of several selected targets. Two different files on one path, or
 a file under the path of another (`etc` and `etc/x`), are an error that names
 the path and the targets, and nothing is copied. A file reached twice is one
 file, and so are two with the same bytes and exec bit, or two links with the
-same target. Files that an earlier run left in `DIR` are overwritten.
+same target. Files that an earlier run left in `DIR` are overwritten. Paths
+that differ only by case (`README` and `readme`) are not refused here: on a
+case-insensitive disk, the macOS default, one replaces the other.
 
 ## Error texts
 
@@ -185,15 +187,20 @@ heph.relocate.files(
 
 What differs:
 
-- paths are matched from the workspace root only: `include = ["out/x"]` on a
-  dep of package `p` becomes `include = ["p/out/x"]`, or `{package}/out/x` in
-  the function;
+- paths are matched from the workspace root only. The group's patterns also
+  matched relative to the dep's package, so rewrite each `include` and
+  `exclude`: `["out/x"]` on a dep of package `p` becomes `["p/out/x"]`, or
+  `["{package}/out/x"]` in the function;
 - `strip_prefix` must be a prefix of every file that is left. It used to leave
   the others where they were;
-- each `include` pattern must match a file.
+- each `include` pattern must match a file, and so must each `exclude` pattern
+  that does not start with `**`;
+- a `[filter]` works on a reference to a `relocate` (`:yq[bin/yq]`), and not
+  on one to a `group`.
 
 `resources` on a group now fails to parse too. A group never runs, so it never
-reserved anything: drop it.
+reserved anything: drop it. Any of these options set to nothing (`prefix =
+None`, `include = []`) still parses.
 
 A selection on a transparent group used to be ignored. Before upgrading,
 search BUILD files for `|` on references to group targets:

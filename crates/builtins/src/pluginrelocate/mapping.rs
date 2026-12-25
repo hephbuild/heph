@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::Context as _;
 use wax::Program as _;
 
+use super::functions::PLACEHOLDER;
 use super::rename::Rename;
 
 /// The path options of a `relocate` target, checked by [`Options::checked`].
@@ -23,6 +24,42 @@ pub(super) struct Options {
 }
 
 impl Options {
+    /// Refuse a literal `{package}`, which only the function replaces: in a
+    /// pattern it would be a choice of the one name `package`, and in a path a
+    /// directory of that name. The function escapes the braces of a package it
+    /// puts in a pattern, so its patterns pass.
+    pub(super) fn refuse_placeholder(&self) -> anyhow::Result<()> {
+        let paths = [
+            ("strip_prefix", &self.strip_prefix),
+            ("prefix", &self.prefix),
+        ];
+        let patterns = [("include", &self.include), ("exclude", &self.exclude)];
+        let rename: Vec<&String> = match &self.rename {
+            Rename::None => vec![],
+            Rename::Sole(dst) => vec![dst],
+            Rename::Exact(map) => map.iter().flat_map(|(src, dst)| [src, dst]).collect(),
+        };
+        let written = patterns
+            .into_iter()
+            .flat_map(|(option, values)| values.iter().map(move |v| (option, v)))
+            .chain(
+                paths
+                    .into_iter()
+                    .flat_map(|(option, value)| value.iter().map(move |v| (option, v))),
+            )
+            .chain(rename.into_iter().map(|v| ("rename", v)));
+        for (option, value) in written {
+            if value.contains(PLACEHOLDER) {
+                anyhow::bail!(
+                    "`{option}` {value:?}: only heph.relocate.files replaces `{PLACEHOLDER}`. \
+                     Write the dep's package out here (a directory really called \
+                     `{PLACEHOLDER}` cannot be written in a relocate)"
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// These options with each path in its one spelling. Everything that can be
     /// refused without the dep's files is refused here.
     pub(super) fn checked(mut self) -> anyhow::Result<Self> {
@@ -69,7 +106,7 @@ impl Options {
 
     /// The destination of each of `paths` that is left; one that is filtered
     /// out is absent. An option that applies to none of them is an error, but
-    /// for `exclude`.
+    /// for an `exclude` pattern that starts with `**`.
     pub(super) fn place<'p>(
         &'p self,
         paths: &BTreeSet<&'p str>,
@@ -170,13 +207,22 @@ impl Options {
     fn filter<'p>(&self, paths: &BTreeSet<&'p str>) -> anyhow::Result<BTreeSet<&'p str>> {
         let include = compile("include", &self.include)?;
         let exclude = compile("exclude", &self.exclude)?;
-        for (pattern, glob) in self.include.iter().zip(&include) {
-            if !paths.iter().any(|path| glob.is_match(*path)) {
-                anyhow::bail!(
-                    "`include` {pattern:?} matches no file. It is matched against each path as \
-                     the dep emits it, from the workspace root: {}",
-                    sample(paths),
-                );
+        for (option, patterns, globs) in [
+            ("include", &self.include, &include),
+            ("exclude", &self.exclude, &exclude),
+        ] {
+            for (pattern, glob) in patterns.iter().zip(globs) {
+                // `**/*.md` guards against files that may not be there. Any
+                // other pattern names a place, and a wrong one would let
+                // through the files it was written to leave out.
+                let may_miss = option == "exclude" && pattern.starts_with("**");
+                if !may_miss && !paths.iter().any(|path| glob.is_match(*path)) {
+                    anyhow::bail!(
+                        "`{option}` {pattern:?} matches no file. It is matched against each path \
+                         as the dep emits it, from the workspace root: {}",
+                        sample(paths),
+                    );
+                }
             }
         }
         let mut included = paths.clone();
