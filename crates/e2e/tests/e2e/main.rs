@@ -111,6 +111,7 @@ mod provider_address_args;
 mod query;
 mod query_wait_cycle;
 mod relocate;
+mod relocate_files;
 mod remote_cache;
 mod resources;
 mod result_outputs;

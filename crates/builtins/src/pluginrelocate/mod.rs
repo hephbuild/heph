@@ -9,9 +9,16 @@
 //! before its consumers' `hashin` is computed, and a path option moves no
 //! dep's hashout, so a consumer would reuse what it built with the old paths.
 //! As a real target, its views' hashouts carry the paths into the key.
+//!
+//! [`functions()`] is `heph.relocate.files(...)`, which declares one of these per
+//! dep and a `group` of them.
 
+mod functions;
 mod mapping;
 mod rename;
+
+pub use functions::functions;
+
 #[cfg(test)]
 mod tests;
 

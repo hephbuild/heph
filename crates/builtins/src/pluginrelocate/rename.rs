@@ -30,6 +30,8 @@ impl FromSpecValue for Rename {
         // `Deferred` field and a `rename`), and the point of writing it down is
         // that the next one that does would otherwise open it silently.
         match v {
+            // What an argument left out of a function call arrives as.
+            Value::Null() => Ok(Rename::None),
             Value::String(s) => {
                 crate::htspec::reject_deferred_reference(s)?;
                 Ok(Rename::Sole(s.clone()))

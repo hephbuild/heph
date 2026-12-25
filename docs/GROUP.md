@@ -4,7 +4,8 @@ A `group` target collects other targets under one name. `deps` is its only
 option. It is **transparent**: it never runs and has no outputs of its own, and
 a target that depends on it gets its members instead, each as the member was
 written. To leave files out or give them other paths, use a
-[`relocate`](RELOCATE.md).
+[`relocate`](RELOCATE.md), or `heph.relocate.files(...)` for those of several
+deps.
 
 This page is about selecting part of a group, `//p:G|x`, and what that does to
 a consumer's cache key ([CACHE_KEYS.md](CACHE_KEYS.md)).
@@ -150,11 +151,34 @@ name it was selected through (`via`).
 
 A `group` used to filter and move files itself. One that sets `include`,
 `exclude`, `strip_prefix`, `prefix` or `rename` now fails to parse. Replace it
-with a [`relocate`](RELOCATE.md) per dep, and a `group` of those when there
-were several deps. What differs:
+with a [`relocate`](RELOCATE.md) when it had one dep, and with
+[`heph.relocate.files`](RELOCATE.md#many-deps-hephrelocatefiles) when it had
+several:
+
+```python
+# before
+target(
+    name = "etc",
+    driver = "group",
+    deps = ["//a:conf", "//b:conf"],
+    strip_prefix = "out",
+    prefix = "etc",
+)
+
+# after
+heph.relocate.files(
+    name = "etc",
+    deps = ["//a:conf", "//b:conf"],
+    strip_prefix = "{package}/out",
+    prefix = "etc",
+)
+```
+
+What differs:
 
 - paths are matched from the workspace root only: `include = ["out/x"]` on a
-  dep of package `p` becomes `include = ["p/out/x"]`;
+  dep of package `p` becomes `include = ["p/out/x"]`, or `{package}/out/x` in
+  the function;
 - `strip_prefix` must be a prefix of every file that is left. It used to leave
   the others where they were;
 - each `include` pattern must match a file.

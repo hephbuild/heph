@@ -16,8 +16,9 @@ target(
 )
 ```
 
-To put several targets under one name, use a [`group`](GROUP.md); a `group`
-of `relocate`s makes one tree out of files from several packages.
+To put several targets under one name, use a [`group`](GROUP.md). To make one
+tree out of the files of several, use
+[`heph.relocate.files`](#many-deps-hephrelocatefiles).
 `example/relocate/BUILD` has runnable examples.
 
 ## Paths
@@ -45,7 +46,47 @@ They apply in this order.
 `rename = {}`, `include = []` and `exclude = []` are the same as leaving the
 option out. There is no `cache` option: the target owns no bytes to cache.
 
-<!-- `heph.relocate.files`, the function for many deps, is documented here. -->
+## Many deps: `heph.relocate.files`
+
+```python
+etc = heph.relocate.files(
+    name = "etc",
+    deps = ["//a:conf", "//b/c:conf"],
+    strip_prefix = "{package}/out",
+    prefix = "etc/{package}",
+)
+```
+
+It declares a `relocate` per dep and a `group` called `name` of them, and
+returns the group's address, here `//pkg:etc`. `a/out/a.yml` is then
+`etc/a/a.yml`, and `b/c/out/c.yml` is `etc/b/c/c.yml`.
+
+The arguments are the driver's options, applied to each dep on its own (each
+`include` pattern must match a file of every dep), except:
+
+| Argument | |
+|---|---|
+| `name` | Required. |
+| `deps` | Required: a list, or a dict naming the deps as [`group`](GROUP.md#named-deps) takes, so that `:etc\|lib` works. |
+| `rename` | With one dep only: it places the files of one target. |
+
+**`{package}`** in `include`, `exclude`, `strip_prefix`, `prefix` and `rename`
+is the package of each dep as `deps` names it: `b/c` for `//b/c:conf`, the
+package of the BUILD file for `:conf`, `@heph/fs` for a `glob()` or a `file()`.
+
+- For a dep of the root package it is empty and takes one `/` with it:
+  `etc/{package}/x` is `etc/x`. An option that is then empty is not set for
+  that dep, and a dep with no option left is a member of the group itself. A
+  `rename` destination that is then empty is an error.
+- In a pattern it matches the package literally, `app/[slug]` included. A
+  package with a `\` in its name is refused there: no pattern can hold one.
+- It is reserved. `{package,x}` is still a choice of two names.
+
+The declared targets are ordinary ones, called
+`<name>_relocate_<n>_<package>_<dep>`: `//pkg:etc_relocate_0_a_conf` and
+`//pkg:etc_relocate_1_b_c_conf` here. `<n>` is the dep's position (dict names
+sorted), so depend on `:etc`, not on them. A dep listed twice is declared
+once. With one dep in a list there is no group: `name` is the `relocate`.
 
 ## Errors
 
@@ -59,6 +100,9 @@ When the BUILD file's target is parsed (`heph query`, `heph validate`):
 - a pattern that is not a valid glob;
 - a `strip_prefix`, `prefix` or destination that is absolute, has a `..`, or
   names nothing (`""`, `"."`). `./a//b/` is `a/b`.
+
+`heph.relocate.files` refuses these when the BUILD file is evaluated, and also
+no deps, a dict name with none, and `rename` with several.
 
 When it runs, with the first few of the dep's paths:
 

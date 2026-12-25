@@ -51,7 +51,7 @@ struct GroupSpec {
 /// list is parsed under the empty name, so an unnamed group is the one entry
 /// `""` and keeps its list order.
 #[derive(Debug)]
-struct GroupDeps {
+pub(crate) struct GroupDeps {
     by_name: std::collections::BTreeMap<String, Vec<String>>,
 }
 
@@ -62,7 +62,9 @@ fn unselectable(c: char) -> bool {
 }
 
 impl GroupDeps {
-    fn new(deps: std::collections::HashMap<String, Vec<String>>) -> anyhow::Result<Self> {
+    pub(crate) fn new(
+        deps: std::collections::HashMap<String, Vec<String>>,
+    ) -> anyhow::Result<Self> {
         // Sorted here, never in map order: the names reach the def hash and
         // the order inputs are emitted in.
         let by_name: std::collections::BTreeMap<String, Vec<String>> = deps.into_iter().collect();
@@ -92,7 +94,7 @@ impl GroupDeps {
     /// The first name, in name order, whose list is empty. A group's names
     /// are its inputs' names, so one with no deps would name nothing `|x`
     /// could select. The list form (`""`) may be empty.
-    fn empty_name(&self) -> Option<&str> {
+    pub(crate) fn empty_name(&self) -> Option<&str> {
         self.by_name
             .iter()
             .find(|(name, deps)| !name.is_empty() && deps.is_empty())
@@ -100,7 +102,7 @@ impl GroupDeps {
     }
 
     /// `(name, dep)` in emitted order.
-    fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
         self.by_name
             .iter()
             .flat_map(|(name, deps)| deps.iter().map(move |d| (name.as_str(), d.as_str())))

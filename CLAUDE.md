@@ -328,7 +328,8 @@ staged into the build sandbox unkeyed. `heph inspect hashin --inputs` says why.
 
 `docs/RELOCATE.md`. `driver = "relocate"` (`crates/builtins/src/pluginrelocate`)
 re-exports the files of one dep at other paths, zero-copy; a `group` only
-collects deps.
+collects deps. `heph.relocate.files(...)` declares a `relocate` per dep and a
+`group` of them.
 
 The one thing to know going in: where a file goes is a pure function of the
 paths the dep emits and the target's options. The def hash holds the options and

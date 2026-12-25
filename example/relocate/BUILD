@@ -39,15 +39,21 @@ target(
     rename = "share/lib.txt",
 )
 
-# One tree out of several deps: a `relocate` each, and a `group` of them.
-target(
+# Several targets moved the same way: `:etc` is a `group` of one `relocate` per
+# dep, and `{package}` is each dep's own package.
+#
+#   relocate/app.conf      ->  release/etc/relocate/app.conf
+#   relocate/web/web.conf  ->  release/etc/relocate/web/web.conf
+etc = heph.relocate.files(
     name = "etc",
-    driver = "relocate",
-    dep = ":conf",
-    rename = "release/etc/app.conf",
+    deps = [":conf", "//relocate/web:conf"],
+    strip_prefix = "{package}",
+    prefix = "release/etc/{package}",
 )
+
+# One tree out of targets that each move in their own way: a `group` of them.
 target(
     name = "tree",
     driver = "group",
-    deps = [":dist", ":etc"],
+    deps = [":dist", etc],
 )
