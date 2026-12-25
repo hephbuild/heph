@@ -1940,8 +1940,8 @@ hashed input, so such a producer keeps its key):
 
 Each input is keyed once for every place it is read, in the producer and in
 each uncached input under it: with the target that reads it, the record that
-target's `hashin` holds of it (its slot, e.g. `deps` and the name there, its
-mode, its selection; [CACHE_KEYS.md](CACHE_KEYS.md)) and its address. So two
+target's `hashin` holds of it (where it is read, its mode, its selection;
+[CACHE_KEYS.md](CACHE_KEYS.md)) and its address. So two
 deps that trade names (`{"role": [":x"], "fallback": [":y"]}` with `:x` and
 `:y` swapped) mint again, although an `exec` or `bash` definition hash holds
 the names alone. Unlike a `hashin`, the address is always in: renaming a dep

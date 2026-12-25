@@ -678,7 +678,7 @@ async fn missing_dep_names_the_declaring_call() -> anyhow::Result<()> {
         .expect("deps on line 2")
         + 1;
     // The declarer's words alone: no dependent's internal option id
-    // (`dep||0` of //b:x), and not the not-found again after them.
+    // (`dep|` of //b:x), and not the not-found again after them.
     assert_eq!(
         f.record.diagnostic.message,
         format!(
@@ -753,6 +753,35 @@ async fn missing_transitive_dep_blames_declarer() -> anyhow::Result<()> {
     assert_eq!(m.declarer.format(), "//c:y");
     m.assert_says_option(Some("transitive.deps"));
     assert_not_blamed(&r, &["//a:root", "//b:x"]);
+    Ok(())
+}
+
+/// `//c:y` declares `//d:missing` in its `deps` and also inherits it from
+/// `//c:lib`, which hands it down. Whichever of the two is reported, the option
+/// is the one the blamed target wrote it in: never `//c:y`'s
+/// `transitive.deps`, nor `//c:lib`'s `deps`.
+#[tokio::test]
+async fn missing_dep_declared_and_inherited_pairs_declarer_and_option() -> anyhow::Result<()> {
+    for deps in [
+        r#"deps = ["//d:missing", "//c:lib"]"#,
+        r#"deps = ["//c:lib", "//d:missing"]"#,
+    ] {
+        let ws = chain_to_c("", &[("d", D_PRESENT)]);
+        let lib = t("lib", r#"transitive = {"deps": ["//d:missing"]}"#);
+        ws.write_build_file("c", &format!("{lib}\n{}", t("y", deps)));
+        let r = run(&ws.engine, "//a:root").await;
+        assert!(!r.failures.is_empty(), "{deps}: {}", r.describe());
+        for f in &r.failures {
+            let m = missing_dep(f);
+            assert_eq!(m.dep.format(), "//d:missing", "{deps}");
+            let declarer = m.declarer.format();
+            m.assert_says_option(Some(match declarer.as_str() {
+                "//c:y" => "deps",
+                "//c:lib" => "transitive.deps",
+                other => panic!("{deps}: {other} declares no missing dep: {}", r.describe()),
+            }));
+        }
+    }
     Ok(())
 }
 

@@ -653,8 +653,9 @@ async fn a_failing_producer_names_itself_and_shows_its_log() -> anyhow::Result<(
         .find(|i| i.r#ref.r#ref.format() == "//infra:v")
         .map(|i| i.origin_id.clone())
         .expect("the edge exists");
-    // The kind is in the id, because one producer may be named by both.
-    assert_eq!(origin, "option|read|run[1]", "{origin}");
+    // The kind is in the id, because one producer may be named by both, and
+    // the producer's index in the field, because one field may name several.
+    assert_eq!(origin, "option|read|run[1]|0", "{origin}");
     Ok(())
 }
 

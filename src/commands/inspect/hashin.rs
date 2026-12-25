@@ -118,8 +118,9 @@ fn record<'a>(addr: &'a Addr, report: &'a KeyReport, with_inputs: bool) -> Hashi
     }
 }
 
-/// The text listing of `--inputs`: per input, `addr (via //p:G|name)` and
-/// its selection, then one indented line per keyed entry and skipped group.
+/// The text listing of `--inputs`: per input, `addr (via //p:G|name)`, where
+/// it is read and its selection, then one indented line per keyed entry and
+/// skipped group.
 fn write_inputs(w: &mut impl std::io::Write, inputs: &[KeyRecord]) -> std::io::Result<()> {
     for input in inputs {
         write!(w, "{}", input.addr.format())?;

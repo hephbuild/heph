@@ -1,10 +1,10 @@
-//! A key binds which content fills which slot of a target, and never the
-//! address of what produced it (`docs/CACHE_KEYS.md`).
+//! A key binds which content a target reads where (its inputs' `origin_id`s),
+//! and never the address of what produced it (`docs/CACHE_KEYS.md`).
 //!
 //! Two halves, for own deps, group members, tools and merged `transitive`
 //! inputs alike: inputs that trade places move the key and the output, and a
-//! rename or a reorder that hands the run the same files in the same slots
-//! moves neither, because `$SRC` lists a slot's files by path.
+//! rename or a reorder that hands the run the same files in the same places
+//! moves neither, because `$SRC` lists the files of a name by path.
 
 use crate::group_scoped_keys::{build, rewrite_build, workspace};
 use anyhow::Context as _;
@@ -265,7 +265,7 @@ async fn own_and_transitive_deps_of_one_name_are_told_apart() -> anyhow::Result<
     assert_moves(&text("1", "3"), &text("3", "1"), [same, same]).await
 }
 
-/// `$SRC` lists the files of a slot by path: across a dep's two outputs, a
+/// `$SRC` lists the files of a name by path: across a dep's two outputs, a
 /// nested group's members and an own dep, whatever order each is listed in.
 #[tokio::test]
 async fn reordering_members_keeps_src_and_the_key() -> anyhow::Result<()> {

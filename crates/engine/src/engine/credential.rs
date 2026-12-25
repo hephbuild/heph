@@ -6984,8 +6984,8 @@ fn source_config_key(source: &SourceDecl, root: &Path) -> anyhow::Result<String>
 /// `P`'s definition is to a producer what the command is to an `exec`
 /// source: edit it to fetch another role and the entry the old definition
 /// filed must not be served. Its **definition** hash, not its input hash:
-/// what `P` reads (its sources, its deps' outputs), and which slot it reads
-/// each in, need not move it. An `exec` or `bash` def hash holds the names of
+/// what `P` reads (its sources, its deps' outputs), and where it reads each,
+/// need not move it. An `exec` or `bash` def hash holds the names of
 /// the dep groups only. Both are [`producer_inputs_part`]'s, so the two parts
 /// are only sound together. A delegation keeps the
 /// bare declaration, and its key folds `delegate:<key>`, the delegated

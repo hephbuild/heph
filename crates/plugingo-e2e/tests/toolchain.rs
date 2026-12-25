@@ -647,7 +647,7 @@ async fn compile_ignores_the_order_of_a_transparent_groups_members() -> anyhow::
 }
 
 /// Two sources listed one by one, and the same two through a transparent
-/// group, fill the same places of the slot. If the driver reads them in
+/// group, take the same ids. If the driver reads them in
 /// different orders, the keys must differ.
 #[tokio::test]
 async fn compile_of_a_transparent_group_never_shares_a_key_with_another_order() -> anyhow::Result<()>

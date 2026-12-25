@@ -1144,13 +1144,11 @@ target(name = "k", driver = "bash", out = "k.txt", deps = {"lib": [":G|lib"], "o
                  skipped: &[&str]| {
         serde_json::json!({
             "addr": addr,
+            "address_keyed": false,
             "mode": "standard",
             "via": via,
-            // The consumer's own dep name, which `G`'s members fill.
-            "slot": {
-                "option": "deps",
-                "name": if via.is_null() { "own" } else { "lib" },
-            },
+            // `G`'s members take the id of the consumer's own dep on it.
+            "origin_id": if via.is_null() { "dep|own" } else { "dep|lib" },
             "selection": selection,
             "filters": [],
             "filters_ignored_by_content": false,

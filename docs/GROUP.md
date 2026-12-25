@@ -146,6 +146,11 @@ the order `deps` does. A target that needs an order names its own deps
 (`deps = {"first": [":a"], "second": [":b"]}`) and reads `$SRC_FIRST
 $SRC_SECOND`.
 
+An approval notice goes by the name of the target's own dep on the group, never
+by the group's names for its members: with `deps = {"plan": ":G"}`, `notice =
+["plan"]` shows every member of `G`. Unnamed deps (`deps = [":G"]`) go by
+`deps`.
+
 A driver that takes one thing from a dep refuses a group that hands it
 several: `oci.image`'s `base`, `oci.docker_build`'s `bases` and an entry of
 `oci.index`'s `images` each take one image, and an entry of `oci.image`'s

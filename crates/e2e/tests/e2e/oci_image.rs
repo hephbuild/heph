@@ -24,6 +24,10 @@ use htestkit::WorkspaceBuilder;
 use std::collections::HashMap;
 
 fn workspace() -> htestkit::Workspace {
+    builder().build().expect("build workspace")
+}
+
+fn builder() -> WorkspaceBuilder {
     WorkspaceBuilder::new()
         .expect("workspace tempdir")
         .with_provider(|init| {
@@ -42,8 +46,6 @@ fn workspace() -> htestkit::Workspace {
                 .with_managed_driver(Box::new(pluginoci::layer::Driver::new()))
                 .with_managed_driver(Box::new(pluginoci::index::Driver::new())))
         })
-        .build()
-        .expect("build workspace")
 }
 
 /// Every member of the image's layout tar, by name.
@@ -633,6 +635,50 @@ async fn test_the_same_inputs_produce_the_same_image() -> anyhow::Result<()> {
     assert_eq!(
         first, second,
         "two workspaces, same declared inputs — the image must be byte-identical"
+    );
+    Ok(())
+}
+
+/// Two layers that trade contents make another image, although the image's own
+/// declaration does not change and the set of its inputs' contents is the same:
+/// the key holds which layer is at which position.
+#[tokio::test]
+async fn test_layers_trading_contents_rebuild_the_image() -> anyhow::Result<()> {
+    let diff_ids = |bytes: &[u8]| config_of(bytes)["rootfs"]["diff_ids"].clone();
+    let ws = workspace();
+    ws.write_build_file("app", BUILD);
+    let before = htestkit::artifact_bytes(&*ws.run("//app:img").await?);
+    let traded = BUILD
+        .replace(
+            r#"srcs = [":bin"], prefix = "/usr/bin""#,
+            r#"srcs = [":conf"], prefix = "@""#,
+        )
+        .replace(
+            r#"srcs = [":conf"], prefix = "/etc""#,
+            r#"srcs = [":bin"], prefix = "/usr/bin""#,
+        )
+        .replace(r#"prefix = "@""#, r#"prefix = "/etc""#);
+    ws.write_build_file("app", &traded);
+    // The next `heph run`: one engine reads a BUILD file once.
+    let next = builder().build_beside(&ws)?;
+    let after = htestkit::artifact_bytes(
+        &*std::sync::Arc::clone(&next)
+            .result_addr(
+                next.new_state(),
+                &heph::htaddr::parse_addr("//app:img")?,
+                heph::engine::OutputMatcher::All,
+                &heph::engine::ResultOptions::default(),
+            )
+            .await?,
+    );
+
+    let (before, after) = (diff_ids(&before), diff_ids(&after));
+    assert_eq!(before.as_array().map(Vec::len), Some(2), "{before}");
+    assert_ne!(before, after, "the old image was served");
+    assert_eq!(
+        serde_json::json!([before[1], before[0]]),
+        after,
+        "the same two layers, the other way round"
     );
     Ok(())
 }

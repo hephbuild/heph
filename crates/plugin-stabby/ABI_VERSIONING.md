@@ -251,8 +251,7 @@ skipped in silence.
   - The id says where the run reads the input, and the host binds its bytes in
     the target's cache key. The rules it must keep are on
     `driver::targetdef::Input::origin_id`.
-  - `Input.dep_name` (8) replaces `Input.slot`: the name the author gave the
-    dep.
+  - `Input.dep_name` (8) carries the name the author gave the dep.
   - stabby's check cannot see it, and nothing on the wire tells an id made to
     the rules from an older one, so `MIN_PLUGIN_ABI` rises to 0.27.0 and every
     plugin must be rebuilt. Rebuilding asserts that the plugin's ids keep the

@@ -767,15 +767,17 @@ missing ref's error. Every `missing` is null on a run that exits 0.
 `{addr, hashin}`. With `--inputs` the record gains `key_format` (`k3`) and
 `inputs`, the record of what each hashed input contributes to the key, in
 input order; without it neither key is written. The text output gains one
-line per input (`//p:a (via //p:G|lib) selection=all`) and one indented line
-per entry under it.
+line per input (`//p:a (via //p:G|lib) id=dep|one selection=all`, and
+`address_keyed` after the id when the key holds the address) and one indented
+line per entry under it.
 
 | Field | Meaning |
 |---|---|
 | `addr` | the dep, without its selection or filters |
 | `mode` | how the target takes it: `standard`, `link` or `tool`. The key holds a `tool`'s package |
 | `via` | the outermost group it was selected through, `{group, name, reason}`: `name` is its dep name there (or the selection an unnamed group passed through); `reason` is `selected`, or `transitive_all_names` for an input inherited from the `transitive` of a member of a group with named deps, whatever name was selected. Null for the target's own input |
-| `slot` | the place it fills, `{option, name}`. Null when the driver states no slot: the key then binds the driver's id for the input, its position among all the hashed inputs and `addr` |
+| `origin_id` | the driver's own id for where the run reads the input, which the key holds as it is. Compare it, never parse it: its form is the driver's and can change. Inputs that share one are keyed in no order |
+| `address_keyed` | true when the key holds `addr` whole: the run is told which target produced the input, so renaming that target reruns |
 | `selection` | the output group the reference selects, or `all` |
 | `filters`, `filters_ignored_by_content` | the reference's filters, sorted, which the key binds; the key still reads the whole selected artifacts, so an edit elsewhere in them reruns |
 | `keyed` | each entry the key reads, `{group, kind, hashout, reason}`, sorted by group and kind: `kind` is `output` or `support`; `reason` is `selected_group`, `all_groups`, or `support_always_keyed` (a dep's support files are keyed whatever the selection) |
