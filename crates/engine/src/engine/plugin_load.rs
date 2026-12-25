@@ -16,6 +16,8 @@ use anyhow::Context;
 use super::Engine;
 use super::config_yaml;
 
+pub mod manifest;
+
 /// One resolved `path:`/`url:` plugin entry awaiting dylib load: its source, the
 /// optional manifest checksum (`url:` only), and the options for the cdylib's
 /// create entry.
