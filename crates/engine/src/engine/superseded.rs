@@ -420,7 +420,7 @@ mod tests {
         };
 
         let resolving = other.home_lock.resolving(&ctoken).await.expect("resolving");
-        engine.advance_wall_clock(SUPERSEDED_MAX_AGE - Duration::from_secs(60));
+        engine.advance_wall_clock(Duration::from_secs(23 * 60 * 60 + 59 * 60));
         assert_eq!(reclaim(&engine, &a, "h1"), busy, "under a day");
 
         engine.advance_wall_clock(Duration::from_secs(120));
