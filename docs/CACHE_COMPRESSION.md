@@ -24,16 +24,18 @@ The code is `crates/engine/src/engine/cache_codec.rs`.
 - A `tmp` revision (an uncacheable target, `--shell`) is stored verbatim. It
   is read back once, by the process that wrote it, so compressing it would
   only cost CPU.
-- `size` in the manifest is the decoded size. `heph clean` and `heph gc`
+- `size` in the manifest is the decoded size. `heph tool clean` and `heph tool gc`
   report the bytes they free at rest: the stored size of each blob they
   delete, so a compressed blob counts its compressed bytes.
 - The spill threshold between `cache.db` and `blobs/` applies to the stored,
   compressed bytes, so more artifacts stay inline.
 - A `manifest-v3.borsh` revision (what heph writes now) names its blobs
-  `v3.g<generation>.<entry name>`. The generation is 16 random hex digits, one
-  per write of the revision, so a rebuild never writes over a blob someone may
-  be reading: only the manifest is replaced, last. The blobs it replaced stay
-  until the revision is deleted, which deletes everything stored under it.
+  `v3.g<generation>.<entry name>`. The generation is 16 hex digits, one per
+  write of the revision: 8 for when the write began, in unix seconds, then 8
+  random ones. So a rebuild never writes over a blob someone may be reading:
+  only the manifest is replaced, last. The blobs it replaced are deleted later
+  (see [CACHE_LOCKING.md](CACHE_LOCKING.md#cleanup)), or with the revision,
+  whose deletion removes everything stored under it.
 - The remote stores the local bytes verbatim, with a `manifest-v2.borsh` remote
   manifest. Upload and download copy; neither encodes nor decodes.
 - A remote blob is named `c<digest>.<entry name>`, the digest being the BLAKE3
@@ -60,13 +62,15 @@ their bare names. A v2 name always ends in `.zst` or `.raw`, and the two
 suffixes have one length, so distinct artifacts never share a v2 name. The
 only way a bare name could equal a suffixed one is a target with two artifacts
 `b` and `b.zst` (or `b.raw`); heph refuses to cache such a target. Both
-versions can share a cache directory or a bucket.
+versions can share a cache directory or a bucket, within the
+[limits](CACHE_LOCKING.md#limits) of sharing a home with an older heph.
 
 - Locally, this version still reads v1 revisions, so an upgrade keeps the cache
-  warm. GC deletes both manifests and the blobs each one names.
+  warm. GC deletes both manifests and every blob stored under the revision.
 - It never writes a v1 manifest. When the `in_place` fixpoint copies a v1
-  revision to a new key, the copy is a v2 revision: each blob is copied
-  verbatim to its `.raw` name, so the v2 manifest names no bare blob.
+  revision to a new key, the copy is a v3 revision with a generation of its
+  own: each blob is copied verbatim to `v3.g<generation>.<name>.raw`, so the v3
+  manifest names no bare blob.
 - A local v1 manifest can name blobs that are not local: an older heph
   mirrored it from the remote and fetched blobs lazily. This version cannot
   fetch them, since the remote holds only v2 names now, so it rebuilds the
@@ -76,8 +80,9 @@ versions can share a cache directory or a bucket.
 - A heph that reads v2 remote manifests but predates digest names reads a
   digest-named entry: it fetches whatever name the manifest gives, without
   checking the digest. It uploads plain `<entry name>` blobs, which it overwrites
-  in place. This version reads those too, checking only their size, so an entry
-  two older hephs upload at once can still mix two builds.
+  in place. This version reads those too, checking only their decoded size. One
+  overwrite between its read of the manifest and its read of the blob is enough
+  to serve another build's bytes, when the sizes match.
 
 ## What a compressed blob gives up
 

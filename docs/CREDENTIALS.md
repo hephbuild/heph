@@ -2332,7 +2332,7 @@ cache with a `credential:` it is ignored.
 
 **The fetch is lazy.** Nothing is acquired at startup. The credential is
 fetched at the first remote lookup of a target that missed locally, before
-that target takes its write lock, so a credential whose source builds tools
+that target takes its build lock, so a credential whose source builds tools
 builds them before anything waits on them. What never fetches it:
 
 - a run in which every target is a local hit;
@@ -2371,9 +2371,10 @@ instead (counted as `closure_pending`) only when:
   waits;
 - the walk was abandoned, or the request is cancelled.
 
-Why nothing else can deadlock: a waiting lookup holds no write lock, no
-resource slot and no upload permit, only its own unfinished result and reads
-on its dependencies, which only another target's run waits on. The walk
+Why nothing else can deadlock: a waiting lookup holds no build lock, no
+resource slot and no upload permit, only its own unfinished result, which only
+another target's run waits on, and reads on its dependencies, which no build
+waits on (see [CACHE_LOCKING.md](CACHE_LOCKING.md)). The walk
 reads definitions (a provider's `get`, a driver's `parse`), and the one way
 from there to a target's run is a provider building through its executor. The
 request's dependency graph says which targets that build needs. The third
@@ -2470,7 +2471,7 @@ finds it lapsed refreshes it: the source the first fetch chose runs again, in
 the fetch sandbox this process kept for its tools, under the credential lock,
 and the new material goes to the store. The refresh resolves nothing: no
 BUILD evaluation, no tool build, no other target's lock, because it can run
-while a target holds its write lock. It is the same refresh a running
+while a target holds its build lock. It is the same refresh a running
 target's task and its credential helper make: one refresh of a credential
 runs at a time across all of them, and a cache operation, a helper call or a
 task that finds one running waits for it and takes its material, for at most
