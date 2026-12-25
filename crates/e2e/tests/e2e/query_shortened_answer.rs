@@ -306,7 +306,7 @@ fn graph_with(
     let outer = provider("outer", outer)?;
     // Asked for every target, so its log has them all.
     let rest = provider("rest", rest)?;
-    let names = ["own1", "own2", "own3", "own4"];
+    let names = ["own1", "own2", "own3", "own4", "own5", "own6"];
     anyhow::ensure!(own.len() <= names.len(), "a name for each provider");
     let own = std::iter::zip(names, own)
         .map(|(name, t)| {
@@ -1750,6 +1750,72 @@ async fn an_address_has_one_answer_in_a_request() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The `get` of `//pt:t` builds `//pk:k`, whose first provider builds `//px:x`,
+/// which needs `//pt:t`; another provider has `//pk:k` as well. A query looks at
+/// `//px:x` while `//pt:t` is being built, and that build meets a cycle at
+/// `//px:x` and gets round it. What the look, the build and `//px:x` then come
+/// to is what they come to in one of the orders one after the other, and no mix
+/// of the two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cycle_a_build_gets_round_is_the_same_for_a_look_under_way() -> anyhow::Result<()> {
+    const T: &str = "//pt:t";
+    const K: &str = "//pk:k";
+    let make = |held: &Arc<Semaphore>| {
+        let targets = vec![
+            target(T, &[], &[]),
+            target(K, &[], &[]),
+            target(PX, &["part"], &[T]),
+            target(P, &[], &[&query("//px/... && label(part)")]),
+        ];
+        let extra = Extra {
+            held: vec![(addr(K), Arc::clone(held))],
+            last: vec![target(K, &[], &[])],
+            ..Extra::default()
+        };
+        graph_with(targets, &[(T, K), (K, PX)], extra).map(Arc::new)
+    };
+    for fail_fast in MODES {
+        let mut in_turn = Vec::new();
+        for order in [[T, P, PX], [P, T, PX]] {
+            let graph = make(&Arc::new(Semaphore::new(100)))?;
+            let rs = graph.state(fail_fast);
+            let mut got = std::collections::BTreeMap::new();
+            for target in order {
+                got.insert(target, graph.output(&rs, target).await.ok());
+            }
+            in_turn.push(got);
+        }
+        let held = Arc::new(Semaphore::new(0));
+        let graph = make(&held)?;
+        let rs = graph.state(fail_fast);
+        let start = |target: &'static str| {
+            let (graph, rs) = (Arc::clone(&graph), Arc::clone(&rs));
+            tokio::spawn(async move { graph.output(&rs, target).await })
+        };
+        let t = start(T);
+        until("the get of //pk:k began", || graph.gets(K) > 0).await?;
+        let p = start(P);
+        until("the look waits for //pt:t", || {
+            let mut cells = hcore::hmemoizer::inventory().into_iter();
+            cells.any(|c| {
+                ["spec", "def"].contains(&c.tag)
+                    && c.key.contains("\"t\"")
+                    && c.waiters.is_some_and(|w| w > 1)
+            })
+        })
+        .await?;
+        held.add_permits(100);
+        let mut got = std::collections::BTreeMap::from([(T, t.await?.ok()), (P, p.await?.ok())]);
+        got.insert(PX, graph.output(&rs, PX).await.ok());
+        println!("fail_fast={fail_fast}: {got:?}, in turn {in_turn:?}");
+        assert!(
+            in_turn.contains(&got),
+            "fail_fast={fail_fast}: {got:?}, in turn {in_turn:?}"
+        );
+    }
+    Ok(())
+}
+
 /// No query anywhere: the `get`s of `//px:x` and `//py:y` share a memo cell of
 /// their provider's, which builds `//ps:s`, whose `get` builds `//px:x`. Whoever
 /// joins such a cell records no dependency, so the graph of dependencies does
@@ -1938,6 +2004,138 @@ async fn gets_that_all_build_each_other_end_and_resolve_little() -> anyhow::Resu
     println!("resolved at most {most} times");
     // Four looks, and what no look leads to.
     assert!(most <= 2 * (ASKS.len() + 1), "resolved {most} times");
+    Ok(())
+}
+
+/// `n` `get`s in a circle, each of which builds a target whose query looks at
+/// the next: a query met by a second computation of a `get` makes a look of its
+/// own, under which the next `get` can be computed once more. Everything ends,
+/// and no `get` is asked more often than there are looks that come to it in
+/// turn, each twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn queries_met_by_gets_in_a_circle_end_and_resolve_little() -> anyhow::Result<()> {
+    for n in 3..=6 {
+        let gets: Vec<_> = (0..n).map(|i| format!("//p{i}:t{i}")).collect();
+        let asks: Vec<_> = (0..n).map(|i| format!("//q:q{i}")).collect();
+        // `//q:q<i>` looks at `//p<i>:t<i>`, whose `get` builds the next `get`'s
+        // target and then the target that looks at it.
+        let next = |of: &[String], i: usize| of.get((i + 1) % n).cloned().unwrap_or_default();
+        let builds: Vec<_> = (0..n)
+            .flat_map(|i| [next(&gets, i), next(&asks, i)].map(|b| (gets.get(i), b)))
+            .collect();
+        let builds: Vec<_> = builds
+            .iter()
+            .filter_map(|(get, b)| Some((get.as_ref()?.as_str(), b.as_str())))
+            .collect();
+        let mut most = 0;
+        for round in 0..15 {
+            for fail_fast in MODES {
+                let mut targets: Vec<_> = gets.iter().map(|t| target(t, &["part"], &[])).collect();
+                for (i, ask) in asks.iter().enumerate() {
+                    let looks = query(&format!("//p{i}/... && label(part)"));
+                    targets.push(target(ask, &[], &[&looks]));
+                }
+                let held = Arc::new(Semaphore::new(0));
+                // A `get` goes on to the next build when one fails.
+                let extra = Extra {
+                    on_failed_build: OnFailedBuild::GoOn,
+                    held: gets.iter().map(|t| (addr(t), Arc::clone(&held))).collect(),
+                    ..Extra::default()
+                };
+                let graph = Arc::new(graph_with(targets, &builds, extra)?);
+                let rs = graph.state(fail_fast);
+                let start = |t: &String| {
+                    let (graph, rs, t) = (Arc::clone(&graph), Arc::clone(&rs), t.clone());
+                    tokio::spawn(async move { (graph.output(&rs, &t).await, t) })
+                };
+                // The queries first: the builds alone refuse each cycle at once.
+                let mut started: Vec<_> = asks.iter().map(start).collect();
+                until("each get began", || gets.iter().all(|t| graph.gets(t) > 0)).await?;
+                started.extend(gets.iter().map(start));
+                held.add_permits(gets.len());
+                for got in started {
+                    let (got, target) = got.await?;
+                    let hung = got.is_err_and(|e| format!("{e:#}").contains("hung"));
+                    assert!(
+                        !hung,
+                        "{target}, n={n}, round {round}, fail_fast={fail_fast}"
+                    );
+                }
+                most = most.max(gets.iter().map(|t| graph.gets(t)).max().unwrap_or(0));
+            }
+        }
+        println!("{n} gets: resolved at most {most} times");
+        // Once would mean that no second computation met a query.
+        assert!(
+            (2..=2 * (n + 1)).contains(&most),
+            "{n} gets: resolved {most} times"
+        );
+    }
+    Ok(())
+}
+
+/// `//px:x` hashes `//py:y`, which has `//px:x` at run only, and the `get` of a
+/// candidate builds `//px:x`: a wait for an input that no definition waits for
+/// is refused as well. What comes of asking for all at once is what comes of
+/// asking for one after the other, in some order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_cycle_through_a_hashed_and_a_runtime_input_is_as_when_asked_in_turn()
+-> anyhow::Result<()> {
+    const PC: &str = "//pc:c";
+    const ASKS: [&str; 4] = [P, Q, PX, PY];
+    let make = |held: &Arc<Semaphore>| {
+        let with = |at, how: &str, dep: &str| Target {
+            raw_config: HashMap::from([(how.to_owned(), Value::String(dep.to_owned()))]),
+            ..target(at, &["part"], &[])
+        };
+        let targets = vec![
+            with(PX, "hash_deps", PY),
+            with(PY, "runtime_deps", PX),
+            target(PC, &["part"], &[]),
+            target(P, &[], &[&query("//pc/... && label(part)")]),
+            target(Q, &[], &[&query("//py/... && label(part)")]),
+        ];
+        let extra = Extra {
+            held: [PX, PY, PC].map(|t| (addr(t), Arc::clone(held))).to_vec(),
+            ..Extra::default()
+        };
+        graph_with(targets, &[(PC, PX)], extra).map(Arc::new)
+    };
+    for fail_fast in MODES {
+        let mut in_turn = std::collections::BTreeSet::new();
+        for order in orders(&ASKS) {
+            let graph = make(&Arc::new(Semaphore::new(100)))?;
+            let rs = graph.state(fail_fast);
+            let mut got = std::collections::BTreeMap::new();
+            for target in order {
+                got.insert(target, graph.output(&rs, target).await.ok());
+            }
+            in_turn.insert(got);
+        }
+        println!("fail_fast={fail_fast}, in turn: {in_turn:?}");
+        for round in 0..40 {
+            let held = Arc::new(Semaphore::new(0));
+            let graph = make(&held)?;
+            let rs = graph.state(fail_fast);
+            let started = ASKS.map(|t| {
+                let (graph, rs) = (Arc::clone(&graph), Arc::clone(&rs));
+                (t, tokio::spawn(async move { graph.output(&rs, t).await }))
+            });
+            until("each get began", || {
+                [PX, PY, PC].iter().all(|t| graph.gets(t) > 0)
+            })
+            .await?;
+            held.add_permits(100);
+            let mut got = std::collections::BTreeMap::new();
+            for (target, task) in started {
+                got.insert(target, task.await?.ok());
+            }
+            assert!(
+                in_turn.contains(&got),
+                "fail_fast={fail_fast}, round {round}: {got:?}, in turn {in_turn:?}"
+            );
+        }
+    }
     Ok(())
 }
 
