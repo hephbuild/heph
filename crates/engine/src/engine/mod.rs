@@ -178,6 +178,7 @@ mod matcher_spec;
 pub mod matcher_target;
 mod meta;
 pub mod resource_pool;
+pub mod runtime_load;
 pub mod sandbox_cleaner;
 pub mod scratch;
 pub mod scratch_remote;

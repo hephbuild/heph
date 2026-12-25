@@ -1,8 +1,8 @@
 [build]
 # Unlocks `tokio::task::try_id()` and `tokio::task::Id` for the memoizer's
-# cross-task wait-for cycle detection (see `src/hmemoizer/mod.rs`). Other
-# `tokio_unstable` APIs (Builder::name, runtime metrics, …) are not used by
-# this crate but become available when the flag is set.
+# cross-task wait-for cycle detection (see `src/hmemoizer/mod.rs`), and the
+# runtime metrics in the stall report (`crates/engine/src/engine/runtime_load.rs`,
+# which builds without it, reporting less).
 #
 # `-Cforce-frame-pointers=yes` keeps a frame record in every function so a stack
 # can be walked without the unwinder. Two things depend on it:

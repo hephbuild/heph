@@ -13,6 +13,12 @@
 //!
 //! Always `--release`; a debug build measures rustc, not heph.
 //!
+//! `HEPH_LT_BURN=20000000` makes every target spin the CPU before it writes, so
+//! the runtime competes with its own children for cores as it does in a real
+//! build; `HEPH_LT_NICE=10` runs that spin at a lower priority. `poll_delay` is
+//! how long ready tasks waited for a worker, over both phases: add
+//! `HEPH_LT_NO_REMOTE=1` for the cold one alone.
+//!
 //! # Why a heartbeat and not a profiler
 //!
 //! The failure this exists to catch is a tokio worker blocking on a sync cache
@@ -223,6 +229,13 @@ fn summarize(gaps: &[u64]) -> String {
     )
 }
 
+/// How long ready tasks waited for a worker, over the whole run so far.
+fn poll_delay(metrics: &tokio::runtime::RuntimeMetrics) -> String {
+    heph::engine::runtime_load::PollDelay::sample(metrics)
+        .map(|d| d.to_string())
+        .unwrap_or_default()
+}
+
 /// Read just the `stamp` output. Never the blob — that would pull
 /// `targets * size_kb` into memory to compare a dozen bytes.
 fn stamp_of(result: &heph::engine::EResult) -> String {
@@ -290,7 +303,15 @@ async fn run_all(engine: &Arc<Engine>, n: usize) -> Vec<String> {
 /// stays in sqlite rather than becoming a plain file) and over the 16 KiB
 /// mem-tier cap (so it is not served out of memory) — the band where the durable
 /// cache actually does the work.
-fn write_workspace(root: &Path, n: usize, bytes: usize) {
+///
+/// `burn` makes each target spin the CPU first, like the compilers a real
+/// build runs, at `nice` niceness.
+fn write_workspace(root: &Path, n: usize, bytes: usize, burn: usize, nice: usize) {
+    let burn = if burn == 0 {
+        String::new()
+    } else {
+        format!("nice -n {nice} awk 'BEGIN {{ for (i = 0; i < {burn}; i++) x += i }}'; ")
+    };
     for i in 0..n {
         let dir = root.join(format!("pkg{i}"));
         std::fs::create_dir_all(&dir).expect("mkdir package");
@@ -300,7 +321,7 @@ fn write_workspace(root: &Path, n: usize, bytes: usize) {
                 r#"target(
     name = "t",
     driver = "bash",
-    run = "echo $RANDOM$RANDOM$RANDOM > $OUT_STAMP; head -c {bytes} /dev/urandom > $OUT_BLOB",
+    run = "{burn}echo $RANDOM$RANDOM$RANDOM > $OUT_STAMP; head -c {bytes} /dev/urandom > $OUT_BLOB",
     out = {{"stamp": ["stamp.txt"], "blob": ["blob.bin"]}},
 )
 "#
@@ -325,6 +346,8 @@ fn cache_runtime_liveness() {
     let size_kb = env_usize("HEPH_LT_SIZE_KB", 1024);
     let workers = env_usize("HEPH_LT_WORKERS", 0);
     let parallelism = env_usize("HEPH_LT_PARALLELISM", 0);
+    let burn = env_usize("HEPH_LT_BURN", 0);
+    let nice = env_usize("HEPH_LT_NICE", 0);
     let label = std::env::var("HEPH_LT_LABEL").unwrap_or_else(|_| "unlabelled".to_string());
 
     let mut builder = tokio::runtime::Builder::new_multi_thread();
@@ -332,7 +355,10 @@ fn cache_runtime_liveness() {
     if workers > 0 {
         builder.worker_threads(workers);
     }
-    let rt = builder.build().expect("build runtime");
+    let rt = heph::engine::runtime_load::record_poll_delay(&mut builder)
+        .build()
+        .expect("build runtime");
+    let metrics = rt.metrics();
 
     rt.block_on(async move {
         let root = tempfile::tempdir().expect("root tempdir");
@@ -340,7 +366,7 @@ fn cache_runtime_liveness() {
         let remote_uri = format!("file://{}", remote.path().display());
         let parallelism = (parallelism > 0).then_some(parallelism);
 
-        write_workspace(root.path(), targets, size_kb * 1024);
+        write_workspace(root.path(), targets, size_kb * 1024, burn, nice);
 
         // ---- COLD: execute everything, populate local (+ remote). ----
         let engine = build_engine(root.path(), &remote_uri, parallelism);
@@ -357,9 +383,11 @@ fn cache_runtime_liveness() {
             println!(
                 "METRICS {{\"label\":\"{label}\",\"targets\":{targets},\"size_kb\":{size_kb},\
 \"tokio_workers\":{workers},\"parallelism\":{},\"no_remote\":{},\
+\"burn\":{burn},\"nice\":{nice},\"poll_delay\":\"{}\",\
 \"cold_ms\":{cold_ms},\"warm_ms\":{warm_ms},\"cold\":{},\"warm\":{}}}",
                 parallelism.unwrap_or(0),
                 no_remote(),
+                poll_delay(&metrics),
                 summarize(&cold_gaps),
                 summarize(warm_gaps),
             );

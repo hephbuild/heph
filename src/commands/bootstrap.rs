@@ -7,6 +7,7 @@ use tokio::sync::mpsc;
 
 use crate::engine::config::ConfigYamlExt;
 use crate::engine::config_yaml;
+use crate::engine::runtime_load::{self, PollDelay};
 use crate::tui::session::SessionSlot;
 use crate::{
     engine, pluginarchive, pluginbuildfile, pluginexec, pluginhostbin, pluginhttp, pluginnix,
@@ -27,11 +28,15 @@ use crate::{
 /// reactor and the timer wheel.
 pub fn build_runtime() -> std::io::Result<Runtime> {
     let n = available_parallelism().map(|p| p.get()).unwrap_or(8);
-    Builder::new_multi_thread()
+    let mut builder = Builder::new_multi_thread();
+    builder
         .worker_threads(n)
         .max_blocking_threads(8 * n + 64)
-        .enable_all()
-        .build()
+        .enable_all();
+    if runtime_load::poll_delay_wanted() {
+        runtime_load::record_poll_delay(&mut builder);
+    }
+    builder.build()
 }
 
 /// Every command entry point funnels through here so the blocking-pool sizing
@@ -56,6 +61,10 @@ fn block_on_draining<F: Future>(fut: F, hooks: &HookDrain) -> anyhow::Result<F::
     // On this runtime, not after it: a cdylib hook's delivery task was
     // spawned here, and dropping the runtime would cancel it.
     runtime.block_on(hooks.drain(HOOK_DRAIN_BUDGET));
+    // Only a runtime asked to record it has one (`HEPH_POLL_DELAY_TRACE=1`).
+    if let Some(delay) = PollDelay::sample(&runtime.metrics()) {
+        tracing::info!(%delay, "Poll delay: how long ready tasks waited for a worker");
+    }
     Ok(out)
 }
 

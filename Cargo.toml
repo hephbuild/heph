@@ -117,6 +117,10 @@ opt-level = 3 # Prioritizes speed.
 debug = "line-tables-only"
 strip = "none"
 
+[workspace.lints.rust]
+# Set in `.cargo/config.toml`, and lost when `RUSTFLAGS` replaces that.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(tokio_unstable)'] }
+
 [workspace.lints.clippy]
 # Don't Panic - prevent panics from unwraps and unsafe slicing or indexing
 string_slice = "warn"

@@ -203,6 +203,14 @@ bytes are moving, and logs the path at `warn`. `--stall-notice=off` disables it;
 the default is 60s. The text is a diagnostic, not a stable interface: parse the
 JSON surface instead.
 
+Its `runtime` and `blocking` lines are one reading of heph's own tokio runtime.
+Ready tasks or queued jobs that stay above zero across reports mean heph has work
+it is not getting to. Zero does not clear heph: a deadlocked build has nothing
+ready either. With `HEPH_POLL_DELAY_TRACE=1`, set when the command starts, heph
+also records how long ready tasks waited for a worker: `poll delay` in the
+report, and an `info` log when the command finishes. Neither covers a plugin's
+runtime.
+
 ### `--pprof-cpu PATH`
 
 Samples CPU and writes a pprof profile to PATH. `kill -USR2 <pid>` snapshots
