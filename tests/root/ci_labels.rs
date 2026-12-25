@@ -68,7 +68,8 @@ pub(crate) fn output_of(dir: &Path) -> String {
 }
 
 /// The labels are the PR's current ones, and an API failure falls back to the
-/// event's: a failed gate skips the required checks, which reads as a pass.
+/// event's: a failed gate skips the matrix jobs, which then report their
+/// unexpanded names, so the required checks stay missing and block the merge.
 #[test]
 fn the_gate_reads_labels_live() {
     let wf = load("heph.yml");
@@ -143,108 +144,272 @@ fn only_force_ci_reruns_ci() {
         assert!(cond.contains(part), "`{part}` is gone from {cond}");
     }
     assert!(!cond.contains("||"), "every condition must hold: {cond}");
+    let permissions: Value =
+        serde_yaml::from_str("{actions: write, pull-requests: read}").expect("YAML");
+    assert_eq!(at(&wf, &["permissions"]), &permissions);
+    let job = at(&wf, &["jobs", "rerun"]);
+    assert!(job.get("permissions").is_none(), "the workflow's are all");
+    assert_eq!(
+        at(job, &["concurrency"]).as_str(),
+        Some("force-ci-${{ github.event.pull_request.number }}-${{ github.event.label.name }}"),
+        "a skipped job of another label must not take a pending one's place, \
+         and nothing may stop one between its cancel and its re-run"
+    );
+    // Two waits of the script's own limit, and room for what is not a wait.
+    let source = script(&wf, "rerun", "name", "Re-run the PR's CI");
+    assert!(source.contains("limit=${LIMIT:-360}"), "{source}");
+    assert_eq!(at(job, &["timeout-minutes"]).as_u64(), Some(20));
+}
 
+/// A PR's CI is two runs: 9 is `heph.yml`'s and 10 is `test-darwin.yml`'s, for
+/// commit `abc`. 19 and 20 are theirs for `def`, which a push moves the PR to.
+/// `status-<id>` is a run's status and conclusion, empty for no such run, and
+/// `on` is the scenario's hook, called before each answer.
+const GH: &str = r#"#!/usr/bin/env bash
+. "$HOME/on"
+is() { echo "$2" > "$HOME/status-$1"; }
+case "$1 $2" in
+  "pr view") verb=pr id=$3 ;;
+  "run list")
+    [ "$3 $5 $6 $7 $8 $9 ${11} ${12}" = \
+      "--workflow --event pull_request --branch feat/x --commit --limit 1" ] || exit 9
+    verb=list
+    case "$4 ${10}" in
+      "heph.yml abc") id=9 ;;
+      "test-darwin.yml abc") id=10 ;;
+      "heph.yml def") id=19 ;;
+      "test-darwin.yml def") id=20 ;;
+      *) exit 9 ;;
+    esac ;;
+  *) verb=$2 id=$3 ;;
+esac
+case "$verb" in cancel | rerun) echo "$verb" >> "$HOME/calls-$id" ;; esac
+on "$verb $id"
+[ "$verb" = pr ] || read -r status conclusion < "$HOME/status-$id" || true
+case "$verb" in
+  pr) cat "$HOME/head" ;;
+  list) [ -z "$status" ] || echo "$id" ;;
+  view)
+    [ "$4 $6" = "--json --jq" ] || exit 9
+    jq -nr --arg status "$status" --arg conclusion "$conclusion" \
+      "{status: \$status, conclusion: \$conclusion} | $7" ;;
+  cancel)
+    [ "$status" != completed ] || exit 1
+    is "$id" "completed cancelled" ;;
+  rerun)
+    [ "$status" = completed ] || exit 1
+    is "$id" queued ;;
+esac
+"#;
+
+/// Both of a PR's runs are cancelled if they are going and re-run, and a run
+/// that was cancelled and is not coming back is named with the way out.
+#[test]
+fn force_ci_reruns_both_runs_or_says_which_it_did_not() {
+    let wf = load("force-ci.yml");
     let rerun = script(&wf, "rerun", "name", "Re-run the PR's CI");
-    // A PR's CI is two runs: 9 is heph.yml's, 10 is test-darwin.yml's.
-    // (each run's status, "" for no such run; the PR's head when first asked
-    // and after a cancel; the gh command that fails; the gh calls that change
-    // something, per run; whether the job is green)
-    let both = ["cancel rerun", "cancel rerun"];
-    let cases = [
-        (["completed"; 2], ["abc"; 2], "", ["rerun"; 2], true),
-        (["in_progress"; 2], ["abc"; 2], "", both, true),
+    let done = "completed success";
+    let going = "in_progress";
+    let push = "echo def > \"$HOME/head\"";
+    let killed = format!("\"rerun 9\") {push}; is 19 'completed cancelled' ;;");
+    let killed_later = format!(
+        "\"rerun 9\") {push}; is 19 queued ;; \"view 19\") echo x >> \"$HOME/seen\"; \
+         [ \"$(wc -l < \"$HOME/seen\")\" -lt 3 ] || is 19 'completed cancelled' ;;"
+    );
+    let killed_same_commit = "\"rerun 9\") is 19 'completed cancelled' ;; \
+                              \"list 9\") [ ! -s \"$HOME/status-19\" ] || id=19 ;;";
+    let survived = format!("\"rerun 9\") {push}; is 19 queued ;;");
+    let killed_for_good = format!("{killed} \"rerun 19\") exit 1 ;;");
+    let pushed_first = format!("pr*) {push} ;;");
+    let pushed_after = format!("cancel*) {push} ;;");
+    let unreadable = "pr*) ! grep -q cancel \"$HOME/calls-9\" || exit 1 ;;";
+    // (what; the two runs' statuses; the hook's arms; the gh calls that change
+    // something, per run; the run to re-run by hand; whether the job is green)
+    type Case<'a> = (&'a str, [&'a str; 2], &'a str, &'a [&'a str], &'a str, bool);
+    let both: &[&str] = &["9: rerun", "10: rerun"];
+    let cases: &[Case] = &[
+        ("over", [done; 2], "", both, "", true),
         (
-            ["completed", "in_progress"],
-            ["abc"; 2],
+            "going",
+            [going; 2],
             "",
-            ["rerun", "cancel rerun"],
+            &["9: cancel rerun", "10: cancel rerun"],
+            "",
             true,
         ),
-        ([""; 2], ["abc"; 2], "", [""; 2], true),
-        // One run missing or failing does not stop the other.
-        (["", "completed"], ["abc"; 2], "", ["", "rerun"], true),
-        (["completed", ""], ["abc"; 2], "", ["rerun", ""], true),
-        (["completed"; 2], ["abc"; 2], "rerun 9", ["rerun"; 2], false),
         (
-            ["completed"; 2],
-            ["abc"; 2],
-            "rerun 10",
-            ["rerun"; 2],
+            "one going",
+            [done, going],
+            "",
+            &["9: rerun", "10: cancel rerun"],
+            "",
+            true,
+        ),
+        ("no runs", [""; 2], "", &[], "", true),
+        // One run missing or failing does not stop the other.
+        ("no CI run", ["", done], "", &["10: rerun"], "", true),
+        ("no darwin run", [done, ""], "", &["9: rerun"], "", true),
+        (
+            "9 fails",
+            [done; 2],
+            "\"rerun 9\") exit 1 ;;",
+            both,
+            "9",
             false,
         ),
         (
-            ["completed"; 2],
-            ["abc"; 2],
-            "list heph.yml",
-            ["", "rerun"],
+            "10 fails",
+            [done; 2],
+            "\"rerun 10\") exit 1 ;;",
+            both,
+            "10",
+            false,
+        ),
+        (
+            "no list",
+            [done; 2],
+            "\"list 9\") exit 1 ;;",
+            &["10: rerun"],
+            "",
             false,
         ),
         // A push in between has its own run, which a re-run would cancel.
-        (["completed"; 2], ["def"; 2], "", [""; 2], true),
+        ("pushed before", [done; 2], &pushed_first, &[], "", true),
         (
-            ["in_progress", ""],
-            ["abc", "def"],
+            "pushed after 9's cancel",
+            [going, ""],
+            &pushed_after,
+            &["9: cancel"],
             "",
-            ["cancel", ""],
             true,
         ),
         (
-            ["", "in_progress"],
-            ["abc", "def"],
+            "pushed after 10's cancel",
+            ["", going],
+            &pushed_after,
+            &["10: cancel"],
             "",
-            ["", "cancel"],
             true,
+        ),
+        // Cancelled, and then what?
+        (
+            "over just before the cancel, which fails",
+            [going, ""],
+            "\"cancel 9\") is 9 'completed success' ;;",
+            &["9: cancel rerun"],
+            "",
+            true,
+        ),
+        (
+            "never over",
+            [going, ""],
+            "\"cancel 9\") exit 0 ;;",
+            &["9: cancel"],
+            "9",
+            false,
+        ),
+        (
+            "cancelled and the re-run fails",
+            [going, ""],
+            "\"rerun 9\") exit 1 ;;",
+            &["9: cancel rerun"],
+            "9",
+            false,
+        ),
+        (
+            "cancelled and the PR cannot be read",
+            [going, ""],
+            unreadable,
+            &["9: cancel"],
+            "9",
+            false,
+        ),
+        // The re-run of the old commit's run cancelled the push's.
+        (
+            "a push during the re-run",
+            [done, ""],
+            &killed,
+            &["9: rerun", "19: rerun"],
+            "",
+            true,
+        ),
+        (
+            "a push whose run takes a while to die",
+            [done, ""],
+            &killed_later,
+            &["9: rerun", "19: rerun"],
+            "",
+            true,
+        ),
+        (
+            "a newer run of the same commit",
+            [done, ""],
+            killed_same_commit,
+            &["9: rerun", "19: rerun"],
+            "",
+            true,
+        ),
+        (
+            "a push whose run survives",
+            [done, ""],
+            &survived,
+            &["9: rerun"],
+            "",
+            true,
+        ),
+        (
+            "a push whose run cannot be re-run",
+            [done, ""],
+            &killed_for_good,
+            &["9: rerun", "19: rerun"],
+            "19",
+            false,
         ),
     ];
-    for (statuses, [head, later], broken, calls, green) in cases {
-        let what = format!("{statuses:?} {head} {later} {broken:?}");
+    for (what, statuses, on, calls, by_hand, green) in cases {
         let dir = workdir();
         let file = |name: &str, body: &str| {
             std::fs::write(dir.path().join(name), body).expect("writing the fake's state");
         };
-        file("head", head);
-        for (id, status) in ["9", "10"].iter().zip(statuses) {
+        file("head", "abc\n");
+        file("on", &format!("on() {{\ncase \"$1\" in\n{on}\nesac\n}}\n"));
+        let ids = ["9", "10", "19", "20"];
+        for (id, status) in ids.iter().zip(statuses.iter().chain(&["", ""])) {
             file(&format!("status-{id}"), status);
             file(&format!("calls-{id}"), "");
         }
-        // `gh run list --workflow <workflow> …`, `gh run <verb> <id> …`.
-        executable(
-            &dir.path().join("bin/gh"),
-            r#"#!/bin/sh
-[ "$1" = pr ] && exec cat "$HOME/head"
-case "$2 $4" in
-  "list heph.yml") id=9 ;;
-  "list test-darwin.yml") id=10 ;;
-  list*) exit 1 ;;
-  *) id=$3 ;;
-esac
-case "$2" in cancel | rerun) echo "$2" >> "$HOME/calls-$id" ;; esac
-[ -n "$BROKEN" ] && case "$BROKEN" in "$2 $3" | "$2 $4") exit 1 ;; esac
-case "$2" in
-  list) [ ! -s "$HOME/status-$id" ] || echo "$id" ;;
-  view) cat "$HOME/status-$id" ;;
-  cancel)
-    echo "$LATER" > "$HOME/head"
-    echo completed > "$HOME/status-$id" ;;
-esac
-"#,
-        );
+        executable(&dir.path().join("bin/gh"), GH);
         let ran = run(
             rerun,
             dir.path(),
             &[
-                ("BROKEN", broken),
-                ("LATER", later),
                 ("PR", "7"),
+                ("GH_REPO", "o/r"),
                 ("BRANCH", "feat/x"),
                 ("SHA", "abc"),
+                ("LIMIT", "3"),
+                ("POLL", "0"),
             ],
         );
-        assert_eq!(ran.status.success(), green, "{what}: {ran:?}");
-        let made = ["9", "10"].map(|id| {
-            let calls = std::fs::read_to_string(dir.path().join(format!("calls-{id}")));
-            calls.expect("reading the calls").trim().replace('\n', " ")
-        });
-        assert_eq!(made, calls, "{what}: {ran:?}");
+        assert_eq!(ran.status.success(), *green, "{what}: {ran:?}");
+        let made: Vec<String> = ids
+            .iter()
+            .filter_map(|id| {
+                let made = std::fs::read_to_string(dir.path().join(format!("calls-{id}")))
+                    .expect("reading the calls");
+                let made = made.trim().replace('\n', " ");
+                (!made.is_empty()).then(|| format!("{id}: {made}"))
+            })
+            .collect();
+        assert_eq!(made, *calls, "{what}: {ran:?}");
+        let said = String::from_utf8_lossy(&ran.stdout);
+        let named: Vec<&str> = said
+            .lines()
+            .filter(|l| l.starts_with("::error title=Force CI::"))
+            .filter_map(|l| l.split_once("gh run rerun ")?.1.split_once(" --repo o/r"))
+            .map(|(id, _)| id)
+            .collect();
+        let expected: Vec<&str> = by_hand.split_whitespace().collect();
+        assert_eq!(named, expected, "{what}: {ran:?}");
     }
 }
