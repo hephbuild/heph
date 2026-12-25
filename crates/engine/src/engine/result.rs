@@ -2658,6 +2658,13 @@ impl GuardSlot {
 /// same the other way round. Such a caller settles everything first, holding
 /// nothing, and only then asks again to read: the second ask is memoized, so
 /// it runs nothing and takes no write lock.
+///
+/// Three rarer cycles stay open. Reading several targets holds the first while
+/// waiting for the next, which another run may be rewriting: if that rewrite
+/// first reaches the held one, forced and unhashed, both wait. A run also holds
+/// its staged inputs while it builds a credential's tools or producer. And two
+/// plain runs, which hold what they finished, can wait on each other over
+/// entries whose `max_age_local` expired.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Reads {
     /// Hand out the artifacts, each carrying the read.
