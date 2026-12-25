@@ -242,9 +242,6 @@ impl ProviderExecutor for EngineProviderExecutor {
         addr: &'a Addr,
     ) -> futures::future::BoxFuture<'a, anyhow::Result<Arc<EResult>>> {
         Box::pin(self.wait.clone().scope_if_none(async move {
-            // The trait asks providers not to call this from a cell of their
-            // own, but nothing stops one, and it must not hang for it.
-            let _searching = self.wait.speculating_elsewhere();
             let engine = self
                 .engine
                 .upgrade()
@@ -444,8 +441,6 @@ impl ProviderExecutor for EngineProviderExecutor {
         let listing: Arc<std::sync::OnceLock<CycleError>> = Arc::default();
         let handed = Arc::clone(&listing);
         let walk = self.wait.clone().scope_if_none(async move {
-            // As in `result`.
-            let _searching = self.wait.speculating_elsewhere();
             // See `EngineProviderExecutor::for_list`: a provider calling back into
             // `query()` from its own `list()` would nest a K-wide walk under an
             // already-running one. Fail loudly here rather than let it silently

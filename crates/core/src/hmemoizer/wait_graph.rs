@@ -3,9 +3,10 @@
 //! Every in-flight cell holds the list of cells its body is waiting on. Two
 //! computations that each wait on the other never finish, and most of the time
 //! that cannot happen: the engine refuses a dependency cycle before waiting on
-//! it. The exception is what is computed only to be looked at: no dependency
-//! is recorded for it, so its waits can close a cycle nothing else sees. Such
-//! a cycle is broken in one of two ways:
+//! it. The exceptions are what is computed only to be looked at, for which no
+//! dependency is recorded, and a provider's cells of its own, which the engine
+//! does not see. Their waits can close a cycle nothing else sees. Such a cycle
+//! is broken in one of two ways:
 //!
 //! - It goes through a [`look`], a wait its caller can do without. That look
 //!   is given up, and nothing else fails.
@@ -13,29 +14,43 @@
 //!   them. The wait that closes the cycle is then refused ([`WaitCycle`]), and
 //!   its caller has to do without, or compute the value for itself.
 //!
-//! So every cycle is broken, and by one party. A new cell waits on nothing
-//! yet, so a cycle always has a wait on a cell that was already in flight, and
-//! each of those is recorded before it looks for a cycle: the last one recorded
-//! sees the whole of it. The searches run one at a time, and a wait that is
-//! refused is taken back before the next one starts, which then finds no such
-//! cycle. No clock is involved. What is left when all of them have settled
-//! holds no cycle, so some cell in it waits for no other, and can go on.
-//!
 //! What the looking computation makes of a look given up is its own affair,
 //! and can depend on timing: with two looks in one cycle, or cycles that share
 //! a look, which looks are given up depends on which waits were there when a
 //! cycle was found. So can which wait of a cycle is refused.
 //!
-//! Cycles are only looked for while somebody computes something to look at it:
-//! a look is live, or a [`Speculating`].
-//!
 //! What is recorded is a wait the waiter cannot go on without. A caller that
 //! waits for a cell *or* something else must not record it (run it outside the
 //! [`WaitCtx`], e.g. on a plain spawned task), or a look could be given up for
 //! a deadlock that would have resolved itself.
+//!
+//! ## No cycle is missed
+//!
+//! Every node has a rank, and each wait goes from a lower rank to a higher one.
+//! So the waits hold no cycle, some cell among them waits for no other, and it
+//! can go on. No clock is involved. The rule is kept like this:
+//!
+//! - A wait on a *new* node ([`WaitGuard::enter`]) puts that node above its
+//!   waiter. It waits on nothing yet, so no other wait is touched.
+//! - Any other wait ([`WaitGuard::join`]) is recorded under one lock, [`JOINS`].
+//!   If it goes up, that is all. Else it may close a cycle. Every other wait
+//!   goes up, so the way back leads only through ranks below the waiter's, and
+//!   the search stops at any other. A cycle found is broken as above. With none
+//!   left, the node waited on is lifted above its waiter, and whatever that
+//!   overtakes is lifted in turn. This ends: there is no cycle to go round in.
+//! - A rank is read and written under the lock of its node's list of waits. So
+//!   a new node is put above the rank its waiter has, or is in the list by the
+//!   time the waiter is lifted, and is lifted too.
+//! - A wait that ends breaks no rule, nor does a node that is
+//!   [out](WaitNode::is_out): it holds nobody up, now or later, so its waits
+//!   are neither followed nor kept in order.
+//!
+//! A search is rare, for most waits go up: what a computation starts is above
+//! it, and one that nobody waits for starts [below](below_all) all there are.
 
+use std::collections::BTreeMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use slab::Slab;
@@ -49,17 +64,9 @@ pub(crate) struct Waits(Mutex<WaitList>);
 
 #[derive(Default)]
 struct WaitList {
-    waits: Slab<Wait>,
-    /// How many waits there ever were.
-    made: u64,
-}
-
-#[derive(Clone)]
-struct Wait {
-    on: Arc<dyn WaitNode>,
-    /// Which wait of its node this is: one taken back and made again is
-    /// another.
-    serial: u64,
+    on: Slab<Arc<dyn WaitNode>>,
+    /// Below that of each node in `on` (module docs).
+    rank: i64,
 }
 
 impl Waits {
@@ -69,8 +76,9 @@ impl Waits {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
-        self.lock().waits.is_empty()
+        self.lock().on.is_empty()
     }
 }
 
@@ -82,12 +90,10 @@ pub(crate) trait WaitNode: Send + Sync {
     fn as_look(&self) -> Option<&dyn GiveUp> {
         None
     }
-    /// Whether nobody waits for this node any more, or is about to stop: a
-    /// cell with a value, whose body is still being taken down. What such a
-    /// body waits for holds nobody up.
-    fn is_over(&self) -> bool {
-        false
-    }
+    /// Whether nobody waits for this node any more, or is about to stop, for
+    /// good: a cell with a value, whose body is still being taken down, or a
+    /// look given up. What it waits for holds nobody up.
+    fn is_out(&self) -> bool;
 }
 
 /// A wait that can be given up.
@@ -97,11 +103,27 @@ pub(crate) trait GiveUp {
     /// cycle, not which cycles come to exist.
     fn rank(&self) -> String;
     fn give_up(&self);
-    fn given_up(&self) -> bool;
+}
+
+fn address(node: &Arc<dyn WaitNode>) -> usize {
+    Arc::as_ptr(node).cast::<()>().addr()
 }
 
 fn same(a: &Arc<dyn WaitNode>, b: &Arc<dyn WaitNode>) -> bool {
-    std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b))
+    address(a) == address(b)
+}
+
+/// Held while a wait on a node that others know of is recorded and put in
+/// order. One at a time, so that none decides on a look another is giving up,
+/// or on a wait another takes back.
+static JOINS: Mutex<()> = Mutex::new(());
+
+/// A rank for a computation nobody waits for, with room for all it starts:
+/// what it goes on to wait for was there before, and is above.
+fn below_all() -> i64 {
+    const ROOM: i64 = 1 << 32;
+    static LAST: AtomicI64 = AtomicI64::new(0);
+    LAST.fetch_sub(ROOM, Ordering::Relaxed)
 }
 
 /// `waiter` waits on `on` for as long as this lives.
@@ -113,124 +135,159 @@ pub(crate) struct WaitGuard {
 }
 
 impl WaitGuard {
-    /// Record that the current computation waits on `on`; `None` outside one,
+    /// Record that the current computation waits on `new`, which nobody else
+    /// knows of yet, and which waits on nothing. `None` outside a computation,
     /// where nothing can be waiting on the caller.
-    pub(crate) fn enter(on: impl FnOnce() -> Arc<dyn WaitNode>) -> Option<Self> {
-        let waiter = current_waiter()?;
-        let on = on();
-        let slot = {
-            let mut list = waiter.waits().lock();
-            list.made += 1;
-            let serial = list.made;
-            let on = Arc::clone(&on);
-            list.waits.insert(Wait { on, serial })
+    pub(crate) fn enter(new: &Arc<impl WaitNode + 'static>) -> Option<Self> {
+        let Some(waiter) = current_waiter() else {
+            new.waits().lock().rank = below_all();
+            return None;
         };
-        Some(Self { waiter, on, slot })
+        Some(Self::enter_for(waiter, Arc::clone(new) as _))
     }
 
-    /// [`enter`](Self::enter) for a wait on a cell already in flight, which
-    /// can close a cycle: the looks it closes one with are given up. One that
-    /// closes a cycle with no look in it is refused, and taken back.
-    pub(crate) fn join(on: impl FnOnce() -> Arc<dyn WaitNode>) -> Result<Option<Self>, WaitCycle> {
-        match Self::enter(on) {
-            Some(wait) => wait.settle().map(Some),
+    fn enter_for(waiter: Arc<dyn WaitNode>, on: Arc<dyn WaitNode>) -> Self {
+        let slot = {
+            let mut list = waiter.waits().lock();
+            // The one place that takes two of these locks, and nobody else can
+            // have the new node's.
+            on.waits().lock().rank = list.rank + 1;
+            list.on.insert(Arc::clone(&on))
+        };
+        Self { waiter, on, slot }
+    }
+
+    /// Record that the current computation waits on `on`, a cell already in
+    /// flight. That can close a cycle: the looks it closes one with are given
+    /// up. One that closes a cycle with no look in it is refused.
+    pub(crate) fn join(on: &Arc<impl WaitNode + 'static>) -> Result<Option<Self>, WaitCycle> {
+        match current_waiter() {
+            Some(waiter) => Self::join_for(waiter, Arc::clone(on) as _).map(Some),
             None => Ok(None),
         }
     }
 
-    fn settle(self) -> Result<Self, WaitCycle> {
-        // Pairs with the increments of `LIVE`: of the joined waits that make up
-        // a cycle, the last to pass its fence sees all the others and what is
-        // live, so no cycle is missed by every one of them.
-        std::sync::atomic::fence(Ordering::SeqCst);
-        if LIVE.load(Ordering::SeqCst) == 0 {
-            return Ok(self);
+    fn join_for(waiter: Arc<dyn WaitNode>, on: Arc<dyn WaitNode>) -> Result<Self, WaitCycle> {
+        let one = JOINS.lock().unwrap_or_else(|e| e.into_inner());
+        let (slot, rank) = {
+            let mut list = waiter.waits().lock();
+            (list.on.insert(Arc::clone(&on)), list.rank)
+        };
+        let wait = Self { waiter, on, slot };
+        if let Err(refused) = wait.settle(rank) {
+            // Taken back before the next one is recorded, which would find the
+            // same cycle.
+            drop(wait);
+            drop(one);
+            return Err(refused);
         }
-        // A node that waits on nothing needs no search, nor the process-wide
-        // lock below. No cycle is missed by it: a wait on a new cell or look
-        // is recorded before that node can wait on anything, so the edge that
-        // completes a cycle is always a joined wait. The last joined wait of
-        // the cycle to pass its fence sees every other edge, `on`'s own
-        // outgoing one included, and does not return here.
-        if self.on.waits().is_empty() {
-            return Ok(self);
+        Ok(wait)
+    }
+
+    /// Under [`JOINS`], which also keeps the waiter's `rank` what it is.
+    fn settle(&self, rank: i64) -> Result<(), WaitCycle> {
+        if self.on.waits().lock().rank > rank {
+            return Ok(());
         }
-        // One search at a time, so none decides on a look another is giving
-        // up, or on a wait another takes back.
-        static SEARCH: Mutex<()> = Mutex::new(());
-        let one = SEARCH.lock().unwrap_or_else(|e| e.into_inner());
-        while let Some(cycle) = self.find_cycle(Through::Looks) {
+        while let Some(cycle) = self.find_cycle(rank, Through::Looks) {
             // First, for it breaks every cycle this wait closes: no look is
             // then given up for nothing.
-            if self.find_cycle(Through::CellsOnly).is_some() {
-                // Before the next search starts.
-                drop(self);
-                drop(one);
+            if self.find_cycle(rank, Through::CellsOnly).is_some() {
                 return Err(WaitCycle);
             }
             // One without a look is over by now: look again.
             if let Some(look) = cycle
                 .iter()
-                .filter_map(|(n, _)| n.as_look())
+                .filter_map(|n| n.as_look())
                 .min_by_key(|l| l.rank())
             {
                 look.give_up();
             }
         }
-        Ok(self)
+        if !self.waiter.is_out() {
+            lift_above(rank, &self.on);
+        }
+        Ok(())
     }
 
-    /// The nodes of a cycle `waiter → on → … → waiter`, if there is one, each
-    /// with its wait on the next.
+    /// The nodes of a cycle `waiter → on → … → waiter`, if there is one.
     ///
-    /// The nodes are read one after the other, so what was found may never have
-    /// held at once. A wait still there on a second read was there when the
-    /// first read ended, so all of them were at once: a deadlock, which nothing
-    /// else undoes. Otherwise a wait ended meanwhile, and the search starts
-    /// over.
-    fn find_cycle(&self, through: Through) -> Option<Cycle> {
+    /// The nodes are read one after the other, and a wait can end meanwhile,
+    /// so what was found may never have held at once. But none of these waits
+    /// is made meanwhile, that takes [`JOINS`]: one still there on a second
+    /// read was there all along. If all are, that is a deadlock, which nothing
+    /// else undoes. Otherwise the search starts over.
+    fn find_cycle(&self, rank: i64, through: Through) -> Option<Vec<Arc<dyn WaitNode>>> {
         loop {
-            let cycle = self.search(through)?;
+            let cycle = self.search(rank, through)?;
             if holds(&cycle) {
                 return Some(cycle);
             }
         }
     }
 
-    fn search(&self, through: Through) -> Option<Cycle> {
-        let passes = |n: &Arc<dyn WaitNode>| match n.as_look() {
-            // One given up is on its way out.
-            Some(look) => through == Through::Looks && !look.given_up(),
-            None => !n.is_over(),
+    fn search(&self, rank: i64, through: Through) -> Option<Vec<Arc<dyn WaitNode>>> {
+        let passes = |n: &Arc<dyn WaitNode>| {
+            !n.is_out() && (through == Through::Looks || n.as_look().is_none())
         };
         if !passes(&self.waiter) {
             return None;
         }
-        let own = self.waiter.waits().lock().waits.get(self.slot).cloned()?;
         let mut seen = rustc_hash::FxHashSet::default();
-        seen.insert(Arc::as_ptr(&self.waiter).cast::<()>().addr());
         // Depth first, iteratively: a chain of waits is as deep as the graph.
-        // Each level is a node, the wait of its that led on, and those still
-        // to follow.
-        let mut path = vec![(Arc::clone(&self.waiter), 0, vec![own])];
-        while let Some((_, taken, todo)) = path.last_mut() {
-            let Some(Wait { on: next, serial }) = todo.pop() else {
+        // Each level is a node, and those it waits on still to follow.
+        let mut path = vec![(Arc::clone(&self.waiter), vec![Arc::clone(&self.on)])];
+        while let Some((_, todo)) = path.last_mut() {
+            let Some(next) = todo.pop() else {
                 path.pop();
                 continue;
             };
-            *taken = serial;
             if same(&next, &self.waiter) {
-                return Some(path.into_iter().map(|(n, wait, _)| (n, wait)).collect());
+                return Some(path.into_iter().map(|(n, _)| n).collect());
             }
-            if !seen.insert(Arc::as_ptr(&next).cast::<()>().addr()) || !passes(&next) {
+            if !seen.insert(address(&next)) || !passes(&next) {
                 continue;
             }
             let list = next.waits().lock();
-            let todo = list.waits.iter().map(|(_, w)| w.clone()).collect();
+            // From there it only goes up, past the waiter.
+            if list.rank >= rank {
+                continue;
+            }
+            let todo = list.on.iter().map(|(_, n)| Arc::clone(n)).collect();
             drop(list);
-            path.push((next, 0, todo));
+            path.push((next, todo));
         }
         None
+    }
+}
+
+/// Nodes to lift, by the rank each has, with the one it needs.
+type ToLift = BTreeMap<(i64, usize), (Arc<dyn WaitNode>, i64)>;
+
+/// Under [`JOINS`], with no cycle to go round in: gives `node` a rank above
+/// `rank`, and what that overtakes one above that.
+fn lift_above(rank: i64, node: &Arc<dyn WaitNode>) {
+    fn needs_above(rank: i64, node: &Arc<dyn WaitNode>, to_lift: &mut ToLift) {
+        let has = node.waits().lock().rank;
+        if has <= rank && !node.is_out() {
+            let new = || (Arc::clone(node), rank + 1);
+            let (_, needs) = to_lift.entry((has, address(node))).or_insert_with(new);
+            *needs = (rank + 1).max(*needs);
+        }
+    }
+    let mut to_lift = ToLift::new();
+    needs_above(rank, node, &mut to_lift);
+    // The lowest first: all that wait on a node are below it, so by then it is
+    // known what it needs, and each is lifted once.
+    while let Some((_, (node, rank))) = to_lift.pop_first() {
+        let on: Vec<_> = {
+            let mut list = node.waits().lock();
+            list.rank = rank;
+            list.on.iter().map(|(_, n)| Arc::clone(n)).collect()
+        };
+        for next in &on {
+            needs_above(rank, next, &mut to_lift);
+        }
     }
 }
 
@@ -238,10 +295,10 @@ impl Drop for WaitGuard {
     fn drop(&mut self) {
         let mut list = self.waiter.waits().lock();
         // The slot is this guard's own until here, so it is always taken.
-        drop(list.waits.try_remove(self.slot));
-        if list.waits.is_empty() {
+        drop(list.on.try_remove(self.slot));
+        if list.on.is_empty() {
             // A finished cell stays in its map for the whole request.
-            list.waits = Slab::new();
+            list.on = Slab::new();
         }
     }
 }
@@ -253,56 +310,12 @@ enum Through {
     CellsOnly,
 }
 
-/// Each node, and the [serial](Wait::serial) of its wait on the next one.
-type Cycle = Vec<(Arc<dyn WaitNode>, u64)>;
-
-/// Whether each wait of `cycle` is still the one it was.
-fn holds(cycle: &Cycle) -> bool {
-    cycle.iter().all(|(from, serial)| {
-        let still = |(_, w): (usize, &Wait)| w.serial == *serial;
-        !from.is_over()
-            && !from.as_look().is_some_and(GiveUp::given_up)
-            && from.waits().lock().waits.iter().any(still)
-    })
-}
-
-/// How many looks and [`Speculating`]s are live in the process.
-static LIVE: AtomicUsize = AtomicUsize::new(0);
-
-/// One of [`LIVE`].
-#[derive(Debug)]
-struct Live;
-
-impl Live {
-    fn new() -> Self {
-        LIVE.fetch_add(1, Ordering::SeqCst);
-        Self
-    }
-}
-
-impl Drop for Live {
-    fn drop(&mut self) {
-        LIVE.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-/// Held for as long as anything is computed whose waits may close a cycle that
-/// nobody but this graph sees: while one lives, cycles are looked for.
-///
-/// Counting the live [`look`]s is not enough: one made outside a computation
-/// is not recorded, what a look has started outlives it if somebody else waits
-/// for it too, and a cell can hide a wait with no look anywhere
-/// ([`WaitCtx::speculating_elsewhere`]).
-#[derive(Debug)]
-pub struct Speculating {
-    _live: Live,
-}
-
-impl Speculating {
-    #[expect(clippy::new_without_default, reason = "made for its effect")]
-    pub fn new() -> Self {
-        Self { _live: Live::new() }
-    }
+/// Whether each node of `cycle` still waits on the next, and the last on the
+/// first.
+fn holds(cycle: &[Arc<dyn WaitNode>]) -> bool {
+    let next = cycle.iter().cycle().skip(1);
+    std::iter::zip(cycle, next)
+        .all(|(from, to)| !from.is_out() && from.waits().lock().on.iter().any(|(_, n)| same(n, to)))
 }
 
 struct Look<R> {
@@ -312,12 +325,26 @@ struct Look<R> {
     notify: tokio::sync::Notify,
 }
 
+impl<R> Look<R> {
+    fn new(rank: R) -> Self {
+        Self {
+            waits: Waits::default(),
+            rank,
+            given_up: AtomicBool::new(false),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+}
+
 impl<R: Fn() -> String + Send + Sync> WaitNode for Look<R> {
     fn waits(&self) -> &Waits {
         &self.waits
     }
     fn as_look(&self) -> Option<&dyn GiveUp> {
         Some(self)
+    }
+    fn is_out(&self) -> bool {
+        self.given_up.load(Ordering::Acquire)
     }
 }
 
@@ -328,9 +355,6 @@ impl<R: Fn() -> String> GiveUp for Look<R> {
     fn give_up(&self) {
         self.given_up.store(true, Ordering::Release);
         self.notify.notify_one();
-    }
-    fn given_up(&self) -> bool {
-        self.given_up.load(Ordering::Acquire)
     }
 }
 
@@ -371,14 +395,8 @@ async fn look_boxed<F: Future>(
         // Not inside a computation: nothing can wait on this one.
         return Ok(fut.await);
     }
-    let look = Arc::new(Look {
-        waits: Waits::default(),
-        rank,
-        given_up: AtomicBool::new(false),
-        notify: tokio::sync::Notify::new(),
-    });
-    let _wait = WaitGuard::enter(|| Arc::clone(&look) as _);
-    let _live = Live::new();
+    let look = Arc::new(Look::new(rank));
+    let _wait = WaitGuard::enter(&look);
     tokio::select! {
         biased;
         out = scope_waiter(Arc::clone(&look) as _, fut) => Ok(out),
@@ -400,19 +418,6 @@ impl std::fmt::Debug for WaitCtx {
 impl WaitCtx {
     pub fn current() -> Self {
         Self(current_waiter())
-    }
-
-    /// To be held by what is done for the captured computation, but in a cell
-    /// that one made for itself, where [`scope_if_none`](Self::scope_if_none)
-    /// runs it. Others wait for that cell without telling anybody, so their
-    /// waits can close a cycle that only this graph sees.
-    pub fn speculating_elsewhere(&self) -> Option<Speculating> {
-        let here = match (&self.0, current_waiter()) {
-            (Some(captured), Some(current)) => same(captured, &current),
-            (_, None) => true,
-            (None, Some(_)) => false,
-        };
-        (!here).then(Speculating::new)
     }
 
     /// Run `fut` for the computation the polling task already works for, and
@@ -449,6 +454,7 @@ impl WaitCtx {
 mod tests {
     use super::super::{Memoizer, spawn_with_cycle_ctx};
     use super::*;
+    use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
     use tokio::sync::Semaphore;
 
@@ -530,60 +536,78 @@ mod tests {
 
     /// A computation that is no cell, to read the waits of.
     #[derive(Default)]
-    struct Node(Waits);
+    struct Node {
+        waits: Waits,
+        out: AtomicBool,
+    }
 
     impl WaitNode for Node {
         fn waits(&self) -> &Waits {
-            &self.0
+            &self.waits
         }
+        fn is_out(&self) -> bool {
+            self.out.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Node {
+        /// One that nobody waits for.
+        fn first() -> Arc<Self> {
+            let node = Arc::new(Self::default());
+            assert!(WaitGuard::enter(&node).is_none());
+            node
+        }
+    }
+
+    fn enter(from: &Arc<Node>, on: &Arc<Node>) -> WaitGuard {
+        WaitGuard::enter_for(Arc::clone(from) as _, Arc::clone(on) as _)
+    }
+
+    fn join(from: &Arc<Node>, on: &Arc<Node>) -> Result<WaitGuard, WaitCycle> {
+        WaitGuard::join_for(Arc::clone(from) as _, Arc::clone(on) as _)
     }
 
     /// A cell that waits on a whole selection takes each wait back by its
     /// slot. The last one first is the worst order for a scan.
-    #[tokio::test]
-    async fn many_waits_of_one_cell_are_removed_in_linear_time() {
+    #[test]
+    fn many_waits_of_one_cell_are_removed_in_linear_time() {
         const WAITS: usize = 100_000;
-        let node = Arc::new(Node::default());
+        let node = Node::first();
         let started = std::time::Instant::now();
-        let mut guards = scope_waiter(Arc::clone(&node) as _, async {
-            (0..WAITS)
-                .filter_map(|_| WaitGuard::enter(|| Arc::new(Node::default()) as _))
-                .collect::<Vec<_>>()
-        })
-        .await;
-        assert_eq!(node.waits().lock().waits.len(), WAITS);
+        let mut guards: Vec<_> = (0..WAITS)
+            .map(|_| enter(&node, &Arc::new(Node::default())))
+            .collect();
+        assert_eq!(node.waits.lock().on.len(), WAITS);
         while guards.pop().is_some() {}
-        let left = node.waits().lock().waits.capacity();
+        let left = node.waits.lock().on.capacity();
         assert_eq!(left, 0, "the memory is freed");
         let took = started.elapsed();
         assert!(took < Duration::from_secs(5), "took {took:?}");
     }
 
     /// A slot taken back is reused, and the waits around it stay.
-    #[tokio::test]
-    async fn a_removed_wait_leaves_the_others() {
-        let node = Arc::new(Node::default());
-        let on: Vec<Arc<dyn WaitNode>> = (0..4).map(|_| Arc::new(Node::default()) as _).collect();
-        let waits_on = || -> Vec<bool> {
-            let list = node.waits().lock();
-            on.iter()
-                .map(|n| list.waits.iter().any(|(_, w)| same(&w.on, n)))
-                .collect()
+    #[test]
+    fn a_removed_wait_leaves_the_others() {
+        let node = Node::first();
+        let on = [(); 4].map(|()| Arc::new(Node::default()));
+        let waits_on = || {
+            let list = node.waits.lock();
+            on.each_ref().map(|n| {
+                let n = Arc::clone(n) as Arc<dyn WaitNode>;
+                list.on.iter().any(|(_, w)| same(w, &n))
+            })
         };
-        scope_waiter(Arc::clone(&node) as _, async {
-            let enter = |i: usize| WaitGuard::enter(|| Arc::clone(on.get(i).expect("a node")));
-            let (_first, second, _third) = (enter(0), enter(1), enter(2));
-            drop(second);
-            assert_eq!(waits_on(), [true, false, true, false]);
-            let _fourth = enter(3);
-            assert_eq!(waits_on(), [true, false, true, true]);
-        })
-        .await;
+        let [a, b, c, d] = &on;
+        let (first, second, third) = (enter(&node, a), enter(&node, b), enter(&node, c));
+        drop(second);
+        assert_eq!(waits_on(), [true, false, true, false]);
+        let fourth = enter(&node, d);
+        assert_eq!(waits_on(), [true, false, true, true]);
+        drop((first, third, fourth));
         assert_eq!(waits_on(), [false; 4]);
     }
 
-    /// A caller that stops waiting, by itself or in a look, waits no more, and
-    /// a dropped look is no longer live.
+    /// A caller that stops waiting, by itself or in a look, waits no more.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_dropped_wait_leaves_no_edge() {
         let m = memo();
@@ -592,34 +616,26 @@ mod tests {
         in_flight(&m, &["x"]).await;
         let join = || m.once("x", || async { anyhow::Ok("fresh".to_owned()) });
 
-        let node = Arc::new(Node::default());
+        let node = Node::first();
         let mut joiner = Box::pin(scope_waiter(Arc::clone(&node) as _, join()));
         assert!(futures::poll!(joiner.as_mut()).is_pending());
-        assert_eq!(node.waits().lock().waits.len(), 1);
+        assert_eq!(node.waits.lock().on.len(), 1);
         drop(joiner);
-        assert_eq!(node.waits().lock().waits.len(), 0);
+        assert_eq!(node.waits.lock().on.len(), 0);
 
         let looking = look(|| "x".to_owned(), join());
         let mut looking = Box::pin(scope_waiter(Arc::clone(&node) as _, looking));
         assert!(futures::poll!(looking.as_mut()).is_pending());
         let the_look = {
-            let list = node.waits().lock();
-            let (_, wait) = list.waits.iter().next().expect("waits on the look");
-            Arc::clone(&wait.on)
+            let list = node.waits.lock();
+            let (_, on) = list.on.iter().next().expect("waits on the look");
+            Arc::clone(on)
         };
-        let of_look = || the_look.waits().lock().waits.len();
+        let of_look = || the_look.waits().lock().on.len();
         assert_eq!(of_look(), 1, "the look waits on x");
-        assert!(LIVE.load(Ordering::SeqCst) > 0);
         drop(looking);
-        assert_eq!(node.waits().lock().waits.len(), 0);
+        assert_eq!(node.waits.lock().on.len(), 0);
         assert_eq!(of_look(), 0);
-        // The count is the process's: other tests look too.
-        bounded(async {
-            while LIVE.load(Ordering::SeqCst) != 0 {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await;
 
         never.add_permits(1);
         assert_eq!(bounded(x).await.expect("x"), "x(fresh)");
@@ -754,7 +770,6 @@ mod tests {
         order: &[usize],
         together: bool,
     ) -> usize {
-        let _live = Speculating::new();
         let m = memo();
         let refused = Arc::new(AtomicUsize::new(0));
         let mut cells = Vec::new();
@@ -860,68 +875,212 @@ mod tests {
         }
     }
 
-    /// A wait taken back and made again while a cycle is read is not the wait
-    /// that was read: the nodes may never all have waited at once.
-    #[tokio::test]
-    async fn a_wait_made_again_is_another() {
-        let nodes: [Arc<dyn WaitNode>; 2] = [
-            Arc::new(Node::default()) as _,
-            Arc::new(Node::default()) as _,
-        ];
-        let [a, b] = &nodes;
-        let wait = async |from: &Arc<dyn WaitNode>, on: &Arc<dyn WaitNode>| {
-            let enter = async { WaitGuard::enter(|| Arc::clone(on)) };
-            scope_waiter(Arc::clone(from), enter).await.expect("a wait")
-        };
-        let (a_on_b, b_on_a) = (wait(a, b).await, wait(b, a).await);
-        let cycle = a_on_b.search(Through::CellsOnly).expect("a cycle");
-        assert!(holds(&cycle));
+    /// A wait that closes a cycle of cells and one with a look in it, at once,
+    /// is refused, which breaks both: the look goes on. Without the first
+    /// cycle, the look is given up.
+    #[test]
+    fn a_look_is_not_given_up_for_a_wait_that_is_refused() {
+        let (a, b) = (Node::first(), Node::first());
+        let the_look = Arc::new(Look::new(String::new));
+        let b_on_a = join(&b, &a).expect("no cycle");
+        let _b_on_look = WaitGuard::enter_for(Arc::clone(&b) as _, Arc::clone(&the_look) as _);
+        let _look_on_a =
+            WaitGuard::join_for(Arc::clone(&the_look) as _, Arc::clone(&a) as _).expect("no cycle");
+        assert!(join(&a, &b).is_err());
+        assert!(!the_look.is_out());
+        assert!(a.waits.is_empty(), "taken back");
         drop(b_on_a);
+        assert!(join(&a, &b).is_ok());
+        assert!(the_look.is_out());
+    }
+
+    /// A cycle one wait of which has ended since it was read is none.
+    #[test]
+    fn a_cycle_half_gone_is_no_cycle() {
+        let nodes = [(); 3].map(|()| Node::first());
+        let [a, b, c] = &nodes;
+        let (_ab, bc) = (join(a, b), join(b, c).expect("no cycle"));
+        let cycle = nodes.each_ref().map(|n| Arc::clone(n) as Arc<dyn WaitNode>);
+        assert!(!holds(&cycle), "c does not wait on a");
+        // As it is before it is found out: `join` would refuse it.
+        let c_on_a = enter(c, a);
+        assert!(holds(&cycle));
+        drop(bc);
         assert!(!holds(&cycle));
-        let _again = wait(b, a).await;
-        assert!(!holds(&cycle));
-        assert!(holds(&a_on_b.search(Through::Looks).expect("a cycle")));
+        drop(c_on_a);
     }
 
     /// A cell settled from elsewhere holds nobody up, whatever its body still
     /// waits for until it is taken down: a wait on it is not refused for that.
-    #[tokio::test]
-    async fn a_cell_that_is_over_is_in_no_cycle() {
-        #[derive(Default)]
-        struct Over(Waits);
-        impl WaitNode for Over {
-            fn waits(&self) -> &Waits {
-                &self.0
-            }
-            fn is_over(&self) -> bool {
-                true
-            }
-        }
-        let _live = Speculating::new();
-        let cell: Arc<dyn WaitNode> = Arc::new(Node::default());
-        let over: Arc<dyn WaitNode> = Arc::new(Over::default());
-        let enter = async { WaitGuard::enter(|| Arc::clone(&cell)) };
-        let _on_cell = scope_waiter(Arc::clone(&over), enter).await;
-        let join = async { WaitGuard::join(|| Arc::clone(&over)) };
-        assert!(scope_waiter(cell.clone(), join).await.is_ok());
+    #[test]
+    fn a_cell_that_is_over_is_in_no_cycle() {
+        let (cell, over) = (Node::first(), Node::first());
+        let _on_cell = join(&over, &cell).expect("no cycle");
+        assert!(join(&cell, &over).is_err());
+        over.out.store(true, Ordering::SeqCst);
+        assert!(join(&cell, &over).is_ok());
     }
 
-    /// What works for a computation, but in a cell of its own, has cycles
-    /// searched for; what works for it where it can be seen has not.
-    #[tokio::test]
-    async fn only_a_cell_of_ones_own_makes_a_search() {
-        let of: Arc<dyn WaitNode> = Arc::new(Node::default());
-        let ctx = scope_waiter(Arc::clone(&of), async { WaitCtx::current() }).await;
-        let asked = |on: Arc<dyn WaitNode>| {
-            let ctx = ctx.clone();
-            scope_waiter(on, async move { ctx.speculating_elsewhere().is_some() })
-        };
-        assert!(!asked(of).await);
-        assert!(asked(Arc::new(Node::default()) as _).await);
-        assert!(
-            ctx.speculating_elsewhere().is_none(),
-            "on a task of its own"
-        );
+    struct Rand(u64);
+
+    impl Rand {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            usize::try_from(self.0 % u64::try_from(n).expect("fits")).expect("fits")
+        }
+    }
+
+    /// Whether `from` waits on `to`, through any of `waits`.
+    fn leads(
+        waits: &[(Arc<Node>, Arc<Node>, WaitGuard)],
+        from: &Arc<Node>,
+        to: &Arc<Node>,
+    ) -> bool {
+        let (mut todo, mut seen) = (vec![from], Vec::<&Arc<Node>>::new());
+        while let Some(at) = todo.pop() {
+            if at.is_out() || seen.iter().any(|s| Arc::ptr_eq(s, at)) {
+                continue;
+            }
+            if Arc::ptr_eq(at, to) {
+                return true;
+            }
+            seen.push(at);
+            let next = waits.iter().filter(|(from, ..)| Arc::ptr_eq(from, at));
+            todo.extend(next.map(|(_, on, _)| on));
+        }
+        false
+    }
+
+    /// Whether each wait goes up, but those from or to a node that is out.
+    fn in_order(waits: &[(Arc<Node>, Arc<Node>, WaitGuard)]) -> bool {
+        waits.iter().all(|(from, on, _)| {
+            let rank = |n: &Arc<Node>| n.waits.lock().rank;
+            from.is_out() || on.is_out() || rank(from) < rank(on)
+        })
+    }
+
+    /// A wait is refused if and only if it closes a cycle, and all the others
+    /// go up, whatever comes and goes in what order.
+    #[test]
+    fn what_is_refused_is_what_closes_a_cycle() {
+        let (mut refused, mut taken) = (0, 0);
+        for seed in 1..400 {
+            let mut rand = Rand(seed * 0x9E37_79B9);
+            let mut nodes: Vec<_> = (0..4 + rand.below(10)).map(|_| Node::first()).collect();
+            let mut waits = Vec::new();
+            for step in 0..120 {
+                let from = Arc::clone(nodes.get(rand.below(nodes.len())).expect("a node"));
+                let on = Arc::clone(nodes.get(rand.below(nodes.len())).expect("a node"));
+                match rand.below(20) {
+                    0..=3 if !waits.is_empty() => drop(waits.swap_remove(rand.below(waits.len()))),
+                    4 => {
+                        let new = Arc::new(Node::default());
+                        let wait = enter(&from, &new);
+                        nodes.push(Arc::clone(&new));
+                        waits.push((from, new, wait));
+                    }
+                    5 if rand.below(4) == 0 => from.out.store(true, Ordering::SeqCst),
+                    _ => {
+                        let closes = !from.is_out() && leads(&waits, &on, &from);
+                        let got = join(&from, &on);
+                        assert_eq!(got.is_err(), closes, "seed {seed}, step {step}");
+                        match got {
+                            Ok(wait) => waits.push((from, on, wait)),
+                            Err(WaitCycle) => refused += 1,
+                        }
+                        taken += 1;
+                    }
+                }
+                assert!(in_order(&waits), "seed {seed}, step {step}");
+            }
+        }
+        assert!(refused > taken / 20, "{refused} of {taken}");
+        assert!(refused < taken * 19 / 20, "{refused} of {taken}");
+    }
+
+    /// The same from many threads at once: what is left holds no cycle.
+    #[test]
+    fn waits_made_at_once_are_in_order() {
+        for seed in 1..60 {
+            let nodes = [(); 12].map(|()| Node::first());
+            let nodes = &nodes;
+            let left: Vec<_> = std::thread::scope(|scope| {
+                let threads: Vec<_> = (1..=6)
+                    .map(|thread| {
+                        scope.spawn(move || {
+                            let mut rand = Rand(seed * 1_000 + thread);
+                            let mut nodes = nodes.to_vec();
+                            let mut waits = Vec::new();
+                            for _ in 0..400 {
+                                let from = nodes.get(rand.below(nodes.len())).expect("a node");
+                                let from = Arc::clone(from);
+                                match rand.below(10) {
+                                    0..=3 if !waits.is_empty() => {
+                                        drop(waits.swap_remove(rand.below(waits.len())));
+                                    }
+                                    4 => {
+                                        let new = Arc::new(Node::default());
+                                        let wait = enter(&from, &new);
+                                        nodes.push(Arc::clone(&new));
+                                        waits.push((from, new, wait));
+                                    }
+                                    _ => {
+                                        let on = nodes.get(rand.below(nodes.len()));
+                                        let on = Arc::clone(on.expect("a node"));
+                                        if let Ok(wait) = join(&from, &on) {
+                                            waits.push((from, on, wait));
+                                        }
+                                    }
+                                }
+                            }
+                            waits
+                        })
+                    })
+                    .collect();
+                let ended = threads.into_iter().map(|t| t.join().expect("ends"));
+                ended.flatten().collect()
+            });
+            assert!(left.len() > 6, "{} waits left", left.len());
+            assert!(in_order(&left), "seed {seed}");
+        }
+    }
+
+    /// A long chain of cells that nobody waits for but each other, however its
+    /// waits come: a search of all that is below for each would take minutes.
+    #[test]
+    fn the_waits_of_a_long_chain_are_cheap() {
+        const LONG: usize = 100_000;
+        let started = std::time::Instant::now();
+        for made in ["top first", "bottom first"] {
+            for joined in ["as made", "in any order"] {
+                let mut chain: Vec<_> = (0..LONG).map(|_| Node::first()).collect();
+                if made == "bottom first" {
+                    chain.reverse();
+                }
+                let mut pairs: Vec<_> = chain.windows(2).collect();
+                if made == "bottom first" {
+                    pairs.reverse();
+                }
+                if joined == "in any order" {
+                    let mut rand = Rand(7);
+                    for i in (1..pairs.len()).rev() {
+                        pairs.swap(i, rand.below(i + 1));
+                    }
+                }
+                let waits: Vec<_> = pairs
+                    .iter()
+                    .map(|pair| match pair {
+                        [from, on] => join(from, on).expect("no cycle"),
+                        _ => unreachable!("windows of two"),
+                    })
+                    .collect();
+                drop(waits);
+            }
+        }
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(30), "took {took:?}");
     }
 
     /// Two looks at each other: the smaller rank gives up, whichever is last.

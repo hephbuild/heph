@@ -1753,8 +1753,7 @@ async fn an_address_has_one_answer_in_a_request() -> anyhow::Result<()> {
 /// No query anywhere: the `get`s of `//px:x` and `//py:y` share a memo cell of
 /// their provider's, which builds `//ps:s`, whose `get` builds `//px:x`. Whoever
 /// joins such a cell records no dependency, so the graph of dependencies does
-/// not show the cycle. Run it alone to see it hang without the fix: the looks
-/// of a test beside it, in the same process, have cycles searched for too.
+/// not show the cycle.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cycle_through_a_providers_own_cell_ends_with_no_query() -> anyhow::Result<()> {
     const S: &str = "//ps:s";

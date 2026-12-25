@@ -1408,10 +1408,6 @@ struct Speculation {
     state: Mutex<LookState>,
     /// The cycles met right under it, of a [probe](RequestState::probe).
     rings: Option<Mutex<Vec<Ring>>>,
-    /// What is resolved under a look records no edge in the [`DepDag`], so
-    /// only the memoizer sees a cycle its waits close. This makes it search,
-    /// for as long as a state of the look, and so a wait made for it, lives.
-    _speculating: hcore::hmemoizer::Speculating,
     /// See [`RequestState::speculative_live`].
     _live: Arc<()>,
 }
@@ -2849,7 +2845,6 @@ impl RequestState {
                 depth: self.looks() + 1,
                 state: Mutex::new(state),
                 rings,
-                _speculating: hcore::hmemoizer::Speculating::new(),
                 _live: Arc::clone(&self.data.speculative_live),
             })),
             speculative_build: false,

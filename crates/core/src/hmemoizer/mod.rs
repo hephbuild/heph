@@ -2,7 +2,7 @@ mod stall;
 mod task_cell;
 mod wait_graph;
 
-pub use wait_graph::{Speculating, WaitCtx, WaitCycle, look};
+pub use wait_graph::{WaitCtx, WaitCycle, look};
 
 use futures::FutureExt;
 use std::collections::HashMap;

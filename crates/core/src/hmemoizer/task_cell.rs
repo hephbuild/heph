@@ -154,7 +154,7 @@ impl<V: Send + Sync> WaitNode for TaskCell<V> {
     fn waits(&self) -> &Waits {
         &self.waits
     }
-    fn is_over(&self) -> bool {
+    fn is_out(&self) -> bool {
         self.outcome.get().is_some()
     }
 }
@@ -615,7 +615,7 @@ where
             cell: Arc::clone(&cell),
             armed: true,
         };
-        let _wait = WaitGuard::join(|| Arc::clone(&cell) as _).ok()?;
+        let _wait = WaitGuard::join(&cell).ok()?;
         let out =
             super::await_with_stall_check(wait_done(&cell, self.tag, key), key, self.tag).await;
         abandon.armed = false;
@@ -693,7 +693,7 @@ where
             cell.acquire_interest();
             // Before the body is first polled, which may be right below. A
             // new cell waits on nothing yet, so this closes no cycle.
-            _wait = WaitGuard::enter(|| Arc::clone(&cell) as _);
+            _wait = WaitGuard::enter(&cell);
             let body = BodyTask {
                 cell: Arc::clone(&cell),
                 maps: Arc::clone(&self.maps),
@@ -807,7 +807,7 @@ where
             armed: true,
         };
         if joined {
-            _wait = WaitGuard::join(|| Arc::clone(&cell) as _)?;
+            _wait = WaitGuard::join(&cell)?;
         }
         let out =
             super::await_with_stall_check(wait_done(&cell, self.tag, &key), &key, self.tag).await;
