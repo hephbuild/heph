@@ -241,6 +241,19 @@ pub(crate) struct ResolvedManifest {
     pub(crate) written_at: Option<i64>,
 }
 
+impl ResolvedManifest {
+    /// Whether `other` was read from the same write as this one. A rebuild
+    /// stores its blobs under fresh names, so no two writes name the same ones;
+    /// the times tell apart two that name none.
+    fn is_same_write(&self, other: &Self) -> bool {
+        let (mine, theirs) = (&self.manifest, &other.manifest);
+        self.name == other.name
+            && self.written_at == other.written_at
+            && mine.created_at_nanos == theirs.created_at_nanos
+            && (mine.artifacts.iter().map(|a| &a.name)).eq(theirs.artifacts.iter().map(|a| &a.name))
+    }
+}
+
 impl std::ops::Deref for ResolvedManifest {
     type Target = Manifest;
 
@@ -1746,7 +1759,8 @@ impl Engine {
     /// entry may not be served, in the same blocking job (I4): the read that
     /// decides a local hit. A host path it declares is gone; or, for a target
     /// with `max_age`, the manifest's `written_at` is too old for it (D27). An
-    /// empty host-path list and no max age cost nothing past the read.
+    /// empty host-path list and no max age cost nothing past the read; host
+    /// paths that all exist cost a second read.
     ///
     /// The manifest and its `written_at` come from one durable read, so the age
     /// judged is the one of the manifest served.
@@ -1763,13 +1777,27 @@ impl Engine {
             (self.local_cache.clone(), addr.clone(), hashin.to_string());
         let clock = self.wall_clock.clone();
         hcore::blocking::run(move || {
-            let Some(manifest) = Self::read_newest_manifest(&local_cache, &addr, &hashin)? else {
+            let read = || Self::read_newest_manifest(&local_cache, &addr, &hashin);
+            let Some(mut manifest) = read()? else {
                 return Ok(None);
             };
-            if let Liveness::Stale { path } =
-                crate::engine::host_paths::liveness(&addr, &manifest.host_paths)?
-            {
-                return Ok(Some((manifest, Some(StaleReason::HostPathGone { path }))));
+            loop {
+                if let Liveness::Stale { path } =
+                    crate::engine::host_paths::liveness(&addr, &manifest.host_paths)?
+                {
+                    return Ok(Some((manifest, Some(StaleReason::HostPathGone { path }))));
+                }
+                if manifest.host_paths.is_empty() {
+                    break;
+                }
+                // The paths may be there because a rebuild brought them back
+                // since the read. It deleted this manifest before it did, so
+                // one still in place was live all along.
+                match read()? {
+                    None => return Ok(None),
+                    Some(now) if now.is_same_write(&manifest) => break,
+                    Some(now) => manifest = now,
+                }
             }
             if let Some(MaxAgeProbe {
                 max_age,

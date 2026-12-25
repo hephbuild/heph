@@ -1354,8 +1354,8 @@ impl Drop for DeferredTrims {
         // feed) would pay the rmdir drain *plus* the trim instead of the max of
         // the two. The retry's one sleep rides in the bookkeeping lane too, so it
         // never delays a reclaim. Neither does what follows the trims, deleting
-        // superseded blobs: that has a retry sleep of its own, one pause per 64
-        // blobs, and waits for its deletes to commit. It ends at a home that is
+        // superseded blobs: that has a retry sleep of its own, a short pause per
+        // hold, and waits for its deletes to commit. It ends at a home that is
         // busy twice, and between two holds once the run is cancelled.
         //
         // The retries run *inside* this job, so the `bg_pending` slot taken by

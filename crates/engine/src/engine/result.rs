@@ -17509,6 +17509,45 @@ mod tests {
         Ok(())
     }
 
+    /// I5: a rebuild elsewhere deletes the stale entry and brings its host path
+    /// back between a lookup's read of the manifest and its look at the path.
+    /// The entry it read is not a hit.
+    #[tokio::test]
+    async fn an_entry_deleted_between_its_read_and_its_path_check_is_not_a_hit()
+    -> anyhow::Result<()> {
+        use crate::engine::local_cache::MANIFEST_V3;
+        use crate::engine::local_cache_test_double::ForwardingCache;
+        let store = tempdir()?;
+        let path = store.path().join("x");
+        std::fs::write(&path, b"")?;
+        let count = SArc::new(AtomicUsize::new(0));
+        let driver = HostPathDriver::new(count.clone(), vec![path.clone()]);
+        let (mut engine, _home, addr) = host_path_engine(driver)?;
+        let armed = SArc::new(std::sync::atomic::AtomicBool::new(false));
+        let cache = engine.local_cache.clone();
+        let (is_armed, back) = (armed.clone(), path.clone());
+        let hooked = ForwardingCache::new(cache.clone()).on_stamped(move |a, h, name| {
+            if name == MANIFEST_V3 && is_armed.swap(false, Ordering::SeqCst) {
+                cache.delete(a, h, name).expect("delete the manifest");
+                std::fs::write(&back, b"").expect("bring the path back");
+            }
+        });
+        Arc::get_mut(&mut engine)
+            .context("nothing else holds the engine")?
+            .local_cache = Arc::new(hooked);
+
+        run_host_path_target(&engine, engine.new_state(), &addr).await?;
+        run_host_path_target(&engine, engine.new_state(), &addr).await?;
+        assert_eq!(count.load(Ordering::SeqCst), 1, "live: a hit");
+
+        std::fs::remove_file(&path)?;
+        armed.store(true, Ordering::SeqCst);
+        run_host_path_target(&engine, engine.new_state(), &addr).await?;
+        assert!(!armed.load(Ordering::SeqCst), "the lookup met the rebuild");
+        assert_eq!(count.load(Ordering::SeqCst), 2, "the entry was gone");
+        Ok(())
+    }
+
     /// What the target of [`resolve_one_artifact_at_spill`] emits.
     enum SpillOutput {
         /// A container the content scan stores as is (a 2 MiB tar of gzip

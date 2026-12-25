@@ -76,8 +76,10 @@ pub(crate) enum BusyHome {
 }
 
 /// The most blobs deleted, and about the longest spent, in one hold of the home
-/// lock: every resolution that starts meanwhile waits for it.
-const HOLD_BLOBS: usize = 64;
+/// lock: every resolution that starts meanwhile waits for it. The time is what
+/// ends a hold of many small revisions: each hold costs a [`HOLD_PAUSE`], which
+/// the exit of the run waits for.
+const HOLD_BLOBS: usize = 512;
 const HOLD_TIME: Duration = Duration::from_millis(20);
 
 /// The pause between two holds. Longer than a waiting resolution sleeps between

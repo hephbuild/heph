@@ -34,6 +34,7 @@ type DeleteHook = Box<dyn Fn(&Addr, &str, &str) + Send + Sync>;
 pub(crate) struct ForwardingCache {
     inner: Arc<dyn LocalCache>,
     on_reader: ReaderHook,
+    on_stamped: ReaderHook,
     on_exists: ExistsHook,
     on_delete: DeleteHook,
     on_list_target_entries: ListTargetEntriesHook,
@@ -50,6 +51,7 @@ impl ForwardingCache {
         Self {
             inner,
             on_reader: Box::new(|_, _, _| {}),
+            on_stamped: Box::new(|_, _, _| {}),
             on_exists: Box::new(|_, _, _| {}),
             on_delete: Box::new(|_, _, _| {}),
             on_list_target_entries: Box::new(|_| {}),
@@ -88,6 +90,15 @@ impl ForwardingCache {
         f: impl Fn(&Addr, &str, &str) + Send + Sync + 'static,
     ) -> Self {
         self.on_reader = Box::new(f);
+        self
+    }
+
+    /// Run `f` after every `read_stamped`, before its caller sees what it read.
+    pub(crate) fn on_stamped(
+        mut self,
+        f: impl Fn(&Addr, &str, &str) + Send + Sync + 'static,
+    ) -> Self {
+        self.on_stamped = Box::new(f);
         self
     }
 
@@ -296,7 +307,9 @@ impl LocalCache for ForwardingCache {
         name: &str,
     ) -> anyhow::Result<Option<StampedEntry>> {
         (self.on_reader)(addr, hashin, name);
-        self.inner.read_stamped(addr, hashin, name)
+        let read = self.inner.read_stamped(addr, hashin, name);
+        (self.on_stamped)(addr, hashin, name);
+        read
     }
 
     fn exists(&self, addr: &Addr, hashin: &str, name: &str) -> anyhow::Result<bool> {
