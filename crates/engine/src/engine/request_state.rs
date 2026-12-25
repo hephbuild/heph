@@ -1115,8 +1115,8 @@ pub struct RequestStateData {
     /// ([`RequestState::end_is_cancelled`]), by formatted addr: roots and
     /// what they took down. The report leaves them out.
     cancelled: Mutex<FxHashSet<String>>,
-    /// The targets that started and did not end yet, though they failed
-    /// ([`RequestState::withhold_end`]). Almost always none.
+    /// The targets that started and did not end yet, though they failed or
+    /// were dropped ([`RequestState::withhold_end`]). Almost always none.
     withheld_ends: Mutex<Vec<(Addr, Option<crate::engine::event::FetchScope>)>>,
     /// What `--fail-fast` stopped, for the report's `stopped by --fail-fast`
     /// lines. Written only under `--fail-fast`.
@@ -2766,9 +2766,10 @@ impl RequestState {
             .any(|c| c.looks < looks)
     }
 
-    /// `addr` started and failed for a look only: a consumer reads the first
-    /// end of a target as its outcome, so it gets none until `addr` is built
-    /// again, by a scope that [takes this one over](Self::take_over_withheld).
+    /// `addr` started, and failed for a look only or was dropped before it was
+    /// done: a consumer reads the first end of a target as its outcome, so it
+    /// gets none until `addr` is built again, by a scope that
+    /// [takes this one over](Self::take_over_withheld).
     ///
     /// If nobody does, the request's end closes it, whether the request ran
     /// to its end or was stopped. It is then neither a success, for it made

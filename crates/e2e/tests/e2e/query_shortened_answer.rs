@@ -899,6 +899,65 @@ async fn scopes_of(target: &str, mut events: Events) -> anyhow::Result<(usize, V
     Ok((starts, ends))
 }
 
+/// `//inner:given_up` is asked for on its own, and waits for `//tools:dep`,
+/// whose look at `//outer:a` came to wait for `//inner:given_up`. That look is
+/// given up, and with it the build of `//mid:b` that its `get` had under way.
+/// Nothing came of that build, so it must not end as one that did: it ends as
+/// nothing, or as the build somebody asks for later ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_build_that_is_given_up_does_not_end_as_built() -> anyhow::Result<()> {
+    const GIVEN_UP: &str = "//inner:given_up";
+    const BETWEEN: &str = "//far:between";
+    for fail_fast in MODES {
+        for (then, end) in [(None, End::Neither), (Some(B), End::Ok)] {
+            let at = format!("fail_fast={fail_fast}, then {then:?}");
+            let held = Arc::new(Semaphore::new(0));
+            let graph = Arc::new(graph_with(
+                vec![
+                    target(DEP, &[], &[&wanted()]),
+                    target(B, &[], &[&query("tree_output(inner)")]),
+                    generator(GIVEN_UP, &[BETWEEN]),
+                    target(BETWEEN, &[], &[DEP]),
+                ],
+                &[(A, B)],
+                Extra {
+                    held: vec![(addr(BETWEEN), Arc::clone(&held))],
+                    ..Extra::default()
+                },
+            )?);
+            let (rs, events) = graph.recorded(fail_fast);
+            let start = |target: &'static str| {
+                let (graph, rs) = (Arc::clone(&graph), Arc::clone(&rs));
+                tokio::spawn(async move { graph.output(&rs, target).await })
+            };
+            let given_up = start(GIVEN_UP);
+            until("//far:between is resolved", || graph.gets(BETWEEN) > 0).await?;
+            let dep = start(DEP);
+            // The inventory is the process's, but no other test has this target.
+            let both_wait = || {
+                let mut cells = hcore::hmemoizer::inventory().into_iter();
+                cells.any(|c| {
+                    c.tag == "def"
+                        && c.key.contains("\"given_up\"")
+                        && c.waiters.is_some_and(|w| w > 1)
+                })
+            };
+            until("//mid:b's query waits on its match", both_wait).await?;
+            held.add_permits(1);
+            assert_eq!(dep.await??, "dep\n", "{at}");
+            assert_eq!(given_up.await??, "dep\nbetween\ngiven_up\n", "{at}");
+            if let Some(then) = then {
+                let got = graph.output(&rs, then).await?;
+                assert_eq!(got, "dep\nbetween\ngiven_up\nb\n", "{at}");
+            }
+            drop(rs);
+            let seen = scopes_of(B, events).await?;
+            assert_eq!(seen, (1, vec![end]), "{at}");
+        }
+    }
+    Ok(())
+}
+
 /// The walk of a selection, as `heph run` makes it, looks at `//outer:a`,
 /// whose `get` builds `//mid:b`, which needs itself. No target's query is
 /// there to say what it leaves out, so the failure has to be told: `//outer:a`

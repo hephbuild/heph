@@ -182,20 +182,33 @@ impl ErrorDetail {
     }
 }
 
+/// How the body of a scope went, by the time the scope's end is built.
+#[derive(Debug, Default)]
+pub enum ScopeEnd {
+    /// It never returned: whoever awaited the scope dropped it, because it
+    /// went on without it or was dropped in turn. It neither succeeded nor
+    /// failed.
+    #[default]
+    Dropped,
+    Ok,
+    /// Boxed: every scope's future holds one of these.
+    Failed(Box<ErrorDetail>),
+}
+
 /// Emits the scope's end event when it drops, if `make_end` builds one: held
 /// in the scope's future, so the closure lives inline rather than boxed.
-struct EndGuard<K: Into<Option<BuildEventKind>>, M: FnOnce(Option<ErrorDetail>) -> K> {
+struct EndGuard<K: Into<Option<BuildEventKind>>, M: FnOnce(ScopeEnd) -> K> {
     data: Option<Arc<RequestStateData>>,
     make_end: Option<M>,
-    error: Option<ErrorDetail>,
+    end: ScopeEnd,
     /// The start's fetch scope, so the end carries it too.
     fetch: Option<FetchScope>,
 }
 
-impl<K: Into<Option<BuildEventKind>>, M: FnOnce(Option<ErrorDetail>) -> K> Drop for EndGuard<K, M> {
+impl<K: Into<Option<BuildEventKind>>, M: FnOnce(ScopeEnd) -> K> Drop for EndGuard<K, M> {
     fn drop(&mut self) {
         if let (Some(data), Some(make_end)) = (self.data.take(), self.make_end.take())
-            && let Some(kind) = make_end(self.error.take()).into()
+            && let Some(kind) = make_end(std::mem::take(&mut self.end)).into()
         {
             data.dispatch(BuildEvent {
                 at_unix_ms: now_unix_ms(),
@@ -212,6 +225,9 @@ impl<K: Into<Option<BuildEventKind>>, M: FnOnce(Option<ErrorDetail>) -> K> Drop 
 /// The end event is produced by an internal drop-guard armed before the await, so
 /// it fires even if `fut` is cancelled mid-await. `at_unix_ms` is stamped on both
 /// the start and end events. Call sites stay a single wrapping expression.
+///
+/// A scope that is dropped ends here as one with no error does. One whose end
+/// says how a target went must not: see [`emit_scope_with`].
 pub async fn emit_scope<T>(
     rs: &RequestState,
     start: BuildEventKind,
@@ -221,7 +237,12 @@ pub async fn emit_scope<T>(
     emit_scope_with(
         rs,
         start,
-        make_end,
+        |end| {
+            make_end(match end {
+                ScopeEnd::Failed(e) => Some(*e),
+                ScopeEnd::Ok | ScopeEnd::Dropped => None,
+            })
+        },
         |e| (e, None::<std::future::Ready<()>>),
         fut,
     )
@@ -235,13 +256,14 @@ pub async fn emit_scope<T>(
 /// that leaves it where `make_end` reads it. The failure's detail is taken
 /// from the error as the body returned it, first, so a scope cancelled
 /// during that await still ends as the failure it was, without what the
-/// await would have added. `make_end` may build none, for an end that is not
+/// await would have added. `make_end` is told a scope that was dropped from
+/// one that succeeded ([`ScopeEnd`]). It may build none, for an end that is not
 /// one yet ([`RequestState::withhold_end`]), and `start` may be none, for the
 /// scope that goes on after it.
 pub async fn emit_scope_with<T, F: Future<Output = ()>, K: Into<Option<BuildEventKind>>>(
     rs: &RequestState,
     start: impl Into<Option<BuildEventKind>>,
-    make_end: impl FnOnce(Option<ErrorDetail>) -> K + Send + 'static,
+    make_end: impl FnOnce(ScopeEnd) -> K + Send + 'static,
     on_error: impl FnOnce(anyhow::Error) -> (anyhow::Error, Option<F>),
     fut: impl Future<Output = anyhow::Result<T>>,
 ) -> anyhow::Result<T> {
@@ -251,15 +273,18 @@ pub async fn emit_scope_with<T, F: Future<Output = ()>, K: Into<Option<BuildEven
     let mut guard = EndGuard {
         data: Some(rs.data()),
         make_end: Some(make_end),
-        error: None,
+        end: ScopeEnd::Dropped,
         fetch: rs.fetch_scope(),
     };
     // The guard stays armed if this is cancelled mid-await, and drops at
     // return → emits *End.
     match fut.await {
-        Ok(v) => Ok(v),
+        Ok(v) => {
+            guard.end = ScopeEnd::Ok;
+            Ok(v)
+        }
         Err(e) => {
-            guard.error = Some(ErrorDetail::for_event(&e, &rs.data));
+            guard.end = ScopeEnd::Failed(Box::new(ErrorDetail::for_event(&e, &rs.data)));
             let (e, more) = on_error(e);
             if let Some(more) = more {
                 more.await;
@@ -338,7 +363,12 @@ mod tests {
             BuildEventKind::ResultStart {
                 addr: "//a:b".into(),
             },
-            end,
+            |how| {
+                end(match how {
+                    ScopeEnd::Failed(e) => Some(*e),
+                    ScopeEnd::Ok | ScopeEnd::Dropped => None,
+                })
+            },
             |e| {
                 let more = async {
                     awaiting.notify_one();

@@ -7,6 +7,7 @@ use crate::engine::error::{
     MissingDep, MultiError, RevisionChangedError, ShellNeedsSingleTarget, TargetFailure,
     TargetNotFoundError, UpstreamFailed,
 };
+use crate::engine::event::ScopeEnd;
 use crate::engine::provider::{
     GetError, GetRequest, GetResponse, ListRequest, ProbeRequest, ProviderExecutor, State,
     TargetSpec,
@@ -3726,7 +3727,7 @@ fn result_end_event(
 /// The `ResultEnd` of a target whose end was
 /// [withheld](RequestState::withhold_end) and that nobody built after that.
 pub(crate) fn never_built(addr: Addr) -> crate::engine::event::BuildEventKind {
-    let why = "not built: a query looked at what needs it, and skipped that";
+    let why = "not built: what asked for it went on, or ended, without it";
     bare_end(addr, Some(why.to_owned()))
 }
 
@@ -3782,7 +3783,8 @@ enum EndBlame {
     /// None yet ([`RequestState::withhold_end`]): it failed for a cycle met
     /// under a query's look. The query skips its candidate for that and says
     /// so; nobody's build failed, and whoever needs this target builds it
-    /// again.
+    /// again. (A scope that is dropped is withheld too, as
+    /// [`ScopeEnd::Dropped`]: it has no failure to decide this by.)
     Withheld,
 }
 
@@ -5265,12 +5267,23 @@ impl Engine {
             // a consumer learns a target's outcome, so it is where `upstream_of`
             // (root vs collateral), the exit status, the log tail and a timeout
             // belong.
-            move |error| {
+            move |end| {
                 let blame = std::mem::take(&mut *end_blame.lock());
-                if matches!(blame, EndBlame::Withheld) {
-                    end_rs.withhold_end(end_addr);
-                    return None;
-                }
+                let error = match end {
+                    // Dropped, it made nothing and failed no one: a look that
+                    // is given up drops the build its `get` had under way.
+                    // Whoever needs this target builds it again.
+                    ScopeEnd::Dropped => {
+                        end_rs.withhold_end(end_addr);
+                        return None;
+                    }
+                    ScopeEnd::Failed(_) if matches!(blame, EndBlame::Withheld) => {
+                        end_rs.withhold_end(end_addr);
+                        return None;
+                    }
+                    ScopeEnd::Failed(e) => Some(*e),
+                    ScopeEnd::Ok => None,
+                };
                 Some(result_end_event(
                     &end_rs,
                     &end_addr,

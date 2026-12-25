@@ -465,9 +465,10 @@ pub enum BuildEventKind {
         /// it, and on every skipped, cancelled or successful end.
         ///
         /// Set together with `cancelled` on the end of a target that was
-        /// started only for a query to look at what needs it, and that
-        /// nobody built after that: it closes the row, and a consumer counts
-        /// it as nothing, not even as stopped.
+        /// started and never built: only for a query to look at what needs
+        /// it, or for something that was dropped before it was done, and
+        /// nobody built it after that. It closes the row, and a consumer
+        /// counts it as nothing, not even as stopped.
         ///
         /// Not skew-safe in the other direction: a consumer that predates
         /// it reads a duplicate end as one more failure and double-counts
