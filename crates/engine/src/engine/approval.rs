@@ -227,7 +227,7 @@ impl Engine {
     /// names into the durable cache, then wait its manifest out of the write
     /// queue. A source file is the workspace's own and is only checked
     /// present.
-    async fn persist_origin(
+    pub(super) async fn persist_origin(
         &self,
         origin: &Origin,
         ctoken: &(dyn hcore::hasync::Cancellable + Send + Sync),

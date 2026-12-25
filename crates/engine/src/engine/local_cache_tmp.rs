@@ -537,6 +537,56 @@ mod tests {
             .contains_key(&(a.format(), h.to_string(), n.to_string()))
     }
 
+    /// A durable write lost without an error, as in a batch the sqlite writer
+    /// failed to commit, fails the persist: every entry is still served from
+    /// memory, no manifest names a blob that is not there, and trying again
+    /// stores the whole revision.
+    #[test]
+    fn a_revision_whose_write_is_lost_stays_in_memory() {
+        use crate::engine::local_cache::MANIFEST_CURRENT;
+        use crate::engine::local_cache_test_double::ForwardingCache;
+        use std::sync::atomic::AtomicBool;
+
+        let entries = [
+            ("a", b"aaa".as_slice()),
+            ("b", b"bbb"),
+            (MANIFEST_CURRENT, b"names a and b"),
+        ];
+        for lost in ["b", MANIFEST_CURRENT] {
+            let durable = Arc::new(RecordingCache::default());
+            let losing = Arc::new(AtomicBool::new(true));
+            let lossy = ForwardingCache::new(durable.clone() as Arc<dyn LocalCache>).loses_write({
+                let losing = Arc::clone(&losing);
+                move |_, _, name| name == lost && losing.load(Ordering::SeqCst)
+            });
+            let tmp = LocalCacheTmp::new(Arc::new(lossy), 1024, 1024 * 1024);
+            let a = addr();
+            for (name, bytes) in entries {
+                write_all(&tmp, &a, "h_1", name, bytes);
+            }
+
+            let e = tmp.persist_revision(&a, "h_1").expect_err("a lost write");
+            assert!(format!("{e:#}").contains("did not store"), "{e:#}");
+            assert_eq!(
+                tmp.resident_names(&a.format(), "h_1").len(),
+                entries.len(),
+                "an entry left memory, {lost} lost"
+            );
+            for (name, bytes) in entries {
+                assert_eq!(read_all(&tmp, &a, "h_1", name), bytes, "{lost} lost");
+            }
+            assert!(!durable_has(&durable, &a, "h_1", MANIFEST_CURRENT));
+
+            losing.store(false, Ordering::SeqCst);
+            let moved = tmp.persist_revision(&a, "h_1").expect("tried again");
+            assert_eq!(moved, entries.len());
+            assert!(!tmp.is_resident(&a, "h_1"));
+            for (name, bytes) in entries {
+                assert_eq!(read_all(&*durable, &a, "h_1", name), bytes);
+            }
+        }
+    }
+
     #[test]
     fn small_entry_stays_in_mem_and_skips_durable() {
         let durable = Arc::new(RecordingCache::default());

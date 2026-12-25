@@ -90,6 +90,7 @@ struct Saying {
     runs: Arc<AtomicUsize>,
     /// Every run stops here, holding the target's gateway.
     gate: Option<Arc<Gate>>,
+    uncached: bool,
 }
 
 #[async_trait::async_trait]
@@ -117,7 +118,11 @@ impl Driver for Saying {
                         paths: vec![],
                     })
                     .collect(),
-                cache: CacheConfig::on(true),
+                cache: if self.uncached {
+                    CacheConfig::off()
+                } else {
+                    CacheConfig::on(true)
+                },
                 hash: vec![1, 2, 3, 4],
                 ..Default::default()
             },
@@ -178,6 +183,8 @@ struct Setup<'a> {
     wrap: Option<fn(ForwardingCache, Arc<Gate>) -> ForwardingCache>,
     /// The gate `wrap`'s hooks stop at.
     cache_gate: Option<&'a GateKeeper>,
+    /// The target is not cacheable.
+    uncached: bool,
 }
 
 /// An engine on `home` whose [`TARGET`] is built by [`Saying`]. No memory
@@ -215,6 +222,7 @@ fn engine(
         says,
         runs: Arc::clone(runs),
         gate: setup.gate.map(|g| Arc::clone(&g.0)),
+        uncached: setup.uncached,
     };
     engine.register_driver(move |_| Box::new(driver))?;
     let provider = pluginstatictarget::Provider::new(vec![pluginstatictarget::Target {
@@ -493,6 +501,128 @@ async fn drained(pending: crate::engine::sandbox_cleaner::PendingCounter) {
         }
     })
     .await;
+}
+
+/// One request of `engine`, to the end of its background work.
+async fn build_to_the_end(engine: &Arc<Engine>, force: bool) -> anyhow::Result<()> {
+    let run = Build::start(engine, force);
+    let pending = run.rs.bg_pending();
+    drop(run.end().await.0?);
+    drained(pending).await;
+    Ok(())
+}
+
+/// A manifest that lands after a rebuild replaced it, and after its blobs were
+/// deleted as superseded, names nothing that is there: what an engine that
+/// `says` then reads, and how often the target ran, with `remote` holding the
+/// first build or without one. Two runs are the first build, by an engine that
+/// says "one", and the rebuild.
+async fn resolve_after_a_late_manifest(
+    says: &'static str,
+    remote: Option<&std::path::Path>,
+) -> anyhow::Result<(BTreeMap<String, String>, usize)> {
+    let home = hcore::fsutil::tempdir()?;
+    let runs = Arc::new(AtomicUsize::new(0));
+    let with_remote = || Setup {
+        remote,
+        ..Default::default()
+    };
+    let one = engine(home.path(), "one", &runs, with_remote())?;
+    build_to_the_end(&one, false).await?;
+    let (hashin, old) = revision(&one)?;
+    let manifest = crate::engine::local_cache::MANIFEST_CURRENT;
+    let mut late = Vec::new();
+    std::io::Read::read_to_end(
+        &mut one.local_cache.reader(&target(), &hashin, manifest)?.reader,
+        &mut late,
+    )?;
+
+    let two = engine(home.path(), "two", &runs, Setup::default())?;
+    build_to_the_end(&two, true).await?;
+    let stored = two.local_cache.list_entry_names(&target(), &hashin)?;
+    assert!(
+        old.artifacts.iter().all(|a| !stored.contains(&a.name)),
+        "precondition: the old blobs were reclaimed: {stored:?}"
+    );
+    let mut w = two.local_cache.writer(&target(), &hashin, manifest)?;
+    std::io::Write::write_all(&mut w, &late)?;
+    w.commit()?;
+    assert!(
+        same_blobs(&revision(&two)?.1, &old),
+        "precondition: the late manifest is the one stored"
+    );
+
+    let reader = engine(home.path(), says, &runs, with_remote())?;
+    let read = files(&*build(&reader, false).await?)?;
+    Ok((read, runs.load(Ordering::SeqCst)))
+}
+
+/// The engine that finds it reproduces the outputs it names: other ones would
+/// be a changed revision, as for any hit whose blobs are gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_manifest_landing_after_its_blobs_were_reclaimed_is_rebuilt() -> anyhow::Result<()> {
+    let (read, runs) = resolve_after_a_late_manifest("one", None).await?;
+    assert_eq!(read, said("one"));
+    assert_eq!(runs, 3, "the target was not rebuilt once");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_manifest_landing_after_its_blobs_were_reclaimed_is_pulled() -> anyhow::Result<()> {
+    let remote = hcore::fsutil::tempdir()?;
+    let (read, runs) = resolve_after_a_late_manifest("three", Some(remote.path())).await?;
+    assert_eq!(read, said("one"), "the uploaded build's bytes");
+    assert_eq!(runs, 2, "the target was rebuilt, not pulled");
+    Ok(())
+}
+
+/// An approval stores a notice input held in memory under its target's gateway.
+/// While it waits for that, still reading the input, whoever holds the gateway
+/// builds the target to the end: the wait is not one that build waits for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn storing_a_notice_input_does_not_hold_up_a_build_of_it() -> anyhow::Result<()> {
+    let home = hcore::fsutil::tempdir()?;
+    let runs = Arc::new(AtomicUsize::new(0));
+    let uncached = || Setup {
+        uncached: true,
+        ..Default::default()
+    };
+    let asking = engine(home.path(), "one", &runs, uncached())?;
+    let request = Build::start(&asking, false);
+    let rs = Arc::clone(&request.rs);
+    let notice = request.end().await.0?;
+    let origin = notice.artifacts[0].origin().context("origin")?;
+    let hcore::hartifactcontent::Origin::Cache { revision, .. } = &origin else {
+        anyhow::bail!("not a cache revision: {origin:?}");
+    };
+    assert!(asking.local_cache_tmp.is_resident(&target(), revision));
+
+    let running = GateKeeper::new();
+    let gated = Setup {
+        gate: Some(&running),
+        ..uncached()
+    };
+    let other = engine(home.path(), "two", &runs, gated)?;
+    let building = Build::start(&other, false);
+    running.reached().await;
+
+    let mut storing = std::pin::pin!(asking.persist_origin(&origin, rs.ctoken()));
+    assert!(
+        futures::poll!(storing.as_mut()).is_pending(),
+        "stored without the gateway"
+    );
+    // The waiter is not polled meanwhile, so nothing it would do later helps.
+    running.open();
+    let built = building.end().await.0?;
+    assert_eq!(files(&built)?, said("two"));
+
+    within("the notice input was not stored", storing).await?;
+    assert!(!asking.local_cache_tmp.is_resident(&target(), revision));
+    assert_eq!(files(&notice)?, said("one"));
+    // The request goes on, to wait for the approval, without the gateway.
+    build(&other, false).await?;
+    assert_eq!(runs.load(Ordering::SeqCst), 3);
+    Ok(())
 }
 
 /// An upload that has read its manifest finishes with that build's blobs while
