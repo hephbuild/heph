@@ -36,6 +36,8 @@ async fn within<T>(what: &str, f: impl Future<Output = T>) -> T {
 struct Gate {
     reached: Semaphore,
     opened: Semaphore,
+    /// The cache entries whose hook stopped here.
+    names: parking_lot::Mutex<Vec<String>>,
 }
 
 impl Gate {
@@ -59,6 +61,7 @@ impl GateKeeper {
         Self(Arc::new(Gate {
             reached: Semaphore::new(0),
             opened: Semaphore::new(0),
+            names: Default::default(),
         }))
     }
 
@@ -349,5 +352,204 @@ async fn the_loser_of_a_miss_shares_the_result_the_winner_still_holds() -> anyho
     assert_eq!(files(&*shared?)?, said("one"), "the winner's bytes");
     assert_eq!(runs.load(Ordering::SeqCst), 1, "the loser ran the target");
     assert_eq!(files(&held)?, said("one"));
+    Ok(())
+}
+
+/// A rebuild cancelled with a new blob stored and its manifest not yet queued
+/// leaves the revision it was replacing: a hit, on its own bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rebuild_cancelled_before_its_manifest_leaves_the_old_revision() -> anyhow::Result<()> {
+    let home = hcore::fsutil::tempdir()?;
+    let runs = Arc::new(AtomicUsize::new(0));
+    let first = engine(home.path(), "one", &runs, Setup::default())?;
+    drop(build(&first, false).await?);
+    let (hashin, before) = revision(&first)?;
+
+    let stored = GateKeeper::new();
+    let gated = Setup {
+        cache_gate: Some(&stored),
+        wrap: Some(|cache, gate| {
+            cache.on_writer_done(move |_, _, name| {
+                if name.contains("out_a") {
+                    gate.names.lock().push(name.to_string());
+                    gate.pass_blocking();
+                }
+            })
+        }),
+        ..Default::default()
+    };
+    let second = engine(home.path(), "two", &runs, gated)?;
+    let cancelled = Build::start(&second, true);
+    stored.reached().await;
+    let new_blob = stored.0.names.lock().join(",");
+    // Asked of the engine that wrote it, which waits out its own write queue.
+    assert!(
+        second.local_cache.exists(&target(), &hashin, &new_blob)?
+            && before.artifacts.iter().all(|a| a.name != new_blob),
+        "precondition: {new_blob} is stored, and is not the old revision's"
+    );
+
+    // Cancelled and abandoned. The token alone would not stop it: a store that
+    // has begun runs to its end while someone awaits it, and lands whole.
+    cancelled.rs.ctoken().cancel();
+    cancelled.task.abort();
+    drop(cancelled);
+    // The gateway frees once nothing of the build is left to queue a manifest.
+    // Its blob write is still at the gate, so none was queued before either.
+    let (addr, ct) = (target(), StdCancellationToken::new());
+    let gateway = first.result_lock().lock_target(&addr, &ct);
+    drop(within("the cancelled build kept the gateway", gateway).await?);
+    stored.open();
+
+    let (_, after) = revision(&first)?;
+    assert!(
+        same_blobs(&before, &after),
+        "the cancelled rebuild replaced {before:?} with {after:?}"
+    );
+    assert_eq!(files(&*build(&first, false).await?)?, said("one"));
+    assert_eq!(runs.load(Ordering::SeqCst), 2, "the old revision is a hit");
+    Ok(())
+}
+
+/// A revision whose blobs are gone, resolved by an engine that says "one"
+/// while another build of it, one that `says`, holds the gateway: what the
+/// resolution returned and emitted, and how often the target ran. Two runs are
+/// the first build and the other one; a third is the resolution's own.
+async fn resolve_unavailable_beside_a_build(
+    says: &'static str,
+) -> anyhow::Result<(
+    anyhow::Result<BTreeMap<String, String>>,
+    Vec<BuildEventKind>,
+    usize,
+)> {
+    let home = hcore::fsutil::tempdir()?;
+    let runs = Arc::new(AtomicUsize::new(0));
+    let ours = engine(home.path(), "one", &runs, Setup::default())?;
+    drop(build(&ours, false).await?);
+    let (hashin, manifest) = revision(&ours)?;
+    for artifact in &manifest.artifacts {
+        ours.local_cache
+            .delete(&target(), &hashin, &artifact.name)?;
+    }
+
+    let running = GateKeeper::new();
+    let gated = Setup {
+        gate: Some(&running),
+        ..Default::default()
+    };
+    let other = engine(home.path(), says, &runs, gated)?;
+    let rebuild = Build::start(&other, true);
+    running.reached().await;
+    let mut waiting = Build::start(&ours, false);
+    waiting.waits_for_the_gateway().await;
+    running.open();
+    drop(rebuild.end().await.0?);
+
+    let (res, events) = waiting.end().await;
+    let hits = count(
+        &events,
+        |e| matches!(e, BuildEventKind::CacheOutcome { outcome, .. } if *outcome == hcore::events::CacheOutcomeKind::LocalHit),
+    );
+    assert_eq!(hits, 1, "precondition: a hit, taken as one: {events:?}");
+    let res = res.and_then(|r| files(&r));
+    Ok((res, events, runs.load(Ordering::SeqCst)))
+}
+
+fn taken_back(events: &[BuildEventKind]) -> usize {
+    count(events, |e| {
+        matches!(e, BuildEventKind::CacheHitRebuilt { .. })
+    })
+}
+
+/// The build it waited for restored the outputs: they are read from there, and
+/// the hit it announced stands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unavailable_blobs_restored_by_another_build_are_a_hit() -> anyhow::Result<()> {
+    let (res, events, runs) = resolve_unavailable_beside_a_build("one").await?;
+    assert_eq!(res?, said("one"));
+    assert_eq!(runs, 2, "the target was rebuilt again");
+    assert_eq!(taken_back(&events), 0, "{events:?}");
+    Ok(())
+}
+
+/// The build it waited for stored other outputs. A dependent may have folded
+/// the ones this request announced, so it gets neither those nor a rebuild.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unavailable_blobs_replaced_by_other_outputs_are_a_changed_revision() -> anyhow::Result<()>
+{
+    let (res, events, runs) = resolve_unavailable_beside_a_build("two").await?;
+    let err = res.expect_err("other outputs than the request resolved");
+    assert!(revision_changed(&err).is_some(), "{err:#}");
+    assert_eq!(runs, 2, "the target was rebuilt again");
+    assert_eq!(taken_back(&events), 0, "{events:?}");
+    Ok(())
+}
+
+/// Wait for a request's background work: its uploads and trims.
+async fn drained(pending: crate::engine::sandbox_cleaner::PendingCounter) {
+    within("background work did not end", async {
+        while pending.load(Ordering::Acquire) > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+}
+
+/// An upload that has read its manifest finishes with that build's blobs while
+/// another build replaces the manifest: the remote never pairs one build's
+/// manifest with the other's bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upload_overtaken_by_a_rebuild_stores_one_build() -> anyhow::Result<()> {
+    let home = hcore::fsutil::tempdir()?;
+    let remote = hcore::fsutil::tempdir()?;
+    let runs = Arc::new(AtomicUsize::new(0));
+    // Only the upload reads blobs here, and only once it has the manifest.
+    let copying = GateKeeper::new();
+    let uploads = Setup {
+        remote: Some(remote.path()),
+        cache_gate: Some(&copying),
+        wrap: Some(|cache, gate| {
+            cache.on_reader(move |_, _, name| {
+                if name.contains("out_b") {
+                    gate.pass_blocking();
+                }
+            })
+        }),
+        ..Default::default()
+    };
+    let uploader = engine(home.path(), "one", &runs, uploads)?;
+    let uploading = Build::start(&uploader, false);
+    let upload = uploading.rs.bg_pending();
+    drop(uploading.end().await.0?);
+    copying.reached().await;
+    let (_, before) = revision(&uploader)?;
+
+    // Without the remote, so the upload in flight is the only one.
+    let other = engine(home.path(), "two", &runs, Setup::default())?;
+    let rebuild = Build::start(&other, true);
+    let trims = rebuild.rs.bg_pending();
+    drop(rebuild.end().await.0?);
+    drained(trims).await;
+    let (_, after) = revision(&other)?;
+    assert!(
+        !same_blobs(&before, &after),
+        "precondition: the rebuild replaced the manifest"
+    );
+
+    copying.open();
+    drained(upload).await;
+
+    let elsewhere = hcore::fsutil::tempdir()?;
+    let reads = Setup {
+        remote: Some(remote.path()),
+        ..Default::default()
+    };
+    let reader = engine(elsewhere.path(), "three", &runs, reads)?;
+    let pulled = build(&reader, false).await?;
+    assert_eq!(files(&pulled)?, said("one"), "the uploaded build's bytes");
+    let mut hashouts: Vec<_> = pulled.artifacts_meta.iter().map(|m| &m.hashout).collect();
+    hashouts.sort();
+    assert_eq!(hashouts, ["one-a", "one-b"]);
+    assert_eq!(runs.load(Ordering::SeqCst), 2, "the revision was pulled");
     Ok(())
 }
