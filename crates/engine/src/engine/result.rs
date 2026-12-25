@@ -6530,12 +6530,20 @@ impl Engine {
                 return Ok(self.local_hit(&rs, addr, hashin, manifest, read).await);
             }
             probe @ (Probe::Absent | Probe::Stale { .. }) => {
-                // A stale entry (I5, D27) is a miss with a reason. It is left
-                // as it is: a re-run stores its blobs under names of their own
-                // and only then replaces the manifest, so one cut short leaves
-                // the old entry whole, and as stale as it was.
+                // A stale entry (I5, D27) is a miss with a reason. One whose
+                // host path is gone loses its manifest here, before the re-run:
+                // the re-run may bring the path back long before it is done, or
+                // fail after it did, and the entry would read as live again.
+                // The gateway is enough for that: whoever resolved the entry
+                // reads its blobs, which stay. An expired entry is left as it
+                // is, since nothing makes it young again.
                 let stale = match probe {
-                    Probe::Stale { reason, manifest } => Some((reason, manifest)),
+                    Probe::Stale { reason, manifest } => {
+                        if matches!(reason, StaleReason::HostPathGone { .. }) {
+                            self.delete_stale_manifest(addr, hashin).await?;
+                        }
+                        Some((reason, manifest))
+                    }
                     _ => None,
                 };
                 // The settled local miss: both probes came back empty, the last
@@ -8404,6 +8412,18 @@ impl Engine {
             });
         }
         Ok(probe)
+    }
+
+    /// Delete the manifest of an entry whose host path is gone, so that nothing
+    /// takes it for a hit once the path is back (I5). Only a v3 manifest
+    /// declares host paths. The caller holds the target's gateway. The blobs
+    /// stay, for a request that already resolved the entry.
+    async fn delete_stale_manifest(&self, addr: &Addr, hashin: &str) -> anyhow::Result<()> {
+        use crate::engine::local_cache::MANIFEST_V3;
+        let (cache, a, h) = (self.local_cache.clone(), addr.clone(), hashin.to_owned());
+        hcore::blocking::run(move || cache.delete_all(&a, &h, &[MANIFEST_V3]))
+            .await
+            .with_context(|| format!("deleting the stale cache entry of {addr}"))
     }
 
     /// Public, tracked. Records `parent → addr` in `dep_dag` and updates `parent`
@@ -17395,12 +17415,11 @@ mod tests {
         Ok(())
     }
 
-    /// A re-run of a stale entry stores its blobs beside the old ones and
-    /// replaces the manifest last. One that commits a blob and then fails
-    /// leaves the old entry whole: a hit on its own bytes once the path is
-    /// back, never the old manifest naming the new bytes.
+    /// I5: a stale entry's manifest is deleted before its re-run. A re-run that
+    /// brings the path back and then fails leaves the entry absent, so the next
+    /// run misses instead of taking the old entry for a hit.
     #[tokio::test]
-    async fn stale_rerun_failing_after_a_blob_leaves_the_old_entry() -> anyhow::Result<()> {
+    async fn stale_rerun_failing_after_a_blob_leaves_no_entry() -> anyhow::Result<()> {
         let store = tempdir()?;
         let path = store.path().join("x");
         let count = SArc::new(AtomicUsize::new(0));
@@ -17411,8 +17430,11 @@ mod tests {
         let (engine, _home, addr) = host_path_engine(driver)?;
 
         run_host_path_target(&engine, engine.new_state(), &addr).await?;
-        let first = manifests_of(&engine, &addr)?;
-        assert_eq!(first.len(), 1, "the first run wrote");
+        assert_eq!(
+            manifests_of(&engine, &addr)?.len(),
+            1,
+            "the first run wrote"
+        );
         std::fs::remove_file(&path)?;
 
         let err = run_host_path_target(&engine, engine.new_state(), &addr)
@@ -17421,14 +17443,14 @@ mod tests {
         assert!(format!("{err:#}").contains("broken"), "{err:#}");
         assert_eq!(count.load(Ordering::SeqCst), 2, "the stale entry re-ran");
         assert!(path.exists(), "the re-run brought the path back");
-        assert_eq!(
-            manifests_of(&engine, &addr)?.len(),
-            1,
-            "the failed re-run replaced nothing"
+        assert!(
+            manifests_of(&engine, &addr)?.is_empty(),
+            "the stale manifest is gone and the failed re-run committed none"
         );
 
-        run_host_path_target(&engine, engine.new_state(), &addr).await?;
-        assert_eq!(count.load(Ordering::SeqCst), 2, "the old entry is a hit");
+        // Absent, not live: the next run misses and runs again.
+        drop(run_host_path_target(&engine, engine.new_state(), &addr).await);
+        assert_eq!(count.load(Ordering::SeqCst), 3, "the next run missed");
         Ok(())
     }
 

@@ -1805,8 +1805,8 @@ async fn waiting_lookups_past_the_spawn_limit_do_not_block_a_provider_build() ->
 /// closure walk; B the same with `tb`, `d2` and `xb`. Both walks build
 /// `//gen:b`, which needs `d1` and `d2`, and both entries went stale meanwhile
 /// (the host path each declares is gone), so A's walk rebuilds `d2`, which B
-/// reads, and B's `d1`, which A reads. No request's graph shows that cycle:
-/// the blocked rebuilds announce themselves, and the waiting lookups let go.
+/// reads, and B's `d1`, which A reads. No request's graph shows that cycle. A
+/// rebuild waits for no reader, so it closes on neither.
 async fn a_lock_cycle_between_two_requests(two_engines: bool) -> anyhow::Result<()> {
     let host = tempfile::tempdir()?;
     let (p1, p2) = (host.path().join("d1"), host.path().join("d2"));
@@ -1882,11 +1882,10 @@ async fn a_lock_cycle_between_two_requests(two_engines: bool) -> anyhow::Result<
         (2, 2),
         "each stale dependency was rebuilt once, by whichever walk got to it first"
     );
-    assert!(
-        skipped() > 2,
-        "//gen:b in each request, and at least one lookup that let go: {}",
-        skipped()
-    );
+    // Whichever walk builds `//gen:b` skips the cache for it. The other one
+    // may find it built, and the lookups wait for their walks unless a rebuild
+    // happens to be waiting for the other request's.
+    assert!(skipped() > 0, "//gen:b, built under a walk");
     assert_eq!(on_a.blocked_targets_for_test(), 0);
     assert_eq!(on_b.blocked_targets_for_test(), 0);
     Ok(())

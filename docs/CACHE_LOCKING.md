@@ -19,6 +19,11 @@ A rebuild (`--force`, a stale entry) takes only the gateway. It stores its blobs
 under fresh names and replaces the manifest last, so whoever reads the old
 blobs keeps them, and the rebuild never waits for readers.
 
+An entry that is stale because a host path it declares is gone loses its
+manifest before the rebuild starts. The rebuild may bring the path back long
+before it is done, or fail after it did, and the old entry would pass for a hit
+again.
+
 Nothing waits for a reader while it holds a lock. `heph tool gc` skips a
 revision that is being read. `heph tool clean` waits for its readers, holding
 nothing while it does.
