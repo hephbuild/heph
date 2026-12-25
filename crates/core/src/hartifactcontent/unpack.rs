@@ -4,7 +4,7 @@ use std::fs;
 use std::fs::OpenOptions;
 use std::io;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Component, Path};
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -131,6 +131,21 @@ fn unpack_inner(
         if links == Links::Skip && matches!(entry.kind, WalkEntryKind::Symlink { .. }) {
             tracing::warn!(path = %entry.path.display(), dst = %dst.display(), "symlink member not unpacked: only files are");
             continue;
+        }
+        // Joined to `dst`, an absolute path replaces it and a `..` climbs out
+        // of it. No output needs either: `tar::Builder` refuses to pack them
+        // (but for a `..` past a path's first 100 bytes).
+        if entry.path.components().any(|c| {
+            matches!(
+                c,
+                Component::RootDir | Component::Prefix(_) | Component::ParentDir
+            )
+        }) {
+            anyhow::bail!(
+                "entry {:?} is absolute or has a `..`: unpacking it could write outside {:?}",
+                entry.path,
+                dst
+            );
         }
         let dest = dst.join(&entry.path);
         if let Some(parent) = dest.parent()
@@ -294,6 +309,48 @@ mod tests {
         let mut buf = Vec::new();
         packer.pack(&mut buf).unwrap();
         buf
+    }
+
+    /// One file, `hi`, at whatever path it is given.
+    struct OneFile(PathBuf);
+
+    impl Content for OneFile {
+        fn reader(&self) -> anyhow::Result<Box<dyn Read>> {
+            anyhow::bail!("not used")
+        }
+        fn walk(&self) -> anyhow::Result<Box<dyn Iterator<Item = anyhow::Result<WalkEntry>> + '_>> {
+            Ok(Box::new(std::iter::once(Ok(WalkEntry {
+                path: self.0.clone(),
+                kind: WalkEntryKind::File {
+                    data: Box::new(Cursor::new(b"hi".to_vec())),
+                    x: false,
+                    size: 2,
+                },
+            }))))
+        }
+        fn hashout(&self) -> anyhow::Result<String> {
+            Ok(String::new())
+        }
+    }
+
+    /// An entry whose path leaves `dst` is refused before anything is made for
+    /// it. Every path here stays inside the test's own directory.
+    #[test]
+    fn an_entry_that_leaves_the_destination_is_refused() {
+        for escape in ["absolute", "..", "in/../.."] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let dst = tmp.path().join("dst");
+            std::fs::create_dir(&dst).expect("mkdir");
+            let path = match escape {
+                "absolute" => tmp.path().join("new/escaped"),
+                up => Path::new(up).join("new/escaped"),
+            };
+            let res = unpack(&OneFile(path), &dst, None, None);
+            assert!(!tmp.path().join("new").exists(), "{escape}: written out");
+            let msg = format!("{:#}", res.expect_err(escape));
+            assert!(msg.contains("outside"), "{escape}: {msg}");
+            assert!(!dst.join("in").exists(), "{escape}: nothing is created");
+        }
     }
 
     #[test]

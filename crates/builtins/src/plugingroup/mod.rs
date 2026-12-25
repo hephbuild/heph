@@ -94,7 +94,8 @@ impl GroupSpec {
             strip_prefix: self.strip_prefix.clone(),
             prefix: self.prefix.clone(),
             rename: self.rename.clone(),
-        };
+        }
+        .with_checked_destinations()?;
         // A string `rename` fixes the destination outright, so a
         // `strip_prefix`/`prefix` alongside it would be computed and thrown
         // away. Rejecting the combination is clearer than silently ignoring
@@ -286,7 +287,9 @@ impl hplugin::driver::Driver for Driver {
         _ctoken: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<ParseResponse> {
         let spec = GroupSpec::from(&req.target_spec.config).context("parse group config")?;
-        let transform = spec.transform().context("group config")?;
+        let transform = spec
+            .transform()
+            .with_context(|| format!("group {} config", req.target_spec.addr.format()))?;
         let deps = GroupDeps::new(spec.deps).context("group config: `deps`")?;
         let relocating = !transform.is_identity();
         let named = deps.named();
@@ -1506,6 +1509,70 @@ mod tests {
                 assert!(msg.contains(part), "{part} is not in: {msg}");
             }
         }
+    }
+
+    fn rename_dict(entries: &[(&str, &str)]) -> Value {
+        Value::Map(
+            entries
+                .iter()
+                .map(|(src, dst)| ((*src).to_owned(), Value::String((*dst).into())))
+                .collect(),
+        )
+    }
+
+    /// A destination that leaves the sandbox, or that names nothing, is refused
+    /// where the group is parsed.
+    #[tokio::test]
+    async fn a_destination_outside_the_sandbox_is_refused_at_parse() {
+        for (value, why) in [
+            ("/", "absolute"),
+            ("/opt/app", "absolute"),
+            ("..", "`..`"),
+            ("../../x", "`..`"),
+            ("a/../b", "`..`"),
+            ("a/..", "`..`"),
+            ("", "empty"),
+            (".", "empty"),
+            ("./", "empty"),
+        ] {
+            for (option, config) in [
+                ("prefix", Value::String(value.into())),
+                ("rename", Value::String(value.into())),
+                ("rename", rename_dict(&[("a/x", value)])),
+            ] {
+                let err = try_parse(&[(option, config)])
+                    .await
+                    .err()
+                    .unwrap_or_else(|| panic!("{option} {value:?} is accepted"));
+                let msg = format!("{err:#}");
+                for part in ["//pkg:g", option, &format!("{value:?}"), why] {
+                    assert!(msg.contains(part), "{option} {value:?}: {part} in {msg}");
+                }
+            }
+        }
+    }
+
+    /// Two spellings of one destination are one path, for the check within a
+    /// dep, the check across deps, and what a consumer stages.
+    #[tokio::test]
+    async fn spellings_of_one_destination_are_one_path() {
+        let twice = rename_dict(&[("a/cfg", "etc/cfg"), ("b/cfg", "./etc//cfg/")]);
+        let def = parse_group(&[("rename", twice)]).await;
+        for deps in [&[&["a/cfg", "b/cfg"][..]][..], &[&["a/cfg"], &["b/cfg"]]] {
+            let msg = format!("{:#}", run_group_err(&def, deps).await);
+            assert!(msg.contains("collision"), "{msg}");
+        }
+
+        let mut seen = Vec::new();
+        for prefix in ["lib/x", "./lib//x/"] {
+            let def = parse_group(&[("prefix", Value::String(prefix.into()))]).await;
+            let resp = run_group(&def, &[&["f"]]).await.expect("run");
+            let artifact = resp.artifacts.first().expect("a view");
+            let paths = hcore::hartifactcontent::Content::entry_paths(artifact).expect("paths");
+            let paths: Vec<_> = paths.into_iter().map(|p| p.into_os_string()).collect();
+            seen.push((artifact.hashout.clone(), paths));
+        }
+        assert_eq!(seen[0], seen[1], "one hashout and one spelling");
     }
 
     /// `//a:t[a/out/x]` gives the group `x` and nothing else, so the file it
