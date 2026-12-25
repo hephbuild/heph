@@ -51,13 +51,13 @@ done
 exit 0
 "#;
 
-struct Fake {
+pub(crate) struct Fake {
     dir: tempfile::TempDir,
-    bin: PathBuf,
+    pub(crate) bin: PathBuf,
 }
 
 impl Fake {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let bin = dir.path().join("docker");
         // Not `fs::write` + `set_permissions`: tests run in parallel, and a

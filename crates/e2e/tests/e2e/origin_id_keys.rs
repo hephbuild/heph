@@ -6,7 +6,12 @@
 //! rename or a reorder that hands the run the same files in the same places
 //! moves neither, because `$SRC` lists the files of a name by path.
 
-use crate::group_scoped_keys::{build, rewrite_build, workspace};
+#![expect(
+    clippy::panic_in_result_fn,
+    reason = "restriction/style lints scoped to production code; tests are exempt"
+)]
+
+use crate::group_scoped_keys::{Built, build, build_all, rewrite_build, workspace};
 use anyhow::Context as _;
 
 /// Build `//p:use` of `before`, then of `after`, in one workspace: the output
@@ -653,4 +658,210 @@ async fn a_text_file_that_moves_a_piece_of_its_path_into_its_text_moves_the_key(
             + &using("deps = [\":t\"]", "cat $SRC > $OUT")
     };
     assert_moves(&text("A", "q/p/z"), &text("Ap/q/", "z"), ["A", "Ap/q/"]).await
+}
+
+/// A target `name` writing `text` to `file`.
+fn leaf_at(name: &str, file: &str, text: &str) -> String {
+    format!(
+        "target(name = \"{name}\", driver = \"bash\", out = \"{file}\", \
+         run = \"printf {text} > $OUT\")\n"
+    )
+}
+
+/// A `use` of a driver that is no shell, and a `show` that prints what it made.
+fn shown(driver: &str, args: &str, show: &str) -> String {
+    format!(
+        "target(name = \"use\", driver = \"{driver}\", {args})\n\
+         target(name = \"show\", driver = \"bash\", out = \"show.out\", deps = [\":use\"], \
+         run = \"{show} > $OUT\")\n"
+    )
+}
+
+/// What `:show` prints of `before` and of `after`, and whether the key of
+/// `:use` is the same in both.
+async fn show_both(before: &str, after: &str) -> anyhow::Result<([String; 2], bool)> {
+    let ws = workspace("p", before);
+    let addrs = ["//p:use", "//p:show"];
+    let mut first = build_all(&ws, &addrs).await?;
+    rewrite_build(&ws, "p", after);
+    let mut second = build_all(&ws, &addrs).await?;
+    let last = |built: &mut Vec<Built>| built.pop().context("no build of :show");
+    let outs = [last(&mut first)?.out, last(&mut second)?.out];
+    let keys = [last(&mut first)?.hashin, last(&mut second)?.hashin];
+    Ok((outs, keys[0] == keys[1]))
+}
+
+/// An `archive.create` of the two deps, and the content of each member in
+/// name order.
+fn packed(deps: &str) -> String {
+    shown(
+        "archive.create",
+        &format!("deps = [{deps}], format = \"tar\", out = \"u.tar\""),
+        "tar -xOf $SRC",
+    )
+}
+
+#[tokio::test]
+async fn renaming_a_packed_dep_keeps_the_key() -> anyhow::Result<()> {
+    // The names sort the other way round after the rename.
+    let text = |one: &str, two: &str| {
+        [
+            leaf_at(one, "one.txt", "1"),
+            leaf_at(two, "two.txt", "2"),
+            packed(&format!("\":{one}\", \":{two}\"")),
+        ]
+        .concat()
+    };
+    let (outs, same_key) = show_both(&text("a", "b"), &text("z", "y")).await?;
+    assert_eq!(outs, ["12", "12"]);
+    assert!(same_key, "the key must stay");
+    Ok(())
+}
+
+#[tokio::test]
+async fn packed_deps_trading_contents_move_the_key() -> anyhow::Result<()> {
+    let text = |one: &str, two: &str| {
+        [
+            leaf_at("a", "one.txt", one),
+            leaf_at("b", "two.txt", two),
+            packed("\":a\", \":b\""),
+        ]
+        .concat()
+    };
+    let (outs, same_key) = show_both(&text("1", "2"), &text("2", "1")).await?;
+    assert_eq!(outs, ["12", "21"]);
+    assert!(!same_key, "the key must move");
+    Ok(())
+}
+
+/// Two archives, `one` of a file holding `1` and `two` of one holding `2`, and
+/// an `archive.extract` of `src`.
+fn extracted(one: &str, two: &str, src: &str) -> String {
+    let archive = |name: &str, text: &str| {
+        format!(
+            "{}target(name = \"{name}\", driver = \"archive.create\", deps = [\":f{text}\"], \
+             format = \"tar\", out = \"{text}/a.tar\", strip_prefix = \"p/d{text}\")\n",
+            leaf_at(&format!("f{text}"), &format!("d{text}/f.txt"), text)
+        )
+    };
+    [
+        archive(one, "1"),
+        archive(two, "2"),
+        shown("archive.extract", &format!("src = \":{src}\""), "cat $SRC"),
+    ]
+    .concat()
+}
+
+#[tokio::test]
+async fn renaming_an_extracted_archive_keeps_the_key() -> anyhow::Result<()> {
+    let (outs, same_key) = show_both(
+        &extracted("one", "two", "one"),
+        &extracted("renamed", "two", "renamed"),
+    )
+    .await?;
+    assert_eq!(outs, ["1", "1"]);
+    assert!(same_key, "the key must stay");
+    Ok(())
+}
+
+#[tokio::test]
+async fn extracting_another_archive_moves_the_key() -> anyhow::Result<()> {
+    let (outs, same_key) = show_both(
+        &extracted("one", "two", "one"),
+        &extracted("one", "two", "two"),
+    )
+    .await?;
+    assert_eq!(outs, ["1", "2"]);
+    assert!(!same_key, "the key must move");
+    Ok(())
+}
+
+/// Two templates, `one` and `two`, and a rendering of `src`.
+fn rendered(one: &str, two: &str, src: &str) -> String {
+    [
+        leaf_at(one, "one.tmpl", "'1{{ v }}'"),
+        leaf_at(two, "two.tmpl", "'2{{ v }}'"),
+        shown(
+            "template",
+            &format!("src = \":{src}\", out = \"u.txt\", vars = {{\"v\": \"x\"}}"),
+            "cat $SRC",
+        ),
+    ]
+    .concat()
+}
+
+#[tokio::test]
+async fn renaming_a_template_keeps_the_key() -> anyhow::Result<()> {
+    let (outs, same_key) = show_both(
+        &rendered("one", "two", "one"),
+        &rendered("renamed", "two", "renamed"),
+    )
+    .await?;
+    assert_eq!(outs, ["1x", "1x"]);
+    assert!(same_key, "the key must stay");
+    Ok(())
+}
+
+#[tokio::test]
+async fn rendering_another_template_moves_the_key() -> anyhow::Result<()> {
+    let (outs, same_key) = show_both(
+        &rendered("one", "two", "one"),
+        &rendered("one", "two", "two"),
+    )
+    .await?;
+    assert_eq!(outs, ["1x", "2x"]);
+    assert!(!same_key, "the key must move");
+    Ok(())
+}
+
+/// A relocating group of the deps, and the content of each file in path order.
+fn relocated(deps: &str) -> String {
+    shown(
+        "group",
+        &format!("deps = [{deps}], prefix = \"lib\""),
+        "cat $SRC",
+    )
+}
+
+/// The group's own key holds its deps' addresses, since its patterns match
+/// relative to their packages. Its consumer's holds the paths it gives, which
+/// a rename leaves as they are.
+#[tokio::test]
+async fn renaming_a_relocated_dep_keeps_the_consumers_key() -> anyhow::Result<()> {
+    let text = |one: &str, two: &str| {
+        [
+            leaf_at(one, "one.txt", "1"),
+            leaf_at(two, "two.txt", "2"),
+            relocated(&format!("\":{one}\", \":{two}\"")),
+        ]
+        .concat()
+    };
+    let ws = workspace("p", &text("a", "b"));
+    let addrs = ["//p:use", "//p:show"];
+    let first = build_all(&ws, &addrs).await?;
+    rewrite_build(&ws, "p", &text("z", "y"));
+    let second = build_all(&ws, &addrs).await?;
+    let ([group, show], [group2, show2]) = (first.as_slice(), second.as_slice()) else {
+        anyhow::bail!("two targets, built twice");
+    };
+    assert_eq!([show.out.as_str(), show2.out.as_str()], ["12", "12"]);
+    assert_ne!(group.hashin, group2.hashin, "the group's key must move");
+    assert_eq!(show.hashin, show2.hashin, "the consumer's key must stay");
+    Ok(())
+}
+
+#[tokio::test]
+async fn relocated_deps_trading_contents_move_the_key() -> anyhow::Result<()> {
+    let text = |one: &str, two: &str| {
+        [
+            leaf_at("a", "one.txt", one),
+            leaf_at("b", "two.txt", two),
+            relocated("\":a\", \":b\""),
+        ]
+        .concat()
+    };
+    let (outs, same_key) = show_both(&text("1", "2"), &text("2", "1")).await?;
+    assert_eq!(outs, ["12", "21"]);
+    assert!(!same_key, "the key must move");
+    Ok(())
 }
