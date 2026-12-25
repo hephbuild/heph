@@ -2,15 +2,15 @@
 //! its top's run.
 //!
 //! `gh stack merge` holds every layer of a stack to the `master` ruleset's
-//! required checks. The gate in `heph.yml` skips the middle layers, so they
-//! have none. `tools/stack-status` posts the top's results onto them; its own
+//! required checks. The gate in `heph.yml` skips every layer below the top, so
+//! they have none. `tools/stack-status` posts the top's results onto them; its own
 //! `go test` covers what it posts and when. Here: that the workflow still
 //! reaches it. Each way this breaks fails quietly, as a stack that will not
 //! merge, long after the change that broke it:
 //!
 //!   - `workflow_run` matches workflows by `name:`, so renaming `heph.yml`'s
 //!     `name: CI` stops every mirror;
-//!   - without `statuses: write` every post is a 403;
+//!   - without `statuses: write` and `checks: write` every post is a 403;
 //!   - the program's tests run in `heph.yml` (the workflow that runs it comes
 //!     after, on the default branch only), so dropping that step leaves it
 //!     untested.
@@ -57,12 +57,15 @@ fn the_mirror_follows_ci_and_can_post_statuses() {
         [ci_name],
         "`workflow_run` matches workflows by `name:`; renaming heph.yml without this silently stops every mirror"
     );
-    assert_eq!(
-        wf.get("permissions")
-            .and_then(|p| p.get("statuses"))
-            .and_then(Value::as_str),
-        Some("write"),
-    );
+    for scope in ["statuses", "checks"] {
+        assert_eq!(
+            wf.get("permissions")
+                .and_then(|p| p.get(scope))
+                .and_then(Value::as_str),
+            Some("write"),
+            "the mirror posts {scope}"
+        );
+    }
     let cond = wf
         .get("jobs")
         .and_then(|j| j.get("mirror"))

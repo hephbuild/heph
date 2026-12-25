@@ -1,17 +1,25 @@
 // Command stack-status lets a stack merge on its top's run.
 //
 // `gh stack merge` holds every layer of a stack to the default branch's
-// required status checks. The CI gate skips the middle layers, so they have
-// none. Given a completed CI run on the top of a stack, this posts each required
-// check's result from that run, as a commit status under the same name, on
-// every middle layer whose head commit is in the tree the run built.
+// required status checks. The CI gate builds only the top, so the layers below
+// it, the bottom included, have none. Given a completed CI run on the top of a
+// stack, this posts each required check's result from that run, as a commit
+// status under the same name, on every layer below whose head commit is in the
+// tree the run built.
+//
+// A layer that was building when another was stacked on it had its run
+// cancelled, which leaves cancelled check runs under the required names. GitHub
+// requires a check run and a status of the same name both to pass, so a status
+// alone would leave that layer blocked. Where the top passed a check the
+// layer's own run was cancelled on, a passing check run is posted too, to take
+// the cancelled one's place. A check of its own that is running, or that
+// finished with a result, is never replaced.
 //
 // It vouches for nothing it cannot back with that run. Nothing is posted:
-//   - for a push, a fork's run, or a run of a commit the PR has since moved on
-//     from;
-//   - for a PR that targets the default branch, or for the bottom layer of a
-//     stack: those always build and carry their own check runs;
-//   - when a required check did not run, as on a middle layer's own (skipped)
+//   - for a push, a fork's run, a cancelled run, or a run of a commit the PR
+//     has since moved on from;
+//   - for a PR that targets the default branch: no layer is under it;
+//   - when a required check did not run, as on a lower layer's own (skipped)
 //     run, or a build that stopped before its matrix expanded;
 //   - on a layer whose head is not an ancestor of the commit the run built.
 //
@@ -67,7 +75,7 @@ func main() {
 const maxDepth = 64
 
 // claContext is the one required check that is not a job of the CI run:
-// tools/cla posts it on every PR, middle layers included, about that PR's own
+// tools/cla posts it on every PR, lower layers included, about that PR's own
 // authors. The top's says nothing about a layer's.
 const claContext = "CLA"
 
@@ -81,9 +89,9 @@ type status struct {
 	context, state, conclusion, url string
 }
 
-// mirror posts run runID's required check results onto the middle layers of
-// the stack it is the top of, and reports what it did on out as Actions
-// workflow commands.
+// mirror posts run runID's required check results onto the layers below the top
+// of the stack it built, and reports what it did on out as Actions workflow
+// commands.
 func mirror(ctx context.Context, gh *github, runID, defaultBranch string, out io.Writer) error {
 	err := doMirror(ctx, gh, runID, defaultBranch, out)
 	if nothing, ok := errors.AsType[errNothing](err); ok {
@@ -101,6 +109,11 @@ func doMirror(ctx context.Context, gh *github, runID, defaultBranch string, out 
 	}
 	if run.Event != "pull_request" {
 		return errNothing(fmt.Sprintf("run %s is a %q run, not a pull request's.", runID, run.Event))
+	}
+	// Superseded, or a layer was stacked on this one: the run that replaced it
+	// is the one to read. Its cancelled jobs would read as failures below.
+	if run.Conclusion != nil && *run.Conclusion == cancelled {
+		return errNothing(fmt.Sprintf("run %s was cancelled.", runID))
 	}
 	if run.HeadRepository.FullName != gh.repo {
 		return errNothing(fmt.Sprintf("run %s is from a fork (%s): no layer of a stack in %s can be under it.", runID, run.HeadRepository.FullName, gh.repo))
@@ -144,8 +157,8 @@ func doMirror(ctx context.Context, gh *github, runID, defaultBranch string, out 
 		statuses = append(statuses, status{context: c, state: stateOf(j.Conclusion), conclusion: conclusionOf(j.Conclusion), url: j.HTMLURL})
 	}
 
-	// Down the stack, base by base, to the layer that targets the default
-	// branch. That one (the bottom) has its own run and is left alone.
+	// Down the stack, base by base, through the layer that targets the default
+	// branch (the bottom).
 	base := top.Base.Ref
 	for range maxDepth {
 		if base == defaultBranch {
@@ -159,10 +172,6 @@ func doMirror(ctx context.Context, gh *github, runID, defaultBranch string, out 
 			fmt.Fprintf(out, "::warning title=Stack status::no single open PR has %q as its head; the layers under it get nothing.\n", base)
 			return nil
 		}
-		if layer.Base.Ref == defaultBranch {
-			fmt.Fprintf(out, "#%d is the bottom of the stack: it builds on its own.\n", layer.Number)
-			return nil
-		}
 		in, rel, err := gh.contains(ctx, run.HeadSHA, layer.Head.SHA)
 		if err != nil {
 			return err
@@ -170,10 +179,23 @@ func doMirror(ctx context.Context, gh *github, runID, defaultBranch string, out 
 		if !in {
 			fmt.Fprintf(out, "::warning title=Stack status::#%d's head %s is not in the tree #%d's run built (%s): it gets nothing until a run covers it.\n", layer.Number, layer.Head.SHA, top.Number, rel)
 		} else {
+			own, err := gh.checkRuns(ctx, layer.Head.SHA)
+			if err != nil {
+				return err
+			}
 			for _, s := range statuses {
-				if err := gh.postStatus(ctx, layer.Head.SHA, s, fmt.Sprintf("#%d's run: %s", top.Number, s.conclusion)); err != nil {
+				description := fmt.Sprintf("#%d's run: %s", top.Number, s.conclusion)
+				if err := gh.postStatus(ctx, layer.Head.SHA, s, description); err != nil {
 					return err
 				}
+				c, ran := own[s.context]
+				if s.state != success || !ran || conclusionOf(c.Conclusion) != cancelled {
+					continue
+				}
+				if err := gh.postCheckRun(ctx, layer.Head.SHA, s, description); err != nil {
+					return err
+				}
+				fmt.Fprintf(out, "#%d: %q was cancelled there; replaced by #%d's.\n", layer.Number, s.context, top.Number)
 			}
 			fmt.Fprintf(out, "#%d (%s): %d checks from #%d's run %s.\n", layer.Number, layer.Head.SHA, len(statuses), top.Number, runID)
 		}
@@ -183,6 +205,12 @@ func doMirror(ctx context.Context, gh *github, runID, defaultBranch string, out 
 	return nil
 }
 
+// The conclusions this tells apart; `success` is a commit status state too.
+const (
+	success   = "success"
+	cancelled = "cancelled"
+)
+
 // stateOf maps a job's conclusion (nil while it runs) to a commit status
 // state. Anything but success is a failure: a red check stays red on the
 // layers, so their PR pages say which run to read.
@@ -190,8 +218,8 @@ func stateOf(conclusion *string) string {
 	switch {
 	case conclusion == nil:
 		return "pending"
-	case *conclusion == "success":
-		return "success"
+	case *conclusion == success:
+		return success
 	default:
 		return "failure"
 	}
@@ -211,9 +239,10 @@ type github struct {
 }
 
 type workflowRun struct {
-	Event          string `json:"event"`
-	HeadSHA        string `json:"head_sha"`
-	HeadBranch     string `json:"head_branch"`
+	Event          string  `json:"event"`
+	Conclusion     *string `json:"conclusion"`
+	HeadSHA        string  `json:"head_sha"`
+	HeadBranch     string  `json:"head_branch"`
 	HeadRepository struct {
 		FullName string `json:"full_name"`
 	} `json:"head_repository"`
@@ -313,6 +342,54 @@ func (g *github) contains(ctx context.Context, head, commit string) (bool, strin
 	}
 	// `ahead`: head is ahead of commit and not behind it.
 	return c.Status == "ahead" || c.Status == "identical", c.Status, nil
+}
+
+type checkRun struct {
+	ID         int64   `json:"id"`
+	Name       string  `json:"name"`
+	Conclusion *string `json:"conclusion"`
+}
+
+// checkRuns is the newest check run of each name on commit sha. Two runs of a
+// workflow on one commit each leave their own.
+func (g *github) checkRuns(ctx context.Context, sha string) (map[string]checkRun, error) {
+	const perPage = 100
+	byName := map[string]checkRun{}
+	for page := 1; ; page++ {
+		var resp struct {
+			CheckRuns []checkRun `json:"check_runs"`
+		}
+		q := url.Values{"filter": {"latest"}, "per_page": {fmt.Sprint(perPage)}, "page": {fmt.Sprint(page)}}
+		if err := g.get(ctx, "commits/"+url.PathEscape(sha)+"/check-runs", q, &resp); err != nil {
+			return nil, fmt.Errorf("listing the check runs on %s: %w", sha, err)
+		}
+		for _, c := range resp.CheckRuns {
+			if c.ID >= byName[c.Name].ID {
+				byName[c.Name] = c
+			}
+		}
+		if len(resp.CheckRuns) < perPage {
+			return byName, nil
+		}
+	}
+}
+
+func (g *github) postCheckRun(ctx context.Context, sha string, s status, title string) error {
+	body := map[string]any{
+		"name":        s.context,
+		"head_sha":    sha,
+		"status":      "completed",
+		"conclusion":  s.conclusion,
+		"details_url": s.url,
+		"output": map[string]string{
+			"title":   title,
+			"summary": "This layer's own run was cancelled because another PR is stacked on it. The result is from the run of the top of the stack, whose tree holds this commit: " + s.url,
+		},
+	}
+	if err := g.do(ctx, http.MethodPost, "check-runs", nil, body, nil); err != nil {
+		return fmt.Errorf("posting the check run %q on %s: %w", s.context, sha, err)
+	}
+	return nil
 }
 
 func (g *github) postStatus(ctx context.Context, sha string, s status, description string) error {

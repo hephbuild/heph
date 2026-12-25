@@ -1,20 +1,18 @@
 //! Guards on the CI gate — which pull requests get a build at all.
 //!
-//! `heph.yml` deliberately does not build the middle layers of a stack: a PR
-//! whose base is another PR's branch rather than the default branch, and on
-//! which another open PR is stacked. The bottom builds (it targets master), and
-//! so does the top, whose tree contains every layer below it. Actions
+//! `heph.yml` deliberately builds only the top of a stack: a PR on which another
+//! open PR is stacked is skipped, the bottom included, and what it still has
+//! running is cancelled. The top's tree contains every layer below it. Actions
 //! concurrency is limited — one run is more jobs than the account can run at
-//! once — so a stack costs two runs per push instead of one per layer. The
-//! `ci/force-ci` label builds a middle layer anyway.
+//! once — so a stack costs one run per push instead of one per layer. The
+//! `ci/force-ci` label builds a lower layer anyway.
 //!
-//! It is safe for one reason and one reason only: the `master` repository
-//! ruleset — where the required status checks live — has condition
-//! `~DEFAULT_BRANCH`, so it applies to exactly the PRs whose base is master,
-//! and the gate builds every one of those unconditionally. Nothing reaches
-//! master without first being a PR that targets master. (An atomic `gh stack
-//! merge` holds every layer to the ruleset; a middle layer then carries the
-//! top's results, posted by `stack-status.yml` — see `stack_status.rs`.)
+//! A skipped bottom targets master, and branch protection reads a skipped
+//! required check as a pass. It is safe for one reason and one reason only:
+//! every job the `master` ruleset requires is a matrix job, and a skipped
+//! matrix job reports its *unexpanded* name. The required names are then
+//! missing, which blocks the merge, until `stack-status.yml` posts the top's
+//! results onto the layer (see `stack_status.rs`).
 //!
 //! Every assertion below protects a way that reasoning can be broken silently,
 //! in the direction where nothing goes red:
@@ -23,27 +21,25 @@
 //!     and no check ever complains;
 //!   - dropping `labeled` from the trigger list leaves `ci/force-ci` inert —
 //!     the label is accepted, and simply never starts a run;
-//!   - dropping `unlabeled` means taking the label off a middle layer no
+//!   - dropping `unlabeled` means taking the label off a lower layer no
 //!     longer stops its build, which keeps a whole run in the queue for the
 //!     account's limited concurrent jobs;
-//!   - a gate script that decides wrongly — skips a master PR or the top of a
-//!     stack, builds a middle layer — which `the_gate_script_decides_*` runs
-//!     case by case rather than reading;
-//!   - dropping `edited` reopens the one seam in the argument above. A job
-//!     skipped by an `if:` concludes `skipped`, which branch protection reads
-//!     as a pass. GitHub retargets a child PR at master by itself when the
-//!     base merges, and that retarget fires no `synchronize` — so without
-//!     `edited` the child sits at `master` carrying the skipped checks from
-//!     its stacked days, mergeable over content nothing ever built;
+//!   - a gate script that decides wrongly — skips the top of a stack or a PR
+//!     on its own, builds a lower layer — which `the_gate_script_decides_*`
+//!     runs case by case rather than reading;
+//!   - a required job that loses its matrix name makes a skipped bottom
+//!     mergeable with nothing built;
+//!   - dropping `edited` means stacking a PR on another by changing its base
+//!     no longer cancels the run below, and GitHub's own retarget of a child
+//!     at master, when its base merges, starts no run;
 //!   - a `branches:` filter on `pull_request:` would skip stacked PRs at the
 //!     *workflow* level, which publishes no checks at all rather than skipped
 //!     ones. An empty check list reads like a pass and no label can override
 //!     it. That has already shipped once (#240).
 //!
-//! What this cannot cover: whether the ruleset still targets only the default
-//! branch. That lives in repo settings, outside this tree. If required checks
-//! are ever extended to non-default branches, stacked PRs become unmergeable
-//! and the gate has to go with it.
+//! What this cannot cover: which checks the ruleset requires. That lives in
+//! repo settings, outside this tree. A check added there must come from a
+//! matrix job, and its job belongs in `REQUIRED_JOBS`.
 //!
 //! Cheap on purpose: one file read and some string work, no build.
 
@@ -263,7 +259,7 @@ fn the_gate_decides_on_the_base_branch_and_the_force_label() {
     assert!(
         body.contains("ci/force-ci"),
         "the `gate` job never mentions `ci/force-ci`, so there is no way to \
-         build a mid-stack PR on demand."
+         build a lower layer on demand."
     );
     assert!(
         body.contains("$GITHUB_OUTPUT"),
@@ -279,12 +275,9 @@ fn the_gate_decides_on_the_base_branch_and_the_force_label() {
 /// label sticks, no run is queued, and the only way to build the PR is to push
 /// to it, which is precisely what someone reaching for the label is avoiding.
 ///
-/// `edited`: without it, GitHub's automatic retarget of a child PR onto master
-/// (when the base merges) queues nothing, and the child keeps the `skipped`
-/// checks it earned while stacked. Branch protection reads `skipped` as a
-/// pass, so the child becomes mergeable into master over content that was
-/// never built. This is the single assertion the gate's safety argument rests
-/// on that is not enforced anywhere else in the tree.
+/// `edited`: without it, changing a PR's base to stack it on another runs no
+/// gate, so the run below is never cancelled; and GitHub's automatic retarget
+/// of a child PR onto master (when the base merges) queues nothing.
 #[test]
 fn a_label_or_a_retarget_can_start_a_run() {
     let workflow = workflow();
@@ -324,9 +317,9 @@ fn a_label_or_a_retarget_can_start_a_run() {
     );
     assert!(
         listed.contains(&"edited"),
-        "`on.pull_request.types` omits `edited`, so GitHub's automatic \
-         retarget of a stacked PR onto master queues no run and the PR stays \
-         mergeable on its stale `skipped` checks. Found: {types}"
+        "`on.pull_request.types` omits `edited`, so changing a PR's base \
+         queues no run: stacking it cancels nothing below, and a retarget \
+         onto master builds nothing. Found: {types}"
     );
     for required in ["opened", "synchronize", "reopened"] {
         assert!(
@@ -694,6 +687,7 @@ struct Case {
     base: &'static str,
     default: &'static str,
     forced: bool,
+    fork: bool,
     lookup: Lookup,
     builds: bool,
     /// Whether the gate should ask GitHub which PRs are stacked on this one.
@@ -705,12 +699,11 @@ struct Case {
 /// The shape checks above prove the gate *reads* the base and the label; this
 /// proves what it does with them. Actions concurrency is limited: one run is
 /// more jobs than the account can run at once, so every extra build queues. A
-/// stack builds its bottom (it targets master, its checks are required) and
-/// its top (nothing is stacked on it, and its tree holds every layer), and
-/// skips every layer between. A gate that builds a middle layer costs a run
-/// per push; one that skips the top leaves the stack untested; one that skips
-/// a master-targeting PR lets its required checks conclude `skipped`, which
-/// branch protection reads as a pass — so those never wait on the API at all.
+/// stack builds its top (nothing is stacked on it, and its tree holds every
+/// layer) and skips every layer below, whatever it targets. A gate that builds
+/// a lower layer costs a run per push; one that skips the top leaves the stack
+/// untested. A fork's PR is never asked about: its branch name says nothing
+/// about ours.
 #[test]
 fn the_gate_script_decides_who_builds() {
     let wf = parsed();
@@ -732,12 +725,16 @@ fn the_gate_script_decides_who_builds() {
         "the PRs stacked on this one are the ones based on its *head* branch"
     );
     assert_eq!(
+        env_of(decide, "SAME_REPO"),
+        Some("${{ github.event.pull_request.head.repo.full_name == github.repository }}"),
+    );
+    assert_eq!(
         gate.get("permissions")
             .and_then(|p| p.get("pull-requests"))
             .and_then(Value::as_str),
         Some("read"),
         "the gate lists open PRs, so its token needs `pull-requests: read`; \
-         without it every lookup fails and every middle layer builds"
+         without it every lookup fails and every lower layer builds"
     );
     let script = field(decide, "run");
 
@@ -747,38 +744,44 @@ fn the_gate_script_decides_who_builds() {
         base: "feat/base",
         default: "master",
         forced,
+        fork: false,
         lookup,
         builds,
         asks: !forced,
     };
-    let unstacked = |what, event, base, default, builds| Case {
-        what,
-        event,
-        base,
-        default,
-        forced: false,
-        // Would make it skip, if the gate asked.
-        lookup: Lookup::Children("#2"),
-        builds,
-        asks: false,
+    let on_master = |what, forced, lookup, builds| Case {
+        base: "master",
+        ..stacked(what, forced, lookup, builds)
     };
     let cases = [
-        unstacked("a push to master", "push", "", "master", true),
-        unstacked("a master PR", "pull_request", "master", "master", true),
-        unstacked(
-            "a default branch not named master",
-            "pull_request",
-            "main",
-            "main",
-            true,
-        ),
         Case {
-            forced: true,
-            ..unstacked(
-                "a master PR with the label",
-                "pull_request",
-                "master",
-                "master",
+            event: "push",
+            base: "",
+            // Would make it skip, if the gate asked.
+            asks: false,
+            ..stacked("a push to master", false, Lookup::Children("#2"), true)
+        },
+        on_master("a PR on its own", false, Lookup::Children(""), true),
+        on_master("the bottom", false, Lookup::Children("#2"), false),
+        on_master("a forced bottom", true, Lookup::Children("#2"), true),
+        on_master("a failed lookup on a master PR", false, Lookup::Fails, true),
+        Case {
+            base: "main",
+            default: "main",
+            ..on_master(
+                "the bottom on a default branch not named master",
+                false,
+                Lookup::Children("#2"),
+                false,
+            )
+        },
+        Case {
+            fork: true,
+            asks: false,
+            ..on_master(
+                "a fork's PR whose branch has the name of one of ours",
+                false,
+                Lookup::Children("#2"),
                 true,
             )
         },
@@ -818,11 +821,13 @@ fn the_gate_script_decides_who_builds() {
             base,
             default,
             forced,
+            fork,
             lookup,
             builds,
             asks,
         } = case;
         let forced_s = if forced { "true" } else { "false" };
+        let same_repo = if fork { "false" } else { "true" };
         let got = run_gate(
             script,
             &[
@@ -831,6 +836,7 @@ fn the_gate_script_decides_who_builds() {
                 ("HEAD", "feat/this"),
                 ("DEFAULT_BRANCH", default),
                 ("FORCED", forced_s),
+                ("SAME_REPO", same_repo),
                 ("GH_TOKEN", "fake"),
                 ("GH_REPO", "owner/repo"),
             ],
@@ -863,15 +869,176 @@ fn the_gate_script_decides_who_builds() {
                 "{what}: the gate must list the *open* PRs based on its head \
                  branch. It ran: gh {args:?}"
             );
+            assert!(
+                args.iter()
+                    .any(|a| a.contains("select(.isCrossRepository | not)")),
+                "{what}: a fork's PR based on this branch is not a layer, and \
+                 its run is never mirrored. Counting it would let anyone stop \
+                 this PR's CI. It ran: gh {args:?}"
+            );
         }
         if !builds {
             assert!(
-                reason.contains("is stacked on it") && reason.contains("ci/force-ci"),
+                matches!(lookup, Lookup::Children(c) if reason.starts_with(c))
+                    && reason.contains("is stacked on this PR")
+                    && reason.contains("ci/force-ci"),
                 "{what}: a skip must name the PR stacked on this one, whose run \
                  to read, and the label that overrides it. Got: {reason}"
             );
         }
     }
+}
+
+/// The jobs whose checks the `master` ruleset requires.
+const REQUIRED_JOBS: [&str; 5] = ["bin_e2e", "build", "go_e2e", "lint", "test"];
+
+/// Skipping the bottom of a stack must block it, not pass it.
+///
+/// It targets master, and branch protection reads a skipped required check as
+/// a pass. A skipped *matrix* job is never expanded, so it reports one check
+/// under its literal name, `${{ matrix.… }}` and all, and the required name is
+/// missing instead. A required job without the matrix in its name would let
+/// every skipped bottom merge with nothing built.
+#[test]
+fn a_skipped_required_job_reports_no_required_check() {
+    let wf = parsed();
+    for id in REQUIRED_JOBS {
+        let j = job(&wf, id).unwrap_or_else(|| panic!("`heph.yml` has a `{id}` job"));
+        assert!(
+            field(j, "name").contains("${{ matrix."),
+            "`{id}` is required on master but its name, {:?}, does not depend \
+             on its matrix: skipped on the bottom of a stack, it would report \
+             the required check as skipped, which passes",
+            field(j, "name")
+        );
+        assert!(
+            j.get("strategy").and_then(|s| s.get("matrix")).is_some(),
+            "`{id}` has no matrix"
+        );
+    }
+}
+
+/// Runs the gate's cancel step for a PR based on `b3` in the stack
+/// master ← b1 (#1) ← b2 (#2, `ci/force-ci`) ← b3 (#3), where each layer has
+/// runs `<n>1` and `<n>2` going. Returns the ids it cancelled and whether the
+/// script succeeded.
+fn run_cancel(script: &str, cancel_fails: bool) -> (Vec<String>, bool) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cancelled = dir.path().join("cancelled");
+    let gh = dir.path().join("gh");
+    std::fs::write(
+        &gh,
+        "#!/bin/sh\n\
+         case \"$1 $2 $*\" in\n\
+         'pr list '*'--head b1 '*) echo '1 false master' ;;\n\
+         'pr list '*'--head b2 '*) echo '2 true b1' ;;\n\
+         'pr list '*'--head b3 '*) echo '3 false b2' ;;\n\
+         'api '*'branch=b1 '*) printf '11\\n12\\n' ;;\n\
+         'api '*'branch=b2 '*) printf '21\\n22\\n' ;;\n\
+         'api '*'branch=b3 '*) printf '31\\n32\\n' ;;\n\
+         'run cancel '*) echo \"$3\" >> \"$FAKE_CANCELLED\"; [ -z \"$FAKE_CANCEL_FAILS\" ] ;;\n\
+         *) echo \"unexpected: gh $*\" >&2; exit 1 ;;\n\
+         esac\n",
+    )
+    .expect("writing the fake gh");
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755))
+        .expect("making the fake gh executable");
+    let script_path = dir.path().join("cancel.sh");
+    std::fs::write(&script_path, script).expect("writing the cancel script");
+
+    let mut path = std::ffi::OsString::from(dir.path());
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+    let out = std::process::Command::new("bash")
+        .args(["--noprofile", "--norc", "-e", "-o", "pipefail"])
+        .arg(&script_path)
+        .env_clear()
+        .env("PATH", path)
+        .env("BASE", "b3")
+        .env("DEFAULT_BRANCH", "master")
+        .env("GH_REPO", "owner/repo")
+        .env("FAKE_CANCELLED", &cancelled)
+        .env("FAKE_CANCEL_FAILS", if cancel_fails { "1" } else { "" })
+        .output()
+        .expect("running the cancel script with bash");
+    let ids = std::fs::read_to_string(&cancelled)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    (ids, out.status.success())
+}
+
+/// Stacking a PR on another cancels every run below it, the bottom's included,
+/// and only a layer labelled `ci/force-ci` keeps its run.
+#[test]
+fn the_gate_cancels_the_runs_below_a_stacked_pr() {
+    let wf = parsed();
+    let gate = job(&wf, "gate").expect("`heph.yml` has a `gate` job");
+    let cancel = steps(gate)
+        .into_iter()
+        .find(|s| field(s, "id") == "cancel")
+        .expect("the `gate` job has a step with `id: cancel`");
+    assert_eq!(
+        gate.get("permissions")
+            .and_then(|p| p.get("actions"))
+            .and_then(Value::as_str),
+        Some("write"),
+        "cancelling a run needs `actions: write`"
+    );
+    assert_eq!(
+        cancel.get("continue-on-error").and_then(Value::as_bool),
+        Some(true),
+        "a failed cancel only costs time; a failed gate skips the whole run"
+    );
+    let cond = field(cancel, "if");
+    for part in [
+        "github.event_name == 'pull_request'",
+        "base.ref != github.event.repository.default_branch",
+        "head.repo.full_name == github.repository",
+    ] {
+        assert!(
+            cond.contains(part),
+            "the cancel step's `if:` lost `{part}`: {cond}"
+        );
+    }
+    let script = field(cancel, "run");
+    assert!(
+        script.contains("workflows/heph.yml/runs")
+            && script.contains(".head_repository.full_name == env.GH_REPO"),
+        "only this workflow's runs, and never a fork's whose branch has the \
+         same name"
+    );
+
+    // #2 is forced, and the walk goes on past it.
+    let want = ["31", "32", "11", "12"];
+    assert_eq!(
+        run_cancel(script, false),
+        (want.map(str::to_string).to_vec(), true)
+    );
+    // A run that has just finished cannot be cancelled; the rest still are.
+    assert_eq!(
+        run_cancel(script, true),
+        (want.map(str::to_string).to_vec(), true)
+    );
+}
+
+/// Only the top of a stack runs the ABI guard, so it must look at every layer
+/// below it too: a diff against the PR's own base would leave them unchecked.
+#[test]
+fn the_abi_guard_covers_the_whole_stack() {
+    let wf = parsed();
+    let abi = job(&wf, "abi").expect("`heph.yml` has an `abi` job");
+    assert!(
+        step_running_exactly(
+            abi,
+            "scripts/abi-check.sh \"origin/${{ github.event.repository.default_branch }}\""
+        )
+        .is_some(),
+        "the ABI guard diffs against the default branch"
+    );
 }
 
 /// The macOS runners each kind of run gets, from the step's own script. Each

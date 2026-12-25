@@ -16,33 +16,23 @@ on:
   #   - `labeled`, so adding `ci/force-ci` starts a run by itself rather than
   #     needing a push to notice the label. (It also makes `ci/perf-test`
   #     self-triggering, which it previously was not.)
-  #   - `unlabeled`, so removing `ci/force-ci` from a middle layer *stops* its
-  #     build. The new run lands in the same concurrency group, cancels the
-  #     forced run in flight, and the gate then skips. Without it the forced
-  #     run went on to completion: a whole run of ~29 jobs held against the
-  #     account's concurrent-job limit for nothing.
-  #   - `edited`, so the base-branch change GitHub performs *itself* when a
-  #     stack's base merges — retargeting the child at master — starts a run.
-  #     Nothing else reports that: a retarget fires no `synchronize`, so
-  #     without this the child would sit at `master` still carrying the
-  #     `skipped` checks from its stacked days, which branch protection reads
-  #     as success. That is code reaching master with nothing ever built.
+  #   - `unlabeled`, so removing `ci/force-ci` from a layer below the top
+  #     *stops* its build. The new run lands in the same concurrency group,
+  #     cancels the forced run in flight, and the gate then skips. Without it
+  #     the forced run went on to completion: a whole run of ~29 jobs held
+  #     against the account's concurrent-job limit for nothing.
+  #   - `edited`, so a base-branch change starts a run: the one GitHub performs
+  #     *itself* when a stack's base merges (retargeting the child at master),
+  #     and one that puts a PR on top of another, whose run it must cancel. A
+  #     retarget fires no `synchronize`, so nothing else reports it.
   #
   # All three fire on things that are not code changes — any label added or
-  # removed, any title or body edit — and the gate cannot suppress those
-  # without concluding "skip" on a master-targeting PR, which would replace its
-  # green required checks with skipped ones. Re-running is the safe direction,
-  # so the cost is real and taken deliberately: **adding or removing a label,
-  # or editing the body, on a master-targeting PR runs CI again, and because
-  # this workflow cancels in-progress PR runs, doing it mid-run kills that run
-  # and restarts it from zero.** So `ci/force-ci` is never added to or removed
-  # from a master-targeting PR: it does nothing there. In practice the
-  # dominant case is `gh stack submit`, which pushes and rewrites PR bodies
+  # removed, any title or body edit. **On a PR with nothing stacked on it, each
+  # runs CI again, and because this workflow cancels in-progress PR runs, doing
+  # it mid-run kills that run and restarts it from zero.** So `ci/force-ci` is
+  # never added to or removed from such a PR: it builds already. In practice
+  # the dominant case is `gh stack submit`, which pushes and rewrites PR bodies
   # seconds apart — same concurrency group, so those collapse into one run.
-  #
-  # The ABI guard diffs against `github.base_ref` rather than a hardcoded
-  # master, so it keeps working on a stacked PR and reports the ABI delta for
-  # that layer alone.
   pull_request:
     types: [opened, synchronize, reopened, labeled, unlabeled, edited]
 
@@ -108,62 +98,44 @@ env:
 jobs:
   # Which pull requests get a build.
   #
-  # A stacked PR — one whose base is another PR's branch rather than master —
-  # is not the change that is about to land. Everything under it has to merge
-  # first, and `master` is squash-only, so the layer above always gets rebased
-  # (`gh stack sync`) once its base lands; that force-push is a `synchronize`
-  # event on a PR whose base is now master, and *that* run is the one whose
-  # result anyone acts on. Building every layer on every push multiplied a
-  # deep stack's CI cost by its depth to produce results that were, at best,
-  # about a tree nobody would ever merge.
+  # A push builds, and so does a PR with no open PR stacked on it: a PR on its
+  # own, or the **top of a stack**. Every layer below the top is skipped, the
+  # bottom included, and the top's gate cancels whatever they still have
+  # running. The `ci/force-ci` label builds a lower layer anyway; it is rarely
+  # the right call.
   #
-  # So: a push builds, a PR targeting the default branch builds, and so does
-  # the **top of a stack** — a stacked PR with no open PR based on its head
-  # branch. Only the middle layers skip. The `ci/force-ci` label builds a
-  # middle layer anyway; it is rarely the right call.
-  #
-  # Why skip the middle at all: Actions concurrency is limited. One run is
-  # ~29 jobs, more than the account can run at once, so a second run queues
-  # behind the first. A `gh stack sync` pushes every layer at once, and
-  # building each of them would put the stack's depth in runs in that queue.
-  # The top layer's tree contains every layer below it, so one run there tests
-  # the whole stack. A stack therefore costs two runs per push, whatever its
-  # depth: the bottom (required, it targets master) and the top.
+  # Why skip them: Actions concurrency is limited. One run is ~29 jobs, more
+  # than the account can run at once, so a second run queues behind the first.
+  # A `gh stack sync` pushes every layer at once, and building each of them
+  # would put the stack's depth in runs in that queue. The top layer's tree
+  # contains every layer below it, so one run there tests the whole stack: one
+  # run per push, whatever the depth.
   #
   # The top is found by asking, at run time, which open PRs are based on this
-  # PR's head branch. That answer can go stale with no event on this PR: a new
-  # layer opened on top leaves this layer's run going, and closing the top
-  # leaves the layer below it unbuilt until its next push or edit. Both cost
-  # time, not correctness — nothing here is a required check.
+  # PR's head branch. Closing the top makes that answer stale with no event on
+  # the layer below, which stays unbuilt until its next push or edit, or a
+  # `gh run rerun` of its skipped run. It cannot merge meanwhile.
   #
-  # This does not let untested code reach master. Required status checks live
-  # in the `master` repository ruleset, whose condition is `~DEFAULT_BRANCH` —
-  # it applies to exactly the PRs whose base is master, and the gate builds
-  # every one of those, unconditionally. Merged one layer at a time, bottom-up,
-  # a stacked PR merges with skipped checks because GitHub asks nothing of a PR
-  # that does not target a protected branch. Merged atomically (`gh stack
-  # merge`), every layer is held to the ruleset, and a middle layer has no
-  # result of its own: `stack-status.yml` posts the top's required checks onto
-  # each middle layer whose head is in the tree the top's run built.
-  #
-  # That argument has one seam, and it is the reason `edited` is in the
-  # trigger list above. A skipped job's check run concludes `skipped`, which
-  # branch protection treats as a pass — so a child PR that *became*
-  # master-targeting without a new run would be mergeable carrying skipped
-  # checks over content nothing ever built. Two independent things close it:
-  # GitHub's own retarget is an `edited` event with `changes.base`, which
-  # triggers a run whose base is now master; and `gh stack sync` — required
-  # anyway, since `master` is squash-only and the child still carries its
-  # base's commits — force-pushes, which is a `synchronize`. Either one alone
-  # is sufficient; neither is trusted alone.
+  # This does not let untested code reach master. The `master` ruleset requires
+  # the checks of `build`, `lint`, `test`, `go_e2e` and `bin_e2e`. Branch
+  # protection reads a *skipped* required check as a pass, so what keeps a
+  # skipped bottom from merging is that these are all matrix jobs: skipped, a
+  # matrix job reports one check under its unexpanded name (`Test ${{
+  # matrix.os }}/...`), and the required names are missing, which blocks. **A
+  # required check must never be a job without a matrix in its name**;
+  # `ci_gate`'s `a_skipped_required_job_reports_no_required_check` holds that.
+  # The missing checks come from `stack-status.yml`, which posts the top's
+  # results onto each lower layer whose head is in the tree the top's run
+  # built.
   gate:
     name: Gate
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    # Exhaustive for this job: listing the PRs stacked on this one is all the
-    # gate reads, and it writes nothing.
+    # Exhaustive for this job: it lists the PRs around this one, and cancels
+    # the runs of the layers below it. A fork's PR gets a read-only token.
     permissions:
       pull-requests: read
+      actions: write
     outputs:
       run: ${{ steps.decide.outputs.run }}
       reason: ${{ steps.decide.outputs.reason }}
@@ -178,6 +150,8 @@ jobs:
           HEAD: ${{ github.event.pull_request.head.ref }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           FORCED: ${{ contains(github.event.pull_request.labels.*.name, 'ci/force-ci') }}
+          # False when the fork was deleted too: `head.repo` is then null.
+          SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
@@ -185,24 +159,32 @@ jobs:
           if [ "$EVENT" != "pull_request" ]; then
             run=true
             why="event is '$EVENT', not a pull request."
-          elif [ "$BASE" = "$DEFAULT_BRANCH" ]; then
-            run=true
-            why="this PR targets '$DEFAULT_BRANCH'."
           elif [ "$FORCED" = "true" ]; then
             run=true
             why="this PR carries the 'ci/force-ci' label."
-          # Asked only here, so a master-targeting PR's verdict never waits on
-          # (or fails with) the API. A failed lookup builds: a wasted run is
-          # recoverable, a top of stack nobody built is not.
-          elif ! children=$(gh pr list --base "$HEAD" --state open --json number --jq 'map("#\(.number)") | join(" ")'); then
+          # A base is always a branch of this repository, so nothing can be
+          # stacked on a fork's branch. The lookup goes by branch name alone:
+          # for a PR from a fork's `master` it would list every PR that targets
+          # ours.
+          elif [ "$SAME_REPO" != "true" ]; then
             run=true
-            why="this PR targets '$BASE', and listing the PRs stacked on it failed, so it builds rather than risk skipping the top of the stack."
-          elif [ -z "$children" ]; then
+            why="this PR comes from a fork, so nothing can be stacked on it."
+          # A fork's PR is not a layer: `stack-status` never mirrors a fork's
+          # run, so skipping for one would leave this PR with no result at all.
+          # A failed lookup builds: a wasted run is recoverable, a top of stack
+          # nobody built is not.
+          elif ! children=$(gh pr list --base "$HEAD" --state open --json number,isCrossRepository --jq 'map(select(.isCrossRepository | not) | "#\(.number)") | join(" ")'); then
+            run=true
+            why="listing the PRs stacked on this one failed, so it builds rather than risk skipping the top of a stack."
+          elif [ -n "$children" ]; then
+            run=false
+            why="$children is stacked on this PR, and only the top of a stack builds. The top's tree holds this layer's changes, so read that run; when it completes, its required checks are posted here. 'ci/force-ci' builds this layer anyway, at the cost of one more full run in the queue for the account's limited concurrent jobs."
+          elif [ "$BASE" = "$DEFAULT_BRANCH" ]; then
+            run=true
+            why="this PR targets '$DEFAULT_BRANCH' and nothing is stacked on it."
+          else
             run=true
             why="this PR targets '$BASE' and nothing is stacked on it: it is the top of its stack, and its run tests every layer below it."
-          else
-            run=false
-            why="this PR targets '$BASE' and $children is stacked on it — a middle layer. The top of the stack builds this layer's changes along with its own, so read that run. This one gets its own full run once it reaches '$DEFAULT_BRANCH'. 'ci/force-ci' builds it anyway, at the cost of one more full run in the queue for the account's limited concurrent jobs."
           fi
           echo "run=$run" >> "$GITHUB_OUTPUT"
           echo "reason=$why" >> "$GITHUB_OUTPUT"
@@ -224,6 +206,48 @@ jobs:
             echo "Skipping CI: $why"
             echo "::notice title=CI skipped::$why"
           fi
+
+      # A layer that was the top until this PR was stacked on it may still be
+      # building, and no event on it says otherwise. Every run below this one is
+      # superseded by the top's, so walk the bases down to the default branch
+      # and cancel them. A layer labelled `ci/force-ci` was asked for: it is
+      # kept. Runs are matched by repository too, because a fork's branch can
+      # have the same name.
+      #
+      # Best effort, and it must never fail the gate (see "Pick the macOS
+      # runners"): an uncancelled run only costs time.
+      - name: Cancel the runs of the layers below
+        id: cancel
+        if: >-
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.base.ref != github.event.repository.default_branch &&
+          github.event.pull_request.head.repo.full_name == github.repository
+        continue-on-error: true
+        env:
+          BASE: ${{ github.event.pull_request.base.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          layer="$BASE"
+          # Bounded, so a cycle of bases cannot spin.
+          for _ in $(seq 64); do
+            [ "$layer" != "$DEFAULT_BRANCH" ] || break
+            pr=$(gh pr list --head "$layer" --state open --json number,baseRefName,isCrossRepository,labels --jq 'map(select(.isCrossRepository | not)) | .[0] // empty | "\(.number) \(any(.labels[]; .name == "ci/force-ci")) \(.baseRefName)"')
+            [ -n "$pr" ] || break
+            read -r number forced base <<<"$pr"
+            if [ "$forced" = "true" ]; then
+              echo "#$number carries 'ci/force-ci': its run is kept."
+            else
+              runs=$(gh api --method GET "repos/$GH_REPO/actions/workflows/heph.yml/runs" -f branch="$layer" -f event=pull_request -f per_page=50 --jq '.workflow_runs[] | select(.status != "completed" and .head_repository.full_name == env.GH_REPO) | .id')
+              for id in $runs; do
+                echo "Cancelling run $id of #$number: this PR is stacked above it."
+                gh run cancel "$id" || echo "::warning title=Stack::could not cancel run $id of #$number; it may have just finished."
+              done
+            fi
+            layer="$base"
+          done
 
       # The runners for `Build` and `Test darwin/arm64`. Repository variables,
       # so moving between providers is a settings change. Each job is chosen
@@ -1181,10 +1205,11 @@ jobs:
 
   abi:
     name: ABI guard
-    # PR-only: it diffs the branch against the PR base. Pure git + bash, so it
-    # skips the devenv toolchain and runs in seconds — but it still reports on
-    # a layer nobody can merge yet, so it rides the same gate as everything
-    # else rather than being a lone check on a skipped stacked PR.
+    # PR-only: it diffs the branch against the default branch, not the PR's
+    # base. Only the top of a stack builds, so its run is the one look at the
+    # ABI delta of every layer below it. Pure git + bash, so it skips the
+    # devenv toolchain and runs in seconds; it rides the same gate as
+    # everything else rather than being a lone check on a skipped stacked PR.
     needs: gate
     if: github.event_name == 'pull_request' && needs.gate.outputs.run == 'true'
     runs-on: ubuntu-latest
@@ -1193,10 +1218,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
         with:
-          # Full history so merge-base with the PR base resolves.
+          # Full history so merge-base with the default branch resolves.
           fetch-depth: 0
       - name: Check plugin ABI version
-        run: scripts/abi-check.sh "origin/${{ github.base_ref }}"
+        run: scripts/abi-check.sh "origin/${{ github.event.repository.default_branch }}"
 
   # The gate check-builds every workspace member's libs *and* test targets,
   # three times (default features, --all-features, --no-default-features),
@@ -1373,7 +1398,7 @@ jobs:
   # The workspace on every platform, on every run — minus `bin-e2e` (its own
   # job, against the shipped artifacts) and `plugingo-e2e` (sharded across the
   # `go_e2e` jobs below, on linux/amd64). This is where "every test runs on
-  # every master-targeting run" is kept; `tests/root/ci_gate.rs` checks that
+  # every run the gate lets through" is kept; `tests/root/ci_gate.rs` checks that
   # this scope plus `go_e2e` is the workspace minus `bin-e2e`.
   #
   # Every platform, not a subset. Selecting only the crates with
@@ -2093,9 +2118,9 @@ jobs:
   #     whether perf runs at all. Labelling an already-open PR does start a
   #     run on its own — `labeled` is in this workflow's `pull_request` types
   #     (added for the gate's `ci/force-ci`), so no push or manual re-run is
-  #     needed. On a *middle* layer of a stack it still gets nothing: this
-  #     job needs `build`, which the gate skipped there. On the top of a
-  #     stack, which the gate builds, it runs.
+  #     needed. On a layer below the top of a stack it still gets nothing:
+  #     this job needs `build`, which the gate skipped there. On the top,
+  #     which the gate builds, it runs.
   #   - `push` to `master`: nothing is blocked at this point (the merge
   #     already happened) — this is continuous monitoring, and a regression
   #     instead files a GitHub issue.
