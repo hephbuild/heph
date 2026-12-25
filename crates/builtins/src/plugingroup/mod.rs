@@ -16,7 +16,6 @@ use hplugin::driver::{
     targetdef::{Input, InputMode, InputOrigin, InputSlot, TargetDef},
 };
 use hplugin::htspec::Spec;
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use xxhash_rust::xxh3::Xxh3;
@@ -35,8 +34,8 @@ const MOVED_OPTIONS: [&str; 5] = ["include", "exclude", "strip_prefix", "prefix"
 /// `config` less each option a group no longer has that is set to nothing
 /// (`prefix = None`, `include = []`), as a macro that passes every option
 /// through leaves the ones it does not use.
-fn without_unset(config: &HashMap<String, Value>) -> Cow<'_, HashMap<String, Value>> {
-    let unset = |(option, value): (&String, &Value)| {
+fn without_unset(mut config: HashMap<String, Value>) -> HashMap<String, Value> {
+    config.retain(|option, value| {
         let empty = match value {
             Value::Null() => true,
             Value::String(s) => s.is_empty(),
@@ -44,14 +43,9 @@ fn without_unset(config: &HashMap<String, Value>) -> Cow<'_, HashMap<String, Val
             Value::Map(m) => m.is_empty(),
             Value::Bool(_) | Value::Int(_) | Value::Uint(_) | Value::Float(_) => false,
         };
-        empty && (option == "resources" || MOVED_OPTIONS.contains(&option.as_str()))
-    };
-    if !config.iter().any(unset) {
-        return Cow::Borrowed(config);
-    }
-    let mut config = config.clone();
-    config.retain(|option, value| !unset((option, value)));
-    Cow::Owned(config)
+        !(empty && (option == "resources" || MOVED_OPTIONS.contains(&option.as_str())))
+    });
+    config
 }
 
 /// Config for a `group` target. `#[derive(Spec)]` provides the parser and the
@@ -164,7 +158,7 @@ impl hplugin::driver::Driver for Driver {
         _ctoken: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<ParseResponse> {
         let addr = &req.target_spec.addr;
-        let config = without_unset(&req.target_spec.config);
+        let config = without_unset(req.target_spec.config.clone());
         if config.contains_key("resources") {
             anyhow::bail!(
                 "{addr}: `group` has no `resources`: a group never runs, so it reserves \

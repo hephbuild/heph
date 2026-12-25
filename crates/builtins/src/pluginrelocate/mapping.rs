@@ -8,8 +8,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::Context as _;
 use wax::Program as _;
 
-use super::functions::PLACEHOLDER;
 use super::rename::Rename;
+
+/// Stands for the package of each dep, in the function's options alone.
+pub(super) const PLACEHOLDER: &str = "{package}";
 
 /// The path options of a `relocate` target, checked by [`Options::checked`].
 /// `Hash` is over what the author wrote, each destination in its one spelling,
@@ -215,15 +217,15 @@ impl Options {
     fn filter<'p>(&self, paths: &BTreeSet<&'p str>) -> anyhow::Result<BTreeSet<&'p str>> {
         let include = compile("include", &self.include)?;
         let exclude = compile("exclude", &self.exclude)?;
-        for (option, patterns, globs) in [
-            ("include", &self.include, &include),
-            ("exclude", &self.exclude, &exclude),
+        for (option, patterns, globs, guards) in [
+            ("include", &self.include, &include, false),
+            ("exclude", &self.exclude, &exclude, true),
         ] {
             for (pattern, glob) in patterns.iter().zip(globs) {
                 // `**/*.md` guards against files that may not be there. Any
                 // other pattern names a place, and a wrong one would let
                 // through the files it was written to leave out.
-                let may_miss = option == "exclude" && pattern.starts_with("**");
+                let may_miss = guards && pattern.starts_with("**");
                 if !may_miss && !paths.iter().any(|path| glob.is_match(*path)) {
                     anyhow::bail!(
                         "`{option}` {pattern:?} matches no file. It is matched against each path \
@@ -233,12 +235,19 @@ impl Options {
                 }
             }
         }
-        let mut included = paths.clone();
-        included.retain(|path| include.is_empty() || include.iter().any(|g| g.is_match(*path)));
-        let mut left = included.clone();
-        left.retain(|path| !exclude.iter().any(|g| g.is_match(*path)));
+        let included = || {
+            paths.iter().copied().filter(|path| {
+                include.is_empty() || include.iter().any(|glob| glob.is_match(*path))
+            })
+        };
+        let left: BTreeSet<&str> = included()
+            .filter(|path| !exclude.iter().any(|glob| glob.is_match(*path)))
+            .collect();
         if left.is_empty() {
-            anyhow::bail!("`exclude` leaves no file of: {}", sample(&included));
+            anyhow::bail!(
+                "`exclude` leaves no file of: {}",
+                sample(&included().collect())
+            );
         }
         Ok(left)
     }

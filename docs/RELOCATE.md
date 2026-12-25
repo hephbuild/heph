@@ -86,9 +86,10 @@ is the package of each dep as `deps` names it: `b/c` for `//b/c:conf`, the
 package of the BUILD file for `:conf`.
 
 - For the deps of the root package it is empty and takes one `/` with it:
-  `etc/{package}/x` is `etc/x`. An option that is then empty is not set for
-  them, and with no option left they are members of `name` themselves. A
-  `rename` destination that is then empty is an error.
+  `etc/{package}/x` is `etc/x`. A `strip_prefix` or `prefix` that is then empty
+  is not set for them, and with no option left they are members of `name`
+  themselves. A pattern or a `rename` destination that is then empty is an
+  error.
 - A dep in one of the `@heph` packages is refused with it. A `glob()` or a
   `file()` is a target of `@heph/fs`, which is not where its files are: write
   the package out (`strip_prefix = "app/conf"`).

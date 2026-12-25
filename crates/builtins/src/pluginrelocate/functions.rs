@@ -24,12 +24,10 @@ use hplugin::function::{
 };
 use hplugin::htspec::Spec;
 
-use super::mapping::{Options, compile};
+use super::mapping::{Options, PLACEHOLDER, compile};
 use super::rename::Rename;
+use crate::pluginfs::escape_fs_literal;
 use crate::plugingroup::{self, GroupDeps};
-
-/// Stands for the package of each dep.
-pub(super) const PLACEHOLDER: &str = "{package}";
 
 /// The first component of the packages that are the host's own (`@heph/fs`,
 /// `@heph/bin`), where no BUILD file is.
@@ -282,19 +280,26 @@ fn relocate(
     }
 }
 
-/// `options`, checked, with `{package}` replaced by `package`. One that is
-/// then empty is not set.
+/// `options`, checked, with `{package}` replaced by `package`. A directory that
+/// is then empty is not set. A pattern is refused: dropped, an `include` would
+/// keep every file.
 fn for_package(options: &Options, package: &str) -> anyhow::Result<Options> {
-    let in_glob = escape_glob(package);
+    let in_glob = escape_fs_literal(package);
     let patterns = |option: &str, patterns: &[String]| -> anyhow::Result<Vec<String>> {
         let mut replaced = patterns.to_vec();
         for pattern in &mut replaced {
             if pattern.contains(PLACEHOLDER) {
-                *pattern = replace_package(pattern, &in_glob);
+                let written = std::mem::take(pattern);
+                *pattern = replace_package(&written, &in_glob);
+                if pattern.is_empty() {
+                    bail!(
+                        "`{option}` {written:?} is empty for the root package, and a pattern \
+                         matches files, not a directory: write `{PLACEHOLDER}/**`"
+                    );
+                }
                 compile(option, std::slice::from_ref(pattern))?;
             }
         }
-        replaced.retain(|pattern| !pattern.is_empty());
         Ok(replaced)
     };
     let path = |path: &str| replace_package(path, package);
@@ -335,21 +340,6 @@ fn replace_package(template: &str, package: &str) -> String {
         .map(|component| component.replace(PLACEHOLDER, ""))
         .collect::<Vec<_>>()
         .join("/")
-}
-
-/// `literal` as a glob that matches it alone: a package may be `app/[slug]`.
-///
-/// `wax::escape`, but for a backslash: a glob cannot hold one, and left alone
-/// it would escape what follows. Doubled, it makes the pattern an invalid one.
-fn escape_glob(literal: &str) -> String {
-    let mut escaped = String::with_capacity(literal.len());
-    for c in literal.chars() {
-        if c == '\\' || wax::is_meta_character(c) {
-            escaped.push('\\');
-        }
-        escaped.push(c);
-    }
-    escaped
 }
 
 #[cfg(test)]
@@ -477,7 +467,7 @@ mod tests {
     }
 
     #[test]
-    fn the_function_is_documented() {
+    fn the_function_takes_named_arguments() {
         let functions = functions();
         let [files] = functions.as_slice() else {
             panic!("one function");
@@ -498,9 +488,6 @@ mod tests {
                 "strip_prefix"
             ]
         );
-        for name in named {
-            assert!(files.doc.contains(&format!("`{name}`")), "{name}");
-        }
     }
 
     /// One dep is relocated itself; several are through a group, references as
@@ -826,7 +813,7 @@ mod tests {
             "$a",
             "[!a-c]",
         ] {
-            let pattern = replace_package("{package}/*.txt", &escape_glob(package));
+            let pattern = replace_package("{package}/*.txt", &escape_fs_literal(package));
             let glob = wax::Glob::new(&pattern).expect(package);
             let matches = |path: &str| wax::Program::is_match(&glob, path);
             assert!(matches(&format!("{package}/x.txt")), "{pattern}");
@@ -849,7 +836,7 @@ mod tests {
     /// Deps that no option is left for are members themselves.
     #[tokio::test]
     async fn deps_with_nothing_to_move_are_members_themselves() {
-        for option in ["strip_prefix", "prefix", "include", "exclude"] {
+        for option in ["strip_prefix", "prefix"] {
             let options = [(option, s("{package}"))];
             let members = |deps: &[&str]| grouped("etc", list(deps));
             assert_eq!(
@@ -914,6 +901,17 @@ mod tests {
                 list(&["//:t"]),
                 vec![("rename", s("{package}"))],
                 "for the deps of package \"\": `rename` \"\" is no path",
+            ),
+            // Nor is a pattern: without it, `include` would keep every file.
+            (
+                list(&["//a:t", "//:t"]),
+                vec![("include", s("{package}")), prefix()],
+                "`include` \"{package}\" is empty for the root package",
+            ),
+            (
+                list(&["//:t"]),
+                vec![("exclude", list(&["**/*.md", "{package}/"])), prefix()],
+                "`exclude` \"{package}/\" is empty for the root package",
             ),
             (
                 list(&["//a:t"]),

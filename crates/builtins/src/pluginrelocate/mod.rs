@@ -131,23 +131,17 @@ fn refuse_collisions<'a>(
             );
         }
     }
-    // Paths sort by component, so what is under a path comes right after it.
-    let mut above: Option<(&Path, &(&Addr, &Path))> = None;
-    for (dst, file) in &placed {
-        if let Some((dir, (dir_producer, dir_src))) = above
-            && dst.starts_with(dir)
-        {
-            anyhow::bail!(
-                "path collision: '{}' of {} lands on '{}', under the file '{}' that '{}' of \
-                 {dir_producer} lands on: {advice}",
-                file.1.display(),
-                file.0,
-                dst.display(),
-                dir.display(),
-                dir_src.display(),
-            );
-        }
-        above = Some((*dst, file));
+    if let Some([(above, (above_producer, above_src)), (dst, (producer, src))]) =
+        hcore::paths::first_nested(&placed)
+    {
+        anyhow::bail!(
+            "path collision: '{}' of {producer} lands on '{}', under the file '{}' that '{}' of \
+             {above_producer} lands on: {advice}",
+            src.display(),
+            dst.display(),
+            above.display(),
+            above_src.display(),
+        );
     }
     refuse_case_clashes(&placed)
 }

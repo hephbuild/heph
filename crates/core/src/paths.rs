@@ -7,7 +7,19 @@
 //! absolute); comparing paths from different frames is a caller bug this cannot
 //! detect.
 
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
+
+/// The first entry of `files` that is under the path of another, after that
+/// other: no directory can hold both, since a file's path is no directory.
+pub fn first_nested<P: AsRef<Path> + Ord, V>(files: &BTreeMap<P, V>) -> Option<[(&Path, &V); 2]> {
+    let files = || files.iter().map(|(path, v)| (path.as_ref(), v));
+    // Paths sort by component, so what is under a path comes right after it.
+    files()
+        .zip(files().skip(1))
+        .map(<[_; 2]>::from)
+        .find(|[(above, _), (path, _)]| path.starts_with(above))
+}
 
 /// `p` with `.` and `..` resolved as text, as git does: no filesystem access, so
 /// a path that does not exist yet works, and a symlink before a `..` is not
@@ -82,6 +94,25 @@ pub fn paths_overlap(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_under_another_is_found_past_look_alikes() {
+        let nested = |paths: &[&str]| {
+            let files: BTreeMap<PathBuf, ()> =
+                paths.iter().map(|p| (PathBuf::from(p), ())).collect();
+            first_nested(&files).map(|[(above, ()), (path, ())]| {
+                (above.display().to_string(), path.display().to_string())
+            })
+        };
+        // As text, `etc-x` and `etc.d` sort between `etc` and `etc/a/b`.
+        assert_eq!(
+            nested(&["etc-x", "etc/a/b", "etc.d/f", "etc", "a"]),
+            Some(("etc".to_string(), "etc/a/b".to_string()))
+        );
+        assert_eq!(nested(&["etc-x", "etc.d/f", "etc", "et/c"]), None);
+        assert_eq!(nested(&["a/b", "a/bc", "a/c/d"]), None);
+        assert_eq!(nested(&[]), None);
+    }
 
     #[test]
     fn a_path_overlaps_itself_however_it_is_spelled() {
