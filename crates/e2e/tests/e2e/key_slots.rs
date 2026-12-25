@@ -393,7 +393,7 @@ async fn a_tools_package_is_in_the_key_but_not_its_name() -> anyhow::Result<()> 
 /// each keep the one their pattern names in its dep's package. The two views
 /// have one source and one transform, and only the package tells them apart.
 #[tokio::test]
-async fn switching_to_a_relocating_group_of_another_package_moves_the_key() -> anyhow::Result<()> {
+async fn switching_to_a_relocating_group_of_another_package_moves_the_key() {
     let group = "target(name = \"g\", driver = \"group\", deps = [\"//:both\"], \
                  include = [\"**/f\"])\n";
     let beside = [
@@ -413,10 +413,11 @@ async fn switching_to_a_relocating_group_of_another_package_moves_the_key() -> a
         ]
         .concat()
     };
-    let [one, two] = both_beside(&beside, &text(":one"), &text(":two")).await?;
+    let [one, two] = both_beside(&beside, &text(":one"), &text(":two"))
+        .await
+        .expect("build :use twice");
     assert_eq!([one.0.as_str(), two.0.as_str()], ["x", "y"]);
     assert_ne!(one.1, two.1, "the key must move");
-    Ok(())
 }
 
 /// `:g` puts the two `cfg` files of different content on one path. Which of
@@ -515,11 +516,12 @@ async fn moved_to_another_package(transform: &str) -> anyhow::Result<[(String, S
 /// The group's patterns match relative to its dep's package, so moving the dep
 /// can select another file of the same content.
 #[tokio::test]
-async fn moving_a_relocated_dep_moves_the_consumers_key_with_the_paths() -> anyhow::Result<()> {
-    let [x, y] = moved_to_another_package("include = [\"f\"]").await?;
+async fn moving_a_relocated_dep_moves_the_consumers_key_with_the_paths() {
+    let [x, y] = moved_to_another_package("include = [\"f\"]")
+        .await
+        .expect("build :show twice");
     assert_eq!([x.0.as_str(), y.0.as_str()], ["x", "y"]);
     assert_ne!(x.1, y.1, "the key must move");
-    Ok(())
 }
 
 /// The group drops the output `x`, and re-exports it once `x` is a support
@@ -552,11 +554,12 @@ target(name = "g", driver = "group", deps = [":t"], include = ["y"])
 /// Where the paths come out the same the consumer cannot see the move, even
 /// under a transform that could have shown it.
 #[tokio::test]
-async fn moving_a_relocated_dep_keeps_the_consumers_key_with_the_paths() -> anyhow::Result<()> {
+async fn moving_a_relocated_dep_keeps_the_consumers_key_with_the_paths() {
     for transform in ["prefix = \"lib\"", "include = [\"**/f\"]"] {
-        let [x, y] = moved_to_another_package(transform).await?;
+        let [x, y] = moved_to_another_package(transform)
+            .await
+            .expect("build :show twice");
         assert_eq!([x.0.as_str(), y.0.as_str()], ["xy", "xy"], "{transform}");
         assert_eq!(x.1, y.1, "{transform}: the key must stay");
     }
-    Ok(())
 }
