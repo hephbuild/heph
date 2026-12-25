@@ -50,10 +50,10 @@ A driver never puts a dep's address in its def hash: a test
 first-party driver, renames its deps, and fails on a driver it has no entry
 for.
 
-A relocating `group` follows the same rule one step on. Its consumers' keys
-hold the paths its transform gives, not the transform and not the package its
-patterns matched against, so moving one of its deps moves their keys when a
-path comes out different, and only then.
+A [`relocate`](RELOCATE.md) follows the same rule one step on. Its consumers'
+keys hold each file's path in its dep and its new path, not the options that
+gave them, so moving its dep moves their keys when a path comes out different,
+and only then.
 
 These still hold an address:
 

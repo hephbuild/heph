@@ -1,22 +1,13 @@
 # The `group` driver
 
-A `group` target aggregates other targets' outputs. It comes in two kinds:
+A `group` target collects other targets under one name. `deps` is its only
+option. It is **transparent**: it never runs and has no outputs of its own, and
+a target that depends on it gets its members instead, each as the member was
+written. To leave files out or give them other paths, use a
+[`relocate`](RELOCATE.md).
 
-- **Transparent**: `deps` and nothing else. It never runs and has no outputs
-  of its own: a target that depends on it gets its members instead, each as
-  the member was written.
-- **Relocating**: it also sets `include`, `exclude`, `strip_prefix`,
-  `prefix` or `rename`. It re-exports its deps' files at new paths, as one
-  output group of its own (`example/group/BUILD` has examples). It fails when
-  it would put two different files on one path, from one dep or from two:
-  give each dep a group of its own with another `prefix`, or leave one file
-  out with `include`/`exclude`, or with a filter on its dep (`:d[f]`). The
-  same file reached through two deps is fine. `prefix` and what `rename`
-  gives are relative to the workspace root: an absolute path, one with a
-  `..`, or an empty one is refused when the group is parsed.
-
-This page is about selecting part of a transparent group, `//p:G|x`, and
-what that does to a consumer's cache key ([CACHE_KEYS.md](CACHE_KEYS.md)).
+This page is about selecting part of a group, `//p:G|x`, and what that does to
+a consumer's cache key ([CACHE_KEYS.md](CACHE_KEYS.md)).
 
 ## Named deps
 
@@ -86,8 +77,7 @@ before, it was ignored and every output group was staged
 | zero, or two or more, unnamed deps | every dep | an error: name the deps |
 
 A filter on a group reference (`:G[f]`, `:G|x[f]`) is refused: the group has
-no outputs of its own to filter. Named deps on a relocating group are
-refused when it is parsed.
+no outputs of its own to filter.
 
 ## Error texts
 
@@ -118,10 +108,11 @@ A filter on a group reference:
 //p:app: input "//p:G[f.txt]": //p:G is a transparent group, which has no outputs of its own to filter. Filter its members in //p:G, or depend on a member directly with the filter.
 ```
 
-Named deps on a relocating group:
+An option `group` no longer has (`include`, `exclude`, `strip_prefix`, `prefix`,
+`rename`, `resources`; see [Upgrading](#upgrading)):
 
 ```
-//p:G: named deps are not supported on a group that sets include/exclude/strip_prefix/prefix/rename. Use an unnamed list, or split it into two groups.
+//p:G: `group` only collects deps; it has no `prefix`. Use driver = "relocate" for one dep, or heph.relocate.files(...) for several.
 ```
 
 A selection through a pass-through that the dep does not declare is the
@@ -156,6 +147,19 @@ several: `oci.image`'s `base`, `oci.docker_build`'s `bases` and an entry of
 name it was selected through (`via`).
 
 ## Upgrading
+
+A `group` used to filter and move files itself. One that sets `include`,
+`exclude`, `strip_prefix`, `prefix` or `rename` now fails to parse. Replace it
+with a [`relocate`](RELOCATE.md) per dep, and a `group` of those when there
+were several deps. What differs:
+
+- paths are matched from the workspace root only: `include = ["out/x"]` on a
+  dep of package `p` becomes `include = ["p/out/x"]`;
+- `strip_prefix` must be a prefix of every file that is left. It used to leave
+  the others where they were;
+- each `include` pattern must match a file.
+
+`resources` is gone too: a group never ran, so it reserved nothing.
 
 A selection on a transparent group used to be ignored. Before upgrading,
 search BUILD files for `|` on references to group targets:

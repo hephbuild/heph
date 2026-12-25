@@ -260,7 +260,7 @@ release-gated decision, not a routine one.
 A target declares `resources = {"cpu": 2, "memory": "4G", "docker": 1}`
 (an undeclared `cpu` costs 1; a driver advertises its own cost as an ordinary
 `resources` entry the target's declaration overrides: 0.1 for the IO-bound
-`http`/OCI/`go.download` drivers, 0 for `fs`/relocating `group`); the engine admits executes so the sum
+`http`/OCI/`go.download` drivers, 0 for `fs`/`relocate`); the engine admits executes so the sum
 of what runs fits each pool's capacity, except a request needing nothing of a bounded pool, which is granted at once and uncapped (`.hephconfig` `resources:`, `-j`,
 `--resource`, `HEPH_RESOURCE_<NAME>`). A target reads what it got only by
 naming it, `${resource:<pool>}`; heph exports nothing to its environment.
@@ -323,6 +323,17 @@ hashing it in iteration order would move the def hash on every run.
 output groups don't reach a consumer's key, so every reader of a dep goes
 through `Engine::result_for` (a gate test holds it) — and `runtime_deps` are
 staged into the build sandbox unkeyed. `heph inspect hashin --inputs` says why.
+
+### Relocated files
+
+`docs/RELOCATE.md`. `driver = "relocate"` (`crates/builtins/src/pluginrelocate`)
+re-exports the files of one dep at other paths, zero-copy; a `group` only
+collects deps.
+
+The one thing to know going in: where a file goes is a pure function of the
+paths the dep emits and the target's options. The def hash holds the options and
+never the dep's address, so a mapping that looked at a package, an address or
+the order of the inputs would serve one build's files under another's key.
 
 ### Archives
 
