@@ -968,11 +968,13 @@ where
         // decision (module docs). Also drops the task's own handle: a `Done`
         // cell holds no dead task harness. (Dropping one's own JoinHandle is a
         // detach, which is exactly right — the task is finishing.)
-        {
+        // A value that comes after a settled one is dropped past the lock.
+        let _first_publish = {
             let _arbiter = self.maps.shard(&self.key).cells();
-            let _first_publish = self.cell.outcome.set(Ok(v));
+            let first = self.cell.outcome.set(Ok(v));
             *self.cell.task_slot() = None;
-        }
+            first
+        };
         self.cell.notify.notify_waiters();
         // `self` drops disarmed: the outcome is set, so `Drop` won't poison.
         // The consumed grave (if any) is gone — nothing to re-park.
