@@ -1,4 +1,5 @@
 pub mod file;
+pub mod path_filter;
 pub mod sniff;
 pub mod tar;
 pub mod tar_index;
@@ -6,7 +7,8 @@ pub mod unpack;
 pub mod view;
 
 pub use file::FileContent;
-pub use view::{PathFilter, PathMapping, ViewContent};
+pub use path_filter::PathFilter;
+pub use view::{PathMapping, ViewContent};
 
 use std::io;
 use std::path::PathBuf;
