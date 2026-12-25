@@ -389,6 +389,70 @@ async fn a_tools_package_is_in_the_key_but_not_its_name() -> anyhow::Result<()> 
     .await
 }
 
+/// `//x:g` and `//x/y:g` re-export the same two files, and `:one` and `:two`
+/// each keep the one their pattern names in its dep's package. The two views
+/// have one source and one transform, and only the package tells them apart.
+#[tokio::test]
+async fn switching_to_a_relocating_group_of_another_package_moves_the_key() -> anyhow::Result<()> {
+    let group = "target(name = \"g\", driver = \"group\", deps = [\"//:both\"], \
+                 include = [\"**/f\"])\n";
+    let beside = [
+        (
+            "",
+            "target(name = \"both\", driver = \"bash\", out = [\"x/f\", \"x/y/f\"], \
+             run = \"mkdir -p x/y; printf x > x/f; printf y > x/y/f\")\n",
+        ),
+        ("x", group),
+        ("x/y", group),
+    ];
+    let text = |dep: &str| {
+        [
+            "target(name = \"one\", driver = \"group\", deps = [\"//x:g\"], include = [\"f\"])\n",
+            "target(name = \"two\", driver = \"group\", deps = [\"//x/y:g\"], include = [\"f\"])\n",
+            &using(&format!("deps = [\"{dep}\"]"), "cat $SRC > $OUT"),
+        ]
+        .concat()
+    };
+    let [one, two] = both_beside(&beside, &text(":one"), &text(":two")).await?;
+    assert_eq!([one.0.as_str(), two.0.as_str()], ["x", "y"]);
+    assert_ne!(one.1, two.1, "the key must move");
+    Ok(())
+}
+
+/// `:g` puts the two `cfg` files of different content on one path. Which of
+/// them a consumer read depended on the order of the list, which no key
+/// holds, so a swap was served the other order's build.
+#[tokio::test]
+async fn deps_a_group_relocates_onto_one_path_are_refused_in_any_order() {
+    let cfg = |text: &str| {
+        format!(
+            "target(name = \"cfg\", driver = \"bash\", out = \"out/cfg\", \
+             run = \"printf {text} > $OUT\")\n"
+        )
+    };
+    let text = |deps: &str| {
+        format!(
+            "target(name = \"g\", driver = \"group\", deps = [{deps}], strip_prefix = \"out\")\n{}",
+            using("deps = [\":g\"]", "cat $SRC > $OUT"),
+        )
+    };
+    let ws = workspace("p", &text("\"//a:cfg\", \"//b:cfg\""));
+    rewrite_build(&ws, "a", &cfg("a"));
+    rewrite_build(&ws, "b", &cfg("b"));
+    let first = build(&ws, "//p:use").await.map(|b| b.out);
+    rewrite_build(&ws, "p", &text("\"//b:cfg\", \"//a:cfg\""));
+    let swapped = build(&ws, "//p:use").await.map(|b| b.out);
+    let (Err(first), Err(swapped)) = (&first, &swapped) else {
+        panic!("both orders must be refused, got {first:?} then {swapped:?}");
+    };
+    for err in [first, swapped] {
+        let err = format!("{err:#}");
+        for part in ["//p:g", "//a:cfg", "//b:cfg", "a/out/cfg", "b/out/cfg"] {
+            assert!(err.contains(part), "{part} is not in: {err}");
+        }
+    }
+}
+
 /// Two relocating groups of the same content that keep another file of it,
 /// each matching `f` relative to its dep's package, which no key record
 /// holds. One request reads both, and each gives its own value: a read is
