@@ -431,6 +431,11 @@ impl hplugin::driver::Driver for Driver {
         })
     }
 
+    /// A consumer of a group is a consumer of its members.
+    fn forwards_transitive(&self) -> bool {
+        true
+    }
+
     /// Build one zero-copy [`ViewContent`] per input artifact.
     ///
     /// No sandbox is created and no bytes are read: the transform is resolved

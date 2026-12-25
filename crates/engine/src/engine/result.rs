@@ -8262,11 +8262,17 @@ impl Engine {
                     // A group's members declared what it merged: its def's
                     // record says which, for this merge's own.
                     let mut group = None;
-                    let transitive = if spec.driver == hbuiltins::plugingroup::DRIVER_NAME {
+                    let forwards = engine
+                        .drivers_by_name
+                        .get(&spec.driver)
+                        .is_some_and(|d| d.driver.forwards_transitive());
+                    let transitive = if forwards {
                         let dep_def = Arc::clone(&engine)
                             .get_def(rs.clone(), &input_ref.r#ref)
                             .await
-                            .with_context(|| format!("get def for group: {:?}", input_ref))?;
+                            .with_context(|| {
+                                format!("get def for the transitive of {input_ref:?}")
+                            })?;
                         let transitive = dep_def.applied_transitive.clone();
                         group = Some(dep_def);
                         transitive

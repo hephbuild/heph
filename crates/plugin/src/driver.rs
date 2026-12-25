@@ -4279,4 +4279,15 @@ pub trait Driver: Send + Sync {
     fn arms_run_clock(&self) -> bool {
         false
     }
+    /// Whether a consumer of this driver's targets gets the `transitive` of the
+    /// targets' deps, as it would by depending on those directly. For a driver
+    /// that re-exports what its deps are, not one that makes something of them.
+    /// False (the default): a consumer gets the target's own `transitive`.
+    ///
+    /// True makes the engine build the target's def while it builds a
+    /// consumer's, so it is asked of the driver, before any def is at hand.
+    /// In-process drivers only: it does not cross the plugin ABI.
+    fn forwards_transitive(&self) -> bool {
+        false
+    }
 }
