@@ -513,15 +513,16 @@ impl ManagedDriver for Driver {
         let inputs = spec
             .deps
             .iter()
-            .enumerate()
-            .map(|(i, d)| {
+            .map(|d| {
                 Ok(Input {
                     dep_name: String::new(),
                     slot: Some(hplugin::driver::targetdef::InputSlot::new("deps", "")),
                     r#ref: TargetAddr::parse(d, &pkg)?,
                     mode: InputMode::Standard,
                     origin: InputOrigin::Deps,
-                    origin_id: format!("devenv|{i}"),
+                    // A set: devenv reads each file at its own path in the
+                    // sandbox, and two deps staging one path are refused.
+                    origin_id: "deps".to_string(),
                     annotations: BTreeMap::new(),
                     hashed: true,
                     runtime: true,
@@ -1311,7 +1312,8 @@ mod log_tests {
             .target_def
     }
 
-    /// Each of `deps` is an input a failure names as declared in `deps`.
+    /// Each of `deps` is an input a failure names as declared in `deps`. They
+    /// are a set, so they share an id.
     #[tokio::test]
     async fn deps_are_inputs_declared_in_deps() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1336,16 +1338,16 @@ mod log_tests {
             .await
             .expect("parse")
             .target_def;
-        let got: Vec<(String, InputOrigin)> = def
+        let got: Vec<(String, InputOrigin, &str)> = def
             .inputs
             .iter()
-            .map(|i| (i.r#ref.r#ref.format(), i.origin))
+            .map(|i| (i.r#ref.r#ref.format(), i.origin, i.origin_id.as_str()))
             .collect();
         assert_eq!(
             got,
             [
-                ("//pkg:a".to_string(), InputOrigin::Deps),
-                ("//other:b".to_string(), InputOrigin::Deps),
+                ("//pkg:a".to_string(), InputOrigin::Deps, "deps"),
+                ("//other:b".to_string(), InputOrigin::Deps, "deps"),
             ]
         );
     }

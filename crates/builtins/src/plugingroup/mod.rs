@@ -41,12 +41,12 @@ use hplugin::driver::{
     ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, ParseRequest,
     ParseResponse, RunRequest, RunResponse, outputartifact,
     targetdef::{
-        Input, InputMode, InputOrigin, InputSlot, Output, TargetDef,
+        Input, InputMode, InputOrigin, InputSlot, Output, SOURCE_MAP_ANNOTATION, TargetDef,
         path::{CodegenMode, Content as PathContent, Path},
     },
 };
 use hplugin::htspec::Spec;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use xxhash_rust::xxh3::Xxh3;
 
@@ -312,32 +312,35 @@ impl hplugin::driver::Driver for Driver {
         }
 
         let pkg = req.target_spec.addr.package.clone();
+        // A relocating group's patterns match relative to the package of the
+        // target each file came from, so a producer's address decides the
+        // paths it gives: its key holds the addresses, those of a nested
+        // aggregate group's members included. Its consumers key on the views'
+        // hashouts, which hold the paths and no address.
+        let annotations = if relocating {
+            BTreeMap::from([(SOURCE_MAP_ANNOTATION.to_string(), "true".to_string())])
+        } else {
+            BTreeMap::new()
+        };
         let inputs = deps
             .iter()
-            .enumerate()
-            .map(|(i, (name, addr_str))| -> anyhow::Result<Input> {
+            .map(|(name, addr_str)| -> anyhow::Result<Input> {
                 let r#ref = TargetAddr::parse(addr_str, &pkg)
                     .with_context(|| format!("parsing group dep '{addr_str}'"))?;
                 Ok(Input {
                     r#ref,
                     mode: InputMode::Standard,
-                    origin_id: format!("group:{i}"),
-                    annotations: std::collections::BTreeMap::new(),
+                    // The deps of one name are a set. A relocating group's
+                    // views are in the order the deps are listed in, but two
+                    // that give one path are refused, and a consumer sorts
+                    // the files one dep gives it. An aggregate group never
+                    // runs: its members take the consumer's id.
+                    origin_id: format!("dep|{name}"),
+                    annotations: annotations.clone(),
                     hashed: true,
                     runtime: true,
                     origin: InputOrigin::Deps,
                     dep_name: name.to_owned(),
-                    // An aggregate group's slot reaches no key: its members
-                    // fill the consumer's. A relocating one's reaches its own
-                    // `hashin`, which can leave out what else decides its
-                    // paths: the package each dep's patterns match relative
-                    // to. The def hash (below) holds the addresses written
-                    // here, but not those of a nested aggregate group's
-                    // members. No revision is stored under that `hashin` (the
-                    // group is never cached), and its consumers key on its
-                    // views' hashouts, which hold the paths. Only the memo of
-                    // `${read://…}` values is under it: `Engine::read_key`
-                    // says what that leaves.
                     slot: Some(InputSlot::new("deps", name)),
                 })
             })
@@ -842,11 +845,11 @@ mod tests {
         assert_eq!(
             shape(&def),
             [
-                ("//pkg:c".into(), "group:0".into(), "data".into()),
-                ("//pkg:b".into(), "group:1".into(), "lib".into()),
-                ("//pkg:a|y".into(), "group:2".into(), "lib".into()),
+                ("//pkg:c".into(), "dep|data".into(), "data".into()),
+                ("//pkg:b".into(), "dep|lib".into(), "lib".into()),
+                ("//pkg:a|y".into(), "dep|lib".into(), "lib".into()),
             ],
-            "sorted by name, then position; ids over the emitted order"
+            "sorted by name, then as listed; the deps of one name share an id"
         );
     }
 
@@ -886,8 +889,8 @@ mod tests {
         assert_eq!(
             shape(&list),
             [
-                ("//pkg:a".into(), "group:0".into(), String::new()),
-                ("//pkg:b".into(), "group:1".into(), String::new()),
+                ("//pkg:a".into(), "dep|".into(), String::new()),
+                ("//pkg:b".into(), "dep|".into(), String::new()),
             ]
         );
         let empty = parse_deps(named_deps(&[])).await.expect("{}");
@@ -939,6 +942,24 @@ mod tests {
             try_parse(&[("deps", deps_value(&["//pkg:a"])), (key, value)])
                 .await
                 .unwrap_or_else(|e| panic!("{key} with a list: {e:#}"));
+        }
+    }
+
+    /// A relocating group's patterns match relative to its deps' packages, so
+    /// its key holds their addresses. An aggregate group gives no path of its
+    /// own, and asks for none.
+    #[tokio::test]
+    async fn only_a_relocating_group_keys_its_deps_addresses() {
+        use hplugin::driver::targetdef::wants_source_map;
+        for (extra, want) in [
+            (vec![("prefix", Value::String("lib".into()))], true),
+            (vec![], false),
+        ] {
+            let def = parse_group(&extra).await;
+            assert!(!def.inputs.is_empty());
+            for i in &def.inputs {
+                assert_eq!(wants_source_map(&i.annotations), want, "{extra:?}");
+            }
         }
     }
 

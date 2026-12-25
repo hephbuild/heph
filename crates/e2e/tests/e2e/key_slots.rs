@@ -481,10 +481,9 @@ async fn deps_a_group_relocates_onto_one_path_are_refused_in_any_order() {
 }
 
 /// Two relocating groups of the same content that keep another file of it,
-/// each matching `f` relative to its dep's package, which no key record
-/// holds. One request reads both, and each gives its own value: a read is
-/// memoized under its producer's key, where the group's address tells the two
-/// apart.
+/// each matching `f` relative to its dep's package. One request reads both,
+/// and each gives its own value: a read is memoized under its producer's key,
+/// and a relocating group's holds its deps' addresses.
 #[tokio::test]
 async fn relocating_groups_of_one_content_are_read_apart() {
     let group = "target(name = \"g\", driver = \"group\", deps = [\"//:both\"], \
@@ -509,6 +508,37 @@ async fn relocating_groups_of_one_content_are_read_apart() {
         .await
         .expect("build :use");
     assert_eq!(read.0, "xy");
+}
+
+/// `:one` relocates the aggregate `:n`, whose member moves to another
+/// package: the same content, so only the member's address says which file
+/// `f` is now. The key of `:one`, which a `${read://…}` of it is memoized
+/// under, holds that address.
+#[tokio::test]
+async fn a_relocating_groups_key_holds_the_package_of_a_nested_member() -> anyhow::Result<()> {
+    let group = "target(name = \"g\", driver = \"group\", deps = [\"//:both\"], \
+                 include = [\"**/f\"])\n";
+    let text = |member: &str| {
+        format!(
+            "target(name = \"n\", driver = \"group\", deps = [\"{member}\"])\n\
+             target(name = \"one\", driver = \"group\", deps = [\":n\"], include = [\"f\"])\n"
+        )
+    };
+    let ws = workspace("p", &text("//x:g"));
+    rewrite_build(
+        &ws,
+        "",
+        "target(name = \"both\", driver = \"bash\", out = [\"x/f\", \"x/y/f\"], \
+         run = \"mkdir -p x/y; printf x > x/f; printf y > x/y/f\")\n",
+    );
+    rewrite_build(&ws, "x", group);
+    rewrite_build(&ws, "x/y", group);
+    let first = build(&ws, "//p:one").await?;
+    rewrite_build(&ws, "p", &text("//x/y:g"));
+    let second = build(&ws, "//p:one").await?;
+    assert_eq!([first.out.as_str(), second.out.as_str()], ["x", "y"]);
+    assert_ne!(first.hashin, second.hashin, "the key must move");
+    Ok(())
 }
 
 /// What `:show` prints of a relocating group of `//x:g`, then of `//x/y:g`,
