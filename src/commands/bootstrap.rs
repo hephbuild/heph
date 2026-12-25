@@ -275,10 +275,13 @@ pub fn register_builtin_factories_with(
             },
             opts,
         )?;
-        Ok(parts.drivers.into_iter().fold(
+        let mut out = parts.drivers.into_iter().fold(
             PluginParts::default().with_provider(Box::new(parts.provider)),
             PluginParts::with_managed_driver,
-        ))
+        );
+        // `buildfile.starlark`: runs Starlark plugins' functions.
+        out.hosts.push(crate::starlark_host::host_def());
+        Ok(out)
     })?;
     // The exec and bash drivers take a closure rather than the path itself, so
     // `plugin-exec` — which most of the workspace links — does not have to
@@ -673,6 +676,41 @@ fn new_engine_with(
     )
 }
 
+/// [`new_engine`]'s engine without its per-process wiring: no hook added to
+/// the exit drain, no SIGINT producer, no shutdown handler. For a process
+/// that builds an engine again and again and wires itself once, with
+/// [`cancel_on_ctrl_c`]: the BUILD-file LSP, which builds a new engine when a
+/// local plugin changes, and would otherwise leave two never-ending tasks
+/// and the old engine's hooks behind per rebuild. Lenient, as
+/// [`new_lenient_engine`]: an editor's server leaves out a cache whose
+/// backend plugin is missing rather than leaving the editor with no server.
+pub fn new_rebuildable_engine(
+    global: &super::GlobalOptions,
+    session: &Arc<SessionSlot>,
+) -> anyhow::Result<Arc<engine::Engine>> {
+    build_unwired_engine_at(
+        &workspace_root()?,
+        global,
+        BadEnv::Refuse,
+        Some(session),
+        pluginbuildfile::ShadowedChecks::default(),
+        engine::MissingBackend::Skip,
+    )
+}
+
+/// [`new_engine`]'s Ctrl-C, wired once for engines built by
+/// [`new_rebuildable_engine`]: a SIGINT (or a trigger on the returned
+/// [`ShutdownTrigger`]) cancels the in-flight work of the engine `current`
+/// returns at that moment, and a second one aborts. Needs a runtime entered.
+pub fn cancel_on_ctrl_c(
+    current: impl Fn() -> Option<Arc<engine::Engine>> + Send + 'static,
+) -> ShutdownTrigger {
+    let (trigger, rx) = ShutdownTrigger::recording(&CANCEL_REQUESTED);
+    spawn_sigint_producer(trigger.clone());
+    spawn_shutdown_handler_with(current, rx);
+    trigger
+}
+
 fn new_engine_at(
     root: &std::path::Path,
     global: &super::GlobalOptions,
@@ -681,6 +719,25 @@ fn new_engine_at(
     shadowed: pluginbuildfile::ShadowedChecks,
     missing: engine::MissingBackend,
 ) -> anyhow::Result<(Arc<engine::Engine>, ShutdownTrigger)> {
+    let engine = build_unwired_engine_at(root, global, bad_env, session, shadowed, missing)?;
+
+    // Drained when the command ends, whichever command it is.
+    HOOKS.add(engine.hooks());
+
+    let (trigger, rx) = ShutdownTrigger::recording(&CANCEL_REQUESTED);
+    spawn_sigint_producer(trigger.clone());
+    spawn_shutdown_handler(Arc::downgrade(&engine), rx);
+    Ok((engine, trigger))
+}
+
+fn build_unwired_engine_at(
+    root: &std::path::Path,
+    global: &super::GlobalOptions,
+    bad_env: BadEnv,
+    session: Option<&Arc<SessionSlot>>,
+    shadowed: pluginbuildfile::ShadowedChecks,
+    missing: engine::MissingBackend,
+) -> anyhow::Result<Arc<engine::Engine>> {
     let (file, config) = engine_config(root, global, bad_env, std::env::vars_os())?;
 
     // Point `SIGQUIT` dumps at the resolved home as soon as it is known — before
@@ -760,14 +817,7 @@ fn new_engine_at(
         engine.drivers_by_name.keys().cloned().collect(),
         remote_cache_backends,
     );
-
-    // Drained when the command ends, whichever command it is.
-    HOOKS.add(engine.hooks());
-
-    let (trigger, rx) = ShutdownTrigger::recording(&CANCEL_REQUESTED);
-    spawn_sigint_producer(trigger.clone());
-    spawn_shutdown_handler(Arc::downgrade(&engine), rx);
-    Ok((engine, trigger))
+    Ok(engine)
 }
 
 /// Bridge OS SIGINT into the shutdown trigger. The terminal may swallow
@@ -982,7 +1032,16 @@ fn relay_one(
 /// alive past the command's natural lifetime. Must be called from inside a
 /// tokio runtime; `bootstrap::new_engine` is only invoked from command entry
 /// points already running on a `bootstrap::block_on` runtime.
-fn spawn_shutdown_handler(engine: Weak<engine::Engine>, mut rx: mpsc::UnboundedReceiver<()>) {
+fn spawn_shutdown_handler(engine: Weak<engine::Engine>, rx: mpsc::UnboundedReceiver<()>) {
+    spawn_shutdown_handler_with(move || engine.upgrade(), rx);
+}
+
+/// [`spawn_shutdown_handler`] cancelling whichever engine `engine` returns
+/// at each press.
+fn spawn_shutdown_handler_with(
+    engine: impl Fn() -> Option<Arc<engine::Engine>> + Send + 'static,
+    mut rx: mpsc::UnboundedReceiver<()>,
+) {
     tokio::spawn(async move {
         let mut presses = 0usize;
         while rx.recv().await.is_some() {
@@ -999,7 +1058,7 @@ fn spawn_shutdown_handler(engine: Weak<engine::Engine>, mut rx: mpsc::UnboundedR
             // is still finishing — uploads, cleanup — and nothing else: no
             // message, no hard abort, and the exit status stays the tool's.
             if hcore::shutdown::is_after_tool() {
-                if let Some(e) = engine.upgrade() {
+                if let Some(e) = engine() {
                     e.cancel_all_requests();
                 }
                 continue;
@@ -1009,7 +1068,7 @@ fn spawn_shutdown_handler(engine: Weak<engine::Engine>, mut rx: mpsc::UnboundedR
                 tracing::warn!(
                     "ctrl-c received, cancelling in-flight work (press ctrl-c again to abort)"
                 );
-                if let Some(e) = engine.upgrade() {
+                if let Some(e) = engine() {
                     e.cancel_all_requests();
                 }
             } else {

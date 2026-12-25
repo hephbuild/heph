@@ -5,6 +5,8 @@ mod matrix;
 mod meta;
 mod provider;
 mod run_file;
+/// The `buildfile.starlark` host's engine-free half: Starlark plugins.
+pub mod scripted;
 mod source_index;
 #[cfg(test)]
 mod starlark_patch;
@@ -12,7 +14,10 @@ mod types;
 
 pub use checks::format::check_verdict as format_check_verdict;
 pub use checks::targets::{ChecksOptions, ShadowedCheck, ShadowedChecks};
-pub use lsp::{Explanation as LspExplanation, explain as lsp_explain, serve_stdio};
+pub use lsp::{
+    EngineFactory as LspEngineFactory, Explanation as LspExplanation, explain as lsp_explain,
+    serve_stdio,
+};
 pub use lsp::{
     FileStamp as SessionFileStamp, LspSession, LspSessions, ManualTimer as LspManualTimer,
     SessionCounts as LspSessionCounts, SessionStat as LspSessionStat,

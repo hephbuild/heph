@@ -1265,7 +1265,7 @@ async fn native_plugin_declares_asset_dep() {
 /// A local HTTP/1.1 server: each path answers from its list in order, the
 /// last answer repeating; an unrouted path gets a 404. It records every
 /// request's path.
-mod server {
+pub(crate) mod server {
     use std::collections::{HashMap, VecDeque};
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
@@ -1274,14 +1274,14 @@ mod server {
     use std::time::Duration;
 
     #[derive(Clone, Debug)]
-    pub(super) enum Resp {
+    pub(crate) enum Resp {
         Body(Vec<u8>),
         Status(&'static str),
         /// The body, written in 16 slices spread over the duration.
         Trickle(Vec<u8>, Duration),
     }
 
-    pub(super) struct Server {
+    pub(crate) struct Server {
         base: String,
         shared: Arc<Shared>,
     }
@@ -1292,7 +1292,7 @@ mod server {
         down: AtomicBool,
     }
 
-    pub(super) fn serve(routes: Vec<(&str, Vec<Resp>)>) -> Server {
+    pub(crate) fn serve(routes: Vec<(&str, Vec<Resp>)>) -> Server {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let base = format!("http://{}", listener.local_addr().expect("addr"));
         let shared = Arc::new(Shared {
@@ -1364,12 +1364,12 @@ mod server {
     }
 
     impl Server {
-        pub(super) fn url(&self, path: &str) -> String {
+        pub(crate) fn url(&self, path: &str) -> String {
             format!("{}{path}", self.base)
         }
 
         /// From now on `path` answers `answers`.
-        pub(super) fn set(&self, path: &str, answers: Vec<Resp>) {
+        pub(crate) fn set(&self, path: &str, answers: Vec<Resp>) {
             self.shared
                 .routes
                 .lock()
@@ -1378,7 +1378,7 @@ mod server {
         }
 
         /// Requests for `path` so far.
-        pub(super) fn hits(&self, path: &str) -> usize {
+        pub(crate) fn hits(&self, path: &str) -> usize {
             self.shared
                 .hits
                 .lock()
@@ -1389,12 +1389,12 @@ mod server {
         }
 
         /// Requests so far, any path.
-        pub(super) fn total(&self) -> usize {
+        pub(crate) fn total(&self) -> usize {
             self.shared.hits.lock().expect("hits").len()
         }
 
         /// From now on every request gets a 503: the host is gone.
-        pub(super) fn go_down(&self) {
+        pub(crate) fn go_down(&self) {
             self.shared.down.store(true, Ordering::SeqCst);
         }
 
@@ -1403,7 +1403,7 @@ mod server {
         /// on return `n` of them are in flight or done. It polls rather than
         /// sleeping a fixed time, which a slow runner outlasted; the
         /// deadline is generous for the same reason.
-        pub(super) async fn wait_for_hits(&self, path: &str, n: usize) {
+        pub(crate) async fn wait_for_hits(&self, path: &str, n: usize) {
             let deadline = std::time::Instant::now() + Duration::from_secs(30);
             loop {
                 let seen = self.hits(path);

@@ -53,6 +53,12 @@ pub enum ParamType {
         name: String,
         fallback: Box<ParamType>,
     },
+    /// Any value: what a Starlark plugin's parameter is when its annotation
+    /// has no counterpart here (`heph.types.*`, a callable, an alias) or it
+    /// has none. Host-internal: it never crosses the plugin ABI, whose
+    /// encoder refuses it, so a cdylib built before it never meets a kind it
+    /// cannot read.
+    Any,
 }
 
 /// One named field of a [`ParamType::Struct`].
@@ -152,7 +158,8 @@ impl ParamType {
             | ParamType::Uint
             | ParamType::Float
             | ParamType::Null
-            | ParamType::Literal(_) => {}
+            | ParamType::Literal(_)
+            | ParamType::Any => {}
         }
     }
 
@@ -169,7 +176,8 @@ impl ParamType {
             | ParamType::Uint
             | ParamType::Float
             | ParamType::Null
-            | ParamType::Literal(_) => false,
+            | ParamType::Literal(_)
+            | ParamType::Any => false,
         }
     }
 
@@ -212,6 +220,7 @@ impl ParamType {
             }
             ParamType::Literal(l) => format!("{l:?}"),
             ParamType::Named { fallback, .. } => fallback.render(),
+            ParamType::Any => "any".to_string(),
         }
     }
 
@@ -245,6 +254,7 @@ impl ParamType {
             _ => {}
         }
         match (self, v) {
+            (ParamType::Any, _) => true,
             (ParamType::String, Value::String(_)) => true,
             (ParamType::Literal(l), Value::String(s)) => l == s,
             (ParamType::Bool, Value::Bool(_)) => true,

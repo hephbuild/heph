@@ -33,6 +33,52 @@ fn files() -> PluginFiles {
     files
 }
 
+/// A `path:` manifest names its own file and every `local` variant,
+/// resolved beside it, every platform's; a `url:` manifest (`p`) names
+/// nothing.
+#[test]
+fn local_paths_are_path_manifests_and_their_local_assets() {
+    let files = files();
+    let m = json!({
+        "manifest": 1, "name": "l", "version": "1.0.0",
+        "host": {"name": "core.native", "requires": "0.25.0"},
+        "entries": {"drivers": "tool"},
+        "assets": {
+            "tool": [
+                {"os": "linux", "arch": "amd64", "local": "bin/linux"},
+                {"os": "darwin", "arch": "arm64", "local": "bin/darwin"}
+            ],
+            "src": [{"local": "src"}]
+        }
+    });
+    let manifest = parse_manifest_bytes(
+        m.to_string().as_bytes(),
+        "/w/plugins/l/plugin.json",
+        ManifestOrigin::Path,
+    )
+    .expect("manifest");
+    files.insert(
+        "l".to_owned(),
+        std::sync::Arc::new(LoadedPlugin {
+            manifest,
+            base: crate::engine::plugin_manifest::ManifestBase::Path(
+                "/w/plugins/l/plugin.json".into(),
+            ),
+            platform: crate::engine::plugin_manifest::Platform::new("linux", "amd64"),
+        }),
+    );
+    let want: Vec<std::path::PathBuf> = [
+        "/w/plugins/l/bin/darwin",
+        "/w/plugins/l/bin/linux",
+        "/w/plugins/l/plugin.json",
+        "/w/plugins/l/src",
+    ]
+    .into_iter()
+    .map(Into::into)
+    .collect();
+    assert_eq!(files.local_paths(), want);
+}
+
 fn refusal(files: &PluginFiles, path: &str) -> String {
     let err = files
         .resolve("p", path)

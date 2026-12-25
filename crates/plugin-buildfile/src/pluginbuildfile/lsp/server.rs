@@ -70,11 +70,42 @@ pub struct RunOptions {
     /// How long a `textDocument/codeLens` waits for its rows before
     /// answering with the cached ones and refreshing later.
     pub lens_wait: Duration,
+    /// Builds a new engine when one of the engine's local plugin files
+    /// ([`LspEngine::local_plugin_paths`]) or the root's config file
+    /// changes; `None`: the engine the server started with serves until it
+    /// exits.
+    pub rebuild: Option<EngineFactory>,
+}
+
+/// Builds the server's engine: `heph tool build-lsp`'s first, and each one
+/// that replaces it after a local plugin or the config file changed. Called
+/// on the loop's thread, which has the runtime entered.
+#[derive(Clone)]
+pub struct EngineFactory(Arc<dyn Fn() -> anyhow::Result<Arc<dyn LspEngine>> + Send + Sync>);
+
+impl EngineFactory {
+    pub fn new(
+        build: impl Fn() -> anyhow::Result<Arc<dyn LspEngine>> + Send + Sync + 'static,
+    ) -> EngineFactory {
+        EngineFactory(Arc::new(build))
+    }
+
+    /// A new engine.
+    pub fn build(&self) -> anyhow::Result<Arc<dyn LspEngine>> {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for EngineFactory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EngineFactory")
+    }
 }
 
 impl Default for RunOptions {
     fn default() -> RunOptions {
         RunOptions {
+            rebuild: None,
             registry_wait: Duration::from_secs(5),
             listing_ttl: super::listing::LISTING_TTL,
             sessions: None,
@@ -160,6 +191,45 @@ struct Server<'a> {
     /// Register a `**/*` file watcher at `initialized`: the client opted
     /// into lenses and registers watchers dynamically.
     watch_files: bool,
+    /// Builds the engine that replaces this one; `None`: never replaced.
+    rebuild: Option<EngineFactory>,
+    /// What a replacement context's listings live for.
+    listing_ttl: Duration,
+    /// The engine's local plugin files: a change under one marks it stale.
+    plugin_paths: PluginPaths,
+    /// A local plugin or the config file changed since the engine was
+    /// built: the next request builds a new one first. A burst of saves is
+    /// one rebuild.
+    stale: bool,
+}
+
+/// [`LspEngine::local_plugin_paths`], each as given and canonical (an editor
+/// may spell a path either way, `/var` against `/private/var` on macOS).
+/// Read once per engine: the engine's plugins do not change under it.
+#[derive(Default)]
+struct PluginPaths(Vec<(std::path::PathBuf, Option<std::path::PathBuf>)>);
+
+impl PluginPaths {
+    fn of(engine: &dyn LspEngine) -> PluginPaths {
+        PluginPaths(
+            engine
+                .local_plugin_paths()
+                .into_iter()
+                .map(|p| {
+                    let canonical = p.canonicalize().ok().filter(|c| *c != p);
+                    (p, canonical)
+                })
+                .collect(),
+        )
+    }
+
+    /// `p` is one of the paths or under one (component-wise: `plugins/a`
+    /// holds `plugins/a/x`, not `plugins/ab`).
+    fn covers(&self, p: &std::path::Path) -> bool {
+        self.0.iter().any(|(given, canonical)| {
+            p.starts_with(given) || canonical.as_ref().is_some_and(|c| p.starts_with(c))
+        })
+    }
 }
 
 /// The engine's root, as given and canonical (an editor may spell a path
@@ -385,6 +455,12 @@ pub fn run_with(
     if let RegistryState::Ready(r) = &registry {
         ctx.set_drivers(r.driver_source.clone());
     }
+    // Watched only by a server that can act on a change.
+    let plugin_paths = if options.rebuild.is_some() {
+        PluginPaths::of(&*engine)
+    } else {
+        PluginPaths::default()
+    };
     let (lenses, lens_landed) = if run_command {
         let (landed_tx, landed_rx) = crossbeam_channel::unbounded();
         let lenses = Lenses::new(
@@ -446,6 +522,10 @@ pub fn run_with(
         lens_landed,
         lens_refresh,
         watch_files,
+        rebuild: options.rebuild,
+        listing_ttl: options.listing_ttl,
+        plugin_paths,
+        stale: false,
     };
     // Progress is the poller's only output: a client that cannot show it
     // costs no read at all.
@@ -527,6 +607,11 @@ fn capabilities(encoding: Encoding, lenses: bool) -> ServerCapabilities {
         )),
         document_formatting_provider: Some(OneOf::Left(true)),
         document_symbol_provider: Some(OneOf::Left(true)),
+        signature_help_provider: Some(lsp_types::SignatureHelpOptions {
+            trigger_characters: Some(vec!["(".to_string(), ",".to_string()]),
+            retrigger_characters: Some(vec![",".to_string()]),
+            work_done_progress_options: lsp_types::WorkDoneProgressOptions::default(),
+        }),
         code_lens_provider: lenses.then_some(lsp_types::CodeLensOptions {
             resolve_provider: Some(false),
         }),
@@ -675,6 +760,9 @@ impl Server<'_> {
                 format!("`{}` after `shutdown`", req.method),
             ));
         }
+        if self.stale {
+            self.rebuild_engine();
+        }
         if req.method == "heph/fileTargets" {
             return self.file_targets(req);
         }
@@ -712,6 +800,7 @@ impl Server<'_> {
             "heph/sessions" => self.list_sessions(&req),
             "textDocument/completion" => parse(&req).map(|p| self.completion(p)),
             "textDocument/hover" => parse(&req).map(|p| self.hover(p)),
+            "textDocument/signatureHelp" => parse(&req).map(|p| self.signature_help(p)),
             "textDocument/definition" => parse(&req).map(|p| self.definition(p)),
             "textDocument/formatting" => Ok(self.formatting(&req.params)),
             "textDocument/documentSymbol" => parse(&req).map(|p| self.document_symbol(p)),
@@ -758,6 +847,7 @@ impl Server<'_> {
                     serde_json::from_value::<lsp_types::DidSaveTextDocumentParams>(n.params)
                     && let Some(LspUri::File(path)) = uri_key(&p.text_document.uri)
                 {
+                    self.note_engine_change(&path);
                     let pkg = handlers::pkg_of(&self.shared.root, &path);
                     self.backend.context.listing().saved(&pkg);
                     // A source file's content changes no listing: its lenses
@@ -808,7 +898,14 @@ impl Server<'_> {
         };
         let outside_root = match self.documents.get(&key) {
             Some(prev) => prev.outside_root,
-            None => matches!(&key, LspUri::File(p) if !self.root.contains(p)),
+            // A Starlark plugin's module (a stored asset, reached through a
+            // go-to-definition) is served wherever its file is.
+            None => matches!(&key, LspUri::File(p) if !self.root.contains(p)
+                && crate::pluginbuildfile::scripted::module_at(
+                    &self.shared.engine.function_registry(),
+                    p,
+                )
+                .is_none()),
         };
         if let LspUri::File(path) = &key
             && !self.is_starlark(path)
@@ -905,12 +1002,15 @@ impl Server<'_> {
     /// existing one only when it is a BUILD, `.star` or config file. Files
     /// under a hidden directory (`.git`, `.heph`, `.devenv`…) are ignored:
     /// a build writes thousands there, and no package lives in one.
-    fn files_changed(&self, changes: Vec<lsp_types::FileEvent>) {
+    fn files_changed(&mut self, changes: Vec<lsp_types::FileEvent>) {
         let mut scope = lens::Scope::default();
         for change in changes {
             let Some(path) = uri_to_file_path(&change.uri) else {
                 continue;
             };
+            // Before the filters below: a plugin may live outside the root,
+            // or under a hidden directory.
+            self.note_engine_change(&path);
             let Some(rel) = self.root.relative(&path) else {
                 continue;
             };
@@ -926,6 +1026,84 @@ impl Server<'_> {
             self.invalidate(&path, &mut scope);
         }
         self.invalidate_lenses(&scope);
+    }
+
+    /// `path` changed on disk: when it is one of the engine's local plugin
+    /// files, or the root's config file, the engine is stale. What a plugin
+    /// exports was read before the engine's function registry sealed, so
+    /// no invalidation reaches it: only a new engine sees the change.
+    fn note_engine_change(&mut self, path: &std::path::Path) {
+        if self.rebuild.is_none() || self.stale {
+            return;
+        }
+        let config = || {
+            self.root
+                .relative(path)
+                .is_some_and(|rel| hconfig::CONFIG_FILE_NAMES.contains(&rel.as_str()))
+        };
+        if self.plugin_paths.covers(path) || config() {
+            tracing::debug!(path = %path.display(), "lsp: the engine is stale");
+            self.stale = true;
+        }
+    }
+
+    /// Replace the engine with a new one from the factory: the context, the
+    /// shared state, the registry snapshot and the lenses' engine move to
+    /// it, and every open document is evaluated again against it. A
+    /// failure keeps the old engine and says so once; the next change
+    /// retries. A request a thread is answering keeps the engine it took.
+    fn rebuild_engine(&mut self) {
+        self.stale = false;
+        let Some(factory) = self.rebuild.clone() else {
+            return;
+        };
+        let started = Instant::now();
+        let engine = match factory.build() {
+            Ok(engine) => engine,
+            Err(e) => {
+                let error = format!("{e:#}");
+                tracing::error!(
+                    %error,
+                    "lsp: rebuilding the engine after a plugin change failed; keeping the previous one"
+                );
+                self.show_message(
+                    lsp_types::MessageType::ERROR,
+                    format!(
+                        "heph: rebuilding the engine after a plugin change failed; answers come from the previous one: {error}"
+                    ),
+                );
+                return;
+            }
+        };
+        // Taken on the loop, which the rebuild blocks anyway: the request
+        // that found the engine stale must not answer `providers_loading`.
+        let registry = Registry::snapshot(&*engine);
+        let progress = self.backend.context.take_progress();
+        let ctx = HephLspContext::new(Arc::clone(&engine), self.listing_ttl, progress);
+        ctx.set_drivers(registry.driver_source.clone());
+        self.registry = RegistryState::Ready(Arc::new(registry));
+        self.shared = Arc::clone(&ctx.shared);
+        self.backend.context = ctx;
+        self.plugin_paths = PluginPaths::of(&*engine);
+        if let Some(lenses) = &self.lenses {
+            lenses.set_engine(engine);
+        }
+        self.rediagnose_open_documents();
+        tracing::info!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "lsp: rebuilt the engine after a plugin or config change"
+        );
+    }
+
+    fn show_message(&self, typ: lsp_types::MessageType, message: String) {
+        // The client hung up: the loop sees the closed channel next.
+        let _sent = self
+            .connection
+            .sender
+            .send(Message::Notification(Notification::new(
+                "window/showMessage".to_string(),
+                lsp_types::ShowMessageParams { typ, message },
+            )));
     }
 
     /// The id of the next request heph sends the client.
@@ -1226,7 +1404,12 @@ impl Server<'_> {
         let resolution = if doc.outside_root {
             Resolution::none(site::Reason::OutsideRoot)
         } else if !ready && !matches!(resolution.site, Site::None | Site::ArgKey { .. }) {
-            Resolution::none(site::Reason::ProvidersLoading)
+            // Signature help reads the sealed function registry, not the
+            // snapshot: it answers while the snapshot loads.
+            Resolution {
+                call_arg: resolution.call_arg,
+                ..Resolution::none(site::Reason::ProvidersLoading)
+            }
         } else {
             resolution
         };
@@ -1397,6 +1580,28 @@ impl Server<'_> {
         };
         self.log("hover", &located, usize::from(hover.is_some()), started);
         hover.map_or(Value::Null, |h| {
+            serde_json::to_value(h).unwrap_or(Value::Null)
+        })
+    }
+
+    /// Signature help: heph's answer only, from the resolution's `call_arg`
+    /// and the sealed function registry (there is no stock answer).
+    fn signature_help(&mut self, params: lsp_types::SignatureHelpParams) -> Value {
+        let started = Instant::now();
+        let pos = params.text_document_position_params;
+        let Some(located) = self.locate(&pos.text_document.uri, pos.position) else {
+            return Value::Null;
+        };
+        let help = located.resolution.call_arg.as_ref().and_then(|call| {
+            handlers::signature_help(call, &self.shared.engine.function_registry(), self.encoding)
+        });
+        self.log(
+            "signatureHelp",
+            &located,
+            usize::from(help.is_some()),
+            started,
+        );
+        help.map_or(Value::Null, |h| {
             serde_json::to_value(h).unwrap_or(Value::Null)
         })
     }

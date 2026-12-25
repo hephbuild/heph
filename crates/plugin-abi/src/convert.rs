@@ -198,13 +198,18 @@ pub fn value_from_pb(v: pb::Value) -> anyhow::Result<Value> {
 
 use hcore::htvalue::signature::{FnSignature, Param, ParamType, StructField};
 
-pub fn param_type_to_pb(t: &ParamType) -> pb::ParamType {
+/// Refuses [`ParamType::Any`]: a host-internal kind (a Starlark plugin's
+/// untyped parameter) that the wire has no encoding for, so a cdylib built
+/// before it can never be sent a kind it cannot read.
+pub fn param_type_to_pb(t: &ParamType) -> anyhow::Result<pb::ParamType> {
     use pb::param_type::{Kind, Named, Scalar, Struct, Union, r#struct};
     let scalar = |s: Scalar| Kind::Scalar(EnumValue::from(s));
     let kind = match t {
         ParamType::Named { name, fallback } => Kind::from(Named {
             name: Some(name.clone()),
-            fallback: param_type_to_pb(fallback).into(),
+            fallback: param_type_to_pb(fallback)
+                .with_context(|| format!("named type {name:?}'s fallback"))?
+                .into(),
             ..Default::default()
         }),
         ParamType::String => scalar(Scalar::String),
@@ -214,28 +219,40 @@ pub fn param_type_to_pb(t: &ParamType) -> pb::ParamType {
         ParamType::Uint => scalar(Scalar::Uint),
         ParamType::Float => scalar(Scalar::Float),
         ParamType::Null => scalar(Scalar::Null),
-        ParamType::List(inner) => Kind::List(Box::new(param_type_to_pb(inner))),
-        ParamType::Map(value) => Kind::Map(Box::new(param_type_to_pb(value))),
+        ParamType::List(inner) => Kind::List(Box::new(param_type_to_pb(inner)?)),
+        ParamType::Map(value) => Kind::Map(Box::new(param_type_to_pb(value)?)),
         ParamType::Union(types) => Kind::from(Union {
-            types: types.iter().map(param_type_to_pb).collect(),
+            types: types
+                .iter()
+                .map(param_type_to_pb)
+                .collect::<anyhow::Result<_>>()?,
             ..Default::default()
         }),
         ParamType::Struct(fields) => Kind::from(Struct {
             fields: fields
                 .iter()
-                .map(|f| r#struct::Field {
-                    name: Some(f.name.clone()),
-                    ty: param_type_to_pb(&f.ty).into(),
-                    ..Default::default()
+                .map(|f| {
+                    Ok(r#struct::Field {
+                        name: Some(f.name.clone()),
+                        ty: param_type_to_pb(&f.ty)
+                            .with_context(|| format!("struct field {:?}", f.name))?
+                            .into(),
+                        ..Default::default()
+                    })
                 })
-                .collect(),
+                .collect::<anyhow::Result<_>>()?,
             ..Default::default()
         }),
+        ParamType::Any => bail!(
+            "type `any` cannot cross the plugin ABI: it is the host's own type for an untyped \
+             Starlark plugin parameter, and a plugin's signatures and schemas must use a \
+             concrete type"
+        ),
     };
-    pb::ParamType {
+    Ok(pb::ParamType {
         kind: Some(kind),
         ..Default::default()
-    }
+    })
 }
 
 /// A missing kind or an unspecified scalar is an error: reading either as some
@@ -285,13 +302,15 @@ pub fn param_type_from_pb(t: pb::ParamType) -> anyhow::Result<ParamType> {
     })
 }
 
-fn param_to_pb(p: &Param) -> pb::Param {
-    pb::Param {
+fn param_to_pb(p: &Param) -> anyhow::Result<pb::Param> {
+    Ok(pb::Param {
         name: Some(p.name.to_string()),
-        ty: param_type_to_pb(&p.ty).into(),
+        ty: param_type_to_pb(&p.ty)
+            .with_context(|| format!("parameter {:?}", p.name))?
+            .into(),
         default: p.default.as_ref().map(value_to_pb).into(),
         ..Default::default()
-    }
+    })
 }
 
 /// An absent `default` is a required parameter — presence is the whole signal.
@@ -316,14 +335,15 @@ fn param_from_pb(p: pb::Param) -> anyhow::Result<Param> {
     })
 }
 
-pub fn fn_signature_to_pb(s: &FnSignature) -> pb::FnSignature {
-    pb::FnSignature {
-        positional: s.positional.iter().map(param_to_pb).collect(),
-        named: s.named.iter().map(param_to_pb).collect(),
-        variadic: s.variadic.as_ref().map(param_to_pb).into(),
-        returns: param_type_to_pb(&s.returns).into(),
+pub fn fn_signature_to_pb(s: &FnSignature) -> anyhow::Result<pb::FnSignature> {
+    let params = |ps: &[Param]| ps.iter().map(param_to_pb).collect::<anyhow::Result<_>>();
+    Ok(pb::FnSignature {
+        positional: params(&s.positional)?,
+        named: params(&s.named)?,
+        variadic: s.variadic.as_ref().map(param_to_pb).transpose()?.into(),
+        returns: param_type_to_pb(&s.returns).context("return type")?.into(),
         ..Default::default()
-    }
+    })
 }
 
 pub fn fn_signature_from_pb(s: pb::FnSignature) -> anyhow::Result<FnSignature> {
@@ -348,14 +368,21 @@ pub fn fn_signature_from_pb(s: pb::FnSignature) -> anyhow::Result<FnSignature> {
 use hplugin::driver::{DriverField, DriverSchema};
 use hplugin::provider::{StateField, StateSchema};
 
-fn schema_field_to_pb(name: &str, ty: &ParamType, doc: &str, req: bool) -> pb::SchemaField {
-    pb::SchemaField {
+fn schema_field_to_pb(
+    name: &str,
+    ty: &ParamType,
+    doc: &str,
+    req: bool,
+) -> anyhow::Result<pb::SchemaField> {
+    Ok(pb::SchemaField {
         name: Some(name.to_string()),
-        ty: param_type_to_pb(ty).into(),
+        ty: param_type_to_pb(ty)
+            .with_context(|| format!("schema field {name:?}"))?
+            .into(),
         doc: Some(doc.to_string()),
         required: Some(req),
         ..Default::default()
-    }
+    })
 }
 
 /// `(name, ty, doc, required)`. `doc` and `required` have honest defaults: no
@@ -372,8 +399,8 @@ fn schema_field_from_pb(f: pb::SchemaField) -> anyhow::Result<(String, ParamType
     ))
 }
 
-pub fn state_schema_to_pb(s: &StateSchema) -> pb::Schema {
-    pb::Schema {
+pub fn state_schema_to_pb(s: &StateSchema) -> anyhow::Result<pb::Schema> {
+    Ok(pb::Schema {
         // Provider state has no deferred values: `provider_state(...)` feeds
         // target *identity*, which is the one thing a reference may never shape.
         accepts_deferred: Some(false),
@@ -381,9 +408,9 @@ pub fn state_schema_to_pb(s: &StateSchema) -> pb::Schema {
             .fields
             .iter()
             .map(|f| schema_field_to_pb(&f.name, &f.ty, &f.doc, f.required))
-            .collect(),
+            .collect::<anyhow::Result<_>>()?,
         ..Default::default()
-    }
+    })
 }
 
 pub fn state_schema_from_pb(s: pb::Schema) -> anyhow::Result<StateSchema> {
@@ -404,19 +431,21 @@ pub fn state_schema_from_pb(s: pb::Schema) -> anyhow::Result<StateSchema> {
     })
 }
 
-pub fn driver_schema_to_pb(s: &DriverSchema) -> pb::Schema {
-    pb::Schema {
+pub fn driver_schema_to_pb(s: &DriverSchema) -> anyhow::Result<pb::Schema> {
+    Ok(pb::Schema {
         accepts_deferred: Some(s.accepts_deferred),
         fields: s
             .fields
             .iter()
-            .map(|f| pb::SchemaField {
-                deferred: Some(f.deferred),
-                ..schema_field_to_pb(&f.name, &f.ty, &f.doc, f.required)
+            .map(|f| {
+                Ok(pb::SchemaField {
+                    deferred: Some(f.deferred),
+                    ..schema_field_to_pb(&f.name, &f.ty, &f.doc, f.required)?
+                })
             })
-            .collect(),
+            .collect::<anyhow::Result<_>>()?,
         ..Default::default()
-    }
+    })
 }
 
 pub fn driver_schema_from_pb(s: pb::Schema) -> anyhow::Result<DriverSchema> {
@@ -3260,6 +3289,67 @@ pub fn raw_def_from_blob(blob: &pb::RawDefBlob) -> anyhow::Result<Arc<dyn RawDef
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The host-internal `any` (a Starlark plugin's untyped parameter) never
+    /// crosses the ABI: bare, nested in a container, as a parameter, a return
+    /// type or a schema field, the encoder refuses it naming what holds it.
+    #[test]
+    fn any_param_type_refused_across_abi() {
+        const MSG: &str = "type `any` cannot cross the plugin ABI";
+        for ty in [
+            ParamType::Any,
+            ParamType::list(ParamType::Any),
+            ParamType::map(ParamType::Any),
+            ParamType::Union(vec![ParamType::String, ParamType::Any]),
+            ParamType::strukt(vec![("f", ParamType::Any)]),
+        ] {
+            let err = param_type_to_pb(&ty).expect_err(&ty.render());
+            assert!(format!("{err:#}").contains(MSG), "{err:#}");
+        }
+        let sig = |positional: Vec<Param>, returns: ParamType| FnSignature {
+            positional,
+            named: vec![],
+            variadic: None,
+            returns,
+        };
+        let err = fn_signature_to_pb(&sig(
+            vec![Param::required("srcs", ParamType::Any)],
+            ParamType::String,
+        ))
+        .expect_err("an any parameter");
+        assert!(format!("{err:#}").contains("parameter \"srcs\""), "{err:#}");
+        assert!(format!("{err:#}").contains(MSG), "{err:#}");
+        let err = fn_signature_to_pb(&sig(vec![], ParamType::Any)).expect_err("an any return");
+        assert!(format!("{err:#}").contains("return type"), "{err:#}");
+        let err = driver_schema_to_pb(&DriverSchema {
+            fields: vec![DriverField {
+                name: "x".into(),
+                ty: ParamType::Any,
+                doc: String::new(),
+                required: false,
+                deferred: false,
+            }],
+            ..Default::default()
+        })
+        .expect_err("an any schema field");
+        assert!(format!("{err:#}").contains("schema field \"x\""), "{err:#}");
+        // A concrete signature still encodes.
+        fn_signature_to_pb(&sig(
+            vec![Param::required("s", ParamType::String)],
+            ParamType::String,
+        ))
+        .expect("concrete");
+        // A named type crosses (as its own kind), but one whose fallback
+        // holds `any` is refused like any other holder.
+        let named = ParamType::named("the.type", ParamType::String);
+        let back = param_type_from_pb(param_type_to_pb(&named).expect("a named type encodes"))
+            .expect("decode");
+        assert_eq!(back, named);
+        let err = param_type_to_pb(&ParamType::named("the.type", ParamType::Any))
+            .expect_err("a named type over any");
+        assert!(format!("{err:#}").contains(MSG), "{err:#}");
+        assert!(format!("{err:#}").contains("\"the.type\""), "{err:#}");
+    }
     use buffa::Message as _;
     use std::collections::HashMap;
 
@@ -3486,7 +3576,8 @@ mod tests {
                 fields: vec![],
                 accepts_deferred: flag,
             };
-            let round = driver_schema_from_pb(driver_schema_to_pb(&schema)).expect("decode");
+            let round = driver_schema_from_pb(driver_schema_to_pb(&schema).expect("encode"))
+                .expect("decode");
             assert_eq!(round.accepts_deferred, flag);
         }
     }
@@ -3509,7 +3600,10 @@ mod tests {
     #[test]
     fn provider_state_never_accepts_deferred_values() {
         let s = StateSchema { fields: vec![] };
-        assert_eq!(state_schema_to_pb(&s).accepts_deferred, Some(false));
+        assert_eq!(
+            state_schema_to_pb(&s).expect("encode").accepts_deferred,
+            Some(false)
+        );
     }
 
     fn addr(pkg: &str, name: &str) -> Addr {
@@ -3576,7 +3670,7 @@ mod tests {
             ]),
         ]);
         assert_eq!(
-            param_type_from_pb(param_type_to_pb(&ty)).expect("decode"),
+            param_type_from_pb(param_type_to_pb(&ty).expect("encode")).expect("decode"),
             ty
         );
     }
@@ -3593,13 +3687,15 @@ mod tests {
             ParamType::union(vec![ParamType::Bool, ParamType::list(set.clone())]),
             ParamType::map(ParamType::strukt(vec![("buildmode", set)])),
         ] {
-            let wire = param_type_to_pb(&ty).encode_to_vec();
+            let wire = param_type_to_pb(&ty).expect("encode").encode_to_vec();
             let back =
                 param_type_from_pb(crate::decode(&wire).expect("wire decode")).expect("decode");
             assert_eq!(back, ty, "{}", ty.render());
         }
         assert_eq!(
-            param_type_to_pb(&ParamType::literal("")).kind,
+            param_type_to_pb(&ParamType::literal(""))
+                .expect("encode")
+                .kind,
             Some(pb::param_type::Kind::Literal(String::new()))
         );
     }
@@ -3612,7 +3708,7 @@ mod tests {
         let named = ParamType::named("the.type", fallback);
         let ty = ParamType::strukt(vec![("field", named.clone())]);
         for ty in [named, ty] {
-            let wire = param_type_to_pb(&ty).encode_to_vec();
+            let wire = param_type_to_pb(&ty).expect("encode").encode_to_vec();
             let back =
                 param_type_from_pb(crate::decode(&wire).expect("wire decode")).expect("decode");
             assert_eq!(back, ty, "{}", ty.render());
@@ -3625,7 +3721,8 @@ mod tests {
     #[test]
     fn param_type_named_without_its_name_or_fallback_is_refused() {
         use pb::param_type::Kind;
-        let named = param_type_to_pb(&ParamType::named("the.type", ParamType::Int));
+        let named =
+            param_type_to_pb(&ParamType::named("the.type", ParamType::Int)).expect("encode");
         let Some(Kind::Named(whole)) = named.kind else {
             panic!("a named type crosses as the named kind");
         };
@@ -4836,13 +4933,15 @@ mod tests {
                 fields: vec![field(deferred)],
                 ..DriverSchema::default()
             };
-            let back = driver_schema_from_pb(driver_schema_to_pb(&s)).expect("decode");
+            let back =
+                driver_schema_from_pb(driver_schema_to_pb(&s).expect("encode")).expect("decode");
             assert_eq!(back.fields[0].deferred, deferred);
         }
         let mut old = driver_schema_to_pb(&DriverSchema {
             fields: vec![field(true)],
             ..DriverSchema::default()
-        });
+        })
+        .expect("encode");
         old.fields[0].deferred = None;
         assert!(!driver_schema_from_pb(old).expect("decode").fields[0].deferred);
     }
@@ -6257,17 +6356,18 @@ nested: { a: 1, b: [x, y] }
             output_artifact_from_pb(p).map(drop)
         };
         let param = |m: fn(&mut pb::Param)| {
-            let mut p = param_to_pb(&Param::required("a", ParamType::String));
+            let mut p = param_to_pb(&Param::required("a", ParamType::String)).expect("encode");
             m(&mut p);
             param_from_pb(p).map(drop)
         };
         let schema_field = |m: fn(&mut pb::SchemaField)| {
-            let mut p = schema_field_to_pb("n", &ParamType::String, "", false);
+            let mut p = schema_field_to_pb("n", &ParamType::String, "", false).expect("encode");
             m(&mut p);
             schema_field_from_pb(p).map(drop)
         };
         let strukt = |m: fn(&mut pb::param_type::r#struct::Field)| {
-            let mut p = param_type_to_pb(&ParamType::strukt(vec![("a", ParamType::String)]));
+            let mut p = param_type_to_pb(&ParamType::strukt(vec![("a", ParamType::String)]))
+                .expect("encode");
             if let Some(Kind::Struct(s)) = p.kind.as_mut() {
                 m(&mut s.fields[0]);
             }
@@ -6647,7 +6747,7 @@ nested: { a: 1, b: [x, y] }
 
         let (_, _, doc, required) = schema_field_from_pb(pb::SchemaField {
             name: Some("n".to_string()),
-            ty: param_type_to_pb(&ParamType::String).into(),
+            ty: param_type_to_pb(&ParamType::String).expect("encode").into(),
             ..Default::default()
         })
         .expect("schema field");

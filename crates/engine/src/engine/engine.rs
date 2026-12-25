@@ -1473,6 +1473,16 @@ impl Engine {
         self.remote_caches.kind_labels()
     }
 
+    /// The files and directories behind this engine's manifest plugins
+    /// that can change under it: each `path:` manifest and each `local`
+    /// asset it names (every platform's variant), absolute as the load
+    /// resolved them. A `url:` manifest is immutable and contributes
+    /// nothing. An editor integration rebuilds its engine when one changes,
+    /// since what the plugins export was read before the registry sealed.
+    pub fn local_plugin_paths(&self) -> Vec<std::path::PathBuf> {
+        self.plugin_files.local_paths()
+    }
+
     /// Seal the function registry: from here on every plugin's slot resolves
     /// it, and registering another plugin is an error. Idempotent and cheap —
     /// called at the top of every provider dispatch, by which point

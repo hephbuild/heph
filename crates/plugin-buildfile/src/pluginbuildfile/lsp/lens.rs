@@ -55,7 +55,6 @@ pub(crate) fn code_lens(row: &Row) -> Option<CodeLens> {
 
 /// The lenses of the open files, resolved off the loop.
 pub(crate) struct Lenses {
-    engine: Arc<dyn LspEngine>,
     runtime: tokio::runtime::Handle,
     wait: Duration,
     /// Sends `workspace/codeLens/refresh`; a no-op for a client that does
@@ -64,12 +63,16 @@ pub(crate) struct Lenses {
     state: Arc<State>,
 }
 
-#[derive(Default)]
 struct State {
     /// By root-relative file.
     slots: Mutex<HashMap<String, Slot>>,
     /// Signalled whenever a worker stores an answer.
     landed: Condvar,
+    /// The engine a resolution starts on. Read under the slots lock with
+    /// the slot's generation, and replaced under it with every generation
+    /// bumped ([`Lenses::set_engine`]): an answer from the engine it
+    /// replaced is never current.
+    engine: Mutex<Arc<dyn LspEngine>>,
 }
 
 /// What a batch of file changes can have changed: the targets of every file,
@@ -177,12 +180,30 @@ impl Lenses {
         refresh: Arc<dyn Fn() + Send + Sync>,
     ) -> Lenses {
         Lenses {
-            engine,
             runtime,
             wait,
             refresh,
-            state: Arc::default(),
+            state: Arc::new(State {
+                slots: Mutex::default(),
+                landed: Condvar::new(),
+                engine: Mutex::new(engine),
+            }),
         }
+    }
+
+    /// Resolve with `engine` from now on: the server rebuilt it. Every open
+    /// file's rows resolve again on it, and an answer a worker is computing
+    /// on the old one is stale when it lands.
+    pub(crate) fn set_engine(&self, engine: Arc<dyn LspEngine>) {
+        {
+            // Under the slots lock: a worker reads the engine and its
+            // slot's generation together.
+            let _slots = self.slots();
+            *lock_engine(&self.state) = engine;
+        }
+        let mut scope = Scope::default();
+        scope.everything();
+        self.invalidate(&scope);
     }
 
     /// The rows of `file` (root-relative) for the buffer `text`: this text's
@@ -303,11 +324,10 @@ impl Lenses {
             refresh: Arc::clone(&self.refresh),
             finished: false,
         };
-        let engine = Arc::clone(&self.engine);
         let runtime = self.runtime.clone();
         let spawned = std::thread::Builder::new()
             .name("heph-lsp-lens".to_string())
-            .spawn(move || worker.run(&*engine, &runtime));
+            .spawn(move || worker.run(&runtime));
         if let Err(error) = spawned {
             tracing::warn!(%error, "lsp: starting a lens worker failed");
         }
@@ -318,6 +338,14 @@ fn lock(state: &State) -> MutexGuard<'_, HashMap<String, Slot>> {
     // A panic while held leaves at worst a stale answer.
     state
         .slots
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn lock_engine(state: &State) -> MutexGuard<'_, Arc<dyn LspEngine>> {
+    // Held only to clone or replace the handle: never poisoned mid-write.
+    state
+        .engine
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -340,10 +368,11 @@ struct Worker {
 impl Worker {
     /// Resolve the file's wanted text until none is left, storing each
     /// answer, then refresh if a request was answered without it.
-    fn run(mut self, engine: &dyn LspEngine, runtime: &tokio::runtime::Handle) {
+    fn run(mut self, runtime: &tokio::runtime::Handle) {
         loop {
-            let (text, generation) = {
+            let (text, generation, engine) = {
                 let mut slots = lock(&self.state);
+                let engine = Arc::clone(&*lock_engine(&self.state));
                 // Only this worker removes a running slot.
                 let Some(slot) = slots.get_mut(&self.file) else {
                     self.finished = true;
@@ -352,7 +381,7 @@ impl Worker {
                 let generation = slot.generation;
                 slot.in_flight = slot.wanted.take().map(|t| (t, generation));
                 match &slot.in_flight {
-                    Some((text, _)) => (Arc::clone(text), generation),
+                    Some((text, _)) => (Arc::clone(text), generation, engine),
                     None => {
                         slot.running = false;
                         let owed = std::mem::take(&mut slot.owed);

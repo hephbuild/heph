@@ -32,6 +32,7 @@ use hplugin::lsp::{
 use hplugin::provider::Provider as _;
 use hplugin::provider::{MetaDecl, StateField, StateSchema, TargetMeta};
 use lsp_server::{Connection, Message, Notification, Request, RequestId};
+use plugin_buildfile::pluginbuildfile::scripted::{FileError, PluginFiles, ScriptedPlugin};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -83,6 +84,8 @@ struct FakeEngine {
     /// What the engine resolves as a file's attached targets and lists as
     /// metas, and what it was asked.
     attached: Arc<Attached>,
+    /// What it answers as its local plugin paths.
+    plugin_paths: Vec<PathBuf>,
 }
 
 /// The fake's attached targets: canned resolver rows per file, canned metas
@@ -269,6 +272,71 @@ impl PluginFn for JoinFn {
 }
 
 fn registry() -> Arc<FunctionRegistry> {
+    Arc::new(base_registry())
+}
+
+/// Where the Starlark plugin `node` lives in the workspace: its one asset,
+/// `src`, is this directory (a `local` tree).
+const NODE_PLUGIN_DIR: &str = "plugins/node";
+
+/// The `node` plugin's files: `src/functions.star` exports `app` (its `def`
+/// on line 2, 0-based), which loads a helper from `src/lib/util.star`
+/// through `//` (the plugin root) under a private alias.
+const NODE_ENTRY: &str = "load(\"//src/lib/util.star\", _label = \"label\")\n\ndef app(name: str, port: int = 8080):\n    \"\"\"Declare a node app.\"\"\"\n    target(name = _label(name), driver = \"exec\", cmd = \"node\")\n";
+const NODE_UTIL: &str = "def label(name):\n    return name + \"-app\"\n";
+
+/// The `node` plugin's `src` asset over a directory, as the engine's held
+/// tree reads a `local` one.
+struct DirFiles(PathBuf);
+
+impl DirFiles {
+    fn file(&self, path: &str) -> Option<PathBuf> {
+        path.strip_prefix("src/").map(|rel| self.0.join(rel))
+    }
+}
+
+impl PluginFiles for DirFiles {
+    fn read(&self, path: &str) -> Result<String, FileError> {
+        let file = self.file(path).ok_or_else(|| FileError::NotStartup {
+            asset: path.split('/').next().unwrap_or(path).to_owned(),
+        })?;
+        std::fs::read_to_string(file).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => FileError::Missing,
+            _ => FileError::Other(e.into()),
+        })
+    }
+
+    fn locate(&self, path: &str) -> Option<PathBuf> {
+        self.file(path)
+    }
+}
+
+/// [`registry`] plus the Starlark plugin `node`, its files written under
+/// [`NODE_PLUGIN_DIR`] of `root`.
+fn registry_with_node(root: &Path) -> Arc<FunctionRegistry> {
+    let dir = root.join(NODE_PLUGIN_DIR);
+    std::fs::create_dir_all(dir.join("lib")).expect("mkdir plugin");
+    std::fs::write(dir.join("functions.star"), NODE_ENTRY).expect("write entry");
+    std::fs::write(dir.join("lib/util.star"), NODE_UTIL).expect("write util");
+    node_registry(root).expect("node parses")
+}
+
+/// [`base_registry`] plus the Starlark plugin `node`, parsed from its files
+/// under [`NODE_PLUGIN_DIR`] of `root` as they are on disk now.
+fn node_registry(root: &Path) -> anyhow::Result<Arc<FunctionRegistry>> {
+    let files = DirFiles(root.join(NODE_PLUGIN_DIR));
+    let plugin = Arc::new(ScriptedPlugin::parse(
+        "node",
+        "1.0.0",
+        "src/functions.star",
+        &files,
+    )?);
+    let mut registry = base_registry();
+    registry.insert("node", plugin.function_defs())?;
+    Ok(Arc::new(registry))
+}
+
+fn base_registry() -> FunctionRegistry {
     let mut registry = FunctionRegistry::default();
     registry
         .insert(
@@ -289,7 +357,7 @@ fn registry() -> Arc<FunctionRegistry> {
             }],
         )
         .expect("insert fs.join");
-    Arc::new(registry)
+    registry
 }
 
 fn field(name: &str, ty: ParamType, doc: &str, required: bool) -> DriverField {
@@ -514,6 +582,9 @@ impl LspEngine for FakeEngine {
             .invalidated_all
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
+    fn local_plugin_paths(&self) -> Vec<PathBuf> {
+        self.plugin_paths.clone()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -692,24 +763,96 @@ impl Lsp {
         options: plugin_buildfile::pluginbuildfile::LspRunOptions,
         buildfile: hplugin::config::Options,
     ) -> Lsp {
+        Lsp::with_registry(gate, options, buildfile, |_| registry())
+    }
+
+    /// [`Lsp::with_buildfile`], the engine's function registry built by
+    /// `registry` over the workspace root.
+    fn with_registry(
+        gate: Option<Arc<Gate>>,
+        options: plugin_buildfile::pluginbuildfile::LspRunOptions,
+        buildfile: hplugin::config::Options,
+        registry: impl FnOnce(&Path) -> Arc<FunctionRegistry>,
+    ) -> Lsp {
         let dir = tempfile::tempdir().expect("tempdir");
         // Canonical, so macOS `/var` vs `/private/var` never splits a path.
         let root = dir.path().canonicalize().expect("canonical root");
+        let registry = registry(&root);
+        let listed = Arc::new(Listed::default());
+        let attached = Arc::new(Attached::default());
+        let engine: Arc<dyn LspEngine> = Arc::new(FakeEngine {
+            root,
+            registry,
+            gate: gate.clone(),
+            buildfile,
+            listed: Arc::clone(&listed),
+            attached: Arc::clone(&attached),
+            plugin_paths: Vec::new(),
+        });
+        Lsp::serve(dir, gate, engine, options, listed, attached)
+    }
+
+    /// [`Lsp::with_node_plugin`], served by an engine that names the `node`
+    /// plugin's directory as a local plugin path, and a server that
+    /// rebuilds it: each build parses the plugin as it is on disk then, and
+    /// fails when it does not parse. Also returns how many engines were
+    /// built.
+    fn with_rebuilt_node_plugin() -> (Lsp, Arc<std::sync::atomic::AtomicUsize>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().expect("canonical root");
+        let _first = registry_with_node(&root);
+        let listed = Arc::new(Listed::default());
+        let attached = Arc::new(Attached::default());
+        let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let engines = plugin_buildfile::pluginbuildfile::LspEngineFactory::new({
+            let (listed, attached, builds) = (
+                Arc::clone(&listed),
+                Arc::clone(&attached),
+                Arc::clone(&builds),
+            );
+            move || {
+                builds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(Arc::new(FakeEngine {
+                    root: root.clone(),
+                    registry: node_registry(&root)?,
+                    gate: None,
+                    buildfile: hplugin::config::Options::default(),
+                    listed: Arc::clone(&listed),
+                    attached: Arc::clone(&attached),
+                    plugin_paths: vec![root.join(NODE_PLUGIN_DIR)],
+                }) as Arc<dyn LspEngine>)
+            }
+        });
+        let engine = engines.build().expect("first engine");
+        let mut lsp = Lsp::serve(
+            dir,
+            None,
+            engine,
+            plugin_buildfile::pluginbuildfile::LspRunOptions {
+                rebuild: Some(engines),
+                ..plugin_buildfile::pluginbuildfile::LspRunOptions::default()
+            },
+            listed,
+            attached,
+        );
+        lsp.initialize();
+        (lsp, builds)
+    }
+
+    /// Serve `engine` over the workspace `dir` on a server thread.
+    fn serve(
+        dir: tempfile::TempDir,
+        gate: Option<Arc<Gate>>,
+        engine: Arc<dyn LspEngine>,
+        options: plugin_buildfile::pluginbuildfile::LspRunOptions,
+        listed: Arc<Listed>,
+        attached: Arc<Attached>,
+    ) -> Lsp {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()
             .expect("runtime");
-        let listed = Arc::new(Listed::default());
-        let attached = Arc::new(Attached::default());
-        let engine: Arc<dyn LspEngine> = Arc::new(FakeEngine {
-            root,
-            registry: registry(),
-            gate: gate.clone(),
-            buildfile,
-            listed: Arc::clone(&listed),
-            attached: Arc::clone(&attached),
-        });
         let (client, server_end) = Connection::memory();
         let handle = rt.handle().clone();
         let server = std::thread::spawn(move || {
@@ -743,6 +886,19 @@ impl Lsp {
                 ..plugin_buildfile::pluginbuildfile::LspRunOptions::default()
             },
         )
+    }
+
+    /// [`Lsp::start`], the registry holding the Starlark plugin `node` too
+    /// ([`registry_with_node`]).
+    fn with_node_plugin() -> Lsp {
+        let mut lsp = Lsp::with_registry(
+            None,
+            plugin_buildfile::pluginbuildfile::LspRunOptions::default(),
+            hplugin::config::Options::default(),
+            registry_with_node,
+        );
+        lsp.initialize();
+        lsp
     }
 
     /// A server, initialized with default client capabilities.
@@ -1026,6 +1182,14 @@ impl Lsp {
     fn definition(&mut self, doc: &Doc) -> Value {
         let params = self.at(doc);
         self.request("textDocument/definition", params)
+    }
+
+    /// Signature help as an editor sends it when `trigger` was just typed.
+    fn signature_help(&mut self, doc: &Doc, trigger: &str) -> Value {
+        let mut params = self.at(doc);
+        params["context"] =
+            json!({"triggerKind": 2, "triggerCharacter": trigger, "isRetrigger": false});
+        self.request("textDocument/signatureHelp", params)
     }
 
     fn document_symbols(&mut self, uri: &str) -> Value {
@@ -3289,6 +3453,311 @@ fn broken_unclosed_load_offers_symbols() {
     let mut lsp = Lsp::workspace();
     let doc = lsp.open("BUILD", "load(\"//x:y.star\", \"f│");
     assert_eq!(labels(&lsp.completion(&doc)), vec!["foo", "fun"]);
+}
+
+/// `heph.plugin` is defined only inside a plugin module: `heph.│` in a BUILD
+/// file offers every plugin, a Starlark one included, but never `plugin`.
+#[test]
+fn heph_plugin_refused_in_build() {
+    let mut lsp = Lsp::with_node_plugin();
+    let doc = lsp.open("BUILD", "x = heph.│\n");
+    assert_eq!(
+        labels(&lsp.completion(&doc)),
+        vec!["core", "fs", "node", "types"]
+    );
+    let doc = lsp.open("a/BUILD", "x = heph.pl│\n");
+    assert_eq!(labels(&lsp.completion(&doc)), Vec::<String>::new());
+}
+
+/// The `node` plugin's entry with an `Args:` section in its docstring, for
+/// signature help's per-parameter docs.
+const NODE_ENTRY_WITH_ARGS: &str = "def app(name: str, port: int = 8080):\n    \"\"\"Declare a node app.\n\n    Args:\n        name: The app's name.\n        port: The port it listens on.\n    \"\"\"\n    target(name = name, driver = \"exec\", cmd = \"node\")\n";
+
+/// [`Lsp::with_node_plugin`], its entry [`NODE_ENTRY_WITH_ARGS`].
+fn lsp_with_documented_node() -> Lsp {
+    let mut lsp = Lsp::with_registry(
+        None,
+        plugin_buildfile::pluginbuildfile::LspRunOptions::default(),
+        hplugin::config::Options::default(),
+        |root| {
+            let dir = root.join(NODE_PLUGIN_DIR);
+            std::fs::create_dir_all(&dir).expect("mkdir plugin");
+            std::fs::write(dir.join("functions.star"), NODE_ENTRY_WITH_ARGS).expect("write entry");
+            node_registry(root).expect("node parses")
+        },
+    );
+    lsp.initialize();
+    lsp
+}
+
+/// The one signature in a `textDocument/signatureHelp` answer: its label,
+/// the active parameter's label (cut from the label by its offsets), and
+/// the answer itself.
+fn signature(help: &Value) -> (String, Option<String>, Value) {
+    let sig = &help["signatures"][0];
+    let label = sig["label"].as_str().expect("a label").to_string();
+    let active = help["activeParameter"].as_u64().expect("activeParameter");
+    let param = sig["parameters"]
+        .get(usize::try_from(active).expect("index"))
+        .map(|p| {
+            let [s, e] = [&p["label"][0], &p["label"][1]]
+                .map(|v| usize::try_from(v.as_u64().expect("offset")).expect("offset"));
+            label.get(s..e).expect("offsets in the label").to_string()
+        });
+    (label, param, sig.clone())
+}
+
+/// Signature help inside `heph.<plugin>.<fn>(…)`: a Starlark plugin's
+/// function (its parameters' docs from the docstring's `Args:`) and a native
+/// one, with the active parameter moving with commas and keywords, the
+/// inner call winning, and an unclosed call still answering. Nothing outside
+/// a call, nor for a callee the registry does not know.
+#[test]
+fn signature_help_for_plugin_functions() {
+    let mut lsp = lsp_with_documented_node();
+
+    // A Starlark plugin function, right after `(`.
+    let doc = lsp.open("BUILD", "heph.node.app(│)\n");
+    let (label, param, sig) = signature(&lsp.signature_help(&doc, "("));
+    assert!(
+        label.starts_with("app(name: str, port: int = 8080) -> "),
+        "{label}"
+    );
+    assert_eq!(param.as_deref(), Some("name: str"));
+    let docs = sig["documentation"]["value"].as_str().unwrap_or_default();
+    assert!(docs.contains("Declare a node app."), "{docs}");
+    assert!(
+        !docs.contains("Args:"),
+        "the section moved to the parameters: {docs}"
+    );
+    assert_eq!(
+        sig["parameters"][1]["documentation"]["value"],
+        json!("The port it listens on.")
+    );
+
+    // After a comma: the next positional parameter.
+    let doc = lsp.change(&doc, "heph.node.app(\"web\", │)\n");
+    assert_eq!(
+        signature(&lsp.signature_help(&doc, ",")).1.as_deref(),
+        Some("port: int = 8080")
+    );
+
+    // After a keyword: that keyword's parameter, wherever it sits.
+    let doc = lsp.change(&doc, "heph.node.app(port = 1, name = │)\n");
+    assert_eq!(
+        signature(&lsp.signature_help(&doc, ",")).1.as_deref(),
+        Some("name: str")
+    );
+
+    // A native function.
+    let doc = lsp.change(&doc, "heph.fs.join(\"a\", │)\n");
+    let (label, param, sig) = signature(&lsp.signature_help(&doc, ","));
+    assert_eq!(label, "join(a: str, b: str) -> str");
+    assert_eq!(param.as_deref(), Some("b: str"));
+    assert_eq!(
+        sig["documentation"]["value"],
+        json!("Join two path segments.")
+    );
+
+    // A nested call: the inner call wins; past it, the outer again.
+    let doc = lsp.change(&doc, "heph.node.app(name = heph.fs.join(\"a\", │\n");
+    let (label, param, _) = signature(&lsp.signature_help(&doc, ","));
+    assert!(label.starts_with("join("), "{label}");
+    assert_eq!(param.as_deref(), Some("b: str"));
+    let doc = lsp.change(&doc, "heph.node.app(name = heph.fs.join(\"a\", \"b\"), │\n");
+    assert_eq!(
+        signature(&lsp.signature_help(&doc, ",")).1.as_deref(),
+        Some("port: int = 8080")
+    );
+
+    // A broken document: the call unclosed, an unterminated string after the
+    // cursor, another unclosed bracket further down.
+    let doc = lsp.change(
+        &doc,
+        "heph.node.app(\n    \"web\",\n    │ \"unterminated\n\nx = [\n",
+    );
+    assert_eq!(
+        signature(&lsp.signature_help(&doc, ",")).1.as_deref(),
+        Some("port: int = 8080")
+    );
+
+    // Nothing outside a call, after it closed, for an unknown function, for
+    // a plain call, or in a comment.
+    for fixture in [
+        "x = 1│\n",
+        "heph.node.app(\"web\")│\n",
+        "heph.node.nope(│)\n",
+        "heph.nope.app(│)\n",
+        "glob(│)\n",
+        "heph.node.app(\"web\", # c│\n)\n",
+    ] {
+        let doc = lsp.change(&doc, fixture);
+        assert_eq!(lsp.signature_help(&doc, "("), Value::Null, "{fixture:?}");
+    }
+
+    // `heph/explain` shows what the answer was read from, under `site`.
+    let doc = lsp.change(&doc, "heph.node.app(\"web\", port = \"//a:│\")\n");
+    let explained = lsp.explain(&doc);
+    assert_eq!(kind(&explained), "address", "the site is unchanged");
+    assert_eq!(
+        explained["site"]["call_arg"],
+        json!({"callee": "heph.node.app", "index": 1, "keyword": "port"})
+    );
+}
+
+/// The server advertises signature help, triggered by `(` and `,`.
+#[test]
+fn signature_help_is_advertised() {
+    let mut lsp = Lsp::new();
+    let init = lsp.initialize();
+    assert_eq!(
+        init["capabilities"]["signatureHelpProvider"],
+        json!({"triggerCharacters": ["(", ","], "retriggerCharacters": [","]})
+    );
+}
+
+/// A Starlark plugin's function answers like a native one: completion and
+/// hover from the registry (its annotations and docstring). Its definition
+/// is the `def` in the plugin's entry, from the host's record of where each
+/// module's file is; a native function has none. Inside the plugin's own
+/// module, `//` is the plugin root: a load path completes, and jumps, to the
+/// plugin's modules, and a loaded name jumps to its `def` there.
+#[test]
+fn hosted_function_lsp() {
+    let mut lsp = Lsp::with_node_plugin();
+    let entry = lsp.uri(&format!("{NODE_PLUGIN_DIR}/functions.star"));
+    let util = lsp.uri(&format!("{NODE_PLUGIN_DIR}/lib/util.star"));
+
+    let doc = lsp.open("BUILD", "heph.node.│\n");
+    assert_eq!(labels(&lsp.completion(&doc)), vec!["app"]);
+
+    let doc = lsp.open("a/BUILD", "heph.node.a│pp(name = \"web\")\n");
+    let hover = hover_text(&lsp.hover(&doc));
+    assert!(
+        hover.contains("def app(name: str, port: int = 8080)"),
+        "{hover}"
+    );
+    assert!(hover.contains("Declare a node app."), "{hover}");
+    assert_eq!(targets(&lsp.definition(&doc)), vec![(entry.clone(), 2)]);
+
+    let doc = lsp.open("b/BUILD", "heph.fs.jo│in(\"a\", \"b\")\n");
+    assert_eq!(lsp.definition(&doc), json!([]), "a native function");
+
+    // The plugin's entry, opened in the editor.
+    let module = |cursor: &str| NODE_ENTRY.replacen("util.star", cursor, 1);
+    let rel = format!("{NODE_PLUGIN_DIR}/functions.star");
+    let doc = lsp.open(&rel, &module("util.s│tar"));
+    assert_eq!(targets(&lsp.definition(&doc)), vec![(util.clone(), 0)]);
+    let doc = lsp.change(
+        &doc,
+        &NODE_ENTRY.replacen("_label(name)", "_la│bel(name)", 1),
+    );
+    assert_eq!(targets(&lsp.definition(&doc)), vec![(util.clone(), 0)]);
+    let doc = lsp.change(
+        &doc,
+        &NODE_ENTRY.replacen("\"//src/lib/util.star\"", "\"//│\"", 1),
+    );
+    assert_eq!(labels(&lsp.completion(&doc)), vec!["//src/lib/util.star"]);
+    let doc = lsp.change(&doc, &NODE_ENTRY.replacen("_label = \"label\"", "\"│\"", 1));
+    assert_eq!(labels(&lsp.completion(&doc)), vec!["label"]);
+    // A load being typed reaches a module the parse never did, in the same
+    // asset.
+    lsp.write(
+        &format!("{NODE_PLUGIN_DIR}/lib/new.star"),
+        "def n():\n    pass\n",
+    );
+    let doc = lsp.change(&doc, &module("ne│w.star"));
+    assert_eq!(
+        targets(&lsp.definition(&doc)),
+        vec![(lsp.uri(&format!("{NODE_PLUGIN_DIR}/lib/new.star")), 0)]
+    );
+}
+
+/// The `node` plugin's entry with a second function, `api`.
+fn node_entry_with_api() -> String {
+    format!(
+        "{NODE_ENTRY}\ndef api(name: str):\n    \"\"\"Declare an API.\"\"\"\n    target(name = name, driver = \"exec\", cmd = \"api\")\n"
+    )
+}
+
+/// A `local` plugin's file changing on disk rebuilds the engine, once for a
+/// burst of changes, before the next request: completion and hover see the
+/// new function. A change elsewhere rebuilds nothing; the root's config
+/// file does.
+#[test]
+fn local_plugin_edit_rebuilds_the_engine() {
+    let (mut lsp, builds) = Lsp::with_rebuilt_node_plugin();
+    let built = || builds.load(std::sync::atomic::Ordering::SeqCst);
+    let doc = lsp.open("BUILD", "heph.node.│\n");
+    assert_eq!(labels(&lsp.completion(&doc)), vec!["app"]);
+
+    lsp.write("lib/BUILD", "# lib\n");
+    files_changed(&lsp, &[("lib/BUILD", 2)]);
+    assert_eq!(labels(&lsp.completion(&doc)), vec!["app"]);
+    assert_eq!(built(), 1, "a BUILD file is no plugin");
+
+    let entry = format!("{NODE_PLUGIN_DIR}/functions.star");
+    lsp.write(&entry, &node_entry_with_api());
+    files_changed(&lsp, &[(&entry, 2)]);
+    lsp.notify(
+        "textDocument/didSave",
+        json!({"textDocument": {"uri": lsp.uri(&format!("{NODE_PLUGIN_DIR}/lib/util.star"))}}),
+    );
+    assert_eq!(labels(&lsp.completion(&doc)), vec!["api", "app"]);
+    assert_eq!(built(), 2, "two changes, one rebuild");
+
+    let doc = lsp.open("a/BUILD", "heph.node.a│pi(name = \"x\")\n");
+    let hover = hover_text(&lsp.hover(&doc));
+    assert!(hover.contains("def api(name: str)"), "{hover}");
+    assert!(hover.contains("Declare an API."), "{hover}");
+    assert_eq!(built(), 2, "no change since");
+
+    lsp.write(".hephconfig", "plugins: []\n");
+    files_changed(&lsp, &[(".hephconfig", 2)]);
+    assert_eq!(labels(&lsp.completion(&doc)), vec!["api", "app"]);
+    assert_eq!(built(), 3, "the config file rebuilds");
+    assert!(lsp.messages.is_empty(), "{:?}", lsp.messages);
+}
+
+/// A rebuild that fails (the plugin no longer parses) keeps the old engine,
+/// whose answers keep working, and says so once; the next change that
+/// parses is seen.
+#[test]
+fn local_plugin_that_breaks_keeps_the_old_engine() {
+    let (mut lsp, builds) = Lsp::with_rebuilt_node_plugin();
+    let built = || builds.load(std::sync::atomic::Ordering::SeqCst);
+    let doc = lsp.open("BUILD", "heph.node.│\n");
+    let entry = format!("{NODE_PLUGIN_DIR}/functions.star");
+
+    lsp.write(&entry, "def app(:\n");
+    lsp.notify(
+        "textDocument/didSave",
+        json!({"textDocument": {"uri": lsp.uri(&entry)}}),
+    );
+    assert_eq!(labels(&lsp.completion(&doc)), vec!["app"]);
+    assert_eq!(built(), 2);
+    assert_eq!(lsp.messages.len(), 1, "{:?}", lsp.messages);
+    assert_eq!(lsp.messages[0]["type"], json!(1), "an error");
+    let message = lsp.messages[0]["message"].as_str().expect("message");
+    assert!(
+        message.starts_with(
+            "heph: rebuilding the engine after a plugin change failed; answers come from the previous one: "
+        ),
+        "{message}"
+    );
+    assert!(message.contains("functions.star"), "{message}");
+
+    let app = lsp.open("a/BUILD", "heph.node.a│pp(name = \"x\")\n");
+    let hover = hover_text(&lsp.hover(&app));
+    assert!(hover.contains("Declare a node app."), "{hover}");
+    assert_eq!(built(), 2, "no retry before the next change");
+    assert_eq!(lsp.messages.len(), 1, "{:?}", lsp.messages);
+
+    lsp.write(&entry, &node_entry_with_api());
+    files_changed(&lsp, &[(&entry, 2)]);
+    assert_eq!(labels(&lsp.completion(&doc)), vec!["api", "app"]);
+    assert_eq!(built(), 3);
+    assert_eq!(lsp.messages.len(), 1, "{:?}", lsp.messages);
 }
 
 #[test]

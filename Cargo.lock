@@ -2751,6 +2751,7 @@ dependencies = [
  "plugin-nix",
  "plugin-query",
  "plugin-stabby",
+ "plugin-store",
  "pprof",
  "proc",
  "ratatui",

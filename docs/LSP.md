@@ -17,14 +17,14 @@ didChange ──> lex.rs ──> token array (once per edit)
                            └──> overlay: rebound names, loaded names
 
 request ──> position.rs (UTF-16/8/32 → byte, once)
-        ──> site.rs: resolve(tokens, overlay, offset) → Resolution { site, reason, degraded }
-        ──> handlers.rs: items / hover / definition for the site kind
+        ──> site.rs: resolve(tokens, overlay, offset) → Resolution { site, reason, degraded, call_arg }
+        ──> handlers.rs: items / hover / definition for the site kind; signature help for call_arg
         ──> merge policy: heph replaces the stock answer, or the stock answer passes through
 ```
 
 | File | What it owns |
 |---|---|
-| `server.rs` | The loop on `lsp-server`: `initialize` (capabilities, position-encoding negotiation, the lens opt-in), open/change/save/close, watched files, routing (each request's `workDoneToken` handed to the listing), formatting, `textDocument/codeLens`, `heph/packageTargets`, `heph/fileTargets`, `heph/sessions`, `heph/windowFocus`, shutdown/exit |
+| `server.rs` | The loop on `lsp-server`: `initialize` (capabilities, position-encoding negotiation, the lens opt-in), open/change/save/close, watched files, routing (each request's `workDoneToken` handed to the listing), formatting, `textDocument/signatureHelp`, `textDocument/codeLens`, `heph/packageTargets`, `heph/fileTargets`, `heph/sessions`, `heph/windowFocus`, shutdown/exit; the engine, and building a new one when a local plugin or the config file changes (see "The engine") |
 | `lens.rs` | The code lenses (see "Lenses"): each open file's rows, resolved off the loop, cached by text, refreshed after an invalidation |
 | `lex.rs` | The token array: kind, span and bracket link per token, lexer errors as tokens |
 | `site.rs` | The resolver: `Site`, `Resolution`, the bracket stack, call extents, the AST overlay |
@@ -51,6 +51,49 @@ start; until that snapshot lands, heph answers with the stock results and
 drivers' `heph.types.<driver>.Kwargs`, so when it lands every open document is
 evaluated again and its diagnostics are republished, with no edit needed.
 
+### The engine
+
+The loop owns the engine. `heph tool build-lsp` hands `serve_stdio` an
+`EngineFactory`, not an engine: the server builds its first engine with it,
+and builds a new one when what the engine was built from changes. Nothing
+else replaces it, and only the loop's thread does.
+
+**The rebuild rule.** What a plugin exports (its functions, their
+signatures and docs) is read when the engine loads it, before the function
+registry seals, so no invalidation reaches it. The engine is marked stale when
+`didSave` or a `workspace/didChangeWatchedFiles` event names:
+
+- a path under one of the engine's local plugin paths
+  (`LspEngine::local_plugin_paths`: each `path:` manifest's file and each of
+  its `local` assets, every platform's, resolved; read once per engine). A
+  `url:` plugin is immutable and names none. The check runs before the
+  watched-file filters, so a plugin outside the root or under a hidden
+  directory counts;
+- the root's config file (`.hephconfig`), which can add or drop a plugin.
+
+The next request builds the new engine before it is answered, so a burst of
+saves is one rebuild, and the request that found it stale sees the new
+plugin: the context, the per-document shared state, the registry snapshot
+(taken on the loop, so no `providers_loading`) and the lenses' engine move to
+it, the listing's progress moves with them (token numbers never restart),
+every open document is evaluated again, and every open file's lenses resolve
+again. A thread already answering a request (`heph/fileTargets`, a lens) keeps
+the engine it took; a lens answer from the old engine is never current.
+
+**A failed rebuild** (the plugin no longer parses, the config does not load)
+keeps the old engine, whose answers keep working, logs the error and sends
+one `window/showMessage` error, `heph: rebuilding the engine after a plugin
+change failed; answers come from the previous one: <error>`. It is not
+retried until the next change. It never ends the server.
+
+Each engine is built without the per-process wiring a command's engine gets
+(`bootstrap::new_rebuildable_engine`): Ctrl-C is wired once
+(`bootstrap::cancel_on_ctrl_c`) and cancels whichever engine serves at the
+time, and no engine's hooks join the exit drain (the server exits with
+`process::exit` and drains none). Once the requests holding a replaced
+engine end, it is dropped; only its exec-runner host entry (a weak handle)
+stays, until the next engine's install prunes it.
+
 ## Site kinds
 
 | Site kind | Detected from | Completion | Hover | Definition |
@@ -63,7 +106,7 @@ evaluated again and its diagnostics are republished, with no edit needed.
 | `state_key` | a keyword-name position inside `provider_state(` | `provider` + the selected provider's schema, minus keys present | the field's type and doc | — |
 | `arg_key` | a keyword-name position inside a call to any other plain-named function (`my_rule(`, `glob(`; not `x.f(`, not a `def`'s parameters) | the callee's unwritten parameters, each inserting `name = `, ranked first; then stock (see below) | stock | stock |
 | `plugin_namespace` | after `heph.` | plugins, `core` and `types` | — | — |
-| `plugin_member` | after `heph.<plugin>.`, or on the function name | the plugin's functions; under `heph.types.`, every type alias, then the driver namespaces; under `heph.types.<driver…>.`, `Kwargs` where the path names a driver, then the namespaces under it | the function's signature and doc; for an alias, its expansion; for `Kwargs`, its keys and their types, each key the driver requires marked `(required by the driver)` | — |
+| `plugin_member` | after `heph.<plugin>.`, or on the function name | the plugin's functions; under `heph.types.`, every type alias, then the driver namespaces; under `heph.types.<driver…>.`, `Kwargs` where the path names a driver, then the namespaces under it | the function's signature and doc; for an alias, its expansion; for `Kwargs`, its keys and their types, each key the driver requires marked `(required by the driver)` | a Starlark plugin's function: its `def` in the plugin's entry (see below); otherwise — |
 | `address` | a string starting `//` or `:`, inside a call or not | packages, then targets, both forms | — | the call that declared the target (see below), or the package's BUILD file |
 | `load_path` | the first argument of `load(` | package paths | — | the loaded file |
 | `load_symbol` | a later string argument of `load(` | the loaded file's exported `def`s | — | the `def` line, from the loaded file's AST |
@@ -80,6 +123,66 @@ the helper computes, and the `target(` call for a direct one. Evaluation
 only enriches the answer. In a package that does not evaluate, the
 definition falls back to the line of the target's `name = "…"`, read from the
 tokens, and then to the BUILD file.
+
+### Signature help
+
+Signature help is not a site kind. A cursor inside a call's arguments is
+also on a site (`heph.node.app(name = "//a:│")` is an `address`), so the
+resolver reads the call beside the site, from the same bracket stack, as the
+resolution's `call_arg`:
+
+| Field | Read from |
+|---|---|
+| `callee` | the innermost round bracket open at the cursor whose `(` follows a name path (`f(`, `heph.node.app(`). A list, dict or grouping paren in between does not hide it; a `def`'s parameters, a path whose receiver is an expression (`x().f(`) and a bare paren are not calls |
+| `index` | the commas directly inside that call before the cursor (commas in nested brackets and strings are not its own) |
+| `keyword` | the argument's `name =`, once its `=` is written before the cursor |
+
+It is absent in a comment, outside any call, and when the file rebinds the
+path's first name. Like the site, it reads only tokens before the cursor, so
+an unclosed call or an error after the cursor changes nothing, and a call
+unclosed at top level ends at the next column-0 line.
+
+`textDocument/signatureHelp` (triggered by `(` and `,`) answers when the
+callee is `heph.<plugin>.<fn>` and the function registry has it: a Starlark
+plugin's function and a native one alike, from its `FnSignature`. The label
+reads like the hover's prototype; each parameter's doc comes from the
+function's docstring `Args:` section (starlark's
+`DocFunction::from_docstring`), which leaves the function's own doc. The
+active parameter is the keyword's when one is written, otherwise the
+positional slot (the variadic past the last). With neither, it is past the
+last parameter, and the client highlights none. Any other callee
+(`target(`, a loaded `def`, `heph.core.*`) answers `null`: there is no stock
+signature help. It reads the sealed registry, not the snapshot, so it answers
+while `providers_loading`.
+
+### Starlark plugins
+
+A Starlark plugin's functions (the `buildfile.starlark` host,
+`crates/plugin-buildfile/src/pluginbuildfile/scripted.rs`) are
+in the function registry like any other: `heph.<plugin>.` completes them and
+hovers their signature and docstring, from the annotations the host parsed.
+Their definition comes from the host, not from a scan: at instantiate it
+records each module's file on disk (`PluginFiles::locate`, kept beside the
+parsed module and never in a message, a module name or a hash), and
+`ScriptedPlugin::definition` answers with the entry's file and the `def`'s
+line. A native function has no definition.
+
+A document that is one of those modules (`scripted::module_at`: its path is
+a recorded module file) is a plugin module, whatever its directory. The
+sites are the same; the file's origin changes what a load means there:
+
+- `load_path` resolves inside the plugin, `//` its root and `./`/`../`
+  relative to the module, as the host resolves it at parse
+  (`ScriptedPlugin::load_file`). Completion offers the plugin's other
+  modules; a module the parse never reached (a load being typed) is looked
+  for in the same asset's directory.
+- `load_symbol` and a loaded name's definition read the file that resolves
+  to, and so does the vendored analysis (`LspContext::resolve_load`).
+- The document is parsed but not evaluated: its top level declares nothing,
+  and evaluated as a workspace file its loads would resolve against the
+  workspace.
+- It is served outside the workspace root too (a stored asset reached
+  through a go-to-definition), not answered `outside_root`.
 
 ## The merge policy
 
@@ -579,7 +682,10 @@ $ heph tool build-lsp --explain BUILD:12:20 --json
 Line and column are 1-based, the column counted in characters.
 
 `--json` prints one object, `{col, degraded, file, line, reason, site}`:
-`site` is the classification (its `kind`, and what the resolver read there),
+`site` is the classification (its `kind`, and what the resolver read there;
+inside a call's arguments also `call_arg`, `{callee, index, keyword}`, what
+signature help reads, which the text form prints as
+`argument 1 of: heph.node.app (keyword port)`),
 `reason` why heph's answer would be empty (`null` when heph answers), and
 `degraded` the list above. `--fields` and `--jq` work as on every command
 (`docs/JSON_OUTPUT.md`). They apply to `--explain` only: the server itself

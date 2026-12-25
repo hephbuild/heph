@@ -58,6 +58,13 @@ use std::sync::{Arc, OnceLock, Weak};
 #[async_trait]
 pub trait PluginFn: Send + Sync {
     async fn call(&self, ctx: &FnCallContext<'_>, args: FnArgs) -> anyhow::Result<FnOutcome>;
+
+    /// The function as `Any`, for a host that recognizes its own functions in
+    /// the registry and calls them another way (a Starlark plugin's def runs
+    /// in the calling evaluator). `None`, the default, for every other.
+    fn as_any(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
+        None
+    }
 }
 
 /// A target a plugin function declares when called from a BUILD file. Mirrors the
