@@ -15,28 +15,41 @@ model: sonnet
 Output: one line per failed job — `FLAKE (rerun)`, `INHERITED (base #N)`, or `REAL` with the
 test name, the error line and `file:line`. No log dumps. Do not fix anything.
 
-## 1. Find the run and wait for it
+## 1. Find the two runs and wait for them
+
+A PR's checks are spread over two runs: `heph.yml` ("CI"), and `test-darwin.yml` ("Test darwin"), which
+holds only `Test darwin/arm64`. Triage both; CI is green only when both are. Given one run's id, find
+the other by its branch and commit. A push to `master` has only the `heph.yml` run, and so does a PR
+whose commit predates `test-darwin.yml`.
 
 ```bash
 BRANCH=$(git branch --show-current)
-RUN=$(gh run list --branch "$BRANCH" --workflow heph.yml --limit 1 --json databaseId,headSha --jq '.[0].databaseId')
+SHA=$(git rev-parse HEAD)
+for wf in heph.yml test-darwin.yml; do
+  gh run list --branch "$BRANCH" --commit "$SHA" --workflow "$wf" --limit 1 \
+    --json databaseId,workflowName,status,conclusion
+done
 ```
 
-Check the run's `headSha` against `git rev-parse HEAD`. Right after a push the new run can
-take a minute to appear, and `gh pr checks` meanwhile prints "no checks reported", which is not a pass.
+Right after a push a run can take a minute to appear, and `gh pr checks` meanwhile prints "no checks
+reported", which is not a pass. An empty list for either workflow is not one either.
 
-Wait with `gh run watch "$RUN" --exit-status`, using `run_in_background`, never a sleep loop. Read the
-result from `gh run view "$RUN" --json conclusion,jobs`, not from the watcher alone.
+Wait with one `gh run watch <run-id> --exit-status` per run, using `run_in_background`, never a sleep
+loop. Read each result from `gh run view <run-id> --json conclusion,jobs`, not from the watcher alone. A
+`Test darwin` run that ends `cancelled` may have been cancelled to move it to another runner
+(`ci/premium-mac-runner-test`): it is re-run under the same id, so watch it again.
 
-If the run was skipped, the PR is a middle layer of a stack: its base is not `master`, and another
+If the runs were skipped, the PR is a middle layer of a stack: its base is not `master`, and another
 open PR is stacked on it. The `gate` job's notice names that PR. Its run builds this layer's
 changes too, so triage that PR instead. Don't rerun the skip, and don't add `ci/force-ci`: Actions
 concurrency is limited, and a forced middle layer is one more full run in the queue that tells you
 nothing new (see CLAUDE.md, "Stacked PRs"). If the top was skipped, the gate's answer is stale: it
-was decided while a PR above it was still open. `gh run rerun <run-id>` fixes it: the gate lists
-the stacked PRs again, live.
+was decided while a PR above it was still open. `gh run rerun <run-id>`, for each of the two
+runs, fixes it: their gates list the stacked PRs again, live.
 
 ## 2. Save the failed logs to a file
+
+For each run that failed, with `RUN` its id:
 
 ```bash
 LOG=<scratchpad dir>/ci-$RUN.log
@@ -80,7 +93,8 @@ which reads as a pass.
 ## 4. Report
 
 ```
-run <id> (<sha>): <conclusion>
-- Test darwin/arm64: FLAKE — dns error fetching heph-govet → rerun started
+CI <id> (<sha>): <conclusion>
 - Lint linux/amd64: REAL — Diff in crates/engine/src/engine/query.rs:212 (rustfmt)
+Test darwin <id> (<sha>): <conclusion>
+- Test darwin/arm64: FLAKE — dns error fetching heph-govet → rerun started
 ```
