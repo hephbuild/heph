@@ -33,7 +33,8 @@
 //! - A wait on a *new* node ([`WaitGuard::enter`]) puts that node above its
 //!   waiter. It waits on nothing yet, so no other wait is touched.
 //! - Any other wait ([`WaitGuard::join`]) is recorded under one lock, [`JOINS`].
-//!   If it goes up, that is all. Else it may close a cycle. Every other wait
+//!   If it goes up, that is all, and the lock is shared with others that do.
+//!   Else it may close a cycle, and has the lock alone. Every other wait
 //!   goes up, so the way back leads only through ranks below the waiter's, and
 //!   the search stops at any other. A cycle found is broken as above. With none
 //!   left, the node waited on is lifted above its waiter, and whatever that
@@ -55,7 +56,7 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use slab::Slab;
 
@@ -117,10 +118,12 @@ fn same(a: &Arc<dyn WaitNode>, b: &Arc<dyn WaitNode>) -> bool {
     address(a) == address(b)
 }
 
-/// Held while a wait on a node that others know of is recorded and put in
-/// order. One at a time, so that none decides on a look another is giving up,
-/// or on a wait another takes back.
-static JOINS: Mutex<()> = Mutex::new(());
+/// Held while a wait on a node that others know of is recorded. Alone by one
+/// that has to be put in order: so none decides on a look another is giving
+/// up, or on a wait another takes back, and none is recorded meanwhile. Shared
+/// by those that go up as it is, most by far. A rank changes only while it is
+/// held alone, so such a wait is in order whatever is recorded beside it.
+static JOINS: RwLock<()> = RwLock::new(());
 
 /// A rank for a computation nobody waits for, with room for all it starts:
 /// what it goes on to wait for was there before, and is above.
@@ -172,7 +175,18 @@ impl WaitGuard {
     }
 
     fn join_for(waiter: Arc<dyn WaitNode>, on: Arc<dyn WaitNode>) -> Result<Self, WaitCycle> {
-        let one = JOINS.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let _shared = JOINS.read().unwrap_or_else(|e| e.into_inner());
+            // Not both lists locked at once: another wait may go the other way.
+            let above = on.waits().lock().rank;
+            let mut list = waiter.waits().lock();
+            if above > list.rank {
+                let slot = list.on.insert(Arc::clone(&on));
+                drop(list);
+                return Ok(Self { waiter, on, slot });
+            }
+        }
+        let one = JOINS.write().unwrap_or_else(|e| e.into_inner());
         let (slot, rank) = {
             let mut list = waiter.waits().lock();
             (list.on.insert(Arc::clone(&on)), list.rank)
