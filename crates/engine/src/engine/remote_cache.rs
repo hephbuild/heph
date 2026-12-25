@@ -82,7 +82,7 @@ use crate::engine::cache_codec::{
 };
 use crate::engine::cache_credential::{CacheCredentialCell, CacheCredentialState, CacheNeed};
 use crate::engine::local_cache::{
-    MANIFEST_CURRENT, MANIFEST_V3_VERSION, Manifest, ManifestArtifact, ManifestArtifactContentType,
+    MANIFEST_V3_VERSION, Manifest, ManifestArtifact, ManifestArtifactContentType,
     ManifestArtifactEncoding, ManifestArtifactType,
 };
 use crate::engine::remote_cache_credential::HTTP_ACCEPTS;
@@ -2953,25 +2953,15 @@ impl Engine {
             return Ok(None);
         }
 
-        let bytes = borsh::to_vec(&local_manifest).context("serialize local manifest")?;
-        let local_cache = self.local_cache.clone();
-        let addr_owned = addr.clone();
-        let hashin_owned = hashin.to_string();
-        // Same reasoning as `cache_artifact_locally`: the local-cache writer is
-        // synchronous (and not `Send`), so it must not run on a runtime worker.
-        hcore::blocking::run(move || {
-            use std::io::Write;
-            // Unstamped: the entry was not built here, so it has no local age
-            // (`max_age_local` reads it as expired, D27).
-            let mut w = local_cache
-                .mirror_writer(&addr_owned, &hashin_owned, MANIFEST_CURRENT)
-                .context("open local writer for remote manifest")?;
-            w.write_all(&bytes).context("write remote manifest")?;
-            w.commit().context("commit remote manifest")?;
-            anyhow::Ok(())
-        })
-        .await
-        .with_context(|| format!("mirror remote manifest for {addr} {hashin}"))?;
+        // Landed before the caller lets go of the gateway: still queued then, it
+        // could replace the manifest of a rebuild that came after.
+        let landed = self
+            .commit_mirrored_manifest(addr, hashin, &local_manifest)
+            .await
+            .with_context(|| format!("mirror remote manifest for {addr} {hashin}"))?;
+        if !landed {
+            return Ok(None);
+        }
         debug!(
             %addr,
             hashin,
@@ -3369,6 +3359,7 @@ pub(crate) mod stub;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::local_cache::MANIFEST_CURRENT;
     use async_trait::async_trait;
     use hconfig::DEFAULT_CACHE_CONCURRENCY;
     use std::pin::Pin;

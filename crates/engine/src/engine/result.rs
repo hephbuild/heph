@@ -12200,12 +12200,10 @@ mod tests {
         drain_bg(seed_rs).await;
 
         let (engine, _home) = engine_with_remote_bash(vec![target()], &remote_uri)?;
-        // The writer stays shut through the hit, so the mirrored manifest is
-        // queued, not listed, when the open starts.
+        // The writer stays shut, so the mirrored manifest is queued, not
+        // listed, when the open starts.
         let hold = engine.hold_local_cache_writes();
-        let rs = engine.new_state();
-        resolve(&engine, &rs, &addr, OutputMatcher::None).await?;
-        drop(rs);
+        let hit = resolve_until_manifest_queued(&engine, &seeder, &addr).await?;
 
         let opener = tokio::spawn({
             let engine = Arc::clone(&engine);
@@ -12232,7 +12230,43 @@ mod tests {
         let mut text = String::new();
         std::io::Read::read_to_string(&mut log.reader()?, &mut text)?;
         assert_eq!(text, "a log line\n");
+        hit.await??;
         Ok(())
+    }
+
+    /// Resolve `addr`, a remote hit `seeder` uploaded, in a task, and return
+    /// once its mirrored manifest is queued. With the writer shut the task
+    /// stays there: a hit is answered only once its manifest landed.
+    async fn resolve_until_manifest_queued(
+        engine: &Arc<Engine>,
+        seeder: &Engine,
+        addr: &Addr,
+    ) -> anyhow::Result<tokio::task::JoinHandle<anyhow::Result<()>>> {
+        use crate::engine::local_cache::{Existence, MANIFEST_CURRENT};
+        let hashins = seeder.local_cache.list_target_entries(addr)?;
+        let hashin = hashins.first().context("the seeder's revision")?;
+        let hit = tokio::spawn({
+            let (engine, addr) = (Arc::clone(engine), addr.clone());
+            async move {
+                let rs = engine.new_state();
+                resolve(&engine, &rs, &addr, OutputMatcher::None).await?;
+                Ok(())
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while !matches!(
+                engine
+                    .local_cache
+                    .existence(addr, hashin, MANIFEST_CURRENT)?,
+                Existence::Queued(_)
+            ) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            anyhow::Ok(())
+        })
+        .await
+        .context("the mirrored manifest was never queued")??;
+        Ok(hit)
     }
 
     /// The last-line column's open (no `fetch_remote`) never waits on the
@@ -12256,9 +12290,7 @@ mod tests {
 
         let (engine, _home) = engine_with_remote_bash(vec![target()], &remote_uri)?;
         let hold = engine.hold_local_cache_writes();
-        let rs = engine.new_state();
-        resolve(&engine, &rs, &addr, OutputMatcher::None).await?;
-        drop(rs);
+        let hit = resolve_until_manifest_queued(&engine, &seeder, &addr).await?;
 
         let opts = crate::engine::log_api::LogOptions::default();
         let open = tokio::time::timeout(
@@ -12269,6 +12301,7 @@ mod tests {
         .context("a no-fetch open waited on the queued writes")??;
         assert!(open.is_none(), "the queued manifest is not listed yet");
         drop(hold);
+        hit.await??;
         Ok(())
     }
 

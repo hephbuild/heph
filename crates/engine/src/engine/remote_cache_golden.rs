@@ -22,6 +22,7 @@
 //! client opens no connection.
 
 use super::*;
+use crate::engine::local_cache::MANIFEST_CURRENT;
 use crate::engine::remote_cache_objstore::{self, StoreOptions};
 use hconfig::DEFAULT_CACHE_CONCURRENCY;
 

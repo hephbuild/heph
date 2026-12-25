@@ -271,6 +271,14 @@ pub(crate) struct Landed {
     pub(crate) superseded: bool,
 }
 
+/// The write time a manifest is stored with.
+enum WriteTime {
+    /// The cache's clock at commit.
+    Now,
+    /// This one (unix milliseconds), or none at all.
+    At(Option<i64>),
+}
+
 pub struct SizedReader {
     pub size: u64,
     pub reader: Box<dyn io::Read>,
@@ -409,17 +417,6 @@ pub trait LocalCache: Send + Sync {
         _written_at: Option<i64>,
     ) -> anyhow::Result<Box<dyn EntryWriter>> {
         self.writer(addr, hashin, name)
-    }
-    /// [`writer_at`](Self::writer_at) with no write time, for an entry this
-    /// heph did not build — a manifest mirrored from a remote cache — which
-    /// a `max_age_local` target treats as expired (D27).
-    fn mirror_writer(
-        &self,
-        addr: &Addr,
-        hashin: &str,
-        name: &str,
-    ) -> anyhow::Result<Box<dyn EntryWriter>> {
-        self.writer_at(addr, hashin, name, None)
     }
     /// The entry's bytes and when this heph wrote it (unix milliseconds),
     /// read together from the durable tier once any queued write of it has
@@ -1297,16 +1294,7 @@ impl Engine {
         // the sqlite cache's spooled writer (a memcpy plus a channel send to the
         // writer thread), so queueing it behind the blocking pool's tar jobs
         // would only delay the moment dependents can read this result.
-        let bytes =
-            borsh::to_vec(&manifest).with_context(|| format!("encode the manifest for {addr}"))?;
-        let mut manifest_writer = cache
-            .writer(addr, &key, MANIFEST_CURRENT)
-            .with_context(|| format!("open manifest writer for {addr}"))?;
-        io::Write::write_all(&mut manifest_writer, &bytes)
-            .with_context(|| format!("write manifest for {addr}"))?;
-        manifest_writer
-            .commit()
-            .with_context(|| format!("commit manifest for {addr}"))?;
+        let bytes = Self::queue_manifest(&**cache, addr, &key, &manifest, WriteTime::Now)?;
 
         // Durable before returning: the caller holds this target's locks and
         // releases them right after, and another `heph` cannot see this
@@ -1341,6 +1329,76 @@ impl Engine {
             }),
             superseded: landed.superseded,
         })
+    }
+
+    /// Queue `manifest` as the current one of `(addr, key)` and return its
+    /// bytes, which the caller confirms landed before it lets go of the
+    /// target's gateway: a manifest still queued then can replace a newer
+    /// rebuild's.
+    fn queue_manifest(
+        cache: &dyn LocalCache,
+        addr: &Addr,
+        key: &str,
+        manifest: &Manifest,
+        write_time: WriteTime,
+    ) -> anyhow::Result<Vec<u8>> {
+        let bytes = borsh::to_vec(manifest)
+            .with_context(|| format!("encode the manifest for {addr} {key}"))?;
+        let mut writer = match write_time {
+            WriteTime::Now => cache.writer(addr, key, MANIFEST_CURRENT),
+            WriteTime::At(at) => cache.writer_at(addr, key, MANIFEST_CURRENT, at),
+        }
+        .with_context(|| format!("open manifest writer for {addr} {key}"))?;
+        io::Write::write_all(&mut writer, &bytes)
+            .with_context(|| format!("write manifest for {addr} {key}"))?;
+        writer
+            .commit()
+            .with_context(|| format!("commit manifest for {addr} {key}"))?;
+        Ok(bytes)
+    }
+
+    /// Store a manifest mirrored from a remote cache, and say whether it
+    /// landed. Call it under `addr`'s gateway.
+    ///
+    /// Unstamped: the entry was not built here, so it has no local age
+    /// (`max_age_local` reads it as expired, D27).
+    pub(crate) async fn commit_mirrored_manifest(
+        &self,
+        addr: &Addr,
+        key: &str,
+        manifest: &Manifest,
+    ) -> anyhow::Result<bool> {
+        let bytes =
+            Self::queue_manifest(&*self.local_cache, addr, key, manifest, WriteTime::At(None))?;
+        self.exists_local(addr, key, MANIFEST_CURRENT)
+            .await
+            .with_context(|| format!("waiting for the mirrored manifest of {addr} to commit"))?;
+        let (cache, a, k) = (self.local_cache.clone(), addr.clone(), key.to_owned());
+        hcore::blocking::run(move || Self::read_back_manifest(&*cache, &a, &k, &bytes))
+            .await
+            .map(|entry| entry.is_some())
+    }
+
+    /// The stored manifest of `(addr, key)` if it is `bytes`, `None` (logged)
+    /// when that write did not land.
+    fn read_back_manifest(
+        cache: &dyn LocalCache,
+        addr: &Addr,
+        key: &str,
+        bytes: &[u8],
+    ) -> anyhow::Result<Option<StampedEntry>> {
+        let entry = cache
+            .read_stamped(addr, key, MANIFEST_CURRENT)
+            .with_context(|| format!("reading back the manifest of {addr} {key}"))?
+            .filter(|e| e.bytes == bytes);
+        if entry.is_none() {
+            // The writer thread dropped the batch (it logs why).
+            tracing::warn!(
+                %addr, hashin = key,
+                "cache write did not land; the revision is not cached"
+            );
+        }
+        Ok(entry)
     }
 
     /// Wait until `manifest`, just queued as `bytes` for `(addr, key)`, is the
@@ -1378,16 +1436,7 @@ impl Engine {
         bytes: &[u8],
         blobs: usize,
     ) -> anyhow::Result<Landed> {
-        let entry = cache
-            .read_stamped(addr, key, MANIFEST_CURRENT)
-            .with_context(|| format!("reading back the manifest of {addr} {key}"))?
-            .filter(|e| e.bytes == bytes);
-        let Some(entry) = entry else {
-            // The writer thread dropped the batch (it logs why).
-            tracing::warn!(
-                %addr, hashin = key,
-                "cache write did not land; the revision is not cached"
-            );
+        let Some(entry) = Self::read_back_manifest(cache, addr, key, bytes)? else {
             return Ok(Landed {
                 written_at: None,
                 superseded: true,
@@ -1649,17 +1698,13 @@ impl Engine {
             artifacts: dup_artifacts,
             host_paths: manifest.host_paths.clone(),
         };
-        let mut manifest_writer = self
-            .local_cache
-            .writer_at(addr, dst_key, MANIFEST_CURRENT, *written_at)
-            .with_context(|| format!("open manifest writer for {addr} {dst_key}"))?;
-        let bytes = borsh::to_vec(&dup_manifest)
-            .with_context(|| format!("encode the manifest for {addr} {dst_key}"))?;
-        io::Write::write_all(&mut manifest_writer, &bytes)
-            .with_context(|| format!("write manifest for {addr} {dst_key}"))?;
-        manifest_writer
-            .commit()
-            .with_context(|| format!("commit manifest for {addr} {dst_key}"))?;
+        let bytes = Self::queue_manifest(
+            &*self.local_cache,
+            addr,
+            dst_key,
+            &dup_manifest,
+            WriteTime::At(*written_at),
+        )?;
 
         // Durable before the caller lets go of the gateway, for the reason
         // `cache_locally_with_host_paths` gives.
@@ -3781,6 +3826,45 @@ mod tests {
             engine.gc_entry(&addr, "H").expect("gc").expect("collected");
             let left = engine.local_cache.list_entry_names(&addr, "H");
             assert_eq!(left.expect("names"), Vec::<String>::new(), "{lost}");
+        }
+    }
+
+    /// A mirrored manifest that did not land is a miss: a hit on it would name
+    /// a revision no later read finds.
+    #[tokio::test]
+    async fn a_mirrored_manifest_that_did_not_land_is_a_miss() {
+        let remote = tempfile::tempdir().expect("remote dir");
+        let remote_uri = format!("file://{}", remote.path().display());
+        let ctoken = StdCancellationToken::new();
+        let addr = test_addr();
+        let (engine_a, _a) = engine_with_remote(&remote_uri);
+        engine_a
+            .cache_locally(&ctoken, &addr, "H", vec![raw_artifact("a", b"x")], false)
+            .await
+            .expect("cache_locally");
+        engine_a.upload_to_remote(&addr, "H").await;
+
+        let (engine_b, _b) = engine_with_remote(&remote_uri);
+        let mut engine_b = Arc::into_inner(engine_b).expect("sole owner");
+        let lost = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        engine_b.local_cache = Arc::new(
+            crate::engine::local_cache_test_double::ForwardingCache::new(Arc::clone(
+                &engine_b.local_cache,
+            ))
+            .loses_write(enclose!((lost) move |_, _, name| {
+                lost.load(std::sync::atomic::Ordering::SeqCst) && name == MANIFEST_CURRENT
+            })),
+        );
+        let needed = ["out".to_string()];
+        for hit in [false, true] {
+            lost.store(!hit, std::sync::atomic::Ordering::SeqCst);
+            let probed = engine_b
+                .probe_remote_revision(&ctoken, &addr, "H", &needed, &[])
+                .await
+                .expect("probe");
+            assert_eq!(probed.is_some(), hit);
+            let stored = engine_b.read_manifest(&addr, "H").expect("read");
+            assert_eq!(stored.is_some(), hit);
         }
     }
 

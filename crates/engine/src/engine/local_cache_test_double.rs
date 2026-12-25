@@ -282,6 +282,9 @@ impl LocalCache for ForwardingCache {
         written_at: Option<i64>,
     ) -> anyhow::Result<Box<dyn EntryWriter>> {
         (self.on_writer)(addr, hashin, name);
+        if (self.loses_write)(addr, hashin, name) {
+            return Ok(self.on_done(addr, hashin, name, Box::new(LostWriter)));
+        }
         let inner = self.inner.writer_at(addr, hashin, name, written_at)?;
         Ok(self.on_done(addr, hashin, name, inner))
     }
