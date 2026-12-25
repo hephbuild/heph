@@ -44,7 +44,7 @@ use hcore::debug_hash::DebugHasher;
 use hcore::hasync::Cancellable;
 use hdriver_support::driver_managed::{ManagedDriver, ManagedRunRequest, ManagedRunResponse};
 use hplugin::driver::targetdef::path::{CodegenMode, Content, Path as OutPath};
-use hplugin::driver::targetdef::{Input, InputMode, InputOrigin, InputSlot, Output, TargetDef};
+use hplugin::driver::targetdef::{Input, InputMode, InputOrigin, Output, TargetDef};
 use hplugin::driver::{
     ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, ParseRequest,
     ParseResponse, TargetAddr,
@@ -69,23 +69,16 @@ const CONFIG_MEDIA_TYPE: &str = "application/vnd.oci.image.config.v1+json";
 
 const BASE_ORIGIN: &str = "base";
 
+/// Origin id of the layer at `i`. It holds the position, since the order of the
+/// layers changes the image and a cache key holds no order of its own. The
+/// platform comes last, so no way to write one makes two ids equal.
+///
+/// The members of an entry that is a `group` share its id, and nothing would
+/// say in what order several layers of it stack: [`select_layer`] refuses that.
 fn layer_origin(platform: Option<&str>, i: usize) -> String {
     match platform {
         None => format!("layers|{i}"),
-        Some(p) => format!("layers_by_platform|{}|{i}", p.replace('/', "_")),
-    }
-}
-
-/// The slot of the layer at `i`: its position is its name, since the order of
-/// the layers changes the image and a cache key holds no order of its own.
-/// The position ends the name, so no two of a platform's entries share one.
-///
-/// An entry that is a `group` of several layers puts them all in one slot,
-/// and nothing would say in what order: [`select_layer`] refuses it.
-fn layer_slot(platform: Option<&str>, i: usize) -> InputSlot {
-    match platform {
-        None => InputSlot::new("layers", i.to_string()),
-        Some(p) => InputSlot::new("layers_by_platform", format!("{p}#{i}")),
+        Some(p) => format!("layers_by_platform|{i}|{p}"),
     }
 }
 
@@ -195,7 +188,7 @@ struct OciImageDef {
     /// Normalized `layers` addresses, **in order**.
     ///
     /// `hashin` tells two images apart without them: each input's record binds
-    /// its slot (`base`, or a position in `layers`), its selected output group
+    /// its id (`base`, or a position in `layers`), its selected output group
     /// and its content (`docs/CACHE_KEYS.md`). The addresses being hashed here
     /// too costs a rebuild when a producer is renamed, no more.
     layers: Vec<String>,
@@ -549,51 +542,42 @@ impl ManagedDriver for Driver {
         );
 
         let mut inputs = Vec::new();
-        let mut push_dep =
-            |addr_str: &str, origin: String, slot: InputSlot| -> anyhow::Result<String> {
-                let r#ref = TargetAddr::parse(addr_str, &pkg)
-                    .with_context(|| format!("parse target address {addr_str:?}"))?;
-                let normalized = r#ref.to_string();
-                inputs.push(Input {
-                    dep_name: String::new(),
-                    slot: Some(slot),
-                    r#ref,
-                    mode: InputMode::Standard,
-                    origin: InputOrigin::Unspecified,
-                    origin_id: origin.clone(),
-                    // Out of the workspace root: a base layout is hundreds of
-                    // megabytes and has no business being unpacked over the tree.
-                    annotations: BTreeMap::from([(
-                        "unpack_root".to_string(),
-                        format!("oci_{}", origin.replace(['|', '/'], "_")),
-                    )]),
-                    hashed: true,
-                    runtime: true,
-                });
-                Ok(normalized)
-            };
+        let mut push_dep = |addr_str: &str, origin_id: String| -> anyhow::Result<String> {
+            let r#ref = TargetAddr::parse(addr_str, &pkg)
+                .with_context(|| format!("parse target address {addr_str:?}"))?;
+            let normalized = r#ref.to_string();
+            // Out of the workspace root: a base layout is hundreds of
+            // megabytes and has no business being unpacked over the tree. A
+            // number names it, not the id: a platform is not always a valid
+            // file name.
+            let unpack_root = format!("oci_dep_{}", inputs.len());
+            inputs.push(Input {
+                dep_name: String::new(),
+                r#ref,
+                mode: InputMode::Standard,
+                origin: InputOrigin::Unspecified,
+                slot: None,
+                origin_id,
+                annotations: BTreeMap::from([("unpack_root".to_string(), unpack_root)]),
+                hashed: true,
+                runtime: true,
+            });
+            Ok(normalized)
+        };
 
         let base = match &spec.base {
-            Some(b) => Some(push_dep(
-                b,
-                BASE_ORIGIN.to_string(),
-                InputSlot::new("base", ""),
-            )?),
+            Some(b) => Some(push_dep(b, BASE_ORIGIN.to_string())?),
             None => None,
         };
         let mut layers = Vec::new();
         for (i, l) in spec.layers.iter().enumerate() {
-            layers.push(push_dep(l, layer_origin(None, i), layer_slot(None, i))?);
+            layers.push(push_dep(l, layer_origin(None, i))?);
         }
         let mut layers_by_platform = Vec::new();
         for (platform, (_, list)) in &pbp {
             let mut normalized = Vec::new();
             for (i, l) in list.iter().enumerate() {
-                normalized.push(push_dep(
-                    l,
-                    layer_origin(Some(platform), i),
-                    layer_slot(Some(platform), i),
-                )?);
+                normalized.push(push_dep(l, layer_origin(Some(platform), i))?);
             }
             layers_by_platform.push((platform.clone(), normalized));
         }
@@ -1740,45 +1724,51 @@ mod tests {
         );
     }
 
-    /// Each layer has a slot of its own, named by its position: a cache key
-    /// holds no order, so two layers in one slot could trade places and be
-    /// served the old image.
+    /// Each layer has an id of its own, holding its position: a cache key holds
+    /// no order, so two layers under one id could trade places and be served
+    /// the old image. Two platforms' layers never share an id or a directory,
+    /// however alike the platforms are written.
     #[test]
-    fn a_layers_slot_is_its_position() {
+    fn a_layers_id_holds_its_position() {
         use hcore::htvalue::Value;
         let s = |v: &str| Value::String(v.to_string());
         let resp = parse_image(&[
             (
                 "platforms",
-                Value::List(vec![s("linux/amd64"), s("linux/arm64")]),
+                Value::List(vec![s("linux/arm/v7"), s("linux/arm_v7")]),
             ),
             ("layers", Value::List(vec![s(":a"), s(":b")])),
             (
                 "layers_by_platform",
                 Value::Map(HashMap::from([
-                    ("linux/amd64".to_string(), Value::List(vec![s(":c")])),
+                    ("linux/arm/v7".to_string(), Value::List(vec![s(":c")])),
                     (
-                        "linux/arm64".to_string(),
+                        "linux/arm_v7".to_string(),
                         Value::List(vec![s(":d"), s(":c")]),
                     ),
                 ])),
             ),
         ])
         .expect("parse");
-        let got: Vec<(String, Option<InputSlot>)> = resp
-            .target_def
-            .inputs
+        let inputs = &resp.target_def.inputs;
+        let got: Vec<(&str, &str)> = inputs
             .iter()
-            .map(|i| (i.r#ref.r#ref.name.to_string(), i.slot.clone()))
+            .map(|i| (i.r#ref.r#ref.name.as_str(), i.origin_id.as_str()))
             .collect();
-        let want = [
-            ("a", "layers", "0"),
-            ("b", "layers", "1"),
-            ("c", "layers_by_platform", "linux/amd64#0"),
-            ("d", "layers_by_platform", "linux/arm64#0"),
-            ("c", "layers_by_platform", "linux/arm64#1"),
-        ]
-        .map(|(dep, option, name)| (dep.to_string(), Some(InputSlot::new(option, name))));
-        assert_eq!(got, want);
+        assert_eq!(
+            got,
+            [
+                ("a", "layers|0"),
+                ("b", "layers|1"),
+                ("c", "layers_by_platform|0|linux/arm/v7"),
+                ("d", "layers_by_platform|0|linux/arm_v7"),
+                ("c", "layers_by_platform|1|linux/arm_v7"),
+            ]
+        );
+        let roots: std::collections::BTreeSet<_> = inputs
+            .iter()
+            .map(|i| i.annotations.get("unpack_root").expect("out of the tree"))
+            .collect();
+        assert_eq!(roots.len(), inputs.len(), "a directory each: {roots:?}");
     }
 }

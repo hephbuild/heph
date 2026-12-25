@@ -71,6 +71,9 @@ use xxhash_rust::xxh3::Xxh3Default;
 use super::archive::{self, Blobs, Layout};
 use super::{ImageFormat, layout_path, ws_path};
 
+/// Origin id of the image at `i`. It holds the position: the index lists the
+/// images in this order, and a cache key holds no order of its own. An entry
+/// that is a `group` of several images is refused at run ([`layout_path`]).
 fn image_origin(i: usize) -> String {
     format!("images|{i}")
 }
@@ -126,7 +129,7 @@ struct OciIndexDef {
     ///
     /// Order matters: the manifest list's entry order is part of its bytes, and
     /// therefore of the image's digest. `hashin` binds it already, with each
-    /// image's position in the `images` slot (`docs/CACHE_KEYS.md`); hashing
+    /// image's position in its id (`docs/CACHE_KEYS.md`); hashing
     /// the addresses too makes renaming a producer rebuild, no more.
     images: Vec<String>,
 }
@@ -254,17 +257,10 @@ impl ManagedDriver for Driver {
             images.push(r#ref.to_string());
             inputs.push(Input {
                 dep_name: String::new(),
-                // Named by its position: the index lists the images in this
-                // order, and a cache key holds no order of its own. An entry
-                // that is a `group` of several images is refused at run
-                // ([`layout_path`]).
-                slot: Some(hplugin::driver::targetdef::InputSlot::new(
-                    "images",
-                    i.to_string(),
-                )),
                 r#ref,
                 mode: InputMode::Standard,
                 origin: InputOrigin::Unspecified,
+                slot: None,
                 origin_id: image_origin(i),
                 // Out of the workspace root: these are whole images, and
                 // unpacking them over the tree would put one target's layers in
@@ -528,20 +524,14 @@ mod tests {
         let def = resp.target_def.def::<OciIndexDef>();
         // Pinned to the archive group (`|`), never the sibling `digest` one.
         assert_eq!(def.images, vec!["//app:amd64|", "//app:arm64|"]);
-        // A slot each, named by its position: a cache key holds no order.
-        let slots: Vec<_> = resp
+        // An id each, holding its position: a cache key holds no order.
+        let ids: Vec<&str> = resp
             .target_def
             .inputs
             .iter()
-            .map(|i| i.slot.clone())
+            .map(|i| i.origin_id.as_str())
             .collect();
-        let slot = |i: &str| {
-            Some(hplugin::driver::targetdef::InputSlot::new(
-                "images",
-                i.to_string(),
-            ))
-        };
-        assert_eq!(slots, [slot("0"), slot("1")]);
+        assert_eq!(ids, ["images|0", "images|1"]);
         let groups: Vec<&str> = resp
             .target_def
             .outputs

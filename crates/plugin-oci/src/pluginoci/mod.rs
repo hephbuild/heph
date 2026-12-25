@@ -439,7 +439,7 @@ pub(crate) fn layout_path(
 ///
 /// More than one is refused, never resolved by taking the first: the paths
 /// follow the order a `group` lists its deps in, which the cache key does not
-/// bind (`InputSlot`), so a swap would keep serving the old image.
+/// hold, so a swap would keep serving the old image.
 pub(crate) fn only_layout<'p>(
     paths: &'p [PathBuf],
     attr: &str,
@@ -641,8 +641,8 @@ pub(crate) mod testfake {
         }
 
         let mut inputs = Vec::new();
-        for (origin_id, paths) in &deps {
-            let list_path = list_dir.join(format!("input_{origin_id}.list"));
+        for (n, (origin_id, paths)) in deps.iter().enumerate() {
+            let list_path = list_dir.join(format!("input_{n}.list"));
             let body: String = paths
                 .iter()
                 .map(|p| format!("{}\n", p.to_string_lossy()))
