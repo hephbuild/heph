@@ -15,7 +15,11 @@
 use crate::common;
 
 use common::Workspace;
+use heph::engine::Engine;
+use heph::engine::event::BuildEventKind;
 use heph::htaddr::parse_addr;
+use heph::htmatcher::Matcher;
+use std::sync::Arc;
 
 const PKG: &str = "reloc";
 
@@ -211,21 +215,41 @@ target(name = "consumer", driver = "bash", run = "ls > $OUT", out = "r.txt", {re
     Ok(())
 }
 
-/// Relocating stores no bytes: the target runs, and it is its dep that is
-/// cached.
+/// The targets a build of `addr` in `engine` runs, sorted.
+async fn runs(engine: &Arc<Engine>, addr: &str) -> anyhow::Result<Vec<String>> {
+    let (result, events) =
+        common::run_drain_events(engine, &Matcher::Addr(parse_addr(addr)?)).await;
+    let result = result?;
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    // Dropped here: it holds read locks that the next engine would wait on.
+    drop(result);
+    let mut ran: Vec<String> = events
+        .into_iter()
+        .filter_map(|ev| match ev.kind {
+            BuildEventKind::ExecuteStart { addr, .. } => Some(addr),
+            _ => None,
+        })
+        .collect();
+    ran.sort();
+    Ok(ran)
+}
+
+/// Relocating stores no bytes: a second build runs the `relocate` again, and
+/// neither its dep nor its consumer.
 #[tokio::test]
-async fn a_relocate_is_concrete_but_never_cached() -> anyhow::Result<()> {
-    let ws = workspace(r#"target(name = "dist", driver = "relocate", dep = ":bin", prefix = "x")"#);
-    let def = ws
-        .engine
-        .clone()
-        .get_def(ws.engine.new_state(), &parse_addr("//reloc:dist")?)
-        .await?;
-    assert!(
-        !def.target_def.transparent,
-        "its paths must reach consumers' keys"
+async fn a_relocate_runs_again_and_its_dep_does_not() -> anyhow::Result<()> {
+    let ws = workspace(
+        r#"
+target(name = "dist", driver = "relocate", dep = ":bin", prefix = "x")
+target(name = "consumer", driver = "bash", run = "cat ../x/reloc/notes.txt > $OUT", out = "r.txt", deps = [":dist"])
+"#,
     );
-    assert!(!def.target_def.cache.enabled, "it owns no bytes");
+    assert_eq!(
+        runs(&ws.engine, "//reloc:consumer").await?,
+        ["//reloc:bin", "//reloc:consumer", "//reloc:dist"]
+    );
+    let next = ws.reopen()?;
+    assert_eq!(runs(&next, "//reloc:consumer").await?, ["//reloc:dist"]);
     Ok(())
 }
 

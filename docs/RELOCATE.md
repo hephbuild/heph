@@ -102,8 +102,9 @@ When the BUILD file's target is parsed (`heph query`, `heph validate`):
 - a `strip_prefix`, `prefix` or destination that is absolute, has a `..`, or
   names nothing (`""`, `"."`). `./a//b/` is `a/b`.
 
-`heph.relocate.files` refuses the others when the BUILD file is evaluated, and also
-no deps, a dict name with none, and `rename` with several.
+`heph.relocate.files` replaces `{package}` and refuses the rest of these when
+the BUILD file is evaluated, and also no deps, a dict name with none, and
+`rename` with several.
 
 When it runs, with the first few of the dep's paths:
 
