@@ -2289,6 +2289,16 @@ pub struct ResultOptions {
     pub discovery: Discovery,
 }
 
+impl ResultOptions {
+    /// Whether the requested targets are rebuilt over a cached revision, each
+    /// under its write lock: what makes [`Reads::Settle`] necessary. A plain
+    /// run keeps the read on what it finished, which is also what stops another
+    /// build's history trim from deleting it before it is read.
+    fn rewrites(&self) -> bool {
+        self.force || self.no_scratch
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum OutputMatcher {
     None,
@@ -2612,16 +2622,20 @@ impl GuardSlot {
             .with_context(|| format!("re-acquiring read lock for {}", self.addr))?;
         // Under the new read: nothing can change the revision from here on, so
         // one check settles it for as long as this guard lives.
-        self.validate(engine, rs).await?;
+        self.validate(engine).await?;
         let read = Arc::new(read);
         *self.weak.lock() = Arc::downgrade(&read);
         Ok(read)
     }
 
     /// Whether the revision on disk is still the one this request resolved.
-    async fn validate(&self, engine: &Engine, rs: &RequestState) -> anyhow::Result<()> {
+    ///
+    /// From the disk: this process's memory tier keeps the manifest it read
+    /// before another process replaced it, and would vouch for blobs that are
+    /// gone or hold other bytes.
+    async fn validate(&self, engine: &Engine) -> anyhow::Result<()> {
         let manifest = engine
-            .read_manifest_blocking(rs.ctoken(), &self.addr, &self.hashin)
+            .read_durable_manifest_blocking(&self.addr, &self.hashin)
             .await
             .with_context(|| format!("revalidating {} {}", self.addr, self.hashin))?;
         let unchanged = manifest.is_some_and(|m| manifest_hashouts(&m) == self.resolved.hashouts());
@@ -2634,6 +2648,23 @@ impl GuardSlot {
         }
         .into())
     }
+}
+
+/// What a caller of [`Engine::result_addr_impl`] does with the read lock.
+///
+/// A forced target waits for every reader of its revision, those of other heph
+/// processes included. So a caller that keeps a read while something it still
+/// waits for may take a write lock can deadlock with another process doing the
+/// same the other way round. Such a caller settles everything first, holding
+/// nothing, and only then asks again to read: the second ask is memoized, so
+/// it runs nothing and takes no write lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reads {
+    /// Hand out the artifacts, each carrying the read.
+    Hold,
+    /// Build or find the target, and hand out no lock, so no artifact a lock
+    /// protects.
+    Settle,
 }
 
 /// The value a `mem_result` cell keeps: the caller-filtered result with its
@@ -2653,11 +2684,15 @@ impl MemoResult {
     /// wants only the hashouts — has nothing for a read to protect, so it takes
     /// no lock at all and shares the memoized value as is. That is most edges
     /// of a build, so it must stay free.
+    ///
+    /// [`Reads::Settle`] takes no lock either, and lets go of `handed`: the
+    /// caller gets the hashouts and no artifact, since nothing would protect one.
     async fn claim(
         &self,
         engine: &Engine,
         rs: &Arc<RequestState>,
         handed: Option<Arc<ResultReadGuard>>,
+        reads: Reads,
     ) -> anyhow::Result<Arc<EResult>> {
         let slot = match &self.slot {
             Some(slot)
@@ -2668,6 +2703,12 @@ impl MemoResult {
             }
             _ => return Ok(Arc::clone(&self.eresult)),
         };
+        if reads == Reads::Settle {
+            return Ok(Arc::new(EResult {
+                artifacts_meta: Arc::clone(&self.eresult.artifacts_meta),
+                ..EResult::default()
+            }));
+        }
         let read = match handed {
             Some(read) => read,
             None => slot.hold(engine, rs).await?,
@@ -4192,7 +4233,7 @@ impl Engine {
         opts: &'a ResultOptions,
     ) -> BoxedResultFuture<'a> {
         crate::engine::credential_flight::debug_assert_no_producer_flight("result_addr", addr);
-        self.result_addr_impl(rs, addr, outputs, opts)
+        self.result_addr_impl(rs, addr, outputs, opts, Reads::Hold)
     }
 
     /// A dep's result as a consumer referencing it as `r` reads it (D2): the
@@ -4207,7 +4248,24 @@ impl Engine {
         r: &'a crate::engine::driver::TargetAddr,
         opts: &'a ResultOptions,
     ) -> BoxedResultFuture<'a> {
-        self.result_addr_impl(rs, &r.r#ref, crate::engine::meta::matcher_for(r), opts)
+        self.result_for_with(rs, r, opts, Reads::Hold)
+    }
+
+    /// [`result_for`](Self::result_for), saying what becomes of the read lock.
+    pub(crate) fn result_for_with<'a>(
+        self: Arc<Self>,
+        rs: Arc<RequestState>,
+        r: &'a crate::engine::driver::TargetAddr,
+        opts: &'a ResultOptions,
+        reads: Reads,
+    ) -> BoxedResultFuture<'a> {
+        self.result_addr_impl(
+            rs,
+            &r.r#ref,
+            crate::engine::meta::matcher_for(r),
+            opts,
+            reads,
+        )
     }
 
     /// [`classify_failure`] for a failure `result_addr` meets outside the
@@ -4327,6 +4385,7 @@ impl Engine {
         addr: &Addr,
         outputs: OutputMatcher,
         opts: &ResultOptions,
+        reads: Reads,
     ) -> anyhow::Result<Arc<EResult>> {
         if opts.shell && opts.interactive.is_none() {
             return Err(ShellNeedsSingleTarget::NotInteractive { addr: addr.clone() }.into());
@@ -4403,8 +4462,28 @@ impl Engine {
             }
         };
         if def.target_def.transparent {
+            // A requested group's members may still have to be forced: none is
+            // read before all are settled (see `Reads`). A dependency's were,
+            // by the consumer's key or its settling pass. With no output asked
+            // for that is the whole answer: the merge reads every member's.
+            if is_top && reads == Reads::Hold && opts.rewrites() {
+                let settled = Arc::clone(&self)
+                    .transparent_result(
+                        rs.clone(),
+                        addr,
+                        &def,
+                        &outputs,
+                        opts,
+                        is_top,
+                        Reads::Settle,
+                    )
+                    .await?;
+                if matches!(outputs, OutputMatcher::None) {
+                    return Ok(settled);
+                }
+            }
             return self
-                .transparent_result(rs, addr, &def, &outputs, opts, is_top)
+                .transparent_result(rs, addr, &def, &outputs, opts, is_top, reads)
                 .await;
         }
 
@@ -4450,7 +4529,7 @@ impl Engine {
             // the read for as long as its artifacts live. See `GuardSlot`.
             Ok(v) => {
                 let handed = handoff.lock().take();
-                v.claim(&self, &rs, handed).await.map_err(|e| {
+                v.claim(&self, &rs, handed, reads).await.map_err(|e| {
                     // A failed claim (the revision changed under a lapsed read,
                     // a cancelled re-acquire) is this addr's failure, classified
                     // like the computation's own.
@@ -4495,9 +4574,10 @@ impl Engine {
     ///
     /// This does **not** make request memory `O(limit)`. `query`'s `seen` set,
     /// the `ok` batch, the `mem_result` cells and the recursive dep fan-out are
-    /// all structurally `O(matched)` — and so is the peak flock-fd count, since
-    /// a read guard rides on the artifact and lives as long as anything holds
-    /// it, so this bounds the rate of acquisition and not the count. What it
+    /// all structurally `O(matched)` — and so is the peak flock-fd count when
+    /// outputs are asked for, since the batch is handed out with a read guard on
+    /// each artifact ([`Reads`]), so this bounds the rate of acquisition and not
+    /// the count. What it
     /// bounds is live *task* state, blocking-queue depth, and waker churn.
     pub(crate) fn top_level_spawn_limit(fan_out: usize) -> usize {
         fan_out.saturating_mul(8).clamp(16, 2048)
@@ -4514,7 +4594,7 @@ impl Engine {
         joined: Result<(Addr, anyhow::Result<Arc<EResult>>), tokio::task::JoinError>,
         fail_fast: bool,
         rs: &Arc<RequestState>,
-        ok: &mut Vec<Arc<EResult>>,
+        ok: &mut Vec<(Addr, Arc<EResult>)>,
         errors: &mut Vec<(Addr, anyhow::Error)>,
         fatal: &mut Option<anyhow::Error>,
     ) {
@@ -4532,7 +4612,7 @@ impl Engine {
             }
         };
         match res {
-            Ok(v) => ok.push(v),
+            Ok(v) => ok.push((addr, v)),
             Err(e) if hplugin::error::is_cancelled(&e) => {
                 // Cancellation is stop-fallout, not a genuine failure: the token
                 // is cancelled, so we surface a single `CancelledError` after
@@ -4659,7 +4739,7 @@ impl Engine {
         // running children) and we keep draining until they have all stopped by
         // themselves, then return this error.
         let mut fatal: Option<anyhow::Error> = None;
-        let mut ok: Vec<Arc<EResult>> = vec![];
+        let mut ok: Vec<(Addr, Arc<EResult>)> = vec![];
         let mut errors: Vec<(Addr, anyhow::Error)> = vec![];
 
         // See `top_level_spawn_limit`. A finished task's result stays in the
@@ -4827,6 +4907,14 @@ impl Engine {
         // How many matched addrs were admitted: the selection's size once the
         // walk finished, which an entrypoint's refusal names (R18).
         let mut admitted = 0usize;
+        // A forced run settles its targets rather than hold what it finished:
+        // it has more to force, and another run may be waiting to force this
+        // one. They are read again below, once all are settled.
+        let reads = if opts.rewrites() {
+            Reads::Settle
+        } else {
+            Reads::Hold
+        };
         loop {
             let Some(next) = matched_rx.recv().await else {
                 walk_finished = true;
@@ -4912,7 +5000,11 @@ impl Engine {
                         // single addr (`heph run`), and `result_addr` announces
                         // it with a `ResultEnd` the live views show. Returned
                         // from here, it reached only the end-of-run report.
-                        Ok(()) | Err(_) => engine.result_addr(rs, &addr, outputs, &opts).await,
+                        Ok(()) | Err(_) => {
+                            engine
+                                .result_addr_impl(rs, &addr, outputs, &opts, reads)
+                                .await
+                        }
                     };
                     (addr, r)
                 }),
@@ -4995,6 +5087,28 @@ impl Engine {
         while let Some(joined) = set.join_next().await {
             Self::classify_joined(joined, fail_fast, &rs, &mut ok, &mut errors, &mut fatal);
         }
+        // Nothing is left to build, so this run waits for no write lock any
+        // more and may keep the reads it takes. All before the caller sees
+        // any: a revision another run replaced since it settled fails its
+        // target here, before a byte of the selection is handed out.
+        if reads == Reads::Settle
+            && fatal.is_none()
+            && !rs.ctoken().is_cancelled()
+            && !matches!(outputs, OutputMatcher::None)
+        {
+            let settled = std::mem::take(&mut ok);
+            let mut held = futures::stream::iter(settled.into_iter().map(|(addr, _)| {
+                enclose!((self => engine, rs, opts, outputs) async move {
+                    let r = engine.result_addr(rs, &addr, outputs, &opts).await;
+                    (addr, r)
+                })
+            }))
+            .buffer_unordered(Self::top_level_spawn_limit(self.fan_out));
+            while let Some(pair) = held.next().await {
+                Self::classify_joined(Ok(pair), fail_fast, &rs, &mut ok, &mut errors, &mut fatal);
+            }
+        }
+
         // Every target settled: the credentialed caches' turn-offs and skips,
         // for the end-of-run summary (D28).
         if owns_matched {
@@ -5021,7 +5135,7 @@ impl Engine {
         }
 
         Ok(BatchResult {
-            ok,
+            ok: ok.into_iter().map(|(_, r)| r).collect(),
             errors,
             families_skipped,
             first_family: first_family.lock().take(),
@@ -22767,7 +22881,7 @@ mod tests {
                 "an unclaimed memoized result pinned the revision"
             );
 
-            let claimed = memo.claim(&engine, &rs, None).await?;
+            let claimed = memo.claim(&engine, &rs, None, Reads::Hold).await?;
             assert!(!claimed.artifacts.is_empty());
             assert!(
                 engine.result_lock().try_write(&d, &hashin)?.is_none(),

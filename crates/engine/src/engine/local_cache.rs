@@ -1502,6 +1502,24 @@ impl Engine {
         hcore::blocking::run(move || Self::read_manifest_from(&local_cache, &addr, &hashin)).await
     }
 
+    /// [`read_manifest_blocking`](Self::read_manifest_blocking), past the memory
+    /// tier: what the revision holds now, whichever process wrote it.
+    pub(crate) async fn read_durable_manifest_blocking(
+        &self,
+        addr: &Addr,
+        hashin: &str,
+    ) -> anyhow::Result<Option<Manifest>> {
+        let (local_cache, addr, hashin) =
+            (self.local_cache.clone(), addr.clone(), hashin.to_string());
+        hcore::blocking::run(move || {
+            Ok(
+                Self::read_newest_manifest_stamped(&local_cache, &addr, &hashin)?
+                    .map(|(_, manifest, _)| manifest),
+            )
+        })
+        .await
+    }
+
     /// [`read_manifest_blocking`](Self::read_manifest_blocking), plus why the
     /// entry may not be served, in the same blocking job (I4): the read that
     /// decides a local hit. A host path it declares is gone; or, for a target
