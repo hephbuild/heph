@@ -430,11 +430,13 @@ impl Engine {
     /// the lineage its base builds from.
     ///
     /// Fetches the credential of each writable cache that names one: a push
-    /// runs no target, so nothing before it did. A cache whose credential
-    /// fails makes the push an error naming it, after the snapshot went to
-    /// the caches that work. That partial publish is recorded locally with no
-    /// content hash: the next push is a new generation, so it wins over this
-    /// one, and is never taken for unchanged, so it reaches every cache.
+    /// runs no target, so nothing before it did. A cache whose credential or
+    /// upload fails makes the push an error naming it, after the snapshot went
+    /// to the caches that work. While some cache lacks the snapshot, one that
+    /// has it is recorded locally with no content hash, before the next upload
+    /// starts, so a push dropped midway leaves the record too: the next push is
+    /// a new generation, so it wins over this one, and is never taken for
+    /// unchanged, so it goes to every cache again.
     pub async fn scratch_push(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -501,39 +503,59 @@ impl Engine {
         };
         let meta_bytes = borsh::to_vec(&meta).context("encode scratch snapshot meta")?;
 
+        let partial = SnapshotMeta {
+            content_hash: String::new(),
+            ..meta.clone()
+        };
+
+        // Why each cache without the snapshot does not have it.
+        let mut missed: Vec<anyhow::Error> = off.iter().map(|o| anyhow::anyhow!("{o}")).collect();
+        let mut published: Vec<String> = Vec::with_capacity(backends.len());
         for (name, backend) in &backends {
             // Payload first, meta last. A reader only ever discovers an entry via
             // its meta, so a half-finished publish is invisible rather than a
             // head pointing at bytes that are not there yet.
-            backend
-                .put_from_file(&format!("{stem}.tar.gz"), archive.path())
-                .await
-                .with_context(|| format!("upload scratch snapshot to `{name}`"))?;
-            backend
-                .write_small(&format!("{stem}.meta"), &meta_bytes)
-                .await
-                .with_context(|| format!("upload scratch meta to `{name}`"))?;
-        }
-        if !off.is_empty() {
-            let partial = SnapshotMeta {
-                content_hash: String::new(),
-                ..meta
+            let upload = async {
+                backend
+                    .put_from_file(&format!("{stem}.tar.gz"), archive.path())
+                    .await
+                    .with_context(|| format!("upload scratch snapshot to `{name}`"))?;
+                backend
+                    .write_small(&format!("{stem}.meta"), &meta_bytes)
+                    .await
+                    .with_context(|| format!("upload scratch meta to `{name}`"))
             };
-            write_local_meta(&self.home, slot, scope, &partial);
-            let published: Vec<String> = backends
-                .iter()
-                .map(|(name, _)| format!("`{name}`"))
-                .collect();
-            anyhow::bail!(
-                "published to {} only: {}",
-                published.join(", "),
-                CacheOff::list(&off)
-            );
+            match upload.await {
+                Ok(()) => {
+                    published.push(format!("`{name}`"));
+                    // Recorded locally so the next publish knows its parent, and
+                    // so an unchanged re-publish is recognized above. Before the
+                    // next upload, which may be stopped and never return.
+                    let everywhere = off.is_empty() && published.len() == backends.len();
+                    let record = if everywhere { &meta } else { &partial };
+                    write_local_meta(&self.home, slot, scope, record);
+                }
+                Err(err) => missed.push(err),
+            }
+            // Whatever the upload ended with: a stop is not the cache's failure.
+            if rs.ctoken().is_cancelled() {
+                return Err(hplugin::error::CancelledError.into());
+            }
         }
-        // Recorded locally so the next publish knows its parent, and so an
-        // unchanged re-publish is recognized above.
-        write_local_meta(&self.home, slot, scope, &meta);
-        Ok((generation, blob_len))
+
+        let err = match missed.len() {
+            0 => return Ok((generation, blob_len)),
+            // Alone, it keeps its chain.
+            1 => missed.remove(0),
+            _ => {
+                let all: Vec<String> = missed.iter().map(|e| format!("{e:#}")).collect();
+                anyhow::anyhow!("{}", all.join("; "))
+            }
+        };
+        if published.is_empty() {
+            return Err(err);
+        }
+        Err(err.context(format!("published to {} only", published.join(", "))))
     }
 }
 
