@@ -506,8 +506,25 @@ where
     /// not waited for: whoever waits for it gets this value, and it is aborted
     /// as if nobody wanted it any more.
     ///
-    /// The value is decided under the arbiter lock, as `publish` does it, so
-    /// there is one, whoever is first.
+    /// Why that is safe:
+    ///
+    /// - One value. It is decided under the arbiter lock, as in `publish`:
+    ///   the first one there stays, and all who come later are given it, a
+    ///   second caller of this and the computation itself included. So a value
+    ///   handed out is never replaced, but by one `over` gives up.
+    /// - Nothing needed is lost. What the body does is for its value, which is
+    ///   there now. It is taken down as an abandoned one is, a thing it can
+    ///   meet at any time: its waits, permits and scopes end with its future,
+    ///   and what it computed through is abandoned in turn only if nobody else
+    ///   waits for it. That can be the caller itself, if all who wanted it did
+    ///   so for `key`.
+    /// - All are woken: who waited before by the notification, who comes later
+    ///   finds the value.
+    /// - No second body beside it: if the value is evicted while the body is
+    ///   still being taken down, the next one waits for that at its grave. Not
+    ///   so one that is in its first poll, on its caller's stack: it is dropped
+    ///   when that ends, so this is for a `key` whose computation does no harm
+    ///   beside another.
     pub(crate) fn settle(&self, key: &K, v: V, over: impl FnOnce(&V) -> bool) -> V {
         let shard = self.maps.shard(key);
         let mut cache = shard.cells();
@@ -526,17 +543,23 @@ where
             return v;
         };
         let _first_publish = cell.outcome.set(Ok(v.clone()));
-        // No grave: the cell is done, so no other body for `key` is started.
-        // `None` while the body is still polled inline: it is dropped after.
+        // From here on as in `cancel_abandoned`. `None` while the body is still
+        // polled inline: it is dropped after.
         let task = cell.task_slot().take();
+        let abort = task.map(|handle| {
+            let abort = handle.abort_handle();
+            let restarts = cell.restarts;
+            let grave = Grave { handle, restarts };
+            shard.graves().insert(key.clone(), grave);
+            abort
+        });
         drop(cache);
         cell.notify.notify_waiters();
-        // In this order, as in `cancel_abandoned`.
         cell.abandoned
             .get_or_init(StdCancellationToken::new)
             .cancel();
-        if let Some(task) = task {
-            task.abort();
+        if let Some(abort) = abort {
+            abort.abort();
         }
         v
     }

@@ -1678,6 +1678,27 @@ mod tests {
         assert_eq!(m.process("unasked", || async { 7 }).await, 4);
     }
 
+    /// A computation ended by [`Memoizer::settle`] is over before another for
+    /// its key begins, as after an abandoned one.
+    #[tokio::test]
+    async fn a_settled_computation_has_no_other_beside_it() {
+        let m: Memoizer<&str, u32> = Memoizer::with_tag_task("settle-grave-test", test_handle());
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let held = DropFlag(Arc::clone(&dropped));
+        let mut first = Box::pin(m.process("k", move || async move {
+            let _held = held;
+            futures::future::pending::<u32>().await
+        }));
+        assert!(futures::poll!(&mut first).is_pending());
+        m.settle(&"k", 1, |_| false);
+        m.evict_if(&"k", |_| true);
+        let over = m.process(
+            "k",
+            || async move { u32::from(dropped.load(Ordering::SeqCst)) },
+        );
+        assert_eq!(over.await, 1);
+    }
+
     /// Whether the value comes before the computation's own or after, all get
     /// the same one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

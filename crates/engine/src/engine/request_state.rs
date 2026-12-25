@@ -3009,6 +3009,13 @@ impl RequestState {
     /// If somebody computes `key` already and waits for this state's target in
     /// turn, neither would ever end. That is a cycle through this target, and
     /// fails as one: for this caller, not for who computes `key`.
+    ///
+    /// That is what comes of asking for `key` first, with nothing else under
+    /// way: it leads to this target, which then asks for its own ancestor, and
+    /// is told the same. Of a build's cells this holds for every input, also
+    /// one that is only hashed or only there at run, which no definition
+    /// waits for: a build has no way round an input. A `get` that builds may
+    /// have one, and takes it when it is told of the cycle.
     pub(crate) async fn memoized<K, T, F, Fut>(
         &self,
         memo: &Memoizer<K, Result<T, ArcErr>>,
@@ -3069,7 +3076,11 @@ impl RequestState {
     ///
     /// Which of two chains is refused is a matter of timing. If a target can be
     /// answered in more than one way, so is the answer it gets, as it depends
-    /// on who asks first when they ask one after the other.
+    /// on who asks first when they ask one after the other. Two chains of one
+    /// look that share an own copy add nothing to that. The copy fails with a
+    /// cycle only if `key` leads to a target that leads back to `key`: whoever
+    /// asks for `key`, it meets that cycle too, unless a target of it can be
+    /// answered in more than one way.
     ///
     /// It ends. A look has one own copy of a key at most, shared by all that is
     /// resolved under it, and waits for a copy are waits like any other: one
