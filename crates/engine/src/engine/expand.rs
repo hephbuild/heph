@@ -1243,9 +1243,13 @@ pub(crate) const TRANSITIVE_PREFIX: &str = "_transitive_";
 /// appends `_<kind>_<member id>` to it, nested once per group the input came
 /// through.
 ///
-/// The format is frozen: the id reaches the consumer's def hash, so changing
-/// a byte of it moves the cache key of every target with a merged
-/// transitive. Nothing reads it back: who declared a merged input is
+/// No key of an in-tree driver holds it. `exec` and `bash`, the only ones that
+/// merge a transitive, hash the names of their dep and tool groups and state
+/// a slot for every merged input, so renaming the dep that declares it keeps
+/// their consumers cached. The format stays frozen for a plugin's driver, which
+/// may hash its inputs' ids or state no slot (the key record then holds the
+/// id): a byte of change would move the keys of its targets. Nothing reads it
+/// back: who declared a merged input is
 /// [`MergedTransitives`]'s, recorded at the merge.
 pub(crate) fn transitive_id(hash: &str, i: usize) -> String {
     format!("{TRANSITIVE_PREFIX}{hash}_{i}")
@@ -1396,8 +1400,8 @@ impl MergedTransitives {
 mod transitive_tests {
     use super::*;
 
-    /// The id reaches the def hash: a byte of change moves every consumer's
-    /// cache key.
+    /// The id can reach the key of a plugin driver's target: a byte of change
+    /// would move it.
     #[test]
     fn transitive_id_format_is_frozen() {
         assert_eq!(transitive_id("ab12", 3), "_transitive_ab12_3");

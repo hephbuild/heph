@@ -138,11 +138,14 @@ impl Addr {
     /// parts: the address's [`Hash`] bytes, back to back, so two addresses can
     /// share it.
     ///
-    /// Frozen because it reaches def hashes: a merged transitive's origin id
-    /// (`transitive_id`) and a query input's `_origin` argument. A byte of
-    /// change moves the cache key of every target carrying one. A shared value
-    /// there serves nothing wrong: a transitive id also carries the dep's
-    /// index, and a cache key also covers each dep's content.
+    /// It is in a merged transitive's origin id (`transitive_id`) and in a query
+    /// input's `_origin` argument. Neither is in the key of an in-tree driver's
+    /// target: a key record binds an input's slot and content, and a query is
+    /// expanded into its matches. Frozen for a plugin's driver, which may hash
+    /// the ids or addresses of its inputs, or state no slot: a byte of change
+    /// would move the keys of its targets. A shared value there serves nothing
+    /// wrong: a transitive id also carries the dep's index, and a cache key also
+    /// covers each dep's content.
     pub fn frozen_hash_str(&self) -> String {
         let mut h = Xxh3Default::new();
         self.hash(&mut h);
@@ -401,8 +404,9 @@ mod tests {
         assert_eq!(a.hash_str(), b.hash_str());
     }
 
-    /// `frozen_hash_str` reaches def hashes (transitive origin ids, a query
-    /// input's `_origin`), so its bytes must not move. Pinned to a constant:
+    /// `frozen_hash_str` can reach the keys of a plugin driver's targets
+    /// (transitive origin ids, a query input's `_origin`), so its bytes must
+    /// not move. Pinned to a constant:
     /// a comparison against something that also changed would pass while both
     /// drifted.
     #[test]
