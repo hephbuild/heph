@@ -64,6 +64,11 @@ struct GenerateArgs {
     /// plus a root `.gitignore` managed section. 0 = off.
     #[arg(long, default_value_t = 0)]
     codegen_files: usize,
+    /// The `tools/gorepogen` directory `--go-packages` runs. Defaults to the
+    /// one in the checkout this binary was built from, so a binary that runs
+    /// on another machine must be given it.
+    #[arg(long)]
+    gorepogen_dir: Option<PathBuf>,
     #[arg(long)]
     out: PathBuf,
 }
@@ -262,7 +267,9 @@ fn run_corpus(args: GenerateArgs) -> Result<()> {
         go_packages: args.go_packages,
         go_max_depth: args.go_max_depth,
         codegen_files: args.codegen_files,
-        ..Default::default()
+        gorepogen_dir: args
+            .gorepogen_dir
+            .unwrap_or_else(bench_corpus::default_gorepogen_dir),
     };
     let manifest = bench_corpus::generate(&params, &args.out).context("generate corpus")?;
     println!(
