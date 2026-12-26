@@ -26,7 +26,7 @@ static HOST_STATES_AT: AtomicBool = AtomicBool::new(false);
 pub fn create_config_from_bytes(bytes: &[u8]) -> anyhow::Result<CreateConfig> {
     let cfg = convert::create_config_from_bytes(bytes)?;
     record(cfg.host_capabilities);
-    // Normative since 0.27.0: `plugin_file` builds addresses from it.
+    // Normative since 0.28.0: `plugin_file` builds addresses from it.
     crate::files::record_plugin_name(&cfg.name);
     Ok(cfg)
 }

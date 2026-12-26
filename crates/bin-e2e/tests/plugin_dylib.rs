@@ -2288,14 +2288,14 @@ fn assets_workspace(dist: &Dist) -> Workspace {
     ws
 }
 
-/// **A real cdylib reads its own files through `ctx.asset` (ABI 0.27.0).**
+/// **A real cdylib reads its own files through `ctx.asset` (ABI 0.28.0).**
 ///
 /// The test cdylib's `assets` driver asks the host for `templates` and
 /// `protoc` across the ABI, reads `greeting.txt` through the verified
 /// `PluginTree`, and runs `protoc` from its asset through `execrunner`. Its
 /// def hash folds the files' digests, never a path: two workspaces at other
 /// paths, with other homes (so other stores), give one `hashin`. A cdylib
-/// reporting 0.26.1, from before `ctx.asset`, is refused by the ABI check.
+/// reporting 0.27.1, from before `ctx.asset`, is refused by the ABI check.
 #[test]
 fn native_plugin_reads_an_asset() {
     let dist = Dist::locate();
@@ -2326,14 +2326,14 @@ fn native_plugin_reads_an_asset() {
         &ws,
         &dist,
         &["run", "//app:t"],
-        &[("HEPH_TEST_PLUGIN_ABI_0_26", "1")],
+        &[("HEPH_TEST_PLUGIN_ABI_0_27", "1")],
     );
     assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
     assert_contains_all(
         &String::from_utf8_lossy(&out.stderr),
         &[
-            "was built against a different heph ABI (plugin 0.26.1; host ",
-            ", which loads ^0.27.0)",
+            "was built against a different heph ABI (plugin 0.27.1; host ",
+            ", which loads ^0.28.0)",
         ],
     );
 }
