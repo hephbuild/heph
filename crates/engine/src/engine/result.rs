@@ -8452,14 +8452,17 @@ impl Engine {
     /// it for a hit again: a re-run may bring a host path back long before it
     /// is done, or fail after it did, and an entry dated ahead of the clock
     /// comes of age. Every manifest goes: an older one left behind would be
-    /// read next, and declares no host path.
+    /// read next, and declares no host path. Oldest first, since they may not
+    /// go in one commit: the one that says why the entry is stale is read
+    /// until the others are gone.
     ///
     /// The caller holds the target's gateway, which is enough: the blobs stay,
     /// for a request that already resolved the entry.
     async fn delete_stale_entry(&self, addr: &Addr, hashin: &str) -> anyhow::Result<()> {
-        use crate::engine::local_cache::MANIFESTS;
+        let mut oldest_first = crate::engine::local_cache::MANIFESTS;
+        oldest_first.reverse();
         let (cache, a, h) = (self.local_cache.clone(), addr.clone(), hashin.to_owned());
-        hcore::blocking::run(move || cache.delete_all(&a, &h, &MANIFESTS))
+        hcore::blocking::run(move || cache.delete_all(&a, &h, &oldest_first))
             .await
             .with_context(|| format!("deleting the stale cache entry of {addr}"))
     }
@@ -17458,18 +17461,33 @@ mod tests {
     /// next run misses instead of taking the old entry for a hit.
     #[tokio::test]
     async fn stale_rerun_failing_after_a_blob_leaves_no_entry() -> anyhow::Result<()> {
-        for (force, older) in [(false, false), (true, false), (false, true)] {
-            stale_rerun_leaves_no_entry(force, older)
+        for (force, older, expired) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+            (true, false, true),
+        ] {
+            stale_rerun_leaves_no_entry(force, older, expired)
                 .await
-                .with_context(|| format!("force={force}, older={older}"))?;
+                .with_context(|| format!("force={force}, older={older}, expired={expired}"))?;
         }
         Ok(())
     }
 
     /// `older`: an older heph wrote the revision as well, in a manifest that
-    /// declares no host path.
-    async fn stale_rerun_leaves_no_entry(force: bool, older: bool) -> anyhow::Result<()> {
-        use crate::engine::local_cache::{MANIFEST_V2, MANIFEST_V2_VERSION, ManifestV2};
+    /// declares no host path. `expired`: the entry is stale for its
+    /// `max_age_local`, and its host path is there all along.
+    async fn stale_rerun_leaves_no_entry(
+        force: bool,
+        older: bool,
+        expired: bool,
+    ) -> anyhow::Result<()> {
+        use crate::engine::local_cache::{
+            MANIFEST_V2, MANIFEST_V2_VERSION, MANIFEST_V3, ManifestV2,
+        };
+        use crate::engine::local_cache_test_double::ForwardingCache;
+        const HOUR: Duration = Duration::from_secs(60 * 60);
         let store = tempdir()?;
         let path = store.path().join("x");
         let count = SArc::new(AtomicUsize::new(0));
@@ -17477,7 +17495,28 @@ mod tests {
         driver.vary_hashout = true;
         driver.create = true;
         driver.broken_rerun = true;
-        let (engine, _home, addr) = host_path_engine(driver)?;
+        if expired {
+            driver.cache.max_age_local =
+                Some(hplugin::driver::MaxAgeLocal::from_millis(3_600_000)?);
+        }
+        let (mut engine, _home, addr) = host_path_engine(driver)?;
+        // The deletes may land in more than one commit. Between two of them a
+        // lookup must still find the manifest that says the entry is stale.
+        let cache = engine.local_cache.clone();
+        let deleted = SArc::new(AtomicUsize::new(0));
+        let hooked =
+            ForwardingCache::new(cache.clone()).on_delete(enclose!((deleted) move |a, h, name| {
+                if name == MANIFEST_V2 {
+                    deleted.fetch_add(1, Ordering::SeqCst);
+                    assert!(
+                        cache.exists(a, h, MANIFEST_V3).expect("exists"),
+                        "the newest manifest goes last"
+                    );
+                }
+            }));
+        Arc::get_mut(&mut engine)
+            .context("nothing else holds the engine")?
+            .local_cache = Arc::new(hooked);
 
         run_host_path_target(&engine, engine.new_state(), &addr).await?;
         let first = manifests_of(&engine, &addr)?;
@@ -17497,7 +17536,11 @@ mod tests {
             borsh::to_writer(&mut w, &v2)?;
             w.commit()?;
         }
-        std::fs::remove_file(&path)?;
+        if expired {
+            engine.advance_wall_clock(2 * HOUR);
+        } else {
+            std::fs::remove_file(&path)?;
+        }
 
         let opts = ResultOptions {
             force,
@@ -17511,6 +17554,7 @@ mod tests {
         assert!(format!("{err:#}").contains("broken"), "{err:#}");
         assert_eq!(count.load(Ordering::SeqCst), 2, "the stale entry re-ran");
         assert!(path.exists(), "the re-run brought the path back");
+        assert_eq!(deleted.load(Ordering::SeqCst), 1, "deleted once");
         assert!(
             manifests_of(&engine, &addr)?.is_empty(),
             "the stale manifest is gone and the failed re-run committed none"
@@ -17558,6 +17602,84 @@ mod tests {
         run_host_path_target(&engine, engine.new_state(), &addr).await?;
         assert!(!armed.load(Ordering::SeqCst), "the lookup met the rebuild");
         assert_eq!(count.load(Ordering::SeqCst), 2, "the entry was gone");
+        Ok(())
+    }
+
+    /// A rebuild elsewhere replaces the manifest between a lookup's read of it
+    /// and its look at the host path: the lookup takes the new one, and judges
+    /// it as it would have judged the first.
+    #[tokio::test]
+    async fn an_entry_replaced_between_its_read_and_its_path_check_is_judged_anew()
+    -> anyhow::Result<()> {
+        use crate::engine::local_cache::MANIFEST_V3;
+        use crate::engine::local_cache_test_double::ForwardingCache;
+        for live in [true, false] {
+            let store = tempdir()?;
+            let (path, gone) = (store.path().join("x"), store.path().join("gone"));
+            std::fs::write(&path, b"")?;
+            let count = SArc::new(AtomicUsize::new(0));
+            let driver = HostPathDriver::new(count.clone(), vec![path.clone()]);
+            let (mut engine, _home, addr) = host_path_engine(driver)?;
+            let armed = SArc::new(std::sync::atomic::AtomicBool::new(false));
+            let cache = engine.local_cache.clone();
+            let now_needs = if live { path.clone() } else { gone };
+            let hooked = ForwardingCache::new(cache.clone()).on_stamped(
+                enclose!((armed) move |a, h, name| {
+                    if name != MANIFEST_V3 || !armed.swap(false, Ordering::SeqCst) {
+                        return;
+                    }
+                    let mut new = Engine::read_manifest_from(&cache, a, h)
+                        .expect("read the manifest")
+                        .expect("a manifest");
+                    new.created_at_nanos += 1;
+                    new.host_paths = vec![path_str(&now_needs)];
+                    let mut w = cache.writer(a, h, name).expect("writer");
+                    borsh::to_writer(&mut w, &new).expect("write the manifest");
+                    w.commit().expect("commit the manifest");
+                }),
+            );
+            Arc::get_mut(&mut engine)
+                .context("nothing else holds the engine")?
+                .local_cache = Arc::new(hooked);
+
+            run_host_path_target(&engine, engine.new_state(), &addr).await?;
+            armed.store(true, Ordering::SeqCst);
+            run_host_path_target(&engine, engine.new_state(), &addr).await?;
+            assert!(!armed.load(Ordering::SeqCst), "the lookup met the rebuild");
+            let runs = if live { 1 } else { 2 };
+            assert_eq!(count.load(Ordering::SeqCst), runs, "live={live}");
+        }
+        Ok(())
+    }
+
+    /// `--force` replaces an entry nothing can read.
+    #[tokio::test]
+    async fn a_forced_run_replaces_an_unreadable_manifest() -> anyhow::Result<()> {
+        use crate::engine::local_cache::MANIFEST_V3;
+        let store = tempdir()?;
+        let path = store.path().join("x");
+        std::fs::write(&path, b"")?;
+        let count = SArc::new(AtomicUsize::new(0));
+        let driver = HostPathDriver::new(count.clone(), vec![path]);
+        let (engine, _home, addr) = host_path_engine(driver)?;
+        run_host_path_target(&engine, engine.new_state(), &addr).await?;
+
+        let hashin = manifests_of(&engine, &addr)?.remove(0).hashin;
+        let mut w = engine.local_cache.writer(&addr, &hashin, MANIFEST_V3)?;
+        std::io::Write::write_all(&mut w, b"not a manifest")?;
+        w.commit()?;
+        manifests_of(&engine, &addr).expect_err("unreadable");
+
+        let opts = ResultOptions {
+            force: true,
+            ..Default::default()
+        };
+        let forced =
+            Arc::clone(&engine).result_addr(engine.new_state(), &addr, OutputMatcher::All, &opts);
+        drop(forced.await?);
+        assert_eq!(count.load(Ordering::SeqCst), 2, "the forced run ran");
+        run_host_path_target(&engine, engine.new_state(), &addr).await?;
+        assert_eq!(count.load(Ordering::SeqCst), 2, "its entry is a hit");
         Ok(())
     }
 
