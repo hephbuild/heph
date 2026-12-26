@@ -409,10 +409,57 @@ async fn a_revision_cleaned_while_unused_is_not_served_from_the_request() -> any
     Ok(())
 }
 
+/// Cleaned, then rebuilt to the same bytes, by another `heph`: the rebuild
+/// stored them under new names and the ones this request resolved are gone. The
+/// outputs are the same, so the request reads the rebuilt blobs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_revision_cleaned_and_rebuilt_alike_while_unused_is_served() -> anyhow::Result<()> {
+    use heph::engine::ResultOptions;
+    use heph::htaddr::parse_addr;
+
+    let ws = Workspace::new();
+    let addr = parse_addr("//same:t")?;
+    ws.write_build_file(
+        "same",
+        r#"target(name = "t", driver = "bash", run = "printf 'v' > $OUT", out = "out.txt")"#,
+    );
+    let opts = ResultOptions::default();
+
+    // One request that built the revision, and one that hit it.
+    let builder = ws.reopen()?;
+    let builder_rs = builder.new_state();
+    drop(resolve_all(&builder, &builder_rs, &addr, &opts).await?);
+    let reader = ws.reopen()?;
+    let reader_rs = reader.new_state();
+    drop(resolve_all(&reader, &reader_rs, &addr, &opts).await?);
+
+    let other = ws.reopen()?;
+    let stats = other
+        .clone()
+        .clean(
+            other.new_state(),
+            &heph::htmatcher::Matcher::Addr(addr.clone()),
+            heph::engine::Discovery::Complete,
+        )
+        .await?;
+    assert_eq!(stats.revisions_removed, 1, "{stats:?}");
+    drop(resolve_all(&other, &other.new_state(), &addr, &opts).await?);
+
+    for (engine, rs) in [(&builder, &builder_rs), (&reader, &reader_rs)] {
+        let again = resolve_all(engine, rs, &addr, &opts).await?;
+        assert_eq!(common::artifact_string(&again), "v");
+        // A second reader joins the read the first still holds.
+        let joined = resolve_all(engine, rs, &addr, &opts).await?;
+        assert_eq!(common::artifact_string(&joined), "v");
+    }
+    Ok(())
+}
+
 /// The same for a non-reproducible target `--force`-rebuilt by another `heph`
-/// while the request was not using it: blobs are keyed by inputs, so the new
-/// bytes sit under the old key. Serving them under the hashout this request
-/// already handed out would be a silently wrong build.
+/// while the request was not using it: the key holds other outputs now.
+/// Serving them under the hashout this request already handed out would be a
+/// silently wrong build. It gets its own bytes while they are there, and an
+/// error once they are not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_revision_rebuilt_differently_while_unused_is_not_served() -> anyhow::Result<()> {
     use heph::engine::ResultOptions;
@@ -463,17 +510,32 @@ async fn a_revision_rebuilt_differently_while_unused_is_not_served() -> anyhow::
         rebuilt_bytes, first_bytes,
         "the target must not be reproducible for this test to mean anything"
     );
+
+    // The rebuild wrote beside what this request resolved, so it still reads
+    // its own bytes. `rebuilt` is held meanwhile: nothing resolves between this
+    // request's two resolutions, so the forced run's cleanup may delete the
+    // replaced blobs there, but not from a revision that is being read.
+    let again = resolve_all(&resident, &rs, &addr, &opts).await?;
+    assert_eq!(common::artifact_string(&again), first_bytes);
+    drop(again);
     drop(rebuilt);
 
-    let err = match resolve_all(&resident, &rs, &addr, &opts).await {
-        Ok(r) => panic!(
-            "served {:?} under this request's hashout (first build {first_bytes:?}, \
-             rebuild {rebuilt_bytes:?})",
-            common::artifact_string(&r)
-        ),
-        Err(e) => e,
-    };
-    assert!(is_revision_changed(&err, &addr), "got: {err:#}");
+    // Deleted, they are gone, and what is built there next is not them.
+    let stats = other
+        .clone()
+        .clean(
+            other.new_state(),
+            &heph::htmatcher::Matcher::Addr(addr.clone()),
+            heph::engine::Discovery::Complete,
+        )
+        .await?;
+    assert_eq!(stats.revisions_removed, 1, "{stats:?}");
+    drop(resolve_all(&other, &other.new_state(), &addr, &opts).await?);
+    // Its own bytes may still be in this process's memory tier.
+    match resolve_all(&resident, &rs, &addr, &opts).await {
+        Ok(r) => assert_eq!(common::artifact_string(&r), first_bytes),
+        Err(err) => assert!(is_revision_changed(&err, &addr), "got: {err:#}"),
+    }
     Ok(())
 }
 
@@ -541,12 +603,11 @@ async fn a_hashout_only_resolution_takes_no_lock() -> anyhow::Result<()> {
 
     let other = ws.reopen()?;
     let other_rs = other.new_state();
-    let write = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        other.result_lock().write(&addr, &hashin, other_rs.ctoken()),
-    )
-    .await
-    .expect("a hashout-only result kept a read on the revision")?;
+    let locks = other.result_lock();
+    let target = locks.lock_target(&addr, other_rs.ctoken()).await?;
+    let write = locks
+        .try_write_revision(&target, &addr, &hashin)?
+        .expect("a hashout-only result kept a read on the revision");
 
     let again = tokio::time::timeout(
         std::time::Duration::from_secs(10),

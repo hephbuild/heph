@@ -37,7 +37,30 @@ impl LocalCacheFS {
         path.push(name);
         path
     }
+
+    /// The entry names under a revision directory, writers' temp files left
+    /// out. Lazy, so asking whether there is any reads one.
+    fn entry_names(rev_dir: &Path) -> Result<impl Iterator<Item = Result<String>> + '_> {
+        let entries = match fs::read_dir(rev_dir) {
+            Ok(e) => Some(e),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e).with_context(|| format!("read revision dir {rev_dir:?}")),
+        };
+        Ok(entries.into_iter().flatten().filter_map(move |entry| {
+            let entry = match entry.with_context(|| format!("read dir entry under {rev_dir:?}")) {
+                Ok(entry) => entry,
+                Err(e) => return Some(Err(e)),
+            };
+            // Every entry name is written by heph, so is UTF-8.
+            let name = entry.file_name().into_string().ok()?;
+            (!name.starts_with(TEMP_PREFIX)).then_some(Ok(name))
+        }))
+    }
 }
+
+/// What a [`LocalCacheFS`] writer's temp file name starts with, and no entry
+/// name does.
+const TEMP_PREFIX: char = '.';
 
 /// Staging writer behind [`LocalCacheFS::writer`]: bytes land in a temp file that
 /// is renamed over the final path on [`EntryWriter::commit`], so the blob appears
@@ -147,9 +170,9 @@ impl LocalCache for LocalCacheFS {
             fs::create_dir_all(parent)
                 .with_context(|| format!("Failed to create parent directories for: {:?}", path))?;
         }
+        // Without the entry's name, which may take a file name's whole 255 bytes.
         let temp = path.with_file_name(format!(
-            ".{}.{}.tmp",
-            name,
+            "{TEMP_PREFIX}{}.tmp",
             uuid::Uuid::new_v4().as_simple()
         ));
         let file = fs::File::create(&temp)
@@ -245,6 +268,8 @@ impl LocalCache for LocalCacheFS {
         Ok(Box::new(out.into_iter().map(Ok)))
     }
 
+    /// A revision with nothing but a killed writer's temp file is not listed:
+    /// it holds no entry to read or delete.
     fn list_target_entries(&self, addr: &Addr) -> Result<Vec<String>> {
         let dir = self.target_dir(addr);
         let entries = match fs::read_dir(&dir) {
@@ -260,11 +285,19 @@ impl LocalCache for LocalCacheFS {
                 .with_context(|| format!("stat {:?}", entry.path()))?
                 .is_dir()
                 && let Some(name) = entry.file_name().to_str()
+                && Self::entry_names(&entry.path())?
+                    .next()
+                    .transpose()?
+                    .is_some()
             {
                 out.push(name.to_string());
             }
         }
         Ok(out)
+    }
+
+    fn list_entry_names(&self, addr: &Addr, hashin: &str) -> Result<Vec<String>> {
+        Self::entry_names(&self.target_dir(addr).join(hashin))?.collect()
     }
 
     fn seekable_reader(
@@ -544,6 +577,31 @@ mod tests {
             .reader
             .read_to_string(&mut got)?;
         assert_eq!(got, "second");
+        Ok(())
+    }
+
+    /// An entry name may take all 255 bytes a file name can: the generation
+    /// uses some, so the temp file must not need more. And a revision holding
+    /// nothing but a killed writer's temp file is not one.
+    #[test]
+    fn long_names_fit_and_temp_files_are_not_entries() -> Result<()> {
+        let dir = tempdir()?;
+        let cache = LocalCacheFS::new(PathBuf::from(dir.path()))?;
+        let addr = hmodel::htaddr::Addr::new(
+            hmodel::htpkg::PkgBuf::from("pkg"),
+            "t".to_string(),
+            Default::default(),
+        );
+        let long = format!("{:x<255}", "v3.g0123456789abcdef.out_");
+        let mut w = cache.writer(&addr, "h", &long)?;
+        w.write_all(b"long")?;
+        assert!(
+            cache.list_target_entries(&addr)?.is_empty(),
+            "only a temp file so far"
+        );
+        w.commit()?;
+        assert_eq!(cache.list_entry_names(&addr, "h")?, [long]);
+        assert_eq!(cache.list_target_entries(&addr)?, ["h"]);
         Ok(())
     }
 

@@ -901,6 +901,65 @@ async fn scopes_of(target: &str, mut events: Events) -> anyhow::Result<(usize, V
     Ok((starts, ends))
 }
 
+/// `//inner:given_up` is asked for on its own, and waits for `//tools:dep`,
+/// whose look at `//outer:a` came to wait for `//inner:given_up`. That look is
+/// given up, and with it the build of `//mid:b` that its `get` had under way.
+/// Nothing came of that build, so it must not end as one that did: it ends as
+/// nothing, or as the build somebody asks for later ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_build_that_is_given_up_does_not_end_as_built() -> anyhow::Result<()> {
+    const GIVEN_UP: &str = "//inner:given_up";
+    const BETWEEN: &str = "//far:between";
+    for fail_fast in MODES {
+        for (then, end) in [(None, End::Neither), (Some(B), End::Ok)] {
+            let at = format!("fail_fast={fail_fast}, then {then:?}");
+            let held = Arc::new(Semaphore::new(0));
+            let graph = Arc::new(graph_with(
+                vec![
+                    target(DEP, &[], &[&wanted()]),
+                    target(B, &[], &[&query("tree_output(inner)")]),
+                    generator(GIVEN_UP, &[BETWEEN]),
+                    target(BETWEEN, &[], &[DEP]),
+                ],
+                &[(A, B)],
+                Extra {
+                    held: vec![(addr(BETWEEN), Arc::clone(&held))],
+                    ..Extra::default()
+                },
+            )?);
+            let (rs, events) = graph.recorded(fail_fast);
+            let start = |target: &'static str| {
+                let (graph, rs) = (Arc::clone(&graph), Arc::clone(&rs));
+                tokio::spawn(async move { graph.output(&rs, target).await })
+            };
+            let given_up = start(GIVEN_UP);
+            until("//far:between is resolved", || graph.gets(BETWEEN) > 0).await?;
+            let dep = start(DEP);
+            // The inventory is the process's, but no other test has this target.
+            let both_wait = || {
+                let mut cells = hcore::hmemoizer::inventory().into_iter();
+                cells.any(|c| {
+                    c.tag == "def"
+                        && c.key.contains("\"given_up\"")
+                        && c.waiters.is_some_and(|w| w > 1)
+                })
+            };
+            until("//mid:b's query waits on its match", both_wait).await?;
+            held.add_permits(1);
+            assert_eq!(dep.await??, "dep\n", "{at}");
+            assert_eq!(given_up.await??, "dep\nbetween\ngiven_up\n", "{at}");
+            if let Some(then) = then {
+                let got = graph.output(&rs, then).await?;
+                assert_eq!(got, "dep\nbetween\ngiven_up\nb\n", "{at}");
+            }
+            drop(rs);
+            let seen = scopes_of(B, events).await?;
+            assert_eq!(seen, (1, vec![end]), "{at}");
+        }
+    }
+    Ok(())
+}
+
 /// The walk of a selection, as `heph run` makes it, looks at `//outer:a`,
 /// whose `get` builds `//mid:b`, which needs itself. No target's query is
 /// there to say what it leaves out, so the failure has to be told: `//outer:a`
@@ -1881,19 +1940,34 @@ async fn a_credential_that_needs_itself_ends_for_all_who_use_it() -> anyhow::Res
         )]),
         ..target(at, &[], &[])
     };
-    // `ring`: what of `//cred:d`'s uses the credential, if anything.
+    let uses_only = |credential: &str| {
+        let of = Value::List(vec![Value::String(credential.to_owned())]);
+        ("credentials".to_owned(), of)
+    };
+    // `ring`: what of `//cred:d`'s uses the credential, if anything. Or the
+    // minting target does itself (`own`), or `//cred:d` uses another
+    // credential, whose minting target does (`two`).
     let make = |ring: &str, held: &Arc<Semaphore>| {
-        let mint = Target {
+        let mint = |at: &str, config: Vec<(String, Value)>| Target {
             run: Some(r#"echo '{"t":"x"}' > $OUT_CREDENTIAL"#.into()),
             out: HashMap::from([("credential".to_owned(), vec!["cred.json".to_owned()])]),
             cache: Some(Value::Bool(false)),
-            raw_config: HashMap::from([("runtime_deps".to_owned(), Value::String(D.to_owned()))]),
-            ..target("//cred:p", &[], &[])
+            raw_config: HashMap::from_iter(config),
+            ..target(at, &[], &[])
         };
-        let d = if ring == "run" {
-            uses(D)
-        } else {
-            target(D, &[], &[])
+        let mut config = vec![("runtime_deps".to_owned(), Value::String(D.to_owned()))];
+        if ring == "own" {
+            config.push(uses_only("//auth:k"));
+        }
+        let mint_k = mint("//cred:p", config);
+        let mint_j = mint("//cred:q", vec![uses_only("//auth:k")]);
+        let d = match ring {
+            "run" => uses(D),
+            "two" => Target {
+                raw_config: HashMap::from([uses_only("//auth:j")]),
+                ..target(D, &[], &[])
+            },
+            _ => target(D, &[], &[]),
         };
         let v = if ring == "get" {
             uses(V)
@@ -1901,7 +1975,8 @@ async fn a_credential_that_needs_itself_ends_for_all_who_use_it() -> anyhow::Res
             target(V, &[], &[])
         };
         let targets = vec![
-            mint,
+            mint_k,
+            mint_j,
             d,
             v,
             uses(U),
@@ -1913,6 +1988,8 @@ async fn a_credential_that_needs_itself_ends_for_all_who_use_it() -> anyhow::Res
             auth: Some(
                 r#"target(name = "k", driver = "auth.credential", sources = ["//cred:p"],
        present = {"env": {"T": "${t}"}})
+target(name = "j", driver = "auth.credential", sources = ["//cred:q"],
+       present = {"env": {"J": "${t}"}})
 "#
                 .to_owned(),
             ),
@@ -1923,7 +2000,7 @@ async fn a_credential_that_needs_itself_ends_for_all_who_use_it() -> anyhow::Res
         graph_with(targets, &[(G, W), (D, V)], extra).map(Arc::new)
     };
     for fail_fast in MODES {
-        for ring in ["none", "run", "get"] {
+        for ring in ["none", "run", "get", "own", "two"] {
             for ask in [[U, W], [U, L], [L, W]] {
                 let at = format!("fail_fast={fail_fast}, {ring}, {ask:?}");
                 let mut alone = Vec::new();

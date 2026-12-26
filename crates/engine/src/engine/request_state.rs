@@ -8,6 +8,7 @@ use crate::engine::result::{
     ExecutedArtifacts, ExtendedTargetDef, LockedResolution, OutputMatcher,
 };
 use crate::engine::spec::EngineTargetSpec;
+use crate::engine::superseded::BusyHome;
 use hcore::hasync::StdCancellationToken;
 use hcore::hmemoizer::{Memoizer, MultiError, find};
 use hmodel::htaddr::{Addr, AddrInner};
@@ -867,6 +868,9 @@ struct Scrubs {
     all: Option<Arc<crate::engine::failure_record::Scrub>>,
 }
 
+/// The credentials a cycle check met below a target.
+type CredentialsMet = Result<Arc<[Addr]>, ArcErr>;
+
 /// Shared mutable state for a request — common across all child RequestStates.
 pub struct RequestStateData {
     pub engine: Weak<Engine>,
@@ -944,6 +948,15 @@ pub struct RequestStateData {
     /// walked again.
     pub(crate) mem_producer_closure:
         Memoizer<AddrKey, Result<Arc<[crate::engine::credential::ClosureCredential]>, ArcErr>>,
+    /// The targets whose whole graph was walked for a cycle before a build
+    /// that may need them took its lock (`Engine::refuse_build_cycle`), and
+    /// whether under a query's look: a look records no edge in `dep_dag`, so
+    /// its walk does not stand in for the build's own. Answers with the
+    /// credentials met.
+    pub(crate) mem_build_graph: Memoizer<(AddrKey, bool), CredentialsMet>,
+    /// Everything a fetch of a credential can reach, by credential, for the
+    /// same check.
+    pub(crate) mem_fetch_closure: Memoizer<AddrKey, Result<Arc<FxHashSet<Addr>>, ArcErr>>,
     /// Each sign-in state's generation as this request read it, by state
     /// digest: read once per run, so every consumer keys alike (I-S7).
     pub(crate) sign_in_generations: crate::engine::credential::SignInGenerations,
@@ -1113,8 +1126,8 @@ pub struct RequestStateData {
     /// ([`RequestState::end_is_cancelled`]), by formatted addr: roots and
     /// what they took down. The report leaves them out.
     cancelled: Mutex<FxHashSet<String>>,
-    /// The targets that started and did not end yet, though they failed
-    /// ([`RequestState::withhold_end`]). Almost always none.
+    /// The targets that started and did not end yet, though they failed or
+    /// were dropped ([`RequestState::withhold_end`]). Almost always none.
     withheld_ends: Mutex<Vec<(Addr, Option<crate::engine::event::FetchScope>)>>,
     /// What `--fail-fast` stopped, for the report's `stopped by --fail-fast`
     /// lines. Written only under `--fail-fast`.
@@ -1217,6 +1230,12 @@ struct DeferredTrims {
     /// `cache.history` is doubled. Both are documented at their own sites; if
     /// either changes, this is one of the places that finds out.
     trims: Mutex<FxHashMap<Addr, PendingTrim>>,
+    /// Revisions this request wrote over an earlier build of them, whose blobs
+    /// are due (see [`superseded`](crate::engine::superseded)). Kept apart from
+    /// `trims`: they are due whatever the history budget, and a fixpoint is a
+    /// second revision of its addr. Run after the trims, which may delete the
+    /// revision whole.
+    superseded: Mutex<FxHashSet<(Addr, String)>>,
     /// Set by the `heph gc` sweep for its own phase-1 resolution state. That
     /// sweep *is* the authoritative trim: letting phase 1 also submit background
     /// trims would race phase 2's write locks, make `GcStats` report whichever
@@ -1232,6 +1251,57 @@ struct DeferredTrims {
     /// Against the 25ms production value that check is one loaded runner away
     /// from passing for the wrong reason; against a second it is unambiguous.
     retry_delay_nanos: std::sync::atomic::AtomicU64,
+    /// Set as the request ends, when it leaves superseded blobs to delete.
+    cleanup: CleanupToken,
+}
+
+/// Stops the deletion of a request's superseded blobs on a Ctrl-C.
+///
+/// Not the request's own token, which its end cancels and unregisters: that
+/// deletion starts after it. This one takes its place among the engine's
+/// [`request_ctokens`](Engine::request_ctokens) until it drops. The default is
+/// registered nowhere.
+#[derive(Default)]
+struct CleanupToken {
+    ctoken: StdCancellationToken,
+    registered: Option<(Weak<Engine>, String)>,
+}
+
+impl CleanupToken {
+    /// Take over from `request`, the token of the ending request `id`: called
+    /// before that is cancelled for the end. Registered first and then compared,
+    /// so that no Ctrl-C falls between the two tokens.
+    fn take_over(engine: &Weak<Engine>, id: &str, request: &StdCancellationToken) -> Self {
+        let ctoken = StdCancellationToken::new();
+        let key = format!("{id} cleanup");
+        if let Some(engine) = engine.upgrade()
+            && let Ok(mut tokens) = engine.request_ctokens.lock()
+        {
+            tokens.insert(key.clone(), ctoken.clone());
+        }
+        if request.is_cancelled() {
+            ctoken.cancel();
+        }
+        Self {
+            ctoken,
+            registered: Some((Weak::clone(engine), key)),
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.ctoken.is_cancelled()
+    }
+}
+
+impl Drop for CleanupToken {
+    fn drop(&mut self) {
+        if let Some((engine, key)) = self.registered.take()
+            && let Some(engine) = engine.upgrade()
+            && let Ok(mut tokens) = engine.request_ctokens.lock()
+        {
+            tokens.remove(&key);
+        }
+    }
 }
 
 impl DeferredTrims {
@@ -1243,12 +1313,23 @@ impl DeferredTrims {
             .lock()
             .insert(addr.clone(), PendingTrim { keep, hashin });
     }
+
+    fn push_superseded(&self, addr: &Addr, hashin: String) {
+        if self.suppressed.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        self.superseded.lock().insert((addr.clone(), hashin));
+    }
 }
 
 impl Drop for DeferredTrims {
     fn drop(&mut self) {
         let trims = std::mem::take(&mut *self.trims.lock());
-        if trims.is_empty() {
+        // This request's own holds of the home lock are gone by now: each lives
+        // in the frame of a resolution, which holds the request too.
+        let superseded = std::mem::take(&mut *self.superseded.lock());
+        let cleanup = std::mem::take(&mut self.cleanup);
+        if trims.is_empty() && superseded.is_empty() {
             return;
         }
         let Some(engine) = self.engine.upgrade() else {
@@ -1283,7 +1364,10 @@ impl Drop for DeferredTrims {
         // removal, and process exit (gated on `bg_pending`, which both lanes
         // feed) would pay the rmdir drain *plus* the trim instead of the max of
         // the two. The retry's one sleep rides in the bookkeeping lane too, so it
-        // never delays a reclaim.
+        // never delays a reclaim. Neither does what follows the trims, deleting
+        // superseded blobs: that has a retry sleep of its own, a short pause per
+        // hold, and waits for its deletes to commit. It ends at a home that is
+        // busy twice, and between two holds once the run is cancelled.
         //
         // The retries run *inside* this job, so the `bg_pending` slot taken by
         // `enqueue` is still held across them and the process cannot exit
@@ -1334,11 +1418,22 @@ impl Drop for DeferredTrims {
                         "deferred cache-history trims failed; those targets keep their stale revisions",
                     );
                 }
-                // The trim freed pages inside cache.db; give them back to the
+                let mut blobs = 0;
+                if !superseded.is_empty() {
+                    let reclaimed = engine.reclaim_superseded(
+                        superseded.into_iter().collect(),
+                        BusyHome::Leave,
+                        delay,
+                        &|| !cleanup.is_cancelled(),
+                    );
+                    tracing::debug!(?reclaimed, "superseded cache blobs drained");
+                    blobs = reclaimed.blobs;
+                }
+                // Either freed pages inside cache.db; give them back to the
                 // filesystem when due. In this job, not a thread of its own, so
                 // the `bg_pending` slot covers it like the retries above; it is
                 // bounded by its time budget and never fails the run.
-                if report.removed > 0 {
+                if report.removed > 0 || blobs > 0 {
                     engine.reclaim_cache_db_after_trim();
                 }
                 Ok(())
@@ -1828,6 +1923,15 @@ impl RequestState {
             return;
         }
         self.data.deferred_trims.push(addr, keep, hashin);
+    }
+
+    /// Record that this request's write of `(addr, hashin)` left superseded
+    /// blobs, to be deleted once it is gone, after its history trims. Refused
+    /// for a hash-only request, like [`defer_trim`](Self::defer_trim).
+    pub(crate) fn defer_superseded(&self, addr: &Addr, hashin: String) {
+        if !self.hash_only() {
+            self.data.deferred_trims.push_superseded(addr, hashin);
+        }
     }
 
     /// Stop this request recording post-write trims. Used by the `heph gc`
@@ -2673,9 +2777,10 @@ impl RequestState {
             .any(|c| c.looks < looks)
     }
 
-    /// `addr` started and failed for a look only: a consumer reads the first
-    /// end of a target as its outcome, so it gets none until `addr` is built
-    /// again, by a scope that [takes this one over](Self::take_over_withheld).
+    /// `addr` started, and failed for a look only or was dropped before it was
+    /// done: a consumer reads the first end of a target as its outcome, so it
+    /// gets none until `addr` is built again, by a scope that
+    /// [takes this one over](Self::take_over_withheld).
     ///
     /// If nobody does, the request's end closes it, whether the request ran
     /// to its end or was stopped. It is then neither a success, for it made
@@ -2992,6 +3097,11 @@ impl RequestState {
     pub fn speculative_live(&self) -> usize {
         // Less the request's own.
         Arc::strong_count(&self.data.speculative_live) - 1
+    }
+
+    /// Whether this state is part of a query's look, which records no edge.
+    pub(crate) fn is_speculative(&self) -> bool {
+        self.speculative.is_some()
     }
 
     /// Record that a provider waits on `addr`'s build ([`DepDag::graph_roots`]):
@@ -3379,6 +3489,10 @@ impl Drop for RequestStateData {
             }
             self.trail_removals(&sampler);
         }
+        if !self.deferred_trims.superseded.lock().is_empty() {
+            self.deferred_trims.cleanup =
+                CleanupToken::take_over(&self.engine, &self.request_id, &self.ctoken);
+        }
         self.ctoken.cancel();
         // Signal end-of-stream to each hook so it can flush its final state. The
         // host awaits the actual flush separately, at command teardown
@@ -3682,6 +3796,8 @@ impl Engine {
             mem_cache_fetch: Memoizer::with_tag_task("cache_fetch", self.runtime.clone()),
             cache_closures: Default::default(),
             mem_producer_closure: Memoizer::with_tag_task("producer_closure", self.runtime.clone()),
+            mem_build_graph: Memoizer::with_tag_task("build_graph", self.runtime.clone()),
+            mem_fetch_closure: Memoizer::with_tag_task("fetch_closure", self.runtime.clone()),
             sign_in_generations: Default::default(),
             mem_remote_blob: Memoizer::with_tag_task("remote_blob", self.runtime.clone()),
             mem_result: Memoizer::with_tag_task("result", self.runtime.clone()),
@@ -3733,10 +3849,12 @@ impl Engine {
                 engine: Arc::downgrade(self),
                 bg_pending,
                 trims: Mutex::new(FxHashMap::default()),
+                superseded: Mutex::default(),
                 suppressed: std::sync::atomic::AtomicBool::new(false),
                 retry_delay_nanos: std::sync::atomic::AtomicU64::new(
                     crate::engine::gc::TRIM_RETRY_DELAY.as_nanos() as u64,
                 ),
+                cleanup: CleanupToken::default(),
             },
         });
 

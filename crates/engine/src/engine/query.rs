@@ -327,6 +327,8 @@ impl Engine {
         // per-command code.
         let whole_graph = m.is_whole_graph();
         async_stream::try_stream! {
+            // The walk can build: a provider resolves targets to answer it.
+            let _resolving = self.resolving(&rs).await?;
             let gaps = discovery.gaps().cloned();
             let keep_going = gaps.is_some();
             let mut skipped_any = false;

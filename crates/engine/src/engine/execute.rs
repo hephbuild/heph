@@ -122,9 +122,10 @@ impl Engine {
             .await
             .stage(Boundary::ResolveScratch, addr)?;
 
-        // Deferred option values. The producers are already built — they are
-        // `hashed` inputs, so `hashin` waited on them — and what is left here is
-        // reading their bytes. Inside `execute`, so a cache hit resolves nothing.
+        // Deferred option values. A `${read://…}` producer is already built (it
+        // is a `hashed` input, so `hashin` waited on it), and what is left here
+        // is reading its bytes; a `${runtime_read://…}` one may first be built
+        // here. Inside `execute`, so a cache hit resolves nothing.
         hcore::hmemoizer::set_phase("execute:deferred_resolve");
         let deferred_refs = self.deferred_refs(spec, &spec.driver)?;
         // Read now, substituted after admission: `${resource:…}` is this run's
@@ -1178,7 +1179,8 @@ impl Engine {
     /// execute lock, and its own admission (cpu and a sandbox slot) — so a run
     /// holding any of its own while it acquires can wait on itself:
     ///
-    /// - the execute lock is a leaf (`ResultLock::lock_execute`): nothing of
+    /// - only admission may be waited for under the execute lock
+    ///   (`ResultLock::lock_execute`): nothing of
     ///   the target graph is acquired under it (an in-place refresh, below,
     ///   takes none), and a producer's gateway would be;
     /// - the producer, or a dep of it, waits for the sandbox slot or the cpu

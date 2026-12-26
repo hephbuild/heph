@@ -625,6 +625,7 @@ impl Tally {
             // report on — those commands have their own output.
             BuildEventKind::GcTargetSwept { .. }
             | BuildEventKind::GcFailureLogsSwept { .. }
+            | BuildEventKind::GcReplacedBlobsSwept { .. }
             | BuildEventKind::GcCacheDb { .. } => {}
 
             // The command prints its own "incomplete selection" block; the

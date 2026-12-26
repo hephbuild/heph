@@ -2750,7 +2750,6 @@ mod tests {
 
             let (locks, ct) = (engine.result_lock(), rs.ctoken());
             take_free(&engine, &rs, "read", locks.read(&dep, "h", ct)).await;
-            take_free(&engine, &rs, "write", locks.write(&dep, "h", ct)).await;
             take_free(&engine, &rs, "target", locks.lock_target(&dep, ct)).await;
             // A `KeyedFileLock`, which `CredentialLock` wraps.
             take_free(
@@ -2834,12 +2833,12 @@ mod tests {
             let dep = addr("//gen:dep");
             rs.needs_built(&dep);
 
-            let held = engine.result_lock().read(&dep, "h", rs.ctoken()).await;
-            let write = || {
+            let held = engine.result_lock().lock_target(&dep, rs.ctoken()).await;
+            let build = || {
                 let (engine, rs, dep) = (Arc::clone(&engine), rs.clone(), dep.clone());
-                async move { engine.result_lock().write(&dep, "h", rs.ctoken()).await }.boxed()
+                async move { engine.result_lock().lock_target(&dep, rs.ctoken()).await }.boxed()
             };
-            check_blocked(&engine, &rs, "result", held.expect("read"), write).await;
+            check_blocked(&engine, &rs, "result", held.expect("build"), build).await;
 
             let held = engine.credential_lock.write("k").await;
             let write = || {
@@ -2859,13 +2858,13 @@ mod tests {
         let (rs, other) = (engine.new_state(), engine.new_state());
         let (dep, app) = (addr("//gen:dep"), addr("//app:a"));
         let locks = engine.result_lock();
-        let held = locks.read(&dep, "h", rs.ctoken()).await.expect("read");
+        let held = locks.lock_target(&dep, rs.ctoken()).await.expect("held");
         let (_walk, ended) = tokio::sync::watch::channel(());
         let mut lookup = std::pin::pin!(engine.wait_for_walk(&other, &app, ended));
         let mut blocked = std::pin::pin!(engine.announce_if_blocked(
             &rs,
             &dep,
-            locks.write(&dep, "h", rs.ctoken())
+            locks.lock_target(&dep, rs.ctoken())
         ));
         assert!(futures::poll!(blocked.as_mut()).is_pending());
         assert_eq!(engine.blocked_targets_for_test(), 0, "nobody needs it");
@@ -2880,7 +2879,7 @@ mod tests {
             "another request's lookup leaves"
         );
         drop(held);
-        drop(blocked.await.expect("write"));
+        drop(blocked.await.expect("the target's lock"));
         assert_eq!(engine.blocked_targets_for_test(), 0);
     }
 

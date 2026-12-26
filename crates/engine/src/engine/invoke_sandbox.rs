@@ -1256,9 +1256,13 @@ mod tests {
     }
 
     /// A teardown whose removal fails partway leaves a random-named leftover
-    /// with its `.owner` (sweepable), and frees the ID at once.
+    /// with its `.owner` (sweepable), and frees the ID at once. Runs in its own
+    /// process ([`rerun_alone`]): it counts what a sweep removes.
     #[test]
     fn invocation_failed_teardown_frees_id() -> anyhow::Result<()> {
+        if rerun_alone(FAILED_TEARDOWN_TEST)? {
+            return Ok(());
+        }
         let tmp = tempfile::tempdir()?;
         let parent = tmp.path().join("p");
         let x = id("x");
@@ -1307,9 +1311,13 @@ mod tests {
 
     /// A SIGKILLed owner's `.id-x.lock` (free, its `id-x` swept) is unlinked
     /// by the sweep; one that is held, or whose `id-x` still exists, is kept,
-    /// and so is anything else hidden.
+    /// and so is anything else hidden. Runs in its own process
+    /// ([`rerun_alone`]).
     #[test]
     fn sweep_unlinks_a_stale_id_lock() -> anyhow::Result<()> {
+        if rerun_alone(STALE_ID_LOCK_TEST)? {
+            return Ok(());
+        }
         let tmp = tempfile::tempdir()?;
         let parent = tmp.path().join("p");
         // x: a dead owner's leftover tree and lock.
@@ -1336,9 +1344,13 @@ mod tests {
 
     /// A lockless `id-x` is foreign at once (no wait for a sweeper's rmdir:
     /// every remover renames the tree out first), and a reclaim waiting on a
-    /// leftover's lock stops when cancelled.
+    /// leftover's lock stops when cancelled. Runs in its own process
+    /// ([`rerun_alone`]): it takes a lock the line before released.
     #[test]
     fn reclaim_refuses_lockless_at_once_and_stops_when_cancelled() -> anyhow::Result<()> {
+        if rerun_alone(RECLAIM_TEST)? {
+            return Ok(());
+        }
         let tmp = tempfile::tempdir()?;
         let parent = tmp.path().join("p");
         std::fs::create_dir_all(parent.join("id-bare"))?;
@@ -1428,6 +1440,11 @@ mod tests {
     const ALONE: &str = "HEPH_TEST_INVOKE_SWEEP_ALONE";
     const STALE_TEST: &str = "engine::invoke_sandbox::tests::stale_invoke_sandbox_swept";
     const SWEEP_ALL_TEST: &str = "engine::invoke_sandbox::tests::sweep_all_finds_every_package";
+    const FAILED_TEARDOWN_TEST: &str =
+        "engine::invoke_sandbox::tests::invocation_failed_teardown_frees_id";
+    const STALE_ID_LOCK_TEST: &str = "engine::invoke_sandbox::tests::sweep_unlinks_a_stale_id_lock";
+    const RECLAIM_TEST: &str =
+        "engine::invoke_sandbox::tests::reclaim_refuses_lockless_at_once_and_stops_when_cancelled";
 
     /// Re-run the test `name` alone in a fresh process of this test binary,
     /// and fail if it fails there. `Ok(true)` in the calling process, which

@@ -6057,11 +6057,11 @@ async fn distinct_chain_keys_walk_twice() -> anyhow::Result<()> {
 
 /// T6. U1 and U2 declare C, whose source is P; U2 also declares G, whose
 /// command is gated, and P depends on U2. R2, a plain run of P, reaches U2,
-/// which takes its result lock and parks on G. R1, U1's acquisition of C,
-/// walks `meta(P)` and reaches U2's credential edge `U2 → C`: a `CycleError`
-/// whose path is `C → U2 → C`, without waiting on U2's lock. Once R1 has
-/// ended, G's gate opens, U2 walks C on R2, where P already reaches U2, and
-/// that is a `CycleError` too. Red-before at 439a9761f: a hang.
+/// whose build is refused before it takes its lock, so G never runs and no
+/// lock of U2's is there for R1 to wait on. R1, U1's acquisition of C, walks
+/// `meta(P)` and reaches U2's credential edge `U2 → C`: a `CycleError` whose
+/// path is `C → U2 → C`. A walk of C on R2, where P already reaches U2, is a
+/// `CycleError` too. Red-before at 439a9761f: a hang.
 ///
 /// R2's run reports the failure as P's `TargetFailure` (D8), which holds no
 /// chain (D7b); its typed `CycleError` is taken from the walk on R2's state,
@@ -6100,7 +6100,6 @@ async fn a_plain_run_of_the_producer_racing_a_consumer_is_two_cycle_errors() -> 
     let scenario = deadline(&ws, async {
         let rs2 = ws.engine.new_state();
         let r2 = spawn_result(&ws, &rs2, "//auth:p");
-        until(|| g.runs() == 1).await;
 
         let rs1 = ws.engine.new_state().with_parent(u1.clone());
         let r1 = tokio::spawn({
@@ -6122,10 +6121,6 @@ async fn a_plain_run_of_the_producer_racing_a_consumer_is_two_cycle_errors() -> 
             rs1.has_edge_for_test(&c, &p),
             "R1's walk put C → P on its graph"
         );
-        anyhow::ensure!(
-            g.runs() == 1 && !r2.is_finished(),
-            "R2 is still parked on G"
-        );
         let err = expect_err(r1.await?, "R1's walk closes the cycle");
         let cycle = hcore::hmemoizer::find::<hplugin::error::CycleError>(&err)
             .with_context(|| format!("R1: a CycleError, got: {err:#}"))?;
@@ -6135,8 +6130,11 @@ async fn a_plain_run_of_the_producer_racing_a_consumer_is_two_cycle_errors() -> 
             cycle.path
         );
 
-        g.open()?;
         let err = expect_err(r2.await?, "R2's U2 closes the cycle");
+        anyhow::ensure!(
+            g.runs() == 0,
+            "U2 is refused before its build fetches anything"
+        );
         anyhow::ensure!(
             hcore::hmemoizer::find::<hplugin::error::CycleError>(&err).is_none(),
             "a TargetFailure holds no chain"

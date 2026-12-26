@@ -1805,8 +1805,8 @@ async fn waiting_lookups_past_the_spawn_limit_do_not_block_a_provider_build() ->
 /// closure walk; B the same with `tb`, `d2` and `xb`. Both walks build
 /// `//gen:b`, which needs `d1` and `d2`, and both entries went stale meanwhile
 /// (the host path each declares is gone), so A's walk rebuilds `d2`, which B
-/// reads, and B's `d1`, which A reads. No request's graph shows that cycle:
-/// the blocked rebuilds announce themselves, and the waiting lookups let go.
+/// reads, and B's `d1`, which A reads. No request's graph shows that cycle. A
+/// rebuild waits for no reader, so it closes on neither.
 async fn a_lock_cycle_between_two_requests(two_engines: bool) -> anyhow::Result<()> {
     let host = tempfile::tempdir()?;
     let (p1, p2) = (host.path().join("d1"), host.path().join("d2"));
@@ -1882,11 +1882,10 @@ async fn a_lock_cycle_between_two_requests(two_engines: bool) -> anyhow::Result<
         (2, 2),
         "each stale dependency was rebuilt once, by whichever walk got to it first"
     );
-    assert!(
-        skipped() > 2,
-        "//gen:b in each request, and at least one lookup that let go: {}",
-        skipped()
-    );
+    // Whichever walk builds `//gen:b` skips the cache for it. The other one
+    // may find it built, and the lookups wait for their walks unless a rebuild
+    // happens to be waiting for the other request's.
+    assert!(skipped() > 0, "//gen:b, built under a walk");
     assert_eq!(on_a.blocked_targets_for_test(), 0);
     assert_eq!(on_b.blocked_targets_for_test(), 0);
     Ok(())
@@ -1898,17 +1897,16 @@ async fn two_requests_whose_walks_need_what_the_other_reads_both_finish() -> any
 }
 
 /// The same cycle between two engines on one home, as two `heph` processes
-/// are: only the lock files are common to them, so each announces its own
-/// blocked rebuild to its own lookups.
+/// are: only the lock files are common to them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_engines_whose_walks_need_what_the_other_reads_both_finish() -> anyhow::Result<()> {
     a_lock_cycle_between_two_requests(true).await
 }
 
 /// A provider's build of a target with its cache off waits for that target's
-/// write lock, which another holder has: it is announced.
+/// lock, which another build of it has: it is announced.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_needed_cache_off_target_waiting_for_its_write_lock_is_announced() -> anyhow::Result<()> {
+async fn a_needed_cache_off_target_waiting_for_its_lock_is_announced() -> anyhow::Result<()> {
     let (ws, _counters, _cache, _dir) = setup_gen(&Gen {
         b_deps: &["//off:o"],
         build: true,
@@ -1921,14 +1919,13 @@ async fn a_needed_cache_off_target_waiting_for_its_write_lock_is_announced() -> 
     );
     let off = addr("//off:o");
     let holder = ws.engine.new_state();
-    let meta = Arc::clone(&ws.engine).meta(holder.clone(), &off).await?;
     let locks = ws.engine.result_lock();
-    let held = locks.write(&off, &meta.hashin, holder.ctoken()).await?;
+    let held = locks.lock_target(&off, holder.ctoken()).await?;
     let running = tokio::spawn({
         let engine = Arc::clone(&ws.engine);
         async move { run(&engine, "//gen:a", "//auth:cache", false).await }
     });
-    until("the wait for the write lock is announced", || {
+    until("the wait for the target's lock is announced", || {
         ws.engine.blocked_targets_for_test() == 1
     })
     .await?;

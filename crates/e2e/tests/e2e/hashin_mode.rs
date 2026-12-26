@@ -1359,7 +1359,7 @@ async fn a_hit_cancelled_while_realizing_leaves_no_lock() -> anyhow::Result<()> 
     let failures = rs.take_failures();
     assert!(failures.is_empty(), "a cancellation is no failure");
     drain(rs).await;
-    // Takes the entry's write lock.
+    // Takes the target's gateway and waits for the entry's readers.
     assert_eq!(clean(&cold.engine, "//pkg:mid").await?, 1);
     let again = cold.files("//pkg:mid", ResultOptions::default()).await?;
     assert_eq!(again, Ok(()));

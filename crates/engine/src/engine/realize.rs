@@ -8,7 +8,8 @@
 //! says which targets those are. Nothing is compared afterwards: no key here
 //! holds their output.
 //!
-//! Never while holding the write lock of the target whose closure it is (I3).
+//! Never while holding the gateway of the target whose closure it is, or a read
+//! of its revision (I3).
 
 use crate::engine::driver::TargetAddr;
 use crate::engine::driver::targetdef::DependentsKey;
@@ -488,11 +489,11 @@ mod tests {
         }
     }
 
-    /// I3: the consumer's write lock is free while the "inputs" target it was
+    /// I3: the consumer's locks are free while the "inputs" target it was
     /// keyed over runs for it, whether the consumer is about to run on a miss
     /// or runs whatever the cache holds.
     #[tokio::test(flavor = "multi_thread")]
-    async fn realizing_leaves_the_consumers_write_lock_free() -> anyhow::Result<()> {
+    async fn realizing_leaves_the_consumers_locks_free() -> anyhow::Result<()> {
         for (case, cached, force) in [
             ("miss", true, false),
             ("forced", true, true),

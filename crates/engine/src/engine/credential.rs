@@ -764,6 +764,25 @@ pub(crate) fn parse_tool(
         .with_context(|| format!("credential {credential}: tool {raw:?} is not an address"))
 }
 
+/// `tools`, a source's, as the inputs of a target whose `tools` they were: what
+/// they hand down is collected as such a target's would be.
+pub(crate) fn tool_inputs(tools: &[hplugin::driver::TargetAddr]) -> Vec<Input> {
+    tools
+        .iter()
+        .enumerate()
+        .map(|(i, ta)| Input {
+            r#ref: ta.clone(),
+            mode: hplugin::driver::targetdef::InputMode::Tool,
+            origin_id: format!("tool{i}"),
+            annotations: BTreeMap::new(),
+            hashed: true,
+            runtime: true,
+            origin: hplugin::driver::targetdef::InputOrigin::Unspecified,
+            dep_name: String::new(),
+        })
+        .collect()
+}
+
 /// Whether `source` runs its command from `tools` rather than the host PATH.
 fn has_tools(source: &SourceDecl) -> bool {
     !source.tools().is_empty()
@@ -1277,7 +1296,11 @@ fn is_cycle(e: &anyhow::Error) -> bool {
 ///
 /// Read from the cycle's typed path, never its text: the path starts at the
 /// member the rejected edge re-entered and its next-to-last member is where
-/// that edge came from. A cycle closed anywhere else stays the dependency
+/// that edge came from. When the producer's own edges were recorded first, by
+/// the cycle check before the consumer's build (`Engine::refuse_build_cycle`),
+/// it is the credential's edge to the producer that is rejected: the path then
+/// starts at the producer, and its second member is what the producer uses. A
+/// cycle closed anywhere else stays the dependency
 /// cycle it is: one re-entering the consumer, or a credential reached
 /// through a target in the producer's closure (that target's own credential
 /// edge closes it, as `a_plain_run_of_the_producer_racing_a_consumer_is_two_cycle_errors`
@@ -1289,9 +1312,12 @@ async fn cycle_into_loop(
     e: anyhow::Error,
 ) -> anyhow::Error {
     let Some((path, closing)) = hcore::hmemoizer::find::<hplugin::error::CycleError>(&e)
-        .filter(|c| c.path.iter().rev().nth(1) == Some(producer))
-        .and_then(|c| c.path.first())
-        .and_then(|entered| chain.loop_through(entered))
+        .and_then(|c| match c.path.as_slice() {
+            [entered, .., from, _] if from == producer => Some(entered),
+            [first, used, .., _] if first == producer => Some(used),
+            _ => None,
+        })
+        .and_then(|used| chain.loop_through(used))
     else {
         return e;
     };
@@ -1936,6 +1962,9 @@ impl Engine {
             }
             .into());
         }
+        // Its tools' and its producer's closure are resolved here and staged
+        // later, with no consumer's resolution around them under `heph auth`.
+        let _resolving = self.resolving(rs).await?;
         let spec = Arc::clone(self).get_spec(rs.clone(), addr).await?;
         if spec.driver != DRIVER_NAME {
             anyhow::bail!("{addr} is a `{}` target, not a credential", spec.driver);
@@ -2109,22 +2138,8 @@ impl Engine {
     ) -> anyhow::Result<crate::engine::credential_sandbox::Transitive> {
         use crate::engine::credential_sandbox::{ToolResult, Transitive};
         use hplugin::driver::sandbox::EnvValue;
-        let inputs: Vec<Input> = tools
-            .iter()
-            .enumerate()
-            .map(|(i, ta)| Input {
-                r#ref: ta.clone(),
-                mode: hplugin::driver::targetdef::InputMode::Tool,
-                origin_id: format!("tool{i}"),
-                annotations: BTreeMap::new(),
-                hashed: true,
-                runtime: true,
-                origin: hplugin::driver::targetdef::InputOrigin::Unspecified,
-                dep_name: String::new(),
-            })
-            .collect();
         let (merged, _) = Arc::clone(self)
-            .collect_transitive_deps(rs.clone(), credential, &inputs)
+            .collect_transitive_deps(rs.clone(), credential, &tool_inputs(tools))
             .await
             .with_context(|| format!("credential {credential}: what its tools hand down"))?;
         if merged.empty() {
@@ -3113,6 +3128,26 @@ impl Engine {
         Ok(out)
     }
 
+    /// The sources of `def` a walk of its chain could choose here, in order,
+    /// without probing any: not one whose `when` is unmet, nor one below a
+    /// target source whose `when` holds, which always applies.
+    pub(crate) fn candidate_sources<'d>(
+        &self,
+        def: &'d CredentialDef,
+    ) -> impl Iterator<Item = &'d SourceDecl> {
+        let detectors = self.presenters.reservations().ci_detectors();
+        let mut settled = false;
+        def.sources
+            .iter()
+            .filter(move |source| {
+                let when = source.when.as_ref();
+                when.is_none_or(|when| when.unmet(&host_env, detectors).is_none())
+            })
+            .take_while(move |source| {
+                !std::mem::replace(&mut settled, source.component().is_none())
+            })
+    }
+
     /// `Ok(None)` = applicable. `Ok(Some(skip))` = skipped, with the reason.
     ///
     /// A source whose `when` holds has its own `runner` resolved into
@@ -3966,7 +4001,10 @@ impl Engine {
         // commit `rs`'s credential → `target` to the graph, and the loop would
         // surface as a dependency cycle instead.
         let delegated = chain.loop_through(target).is_some()
-            || Arc::clone(self).get_spec(rs.clone(), target).await?.driver == DRIVER_NAME;
+            || match Arc::clone(self).get_spec(rs.clone(), target).await {
+                Ok(spec) => spec.driver == DRIVER_NAME,
+                Err(e) => return Err(cycle_into_loop(rs, target, chain, e).await),
+            };
         if delegated {
             // Delegation: take that credential's material, apply this
             // credential's presentation. `chain` already includes the delegating
@@ -4019,6 +4057,9 @@ impl Engine {
         }
         let producer_chain = chain.for_producer();
         for ClosureCredential { addr: cred, uses } in creds.iter() {
+            if chain.loop_through(cred).is_some() {
+                self.track_use(rs, producer, cred).await?;
+            }
             let got = self
                 .acquire_credential(rs, cred, &producer_chain)
                 .await
@@ -4055,6 +4096,55 @@ impl Engine {
             closure.keyed.insert(cred, got.key);
         }
         Ok(closure)
+    }
+
+    /// Track the edges from `rs`'s credential to `producer` and on to `cred`,
+    /// which the producer's closure uses. If `cred` is being acquired further
+    /// up, that is the `CycleError` resolving them fails with.
+    ///
+    /// Resolving them does not always meet it: a definition the request has
+    /// already is handed out with no edge tracked, and the check before a build
+    /// ([`Engine::refuse_build_cycle`]) resolves these under no credential. A
+    /// query skips a candidate for a cycle and fails with a [`CredentialLoop`],
+    /// so which one it is must not depend on who resolved them first.
+    async fn track_use(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        producer: &Addr,
+        cred: &Addr,
+    ) -> anyhow::Result<()> {
+        // Each target met, with the one that led to it.
+        let mut met: Vec<(Addr, Option<usize>)> = vec![(producer.clone(), None)];
+        let mut seen = rustc_hash::FxHashSet::from_iter([producer.clone()]);
+        let mut next = 0;
+        while let Some((node, _)) = met.get(next).cloned() {
+            let inputs = Arc::clone(self)
+                .expanded_inputs_for(rs.with_parent(node.clone()), &node)
+                .await
+                .with_context(|| format!("resolve the inputs of {node}"))?;
+            for (input, def) in inputs.with_defs() {
+                if !is_credential_input(input) {
+                    let to = &def.target_def.addr;
+                    if seen.insert(to.clone()) {
+                        met.push((to.clone(), Some(next)));
+                    }
+                } else if input.r#ref.r#ref == *cred {
+                    let up = std::iter::successors(met.get(next), |(_, by)| {
+                        by.and_then(|by| met.get(by))
+                    });
+                    let mut route: Vec<&Addr> = up.map(|(at, _)| at).collect();
+                    route.reverse();
+                    let mut at = Arc::clone(rs);
+                    for to in route {
+                        at.track_dep(to).map_err(anyhow::Error::new)?;
+                        at = at.with_parent(to.clone());
+                    }
+                    return at.track_dep(cred).map_err(anyhow::Error::new);
+                }
+            }
+            next += 1;
+        }
+        Ok(())
     }
 
     /// Every credential `producer`'s dependency closure uses — its own and

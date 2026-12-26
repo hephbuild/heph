@@ -467,6 +467,9 @@ pub struct Engine {
     /// Guards the execute phase so at most one execute runs per target addr at
     /// a time (cross-process with the filesystem backend, in-process with mem).
     pub(crate) result_lock: ResultLock,
+    /// Shared by every resolution in progress; see
+    /// [`home_lock`](crate::engine::home_lock).
+    pub(crate) home_lock: crate::engine::home_lock::HomeLock,
     pub(crate) scratch_lock: crate::engine::scratch::ScratchLock,
 
     /// Acquired credential material, per process. Not a `Memoizer`: material
@@ -1121,6 +1124,7 @@ impl Engine {
         std::fs::create_dir_all(&lock_dir)
             .with_context(|| format!("create lock dir {lock_dir:?}"))?;
         let result_lock = ResultLock::new(cfg.lock_backend, lock_dir.clone());
+        let home_lock = crate::engine::home_lock::HomeLock::new(cfg.lock_backend, &lock_dir);
         // Separate keyed lock, separate files: a scratch slot is keyed by slot id
         // and an addr's result by addr, and colliding those namespaces would let
         // one wait on the other for no reason.
@@ -1269,6 +1273,7 @@ impl Engine {
             run_logs: crate::engine::run_log::RunLogs::new(&home),
             log_fetches: hlock::hlock::KeyedLock::new(|_| hlock::hlock::MemLock::new()),
             result_lock,
+            home_lock,
             scratch_lock,
             credential_cache: Default::default(),
             credential_flights: hcore::hasync::StdCancellationToken::new(),
@@ -1398,6 +1403,17 @@ impl Engine {
 
     pub fn result_lock(&self) -> &ResultLock {
         &self.result_lock
+    }
+
+    /// Cover a resolution of `rs`: until the guard drops, no process deletes a
+    /// blob a rebuild superseded, which this resolution may have resolved and
+    /// not read yet. Taken by every entry point that resolves targets, for the
+    /// call and never longer; inside another resolution it costs a counter.
+    pub(crate) async fn resolving(
+        &self,
+        rs: &crate::engine::request_state::RequestState,
+    ) -> anyhow::Result<crate::engine::home_lock::Resolving> {
+        self.home_lock.resolving(rs.ctoken()).await
     }
 
     /// Workspace root.

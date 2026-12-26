@@ -92,12 +92,26 @@ impl LocalCacheTmp {
         (addr.format(), hashin.to_string(), name.to_string())
     }
 
+    /// The entries of a revision held in memory.
+    fn resident_names(&self, addr_key: &str, hashin: &str) -> Vec<String> {
+        self.store
+            .map
+            .read()
+            .keys()
+            .filter(|(a, h, _)| a == addr_key && h == hashin)
+            .map(|(_, _, n)| n.clone())
+            .collect()
+    }
+
     /// Spill every entry of revision `(addr, hashin)` this tier holds in memory
     /// to the durable cache — the path an entry over a limit takes — manifest
-    /// last, so a reader that finds it finds the rest. A revision with nothing
-    /// in memory (it spilled already, or it is not a tmp revision) is left
-    /// alone. Each entry stays readable throughout: it is queued on the
-    /// durable cache before it leaves the map.
+    /// last, once the rest has landed, so a reader that finds it finds the
+    /// rest. A revision with nothing in memory (it spilled already, or it is
+    /// not a tmp revision) is left alone. Each entry stays readable throughout,
+    /// and after an error: none leaves the map before all have landed.
+    ///
+    /// Callers hold `addr`'s gateway when [`is_resident`](Self::is_resident).
+    /// Parks the thread on the cache's write queue: call it from a blocking job.
     ///
     /// What the approval gate calls on a notice input, so another process can
     /// read it ([`crate::engine::approval`]). The key is unchanged, so the
@@ -106,27 +120,44 @@ impl LocalCacheTmp {
     /// Returns how many entries moved.
     pub(crate) fn persist_revision(&self, addr: &Addr, hashin: &str) -> Result<usize> {
         let addr_key = addr.format();
-        let mut names: Vec<String> = self
-            .store
-            .map
-            .read()
-            .keys()
-            .filter(|(a, h, _)| *a == addr_key && h == hashin)
-            .map(|(_, _, n)| n.clone())
-            .collect();
+        let names = self.resident_names(&addr_key, hashin);
         // The manifest is a revision's commit record: last.
-        names.sort_by_key(|n| crate::engine::local_cache::is_manifest_name(n));
+        let (manifests, blobs): (Vec<&String>, Vec<&String>) = names
+            .iter()
+            .partition(|n| crate::engine::local_cache::is_manifest_name(n));
+        for batch in [blobs, manifests] {
+            for name in &batch {
+                let key = Self::key(addr, hashin, name);
+                let Some(buf) = self.store.map.read().get(&key).cloned() else {
+                    continue;
+                };
+                spill(&self.durable, addr, hashin, name, &buf)?;
+            }
+            // After the batch, so that its entries share the writer's
+            // transactions. `commit` only queues, and a failed write is
+            // reported nowhere else.
+            for name in &batch {
+                anyhow::ensure!(
+                    self.durable
+                        .exists(addr, hashin, name)
+                        .with_context(|| format!("waiting for {name} of {addr} to be stored"))?,
+                    "the local cache did not store {name} of {addr}: its write failed \
+                     (is the disk full?)"
+                );
+            }
+        }
+        let mut map = self.store.map.write();
         for name in &names {
-            let key = (addr_key.clone(), hashin.to_string(), name.clone());
-            let Some(buf) = self.store.map.read().get(&key).cloned() else {
-                continue;
-            };
-            spill(&self.durable, addr, hashin, name, &buf)?;
-            if let Some(v) = self.store.map.write().remove(&key) {
+            if let Some(v) = map.remove(&Self::key(addr, hashin, name)) {
                 self.store.used.fetch_sub(v.len() as u64, Ordering::Relaxed);
             }
         }
         Ok(names.len())
+    }
+
+    /// Whether any entry of revision `(addr, hashin)` is held in memory.
+    pub(crate) fn is_resident(&self, addr: &Addr, hashin: &str) -> bool {
+        !self.resident_names(&addr.format(), hashin).is_empty()
     }
 }
 
@@ -205,6 +236,10 @@ impl LocalCache for LocalCacheTmp {
         self.durable.exists(addr, hashin, name)
     }
 
+    fn exists_durable(&self, addr: &Addr, hashin: &str, name: &str) -> Result<bool> {
+        self.durable.exists_durable(addr, hashin, name)
+    }
+
     fn existence(&self, addr: &Addr, hashin: &str, name: &str) -> Result<Existence> {
         let key = Self::key(addr, hashin, name);
         // An admitted tmp entry is committed the moment `TmpWriter` inserts it —
@@ -263,6 +298,13 @@ impl LocalCache for LocalCacheTmp {
 
     fn list_target_entries(&self, addr: &Addr) -> Result<Vec<String>> {
         self.durable.list_target_entries(addr)
+    }
+
+    /// What is held in memory, then what spilled: an entry is in one of them.
+    fn list_entry_names(&self, addr: &Addr, hashin: &str) -> Result<Vec<String>> {
+        let mut names = self.resident_names(&addr.format(), hashin);
+        names.extend(self.durable.list_entry_names(addr, hashin)?);
+        Ok(names)
     }
 
     /// An admitted entry lives only in `map` — there is no file anywhere, so
@@ -450,6 +492,12 @@ mod tests {
             self.store.write().remove(&key);
             Ok(())
         }
+        fn list_entry_names(&self, addr: &Addr, hashin: &str) -> Result<Vec<String>> {
+            let addr = addr.format();
+            let g = self.store.read();
+            let names = g.keys().filter(|k| k.0 == addr && k.1 == hashin);
+            Ok(names.map(|k| k.2.clone()).collect())
+        }
         /// Answers a path for *any* key, whether or not it holds it. Deliberately
         /// unlike a real backend: it makes the tmp tier's residency
         /// short-circuit observable, since delegating would visibly return
@@ -487,6 +535,56 @@ mod tests {
             .store
             .read()
             .contains_key(&(a.format(), h.to_string(), n.to_string()))
+    }
+
+    /// A durable write lost without an error, as in a batch the sqlite writer
+    /// failed to commit, fails the persist: every entry is still served from
+    /// memory, no manifest names a blob that is not there, and trying again
+    /// stores the whole revision.
+    #[test]
+    fn a_revision_whose_write_is_lost_stays_in_memory() {
+        use crate::engine::local_cache::MANIFEST_CURRENT;
+        use crate::engine::local_cache_test_double::ForwardingCache;
+        use std::sync::atomic::AtomicBool;
+
+        let entries = [
+            ("a", b"aaa".as_slice()),
+            ("b", b"bbb"),
+            (MANIFEST_CURRENT, b"names a and b"),
+        ];
+        for lost in ["b", MANIFEST_CURRENT] {
+            let durable = Arc::new(RecordingCache::default());
+            let losing = Arc::new(AtomicBool::new(true));
+            let lossy = ForwardingCache::new(durable.clone() as Arc<dyn LocalCache>).loses_write({
+                let losing = Arc::clone(&losing);
+                move |_, _, name| name == lost && losing.load(Ordering::SeqCst)
+            });
+            let tmp = LocalCacheTmp::new(Arc::new(lossy), 1024, 1024 * 1024);
+            let a = addr();
+            for (name, bytes) in entries {
+                write_all(&tmp, &a, "h_1", name, bytes);
+            }
+
+            let e = tmp.persist_revision(&a, "h_1").expect_err("a lost write");
+            assert!(format!("{e:#}").contains("did not store"), "{e:#}");
+            assert_eq!(
+                tmp.resident_names(&a.format(), "h_1").len(),
+                entries.len(),
+                "an entry left memory, {lost} lost"
+            );
+            for (name, bytes) in entries {
+                assert_eq!(read_all(&tmp, &a, "h_1", name), bytes, "{lost} lost");
+            }
+            assert!(!durable_has(&durable, &a, "h_1", MANIFEST_CURRENT));
+
+            losing.store(false, Ordering::SeqCst);
+            let moved = tmp.persist_revision(&a, "h_1").expect("tried again");
+            assert_eq!(moved, entries.len());
+            assert!(!tmp.is_resident(&a, "h_1"));
+            for (name, bytes) in entries {
+                assert_eq!(read_all(&*durable, &a, "h_1", name), bytes);
+            }
+        }
     }
 
     #[test]

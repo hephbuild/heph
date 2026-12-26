@@ -35,6 +35,11 @@ pub enum ToolCommands {
     /// reachable from any current target, reclaiming disk space. Resolves every
     /// cached target's spec, so providers may run.
     ///
+    /// It also deletes the outputs that a rebuild (`--force`, for example)
+    /// replaced. While another heph runs, a server started with `heph run`
+    /// included, only those of a cache entry last rebuilt over a day ago go: run
+    /// it again once that one has ended to free the rest.
+    ///
     /// Last, it gives the cache database's free pages back to the filesystem.
     /// The first run on a cache an older version created rewrites the whole
     /// database once: minutes on a large one, during which other heph
@@ -57,6 +62,11 @@ pub enum ToolCommands {
     /// matcher>` — is answered from the cache alone: no BUILD files are read, so
     /// an entry whose target has since been deleted is still cleanable.
     /// `label(...)` resolves the graph.
+    ///
+    /// An entry that cannot be deleted does not stop the others, and the command
+    /// then exits non-zero. One written by a newer version sharing the cache is
+    /// kept, since this version cannot tell what it holds: clean it with that
+    /// version.
     ///
     /// Examples:
     ///
