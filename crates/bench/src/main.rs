@@ -64,6 +64,11 @@ struct GenerateArgs {
     /// plus a root `.gitignore` managed section. 0 = off.
     #[arg(long, default_value_t = 0)]
     codegen_files: usize,
+    /// The `tools/gorepogen` directory `--go-packages` runs. Defaults to the
+    /// one in the checkout this binary was built from, so a binary that runs
+    /// on another machine must be given it.
+    #[arg(long)]
+    gorepogen_dir: Option<PathBuf>,
     #[arg(long)]
     out: PathBuf,
 }
@@ -86,9 +91,6 @@ struct MeasureInprocessArgs {
     scenario: inprocess::Scenario,
     #[arg(long, value_enum)]
     mode: MeasureMode,
-    /// Only consulted for `incremental` in `--mode once`. Ignored otherwise.
-    #[arg(long, default_value_t = 0)]
-    mutate_seed: u64,
 }
 
 #[derive(Subcommand)]
@@ -265,7 +267,9 @@ fn run_corpus(args: GenerateArgs) -> Result<()> {
         go_packages: args.go_packages,
         go_max_depth: args.go_max_depth,
         codegen_files: args.codegen_files,
-        ..Default::default()
+        gorepogen_dir: args
+            .gorepogen_dir
+            .unwrap_or_else(bench_corpus::default_gorepogen_dir),
     };
     let manifest = bench_corpus::generate(&params, &args.out).context("generate corpus")?;
     println!(
@@ -286,20 +290,17 @@ async fn run_measure_inprocess(args: MeasureInprocessArgs) -> Result<()> {
                 .context("prepare inprocess scenario")?;
         }
         MeasureMode::Once => {
-            let manifest = bench_corpus::load_manifest(&args.corpus)
-                .context("load corpus manifest (run `corpus` first)")?;
-            let ms =
-                inprocess::measure_once(&args.corpus, &manifest, args.scenario, args.mutate_seed)
-                    .await
-                    .context("measure inprocess scenario")?;
+            let ms = inprocess::measure_once(&args.corpus, args.scenario)
+                .await
+                .context("measure inprocess scenario")?;
             println!("{ms}");
         }
     }
     Ok(())
 }
 
-/// Spawns `bin measure-inprocess ...` and, for `Once`, parses its one line
-/// of stdout as the elapsed milliseconds. `corpus` must already be
+/// Spawns `bin measure-inprocess ...` against `bin`'s own heph home and, for
+/// `Once`, parses its one line of stdout as the elapsed milliseconds. `corpus` must already be
 /// absolute — this never changes the child's cwd, but staying consistent
 /// with the rest of this crate's (hard-won) path handling avoids relying on
 /// that.
@@ -308,8 +309,8 @@ fn spawn_measure_inprocess(
     corpus: &Path,
     scenario: inprocess::Scenario,
     mode: MeasureMode,
-    mutate_seed: u64,
 ) -> Result<Option<f64>> {
+    inprocess::write_inprocess_config(corpus, bin)?;
     let mode_str = match mode {
         MeasureMode::Prepare => "prepare",
         MeasureMode::Once => "once",
@@ -318,8 +319,7 @@ fn spawn_measure_inprocess(
         .arg("measure-inprocess")
         .arg("--corpus")
         .arg(corpus)
-        .args(["--scenario", scenario.name(), "--mode", mode_str])
-        .args(["--mutate-seed", &mutate_seed.to_string()])
+        .args(["--scenario", scenario.subject().name(), "--mode", mode_str])
         .output()
         .with_context(|| format!("spawn {} measure-inprocess", bin.display()))?;
     if !out.status.success() {
@@ -381,26 +381,39 @@ impl Side {
 /// (candidate, baseline, candidate, baseline, ...) so a systematic drift on
 /// the runner — thermal state ramping up, a noisy neighbor arriving
 /// mid-job — lands on both sides symmetrically instead of biasing whichever
-/// side happens to run its whole batch second. Round `i` measures both
-/// sides with seed `i`. Returns the (candidate, baseline) timings, in rep
-/// order.
+/// side happens to run its whole batch second. Round `i` starts with one
+/// `mutate(i)`, before either side: each side has its own cache, so an edit
+/// per side would have the candidate rebuild two edits and the baseline one.
+/// With `settle`, one round is measured, printed and dropped before the
+/// counted ones. The baseline is prepared last, so without it only the
+/// candidate's first rep comes right after a long build by the other binary,
+/// and pays for whatever the OS dropped about its files meanwhile (macOS
+/// checks a binary it does not remember: ~500ms, against ~10ms afterwards).
+/// Returns the (candidate, baseline) timings, in rep order.
 fn interleave(
     warmup: usize,
+    settle: bool,
     reps: usize,
     mut prepare: impl FnMut(Side) -> Result<()>,
-    mut measure: impl FnMut(Side, u64) -> Result<f64>,
+    mut mutate: impl FnMut(u64) -> Result<()>,
+    mut measure: impl FnMut(Side) -> Result<f64>,
 ) -> Result<(Vec<f64>, Vec<f64>)> {
     for _ in 0..warmup {
         prepare(Side::Candidate)?;
         prepare(Side::Baseline)?;
     }
+    if settle {
+        let candidate = measure(Side::Candidate)?;
+        let baseline = measure(Side::Baseline)?;
+        println!("settling, not counted: candidate {candidate:.1}ms, baseline {baseline:.1}ms");
+    }
 
     let mut candidate_ms = Vec::with_capacity(reps);
     let mut baseline_ms = Vec::with_capacity(reps);
     for i in 0..reps {
-        let seed = i as u64;
-        candidate_ms.push(measure(Side::Candidate, seed)?);
-        baseline_ms.push(measure(Side::Baseline, seed)?);
+        mutate(i as u64)?;
+        candidate_ms.push(measure(Side::Candidate)?);
+        baseline_ms.push(measure(Side::Baseline)?);
     }
     Ok((candidate_ms, baseline_ms))
 }
@@ -413,9 +426,13 @@ fn run_inprocess_both(args: RunInprocessArgs) -> Result<()> {
         .corpus
         .canonicalize()
         .with_context(|| format!("canonicalize {}", args.corpus.display()))?;
+    let manifest = bench_corpus::load_manifest(&corpus)
+        .context("load corpus manifest (run `corpus` first)")?;
 
     let (candidate_ms, baseline_ms) = interleave(
         args.warmup,
+        // Timed inside the spawned process: its launch is not in the numbers.
+        false,
         args.reps,
         |side| {
             spawn_measure_inprocess(
@@ -423,18 +440,17 @@ fn run_inprocess_both(args: RunInprocessArgs) -> Result<()> {
                 &corpus,
                 args.scenario,
                 MeasureMode::Prepare,
-                0,
             )
             .with_context(|| format!("prepare {}", side.name()))?;
             Ok(())
         },
-        |side, seed| {
+        |seed| inprocess::mutate(&corpus, &manifest, args.scenario, seed),
+        |side| {
             spawn_measure_inprocess(
                 side.pick(&args.candidate_bin, &args.baseline_bin),
                 &corpus,
                 args.scenario,
                 MeasureMode::Once,
-                seed,
             )
             .with_context(|| format!("measure {}", side.name()))?
             .with_context(|| format!("{} measure-inprocess printed no timing", side.name()))
@@ -471,6 +487,9 @@ fn run_dist_both(args: RunDistArgs) -> Result<()> {
 
     let (candidate_ms, baseline_ms) = interleave(
         args.warmup,
+        // A cold rep is a whole build: a launch is lost in it, and one more
+        // round would cost two of them.
+        !matches!(args.scenario, dist::Scenario::Cold),
         args.reps,
         |side| {
             dist::prepare(
@@ -481,7 +500,8 @@ fn run_dist_both(args: RunDistArgs) -> Result<()> {
             )
             .with_context(|| format!("prepare {}", side.name()))
         },
-        |side, seed| {
+        |seed| dist::mutate(&corpus, args.scenario, seed),
+        |side| {
             if side == Side::Candidate && args.scenario.times_index_lookups() {
                 dist::check_populated_index(&candidate, &corpus, &manifest)
                     .context("the candidate's codegen index before its rep")?;
@@ -491,7 +511,6 @@ fn run_dist_both(args: RunDistArgs) -> Result<()> {
                 &corpus,
                 &manifest,
                 args.scenario,
-                seed,
             )
             .with_context(|| format!("measure {}", side.name()))
         },
@@ -514,7 +533,12 @@ fn run_dist_both(args: RunDistArgs) -> Result<()> {
 
 fn write_results(out: &Path, tier: &str, scenario: &str, wall_ms: Vec<f64>) -> Result<()> {
     let mean = compare::mean(&wall_ms);
-    println!("{scenario}: {} reps, {mean:.1}ms mean", wall_ms.len());
+    // Every rep, not only the mean: one slow rep and a uniform slowdown have
+    // the same mean and different causes.
+    println!(
+        "{scenario}: {} reps, {mean:.1}ms mean {wall_ms:.0?}",
+        wall_ms.len()
+    );
     let results = RunResults {
         tier: tier.to_string(),
         scenarios: vec![ScenarioResult {
@@ -564,25 +588,32 @@ mod tests {
     #[derive(Debug, PartialEq)]
     enum Call {
         Prepare(Side),
-        Measure(Side, u64),
+        Mutate(u64),
+        Measure(Side),
     }
 
-    /// Every warmup prepares candidate then baseline, and every rep measures
-    /// candidate then baseline with the rep's index as seed: the alternation
-    /// that keeps a drifting runner from biasing one side.
+    /// Every warmup prepares candidate then baseline, and every round edits
+    /// the sources once, with its index as seed, then measures candidate then
+    /// baseline: the alternation that keeps a drifting runner from biasing
+    /// one side, and one edit so neither rebuilds more than the other.
     #[test]
     fn interleave_alternates_sides_in_order() {
         let calls = RefCell::new(Vec::new());
         let (candidate, baseline) = interleave(
             2,
+            false,
             3,
             |side| {
                 calls.borrow_mut().push(Call::Prepare(side));
                 Ok(())
             },
-            |side, seed| {
-                calls.borrow_mut().push(Call::Measure(side, seed));
-                Ok(side.pick(100.0, 200.0) + seed as f64)
+            |seed| {
+                calls.borrow_mut().push(Call::Mutate(seed));
+                Ok(())
+            },
+            |side| {
+                calls.borrow_mut().push(Call::Measure(side));
+                Ok(side.pick(100.0, 200.0) + calls.borrow().len() as f64)
             },
         )
         .expect("interleave");
@@ -595,16 +626,42 @@ mod tests {
                 Call::Prepare(B),
                 Call::Prepare(C),
                 Call::Prepare(B),
-                Call::Measure(C, 0),
-                Call::Measure(B, 0),
-                Call::Measure(C, 1),
-                Call::Measure(B, 1),
-                Call::Measure(C, 2),
-                Call::Measure(B, 2),
+                Call::Mutate(0),
+                Call::Measure(C),
+                Call::Measure(B),
+                Call::Mutate(1),
+                Call::Measure(C),
+                Call::Measure(B),
+                Call::Mutate(2),
+                Call::Measure(C),
+                Call::Measure(B),
             ]
         );
-        assert_eq!(candidate, [100.0, 101.0, 102.0]);
-        assert_eq!(baseline, [200.0, 201.0, 202.0]);
+        // Each timing is its side's base plus its place in the calls above.
+        assert_eq!(candidate, [106.0, 109.0, 112.0]);
+        assert_eq!(baseline, [207.0, 210.0, 213.0]);
+    }
+
+    /// A side whose first launch after the prepares is slow reads the same as
+    /// the other: that launch is in the settling round, which is not counted.
+    #[test]
+    fn a_slow_first_launch_is_not_counted() {
+        let mut launched = Vec::new();
+        let (candidate, baseline) = interleave(
+            1,
+            true,
+            2,
+            |_| Ok(()),
+            |_| Ok(()),
+            |side| {
+                let first = !launched.contains(&side);
+                launched.push(side);
+                Ok(if first { 500.0 } else { 10.0 })
+            },
+        )
+        .expect("interleave");
+        assert_eq!(candidate, [10.0, 10.0]);
+        assert_eq!(baseline, [10.0, 10.0]);
     }
 
     /// A failure stops the run where it happened: nothing after it runs.
@@ -613,13 +670,18 @@ mod tests {
         let calls = RefCell::new(Vec::new());
         let err = interleave(
             1,
+            false,
             2,
             |side| {
                 calls.borrow_mut().push(Call::Prepare(side));
                 Ok(())
             },
-            |side, seed| {
-                calls.borrow_mut().push(Call::Measure(side, seed));
+            |seed| {
+                calls.borrow_mut().push(Call::Mutate(seed));
+                Ok(())
+            },
+            |side| {
+                calls.borrow_mut().push(Call::Measure(side));
                 if side == Side::Baseline {
                     anyhow::bail!("boom");
                 }
@@ -633,8 +695,9 @@ mod tests {
             [
                 Call::Prepare(Side::Candidate),
                 Call::Prepare(Side::Baseline),
-                Call::Measure(Side::Candidate, 0),
-                Call::Measure(Side::Baseline, 0),
+                Call::Mutate(0),
+                Call::Measure(Side::Candidate),
+                Call::Measure(Side::Baseline),
             ]
         );
     }

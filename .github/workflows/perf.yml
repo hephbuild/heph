@@ -266,10 +266,12 @@ jobs:
           cp "candidate-dist-raw/heph-go-plugin_${{ matrix.os }}_${{ matrix.arch }}.$ext" "candidate-dist/heph-go-plugin.$ext"
           chmod +x candidate-dist/heph candidate-dist/heph-bench
 
+      # `--gorepogen-dir`: the binary was built on another runner, whose
+      # checkout path (the default it has baked in) need not exist here.
       - name: Generate corpus
         run: |
           ./candidate-dist/heph-bench corpus \
-            --seed 1 \
+            --seed 1 --gorepogen-dir tools/gorepogen \
             --targets "$PERFBENCH_TARGETS" --packages "$PERFBENCH_PACKAGES" \
             --layers "$PERFBENCH_LAYERS" --fan-out "$PERFBENCH_FAN_OUT" \
             --go-packages "$PERFBENCH_GO_PACKAGES" \
@@ -282,7 +284,7 @@ jobs:
       - name: Generate codegen corpus
         run: |
           ./candidate-dist/heph-bench corpus \
-            --seed 1 \
+            --seed 1 --gorepogen-dir tools/gorepogen \
             --targets "$PERFBENCH_TARGETS" --packages 1000 \
             --layers "$PERFBENCH_LAYERS" --fan-out "$PERFBENCH_FAN_OUT" \
             --go-packages "$PERFBENCH_GO_PACKAGES" \

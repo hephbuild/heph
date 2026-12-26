@@ -97,7 +97,9 @@ impl Default for CorpusParams {
 
 /// `tools/gorepogen`, resolved relative to this crate's location in the
 /// workspace (`crates/bench-corpus/../../tools/gorepogen`) — not the
-/// process's cwd, which a CLI invocation may have anywhere.
+/// process's cwd, which a CLI invocation may have anywhere. The location is
+/// the build machine's, baked in: a binary run elsewhere sets
+/// [`CorpusParams::gorepogen_dir`] instead.
 pub fn default_gorepogen_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/gorepogen")
 }
@@ -411,6 +413,14 @@ pub fn load_manifest(root: &Path) -> Result<CorpusManifest> {
 /// (no `package main`); the go provider still builds/compiles every one,
 /// which is what exercises the real go plugin cdylib.
 fn generate_go_tree(params: &CorpusParams, root: &Path) -> Result<()> {
+    // Checked here: a missing cwd fails the spawn below with the same "No
+    // such file or directory" a missing `go` does.
+    if !params.gorepogen_dir.join("go.mod").is_file() {
+        anyhow::bail!(
+            "no gorepogen module at {} (heph-bench: pass --gorepogen-dir)",
+            params.gorepogen_dir.display()
+        );
+    }
     let go_root = root.join("go");
     std::fs::create_dir_all(&go_root).context("create go/")?;
     // Absolute: the invocation below runs with cwd = gorepogen_dir (so `go
@@ -596,6 +606,28 @@ pub fn incrementalize_go(go_root: &Path, fraction: f64, seed: u64) -> Result<usi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CI builds heph-bench under one path and runs it under another, where
+    /// the baked-in gorepogen dir does not exist: the error must name the dir,
+    /// not read like a missing `go`.
+    #[test]
+    fn a_missing_gorepogen_dir_is_named() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let params = CorpusParams {
+            target_count: 1,
+            packages: 1,
+            layers: 1,
+            go_packages: 1,
+            gorepogen_dir: dir.path().join("elsewhere/gorepogen"),
+            ..Default::default()
+        };
+        let err = format!(
+            "{:#}",
+            generate(&params, &dir.path().join("out")).expect_err("no gorepogen")
+        );
+        assert!(err.contains("elsewhere/gorepogen"), "{err}");
+        assert!(err.contains("--gorepogen-dir"), "{err}");
+    }
 
     #[test]
     fn go_variant_build_declares_the_variant_the_provider_needs() {
