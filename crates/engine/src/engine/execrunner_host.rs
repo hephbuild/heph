@@ -9,9 +9,9 @@
 
 use crate::engine::Engine;
 use crate::engine::driver::TargetAddr;
-use crate::engine::driver::targetdef::{Input, InputOrigin};
-use crate::engine::expand::RunnerGroupSelection;
-use crate::engine::request_state::RequestState;
+use crate::engine::driver::targetdef::{Input, InputOrigin, TargetDef};
+use crate::engine::expand::{HashinRunner, RunnerGroupSelection, keyed_on_hashin};
+use crate::engine::request_state::{AddrKey, RequestState};
 use crate::engine::result::ResultOptions;
 use anyhow::Context as _;
 use hcore::hasync::Cancellable;
@@ -158,6 +158,51 @@ impl EngineRunnerHost {
     }
 }
 
+/// Whether `target` runs through an exec runner.
+pub(crate) fn names_a_runner(target: &TargetDef) -> bool {
+    let mut inputs = target.inputs.iter();
+    inputs.any(|i| i.origin == InputOrigin::Runner)
+}
+
+/// Refuse the runner at `addr` when its dependents are keyed on its `hashin`,
+/// or it is a group of such a target (H7, [`HashinRunner`]), whatever the
+/// driver labelled the input that names it.
+///
+/// Call it once the runner's result is in: the defs read here are then the
+/// ones that result memoized on `rs`, so nothing is evaluated and no cycle can
+/// be met outside the graph that reports it.
+async fn refuse_hashin_runner(
+    engine: &Arc<Engine>,
+    rs: &Arc<RequestState>,
+    addr: &Addr,
+) -> anyhow::Result<()> {
+    let def = Arc::clone(engine)
+        .get_def_no_track(Arc::clone(rs), addr)
+        .await
+        .with_context(|| format!("runner {addr}: read its definition"))?;
+    let keyed = if def.target_def.transparent {
+        Arc::clone(engine)
+            .expanded_inputs_for(Arc::clone(rs), addr)
+            .await
+            .with_context(|| format!("runner {addr}: expand the group"))?
+            .with_defs()
+            .find(|(_, d)| keyed_on_hashin(&d.target_def))
+            .map(|(_, d)| d.target_def.addr.clone())
+    } else {
+        keyed_on_hashin(&def.target_def).then(|| addr.clone())
+    };
+    match keyed {
+        Some(keyed) => Err(HashinRunner {
+            consumer: None,
+            runner: addr.clone(),
+            keyed,
+            at: None,
+        }
+        .into()),
+        None => Ok(()),
+    }
+}
+
 /// Resolve the runner target at `addr` on `rs` and return its parsed,
 /// validated config.
 ///
@@ -178,11 +223,12 @@ async fn resolve_config(
     // no group (refused in `prepare`, and a prepared runner is built from a
     // bare address), so this reads every group: the config *is* the output.
     let res = Arc::clone(engine)
-        .result_for(rs, addr, &ResultOptions::default())
+        .result_for(Arc::clone(&rs), addr, &ResultOptions::default())
         .await
         // Typed causes kept: a credential walk tells a cycle from a skip by
         // its `CycleError`.
         .with_context(|| format!("runner {formatted}: resolve"))?;
+    refuse_hashin_runner(engine, &rs, &addr.r#ref).await?;
 
     let hashout = res
         .artifacts_meta
@@ -293,6 +339,63 @@ impl Engine {
         false
     }
 
+    /// Refuse `target`, whose dependents are keyed on its `hashin`, under a
+    /// runner that reads host variables at each spawn (H7): its run sees them,
+    /// and no hash holds them.
+    ///
+    /// The other refusals of `hashin_mode::check` are made on the def. This
+    /// one is in the runner's output, so it waits until the target is about
+    /// to run, or to be realized for a dependent: a hit may have been built
+    /// before the target said `"inputs"`, which is not in its key. The runner
+    /// is a hashed input, so it is built by now. Answered once per request,
+    /// and free for a target with no runner or another mode.
+    ///
+    /// `rs`'s parent is `target`.
+    pub(crate) async fn refuse_unhashed_runner_env(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        target: &Arc<TargetDef>,
+    ) -> anyhow::Result<()> {
+        if !names_a_runner(target) || !keyed_on_hashin(target) {
+            return Ok(());
+        }
+        let key = AddrKey(target.addr.clone());
+        rs.memoized(&rs.data.mem_runner_env, key, || {
+            enclose::enclose!((self => engine, rs, target) move || async move {
+                engine.check_runner_env(&rs, &target).await
+            })
+        })
+        .await
+        .map_err(hcore::hmemoizer::unwrap_arc_err)
+    }
+
+    async fn check_runner_env(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        target: &TargetDef,
+    ) -> anyhow::Result<()> {
+        let runners = target.inputs.iter();
+        for input in runners.filter(|i| i.origin == InputOrigin::Runner) {
+            let runner = &input.r#ref.r#ref;
+            let cfg = self.runner_config(rs, runner).await?;
+            let names: Vec<String> = cfg.runtime_pass_env().map(|n| format!("`{n}`")).collect();
+            if names.is_empty() {
+                continue;
+            }
+            anyhow::bail!(
+                "{}: `cache.key_on = \"inputs\"` cannot go with the runner {runner}, whose \
+                 `runtime_pass_env` passes {}: the run can read the host's value, no cache key \
+                 holds it, and dependents would keep results built from an old value. Drop {} \
+                 from the runner's `runtime_pass_env`, or set `\"key_on\": \"output\"` in `cache` \
+                 on the target",
+                target.addr,
+                names.join(", "),
+                if names.len() == 1 { "it" } else { "them" },
+            );
+        }
+        Ok(())
+    }
+
     /// The `runner.json` the runner target at `addr` produced, parsed.
     async fn runner_config(
         self: &Arc<Self>,
@@ -306,7 +409,10 @@ impl Engine {
         let res = Arc::clone(self)
             .result_for(Arc::clone(rs), &runner, &ResultOptions::default())
             .await
-            .map_err(|e| anyhow::anyhow!("runner {formatted}: resolve: {e:#}"))?;
+            // Typed causes kept: a stop, or a runner that failed on its own,
+            // is not the failure of the target that names it.
+            .with_context(|| format!("runner {formatted}: resolve"))?;
+        refuse_hashin_runner(self, rs, addr).await?;
         let bytes = EngineRunnerHost::read_config(&res, &formatted)?;
         drop(res);
         RunnerConfig::parse(&bytes, &formatted)
@@ -414,5 +520,123 @@ mod tests {
             format!("{err:#}"),
             r#"runner "//t:r|g" selects output group "g": a runner is read whole, so it takes no |group; name it "//t:r""#
         );
+    }
+
+    /// What stopped the read of a runner's config stays typed: a runner that
+    /// failed is the one to blame, not the target naming it, and a stop is
+    /// not a failure.
+    #[tokio::test]
+    async fn a_runner_that_cannot_be_read_keeps_its_cause() -> anyhow::Result<()> {
+        use hbuiltins::pluginstatictarget::{Provider, Target};
+        use hplugin::error::{UpstreamFailed, is_cancelled};
+
+        let provider = Provider::new(vec![Target {
+            addr: "//t:broken".to_string(),
+            driver: "bash".to_string(),
+            run: Some("exit 3".to_string()),
+            out: HashMap::from([(String::new(), vec![RUNNER_JSON.to_string()])]),
+            ..Default::default()
+        }])?;
+        let root = hcore::fsutil::tempdir()?;
+        let mut engine = Engine::new(crate::engine::Config::for_tests(root.path()))?;
+        engine.register_managed_driver(|_| {
+            Box::new(hplugin_exec::pluginexec::Driver::new_bash().with_host_path())
+        })?;
+        engine.register_provider(move |_| Box::new(provider))?;
+        let engine = Arc::new(engine);
+        let runner = hmodel::htaddr::parse_addr("//t:broken")?;
+        let consumer = hmodel::htaddr::parse_addr("//t:consumer")?;
+
+        for stopped in [false, true] {
+            let root = engine.new_state();
+            if stopped {
+                root.ctoken().cancel();
+            }
+            let rs = root.with_parent(consumer.clone());
+            let e = match engine.runner_config(&rs, &runner).await {
+                Ok(_) => panic!("stopped={stopped}: the runner was read"),
+                Err(e) => e,
+            };
+            assert_eq!(is_cancelled(&e), stopped, "{e:#}");
+            let blamed = hcore::hmemoizer::find::<UpstreamFailed>(&e).is_some();
+            assert_eq!(blamed, !stopped, "{e:#}");
+        }
+        Ok(())
+    }
+
+    /// Both of the host's reads refuse a runner keyed on its inputs, direct or a
+    /// member of a group, whatever the driver labelled the input (H7). A
+    /// runner merely built with such a target is read.
+    #[tokio::test]
+    async fn runner_host_refuses_a_hashin_runner() -> anyhow::Result<()> {
+        use hbuiltins::pluginstatictarget::{Provider, Target};
+        use hcore::htvalue::Value;
+
+        let runner = |name: &str, key_on: &str, deps: &[&str]| {
+            Target {
+            addr: format!("//t:{name}"),
+            driver: "bash".to_string(),
+            run: Some(
+                r#"echo '{"version": 1, "fingerprint": "fp", "runner": "wrap", "config": {}}' > $OUT"#
+                    .to_string(),
+            ),
+            out: HashMap::from([(String::new(), vec![RUNNER_JSON.to_string()])]),
+            deps: deps
+                .iter()
+                .map(|d| ("in".to_string(), vec![(*d).to_string()]))
+                .collect(),
+            cache: Some(Value::Map(HashMap::from([(
+                "key_on".to_string(),
+                Value::String(key_on.to_string()),
+            )]))),
+            ..Default::default()
+        }
+        };
+        let group = Target {
+            addr: "//t:g".to_string(),
+            driver: "group".to_string(),
+            raw_config: HashMap::from([(
+                "deps".to_string(),
+                Value::List(vec![Value::String("//t:r".to_string())]),
+            )]),
+            ..Default::default()
+        };
+        let provider = Provider::new(vec![
+            runner("r", "inputs", &[]),
+            runner("built_with", "output", &["//t:r"]),
+            group,
+        ])?;
+        let root = hcore::fsutil::tempdir()?;
+        let mut engine = Engine::new(crate::engine::Config::for_tests(root.path()))?;
+        engine.register_managed_driver(|_| {
+            Box::new(hplugin_exec::pluginexec::Driver::new_bash().with_host_path())
+        })?;
+        engine.register_provider(move |_| Box::new(provider))?;
+        let engine = Arc::new(engine);
+
+        for (addr, refused) in [("//t:r", true), ("//t:g", true), ("//t:built_with", false)] {
+            let at = hmodel::htaddr::parse_addr(addr)?;
+            let prepared = engine.prepare_runner(engine.new_state(), &at).await;
+            let config = engine.runner_config(&engine.new_state(), &at).await;
+            for (read, res) in [
+                ("prepare", prepared.map(drop)),
+                ("config", config.map(drop)),
+            ] {
+                let Err(e) = res else {
+                    assert!(!refused, "{read} {addr}: want a refusal");
+                    continue;
+                };
+                assert!(refused, "{read} {addr}: {e:#}");
+                let e = e
+                    .downcast_ref::<HashinRunner>()
+                    .with_context(|| format!("{read} {addr}: want the typed refusal"))?;
+                assert_eq!(
+                    (e.runner.format(), e.keyed.format()),
+                    (addr.into(), "//t:r".into())
+                );
+                assert!(e.consumer.is_none());
+            }
+        }
+        Ok(())
     }
 }

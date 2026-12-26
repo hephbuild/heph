@@ -157,7 +157,9 @@ error.
   target's value, as under every runner (`PATH` is composed instead — see
   below). **Hashed**, because it lives in the runner target's output.
 - `runtime_pass_env` — host variables pulled through at spawn, by name, under
-  the same rule. **Unhashed**, and named to say so.
+  the same rule. **Unhashed**, and named to say so. A target with
+  `cache.key_on = "inputs"` refuses to run under a runner that has any
+  ([CACHE_KEYS.md](CACHE_KEYS.md#what-inputs-refuses)).
 
 There is deliberately no `pass_env` here and no `cwd`. In the exec driver
 `pass_env` means *snapshotted at parse and hashed*; a runner config resolves at
@@ -375,6 +377,12 @@ Two rules for anyone writing a runner:
    capture, the fingerprint moves on every invocation and *every consumer in the
    workspace full-misses forever*. Nothing errors; the build is just always
    cold, and nobody traces it back here.
+
+For the same reason a runner cannot set `cache.key_on = "inputs"`, nor be a
+group with such a target among its members: its consumers would be keyed on
+what it is built from, and the fingerprint would reach no key. heph refuses it,
+pointing at the consumer's `runner`. A runner *built with* such a target is
+fine.
 
 The runner is a **hash dep**: `hashed: true, runtime: false`. Its hashout folds
 into `hashin`, nothing about it enters the sandbox, and its own transitive

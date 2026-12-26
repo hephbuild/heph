@@ -31,11 +31,12 @@ use async_trait::async_trait;
 use harchive::Format;
 use hcore::htvalue::Value;
 use hcore::htvalue::signature::{FnSignature, ParamType};
+use hplugin::driver::targetdef::DependentsKey;
 use hplugin::function::{
     DeclaredTarget, FnArgs, FnCallContext, FnOutcome, PluginFn, PluginFnDef, spec_params,
     spec_params_doc,
 };
-use hplugin::htspec::{FromSpecValue, Spec, TargetSpecCache};
+use hplugin::htspec::{FromSpecValue, KEY_ON_INPUTS, Spec, TargetSpecCache};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use std::collections::HashMap;
 use std::num::NonZeroU64;
@@ -528,6 +529,7 @@ fn cache_value(c: TargetSpecCache) -> Value {
         remote,
         history,
         max_age_local,
+        dependents_key,
     } = c;
     let mut map: std::collections::HashMap<String, Value> = [
         ("enabled".to_string(), Value::Bool(local)),
@@ -535,6 +537,14 @@ fn cache_value(c: TargetSpecCache) -> Value {
         ("history".to_string(), Value::Int(i64::from(history))),
     ]
     .into();
+    // Only when it is not the default: a host that predates it refuses the
+    // unknown key.
+    if dependents_key == DependentsKey::Hashin {
+        map.insert(
+            "key_on".to_string(),
+            Value::String(KEY_ON_INPUTS.to_owned()),
+        );
+    }
     // Exact as declared: a parsed max age is whole seconds, which the duration
     // grammar reads back. `remote` is already false beside it.
     if let Some(age) = max_age_local {
@@ -617,6 +627,9 @@ fn release_asset(plugin: &str, pkg: &str, args: &FnArgs) -> anyhow::Result<FnOut
     let release_cache = cache.map_or_else(release_json_cache, |c| {
         cache_value(TargetSpecCache {
             remote: writes_remote(args.named.get("cache")),
+            // Whatever the call says: the release JSON changes under one
+            // `hashin`, so what reads it is keyed on its content.
+            dependents_key: DependentsKey::Hashout,
             ..c
         })
     });
@@ -1470,6 +1483,11 @@ mod tests {
             remote,
             history,
             max_age_local: None,
+            dependents_key: DependentsKey::Hashout,
+        };
+        let hashin = TargetSpecCache {
+            dependents_key: DependentsKey::Hashin,
+            ..tsc(true, true, 1)
         };
         let hour = hplugin::driver::MaxAgeLocal::from_millis(3_600_000).unwrap();
         let aged = TargetSpecCache {
@@ -1516,6 +1534,12 @@ mod tests {
                 aged,
                 Some(aged),
                 "max_age_local: forwarded, remote off",
+            ),
+            (
+                Some(map(&[("key_on", s("inputs"))])),
+                tsc(true, false, 1),
+                Some(hashin),
+                "key_on inputs: never on the release JSON, which changes under one hashin",
             ),
         ];
         for (passed, release, rest, why) in rows {

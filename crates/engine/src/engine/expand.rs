@@ -2,7 +2,7 @@ use crate::engine::Engine;
 use crate::engine::deferred::declared_origin;
 use crate::engine::driver::TargetAddr;
 use crate::engine::driver::sandbox::{Sandbox, SandboxEntry};
-use crate::engine::driver::targetdef::{Input, InputMode, InputOrigin, TargetDef};
+use crate::engine::driver::targetdef::{DependentsKey, Input, InputMode, InputOrigin, TargetDef};
 use crate::engine::error::{InputDefFailed, MultiError};
 use crate::engine::group_select::{GroupSelectionRefused, Selection, names_deps, select};
 use crate::engine::invoke::EntrypointAsInput;
@@ -502,6 +502,7 @@ impl Engine {
         def: &ExtendedTargetDef,
     ) -> anyhow::Result<ExpandedInputs> {
         let declared = &def.target_def;
+        let own_transitives = &def.merged_transitives;
         let consumer = &declared.addr;
         let fail_fast = rs.fail_fast();
         let inputs = &declared.inputs;
@@ -512,7 +513,7 @@ impl Engine {
         let mut visited = FxHashSet::default();
 
         let mut resolved = self
-            .input_defs(&rs, consumer, inputs, &def.merged_transitives)
+            .input_defs(&rs, consumer, inputs, own_transitives)
             .enumerate();
         while let Some((idx, next)) = resolved.next().await {
             let step = match next {
@@ -524,6 +525,7 @@ impl Engine {
                         vias.resize(v.len(), None);
                         (v, vias)
                     });
+                    let first = defs.len();
                     let mut walk = GroupWalk {
                         inputs: out,
                         defs: &mut defs,
@@ -534,7 +536,7 @@ impl Engine {
                         fail_fast,
                         visited: &mut visited,
                     };
-                    Arc::clone(&self)
+                    let walked = Arc::clone(&self)
                         .expand_group_into(
                             rs.clone(),
                             &GroupRef {
@@ -550,7 +552,25 @@ impl Engine {
                             None,
                             &mut walk,
                         )
-                        .await
+                        .await;
+                    // `input_def` saw the group; its members are the runner
+                    // (H7).
+                    let keyed = (input.origin == InputOrigin::Runner)
+                        .then(|| defs.iter().skip(first))
+                        .and_then(|mut members| members.find(|d| keyed_on_hashin(&d.target_def)))
+                        .map(|d| d.target_def.addr.clone());
+                    match (walked, keyed) {
+                        (Ok(()), Some(keyed)) => {
+                            // Refused like a direct one: not left among the
+                            // resolved inputs `meta` still builds.
+                            defs.truncate(first);
+                            origins.truncate(first);
+                            let refusal =
+                                hashin_runner(&rs, consumer, own_transitives, input, &keyed);
+                            Err(Box::pin(refusal).await)
+                        }
+                        (walked, _) => walked,
+                    }
                 }
                 Ok((input, def)) => {
                     if let Some((out, vias)) = expanded.as_mut() {
@@ -853,6 +873,12 @@ impl Engine {
                 ))
                 .await);
             }
+            // A runner's `fingerprint` has to reach its consumer's key (H7).
+            // One inside a group is refused once the group is expanded.
+            if input.origin == InputOrigin::Runner && keyed_on_hashin(&def.target_def) {
+                let keyed = &input.r#ref.r#ref;
+                return Err(Box::pin(hashin_runner(rs, declarer, merged, input, keyed)).await);
+            }
             Ok((input, def))
         }
     }
@@ -953,6 +979,79 @@ impl std::fmt::Display for RunnerGroupSelection {
 }
 
 impl std::error::Error for RunnerGroupSelection {}
+
+/// The refusal of a runner `input` that is, or is a group of, `keyed`, a
+/// target keyed on its inputs (H7).
+async fn hashin_runner(
+    rs: &RequestState,
+    declarer: &Addr,
+    merged: &MergedTransitives,
+    input: &Input,
+    keyed: &Addr,
+) -> anyhow::Error {
+    let at = InputDeclAt::of(rs, declarer, merged, input).await;
+    HashinRunner {
+        consumer: Some(at.declarer),
+        runner: input.r#ref.r#ref.clone(),
+        keyed: keyed.clone(),
+        at: at.at,
+    }
+    .into()
+}
+
+/// A runner that is a `cache.key_on = "inputs"` target, or a group with one
+/// among its members (H7).
+///
+/// A consumer's key moves with its environment because it holds the runner's
+/// output, and so its `fingerprint`. Such a target's dependents are keyed
+/// on its `hashin` instead, so the fingerprint would reach no key. Refused at
+/// expansion (naming the consumer) and again by the runner host (which knows
+/// no consumer), so the refusal does not rest on the driver labelling the
+/// input a runner. A runner merely *built with* such a target is fine: its
+/// own output is what its consumers are keyed on.
+#[derive(Debug)]
+pub(crate) struct HashinRunner {
+    /// The target naming the runner; `None` at the runner host.
+    pub(crate) consumer: Option<Addr>,
+    /// The runner as named: the target below, or a group reaching it.
+    pub(crate) runner: Addr,
+    /// The target keyed on its inputs.
+    pub(crate) keyed: Addr,
+    /// Where the consumer names the runner, when its provider reports a
+    /// source.
+    pub(crate) at: Option<hplugin::provider::DeclAt>,
+}
+
+impl std::fmt::Display for HashinRunner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            consumer,
+            runner,
+            keyed,
+            ..
+        } = self;
+        if let Some(consumer) = consumer {
+            write!(f, "{consumer}: ")?;
+        }
+        write!(f, "runner \"{runner}\" ")?;
+        if runner != keyed {
+            write!(f, "is a group of \"{keyed}\", which ")?;
+        }
+        write!(
+            f,
+            "has `cache.key_on = \"inputs\"`: its dependents are not keyed on its output, so they \
+             would not see its `fingerprint` change; set `\"key_on\": \"output\"` in `cache` on \
+             \"{keyed}\""
+        )
+    }
+}
+
+impl std::error::Error for HashinRunner {}
+
+/// Whether the dependents of `def` are keyed on its `hashin`.
+pub(crate) fn keyed_on_hashin(def: &TargetDef) -> bool {
+    def.dependents_key() == DependentsKey::Hashin
+}
 
 /// Whether `def` declares an output group named `group`.
 pub(crate) fn declares_group(def: &TargetDef, group: &str) -> bool {
@@ -1294,6 +1393,9 @@ pub(crate) struct MergedTransitives {
     tools: FxHashMap<TargetAddr, TransitiveDecl>,
     /// The `origin_id`s only the driver's `apply_transitive` gave out.
     ids: FxHashSet<String>,
+    /// The target whose `transitive` declares each variable that is merged
+    /// unhashed, by name.
+    unhashed_env: FxHashMap<String, Addr>,
 }
 
 impl MergedTransitives {
@@ -1307,6 +1409,17 @@ impl MergedTransitives {
                 self.ids.insert(origin_id.clone());
             }
         }
+    }
+
+    /// The target whose `transitive` declares the merged `r`, listed under
+    /// `option` there.
+    pub(crate) fn declarer(&self, option: TransitiveOption, r: &TargetAddr) -> Option<&Addr> {
+        self.of(option).get(r)?.declarer()
+    }
+
+    /// The target whose `transitive` declares the unhashed variable `name`.
+    pub(crate) fn env_declarer(&self, name: &str) -> Option<&Addr> {
+        self.unhashed_env.get(name)
     }
 
     /// The record of `input`, when the def merged it from a `transitive`.
@@ -1350,6 +1463,15 @@ impl MergedTransitives {
         from: &Addr,
         inner: Option<&MergedTransitives>,
     ) {
+        // As the merge below: of two deps' variables, the later one stands.
+        for (name, env) in &inbound.env {
+            if env.hash {
+                self.unhashed_env.remove(name);
+            } else {
+                let declarer = inner.and_then(|r| r.env_declarer(name)).unwrap_or(from);
+                self.unhashed_env.insert(name.clone(), declarer.clone());
+            }
+        }
         let direct: Arc<[Addr]> = Arc::from([from.clone()]);
         // One chain per member chain of the group's, shared by its entries.
         let mut through: FxHashMap<*const Addr, Arc<[Addr]>> = FxHashMap::default();

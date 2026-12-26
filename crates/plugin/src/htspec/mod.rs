@@ -29,7 +29,7 @@ use hcore::htvalue::{
 pub use htspec_derive::{Spec, SpecEnum, SpecStruct, SpecUnion};
 
 mod cache;
-pub use cache::TargetSpecCache;
+pub use cache::{KEY_ON_INPUTS, KEY_ON_OUTPUT, TargetSpecCache, parse_cache_history};
 
 // The `Spec` derive macro emits `crate::htspec::DriverField` / `DriverSchema`
 // (portable across the monolith re-export and this crate). Re-export them here
