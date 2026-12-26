@@ -15,6 +15,7 @@ use crate::engine::provider::{
 use crate::engine::query::{Candidate, FamilyListing, reconcile_by_name};
 use crate::engine::request_state::{AddrKey, LookState, RequestState};
 use crate::engine::spec::EngineTargetSpec;
+use crate::engine::transparent_merge::GroupRead;
 use async_recursion::async_recursion;
 use enclose::enclose;
 use hcore::hasync::Cancellable;
@@ -254,13 +255,14 @@ impl ProviderExecutor for EngineProviderExecutor {
             if engine.has_credentialed_cache() {
                 self.rs().needs_built(addr);
             }
-            Arc::clone(&engine)
-                .result_addr(
-                    self.rs().clone(),
-                    addr,
-                    OutputMatcher::All,
-                    &ResultOptions::default(),
-                )
+            // The provider reads what it is handed, support files included.
+            let all = crate::engine::driver::TargetAddr {
+                r#ref: addr.clone(),
+                output: None,
+                filters: Vec::new(),
+            };
+            engine
+                .result_realized(self.rs(), &all)
                 .await
                 .map_err(|e| self.failed(e))
         }))
@@ -2312,6 +2314,18 @@ pub enum OutputMatcher {
     Exact(Vec<String>),
 }
 
+impl OutputMatcher {
+    /// Whether `def` declares every output this names.
+    fn declared_by(&self, def: &TargetDef) -> bool {
+        match self {
+            Self::None | Self::All => true,
+            Self::Exact(names) => names
+                .iter()
+                .all(|name| def.outputs.iter().any(|out| out.group == *name)),
+        }
+    }
+}
+
 struct ExecuteOptions<'a> {
     hashin: &'a String,
     /// [`ResultMeta::realize`](crate::engine::meta::ResultMeta): what must
@@ -3607,25 +3621,27 @@ fn blame_walk_failure(rs: &RequestState, matcher: &Matcher, e: anyhow::Error) ->
 /// The matcher's first named address in package `pkg`, else (when `any`)
 /// its first named address: what a failed walk of `pkg` was resolving for.
 fn walk_entry(matcher: &Matcher, pkg: &str, any: bool) -> Option<Addr> {
-    fn named<'m>(m: &'m Matcher, out: &mut Vec<&'m Addr>) {
-        match m {
-            Matcher::Addr(a) => out.push(a),
-            Matcher::Or(ms) | Matcher::And(ms) => ms.iter().for_each(|m| named(m, out)),
-            Matcher::Not(_)
-            | Matcher::Label(_)
-            | Matcher::Driver(_)
-            | Matcher::Package(_)
-            | Matcher::PackagePrefix(_)
-            | Matcher::TreeOutputTo(_) => {}
-        }
-    }
     let mut addrs = Vec::new();
-    named(matcher, &mut addrs);
+    named_addrs(matcher, &mut addrs);
     addrs
         .iter()
         .find(|a| a.package.as_str() == pkg)
         .or_else(|| addrs.first().filter(|_| any))
         .map(|a| (*a).clone())
+}
+
+/// The addresses `m` selects by name, in its order. One it excludes is not.
+fn named_addrs<'m>(m: &'m Matcher, out: &mut Vec<&'m Addr>) {
+    match m {
+        Matcher::Addr(a) => out.push(a),
+        Matcher::Or(ms) | Matcher::And(ms) => ms.iter().for_each(|m| named_addrs(m, out)),
+        Matcher::Not(_)
+        | Matcher::Label(_)
+        | Matcher::Driver(_)
+        | Matcher::Package(_)
+        | Matcher::PackagePrefix(_)
+        | Matcher::TreeOutputTo(_) => {}
+    }
 }
 
 /// The address a collateral end names as `upstream_of` for `root`: the
@@ -4281,7 +4297,7 @@ impl Engine {
         opts: &'a ResultOptions,
     ) -> BoxedResultFuture<'a> {
         crate::engine::credential_flight::debug_assert_no_producer_flight("result_addr", addr);
-        self.result_addr_impl(rs, addr, outputs, opts)
+        self.result_addr_impl(rs, addr, outputs, opts, false)
     }
 
     /// A dep's result as a consumer referencing it as `r` reads it (D2): the
@@ -4296,7 +4312,23 @@ impl Engine {
         r: &'a crate::engine::driver::TargetAddr,
         opts: &'a ResultOptions,
     ) -> BoxedResultFuture<'a> {
-        self.result_addr_impl(rs, &r.r#ref, crate::engine::meta::matcher_for(r), opts)
+        let outputs = crate::engine::meta::matcher_for(r);
+        self.result_addr_impl(rs, &r.r#ref, outputs, opts, false)
+    }
+
+    /// [`result_for`](Self::result_for) for the member `r` of a group that a
+    /// selection matched without naming it, and asks no files of: `r`, and the
+    /// members of a nested group, are resolved as if the selection had matched
+    /// them itself. Each is found cached or built, and its files are not
+    /// fetched.
+    pub(crate) fn result_for_no_files<'a>(
+        self: Arc<Self>,
+        rs: Arc<RequestState>,
+        r: &'a crate::engine::driver::TargetAddr,
+        opts: &'a ResultOptions,
+    ) -> BoxedResultFuture<'a> {
+        let outputs = crate::engine::meta::matcher_for(r);
+        self.result_addr_impl(rs, &r.r#ref, outputs, opts, true)
     }
 
     /// [`classify_failure`] for a failure `result_addr` meets outside the
@@ -4409,6 +4441,11 @@ impl Engine {
         Err(CycleError::through(addr.clone()).into())
     }
 
+    /// `no_files`: whether the hashes of `outputs` are enough, so no files are
+    /// fetched. A transparent group passes it on to its members
+    /// ([`result_for_no_files`]). An output the target lacks stays an error.
+    ///
+    /// [`result_for_no_files`]: Self::result_for_no_files
     #[async_recursion]
     async fn result_addr_impl(
         self: Arc<Self>,
@@ -4416,6 +4453,7 @@ impl Engine {
         addr: &Addr,
         outputs: OutputMatcher,
         opts: &ResultOptions,
+        no_files: bool,
     ) -> anyhow::Result<Arc<EResult>> {
         if opts.shell && opts.interactive.is_none() {
             return Err(ShellNeedsSingleTarget::NotInteractive { addr: addr.clone() }.into());
@@ -4492,10 +4530,19 @@ impl Engine {
             }
         };
         if def.target_def.transparent {
-            return self
-                .transparent_result(rs, addr, &def, &outputs, opts, is_top)
-                .await;
+            let read = GroupRead {
+                outputs: &outputs,
+                opts,
+                is_top,
+                no_files,
+            };
+            return self.transparent_result(rs, addr, &def, read).await;
         }
+        // Below the group's: there `outputs` says which members are read.
+        let outputs = match no_files && outputs.declared_by(&def.target_def) {
+            true => OutputMatcher::None,
+            false => outputs,
+        };
 
         // Sort Exact output names so distinct caller-side orderings of the same
         // logical output set share one memoizer entry.
@@ -4916,6 +4963,10 @@ impl Engine {
         // How many matched addrs were admitted: the selection's size once the
         // walk finished, which an entrypoint's refusal names (R18).
         let mut admitted = 0usize;
+        // A group asked for by name has its files, a matched one does not.
+        let mut named = Vec::new();
+        named_addrs(matcher, &mut named);
+        let named: rustc_hash::FxHashSet<&Addr> = named.into_iter().collect();
         loop {
             let Some(next) = matched_rx.recv().await else {
                 walk_finished = true;
@@ -4980,6 +5031,11 @@ impl Engine {
                 break;
             }
             admitted += 1;
+            // Forcing a group, which `no_scratch` implies, reads its files.
+            let no_files = outputs == OutputMatcher::None
+                && !opts.force
+                && !opts.no_scratch
+                && !named.contains(&addr);
             hcore::hmemoizer::join_set_spawn(
                 &mut set,
                 enclose!((self => engine, rs, opts, addr, outputs) async move {
@@ -5001,7 +5057,11 @@ impl Engine {
                         // single addr (`heph run`), and `result_addr` announces
                         // it with a `ResultEnd` the live views show. Returned
                         // from here, it reached only the end-of-run report.
-                        Ok(()) | Err(_) => engine.result_addr(rs, &addr, outputs, &opts).await,
+                        Ok(()) | Err(_) => {
+                            engine
+                                .result_addr_impl(rs, &addr, outputs, &opts, no_files)
+                                .await
+                        }
                     };
                     (addr, r)
                 }),
