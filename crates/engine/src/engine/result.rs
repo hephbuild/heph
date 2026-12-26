@@ -4373,23 +4373,42 @@ impl Engine {
         opts: &'a ResultOptions,
     ) -> BoxedResultFuture<'a> {
         crate::engine::credential_flight::debug_assert_no_producer_flight("result_addr", addr);
+        // A dependency resolved by address is only keyed or counted: its
+        // bytes are fetched where they are read (`result_for`), on a miss
+        // only, so a consumer's cache hit fetches nothing.
         if rs.parent().is_some() {
             return self.result_addr_impl(rs, addr, outputs, opts, false);
         }
-        // A requested target's own outputs are what the caller reads or
-        // materializes, so they must be readable when it gets them: a plugin
-        // asset requested itself, or through a transparent group, is fetched
-        // here. A dependency's are fetched by its consumer's `execute`, on a
-        // miss only, so a consumer's cache hit fetches nothing.
+        self.result_readable(rs, addr, outputs, opts, false)
+    }
+
+    /// [`result_addr_impl`](Self::result_addr_impl) for a caller that reads or
+    /// materializes the files it is handed, so they are readable when it gets
+    /// them: a plugin asset nothing fetched yet, `addr`'s own or one a
+    /// transparent group collects, is fetched here. What a request asked for
+    /// (one target, or each of a selection's) and what a consumer reads of a
+    /// dep ([`result_for`](Self::result_for)) both come through here.
+    fn result_readable<'a>(
+        self: Arc<Self>,
+        rs: Arc<RequestState>,
+        addr: &'a Addr,
+        outputs: OutputMatcher,
+        opts: &'a ResultOptions,
+        no_files: bool,
+    ) -> BoxedResultFuture<'a> {
         Box::pin(async move {
-            let res = Arc::clone(&self)
-                .result_addr_impl(Arc::clone(&rs), addr, outputs, opts, false)
+            let res = self
+                .result_addr_impl(Arc::clone(&rs), addr, outputs, opts, no_files)
                 .await?;
             use crate::engine::execute::{await_pending, pending_of};
             let pending = pending_of(res.artifacts.iter().chain(&res.support_artifacts));
             await_pending(&rs, pending, || format!("reading the outputs of {addr}"))
                 .await
-                .map_err(|e| surface_top(true, &rs, classify_failure(&rs, addr, e)))?;
+                .map_err(|e| match rs.parent() {
+                    None => surface_top(true, &rs, classify_failure(&rs, addr, e)),
+                    // The consumer's failure: it records and classifies it.
+                    Some(_) => e,
+                })?;
             Ok(res)
         })
     }
@@ -4400,7 +4419,22 @@ impl Engine {
     /// consumer-side read (staging, approval, `${read://}`, the runner host,
     /// the transparent merge), so what a consumer can take from a dep is what
     /// its key record holds (K1). `r`'s filters are the caller's to apply.
+    /// Its files are readable: a plugin asset is fetched first.
     pub(crate) fn result_for<'a>(
+        self: Arc<Self>,
+        rs: Arc<RequestState>,
+        r: &'a crate::engine::driver::TargetAddr,
+        opts: &'a ResultOptions,
+    ) -> BoxedResultFuture<'a> {
+        let outputs = crate::engine::meta::matcher_for(r);
+        self.result_readable(rs, &r.r#ref, outputs, opts, false)
+    }
+
+    /// [`result_for`](Self::result_for), the plugin assets in it not fetched,
+    /// for the two callers that hand the files on rather than read them:
+    /// staging, which waits for all its inputs at once, and the transparent
+    /// merge, whose result's reader waits.
+    pub(crate) fn result_for_unfetched<'a>(
         self: Arc<Self>,
         rs: Arc<RequestState>,
         r: &'a crate::engine::driver::TargetAddr,
@@ -5158,7 +5192,7 @@ impl Engine {
                         // from here, it reached only the end-of-run report.
                         Ok(()) | Err(_) => {
                             engine
-                                .result_addr_impl(rs, &addr, outputs, &opts, no_files)
+                                .result_readable(rs, &addr, outputs, &opts, no_files)
                                 .await
                         }
                     };
