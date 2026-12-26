@@ -68,12 +68,10 @@ use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
-/// The directory component every invocation sandbox lives under, inside its
-/// package's sandbox dir.
-pub(crate) const INVOKE_DIR: &str = "__invoke";
-/// The prefix of a build's per-address sandbox (`__target_<name>`), which an
+/// The directory component every invocation sandbox lives under, and the
+/// prefix of a build's per-address sandbox (`__target_<name>`), which an
 /// invocation's directory must never be mistaken for or land in.
-pub(crate) const BUILD_SANDBOX_PREFIX: &str = "__target_";
+pub(crate) use hcore::sandbox_layout::{BUILD_SANDBOX_PREFIX, INVOKE_DIR};
 /// The lock file that marks a live invocation.
 const OWNER: &str = ".owner";
 /// The lock file's name until it is held.
@@ -94,7 +92,7 @@ const SWEPT_ATTEMPTS: usize = 64;
 /// sandbox of `addr`. Nested rather than `__invoke_<name>`, so the siblings
 /// of target `foo` never include `foo_bar`'s.
 pub(crate) fn invoke_parent(home: &Path, addr: &Addr) -> PathBuf {
-    let mut dir = home.join("sandbox");
+    let mut dir = home.join(hcore::sandbox_layout::SANDBOX_DIR);
     for c in addr.package.components() {
         dir = dir.join(c);
     }
