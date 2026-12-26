@@ -1493,7 +1493,7 @@ impl GcHeader {
 
 /// One `GcReplacedBlobsSwept` event as a header segment, which says why some
 /// were left, e.g. `3 replaced outputs, 2.0 GiB freed (more left in 1 cache
-/// entry: in use, or under a day old while another heph runs)`.
+/// entry: in use, or replaced under a day ago while another heph runs)`.
 fn replaced_segment(removed: usize, bytes_removed: u64, revisions_left: usize) -> String {
     let outputs = if removed == 1 { "output" } else { "outputs" };
     let mut s = format!(
@@ -1508,7 +1508,7 @@ fn replaced_segment(removed: usize, bytes_removed: u64, revisions_left: usize) -
         };
         s.push_str(&format!(
             " (more left in {revisions_left} cache {entries}: in use, \
-             or under a day old while another heph runs)"
+             or replaced under a day ago while another heph runs)"
         ));
     }
     s
@@ -6104,7 +6104,7 @@ mod tests {
         assert_eq!(
             render(0, 0, 1),
             "1 targets · 0 B freed · 0 replaced outputs, 0 B freed (more left in 1 cache entry: \
-             in use, or under a day old while another heph runs)"
+             in use, or replaced under a day ago while another heph runs)"
         );
     }
 

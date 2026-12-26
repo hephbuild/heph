@@ -15,13 +15,17 @@
 //! **The age rule**, of `heph gc` only. A `heph run` of a server is a resolution
 //! until the server exits, and would keep every superseded blob of the home for
 //! as long. So when `heph gc` finds the home lock busy, it deletes without it
-//! the blobs written more than [`SUPERSEDED_MAX_AGE`] ago, each judged by its
-//! own time ([`Generation::time_in`]). The other two locks are still required,
-//! so no blob is deleted under a read. What it can cost: the age is the blob's,
-//! not how long ago it was superseded, so a resolution still in progress that
-//! resolved a blob over a day old, and let go of the revision, loses it when
-//! the revision is rebuilt before the bytes are staged, however recent both
-//! are. It fails with a `RevisionChangedError`, never with other bytes.
+//! the superseded blobs of a revision whose newest manifest was written more
+//! than [`SUPERSEDED_MAX_AGE`] ago. The other two locks are still required, so
+//! no blob is deleted under a read.
+//!
+//! That manifest is the last to have replaced another, so whoever resolved a
+//! superseded blob did it before then: a resolution under a day old loses
+//! nothing, however old the blob. An older one still in progress that let go of
+//! the revision can lose it, and fails with a `RevisionChangedError`, never
+//! with other bytes. The blobs of several rebuilds wait for the last of them,
+//! so a target rebuilt daily beside a server keeps all of its superseded blobs
+//! until a `heph gc` finds the home free.
 //!
 //! The job a rebuild leaves behind does not apply it. It gives up on a home
 //! that stays busy, before it looks at any revision: that would be work at the
@@ -47,7 +51,6 @@
 //! waits for while it holds the last two, waits for no lock of ours.
 
 use crate::engine::Engine;
-use crate::engine::cache_codec::Generation;
 use crate::engine::home_lock::Reclaiming;
 use crate::engine::local_cache::{
     UndecodableManifest, is_manifest_name, is_tmp_revision_key, is_unknown_manifest_name,
@@ -58,12 +61,12 @@ use hmodel::htaddr::Addr;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
-/// How long after a superseded blob was written `heph gc` may delete it while
-/// the home is busy. See the module doc.
+/// How long after the last rebuild of a revision `heph gc` may delete its
+/// superseded blobs while the home is busy. See the module doc.
 pub(crate) const SUPERSEDED_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// 2025-01-01, in unix milliseconds. No blob is older: a time before it is a
-/// clock that was wrong.
+/// 2025-01-01, in unix milliseconds. No manifest is older: a time before it is
+/// a clock that was wrong.
 const EARLIEST_PLAUSIBLE_MS: i64 = 1_735_689_600_000;
 
 /// What a reclaim does while something resolves on the home.
@@ -71,7 +74,7 @@ const EARLIEST_PLAUSIBLE_MS: i64 = 1_735_689_600_000;
 pub(crate) enum BusyHome {
     /// Nothing: it leaves every revision for later.
     Leave,
-    /// Delete the blobs over [`SUPERSEDED_MAX_AGE`] old.
+    /// Delete the blobs superseded over [`SUPERSEDED_MAX_AGE`] ago.
     DeleteOld,
 }
 
@@ -103,9 +106,9 @@ pub(crate) struct ReclaimReport {
 #[derive(Debug)]
 struct Superseded {
     names: Vec<String>,
-    /// When the newest manifest was written, in unix milliseconds: the age of
-    /// a blob whose name does not say its own.
-    manifest_ms: i64,
+    /// When the newest manifest was written, in unix milliseconds: since then
+    /// at the latest, no resolution was given any of `names`.
+    replaced_ms: i64,
 }
 
 /// The deletes one hold queued in one revision, and the lock on it.
@@ -177,7 +180,7 @@ impl Engine {
         names.retain(|n| !is_manifest_name(n) && !named.contains(n.as_str()));
         Ok((!names.is_empty()).then_some(Superseded {
             names,
-            manifest_ms: manifest_nanos / 1_000_000,
+            replaced_ms: manifest_nanos / 1_000_000,
         }))
     }
 
@@ -381,21 +384,12 @@ impl Engine {
         }
         let Some(Superseded {
             mut names,
-            manifest_ms,
+            replaced_ms,
         }) = self.superseded(addr, hashin)?
         else {
             return Ok(Tried::Done);
         };
-        let all = names.len();
-        if home.is_none() {
-            let now_ms = self.wall_clock.now_ms();
-            names.retain(|name| {
-                let own = Generation::time_in(name).map(|secs| i64::from(secs) * 1000);
-                past_max_age(own.unwrap_or(manifest_ms), now_ms)
-            });
-        }
-        let left_young = names.len() < all;
-        if names.is_empty() {
+        if home.is_none() && !past_max_age(replaced_ms, self.wall_clock.now_ms()) {
             return Ok(Tried::Busy);
         }
         let unfinished = names.len() > *budget;
@@ -431,15 +425,13 @@ impl Engine {
         }
         Ok(if unfinished {
             Tried::Unfinished
-        } else if left_young {
-            Tried::Busy
         } else {
             Tried::Done
         })
     }
 }
 
-/// Whether what was written at `written_ms` is over [`SUPERSEDED_MAX_AGE`] old.
+/// Whether a manifest written at `written_ms` is over [`SUPERSEDED_MAX_AGE`] old.
 /// Not when the time cannot be right: in the future, or before
 /// [`EARLIEST_PLAUSIBLE_MS`].
 fn past_max_age(written_ms: i64, now_ms: i64) -> bool {
@@ -450,6 +442,7 @@ fn past_max_age(written_ms: i64, now_ms: i64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::cache_codec::Generation;
     use crate::engine::cache_test_support::{addr, present, wlock, write_revision};
     use crate::engine::driver::{self, outputartifact};
     use crate::engine::request_state::RequestState;
@@ -915,10 +908,12 @@ mod tests {
         }
     }
 
-    /// Each blob is judged by its own age, not by its revision's, and only by
-    /// `heph gc`: the job of a run looks at nothing beside a busy home.
+    /// The day is counted from when a blob was replaced, not from when it was
+    /// written: a run may have resolved an old blob a minute before. And only
+    /// `heph gc` counts it: the job of a run looks at nothing beside a busy
+    /// home.
     #[tokio::test]
-    async fn beside_a_busy_home_only_gc_deletes_and_only_what_is_old() {
+    async fn beside_a_busy_home_only_gc_deletes_and_only_what_was_replaced_a_day_ago() {
         use crate::engine::local_cache_test_double::ForwardingCache;
         use std::sync::atomic::AtomicUsize;
 
@@ -933,23 +928,29 @@ mod tests {
             }),
         );
         let a = addr("t");
-        let now_ms = engine.wall_clock.now_ms();
-        let now = u32::try_from(now_ms / 1000).expect("seconds");
+        let now = engine.wall_clock.now_ms() / 1000;
         let day = 24 * 60 * 60;
-        let written = |at: u32| Generation::at(at).name("o.raw");
-        let old = written(now - day - 60);
+        // Each revision by when its manifest replaced the one before.
+        let old = ("old", now - day - 60);
         let kept = [
-            written(now - day + 600),
+            ("just now", now),
+            ("under a day", now - day + 600),
             // Clocks that were wrong.
-            written(now + 2 * day),
-            written(0),
-            // No time of its own: the manifest's, which is now.
+            ("future", now + 2 * day),
+            ("epoch", 0),
+        ];
+        // A week old, by its name; one mirrored from a remote says no time.
+        let week = u32::try_from(now - 7 * day).expect("seconds");
+        let blobs = [
+            Generation::at(week).name("o.raw"),
             format!("v3.c{}.o.raw", "0a".repeat(32)),
         ];
-        for name in kept.iter().chain([&old]) {
-            put(&engine, &a, "h1", name, b"old");
+        for (hashin, replaced) in kept.into_iter().chain([old]) {
+            for name in &blobs {
+                put(&engine, &a, hashin, name, b"old");
+            }
+            write_revision(&engine, &a, hashin, replaced * 1_000_000_000, &["o.tar"]);
         }
-        write_revision(&engine, &a, "h1", now_ms * 1_000_000, &["o.tar"]);
         let ctoken = StdCancellationToken::new();
         let resolving = other.home_lock.resolving(&ctoken).await.expect("resolving");
 
@@ -957,18 +958,22 @@ mod tests {
             busy: 1,
             ..Default::default()
         };
-        let revision = vec![(a.clone(), "h1".to_string())];
+        let revision = vec![(a.clone(), old.0.to_string())];
         let run = engine.reclaim_superseded(revision, BusyHome::Leave, Duration::ZERO, &|| true);
         assert_eq!(run, busy);
         assert_eq!(listed.load(Ordering::SeqCst), 0, "it looked at a revision");
 
-        let gc = reclaim(&engine, &a, "h1");
-        assert_eq!((gc.blobs, gc.bytes, gc.busy), (1, 3, 1), "{gc:?}");
-        let left = names(&engine, &a, "h1");
-        assert!(!left.contains(&old));
-        assert!(kept.iter().all(|name| left.contains(name)), "{left:?}");
+        for (hashin, _) in kept {
+            assert_eq!(reclaim(&engine, &a, hashin), busy, "{hashin}");
+            assert_eq!(names(&engine, &a, hashin).len(), 4, "{hashin}");
+        }
+        let gc = reclaim(&engine, &a, old.0);
+        assert_eq!((gc.blobs, gc.bytes, gc.busy), (2, 6, 0), "{gc:?}");
+        assert_eq!(names(&engine, &a, old.0).len(), 2, "manifest and its blob");
         drop(resolving);
-        assert_eq!(reclaim(&engine, &a, "h1").blobs, kept.len());
+        for (hashin, _) in kept {
+            assert_eq!(reclaim(&engine, &a, hashin).blobs, 2, "{hashin}");
+        }
     }
 
     /// One forced build in its own request, and that request's trims.

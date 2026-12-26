@@ -823,8 +823,8 @@ pub enum BuildEventKind {
     },
     /// `heph tool gc` went over the blobs that rebuilds replaced in revisions
     /// that stay: how many it deleted, the bytes they held, and in how many
-    /// revisions it left some, which are in use, or under a day old while
-    /// another heph runs. Emitted once per sweep that found any. An older
+    /// revisions it left some, which are in use, or were replaced under a day
+    /// ago while another heph runs. Emitted once per sweep that found any. An older
     /// consumer reads it as [`BuildEventKind::Unknown`].
     GcReplacedBlobsSwept {
         #[serde(default)]

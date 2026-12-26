@@ -37,8 +37,8 @@ pub enum ToolCommands {
     ///
     /// It also deletes the outputs that a rebuild (`--force`, for example)
     /// replaced. While another heph runs, a server started with `heph run`
-    /// included, only those over a day old go: run it again once that one has
-    /// ended to free the rest.
+    /// included, only those of a cache entry last rebuilt over a day ago go: run
+    /// it again once that one has ended to free the rest.
     ///
     /// Last, it gives the cache database's free pages back to the filesystem.
     /// The first run on a cache an older version created rewrites the whole

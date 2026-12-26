@@ -53,10 +53,13 @@ read or built:
   tries twice, then leaves them. A `heph run` of a server counts as resolving
   until it exits.
 - **By `heph tool gc`**, which does the same for every revision. When something
-  is resolving, it still deletes the superseded blobs written over a day ago. A
-  resolution that resolved such a blob and has yet to stage it can then fail
-  with a `RevisionChangedError` ("changed or was removed by another heph
-  process … re-run"). It never gets wrong bytes.
+  is resolving, it still deletes the superseded blobs of a revision that was
+  last rebuilt over a day ago. The day counts from that rebuild, not from when a
+  blob was written, so a run that started under a day ago loses nothing. A
+  longer resolution that has yet to stage such a blob can fail with a
+  `RevisionChangedError` ("changed or was removed by another heph process …
+  re-run"). It never gets wrong bytes. Beside a server, a target rebuilt daily
+  keeps its superseded blobs until `heph tool gc` runs with nothing resolving.
 
 Ctrl-C and a `--fail-fast` stop skip the cleanup after a run. What is left goes
 with the next rebuild of that revision, or the next `heph tool gc`.
