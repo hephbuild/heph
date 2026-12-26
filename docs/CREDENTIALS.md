@@ -1918,13 +1918,20 @@ runs read, so the key names the identity those runs hold, its digest
 included. A producer whose closure used env-derived material is env-derived
 itself: never written to disk, and keyed apart when those values change, so a
 kubeconfig minted from job 1's `oidc` token is not handed to job 2. A
-producer whose closure uses no credential keeps its key; every other stored
-producer entry is fetched once more after the upgrade.
+producer whose closure uses no credential has no such part: this rule adds
+nothing to its key.
+
+A producer's key moves whenever its definition hash does, and a heph release
+that changes how a driver computes that hash moves it for every target of the
+driver. Each stored credential such a target produced is then fetched once
+more, by running the target again. So an upgrade that changes the definition
+hash of `exec` and `bash` targets runs every producer of those two drivers
+once, whatever it reads.
 
 A producer's key folds, last, what its hashed inputs hold, as far as that is
 known without keying on the output of a target whose output need not be a
-function of its inputs (`producer-inputs:<digest>`, absent when it has no
-hashed input, so such a producer keeps its key):
+function of its inputs (`producer-inputs:<digest>`; a producer with no hashed
+input has no such part, and this rule adds nothing to its key):
 
 - an input that is cacheable, or has no hashed input of its own (a source
   file, a glob), keys on its hashouts, as `hashin` does. Editing a file the

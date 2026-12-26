@@ -643,3 +643,14 @@ async fn moving_a_relocated_dep_keeps_the_consumers_key_with_the_paths() {
         assert_eq!(x.1, y.1, "{transform}: the key must stay");
     }
 }
+
+/// The two files put the same bytes one after the other: text then path.
+#[tokio::test]
+async fn a_text_file_that_moves_a_piece_of_its_path_into_its_text_moves_the_key()
+-> anyhow::Result<()> {
+    let text = |text: &str, out: &str| {
+        format!("target(name = \"t\", driver = \"textfile\", text = \"{text}\", out = \"{out}\")\n")
+            + &using("deps = [\":t\"]", "cat $SRC > $OUT")
+    };
+    assert_moves(&text("A", "q/p/z"), &text("Ap/q/", "z"), ["A", "Ap/q/"]).await
+}

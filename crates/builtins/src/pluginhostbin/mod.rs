@@ -5,7 +5,7 @@ use hcore::hasync::Cancellable;
 use hmodel::htpkg::PkgBuf;
 use hplugin::driver::{
     ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, ParseRequest,
-    ParseResponse, RunRequest, RunResponse, outputartifact,
+    ParseResponse, RunRequest, RunResponse,
     targetdef::{
         Output, TargetDef,
         path::{CodegenMode, Content, Path},
@@ -18,6 +18,8 @@ use hplugin::provider::{
 };
 use std::sync::Arc;
 use xxhash_rust::xxh3::Xxh3;
+
+use crate::raw_file::raw_file_response;
 
 const PKG: &str = "@heph/bin";
 /// The builtin plugin the hostbin provider and driver ship in. Both report it
@@ -105,6 +107,18 @@ impl EProvider for Provider {
     }
 }
 
+/// Where the launcher of `bin_name` is staged, from the workspace root.
+fn launcher_path(bin_name: &str) -> String {
+    format!("__heph/hostbin/{bin_name}")
+}
+
+/// The run's one artifact: a script that execs `bin_path`. Its hashout is over
+/// the script and the path it is staged at.
+fn launcher(bin_name: &str, bin_path: &str) -> RunResponse {
+    let script = format!("#!/bin/sh\nexec {bin_path} \"$@\"\n");
+    raw_file_response(script.into_bytes(), &launcher_path(bin_name), true)
+}
+
 #[derive(serde::Serialize)]
 struct HostBinDef {
     bin_name: String,
@@ -149,7 +163,7 @@ impl hplugin::driver::Driver for Driver {
                 outputs: vec![Output {
                     group: "".to_string(),
                     paths: vec![Path {
-                        content: Content::FilePath(format!("__heph/hostbin/{}", bin_name)),
+                        content: Content::FilePath(launcher_path(&bin_name)),
                         codegen_tree: CodegenMode::None,
                         collect: false,
                     }],
@@ -179,27 +193,7 @@ impl hplugin::driver::Driver for Driver {
         let def = req.target.def::<HostBinDef>();
         let bin_path = find_binary(&def.bin_name)?;
 
-        let script = format!("#!/bin/sh\nexec {} \"$@\"\n", bin_path);
-        let data = script.into_bytes();
-
-        let mut h = Xxh3::new();
-        h.update(&data);
-        let hashout = format!("{:x}", h.digest());
-
-        Ok(RunResponse {
-            artifacts: vec![outputartifact::OutputArtifact {
-                group: "".to_string(),
-                name: def.bin_name.clone(),
-                r#type: outputartifact::Type::Output,
-                content: outputartifact::Content::Raw(outputartifact::ContentRaw {
-                    data,
-                    path: format!("__heph/hostbin/{}", def.bin_name),
-                    x: true,
-                }),
-                hashout,
-            }],
-            ..Default::default()
-        })
+        Ok(launcher(&def.bin_name, &bin_path))
     }
 
     async fn run_shell<'a, 'io>(
@@ -216,7 +210,7 @@ mod tests {
     use super::*;
     use hcore::hasync::StdCancellationToken;
     use hmodel::htaddr::parse_addr;
-    use hplugin::driver::{Driver as EDriver, RunRequest};
+    use hplugin::driver::{Driver as EDriver, RunRequest, outputartifact};
     use hplugin::provider::Provider as EProvider;
 
     fn make_ctoken() -> StdCancellationToken {
@@ -393,6 +387,15 @@ mod tests {
             script.contains(&format!("exec {} \"$@\"", sh_path)),
             "exec line missing or wrong path"
         );
+    }
+
+    /// A launcher's name is its path in a consumer's sandbox, so two names for
+    /// one script are two results.
+    #[test]
+    fn a_launchers_hashout_covers_its_name_and_its_script() {
+        let hashout = |name: &str, bin: &str| launcher(name, bin).artifacts.remove(0).hashout;
+        assert_ne!(hashout("vi", "/bin/vim"), hashout("vim", "/bin/vim"));
+        assert_ne!(hashout("vi", "/bin/vim"), hashout("vi", "/usr/bin/vim"));
     }
 
     #[tokio::test]

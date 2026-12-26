@@ -8519,6 +8519,7 @@ impl Engine {
                         parsed_ids.insert(origin_id.clone());
                     }
                 }
+                let parsed_len = def.inputs.len();
                 let res = driver
                     .driver
                     .apply_transitive(
@@ -8544,6 +8545,7 @@ impl Engine {
                 }
                 transitive.resources = parsed_resources;
                 transitive.timeout = parsed_timeout;
+                check_merged_inputs(&transitive, &driver.name, &parsed_ids, parsed_len)?;
                 merged_transitives.note_inputs(&parsed_ids, &transitive.inputs);
                 transitive
             }
@@ -9075,9 +9077,45 @@ fn check_inputs(def: &TargetDef, driver: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Refuses a def after `apply_transitive` when an input the driver merged into
+/// it has no [`Input::origin_id`], or one of the target's own inputs' ids: the
+/// key could not tell what the target declares from what it inherits.
+///
+/// `parsed` holds the ids of the `parsed_len` inputs the def had before. A
+/// driver hands those back beside the merged ones, so more inputs than that
+/// under their ids means a merged one took one.
+fn check_merged_inputs(
+    def: &TargetDef,
+    driver: &str,
+    parsed: &rustc_hash::FxHashSet<String>,
+    parsed_len: usize,
+) -> anyhow::Result<()> {
+    let addr = &def.addr;
+    if let Some(i) = def.inputs.iter().find(|i| i.origin_id.is_empty()) {
+        anyhow::bail!(
+            "{addr}: driver {driver} merged the transitive input {} with no origin_id",
+            i.r#ref
+        );
+    }
+    let mut under_parsed = def
+        .inputs
+        .iter()
+        .filter(|i| parsed.contains(&i.origin_id))
+        .skip(parsed_len);
+    if let Some(i) = under_parsed.next() {
+        anyhow::bail!(
+            "{addr}: driver {driver} merged a transitive input ({}) under origin_id {:?}, which \
+             one of the target's own inputs has; a merged input needs an id of its own",
+            i.r#ref,
+            i.origin_id,
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod dep_name_check_tests {
-    use super::check_inputs;
+    use super::{check_inputs, check_merged_inputs};
     use crate::engine::driver::TargetAddr;
     use crate::engine::driver::targetdef::{Input, InputMode, TargetDef};
     use hmodel::htpkg::PkgBuf;
@@ -9101,6 +9139,35 @@ mod dep_name_check_tests {
         assert_eq!(
             err,
             "//p:G: driver exec returned its input //p:b with no origin_id"
+        );
+    }
+
+    #[test]
+    fn a_merged_input_without_an_id_of_its_own_is_refused() {
+        // Two of the target's own inputs share an id: they are one set.
+        let own = [dep("//p:a", ""), dep("//p:b", "")];
+        let parsed: rustc_hash::FxHashSet<String> =
+            own.iter().map(|i| i.origin_id.clone()).collect();
+        let check = |merged: &[&str]| {
+            let inputs = own.iter().cloned().chain(merged.iter().map(|id| {
+                let mut i = dep("//p:t", "");
+                i.origin_id = (*id).to_owned();
+                i
+            }));
+            check_merged_inputs(&def(false, inputs.collect()), "exec", &parsed, own.len())
+                .map_err(|e| e.to_string())
+        };
+
+        check(&[]).expect("nothing merged");
+        check(&["transitive", "transitive"]).expect("ids of their own");
+        assert_eq!(
+            check(&["transitive", ""]).expect_err("no id"),
+            "//p:G: driver exec merged the transitive input //p:t with no origin_id"
+        );
+        assert_eq!(
+            check(&["transitive", "id"]).expect_err("an own input's id"),
+            "//p:G: driver exec merged a transitive input (//p:t) under origin_id \"id\", which \
+             one of the target's own inputs has; a merged input needs an id of its own"
         );
     }
 

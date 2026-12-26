@@ -255,6 +255,9 @@ skipped in silence.
     the rules from an older one, so `MIN_PLUGIN_ABI` rises to 0.27.0 and every
     plugin must be rebuilt. Rebuilding asserts that the plugin's ids keep the
     rules.
+  - An input with no `origin_id` is refused, from `parse` and from
+    `apply_transitive`. So is an input merged from a `transitive` under an id
+    that one of the target's own inputs has.
 
 - **0.26.2** (additive patch) — `ProviderExecutor::states_at`, the states one
   package declares, crosses the seam. A plugin that knows the declaring package

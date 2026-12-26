@@ -79,6 +79,7 @@ use hplugin::htspec::{FromSpecValue, Spec};
 use hproc::proc_exec;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
+use std::hash::Hash as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use xxhash_rust::xxh3::Xxh3;
@@ -499,15 +500,11 @@ impl ManagedDriver for Driver {
         h.update(b"devenv_runner");
         h.update(&FORMAT_VERSION.to_le_bytes());
         h.update(format!("{:?}", def.mode).as_bytes());
-        h.update(def.root.as_bytes());
-        h.update(def.profile.as_bytes());
-        h.update(self.devenv_bin.as_bytes());
-        for (k, v) in &def.pass_env {
-            h.update(k.as_bytes());
-            h.update(b"=");
-            h.update(v.as_bytes());
-            h.update(b"\x1f");
-        }
+        // `Hash` puts a boundary after each string, `update` does not.
+        def.root.hash(&mut h);
+        def.profile.hash(&mut h);
+        self.devenv_bin.hash(&mut h);
+        def.pass_env.hash(&mut h);
         let hash = format!("{:x}", h.digest()).into_bytes();
 
         let inputs = spec
@@ -1006,13 +1003,9 @@ fn fingerprint_of(env: &BTreeMap<String, String>) -> String {
         return format!("devenv:{hash}");
     }
     let mut h = Xxh3::new();
-    h.update(b"devenv/v1");
-    for (k, v) in env {
-        h.update(k.as_bytes());
-        h.update(b"=");
-        h.update(v.as_bytes());
-        h.update(b"\x1f");
-    }
+    h.update(b"devenv/v2");
+    // `Hash` puts a boundary after each string, `update` does not.
+    env.hash(&mut h);
     format!("devenv:{:016x}", h.digest())
 }
 
@@ -1211,6 +1204,10 @@ mod tests {
         let mut b = a.clone();
         b.insert("B".to_string(), "2".to_string());
         assert_ne!(fingerprint_of(&a), fingerprint_of(&b));
+
+        // Whatever bytes a value holds, it never reads as a second variable.
+        let one = BTreeMap::from([("A".to_string(), "1\u{1f}B=2".to_string())]);
+        assert_ne!(fingerprint_of(&one), fingerprint_of(&b));
     }
 
     /// `PathBuf::join` discards the base when given an absolute path, so an
@@ -1309,6 +1306,35 @@ mod log_tests {
             .await
             .expect("parse")
             .target_def
+    }
+
+    /// The two configs put the same bytes one after the other.
+    #[tokio::test]
+    async fn root_and_profile_are_told_apart_in_the_def_hash() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let driver = fake(dir.path(), "exit 0");
+        let hash = async |root: &str, profile: &str| {
+            let string = |v: &str| hcore::htvalue::Value::String(v.to_string());
+            let parse = ParseRequest {
+                request_id: "test".to_string(),
+                target_spec: Arc::new(hplugin::provider::TargetSpec {
+                    addr: hmodel::htaddr::parse_addr("//pkg:env").expect("addr"),
+                    driver: "devenv_runner".to_string(),
+                    config: std::collections::HashMap::from([
+                        ("root".to_string(), string(root)),
+                        ("profile".to_string(), string(profile)),
+                    ]),
+                    ..Default::default()
+                }),
+            };
+            driver
+                .parse(parse, &StdCancellationToken::new())
+                .await
+                .expect("parse")
+                .target_def
+                .hash
+        };
+        assert_ne!(hash("env", "ci").await, hash("en", "vci").await);
     }
 
     /// Each of `deps` is an input a failure names as declared in `deps`. They

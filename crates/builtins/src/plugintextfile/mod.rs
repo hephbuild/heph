@@ -1,4 +1,4 @@
-use crate::raw_file::{pkg_out, raw_file_response};
+use crate::raw_file::{hash_field, pkg_out, raw_file_response};
 use anyhow::Context as _;
 use async_trait::async_trait;
 use hcore::hasync::Cancellable;
@@ -71,7 +71,7 @@ impl hplugin::driver::Driver for Driver {
 
         let mut h = Xxh3::new();
         h.update(req.target_spec.addr.format().as_bytes());
-        h.update(out.as_bytes());
+        hash_field(&mut h, out.as_bytes());
         h.update(&[executable as u8]);
         h.update(text.as_bytes());
         let hash = format!("{:016x}", h.digest()).into_bytes();
@@ -289,6 +289,26 @@ mod tests {
         assert_ne!(a, b);
     }
 
+    /// Without a boundary after `out`, the second file's name could spell the
+    /// first one's executable bit, and its text the rest.
+    #[tokio::test]
+    async fn test_parse_hash_tells_out_from_the_fields_after_it() {
+        let hash = async |text: &str, out: &str, executable: bool| {
+            let mut cfg = basic_config(text, out);
+            cfg.insert("executable".to_string(), Value::Bool(executable));
+            Driver
+                .parse(make_parse_req("//pkg:t", cfg), &ctoken())
+                .await
+                .unwrap()
+                .target_def
+                .hash
+        };
+        assert_ne!(
+            hash("b\0c", "a", true).await,
+            hash("c", "a\u{1}b", false).await
+        );
+    }
+
     #[tokio::test]
     async fn test_run_produces_raw_artifact() {
         let driver = Driver;
@@ -363,7 +383,7 @@ mod tests {
             .parse(make_parse_req("//pkg:t", cfg), &ctoken())
             .await
             .unwrap();
-        assert_eq!(parsed.target_def.hash, b"49e7360c376e0eed");
+        assert_eq!(parsed.target_def.hash, b"3be3efafd145567a");
 
         let tmp = tempfile::tempdir().unwrap();
         let request_id = "test".to_string();
@@ -375,6 +395,6 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(res.artifacts[0].hashout, "f468b8f530a4b89e");
+        assert_eq!(res.artifacts[0].hashout, "6e4f10b6f6f80e74");
     }
 }

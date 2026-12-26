@@ -56,6 +56,7 @@ use hplugin::provider::{
     GetRequest, GetResponse, ListPackageResponse, ListPackagesRequest, ListRequest, ListResponse,
     ProbeRequest, ProbeResponse, Provider as EProvider, TargetSpec,
 };
+use std::hash::Hash as _;
 use std::sync::Arc;
 use xxhash_rust::xxh3::Xxh3;
 
@@ -110,6 +111,20 @@ const ENV_KEYS: &[&str] = &[
     "BUILDX_BUILDER",
     "DOCKER_CONFIG",
 ];
+
+/// The probe's def hash: the builder it asks, and the value `env` gives each of
+/// [`ENV_KEYS`].
+fn def_hash(builder: Option<&str>, env: impl Fn(&str) -> Option<String>) -> Vec<u8> {
+    let mut h = Xxh3::new();
+    h.update(b"oci_builder_platform/v2");
+    // `Hash` tells `None` from an empty string and puts a boundary after each
+    // one, which `update` does not.
+    builder.hash(&mut h);
+    for key in ENV_KEYS {
+        (*key, env(key)).hash(&mut h);
+    }
+    format!("{:x}", h.digest()).into_bytes()
+}
 
 /// The address of the probe target for `builder`, as written in a dep.
 pub(crate) fn addr_for(builder: Option<&str>) -> String {
@@ -315,18 +330,7 @@ impl ManagedDriver for Driver {
         // The env is read here, not in `run`: it is an *input*, and hashing it is
         // what makes switching daemon or builder re-probe instead of serving the
         // previous machine state's answer.
-        let mut h = Xxh3::new();
-        h.update(b"oci_builder_platform/v1");
-        if let Some(b) = &builder {
-            h.update(b.as_bytes());
-        }
-        for key in ENV_KEYS {
-            h.update(key.as_bytes());
-            if let Ok(v) = std::env::var(key) {
-                h.update(v.as_bytes());
-            }
-        }
-        let hash = format!("{:x}", h.digest()).into_bytes();
+        let hash = def_hash(builder.as_deref(), |key| std::env::var(key).ok());
 
         Ok(ParseResponse {
             target_def: TargetDef {
@@ -525,6 +529,27 @@ mod tests {
             None => unsafe { std::env::remove_var("DOCKER_HOST") },
         }
         assert_ne!(a, b, "a different daemon must re-probe");
+    }
+
+    /// An unset variable is not an empty one, and no value reads as the next
+    /// variable.
+    #[test]
+    fn the_def_hash_tells_the_env_values_apart() {
+        let hash = |host: Option<&str>, context: Option<&str>| {
+            def_hash(None, |key| {
+                match key {
+                    "DOCKER_HOST" => host,
+                    "DOCKER_CONTEXT" => context,
+                    _ => None,
+                }
+                .map(str::to_owned)
+            })
+        };
+        assert_ne!(hash(None, None), hash(Some(""), None));
+        assert_ne!(
+            hash(Some("aDOCKER_CONTEXTb"), None),
+            hash(Some("a"), Some("bDOCKER_CONTEXT"))
+        );
     }
 
     /// Two builders answer with two different default platforms, so they must

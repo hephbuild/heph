@@ -37,9 +37,12 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// key (`driver::targetdef::Input::origin_id` holds the rules an id must
 /// keep). Nothing on the wire tells an id made to the rules from an older
 /// one, so `MIN_PLUGIN_ABI` rises to 0.27.0 and an older plugin is refused at
-/// load rather than keyed on ids that promise nothing. Rebuilding a plugin
-/// asserts that its ids keep the rules: one that gives a single id to inputs
-/// whose order matters to its run gets stale results.
+/// load rather than keyed on ids that promise nothing. An input with no
+/// `origin_id` is refused, from `parse` and from `apply_transitive`, and so is
+/// one merged from a `transitive` under an id of the target's own inputs.
+/// Beyond that the host has only the plugin's word: rebuilding a plugin
+/// asserts that its ids keep the rules, and one that gives a single id to
+/// inputs whose order matters to its run gets stale results.
 ///
 /// 0.26.2 (additive, a patch): `ProviderExecutor::states_at`, the states one
 /// package declares, crosses the seam. `StableExecutor` is unchanged: a
