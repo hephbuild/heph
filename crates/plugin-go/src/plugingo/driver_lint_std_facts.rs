@@ -158,8 +158,6 @@ struct GoLintStdFactsDef {
     goarch: String,
     goexperiment: Vec<String>,
     go_version: String,
-    /// The toolchain tool's address, formatted.
-    toolchain: String,
     /// Only whether it is set reaches the hash (D35).
     toolchain_probe: Option<Deferred<String>>,
     /// Absent from `Hash`: see `plugingo::runner`.
@@ -172,19 +170,30 @@ struct GoLintStdFactsDef {
 /// Bump to invalidate every cached `go.lint_std_facts` result when the run
 /// changes in a way the inputs do not capture.
 /// 2: no `race` (no target under race).
-const GO_LINT_STD_FACTS_FORMAT_VERSION: u32 = 2;
+/// 3: no address of the toolchain in the hash.
+const GO_LINT_STD_FACTS_FORMAT_VERSION: u32 = 3;
 
 impl Hash for GoLintStdFactsDef {
     fn hash<H: Hasher>(&self, state: &mut H) {
+        // Every field by name, so a new one is hashed or says why not.
+        let Self {
+            goos,
+            goarch,
+            goexperiment,
+            go_version,
+            toolchain_probe,
+            // Hashed inputs.
+            runner: _,
+            deps: _,
+        } = self;
         GO_LINT_STD_FACTS_FORMAT_VERSION.hash(state);
-        self.goos.hash(state);
-        self.goarch.hash(state);
-        self.goexperiment.hash(state);
+        goos.hash(state);
+        goarch.hash(state);
+        goexperiment.hash(state);
         // The toolchain's content reaches the key through its tool input's
         // hashout; never the probe reference's text (D35).
-        self.go_version.hash(state);
-        self.toolchain.hash(state);
-        self.toolchain_probe.is_some().hash(state);
+        crate::plugingo::toolchain::hashed_gotool(go_version).hash(state);
+        toolchain_probe.is_some().hash(state);
         // heph-govet arrives as a hashed input. No consumer config, imports
         // or build tags, anywhere.
     }
@@ -218,15 +227,16 @@ impl ManagedDriver for GoLintStdFactsDriver {
         }
 
         // heph-govet, per-file read-only as `go.lint` stages it.
-        let mut inputs = dep_inputs(&spec.deps, &pkg, |_, _| {
+        let (mut inputs, deps) = dep_inputs(&spec.deps, &pkg, &[], |_, _| {
             DepShape::staged(&[
                 hdriver_support::stage::READ_ONLY_ANNOTATION,
                 hdriver_support::stage::STAGE_PER_FILE_ANNOTATION,
             ])
         })?;
-        let (toolchain, toolchain_name) =
-            crate::plugingo::toolchain::action_toolchain_input(&spec.go_version, self.host)?;
-        inputs.push(toolchain);
+        inputs.push(crate::plugingo::toolchain::action_toolchain_input(
+            &spec.go_version,
+            self.host,
+        )?);
         let (runner, runner_input) = super::runner::parse_runner_with_default(
             &spec.runner,
             self.default_runner.as_deref(),
@@ -239,10 +249,9 @@ impl ManagedDriver for GoLintStdFactsDriver {
             goarch: spec.goarch,
             goexperiment: spec.goexperiment,
             go_version: spec.go_version,
-            toolchain: toolchain_name,
             toolchain_probe: spec.toolchain_probe,
             runner,
-            deps: DepGroups::of(&spec.deps),
+            deps,
         };
         let hash = def_hash("go_lint_std_facts", &req.target_spec.addr, &def);
         let outputs = vec![Output {
@@ -645,7 +654,7 @@ mod tests {
         }
         let list = dir.path().join("govet.list");
         std::fs::write(&list, format!("{}\n", govet_bin.display())).expect("write list");
-        let origin = dep_origin(GOVET_TOOL_GROUP, 0);
+        let origin = dep_origin(GOVET_TOOL_GROUP);
         let mut inputs = vec![ManagedRunInput {
             input: hplugin::driver::RunInput {
                 artifact: hplugin::driver::inputartifact::InputArtifact {

@@ -1,7 +1,7 @@
 use crate::engine::Engine;
 use crate::engine::driver::TargetAddr;
 use crate::engine::driver::targetdef::{
-    Input, InputMode, TOOL_HINT_ANNOTATION, TargetDef, path::Content,
+    Input, InputMode, InputOrigin, TOOL_HINT_ANNOTATION, TargetDef, path::Content,
 };
 use crate::engine::request_state::RequestState;
 use anyhow::Context as _;
@@ -15,6 +15,10 @@ pub struct LinkedTargetDefInput {
     pub target: Arc<TargetDef>,
     pub output_names: Vec<String>,
     pub origin_id: String,
+    /// What the target's author named the input, and the option it was
+    /// declared in: what an approval notice shows it by.
+    pub dep_name: String,
+    pub origin: InputOrigin,
     /// The input's reference as written: the dep, its selection and its
     /// filters, which staging hands the run and its key record holds.
     pub r#ref: TargetAddr,
@@ -103,9 +107,9 @@ fn link_input(input: &Input, input_def: &Arc<TargetDef>) -> anyhow::Result<Linke
                 .filter(|p| matches!(p.content, Content::FilePath(_)))
                 .count();
             // A glob or a directory holds however many files the run
-            // produces: a filtering or relocating `group` declares only
-            // globs, an `archive.extract` only its directory. The count is
-            // checked against the artifacts instead.
+            // produces: a `relocate` declares only a glob, an
+            // `archive.extract` only its directory. The count is checked
+            // against the artifacts instead.
             if file_count == 0
                 && output
                     .paths
@@ -123,7 +127,7 @@ fn link_input(input: &Input, input_def: &Arc<TargetDef>) -> anyhow::Result<Linke
                     if file_count == 0 {
                         ""
                     } else {
-                        ": select one with a `group` whose `include` keeps only it"
+                        ": select one with a `relocate` whose `include` keeps only it"
                     },
                     hint_line(tool_hint(&input.annotations)),
                 );
@@ -135,6 +139,8 @@ fn link_input(input: &Input, input_def: &Arc<TargetDef>) -> anyhow::Result<Linke
         target: Arc::clone(input_def),
         output_names,
         origin_id: input.origin_id.clone(),
+        dep_name: input.dep_name.clone(),
+        origin: input.origin,
         r#ref: input.r#ref.clone(),
         hashed: input.hashed,
         annotations: input.annotations.clone(),
@@ -165,10 +171,11 @@ pub(crate) fn check_tool_output_files(
     }
     let tool = tool.format();
     let advice = if files.is_empty() {
-        "the tool selected no file. For a `group`, its `include` matched nothing: it matches \
-         a dep's paths as the dep's definition writes them (`<out>/…`) or workspace-relative \
-         (`<package>/<out>/…`), and `heph inspect outputs` on the dep lists them"
-            .to_owned()
+        format!(
+            "the tool gives no file. A `[filter]` on the reference is matched against its paths \
+             from the workspace root (`<package>/<out>/…`), and `heph inspect outputs {tool}` \
+             lists them"
+        )
     } else {
         // Name a few, so a too-wide `include` shows what it caught.
         const SHOWN: usize = 3;
@@ -182,8 +189,8 @@ pub(crate) fn check_tool_output_files(
             write!(listed, " and {} more", files.len() - SHOWN)?;
         }
         format!(
-            "{listed}. Narrow it to one file with a group `include` or a `[filter]` on the \
-             tool reference; `heph inspect outputs {tool}` lists them"
+            "{listed}. Narrow it to one file with a `[filter]` on the tool reference, or with \
+             the `include` of a `relocate`; `heph inspect outputs {tool}` lists them"
         )
     };
     anyhow::bail!(
@@ -459,6 +466,6 @@ mod tests {
             err.starts_with("tool target '//p:t' must produce exactly 1 file, found 0: the tool"),
             "{err}"
         );
-        assert!(err.contains("`include` matched nothing"), "{err}");
+        assert!(err.contains("A `[filter]` on the reference"), "{err}");
     }
 }

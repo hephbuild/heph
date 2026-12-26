@@ -69,10 +69,16 @@ const CONFIG_MEDIA_TYPE: &str = "application/vnd.oci.image.config.v1+json";
 
 const BASE_ORIGIN: &str = "base";
 
+/// Origin id of the layer at `i`. It holds the position, since the order of the
+/// layers changes the image and a cache key holds no order of its own. The
+/// platform comes last, so no way to write one makes two ids equal.
+///
+/// The members of an entry that is a `group` share its id, and nothing would
+/// say in what order several layers of it stack: [`select_layer`] refuses that.
 fn layer_origin(platform: Option<&str>, i: usize) -> String {
     match platform {
         None => format!("layers|{i}"),
-        Some(p) => format!("layers_by_platform|{}|{i}", p.replace('/', "_")),
+        Some(p) => format!("layers_by_platform|{i}|{p}"),
     }
 }
 
@@ -176,25 +182,18 @@ struct OciImageDef {
     digest_out: String,
     layout: bool,
     format: ImageFormat,
-    /// The base's normalized address, or `None`.
-    ///
-    /// The address, not just the dep's hash: see [`layers`](Self::layers).
+    /// The base's normalized address, or `None`. Only its presence is hashed:
+    /// see [`layers`](Self::layers).
     base: Option<String>,
-    /// Normalized `layers` addresses, **in order**.
+    /// Normalized `layers` addresses, **in order**, for the run's errors.
     ///
-    /// `hashin` cannot carry this. It folds a *sorted, unlabeled multiset* of
-    /// dep hashouts — no addr, no origin, and no output-group selector, since
-    /// `inputs_result_meta` folds every group a dep has. So `[":a", ":b"]` and
-    /// `[":b", ":a"]` reach it identically, as do `base = ":a", layers = [":b"]`
-    /// and the swap, and `[":bin|release"]` and `[":bin|debug"]` — four ways to
-    /// serve one cache entry for two different images.
-    ///
-    /// (`docker_build`'s single `dockerfile = ":target"` role can safely omit
-    /// its address: one occupant means any change to *which* target fills it
-    /// changes that dep's hashout. An ordered list has no such property.)
+    /// Only their number is hashed. `hashin` tells two images apart without
+    /// the addresses: each input's record binds its id (`base`, or a position
+    /// in `layers`), its selected output group and its content
+    /// (`docs/CACHE_KEYS.md`).
     layers: Vec<String>,
     /// Normalized per-platform layer addresses, in platform order then list
-    /// order. Same reason.
+    /// order. The platforms are hashed with how many layers each has.
     layers_by_platform: Vec<(String, Vec<String>)>,
     /// Platforms, in order: the manifest list's entry order is its bytes.
     platforms: Vec<String>,
@@ -218,26 +217,50 @@ struct OciImageDef {
 /// 2: layers are read through their descriptor, and a dep without one is
 /// refused. The bump also evicts images cached from a non-layer dep, which a
 /// cache hit would otherwise keep serving.
-const OCI_IMAGE_FORMAT_VERSION: u32 = 2;
+///
+/// 3: the def hash no longer holds the deps' addresses.
+const OCI_IMAGE_FORMAT_VERSION: u32 = 3;
 
 impl Hash for OciImageDef {
     fn hash<H: Hasher>(&self, state: &mut H) {
+        // Every field by name, so a new one is hashed or says why not.
+        let Self {
+            out,
+            digest_out,
+            layout,
+            format,
+            base,
+            layers,
+            layers_by_platform,
+            platforms,
+            entrypoint,
+            cmd,
+            env,
+            user,
+            workdir,
+            labels,
+            exposed_ports,
+        } = self;
         OCI_IMAGE_FORMAT_VERSION.hash(state);
-        self.out.hash(state);
-        self.digest_out.hash(state);
-        self.layout.hash(state);
-        self.format.output_type().hash(state);
-        self.base.hash(state);
-        self.layers.hash(state);
-        self.layers_by_platform.hash(state);
-        self.platforms.hash(state);
-        self.entrypoint.hash(state);
-        self.cmd.hash(state);
-        self.env.hash(state);
-        self.user.hash(state);
-        self.workdir.hash(state);
-        self.labels.hash(state);
-        self.exposed_ports.hash(state);
+        out.hash(state);
+        digest_out.hash(state);
+        layout.hash(state);
+        format.output_type().hash(state);
+        base.is_some().hash(state);
+        super::hash_dep_count(layers, state);
+        (layers_by_platform.len() as u64).hash(state);
+        for (platform, layers) in layers_by_platform {
+            platform.hash(state);
+            super::hash_dep_count(layers, state);
+        }
+        platforms.hash(state);
+        entrypoint.hash(state);
+        cmd.hash(state);
+        env.hash(state);
+        user.hash(state);
+        workdir.hash(state);
+        labels.hash(state);
+        exposed_ports.hash(state);
     }
 }
 
@@ -543,22 +566,22 @@ impl ManagedDriver for Driver {
         );
 
         let mut inputs = Vec::new();
-        let mut push_dep = |addr_str: &str, origin: String| -> anyhow::Result<String> {
+        let mut push_dep = |addr_str: &str, origin_id: String| -> anyhow::Result<String> {
             let r#ref = TargetAddr::parse(addr_str, &pkg)
                 .with_context(|| format!("parse target address {addr_str:?}"))?;
             let normalized = r#ref.to_string();
+            // Out of the workspace root: a base layout is hundreds of
+            // megabytes and has no business being unpacked over the tree. A
+            // number names it, not the id: a platform is not always a valid
+            // file name.
+            let unpack_root = format!("oci_dep_{}", inputs.len());
             inputs.push(Input {
                 dep_name: String::new(),
                 r#ref,
                 mode: InputMode::Standard,
                 origin: InputOrigin::Unspecified,
-                origin_id: origin.clone(),
-                // Out of the workspace root: a base layout is hundreds of
-                // megabytes and has no business being unpacked over the tree.
-                annotations: BTreeMap::from([(
-                    "unpack_root".to_string(),
-                    format!("oci_{}", origin.replace(['|', '/'], "_")),
-                )]),
+                origin_id,
+                annotations: BTreeMap::from([("unpack_root".to_string(), unpack_root)]),
                 hashed: true,
                 runtime: true,
             });
@@ -685,8 +708,8 @@ impl ManagedDriver for Driver {
         let out_path = req.sandbox_pkg_dir.join(super::basename(&def.out)?);
 
         let base_image = match &def.base {
-            Some(_) => {
-                let path = layout_path(&req, BASE_ORIGIN, "`base`")?;
+            Some(dep) => {
+                let path = layout_path(&req, BASE_ORIGIN, "`base`", dep)?;
                 let layout = archive::Layout::read(&path)
                     .with_context(|| format!("read the base image at {path:?}"))?;
                 // Once, not once per platform: listing reads every manifest.
@@ -1040,58 +1063,53 @@ mod tests {
         );
     }
 
-    /// `hashin` folds a sorted, unlabeled multiset of dep hashouts: no address,
-    /// no origin, and no output-group selector. Every one of these swaps leaves
-    /// it identical, so the def hash is the only thing standing between them and
-    /// one cache entry serving two different images.
+    /// An image of `base`, `layers` and one `(amd64, arm64)` layer pair.
+    fn image_of(
+        base: Option<&str>,
+        layers: &[&str],
+        by_platform: Option<(&str, &str)>,
+    ) -> hplugin::driver::targetdef::TargetDef {
+        use hcore::htvalue::Value;
+        let s = |v: &str| Value::String(v.to_string());
+        let mut config = vec![
+            (
+                "platforms",
+                Value::List(vec![s("linux/amd64"), s("linux/arm64")]),
+            ),
+            ("layers", Value::List(layers.iter().map(|l| s(l)).collect())),
+        ];
+        config.extend(base.map(|b| ("base", s(b))));
+        config.extend(by_platform.map(|(amd, arm)| {
+            (
+                "layers_by_platform",
+                Value::Map(HashMap::from([
+                    ("linux/amd64".to_string(), s(amd)),
+                    ("linux/arm64".to_string(), s(arm)),
+                ])),
+            )
+        }));
+        parse_image(&config).expect("parse").target_def
+    }
+
+    /// Renaming a dep, or moving it to another package, keeps the def hash.
+    /// How many deps there are, and where, does not.
     #[test]
-    fn swapping_dep_roles_changes_the_key() {
-        let base = def();
-
-        let mut ab = base.clone();
-        ab.layers = vec!["//app:a".to_string(), "//app:b".to_string()];
-        let mut ba = base.clone();
-        ba.layers = vec!["//app:b".to_string(), "//app:a".to_string()];
-        assert_ne!(
-            hash_of(&ab),
-            hash_of(&ba),
-            "layer order decides diff_ids order and which file shadows which"
+    fn the_deps_stay_out_of_the_hash() {
+        let image = image_of(Some(":base"), &[":a", ":b"], Some((":x", ":y")));
+        let renamed = image_of(
+            Some("//other:base"),
+            &[":renamed", "//other:b"],
+            Some(("//other:x", ":z")),
         );
+        assert_eq!(image.hash, renamed.hash);
 
-        let mut base_a = base.clone();
-        base_a.base = Some("//app:a".to_string());
-        base_a.layers = vec!["//app:b".to_string()];
-        let mut base_b = base.clone();
-        base_b.base = Some("//app:b".to_string());
-        base_b.layers = vec!["//app:a".to_string()];
-        assert_ne!(hash_of(&base_a), hash_of(&base_b), "base is not a layer");
-
-        let mut release = base.clone();
-        release.layers = vec!["//app:bin|release".to_string()];
-        let mut debug = base.clone();
-        debug.layers = vec!["//app:bin|debug".to_string()];
-        assert_ne!(
-            hash_of(&release),
-            hash_of(&debug),
-            "the output-group selector reaches no other part of the key"
-        );
-
-        let mut amd = base.clone();
-        amd.platforms = vec!["linux/amd64".to_string(), "linux/arm64".to_string()];
-        amd.layers_by_platform = vec![
-            ("linux/amd64".to_string(), vec!["//app:x".to_string()]),
-            ("linux/arm64".to_string(), vec!["//app:y".to_string()]),
-        ];
-        let mut swapped = amd.clone();
-        swapped.layers_by_platform = vec![
-            ("linux/amd64".to_string(), vec!["//app:y".to_string()]),
-            ("linux/arm64".to_string(), vec!["//app:x".to_string()]),
-        ];
-        assert_ne!(
-            hash_of(&amd),
-            hash_of(&swapped),
-            "which platform gets which layer is the whole point of the map"
-        );
+        for other in [
+            image_of(None, &[":a", ":b"], Some((":x", ":y"))),
+            image_of(Some(":base"), &[":a"], Some((":x", ":y"))),
+            image_of(Some(":base"), &[":a", ":b"], None),
+        ] {
+            assert_ne!(image.hash, other.hash);
+        }
     }
 
     /// Attributes that change the image must change the key; a map's iteration
@@ -1665,9 +1683,37 @@ mod tests {
         assert_eq!(strings, LAYERS_BY_PLATFORM_DEF_HASH);
     }
 
-    /// Computed at 2bc03b623 (before `heph.core.matrix`; this crate is
-    /// unchanged by it).
-    const LAYERS_BY_PLATFORM_DEF_HASH: &str = "afac9d2a322327b";
+    /// Computed at `OCI_IMAGE_FORMAT_VERSION` 3, which took the deps'
+    /// addresses out of the def hash.
+    const LAYERS_BY_PLATFORM_DEF_HASH: &str = "1b5234cb22b60bb2";
+
+    /// A `base` naming a group of two images used to build on whichever the
+    /// group listed first. The key does not bind that order, so swapping them
+    /// served the old image.
+    #[tokio::test]
+    async fn run_refuses_a_base_with_two_layouts() {
+        use super::super::testfake::{Sandbox, assert_refuses_two_layouts, run_request};
+        let s = |v: &str| hcore::htvalue::Value::String(v.to_string());
+        let sbx = Sandbox::new("app");
+        let def = parse_image(&[
+            ("base", s(":both")),
+            (
+                "platforms",
+                hcore::htvalue::Value::List(vec![s("linux/amd64")]),
+            ),
+        ])
+        .expect("parse")
+        .target_def;
+        let rid = "req".to_string();
+        let staged = sbx.two_layouts();
+        let req = run_request(&rid, "hashin", &def, &sbx, &[(BASE_ORIGIN, staged)]);
+        let err = Driver::new()
+            .run(req, &hcore::hasync::StdCancellationToken::new())
+            .await
+            .err()
+            .expect("two layouts must be refused");
+        assert_refuses_two_layouts(&format!("{err:#}"), "`base`", "//app:both");
+    }
 
     /// Two spellings of one platform must not collapse into whichever sorts
     /// last: the other entry's layers would silently leave the image.
@@ -1694,5 +1740,53 @@ mod tests {
             err.contains("\"linux/amd64\" and \"linux/x86_64\" name the same platform"),
             "names both spellings: {err}"
         );
+    }
+
+    /// Each layer has an id of its own, holding its position: a cache key holds
+    /// no order, so two layers under one id could trade places and be served
+    /// the old image. Two platforms' layers never share an id or a directory,
+    /// however alike the platforms are written.
+    #[test]
+    fn a_layers_id_holds_its_position() {
+        use hcore::htvalue::Value;
+        let s = |v: &str| Value::String(v.to_string());
+        let resp = parse_image(&[
+            (
+                "platforms",
+                Value::List(vec![s("linux/arm/v7"), s("linux/arm_v7")]),
+            ),
+            ("layers", Value::List(vec![s(":a"), s(":b")])),
+            (
+                "layers_by_platform",
+                Value::Map(HashMap::from([
+                    ("linux/arm/v7".to_string(), Value::List(vec![s(":c")])),
+                    (
+                        "linux/arm_v7".to_string(),
+                        Value::List(vec![s(":d"), s(":c")]),
+                    ),
+                ])),
+            ),
+        ])
+        .expect("parse");
+        let inputs = &resp.target_def.inputs;
+        let got: Vec<(&str, &str)> = inputs
+            .iter()
+            .map(|i| (i.r#ref.r#ref.name.as_str(), i.origin_id.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("a", "layers|0"),
+                ("b", "layers|1"),
+                ("c", "layers_by_platform|0|linux/arm/v7"),
+                ("d", "layers_by_platform|0|linux/arm_v7"),
+                ("c", "layers_by_platform|1|linux/arm_v7"),
+            ]
+        );
+        let roots: std::collections::BTreeSet<_> = inputs
+            .iter()
+            .map(|i| i.annotations.get("unpack_root").expect("out of the tree"))
+            .collect();
+        assert_eq!(roots.len(), inputs.len(), "a directory each: {roots:?}");
     }
 }

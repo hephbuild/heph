@@ -378,7 +378,7 @@ pub fn is_cancelled(e: &anyhow::Error) -> bool {
 /// caused.
 pub fn fold_batch(
     batch: crate::engine::BatchResult,
-) -> anyhow::Result<Vec<Arc<crate::engine::EResult>>> {
+) -> anyhow::Result<Vec<(Addr, Arc<crate::engine::EResult>)>> {
     if batch.errors.is_empty() {
         return Ok(batch.ok);
     }
@@ -409,8 +409,8 @@ pub fn fold_batch(
 /// Scoped to `run`. A `query` that matches nothing is a legitimate answer, and
 /// `validate` over an empty scope has nothing to prove.
 pub fn require_non_empty(
-    results: Vec<Arc<crate::engine::EResult>>,
-) -> anyhow::Result<Vec<Arc<crate::engine::EResult>>> {
+    results: Vec<(Addr, Arc<crate::engine::EResult>)>,
+) -> anyhow::Result<Vec<(Addr, Arc<crate::engine::EResult>)>> {
     if results.is_empty() {
         anyhow::bail!(
             "no targets matched — nothing was run.\n\
@@ -490,9 +490,9 @@ pub async fn only_families(
 /// block `finalize` prints — not by "check your selector", which would send
 /// the user after a typo that is not there.
 pub fn require_non_empty_unless_incomplete(
-    results: Vec<Arc<crate::engine::EResult>>,
+    results: Vec<(Addr, Arc<crate::engine::EResult>)>,
     gaps: &crate::engine::Gaps,
-) -> anyhow::Result<Vec<Arc<crate::engine::EResult>>> {
+) -> anyhow::Result<Vec<(Addr, Arc<crate::engine::EResult>)>> {
     if gaps.is_empty() {
         require_non_empty(results)
     } else {

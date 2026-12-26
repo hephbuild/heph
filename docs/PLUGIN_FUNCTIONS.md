@@ -114,7 +114,7 @@ A reference to a plugin or function that does not exist fails before the BUILD
 file is evaluated, with its file and line:
 
 ```
-p/BUILD:2:57-70: heph.fss.glob: no plugin named "fss" (did you mean "fs"?); plugins with functions: auth, fs, go. A plugin's functions exist once the workspace configures it: add its entry to `plugins:` in `.hephconfig`. See `heph inspect functions`
+p/BUILD:2:57-70: heph.fss.glob: no plugin named "fss" (did you mean "fs"?); plugins with functions: auth, fs, go, relocate. A plugin's functions exist once the workspace configures it: add its entry to `plugins:` in `.hephconfig`. See `heph inspect functions`
 p/BUILD:1:8-19: heph.fs.glb: plugin "fs" has no function "glb"; available: base, dir, glob, join, parent. Did you mean "glob"?
 ```
 

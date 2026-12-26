@@ -12,7 +12,7 @@ in order:
    reads the same whatever layout either side has. The host reads it before
    calling anything else in the plugin and accepts exactly the versions
    matching the caret requirement `^MIN_PLUGIN_ABI` (`crates/plugin-abi/src/lib.rs`;
-   pre-1.0, `^0.26.0` = `>=0.26.0, <0.27.0`), compared as semver. A plugin
+   pre-1.0, `^0.27.0` = `>=0.27.0, <0.28.0`), compared as semver. A plugin
    without the symbol predates 0.17.0 and is refused the same way. A plugin
    from a **later minor** is unsupported and refused: the host cannot know
    what that break changed. A later *patch* loads.
@@ -247,6 +247,18 @@ skipped in silence.
 
 ## History of breaks
 
+- **0.27.0** (break, meaning) — `Input.origin_id` is keyed as it is.
+  - The id says where the run reads the input, and the host binds its bytes in
+    the target's cache key. The rules it must keep are on
+    `driver::targetdef::Input::origin_id`.
+  - stabby's check cannot see it, and nothing on the wire tells an id made to
+    the rules from an older one, so `MIN_PLUGIN_ABI` rises to 0.27.0 and every
+    plugin must be rebuilt. Rebuilding asserts that the plugin's ids keep the
+    rules.
+  - An input with no `origin_id` is refused, from `parse` and from
+    `apply_transitive`. So is an input merged from a `transitive` under an id
+    that one of the target's own inputs has.
+
 - **0.26.2** (additive patch) — `ProviderExecutor::states_at`, the states one
   package declares, crosses the seam. A plugin that knows the declaring package
   had only `states_under` to ask with, which evaluates every BUILD file below it
@@ -284,10 +296,10 @@ skipped in silence.
   ref and refuses one with a group, since a runner is read whole. Skew either
   way is safe: an older cdylib sends the bare address and never trips the
   host's check (expansion still refuses the `|group`), and an older host
-  fails to parse a `|group` from a newer cdylib, a refusal as well. A group
-  dep's name (`Input.dep_name` on the Rust type) has no wire field: only the
-  in-process `group` driver names deps, and `target_def_to_pb` refuses a
-  named input rather than drop the name.
+  fails to parse a `|group` from a newer cdylib, a refusal as well. A dep's
+  name (`Input.dep_name` on the Rust type) has no wire field: only in-process
+  drivers name deps, and `target_def_to_pb` refuses a named input rather than
+  drop the name.
 - **0.26.0** (break, layout) — remote cache backends, and a presenter's
   HTTP listener.
   `PluginComponents` gains `cache_backends` (`NamedBackend`: a

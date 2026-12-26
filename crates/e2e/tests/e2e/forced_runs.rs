@@ -580,7 +580,7 @@ fn batch_builders(batch: &BatchResult) -> anyhow::Result<Vec<String>> {
     if let Some((addr, e)) = batch.errors.first() {
         anyhow::bail!("{} failed: {e:#}", addr.format());
     }
-    let mut all: Vec<String> = batch.ok.iter().flat_map(|r| builders(r)).collect();
+    let mut all: Vec<String> = batch.ok.iter().flat_map(|(_, r)| builders(r)).collect();
     all.sort();
     Ok(all)
 }
@@ -649,7 +649,7 @@ async fn selections_cross(addrs: &[&str], reproducible: bool) -> anyhow::Result<
                 let read: String = batch
                     .ok
                     .iter()
-                    .map(|r| common::artifact_string(r))
+                    .map(|(_, r)| common::artifact_string(r))
                     .collect();
                 let mut read: Vec<&str> = read.lines().collect();
                 read.sort_unstable();
@@ -785,7 +785,7 @@ async fn staged_inputs_cross(a_and_b: fn() -> Vec<Target>, by: Named) -> anyhow:
                 Named::Selection => {
                     let batch = e.result(rs, &m, OutputMatcher::All, &forced()).await?;
                     batch_builders(&batch)?;
-                    batch.ok
+                    batch.ok.into_iter().map(|(_, r)| r).collect()
                 }
                 Named::Group => {
                     let addr = parse_addr(group)?;

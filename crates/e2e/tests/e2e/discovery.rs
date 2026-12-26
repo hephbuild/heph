@@ -112,7 +112,7 @@ async fn run_keeps_going_past_a_candidate_that_cannot_resolve() -> anyhow::Resul
         .await?;
 
     assert_eq!(batch.ok.len(), 1, "the healthy `nix` target still ran");
-    assert_eq!(common::artifact_string(&batch.ok[0]).trim(), "good");
+    assert_eq!(common::artifact_string(&batch.ok[0].1).trim(), "good");
     assert!(batch.errors.is_empty(), "{:?}", batch.errors);
 
     let report = gaps.report();

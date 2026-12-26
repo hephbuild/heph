@@ -7090,7 +7090,7 @@ target(name = "alias", driver = "auth.credential", sources = ["//auth:job"],
 
 /// D22 through a producer: `mint` (cache = False) names a credential read
 /// from the job's environment and mints its material from it. Its key folds
-/// that credential's digest-folded key (`producer-credential:<addr>:<key>`),
+/// that credential's digest-folded key (`producer-credential:<addr>:<key>:…`),
 /// and its material is env-derived with it, so never written: the next job
 /// on a reused machine runs the producer again with its own identity, and is
 /// not handed what the last job's minted.

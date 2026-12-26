@@ -79,11 +79,13 @@ pub(super) fn report_unpack_root(i: usize) -> String {
 ///   `.golangci.yml` change without staging the file (neither consumer reads it;
 ///   they only consume the analyze report).
 /// - Every other dep is staged as usual.
+/// - The reports are ordered: each is of the build at its position, and is
+///   unpacked in a directory of its own.
 fn report_consumer_inputs(
     deps: &HashMap<String, Vec<String>>,
     pkg: &hmodel::htpkg::PkgBuf,
-) -> anyhow::Result<Vec<hplugin::driver::targetdef::Input>> {
-    dep_inputs(deps, pkg, |group, i| DepShape {
+) -> anyhow::Result<(Vec<hplugin::driver::targetdef::Input>, DepGroups)> {
+    dep_inputs(deps, pkg, &["report"], |group, i| DepShape {
         annotations: if group == "report" {
             BTreeMap::from([("unpack_root".to_string(), report_unpack_root(i))])
         } else {
@@ -94,7 +96,7 @@ fn report_consumer_inputs(
 }
 
 /// Read and parse every staged `report` of a report consumer, one per analyze
-/// unit (origin `dep|report|*`), in declaration order, and keep the ones
+/// unit (the `report` deps), in declaration order, and keep the ones
 /// golangci-lint would lint ([`select_reports`]). The `i`-th report dep is of
 /// build `builds[i]` (none given: one build). `driver` names the consumer in
 /// the error when none is staged.
@@ -264,8 +266,6 @@ struct GoLintSpec {
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct LintToolchain {
     gotool: String,
-    /// The toolchain tool's address, formatted.
-    toolchain: String,
     /// Only whether it is set reaches the hash (D35).
     toolchain_probe: Option<Deferred<String>>,
 }
@@ -324,7 +324,8 @@ struct GoLintDef {
 /// (`std_facts_imports`), not a per-package `_lint-facts`.
 /// 5: every unit passes `-heph-module-dir` (`module_dir`), so heph-govet runs
 /// at the module root whatever the config enables.
-const GO_LINT_FORMAT_VERSION: u32 = 5;
+/// 6: no address of the toolchain in the hash.
+const GO_LINT_FORMAT_VERSION: u32 = 6;
 
 /// Hash `items` as a sorted view, with its length: their order means nothing
 /// to the output, so it must not reach a key, though the provider's own order
@@ -340,43 +341,67 @@ pub(super) fn hash_sorted<H: Hasher>(items: &[String], state: &mut H) {
 
 impl Hash for GoLintDef {
     fn hash<H: Hasher>(&self, state: &mut H) {
+        // Every field by name, so a new one is hashed or says why not.
+        let Self {
+            import_path,
+            goos,
+            goarch,
+            go_version,
+            lang,
+            run_go,
+            build_tags,
+            goexperiment,
+            cgo_enabled,
+            module_path,
+            module_dir,
+            variant,
+            import_paths,
+            std_facts_imports,
+            toolchain,
+            // Hashed inputs.
+            runner: _,
+            deps: _,
+        } = self;
         GO_LINT_FORMAT_VERSION.hash(state);
-        self.import_path.hash(state);
-        self.goos.hash(state);
-        self.goarch.hash(state);
-        self.go_version.hash(state);
-        self.lang.hash(state);
-        self.build_tags.hash(state);
-        self.goexperiment.hash(state);
+        import_path.hash(state);
+        goos.hash(state);
+        goarch.hash(state);
+        crate::plugingo::toolchain::hashed_gotool(go_version).hash(state);
+        lang.hash(state);
+        build_tags.hash(state);
+        goexperiment.hash(state);
         // All three change findings: cgo files and `//go:build cgo`, musttag's
         // and gci's module, and which unit (with or without its tests) is linted.
-        self.cgo_enabled.hash(state);
-        self.module_path.hash(state);
+        cgo_enabled.hash(state);
+        module_path.hash(state);
         // Reaches the run's argv (`-heph-module-dir`), and moves the directory
         // the config's relative paths resolve against. The addr, import path
         // and module path already determine it, so it costs no extra miss.
-        self.module_dir.hash(state);
-        self.variant.as_str().hash(state);
+        module_dir.hash(state);
+        variant.as_str().hash(state);
         // Order-invariant, exactly as `go_compile` does.
-        hash_sorted(&self.import_paths, state);
+        hash_sorted(import_paths, state);
         // Which imports read the std facts directory: the directory is one
         // input, so the files read from it are named here.
-        hash_sorted(&self.std_facts_imports, state);
+        hash_sorted(std_facts_imports, state);
         // `run.go`: linters gate on it (copyloopvar, intrange, revive's and
         // gosec's rules). Last and only when set, so the two shapes cannot
         // collide.
-        if !self.run_go.is_empty() {
-            self.run_go.hash(state);
+        if !run_go.is_empty() {
+            run_go.hash(state);
         }
         // D15's toolchain, after a tag so it cannot collide with `run_go`; only
         // when staged, so other modules keep their key. Its content, go.mod's
         // and the named files' reach the key through their inputs' hashouts;
         // the probe only by whether one is read (D35).
-        if let Some(tc) = &self.toolchain {
+        if let Some(LintToolchain {
+            gotool,
+            toolchain_probe,
+        }) = toolchain
+        {
             "toolchain".hash(state);
-            tc.gotool.hash(state);
-            tc.toolchain.hash(state);
-            tc.toolchain_probe.is_some().hash(state);
+            crate::plugingo::toolchain::hashed_gotool(gotool).hash(state);
+            toolchain_probe.is_some().hash(state);
         }
         // Sources, archives, facts and the govet binary arrive via inputs; the
         // engine hashes their content, so no per-file hashing here. A change to
@@ -434,7 +459,10 @@ impl ManagedDriver for GoLintDriver {
         let pkg = req.target_spec.addr.package.clone();
         let spec = GoLintSpec::from(&req.target_spec.config).context("parse go_lint config")?;
 
-        let mut inputs = dep_inputs(&spec.deps, &pkg, |group, _| unit_dep_shape(group))?;
+        // The sources are ordered, as the compile's: the type checker gets them
+        // in the order they are declared in.
+        let (mut inputs, deps) =
+            dep_inputs(&spec.deps, &pkg, &[""], |group, _| unit_dep_shape(group))?;
 
         let (runner, runner_input) = super::runner::parse_runner_with_default(
             &spec.runner,
@@ -451,12 +479,12 @@ impl ManagedDriver for GoLintDriver {
                 "go.lint: `gotool` stages the toolchain for the go.mod linters, so it needs a \
                  `{GO_MOD_GROUP}` dep group"
             );
-            let (input, name) =
-                crate::plugingo::toolchain::action_toolchain_input(&spec.gotool, self.host)?;
-            inputs.push(input);
+            inputs.push(crate::plugingo::toolchain::action_toolchain_input(
+                &spec.gotool,
+                self.host,
+            )?);
             Some(LintToolchain {
                 gotool: spec.gotool,
-                toolchain: name,
                 toolchain_probe: spec.toolchain_probe,
             })
         };
@@ -479,7 +507,7 @@ impl ManagedDriver for GoLintDriver {
             variant,
             import_paths: spec.import_paths,
             std_facts_imports: spec.std_facts_imports,
-            deps: DepGroups::of(&spec.deps),
+            deps,
         };
 
         let outputs = pkg_outputs(pkg.as_str(), &spec.out, &CodegenMode::None);
@@ -1543,7 +1571,7 @@ impl ManagedDriver for GoLintGateDriver {
         let pkg = req.target_spec.addr.package.clone();
         let spec = GoLintGateSpec::from(&req.target_spec.config).context("parse go_lint_gate")?;
 
-        let inputs = report_consumer_inputs(&spec.deps, &pkg)?;
+        let (inputs, deps) = report_consumer_inputs(&spec.deps, &pkg)?;
         let report_builds = report_builds(&spec.deps, spec.report_builds, "go_lint_gate")?;
 
         let hash = report_consumer_hash(
@@ -1558,7 +1586,7 @@ impl ManagedDriver for GoLintGateDriver {
                 addr: req.target_spec.addr.clone(),
                 labels: req.target_spec.labels.clone(),
                 raw_def: Arc::new(GoLintGateDef {
-                    deps: DepGroups::of(&spec.deps),
+                    deps,
                     report_builds,
                 }),
                 inputs,
@@ -1585,7 +1613,7 @@ impl ManagedDriver for GoLintGateDriver {
         req: ManagedRunRequest<'a, 'io>,
         _ctoken: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<ManagedRunResponse> {
-        // One staged report per analyze unit (origin `dep|report|*`). The gate
+        // One staged report per analyze unit (the `report` deps). The gate
         // is the union of the ones golangci-lint would lint: a finding in any
         // fails. See `gate_findings` for the dedupe, the order and the caps.
         let def = req.request.target.def_de::<GoLintGateDef>();
@@ -1807,7 +1835,7 @@ impl ManagedDriver for GoLintFixDriver {
         let pkg = req.target_spec.addr.package.clone();
         let spec = GoLintFixSpec::from(&req.target_spec.config).context("parse go_lint_fix")?;
 
-        let inputs = report_consumer_inputs(&spec.deps, &pkg)?;
+        let (inputs, deps) = report_consumer_inputs(&spec.deps, &pkg)?;
 
         // The rewritten `.go` files are `codegen=in_place` outputs: the engine
         // writes them back over the tracked source files after a top-level run.
@@ -1832,7 +1860,7 @@ impl ManagedDriver for GoLintFixDriver {
                 addr: req.target_spec.addr.clone(),
                 labels: req.target_spec.labels.clone(),
                 raw_def: Arc::new(GoLintFixDef {
-                    deps: DepGroups::of(&spec.deps),
+                    deps,
                     report_builds,
                 }),
                 inputs,
@@ -1860,7 +1888,7 @@ impl ManagedDriver for GoLintFixDriver {
         req: ManagedRunRequest<'a, 'io>,
         _ctoken: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<ManagedRunResponse> {
-        // One report per analyze unit (dep|report|*); the ones the gate keeps
+        // One report per analyze unit (the `report` deps); the ones the gate keeps
         // are merged into a single edit set per file — see `merge_report_edits`.
         let def = req.request.target.def_de::<GoLintFixDef>();
         let selected = read_reports(&def.deps, &def.report_builds, &req, "go_lint_fix")?;
@@ -2286,7 +2314,7 @@ mod tests {
 
     const V: &str = crate::plugingo::toolchain::DEFAULT_GO_VERSION;
 
-    use crate::plugingo::deps::dep_origin;
+    use crate::plugingo::deps::{dep_origin, ordered_dep_origin};
 
     /// The input of origin `origin`, produced by `producer`, its list file
     /// naming `file`.
@@ -2334,12 +2362,7 @@ mod tests {
             sandbox_pkg_dir: ws.to_path_buf(),
             inputs,
         };
-        let deps = DepGroups::of(
-            &groups
-                .iter()
-                .map(|g| (g.to_string(), vec![String::new()]))
-                .collect(),
-        );
+        let deps = crate::plugingo::deps::tests::sets(groups);
         let strings = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         match unit_imports(
             &req,
@@ -2363,7 +2386,7 @@ mod tests {
         std::fs::write(&archive, "").expect("write archive");
         let inputs = vec![staged_from(
             dir.path(),
-            &dep_origin(&facts, 0),
+            &dep_origin(&facts),
             "//dep:_lint-facts",
             &archive,
         )];
@@ -2387,7 +2410,7 @@ mod tests {
         std::fs::create_dir_all(&facts_dir).expect("mkdir");
         let inputs = vec![staged_from(
             dir.path(),
-            &dep_origin(STD_FACTS_GROUP, 0),
+            &dep_origin(STD_FACTS_GROUP),
             "//@heph/go/std:_lint-facts",
             &facts_dir,
         )];
@@ -3373,24 +3396,23 @@ mod tests {
     #[tokio::test]
     async fn the_d15_toolchain_and_d18_files_are_hashed_inputs_only_when_staged() {
         let base = hash_of(&lint_def());
-        let staged = GoLintDef {
-            toolchain: Some(LintToolchain {
-                gotool: V.into(),
-                toolchain: "//@heph/go/toolchain:go".into(),
-                toolchain_probe: None,
-            }),
-            ..lint_def()
+        let staging = |gotool: &str| {
+            hash_of(&GoLintDef {
+                toolchain: Some(LintToolchain {
+                    gotool: gotool.into(),
+                    toolchain_probe: None,
+                }),
+                ..lint_def()
+            })
         };
-        assert_ne!(hash_of(&staged), base, "a staged toolchain moves the hash");
-        let other_tool = GoLintDef {
-            toolchain: Some(LintToolchain {
-                gotool: "host".into(),
-                toolchain: "//@heph/go/toolchain/host:go".into(),
-                toolchain_probe: None,
-            }),
-            ..lint_def()
-        };
-        assert_ne!(hash_of(&other_tool), hash_of(&staged), "per toolchain");
+        assert_ne!(staging(V), base, "a staged toolchain moves the hash");
+        assert_ne!(staging("host"), staging(V), "per toolchain");
+        assert_ne!(staging("host"), staging("//tools:go"), "per kind");
+        assert_eq!(
+            staging("//tools:go"),
+            staging("//sdk/new:golang"),
+            "the target's address is not in the hash"
+        );
 
         let go_mod = Addr::new(
             PkgBuf::from("@heph/fs"),
@@ -3881,7 +3903,7 @@ mod tests {
             .target_def
             .inputs
             .iter()
-            .find(|i| i.origin_id.starts_with("dep|config|"))
+            .find(|i| i.origin_id == dep_origin("config"))
             .expect("config input present");
         assert!(cfg_input.hashed, "config must contribute to the hash");
         assert!(!cfg_input.runtime, "config must not be staged (hash-only)");
@@ -4022,11 +4044,12 @@ mod tests {
             .await
             .unwrap();
 
+        let reports = [0, 1].map(|i| ordered_dep_origin("report", i));
         for (what, def) in [("gate", &gate.target_def), ("fix", &fix.target_def)] {
             let roots: Vec<&String> = def
                 .inputs
                 .iter()
-                .filter(|i| i.origin_id.starts_with("dep|report|"))
+                .filter(|i| reports.contains(&i.origin_id))
                 .map(|i| {
                     i.annotations
                         .get("unpack_root")
@@ -4046,7 +4069,7 @@ mod tests {
             fix.target_def
                 .inputs
                 .iter()
-                .filter(|i| i.origin_id.starts_with("dep||"))
+                .filter(|i| i.origin_id == dep_origin(""))
                 .all(|i| !i.annotations.contains_key("unpack_root")),
             "fixer sources must not be relocated"
         );
@@ -4385,7 +4408,7 @@ mod tests {
         };
         let fix_without_sources = fix
             .iter()
-            .filter(|i| !i.origin_id.starts_with("dep||"))
+            .filter(|i| i.origin_id != dep_origin(""))
             .collect();
         assert_eq!(json(gate.iter().collect()), json(fix_without_sources));
 
@@ -4402,9 +4425,9 @@ mod tests {
         assert_eq!(
             shape,
             [
-                ("dep|config|0", None, false),
-                ("dep|report|0", Some("lint_report_0"), true),
-                ("dep|report|1", Some("lint_report_1"), true),
+                ("dep|config", None, false),
+                ("ordered_dep|0|report", Some("lint_report_0"), true),
+                ("ordered_dep|1|report", Some("lint_report_1"), true),
             ]
         );
     }

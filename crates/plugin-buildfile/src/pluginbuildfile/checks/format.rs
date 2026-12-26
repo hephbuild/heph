@@ -111,6 +111,44 @@ mod tests {
         }
     }
 
+    /// The files' order in the spec is in no key, so it reaches nothing: not
+    /// the def the run names files from, nor the inputs, which share an id.
+    #[test]
+    fn def_ignores_file_order() {
+        use crate::pluginbuildfile::checks::drivers::parse_spec;
+        use crate::pluginbuildfile::checks::targets::{
+            CheckKind, ChecksOptions, format_keys, format_spec,
+        };
+        use crate::pluginbuildfile::checks::test_ws::{walk, ws};
+        use hcore::htvalue::Value;
+        let tmp = ws(&[("pkg/BUILD", "X = 1\n"), ("pkg/more.BUILD", "Y = 1\n")]);
+        let graph = walk(tmp.path(), "pkg").expect("walk");
+        for kind in [CheckKind::FormatCheck, CheckKind::Format] {
+            let def = |files: &[&str]| {
+                let addr = hmodel::htaddr::Addr::new(
+                    hmodel::htpkg::PkgBuf::from("pkg"),
+                    kind.name().to_string(),
+                    Default::default(),
+                );
+                let mut spec = format_spec(addr, kind, &graph, ChecksOptions::default());
+                let files = files.iter().map(|f| Value::String((*f).to_string()));
+                spec.config
+                    .insert(format_keys::FILES.to_string(), Value::List(files.collect()));
+                parse_spec(spec, "v1")
+            };
+            let sorted = def(&["pkg/BUILD", "pkg/more.BUILD"]);
+            let other = def(&["pkg/more.BUILD", "pkg/BUILD", "pkg/more.BUILD"]);
+            assert_eq!(sorted.hash, other.hash, "{kind:?}");
+            assert_eq!(
+                serde_json::to_value(&sorted).expect("def"),
+                serde_json::to_value(&other).expect("def"),
+                "{kind:?}"
+            );
+            let ids: Vec<&str> = sorted.inputs.iter().map(|i| i.origin_id.as_str()).collect();
+            assert_eq!(ids, ["files", "files"], "{kind:?}");
+        }
+    }
+
     /// Every formatter fixture's input and expected output.
     fn fixtures() -> Vec<(String, String)> {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../xstarlark-fmt/testdata");

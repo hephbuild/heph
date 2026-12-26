@@ -1551,7 +1551,7 @@ mod tests {
 
     /// A target is requested (`ResultStart`) before its deps resolve, so its
     /// wait on them must not count toward its duration. The production case: a
-    /// relocating `group` over a Go binary was listed at 47s, the time the Go
+    /// `relocate` of a Go binary was listed at 47s, the time the Go
     /// link took, while its own run took milliseconds.
     #[test]
     fn slowest_counts_from_execute_start_not_from_the_wait_on_deps() {

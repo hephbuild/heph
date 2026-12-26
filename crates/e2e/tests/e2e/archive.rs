@@ -7,7 +7,6 @@
 //! targets' outputs, `archive.extract` unpacks the result, and the real engine
 //! stages, hashes and caches both. See `docs/ARCHIVE.md`.
 
-use heph::engine::PluginParts;
 use heph::{pluginarchive, pluginbuildfile, pluginexec};
 use std::io::Read as _;
 use std::sync::Arc;
@@ -16,9 +15,7 @@ use std::sync::Arc;
 /// does.
 pub(crate) fn archive_plugin(builder: htestkit::WorkspaceBuilder) -> htestkit::WorkspaceBuilder {
     builder.with_plugin(pluginarchive::PLUGIN_NAME, |_| {
-        Ok(PluginParts::default()
-            .with_managed_driver(Box::new(pluginarchive::extract::Driver))
-            .with_managed_driver(Box::new(pluginarchive::create::Driver)))
+        Ok(crate::common::archive_parts())
     })
 }
 
@@ -386,8 +383,8 @@ target(
 }
 
 /// One binary out of an unpacked archive is a tool: `archive.extract`'s
-/// output is a directory, and a group with `include` picks the binary out
-/// of it.
+/// output is a directory, and a `relocate` with `include` picks the binary
+/// out of it.
 #[tokio::test]
 async fn a_file_picked_out_of_an_extracted_archive_is_a_tool() -> anyhow::Result<()> {
     let ws = workspace()?;
@@ -402,7 +399,7 @@ target(
     out = "pack.tar.gz",
 )
 target(name = "unpacked", driver = "archive.extract", src = ":pack")
-target(name = "b_tool", driver = "group", deps = [":unpacked"], include = ["p/unpacked/sub/b.sh"])
+target(name = "b_tool", driver = "relocate", dep = ":unpacked", include = ["p/unpacked/sub/b.sh"])
 target(
     name = "use",
     driver = "bash",

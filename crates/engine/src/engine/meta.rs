@@ -1,5 +1,5 @@
 use crate::engine::driver::TargetAddr;
-use crate::engine::driver::targetdef::{Input, InputMode};
+use crate::engine::driver::targetdef::{Input, InputMode, TOOL_HINT_ANNOTATION, wants_source_map};
 use crate::engine::expand::{ExpandedInputs, PartialExpansion};
 use crate::engine::key_record::KeyRecord;
 use crate::engine::request_state::{AddrKey, RequestState};
@@ -95,24 +95,25 @@ impl Engine {
 
         // `results` is the hashed inputs' results, index for index.
         let deps = inputs
-            .iter()
-            .filter(|input| input.hashed)
+            .key_inputs()
+            .map(|(_, input)| input)
             .zip(results.iter().map(|r| &**r));
         let hashin = self.hashin(&def, deps).with_context(|| "hashin")?;
 
         Ok(ResultMeta { hashin })
     }
 
-    /// The cache key (format `k2`, D4).
+    /// The cache key (format `k3`, D4).
     ///
-    /// A preamble — `k2\0`, the driver name and the def hash, each behind its
+    /// A preamble — `k3\0`, the driver name and the def hash, each behind its
     /// u64-LE length — then one record per hashed input in `deps` (see
     /// [`write_record`]). The records are sorted bytewise, so the inputs'
     /// order never reaches the key; they are a multiset, so a dep listed twice
     /// contributes twice. All records share one buffer, and each is streamed
     /// into the hasher in sorted order: no copy of a hashout is made.
     ///
-    /// A dep's addr reaches no key: under `HEPH_DEBUG_HASH` each record is
+    /// A dep's addr reaches no key, but for a tool's package and the producer
+    /// of an input in the source map: under `HEPH_DEBUG_HASH` each record is
     /// noted in the trace with the dep, its selection and every keyed entry
     /// (a note hashes nothing), so a diff of two traces says which dep, group
     /// and kind moved.
@@ -239,10 +240,10 @@ pub(crate) fn matcher_for(r: &TargetAddr) -> OutputMatcher {
 }
 
 /// The key format's tag, first in every key. Bumped when what a key means
-/// changes; `k2` is never reused (K6).
-const KEY_FORMAT: &[u8] = b"k2\0";
+/// changes; `k2` and `k3` are never reused (K6).
+const KEY_FORMAT: &[u8] = b"k3\0";
 
-/// A record's first byte: its input's [`InputMode`].
+/// An input's [`InputMode`].
 const MODE_STANDARD: u8 = 0;
 const MODE_LINK: u8 = 1;
 const MODE_TOOL: u8 = 2;
@@ -366,9 +367,20 @@ struct RecordScratch<'a> {
     entries: Vec<&'a ArtifactMeta>,
 }
 
-/// Append `input`'s key record to `buf` (K2, D4): its mode, its selected
-/// group (or none), its sorted filters, and its [`keyed_entries`] sorted by
-/// `(hashout, group, kind)`. Every variable-length field is behind its u64-LE
+/// Append `input`'s key record to `buf` (K2, D4), in this order:
+///
+/// 1. its `origin_id`, where the run reads it; then a flag byte, and its
+///    producer's whole address when the run is told it
+///    ([`wants_source_map`]);
+/// 2. its `runtime` flag, its annotations but the tool hint, which is text for
+///    the user, and its mode. A tool's mode is followed by its producer's
+///    package: a tool is staged as a package directory the run is told of
+///    (`$TOOL_<G>_ROOT`), and no hashout says where in a file's path the
+///    package ends;
+/// 3. its selected group (or none) and its sorted filters;
+/// 4. its [`keyed_entries`] sorted by `(hashout, group, kind)`.
+///
+/// Every number is a u64-LE, every variable-length field is behind its u64-LE
 /// length, every list behind its u64-LE count, so no two records encode the
 /// same, and a record ends where its own bytes say.
 fn write_record<'a>(
@@ -378,11 +390,33 @@ fn write_record<'a>(
     meta: &'a [ArtifactMeta],
 ) -> anyhow::Result<()> {
     let r = &input.r#ref;
-    buf.push(match input.mode {
-        InputMode::Standard => MODE_STANDARD,
-        InputMode::Link => MODE_LINK,
-        InputMode::Tool => MODE_TOOL,
-    });
+    put_bytes(buf, input.origin_id.as_bytes());
+    if wants_source_map(&input.annotations) {
+        buf.push(1);
+        put_bytes(buf, r.r#ref.format().as_bytes());
+    } else {
+        buf.push(0);
+    }
+    buf.push(u8::from(input.runtime));
+    let annotations = || {
+        input
+            .annotations
+            .iter()
+            .filter(|(k, _)| k.as_str() != TOOL_HINT_ANNOTATION)
+    };
+    put_len(buf, annotations().count());
+    for (k, v) in annotations() {
+        put_bytes(buf, k.as_bytes());
+        put_bytes(buf, v.as_bytes());
+    }
+    match input.mode {
+        InputMode::Standard => buf.push(MODE_STANDARD),
+        InputMode::Link => buf.push(MODE_LINK),
+        InputMode::Tool => {
+            buf.push(MODE_TOOL);
+            put_bytes(buf, r.r#ref.package.as_str().as_bytes());
+        }
+    }
     match &r.output {
         Some(group) => {
             buf.push(1);
@@ -423,6 +457,15 @@ fn write_record<'a>(
     Ok(())
 }
 
+/// `input`'s key record over its dep's `meta`, as a `hashin` holds it
+/// ([`write_record`]), for a key made elsewhere that must tell apart what a
+/// `hashin` does: the credential key of a producer.
+pub(crate) fn key_record(input: &Input, meta: &[ArtifactMeta]) -> anyhow::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    write_record(&mut buf, &mut RecordScratch::default(), input, meta)?;
+    Ok(buf)
+}
+
 fn put_len(buf: &mut Vec<u8>, len: usize) {
     buf.extend_from_slice(&(len as u64).to_le_bytes());
 }
@@ -451,7 +494,7 @@ fn describe_record(input: &Input, meta: &[ArtifactMeta]) -> String {
 mod tests {
     use super::*;
     use crate::engine::Config;
-    use crate::engine::driver::targetdef::{CacheConfig, TargetDef};
+    use crate::engine::driver::targetdef::{CacheConfig, SOURCE_MAP_ANNOTATION, TargetDef};
     use hmodel::htpkg::PkgBuf;
     use hplugin::eresult::ArtifactMeta;
     use std::collections::BTreeMap;
@@ -527,6 +570,111 @@ mod tests {
             .expect("hashin")
     }
 
+    /// The bytes of one key record.
+    fn record(input: &Input, res: &EResult) -> Vec<u8> {
+        key_record(input, &res.artifacts_meta).expect("record")
+    }
+
+    /// Golden freeze of a record's bytes in each form. A change moves every
+    /// key: bump `KEY_FORMAT` with it.
+    #[test]
+    fn record_bytes_are_frozen() {
+        let res = res([out("h1", "g")]);
+        let mut input = input_mode("//dep:a|g", InputMode::Tool);
+        input.annotations = BTreeMap::from([
+            ("k".to_owned(), "v".to_owned()),
+            (TOOL_HINT_ANNOTATION.to_owned(), "install it".to_owned()),
+        ]);
+        // Its annotation `k`, and after it: mode and the tool's package,
+        // selection, no filter, one entry.
+        let k: &[u8] = b"\x01\0\0\0\0\0\0\0k\x01\0\0\0\0\0\0\0v";
+        let rest: &[u8] = b"\x02\x03\0\0\0\0\0\0\0dep\
+            \x01\x01\0\0\0\0\0\0\0g\
+            \0\0\0\0\0\0\0\0\
+            \x01\0\0\0\0\0\0\0\
+            \x00\x01\0\0\0\0\0\0\0g\x02\0\0\0\0\0\0\0h1";
+        // The id, the address flag with what it announces, runtime, and the
+        // count of annotations.
+        let check = |annotation: Option<(&str, &str)>, head: &[u8]| {
+            let mut input = input.clone();
+            input
+                .annotations
+                .extend(annotation.map(|(k, v)| (k.to_owned(), v.to_owned())));
+            let got = record(&input, &res);
+            assert!(got.starts_with(head), "{annotation:?}: {got:?}");
+            assert!(got.ends_with(rest), "{annotation:?}: {got:?}");
+            got
+        };
+        let plain = b"\x04\0\0\0\0\0\0\0dep0\x00\x01\x01\0\0\0\0\0\0\0";
+        assert_eq!(check(None, plain), [plain, k, rest].concat());
+        check(
+            Some((SOURCE_MAP_ANNOTATION, "true")),
+            b"\x04\0\0\0\0\0\0\0dep0\x01\x07\0\0\0\0\0\0\0//dep:a\x01\x02\0\0\0\0\0\0\0",
+        );
+        // Asked for by no other value.
+        check(
+            Some((SOURCE_MAP_ANNOTATION, "false")),
+            b"\x04\0\0\0\0\0\0\0dep0\x00\x01\x02\0\0\0\0\0\0\0",
+        );
+    }
+
+    /// The key of the inputs `(ref, origin id, content)`, in order, each
+    /// carrying `annotation`.
+    fn key_annotated(
+        engine: &Engine,
+        annotation: Option<(&str, &str)>,
+        inputs: &[(&str, &str, &str)],
+    ) -> String {
+        let deps: Vec<_> = inputs
+            .iter()
+            .map(|(r, origin_id, content)| {
+                let mut input = input(r);
+                input.origin_id = (*origin_id).to_owned();
+                input
+                    .annotations
+                    .extend(annotation.map(|(k, v)| (k.to_owned(), v.to_owned())));
+                (input, dep(&[content]))
+            })
+            .collect();
+        key(engine, &deps)
+    }
+
+    /// A key binds which content is read under which id, and no address:
+    /// trading ids moves it, a rename does not. The id is opaque: two that
+    /// differ in any byte are two places.
+    #[test]
+    fn ids_bind_content_not_addresses() {
+        let (engine, _dir) = test_engine();
+        let two = |a, b| key_annotated(&engine, None, &[a, b]);
+        let base = two(("//p:a", "x", "1"), ("//p:b", "y", "2"));
+        assert_ne!(base, two(("//p:a", "y", "1"), ("//p:b", "x", "2")));
+        assert_eq!(base, two(("//p:c", "x", "1"), ("//q:d", "y", "2")));
+        assert_ne!(base, two(("//p:a", "x|0", "1"), ("//p:b", "y", "2")));
+    }
+
+    /// The order of inputs that share an id reaches no key: a driver whose
+    /// result depends on it puts it in the ids.
+    #[test]
+    fn order_reaches_no_key() {
+        let (engine, _dir) = test_engine();
+        let two = |a, b| key_annotated(&engine, None, &[a, b]);
+        let (a, b) = (("//p:a", "d", "1"), ("//p:b", "d", "2"));
+        assert_eq!(two(a, b), two(b, a));
+    }
+
+    /// Of one content, a tool's key moves with its package, where it is
+    /// staged, and not with its name. A dep's moves with neither.
+    #[test]
+    fn a_tools_package_is_keyed() {
+        let (engine, _dir) = test_engine();
+        let key = |r: &str, mode| key(&engine, &[(input_mode(r, mode), dep(&["1"]))]);
+        let tool = |r| key(r, InputMode::Tool);
+        assert_eq!(tool("//p:a"), tool("//p:b"));
+        assert_ne!(tool("//p:a"), tool("//p/q:a"));
+        let standard = |r| key(r, InputMode::Standard);
+        assert_eq!(standard("//p:a"), standard("//p/q:b"));
+    }
+
     /// The hashin of a `bash` target over `deps`.
     fn key(engine: &Engine, deps: &[(Input, EResult)]) -> String {
         key_of(engine, &ext_def("bash", vec![1, 2, 3]), deps)
@@ -552,7 +700,7 @@ mod tests {
     /// the format tag, the driver name, the target-def hash, and one record per
     /// hashed input. A change to this constant means the cache key drifted —
     /// every cached artifact across versions would silently invalidate, so
-    /// this value must not change casually. Re-pinned once, for `k2` (K6).
+    /// this value must not change casually. Re-pinned for `k2` and `k3` (K6).
     #[test]
     fn hashin_is_stable_and_keyed_on_driver_and_inputs() {
         let (engine, _dir) = test_engine();
@@ -560,7 +708,7 @@ mod tests {
         let deps = [dep(&["ccc", "aaa"]), dep(&["bbb"])];
 
         let h = hashin_of(&engine, &def, &deps);
-        assert_eq!(h, "1bcb9701906e251c", "cache-key digest must stay stable");
+        assert_eq!(h, "656e4dc93fc14995", "cache-key digest must stay stable");
 
         // Driver name and input hashouts both fold into the key.
         assert_ne!(
@@ -583,6 +731,19 @@ mod tests {
             key_of(&engine, &def, &renamed),
             "a dep's addr is not part of the cache key"
         );
+    }
+
+    /// An input in the source map keys its producer, whose address the run is
+    /// told: a rename misses.
+    #[test]
+    fn a_source_mapped_input_keys_its_producer() {
+        let (engine, _dir) = test_engine();
+        let renamed = |annotation| {
+            key_annotated(&engine, Some(annotation), &[("//p:a", "d", "1")])
+                != key_annotated(&engine, Some(annotation), &[("//p:c", "d", "1")])
+        };
+        assert!(renamed((SOURCE_MAP_ANNOTATION, "true")));
+        assert!(!renamed((SOURCE_MAP_ANNOTATION, "false")));
     }
 
     /// Who declared a merged transitive is the engine's record beside the
@@ -619,7 +780,7 @@ mod tests {
             hashin_of(&engine, &recorded, &deps),
             hashin_of(&engine, &bare, &deps)
         );
-        assert_eq!(hashin_of(&engine, &recorded, &deps), "1bcb9701906e251c");
+        assert_eq!(hashin_of(&engine, &recorded, &deps), "656e4dc93fc14995");
     }
 
     /// A target with no hashed dep folds nothing after the preamble. A dep
@@ -630,7 +791,7 @@ mod tests {
     fn hashin_of_deps_with_no_artifacts_keeps_their_records() {
         let (engine, _dir) = test_engine();
         let none = hashin_over(&engine, &[]);
-        assert_eq!(none, "a7f2fbbf65cf4977", "a no-dep key must not move");
+        assert_eq!(none, "e27008e10da31a0b", "a no-dep key must not move");
         let one = hashin_over(&engine, &[dep(&[])]);
         assert_ne!(one, none);
         assert_ne!(hashin_over(&engine, &[dep(&[]), dep(&[])]), one);
@@ -648,7 +809,7 @@ mod tests {
 
         let forward = hashin_over(&engine, &[dep(&refs)]);
         assert_eq!(
-            forward, "6cb2dc2ed3003edc",
+            forward, "84797034ead61538",
             "a many-artifact key must not move"
         );
 
@@ -810,14 +971,7 @@ mod tests {
         // with that record.
         let dep_in = input("//dep:a");
         let dep_res = dep(&["h"]);
-        let mut record = Vec::new();
-        write_record(
-            &mut record,
-            &mut RecordScratch::default(),
-            &dep_in,
-            &dep_res.artifacts_meta,
-        )
-        .expect("record");
+        let record = record(&dep_in, &dep_res);
         let mut longer_hash = vec![1, 2, 3];
         longer_hash.extend_from_slice(&record);
         assert_ne!(

@@ -491,8 +491,8 @@ mod tests {
 
     /// A missing dep reached through two dependents, built as the engine
     /// builds it: the cause is the `MissingDep`'s words alone. No
-    /// dependent's `InputDefFailed` says its internal option id (`dep||0`)
-    /// or the address again, and the not-found under it, which it says, is
+    /// dependent's `InputDefFailed` says its `origin_id` (`dep|lib`) or the
+    /// address again, and the not-found under it, which it says, is
     /// not repeated; it stays downcastable.
     #[test]
     fn a_missing_dep_is_said_once_without_option_ids() {
@@ -509,7 +509,7 @@ mod tests {
                 shared(e).context(InputDefFailed {
                     input: addr(input),
                     declarer: addr(declarer),
-                    origin_id: "dep||0".to_owned(),
+                    origin_id: "dep|lib".to_owned(),
                 }),
                 Boundary::GetDef,
                 &addr(declarer),

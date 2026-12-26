@@ -16,7 +16,7 @@
 //! environment.
 
 use crate::plugingo::addr_util::{LibUse, import_path_to_dep_group, lib_dep_ref};
-use crate::plugingo::deps::{DepShape, dep_inputs, dep_origin};
+use crate::plugingo::deps::{DepShape, dep_inputs, dep_origin, one_listed};
 use crate::plugingo::factors::{BuildMode, Factors};
 use crate::plugingo::listed;
 use crate::plugingo::parse_util::{def_hash, pkg_outputs};
@@ -41,7 +41,6 @@ use hplugin::provider::TargetSpec;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::hash::{Hash, Hasher};
-use std::io::BufRead;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -155,8 +154,7 @@ struct GoLinkSpec {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct LinkLib {
     import_path: String,
-    /// The dep's address as parsed against the target's package, so `:x` and
-    /// `//pkg:x` hash alike.
+    /// The dep's address, for errors. Off the hash.
     addr: String,
 }
 
@@ -165,8 +163,6 @@ struct GoLinkDef {
     goos: String,
     goarch: String,
     go_version: String,
-    /// The toolchain tool's address, formatted.
-    toolchain: String,
     /// See [`GoLinkSpec::toolchain_probe`]. Only whether it is set reaches the
     /// hash (D35).
     toolchain_probe: Option<Deferred<String>>,
@@ -177,7 +173,7 @@ struct GoLinkDef {
     test_binary: bool,
     /// Empty for a test link (main archive in [`TESTMAIN_DEP_GROUP`]).
     main_import_path: String,
-    /// The main archive's dep address.
+    /// The main archive's dep address, for errors. Off the hash.
     main_addr: String,
     /// Sorted by import path, which is the order the importcfg is written in.
     libs: Vec<LinkLib>,
@@ -207,57 +203,78 @@ fn main_group(main_import_path: &str) -> String {
 }
 
 /// Bump to invalidate every cached `go.link` binary whenever the link command
-/// shape changes.
-const GO_LINK_FORMAT_VERSION: u32 = 2;
+/// shape changes. 3: no address of a dep or of the toolchain in the hash.
+const GO_LINK_FORMAT_VERSION: u32 = 3;
 
 impl Hash for GoLinkDef {
     fn hash<H: Hasher>(&self, state: &mut H) {
+        // Every field by name, so a new one is hashed or says why not.
+        let Self {
+            goos,
+            goarch,
+            go_version,
+            toolchain_probe,
+            goexperiment,
+            buildmode,
+            race,
+            test_binary,
+            main_import_path,
+            // The run names it in errors only.
+            main_addr: _,
+            libs,
+            flags,
+            out_group,
+            out_path,
+            // A hashed input.
+            runner: _,
+        } = self;
         GO_LINK_FORMAT_VERSION.hash(state);
-        self.go_version.hash(state);
+        crate::plugingo::toolchain::hashed_gotool(go_version).hash(state);
         // The toolchain's content reaches the key through its tool input's
         // hashout. Never the probe reference's text: it names the runner,
         // whose address is in no def hash (D35). The engine adds the
         // runtime-read marker.
-        self.toolchain.hash(state);
-        self.toolchain_probe.is_some().hash(state);
-        self.goos.hash(state);
-        self.goarch.hash(state);
+        toolchain_probe.is_some().hash(state);
+        goos.hash(state);
+        goarch.hash(state);
         // Sorted at parse.
-        self.goexperiment.hash(state);
+        goexperiment.hash(state);
         // Derived from goos and race today, hashed in its own right so a change
         // to that rule re-keys every link it touches.
-        crate::plugingo::factors::cgo_enabled_value(&self.goos, self.race).hash(state);
-        self.buildmode.hash(state);
-        self.race.hash(state);
-        self.test_binary.hash(state);
-        self.out_group.hash(state);
-        self.out_path.hash(state);
+        crate::plugingo::factors::cgo_enabled_value(goos, *race).hash(state);
+        buildmode.hash(state);
+        race.hash(state);
+        test_binary.hash(state);
+        out_group.hash(state);
+        out_path.hash(state);
         // Tagged, so a test link cannot alias a binary whose main import path
         // happens to be empty-equivalent.
-        if self.main_import_path.is_empty() {
+        if main_import_path.is_empty() {
             0u8.hash(state);
         } else {
             1u8.hash(state);
-            self.main_import_path.hash(state);
+            main_import_path.hash(state);
         }
-        self.main_addr.hash(state);
-        // Which archive went to which import path. `hashin` hashes the deps'
-        // content as a sorted set, which loses the pairing, and a swapped pair
-        // is a different binary. Sorted at parse.
-        self.libs.len().hash(state);
-        for lib in &self.libs {
-            lib.import_path.hash(state);
-            lib.addr.hash(state);
+        // The import paths the importcfg names, sorted at parse. Which archive
+        // each one links is in the key through the archive's input: its
+        // `origin_id` names the import path's dep group, beside the archive's
+        // content. Its address is for errors.
+        libs.len().hash(state);
+        for LinkLib {
+            import_path,
+            addr: _,
+        } in libs
+        {
+            import_path.hash(state);
         }
         // In order, as the raw text: a `${read://…}` producer's content reaches
         // the key through its input, so the reference itself is what is hashed.
-        self.flags.hash(state);
-        // Not hashed:
+        flags.hash(state);
+        // Nor is anything the def does not hold:
         // - the GOCACHE directory: sandbox-local, and `go tool link` reads no
         //   build cache, so it cannot change the binary;
         // - the per-group dep counts: each group is checked at parse to hold
         //   exactly one dep, and the deps are inputs the engine hashes;
-        // - `runner`: a hashed input (see the field);
         // - resources: what the run reserved must not change its output.
     }
 }
@@ -303,12 +320,13 @@ impl ManagedDriver for GoLinkDriver {
         let spec = GoLinkSpec::from(&req.target_spec.config).context("parse go.link config")?;
 
         // Archives and `link.deps` files are staged as they are.
-        let mut inputs = dep_inputs(&spec.deps, &pkg, |_, _| DepShape::staged(&[]))?;
+        let (mut inputs, _) = dep_inputs(&spec.deps, &pkg, &[], |_, _| DepShape::staged(&[]))?;
 
         // The toolchain, as the tool `go`: read-only and staged per file (I3).
-        let (toolchain, toolchain_name) =
-            crate::plugingo::toolchain::action_toolchain_input(&spec.go_version, self.host)?;
-        inputs.push(toolchain);
+        inputs.push(crate::plugingo::toolchain::action_toolchain_input(
+            &spec.go_version,
+            self.host,
+        )?);
 
         let main_addr = single_dep(
             &spec.deps,
@@ -372,7 +390,6 @@ impl ManagedDriver for GoLinkDriver {
             goos: spec.goos,
             goarch: spec.goarch,
             go_version: spec.go_version,
-            toolchain: toolchain_name,
             toolchain_probe: spec.toolchain_probe,
             goexperiment,
             buildmode: spec.buildmode,
@@ -446,7 +463,7 @@ fn pair_archives<'d, 'l>(
 ) -> anyhow::Result<Vec<(&'d str, &'l Path)>> {
     libs.iter()
         .map(|lib| {
-            let origin = dep_origin(&import_path_to_dep_group(&lib.import_path), 0);
+            let origin = dep_origin(&import_path_to_dep_group(&lib.import_path));
             let list = lists.get(origin.as_str()).with_context(|| {
                 format!(
                     "no staged archive for {} (from {})",
@@ -458,31 +475,20 @@ fn pair_archives<'d, 'l>(
         .collect()
 }
 
-/// The first file a dep's list names: the archive of a one-output lib.
-fn first_listed(list: &Path, producer: &str) -> anyhow::Result<String> {
-    let f =
-        std::fs::File::open(list).with_context(|| format!("open the dep list of {producer}"))?;
-    for line in std::io::BufReader::new(f).lines() {
-        let line = line.with_context(|| format!("read the dep list of {producer}"))?;
-        if !line.is_empty() {
-            return Ok(line);
-        }
-    }
-    anyhow::bail!("{producer} staged no archive")
+/// The one archive a dep's list names.
+fn listed_archive(list: &Path, producer: &str, ws: &Path) -> anyhow::Result<std::path::PathBuf> {
+    one_listed(list, producer, ws, "archive", |_| true)
 }
 
 /// The importcfg: one `packagefile <import>=<archive>` per lib, in `libs`
-/// order (sorted by import path).
-fn importcfg(libs: &[LinkLib], lists: &HashMap<&str, &Path>) -> anyhow::Result<String> {
+/// order (sorted by import path). `ws` is the sandbox's workspace dir.
+fn importcfg(libs: &[LinkLib], lists: &HashMap<&str, &Path>, ws: &Path) -> anyhow::Result<String> {
+    use std::fmt::Write as _;
     let pairs = pair_archives(libs, lists)?;
     let mut out = String::new();
     for ((ip, list), lib) in pairs.into_iter().zip(libs) {
-        let archive = first_listed(list, &lib.addr)?;
-        out.push_str("packagefile ");
-        out.push_str(ip);
-        out.push('=');
-        out.push_str(&archive);
-        out.push('\n');
+        let archive = listed_archive(list, &lib.addr, ws)?;
+        writeln!(out, "packagefile {ip}={}", archive.display()).context("format importcfg")?;
     }
     Ok(out)
 }
@@ -520,7 +526,7 @@ fn link_args(
     importcfg: &Path,
     flags: Vec<String>,
     out: &Path,
-    main_archive: String,
+    main_archive: std::path::PathBuf,
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec![
         "-importcfg".into(),
@@ -602,13 +608,13 @@ impl GoLinkDriver {
         }
 
         let lists = list_paths_by_origin(&req.inputs);
-        let cfg = importcfg(&def.libs, &lists)?;
+        let cfg = importcfg(&def.libs, &lists, &req.sandbox_ws_dir)?;
         let importcfg_path = work.join("importcfg");
         std::fs::write(&importcfg_path, cfg).context("write importcfg")?;
         let main_list = lists
-            .get(dep_origin(&def.main_group(), 0).as_str())
+            .get(dep_origin(&def.main_group()).as_str())
             .with_context(|| format!("no staged archive for the main package {}", def.main_addr))?;
-        let main_archive = first_listed(main_list, &def.main_addr)?;
+        let main_archive = listed_archive(main_list, &def.main_addr, &req.sandbox_ws_dir)?;
 
         let mut flags = Vec::with_capacity(def.flags.len());
         for flag in &def.flags {
@@ -1034,7 +1040,7 @@ mod tests {
                 .into_iter()
                 .map(|(group, name)| {
                     let archive = self.ws().join("archives").join(format!("{name}.a"));
-                    staged(&lists, &dep_origin(&group, 0), &archive)
+                    staged(&lists, &dep_origin(&group), &archive)
                 })
                 .collect();
             let goroot = self.goroot();
@@ -1051,6 +1057,16 @@ mod tests {
             def: &TargetDef,
             deferred: &[(&str, &str)],
         ) -> anyhow::Result<ManagedRunResponse> {
+            self.run_with(def, deferred, self.inputs(def.def::<GoLinkDef>()))
+                .await
+        }
+
+        async fn run_with(
+            &self,
+            def: &TargetDef,
+            deferred: &[(&str, &str)],
+            inputs: Vec<ManagedRunInput>,
+        ) -> anyhow::Result<ManagedRunResponse> {
             let id = "t".to_string();
             let mut request = hplugin::driver::RunRequest::new(&id, def, self.dir.path());
             for (raw, v) in deferred {
@@ -1064,7 +1080,7 @@ mod tests {
                 sandbox_dir: self.dir.path().to_path_buf(),
                 sandbox_ws_dir: self.ws(),
                 sandbox_pkg_dir: self.ws().join("app"),
-                inputs: self.inputs(def.def::<GoLinkDef>()),
+                inputs,
             };
             let ct = hcore::hasync::StdCancellationToken::new();
             GoLinkDriver::new().run(req, &ct).await
@@ -1250,6 +1266,50 @@ mod tests {
         );
     }
 
+    /// A lib, or the main package, that stages two archives is refused: the
+    /// order a group lists its deps in is not in the link's key, so
+    /// linking the first one listed would serve a stale binary.
+    #[tokio::test]
+    async fn two_archives_where_one_is_expected_are_refused() {
+        let def = parse(spec(1, &[])).await;
+        for (group, producer) in [
+            (import_path_to_dep_group(&lib_ip(0)), lib_addr(0)),
+            (
+                def.def::<GoLinkDef>().main_group(),
+                def.def::<GoLinkDef>().main_addr.clone(),
+            ),
+        ] {
+            for order in [["one.a", "two.a"], ["two.a", "one.a"]] {
+                let sb = Sandbox::new(None);
+                let inputs = sb.inputs(def.def::<GoLinkDef>());
+                let list = inputs
+                    .iter()
+                    .find(|m| m.input.origin_id == dep_origin(&group))
+                    .and_then(|m| m.list_path.clone())
+                    .expect("the group's list");
+                let lines = order.map(|a| sb.ws().join(a).display().to_string());
+                std::fs::write(list, lines.join("\n")).expect("write list");
+                let e = sb
+                    .run_with(&def, &[], inputs)
+                    .await
+                    .err()
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{producer} staged two archives, one was linked: {:?}",
+                            order[0]
+                        )
+                    });
+                let e = format!("{e:#}");
+                assert!(
+                    [producer.as_str(), "one.a", "two.a"]
+                        .iter()
+                        .all(|want| e.contains(want)),
+                    "{e}"
+                );
+            }
+        }
+    }
+
     /// D2: the importcfg comes from each lib's own group, sorted by import
     /// path; and pairing libs with their lists is linear.
     #[tokio::test]
@@ -1284,7 +1344,7 @@ mod tests {
             .collect();
         let origins: Vec<String> = libs
             .iter()
-            .map(|l| dep_origin(&import_path_to_dep_group(&l.import_path), 0))
+            .map(|l| dep_origin(&import_path_to_dep_group(&l.import_path)))
             .collect();
         let path = Path::new("/l");
         let lists: HashMap<&str, &Path> = origins.iter().map(|o| (o.as_str(), path)).collect();
@@ -1352,7 +1412,10 @@ mod tests {
 
     /// D12: every hashed field moves the def hash; resources and the runner
     /// (a hashed input, not part of the def) do not, and neither does the
-    /// order of `goexperiment` or `import_paths`.
+    /// order of `goexperiment` or `import_paths`. Which target makes an
+    /// archive does not either (`parse_pins`): the archive's group and content
+    /// are in the key, as plugingo-e2e's
+    /// `link_key_holds_the_archive_of_each_import_path_not_its_address` shows.
     #[tokio::test]
     async fn link_def_hash_moves_with_each_field() {
         let base = parse(spec(2, &["-X", "main.v=1"])).await.hash;
@@ -1394,28 +1457,6 @@ mod tests {
                     import_path_to_dep_group("example.com/other"),
                     list(&["//app:build_lib"]),
                 );
-                sp
-            }),
-            ("main addr", {
-                let mut sp = spec(2, &["-X", "main.v=1"]);
-                let Some(Value::Map(deps)) = sp.config.get_mut("deps") else {
-                    panic!("deps");
-                };
-                deps.insert(
-                    import_path_to_dep_group("example.com/app"),
-                    list(&["//app:other_lib"]),
-                );
-                sp
-            }),
-            ("lib pairing", {
-                // Same two addresses, swapped between the import paths: the
-                // inputs' content is the same set, the binary is not.
-                let mut sp = spec(2, &["-X", "main.v=1"]);
-                let Some(Value::Map(deps)) = sp.config.get_mut("deps") else {
-                    panic!("deps");
-                };
-                deps.insert(import_path_to_dep_group(&lib_ip(0)), list(&[&lib_addr(1)]));
-                deps.insert(import_path_to_dep_group(&lib_ip(1)), list(&[&lib_addr(0)]));
                 sp
             }),
         ];

@@ -32,7 +32,9 @@ pub const DRIVER_NAME: &str = "extract";
 /// what an archive produces (modes, what is refused, link handling, a gz's
 /// file name and mode). A change to how an omitted `format` is inferred bumps
 /// [`INFERENCE_VERSION`] instead, which moves only the inferring targets.
-const EXTRACT_FORMAT_VERSION: u32 = 1;
+///
+/// 2: the def hash no longer holds `src`'s address.
+const EXTRACT_FORMAT_VERSION: u32 = 2;
 
 /// Bump when the rules that infer an omitted `format` change
 /// ([`infer_format`], `Format::infer`'s suffixes, `Format::sniff`'s
@@ -77,10 +79,10 @@ struct ExtractSpec {
     /// --strip-components`. An entry with no more components than this is
     /// skipped; an archive from which nothing remains is an error.
     strip_components: u32,
-    /// Glob patterns (a string or a list, the syntax of `group`'s `include`)
-    /// over each entry's path after `strip_components`: only the files and
-    /// links that match one are extracted, and each pattern must match one.
-    /// Empty (the default): every entry.
+    /// Glob patterns (a string or a list, the syntax of `relocate`'s
+    /// `include`) over each entry's path after `strip_components`: only the
+    /// files and links that match one are extracted, and each pattern must
+    /// match one. Empty (the default): every entry.
     include: Vec<String>,
     /// Glob patterns (`include`'s syntax and refusals) naming the extracted
     /// files that are the target's support files rather than its output:
@@ -325,7 +327,6 @@ impl ManagedDriver for Driver {
                     .with_context(|| format!("{}: `{option}`", addr.format()))?;
             }
         }
-        let executable = spec.executable;
 
         let pkg = addr.package.clone();
         let src = TargetAddr::parse(&spec.src, &pkg)
@@ -340,19 +341,37 @@ impl ManagedDriver for Driver {
                 .map_or(defaults.max_entries, NonZeroU64::get),
         };
 
+        let def = ExtractDef {
+            format,
+            strip_components: spec.strip_components,
+            include,
+            support_files,
+            executable: spec.executable,
+            limits,
+            out,
+        };
+        // Every field by name, so a new one is hashed or says why not.
+        let ExtractDef {
+            format,
+            strip_components,
+            include,
+            support_files,
+            executable,
+            // They decide only whether the run fails, and a failure is never
+            // cached; when it succeeds the tree is the same whatever the
+            // limits were, so raising one must not re-extract every archive.
+            limits: _,
+            out,
+        } = &def;
         let mut h = Xxh3::new();
         h.update(&EXTRACT_FORMAT_VERSION.to_le_bytes());
         h.update(addr.format().as_bytes());
         h.update(b"\0");
-        // The archive's bytes reach the key through the dep's hashout, so
-        // only the address goes in here — all of it: `|group` and `[filters]`
-        // pick which of the dep's files are the archive.
-        // For a gz, the output file's name derives from the dep's file name,
-        // which is keyed through the dep's hashout too.
-        h.update(src.to_string().as_bytes());
-        h.update(b"\0");
-        hash_format(&mut h, format, INFERENCE_VERSION);
-        h.update(&spec.strip_components.to_le_bytes());
+        // Not `src`: its record in the key binds the archive's bytes and its
+        // file name (a gz's output is named after it), and the `|group` and
+        // `[filters]` that pick the file. The run sees nothing of its address.
+        hash_format(&mut h, *format, INFERENCE_VERSION);
+        h.update(&strip_components.to_le_bytes());
         h.update(out.as_bytes());
         // Each only when set, so every key from before the option stays put.
         // `out` holds no NUL (`check_rel`), so the separator keeps the two
@@ -362,7 +381,7 @@ impl ManagedDriver for Driver {
         // section carries `GLOB_VERSION` (`hash_patterns`): the key holds the
         // patterns' text, and a wax upgrade that changes what one matches
         // bumps it.
-        match &executable {
+        match executable {
             ExecutableArg::Bool(false) => {}
             ExecutableArg::Bool(true) => h.update(b"\0executable"),
             ExecutableArg::Patterns(p) => {
@@ -372,16 +391,13 @@ impl ManagedDriver for Driver {
         }
         if !include.is_empty() {
             h.update(b"\0include");
-            hash_patterns(&mut h, &include);
+            hash_patterns(&mut h, include);
         }
         // Moves what is extracted, and which artifact each file lands in.
         if !support_files.is_empty() {
             h.update(b"\0support_files");
-            hash_patterns(&mut h, &support_files);
+            hash_patterns(&mut h, support_files);
         }
-        // Not `limits`: they decide only whether the run fails, and a failure
-        // is never cached; when it succeeds the tree is the same whatever the
-        // limits were, so raising one must not re-extract every archive.
         let hash = format!("{:016x}", h.digest()).into_bytes();
         // Without `support_files`, the whole directory is the output. With
         // them, the bridge collects `include`'s files as the output and
@@ -404,24 +420,16 @@ impl ManagedDriver for Driver {
                     .map(|g| collected(Content::Glob(format!("{prefix}/{g}"))))
                     .collect()
             };
-            (below_out(&include), below_out(&support_files))
+            (below_out(include), below_out(support_files))
         };
 
         Ok(ParseResponse {
             target_def: TargetDef {
                 addr: addr.clone(),
                 labels: req.target_spec.labels.clone(),
-                raw_def: Arc::new(ExtractDef {
-                    format,
-                    strip_components: spec.strip_components,
-                    include,
-                    support_files,
-                    executable,
-                    limits,
-                    out,
-                }),
+                raw_def: Arc::new(def),
                 inputs: vec![Input {
-                    dep_name: String::new(),
+                    dep_name: "src".to_string(),
                     r#ref: src,
                     mode: InputMode::Standard,
                     origin: InputOrigin::Unspecified,
@@ -651,7 +659,6 @@ mod tests {
             ("format", s("zip")),
             ("strip_components", Value::Int(1)),
             ("out", s("elsewhere")),
-            ("src", s(":b")),
         ] {
             assert_ne!(
                 hash(vec![(k, v)]).await,
@@ -675,19 +682,25 @@ mod tests {
         }
     }
 
-    /// The whole `src` reaches the hash: a group or a filter picks another
-    /// file of the same target as the archive.
+    /// `src` is keyed by its input record alone: renaming it, or moving it to
+    /// another package, keeps the def hash. The input carries the group and
+    /// the filters, which the record binds.
     #[tokio::test]
-    async fn the_src_group_and_filters_reach_the_hash() {
-        let hash = |src: &'static str| async move {
+    async fn src_stays_out_of_the_hash() {
+        let def = |src: &'static str| async move {
             parse("//pkg:t", &[("src", s(src)), ("format", s("tar"))])
                 .await
                 .unwrap()
-                .hash
         };
-        assert_ne!(hash(":a|x").await, hash(":a|y").await);
-        assert_ne!(hash(":a|x").await, hash(":a").await);
-        assert_ne!(hash(":a[x.tar]").await, hash(":a[y.tar]").await);
+        let plain = def(":a").await.hash;
+        for src in [":renamed", "//other:a", ":a|x", ":a[x.tar]"] {
+            let def = def(src).await;
+            assert_eq!(def.hash, plain, "{src}");
+            assert_eq!(
+                def.inputs[0].r#ref,
+                TargetAddr::parse(src, &def.addr.package).unwrap()
+            );
+        }
     }
 
     #[tokio::test]
@@ -886,16 +899,14 @@ mod tests {
     }
 
     /// The def hash of a target that names its format, rebuilt from the
-    /// bytes it hashed before `tar.xz`, `gz` and `executable` existed: those
-    /// must not move an existing key, `executable = False` included.
+    /// bytes it holds: an option left at its default adds nothing to it,
+    /// `executable = False` included.
     #[tokio::test]
     async fn an_existing_target_keeps_its_def_hash() {
         let pinned = |strip: u32, out: &str| {
             let mut h = Xxh3::new();
             h.update(&EXTRACT_FORMAT_VERSION.to_le_bytes());
             h.update(b"//pkg:t");
-            h.update(b"\0");
-            h.update(b"//pkg:a");
             h.update(b"\0");
             h.update(&[1]);
             h.update(b"tar.gz");
@@ -933,8 +944,8 @@ mod tests {
     #[tokio::test]
     async fn a_target_with_patterns_keeps_its_def_hash() {
         let mut h = Xxh3::new();
-        h.update(&1u32.to_le_bytes()); // EXTRACT_FORMAT_VERSION
-        h.update(b"//pkg:t\0//pkg:a\0");
+        h.update(&2u32.to_le_bytes()); // EXTRACT_FORMAT_VERSION
+        h.update(b"//pkg:t\0");
         h.update(&[1]);
         h.update(b"tar.gz\0");
         h.update(&0u32.to_le_bytes()); // strip_components

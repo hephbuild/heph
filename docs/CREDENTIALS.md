@@ -637,7 +637,7 @@ the BUILD file is refused at evaluation, naming the plugin and saying to add
 its entry:
 
 ```
-auth/BUILD:3:18-36: heph.aws.sso_profile: no plugin named "aws"; plugins with functions: auth, fs.
+auth/BUILD:3:18-36: heph.aws.sso_profile: no plugin named "aws"; plugins with functions: auth, fs, relocate.
 A plugin's functions exist once the workspace configures it: add its entry to `plugins:` in
 `.hephconfig`. See `heph inspect functions`
 ```
@@ -1877,10 +1877,8 @@ the key holds which values selected it.
 A producer source's material is keyed by the declaration that names the
 producer `P` and by `P`'s *definition* hash, as an `exec` source's is by its
 command: edit `P`'s definition (its command, its role argument) and the next
-`heph` fetches again. `P`'s input hash is not in the key, so editing `P`'s
-sources, or anything else `P` reads, keeps the cached material, and the
-identity it carries, until it expires or `heph auth login --force <addr>`
-forgets it. This is the same accepted exemption as an `exec` source's files.
+`heph` fetches again. What `P` reads, and where it reads it, is keyed beside
+the definition (`producer-inputs`, below).
 The definition joined the key in one release, so every stored producer entry
 was fetched once more after that upgrade.
 
@@ -1914,19 +1912,40 @@ upgrade, since its key moved.
 A **producer** whose dependency closure uses credentials (its own
 `credentials`, and those of every target it reaches through its inputs,
 transitively) folds each one's key after the chain's, as
-`producer-credential:<addr>:<key>` by address. Those credentials are acquired
-first to learn their keys, from the cell the producer's run and its deps'
-runs read, so the key names the identity those runs hold, its digest
-included. A producer whose closure used env-derived material is env-derived
+`producer-credential:<addr>:<key>:<digest>` by address. Those credentials are
+acquired first to learn their keys, once each however many targets use them,
+from the cell the producer's run and its deps' runs read, so the key names the
+identity those runs hold, its digest included. The last part digests who holds
+it and how:
+
+- every target of the closure that names the credential, with its position in
+  that target's `credentials` (the run sees the order: credential helpers go
+  on `PATH` in it). No definition hash holds a `credentials` list, so a
+  producer and its uncached dep trading `:admin` and `:reader`, or a producer
+  given a credential its dep already uses, mint again because of this part
+  alone;
+- the presentation it is handed over in, as declared: the chosen source's
+  `present`, or the credential's. There is no per-use `present`. A source's
+  own is in the credential's key already; the credential's is not, since it
+  changes no material, but it does change what the producer's run reads.
+
+A producer whose closure used env-derived material is env-derived
 itself: never written to disk, and keyed apart when those values change, so a
 kubeconfig minted from job 1's `oidc` token is not handed to job 2. A
-producer whose closure uses no credential keeps its key; every other stored
-producer entry is fetched once more after the upgrade.
+producer whose closure uses no credential has no such part: this rule adds
+nothing to its key.
+
+A producer's key moves whenever its definition hash does, and a heph release
+that changes how a driver computes that hash moves it for every target of the
+driver. Each stored credential such a target produced is then fetched once
+more, by running the target again. So an upgrade that changes the definition
+hash of `exec` and `bash` targets runs every producer of those two drivers
+once, whatever it reads.
 
 A producer's key folds, last, what its hashed inputs hold, as far as that is
 known without keying on the output of a target whose output need not be a
-function of its inputs (`producer-inputs:<digest>`, absent when it has no
-hashed input, so such a producer keeps its key):
+function of its inputs (`producer-inputs:<digest>`; a producer with no hashed
+input has no such part, and this rule adds nothing to its key):
 
 - an input that is cacheable, or has no hashed input of its own (a source
   file, a glob), keys on its hashouts, as `hashin` does. Editing a file the
@@ -1940,8 +1959,29 @@ hashed input, so such a producer keeps its key):
   happens to print does not, so a dep that writes a nonce or a timestamp
   does not mint again in every process.
 
-What still keys nothing: what an uncached input's run reads that it does not
-declare (the network, a host file), and runtime-only deps. An uncached
+Each input is keyed once for every place it is read, in the producer and in
+each uncached input under it: with the target that reads it, the record that
+target's `hashin` holds of it (where it is read, its mode, its selection;
+[CACHE_KEYS.md](CACHE_KEYS.md)) and its address. So two
+deps that trade names (`{"role": [":x"], "fallback": [":y"]}` with `:x` and
+`:y` swapped) mint again, although an `exec` or `bash` definition hash holds
+the names alone. Unlike a `hashin`, the address is always in: renaming a dep
+mints again for nothing, which is the safe way for a key that decides who a
+build acts as.
+
+What still keys nothing, in the producer and in each uncached input under it:
+
+- what a run reads that it does not declare (the network, a host file);
+- runtime-only deps (`runtime_deps`): neither which they are nor what they
+  hold, though the credentials they use are keyed as above;
+- `runtime_env` (names and values) and `runtime_pass_env` (names, and the
+  host values they pass), which no definition hash holds;
+- the value of a `${runtime_read://…}`. The definition hash holds only its
+  text, and not even that inside `runtime_env`;
+- the value of a `${read://…}` in the `present` of a credential the closure
+  uses, whose text is keyed.
+
+So never pick a role or an account through one of these. An uncached
 input-less leaf whose output is not a function of its definition (`date >
 out`) keys the producer's credential apart in every process: no typed signal
 says a run is pure, so it is over-keyed, the safe way. When a producer's
@@ -1965,7 +2005,11 @@ producer's own `hashin`, which runs its uncached deps that have inputs, is
 computed only on a miss, before the producer's flight, and finds these
 already resolved: a store hit runs none of the producer's uncached deps
 with inputs. Every stored producer entry with
-a hashed input is fetched once more after the upgrade, since its key moved.
+a hashed input is fetched once more after the upgrade, since its key moved,
+and once more after the upgrade that added where each input is read. What
+was derived under such an entry is acquired again with it. Neither asks
+anyone to sign in again: a producer does not sign in, and a sign-in's state
+(`~/.heph/auth-state`) is found by its source's declaration, not by this key.
 
 That digest is **keyed** (BLAKE3's keyed mode) with a secret of the home,
 `<home>/auth.key`: 32 random bytes at mode `0600`, created on the first acquire

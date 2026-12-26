@@ -55,7 +55,9 @@ use anyhow::Context as _;
 use async_trait::async_trait;
 use hcore::debug_hash::DebugHasher;
 use hcore::hasync::Cancellable;
-use hdriver_support::driver_managed::{ManagedDriver, ManagedRunRequest, ManagedRunResponse};
+use hdriver_support::driver_managed::{
+    ManagedDriver, ManagedRunRequest, ManagedRunResponse, dep_inputs,
+};
 use hplugin::driver::targetdef::path::{CodegenMode, Content, Path as OutPath};
 use hplugin::driver::targetdef::{Input, InputMode, InputOrigin, Output, TargetDef};
 use hplugin::driver::{
@@ -71,11 +73,9 @@ use xxhash_rust::xxh3::Xxh3Default;
 
 use super::{dep_files, ws_path};
 
-/// Origin id prefix of a `srcs` dep input. The index is in the id so a
-/// `HEPH_DEBUG_HASH` trace names the entry rather than "a src".
-fn src_origin(i: usize) -> String {
-    format!("srcs|{i}")
-}
+/// Origin id every `srcs` dep input shares: the layer is the set of their
+/// files, sorted by in-image path, and a path only one of them may fill.
+const SRCS_ORIGIN: &str = "srcs";
 
 /// Origin id of the `tar` dep input.
 const TAR_ORIGIN: &str = "tar";
@@ -266,17 +266,11 @@ struct OciLayerDef {
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 enum LayerSource {
     Srcs {
-        /// The `srcs` addresses, normalized and sorted.
-        ///
-        /// In the hash because `hashin` cannot carry them: it folds a *sorted,
-        /// unlabeled multiset* of dep hashouts, with no addr and — the sharp
-        /// edge — no output-group selector, since `inputs_result_meta` folds
-        /// every group a dep has. Without this, `srcs = [":bin|release"]` and
-        /// `[":bin|debug"]` compute the same key for two different layers.
-        ///
-        /// Sorted rather than ordered: within one layer, entries are sorted by
-        /// path and two `srcs` in either order produce the same tar.
-        srcs: Vec<String>,
+        /// How many deps `srcs` lists. Which deps is in no field: their inputs
+        /// share one id, as entries are sorted by path and two `srcs` in
+        /// either order produce the same tar, and `hashin` binds each one's
+        /// id, selected output group and content (`docs/CACHE_KEYS.md`).
+        srcs: usize,
         /// In-image prefix, with no leading `/` (tar entry names are relative).
         prefix: String,
         strip: Option<String>,
@@ -286,8 +280,8 @@ enum LayerSource {
     },
     /// A prebuilt tar, copied as it is.
     Tar {
-        /// The `tar` address, normalized. In the hash for the same reason
-        /// `srcs` is: `hashin` carries no address or output-group selector.
+        /// The `tar` address, normalized, for the run's errors. Not hashed, as
+        /// `srcs`.
         tar: String,
     },
 }
@@ -305,18 +299,27 @@ enum LayerSource {
 /// keeps being served.
 ///
 /// 2: gzip by default, and the descriptor next to the blob.
-const OCI_LAYER_FORMAT_VERSION: u32 = 2;
+///
+/// 3: the def hash no longer holds the deps' addresses.
+const OCI_LAYER_FORMAT_VERSION: u32 = 3;
 
 impl Hash for OciLayerDef {
     fn hash<H: Hasher>(&self, state: &mut H) {
+        // Every field by name, so a new one is hashed or says why not.
+        let Self {
+            out,
+            descriptor_out,
+            encoding,
+            source,
+        } = self;
         OCI_LAYER_FORMAT_VERSION.hash(state);
-        self.out.hash(state);
-        self.descriptor_out.hash(state);
+        out.hash(state);
+        descriptor_out.hash(state);
         // The media type rather than a derived `Hash`, whose discriminant
         // encoding is the compiler's business, not this format's.
-        self.encoding.media_type().hash(state);
+        encoding.media_type().hash(state);
         // A tag per source, spelled out for the same reason.
-        match &self.source {
+        match source {
             LayerSource::Srcs {
                 srcs,
                 prefix,
@@ -324,15 +327,13 @@ impl Hash for OciLayerDef {
                 mode,
             } => {
                 "srcs".hash(state);
-                srcs.hash(state);
+                (*srcs as u64).hash(state);
                 prefix.hash(state);
                 strip.hash(state);
                 mode.hash(state);
             }
-            LayerSource::Tar { tar } => {
-                "tar".hash(state);
-                tar.hash(state);
-            }
+            // The address, for the run's errors.
+            LayerSource::Tar { tar: _ } => "tar".hash(state),
         }
     }
 }
@@ -402,8 +403,6 @@ struct Entry {
     source: PathBuf,
     /// Name inside the image.
     dest: String,
-    /// The target that produced it, for the error when two collide.
-    from: String,
 }
 
 /// Whiteout markers are how a layer expresses a *deletion* at extraction time.
@@ -561,37 +560,25 @@ fn is_executable(meta: &std::fs::Metadata) -> bool {
 }
 
 /// The entries a `srcs` layer holds: every file its `srcs` produced, at its
-/// in-image path, sorted by that path. Refuses an empty layer and two files
-/// at one path.
+/// in-image path, sorted by that path. Refuses an empty layer and a path that
+/// more than one of them gives.
 fn srcs_entries(
     req: &ManagedRunRequest<'_, '_>,
-    n_srcs: usize,
     prefix: &str,
     strip: Option<&str>,
 ) -> anyhow::Result<Vec<Entry>> {
     let mut entries: Vec<Entry> = Vec::new();
     let mut stripped_none: Vec<String> = Vec::new();
-    // Per origin, not per input: a `glob()` dep reaches here as one input
-    // per matched file, and each origin's list already names all of them.
-    // `parse` gave the i-th `srcs` entry origin `src_origin(i)`.
-    for origin in (0..n_srcs).map(src_origin) {
-        let Some(src) = req.inputs.iter().find(|m| m.input.origin_id == origin) else {
-            continue;
-        };
-        let from = src.input.source_addr.to_string();
-        for path in dep_files(req, &origin)? {
-            let ws_rel = path.strip_prefix(&req.sandbox_ws_dir).unwrap_or(&path);
-            match dest_path(ws_rel, strip, prefix)? {
-                Some(dest) => {
-                    reject_whiteout(&dest)?;
-                    entries.push(Entry {
-                        source: path.clone(),
-                        dest,
-                        from: from.clone(),
-                    });
-                }
-                None => stripped_none.push(ws_rel.to_string_lossy().into_owned()),
+    // Once, not per input: the inputs share one origin, and its list already
+    // names every file of every one of them.
+    for path in dep_files(req, SRCS_ORIGIN)? {
+        let ws_rel = path.strip_prefix(&req.sandbox_ws_dir).unwrap_or(&path);
+        match dest_path(ws_rel, strip, prefix)? {
+            Some(dest) => {
+                reject_whiteout(&dest)?;
+                entries.push(Entry { source: path, dest });
             }
+            None => stripped_none.push(ws_rel.to_string_lossy().into_owned()),
         }
     }
 
@@ -625,21 +612,41 @@ fn srcs_entries(
     }
 
     entries.sort_by(|a, b| a.dest.as_bytes().cmp(b.dest.as_bytes()));
-    // Two srcs writing one path: tar allows the duplicate and extraction is
+    // Two srcs giving one path: tar allows the duplicate and extraction is
     // last-writer-wins, so which file ends up in the image would depend on
     // iteration order. Reported after the sort, so the pair is adjacent.
     for pair in entries.windows(2) {
         let [a, b] = pair else { continue };
         anyhow::ensure!(
             a.dest != b.dest,
-            "{} and {} both put a file at {:?} in this layer; one would silently overwrite \
-             the other. Split them into two layers, or narrow `srcs`.",
-            a.from,
-            b.from,
-            a.dest
+            "`srcs` put more than one file at {:?} in this layer ({}); one would silently \
+             overwrite the other. Split them into two layers, or narrow `srcs`.",
+            a.dest,
+            srcs_producers(req, [&a.source, &b.source])?
         );
     }
     Ok(entries)
+}
+
+/// The `srcs` targets that produced one of `files`, for an error to name.
+fn srcs_producers(req: &ManagedRunRequest<'_, '_>, files: [&PathBuf; 2]) -> anyhow::Result<String> {
+    let mut producers = BTreeSet::new();
+    for m in dep_inputs(&req.inputs, SRCS_ORIGIN) {
+        let produced = m
+            .input
+            .artifact
+            .content
+            .entry_paths()
+            .with_context(|| format!("list the files of {}", m.input.source_addr.format()))?;
+        if produced
+            .iter()
+            .map(|rel| m.unpack_root.join(rel))
+            .any(|path| files.contains(&&path))
+        {
+            producers.insert(m.input.source_addr.format());
+        }
+    }
+    Ok(producers.into_iter().collect::<Vec<_>>().join(" and "))
 }
 
 /// The one file of `files`, what the `tar` dep produced. `ws_dir` is
@@ -940,28 +947,22 @@ impl ManagedDriver for Driver {
                 // `normalize_prefix` refuses with the reason it is required.
                 let prefix = normalize_prefix(spec.prefix.as_deref().unwrap_or_default())?;
                 let mode = spec.mode.as_deref().map(parse_mode).transpose()?;
-                let mut srcs = Vec::new();
-                for (i, src) in spec.srcs.iter().enumerate() {
+                for src in &spec.srcs {
                     let r#ref = TargetAddr::parse(src, &pkg)
                         .with_context(|| format!("parse `srcs` entry {src:?}"))?;
-                    // The normalized rendering, not the BUILD-file spelling:
-                    // `:bin` and `//app:bin` in package `app` are one dep and
-                    // must be one key.
-                    srcs.push(r#ref.to_string());
                     inputs.push(Input {
                         dep_name: String::new(),
                         r#ref,
                         mode: InputMode::Standard,
                         origin: InputOrigin::Unspecified,
-                        origin_id: src_origin(i),
+                        origin_id: SRCS_ORIGIN.to_string(),
                         annotations: BTreeMap::new(),
                         hashed: true,
                         runtime: true,
                     });
                 }
-                srcs.sort();
                 LayerSource::Srcs {
-                    srcs,
+                    srcs: spec.srcs.len(),
                     prefix,
                     strip: spec.strip,
                     mode,
@@ -1041,12 +1042,12 @@ impl ManagedDriver for Driver {
         let job_out = out_path.clone();
         let diff_id = match def.source {
             LayerSource::Srcs {
-                srcs,
+                srcs: _,
                 prefix,
                 strip,
                 mode,
             } => {
-                let entries = srcs_entries(&req, srcs.len(), &prefix, strip.as_deref())?;
+                let entries = srcs_entries(&req, &prefix, strip.as_deref())?;
                 hcore::blocking::run(move || write_layer(&job_out, &entries, mode, encoding)).await
             }
             LayerSource::Tar { tar } => {
@@ -1146,7 +1147,6 @@ mod tests {
         Entry {
             source: src,
             dest: name.to_string(),
-            from: "//app:src".to_string(),
         }
     }
 
@@ -1185,7 +1185,6 @@ mod tests {
             .map(|e| Entry {
                 source: e.source.clone(),
                 dest: e.dest.clone(),
-                from: e.from.clone(),
             })
             .collect();
 
@@ -1238,12 +1237,10 @@ mod tests {
             Entry {
                 source: dir.path().join("busybox"),
                 dest: "bin/busybox".to_string(),
-                from: "//app:bb".to_string(),
             },
             Entry {
                 source: dir.path().join("sh"),
                 dest: "bin/sh".to_string(),
-                from: "//app:bb".to_string(),
             },
         ];
         let out = dir.path().join("l.tar");
@@ -1282,7 +1279,6 @@ mod tests {
         let entries = vec![Entry {
             source: dir.path().join("p"),
             dest: "etc/passwd".to_string(),
-            from: "//app:p".to_string(),
         }];
         let err = format!(
             "{:#}",
@@ -1486,11 +1482,82 @@ mod tests {
         );
     }
 
+    /// `srcs` are a set: listed in another order they give the same ids and the
+    /// same def hash, and staged in another order the same entries. A path
+    /// reached twice is refused, naming the target.
+    #[test]
+    fn the_order_of_srcs_is_in_neither_the_key_nor_the_layer() {
+        use super::super::testfake::{Sandbox, run_request};
+        use hplugin::driver::outputartifact;
+
+        let def = parse_layer(&[("srcs", list(&[":a", ":b"])), ("prefix", s("/"))]).expect("parse");
+        let swapped =
+            parse_layer(&[("srcs", list(&[":b", ":a"])), ("prefix", s("/"))]).expect("parse");
+        assert_eq!(def.hash, swapped.hash);
+        for input in def.inputs.iter().chain(&swapped.inputs) {
+            assert_eq!(input.origin_id, SRCS_ORIGIN);
+        }
+
+        let sbx = Sandbox::new("app");
+        let (a, b) = (sbx.pkg.join("a"), sbx.pkg.join("b"));
+        let rid = "req".to_string();
+        let staged = |paths: &[&PathBuf]| {
+            let paths = paths.iter().map(|p| p.to_path_buf()).collect();
+            run_request(&rid, "hashin", &def, &sbx, &[(SRCS_ORIGIN, paths)])
+        };
+        let dests = |req| -> Vec<String> {
+            let entries = srcs_entries(&req, "", None).expect("entries");
+            entries.into_iter().map(|e| e.dest).collect()
+        };
+        assert_eq!(dests(staged(&[&b, &a])), ["app/a", "app/b"]);
+        assert_eq!(dests(staged(&[&a, &b])), ["app/a", "app/b"]);
+
+        let mut twice = staged(&[&a, &b, &a]);
+        for m in &mut twice.inputs {
+            m.input.artifact.content = Arc::new(outputartifact::OutputArtifact {
+                group: String::new(),
+                name: String::new(),
+                r#type: outputartifact::Type::Output,
+                content: outputartifact::Content::Raw(outputartifact::ContentRaw {
+                    data: vec![],
+                    path: "app/a".to_string(),
+                    x: false,
+                }),
+                hashout: String::new(),
+            });
+        }
+        let err = match srcs_entries(&twice, "", None) {
+            Ok(_) => panic!("a path reached twice must be refused"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(
+            err.contains("\"app/a\" in this layer (//test:dep)"),
+            "names the path and its producer: {err}"
+        );
+    }
+
     fn parse_err(pairs: &[(&str, hcore::htvalue::Value)]) -> String {
         match parse_layer(pairs) {
             Ok(_) => panic!("must be refused: {pairs:?}"),
             Err(e) => format!("{e:#}"),
         }
+    }
+
+    /// `srcs` and `tar` are keyed by their input records alone: renaming a
+    /// dep, or moving it to another package, keeps the def hash. Which of the
+    /// two a dep fills is in both the hash and its input's id.
+    #[test]
+    fn the_deps_stay_out_of_the_hash() {
+        let srcs = |deps: &[&str]| {
+            parse_layer(&[("srcs", list(deps)), ("prefix", s("/x"))]).expect("srcs")
+        };
+        let tar = |dep: &str| parse_layer(&[("tar", s(dep))]).expect("tar");
+
+        let ab = srcs(&[":a", ":b"]);
+        assert_eq!(ab.hash, srcs(&[":renamed", "//other:b"]).hash);
+        assert_ne!(ab.hash, srcs(&[":a"]).hash, "one src fewer");
+        assert_eq!(tar(":a").hash, tar("//other:renamed").hash);
+        assert_ne!(tar(":a").hash, srcs(&[":a"]).hash);
     }
 
     /// `tar` takes one dep, under origin `tar`, at its normalized address —
@@ -1504,7 +1571,10 @@ mod tests {
         assert_eq!(input.origin_id, TAR_ORIGIN);
         assert_eq!(input.r#ref.to_string(), "//app:rootfs");
         let spelled = parse_layer(&[("tar", s("//app:rootfs"))]).expect("tar alone");
-        assert_eq!(def.hash, spelled.hash, "one dep, one key, however spelled");
+        assert_eq!(
+            spelled.inputs[0].r#ref, input.r#ref,
+            "one dep, however spelled"
+        );
 
         /// A case: its name, the attributes, and the error text.
         type Case<'a> = (&'a str, &'a [(&'a str, hcore::htvalue::Value)], &'a str);

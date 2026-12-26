@@ -172,7 +172,7 @@ so `attach` draws it (see [Attach](#attach)):
   are kept, tagged by `kind`: `cache {addr, revision, hashout}` (an entry of
   the local cache under the run's home), `file {path, out_path, x, hashout}`
   (a source file read in place, `path` relative to the workspace root), or
-  `view {source, paths}` (a `group` relocation of another origin, as
+  `view {source, paths}` (a `relocate` of another origin, as
   `(source path, path)` pairs). Never the notice's content, and no notice is
   written anywhere or held whole in memory: the running process and every
   viewer read it from the store by `sources`, through the same reader

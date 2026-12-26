@@ -4,6 +4,7 @@
 //!
 //! - `pluginfs` — the `fs` provider + driver (filesystem targets).
 //! - `plugingroup` — the `group` driver (aggregate targets).
+//! - `pluginrelocate` — the `relocate` driver (one dep's files at other paths).
 //! - `plugincredential` — the `credential` driver (identity declarations) and the
 //!   `auth` provider that exposes the `heph.auth.*` constructors.
 //! - `pluginscratch` — the `scratch` driver (persistent cache-directory declarations).
@@ -16,6 +17,7 @@ pub mod plugincredential;
 pub mod pluginfs;
 pub mod plugingroup;
 pub mod pluginhostbin;
+pub mod pluginrelocate;
 pub mod pluginscratch;
 pub mod pluginstatictarget;
 pub mod plugintemplate;

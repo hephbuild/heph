@@ -1,21 +1,19 @@
-use crate::plugingo::deps::{DepShape, dep_input, dep_origin};
+use crate::plugingo::deps::{DepShape, dep_inputs, dep_origin, read_golist};
 use crate::plugingo::gen_testmain::{analyze_test_main, generate_testmain};
 use crate::plugingo::parse_util::{def_hash, pkg_outputs};
-use crate::plugingo::pkg_analysis::decode_go_package;
 use anyhow::Context;
 use async_trait::async_trait;
 use hcore::hasync::Cancellable;
 use hdriver_support::driver_managed::{ManagedDriver, ManagedRunRequest, ManagedRunResponse};
 use hplugin::driver::targetdef::path::CodegenMode;
-use hplugin::driver::targetdef::{CacheConfig, Input, TargetDef};
+use hplugin::driver::targetdef::{CacheConfig, TargetDef};
 use hplugin::driver::{
     ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, ParseRequest,
-    ParseResponse, TargetAddr,
+    ParseResponse,
 };
 use hplugin::htspec::{Spec, SpecEnum};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::io::BufRead;
 use std::sync::Arc;
 
 pub struct GoTestmainDriver;
@@ -110,7 +108,7 @@ impl ManagedDriver for GoTestmainDriver {
 
         let spec =
             GoTestmainSpec::from(&req.target_spec.config).context("parse go_testmain config")?;
-        let deps = spec.deps;
+        let mut deps = spec.deps;
 
         let golist_addrs = deps
             .get("golist")
@@ -120,35 +118,15 @@ impl ManagedDriver for GoTestmainDriver {
             anyhow::bail!("go_testmain: deps.golist must have at least one entry");
         }
 
-        let golist_origin_id = dep_origin("golist", 0);
+        let golist_origin_id = dep_origin("golist");
 
-        let mut inputs: Vec<Input> = Vec::new();
-        for (i, addr_str) in golist_addrs.iter().enumerate() {
-            inputs.push(dep_input(
-                TargetAddr::parse(addr_str, &pkg)
-                    .with_context(|| format!("parse golist dep addr {addr_str}"))?,
-                "golist",
-                i,
-                DepShape::staged(&[]),
-            ));
-        }
-
-        // Test source files: sandboxed inputs so the driver never reaches outside
-        // the sandbox. Each addr is a pluginfs file or a codegen TargetAddr resolved
-        // by the provider — already present in deps.test / deps.xtest at spec build time.
-        for group in ["test", "xtest"] {
-            if let Some(file_addrs) = deps.get(group) {
-                for (i, addr_str) in file_addrs.iter().enumerate() {
-                    inputs.push(dep_input(
-                        TargetAddr::parse(addr_str, &pkg)
-                            .with_context(|| format!("parse {group} src dep addr {addr_str}"))?,
-                        group,
-                        i,
-                        DepShape::staged(&[]),
-                    ));
-                }
-            }
-        }
+        // Beside the golist, the test source files: sandboxed inputs so the driver
+        // never reaches outside the sandbox. Each addr is a pluginfs file or a
+        // codegen TargetAddr resolved by the provider — already present in
+        // deps.test / deps.xtest at spec build time. The golist names the files the
+        // run reads, so the order of the deps reaches nothing.
+        deps.retain(|group, _| matches!(group.as_str(), "golist" | "test" | "xtest"));
+        let (inputs, _) = dep_inputs(&deps, &pkg, &[], |_, _| DepShape::staged(&[]))?;
 
         let def = GoTestmainDef {
             golist_origin_id,
@@ -190,28 +168,7 @@ impl ManagedDriver for GoTestmainDriver {
     ) -> anyhow::Result<ManagedRunResponse> {
         let def = req.request.target.def_de::<GoTestmainDef>();
 
-        let managed = req
-            .inputs
-            .iter()
-            .find(|m| m.input.origin_id == def.golist_origin_id)
-            .ok_or_else(|| anyhow::anyhow!("go_testmain: the golist input was not staged"))?;
-
-        let list_path = managed.require_list_path()?;
-        let list_f = std::fs::File::open(list_path)
-            .with_context(|| format!("open golist list {:?}", list_path))?;
-        let pkg_bin_path = std::io::BufReader::new(list_f)
-            .lines()
-            .find(|l| {
-                l.as_ref()
-                    .is_ok_and(|s| !s.is_empty() && s.ends_with("package.bin"))
-            })
-            .ok_or_else(|| {
-                anyhow::anyhow!("go_testmain: package.bin not found in golist input")
-            })??;
-
-        let pkg_bin_file =
-            std::fs::File::open(&pkg_bin_path).with_context(|| "open package.bin")?;
-        let pkg = decode_go_package(pkg_bin_file).context("decode package.bin")?;
+        let pkg = read_golist(&req, &def.golist_origin_id).context("go_testmain")?;
 
         // Test sources are declared inputs (deps.test / deps.xtest), staged by the
         // engine into the sandbox package dir. Pass only relative names so absolute
@@ -302,6 +259,30 @@ mod tests {
         assert_eq!(resp.name, "testmain");
     }
 
+    /// Two packages staged by the golist dep, a group's: the order
+    /// they are listed in is not in the key, so neither is picked.
+    #[test]
+    fn two_golist_packages_are_refused() {
+        crate::plugingo::deps::tests::assert_two_golists_refused(|root, input| {
+            let def = TargetDef {
+                raw_def: Arc::new(GoTestmainDef {
+                    golist_origin_id: input.input.origin_id.clone(),
+                    mode: TestmainMode::Internal,
+                }),
+                ..Default::default()
+            };
+            let id = "t".to_string();
+            let req = ManagedRunRequest {
+                request: hplugin::driver::RunRequest::new(&id, &def, root),
+                sandbox_dir: root.to_path_buf(),
+                sandbox_ws_dir: root.to_path_buf(),
+                sandbox_pkg_dir: root.to_path_buf(),
+                inputs: vec![input],
+            };
+            futures::executor::block_on(driver().run(req, &noop_ctoken())).map(|_| ())
+        });
+    }
+
     #[tokio::test]
     async fn test_parse_includes_golist_input() {
         let ct = noop_ctoken();
@@ -311,7 +292,7 @@ mod tests {
             resp.target_def
                 .inputs
                 .iter()
-                .any(|i| i.origin_id == "dep|golist|0"),
+                .any(|i| i.origin_id == "dep|golist"),
             "golist input must be present"
         );
     }
@@ -369,12 +350,7 @@ mod tests {
             .iter()
             .map(|i| i.origin_id.as_str())
             .collect();
-        assert!(ids.contains(&"dep|test|0"), "missing dep|test|0 in {ids:?}");
-        assert!(ids.contains(&"dep|test|1"), "missing dep|test|1 in {ids:?}");
-        assert!(
-            ids.contains(&"dep|xtest|0"),
-            "missing dep|xtest|0 in {ids:?}"
-        );
+        assert_eq!(ids, ["dep|golist", "dep|test", "dep|test", "dep|xtest"]);
     }
 
     #[tokio::test]

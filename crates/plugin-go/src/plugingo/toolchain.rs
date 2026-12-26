@@ -127,6 +127,23 @@ pub fn classify(spec: &str) -> Toolchain<'_> {
     }
 }
 
+/// What a consumer's def hash holds of its `gotool`: the pinned version, or
+/// which of the other two kinds it is (a run passes `PATH` to those). Never a
+/// target's address.
+///
+/// The toolchain itself is in the key through its tool input. A run does see
+/// where that is staged (GOROOT is above the `go` file, which is at its
+/// workspace-relative path), but the key holds those paths already: a hashout
+/// covers each file's path as well as its bytes.
+pub(crate) fn hashed_gotool(gotool: &str) -> &str {
+    match classify(gotool) {
+        Toolchain::Hermetic(version) => version,
+        Toolchain::Host => HOST,
+        // Not a version: `classify` takes everything that starts so as a target.
+        Toolchain::Target(_) => "//",
+    }
+}
+
 /// Base provider package for the hermetic toolchain. The concrete target lives
 /// at `{TOOLCHAIN_PKG_PREFIX}/<version>` (e.g. `@heph/go/toolchain/1.27.0`).
 pub const TOOLCHAIN_PKG_PREFIX: &str = "@heph/go/toolchain";
@@ -262,9 +279,9 @@ pub(crate) fn toolchain_addr(version: &str) -> Addr {
 }
 
 /// The platform a pinned SDK runs on, and so the `os`/`arch` its address
-/// carries (and, through the address, every consumer's def hash).
-/// [`HostPlatform::current`] outside tests; a test that pins a def hash fixes
-/// it, or the pin would hold only on the machine that computed it.
+/// carries. [`HostPlatform::current`] outside tests; a test that pins a
+/// consumer's inputs fixes it, or the pin would hold only on the machine that
+/// computed it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct HostPlatform {
     pub(crate) goos: &'static str,
@@ -361,7 +378,7 @@ pub(crate) const GO_TOOLS_UNPACK_ROOT: &str = "gotools";
 pub(crate) const TOOLCHAIN_TOOL_GROUP: &str = "go";
 
 /// The `origin_id` of the toolchain tool input: the tool group `go` (D8).
-pub(crate) const TOOLCHAIN_TOOL_ORIGIN: &str = "tool|go|0";
+pub(crate) const TOOLCHAIN_TOOL_ORIGIN: &str = "tool|go";
 
 /// What the engine's error says when a toolchain is not one file (D19, D33):
 /// the migration from a directory output, before and after. The engine
@@ -374,19 +391,16 @@ as `support_files` (docs/GO_MODULES.md, \"Migrating a directory output\"):
           support_files = [\"go/pkg/\", \"go/lib/\", \"go/src/\", \"go/go.env\", \"go/VERSION\"]";
 
 /// The toolchain input of a Go action (`go.golist`, `go.compile`, `go.link`,
-/// `go.download`) for its `gotool` config on `host`, with the toolchain's
-/// address formatted for errors and events.
+/// `go.download`) for its `gotool` config on `host`.
 pub(crate) fn action_toolchain_input(
     gotool: &str,
     host: HostPlatform,
-) -> anyhow::Result<(hplugin::driver::targetdef::Input, String)> {
-    let input = toolchain_tool_input(hplugin::driver::TargetAddr {
+) -> anyhow::Result<hplugin::driver::targetdef::Input> {
+    Ok(toolchain_tool_input(hplugin::driver::TargetAddr {
         r#ref: toolchain_tool_addr_on(gotool, host)?,
         output: None,
         filters: vec![],
-    });
-    let name = input.r#ref.r#ref.format();
-    Ok((input, name))
+    }))
 }
 
 /// The toolchain as a consumer declares it (I3): a hashed, staged `Tool`
@@ -484,7 +498,7 @@ pub(crate) struct GoToolchain {
 const STAGED_LISTED_MAX: usize = 20;
 
 /// `paths` relative to `root` where they are under it, one per line, capped.
-fn staged_listing(paths: &[std::path::PathBuf], root: &std::path::Path) -> String {
+pub(crate) fn staged_listing(paths: &[std::path::PathBuf], root: &std::path::Path) -> String {
     if paths.is_empty() {
         return "  (nothing)".to_string();
     }

@@ -376,7 +376,8 @@ pub mod sandbox {
     use crate::driver::TargetAddr;
     use serde::{Deserialize, Serialize};
     use smart_default::SmartDefault;
-    use std::collections::{BTreeSet, HashMap};
+    use std::collections::btree_map::Entry;
+    use std::collections::{BTreeMap, HashMap};
 
     #[derive(Default, Clone, Debug, Serialize, Deserialize)]
     pub struct Sandbox {
@@ -386,12 +387,12 @@ pub mod sandbox {
         pub tools: Vec<Tool>,
         pub deps: Vec<Dep>,
         pub env: HashMap<String, Env>,
-        // Membership indexes for O(log n) dedup. Derived from tools/deps; not
-        // serialized so wire format and hashin bytes are unchanged.
+        // Where each entry is in tools/deps, for O(log n) dedup. Derived from
+        // them; not serialized so wire format and hashin bytes are unchanged.
         #[serde(skip)]
-        tool_keys: BTreeSet<String>,
+        tool_keys: BTreeMap<String, usize>,
         #[serde(skip)]
-        dep_keys: BTreeSet<String>,
+        dep_keys: BTreeMap<String, usize>,
     }
 
     fn tool_key(t: &Tool) -> String {
@@ -406,22 +407,43 @@ pub mod sandbox {
 
     impl Sandbox {
         /// Append a tool, deduped by `(r#ref, group)`. Returns true if inserted.
+        ///
+        /// A duplicate leaves the first one where it is, under its id, and
+        /// makes it hashed if either is: an unhashed entry never keeps a
+        /// hashed one out of the key.
         pub fn push_tool(&mut self, t: Tool) -> bool {
-            if self.tool_keys.insert(tool_key(&t)) {
-                self.tools.push(t);
-                true
-            } else {
-                false
+            match self.tool_keys.entry(tool_key(&t)) {
+                Entry::Vacant(e) => {
+                    e.insert(self.tools.len());
+                    self.tools.push(t);
+                    true
+                }
+                Entry::Occupied(e) => {
+                    if let Some(kept) = self.tools.get_mut(*e.get()) {
+                        kept.hash |= t.hash;
+                    }
+                    false
+                }
             }
         }
 
-        /// Append a dep, deduped by `(r#ref, group, mode)`. Returns true if inserted.
+        /// Append a dep, deduped by `(r#ref, group, mode)`. Returns true if
+        /// inserted. A duplicate is merged as [`push_tool`](Self::push_tool)
+        /// does, `runtime` too.
         pub fn push_dep(&mut self, d: Dep) -> bool {
-            if self.dep_keys.insert(dep_key(&d)) {
-                self.deps.push(d);
-                true
-            } else {
-                false
+            match self.dep_keys.entry(dep_key(&d)) {
+                Entry::Vacant(e) => {
+                    e.insert(self.deps.len());
+                    self.deps.push(d);
+                    true
+                }
+                Entry::Occupied(e) => {
+                    if let Some(kept) = self.deps.get_mut(*e.get()) {
+                        kept.hash |= d.hash;
+                        kept.runtime |= d.runtime;
+                    }
+                    false
+                }
             }
         }
 
@@ -434,18 +456,17 @@ pub mod sandbox {
         }
 
         pub fn merge_sandbox(&mut self, inbound: Sandbox, id: String) {
-            self.merge_sandbox_noting(inbound, &id, |_, _, _| {});
+            self.merge_sandbox_noting(inbound, &id, |_, _| {});
         }
 
         /// [`merge_sandbox`](Self::merge_sandbox), calling `note` with each
-        /// entry it inserts: its id here, which list it joined, and its id in
-        /// `inbound`. An entry deduped against one already here is not
-        /// inserted, and not noted.
+        /// entry it inserts: which list it joined, and its reference. An entry
+        /// deduped against one already here is not inserted, and not noted.
         pub fn merge_sandbox_noting(
             &mut self,
             inbound: Sandbox,
             id: &str,
-            mut note: impl FnMut(&str, SandboxEntry, &str),
+            mut note: impl FnMut(SandboxEntry, &TargetAddr),
         ) {
             for t in inbound.tools {
                 let merged = Tool {
@@ -455,7 +476,7 @@ pub mod sandbox {
                 if self.push_tool(merged)
                     && let Some(merged) = self.tools.last()
                 {
-                    note(&merged.id, SandboxEntry::Tool, &t.id);
+                    note(SandboxEntry::Tool, &merged.r#ref);
                 }
             }
 
@@ -467,11 +488,16 @@ pub mod sandbox {
                 if self.push_dep(merged)
                     && let Some(merged) = self.deps.last()
                 {
-                    note(&merged.id, SandboxEntry::Dep, &d.id);
+                    note(SandboxEntry::Dep, &merged.r#ref);
                 }
             }
 
-            self.env.extend(inbound.env);
+            // The last value of a variable wins, hashed if either entry is: the
+            // run gets it in place of a hashed one, so a key must hold it.
+            for (name, mut env) in inbound.env {
+                env.hash |= self.env.get(&name).is_some_and(|e| e.hash);
+                self.env.insert(name, env);
+            }
         }
     }
 
@@ -609,6 +635,92 @@ pub mod sandbox {
             assert_eq!(sb.deps().len(), 2);
         }
 
+        /// One entry declared twice does all that either asks for, whichever
+        /// comes first: a hashed one is never hidden by an unhashed one. It
+        /// stays the first in place and id, and what it is noted under.
+        #[test]
+        fn a_duplicate_adds_what_it_asks_for() {
+            let flags = [(true, false), (false, true)];
+            for (first, second) in [(flags[0], flags[1]), (flags[1], flags[0])] {
+                let mut sb = Sandbox::default();
+                let mut noted = Vec::new();
+                for (id, (hash, runtime)) in [("a", first), ("b", second)] {
+                    let mut inbound = Sandbox::default();
+                    inbound.push_tool(Tool {
+                        hash,
+                        ..tool("//pkg:t", "", "t")
+                    });
+                    inbound.push_dep(Dep {
+                        hash,
+                        runtime,
+                        ..dep("//pkg:d", "", Mode::None, "d")
+                    });
+                    inbound.push_dep(Dep {
+                        hash: false,
+                        runtime: false,
+                        ..dep("//pkg:other", "", Mode::None, "o")
+                    });
+                    sb.merge_sandbox_noting(inbound, id, |entry, r| {
+                        noted.push((entry, r.to_string()));
+                    });
+                }
+                assert_eq!(sb.tools(), [tool("//pkg:t", "", "a_tool_t")], "{first:?}");
+                assert_eq!(
+                    sb.deps(),
+                    [
+                        dep("//pkg:d", "", Mode::None, "a_dep_d"),
+                        Dep {
+                            hash: false,
+                            runtime: false,
+                            ..dep("//pkg:other", "", Mode::None, "a_dep_o")
+                        },
+                    ],
+                    "{first:?}"
+                );
+                assert_eq!(
+                    noted,
+                    [
+                        (SandboxEntry::Tool, "//pkg:t".to_string()),
+                        (SandboxEntry::Dep, "//pkg:d".to_string()),
+                        (SandboxEntry::Dep, "//pkg:other".to_string()),
+                    ]
+                );
+            }
+        }
+
+        /// Two entries of one variable: the last value wins, and it is hashed if
+        /// either is, so the run never sees a value in place of a hashed one
+        /// that no key holds.
+        #[test]
+        fn a_variable_set_twice_keeps_the_last_value_and_is_hashed_if_either_is() {
+            let env = |value: &EnvValue, hash| Env {
+                value: value.clone(),
+                hash,
+                append: false,
+                append_prefix: String::new(),
+            };
+            let literal = |s: &str| EnvValue::Literal(s.to_owned());
+            for (first, second) in [
+                (literal("1"), literal("2")),
+                (literal("1"), EnvValue::Pass),
+                (EnvValue::Pass, literal("2")),
+            ] {
+                for hash in [(true, false), (false, true), (true, true), (false, false)] {
+                    let mut sb = Sandbox::default();
+                    for (id, entry) in [("a", env(&first, hash.0)), ("b", env(&second, hash.1))] {
+                        let mut inbound = Sandbox::default();
+                        inbound.env.insert("V".to_owned(), entry);
+                        sb.merge_sandbox(inbound, id.to_owned());
+                    }
+                    assert_eq!(
+                        sb.env,
+                        HashMap::from([("V".to_owned(), env(&second, hash.0 || hash.1))]),
+                        "{first:?} then {second:?}, hashed: {hash:?}"
+                    );
+                }
+            }
+        }
+
         // Regression: two direct deps each declaring the same transitive tool
         // produced duplicate `Input`s downstream, which then unpacked twice
         // and trip EEXIST in pluginexec's symlink loop.
@@ -635,8 +747,8 @@ pub mod sandbox {
             assert_eq!(sb.tools()[0].id, "_transitive_aaaa_0_tool_tool||0");
         }
 
-        /// Each inserted entry is noted with its merged id, its list and its
-        /// inbound id; one deduped against an earlier merge is not.
+        /// Each inserted entry is noted with its list and its reference; one
+        /// deduped against an earlier merge is not.
         #[test]
         fn merge_sandbox_noting_notes_what_it_inserts() {
             let mut sb = Sandbox::default();
@@ -648,16 +760,15 @@ pub mod sandbox {
 
             let mut noted = Vec::new();
             for (inbound, id) in [(from_a, "a"), (from_b, "b")] {
-                sb.merge_sandbox_noting(inbound, id, |merged, entry, inner| {
-                    noted.push((merged.to_owned(), entry, inner.to_owned()));
+                sb.merge_sandbox_noting(inbound, id, |entry, r| {
+                    noted.push((entry, r.to_string()));
                 });
             }
-            let owned = |m: &str, e, i: &str| (m.to_owned(), e, i.to_owned());
             assert_eq!(
                 noted,
                 [
-                    owned("a_tool_tool||0", SandboxEntry::Tool, "tool||0"),
-                    owned("a_dep_dep||0", SandboxEntry::Dep, "dep||0"),
+                    (SandboxEntry::Tool, "//heph:node".to_owned()),
+                    (SandboxEntry::Dep, "//pkg:d".to_owned()),
                 ]
             );
         }
@@ -1162,10 +1273,50 @@ pub mod targetdef {
     /// [`Hash`] leaves this key out, so changing the wording re-keys nothing.
     pub const TOOL_HINT_ANNOTATION: &str = "tool_hint";
 
+    /// Input annotation opting a dep into the sandbox's `source_map.json`,
+    /// which names the producer of each of its files. The value must be the
+    /// string `"true"`; absent (the default), the input is left out of it.
+    ///
+    /// It is how a run is told a producer's address, so the consumer's cache
+    /// key holds the whole address of an input carrying it, a group's members
+    /// included: see [`Input::origin_id`].
+    pub const SOURCE_MAP_ANNOTATION: &str = "source_map";
+
+    /// Whether an input with `annotations` opted into the source map
+    /// ([`SOURCE_MAP_ANNOTATION`]).
+    pub fn wants_source_map(annotations: &std::collections::BTreeMap<String, String>) -> bool {
+        annotations
+            .get(SOURCE_MAP_ANNOTATION)
+            .is_some_and(|v| v == "true")
+    }
+
     #[derive(Clone, Serialize, serde::Deserialize)]
     pub struct Input {
         pub r#ref: TargetAddr,
         pub mode: InputMode,
+        /// Where the run reads this input: the driver's own value, opaque to
+        /// everything else. The host compares it for equality and binds its
+        /// bytes in the target's cache key; nothing splits it, matches a
+        /// prefix of it or shows it as something the author wrote.
+        ///
+        /// What a driver must hold to, since a wrong id is a stale result:
+        ///
+        /// 1. It names where the run reads the input, not which entry of a
+        ///    list the input is.
+        /// 2. Inputs the run treats as one unordered set share one id. The
+        ///    key then holds neither their order nor the order of the files
+        ///    inside one of them, so the driver sorts what the run is shown,
+        ///    or refuses more than one; it never picks the first of several.
+        ///    A position goes in the id only when the order changes the
+        ///    result.
+        /// 3. It holds no producer's address: renaming a dep that produces
+        ///    the same bytes must not move a consumer's key.
+        /// 4. A driver whose result holds producers' addresses annotates the
+        ///    input [`SOURCE_MAP_ANNOTATION`]`=true`, the way to get them. The
+        ///    key then holds the address as well.
+        /// 5. An input merged from a `transitive` gets an id the driver makes
+        ///    for the place it joins, distinct from every id of the target's
+        ///    own inputs. A sandbox `Dep.id` or `Tool.id` is not one.
         pub origin_id: String,
         pub annotations: std::collections::BTreeMap<String, String>,
         /// Contributes its hashout to the parent's hashin. Default true.
@@ -1187,15 +1338,22 @@ pub mod targetdef {
         /// It crosses the plugin seam on its own proto field.
         #[serde(skip)]
         pub origin: InputOrigin,
-        /// The name a transparent group gave this dep (`deps = {"lib":
-        /// [...]}`), empty when the dep is unnamed. Only a transparent def
-        /// may carry one (the engine refuses it anywhere else), and only
-        /// group expansion reads it; it never reaches a consumer, since
-        /// expansion clears it on every member it places.
+        /// The name the target's author gave this dep (`deps = {"lib":
+        /// [...]}`), or the name of the driver's own option it is in (`src`).
+        /// Empty for a dep with no name, which goes by the option
+        /// [`origin`](Self::origin) gives, if any (`deps`).
         ///
-        /// In-process only: it has no plugin wire field, since only the
-        /// builtin `group` driver names deps. Encoding a named input for
-        /// the seam is refused rather than dropping the name.
+        /// An approval notice shows an input by it, or by that option when it
+        /// is empty. Expansion of a transparent def selects by it: such a def
+        /// names every dep or none. A member that expansion places in a
+        /// consumer's inputs carries the consumer's name for the group, not
+        /// the group's own name for the member. It is not in the cache key's
+        /// record of the input: where the run reads the input is
+        /// [`Input::origin_id`]'s to say.
+        ///
+        /// In-process only: it has no plugin wire field, and encoding a named
+        /// input for the seam is refused rather than dropping the name. The
+        /// inputs of a plugin's driver have no names.
         ///
         /// Hashed and serialized **only when non-empty**, so a def that
         /// names no dep hashes and serializes byte-for-byte as before the
@@ -1204,8 +1362,8 @@ pub mod targetdef {
         pub dep_name: String,
     }
 
-    /// Every field but [`Input::origin`], in declaration order — the bytes the
-    /// derived impl wrote before `origin` existed, so no def hash moved.
+    /// Every field but [`Input::origin`], in declaration order: the bytes the
+    /// derived impl wrote before that field existed, so no def hash moved.
     /// Destructured, so a new field must decide here whether it reaches one.
     impl std::hash::Hash for Input {
         fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
@@ -1396,8 +1554,8 @@ pub mod targetdef {
         /// true`) and every consumer of them. Two drivers declare
         /// `collect: false` globs in another dialect, describing rather than
         /// collecting: the fs driver's glob output is its `wax` pattern
-        /// (`pluginfs`), and a relocating group's outputs are its `include`
-        /// patterns (`plugingroup`). The only reader of those is query
+        /// (`pluginfs`), and the `relocate` driver's is `**`, whatever its
+        /// options (`pluginrelocate`). The only reader of those is query
         /// selection (`matcher_target::glob_split`, which takes the leading
         /// literal components as the output's package); nothing collects,
         /// matches or ignores by them.
@@ -2041,9 +2199,9 @@ impl Resources {
     pub const MICROS_PER_CPU: u64 = hcore::capacity::MICROS_PER_CPU;
     /// What a target that declares no `cpu` reserves: one CPU.
     pub const DEFAULT_CPU_MICROS: u64 = Self::MICROS_PER_CPU;
-    /// The `cpu` an `fs` or relocating `group` driver advertises for a target
-    /// that declares none: 0, so it reserves nothing and is admitted at once,
-    /// never queueing behind a cpu request.
+    /// The `cpu` the `fs` and `relocate` drivers advertise for a target that
+    /// declares none: 0, so it reserves nothing and is admitted at once, never
+    /// queueing behind a cpu request.
     pub const VIEW_CPU: &'static str = "0";
     /// The `cpu` an IO-bound driver (`http`, an image plugin's pull, push, load, index,
     /// image and `compress = False` layer, `go.download`) advertises for a
@@ -2160,7 +2318,7 @@ impl Resources {
     /// [`MAX_POOLS`](Self::MAX_POOLS)+1th pool.
     ///
     /// For a driver whose targets cost other than the engine's default `cpu`
-    /// of one CPU (`fs` and relocating `group` advertise
+    /// of one CPU (`fs` and `relocate` advertise
     /// [`VIEW_CPU`](Self::VIEW_CPU), the IO-bound drivers
     /// [`IO_CPU`](Self::IO_CPU)).
     pub fn advertise(
@@ -4216,6 +4374,19 @@ pub trait Driver: Send + Sync {
     /// alone. False (the default): the engine times the whole `run`. A driver
     /// that says true and never starts the clock is never timed out.
     fn arms_run_clock(&self) -> bool {
+        false
+    }
+    /// Whether a consumer of this driver's targets gets the `transitive` of the
+    /// targets' deps, as it would by depending on those directly. For a driver
+    /// that re-exports what its deps are, not one that makes something of them.
+    /// The target's own `transitive` is added to it, and wins where both set
+    /// one variable. False (the default): a consumer gets the target's own
+    /// `transitive` alone.
+    ///
+    /// True makes the engine build the target's def while it builds a
+    /// consumer's, so it is asked of the driver, before any def is at hand.
+    /// In-process drivers only: it does not cross the plugin ABI.
+    fn forwards_transitive(&self) -> bool {
         false
     }
 }

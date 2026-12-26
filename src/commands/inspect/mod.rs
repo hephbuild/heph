@@ -82,10 +82,9 @@ pub enum InspectCommands {
     /// its output artifacts, one per line — the paths as a consumer sees them
     /// in its sandbox, after any filtering or relocation.
     ///
-    /// This is the answer to "why did that file land there?" for a `group`
-    /// target using `include`/`exclude`/`strip_prefix`/`prefix`/`rename`:
-    /// compare the group's paths with its deps' to see exactly what the
-    /// transform did.
+    /// This is the answer to "why did that file land there?" for a `relocate`
+    /// target: compare its paths with its dep's to see exactly what
+    /// `include`/`exclude`/`strip_prefix`/`prefix`/`rename` did.
     ///
     /// Examples:
     ///

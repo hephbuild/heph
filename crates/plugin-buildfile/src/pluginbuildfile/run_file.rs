@@ -935,7 +935,7 @@ fn diverging_fields(a: &OnTargetPayload, b: &OnTargetPayload) -> Vec<String> {
 
 /// Parse a BUILD-file `approval` value into an [`Approval`]. Two spellings:
 /// - `approval = True` / `False` — bare required flag, no notice.
-/// - `approval = {"required": True, "notice": ["group", ...]}` — explicit form.
+/// - `approval = {"required": True, "notice": ["name", ...]}` — explicit form.
 ///   `required` defaults to `False`; `notice` to `[]`. Unknown keys are an error
 ///   (typos must fail loudly, not silently disable the gate).
 fn approval_from(v: htvalue::Value) -> anyhow::Result<Approval> {

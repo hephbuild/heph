@@ -1,16 +1,14 @@
 # The `group` driver
 
-A `group` target aggregates other targets' outputs. It comes in two kinds:
+A `group` target collects other targets under one name. `deps` is its only
+option. It is **transparent**: it never runs and has no outputs of its own, and
+a target that depends on it gets its members instead, each as the member was
+written. To leave files out or give them other paths, use a
+[`relocate`](RELOCATE.md), or `heph.relocate.files(...)` for those of several
+deps.
 
-- **Transparent**: `deps` and nothing else. It never runs and has no outputs
-  of its own: a target that depends on it gets its members instead, each as
-  the member was written.
-- **Relocating**: it also sets `include`, `exclude`, `strip_prefix`,
-  `prefix` or `rename`. It re-exports its deps' files at new paths, as one
-  output group of its own (`example/group/BUILD` has examples).
-
-This page is about selecting part of a transparent group, `//p:G|x`, and
-what that does to a consumer's cache key ([CACHE_KEYS.md](CACHE_KEYS.md)).
+This page is about selecting part of a group, `//p:G|x`, and what that does to
+a consumer's cache key ([CACHE_KEYS.md](CACHE_KEYS.md)).
 
 ## Named deps
 
@@ -80,8 +78,13 @@ before, it was ignored and every output group was staged
 | zero, or two or more, unnamed deps | every dep | an error: name the deps |
 
 A filter on a group reference (`:G[f]`, `:G|x[f]`) is refused: the group has
-no outputs of its own to filter. Named deps on a relocating group are
-refused when it is parsed.
+no outputs of its own to filter.
+
+## `--copy-out`
+
+`heph run //p:etc --copy-out DIR` puts the files of every member in `DIR`, as
+for any selection of several targets: two different files on one path are an
+error, and nothing is copied.
 
 ## Error texts
 
@@ -112,10 +115,11 @@ A filter on a group reference:
 //p:app: input "//p:G[f.txt]": //p:G is a transparent group, which has no outputs of its own to filter. Filter its members in //p:G, or depend on a member directly with the filter.
 ```
 
-Named deps on a relocating group:
+An option `group` no longer has (`include`, `exclude`, `strip_prefix`, `prefix`,
+`rename`, `resources`; see [Upgrading](#upgrading)):
 
 ```
-//p:G: named deps are not supported on a group that sets include/exclude/strip_prefix/prefix/rename. Use an unnamed list, or split it into two groups.
+//p:G: `group` only collects deps; it has no `prefix`. Use driver = "relocate" for one dep, or heph.relocate.files(...) for several, and write paths from the workspace root: see "Upgrading" in docs/GROUP.md.
 ```
 
 A selection through a pass-through that the dep does not declare is the
@@ -128,18 +132,80 @@ ordinary undeclared-group error:
 ## Cache keys
 
 A consumer of `:G|lib` keys only the deps under `lib` (and their support
-files): see [CACHE_KEYS.md](CACHE_KEYS.md). Two exceptions, both
-over-hashing:
+files): see [CACHE_KEYS.md](CACHE_KEYS.md). One exception, which over-hashes:
+the `transitive` of every member of `G`, whatever its name, reaches a consumer
+of any one name.
 
-- the `transitive` of every member of `G`, whatever its name, reaches a
-  consumer of any one name;
-- renaming a name, or moving a dep under another one, can miss the cache for
-  a consumer of the whole of `G`.
+The members fill the place of the reference to the group. Swapping two groups'
+members, or what `:G|x` and `:G|y` name, moves the key of a consumer that reads
+them in two places. Renaming `G` or a member keeps every consumer cached
+([CACHE_KEYS.md](CACHE_KEYS.md#bytes-and-names-never-addresses) lists the
+exceptions). Reordering `deps` keeps an `exec` or `bash` consumer cached: its `$SRC` lists the files by path, never in
+the order `deps` does. A target that needs an order names its own deps
+(`deps = {"first": [":a"], "second": [":b"]}`) and reads `$SRC_FIRST
+$SRC_SECOND`.
+
+An approval notice goes by the name of the target's own dep on the group, never
+by the group's names for its members: with `deps = {"plan": ":G"}`, `notice =
+["plan"]` shows every member of `G`. Unnamed deps go by the option they are
+listed in: `deps` for `deps = [":G"]`, and `src` for `template`'s `src`.
+
+Only a dep of a driver built into heph (`exec`, `bash`, `template`) has a name.
+A dep of a plugin's driver goes by its option when the driver reports one
+(`deps` for a Go target), and no notice can show it otherwise: `image` of
+`oci.push` and `layers` of `oci.image` are refused.
+
+A driver that takes one thing from a dep refuses a group that hands it
+several: `oci.image`'s `base`, `oci.docker_build`'s `bases` and an entry of
+`oci.index`'s `images` each take one image, and an entry of `oci.image`'s
+`layers` takes one layer.
 
 `heph inspect hashin --inputs //p:app` shows each member with the group and
 name it was selected through (`via`).
 
 ## Upgrading
+
+A `group` used to filter and move files itself. One that sets `include`,
+`exclude`, `strip_prefix`, `prefix` or `rename` now fails to parse. Replace it
+with a [`relocate`](RELOCATE.md) when it had one dep, and with
+[`heph.relocate.files`](RELOCATE.md#many-deps-hephrelocatefiles) when it had
+several:
+
+```python
+# before
+target(
+    name = "etc",
+    driver = "group",
+    deps = ["//a:conf", "//b:conf"],
+    strip_prefix = "out",
+    prefix = "etc",
+)
+
+# after
+heph.relocate.files(
+    name = "etc",
+    deps = ["//a:conf", "//b:conf"],
+    strip_prefix = "{package}/out",
+    prefix = "etc",
+)
+```
+
+What differs:
+
+- paths are matched from the workspace root only. The group's patterns also
+  matched relative to the dep's package, so rewrite each `include` and
+  `exclude`: `["out/x"]` on a dep of package `p` becomes `["p/out/x"]`, or
+  `["{package}/out/x"]` in the function;
+- `strip_prefix` must be a prefix of every file that is left. It used to leave
+  the others where they were;
+- each `include` pattern must match a file, and so must each `exclude` pattern
+  that does not start with `**`;
+- a `[filter]` works on a reference to a `relocate` (`:yq[bin/yq]`), and not
+  on one to a `group`.
+
+`resources` on a group now fails to parse too: move it to the `relocate`; on a
+group that only collects, drop it. Any of these options set to nothing (`prefix =
+None`, `include = []`) still parses.
 
 A selection on a transparent group used to be ignored. Before upgrading,
 search BUILD files for `|` on references to group targets:

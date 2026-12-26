@@ -129,24 +129,24 @@ Two known limits, both older than `support_files` and tracked in the engine:
   This is the sandbox case/NFC limit described under
   [Cache keys](#cache-keys).
 
-To pick one file out of a dep that is not an extract, use a `group`:
+To pick one file out of a dep that is not an extract, use a
+[`relocate`](RELOCATE.md):
 
 ```python
-target(name = "tool", driver = "group", deps = [":unpacked"],
+target(name = "tool", driver = "relocate", dep = ":unpacked",
        include = ["tool/unpacked/bin/tool"])
 ```
 
-A `group`'s `include` matches a dep's paths workspace-relative,
-`<package>/<out>/…` (here package `tool`, directory `unpacked`), or as the
-dep's own BUILD file writes them (`unpacked/bin/tool`). `heph inspect outputs
-//tool:unpacked` lists them. A `[filter]` on the tool reference does the same
-job without a group, and takes the workspace-relative form only:
+Its `include` matches the dep's paths from the workspace root,
+`<package>/<out>/…` (here package `tool`, directory `unpacked`), and `heph
+inspect outputs //tool:unpacked` lists them. A `[filter]` on the tool
+reference does the same job without another target:
 `tools = ["//tool:unpacked[tool/unpacked/bin/tool]"]`.
 
-A tool whose output is a glob or a directory, as a filtering `group`'s or an
+A tool whose output is a glob or a directory, as a `relocate`'s or an
 `archive.extract`'s is, is held to one file when the consumer runs, not at
-`heph query` or `heph validate`: an `include` that matches two files, or
-none, fails the consumer, naming the tool and the files it found.
+`heph query` or `heph validate`: one that holds two files fails the consumer,
+naming the tool and the files it found.
 
 ## `archive.extract`
 
@@ -155,7 +155,7 @@ none, fails the consumer, naming the tool and the files it found.
 | `src` | required | The target whose **single** output file is the archive. A target with several files is refused with the count: which one is meant would depend on walk order. |
 | `format` | inferred | `tar`, `tar.gz`, `tar.xz`, `tar.zst`, `zip` or `gz`. When omitted, it is taken from the archive file's name suffix (the longest one that matches: `x.tar.gz` is a `tar.gz`, `x.gz` a `gz`), else from its leading bytes (gzip `1f 8b`, xz `fd 37 7a 58 5a 00`, zstd `28 b5 2f fd`, zip `PK\3\4` or `PK\5\6`, tar `ustar` at offset 257; a gzip stream sniffs as a `tar.gz`); neither → an error asking for `format`. Given, it overrides both and is hashed. Omitted, the key holds the inference rules' version (`INFERENCE_VERSION` in `crates/plugin-archive/src/extract.rs`), so a change to those rules re-keys only the targets that infer. |
 | `strip_components` | `0` | Leading path components dropped from every entry, as `tar --strip-components`. Refused with a `gz`: at parse when `format = "gz"` is named, at run when it is inferred. |
-| `include` | every entry | Glob patterns, a string or a list, in the syntax of `group`'s `include` (`*` within a path component, `**` across them, `{a,b}`, `[…]`), matched against each entry's path below `out` after `strip_components` (`bin/tool`). Only the files and links that match one are extracted; see [Unpacking rules](#unpacking-rules) and [Patterns](#patterns). An empty, NUL-holding or invalid pattern is refused at parse, and so is one no entry path can match (a leading `/` or `./`, a trailing `/`, a `.`, `..` or empty component). Hashed when set, sorted and deduped, with `GLOB_VERSION`. |
+| `include` | every entry | Glob patterns, a string or a list, in the syntax of `relocate`'s `include` (`*` within a path component, `**` across them, `{a,b}`, `[…]`), matched against each entry's path below `out` after `strip_components` (`bin/tool`). Only the files and links that match one are extracted; see [Unpacking rules](#unpacking-rules) and [Patterns](#patterns). An empty, NUL-holding or invalid pattern is refused at parse, and so is one no entry path can match (a leading `/` or `./`, a trailing `/`, a `.`, `..` or empty component). Hashed when set, sorted and deduped, with `GLOB_VERSION`. |
 | `support_files` | none | Glob patterns (a string or a list, `include`'s syntax and refusals) naming the extracted files and links that are the target's **support files**, not its output: staged beside the output for a dependent or a tool user, at the same path below `out`, but never on `PATH`, in `$TOOL`/`$SRC` or a list file. An entry matching one is extracted whether or not `include` matches it, and each must match an entry. Needs `include`, whose files are then the output; a file both match fails the run. Both lists are then limited to `*`, `?`, `**` and `[…]`, and collected as output and support-file globs. A symlink among the output that points at a support file, or the reverse, fails the run, since each artifact keeps its links inside itself. Refused with a `gz` (its one file would be the support file). Hashed when set, sorted and deduped, with `GLOB_VERSION`. |
 | `executable` | `False` | `True`: every extracted regular file is `0o755`, as a `gz`'s one file (gzip records no mode) or a zip built on Windows (no Unix mode) needs. A list of glob patterns (a string or a list, `include`'s syntax and refusals): only the files that match one. Holds for every format. Hashed when set; `[]` is `False`. |
 | `out` | the target name | A **directory**, relative to the package, the archive unpacks into. |
@@ -246,7 +246,7 @@ with a unit test in `crates/archive`, not a nicety:
 ### Patterns
 
 `include` and an `executable` list are matched by wax, the engine behind
-`group`'s `include`, against an entry's path as the rules above give it
+`relocate`'s `include`, against an entry's path as the rules above give it
 (`bin/tool`). What to expect:
 
 - Patterns are **case-sensitive**: `bin/*` does not match `Bin/tool`
@@ -355,7 +355,7 @@ a tar whose header and data disagree. A zip member switches to zip64 from
 The same deps give the same bytes on every machine, at every time, for every
 user (one exception on macOS: names differing only by case or Unicode
 normalization, see [Cache keys](#cache-keys)). Everything the bytes depend on is the deps' content or is in the def
-hash (the format, `out`, the layout options and the sorted dep addresses):
+hash (the format, `out`, the layout options and how many deps there are):
 
 - entries are sorted by name, so neither the deps' order nor directory order
   shows;

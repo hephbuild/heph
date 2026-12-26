@@ -60,7 +60,7 @@ pub enum NoticeOrigin {
         x: bool,
         hashout: String,
     },
-    /// A path-rewriting view of `source` (a `group` target's relocation):
+    /// A path-rewriting view of `source` (a `relocate` target's artifact):
     /// the `(source path, path)` pairs it keeps, in source order.
     View {
         source: Box<NoticeOrigin>,

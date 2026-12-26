@@ -2,8 +2,8 @@ use anyhow::Context;
 use hcore::hartifactcontent::tar_index::{IndexEntryKind, TarIndex};
 use hcore::hasync::Cancellable;
 use hdriver_support::driver_managed::{
-    GroupedInputs, ManagedDriver, ManagedRunInput, ManagedRunResponse, OutputClaims, ShellFallback,
-    collect_outputs, group_inputs, invoke_inner, list_path_for, unpack_input,
+    GroupedInputs, ListPaths, ManagedDriver, ManagedRunInput, ManagedRunResponse, OutputClaims,
+    ShellFallback, collect_outputs, group_inputs, invoke_inner, unpack_input,
     write_source_map_blocking,
 };
 use hdriver_support::stop;
@@ -64,7 +64,7 @@ impl ManagedDriverFuse {
 
         let GroupedInputs {
             ws_dir,
-            list_dir,
+            lists,
             groups,
         } = group_inputs(std::mem::take(&mut req.inputs), &sandbox_dir)?;
 
@@ -73,7 +73,7 @@ impl ManagedDriverFuse {
         // overlapping layer paths would otherwise silently shadow by
         // registration order. See `prepare_groups_blocking`.
         let groups =
-            prepare_groups_blocking(groups, list_dir.clone(), &req.target.addr, ctoken).await?;
+            prepare_groups_blocking(groups, lists.clone(), &req.target.addr, ctoken).await?;
 
         let mut slot_guards: Vec<sandboxfuse::SlotGuard> = Vec::new();
         let mut inputs: Vec<ManagedRunInput> = Vec::new();
@@ -96,7 +96,7 @@ impl ManagedDriverFuse {
                     )?);
                     // Slot registered; inputs served via layers — no per-input unpack.
                     for input in group {
-                        let list_path = list_path_for(&input, &list_dir);
+                        let list_path = lists.path_for(&input)?;
                         inputs.push(ManagedRunInput {
                             input,
                             list_path,
@@ -108,7 +108,7 @@ impl ManagedDriverFuse {
                     // Fallback (e.g. input lacks seekable reader): unpack
                     // into the FUSE upper layer just like OS mode.
                     for input in group {
-                        let list_path = list_path_for(&input, &list_dir);
+                        let list_path = lists.path_for(&input)?;
                         // The same shared helper the OS runner uses.
                         unpack_input(&input, &unpack_root, list_path.clone(), ctoken).await?;
                         inputs.push(ManagedRunInput {
@@ -252,7 +252,7 @@ struct PreparedGroup {
 /// [`detect_output_collisions`]: hdriver_support::driver_managed::detect_output_collisions
 async fn prepare_groups_blocking(
     groups: BTreeMap<PathBuf, Vec<RunInput>>,
-    list_dir: PathBuf,
+    lists: ListPaths,
     addr: &hmodel::htaddr::Addr,
     ctoken: &(dyn Cancellable + Send + Sync),
 ) -> anyhow::Result<Vec<PreparedGroup>> {
@@ -260,7 +260,7 @@ async fn prepare_groups_blocking(
     stop::run_blocking(ctoken, move |stop| {
         let mut prepared = Vec::with_capacity(groups.len());
         for (unpack_root, inputs) in groups {
-            let layers = build_slot_layers(&unpack_root, &list_dir, &inputs, stop)?;
+            let layers = build_slot_layers(&unpack_root, &lists, &inputs, stop)?;
             prepared.push(PreparedGroup {
                 unpack_root,
                 inputs,
@@ -352,7 +352,7 @@ fn register_slot(
 /// each input's index build so a cancelled run is not held up by the rest.
 fn build_slot_layers(
     unpack_root: &Path,
-    list_dir: &Path,
+    lists: &ListPaths,
     group: &[RunInput],
     stop: &(dyn Fn() -> bool + Sync),
 ) -> anyhow::Result<Option<SlotLayers>> {
@@ -383,7 +383,7 @@ fn build_slot_layers(
                 let filters = hcore::hartifactcontent::PathFilter::new(&input.filters);
                 index.entries.retain(|p, _| filters.matches(p));
             }
-            let list_write = list_path_for(input, list_dir).map(|list_path| {
+            let list_write = lists.path_for(input)?.map(|list_path| {
                 let abs_paths: Vec<PathBuf> =
                     index.entries.keys().map(|p| unpack_root.join(p)).collect();
                 (list_path, abs_paths)
@@ -510,7 +510,7 @@ mod tests {
     }
 
     /// An input produced by `//pkg:_<name>`.
-    fn tar_input(name: &str, content: ThreadRecordingTar) -> RunInput {
+    fn tar_input(name: &str, content: impl Content + 'static) -> RunInput {
         RunInput {
             artifact: InputArtifact {
                 r#type: Type::Dep,
@@ -544,9 +544,10 @@ mod tests {
         let b = ThreadRecordingTar::new(&["pkg/b.txt", "pkg/sub/c.txt"]);
         let opens = [Arc::clone(&a.opens), Arc::clone(&b.opens)];
         let groups = BTreeMap::from([(unpack_root, vec![tar_input("a", a), tar_input("b", b)])]);
+        let lists = ListPaths::new(list_dir, groups.values().flatten());
         let ct = hcore::hasync::StdCancellationToken::new();
         let addr = hmodel::htaddr::parse_addr("//app:t").expect("addr");
-        let prepared = prepare_groups_blocking(groups, list_dir, &addr, &ct)
+        let prepared = prepare_groups_blocking(groups, lists, &addr, &ct)
             .await
             .expect("prepare");
 
@@ -569,9 +570,10 @@ mod tests {
                 tar_input("b", ThreadRecordingTar::new(&["pkg/x.txt"])),
             ],
         )]);
+        let lists = ListPaths::new(list_dir, groups.values().flatten());
         let ct = hcore::hasync::StdCancellationToken::new();
         let addr = hmodel::htaddr::parse_addr("//app:t").expect("addr");
-        let Err(err) = prepare_groups_blocking(groups, list_dir, &addr, &ct).await else {
+        let Err(err) = prepare_groups_blocking(groups, lists, &addr, &ct).await else {
             panic!("a collision must fail the preparation");
         };
         assert_eq!(
@@ -583,6 +585,51 @@ mod tests {
                 unpack_root.join("pkg/x.txt").display()
             )
         );
+    }
+
+    /// A view has no seekable tar, so its group is unpacked rather than
+    /// layered, and it collides where it puts a file, not where its source has
+    /// it.
+    #[tokio::test]
+    async fn a_view_is_unpacked_and_collides_at_its_new_path() {
+        let view = || {
+            hcore::hartifactcontent::ViewContent::new(
+                Arc::new(ThreadRecordingTar::new(&["pkg/old.txt"])),
+                [(PathBuf::from("pkg/old.txt"), PathBuf::from("lib/new.txt"))]
+                    .into_iter()
+                    .collect(),
+            )
+        };
+        let addr = hmodel::htaddr::parse_addr("//app:t").expect("addr");
+        let ct = hcore::hasync::StdCancellationToken::new();
+        let prepare = async |plain: &str| {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (unpack_root, list_dir) = fuse_dirs(dir.path());
+            let groups = BTreeMap::from([(
+                unpack_root.clone(),
+                vec![
+                    tar_input("view", view()),
+                    tar_input("plain", ThreadRecordingTar::new(&[plain])),
+                ],
+            )]);
+            let lists = ListPaths::new(list_dir, groups.values().flatten());
+            let prepared = prepare_groups_blocking(groups, lists, &addr, &ct).await;
+            (unpack_root, prepared)
+        };
+
+        let (_, prepared) = prepare("pkg/old.txt").await;
+        let prepared = prepared.expect("nothing else is at the new path");
+        assert!(prepared[0].layers.is_none(), "a view is not seekable");
+
+        let (unpack_root, prepared) = prepare("lib/new.txt").await;
+        let Err(err) = prepared else {
+            panic!("a collision must fail the preparation");
+        };
+        let at = format!(
+            "{} is produced by two different targets (//pkg:_view and //pkg:_plain)",
+            unpack_root.join("lib/new.txt").display()
+        );
+        assert!(format!("{err:#}").contains(&at), "{err:#}");
     }
 
     /// Writes `report.txt` into its package dir and exits 1.
@@ -751,11 +798,12 @@ mod tests {
         let content = ThreadRecordingTar::new(&["pkg/x.txt"]);
         let in_job = Arc::clone(&content.in_job);
         let groups = BTreeMap::from([(unpack_root, vec![tar_input("a", content)])]);
+        let lists = ListPaths::new(list_dir, groups.values().flatten());
 
         let fs_handle = Arc::new(sandboxfuse::LayeredFs::new_empty(dir.path().join("upper")));
         let ct = hcore::hasync::StdCancellationToken::new();
         let addr = hmodel::htaddr::parse_addr("//app:t").expect("addr");
-        let mut prepared = prepare_groups_blocking(groups, list_dir, &addr, &ct)
+        let mut prepared = prepare_groups_blocking(groups, lists, &addr, &ct)
             .await
             .expect("prepare groups");
         let PreparedGroup {

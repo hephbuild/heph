@@ -19,6 +19,7 @@ use crate::engine::{
     Discovery, Engine, Gaps, InteractiveWrapper, InvokeOutcome, InvokeRequest, OutputMatcher,
     ResultOptions, get_cwp,
 };
+use crate::htaddr::Addr;
 use crate::htmatcher::Matcher;
 use crate::tui::{self, App, AppContext, LogSink};
 
@@ -177,8 +178,8 @@ pub struct RunArgs {
     /// Print output file list to stdout
     #[arg(long = "list-out", conflicts_with = "output")]
     pub list_out: bool,
-    /// Copy output artifacts into DIR (created if needed).
-    /// Relative paths resolve against the current directory.
+    /// Copy output artifacts into DIR (created if needed, relative to the current directory).
+    /// Two different files on one path are an error, and nothing is copied.
     #[arg(long = "copy-out", value_name = "DIR")]
     pub copy_out: Option<String>,
     /// Restrict --cat-out/--list-out/--copy-out, and `--json`'s `outputs`, to these output names (repeatable)
@@ -1759,7 +1760,7 @@ impl App for RunApp {
             // still turns the skips into the exit.
             let result = if gaps.is_empty() { result } else { Vec::new() };
             if self.args.cat_out {
-                for r in &result {
+                for (_, r) in &result {
                     for a in &r.artifacts {
                         for e in a.walk()? {
                             let e = e?;
@@ -1775,7 +1776,7 @@ impl App for RunApp {
             } else if self.args.list_out {
                 use std::io::Write as _;
                 let mut stdout = io::stdout().lock();
-                for r in &result {
+                for (_, r) in &result {
                     for a in &r.artifacts {
                         for e in a.walk()? {
                             writeln!(stdout, "{}", e?.path.display())
@@ -1793,14 +1794,7 @@ impl App for RunApp {
                         .context("resolve current directory for --copy-out")?
                         .join(dst)
                 };
-                std::fs::create_dir_all(&dst)
-                    .with_context(|| format!("create --copy-out dir {:?}", dst))?;
-                for r in &result {
-                    for a in &r.artifacts {
-                        crate::hartifactcontent::unpack::unpack(a.as_ref(), &dst, None, None)
-                            .with_context(|| format!("copy output into {:?}", dst))?;
-                    }
-                }
+                crate::commands::copy_out::copy_out(&result, &dst)?;
             }
             Ok(())
         })
@@ -1843,7 +1837,7 @@ pub async fn build(
     outputs: OutputMatcher,
     opts: &ResultOptions,
     gaps: &Gaps,
-) -> anyhow::Result<Vec<Arc<crate::engine::EResult>>> {
+) -> anyhow::Result<Vec<(Addr, Arc<crate::engine::EResult>)>> {
     match matcher {
         Matcher::Addr(addr) => {
             // A credential named on its own: acquired for its consumers,
@@ -1852,7 +1846,7 @@ pub async fn build(
             engine
                 .result_addr(rs, &addr, outputs, opts)
                 .await
-                .map(|r| vec![r])
+                .map(|r| vec![(addr, r)])
         }
         m => {
             let batch = Arc::clone(&engine)

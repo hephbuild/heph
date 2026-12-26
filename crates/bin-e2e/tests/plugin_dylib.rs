@@ -1916,24 +1916,24 @@ fn an_old_cdylib_is_refused_by_the_minimum() {
         &String::from_utf8_lossy(&out.stderr),
         &[
             "was built against a different heph ABI (plugin 0.21.3; host ",
-            ", which loads ^0.26.0)",
+            ", which loads ^0.27.0)",
         ],
     );
 }
 
-/// **D24: a plugin from the 0.25 lane is refused at load**, naming both
-/// versions. 0.26.0 is the floor since cache backends joined
-/// `PluginComponents`, a layout a 0.25 plugin does not have: loaded, its
-/// create's return would be read with the wrong layout.
+/// **D24: a plugin from the 0.26 lane is refused at load**, naming both
+/// versions. 0.27.0 is the floor since the host keys an input's `origin_id`
+/// as it is: loaded, an older plugin's targets would be keyed on ids that
+/// were not made to say where a run reads an input.
 #[test]
 fn a_plugin_below_the_abi_floor_is_refused() {
     let dist = Dist::locate();
-    let (ws, dylib, stderr) = load_refused_fixture(&dist, &fixture_source(Some("0.25.1")));
+    let (ws, dylib, stderr) = load_refused_fixture(&dist, &fixture_source(Some("0.26.2")));
     assert_contains_all(
         &stderr,
         &[
-            "was built against a different heph ABI (plugin 0.25.1; host ",
-            ", which loads ^0.26.0)",
+            "was built against a different heph ABI (plugin 0.26.2; host ",
+            ", which loads ^0.27.0)",
             "rebuild it against this heph",
             &format!("plugin {} was built against", in_message(&ws, &dylib)),
         ],

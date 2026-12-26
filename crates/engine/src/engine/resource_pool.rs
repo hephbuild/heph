@@ -2346,7 +2346,7 @@ mod tests {
     }
 
     /// The resources on the def of a target of each driver the spec names
-    /// (`exec`, `template`, `fs`, a relocating `group`), parsed by the real in-tree drivers
+    /// (`exec`, `template`, `fs`, `relocate`), parsed by the real in-tree drivers
     /// with `resources` set to `declared`.
     async fn driver_defs(declared: Option<hcore::htvalue::Value>) -> Vec<(&'static str, Demand)> {
         use hcore::htvalue::Value;
@@ -2364,13 +2364,9 @@ mod tests {
         let fs = hbuiltins::pluginfs::Driver::default()
             .parse(parse_req("fs", &[("f", s("a.txt"))], d), &ct)
             .await;
-        let group = hbuiltins::plugingroup::Driver
+        let relocate = hbuiltins::pluginrelocate::Driver
             .parse(
-                parse_req(
-                    "group",
-                    &[("deps", Value::List(vec![s(":a")])), ("prefix", s("lib"))],
-                    d,
-                ),
+                parse_req("relocate", &[("dep", s(":a")), ("prefix", s("lib"))], d),
                 &ct,
             )
             .await;
@@ -2378,7 +2374,7 @@ mod tests {
             ("exec", exec),
             ("template", template),
             ("fs", fs),
-            ("group", group),
+            ("relocate", relocate),
         ]
         .into_iter()
         .map(|(name, res)| {
@@ -2394,13 +2390,13 @@ mod tests {
     }
 
     /// D3: a def that says nothing reserves 1 cpu (exec, template), except
-    /// `fs` and `group`, which advertise cpu 0 and so reserve nothing.
+    /// `fs` and `relocate`, which advertise cpu 0 and so reserve nothing.
     #[tokio::test]
     async fn a_def_without_resources_costs_one_cpu() {
         let p = pool(&[("cpu", 4 * CPU)]);
         for (driver, resources) in driver_defs(None).await {
             let want = match driver {
-                "fs" | "group" => 0,
+                "fs" | "relocate" => 0,
                 _ => CPU,
             };
             assert_eq!(resources.amount("cpu"), want, "{driver}");

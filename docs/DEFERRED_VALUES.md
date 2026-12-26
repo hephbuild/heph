@@ -392,9 +392,9 @@ chooses the compiler and the standard library. It is sound because the probe's k
 is a subset of the consumer's hashed inputs: the probe is a function of the
 toolchain and the consumer's effective runner, and the consumer hashes both (the
 probe's address names exactly those two, `@heph/go/probe:goroot@tool=…,runner=…`).
-The runner's *address* reaches no def hash (the def hash takes the marker and the
-toolchain address, not the reference text), so renaming a runner target re-keys
-nothing. A test pins the subset. No other consumer may select content this way.
+Neither *address* reaches a def hash (it takes the marker and the pinned version or
+the kind of toolchain, not the reference text), so renaming a runner or a toolchain
+target re-keys nothing. A test pins the subset. No other consumer may select content this way.
 See [Your own toolchain target](GO_MODULES.md#your-own-toolchain-target).
 
 Where it is refused at parse, with a message that names it:

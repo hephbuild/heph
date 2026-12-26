@@ -128,6 +128,8 @@ impl Hash for LintDef {
 /// The format kinds' def.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct FormatDef {
+    /// Sorted and deduplicated: messages name the files in this order, and
+    /// the key does not hold it.
     files: Vec<String>,
     indent: u32,
     /// Heph's version, `hcore::version::current()`.
@@ -137,7 +139,7 @@ struct FormatDef {
 /// The format key (I6): the owned files' bytes reach it through the inputs;
 /// besides those, the indent and heph's version, which stands for the
 /// formatter. As for lint, a dev build's `v0.0.0-dev` can reuse a stale local
-/// verdict (E2). The file list is in the inputs already.
+/// verdict (E2). The files' paths are in the inputs' hashouts already.
 impl Hash for FormatDef {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.indent.hash(state);
@@ -154,12 +156,14 @@ fn hash_def(kind: CheckKind, addr: &hmodel::htaddr::Addr, def: &impl Hash) -> Ve
     format!("{:x}", h.finish()).into_bytes()
 }
 
-/// One hashed fs dep per file the check reads.
+/// One hashed fs dep per file the check reads. They are a set, so they share
+/// an id: the run finds each file by its path, which its fs target's hashout
+/// holds, and goes through them in an order that is in the key (lint, by the
+/// walk) or sorted (the format kinds).
 fn file_inputs(addrs: impl IntoIterator<Item = hmodel::htaddr::Addr>) -> Vec<Input> {
     addrs
         .into_iter()
-        .enumerate()
-        .map(|(i, addr)| Input {
+        .map(|addr| Input {
             dep_name: String::new(),
             r#ref: TargetAddr {
                 r#ref: addr,
@@ -167,7 +171,7 @@ fn file_inputs(addrs: impl IntoIterator<Item = hmodel::htaddr::Addr>) -> Vec<Inp
             },
             mode: InputMode::Standard,
             origin: InputOrigin::Unspecified,
-            origin_id: format!("file_{i}"),
+            origin_id: "files".to_string(),
             annotations: BTreeMap::new(),
             hashed: true,
             runtime: true,
@@ -246,8 +250,9 @@ fn parse_format(
     if spec.files.is_empty() {
         anyhow::bail!("`{}` names no file", format_keys::FILES);
     }
+    let files: BTreeSet<String> = spec.files.into_iter().collect();
     let def = FormatDef {
-        files: spec.files,
+        files: files.into_iter().collect(),
         indent: spec.indent,
         version: version.to_string(),
     };

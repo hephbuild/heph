@@ -556,8 +556,8 @@ impl fmt::Display for Culprit {
 /// declarer.
 ///
 /// Data riding the chain, not text: its `Display` is empty, as
-/// [`FileEvalFailed`]'s is. `origin_id` is the declarer's internal option
-/// id (`dep||0`), never shown to a user, and the edge it records is the
+/// [`FileEvalFailed`]'s is. `origin_id` is the input's, the declarer's
+/// driver's own value, never shown to a user, and the edge it records is the
 /// failure's path (`reached by:`), which the record carries typed. The
 /// classifier reads the fields.
 ///

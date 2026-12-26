@@ -218,6 +218,13 @@ pub(crate) fn parse_docker_load_ref(stdout: &str) -> anyhow::Result<String> {
     anyhow::bail!("no `Loaded image` line in docker load output: {stdout:?}")
 }
 
+/// Hashes how many deps an option lists, never which: each one's record in
+/// the key binds its `origin_id`, its selection and its content
+/// (`docs/CACHE_KEYS.md`), so renaming a producer keeps the def hash.
+fn hash_dep_count<H: std::hash::Hasher>(deps: &[String], state: &mut H) {
+    std::hash::Hash::hash(&(deps.len() as u64), state);
+}
+
 /// Pin an image dep to the archive output group (`""`). An explicit group is
 /// rejected rather than honoured: every other group on a `docker_build` target
 /// (`digest`) is a text file, and handing the archive reader a text file where
@@ -373,7 +380,7 @@ pub(crate) fn is_os_arch(platform: &oci_client::manifest::Platform, os: &str, ar
 }
 
 /// All paths a Dep input materialized into the sandbox, read from its `.list`
-/// file (one absolute path per line — see `driver_managed.rs::list_path_for`).
+/// file (one absolute path per line — see `driver_managed.rs::ListPaths`).
 ///
 /// The list covers the whole origin. A dep that produces several artifacts (a
 /// `glob()` or a `group`, one per file) reaches the driver as several inputs
@@ -388,10 +395,10 @@ fn dep_files(req: &ManagedRunRequest<'_, '_>, origin_id: &str) -> anyhow::Result
 }
 
 /// The paths a Dep input's `.list` file names: one absolute materialized path
-/// per line (see `driver_managed.rs::list_path_for`), blank lines skipped.
+/// per line (see `driver_managed.rs::ListPaths`), blank lines skipped.
 fn read_dep_list(m: &ManagedRunInput) -> anyhow::Result<Vec<PathBuf>> {
     let list_path = m.require_list_path()?;
-    // Never the list's path: its name carries the origin id (O1).
+    // Never the list's path: it is internal to the sandbox (O1).
     let content = std::fs::read_to_string(list_path)
         .with_context(|| format!("read the dep list of {}", m.input.source_addr.format()))?;
     Ok(content
@@ -409,20 +416,17 @@ fn read_dep_list(m: &ManagedRunInput) -> anyhow::Result<Vec<PathBuf>> {
 /// instead: an OCI layout is exactly a tree with an `oci-layout` file at its
 /// root, which is also what buildx's `oci-layout://` wants pointed at.
 ///
-/// `attr` names the BUILD-file attribute in the error, since the same shape is
-/// consumed by `base`, `image` and `images`.
+/// `attr` and `dep` name the BUILD-file attribute and its entry in the error,
+/// since the same shape is consumed by `base` and `images`.
 pub(crate) fn layout_path(
     req: &ManagedRunRequest<'_, '_>,
     origin: &str,
     attr: &str,
+    dep: &str,
 ) -> anyhow::Result<PathBuf> {
     let paths = dep_files(req, origin)?;
     anyhow::ensure!(!paths.is_empty(), "{attr} produced no files in the sandbox");
-    if let Some(dir) = paths
-        .iter()
-        .find(|p| p.file_name().is_some_and(|n| n == "oci-layout"))
-        .and_then(|p| p.parent())
-    {
+    if let Some(dir) = only_layout(&paths, attr, dep)? {
         return Ok(dir.to_path_buf());
     }
     if let [only] = paths.as_slice() {
@@ -435,6 +439,38 @@ pub(crate) fn layout_path(
         paths.len(),
         paths.first()
     )
+}
+
+/// The root of the one OCI layout among the files a dep produced, `None` when
+/// it produced none.
+///
+/// More than one is refused, never resolved by taking the first: the paths
+/// follow the order a `group` lists its deps in, which the cache key does not
+/// hold, so a swap would keep serving the old image.
+pub(crate) fn only_layout<'p>(
+    paths: &'p [PathBuf],
+    attr: &str,
+    dep: &str,
+) -> anyhow::Result<Option<&'p Path>> {
+    let mut layouts: Vec<&Path> = paths
+        .iter()
+        .filter(|p| p.file_name().is_some_and(|n| n == "oci-layout"))
+        .filter_map(|p| p.parent())
+        .collect();
+    layouts.sort_unstable();
+    layouts.dedup();
+    anyhow::ensure!(
+        layouts.len() <= 1,
+        "{attr}: {dep} produced {} OCI layouts ({}), where one image is expected. Name the \
+         target that produces the one you want.",
+        layouts.len(),
+        layouts
+            .iter()
+            .map(|p| p.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    Ok(layouts.first().copied())
 }
 
 /// The Dep input with `origin_id`. Support inputs share their producer's
@@ -555,6 +591,31 @@ pub(crate) mod testfake {
         }
     }
 
+    impl Sandbox {
+        /// The files two OCI layouts leave in the sandbox, `one.oci`'s first,
+        /// as a dep naming a group of two images stages them.
+        pub(crate) fn two_layouts(&self) -> Vec<PathBuf> {
+            let mut staged = Vec::new();
+            for name in ["one.oci", "two.oci"] {
+                let layout = self.ws.join("images").join(name);
+                std::fs::create_dir_all(&layout).expect("mkdir layout");
+                for file in ["index.json", "oci-layout"] {
+                    std::fs::write(layout.join(file), "{}").expect("layout file");
+                    staged.push(layout.join(file));
+                }
+            }
+            staged
+        }
+    }
+
+    /// `err` refuses a dep that produced [`Sandbox::two_layouts`], naming the
+    /// option `attr`, the dep and both layouts.
+    pub(crate) fn assert_refuses_two_layouts(err: &str, attr: &str, dep: &str) {
+        for part in [attr, dep, "2 OCI layouts", "one.oci", "two.oci"] {
+            assert!(err.contains(part), "must say {part:?}, got: {err}");
+        }
+    }
+
     /// Build a `ManagedRunRequest` over `sandbox` for `def`, with one Dep input
     /// per (origin_id, materialized paths) pair.
     /// What the seeded probe dep reports. Tests asserting on `--platform` match
@@ -587,8 +648,8 @@ pub(crate) mod testfake {
         }
 
         let mut inputs = Vec::new();
-        for (origin_id, paths) in &deps {
-            let list_path = list_dir.join(format!("input_{origin_id}.list"));
+        for (n, (origin_id, paths)) in deps.iter().enumerate() {
+            let list_path = list_dir.join(format!("input_{n}.list"));
             let body: String = paths
                 .iter()
                 .map(|p| format!("{}\n", p.to_string_lossy()))

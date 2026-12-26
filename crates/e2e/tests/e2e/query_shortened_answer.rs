@@ -705,7 +705,8 @@ async fn a_match_that_needs_who_asks_is_left_out() -> anyhow::Result<()> {
         |deps: &'static [&'static str]| move || ring("tree_output(inner)", generator(C, deps));
     let want = [(DEP, "dep\n"), (A, "a\n"), (B, "b\n"), (C, "b\nc\n")];
     same_in_every_order(make(&[B]), &want).await?;
-    let want = [(DEP, "dep\n"), (A, "a\n"), (B, "b\n"), (C, "dep\nb\nc\n")];
+    // `$SRC` is by path: `mid/` before `tools/`.
+    let want = [(DEP, "dep\n"), (A, "a\n"), (B, "b\n"), (C, "b\ndep\nc\n")];
     same_in_every_order(make(&[DEP, B]), &want).await?;
 
     let graph = make(&[B])()?;
@@ -743,7 +744,8 @@ async fn a_cycle_found_in_a_shared_def_is_the_same_cycle() -> anyhow::Result<()>
     let want = [
         (DEP, "dep\n"),
         (A, "a\n"),
-        (B, "dep\ndep\nc\nb\n"),
+        // `$SRC` is by path: `inner/` before `tools/`.
+        (B, "dep\nc\ndep\nb\n"),
         (C, "dep\nc\n"),
     ];
     same_in_every_order(make, &want).await
@@ -1185,7 +1187,7 @@ async fn a_look_uses_what_is_built() -> anyhow::Result<()> {
                 graph.output(&rs, target).await?;
             }
             let b = graph.output(&rs, B).await?;
-            assert_eq!(b, "dep\ny\nc\nb\n", "{first:?}, fail_fast={fail_fast}");
+            assert_eq!(b, "y\ndep\nc\nb\n", "{first:?}, fail_fast={fail_fast}");
             assert_eq!(reported_failures(&rs, &mut events), [""; 0]);
         }
     }
@@ -1266,7 +1268,7 @@ async fn waits_for_a_build_of(outputs: &OutputMatcher) -> anyhow::Result<()> {
         assert_eq!(dep.await?.with_context(|| at.clone())?, "dep\n", "{at}");
         assert_eq!(x.await?.is_ok(), ends_well, "{at}");
         if ends_well {
-            assert_eq!(graph.output(&rs, B).await?, "dep\ny\nc\nb\n", "{at}");
+            assert_eq!(graph.output(&rs, B).await?, "y\ndep\nc\nb\n", "{at}");
         }
         assert_eq!(rs.failures().len(), usize::from(!ends_well), "{at}");
         ran.extend(runs(&mut events));

@@ -1349,6 +1349,7 @@ plugins:
                 "hostbin",
                 "http_fetch",
                 "nix",
+                "relocate",
                 "scratch",
                 "template",
                 "textfile",

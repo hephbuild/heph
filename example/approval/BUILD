@@ -2,7 +2,13 @@
 #
 # A target may declare `approval` to require an explicit decision before it runs:
 #   - `approval = True`                                  bare gate, no notice
-#   - `approval = {"required": True, "notice": [grp]}`   gate + show input groups
+#   - `approval = {"required": True, "notice": [name]}`  gate + show those inputs
+#
+# A notice names a dep as the target does: `plan` for `deps = {"plan": ...}`, or
+# `deps` for the unnamed ones of `deps = [...]`. A notice on a group shows all of
+# its members; one that names no dep is refused, with the names that would work.
+# Deps have names on the drivers built into heph, such as `exec` and `bash`. A dep
+# of a plugin's driver has none: a notice can't show the `image` of an `oci.push`.
 #
 # In the interactive TUI the prompt renders on the live view ([y] approve /
 # [n] reject / enter to read the notice). In non-TUI mode the notice is logged

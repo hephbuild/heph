@@ -34,7 +34,7 @@ zip = { version = "9.8", default-features = false, features = ["deflate-flate2"]
 # hostile input, and measured no faster here; without it the crate is
 # `forbid(unsafe_code)`.
 lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "xz"], optional = true }
-# `include` and `executable`'s globs: the syntax of `group`'s `include`,
+# `include` and `executable`'s globs: the syntax of `relocate`'s `include`,
 # compiled by the same crate `hcore`'s path filters use.
 wax = { version = "0.7", optional = true }
 

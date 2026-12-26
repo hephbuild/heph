@@ -48,10 +48,11 @@ use hplugin::driver::{
 };
 use hplugin::htspec::Spec;
 use std::collections::BTreeMap;
+use std::hash::Hash as _;
 use std::sync::Arc;
 use xxhash_rust::xxh3::Xxh3;
 
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
 const OUT_FILE: &str = "runner.json";
 
 /// Where an `image` given as a target address is read from in the sandbox.
@@ -209,18 +210,15 @@ impl ManagedDriver for Driver {
         let mut h = Xxh3::new();
         h.update(b"oci_runner");
         h.update(&FORMAT_VERSION.to_le_bytes());
+        // `Hash` puts a boundary after each string, `update` does not. An
+        // image a target produces is hashed through the input edge, by its
+        // content, never its address.
         match &def.image {
-            // Unchanged from before targets were accepted, so existing runners
-            // keep their def hash.
-            ImageSource::Ref(r) => h.update(r.as_bytes()),
-            // A NUL no reference can hold keeps this apart from every `Ref`.
-            // The address is hashed through the input edge, by its content.
-            ImageSource::Target(_) => h.update(b"\0target"),
+            ImageSource::Ref(r) => Some(r.as_str()),
+            ImageSource::Target(_) => None,
         }
-        for a in &def.run_args {
-            h.update(a.as_bytes());
-            h.update(b"\x1f");
-        }
+        .hash(&mut h);
+        def.run_args.hash(&mut h);
         let hash = format!("{:x}", h.digest()).into_bytes();
 
         // `runtime: true`: the run reads the ref out of the sandbox.
@@ -587,11 +585,8 @@ mod tests {
         Ok(())
     }
 
-    /// Changing how `image` is given must not move an existing runner's def
-    /// hash: every consumer of every reference runner would full-miss.
-    ///
-    /// The literal is what the driver hashed before target images existed
-    /// (at 51523fd80), so a change to the hash code is caught, not followed.
+    /// A runner's def hash as a literal: one that moves by accident makes every
+    /// consumer of every reference runner miss.
     #[tokio::test]
     async fn a_reference_runner_keeps_its_def_hash() -> anyhow::Result<()> {
         let def = parse(
@@ -602,9 +597,7 @@ mod tests {
             ],
         )
         .await?;
-        // XXH3-64 of b"oci_runner" ‖ 1u32 LE ‖ b"app:dev" ‖ b"--network=host" ‖
-        // 0x1f, as base hashed it (`xxhsum -H3` agrees).
-        assert_eq!(std::str::from_utf8(&def.hash)?, "2d2132ad84fbad3d");
+        assert_eq!(std::str::from_utf8(&def.hash)?, "660d4e9ee040c1c0");
         Ok(())
     }
 
@@ -614,6 +607,19 @@ mod tests {
         let target = parse("//svc:runner", &[("image", s(":load"))]).await?;
         let reference = parse("//svc:runner", &[("image", s("target"))]).await?;
         assert_ne!(target.hash, reference.hash);
+        Ok(())
+    }
+
+    /// The two runners put the same bytes one after the other.
+    #[tokio::test]
+    async fn an_image_and_its_run_args_are_told_apart_in_the_def_hash() -> anyhow::Result<()> {
+        let hash = async |image: &str, arg: &str| {
+            let args = Value::List(vec![s(arg)]);
+            parse("//svc:runner", &[("image", s(image)), ("run_args", args)])
+                .await
+                .map(|def| def.hash)
+        };
+        assert_ne!(hash("app", "-v").await?, hash("app-", "v").await?);
         Ok(())
     }
 

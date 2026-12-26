@@ -67,8 +67,9 @@ enum InputMode {
   INPUT_MODE_TOOL = 3;
 }
 
-// `ref`, `mode` (not UNSPECIFIED), `hashed` and `runtime` are required: either
-// flag read as false when dropped would change what the cache key covers.
+// `ref`, `mode` (not UNSPECIFIED), `origin_id` (not empty), `hashed` and
+// `runtime` are required: either flag read as false when dropped would change
+// what the cache key covers, and inputs without an id would all share one.
 message Input {
   TargetAddr ref = 1;
   InputMode mode = 2;

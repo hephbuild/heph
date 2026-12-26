@@ -923,14 +923,10 @@ async fn changing_resources_keeps_the_cache_hit() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A `group` (an in-process driver) declaring `cpu: 2` takes the pool: on a
+/// A `relocate` (an in-process driver) declaring `cpu: 2` takes the pool: on a
 /// 2-cpu pool it queues behind a running `cpu: 1` target, then runs.
-///
-/// A relocating group (`prefix`), because an aggregate group is transparent:
-/// it is spliced into its consumers and never executes, so it never reaches
-/// admission and its `resources` reserve nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn group_target_with_resources_reserves_and_runs() -> anyhow::Result<()> {
+async fn relocate_target_with_resources_reserves_and_runs() -> anyhow::Result<()> {
     let ws = tempfile::tempdir()?;
     let gates = tempfile::tempdir()?;
     let gate = gates.path().join("open");
@@ -940,7 +936,7 @@ async fn group_target_with_resources_reserves_and_runs() -> anyhow::Result<()> {
         &format!(
             r#"{}
 target(name = "leaf", driver = "bash", run = "echo leaf > $OUT", out = "leaf.txt", resources = {{"cpu": 0}})
-target(name = "g", driver = "group", deps = ["//p:leaf"], prefix = "moved", resources = {{"cpu": 2}})
+target(name = "g", driver = "relocate", dep = "//p:leaf", prefix = "moved", resources = {{"cpu": 2}})
 "#,
             gated("a", &gate, r#"{"cpu": 1}"#)
         ),
@@ -967,31 +963,26 @@ target(name = "g", driver = "group", deps = ["//p:leaf"], prefix = "moved", reso
         ],
         "g waited for a's cpu"
     );
-    // Told nothing: a group spawns nothing, so its allotment reaches no env
+    // Told nothing: `g` spawns nothing, so its allotment reaches no env
     // and its output is the dep's bytes, unchanged.
     assert_eq!(output(&engine, "//p:g").await?, "leaf");
     Ok(())
 }
 
-/// An aggregate group (no `prefix`) is spliced into its consumers and never
-/// executes, so its `resources` reserve nothing: one that names a pool at
-/// capacity 0 — which admission would refuse — still builds, and never starts.
+/// A group is spliced into its consumers and never executes, so it reserves
+/// nothing: building one starts its members alone.
 #[tokio::test]
-async fn aggregate_group_resources_reserve_nothing() -> anyhow::Result<()> {
+async fn a_group_never_executes() -> anyhow::Result<()> {
     let ws = tempfile::tempdir()?;
     write_build(
         ws.path(),
         "p",
         r#"
 target(name = "leaf", driver = "bash", run = "echo leaf > $OUT", out = "leaf.txt")
-target(name = "g", driver = "group", deps = ["//p:leaf"], resources = {"docker": 1})
+target(name = "g", driver = "group", deps = ["//p:leaf"])
 "#,
     );
-    let engine = engine(ws.path(), caps(&[("cpu", MICROS), ("docker", 0)]))?;
-    let def = Arc::clone(&engine)
-        .get_def(engine.new_state(), &parse_addr("//p:g")?)
-        .await?;
-    assert_eq!(def.target_def.demand.declared("docker"), Some(1));
+    let engine = engine(ws.path(), caps(&[("cpu", MICROS)]))?;
     let (res, events) = build_events(&engine, &["//p:g"]).await;
     res?;
     assert_eq!(starts(&events), vec!["//p:leaf"], "g never executes");
