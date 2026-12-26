@@ -631,6 +631,68 @@ fn gh_netrc_is_auth_netrc() {
     }
 }
 
+/// The default host is the API's: `heph.gh.netrc()` keys as that host's
+/// `heph.auth.netrc`.
+#[test]
+fn gh_netrc_defaults_to_the_api_host() {
+    // The host fills a default in from the signature before it calls.
+    let def = hplugin_gh::credential::functions("gh")
+        .into_iter()
+        .find(|d| d.name == "netrc")
+        .expect("heph.gh.netrc");
+    let hosts = def.signature.positional[0].default.clone();
+    let hosts = hosts.expect("a default");
+    assert_eq!(
+        call_fn("gh", "netrc", vec![hosts], &[]),
+        call(
+            "netrc",
+            vec![list(&["api.github.com"])],
+            &[("login", s("x-access-token"))]
+        )
+    );
+}
+
+/// `heph.gh.app_token(...)` keys as the component dict an author could write
+/// by hand, and the key is pinned: a credential derived through the token is
+/// stored under a key that includes this one.
+#[test]
+fn gh_app_token_resolution_key() {
+    let declared = call_fn(
+        "gh",
+        "app_token",
+        vec![],
+        &[
+            ("app_id", s("123456")),
+            ("private_key_env", s("GH_APP_PRIVATE_KEY")),
+            ("owner", s("acme")),
+            ("repositories", s("private-tool")),
+            ("permissions", map(&[("contents", s("read"))])),
+            ("hint", s("ask the platform team")),
+            ("api_url", s("https://api.github.com")),
+        ],
+    );
+    let by_hand = map(&[
+        ("kind", s("gh.app_token")),
+        (
+            "config",
+            map(&[
+                ("repositories", list(&["private-tool"])),
+                ("private_key_env", s("GH_APP_PRIVATE_KEY")),
+                ("permissions", map(&[("contents", s("read"))])),
+                ("owner", s("acme")),
+                ("app_id", s("123456")),
+                ("api_url", s("https://api.github.com")),
+            ]),
+        ),
+        ("hint", s("ask the platform team")),
+    ]);
+    assert_eq!(key_of(&declared), key_of(&by_hand));
+    check(vec![("gh_app_token", declared)], GOLDEN_GH_APP_TOKEN);
+}
+
+// Captured when `heph.gh.app_token` was added.
+const GOLDEN_GH_APP_TOKEN: &[(&str, &str)] = &[("gh_app_token", "bd69e407f4bdf1d7")];
+
 /// `heph.aws.sso_account(...)`'s source keys as the component dict an
 /// author could write by hand, its config keys in any order (the config is
 /// keyed with its maps sorted), and the key is pinned. The sign-in

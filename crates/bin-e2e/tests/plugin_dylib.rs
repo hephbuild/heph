@@ -839,6 +839,58 @@ heph.gh.release_asset(
     }
 }
 
+/// The shipped gh cdylib registers `gh.app_token` and runs it on its own
+/// runtime: the source reads the key's variable through the host, and its
+/// refusal of one that holds no key comes back across the seam without the
+/// value. No request is made. Unset, the source is skipped by name.
+#[test]
+fn shipped_gh_cdylib_runs_its_app_token_source() {
+    let dist = Dist::locate();
+    let ws = Workspace::new().expect("workspace");
+    ws.write(
+        "app/BUILD",
+        r#"
+target(
+    name    = "github",
+    driver  = "auth.credential",
+    sources = [heph.gh.app_token(app_id = "1", private_key_env = "HEPH_BIN_E2E_APP_KEY",
+                                 owner = "acme", api_url = "http://127.0.0.1:9")],
+    present = heph.gh.netrc(),
+)
+target(name = "t", driver = "bash", run = ["true"], cache = False, credentials = [":github"])
+"#,
+    )
+    .expect("write BUILD");
+    configure_gh(&ws, &dist, "");
+
+    for (key, want) in [
+        (
+            Some("hunter2"),
+            "`HEPH_BIN_E2E_APP_KEY` holds no PEM private key",
+        ),
+        (None, "HEPH_BIN_E2E_APP_KEY unset"),
+    ] {
+        let mut cmd = ws.cmd(&dist, &["run", "//app:t"]);
+        match key {
+            Some(v) => cmd.env("HEPH_BIN_E2E_APP_KEY", v),
+            None => cmd.env_remove("HEPH_BIN_E2E_APP_KEY"),
+        };
+        let child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn heph");
+        let out = wait_output(child, RUN_DEADLINE).expect("heph ran");
+        let text = describe(&out);
+        assert!(!out.status.success(), "{text}");
+        // The report wraps to a width, so compare without its line breaks.
+        let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains(want), "no {want:?} in: {text}");
+        assert!(!text.contains("hunter2"), "{text}");
+    }
+}
+
 /// A bad plugin option does not fail the gh plugin's load: its create stands
 /// a hook in for the one the options configure rather than returning an error,
 /// which would fail the load (exit 1, see

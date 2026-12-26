@@ -108,7 +108,7 @@ Other ways:
 |---|---|---|
 | `heph.gh.present(hosts)` | `GH_TOKEN` (the token), plus the `git` helper's variables below | none |
 | `heph.gh.git(hosts)` | `GIT_CONFIG_COUNT` (one per host, across every `gh.git` credential of the target), `GIT_CONFIG_KEY_<n>` = `credential.https://<host>.helper`, `GIT_CONFIG_VALUE_<n>` = `!<heph> __auth-helper gh.git --socket … --token …` | none |
-| `heph.gh.netrc(hosts = "api.github.com")` | `NETRC` | a `0600` netrc, gone with the sandbox |
+| `heph.gh.netrc(hosts)` | `NETRC` | a `0600` netrc, gone with the sandbox |
 
 No gitconfig is written, and the developer's own is never read or touched:
 git (2.31 or later) reads the `GIT_CONFIG_*` variables as configuration, so
@@ -139,7 +139,7 @@ GitHub's functions, but for `app_token`, each return the same dict as the
 | [`heph.gh.app_token(app_id, private_key_env, owner, …)`](#hephghapp_token) | the plugin's own source, `gh.app_token` | `bearer`, derived from a host variable: never written to disk. It expires at GitHub's `expires_at`, an hour out | wherever the variable `private_key_env` names is set |
 | `heph.gh.present(hosts = "github.com")` | a presentation: `GH_TOKEN` and the `git` helper | — | — |
 | `heph.gh.git(hosts)` | a presentation: the `git` helper for `hosts` | — | — |
-| `heph.gh.netrc(hosts = "api.github.com")` | a presentation: `heph.auth.netrc(hosts, login = "x-access-token")`, the same value and the same key | — | — |
+| `heph.gh.netrc(hosts)` | a presentation: `heph.auth.netrc(hosts, login = "x-access-token")`, the same value and the same key. `hosts` is positional, one host or a list, `api.github.com` when left out | — | — |
 
 `heph.gh.present` replaced `heph.auth.github` and returns the presentation it
 returned, so a key made with the old spelling is the key the new one makes.
@@ -179,6 +179,17 @@ heph.gh.app_token(
 )
 ```
 
+On GitHub, once:
+
+1. [Register the app](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app)
+   with the repository permissions its consumers need: **Contents: read** for
+   a release asset or a `git` fetch.
+2. Install it on `owner`, and select the repositories it may reach.
+3. On the app's settings page, note its App ID (or client id) and generate a
+   private key: a `.pem` file.
+4. Store that file's content as a secret, and export it as the variable
+   `private_key_env` names wherever heph runs.
+
 | Argument | |
 |---|---|
 | `app_id` | The app's id, or its client id (`Iv23…`), a string |
@@ -210,17 +221,20 @@ generic source can sign:
   /app/installations/{id}/access_tokens` with the scope above. They are signed
   with an RS256 JWT issued a minute in the past and expiring nine minutes out.
   As for `heph.auth.http`, redirects are not followed, no proxy is used, and
-  each request is given 30s.
+  a request that has not answered in 30s fails (up to a minute for one that
+  answers slowly).
 - **It expires** at the response's `expires_at`, an hour out. heph mints
   another as it nears, so a run longer than an hour works through the `gh.git`
   helper, which asks again. `GH_TOKEN` in a running process, like every
   presented variable, keeps the token the run started with.
-- **Neither the key nor the token is written to heph's disk store.** The
+- **Neither the key nor the token is written to heph's credential store.** The
   material derives from a host variable (see
   [Caching acquired material](../CREDENTIALS.md#caching-acquired-material)), so
   each `heph` process mints its own. What tells one key from another in a
   credential's own resolution key is a digest of its public half; the private
-  key is hashed nowhere, and no target's cache key holds any of it.
+  key is hashed nowhere, and no target's cache key holds any of it. A
+  presentation still hands the token to the target, `heph.gh.netrc` in a
+  `0600` file for the run.
 - **No error quotes a secret**: not the key, the JWT, the token, or a response
   body.
 
@@ -356,6 +370,15 @@ ACME = [
 # For heph.gh.release_asset and http_fetch.
 target(name = "acme_api", driver = "auth.credential", sources = ACME,
        present = heph.gh.netrc())
+
+heph.gh.release_asset(
+    name        = "private_tool",
+    repo        = "acme/private-tool",
+    tag         = "v1.0",
+    asset       = "tool-linux-amd64",
+    sha256      = "…",
+    credentials = [":acme_api"],
+)
 # For git, go and gh.
 target(name = "acme", driver = "auth.credential", sources = ACME,
        present = heph.gh.present())
@@ -367,7 +390,8 @@ env:
 ```
 
 GitHub passes no secret to a pull request from a fork: the variable is empty
-there, the source is skipped, and the chain goes on to the next one.
+there and the source is skipped. The chain then tries `cli_token`, which fails
+on a runner where nobody ran `gh auth login`.
 
 ### Private repositories over HTTPS: `git clone` and `go mod download`
 
@@ -432,6 +456,42 @@ target(
 ```
 
 `heph auth login //auth:ghe` runs `gh auth login --hostname github.acme.com`.
+
+A private release asset takes three settings: the source's server (`api_url`
+for an app, `hostname` for `cli_token`), the netrc host, and the asset's
+`server_url`, from which its API URL follows:
+
+```python
+target(
+    name    = "ghe_api",
+    driver  = "auth.credential",
+    sources = [
+        heph.gh.app_token(
+            app_id          = "12",
+            private_key_env = "GHE_APP_PRIVATE_KEY",
+            owner           = "acme",
+            permissions     = {"contents": "read"},
+            api_url         = "https://github.acme.com/api/v3",
+            when            = "ci",
+        ),
+        heph.gh.cli_token(tools = "//tools:gh", hostname = "github.acme.com"),
+    ],
+    present = heph.gh.netrc("github.acme.com"),
+)
+
+heph.gh.release_asset(
+    name        = "tool",
+    repo        = "acme/private-tool",
+    tag         = "v1.0",
+    asset       = "tool-linux-amd64",
+    sha256      = "…",
+    server_url  = "https://github.acme.com",
+    credentials = [":ghe_api"],
+)
+```
+
+An app is registered on the server it is used with: one from github.com does
+not work there.
 
 ### Two hosts on one target
 

@@ -1903,7 +1903,8 @@ job 2 job 1's token. The `HOME` every `exec` command is handed and `~`
 expansion in a path do not count: an `exec` or `file` source is persisted as
 before. Such material is still kept for the process, and the key it is handed
 out under folds in a digest of the values read (for a request, of the
-expanded request), so a credential acquired *through* it keys apart when the
+expanded request; for a private key, which is hashed nowhere, of its public
+half), so a credential acquired *through* it keys apart when the
 values change. An `http` or `socket` source that reads no variable keys on its
 declaration, which then is the request, and is persisted like any other.
 

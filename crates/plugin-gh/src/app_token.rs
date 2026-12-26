@@ -12,8 +12,9 @@
 //! - **Probe**: the key's variable is set. No request, and no look at the key.
 //! - **Expiry**: GitHub's `expires_at` (an hour out). The host acquires again
 //!   once it nears, which runs all of the above again.
-//! - **Never on disk**: the material derives from a host variable, so it
-//!   carries an [`env_digest`](Material::env_digest) (D22). That is a digest of
+//! - **Never in heph's credential store**: the material derives from a host
+//!   variable, so it carries an [`env_digest`](Material::env_digest) (D22),
+//!   which the host refuses to persist. That is a digest of
 //!   the key's *public* half: it tells two keys apart, and the private key is
 //!   hashed nowhere.
 //!
@@ -56,7 +57,9 @@ const JWT_BACKDATE_SECS: u64 = 60;
 /// its own clock; the minute under that is for a clock ahead of it.
 const JWT_LIFETIME_SECS: u64 = 9 * 60;
 
-/// How long one request may take, as an `auth.http` source's default.
+/// How long sending one request, or any one read of its answer, may take, as
+/// an `auth.http` source's default. No read starts past it, so a server
+/// trickling its answer holds a request for twice this at most.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The largest response read. A token response carries the full object of
@@ -67,18 +70,20 @@ const MAX_BODY: u64 = 8 * 1024 * 1024;
 /// One declaration's config, as `heph.gh.app_token(...)` writes it and as every
 /// entry point re-checks it (a hand-written component dict takes the same
 /// checks).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AppToken {
     pub app_id: String,
     pub private_key_env: String,
     pub owner: String,
-    /// Empty: every repository the installation can access.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub repositories: Vec<String>,
-    /// Empty: every permission the installation grants.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub permissions: BTreeMap<String, Level>,
+    /// `None`: every repository the installation can access. Never empty once
+    /// checked.
+    #[serde(default)]
+    pub repositories: Option<Vec<String>>,
+    /// `None`: every permission the installation grants. Never empty once
+    /// checked.
+    #[serde(default)]
+    pub permissions: Option<BTreeMap<String, Level>>,
     pub api_url: String,
 }
 
@@ -146,7 +151,25 @@ impl AppToken {
                 self.owner
             );
         }
-        for repo in &self.repositories {
+        // GitHub reads an empty scope as no scope, which is the widest token,
+        // not the narrowest one the author may have meant.
+        for (name, empty, all) in [
+            (
+                "repositories",
+                self.repositories.as_ref().is_some_and(Vec::is_empty),
+                "every repository the installation can access",
+            ),
+            (
+                "permissions",
+                self.permissions.as_ref().is_some_and(BTreeMap::is_empty),
+                "every permission the installation has",
+            ),
+        ] {
+            if empty {
+                anyhow::bail!("`{name}` must not be empty; leave it out for {all}");
+            }
+        }
+        for repo in self.repositories.iter().flatten() {
             if !is_name(repo) {
                 anyhow::bail!(
                     "`repositories` holds {repo:?}: write each repository's name alone \
@@ -155,9 +178,11 @@ impl AppToken {
                 );
             }
         }
-        self.repositories.sort_unstable();
-        self.repositories.dedup();
-        for name in self.permissions.keys() {
+        if let Some(repos) = &mut self.repositories {
+            repos.sort_unstable();
+            repos.dedup();
+        }
+        for name in self.permissions.iter().flat_map(BTreeMap::keys) {
             if name.is_empty() || !name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
                 anyhow::bail!(
                     "`permissions` holds {name:?}, which is not a permission's API name \
@@ -182,13 +207,26 @@ impl AppToken {
         format!("GitHub App `{}`", self.app_id)
     }
 
-    /// The declared repositories, for a message.
-    fn repository_list(&self) -> String {
-        self.repositories
+    /// `repositories`, for a message.
+    fn repository_list(repositories: &[String]) -> String {
+        repositories
             .iter()
             .map(|r| format!("`{r}`"))
             .collect::<Vec<_>>()
             .join(", ")
+    }
+
+    /// What a message adds when the answer may be another server's: the
+    /// `api_url` GitHub Enterprise Server needs, unless it is written so.
+    fn server_hint(&self) -> &'static str {
+        if self.api_url == crate::release::GITHUB_API_URL {
+            ". For an app on GitHub Enterprise Server, set `api_url` to \
+             `https://<host>/api/v3`"
+        } else if self.api_url.ends_with("/api/v3") {
+            ""
+        } else {
+            ". On GitHub Enterprise Server, `api_url` is `https://<host>/api/v3`"
+        }
     }
 }
 
@@ -312,28 +350,34 @@ struct Minted {
 /// The body of the mint request. A key left out asks for everything.
 #[derive(Serialize)]
 struct Scope<'a> {
-    #[serde(skip_serializing_if = "<[String]>::is_empty")]
-    repositories: &'a [String],
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    permissions: &'a BTreeMap<String, Level>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repositories: Option<&'a [String]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    permissions: Option<&'a BTreeMap<String, Level>>,
 }
 
 /// The GitHub API as the app, for one acquire.
 struct Api<'a> {
     cfg: &'a AppToken,
     http: reqwest::blocking::Client,
+    timeout: Duration,
     jwt: String,
 }
 
 impl<'a> Api<'a> {
-    fn new(cfg: &'a AppToken, jwt: String) -> anyhow::Result<Self> {
+    fn new(cfg: &'a AppToken, jwt: String, timeout: Duration) -> anyhow::Result<Self> {
         let http = reqwest::blocking::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
-            .timeout(REQUEST_TIMEOUT)
+            .timeout(timeout)
             .build()
             .context("build the HTTP client")?;
-        Ok(Self { cfg, http, jwt })
+        Ok(Self {
+            cfg,
+            http,
+            timeout,
+            jwt,
+        })
     }
 
     /// One request, its status and bounded body. `what` names it in an error,
@@ -350,9 +394,10 @@ impl<'a> Api<'a> {
         let timed_out = || {
             anyhow::anyhow!(
                 "{what} did not answer within {}",
-                hcore::units::format_duration(REQUEST_TIMEOUT)
+                hcore::units::format_duration(self.timeout)
             )
         };
+        let started = std::time::Instant::now();
         let mut req = self
             .http
             .request(method, format!("{}{path}", self.cfg.api_url))
@@ -372,23 +417,30 @@ impl<'a> Api<'a> {
             anyhow::bail!(
                 "{what} answered {status}: GitHub did not accept the app's signature. Check that \
                  `{}` holds a private key of the app whose id is `{}`, that the key was not \
-                 deleted on its settings page, and this machine's clock",
+                 deleted on its settings page, and this machine's clock{}",
                 self.cfg.private_key_env,
-                self.cfg.app_id
+                self.cfg.app_id,
+                self.cfg.server_hint()
             );
         }
         if status.is_redirection() {
             anyhow::bail!(
                 "{what} answered {status}: redirects are not followed, so the app's signature \
                  never reaches a host `api_url` does not name. If `{}` was renamed, use its new \
-                 name",
-                self.cfg.owner
+                 name{}",
+                self.cfg.owner,
+                self.cfg.server_hint()
             );
         }
         let mut body = Vec::new();
-        resp.take(MAX_BODY.saturating_add(1))
-            .read_to_end(&mut body)
-            .map_err(|e| {
+        let mut resp = resp.take(MAX_BODY.saturating_add(1));
+        let mut chunk = vec![0; 64 * 1024];
+        loop {
+            // The client's timeout starts over at each read.
+            if started.elapsed() > self.timeout {
+                return Err(timed_out());
+            }
+            let n = resp.read(&mut chunk).map_err(|e| {
                 let late = e
                     .get_ref()
                     .and_then(|i| i.downcast_ref::<reqwest::Error>())
@@ -399,6 +451,11 @@ impl<'a> Api<'a> {
                     anyhow::anyhow!("{what}: reading the response failed ({})", e.kind())
                 }
             })?;
+            if n == 0 {
+                break;
+            }
+            body.extend(chunk.iter().take(n));
+        }
         if u64::try_from(body.len()).unwrap_or(u64::MAX) > MAX_BODY {
             anyhow::bail!("{what} answered with more than {MAX_BODY} bytes");
         }
@@ -421,10 +478,11 @@ impl<'a> Api<'a> {
         }
         anyhow::bail!(
             "{} is not installed on `{}`: install it there from the app's settings page, or \
-             check `owner` and `app_id` (asked {})",
+             check `owner` and `app_id` (asked {}){}",
             self.cfg.app(),
             self.cfg.owner,
-            self.cfg.api_url
+            self.cfg.api_url,
+            self.cfg.server_hint()
         )
     }
 
@@ -442,8 +500,8 @@ impl<'a> Api<'a> {
             reqwest::Method::POST,
             &format!("/app/installations/{}/access_tokens", installation.id),
             Some(&Scope {
-                repositories: &cfg.repositories,
-                permissions: &cfg.permissions,
+                repositories: cfg.repositories.as_deref(),
+                permissions: cfg.permissions.as_ref(),
             }),
         )?;
         // GitHub answers one status for a permission and for a repository it
@@ -467,14 +525,29 @@ impl<'a> Api<'a> {
                 );
             }
         }
-        if answer.status == StatusCode::UNPROCESSABLE_ENTITY && !cfg.repositories.is_empty() {
+        if answer.status == StatusCode::UNPROCESSABLE_ENTITY {
+            let level = "a level in `permissions` may be one GitHub does not have for that \
+                         permission (`workflows` is only ever `write`)";
+            let Some(repositories) = &cfg.repositories else {
+                anyhow::bail!(
+                    "GitHub refused the scope asked of {} on `{}`: {level} ({} answered {})",
+                    cfg.app(),
+                    cfg.owner,
+                    answer.what,
+                    answer.status
+                );
+            };
             anyhow::bail!(
-                "{}'s installation on `{}` has no access to at least one of the `repositories` \
-                 {}: check that each exists there, and give the installation access to it in the \
-                 owner's settings ({} answered {})",
+                "{}'s installation on `{}` most likely has no access to at least one of the \
+                 `repositories` {}: check that each exists there, and give the installation \
+                 access to it in the owner's settings{} ({} answered {})",
                 cfg.app(),
                 cfg.owner,
-                cfg.repository_list(),
+                AppToken::repository_list(repositories),
+                match cfg.permissions {
+                    Some(_) => format!(". Otherwise, {level}"),
+                    None => String::new(),
+                },
                 answer.what,
                 answer.status
             );
@@ -488,6 +561,7 @@ impl<'a> Api<'a> {
         self.cfg
             .permissions
             .iter()
+            .flatten()
             .filter_map(|(name, want)| {
                 let granted = installation.permissions.get(name);
                 // A level heph does not know is not reported as too little.
@@ -496,7 +570,7 @@ impl<'a> Api<'a> {
                 (!enough).then(|| {
                     let has = match granted.and_then(|g| Level::parse(g)) {
                         Some(have) => format!("it grants `{}`", have.as_str()),
-                        None => "it grants none".to_string(),
+                        None => "it grants none; check the name too".to_string(),
                     };
                     format!("`{name}: {}` ({has})", want.as_str())
                 })
@@ -518,7 +592,13 @@ impl Answer {
     fn json<T: serde::de::DeserializeOwned>(self) -> anyhow::Result<T> {
         let Self { what, status, body } = self;
         if !status.is_success() {
-            anyhow::bail!("{what} answered {status}");
+            let why = match status {
+                StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS => {
+                    ": a rate limit, or an IP allow list this machine is not on"
+                }
+                _ => "",
+            };
+            anyhow::bail!("{what} answered {status}{why}");
         }
         serde_json::from_slice(&body).ok().with_context(|| {
             format!("{what} answered {status} with a body that is not GitHub's; check `api_url`")
@@ -529,7 +609,7 @@ impl Answer {
 /// One acquire, blocking: sign, find the installation, mint.
 fn acquire(cfg: &AppToken, pem: &str) -> anyhow::Result<Material> {
     let key = AppKey::from_pem(&cfg.private_key_env, pem)?;
-    let api = Api::new(cfg, key.jwt(&cfg.app_id, unix_now())?)?;
+    let api = Api::new(cfg, key.jwt(&cfg.app_id, unix_now())?, REQUEST_TIMEOUT)?;
     let installation = api.installation()?;
     let minted = api.mint(&installation)?;
     // A token with no expiry would be served for the whole process, long past
@@ -638,24 +718,6 @@ fn app_token(plugin: &str, args: &FnArgs) -> anyhow::Result<Value> {
 
     let repositories = opt_strings(args, &func, "repositories")?;
     let levels = opt_str_map(args, &func, "permissions")?;
-    // GitHub reads an empty scope as no scope, which is the widest token, not
-    // the narrowest one the author may have meant.
-    for (name, empty, all) in [
-        (
-            "repositories",
-            repositories.is_empty(),
-            "every repository the installation can access",
-        ),
-        (
-            "permissions",
-            levels.is_empty(),
-            "every permission the installation has",
-        ),
-    ] {
-        if given(name) && empty {
-            anyhow::bail!("{func}: `{name}` must not be empty; leave it out for {all}");
-        }
-    }
     let permissions = levels
         .into_iter()
         .map(|(name, level)| match Level::parse(&level) {
@@ -670,8 +732,8 @@ fn app_token(plugin: &str, args: &FnArgs) -> anyhow::Result<Value> {
         app_id: req_string(args, &func, "app_id")?,
         private_key_env: req_string(args, &func, "private_key_env")?,
         owner: req_string(args, &func, "owner")?,
-        repositories,
-        permissions,
+        repositories: given("repositories").then_some(repositories),
+        permissions: given("permissions").then_some(permissions),
         api_url: req_string(args, &func, "api_url")?,
     }
     .checked()
@@ -688,13 +750,12 @@ fn app_token(plugin: &str, args: &FnArgs) -> anyhow::Result<Value> {
         ("owner", s(cfg.owner)),
         ("api_url", s(cfg.api_url)),
     ];
-    if !cfg.repositories.is_empty() {
-        let repos = cfg.repositories.into_iter().map(s).collect();
+    if let Some(repos) = cfg.repositories {
+        let repos = repos.into_iter().map(s).collect();
         config.push(("repositories", Value::List(repos)));
     }
-    if !cfg.permissions.is_empty() {
-        let levels = cfg
-            .permissions
+    if let Some(levels) = cfg.permissions {
+        let levels = levels
             .into_iter()
             .map(|(k, l)| (k, s(l.as_str().to_string())))
             .collect();
@@ -751,7 +812,8 @@ pub(crate) fn function(plugin: &str) -> PluginFnDef {
          \"read\"}`, each `read`, `write` or `admin`) narrow the token; leaving one out gives the \
          token everything the installation has. `api_url` is the REST API's base URL, \
          `https://<host>/api/v3` on GitHub Enterprise Server. The key, and the token made with \
-         it, are never written to disk. See docs/plugins/gh.md.",
+         it, are never written to heph's credential store; a presentation may write the token \
+         to a file for the run (`heph.gh.netrc`). See docs/plugins/gh.md.",
         app_token,
     )
 }

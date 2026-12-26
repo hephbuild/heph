@@ -223,7 +223,7 @@ async fn a_scope_the_installation_lacks_is_named() {
         &text,
         &[
             "`contents: write` (it grants `read`)",
-            "`issues: read` (it grants none)",
+            "`issues: read` (it grants none; check the name too)",
             "422",
         ],
     );
@@ -466,10 +466,159 @@ fn a_hand_written_config_is_checked() {
         (json!({"owner": "a/b"}), "`owner`"),
         (json!({"permissions": {"contents": "all"}}), "all"),
         (json!({"private_key": "x"}), "private_key"),
+        (
+            json!({"repositories": []}),
+            "`repositories` must not be empty",
+        ),
+        (
+            json!({"permissions": {}}),
+            "`permissions` must not be empty",
+        ),
     ] {
         let err = AppTokenSource
             .yields(&config(&gh, extra), &[])
             .expect_err(want);
         assert_says(&format!("{err:#}"), &["`app_token`", want]);
     }
+}
+
+/// A 422 the installation's permissions do not explain names both things it
+/// can be, and only the one that was asked for; a 403 says what refuses a
+/// request that is signed right.
+#[tokio::test]
+async fn a_refusal_the_installation_does_not_explain_says_what_to_check() {
+    let gh = FakeGitHub::start();
+    // GitHub knows no `workflows: read`: the installation's `write` covers it,
+    // so only the 422 says so.
+    gh.set(|s| {
+        s.granted.push(("workflows".into(), "write".into()));
+        s.mint_status = Some("422 Unprocessable Entity");
+    });
+    let level = json!({"permissions": {"workflows": "read"}});
+    let text = refusal(&gh, gh.pem(), level.clone()).await;
+    assert_says(&text, &["a level in `permissions`", "422"]);
+    assert!(!text.contains("`repositories`"), "{text}");
+
+    let mut both = level;
+    both["repositories"] = json!(["private-tool"]);
+    let text = refusal(&gh, gh.pem(), both).await;
+    assert_says(&text, &["`private-tool`", "a level in `permissions`"]);
+
+    gh.set(|s| s.mint_status = Some("403 Forbidden"));
+    let text = refusal(&gh, gh.pem(), json!({})).await;
+    assert_says(&text, &["access_tokens answered 403", "IP allow list"]);
+}
+
+/// A 404, a 401 and a redirect may be another server's answer, so each says
+/// how a GitHub Enterprise Server's `api_url` is written, unless it is.
+#[test]
+fn an_api_url_that_may_be_wrong_is_pointed_at() {
+    let hint = |api_url: &str| {
+        let cfg =
+            json!({"app_id": "1", "private_key_env": VAR, "owner": "acme", "api_url": api_url});
+        AppToken::from_config(&cfg).expect("config").server_hint()
+    };
+    assert_says(
+        hint("https://api.github.com"),
+        &["set `api_url`", "/api/v3"],
+    );
+    assert_says(
+        hint("https://github.acme.com"),
+        &["`api_url` is", "/api/v3"],
+    );
+    assert_eq!(hint("https://github.acme.com/api/v3"), "");
+}
+
+#[tokio::test]
+async fn a_wrong_server_is_among_what_to_check() {
+    let gh = FakeGitHub::start();
+    let text = refusal(&gh, gh.pem(), json!({"owner": "globex"})).await;
+    assert_says(&text, &["is not installed on `globex`", "/api/v3"]);
+}
+
+/// A server that never answers, and one that answers a byte at a time, are
+/// both given up on.
+#[test]
+fn a_server_that_stalls_is_given_up_on() {
+    use std::io::{Read as _, Write as _};
+    for trickle in [false, true] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let mut buf = [0; 4096];
+            assert!(sock.read(&mut buf).is_ok(), "the request");
+            if trickle {
+                sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n")
+                    .expect("the head");
+            }
+            // Until the client hangs up.
+            while !trickle || sock.write_all(b" ").is_ok() {
+                std::thread::sleep(Duration::from_millis(20));
+                if !trickle && sock.read(&mut buf).is_ok_and(|n| n == 0) {
+                    break;
+                }
+            }
+        });
+        let cfg = AppToken::from_config(&json!({
+            "app_id": APP_ID, "private_key_env": VAR, "owner": "acme", "api_url": base,
+        }))
+        .expect("config");
+        let api = Api::new(&cfg, "jwt".into(), Duration::from_millis(300)).expect("client");
+        let started = std::time::Instant::now();
+        let err = api.installation().err().expect("must give up");
+        assert_says(&format!("{err:#}"), &["did not answer within"]);
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "trickle={trickle}: {:?}",
+            started.elapsed()
+        );
+    }
+}
+
+/// Nothing logged by a mint or a refusal, down to the HTTP client's TRACE,
+/// holds the key, a JWT or a token.
+#[tokio::test]
+async fn no_log_line_holds_a_secret() {
+    #[derive(Clone, Default)]
+    struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Log {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let log = Log::default();
+    let writer = log.clone();
+    // While one dispatcher exists, tracing asks the thread that first reaches
+    // a callsite, a parallel test's without a subscriber included, and caches
+    // its "no" for every thread. With two it asks them both.
+    let _second = tracing::Dispatch::new(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(std::io::sink)
+            .finish(),
+    );
+    let _subscriber = hcore::blocking::set_default(&tracing::Dispatch::new(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish(),
+    ));
+    let gh = FakeGitHub::start();
+    acquire_with(gh.pem(), &config(&gh, json!({})))
+        .await
+        .expect("mint");
+    refusal(&gh, gh.pem(), json!({"repositories": ["nope"]})).await;
+    let text = String::from_utf8_lossy(&log.0.lock().expect("log")).into_owned();
+    // The subscriber did follow the request onto its blocking thread.
+    assert_says(&text, &["minted a GitHub App installation token"]);
+    assert_eq!(gh.leak_in(&text), None, "{text}");
 }

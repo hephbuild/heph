@@ -65,7 +65,9 @@ pub struct Material {
     /// Set by a source whose material, or the request that fetched it, was
     /// derived from host environment values its declaration names (an `env`
     /// source's names, a `$VAR` in an http template; D22): a digest of those
-    /// values. The `HOME` an acquire is handed and `~` expansion do not count.
+    /// values, or, for a value that must not be hashed, of what tells it from
+    /// every other (a private key's public half). The `HOME` an acquire is
+    /// handed and `~` expansion do not count.
     ///
     /// The host never persists such material to the disk tier, whatever its
     /// expiry: on a reused machine the next job's environment is another

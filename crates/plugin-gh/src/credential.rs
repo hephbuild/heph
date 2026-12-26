@@ -625,15 +625,33 @@ const API_HOST: &str = "api.github.com";
 /// ignores the login, but netrc needs one.
 const TOKEN_LOGIN: &str = "x-access-token";
 
+/// Whether `v` is more than the bare host a netrc entry is looked up by: a
+/// URL, a user, or a port. An IPv6 host keeps its colons.
+fn is_more_than_a_host(v: &str) -> bool {
+    let port = if v.starts_with('[') {
+        !v.ends_with(']')
+    } else {
+        v.bytes().filter(|b| *b == b':').count() == 1
+    };
+    port || v.contains(['/', '@'])
+}
+
 /// `heph.gh.netrc(hosts)`: exactly what `heph.auth.netrc(hosts, login =
 /// "x-access-token")` returns (held by an e2e test), so the two key alike.
 fn netrc(plugin: &str, args: &FnArgs) -> anyhow::Result<Value> {
     let func = format!("heph.{plugin}.netrc");
     let hosts = declare::positional_strings(args, &func, "`hosts`")?;
-    // A netrc entry is looked up by host: a URL would match no request, and
-    // the fetch would go out anonymous.
-    if let Some(url) = hosts.iter().find(|h| h.contains('/')) {
-        anyhow::bail!("{func}: `hosts` holds {url:?}: write the host alone, as `api.github.com`");
+    // Such an entry would match no request, and each fetch would fail for a
+    // host no credential covers.
+    if let Some(bad) = hosts.iter().find(|h| is_more_than_a_host(h)) {
+        // What precedes an `@` may be a password.
+        let shown = match bad.contains('@') {
+            true => "a value with a user".to_string(),
+            false => format!("{bad:?}"),
+        };
+        anyhow::bail!(
+            "{func}: `hosts` holds {shown}: write the host alone, with no port, as `api.github.com`"
+        );
     }
     Ok(Value::Map(HashMap::from([(
         "netrc".to_string(),
@@ -971,9 +989,17 @@ mod function_tests {
         for (bad, want) in [
             (Value::List(vec![]), "must not be empty"),
             (s("https://github.acme.com/api/v3"), "write the host alone"),
+            (s("github.acme.com:8443"), "write the host alone"),
+            (s("[::1]:8443"), "write the host alone"),
+            (s("me:hunter2@github.acme.com"), "write the host alone"),
         ] {
             let err = call_with(&def, vec![bad], &[]).expect_err(want);
-            assert!(format!("{err:#}").contains(want), "{err:#}");
+            let text = format!("{err:#}");
+            assert!(text.contains(want), "{text}");
+            assert!(!text.contains("hunter2"), "{text}");
+        }
+        for ok in ["127.0.0.1", "::1", "[::1]"] {
+            call_with(&def, vec![s(ok)], &[]).expect(ok);
         }
     }
 

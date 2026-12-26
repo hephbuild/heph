@@ -45,6 +45,8 @@ pub struct Settings {
     pub every: Option<&'static str>,
     /// Answer a mint with this body instead.
     pub mint_body: Option<String>,
+    /// Answer a mint with this status instead.
+    pub mint_status: Option<&'static str>,
 }
 
 impl Default for Settings {
@@ -61,6 +63,7 @@ impl Default for Settings {
             lifetime: 3600,
             every: None,
             mint_body: None,
+            mint_status: None,
         }
     }
 }
@@ -280,6 +283,9 @@ fn answer(state: &mut State, api: &str, public: &[u8], req: &Request) -> Respons
     }
     if req.line != format!("POST /app/installations/{INSTALLATION}/access_tokens") {
         return error("404 Not Found");
+    }
+    if let Some(status) = set.mint_status {
+        return error(status);
     }
     let asked: serde_json::Value = serde_json::from_str(&req.body).unwrap_or_default();
     let rank = |level: &str| ["read", "write", "admin"].iter().position(|l| *l == level);
