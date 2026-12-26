@@ -822,14 +822,62 @@ fn entry_value_and_host_shapes() {
         err(&v),
         pre("entries is empty; a plugin provides at least one kind")
     );
+}
+
+/// A kind a later heph adds is skipped, whatever form its value takes, and
+/// the entries this heph knows parse as if it were not there.
+#[test]
+fn unknown_entry_kind_is_skipped() {
+    let without = parse(&base()).expect("base parses");
+    assert!(without.skipped_entries.is_empty());
+    for value in [
+        json!("src/w"),
+        json!("no-such-asset/w"),
+        json!("../not a path"),
+        json!({"host": {"name": "wasm.module"}, "path": "src/w", "args": ["--x"]}),
+        json!([1, {"a": null}]),
+        json!(null),
+    ] {
+        let mut v = base();
+        v["entries"]["widgets"] = value.clone();
+        // A near miss of a known key is an unknown one too.
+        v["entries"]["Functions"] = value.clone();
+        let m = parse(&v).unwrap_or_else(|e| panic!("{value}: {e}"));
+        assert_eq!(m.skipped_entries, ["Functions", "widgets"], "{value}");
+        assert_eq!(m.entries, without.entries, "{value}");
+        assert_eq!(m.startup_assets(), without.startup_assets(), "{value}");
+    }
+}
+
+/// With no kind this heph knows, a plugin still parses and provides nothing.
+/// Its default host may be the skipped entry's, so it is not "unused".
+#[test]
+fn only_unknown_entry_kinds_parse_to_no_entries() {
+    let mut v = base();
+    v["entries"] = json!({"widgets": "src/w"});
+    let m = parse(&v).expect("parses");
+    assert_eq!(m.skipped_entries, ["widgets"]);
+    assert!(m.host.is_some(), "the fixture has a default host");
+    assert!(m.entries.is_empty() && m.hosts().is_empty());
+    assert!(m.startup_assets().is_empty());
+}
+
+/// Skipping a key loosens nothing for the others: a key given twice, known
+/// or not, and a wrong entry beside a skipped one are still refused.
+#[test]
+fn a_skipped_kind_hides_no_other_error() {
     let mut v = base();
     v["entries"]["widgets"] = json!("src/w");
-    assert_eq!(
-        err(&v),
-        format!(
-            "plugin \"x\" (manifest {SRC}) has entries key \"widgets\", which this heph does not know; upgrade heph"
-        )
-    );
+    v["entries"]["functions"] = json!("nope/f");
+    let e = parse(&v).expect_err("an entry naming no asset");
+    assert_eq!(e.kind(), ManifestErrorKind::EntryPath, "{e}");
+
+    let text = base()
+        .to_string()
+        .replacen("\"entries\":{", "\"entries\":{\"w\":1,\"w\":2,", 1);
+    let e = parse_manifest_bytes(text.as_bytes(), SRC, ManifestOrigin::Url)
+        .expect_err("a key given twice");
+    assert_eq!(e.to_string(), pre("entries lists \"w\" twice"));
 }
 
 fn resolve(url: &str, base: &ManifestBase) -> Result<String, String> {

@@ -473,24 +473,44 @@ fn host_checks_before_fetch() {
     assert!(!f.registered("x"));
 }
 
-/// An `entries` key this heph does not know is refused at parse, before
-/// any host is looked at.
+/// An entry of a kind this heph does not know is skipped: its host, which
+/// this heph does not have either, is never asked for, and the plugin's other
+/// entry loads.
 #[test]
-fn host_checks_before_fetch_unknown_kind_at_parse() {
-    let v = json!({
-        "manifest": 1, "name": "x", "version": "1.0.0", "host": host("a.s"),
-        "entries": {"widgets": "lib"},
-        "assets": {"lib": [{"url": "lib", "checksum": SUM}]}
-    });
-    let err = parse_manifest_bytes(v.to_string().as_bytes(), SRC, ManifestOrigin::Url)
-        .expect_err("unknown kind");
-    assert_eq!(
-        err.to_string(),
-        format!(
-            "plugin \"x\" (manifest {SRC}) has entries key \"widgets\", which this heph does \
-             not know; upgrade heph"
-        )
+fn unknown_kind_is_skipped_and_the_rest_loads() {
+    let a = FakeHost::echo("a.s", &[Functions]);
+    let mut f = fixture(vec![("a", "s", Arc::clone(&a))]);
+    let m = manifest(
+        "x",
+        Some("a.s"),
+        json!({
+            "functions": "lib",
+            "widgets": {"host": host("b.nope"), "path": "lib"}
+        }),
     );
+    f.load(vec![m], &CountingFetch::default()).expect("load");
+    assert!(f.registered("x"));
+    assert_eq!(a.calls()[0].entries, vec![(Functions, "lib".to_owned())]);
+}
+
+/// A plugin with only kinds this heph does not know loads and provides
+/// nothing: no host runs, even one that is not registered here.
+#[test]
+fn only_unknown_kinds_load_as_an_empty_plugin() {
+    let a = FakeHost::echo("a.s", &[Functions]);
+    let mut f = fixture(vec![("a", "s", Arc::clone(&a))]);
+    f.load(
+        vec![
+            manifest("x", Some("b.nope"), json!({"widgets": "lib"})),
+            manifest("y", Some("a.s"), json!({"functions": "lib"})),
+        ],
+        &CountingFetch::default(),
+    )
+    .expect("load");
+    assert!(f.registered("x") && f.registered("y"));
+    let calls = a.calls();
+    assert_eq!(calls.len(), 1, "only y runs on a host");
+    assert_eq!(calls[0].plugin, "y");
 }
 
 #[test]

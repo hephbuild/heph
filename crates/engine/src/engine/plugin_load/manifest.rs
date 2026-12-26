@@ -22,6 +22,12 @@
 //!    object naming the default host, no unused default host.
 //! 5. `requires` agreement among the entries on one host.
 //! 6. Entry paths against the assets, and one library for `core.native`.
+//!
+//! An `entries` key this heph does not know is skipped, not refused: a later
+//! heph may add a component kind, and the rest of the plugin still works on
+//! this one. Its value is not looked at, since a later kind may take any
+//! form. [`Manifest::skipped_entries`] names what was skipped.
+//!
 //! 7. At load, per variant this platform selects ([`Manifest::select_startup`],
 //!    [`Manifest::select_asset`]): the platform, the encoding, then the url.
 //!
@@ -102,8 +108,6 @@ pub enum ManifestErrorKind {
     /// A wrong JSON type, an unknown or missing field, a duplicate key, or a
     /// variant field spelled or combined wrong.
     Shape,
-    /// An `entries` key this heph does not know: upgrade heph.
-    UnknownEntryKind,
     /// The plugin's name is invalid or reserved.
     Name,
     /// An asset name outside the grammar.
@@ -159,7 +163,6 @@ impl ManifestError {
         matches!(
             self.kind,
             ManifestErrorKind::FormatTooNew
-                | ManifestErrorKind::UnknownEntryKind
                 | ManifestErrorKind::UnknownEncoding
                 | ManifestErrorKind::UnknownScheme
         )
@@ -483,8 +486,11 @@ pub struct Manifest {
     pub version: String,
     /// The default host, for entries written as plain paths.
     pub host: Option<HostRef>,
-    /// In kind order, each kind once.
+    /// In kind order, each kind once. Empty when this heph knows none of the
+    /// plugin's kinds: it loads and provides nothing.
     pub entries: Vec<Entry>,
+    /// The `entries` keys this heph does not know and skipped, sorted.
+    pub skipped_entries: Vec<String>,
     pub assets: BTreeMap<String, Asset>,
 }
 
@@ -724,7 +730,7 @@ pub fn parse_manifest_bytes(
     let host = get(&top, "host")
         .map(|h| parse_host(&ctx, "host", h))
         .transpose()?;
-    let raw_entries = match get(&top, "entries") {
+    let (raw_entries, skipped_entries) = match get(&top, "entries") {
         None => {
             return Err(ctx.err_has(
                 ManifestErrorKind::Shape,
@@ -750,7 +756,7 @@ pub fn parse_manifest_bytes(
     let assets = check_assets(&ctx, raw_assets, origin)?;
 
     // 4–6. Entries.
-    let entries = check_entries(&ctx, host.as_ref(), raw_entries, &assets)?;
+    let entries = check_entries(&ctx, host.as_ref(), raw_entries, &skipped_entries, &assets)?;
 
     Ok(Manifest {
         src: src.to_owned(),
@@ -758,6 +764,7 @@ pub fn parse_manifest_bytes(
         version,
         host,
         entries,
+        skipped_entries,
         assets,
     })
 }
@@ -841,7 +848,11 @@ enum RawEntry {
     Own { host: HostRef, path: String },
 }
 
-fn parse_entries(ctx: &Ctx<'_>, value: &Json) -> Result<Vec<(EntryKind, RawEntry)>, ManifestError> {
+/// The entries of kinds this heph knows, and the keys of those it does not,
+/// sorted.
+type ParsedEntries = (Vec<(EntryKind, RawEntry)>, Vec<String>);
+
+fn parse_entries(ctx: &Ctx<'_>, value: &Json) -> Result<ParsedEntries, ManifestError> {
     let Json::Object(members) = value else {
         return Err(ctx.err(
             ManifestErrorKind::Shape,
@@ -858,16 +869,12 @@ fn parse_entries(ctx: &Ctx<'_>, value: &Json) -> Result<Vec<(EntryKind, RawEntry
         ));
     }
     let mut entries = Vec::with_capacity(members.len());
+    let mut skipped = Vec::new();
     for (key, value) in members {
-        let kind = EntryKind::from_key(key).ok_or_else(|| {
-            ctx.err_has(
-                ManifestErrorKind::UnknownEntryKind,
-                format!(
-                    "has entries key {}, which this heph does not know; upgrade heph",
-                    quoted(key)
-                ),
-            )
-        })?;
+        let Some(kind) = EntryKind::from_key(key) else {
+            skipped.push(key.clone());
+            continue;
+        };
         let path = format!("entries.{key}");
         let raw = match value {
             Json::String(s) => RawEntry::Plain(s.clone()),
@@ -904,7 +911,8 @@ fn parse_entries(ctx: &Ctx<'_>, value: &Json) -> Result<Vec<(EntryKind, RawEntry
         entries.push((kind, raw));
     }
     entries.sort_by_key(|(kind, _)| *kind);
-    Ok(entries)
+    skipped.sort_unstable();
+    Ok((entries, skipped))
 }
 
 fn parse_assets(ctx: &Ctx<'_>, value: &Json) -> Result<Vec<(String, Vec<Variant>)>, ManifestError> {
@@ -1236,12 +1244,13 @@ fn check_entries(
     ctx: &Ctx<'_>,
     default: Option<&HostRef>,
     raw: Vec<(EntryKind, RawEntry)>,
+    skipped: &[String],
     assets: &BTreeMap<String, Asset>,
 ) -> Result<Vec<Entry>, ManifestError> {
     let form = |detail: String| ctx.err(ManifestErrorKind::EntryForm, detail);
 
     // 4. Entry forms.
-    if raw.is_empty() {
+    if raw.is_empty() && skipped.is_empty() {
         return Err(form(
             "entries is empty; a plugin provides at least one kind".to_owned(),
         ));
@@ -1271,8 +1280,10 @@ fn check_entries(
             )));
         }
     }
+    // A skipped entry may be the one that runs on the default host.
     if let Some(default) = default
         && !default_used
+        && skipped.is_empty()
     {
         return Err(form(format!(
             "host {} runs no entry; remove it, or write an entry as a plain path",

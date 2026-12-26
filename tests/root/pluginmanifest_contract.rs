@@ -2,9 +2,9 @@
 //! reads.
 //!
 //! The release manifests are written by a Go program and read by heph's strict
-//! parser, which refuses an unknown field, an unknown kind or a missing
-//! checksum. Nothing else connects the two: a field renamed on one side ships
-//! a release no heph loads. So this runs the generator, with `heph tool
+//! parser, which refuses an unknown field or a missing checksum, and skips an
+//! unknown kind. Nothing else connects the two: a field renamed on one side
+//! ships a release no heph loads, a kind one that provides nothing. So this runs the generator, with `heph tool
 //! probe-native` stubbed, and parses its output the way `register_plugins`
 //! does. It also runs the generator's own Go tests, which no other CI job runs.
 //!
