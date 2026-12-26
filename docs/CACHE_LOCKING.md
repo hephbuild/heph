@@ -80,12 +80,18 @@ built again.
 ## Limits
 
 Runs cannot wait on each other forever only if every heph process on the home
-has these rules. Two cases remain even then, because neither process has the
-whole loop in its own graph:
+has these rules. Three cases remain even then
+([#875](https://github.com/hephbuild/heph/issues/875)). In the first two,
+neither process has the whole loop in its own graph. In the third, neither
+checks it:
 
 - two runs that loaded different BUILD files, when an edit between their starts
   reversed an unhashed edge;
-- two runs whose environments pick different sources of a credential.
+- two runs whose environments pick different sources of a credential;
+- a loop through a credential, when a provider builds a target to answer a
+  `get`. The walk below the credential can then wait for the very build that is
+  being checked, so that build goes on without the walk. If that happens in both
+  processes, for different targets of the loop, no build refuses it.
 
 Ctrl-C on either run frees the other.
 
