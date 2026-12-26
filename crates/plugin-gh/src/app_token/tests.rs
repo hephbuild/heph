@@ -622,3 +622,15 @@ async fn no_log_line_holds_a_secret() {
     assert_says(&text, &["minted a GitHub App installation token"]);
     assert_eq!(gh.leak_in(&text), None, "{text}");
 }
+
+/// The source runs no command to hand a credential to, so `credentials` is
+/// refused rather than ignored: written, it reads as where the key comes from.
+#[test]
+fn credentials_are_refused_since_nothing_would_use_them() {
+    let creds = Value::List(vec![s("//auth:aws")]);
+    let err = declare(&[("credentials", creds)]).expect_err("nothing uses them");
+    assert_says(
+        &format!("{err:#}"),
+        &["unknown keyword argument `credentials`"],
+    );
+}

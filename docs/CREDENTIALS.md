@@ -648,8 +648,9 @@ A plugin's functions exist once the workspace configures it: add its entry to `p
 `.hephconfig`. See `heph inspect functions`
 ```
 
-Every source function also takes `when`, `credentials`, `present` and `hint`,
-copied onto the source as written (a given `when` or `hint` replaces a
+Every source function also takes `when`, `credentials` (but for
+`heph.gh.app_token`, which runs no command to hand them to), `present` and
+`hint`, copied onto the source as written (a given `when` or `hint` replaces a
 function's default), and the ones that run a CLI take `bin`, the CLI's file
 name in the tools (`run[0]` and each default `login` argv's first word). An empty
 string is refused for `bin` and for every other optional text argument, rather

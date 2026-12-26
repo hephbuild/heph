@@ -199,7 +199,9 @@ On GitHub, once:
 | `permissions` | API name to `read`, `write` or `admin`. Left out: every permission the installation has |
 | `api_url` | The REST API's base URL, default `https://api.github.com`; `https://<host>/api/v3` on GitHub Enterprise Server. `https` only, but for a loopback address |
 
-`when`, `credentials`, `present` and `hint` are every source's. An empty
+`when`, `present` and `hint` are every source's. `credentials` is not taken:
+other sources hand those to the command they run, and this one runs none, so
+the key cannot come from another credential, only from its variable. An empty
 `repositories` or `permissions` is refused, since GitHub reads one as "no
 limit": leave it out to mean that.
 

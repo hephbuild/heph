@@ -703,7 +703,6 @@ fn source_ty(plugin: &str) -> ParamType {
             ]),
         ),
         ("when", s()),
-        ("credentials", strs()),
         ("present", presentation_ty()),
         ("hint", s()),
     ])
@@ -797,7 +796,13 @@ pub(crate) fn function(plugin: &str) -> PluginFnDef {
             Value::String(crate::release::GITHUB_API_URL.to_string()),
         ),
     ];
-    params.extend(common_params());
+    // No `credentials`: they are presented to the commands a source runs, and
+    // this one runs none, so they would be accepted and do nothing.
+    params.extend(
+        common_params()
+            .into_iter()
+            .filter(|p| p.name != "credentials"),
+    );
     pure_fn(
         plugin,
         NAME,
