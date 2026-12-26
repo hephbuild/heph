@@ -441,6 +441,7 @@ const NO_DEPS: &[(&str, &str)] = &[
     ),
     ("oci.pull", "only unhashed credentials"),
     ("oci.tag", "as `oci.exists`"),
+    ("plugin", "names a file of a loaded plugin"),
     ("scratch", "declares a directory"),
     ("textfile", "its text is in its spec"),
 ];
