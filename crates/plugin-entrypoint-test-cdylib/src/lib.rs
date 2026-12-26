@@ -27,8 +27,8 @@
 //! which [`VAULT_ENV`] makes declare a name the host reserves.
 //!
 //! The sixth, `assets`, reads the plugin's own files through `ctx.asset`
-//! (ABI 0.27.0), for `plugin_dylib.rs`'s `native_plugin_reads_an_asset`;
-//! [`ABI_0_26_ENV`] makes the cdylib report ABI 0.26.1, from before it.
+//! (ABI 0.28.0), for `plugin_dylib.rs`'s `native_plugin_reads_an_asset`;
+//! [`ABI_0_27_ENV`] makes the cdylib report ABI 0.27.1, from before it.
 //!
 //! The first driver, `tool`: its own `parse` declares the entrypoint (no exec
 //! underneath), and its `run` spawns `/bin/sh -c SCRIPT sh <args>` through the
@@ -399,12 +399,12 @@ fn old_abi() -> bool {
     std::env::var_os(OLD_ABI_ENV).is_some()
 }
 
-/// Set in heph's environment, the cdylib reports ABI 0.26.1: a plugin from
-/// before `ctx.asset` (0.27.0), which the host refuses.
-const ABI_0_26_ENV: &str = "HEPH_TEST_PLUGIN_ABI_0_26";
+/// Set in heph's environment, the cdylib reports ABI 0.27.1: a plugin from
+/// before `ctx.asset` (0.28.0), which the host refuses.
+const ABI_0_27_ENV: &str = "HEPH_TEST_PLUGIN_ABI_0_27";
 
 /// The last ABI lane before `ctx.asset`.
-const ABI_0_26: &std::ffi::CStr = c"0.26.1";
+const ABI_0_27: &std::ffi::CStr = c"0.27.1";
 
 /// Set in heph's environment to `config`, `parse`, `apply_transitive` or
 /// `run`, the `fault` driver panics in that call, with the payload
@@ -925,8 +925,8 @@ pub extern "C" fn heph_plugin_abi_semver() -> *const std::ffi::c_char {
     if old_abi() {
         return OLD_ABI.as_ptr();
     }
-    if std::env::var_os(ABI_0_26_ENV).is_some() {
-        return ABI_0_26.as_ptr();
+    if std::env::var_os(ABI_0_27_ENV).is_some() {
+        return ABI_0_27.as_ptr();
     }
     plugin_sdk::stabby::abi_semver()
 }
