@@ -149,14 +149,6 @@ impl Engine {
             .inputs_result_exec(rs.clone(), addr, &def.inputs)
             .await?;
 
-        // Inputs whose bytes are not yet readable (a plugin asset nothing
-        // fetched yet): fetched now, before admission and before the run,
-        // so a failed fetch fails this target with nothing cached, and a
-        // cancelled request stops waiting at once.
-        hcore::hmemoizer::set_phase("execute:pending_inputs");
-        let pending = pending_of(deps_result.iter().map(|i| &i.artifact.content));
-        await_pending(&rs, pending, || format!("staging the inputs of {addr}")).await?;
-
         // Which scratch slots the run declares. They are taken in
         // `admit_with_credentials`, after the credentials and before the
         // worker permit.
@@ -1108,7 +1100,8 @@ impl Engine {
     }
 
     /// The artifacts `consumer`'s run stages from its linked `inputs`, each
-    /// hashed input's held to its key record first (D7).
+    /// hashed input's held to its key record first (D7), and every one
+    /// readable.
     pub(crate) async fn inputs_result_exec(
         self: Arc<Self>,
         rc: Arc<RequestState>,
@@ -1118,7 +1111,8 @@ impl Engine {
         let fail_fast = rc.fail_fast();
         let futs = inputs.iter().map(|input| {
             enclose!((self => engine, rc) async move {
-                let mut res = engine.clone().result_for(rc.clone(), &input.r#ref, &ResultOptions::default()).await?;
+                // Unfetched: one wait below fetches for every input.
+                let mut res = engine.clone().result_for_unfetched(rc.clone(), &input.r#ref, &ResultOptions::default()).await?;
                 // A dep that hands out files realizes its own set first
                 // (`Engine::execute_and_cache`). One staged for its support
                 // files alone looks there like a caller that wants only
@@ -1133,7 +1127,7 @@ impl Engine {
                         // and the next run works.
                         drop(res);
                         engine.realize(&rc, &set).await?;
-                        res = engine.clone().result_for(rc.clone(), &input.r#ref, &ResultOptions::default()).await?;
+                        res = engine.clone().result_for_unfetched(rc.clone(), &input.r#ref, &ResultOptions::default()).await?;
                     }
                 }
                 if input.hashed {
@@ -1209,7 +1203,16 @@ impl Engine {
         });
 
         let results = crate::engine::fanout::join_all_failable(futs, fail_fast).await?;
-        Ok(results.into_iter().flatten().collect())
+        let staged: Vec<RunInput> = results.into_iter().flatten().collect();
+
+        // Inputs whose bytes are not yet readable (a plugin asset nothing
+        // fetched yet): fetched now, before admission and before the run or
+        // the invocation, so a failed fetch fails `consumer` with nothing
+        // cached, and a cancelled request stops waiting at once.
+        hcore::hmemoizer::set_phase("execute:pending_inputs");
+        let pending = pending_of(staged.iter().map(|i| &i.artifact.content));
+        await_pending(&rc, pending, || format!("staging the inputs of {consumer}")).await?;
+        Ok(staged)
     }
 
     /// Everything a run takes before its sandbox exists, in the one order

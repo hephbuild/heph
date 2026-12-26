@@ -31,6 +31,8 @@ use server::{Resp, Server};
 const P: &str = "//@heph/plugin/p:file@path=";
 const LIB: &[u8] = b"lib";
 const TOOL: &[u8] = b"#!/bin/sh\necho from-tool\n";
+/// A credential's command: it prints the token as JSON.
+const LOGIN: &[u8] = b"#!/bin/sh\necho '{\"token\":\"from-login\"}'\n";
 const X: &[u8] = b"x-bytes\n";
 const X2: &[u8] = b"x-bytes, release 2\n";
 
@@ -123,6 +125,7 @@ fn manifest(base: &str) -> Value {
         "assets": {
             "lib": [{"url": format!("{base}lib"), "checksum": sum(LIB)}],
             "tool": [{"url": format!("{base}tool"), "checksum": sum(TOOL), "executable": true}],
+            "login": [{"url": format!("{base}login"), "checksum": sum(LOGIN), "executable": true}],
             "x": [{"url": format!("{base}x"), "checksum": sum(X)}],
             "src": [{"url": format!("{base}src.tar"), "encoding": "tar",
                      "checksum": sum(&src_tar(b"e1\n"))}],
@@ -146,6 +149,7 @@ impl Fx {
         let server = server::serve(vec![
             ("/lib", vec![Resp::Body(LIB.to_vec())]),
             ("/tool", vec![Resp::Body(TOOL.to_vec())]),
+            ("/login", vec![Resp::Body(LOGIN.to_vec())]),
             ("/x", vec![Resp::Body(X.to_vec())]),
             ("/x2", vec![Resp::Body(X2.to_vec())]),
             ("/src.tar", vec![Resp::Body(src_tar(b"e1\n"))]),
@@ -215,6 +219,36 @@ impl Fx {
         Arc::new(self.engine_cfg(cfg, &self.store(), specs, |_| {}))
     }
 
+    /// An engine with every builtin, as the binary registers them, so a
+    /// credential's `auth.credential` driver and its exec runner are there.
+    fn builtins_engine(&self, specs: &[PluginSpec]) -> Arc<Engine> {
+        use heph::commands::bootstrap;
+        let home_dir = HomeDir::resolve(&self.root, None).expect("home");
+        let home = home_dir.to_path_buf();
+        let mut e = Engine::new(Config {
+            user_home: Some(home.join("user-home")),
+            ..Config::new(self.root.clone(), home_dir)
+        })
+        .expect("engine");
+        bootstrap::register_builtin_plugins(&mut e, &home).expect("builtins");
+        bootstrap::register_builtin_factories(&mut e, &home).expect("factories");
+        register_dev_host(&mut e);
+        let builtins = ["buildfile", "bash"].map(|name| PluginSpec {
+            identifier: PluginIdentifier::Builtin(name.to_owned()),
+            options: Options::new(),
+            checksum: None,
+            remote_cache_writes: false,
+        });
+        e.register_plugins_with(
+            &[&builtins[..], specs].concat(),
+            &PluginLoad::new(&self.store(), Platform::host()),
+        )
+        .expect("plugins");
+        let e = Arc::new(e);
+        e.install_exec_runner_host();
+        e
+    }
+
     fn engine_cfg(
         &self,
         cfg: Config,
@@ -227,21 +261,26 @@ impl Fx {
             .expect("buildfile provider");
         e.register_managed_driver(|_| Box::new(pluginexec::Driver::new_bash().with_host_path()))
             .expect("bash driver");
-        e.register_plugin("dev", |_| {
-            Ok(PluginParts {
-                hosts: vec![HostDef {
-                    local: "d".to_owned(),
-                    host: Arc::new(DevHost),
-                }],
-                ..Default::default()
-            })
-        })
-        .expect("dev host");
+        register_dev_host(&mut e);
         extra(&mut e);
         e.register_plugins_with(specs, &PluginLoad::new(store, Platform::host()))
             .expect("plugins");
         e
     }
+}
+
+/// The `dev.d` host plugin `p`'s entries name.
+fn register_dev_host(e: &mut Engine) {
+    e.register_plugin("dev", |_| {
+        Ok(PluginParts {
+            hosts: vec![HostDef {
+                local: "d".to_owned(),
+                host: Arc::new(DevHost),
+            }],
+            ..Default::default()
+        })
+    })
+    .expect("dev host");
 }
 
 /// Runs `addr` on its own request: its output, or the failure.
@@ -936,6 +975,122 @@ async fn requested_asset_target_is_fetched() {
     assert_eq!(fx.server.hits("/x"), 1);
     let err = run(&e, &format!("{P}src/nope")).await.expect_err("missing");
     assert!(text(&err).contains("reading the outputs of"), "{err:#}");
+}
+
+/// What a selection (`Engine::result`) hands back is fetched as a target
+/// requested alone is. No pattern matches an asset target, so it is the assets
+/// the matched groups collect. A missing file is the failure of the group that
+/// hands it out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn assets_of_selected_groups_are_fetched() {
+    let fx = Fx::new();
+    std::fs::create_dir_all(fx.root.join("grp")).expect("mkdir grp");
+    std::fs::write(
+        fx.root.join("grp/BUILD"),
+        [
+            ("x", "x"),
+            ("build", "src/scripts/build.sh"),
+            ("nope", "src/nope"),
+        ]
+        .map(|(name, path)| {
+            format!("target(name = \"{name}\", driver = \"group\", deps = [\"{P}{path}\"])\n")
+        })
+        .concat(),
+    )
+    .expect("write BUILD");
+    let e = fx.builtins_engine(&[fx.default_spec()]);
+
+    let addrs = ["//grp:x", "//grp:build", "//grp:nope"]
+        .map(|a| heph::htaddr::parse_addr(a).expect("addr"));
+    let groups =
+        heph::htmatcher::Matcher::Or(addrs.clone().map(heph::htmatcher::Matcher::Addr).into());
+    let (res, _) = crate::common::run_drain_events(&e, &groups).await;
+    let res = res.expect("run");
+    let failed: Vec<_> = res.errors.iter().map(|(addr, _)| addr).collect();
+    assert_eq!(failed, [&addrs[2]]);
+    let err = text(&res.errors[0].1);
+    assert!(err.contains("reading the outputs of //grp:nope"), "{err}");
+    let mut got: Vec<_> = res.ok.iter().map(|(_, r)| artifact_string(r)).collect();
+    got.sort_unstable();
+    assert_eq!(got, ["build\n", "x-bytes\n"]);
+}
+
+/// A `${read://}` value is an asset's content though nothing staged the asset
+/// before the read. The consumer's key needs no download, nor does its hit in
+/// a second engine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn asset_read_as_a_value_is_fetched() {
+    let fx = Fx::new();
+    std::fs::create_dir_all(fx.root.join("val")).expect("mkdir val");
+    std::fs::write(
+        fx.root.join("val/BUILD"),
+        "target(name = \"v\", driver = \"bash\", out = \"v.txt\", \
+         run = \"printf '%s' '${read:@P@x}' > $OUT\")\n"
+            .replace("@P@", P),
+    )
+    .expect("write BUILD");
+    let spec = fx.default_spec();
+    let e = fx.engine(std::slice::from_ref(&spec));
+    hashin(&e, "//val:v").await;
+    assert_eq!(fx.server.hits("/x"), 0, "resolving fetches nothing");
+    assert_eq!(run(&e, "//val:v").await.expect("v").trim(), "x-bytes");
+    assert_eq!(fx.server.hits("/x"), 1);
+    drop(e);
+
+    remove_entry(&x_entry(&fx.store(), X));
+    let e = fx.engine(&[spec]);
+    assert_eq!(run(&e, "//val:v").await.expect("v").trim(), "x-bytes");
+    assert_eq!(fx.server.hits("/x"), 1, "a hit fetches nothing");
+}
+
+/// An entrypoint is invoked, not executed, and its tool is fetched all the
+/// same: the script exits with an error unless the tool printed its line.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn asset_as_an_entrypoints_tool_is_fetched() {
+    use heph::engine::{InvokeOutcome, InvokeRequest};
+    let fx = Fx::new();
+    std::fs::create_dir_all(fx.root.join("ep")).expect("mkdir ep");
+    std::fs::write(
+        fx.root.join("ep/BUILD"),
+        "target(name = \"e\", driver = \"bash\", entrypoint = True, tools = [\"@P@tool\"], \
+         run = \"test \\\"$(tool)\\\" = from-tool\")\n"
+            .replace("@P@", P),
+    )
+    .expect("write BUILD");
+    let e = fx.engine(&[fx.default_spec()]);
+    let addr = heph::htaddr::parse_addr("//ep:e").expect("addr");
+    let env = vec![("PATH".into(), "/usr/bin:/bin".into())];
+    let req = InvokeRequest::new(addr, &fx.root, env);
+    let run = Arc::clone(&e).invoke(e.new_state(), req);
+    let res = tokio::time::timeout(Duration::from_secs(60), run).await;
+    let InvokeOutcome::Exited(exit) = res.expect("in time").expect("invoke") else {
+        panic!("the tool did not run");
+    };
+    assert_eq!(exit, hcore::process::Exit::Code(0));
+    assert_eq!(fx.server.hits("/tool"), 1);
+}
+
+/// A credential's command runs a tool that is a plugin asset nothing fetched
+/// before: it is fetched for the credential's own sandbox.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn asset_as_a_credentials_tool_is_fetched() {
+    let fx = Fx::new();
+    std::fs::create_dir_all(fx.root.join("cred")).expect("mkdir cred");
+    std::fs::write(
+        fx.root.join("cred/BUILD"),
+        r#"
+target(name = "c", driver = "auth.credential",
+       sources = [heph.auth.exec(["login"], tools = ["@P@login"], fields = {"token": "token"})],
+       present = {"env": {"T": "${token}"}})
+target(name = "u", driver = "bash", out = "u.txt", cache = False, credentials = [":c"],
+       run = "printf '%s' \"$T\" > $OUT")
+"#
+        .replace("@P@", P),
+    )
+    .expect("write BUILD");
+    let e = fx.builtins_engine(&[fx.default_spec()]);
+    assert_eq!(run(&e, "//cred:u").await.expect("u"), "from-login");
+    assert_eq!(fx.server.hits("/login"), 1);
 }
 
 /// A host running `drivers` entries that keeps the plugin's `ctx`: a

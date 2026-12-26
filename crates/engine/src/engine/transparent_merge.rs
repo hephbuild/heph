@@ -3,7 +3,7 @@
 //! as that member's own reference selects it (D2), so a member `:m|y`
 //! contributes its `y` group alone, as it does to a consumer's key.
 //!
-//! Every member read goes through [`Engine::result_for`], or
+//! Every member read goes through [`Engine::result_for_unfetched`], or
 //! [`Engine::result_for_no_files`] when no files are asked for; `tests/root`'s
 //! `consumer_reads_go_through_result_for` gate refuses a direct
 //! `result_addr` here (D9).
@@ -182,7 +182,8 @@ impl Engine {
                     // deep_transparent_group test.
                     let result = match no_files {
                         true => engine.result_for_no_files(rs, &member, &opts),
-                        false => engine.result_for(rs, &member, &opts),
+                        // The merged result's reader fetches.
+                        false => engine.result_for_unfetched(rs, &member, &opts),
                     };
                     crate::engine::grow_stack::grow_stack(result).await
                 })
