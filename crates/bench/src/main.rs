@@ -384,9 +384,15 @@ impl Side {
 /// side happens to run its whole batch second. Round `i` starts with one
 /// `mutate(i)`, before either side: each side has its own cache, so an edit
 /// per side would have the candidate rebuild two edits and the baseline one.
+/// With `settle`, one round is measured, printed and dropped before the
+/// counted ones. The baseline is prepared last, so without it only the
+/// candidate's first rep comes right after a long build by the other binary,
+/// and pays for whatever the OS dropped about its files meanwhile (macOS
+/// checks a binary it does not remember: ~500ms, against ~10ms afterwards).
 /// Returns the (candidate, baseline) timings, in rep order.
 fn interleave(
     warmup: usize,
+    settle: bool,
     reps: usize,
     mut prepare: impl FnMut(Side) -> Result<()>,
     mut mutate: impl FnMut(u64) -> Result<()>,
@@ -395,6 +401,11 @@ fn interleave(
     for _ in 0..warmup {
         prepare(Side::Candidate)?;
         prepare(Side::Baseline)?;
+    }
+    if settle {
+        let candidate = measure(Side::Candidate)?;
+        let baseline = measure(Side::Baseline)?;
+        println!("settling, not counted: candidate {candidate:.1}ms, baseline {baseline:.1}ms");
     }
 
     let mut candidate_ms = Vec::with_capacity(reps);
@@ -420,6 +431,8 @@ fn run_inprocess_both(args: RunInprocessArgs) -> Result<()> {
 
     let (candidate_ms, baseline_ms) = interleave(
         args.warmup,
+        // Timed inside the spawned process: its launch is not in the numbers.
+        false,
         args.reps,
         |side| {
             spawn_measure_inprocess(
@@ -474,6 +487,9 @@ fn run_dist_both(args: RunDistArgs) -> Result<()> {
 
     let (candidate_ms, baseline_ms) = interleave(
         args.warmup,
+        // A cold rep is a whole build: a launch is lost in it, and one more
+        // round would cost two of them.
+        !matches!(args.scenario, dist::Scenario::Cold),
         args.reps,
         |side| {
             dist::prepare(
@@ -517,7 +533,12 @@ fn run_dist_both(args: RunDistArgs) -> Result<()> {
 
 fn write_results(out: &Path, tier: &str, scenario: &str, wall_ms: Vec<f64>) -> Result<()> {
     let mean = compare::mean(&wall_ms);
-    println!("{scenario}: {} reps, {mean:.1}ms mean", wall_ms.len());
+    // Every rep, not only the mean: one slow rep and a uniform slowdown have
+    // the same mean and different causes.
+    println!(
+        "{scenario}: {} reps, {mean:.1}ms mean {wall_ms:.0?}",
+        wall_ms.len()
+    );
     let results = RunResults {
         tier: tier.to_string(),
         scenarios: vec![ScenarioResult {
@@ -580,6 +601,7 @@ mod tests {
         let calls = RefCell::new(Vec::new());
         let (candidate, baseline) = interleave(
             2,
+            false,
             3,
             |side| {
                 calls.borrow_mut().push(Call::Prepare(side));
@@ -620,12 +642,35 @@ mod tests {
         assert_eq!(baseline, [207.0, 210.0, 213.0]);
     }
 
+    /// A side whose first launch after the prepares is slow reads the same as
+    /// the other: that launch is in the settling round, which is not counted.
+    #[test]
+    fn a_slow_first_launch_is_not_counted() {
+        let mut launched = Vec::new();
+        let (candidate, baseline) = interleave(
+            1,
+            true,
+            2,
+            |_| Ok(()),
+            |_| Ok(()),
+            |side| {
+                let first = !launched.contains(&side);
+                launched.push(side);
+                Ok(if first { 500.0 } else { 10.0 })
+            },
+        )
+        .expect("interleave");
+        assert_eq!(candidate, [10.0, 10.0]);
+        assert_eq!(baseline, [10.0, 10.0]);
+    }
+
     /// A failure stops the run where it happened: nothing after it runs.
     #[test]
     fn interleave_stops_at_the_first_failure() {
         let calls = RefCell::new(Vec::new());
         let err = interleave(
             1,
+            false,
             2,
             |side| {
                 calls.borrow_mut().push(Call::Prepare(side));
