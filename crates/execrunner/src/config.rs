@@ -86,6 +86,19 @@ impl RunnerConfig {
         }
         Ok(cfg)
     }
+
+    /// The host variables this runner reads at each spawn, by name: its
+    /// config's `runtime_pass_env` ([`WrapConfig::runtime_pass_env`]). No hash
+    /// holds their values. Read by key, whichever runner is named, so one that
+    /// takes the option under the same name is covered too.
+    pub fn runtime_pass_env(&self) -> impl Iterator<Item = &str> {
+        self.config
+            .get("runtime_pass_env")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+    }
 }
 
 /// Configuration for the builtin `wrap` runner.

@@ -101,6 +101,10 @@ enum InputOrigin {
   // A `${runtime_read://…}` reference (since 0.23.0): read at run, never
   // hashed. An older peer reads it as UNSPECIFIED.
   INPUT_ORIGIN_RUNTIME_READ = 10;
+  // An input the driver adds itself, which no option names (since 0.27.1).
+  // Left unhashed, it is the driver's statement that the output does not
+  // depend on it. An older peer reads it as UNSPECIFIED.
+  INPUT_ORIGIN_DRIVER = 11;
 }
 
 // A value this build does not know is a decode error, never read as any of
@@ -162,6 +166,20 @@ message CacheConfig {
   // so an older host that drops it still keeps the target off the remote
   // cache. Never hashed.
   uint64 max_age_local_ms = 4;
+  // What the target's dependents are keyed on (since 0.27.1). Absent,
+  // UNSPECIFIED or a value the host does not know is the hashes of its real
+  // output, as before. Independent of `remote_enabled`. Never in the target's
+  // own hash.
+  DependentsKey dependents_key = 5;
+}
+
+// Mirrors driver::targetdef::DependentsKey.
+enum DependentsKey {
+  DEPENDENTS_KEY_UNSPECIFIED = 0;
+  // The target's `hashin` stands in for its output hashes.
+  DEPENDENTS_KEY_HASHIN = 1;
+  // Reserved for `cache.remote = "hashout"`: refused until a host has it.
+  DEPENDENTS_KEY_PUBLISHED_HASHOUT = 2;
 }
 
 // Driver parsed form. Mirrors driver::targetdef::TargetDef. `addr`, `raw_def`,

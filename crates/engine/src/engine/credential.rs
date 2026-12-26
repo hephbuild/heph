@@ -2098,14 +2098,62 @@ impl Engine {
             Some(o) => crate::engine::result::OutputMatcher::Exact(vec![o.clone()]),
             None => crate::engine::result::OutputMatcher::All,
         };
+        let opts = crate::engine::result::ResultOptions::default();
+        let result = Arc::clone(self)
+            .result_addr(rs.clone(), &ta.r#ref, outputs.clone(), &opts)
+            .await?;
+        // A target that hands out outputs realized its own set (H3). One with
+        // support files alone looks there like a caller that wants only
+        // hashes, so it is done here, as `inputs_result_exec` does for a
+        // target. That one asks per input, groups already expanded; `ta` can
+        // be a group, whose result merges its members', so outputs in it do
+        // not say that a member of support files alone was realized.
+        if rs.data.realize_sets.is_empty() || result.support_artifacts.is_empty() {
+            return Ok(result);
+        }
+        let set = self.staged_realize_set(rs, ta).await?;
+        if !rs.unrealized(&set) {
+            return Ok(result);
+        }
+        // No read of the tool held while others build. If a `clean` or a GC
+        // removes its entry meanwhile, the second read fails with
+        // `RevisionChangedError`: rare, and the next run works.
+        drop(result);
+        self.realize(rs, &set).await?;
         Arc::clone(self)
-            .result_addr(
-                rs.clone(),
-                &ta.r#ref,
-                outputs,
-                &crate::engine::result::ResultOptions::default(),
-            )
+            .result_addr(rs.clone(), &ta.r#ref, outputs, &opts)
             .await
+    }
+
+    /// The targets to realize before what `ta` stages is used. A group is read
+    /// through the members `ta` selects, never through its own key: that needs
+    /// every member's, so one `ta` leaves out could fail it.
+    async fn staged_realize_set(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        ta: &hplugin::driver::TargetAddr,
+    ) -> anyhow::Result<Vec<Addr>> {
+        let mut set = Vec::new();
+        let mut todo = vec![ta.clone()];
+        while let Some(ta) = todo.pop() {
+            let def = Arc::clone(self)
+                .get_def_no_track(rs.clone(), &ta.r#ref)
+                .await?;
+            if !def.target_def.transparent {
+                let meta = Arc::clone(self).meta(rs.clone(), &ta.r#ref).await?;
+                set.extend_from_slice(&meta.realize);
+                continue;
+            }
+            let outputs = match &ta.output {
+                Some(o) => crate::engine::result::OutputMatcher::Exact(vec![o.clone()]),
+                None => crate::engine::result::OutputMatcher::All,
+            };
+            // The members were read already, so the selection holds.
+            let members = crate::engine::group_select::select(&def.target_def, &outputs)
+                .map_err(|_refused| anyhow::anyhow!("select the members of {ta}"))?;
+            todo.extend(members.iter().map(|m| m.r#ref.clone()));
+        }
+        Ok(set)
     }
 
     /// What `tools` hand down through their `transitive`, merged as for a
@@ -3680,6 +3728,13 @@ impl Engine {
                     .meta(crs.clone(), target)
                     .await
                     .with_context(|| format!("credential {addr} via {}", source.label()))?;
+                // P is about to run (H3). For the same reason, before the
+                // flight.
+                if crs.unrealized(&meta.realize) {
+                    self.realize(crs, &meta.realize)
+                        .await
+                        .with_context(|| format!("credential {addr} via {}", source.label()))?;
+                }
                 self.join_producer_flight(crs, cell, addr, res, meta.hashin)
                     .await
             }
@@ -4230,7 +4285,7 @@ impl Engine {
                     }
                     let own = &def.target_def;
                     if own.cache.enabled || !own.inputs.iter().any(|i| i.hashed) {
-                        resolve.push((Arc::clone(nrs), dep.clone()));
+                        resolve.push((Arc::clone(nrs), Arc::clone(own)));
                     } else {
                         held.insert(
                             dep.clone(),
@@ -4249,14 +4304,12 @@ impl Engine {
             let resolved: Vec<(Addr, Held)> = futures::stream::iter(resolve)
                 .map(|(nrs, dep)| {
                     enclose::enclose!((self => engine) async move {
-                        let res = Arc::clone(&engine)
-                            .key_result(nrs, &dep)
+                        let key = Arc::clone(&engine)
+                            .dep_key(nrs, &dep)
                             .await
-                            .with_context(|| format!("resolve {dep}"))?;
-                        // Its meta alone: the result holds a read lock.
-                        let meta = Arc::clone(&res.artifacts_meta);
-                        let from = ProducerInputFrom::Record;
-                        anyhow::Ok((dep, Held { meta, from }))
+                            .with_context(|| format!("resolve {}", dep.addr))?;
+                        let (meta, from) = (key.entries, ProducerInputFrom::Record);
+                        anyhow::Ok((dep.addr.clone(), Held { meta, from }))
                     })
                 })
                 .buffer_unordered(concurrency)

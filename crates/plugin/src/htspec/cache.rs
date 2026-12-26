@@ -3,8 +3,8 @@
 //! Any driver that lets a target configure its own caching exposes a `cache`
 //! field of type [`TargetSpecCache`]. It accepts either a bare bool (`cache =
 //! True/False`, toggling local **and** remote) or a
-//! `{enabled, remote, history, max_age_local}` dict, and lowers into the
-//! engine's [`CacheConfig`]. Defined once here so `exec`, `http_fetch`, and
+//! `{enabled, remote, key_on, history, max_age_local}` dict, and lowers into
+//! the engine's [`CacheConfig`]. Defined once here so `exec`, `http_fetch`, and
 //! every future driver parse the knob identically.
 
 use anyhow::Context as _;
@@ -12,8 +12,32 @@ use hcore::htvalue::Value;
 use hcore::htvalue::signature::ParamType;
 
 use crate::driver::MaxAgeLocal;
-use crate::driver::targetdef::CacheConfig;
+use crate::driver::targetdef::{CacheConfig, DependentsKey};
 use crate::htspec::{FromSpecValue, SpecStruct};
+
+/// `cache.key_on = "output"`, the default.
+pub const KEY_ON_OUTPUT: &str = "output";
+/// `cache.key_on = "inputs"`.
+pub const KEY_ON_INPUTS: &str = "inputs";
+
+/// `cache.key_on`: what the target's dependents are keyed on. Independent of
+/// `cache.remote`, which says whether its files are shared.
+impl FromSpecValue for DependentsKey {
+    fn from_spec_value(v: &Value) -> anyhow::Result<Self> {
+        match v {
+            Value::String(s) if s == KEY_ON_OUTPUT => Ok(Self::Hashout),
+            Value::String(s) if s == KEY_ON_INPUTS => Ok(Self::Hashin),
+            _ => anyhow::bail!("`cache.key_on` must be \"output\" or \"inputs\""),
+        }
+    }
+
+    fn spec_param_type() -> ParamType {
+        ParamType::union(vec![
+            ParamType::literal(KEY_ON_OUTPUT),
+            ParamType::literal(KEY_ON_INPUTS),
+        ])
+    }
+}
 
 /// A parsed `cache` attribute. `local`/`remote` gate the two cache tiers;
 /// `history` is how many cache revisions to retain; `max_age_local` bounds
@@ -29,6 +53,10 @@ pub struct TargetSpecCache {
     pub history: u32,
     /// How old a local entry may get before it is a miss. Never hashed.
     pub max_age_local: Option<MaxAgeLocal>,
+    /// `cache.key_on`. Code that copies the caller's `cache` onto a target it
+    /// declares must decide this for that target: `"inputs"` is a statement
+    /// about one target's output.
+    pub dependents_key: DependentsKey,
 }
 
 impl Default for TargetSpecCache {
@@ -38,6 +66,7 @@ impl Default for TargetSpecCache {
             remote: true,
             history: 1,
             max_age_local: None,
+            dependents_key: DependentsKey::Hashout,
         }
     }
 }
@@ -52,14 +81,16 @@ impl From<TargetSpecCache> for CacheConfig {
             remote_enabled: c.remote && c.max_age_local.is_none(),
             history: c.history,
             max_age_local: c.max_age_local,
+            dependents_key: c.dependents_key,
         }
     }
 }
 
 /// The dict form of `cache`:
-/// `{"enabled": bool, "remote": bool, "history": int, "max_age_local": duration}`,
-/// each key optional and defaulting (enabled/remote true, history 1, no max
-/// age). The `SpecStruct` derive parses the map and rejects unknown keys.
+/// `{"enabled": bool, "remote": bool, "key_on": "output" | "inputs", "history": int, "max_age_local": duration}`,
+/// each key optional and defaulting (enabled/remote true, keyed on the output,
+/// history 1, no max age). The `SpecStruct` derive parses the map and rejects
+/// unknown keys.
 #[derive(SpecStruct)]
 struct CacheDict {
     #[spec(rename = "enabled", default = true)]
@@ -67,6 +98,13 @@ struct CacheDict {
     /// Read and write the remote cache. Default true; false when
     /// `max_age_local` is set, which refuses `True` here.
     remote: Option<bool>,
+    /// What dependents are keyed on. `"output"`, the default: the hashes of
+    /// this target's real output, so it must have run or be cached first.
+    /// `"inputs"`: this target's inputs, so a machine whose dependents are
+    /// cached never runs or fetches it. Only for a target whose output is
+    /// fully decided by its hashed inputs: nothing checks that it is.
+    #[spec(default = DependentsKey::Hashout)]
+    key_on: DependentsKey,
     #[spec(default = 1u32, parse = parse_cache_history)]
     history: u32,
     /// A local entry older than this (e.g. `"24h"`) is a miss and the target
@@ -78,6 +116,18 @@ impl TryFrom<CacheDict> for TargetSpecCache {
     type Error = anyhow::Error;
 
     fn try_from(d: CacheDict) -> anyhow::Result<Self> {
+        if d.key_on == DependentsKey::Hashin {
+            anyhow::ensure!(
+                d.max_age_local.is_none(),
+                "`cache.key_on = \"inputs\"` cannot go with `cache.max_age_local`: a max age says \
+                 the output changes with time, and nothing would tell the dependents. Drop one"
+            );
+            anyhow::ensure!(
+                d.local,
+                "`cache.key_on = \"inputs\"` needs the local cache, so it cannot go with \
+                 `\"enabled\": False`"
+            );
+        }
         let remote = match (d.max_age_local, d.remote) {
             (Some(_), Some(true)) => anyhow::bail!(
                 "`cache.max_age_local` turns the remote cache off for this target, so \
@@ -92,6 +142,7 @@ impl TryFrom<CacheDict> for TargetSpecCache {
             remote,
             history: d.history,
             max_age_local: d.max_age_local,
+            dependents_key: d.key_on,
         })
     }
 }
@@ -110,6 +161,7 @@ impl FromSpecValue for TargetSpecCache {
                 remote: *b,
                 history: 1,
                 max_age_local: None,
+                dependents_key: DependentsKey::Hashout,
             }),
             Value::Map(_) => CacheDict::from_spec_value(v).and_then(TargetSpecCache::try_from),
             _ => anyhow::bail!("`cache` must be a bool or a dict"),
@@ -121,7 +173,8 @@ impl FromSpecValue for TargetSpecCache {
     }
 }
 
-fn parse_cache_history(v: &Value) -> anyhow::Result<u32> {
+/// `cache.history`, for a driver with a `cache` dict of its own (nix).
+pub fn parse_cache_history(v: &Value) -> anyhow::Result<u32> {
     let n: i64 = match v {
         Value::Int(i) => *i,
         Value::Uint(u) => i64::try_from(*u).context("`cache.history` too large")?,
@@ -209,12 +262,58 @@ mod tests {
             remote: false,
             history: 3,
             max_age_local: None,
+            dependents_key: DependentsKey::Hashout,
         }
         .into();
         assert!(cfg.enabled);
         assert!(!cfg.remote_enabled);
         assert_eq!(cfg.history, 3);
         assert_eq!(cfg.max_age_local, None);
+    }
+
+    /// `key_on` and `remote` are independent: every pair parses, and neither
+    /// moves the other. What `"inputs"` cannot go with is refused.
+    #[test]
+    fn cache_key_on_values() {
+        let s = |v: &str| Value::String(v.into());
+        for (key_on, key) in [
+            (None, DependentsKey::Hashout),
+            (Some("output"), DependentsKey::Hashout),
+            (Some("inputs"), DependentsKey::Hashin),
+        ] {
+            for remote in [None, Some(true), Some(false)] {
+                let pairs = [
+                    key_on.map(|k| ("key_on", s(k))),
+                    remote.map(|r| ("remote", Value::Bool(r))),
+                ];
+                let c = parse(dict(pairs.into_iter().flatten())).expect("parse");
+                let cfg: CacheConfig = c.into();
+                assert_eq!(
+                    (cfg.remote(), cfg.dependents_key),
+                    (remote.unwrap_or(true), key),
+                    "{key_on:?} {remote:?}"
+                );
+            }
+        }
+
+        for bad in [s("hashin"), Value::Bool(true)] {
+            let err = parse(dict([("key_on", bad)])).expect_err("unknown");
+            assert!(format!("{err:#}").contains("\"inputs\""), "{err:#}");
+        }
+
+        // Completion offers what parses.
+        assert_eq!(
+            DependentsKey::spec_param_type().literals(),
+            ["output", "inputs"]
+        );
+
+        for (other, needle) in [
+            (("enabled", Value::Bool(false)), "enabled"),
+            (("max_age_local", s("1h")), "max_age"),
+        ] {
+            let err = parse(dict([("key_on", s("inputs")), other])).expect_err(needle);
+            assert!(format!("{err:#}").contains(needle), "{err:#}");
+        }
     }
 
     /// D17: `max_age_local` parses as a duration, turns the remote cache off

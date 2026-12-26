@@ -417,6 +417,23 @@ mod tests {
     }
 
     #[test]
+    fn cache_key_on_inputs_reaches_the_spec() {
+        let spec = make_spec([(
+            "cache",
+            Value::Map(HashMap::from([(
+                "key_on".to_string(),
+                Value::String("inputs".to_string()),
+            )])),
+        )])
+        .unwrap();
+        assert!(spec.cache.local && spec.cache.remote);
+        assert_eq!(
+            spec.cache.dependents_key,
+            hplugin::driver::targetdef::DependentsKey::Hashin
+        );
+    }
+
+    #[test]
     fn test_cache_dict_partial_keys_use_defaults() {
         // Only `remote` set — `enabled` and `history` fall back to defaults.
         let spec = make_spec([(

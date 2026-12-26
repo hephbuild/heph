@@ -123,7 +123,7 @@ rebuilds only what depends on it.
 Nearly everything heph does comes from a plugin.
 
 - **Built in:** running commands (`exec`, `bash`), BUILD files, HTTP downloads,
-  archives, templates, and tools from Nix.
+  archives, templates, and [tools from Nix](docs/plugins/nix.md).
 - **Released alongside heph**, and added to `.hephconfig` when you need them:
 
   | Plugin | Adds |

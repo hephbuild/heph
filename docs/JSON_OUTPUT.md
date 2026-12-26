@@ -780,6 +780,7 @@ line per entry under it.
 | `address_keyed` | true when the key holds `addr` whole: the run is told which target produced the input, so renaming that target reruns |
 | `selection` | the output group the reference selects, or `all` |
 | `filters`, `filters_ignored_by_content` | the reference's filters, sorted, which the key binds; the key still reads the whole selected artifacts, so an edit elsewhere in them reruns |
+| `keyed_on` | what the dep's entries are made of: `output`, its real output hashes, or `inputs`, its own input hash, for a dep with `cache.key_on = "inputs"`. With `inputs` each `hashout` under `keyed` stands in for the real one, and a change of the dep's output alone reruns nothing. Absent, in the output of an older heph, means `output`. The text output says `keyed_on=inputs` on the dep's line, and nothing for `output` |
 | `keyed` | each entry the key reads, `{group, kind, hashout, reason}`, sorted by group and kind: `kind` is `output` or `support`; `reason` is `selected_group`, `all_groups`, or `support_always_keyed` (a dep's support files are keyed whatever the selection) |
 | `skipped` | each output group of the dep the key does not read, `{group, reason: "not_selected"}` |
 
