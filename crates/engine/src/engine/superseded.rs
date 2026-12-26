@@ -869,8 +869,14 @@ mod tests {
     /// The cleanup starts once its request is gone, and with it the token a
     /// Ctrl-C would have reached.
     #[tokio::test(flavor = "multi_thread")]
-    async fn ctrl_c_reaches_the_cleanup_before_and_after_its_request_ends() {
-        for before in [true, false] {
+    async fn a_stop_reaches_the_cleanup_before_and_after_its_request_ends() {
+        #[derive(Debug, PartialEq)]
+        enum Stop {
+            CtrlCBefore,
+            CtrlCAfter,
+            FailFast,
+        }
+        for stop in [Stop::CtrlCBefore, Stop::CtrlCAfter, Stop::FailFast] {
             let dir = hcore::fsutil::tempdir().expect("tempdir");
             let engine = engine_at(dir.path());
             let a = addr("t");
@@ -890,18 +896,20 @@ mod tests {
             // A queued write keeps the cleanup from its first hold.
             let hold = engine.hold_local_cache_writes();
             put(&engine, &addr("u"), "h1", "o.tar", b"queued");
-            if before {
-                engine.cancel_all_requests();
+            match stop {
+                Stop::CtrlCBefore => engine.cancel_all_requests(),
+                Stop::FailFast => rs.stop_for_fail_fast(),
+                Stop::CtrlCAfter => {}
             }
             drop((result, rs));
-            if !before {
+            if stop == Stop::CtrlCAfter {
                 engine.cancel_all_requests();
             }
             drop(hold);
             tokio::time::timeout(Duration::from_secs(30), bg.wait_drained())
                 .await
                 .expect("the cleanup never drained");
-            assert_eq!(stored(&engine, &a), 3, "cancelled before: {before}");
+            assert_eq!(stored(&engine, &a), 3, "{stop:?}");
             let tokens = engine.request_ctokens.lock().expect("tokens").len();
             assert_eq!(tokens, 0, "the cleanup's token goes with it");
         }
@@ -1047,11 +1055,30 @@ mod tests {
         let resolving = other.home_lock.resolving(&ctoken).await.expect("resolving");
         rebuild(&engine, &a).await;
 
+        // What it says it did: blobs deleted, their bytes, revisions left.
+        let told = async |engine: &Arc<Engine>| {
+            let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+            let rs = engine.new_state_with_events(false, Some(tx));
+            let stats = Arc::clone(engine).gc_all(rs).await.expect("gc");
+            let mut told = Vec::new();
+            while let Some(event) = events.recv().await {
+                if let crate::engine::event::BuildEventKind::GcReplacedBlobsSwept {
+                    removed,
+                    bytes_removed,
+                    revisions_left,
+                } = event.kind
+                {
+                    assert_eq!(bytes_removed, stats.bytes_removed);
+                    told.push((removed, bytes_removed > 0, revisions_left));
+                }
+            }
+            told
+        };
         let gc = |engine: &Arc<Engine>| Arc::clone(engine).gc_all(engine.new_state());
-        assert_eq!(gc(&engine).await.expect("gc").bytes_removed, 0);
+        assert_eq!(told(&engine).await, [(0, false, 1)]);
         assert_eq!(stored(&engine, &a), 3, "kept while another engine resolves");
         engine.advance_wall_clock(SUPERSEDED_MAX_AGE + Duration::from_secs(60));
-        assert!(gc(&engine).await.expect("gc").bytes_removed > 0);
+        assert_eq!(told(&engine).await, [(1, true, 0)]);
         assert_eq!(stored(&engine, &a), 2, "for a day");
         rebuild(&engine, &a).await;
         assert_eq!(stored(&engine, &a), 3, "a run leaves its own to gc");

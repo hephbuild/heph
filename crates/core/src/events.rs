@@ -821,6 +821,19 @@ pub enum BuildEventKind {
         #[serde(default)]
         bytes_removed: u64,
     },
+    /// `heph tool gc` went over the blobs that rebuilds replaced in revisions
+    /// that stay: how many it deleted, the bytes they held, and in how many
+    /// revisions it left some, which are in use, or under a day old while
+    /// another heph runs. Emitted once per sweep that found any. An older
+    /// consumer reads it as [`BuildEventKind::Unknown`].
+    GcReplacedBlobsSwept {
+        #[serde(default)]
+        removed: usize,
+        #[serde(default)]
+        bytes_removed: u64,
+        #[serde(default)]
+        revisions_left: usize,
+    },
     /// `heph tool gc`'s pass over the local cache database (`cache.db`): its
     /// size once the pass is done and what the pass did. Emitted once per
     /// sweep. An older consumer reads it as [`BuildEventKind::Unknown`].
@@ -2680,6 +2693,21 @@ mod tests {
             BuildEventKind::GcFailureLogsSwept {
                 removed: 0,
                 bytes_removed: 0
+            }
+        ));
+    }
+
+    /// `GcReplacedBlobsSwept` decodes with its fields absent.
+    #[test]
+    fn gc_replaced_blobs_frame_decodes_with_fields_absent() {
+        let bare = r#"{"at_unix_ms":1,"kind":{"type":"GcReplacedBlobsSwept"}}"#;
+        let ev: BuildEvent = serde_json::from_str(bare).expect("bare frame must decode");
+        assert!(matches!(
+            ev.kind,
+            BuildEventKind::GcReplacedBlobsSwept {
+                removed: 0,
+                bytes_removed: 0,
+                revisions_left: 0
             }
         ));
     }

@@ -756,6 +756,11 @@ impl Engine {
             })
             .await;
             tracing::debug!(?reclaimed, "gc: superseded blobs");
+            rs.emit(crate::engine::event::BuildEventKind::GcReplacedBlobsSwept {
+                removed: reclaimed.blobs,
+                bytes_removed: reclaimed.bytes,
+                revisions_left: reclaimed.busy,
+            });
             stats.bytes_removed = stats.bytes_removed.saturating_add(reclaimed.bytes);
             stats.errored += reclaimed.failed;
         }

@@ -43,9 +43,11 @@ pub struct GcView {
     revisions_removed: usize,
     /// Cache revisions kept on live targets.
     revisions_kept: usize,
-    /// Bytes freed by the deleted revisions.
+    /// Bytes freed by the deleted revisions, the outputs that rebuilds
+    /// replaced and the staged inputs.
     bytes_removed: u64,
-    /// Targets that could not be processed; each is logged.
+    /// Targets that could not be processed, and revisions whose replaced
+    /// outputs could not be deleted; each is logged.
     errored: usize,
     /// Rows pruned from the filesystem-walk cache.
     fswalk_rows_removed: usize,

@@ -35,6 +35,11 @@ pub enum ToolCommands {
     /// reachable from any current target, reclaiming disk space. Resolves every
     /// cached target's spec, so providers may run.
     ///
+    /// It also deletes the outputs that a rebuild (`--force`, for example)
+    /// replaced. While another heph runs, a server started with `heph run`
+    /// included, only those over a day old go: run it again once that one has
+    /// ended to free the rest.
+    ///
     /// Last, it gives the cache database's free pages back to the filesystem.
     /// The first run on a cache an older version created rewrites the whole
     /// database once: minutes on a large one, during which other heph
