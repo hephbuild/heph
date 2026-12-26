@@ -355,7 +355,7 @@ a tar whose header and data disagree. A zip member switches to zip64 from
 The same deps give the same bytes on every machine, at every time, for every
 user (one exception on macOS: names differing only by case or Unicode
 normalization, see [Cache keys](#cache-keys)). Everything the bytes depend on is the deps' content or is in the def
-hash (the format, `out`, the layout options and the sorted dep addresses):
+hash (the format, `out`, the layout options and how many deps there are):
 
 - entries are sorted by name, so neither the deps' order nor directory order
   shows;

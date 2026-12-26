@@ -12,7 +12,7 @@
 
 use hplugin_devenv::plugindevenv;
 use plugin_sdk::stabby::abi::{DynFunctionRegistry, PluginComponents};
-use plugin_sdk::stabby::{CreateConfig, create_entry, named_managed_driver};
+use plugin_sdk::stabby::{CreateConfig, create_entry, named_boxed_managed_driver};
 
 /// Stable ABI create entry. `cfg` is the encoded create config; the `bin:`
 /// option is read out of it so a workspace can pin which `devenv` it
@@ -35,10 +35,9 @@ plugin_sdk::export_host_entries!();
 fn build(cfg: CreateConfig) -> anyhow::Result<PluginComponents> {
     let mut drivers = stabby::vec::Vec::new();
     // `home` is where the driver roots the store paths a runner names.
-    drivers.push(named_managed_driver(
-        &cfg.name,
-        plugindevenv::Driver::from_options(&cfg.options, &cfg.home)?,
-    )?);
+    for driver in plugindevenv::managed_drivers(&cfg.options, &cfg.home)? {
+        drivers.push(named_boxed_managed_driver(&cfg.name, driver)?);
+    }
 
     Ok(PluginComponents {
         drivers,

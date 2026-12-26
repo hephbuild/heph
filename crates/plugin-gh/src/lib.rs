@@ -89,6 +89,13 @@ use serde::Deserialize;
 
 use crate::tally::Tally;
 
+/// Every driver the gh plugin exports, each under the local name its
+/// `config()` reports. The cdylib exports exactly this list, and in-process
+/// tests that stand the plugin up take it from here rather than from a copy.
+pub fn managed_drivers() -> Vec<Box<dyn hdriver_support::driver_managed::ManagedDriver>> {
+    vec![Box::new(asset_url::Driver)]
+}
+
 /// The plugin's `options:`: the hook's, under `hook:`. An unknown key is
 /// refused at either level, so a typo (or a hook option at the top level) is
 /// caught. Nothing here reaches `release_asset`, whose server is an argument

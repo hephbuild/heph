@@ -266,15 +266,11 @@ struct OciLayerDef {
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 enum LayerSource {
     Srcs {
-        /// The `srcs` addresses, normalized and sorted.
-        ///
-        /// Hashed, though `hashin` binds each dep's id, selected output group
-        /// and content without it (`docs/CACHE_KEYS.md`): renaming a producer
-        /// rebuilds, no more.
-        ///
-        /// Sorted rather than ordered: within one layer, entries are sorted by
-        /// path and two `srcs` in either order produce the same tar.
-        srcs: Vec<String>,
+        /// How many deps `srcs` lists. Which deps is in no field: their inputs
+        /// share one id, as entries are sorted by path and two `srcs` in
+        /// either order produce the same tar, and `hashin` binds each one's
+        /// id, selected output group and content (`docs/CACHE_KEYS.md`).
+        srcs: usize,
         /// In-image prefix, with no leading `/` (tar entry names are relative).
         prefix: String,
         strip: Option<String>,
@@ -284,8 +280,8 @@ enum LayerSource {
     },
     /// A prebuilt tar, copied as it is.
     Tar {
-        /// The `tar` address, normalized. In the hash for the same reason
-        /// `srcs` is: `hashin` carries no address or output-group selector.
+        /// The `tar` address, normalized, for the run's errors. Not hashed, as
+        /// `srcs`.
         tar: String,
     },
 }
@@ -303,18 +299,27 @@ enum LayerSource {
 /// keeps being served.
 ///
 /// 2: gzip by default, and the descriptor next to the blob.
-const OCI_LAYER_FORMAT_VERSION: u32 = 2;
+///
+/// 3: the def hash no longer holds the deps' addresses.
+const OCI_LAYER_FORMAT_VERSION: u32 = 3;
 
 impl Hash for OciLayerDef {
     fn hash<H: Hasher>(&self, state: &mut H) {
+        // Every field by name, so a new one is hashed or says why not.
+        let Self {
+            out,
+            descriptor_out,
+            encoding,
+            source,
+        } = self;
         OCI_LAYER_FORMAT_VERSION.hash(state);
-        self.out.hash(state);
-        self.descriptor_out.hash(state);
+        out.hash(state);
+        descriptor_out.hash(state);
         // The media type rather than a derived `Hash`, whose discriminant
         // encoding is the compiler's business, not this format's.
-        self.encoding.media_type().hash(state);
+        encoding.media_type().hash(state);
         // A tag per source, spelled out for the same reason.
-        match &self.source {
+        match source {
             LayerSource::Srcs {
                 srcs,
                 prefix,
@@ -322,15 +327,13 @@ impl Hash for OciLayerDef {
                 mode,
             } => {
                 "srcs".hash(state);
-                srcs.hash(state);
+                (*srcs as u64).hash(state);
                 prefix.hash(state);
                 strip.hash(state);
                 mode.hash(state);
             }
-            LayerSource::Tar { tar } => {
-                "tar".hash(state);
-                tar.hash(state);
-            }
+            // The address, for the run's errors.
+            LayerSource::Tar { tar: _ } => "tar".hash(state),
         }
     }
 }
@@ -944,14 +947,9 @@ impl ManagedDriver for Driver {
                 // `normalize_prefix` refuses with the reason it is required.
                 let prefix = normalize_prefix(spec.prefix.as_deref().unwrap_or_default())?;
                 let mode = spec.mode.as_deref().map(parse_mode).transpose()?;
-                let mut srcs = Vec::new();
                 for src in &spec.srcs {
                     let r#ref = TargetAddr::parse(src, &pkg)
                         .with_context(|| format!("parse `srcs` entry {src:?}"))?;
-                    // The normalized rendering, not the BUILD-file spelling:
-                    // `:bin` and `//app:bin` in package `app` are one dep and
-                    // must be one key.
-                    srcs.push(r#ref.to_string());
                     inputs.push(Input {
                         dep_name: String::new(),
                         r#ref,
@@ -963,9 +961,8 @@ impl ManagedDriver for Driver {
                         runtime: true,
                     });
                 }
-                srcs.sort();
                 LayerSource::Srcs {
-                    srcs,
+                    srcs: spec.srcs.len(),
                     prefix,
                     strip: spec.strip,
                     mode,
@@ -1546,6 +1543,23 @@ mod tests {
         }
     }
 
+    /// `srcs` and `tar` are keyed by their input records alone: renaming a
+    /// dep, or moving it to another package, keeps the def hash. Which of the
+    /// two a dep fills is in both the hash and its input's id.
+    #[test]
+    fn the_deps_stay_out_of_the_hash() {
+        let srcs = |deps: &[&str]| {
+            parse_layer(&[("srcs", list(deps)), ("prefix", s("/x"))]).expect("srcs")
+        };
+        let tar = |dep: &str| parse_layer(&[("tar", s(dep))]).expect("tar");
+
+        let ab = srcs(&[":a", ":b"]);
+        assert_eq!(ab.hash, srcs(&[":renamed", "//other:b"]).hash);
+        assert_ne!(ab.hash, srcs(&[":a"]).hash, "one src fewer");
+        assert_eq!(tar(":a").hash, tar("//other:renamed").hash);
+        assert_ne!(tar(":a").hash, srcs(&[":a"]).hash);
+    }
+
     /// `tar` takes one dep, under origin `tar`, at its normalized address —
     /// and nothing that rewrites the tar is accepted beside it.
     #[test]
@@ -1557,7 +1571,10 @@ mod tests {
         assert_eq!(input.origin_id, TAR_ORIGIN);
         assert_eq!(input.r#ref.to_string(), "//app:rootfs");
         let spelled = parse_layer(&[("tar", s("//app:rootfs"))]).expect("tar alone");
-        assert_eq!(def.hash, spelled.hash, "one dep, one key, however spelled");
+        assert_eq!(
+            spelled.inputs[0].r#ref, input.r#ref,
+            "one dep, however spelled"
+        );
 
         /// A case: its name, the attributes, and the error text.
         type Case<'a> = (&'a str, &'a [(&'a str, hcore::htvalue::Value)], &'a str);

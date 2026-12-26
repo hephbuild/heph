@@ -2565,11 +2565,13 @@ impl Engine {
             // A producer's material is minted with the credentials its run
             // and its deps' runs hold: their keys, digest-folded for env
             // material, key it apart (D22), as a delegate's key does a
-            // delegation's. What its hashed inputs hold, and where each is
-            // read, follows as `producer-inputs:<digest>`: the def hash leaves
-            // out what reaches only `hashin` (a source file's content, a dep's
-            // outputs, which dep is read where). A producer whose closure
-            // uses none and that has no hashed input keys as the chain alone.
+            // delegation's, and so does which of those runs holds which
+            // ([`producer_credential_parent`]). What its hashed inputs hold,
+            // and where each is read, follows as `producer-inputs:<digest>`:
+            // the def hash leaves out what reaches only `hashin` (a source
+            // file's content, a dep's outputs, which dep is read where). A
+            // producer whose closure uses none and that has no hashed input
+            // keys as the chain alone.
             SourceRun::Producer {
                 closure, inputs, ..
             } if !closure.parents.is_empty() || inputs.is_some() => {
@@ -2690,7 +2692,8 @@ impl Engine {
         // A delegation to env-derived material, or a producer whose closure
         // used some, is env-derived itself (D22): its key already moves with
         // that material's, through `delegate:<key>` or
-        // `producer-credential:<addr>:<key>`, and it is not written either.
+        // `producer-credential:<addr>:<key>:<digest>`, and it is not written
+        // either.
         let env_derived = env_digest.is_some() || matches!(derived, Derived::Env);
         // Nor is what a producer minted holding another identity of one of
         // its credentials than the key names (one forgotten and acquired
@@ -4023,7 +4026,7 @@ impl Engine {
         producer: &Addr,
         chain: &Chain,
     ) -> anyhow::Result<ProducerClosure> {
-        let creds = self.producer_closure_credentials(rs, producer).await?;
+        let creds = self.closure_credentials(rs, producer).await?;
         let mut closure = ProducerClosure {
             parents: Vec::with_capacity(creds.len()),
             env_derived: false,
@@ -4035,9 +4038,9 @@ impl Engine {
             return Ok(closure);
         }
         let producer_chain = chain.for_producer();
-        for cred in creds {
+        for ClosureCredential { addr: cred, uses } in creds.iter() {
             let got = self
-                .acquire_credential(rs, &cred, &producer_chain)
+                .acquire_credential(rs, cred, &producer_chain)
                 .await
                 .map_err(|e| {
                     if hcore::hmemoizer::find::<CredentialLoop>(&e).is_some() {
@@ -4048,9 +4051,22 @@ impl Engine {
                 })?;
             closure.env_derived |= got.env_derived;
             closure.memory_only |= got.memory_only;
+            // How the runs are handed it. A source's own `present` is in
+            // `got.key`; the credential's, which most declare, is not, as it
+            // changes no material.
+            let spec = Arc::clone(self).get_spec(rs.clone(), cred).await?;
+            let def = parse_for_fetch(&spec)?;
+            // One with no presentation fails the run that names it, not the
+            // key.
+            let present = def
+                .sources
+                .get(got.source_index)
+                .and_then(|source| def.presentation_for(source).ok());
+            let present = serde_json::to_string(&present)
+                .with_context(|| format!("serialize the presentation of {cred}"))?;
             closure
                 .parents
-                .push(producer_credential_parent(&cred, &got.key));
+                .push(producer_credential_parent(cred, &got.key, &present, uses));
             closure
                 .derived_from
                 .extend(got.derived_from.iter().cloned());
@@ -4067,40 +4083,51 @@ impl Engine {
     /// duplicates. Credentials are not walked into: what one was derived
     /// from is folded into its own key.
     ///
-    /// What a producer-sourced credential's key folds, and what
-    /// `heph auth`'s walk from a producer reaches. Walked once per producer
-    /// per request, however many consumers acquire its credential.
+    /// What `heph auth`'s walk from a producer reaches. A producer-sourced
+    /// credential's key folds the same walk, with where each is used
+    /// ([`producer_credential_parent`]).
     pub async fn producer_closure_credentials(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         producer: &Addr,
     ) -> anyhow::Result<Vec<Addr>> {
-        let found = rs
-            .memoized(
-                &rs.data.mem_producer_closure,
-                crate::engine::request_state::AddrKey(producer.clone()),
-                || {
-                    enclose::enclose!((self => engine, rs, producer) move || async move {
-                        engine.walk_closure_credentials(&rs, &producer).await
-                    })
-                },
-            )
-            .await
-            .map_err(hcore::hmemoizer::unwrap_arc_err)?;
-        Ok(found.to_vec())
+        let found = self.closure_credentials(rs, producer).await?;
+        Ok(found.iter().map(|c| c.addr.clone()).collect())
     }
 
-    /// [`producer_closure_credentials`](Self::producer_closure_credentials)'
-    /// walk, breadth first, each level's targets resolved concurrently. The
-    /// order the levels resolve in reaches nothing: what is found is sorted.
+    /// [`producer_closure_credentials`](Self::producer_closure_credentials),
+    /// each with its uses. Walked once per producer per request, however many
+    /// consumers acquire its credential.
+    async fn closure_credentials(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        producer: &Addr,
+    ) -> anyhow::Result<Arc<[ClosureCredential]>> {
+        rs.memoized(
+            &rs.data.mem_producer_closure,
+            crate::engine::request_state::AddrKey(producer.clone()),
+            || {
+                enclose::enclose!((self => engine, rs, producer) move || async move {
+                    engine.walk_closure_credentials(&rs, &producer).await
+                })
+            },
+        )
+        .await
+        .map_err(hcore::hmemoizer::unwrap_arc_err)
+    }
+
+    /// [`closure_credentials`](Self::closure_credentials)' walk, breadth
+    /// first, each level's targets resolved concurrently. The order the
+    /// levels resolve in reaches nothing: the credentials found are sorted,
+    /// and so are the uses of each where they are keyed.
     async fn walk_closure_credentials(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         producer: &Addr,
-    ) -> anyhow::Result<Arc<[Addr]>> {
+    ) -> anyhow::Result<Arc<[ClosureCredential]>> {
         use futures::{StreamExt as _, TryStreamExt as _};
         let concurrency = crate::engine::fanout::discovery_concurrency();
-        let mut found: BTreeMap<String, Addr> = BTreeMap::new();
+        let mut found: BTreeMap<String, ClosureCredential> = BTreeMap::new();
         let mut visited: rustc_hash::FxHashSet<Addr> = rustc_hash::FxHashSet::default();
         visited.insert(producer.clone());
         let mut level = vec![producer.clone()];
@@ -4112,16 +4139,30 @@ impl Engine {
                             .expanded_inputs_for(rs.with_parent(node.clone()), &node)
                             .await
                             .with_context(|| format!("resolve the inputs of {node}"))
+                            .map(|inputs| (node, inputs))
                     })
                 })
                 .buffer_unordered(concurrency)
                 .try_collect()
                 .await?;
-            for inputs in &resolved {
+            for (node, inputs) in &resolved {
+                let mut position = 0_usize;
                 for (input, def) in inputs.with_defs() {
                     if is_credential_input(input) {
                         let cred = &input.r#ref.r#ref;
-                        found.entry(cred.format()).or_insert_with(|| cred.clone());
+                        found
+                            .entry(cred.format())
+                            .or_insert_with(|| ClosureCredential {
+                                addr: cred.clone(),
+                                uses: Vec::new(),
+                            })
+                            .uses
+                            .push(CredentialUse {
+                                consumer: node.format(),
+                                position,
+                                origin_id: input.origin_id.clone(),
+                            });
+                        position = position.saturating_add(1);
                     } else if visited.insert(def.target_def.addr.clone()) {
                         level.push(def.target_def.addr.clone());
                     }
@@ -7640,7 +7681,7 @@ enum Derived {
 /// acquired them ([`Engine::producer_closure`]).
 #[derive(Debug, Default)]
 struct ProducerClosure {
-    /// A `producer-credential:<addr>:<key>` for each, by address: beside the
+    /// A [`producer_credential_parent`] for each, by address: beside the
     /// chain's keys in the producer's resolution key.
     parents: Vec<String>,
     /// Whether any of them is env-derived (D22): the producer's material is
@@ -7653,14 +7694,75 @@ struct ProducerClosure {
     /// forgets the producer's material.
     derived_from: Vec<String>,
     /// The key each was acquired under, by address: the identity the
-    /// producer's key names, which its run is checked against.
+    /// producer's key names, which its run is checked against. Which target
+    /// uses it, and how it is presented, are declarations: they cannot change
+    /// between the key and the run, so there is nothing to check of them.
     keyed: BTreeMap<String, String>,
 }
 
+/// A credential a producer's dependency closure uses, and every use of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ClosureCredential {
+    addr: Addr,
+    /// In no order.
+    uses: Vec<CredentialUse>,
+}
+
+/// One target naming a credential.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct CredentialUse {
+    /// The target that names it.
+    consumer: String,
+    /// Its index among the credentials that target names, which the run can
+    /// see: their `PATH` directories come in this order
+    /// ([`CredentialMount::path_prefix`]).
+    position: usize,
+    /// The id the target's driver gave the input: what tells two credential
+    /// options of one driver apart.
+    origin_id: String,
+}
+
 /// The parent a producer's key folds for credential `cred`, acquired under
-/// `key`, which its dependency closure uses.
-fn producer_credential_parent(cred: &Addr, key: &str) -> String {
-    format!("producer-credential:{}:{key}", cred.format())
+/// `key`, which its dependency closure uses:
+/// `producer-credential:<addr>:<key>:<digest>`, the digest over how it is
+/// presented (`present`, as declared) and each of its `uses`.
+///
+/// No def hash holds a target's `credentials`, so which target acts as which
+/// identity is bound here alone: without the uses, a producer and its dep
+/// trading credentials would keep the key and be served what the other
+/// arrangement minted. The uses are hashed sorted, so the order the walk met
+/// them in does not reach the key, and every field is length-prefixed, so no
+/// two lists of uses write the same bytes.
+fn producer_credential_parent(
+    cred: &Addr,
+    key: &str,
+    present: &str,
+    uses: &[CredentialUse],
+) -> String {
+    use std::hash::Hasher as _;
+    let mut uses: Vec<&CredentialUse> = uses.iter().collect();
+    uses.sort_unstable();
+    let mut h = xxhash_rust::xxh3::Xxh3Default::new();
+    let mut field = |bytes: &[u8]| {
+        h.write_u64(bytes.len() as u64);
+        h.write(bytes);
+    };
+    field(present.as_bytes());
+    for CredentialUse {
+        consumer,
+        position,
+        origin_id,
+    } in uses
+    {
+        field(consumer.as_bytes());
+        field(&(*position as u64).to_le_bytes());
+        field(origin_id.as_bytes());
+    }
+    format!(
+        "producer-credential:{}:{key}:{:016x}",
+        cred.format(),
+        h.finish()
+    )
 }
 
 /// What phase C runs.
@@ -8340,8 +8442,9 @@ impl Engine {
     /// Its material is keyed (`res.key`) by the declaration naming P and P's
     /// definition hash ([`producer_config_key`]), as an `exec` source's by
     /// its command: edit P's definition and a new process fetches again. It
-    /// also folds the key of each credential P's dependency closure uses
-    /// ([`Engine::producer_closure`]), so another identity there keys apart,
+    /// also folds the key of each credential P's dependency closure uses, and
+    /// which targets use it ([`Engine::producer_closure`]), so another
+    /// identity there, or the same ones held by other targets, keys apart,
     /// and what P's hashed inputs hold (`producer-inputs:`), not P's
     /// `hashin`: `hashin`, which the run needs, is computed by the caller on
     /// a store miss only.

@@ -12,7 +12,7 @@ use hcore::htvalue::signature::ParamType;
 use hdriver_support::driver_managed::{ManagedDriver, ManagedRunRequest, ManagedRunResponse};
 use hdriver_support::run_log::Streams;
 use hplugin::driver::targetdef::path::CodegenMode;
-use hplugin::driver::targetdef::{CacheConfig, Input, TargetDef};
+use hplugin::driver::targetdef::{CacheConfig, TargetDef};
 use hplugin::driver::{
     ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, Deferred,
     ParseRequest, ParseResponse, TargetAddr,
@@ -183,7 +183,8 @@ struct GoGolistDef {
 /// SDK's stdlib `Dir` is `$GOROOT/…` instead of a workspace-relative path.
 /// v21: `GoModule` carries the module's `go` line (`GoVersion`), which
 /// changes `package.bin`'s borsh layout.
-const GO_GOLIST_FORMAT_VERSION: u32 = 21;
+/// v22: the def hash holds neither the dep inputs nor the toolchain's address.
+const GO_GOLIST_FORMAT_VERSION: u32 = 22;
 
 /// The environment `go list` runs under.
 ///
@@ -257,53 +258,53 @@ fn golist_env(
 /// list unless it only answers "where do the bytes come from".
 const GOLIST_ONLY_PASS_ENV: &[&str] = &["GOMODCACHE"];
 
-/// What a `_golist` def hash covers: the def, plus the dep inputs `parse`
-/// declared. The inputs are hashed here rather than kept on the def, which
-/// `run` reads and never needs them.
-struct GolistDefHash<'a> {
-    def: &'a GoGolistDef,
-    dep_inputs: &'a [Input],
-    /// The toolchain tool's address, formatted.
-    toolchain: &'a str,
-}
-
-impl Hash for GolistDefHash<'_> {
+impl Hash for GoGolistDef {
     fn hash<H: Hasher>(&self, state: &mut H) {
+        // Every field by name, so a new one is hashed or says why not.
         let Self {
-            def,
-            dep_inputs,
-            toolchain,
+            import_path,
+            goos,
+            goarch,
+            go_version,
+            toolchain_probe,
+            build_tags,
+            goexperiment,
+            race,
+            with_test,
+            thirdparty_download_addr,
+            firstparty,
+            // A hashed input.
+            runner: _,
         } = self;
         GO_GOLIST_FORMAT_VERSION.hash(state);
-        def.import_path.hash(state);
-        def.goos.hash(state);
-        def.goarch.hash(state);
-        def.go_version.hash(state);
-        def.build_tags.hash(state);
-        def.goexperiment.hash(state);
+        import_path.hash(state);
+        goos.hash(state);
+        goarch.hash(state);
+        crate::plugingo::toolchain::hashed_gotool(go_version).hash(state);
+        build_tags.hash(state);
+        goexperiment.hash(state);
         // Hashed only when set, so introducing race mode left every ordinary
         // `_golist` def hash — and therefore every cached listing — untouched.
         // The marker is a distinct string, so it cannot alias a neighbouring
         // field's contribution.
-        if def.race {
+        if *race {
             "race".hash(state);
         }
         // Flips the `go list` command line, and with it which fields come back
         // populated — so it must key the cache.
-        def.with_test.hash(state);
-        // Sorted: `go list` reads the staged tree, so the order the deps are
-        // listed in changes nothing.
-        let mut sorted: Vec<&Input> = dep_inputs.iter().collect();
-        sorted.sort_by_cached_key(|i| (i.origin_id.as_str(), i.r#ref.to_string()));
-        sorted.hash(state);
-        def.thirdparty_download_addr.hash(state);
-        def.firstparty.hash(state);
+        with_test.hash(state);
+        // An address on purpose: the run writes it into `package_addrs.bin`,
+        // and no input carries it.
+        thirdparty_download_addr.hash(state);
+        firstparty.hash(state);
         // The toolchain's content reaches the key through its tool input's
-        // hashout; its address and whether a probe is read are hashed here.
-        // Never the probe reference's text: it names the runner, whose address
-        // is in no def hash (D35). The engine adds the runtime-read marker.
-        toolchain.hash(state);
-        def.toolchain_probe.is_some().hash(state);
+        // hashout. Never the probe reference's text: it names the runner,
+        // whose address is in no def hash (D35). The engine adds the
+        // runtime-read marker.
+        toolchain_probe.is_some().hash(state);
+        // Not hashed: the deps. The key record of each one's input holds its
+        // group (the `origin_id`), its selection, its content and, since the
+        // run writes that too (`source_map`), its producer's address.
     }
 }
 
@@ -338,7 +339,7 @@ impl ManagedDriver for GoGolistDriver {
         })?;
 
         // The toolchain, as the tool `go`: read-only and staged per file (I3).
-        let (toolchain, toolchain_name) =
+        let toolchain =
             crate::plugingo::toolchain::action_toolchain_input(&spec.go_version, self.host)?;
 
         let (runner, runner_input) = super::runner::parse_runner_with_default(
@@ -387,15 +388,7 @@ impl ManagedDriver for GoGolistDriver {
             firstparty: spec.firstparty,
         };
 
-        let hash = def_hash(
-            "go_golist",
-            &req.target_spec.addr,
-            &GolistDefHash {
-                def: &def,
-                dep_inputs: &dep_inputs,
-                toolchain: &toolchain_name,
-            },
-        );
+        let hash = def_hash("go_golist", &req.target_spec.addr, &def);
         let outputs = pkg_outputs(pkg.as_str(), &spec.out, &CodegenMode::None);
 
         Ok(ParseResponse {
@@ -403,8 +396,6 @@ impl ManagedDriver for GoGolistDriver {
                 addr: req.target_spec.addr.clone(),
                 labels: req.target_spec.labels.clone(),
                 raw_def: Arc::new(def),
-                // The runner joins after the hash: its hashout keys the run, its
-                // address is in no def hash (D35).
                 inputs: dep_inputs
                     .into_iter()
                     .chain(runner_input)
@@ -940,10 +931,11 @@ fn strip_dir_prefix<'a>(dir: &'a str, root: &str) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugingo::deps::dep_origin;
     use crate::plugingo::pkg_analysis::GoModule;
     use hmodel::htpkg::PkgBuf;
-    use hplugin::driver::targetdef::InputMode;
     use hplugin::driver::targetdef::path::Content;
+    use hplugin::driver::targetdef::{InputMode, wants_source_map};
     use xxhash_rust::xxh3::Xxh3Default;
 
     fn driver() -> GoGolistDriver {
@@ -1350,7 +1342,7 @@ mod tests {
         assert_eq!(deps.len(), 4);
         for i in deps {
             assert!(
-                hplugin::driver::targetdef::wants_source_map(&i.annotations),
+                wants_source_map(&i.annotations),
                 "{} is not in the source map",
                 i.r#ref.r#ref.format()
             );
@@ -1398,28 +1390,32 @@ mod tests {
         assert_eq!(resp_a.target_def.hash, resp_b.target_def.hash);
     }
 
-    /// The deps of a group are a set: listing them in another order keeps the
-    /// def hash. What each dep is, its output and filters included, does not.
+    /// Which deps there are, and their order, is not in the def hash. Each
+    /// one's input tells the host all it keys: the group as its id, and
+    /// `source_map`, since the run writes the producer's address.
     #[tokio::test]
-    async fn the_order_of_a_groups_deps_is_not_in_the_def_hash() {
+    async fn the_deps_stay_out_of_the_def_hash() {
         let ct = noop_ctoken();
-        let hash = |deps: Vec<&'static str>| {
+        let parse = |deps: Vec<&'static str>| {
             let req = make_parse_request("mylib", "example.com/mylib", vec![("srcfiles", deps)]);
             let ct = &ct;
-            async move {
-                let resp = driver().parse(req, ct).await.expect("parse");
-                resp.target_def.hash
-            }
+            async move { driver().parse(req, ct).await.expect("parse").target_def }
         };
-        let listed = hash(vec!["//mylib:a", "//mylib:b|x", "//mylib:b|y[*.go]"]).await;
-        assert_eq!(
-            listed,
-            hash(vec!["//mylib:b|y[*.go]", "//mylib:b|x", "//mylib:a"]).await
-        );
-        assert_ne!(
-            listed,
-            hash(vec!["//mylib:a", "//mylib:b|x", "//mylib:b|y"]).await
-        );
+        let listed = parse(vec!["//mylib:a", "//mylib:b|x"]).await;
+        for deps in [
+            vec!["//mylib:b|x", "//mylib:a"],
+            vec!["//mylib:renamed", "//other:b|y[*.go]"],
+        ] {
+            assert_eq!(listed.hash, parse(deps.clone()).await.hash, "{deps:?}");
+        }
+        let deps = listed
+            .inputs
+            .iter()
+            .filter(|i| i.origin_id == dep_origin("srcfiles"));
+        let keyed: Vec<_> = deps
+            .map(|i| (i.origin_id.as_str(), wants_source_map(&i.annotations)))
+            .collect();
+        assert_eq!(keyed, [("dep|srcfiles", true), ("dep|srcfiles", true)]);
     }
 
     #[tokio::test]
@@ -1708,19 +1704,14 @@ mod tests {
     /// Pinned pre-`race` value of `def_hash(def_with(false, vec![]))`. Update it
     /// only alongside a deliberate `GO_GOLIST_FORMAT_VERSION` bump — a change
     /// here means every cached listing is being thrown away. Last moved by v20
-    /// (the toolchain is the tool `go`), then by v21 (`GoModule.GoVersion`).
-    const NON_RACE_GOLIST_HASH: u64 = 674834866952346209;
+    /// (the toolchain is the tool `go`), then by v21 (`GoModule.GoVersion`) and
+    /// v22 (no dep input, no toolchain address).
+    const NON_RACE_GOLIST_HASH: u64 = 1886797473511623677;
 
-    /// `def`'s def hash with no dep inputs.
     fn def_hash(def: &GoGolistDef) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = xxhash_rust::xxh3::Xxh3Default::new();
-        GolistDefHash {
-            def,
-            dep_inputs: &[],
-            toolchain: "//@heph/go/toolchain/1.26.4:go",
-        }
-        .hash(&mut h);
+        def.hash(&mut h);
         h.finish()
     }
 

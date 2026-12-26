@@ -938,11 +938,12 @@ pub struct RequestStateData {
     /// the credential. Per request, so a long-lived engine (the LSP's) walks
     /// again after a BUILD edit.
     pub(crate) cache_closures: crate::engine::cache_credential::CacheClosures,
-    /// The credentials each producer target's dependency closure uses, by
-    /// producer: every consumer of a producer-sourced credential in the
-    /// request keys on one walk. Per request, so an edited BUILD file is
+    /// The credentials each producer target's dependency closure uses, and
+    /// where, by producer: every consumer of a producer-sourced credential in
+    /// the request keys on one walk. Per request, so an edited BUILD file is
     /// walked again.
-    pub(crate) mem_producer_closure: Memoizer<AddrKey, Result<Arc<[Addr]>, ArcErr>>,
+    pub(crate) mem_producer_closure:
+        Memoizer<AddrKey, Result<Arc<[crate::engine::credential::ClosureCredential]>, ArcErr>>,
     /// Each sign-in state's generation as this request read it, by state
     /// digest: read once per run, so every consumer keys alike (I-S7).
     pub(crate) sign_in_generations: crate::engine::credential::SignInGenerations,
