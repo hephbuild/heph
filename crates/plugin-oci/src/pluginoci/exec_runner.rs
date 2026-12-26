@@ -1075,13 +1075,18 @@ mod tests {
             })
         }
 
+        /// The fake's pid, if it got as far as recording it.
+        fn recorded_pid(&self) -> Option<String> {
+            let pid = std::fs::read_to_string(self.dir.path().join("pid")).ok()?;
+            Some(pid.trim().to_string())
+        }
+
         /// The fake's pid, once it is running.
         async fn pid(&self) -> String {
-            let file = self.dir.path().join("pid");
             tokio::time::timeout(std::time::Duration::from_secs(10), async {
                 loop {
-                    if let Ok(pid) = std::fs::read_to_string(&file) {
-                        return pid.trim().to_string();
+                    if let Some(pid) = self.recorded_pid() {
+                        return pid;
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
@@ -1283,30 +1288,39 @@ mod tests {
     /// A daemon that never answers `docker info` is no route once the
     /// deadline passes, saying so, and its client is killed: the run is
     /// refused, not hung.
+    ///
+    /// On a busy machine the deadline can kill the client before it recorded
+    /// its pid, which leaves no process to check. The refusal is checked all
+    /// the same, and a fresh client is asked again with twice the time.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_silent_daemon_is_no_route_once_the_deadline_passes() {
-        let docker = FakeDocker::new("info");
-        let runner = std::sync::Arc::new(OciRunner::with_info_deadline(
-            std::time::Duration::from_millis(300),
-        ));
-        let ctoken = std::sync::Arc::new(hcore::hasync::StdCancellationToken::new());
-        let asked = spawn_route(&runner, &docker, &ctoken);
+        for deadline_ms in [300, 600, 1_200, 2_400, 4_800, 9_600] {
+            let deadline = std::time::Duration::from_millis(deadline_ms);
+            let docker = FakeDocker::new("info");
+            let runner = std::sync::Arc::new(OciRunner::with_info_deadline(deadline));
+            let ctoken = std::sync::Arc::new(hcore::hasync::StdCancellationToken::new());
+            let asked = spawn_route(&runner, &docker, &ctoken);
 
-        let pid = docker.pid().await;
-        let route = tokio::time::timeout(std::time::Duration::from_secs(10), asked)
-            .await
-            .expect("the deadline did not stop `docker info`")
-            .expect("route_to_client panicked");
-        match route {
-            ClientRoute::Unreachable { reason } => assert!(
-                reason.contains("daemon did not answer within 300ms"),
-                "{reason}"
-            ),
-            other => panic!("a silent daemon is no route: {other:?}"),
+            let route = tokio::time::timeout(deadline + std::time::Duration::from_secs(10), asked)
+                .await
+                .expect("the deadline did not stop `docker info`")
+                .expect("route_to_client panicked");
+            match route {
+                ClientRoute::Unreachable { reason } => assert!(
+                    reason.contains(&format!("daemon did not answer within {}", human(deadline))),
+                    "{reason}"
+                ),
+                other => panic!("a silent daemon is no route: {other:?}"),
+            }
+            // No answer is not remembered: the next run asks again.
+            assert!(runner.daemons.lock().expect("lock").is_empty());
+
+            if let Some(pid) = docker.recorded_pid() {
+                gone(&pid).await;
+                return;
+            }
         }
-        gone(&pid).await;
-        // No answer is not remembered: the next run asks again.
-        assert!(runner.daemons.lock().expect("lock").is_empty());
+        panic!("the fake docker never started");
     }
 
     /// The run's cancel stops a hung `docker info` at once, long before its
