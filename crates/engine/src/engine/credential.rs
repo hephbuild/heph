@@ -595,42 +595,63 @@ pub(crate) enum RefreshWaiter {
     CacheClient,
 }
 
-/// What one hashed input of a producer (or of an uncached input under it)
-/// contributes to the producer's credential key.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ProducerInputKey {
-    /// Its artifacts' hashouts, sorted: what `hashin` folds of it.
-    Hashouts(Vec<String>),
+/// One hashed input as one target reads it, the producer or an uncached
+/// input under it: what it contributes to the producer's credential key. A
+/// dep read in two places, or by two targets, is two of these.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct ProducerInputKey {
+    /// The target that reads it.
+    consumer: String,
+    /// Its key record there ([`crate::engine::meta::key_record`]), the one
+    /// the consumer's `hashin` holds: where it is read, how it is staged,
+    /// what is selected of it and the hashouts of that. No hashouts for a
+    /// [`ProducerInputFrom::Def`], whose output keys nothing.
+    record: Vec<u8>,
+    /// The dep's address, which a `hashin` leaves out where the run cannot
+    /// see it. Kept here: minting again for nothing is safe, serving another
+    /// arrangement's material is not.
+    dep: String,
+    from: ProducerInputFrom,
+}
+
+/// What a [`ProducerInputKey`] says the dep holds.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum ProducerInputFrom {
+    /// The hashouts in its record.
+    Record,
     /// An uncached input with inputs of its own, not run: its driver and def
-    /// hash. Its inputs are keyed beside it.
+    /// hash. Neither says which dep is read where, so each of its inputs
+    /// is keyed beside it, as this dep reads it.
     Def { driver: String, hash: Vec<u8> },
 }
 
-/// The key part over what a producer's hashed inputs hold, by address;
-/// none when it has no hashed input, so such a producer keys as it did
-/// before inputs were folded. Every field is length-prefixed, so no two
-/// sets of entries write the same bytes.
-fn producer_inputs_part(keys: &BTreeMap<String, ProducerInputKey>) -> Option<String> {
+/// The key part over a producer's hashed inputs: where each is read and what
+/// it holds. None when it has no hashed input, so such a producer keys as it
+/// did before inputs were folded.
+///
+/// The def hash beside it holds the names the producer gives its deps, not
+/// what is read under them, so two deps trading places must move this part. The entries
+/// are hashed sorted, so the order they were met in does not reach the key,
+/// and none is dropped as a duplicate. Every field is length-prefixed, so no
+/// two lists of entries write the same bytes.
+fn producer_inputs_part(mut keys: Vec<ProducerInputKey>) -> Option<String> {
     use std::hash::Hasher as _;
     if keys.is_empty() {
         return None;
     }
+    keys.sort_unstable();
     let mut h = xxhash_rust::xxh3::Xxh3Default::new();
     let mut field = |bytes: &[u8]| {
         h.write_u64(bytes.len() as u64);
         h.write(bytes);
     };
-    for (addr, key) in keys {
-        field(addr.as_bytes());
-        match key {
-            ProducerInputKey::Hashouts(hashouts) => {
-                field(b"out");
-                field(&(hashouts.len() as u64).to_le_bytes());
-                for hashout in hashouts {
-                    field(hashout.as_bytes());
-                }
-            }
-            ProducerInputKey::Def { driver, hash } => {
+    for key in &keys {
+        field(key.consumer.as_bytes());
+        field(&key.record);
+        field(key.dep.as_bytes());
+        match &key.from {
+            ProducerInputFrom::Record => field(b"out"),
+            ProducerInputFrom::Def { driver, hash } => {
                 field(b"def");
                 field(driver.as_bytes());
                 field(hash);
@@ -2544,11 +2565,11 @@ impl Engine {
             // A producer's material is minted with the credentials its run
             // and its deps' runs hold: their keys, digest-folded for env
             // material, key it apart (D22), as a delegate's key does a
-            // delegation's. What its hashed inputs hold follows, as
-            // `producer-inputs:<digest>`: the def hash leaves out what reaches
-            // only `hashin` (a source file's content, a dep's outputs). A
-            // producer whose closure uses none and that has no hashed input
-            // keys as the chain alone.
+            // delegation's. What its hashed inputs hold, and where each is
+            // read, follows as `producer-inputs:<digest>`: the def hash leaves
+            // out what reaches only `hashin` (a source file's content, a dep's
+            // outputs, which dep is read where). A producer whose closure
+            // uses none and that has no hashed input keys as the chain alone.
             SourceRun::Producer {
                 closure, inputs, ..
             } if !closure.parents.is_empty() || inputs.is_some() => {
@@ -4110,10 +4131,13 @@ impl Engine {
         Ok(found.into_values().collect())
     }
 
-    /// What `producer`'s hashed inputs hold, as far as it is known without
-    /// keying on the output of a target whose output need not be a function
-    /// of its inputs:
-    /// what its credential's key folds beside its def hash, by address.
+    /// Where each of `producer`'s hashed inputs is read and what it holds, as
+    /// far as that is known without keying on the output of a target whose
+    /// output need not be a function of its inputs: what its credential's key
+    /// folds beside its def hash, in no order.
+    ///
+    /// Each dep is resolved once, and contributes once for every place in
+    /// every target that reads it.
     ///
     /// An input that is cacheable, or has no hashed input of its own (a
     /// source file, a glob), is resolved as `hashin` resolves it — a cache
@@ -4129,10 +4153,16 @@ impl Engine {
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         producer: &Addr,
-    ) -> anyhow::Result<BTreeMap<String, ProducerInputKey>> {
+    ) -> anyhow::Result<Vec<ProducerInputKey>> {
         use futures::{StreamExt as _, TryStreamExt as _};
+        /// What a dep, resolved once, gives each of its uses.
+        struct Held {
+            meta: Arc<[hplugin::eresult::ArtifactMeta]>,
+            from: ProducerInputFrom,
+        }
         let concurrency = crate::engine::fanout::discovery_concurrency();
-        let mut keys: BTreeMap<String, ProducerInputKey> = BTreeMap::new();
+        let mut held: rustc_hash::FxHashMap<Addr, Held> = rustc_hash::FxHashMap::default();
+        let mut consumers = Vec::new();
         let mut visited: rustc_hash::FxHashSet<Addr> = rustc_hash::FxHashSet::default();
         visited.insert(producer.clone());
         let mut level = vec![(entered(rs, producer)?, producer.clone())];
@@ -4144,14 +4174,14 @@ impl Engine {
                             .expanded_inputs_for(nrs.clone(), &node)
                             .await
                             .with_context(|| format!("resolve the inputs of {node}"))?;
-                        anyhow::Ok((nrs, inputs))
+                        anyhow::Ok((nrs, node, inputs))
                     })
                 })
                 .buffer_unordered(concurrency)
                 .try_collect()
                 .await?;
             let mut resolve = Vec::new();
-            for (nrs, inputs) in &expanded {
+            for (nrs, _, inputs) in &expanded {
                 for (input, def) in inputs.with_defs() {
                     let dep = &input.r#ref.r#ref;
                     if !input.hashed || !visited.insert(dep.clone()) {
@@ -4161,39 +4191,58 @@ impl Engine {
                     if own.cache.enabled || !own.inputs.iter().any(|i| i.hashed) {
                         resolve.push((Arc::clone(nrs), dep.clone()));
                     } else {
-                        keys.insert(
-                            dep.format(),
-                            ProducerInputKey::Def {
-                                driver: def.driver.clone(),
-                                hash: own.hash.clone(),
+                        held.insert(
+                            dep.clone(),
+                            Held {
+                                meta: Arc::from([]),
+                                from: ProducerInputFrom::Def {
+                                    driver: def.driver.clone(),
+                                    hash: own.hash.clone(),
+                                },
                             },
                         );
                         level.push((entered(nrs, dep)?, dep.clone()));
                     }
                 }
             }
-            let resolved: Vec<(Addr, Arc<crate::engine::EResult>)> = futures::stream::iter(resolve)
+            let resolved: Vec<(Addr, Held)> = futures::stream::iter(resolve)
                 .map(|(nrs, dep)| {
                     enclose::enclose!((self => engine) async move {
-                        let opts = crate::engine::ResultOptions::default();
                         let res = Arc::clone(&engine)
-                            .result_addr(nrs, &dep, crate::engine::OutputMatcher::None, &opts)
+                            .key_result(nrs, &dep)
                             .await
                             .with_context(|| format!("resolve {dep}"))?;
-                        anyhow::Ok((dep, res))
+                        // Its meta alone: the result holds a read lock.
+                        let meta = Arc::clone(&res.artifacts_meta);
+                        let from = ProducerInputFrom::Record;
+                        anyhow::Ok((dep, Held { meta, from }))
                     })
                 })
                 .buffer_unordered(concurrency)
                 .try_collect()
                 .await?;
-            for (dep, res) in resolved {
-                let mut hashouts: Vec<String> = res
-                    .artifacts_meta
-                    .iter()
-                    .map(|m| m.hashout.clone())
-                    .collect();
-                hashouts.sort_unstable();
-                keys.insert(dep.format(), ProducerInputKey::Hashouts(hashouts));
+            held.extend(resolved);
+            consumers.extend(
+                expanded
+                    .into_iter()
+                    .map(|(_, consumer, inputs)| (consumer, inputs)),
+            );
+        }
+
+        let mut keys = Vec::new();
+        for (consumer, inputs) in &consumers {
+            for (_, input) in inputs.key_inputs() {
+                let dep = &input.r#ref.r#ref;
+                let Held { meta, from } = held
+                    .get(dep)
+                    .with_context(|| format!("{consumer}: its input {dep} was not resolved"))?;
+                keys.push(ProducerInputKey {
+                    consumer: consumer.format(),
+                    record: crate::engine::meta::key_record(input, meta)
+                        .with_context(|| format!("key {dep}, an input of {consumer}"))?,
+                    dep: dep.format(),
+                    from: from.clone(),
+                });
             }
         }
         Ok(keys)
@@ -4259,7 +4308,7 @@ impl Engine {
             spec,
             linked: Arc::new(linked),
             closure,
-            inputs: producer_inputs_part(&inputs),
+            inputs: producer_inputs_part(inputs),
         })
     }
 
@@ -6935,8 +6984,10 @@ fn source_config_key(source: &SourceDecl, root: &Path) -> anyhow::Result<String>
 /// `P`'s definition is to a producer what the command is to an `exec`
 /// source: edit it to fetch another role and the entry the old definition
 /// filed must not be served. Its **definition** hash, not its input hash:
-/// what `P` reads (its sources, its deps' outputs) is not keyed, as the
-/// files an `exec` source's command reads are not. A delegation keeps the
+/// what `P` reads (its sources, its deps' outputs), and where it reads each,
+/// need not move it. An `exec` or `bash` def hash holds the names of
+/// the dep groups only. Both are [`producer_inputs_part`]'s, so the two parts
+/// are only sound together. A delegation keeps the
 /// bare declaration, and its key folds `delegate:<key>`, the delegated
 /// credential's own key, which covers its sources and its `env_digest`.
 fn producer_config_key(mut config: String, driver: &str, def_hash: &[u8]) -> String {

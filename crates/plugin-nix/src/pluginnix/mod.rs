@@ -420,7 +420,7 @@ impl ManagedDriver for Driver {
                 .find(|m| m.input.origin_id == "nix")
                 .ok_or_else(|| anyhow::anyhow!("nix driver: `nix` tool input not found"))?;
             let list_path = managed.require_list_path()?;
-            // Never the list's path: its name carries the origin id (O1).
+            // Never the list's path: it is internal to the sandbox (O1).
             let f = std::fs::File::open(list_path).context("open the nix tool list")?;
             std::io::BufReader::new(f)
                 .lines()

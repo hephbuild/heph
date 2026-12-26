@@ -534,7 +534,7 @@ fn link_symlinked(
     Ok(())
 }
 
-/// An input's list file (`list/input_<origin_id>.list`), opened for append on
+/// An input's list file (`list/input_<n>.list`), opened for append on
 /// first use and kept open while consecutive inputs share it.
 ///
 /// Every output of a multi-output tool is its own input with its own stage

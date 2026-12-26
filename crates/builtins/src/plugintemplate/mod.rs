@@ -11,7 +11,7 @@
 //! `crates/template` — shared with the `tmpl` applet, because configuration that
 //! exists in two places drifts.
 
-use crate::raw_file::{pkg_out, raw_file_response};
+use crate::raw_file::{hash_field, pkg_out, raw_file_response};
 use anyhow::Context as _;
 use async_trait::async_trait;
 use hcore::hasync::Cancellable;
@@ -120,20 +120,18 @@ impl hplugin::driver::Driver for Driver {
         let mut h = Xxh3::new();
         h.update(&TEMPLATE_FORMAT_VERSION.to_le_bytes());
         h.update(req.target_spec.addr.format().as_bytes());
-        h.update(out.as_bytes());
+        hash_field(&mut h, out.as_bytes());
         h.update(&[executable as u8]);
         // The template's own bytes reach the key through the dep's hashout, so
         // only the address goes in here.
-        h.update(src.r#ref.format().as_bytes());
+        hash_field(&mut h, src.r#ref.format().as_bytes());
         // The *unresolved* text: a `${read:}` producer's bytes reach `hashin`
         // through the edge the host appends, so the def stays computable
         // without building anything — and a plain value hashes exactly as it
         // did before `vars` became deferrable.
         for (k, v) in &vars {
-            h.update(k.as_bytes());
-            h.update(b"=");
-            h.update(v.raw().as_bytes());
-            h.update(b"\0");
+            hash_field(&mut h, k.as_bytes());
+            hash_field(&mut h, v.raw().as_bytes());
         }
         let hash = format!("{:016x}", h.digest()).into_bytes();
 
@@ -154,7 +152,7 @@ impl hplugin::driver::Driver for Driver {
                     hashed: true,
                     runtime: true,
                     origin: InputOrigin::Unspecified,
-                    dep_name: String::new(),
+                    dep_name: "src".to_string(),
                 }],
                 outputs: vec![Output {
                     group: String::new(),
@@ -389,6 +387,26 @@ mod tests {
         .await
         .expect("parse");
         assert_eq!(one.hash, two.hash);
+    }
+
+    /// Both pairs put the same bytes one after the other, if a name and its
+    /// value, or two variables, have only a separator between them.
+    #[tokio::test]
+    async fn the_def_hash_tells_variables_apart_whatever_they_hold() {
+        let hash = async |pairs: &[(&str, &str)]| {
+            parse(
+                "//pkg:conf",
+                config(&[("src", s(":conf.j2")), ("vars", vars(pairs))]),
+            )
+            .await
+            .expect("parse")
+            .hash
+        };
+        assert_ne!(hash(&[("a", "b=c")]).await, hash(&[("a=b", "c")]).await);
+        assert_ne!(
+            hash(&[("a", "1\0b=2")]).await,
+            hash(&[("a", "1"), ("b", "2")]).await
+        );
     }
 
     #[test]

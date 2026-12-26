@@ -96,9 +96,11 @@ pub struct ProvenanceFrame {
 
 /// Host-side approval gate for a target. When `required`, the engine pauses the
 /// target's execution for an explicit user decision (interactive Y/N in the TUI,
-/// a stdin prompt in non-TUI mode, or `--auto-approve`). `notice` lists input
-/// group names (`origin_id`s) whose rendered contents are shown to the user
-/// before they decide.
+/// a stdin prompt in non-TUI mode, or `--auto-approve`). `notice` lists the
+/// inputs whose rendered contents are shown to the user before they decide, by
+/// the name the target gives them (`plan` of `deps = {"plan": …}`), or by their
+/// option for those it does not name (`deps` of `deps = […]`). The inputs of a
+/// plugin's driver have no names, only the option when the driver gives it.
 #[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Approval {
     pub required: bool,
@@ -553,7 +555,7 @@ pub trait Provider: Send + Sync {
     /// Unlike [`Provider::list_packages`], this order is *not* canonicalized by
     /// the engine: `Engine::query` yields these addrs as it receives them, they
     /// become `pluginquery`'s `deps`, and they reach the sandbox as the line
-    /// order of the staged `input_<origin>.list` / `dep_<group>.list` files.
+    /// order of the staged `input_<n>.list` / `dep_<group>.list` files.
     /// Returning `HashSet` iteration order — the natural shape when the addrs
     /// come off a filesystem walk — therefore gives the same tree a different
     /// build definition, and a different list-file order, on every run. Sort, or

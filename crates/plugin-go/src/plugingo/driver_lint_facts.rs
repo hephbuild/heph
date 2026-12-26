@@ -188,8 +188,9 @@ impl ManagedDriver for GoLintFactsDriver {
         let spec =
             GoLintFactsSpec::from(&req.target_spec.config).context("parse go.lint_facts config")?;
 
-        // As `go.lint` stages them (see `unit_dep_shape`).
-        let mut inputs = dep_inputs(&spec.deps, &pkg, |group, _| unit_dep_shape(group))?;
+        // As `go.lint` stages them (see `unit_dep_shape`) and orders the sources.
+        let (mut inputs, deps) =
+            dep_inputs(&spec.deps, &pkg, &[""], |group, _| unit_dep_shape(group))?;
 
         let (runner, runner_input) = super::runner::parse_runner_with_default(
             &spec.runner,
@@ -211,7 +212,7 @@ impl ManagedDriver for GoLintFactsDriver {
             import_paths: spec.import_paths,
             std_facts_imports: spec.std_facts_imports,
             runner,
-            deps: DepGroups::of(&spec.deps),
+            deps,
         };
 
         let outputs = pkg_outputs(pkg.as_str(), &spec.out, &CodegenMode::None);
@@ -712,7 +713,7 @@ mod tests {
     /// failure`; it used to say only "heph-govet failed".
     #[tokio::test]
     async fn a_failed_facts_run_names_the_import_and_its_target() {
-        use crate::plugingo::deps::dep_origin;
+        use crate::plugingo::deps::{dep_origin, ordered_dep_origin};
         use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().expect("tempdir");
         let ws = dir.path().join("ws");
@@ -729,9 +730,9 @@ mod tests {
         std::fs::write(&archive, "").expect("write archive");
         std::fs::write(&source, "package p\n").expect("write source");
         let inputs = vec![
-            staged(dir.path(), &dep_origin(GOVET_TOOL_GROUP, 0), &govet),
-            staged(dir.path(), &dep_origin("lib_fmt", 0), &archive),
-            staged(dir.path(), &dep_origin("", 0), &source),
+            staged(dir.path(), &dep_origin(GOVET_TOOL_GROUP), &govet),
+            staged(dir.path(), &dep_origin("lib_fmt"), &archive),
+            staged(dir.path(), &ordered_dep_origin("", 0), &source),
         ];
 
         let def = parse(spec(&[])).await.expect("parse");

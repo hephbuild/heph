@@ -13,12 +13,11 @@
 //! byte-compatible.
 
 use crate::plugingo::addr_util::{LIB_ARCHIVE_GROUP, LIB_EXPORT_GROUP, LibUse, lib_dep_ref};
-use crate::plugingo::deps::{DepGroups, DepShape, dep_inputs};
+use crate::plugingo::deps::{DepGroups, DepShape, dep_inputs, read_golist, staged_list};
 use crate::plugingo::embed;
 use crate::plugingo::factors::BuildMode;
 use crate::plugingo::listed;
 use crate::plugingo::parse_util::{def_hash, pkg_outputs};
-use crate::plugingo::pkg_analysis::decode_go_package;
 use crate::plugingo::tool_log::{ProcessGroup, ToolLog, echo_failure, run_captured};
 use anyhow::Context;
 use async_trait::async_trait;
@@ -225,8 +224,9 @@ struct GoCompileDef {
     embed_variant: Option<EmbedVariant>,
     /// origin_id of the `golist|pkg` input (present iff embed_variant is set).
     golist_origin_id: Option<String>,
-    /// origin_ids of the `go_embed_src` inputs (assets `go list` never saw).
-    embed_src_origin_ids: Vec<String>,
+    /// origin_id of the `go_embed_src` inputs (assets `go list` never saw),
+    /// which they share; `None` when there are none.
+    embed_src_origin_id: Option<String>,
     /// Exec runner for this target's tool. Deliberately absent from `Hash` —
     /// see `plugingo::runner`: it reaches the cache key through the hashout of
     /// the input `parse` emits, exactly as a `hash_dep` does.
@@ -293,7 +293,7 @@ impl Hash for GoCompileDef {
         self.s_files.hash(state);
         self.embed_variant.map(|v| v.hash_tag()).hash(state);
         self.golist_origin_id.hash(state);
-        self.embed_src_origin_ids.hash(state);
+        self.embed_src_origin_id.hash(state);
         // Archives, sources, toolchain arrive via inputs; the engine hashes their
         // content, so no per-file hashing here.
     }
@@ -322,8 +322,9 @@ impl ManagedDriver for GoCompileDriver {
 
         // Embed assets are read-only: staged once into the shared stage and
         // hardlinked in. embed_src also goes per-file so the run step can
-        // enumerate it from the list.
-        let mut inputs = dep_inputs(&spec.deps, &pkg, |group, _| match group {
+        // enumerate it from the list. The sources (`""`) are ordered: the
+        // compiler gets them in the order they are declared in.
+        let (mut inputs, deps) = dep_inputs(&spec.deps, &pkg, &[""], |group, _| match group {
             "embed_src" => DepShape::staged(&[
                 hdriver_support::stage::READ_ONLY_ANNOTATION,
                 hdriver_support::stage::STAGE_PER_FILE_ANNOTATION,
@@ -335,9 +336,8 @@ impl ManagedDriver for GoCompileDriver {
         let (toolchain, toolchain_name) =
             crate::plugingo::toolchain::action_toolchain_input(&spec.go_version, self.host)?;
         inputs.push(toolchain);
-        let deps = DepGroups::of(&spec.deps);
         let golist_origin_id = deps.origins("golist").next();
-        let embed_src_origin_ids: Vec<String> = deps.origins("embed_src").collect();
+        let embed_src_origin_id = deps.origins("embed_src").next();
 
         let embed_variant = spec
             .embed_variant
@@ -382,7 +382,7 @@ impl ManagedDriver for GoCompileDriver {
             } else {
                 None
             },
-            embed_src_origin_ids,
+            embed_src_origin_id,
             deps,
         };
 
@@ -829,22 +829,7 @@ impl GoCompileDriver {
             .golist_origin_id
             .as_deref()
             .ok_or_else(|| anyhow::anyhow!("go_compile: embed requested but no golist input"))?;
-        let managed = req
-            .inputs
-            .iter()
-            .find(|m| m.input.origin_id == golist_origin)
-            .ok_or_else(|| anyhow::anyhow!("go_compile: golist input not found"))?;
-        let list_path = managed.require_list_path()?;
-        let list_f = std::fs::File::open(list_path)
-            .with_context(|| format!("open golist list {list_path:?}"))?;
-        let pkg_bin_path = std::io::BufReader::new(list_f)
-            .lines()
-            .map_while(Result::ok)
-            .find(|s| !s.is_empty() && s.ends_with("package.bin"))
-            .ok_or_else(|| anyhow::anyhow!("go_compile: package.bin not found in golist input"))?;
-        let pkg =
-            decode_go_package(std::fs::File::open(&pkg_bin_path).context("open package.bin")?)
-                .context("decode package.bin")?;
+        let pkg = read_golist(req, golist_origin).context("go_compile")?;
 
         let (patterns, go_src_files) = match variant {
             EmbedVariant::Embed => (pkg.embed_patterns.clone(), pkg.embed_files.clone()),
@@ -866,41 +851,40 @@ impl GoCompileDriver {
             ),
         };
 
-        let embed_src_rel = self.collect_embed_src_rel(req, &def.embed_src_origin_ids)?;
+        let embed_src_rel = match &def.embed_src_origin_id {
+            Some(id) => self.collect_embed_src_rel(req, id)?,
+            None => Vec::new(),
+        };
         let files = embed::merge_embed_files(go_src_files, &patterns, &embed_src_rel);
         embed::compute_embed_cfg_json(&patterns, &files)
     }
 
-    /// Staged `go_embed_src` files as package-relative, `/`-separated paths.
+    /// Staged `go_embed_src` files as package-relative, `/`-separated paths, in
+    /// no particular order: [`embed::merge_embed_files`] sorts what it takes.
     fn collect_embed_src_rel(
         &self,
         req: &ManagedRunRequest<'_, '_>,
-        origin_ids: &[String],
+        origin_id: &str,
     ) -> anyhow::Result<Vec<String>> {
         let mut rel: Vec<String> = Vec::new();
-        for id in origin_ids {
-            // A `go_embed_src` dep can be a query that matched no targets (e.g. a
-            // package with only checked-in `go_src` embeds). The engine elides
-            // such inputs, so a missing origin here means "no files", not an
-            // error — an actually-unresolved embed pattern surfaces downstream
-            // in `compute_embed_cfg_json`'s zero-match check.
-            let Some(managed) = req.inputs.iter().find(|m| m.input.origin_id == *id) else {
+        // A `go_embed_src` dep can be a query that matched no targets (e.g. a
+        // package with only checked-in `go_src` embeds). The engine elides
+        // such inputs, so a missing origin here means "no files", not an
+        // error — an actually-unresolved embed pattern surfaces downstream
+        // in `compute_embed_cfg_json`'s zero-match check.
+        let Some(list_path) = staged_list(&req.inputs, origin_id) else {
+            return Ok(rel);
+        };
+        let f = std::fs::File::open(list_path)
+            .with_context(|| format!("open embed_src list {list_path:?}"))?;
+        for line in std::io::BufReader::new(f).lines() {
+            let line = line.context("read embed_src list line")?;
+            if line.is_empty() {
                 continue;
-            };
-            let Ok(list_path) = managed.require_list_path() else {
-                continue;
-            };
-            let f = std::fs::File::open(list_path)
-                .with_context(|| format!("open embed_src list {list_path:?}"))?;
-            for line in std::io::BufReader::new(f).lines() {
-                let line = line.context("read embed_src list line")?;
-                if line.is_empty() {
-                    continue;
-                }
-                let abs = std::path::Path::new(&line);
-                let r = abs.strip_prefix(&req.sandbox_pkg_dir).unwrap_or(abs);
-                rel.push(r.to_string_lossy().replace('\\', "/"));
             }
+            let abs = std::path::Path::new(&line);
+            let r = abs.strip_prefix(&req.sandbox_pkg_dir).unwrap_or(abs);
+            rel.push(r.to_string_lossy().replace('\\', "/"));
         }
         Ok(rel)
     }
@@ -1285,6 +1269,64 @@ mod driver_tests {
         parse_for_test(spec).await.expect("parse")
     }
 
+    /// `read` over a run in the sandbox `root` given `inputs`.
+    fn with_inputs<T>(
+        root: &std::path::Path,
+        inputs: Vec<hdriver_support::driver_managed::ManagedRunInput>,
+        read: impl FnOnce(&ManagedRunRequest<'_, '_>) -> T,
+    ) -> T {
+        let def = TargetDef::default();
+        let id = "t".to_string();
+        read(&ManagedRunRequest {
+            request: hplugin::driver::RunRequest::new(&id, &def, root),
+            sandbox_dir: root.to_path_buf(),
+            sandbox_ws_dir: root.to_path_buf(),
+            sandbox_pkg_dir: root.to_path_buf(),
+            inputs,
+        })
+    }
+
+    /// Two packages staged by the golist dep, a relocating group's: the order
+    /// they are listed in is not in the key, so neither is picked.
+    #[test]
+    fn two_golist_packages_are_refused() {
+        crate::plugingo::deps::tests::assert_two_golists_refused(|root, input| {
+            let mut def = compile_def(false);
+            def.golist_origin_id = Some(input.input.origin_id.clone());
+            with_inputs(root, vec![input], |req| {
+                GoCompileDriver::new()
+                    .compute_embedcfg(req, &def, EmbedVariant::Embed)
+                    .map(|_| ())
+            })
+        });
+    }
+
+    /// A member of a transparent `embed_src` group that has only support files
+    /// shares its dep's origin and has no list file. Whether it comes before
+    /// the member with the assets is not in the key, so it must not hide them.
+    #[test]
+    fn embed_src_files_do_not_depend_on_the_order_of_the_inputs() {
+        use crate::plugingo::deps::{
+            dep_origin,
+            tests::{input, list_file},
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let asset = dir.path().join("a.txt").display().to_string();
+        let list = list_file(dir.path(), "embed.list", &[&asset]);
+        let origin = dep_origin("embed_src");
+        for support_first in [false, true] {
+            let mut inputs = vec![input(&origin, Some(list.clone())), input(&origin, None)];
+            if support_first {
+                inputs.reverse();
+            }
+            let got = with_inputs(dir.path(), inputs, |req| {
+                GoCompileDriver::new().collect_embed_src_rel(req, &origin)
+            })
+            .expect("collect");
+            assert_eq!(got, ["a.txt"], "support first: {support_first}");
+        }
+    }
+
     /// The plugin's `runner:` config-yaml option reaches a generated target.
     /// Nothing populates the `runner` spec field for provider-generated Go
     /// targets, so the option is the only path to a non-host runner here.
@@ -1353,7 +1395,7 @@ mod driver_tests {
         let es = def
             .inputs
             .iter()
-            .find(|i| i.origin_id.starts_with("dep|embed_src|"))
+            .find(|i| i.origin_id == crate::plugingo::deps::dep_origin("embed_src"))
             .expect("embed_src input present");
         assert_eq!(
             es.annotations
@@ -1370,7 +1412,7 @@ mod driver_tests {
         let d = def.def::<GoCompileDef>();
         assert_eq!(d.embed_variant, Some(EmbedVariant::Embed));
         assert!(d.golist_origin_id.is_some(), "golist origin captured");
-        assert_eq!(d.embed_src_origin_ids.len(), 1);
+        assert_eq!(d.embed_src_origin_id.as_ref(), Some(&es.origin_id));
     }
 
     #[tokio::test]
@@ -2017,7 +2059,7 @@ mod driver_tests {
             s_files: vec![],
             embed_variant: None,
             golist_origin_id: None,
-            embed_src_origin_ids: vec![],
+            embed_src_origin_id: None,
             deps: DepGroups::default(),
         }
     }
@@ -2045,7 +2087,7 @@ mod driver_tests {
             s_files: vec![],
             embed_variant: None,
             golist_origin_id: None,
-            embed_src_origin_ids: vec![],
+            embed_src_origin_id: None,
             deps: DepGroups::default(),
         };
         let a = mk(&["net", "os", "errors", "io", "crypto/rand"]);

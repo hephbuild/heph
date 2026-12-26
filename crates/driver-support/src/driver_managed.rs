@@ -8,12 +8,13 @@ use hplugin::driver::inputartifact;
 use hplugin::driver::outputartifact::Content::TarPath;
 use hplugin::driver::outputartifact::ContentPath;
 use hplugin::driver::targetdef::path::{self, Content};
+use hplugin::driver::targetdef::wants_source_map;
 use hplugin::driver::{
     ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, DeferredValue,
     ParseRequest, ParseResponse, RunInput, RunRequest, outputartifact,
 };
 use hplugin::provider::TargetSpec;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -126,8 +127,8 @@ impl DepList {
 /// The paths the list file at `list` names: one absolute materialized path
 /// per line, blank lines skipped. Blocking IO.
 ///
-/// The error never names the file: its name carries the input's origin id,
-/// which is internal correlation (O1). A caller names the producer.
+/// The error never names the file, which is internal to the sandbox and says
+/// nothing about the dep (O1). A caller names the producer.
 pub fn read_listed_paths(list: &Path) -> anyhow::Result<Vec<PathBuf>> {
     let content = fs::read_to_string(list).context("read the staged file list")?;
     Ok(content
@@ -680,30 +681,21 @@ pub(crate) fn collect_write_back_inner(
     Ok(artifacts)
 }
 
-/// Input annotation key opting a dep into source_map.json generation.
-/// Absent (the default) means the input is excluded — source_map.json is
-/// only emitted for targets whose inputs explicitly request it (e.g. the
-/// go plugin's golist deps). Value must be the string `"true"`.
-pub const SOURCE_MAP_ANNOTATION: &str = "source_map";
-
-fn source_map_enabled(input: &RunInput) -> bool {
-    input
-        .annotations
-        .get(SOURCE_MAP_ANNOTATION)
-        .is_some_and(|v| v == "true")
-}
-
 /// Build the source_map.json contents from the opted-in inputs. Only inputs
 /// carrying the `source_map=true` annotation contribute; everything else is
 /// skipped so the map (and the file) stays empty by default. Returns an empty
 /// map when no input opts in — callers skip writing the file in that case.
+///
+/// A file two sources expose (which only the fs provider's may, see
+/// [`OutputClaims::claim`]) maps to the first address in sorted order: the key
+/// holds both addresses, not the order of the inputs.
 pub(crate) fn build_source_map(
     inputs: &[ManagedRunInput],
     ws_dir: &Path,
 ) -> anyhow::Result<BTreeMap<String, String>> {
     let mut source_map: BTreeMap<String, String> = BTreeMap::new();
     for managed_input in inputs {
-        if !source_map_enabled(&managed_input.input) {
+        if !wants_source_map(&managed_input.input.annotations) {
             continue;
         }
         if managed_input.unpack_root != ws_dir {
@@ -720,7 +712,7 @@ pub(crate) fn build_source_map(
         let filters = hartifactcontent::PathFilter::new(&managed_input.input.filters);
         // Enumerate the artifact's own paths directly instead of reading
         // list_path: after group expansion, multiple inputs share parent
-        // origin_id → list_path_for gives them one shared file (opened append).
+        // origin_id → `ListPaths` gives them one shared file (opened append).
         // Reading that shared list per-input would let the last-iterated input's
         // source_addr overwrite earlier ones for paths only the earlier inputs
         // produced. `entry_paths` is header-only for tar-backed content, so this
@@ -732,7 +724,14 @@ pub(crate) fn build_source_map(
             if !filters.matches(&rel) {
                 continue;
             }
-            source_map.insert(rel.to_string_lossy().into_owned(), source_addr_str.clone());
+            source_map
+                .entry(rel.to_string_lossy().into_owned())
+                .and_modify(|held| {
+                    if source_addr_str < *held {
+                        held.clone_from(&source_addr_str);
+                    }
+                })
+                .or_insert_with(|| source_addr_str.clone());
         }
     }
     Ok(source_map)
@@ -809,10 +808,50 @@ pub fn ws_dir(sandbox_dir: &Path) -> PathBuf {
     sandbox_dir.join("ws")
 }
 
-pub fn list_path_for(input: &RunInput, list_dir: &Path) -> Option<PathBuf> {
-    match input.artifact.r#type {
-        inputartifact::Type::Dep => Some(list_dir.join(format!("input_{}.list", input.origin_id))),
-        inputartifact::Type::Support => None,
+/// Where each Dep input's list file goes: `list/input_<n>.list`, one per
+/// `origin_id`, numbered in the order of the ids: the run can list the
+/// directory, and no cache key holds the order the inputs arrive in. The
+/// `origin_id` itself stays out of the name, since it is the driver's own.
+///
+/// The order of the lines inside a list is not part of any contract: the
+/// inputs of one origin append to it as they are staged, which the key does
+/// not hold either. A driver sorts what it shows its run.
+#[derive(Debug, Clone)]
+pub struct ListPaths {
+    dir: PathBuf,
+    by_origin: HashMap<String, usize>,
+}
+
+impl ListPaths {
+    pub fn new<'i>(dir: PathBuf, inputs: impl IntoIterator<Item = &'i RunInput>) -> Self {
+        let origins: BTreeSet<&str> = inputs
+            .into_iter()
+            .filter(|i| matches!(i.artifact.r#type, inputartifact::Type::Dep))
+            .map(|i| i.origin_id.as_str())
+            .collect();
+        let by_origin = origins
+            .into_iter()
+            .enumerate()
+            .map(|(n, id)| (id.to_owned(), n))
+            .collect();
+        Self { dir, by_origin }
+    }
+
+    /// `input`'s list file, shared by every input of its origin; `None` for a
+    /// Support input, which has none.
+    pub fn path_for(&self, input: &RunInput) -> anyhow::Result<Option<PathBuf>> {
+        match input.artifact.r#type {
+            inputartifact::Type::Support => Ok(None),
+            inputartifact::Type::Dep => {
+                let n = self.by_origin.get(&input.origin_id).with_context(|| {
+                    format!(
+                        "no list file was laid out for the input from {}",
+                        input.source_addr.format()
+                    )
+                })?;
+                Ok(Some(self.dir.join(format!("input_{n}.list"))))
+            }
+        }
     }
 }
 
@@ -821,7 +860,7 @@ pub fn list_path_for(input: &RunInput, list_dir: &Path) -> Option<PathBuf> {
 #[derive(Debug)]
 pub struct GroupedInputs {
     pub ws_dir: PathBuf,
-    pub list_dir: PathBuf,
+    pub lists: ListPaths,
     /// Each input under its [`resolve_unpack_root`], in input order within a
     /// root; the map orders the roots.
     pub groups: BTreeMap<PathBuf, Vec<RunInput>>,
@@ -837,6 +876,7 @@ pub fn group_inputs(inputs: Vec<RunInput>, sandbox_dir: &Path) -> anyhow::Result
     let list_dir = sandbox_dir.join("list");
     fs::create_dir_all(&list_dir).with_context(|| format!("create list dir {:?}", list_dir))?;
 
+    let lists = ListPaths::new(list_dir, &inputs);
     let mut groups: BTreeMap<PathBuf, Vec<RunInput>> = BTreeMap::new();
     for input in inputs {
         let unpack_root = resolve_unpack_root(&input, sandbox_dir, &ws_dir);
@@ -844,7 +884,7 @@ pub fn group_inputs(inputs: Vec<RunInput>, sandbox_dir: &Path) -> anyhow::Result
     }
     Ok(GroupedInputs {
         ws_dir,
-        list_dir,
+        lists,
         groups,
     })
 }
@@ -1727,6 +1767,7 @@ mod source_map_tests {
     use hcore::hasync::StdCancellationToken;
     use hmodel::htaddr::parse_addr;
     use hplugin::driver::inputartifact::{InputArtifact, Type};
+    use hplugin::driver::targetdef::SOURCE_MAP_ANNOTATION;
     use std::io::{Cursor, Read};
 
     struct TarBytes(Vec<u8>);
@@ -1781,8 +1822,43 @@ mod source_map_tests {
         }
     }
 
+    /// One list file per origin, numbered in the order of the ids; the inputs
+    /// of an origin share theirs, and a support input neither has one nor takes
+    /// a number.
+    #[test]
+    fn list_files_are_numbered_by_sorted_origin() {
+        let of = |origin: &str, r#type: Type| {
+            let mut input = make_input(origin, "//pkg:t", &[]).input;
+            input.artifact.r#type = r#type;
+            input
+        };
+        let inputs = [
+            of("tool|z", Type::Support),
+            of("dep|z|0", Type::Dep),
+            of("dep|a|0", Type::Dep),
+            of("dep|z|0", Type::Dep),
+            of("dep|a|0", Type::Support),
+            of("dep|m|0", Type::Dep),
+        ];
+        let lists = ListPaths::new(PathBuf::from("/list"), &inputs);
+        let got: Vec<Option<PathBuf>> = inputs
+            .iter()
+            .map(|i| lists.path_for(i).expect("laid out"))
+            .collect();
+        let n = |n: usize| Some(PathBuf::from(format!("/list/input_{n}.list")));
+        assert_eq!(got, [None, n(2), n(0), n(2), None, n(1)]);
+
+        // An input that was not laid out is an error naming its producer, not
+        // its origin id.
+        let err = lists
+            .path_for(&of("dep|other|0", Type::Dep))
+            .expect_err("no list file for this origin");
+        assert!(err.to_string().contains("//pkg:t"), "{err}");
+        assert!(!err.to_string().contains("dep|other|0"), "{err}");
+    }
+
     // Regression: when group expansion (engine/expand.rs) inlines multiple
-    // child inputs under one parent origin_id, list_path_for assigns them all
+    // child inputs under one parent origin_id, `ListPaths` assigns them all
     // the same list file (opened with append=true at unpack). The old
     // build_source_map read that shared file per-input and let the
     // last-iterated input's source_addr overwrite the correct mapping for
@@ -1815,6 +1891,19 @@ mod source_map_tests {
             m.get("pkg/resources/mock-data/x.json").map(String::as_str),
             Some("//pkg:_schemas"),
         );
+    }
+
+    /// Two sources of the fs provider may expose one file. The key holds both
+    /// addresses and not their order, so the order must not choose the one the
+    /// map names.
+    #[test]
+    fn build_source_map_does_not_depend_on_the_order_of_the_inputs() {
+        let input = |addr: &str| make_input("dep|f", addr, &[("pkg/a.txt", "a")]);
+        let map = |addrs: [&str; 2]| {
+            build_source_map(&addrs.map(input), Path::new("/ws")).expect("build_source_map")
+        };
+        let (file, glob) = ("//@heph/fs:file@p=a.txt", "//@heph/fs:glob@p=x");
+        assert_eq!(map([file, glob]), map([glob, file]));
     }
 
     #[test]

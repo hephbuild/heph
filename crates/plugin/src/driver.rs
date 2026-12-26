@@ -434,18 +434,17 @@ pub mod sandbox {
         }
 
         pub fn merge_sandbox(&mut self, inbound: Sandbox, id: String) {
-            self.merge_sandbox_noting(inbound, &id, |_, _, _| {});
+            self.merge_sandbox_noting(inbound, &id, |_, _| {});
         }
 
         /// [`merge_sandbox`](Self::merge_sandbox), calling `note` with each
-        /// entry it inserts: its id here, which list it joined, and its id in
-        /// `inbound`. An entry deduped against one already here is not
-        /// inserted, and not noted.
+        /// entry it inserts: which list it joined, and its reference. An entry
+        /// deduped against one already here is not inserted, and not noted.
         pub fn merge_sandbox_noting(
             &mut self,
             inbound: Sandbox,
             id: &str,
-            mut note: impl FnMut(&str, SandboxEntry, &str),
+            mut note: impl FnMut(SandboxEntry, &TargetAddr),
         ) {
             for t in inbound.tools {
                 let merged = Tool {
@@ -455,7 +454,7 @@ pub mod sandbox {
                 if self.push_tool(merged)
                     && let Some(merged) = self.tools.last()
                 {
-                    note(&merged.id, SandboxEntry::Tool, &t.id);
+                    note(SandboxEntry::Tool, &merged.r#ref);
                 }
             }
 
@@ -467,7 +466,7 @@ pub mod sandbox {
                 if self.push_dep(merged)
                     && let Some(merged) = self.deps.last()
                 {
-                    note(&merged.id, SandboxEntry::Dep, &d.id);
+                    note(SandboxEntry::Dep, &merged.r#ref);
                 }
             }
 
@@ -635,8 +634,8 @@ pub mod sandbox {
             assert_eq!(sb.tools()[0].id, "_transitive_aaaa_0_tool_tool||0");
         }
 
-        /// Each inserted entry is noted with its merged id, its list and its
-        /// inbound id; one deduped against an earlier merge is not.
+        /// Each inserted entry is noted with its list and its reference; one
+        /// deduped against an earlier merge is not.
         #[test]
         fn merge_sandbox_noting_notes_what_it_inserts() {
             let mut sb = Sandbox::default();
@@ -648,16 +647,15 @@ pub mod sandbox {
 
             let mut noted = Vec::new();
             for (inbound, id) in [(from_a, "a"), (from_b, "b")] {
-                sb.merge_sandbox_noting(inbound, id, |merged, entry, inner| {
-                    noted.push((merged.to_owned(), entry, inner.to_owned()));
+                sb.merge_sandbox_noting(inbound, id, |entry, r| {
+                    noted.push((entry, r.to_string()));
                 });
             }
-            let owned = |m: &str, e, i: &str| (m.to_owned(), e, i.to_owned());
             assert_eq!(
                 noted,
                 [
-                    owned("a_tool_tool||0", SandboxEntry::Tool, "tool||0"),
-                    owned("a_dep_dep||0", SandboxEntry::Dep, "dep||0"),
+                    (SandboxEntry::Tool, "//heph:node".to_owned()),
+                    (SandboxEntry::Dep, "//pkg:d".to_owned()),
                 ]
             );
         }
@@ -1162,10 +1160,50 @@ pub mod targetdef {
     /// [`Hash`] leaves this key out, so changing the wording re-keys nothing.
     pub const TOOL_HINT_ANNOTATION: &str = "tool_hint";
 
+    /// Input annotation opting a dep into the sandbox's `source_map.json`,
+    /// which names the producer of each of its files. The value must be the
+    /// string `"true"`; absent (the default), the input is left out of it.
+    ///
+    /// It is how a run is told a producer's address, so the consumer's cache
+    /// key holds the whole address of an input carrying it, a group's members
+    /// included: see [`Input::origin_id`].
+    pub const SOURCE_MAP_ANNOTATION: &str = "source_map";
+
+    /// Whether an input with `annotations` opted into the source map
+    /// ([`SOURCE_MAP_ANNOTATION`]).
+    pub fn wants_source_map(annotations: &std::collections::BTreeMap<String, String>) -> bool {
+        annotations
+            .get(SOURCE_MAP_ANNOTATION)
+            .is_some_and(|v| v == "true")
+    }
+
     #[derive(Clone, Serialize, serde::Deserialize)]
     pub struct Input {
         pub r#ref: TargetAddr,
         pub mode: InputMode,
+        /// Where the run reads this input: the driver's own value, opaque to
+        /// everything else. The host compares it for equality and binds its
+        /// bytes in the target's cache key; nothing splits it, matches a
+        /// prefix of it or shows it as something the author wrote.
+        ///
+        /// What a driver must hold to, since a wrong id is a stale result:
+        ///
+        /// 1. It names where the run reads the input, not which entry of a
+        ///    list the input is.
+        /// 2. Inputs the run treats as one unordered set share one id. The
+        ///    key then holds neither their order nor the order of the files
+        ///    inside one of them, so the driver sorts what the run is shown,
+        ///    or refuses more than one; it never picks the first of several.
+        ///    A position goes in the id only when the order changes the
+        ///    result.
+        /// 3. It holds no producer's address: renaming a dep that produces
+        ///    the same bytes must not move a consumer's key.
+        /// 4. A driver whose result holds producers' addresses annotates the
+        ///    input [`SOURCE_MAP_ANNOTATION`]`=true`, the way to get them. The
+        ///    key then holds the address as well.
+        /// 5. An input merged from a `transitive` gets an id the driver makes
+        ///    for the place it joins, distinct from every id of the target's
+        ///    own inputs. A sandbox `Dep.id` or `Tool.id` is not one.
         pub origin_id: String,
         pub annotations: std::collections::BTreeMap<String, String>,
         /// Contributes its hashout to the parent's hashin. Default true.
@@ -1187,15 +1225,22 @@ pub mod targetdef {
         /// It crosses the plugin seam on its own proto field.
         #[serde(skip)]
         pub origin: InputOrigin,
-        /// The name a transparent group gave this dep (`deps = {"lib":
-        /// [...]}`), empty when the dep is unnamed. Only a transparent def
-        /// may carry one (the engine refuses it anywhere else), and only
-        /// group expansion reads it; it never reaches a consumer, since
-        /// expansion clears it on every member it places.
+        /// The name the target's author gave this dep (`deps = {"lib":
+        /// [...]}`), or the name of the driver's own option it is in (`src`).
+        /// Empty for a dep with no name, which goes by the option
+        /// [`origin`](Self::origin) gives, if any (`deps`).
         ///
-        /// In-process only: it has no plugin wire field, since only the
-        /// builtin `group` driver names deps. Encoding a named input for
-        /// the seam is refused rather than dropping the name.
+        /// An approval notice shows an input by it, or by that option when it
+        /// is empty. Expansion of a transparent def selects by it: such a def
+        /// names every dep or none. A member that expansion places in a
+        /// consumer's inputs carries the consumer's name for the group, not
+        /// the group's own name for the member. It is not in the cache key's
+        /// record of the input: where the run reads the input is
+        /// [`Input::origin_id`]'s to say.
+        ///
+        /// In-process only: it has no plugin wire field, and encoding a named
+        /// input for the seam is refused rather than dropping the name. The
+        /// inputs of a plugin's driver have no names.
         ///
         /// Hashed and serialized **only when non-empty**, so a def that
         /// names no dep hashes and serializes byte-for-byte as before the
@@ -1204,8 +1249,8 @@ pub mod targetdef {
         pub dep_name: String,
     }
 
-    /// Every field but [`Input::origin`], in declaration order — the bytes the
-    /// derived impl wrote before `origin` existed, so no def hash moved.
+    /// Every field but [`Input::origin`], in declaration order: the bytes the
+    /// derived impl wrote before that field existed, so no def hash moved.
     /// Destructured, so a new field must decide here whether it reaches one.
     impl std::hash::Hash for Input {
         fn hash<H: std::hash::Hasher>(&self, state: &mut H) {

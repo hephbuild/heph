@@ -480,13 +480,8 @@ async fn doc_attach_params_never_hashed() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The fixture's def hashes, computed on origin/master 5c8ec15ea (before
-/// attached targets) with the same BUILD file, engine and drivers, less `h`'s
-/// `params` and with its url then written `…/tool_{goos}.sh` (the `{arg}`
-/// form `http_fetch` rendered from the address). Equal means the per-field
-/// schema flag, the params walk and the metadata moved no def hash of a
-/// target that declares no params, and that moving `h` onto a declared
-/// `goos` param read as `${param:goos}` moved none either.
+/// Targets that carry no doc or attach, one per shape of config the params
+/// walk crosses. [`FIXTURE_HASHES`] pins their def hashes.
 const FIXTURE: &str = r#"
 target(name = "b", driver = "bash", run = "echo a > $OUT", out = "o.txt")
 target(
@@ -501,10 +496,20 @@ target(name = "h", driver = "http_fetch", url = "http://127.0.0.1:1/tool_${param
     params = {"goos": heph.core.param()})
 "#;
 
-const HASHES_AT_5C8EC15EA: [(&str, &str); 4] = [
-    ("//p:b", "cfab4831e2f6da7b"),
-    ("//p:e", "4e4cedb3d69f494e"),
-    ("//p:d", "bf952641b355936"),
+/// [`FIXTURE`]'s def hashes. They guard that the params walk, the per-field
+/// schema flag and the metadata reach no def hash: a change to any of those
+/// must leave every row as it is.
+///
+/// `h`'s is the one origin/master 5c8ec15ea gave it, before attached targets,
+/// with its url then written `…/tool_{goos}.sh` (the `{arg}` form `http_fetch`
+/// rendered from the address) and no `params`. `b`, `e` and `d` held theirs
+/// from there until `EXEC_DEF_FORMAT_VERSION` 2 moved every exec and bash def
+/// hash, and were computed again then. Update a row only with a format bump of
+/// its driver.
+const FIXTURE_HASHES: [(&str, &str); 4] = [
+    ("//p:b", "a7ce33790c4d07e3"),
+    ("//p:e", "277a6e4ca11c3c41"),
+    ("//p:d", "14dcfd5afa4bd8f4"),
     ("//p:h@goos=linux", "dbc02a719aae3fde"),
 ];
 
@@ -512,9 +517,11 @@ const HASHES_AT_5C8EC15EA: [(&str, &str); 4] = [
 async fn existing_def_hashes_unchanged() -> anyhow::Result<()> {
     let ws = Workspace::new();
     ws.write_build_file("p", FIXTURE);
-    for (a, want) in HASHES_AT_5C8EC15EA {
-        assert_eq!(def_hash_of(&ws.engine, a).await?, want, "{a}");
+    let mut got = Vec::new();
+    for (a, _) in FIXTURE_HASHES {
+        got.push((a, def_hash_of(&ws.engine, a).await?));
     }
+    assert_eq!(got, FIXTURE_HASHES.map(|(a, h)| (a, h.to_string())));
     // 5c8ec15ea gave `//p:b@x=1` `//p:b`'s hash; `b` declares no params, so
     // the arg is now refused rather than ignored.
     let err = def_hash_of(&ws.engine, "//p:b@x=1")
@@ -543,7 +550,7 @@ async fn http_fetch_param_form_keeps_the_def_hash() -> anyhow::Result<()> {
     let ws = Workspace::new();
     ws.write_build_file("p", &format!("{FIXTURE}{HTTP_FETCH_PARAM}"));
     let e = &ws.engine;
-    let legacy = HASHES_AT_5C8EC15EA
+    let legacy = FIXTURE_HASHES
         .iter()
         .find_map(|(a, h)| (*a == "//p:h@goos=linux").then_some(*h))
         .expect("the fixture pins //p:h");

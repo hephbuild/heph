@@ -7,7 +7,13 @@ A `group` target aggregates other targets' outputs. It comes in two kinds:
   the member was written.
 - **Relocating**: it also sets `include`, `exclude`, `strip_prefix`,
   `prefix` or `rename`. It re-exports its deps' files at new paths, as one
-  output group of its own (`example/group/BUILD` has examples).
+  output group of its own (`example/group/BUILD` has examples). It fails when
+  it would put two different files on one path, from one dep or from two:
+  give each dep a group of its own with another `prefix`, or leave one file
+  out with `include`/`exclude`, or with a filter on its dep (`:d[f]`). The
+  same file reached through two deps is fine. `prefix` and what `rename`
+  gives are relative to the workspace root: an absolute path, one with a
+  `..`, or an empty one is refused when the group is parsed.
 
 This page is about selecting part of a transparent group, `//p:G|x`, and
 what that does to a consumer's cache key ([CACHE_KEYS.md](CACHE_KEYS.md)).
@@ -128,13 +134,32 @@ ordinary undeclared-group error:
 ## Cache keys
 
 A consumer of `:G|lib` keys only the deps under `lib` (and their support
-files): see [CACHE_KEYS.md](CACHE_KEYS.md). Two exceptions, both
-over-hashing:
+files): see [CACHE_KEYS.md](CACHE_KEYS.md). One exception, which over-hashes:
+the `transitive` of every member of `G`, whatever its name, reaches a consumer
+of any one name.
 
-- the `transitive` of every member of `G`, whatever its name, reaches a
-  consumer of any one name;
-- renaming a name, or moving a dep under another one, can miss the cache for
-  a consumer of the whole of `G`.
+The members fill the place of the reference to the group. Swapping two groups'
+members, or what `:G|x` and `:G|y` name, moves the key of a consumer that reads
+them in two places. Renaming `G` or a member, or reordering `deps`, keeps an
+`exec` or `bash` consumer cached: its `$SRC` lists the files by path, never in
+the order `deps` does. A target that needs an order names its own deps
+(`deps = {"first": [":a"], "second": [":b"]}`) and reads `$SRC_FIRST
+$SRC_SECOND`.
+
+An approval notice goes by the name of the target's own dep on the group, never
+by the group's names for its members: with `deps = {"plan": ":G"}`, `notice =
+["plan"]` shows every member of `G`. Unnamed deps go by the option they are
+listed in: `deps` for `deps = [":G"]`, and `src` for `template`'s `src`.
+
+Only a dep of a driver built into heph (`exec`, `bash`, `template`) has a name.
+A dep of a plugin's driver goes by its option when the driver reports one
+(`deps` for a Go target), and no notice can show it otherwise: `image` of
+`oci.push` and `layers` of `oci.image` are refused.
+
+A driver that takes one thing from a dep refuses a group that hands it
+several: `oci.image`'s `base`, `oci.docker_build`'s `bases` and an entry of
+`oci.index`'s `images` each take one image, and an entry of `oci.image`'s
+`layers` takes one layer.
 
 `heph inspect hashin --inputs //p:app` shows each member with the group and
 name it was selected through (`via`).

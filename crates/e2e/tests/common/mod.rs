@@ -626,6 +626,9 @@ impl Workspace {
         engine
             .register_driver(|_| Box::new(heph::plugintemplate::Driver))
             .context("reopen: register template driver")?;
+        engine
+            .register_driver(|_| Box::new(heph::plugintextfile::Driver))
+            .context("reopen: register textfile driver")?;
         for plugin in PRESENTER_PLUGINS {
             let name = plugin.0;
             engine

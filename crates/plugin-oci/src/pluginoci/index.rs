@@ -71,6 +71,9 @@ use xxhash_rust::xxh3::Xxh3Default;
 use super::archive::{self, Blobs, Layout};
 use super::{ImageFormat, layout_path, ws_path};
 
+/// Origin id of the image at `i`. It holds the position: the index lists the
+/// images in this order, and a cache key holds no order of its own. An entry
+/// that is a `group` of several images is refused at run ([`layout_path`]).
 fn image_origin(i: usize) -> String {
     format!("images|{i}")
 }
@@ -124,11 +127,10 @@ struct OciIndexDef {
     format: ImageFormat,
     /// Normalized `images` addresses, **in order**.
     ///
-    /// The addresses, because `hashin` cannot carry them: it folds a *sorted,
-    /// unlabeled multiset* of dep hashouts (`engine/meta.rs`) with no origin,
-    /// no address and no output-group selector. Order matters here too — the
-    /// manifest list's entry order is part of its bytes, and therefore of the
-    /// image's digest.
+    /// Order matters: the manifest list's entry order is part of its bytes, and
+    /// therefore of the image's digest. `hashin` binds it already, with each
+    /// image's position in its id (`docs/CACHE_KEYS.md`); hashing
+    /// the addresses too makes renaming a producer rebuild, no more.
     images: Vec<String>,
 }
 
@@ -370,7 +372,7 @@ impl ManagedDriver for Driver {
 
         for (i, addr) in def.images.iter().enumerate() {
             let origin = image_origin(i);
-            let path = layout_path(&req, &origin, "`images`")?;
+            let path = layout_path(&req, &origin, "`images`", addr)?;
             let layout = Layout::read(&path)
                 .with_context(|| format!("read the image {addr} at {path:?}"))?;
             let manifests = layout
@@ -521,7 +523,14 @@ mod tests {
         let def = resp.target_def.def::<OciIndexDef>();
         // Pinned to the archive group (`|`), never the sibling `digest` one.
         assert_eq!(def.images, vec!["//app:amd64|", "//app:arm64|"]);
-        assert_eq!(resp.target_def.inputs.len(), 2);
+        // An id each, holding its position: a cache key holds no order.
+        let ids: Vec<&str> = resp
+            .target_def
+            .inputs
+            .iter()
+            .map(|i| i.origin_id.as_str())
+            .collect();
+        assert_eq!(ids, ["images|0", "images|1"]);
         let groups: Vec<&str> = resp
             .target_def
             .outputs
@@ -597,6 +606,30 @@ mod tests {
         )
         .await
         .expect("the listed format parses");
+    }
+
+    /// An `images` entry naming a group of two images used to index whichever
+    /// the group listed first, and leave the other out without a word. The key
+    /// does not bind the order inside one entry, so swapping them served the
+    /// old index.
+    #[tokio::test]
+    async fn run_refuses_an_entry_with_two_layouts() {
+        use super::super::testfake::{Sandbox, assert_refuses_two_layouts, run_request};
+        let sbx = Sandbox::new("app");
+        let def = parse_at("//app:img", cfg(&[("images", images(&[":both"]))]))
+            .await
+            .expect("parse")
+            .target_def;
+        let rid = "req".to_string();
+        let staged = sbx.two_layouts();
+        let origin = image_origin(0);
+        let req = run_request(&rid, "hashin", &def, &sbx, &[(&origin, staged)]);
+        let err = Driver::new()
+            .run(req, &StdCancellationToken::new())
+            .await
+            .err()
+            .expect("two layouts must be refused");
+        assert_refuses_two_layouts(&format!("{err:#}"), "`images`", "//app:both");
     }
 
     #[tokio::test]

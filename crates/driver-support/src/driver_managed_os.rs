@@ -1,14 +1,62 @@
 use crate::driver_managed::{
     GroupedInputs, ManagedDriver, ManagedRunInput, ManagedRunResponse, ShellFallback,
-    collect_outputs, detect_output_collisions_blocking, group_inputs, invoke_inner, list_path_for,
-    unpack_input, write_source_map_blocking,
+    collect_outputs, detect_output_collisions_blocking, group_inputs, invoke_inner, unpack_input,
+    write_source_map_blocking,
 };
 use anyhow::Context;
 use hcore::hasync::Cancellable;
-use hplugin::driver::{RunRequest, RunResponse};
+use hplugin::driver::targetdef::Input;
+use hplugin::driver::{RunInput, RunRequest, RunResponse, inputartifact};
+use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
+
+/// Puts each run of adjacent inputs linked as subtrees in an order that is a
+/// function of the target's cache key. `declared` are the target's inputs.
+///
+/// Such an input is listed by the directories it could link whole, and that
+/// depends on what was linked before it: of two inputs sharing a directory, the
+/// first lists the directory and the second its own files. So, in this order:
+///
+/// - the hashed inputs, by content: their declared order would reach `$SRC`
+///   while no key holds it, and their hashouts and filters are in it;
+/// - the unhashed ones, by content too: what they link must not change what a
+///   hashed one lists.
+///
+/// An input is taken for unhashed when an unhashed one is declared under its
+/// id. The inputs an introspect dep under `runtime_deps` expands to are hashed
+/// and share an id with unhashed ones, so they are linked among those. Only
+/// the order of the links is affected, never what is keyed or staged.
+fn order_subtree_links(inputs: &mut [RunInput], declared: &[Input]) {
+    let subtree = |i: &RunInput| {
+        crate::stage::is_read_only(&i.annotations)
+            && (matches!(i.artifact.r#type, inputartifact::Type::Support)
+                || !crate::stage::is_per_file(&i.annotations))
+    };
+    // The ids of the unhashed inputs, built for the first run that needs them.
+    let mut unhashed: Option<HashSet<&str>> = None;
+    for run in inputs.chunk_by_mut(|a, b| subtree(a) == subtree(b)) {
+        if run.len() > 1 && run.first().is_some_and(subtree) {
+            let unhashed = unhashed.get_or_insert_with(|| {
+                declared
+                    .iter()
+                    .filter(|i| !i.hashed)
+                    .map(|i| i.origin_id.as_str())
+                    .collect()
+            });
+            // Stable, so equal keys keep the declared order.
+            run.sort_by_cached_key(|i| {
+                let mut filters = i.filters.clone();
+                // Sorted, as in the key.
+                filters.sort_unstable();
+                // An input whose hashout cannot be read fails its own staging.
+                let hashout = i.artifact.content.hashout().unwrap_or_default();
+                (unhashed.contains(i.origin_id.as_str()), hashout, filters)
+            });
+        }
+    }
+}
 
 /// OS-backed managed driver: materializes every input artifact to disk via
 /// `hartifactcontent::unpack`. No FUSE involvement.
@@ -52,7 +100,7 @@ impl ManagedDriverOs {
             }));
         let GroupedInputs {
             ws_dir,
-            list_dir,
+            lists,
             groups,
         } = group_inputs(std::mem::take(&mut req.inputs), &sandbox_dir)?;
 
@@ -70,11 +118,14 @@ impl ManagedDriverOs {
         // The list the last staged input appended to, still open: a
         // multi-output tool's inputs are adjacent and share one.
         let mut open_list: Option<crate::stage::ListFile> = None;
-        for (unpack_root, group) in groups {
+        for (unpack_root, mut group) in groups {
             fs::create_dir_all(&unpack_root)
                 .with_context(|| format!("create unpack root {:?}", unpack_root))?;
+            if self.stage_dir.is_some() {
+                order_subtree_links(&mut group, &req.target.inputs);
+            }
             for input in group {
-                let list_path = list_path_for(&input, &list_dir);
+                let list_path = lists.path_for(&input)?;
                 match self.stage_dir.as_deref() {
                     Some(stage_dir) if crate::stage::is_read_only(&input.annotations) => {
                         // Per-file linking serves a consumer that reads the
@@ -229,7 +280,7 @@ mod tests {
     use async_trait::async_trait;
     use hcore::hasync::StdCancellationToken;
     use hplugin::driver::inputartifact::{InputArtifact, Type};
-    use hplugin::driver::targetdef::TargetDef;
+    use hplugin::driver::targetdef::{InputMode, InputOrigin, TargetDef};
     use hplugin::driver::{
         ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse,
         ParseRequest, ParseResponse, RunInput,
@@ -531,6 +582,144 @@ mod tests {
             "a failed run holds nothing"
         );
         Ok(())
+    }
+
+    /// Runs with the read-only inputs `(id, file, hashed)` in that order, each
+    /// one file of the shared directory `sdk`, and returns what the run's
+    /// list files name, relative to the workspace, sorted.
+    async fn listed(inputs: &[(&str, &str, bool)]) -> anyhow::Result<Vec<String>> {
+        let tmp = hcore::fsutil::tempdir()?;
+        let input = |id: &str, file: &str| {
+            let mut input = read_only_input();
+            // The id is the hashout too.
+            input.artifact.content = crate::stage::tests::content(id, &[(file, id, false)]);
+            input.artifact.origin_id = id.to_string();
+            input.origin_id = id.to_string();
+            input
+        };
+        let target = TargetDef {
+            inputs: inputs
+                .iter()
+                .map(|(id, _, hashed)| Input {
+                    r#ref: hplugin::driver::TargetAddr {
+                        r#ref: hmodel::htaddr::parse_addr("//sdk:go").expect("addr"),
+                        output: None,
+                        filters: vec![],
+                    },
+                    mode: InputMode::Standard,
+                    origin_id: (*id).to_string(),
+                    annotations: BTreeMap::new(),
+                    hashed: *hashed,
+                    runtime: true,
+                    origin: InputOrigin::Deps,
+                    dep_name: String::new(),
+                })
+                .collect(),
+            ..TargetDef::default()
+        };
+        let id = "t".to_string();
+        let sandbox = tmp.path().join("sandbox");
+        let mut req = RunRequest::new(&id, &target, sandbox.clone());
+        req.inputs = inputs.iter().map(|(id, file, _)| input(id, file)).collect();
+        os(true, &tmp.path().join("stage"))
+            .run_inner(req, &StdCancellationToken::new(), false)
+            .await?;
+
+        let ws = sandbox.join("ws");
+        let mut lines = Vec::new();
+        for list in fs::read_dir(sandbox.join("list"))? {
+            for line in fs::read_to_string(list?.path())?.lines() {
+                lines.push(
+                    std::path::Path::new(line)
+                        .strip_prefix(&ws)?
+                        .display()
+                        .to_string(),
+                );
+            }
+        }
+        lines.sort_unstable();
+        Ok(lines)
+    }
+
+    /// Of two read-only inputs sharing a directory, the first linked lists the
+    /// directory and the second its own file. Which is which follows their
+    /// content, so the declared order, which no key holds, does not reach
+    /// `$SRC`.
+    #[tokio::test]
+    async fn read_only_inputs_sharing_a_directory_list_the_same_in_any_order() -> anyhow::Result<()>
+    {
+        let (a, b) = (("h1", "sdk/a", true), ("h2", "sdk/b", true));
+        let first = listed(&[a, b]).await?;
+        assert_eq!(first, ["sdk", "sdk/b"]);
+        assert_eq!(listed(&[b, a]).await?, first);
+        Ok(())
+    }
+
+    /// An unhashed input is linked after the hashed ones, whatever its content
+    /// and place: it must not change what a hashed one lists, since the key
+    /// does not know of it.
+    #[tokio::test]
+    async fn an_unhashed_read_only_input_does_not_change_what_a_hashed_one_lists()
+    -> anyhow::Result<()> {
+        let (unhashed, hashed) = (("h1", "sdk/a", false), ("h2", "sdk/b", true));
+        for inputs in [[unhashed, hashed], [hashed, unhashed]] {
+            assert_eq!(listed(&inputs).await?, ["sdk", "sdk/a"], "{inputs:?}");
+        }
+        Ok(())
+    }
+
+    /// The order the read-only inputs `(id, hashed, filters)` are linked in, by
+    /// id. The hashout is the id without its last character.
+    fn linked(inputs: &[(&str, bool, &[&str])]) -> Vec<String> {
+        let (mut run, declared): (Vec<RunInput>, Vec<Input>) = inputs
+            .iter()
+            .map(|(id, hashed, filters)| {
+                let mut input = read_only_input();
+                let hashout = id.split_at(id.len() - 1).0;
+                input.artifact.content = crate::stage::tests::content(hashout, &[]);
+                input.origin_id = (*id).to_string();
+                input.filters = filters.iter().map(|f| (*f).to_string()).collect();
+                let declared = Input {
+                    r#ref: hplugin::driver::TargetAddr {
+                        r#ref: input.source_addr.clone(),
+                        output: None,
+                        filters: input.filters.clone(),
+                    },
+                    mode: InputMode::Standard,
+                    origin_id: (*id).to_string(),
+                    annotations: BTreeMap::new(),
+                    hashed: *hashed,
+                    runtime: true,
+                    origin: InputOrigin::Unspecified,
+                    dep_name: String::new(),
+                };
+                (input, declared)
+            })
+            .unzip();
+        order_subtree_links(&mut run, &declared);
+        run.into_iter().map(|i| i.origin_id).collect()
+    }
+
+    /// Inputs are linked by content, an order the key holds, never as they are
+    /// declared; the unhashed ones come after the hashed ones.
+    #[test]
+    fn inputs_are_linked_by_content_and_the_unhashed_last() {
+        for declared in [["h0.", "h2.", "h1."], ["h1.", "h2.", "h0."]] {
+            let inputs = declared.map(|id| (id, id != "h0.", &[][..]));
+            assert_eq!(linked(&inputs), ["h1.", "h2.", "h0."], "{declared:?}");
+        }
+    }
+
+    /// Two inputs of one content are told apart by their filters, sorted as
+    /// the key sorts them: respelling a filter list must not change the order.
+    #[test]
+    fn equal_content_is_ordered_by_sorted_filters() {
+        for respelled in [["a", "z"], ["z", "a"]] {
+            assert_eq!(
+                linked(&[("h_m", true, &["m"]), ("h_a", true, &respelled),]),
+                ["h_a", "h_m"]
+            );
+        }
     }
 
     /// R29, for every driver: an entrypoint's read-only input is linked from

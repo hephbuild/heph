@@ -45,7 +45,7 @@ For each dependency group after inputs are unpacked:
 
 The `.list` files are written to the sandbox root as `dep_<group>.list` before the process starts. They are useful when the number of inputs would overflow command-line limits.
 
-Both list a group's deps **in the order the target declares them**, each dep's files in its own order: `deps` first, then `runtime_deps` of the same group, then any `transitive` deps a producer adds to it. A consumer may pair the n-th line with the n-th declared dep when each dep has one file; the go plugin's links do (`link_libs`). `dep_list_follows_the_declared_order` pins it.
+Both list a group's files **sorted by path**, byte by byte, the same on every platform: `deps`, `runtime_deps` of the same group and any `transitive` deps a producer adds to it, together. The order a target or a group lists its deps in never reaches the run, and reordering a list keeps the target cached. A command that needs an order (`cat a b`, a link line) names its deps, `deps = {"first": …, "second": …}`, and reads `$SRC_FIRST $SRC_SECOND`. `dep_list_is_sorted_by_path` pins it.
 
 `SRC_<GROUP>` grows with the group. Past the per-variable limit (128 KiB on Linux) it is dropped before the spawn, so a large group is read through `LIST_SRC_<GROUP>`.
 

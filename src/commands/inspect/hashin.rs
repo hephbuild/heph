@@ -118,15 +118,16 @@ fn record<'a>(addr: &'a Addr, report: &'a KeyReport, with_inputs: bool) -> Hashi
     }
 }
 
-/// The text listing of `--inputs`: per input, `addr (via //p:G|name)` and
-/// its selection, then one indented line per keyed entry and skipped group.
+/// The text listing of `--inputs`: per input, `addr (via //p:G|name)`, where
+/// it is read and its selection, then one indented line per keyed entry and
+/// skipped group.
 fn write_inputs(w: &mut impl std::io::Write, inputs: &[KeyRecord]) -> std::io::Result<()> {
     for input in inputs {
         write!(w, "{}", input.addr.format())?;
         if let Some(via) = &input.via {
             write!(w, " (via {})", via.display())?;
         }
-        write!(w, " selection={}", input.selection)?;
+        write!(w, " {} selection={}", input.place(), input.selection)?;
         if !input.filters.is_empty() {
             write!(
                 w,
@@ -183,7 +184,7 @@ mod tests {
         );
         assert_eq!(
             serde_json::to_value(record(&addr, &report, true)).unwrap(),
-            serde_json::json!({"addr": "//a:b", "hashin": "h", "key_format": "k2", "inputs": []})
+            serde_json::json!({"addr": "//a:b", "hashin": "h", "key_format": "k3", "inputs": []})
         );
     }
 }

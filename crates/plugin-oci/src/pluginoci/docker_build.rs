@@ -104,7 +104,8 @@ use std::sync::Arc;
 use xxhash_rust::xxh3::Xxh3Default;
 
 use super::{
-    ImageFormat, basename, dep_files, dep_single_file, is_addr, normalize_platform, ws_path,
+    ImageFormat, basename, dep_files, dep_single_file, is_addr, normalize_platform, only_layout,
+    ws_path,
 };
 
 /// Where a run's tool output goes: the run's log.
@@ -343,24 +344,27 @@ const PLATFORM_CTX_ARG: &str = "CTX_BY_PLATFORM";
 
 /// A platform as a single path/id segment: `linux/arm64` → `linux_arm64`.
 ///
-/// An origin id becomes a `input_<id>.list` filename, so it cannot carry the
-/// `/` a platform string has.
+/// It names the directory the platform's deps unpack in, one segment under the
+/// sandbox, so it cannot carry the `/` a platform string has.
 fn platform_segment(platform: &str) -> String {
     platform.replace('/', "_")
 }
 
-/// Origin id for a per-platform context dep. The platform is *in* the id so a
-/// `HEPH_DEBUG_HASH` trace names the arm64 binary rather than "a context dep".
-fn platform_ctx_origin(platform: &str, group: &str, i: usize) -> String {
-    format!(
-        "context_by_platform|{}|{group}|{i}",
-        platform_segment(platform)
-    )
+/// Origin id the deps of `group` for `platform` share. They are a set: `SRC_*`
+/// lists their files sorted, and a path two targets produce is refused before
+/// the run. The platform's length keeps `("a", "b|c")` and `("a|b", "c")` apart.
+fn platform_ctx_origin(platform: &str, group: &str) -> String {
+    format!("context_by_platform|{}|{platform}|{group}", platform.len())
 }
 
-/// Origin id for the i-th dep of `context` group `group`.
-fn context_origin(group: &str, i: usize) -> String {
-    format!("context|{group}|{i}")
+/// Origin id the deps of `context` group `group` share: a set, as above.
+fn context_origin(group: &str) -> String {
+    format!("context|{group}")
+}
+
+/// Origin id of the image `bases` gives the build context `name`.
+fn base_origin(name: &str) -> String {
+    format!("base|{name}")
 }
 
 /// Stage each per-platform dep into the build context under its own platform
@@ -376,24 +380,21 @@ fn link_platform_contexts(
     def: &DockerBuildDef,
     context_dir: &Path,
 ) -> anyhow::Result<()> {
-    for (platform, group, addrs) in &def.platform_contexts {
+    for (platform, group, _) in &def.platform_contexts {
         let seg = platform_segment(platform);
         let root = req.sandbox_dir.join(format!("exec_{seg}_{group}"));
         let dest_root = context_dir.join(PLATFORM_CTX_PREFIX).join(platform);
-        for i in 0..addrs.len() {
-            for path in dep_files(req, &platform_ctx_origin(platform, group, i))? {
-                let rel = path.strip_prefix(&root).unwrap_or(&path);
-                let dest = dest_root.join(rel);
-                if let Some(parent) = dest.parent() {
-                    std::fs::create_dir_all(parent)
-                        .with_context(|| format!("create {parent:?}"))?;
-                }
-                // Fall back to a copy when the link cannot be made (a different
-                // filesystem, or the sandbox already placed the file).
-                if std::fs::hard_link(&path, &dest).is_err() && !dest.exists() {
-                    std::fs::copy(&path, &dest)
-                        .with_context(|| format!("stage {path:?} into the context at {dest:?}"))?;
-                }
+        for path in dep_files(req, &platform_ctx_origin(platform, group))? {
+            let rel = path.strip_prefix(&root).unwrap_or(&path);
+            let dest = dest_root.join(rel);
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent).with_context(|| format!("create {parent:?}"))?;
+            }
+            // Fall back to a copy when the link cannot be made (a different
+            // filesystem, or the sandbox already placed the file).
+            if std::fs::hard_link(&path, &dest).is_err() && !dest.exists() {
+                std::fs::copy(&path, &dest)
+                    .with_context(|| format!("stage {path:?} into the context at {dest:?}"))?;
             }
         }
     }
@@ -444,16 +445,12 @@ struct DockerBuildDef {
     secrets: Vec<String>,
     /// Sorted before hashing, as `secrets`.
     ssh: Vec<String>,
-    /// `context` as `(group, normalized addresses)`, sorted by group, addresses
-    /// in declaration order.
+    /// `context` as `(group, normalized addresses)`, sorted by group, then by
+    /// address: a group is a set.
     ///
-    /// The **addresses**, not just the group names, and this is load-bearing:
-    /// `hashin` folds a *sorted, unlabeled multiset* of dep hashouts
-    /// (`engine/meta.rs`), with no origin_id, no address, and no output-group
-    /// selector — `inputs_result_meta` folds every group a dep has regardless of
-    /// the `|group` on the ref. So `{"a": [":x"], "b": [":y"]}` and the swap
-    /// reached the key identically while producing different `SRC_A` / `SRC_B`
-    /// build args, and `[":bin|release"]` and `[":bin|debug"]` were one entry.
+    /// Hashed with the addresses, though `hashin` binds each dep's id (its
+    /// group here), selected output group and content without them
+    /// (`docs/CACHE_KEYS.md`): renaming a producer rebuilds, no more.
     ///
     /// Normalized (`//pkg:name`, not the BUILD-file spelling) so `:x` and
     /// `//app:x` in package `app` stay one key.
@@ -489,10 +486,8 @@ struct DockerBuildDef {
 /// arg. Both change what a given input set produces.
 ///
 /// v5: `context`, `context_by_platform` and `bases` hash the target *addresses*
-/// they map each name to, not just the names. Correctness, not layout: `hashin`
-/// folds an unlabeled multiset of dep hashouts, so swapping two groups' targets
-/// left the key untouched while changing the `SRC_*` args and the `FROM`
-/// resolution.
+/// they map each name to, not just the names. Which content is read under which
+/// name is in the key by itself, through each dep's id.
 const DOCKER_BUILD_FORMAT_VERSION: u32 = 5;
 
 impl Hash for DockerBuildDef {
@@ -900,8 +895,7 @@ impl ManagedDriver for Driver {
             for group in names {
                 let mut addrs = Vec::new();
                 let refs = groups.get(group).map_or(&[][..], Vec::as_slice);
-                for (i, r) in refs.iter().enumerate() {
-                    let origin = platform_ctx_origin(platform, group, i);
+                for r in refs {
                     let r#ref = TargetAddr::parse(r, &pkg)?;
                     addrs.push(r#ref.to_string());
                     inputs.push(Input {
@@ -918,11 +912,12 @@ impl ManagedDriver for Driver {
                             "unpack_root".to_string(),
                             format!("{}_{group}", platform_segment(platform)),
                         )]),
-                        origin_id: origin,
+                        origin_id: platform_ctx_origin(platform, group),
                         hashed: true,
                         runtime: true,
                     });
                 }
+                addrs.sort();
                 platform_contexts.push((platform.clone(), group.clone(), addrs));
             }
         }
@@ -935,7 +930,7 @@ impl ManagedDriver for Driver {
         for group in &context_groups {
             let refs = spec.context.get(group).map_or(&[][..], Vec::as_slice);
             let mut addrs = Vec::new();
-            for (i, r) in refs.iter().enumerate() {
+            for r in refs {
                 let r#ref = TargetAddr::parse(r, &pkg)?;
                 addrs.push(r#ref.to_string());
                 inputs.push(Input {
@@ -943,12 +938,13 @@ impl ManagedDriver for Driver {
                     r#ref,
                     mode: InputMode::Standard,
                     origin: InputOrigin::Unspecified,
-                    origin_id: context_origin(group, i),
+                    origin_id: context_origin(group),
                     annotations: BTreeMap::new(),
                     hashed: true,
                     runtime: true,
                 });
             }
+            addrs.sort();
             context.push((group.clone(), addrs));
         }
 
@@ -976,7 +972,7 @@ impl ManagedDriver for Driver {
                 r#ref,
                 mode: InputMode::Standard,
                 origin: InputOrigin::Unspecified,
-                origin_id: format!("base|{name}"),
+                origin_id: base_origin(name),
                 annotations: out_of_context_root(&format!("base_{}", arg_key_segment(name))),
                 hashed: true,
                 runtime: true,
@@ -1489,33 +1485,29 @@ fn resolve_src_args(
     // same paths everywhere — one target built two ways, the usual case — so
     // disagreement is an error rather than a silently platform-dependent arg.
     let mut by_platform_group: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();
-    // The origins are enumerated from the def, which records every group and
-    // its deps, rather than decoded back out of the origin ids.
-    for (platform, group, addrs) in &def.platform_contexts {
+    // The ids are enumerated from the def, which records every group, rather
+    // than decoded back out of the inputs.
+    for (platform, group, _) in &def.platform_contexts {
         let root = req
             .sandbox_dir
             .join(format!("exec_{}_{group}", platform_segment(platform)));
-        for i in 0..addrs.len() {
-            for path in dep_files(req, &platform_ctx_origin(platform, group, i))? {
-                let rel = path.strip_prefix(&root).unwrap_or(&path);
-                by_platform_group
-                    .entry(group.clone())
-                    .or_default()
-                    .entry(platform.clone())
-                    .or_default()
-                    .push(rel.to_string_lossy().into_owned());
-            }
+        for path in dep_files(req, &platform_ctx_origin(platform, group))? {
+            let rel = path.strip_prefix(&root).unwrap_or(&path);
+            by_platform_group
+                .entry(group.clone())
+                .or_default()
+                .entry(platform.clone())
+                .or_default()
+                .push(rel.to_string_lossy().into_owned());
         }
     }
-    for (group, addrs) in &def.context {
-        for i in 0..addrs.len() {
-            for path in dep_files(req, &context_origin(group, i))? {
-                let rel = path.strip_prefix(context_dir).unwrap_or(&path);
-                by_group
-                    .entry(group.clone())
-                    .or_default()
-                    .push(rel.to_string_lossy().into_owned());
-            }
+    for (group, _) in &def.context {
+        for path in dep_files(req, &context_origin(group))? {
+            let rel = path.strip_prefix(context_dir).unwrap_or(&path);
+            by_group
+                .entry(group.clone())
+                .or_default()
+                .push(rel.to_string_lossy().into_owned());
         }
     }
     let mut args: BTreeMap<String, String> = by_group
@@ -1568,31 +1560,21 @@ fn resolve_named_contexts(
     def: &DockerBuildDef,
 ) -> anyhow::Result<BTreeMap<String, String>> {
     let mut out = BTreeMap::new();
-    for (name, _) in &def.bases {
-        let origin = format!("base|{name}");
-        let paths = dep_files(req, &origin)?;
-        anyhow::ensure!(
-            !paths.is_empty(),
-            "`bases` entry {name:?} produced no files in the sandbox"
-        );
-        // A dep's unpack list names *files*, never the directories holding them,
-        // so the layout root cannot be found by looking for a directory entry.
-        // Locate it by its marker instead: an OCI layout is exactly a tree with
-        // an `oci-layout` file at its root, which is also the thing buildx's
-        // `oci-layout://` wants pointed at.
-        let dir = paths
-            .iter()
-            .find(|p| p.file_name().is_some_and(|n| n == "oci-layout"))
-            .and_then(|p| p.parent())
-            .with_context(|| {
-                format!(
-                    "`bases` entry {name:?} is not an OCI layout directory: no `oci-layout` file \
-                     among {} staged path(s), the first being {:?}. Build the base with \
-                     `oci_pull(layout = True)` — a plain archive cannot be a build context.",
-                    paths.len(),
-                    paths.first()
-                )
-            })?;
+    for (name, dep) in &def.bases {
+        let paths = dep_files(req, &base_origin(name))?;
+        let attr = format!("`bases` entry {name:?}");
+        anyhow::ensure!(!paths.is_empty(), "{attr} produced no files in the sandbox");
+        // Not `layout_path`: buildx reads a layout tree, so the single archive
+        // that one also accepts is refused here.
+        let dir = only_layout(&paths, &attr, dep)?.with_context(|| {
+            format!(
+                "{attr} is not an OCI layout directory: no `oci-layout` file among {} staged \
+                 path(s), the first being {:?}. Build the base with `oci_pull(layout = True)` — \
+                 a plain archive cannot be a build context.",
+                paths.len(),
+                paths.first()
+            )
+        })?;
         out.insert(
             name.clone(),
             format!("oci-layout://{}", dir.to_string_lossy()),
@@ -1603,7 +1585,7 @@ fn resolve_named_contexts(
 
 #[cfg(test)]
 mod tests {
-    use super::super::testfake::{Sandbox, run_request};
+    use super::super::testfake::{Sandbox, assert_refuses_two_layouts, run_request};
     use super::*;
     use hcore::hasync::StdCancellationToken;
     use hcore::htvalue::Value;
@@ -1770,17 +1752,12 @@ exit 0
         h.finish()
     }
 
-    /// Which target fills which named slot must reach the key, and only the def
-    /// hash can carry it.
-    ///
-    /// `hashin` folds a *sorted, unlabeled multiset* of dep hashouts
-    /// (`engine/meta.rs`) — no origin_id, no address — and `inputs_result_meta`
-    /// folds every output group a dep has regardless of the `|group` selector on
-    /// the ref. So every swap below leaves `hashin` byte-identical while
-    /// changing what the build sees: the `SRC_*` args point at different files,
-    /// or a `FROM` resolves to a different image.
+    /// Which target is given which name changes what the build sees: the
+    /// `SRC_*` args point at different files, or a `FROM` resolves to a
+    /// different image. The def hash holds it, beside the id each input's key
+    /// record binds (`docs/CACHE_KEYS.md`).
     #[test]
-    fn swapping_targets_between_named_slots_changes_the_key() {
+    fn swapping_targets_between_names_changes_the_key() {
         let base = bare_def();
 
         let mut xy = base.clone();
@@ -2295,10 +2272,129 @@ exit 0
         )
     }
 
+    /// A group's deps are a set, in `context` and for one platform: listed in
+    /// another order they give the same ids and the same def hash. Each carries
+    /// the group as the name the author gave it, and so does a base.
+    #[tokio::test]
+    async fn the_order_of_a_context_groups_deps_is_not_in_the_key() {
+        let sbx = Sandbox::new("app");
+        let list = |addrs: [&str; 2]| {
+            Value::List(addrs.iter().map(|a| Value::String(a.to_string())).collect())
+        };
+        let of = async |addrs: [&str; 2]| {
+            let group = |g: &str| Value::Map(HashMap::from([(g.to_string(), list(addrs))]));
+            let resp = parse_in(
+                &sbx,
+                "//app:img",
+                cfg(&[
+                    ("context", group("lib")),
+                    platforms_of(&["linux/arm64"]),
+                    (
+                        "context_by_platform",
+                        Value::Map(HashMap::from([("linux/arm64".to_string(), group("bin"))])),
+                    ),
+                    (
+                        "bases",
+                        Value::Map(HashMap::from([(
+                            "alpine".to_string(),
+                            Value::String(":base".to_string()),
+                        )])),
+                    ),
+                ]),
+            )
+            .await;
+            let inputs: std::collections::BTreeSet<(String, String)> = resp
+                .target_def
+                .inputs
+                .iter()
+                .map(|i| (i.r#ref.r#ref.name.to_string(), i.origin_id.clone()))
+                .collect();
+            (resp.target_def.hash, inputs)
+        };
+
+        let (hash, inputs) = of([":a", ":b"]).await;
+        assert_eq!((hash, inputs.clone()), of([":b", ":a"]).await);
+        let want = [
+            ("a", "context_by_platform|11|linux/arm64|bin"),
+            ("a", "context|lib"),
+            ("b", "context_by_platform|11|linux/arm64|bin"),
+            ("b", "context|lib"),
+            ("base", "base|alpine"),
+        ]
+        .map(|(dep, id)| (dep.to_string(), id.to_string()));
+        assert_eq!(inputs, want.into());
+    }
+
+    /// `|` is legal in a group's name and in a platform, so the ids must not
+    /// rest on it: two deps under one id are one set, and trading their
+    /// contents would be served the old image.
+    #[test]
+    fn a_platform_and_a_group_make_an_id_of_their_own() {
+        assert_ne!(
+            platform_ctx_origin("linux/a", "b|c"),
+            platform_ctx_origin("linux/a|b", "c")
+        );
+        assert_ne!(
+            platform_ctx_origin("linux/arm/v7", "c"),
+            platform_ctx_origin("linux/arm_v7", "c")
+        );
+    }
+
+    /// `SRC_<GROUP>` lists what the group's deps staged by path, whatever order
+    /// they were staged in: the key does not hold it.
+    #[tokio::test]
+    async fn a_groups_src_arg_is_sorted() {
+        let sbx = Sandbox::new("app");
+        let group = |g: &str| {
+            Value::Map(HashMap::from([(
+                g.to_string(),
+                Value::List(vec![Value::String(":x".to_string())]),
+            )]))
+        };
+        let resp = parse_in(
+            &sbx,
+            "//app:img",
+            cfg(&[
+                ("context", group("lib")),
+                platforms_of(&["linux/arm64"]),
+                (
+                    "context_by_platform",
+                    Value::Map(HashMap::from([("linux/arm64".to_string(), group("bin"))])),
+                ),
+            ]),
+        )
+        .await;
+        let platform_root = sbx.dir.path().join("exec_linux_arm64_bin");
+        let ctx_id = context_origin("lib");
+        let platform_id = platform_ctx_origin("linux/arm64", "bin");
+        let rid = "req".to_string();
+        let args = |swap: bool| {
+            let mut lib = vec![sbx.pkg.join("a"), sbx.pkg.join("b")];
+            let mut bin = vec![platform_root.join("app/a"), platform_root.join("app/b")];
+            if swap {
+                lib.reverse();
+                bin.reverse();
+            }
+            let req = run_request(
+                &rid,
+                "hashin",
+                &resp.target_def,
+                &sbx,
+                &[(&ctx_id, lib), (&platform_id, bin)],
+            );
+            resolve_src_args(&req, resp.target_def.def::<DockerBuildDef>(), &sbx.ws)
+                .expect("resolve")
+        };
+        let got = args(false);
+        assert_eq!(got.get("SRC_LIB").map(String::as_str), Some("app/a app/b"));
+        assert_eq!(got.get("SRC_BIN").map(String::as_str), Some("app/a app/b"));
+        assert_eq!(got, args(true));
+    }
+
     /// Two variants of one target produce the same workspace-relative path, so
     /// they cannot both sit in `context`. Per-platform deps stage under their
-    /// own prefix, and the platform is in the origin id so a hash trace names
-    /// *the arm64 binary* rather than "a context dep".
+    /// own prefix, and the platform is in the origin id: trading two platforms'
+    /// deps changes the image.
     #[tokio::test]
     async fn per_platform_deps_stage_under_their_platform() {
         let sbx = Sandbox::new("app");
@@ -2320,7 +2416,7 @@ exit 0
             ("linux/amd64", "//cmd/server:bin@v=amd"),
             ("linux/arm64", "//cmd/server:bin@v=arm"),
         ] {
-            let origin = format!("context_by_platform|{}|bin|0", platform_segment(platform));
+            let origin = platform_ctx_origin(platform, "bin");
             let input = resp
                 .target_def
                 .inputs
@@ -2711,6 +2807,46 @@ exit 0
             )),
             "the base must point at the layout directory, got: {build}"
         );
+    }
+
+    /// A `bases` entry naming a group of two images used to build on whichever
+    /// the group listed first. The key does not bind that order, so swapping
+    /// them served the old build.
+    #[tokio::test]
+    async fn run_refuses_a_base_with_two_layouts() {
+        let sbx = Sandbox::new("app");
+        std::fs::write(sbx.pkg.join("Dockerfile"), "FROM base\n").expect("dockerfile");
+        let resp = parse_in(
+            &sbx,
+            "//app:img",
+            cfg(&[
+                ctx(),
+                (
+                    "bases",
+                    Value::Map(HashMap::from([(
+                        "base".to_string(),
+                        Value::String(":both".to_string()),
+                    )])),
+                ),
+            ]),
+        )
+        .await;
+        let bin = sbx.fake("docker", FAKE_DOCKER_OK);
+        let rid = "req".to_string();
+        let staged = sbx.two_layouts();
+        let req = run_request(
+            &rid,
+            "hashin",
+            &resp.target_def,
+            &sbx,
+            &[("base|base", staged)],
+        );
+        let err = Driver::with_binary(bin)
+            .run(req, &StdCancellationToken::new())
+            .await
+            .err()
+            .expect("two layouts must be refused");
+        assert_refuses_two_layouts(&format!("{err:#}"), "`bases` entry \"base\"", "//app:both");
     }
 
     /// A base that is not a layout at all (a `docker_build` tar, say) must say so

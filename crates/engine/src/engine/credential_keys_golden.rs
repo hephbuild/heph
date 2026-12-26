@@ -318,33 +318,47 @@ const GOLDEN_PRODUCER_WITH_CREDENTIAL: &str = "ad9ba7f9dbfac655";
 /// they hold last, after its closure's credentials. It moved once, on
 /// purpose, from [`GOLDEN_PRODUCER_WITH_CREDENTIAL`]'s shape, when the
 /// inputs joined the key; a producer with no hashed input keeps that shape.
+/// It moved again, on purpose, when each input started being keyed by where
+/// it is read as well as by what it holds.
 /// The parts are fixed values here; what resolves them is tested end to end
-/// (`crates/e2e/tests/credential.rs`, `editing_a_producers_source_file_…`).
+/// (`crates/e2e/tests/credential.rs`, `editing_a_producers_source_file_…`,
+/// and `crates/e2e/tests/e2e/credential_producer_key.rs`).
 #[test]
 fn golden_key_for_a_producer_with_hashed_inputs() {
     let config = producer_config_key(config_of(&s("//auth:minted")), "bash", &[0xde, 0xad]);
     let cred = hmodel::htaddr::parse_addr("//auth:g").expect("addr");
-    let inputs: BTreeMap<String, ProducerInputKey> = [
-        (
-            "//auth:_file_cluster.txt".to_string(),
-            ProducerInputKey::Hashouts(vec!["0011223344556677".to_string()]),
+    let input = |dep: &str, record: &[u8], from| ProducerInputKey {
+        consumer: "//auth:mint".to_string(),
+        record: record.to_vec(),
+        dep: dep.to_string(),
+        from,
+    };
+    let inputs = vec![
+        input(
+            "//auth:_file_cluster.txt",
+            b"deps|role|0011223344556677",
+            ProducerInputFrom::Record,
         ),
-        (
-            "//auth:nonce".to_string(),
-            ProducerInputKey::Def {
+        input(
+            "//auth:nonce",
+            b"deps|nonce",
+            ProducerInputFrom::Def {
                 driver: "bash".to_string(),
                 hash: vec![0xca, 0xfe],
             },
         ),
-    ]
-    .into_iter()
-    .collect();
+    ];
     assert_eq!(
-        producer_inputs_part(&BTreeMap::new()),
+        producer_inputs_part(Vec::new()),
         None,
         "a producer with no hashed input keys without the part"
     );
-    let part = producer_inputs_part(&inputs).expect("hashed inputs give a part");
+    assert_eq!(
+        producer_inputs_part(inputs.iter().rev().cloned().collect()),
+        producer_inputs_part(inputs.clone()),
+        "the order the inputs were met in is not keyed"
+    );
+    let part = producer_inputs_part(inputs).expect("hashed inputs give a part");
     assert_eq!(part, GOLDEN_PRODUCER_INPUTS_PART, "the inputs digest moved");
     let credential = super::producer_credential_parent(&cred, "0123456789abcdef");
     let key = crate::engine::credential_store::resolution_key(
@@ -363,9 +377,9 @@ fn golden_key_for_a_producer_with_hashed_inputs() {
     );
 }
 
-// Captured when a producer's hashed inputs joined its key.
-const GOLDEN_PRODUCER_INPUTS_PART: &str = "producer-inputs:db407161e1693fef";
-const GOLDEN_PRODUCER_WITH_INPUTS: &str = "5a6802f854983782";
+// Captured when a producer's inputs started being keyed by where each is read.
+const GOLDEN_PRODUCER_INPUTS_PART: &str = "producer-inputs:c5a937d42ad13669";
+const GOLDEN_PRODUCER_WITH_INPUTS: &str = "32e7ead1780bad7a";
 
 /// D21: every `heph.auth.*` presentation preset, on a source, keeps its key
 /// bytes, and so does every kind of literal presentation. The vendor

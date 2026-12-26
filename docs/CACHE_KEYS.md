@@ -13,9 +13,18 @@ key reads and every output group it skips, with the reason for each
 ## What the key holds
 
 The key is the driver's name, the target's def hash, then one **record** per
-hashed input, in input order. A record holds:
+hashed input, sorted. A record holds:
 
-- the input's mode (`standard`, `link` or `tool`);
+- the input's **`origin_id`**: the driver's own id for where the run reads the
+  input (`exec`'s is `dep|one` for a dep under `one`). heph binds its bytes and
+  reads nothing out of them. A group's members take the id of the reference to
+  the group. Inputs that share an id are keyed in no order;
+- the producer's address, for an input the driver annotates `source_map=true`,
+  and for no other;
+- whether it is staged, its mode (`standard`, `link` or `tool`), and the
+  driver's annotations on it, but the hint shown when a tool is missing;
+- for a tool, its producer's package, which is part of where it is staged:
+  `$TOOL_<G>_ROOT` is that package's directory;
 - the output group the reference selects (`//p:a|lib`), or "all";
 - the reference's filters (`//p:a[*.txt]`), sorted;
 - the dep's **keyed entries**, sorted: every support file of the dep, plus the
@@ -39,6 +48,12 @@ consumer even when the bytes it produces overall are the same.
   the filters and the content together. This, not the def hash, is what binds
   the selection for `hash_deps`, runners and Go deps, whose drivers leave the
   selection out of their def hash.
+- **A record says where its content is read.** Two inputs with different ids
+  that trade contents move the key. Two with one id do not: the run is shown
+  the same set of files. Renaming a producer that makes the same bytes moves no
+  key, unless the run is told its address. What an id must say for this to hold
+  is the driver's to keep: see
+  [For a driver author](#for-a-driver-author).
 - **A selection names a declared group (K3).** `//p:a|tpyo` on a dep that
   declares no output group `tpyo` is refused when the target's inputs are
   expanded, for every kind of input (`deps`, `tools`, `hash_deps`, a deferred
@@ -52,19 +67,58 @@ consumer even when the bytes it produces overall are the same.
   record whatever the selection, whether or not this target stages them.
   `--inputs` reports them with `reason: support_always_keyed`.
 
-## The key format moved once (K6)
+## For a driver author
 
-The key starts with a `k2` format record. Every key written before it moved
-once, on the upgrade that introduced it:
+`Input.origin_id` is yours: name it as you like. heph compares it for equality
+and puts its bytes in the key, and trusts it to keep these rules. A wrong id is
+a stale result, with no error.
+
+1. **It names where the run reads the input**, not which entry of a list the
+   input is.
+2. **Inputs the run treats as one unordered set share one id.** Sort what the
+   run is shown, or refuse more than one; never take the first of several. Put
+   a position in the id only when the order changes the result.
+3. **No producer's address in it.** A dep renamed with the same bytes keeps its
+   consumers cached.
+4. **A result that holds producers' addresses says so**: annotate the input
+   `source_map=true` (`SOURCE_MAP_ANNOTATION`), which is also how the run gets
+   them. The key then holds the address, a group's members' included.
+5. **An input merged from a `transitive` gets an id of its own** for the place
+   it joins, distinct from every id of the target's own inputs. Do not copy a
+   sandbox `Dep.id` or `Tool.id`.
+
+`Input.dep_name` is not the place: it is the name the target's author gave the
+dep, for approval notices and for selecting from a group, and is in no record.
+Only a driver built into heph sets it. A def from a plugin's driver that names
+an input is refused.
+
+What the builtin drivers do:
+
+| Inputs | Id |
+|---|---|
+| `exec`/`bash` `deps`, `hash_deps`, `runtime_deps`, `tools` | the option and the dep's name. Deps under one name are a set, listed by path |
+| the same, merged from a `transitive` | ids of their own, never shared with the target's own inputs, nor between hashed and unhashed ones. They still join the variables of the target's deps of that name (`$SRC_<name>`) |
+| `oci.image`'s `layers`, `oci.index`'s `images` | the position: a layer goes over the ones before it |
+| `oci.layer`'s `srcs`, `oci.docker_build`'s context groups | a set |
+| the sources of a Go compile or lint, and the reports a Go lint gate reads | the position: they are read in that order |
+| the other deps of a Go target | the dep's name |
+| `go.golist`'s deps, a relocating `group`'s deps | the dep's name, with `source_map=true`: the listing holds the addresses, and the paths a group matches are relative to each producer's package |
+| `${read://…}` and `${src://…}` in an option | the option's path and which of its producers it is, so two references in one option are two places. A target named by two options is one input, under the first |
+| `${read://…}` in a credential's declaration | the same, after the credential's position among those the target names that read something |
+
+## The key format (K6)
+
+The key starts with a format record, `k3`. Every key moves once on the upgrade
+that introduces a format:
 
 - every workspace rebuilds cold once;
-- a remote cache holds both generations until it is garbage-collected, and an
+- a remote cache holds every generation until it is garbage-collected, and an
   older and a newer heph can share a bucket safely: their keys never collide,
   and neither misreads the other's entries;
 - a downgrade finds its own older entries where they have not been trimmed.
 
-`heph inspect hashin` values changed with it. `k2` is never reused for a
-different format.
+`heph inspect hashin` values change with it. A format's name is never reused
+for a different one.
 
 ## Where the key holds more than the target reads
 
@@ -84,12 +138,12 @@ never the other way round.
   `via.reason: transitive_all_names`. A
   later release scopes it to the selected name, which moves those consumers'
   keys once.
-- **Moving a dep between names can miss the cache for `//p:G` consumers**
-  (E-N). Members are ordered by name, and the ids of the inputs inherited from
-  their `transitive` nest a member's position, which reaches the consumer's
-  def hash. So renaming a name, or moving a dep under another one, misses for
-  a consumer of the whole group when a later member has a `transitive`. The
-  name order is stable from now on.
+- **A driver's def hash can still hold its deps' addresses or order.** `exec`
+  and `bash` hold neither: `$SRC` and `$LIST_*` are sorted by path, so
+  renaming a dep, or reordering a list or a group's members, keeps them
+  cached. A target that needs an order uses named deps
+  (`$SRC_FIRST $SRC_SECOND`). Another driver may still hash the addresses it was given, and then
+  reruns on a rename.
 
 ## Where the key holds less than the target reads
 
@@ -104,3 +158,13 @@ its **build** sandbox, under the same `SRC_*`/`LIST_*` variables as `deps`.
 A build step that reads one is not keyed, so **a change to a runtime dep does
 not rebuild the target**. If the build reads it, declare it in `deps` (or
 `hash_deps`) instead.
+
+**The path a read-only input resolves to is unkeyed.** A dep under
+`read_only_deps` and a tool's support files can be links into a shared stage
+directory, whose path holds the address of the target that produced them. The
+key holds the content and not that address, so renaming the producer changes
+where the link points and keeps the consumer cached. The path inside the
+sandbox does not change. A run that resolves the link (`realpath`,
+`readlink -f`) and writes the result into its output was never reproducible:
+that path also holds heph's home, which differs between checkouts and machines.
+Write the path the target was given instead.

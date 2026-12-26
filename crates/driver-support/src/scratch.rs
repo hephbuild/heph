@@ -24,8 +24,8 @@
 /// mounts its directory. An input without it is an ordinary dependency.
 pub const SCRATCH_ANNOTATION: &str = "scratch";
 
-/// `origin_id` prefix for scratch inputs, matching the `dep|<group>|<i>` shape
-/// the other input kinds use.
+/// `origin_id` prefix for scratch inputs, followed by `|` and the reference's
+/// position. A scratch is unhashed, so its position reaches no cache key.
 ///
 /// Distinct from the dep prefixes so a scratch can never collide with a dep group
 /// literally named `scratch`, and so the id reads as what it is in `heph inspect`.

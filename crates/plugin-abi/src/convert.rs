@@ -1400,14 +1400,16 @@ fn input_origin_from_pb(o: Option<EnumValue<pb::InputOrigin>>) -> InputOrigin {
 }
 
 /// `hashed` and `runtime` are required: either decoding a dropped flag as
-/// `false` would silently change what the cache key covers. `origin` is
-/// optional and never fails the decode: it is display only. `dep_name` has
-/// no wire field (see [`target_def_to_pb`]), so a decoded input is unnamed.
+/// `false` would silently change what the cache key covers. So is a non-empty
+/// `origin_id`: dropped, it would put every input of the target under one id,
+/// and the key would no longer say which is read where. `origin` is optional
+/// and never fails the decode: it is display only. `dep_name` has no wire
+/// field (see [`target_def_to_pb`]), so a decoded input is unnamed.
 fn input_from_pb(i: pb::Input) -> anyhow::Result<Input> {
     Ok(Input {
         r#ref: target_addr_field(i.r#ref, "Input.ref")?,
         mode: input_mode_from_pb(i.mode)?,
-        origin_id: i.origin_id.unwrap_or_default(),
+        origin_id: required(i.origin_id.filter(|id| !id.is_empty()), "Input.origin_id")?,
         annotations: i.annotations.into_iter().collect(),
         hashed: required(i.hashed, "Input.hashed")?,
         runtime: required(i.runtime, "Input.runtime")?,
@@ -1718,11 +1720,10 @@ fn resources_to_pb(r: &Resources) -> buffa::__private::HashMap<String, String> {
         .collect()
 }
 
-/// Refuses an input with a `dep_name`: the name has no wire field. Only the
-/// builtin `group` driver names deps, and it runs in-process, so no def
-/// that crosses the seam carries one. A cdylib driver that set one would
-/// have it dropped, and `:G|x` would then select nothing named `x`; failing
-/// here says so instead.
+/// Refuses an input with a `dep_name`: the name has no wire field. Only an
+/// in-process driver names its inputs, and no def of one crosses the seam. A
+/// cdylib driver that set a name would have it dropped, and nothing would
+/// find the input by it; failing here says so instead.
 pub fn target_def_to_pb(td: &TargetDef) -> anyhow::Result<pb::TargetDef> {
     if let Some(named) = td.inputs.iter().find(|i| !i.dep_name.is_empty()) {
         anyhow::bail!(
@@ -5023,6 +5024,24 @@ nested: { a: 1, b: [x, y] }
         }
     }
 
+    /// An `origin_id` crosses the seam as it is, whatever it holds.
+    #[test]
+    fn input_origin_id_roundtrip() {
+        let sent = ["dep|a|b", "|", "\u{1f}\0é"];
+        let mut td = full_target_def();
+        td.inputs = sent
+            .iter()
+            .map(|origin_id| Input {
+                origin_id: (*origin_id).to_owned(),
+                ..input(InputMode::Standard, true, true)
+            })
+            .collect();
+        let wire = target_def_to_pb(&td).expect("encode");
+        let back = target_def_from_pb(via_bytes(&wire)).expect("decode");
+        let got: Vec<_> = back.inputs.iter().map(|i| i.origin_id.as_str()).collect();
+        assert_eq!(got, sent);
+    }
+
     /// `Input.origin` crosses both ways for every value, an input that does not
     /// say decodes as not said, and so does a value this build does not know:
     /// it is display only, so it never fails the `TargetDef` it rides on.
@@ -6315,6 +6334,11 @@ nested: { a: 1, b: [x, y] }
                 td(|p| p.inputs[0].r#ref.get_or_insert_default().r#ref = MessageField::none()),
             ),
             ("Input.mode", td(|p| p.inputs[0].mode = None)),
+            ("Input.origin_id", td(|p| p.inputs[0].origin_id = None)),
+            (
+                "Input.origin_id",
+                td(|p| p.inputs[0].origin_id = Some(String::new())),
+            ),
             ("Input.hashed", td(|p| p.inputs[0].hashed = None)),
             ("Input.runtime", td(|p| p.inputs[0].runtime = None)),
             ("Path.content", td(|p| p.outputs[0].paths[0].content = None)),

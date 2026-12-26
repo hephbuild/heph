@@ -17,13 +17,14 @@
 use anyhow::Context as _;
 use async_trait::async_trait;
 use hcore::debug_hash::DebugHasher;
+use hcore::hartifactcontent::PathFilter;
 use hcore::hasync::Cancellable;
 use hcore::hasync::retry::Retry;
 use hdriver_support::driver_managed::{ManagedDriver, ManagedRunRequest, ManagedRunResponse};
 use hplugin::driver::targetdef::{Input, InputMode, InputOrigin, TargetDef};
 use hplugin::driver::{
     ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, Deferred,
-    ParseRequest, ParseResponse, TargetAddr,
+    ParseRequest, ParseResponse, RunInput, TargetAddr, inputartifact,
 };
 use hplugin::htspec::Spec;
 use std::collections::BTreeMap;
@@ -32,7 +33,7 @@ use std::sync::Arc;
 use xxhash_rust::xxh3::Xxh3Default;
 
 use super::auth::RegistryCredentials;
-use super::{archive::Layout, dep_input, dep_single_file, ref_output, registry, write_ref};
+use super::{archive::Layout, dep_single_file, ref_output, registry, write_ref};
 
 /// The `origin_id` of the single image-archive dep input.
 const IMAGE_ORIGIN: &str = "image";
@@ -309,15 +310,8 @@ impl ManagedDriver for Driver {
             .request
             .resolve(&def.dest)
             .context("resolve oci_push `ref`")?;
-        let dest = render_ref(def.dest.raw(), &dest, || {
-            dep_input(&req, IMAGE_ORIGIN)?
-                .input
-                .artifact
-                .content
-                .hashout()
-                .context("read the image's hashout")
-        })
-        .context("substitute oci_push `ref`")?;
+        let dest = render_ref(def.dest.raw(), &dest, || image_hashout(&req))
+            .context("substitute oci_push `ref`")?;
         let layout =
             Layout::read(&path).with_context(|| format!("read the image to push from {path:?}"))?;
 
@@ -341,6 +335,39 @@ impl ManagedDriver for Driver {
 
         Ok(ManagedRunResponse::default())
     }
+}
+
+/// The hashout of the image to push. An `image` that is a group can hand over
+/// several artifacts; [`dep_single_file`] accepts them when they hold one file
+/// between them, and the hashout is that of the artifact holding it.
+fn image_hashout(req: &ManagedRunRequest<'_, '_>) -> anyhow::Result<String> {
+    let artifacts: Vec<&RunInput> = req
+        .inputs
+        .iter()
+        .map(|m| &m.input)
+        .filter(|i| {
+            i.origin_id == IMAGE_ORIGIN && matches!(i.artifact.r#type, inputartifact::Type::Dep)
+        })
+        .collect();
+    let mut image = None;
+    for i in &artifacts {
+        if artifacts.len() == 1 || stages_a_file(i)? {
+            image = Some(i);
+            break;
+        }
+    }
+    let image = image.context("the image dep handed over no file")?;
+    let hashout = image.artifact.content.hashout();
+    hashout.context("read the image's hashout")
+}
+
+/// Whether anything of `input`'s artifact passes its filters.
+fn stages_a_file(input: &RunInput) -> anyhow::Result<bool> {
+    let filters = PathFilter::new(&input.filters);
+    let paths = input.artifact.content.entry_paths();
+    let paths =
+        paths.with_context(|| format!("list the files of {}", input.source_addr.format()))?;
+    Ok(paths.iter().any(|p| filters.matches(p)))
 }
 
 #[cfg(test)]
@@ -582,7 +609,40 @@ mod tests {
         assert!(format!("{err:#}").contains("no hashout"), "{err:#}");
     }
 
-    /// Substitution is single-pass: whatever a `${read://…}` producer emits is a
+    /// An `image` that hands over several artifacts, one of them holding the
+    /// image, is tagged with that one's hashout wherever it is among them.
+    #[test]
+    fn image_hashout_is_of_the_artifact_that_holds_the_file() {
+        use super::super::testfake::{Sandbox, run_request};
+        use hplugin::driver::outputartifact::{self, OutputArtifact};
+        let sandbox = Sandbox::new("app");
+        let (id, def) = ("r".to_string(), TargetDef::default());
+        let artifact = |hashout: &str| {
+            Arc::new(OutputArtifact {
+                group: String::new(),
+                name: String::new(),
+                r#type: outputartifact::Type::Output,
+                content: outputartifact::Content::Raw(outputartifact::ContentRaw {
+                    data: vec![],
+                    path: "app/img.tar".to_string(),
+                    x: false,
+                }),
+                hashout: hashout.to_string(),
+            })
+        };
+        for empty_first in [true, false] {
+            let deps = [(IMAGE_ORIGIN, vec![]), (IMAGE_ORIGIN, vec![])];
+            let mut req = run_request(&id, "h", &def, &sandbox, &deps);
+            let (empty, image) = if empty_first { (0, 1) } else { (1, 0) };
+            req.inputs[empty].input.artifact.content = artifact("empty");
+            // Nothing in it matches, so it staged nothing.
+            req.inputs[empty].input.filters = vec!["other".to_string()];
+            req.inputs[image].input.artifact.content = artifact("image");
+            assert_eq!(image_hashout(&req).expect("hashout"), "image");
+        }
+    }
+
+    /// Substitution is single-pass:whatever a `${read://…}` producer emits is a
     /// value, never a template. Each of these came out of a producer.
     #[test]
     fn render_ref_never_interprets_a_producers_output() {

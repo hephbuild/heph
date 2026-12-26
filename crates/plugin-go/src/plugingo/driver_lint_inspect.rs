@@ -165,18 +165,22 @@ impl ManagedDriver for GoLintInspectDriver {
         let pkg = req.target_spec.addr.package.clone();
         let spec =
             GoLintInspectSpec::from(&req.target_spec.config).context("parse go_lint_inspect")?;
-        let mut inputs = dep_inputs(&spec.deps, &pkg, |group, i| match group {
-            "report" => DepShape {
-                annotations: BTreeMap::from([("unpack_root".to_string(), report_unpack_root(i))]),
-                runtime: true,
-            },
-            // One shared binary, listed per file so it can be exec'd.
-            GOVET_TOOL_GROUP => DepShape::staged(&[
-                hdriver_support::stage::READ_ONLY_ANNOTATION,
-                hdriver_support::stage::STAGE_PER_FILE_ANNOTATION,
-            ]),
-            _ => DepShape::staged(&[]),
-        })?;
+        let (mut inputs, deps) =
+            dep_inputs(&spec.deps, &pkg, &["report"], |group, i| match group {
+                "report" => DepShape {
+                    annotations: BTreeMap::from([(
+                        "unpack_root".to_string(),
+                        report_unpack_root(i),
+                    )]),
+                    runtime: true,
+                },
+                // One shared binary, listed per file so it can be exec'd.
+                GOVET_TOOL_GROUP => DepShape::staged(&[
+                    hdriver_support::stage::READ_ONLY_ANNOTATION,
+                    hdriver_support::stage::STAGE_PER_FILE_ANNOTATION,
+                ]),
+                _ => DepShape::staged(&[]),
+            })?;
         let (runner, runner_input) = super::runner::parse_runner_with_default(
             &spec.runner,
             self.default_runner.as_deref(),
@@ -186,7 +190,7 @@ impl ManagedDriver for GoLintInspectDriver {
 
         let def = GoLintInspectDef {
             report_builds: report_builds(&spec.deps, spec.report_builds, "go_lint_inspect")?,
-            deps: DepGroups::of(&spec.deps),
+            deps,
             module_path: spec.module_path,
             run_go: spec.run_go,
             runner,

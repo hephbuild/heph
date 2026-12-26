@@ -32,7 +32,9 @@ use xxhash_rust::xxh3::Xxh3Default;
 
 const SHELL_INIT_SH: &str = include_str!("./init.sh");
 
-const EXEC_DEF_FORMAT_VERSION: u32 = 1;
+/// 2: the def hash holds the names of the dep and tool groups, no longer their
+/// inputs.
+const EXEC_DEF_FORMAT_VERSION: u32 = 2;
 
 /// Supplies the builtin-utility shim directory, on demand.
 ///
@@ -90,15 +92,17 @@ struct TargetDef {
     /// spec, so `heph query` and `heph inspect def` never trigger a build. The
     /// value arrives at `run`, through `RunRequest::resolve`.
     pub run: Vec<hplugin::driver::Deferred<String>>,
-    /// Deps wired into SRC_*/LIST_* at runtime AND folded into the def hash
-    /// (their structure invalidates cache when group membership changes).
-    /// Built from `deps` and from transitive Deps with `hash=true, runtime=true`.
+    /// Deps wired into SRC_*/LIST_* at runtime and in the cache key: the group
+    /// names through the def hash, the inputs through the engine's record of
+    /// each (its `origin_id` and content, never its address or order). Built
+    /// from `deps` and from transitive Deps with `hash=true, runtime=true`.
     pub dep_group_inputs: BTreeMap<String, Vec<Input>>,
     /// Deps wired into SRC_*/LIST_* at runtime but intentionally excluded
     /// from the def hash. Built from `runtime_deps` and from transitive
     /// Deps with `hash=false, runtime=true`. Changing their addresses must
     /// not invalidate the cache — that's the whole point of `runtime_deps`.
     pub runtime_dep_group_inputs: BTreeMap<String, Vec<Input>>,
+    /// Tools, keyed as `dep_group_inputs` are.
     pub tool_group_inputs: BTreeMap<String, Vec<Input>>,
     /// Declared outputs (`out`), normalized and keyed by group. Folded into
     /// the def hash: the paths are wired into `$OUT`/`$OUT_<group>` and decide
@@ -143,10 +147,15 @@ impl Hash for TargetDef {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         EXEC_DEF_FORMAT_VERSION.hash(state);
         self.run.hash(state);
-        self.dep_group_inputs.hash(state);
+        // Names only. `$SRC_<G>` is set for a group whose deps staged nothing,
+        // so its name is the def's. What fills it is in the engine's record of
+        // each hashed input, and nothing else about an input may be added
+        // here: an address, an id or an index would move the key on a rename
+        // or a reorder the run cannot see.
+        hash_group_names(&self.dep_group_inputs, state);
         // runtime_dep_group_inputs intentionally excluded — runtime_deps
         // (and runtime-only transitives) must not affect the cache key.
-        self.tool_group_inputs.hash(state);
+        hash_group_names(&self.tool_group_inputs, state);
         hash_outputs_sans_codegen(&self.outputs, state);
         self.support_files.hash(state);
         self.env.hash(state);
@@ -158,6 +167,14 @@ impl Hash for TargetDef {
             "entrypoint".hash(state);
             mode.hash(state);
         }
+    }
+}
+
+/// The names of `groups`, in order.
+fn hash_group_names<H: std::hash::Hasher>(groups: &BTreeMap<String, Vec<Input>>, state: &mut H) {
+    state.write_usize(groups.len());
+    for name in groups.keys() {
+        name.as_str().hash(state);
     }
 }
 
@@ -284,13 +301,39 @@ fn sorted_by_group(m: HashMap<String, Vec<String>>) -> Vec<(String, Vec<String>)
 //
 // Their output is pinned by `exec_def_hash_golden_populated`.
 
+// What an input's `origin_id` starts with: `<prefix>|<group>`. The run reads
+// a group's inputs as one set, so they share an id and nothing in it says
+// where the target lists each. No prefix holds a `|`, so an id reads one way
+// whatever the group's name holds.
+//
+// This driver gives each prefix to one kind of input, hashed or not: staging
+// learns from the id which inputs the key holds. There is one exception, made
+// after `parse`: an introspect dep under `runtime_deps` expands to hashed
+// inputs of the same id. It only affects the order in which read-only inputs
+// are linked. An input merged from a dep's `transitive` joins the same
+// variables as the target's own, under a prefix of its own.
+const DEP: &str = "dep";
+const HASH_DEP: &str = "hash_dep";
+const RUNTIME_DEP: &str = "runtime_dep";
+const TOOL: &str = "tool";
+const TRANSITIVE_DEP: &str = "transitive_dep";
+const TRANSITIVE_HASH_DEP: &str = "transitive_hash_dep";
+const TRANSITIVE_RUNTIME_DEP: &str = "transitive_runtime_dep";
+/// Neither staged nor in the key.
+const TRANSITIVE_UNUSED_DEP: &str = "transitive_unused_dep";
+const TRANSITIVE_TOOL: &str = "transitive_tool";
+const TRANSITIVE_RUNTIME_TOOL: &str = "transitive_runtime_tool";
+
+/// The `origin_id` of the inputs of `group` that `prefix` is the kind of.
+fn origin_id(prefix: &str, group: &str) -> String {
+    format!("{prefix}|{group}")
+}
+
 /// The inputs a `{group: [addr]}` dep attribute declares, ordered by group.
 ///
-/// Sorted, not `HashMap` order: this is the order of `def.inputs`, and the
-/// transitive collector numbers each merged sandbox by an input's *position*
-/// in that list — a number that ends up in the merged dep/tool ids, and so in
-/// the def hash. Left in map order, a target with two or more dep groups hashes
-/// differently in every process and never hits its cache.
+/// Sorted, not `HashMap` order: this is the order of `def.inputs`, which is
+/// the order they are staged in, so in map order it would differ between
+/// processes.
 pub(crate) fn build_dep_inputs(
     pkg: &hmodel::htpkg::PkgBuf,
     deps: HashMap<String, Vec<String>>,
@@ -303,7 +346,7 @@ pub(crate) fn build_dep_inputs(
     let mut out = Vec::new();
     for (k, v) in sorted_by_group(deps) {
         let read_only = read_only_groups.contains(&k);
-        for (i, v) in v.into_iter().enumerate() {
+        for v in v {
             let annotations = if read_only {
                 BTreeMap::from([(
                     hdriver_support::stage::READ_ONLY_ANNOTATION.to_string(),
@@ -315,10 +358,10 @@ pub(crate) fn build_dep_inputs(
             out.push((
                 k.clone(),
                 Input {
-                    dep_name: String::new(),
+                    dep_name: k.clone(),
                     r#ref: TargetAddr::parse(&v, pkg)?,
                     mode: InputMode::Standard,
-                    origin_id: format!("{}|{}|{}", origin_prefix, k, i),
+                    origin_id: origin_id(origin_prefix, &k),
                     annotations,
                     hashed,
                     runtime,
@@ -337,14 +380,14 @@ pub(crate) fn build_tool_inputs(
 ) -> anyhow::Result<Vec<(String, Input)>> {
     let mut out = Vec::new();
     for (k, v) in sorted_by_group(tools) {
-        for (i, v) in v.into_iter().enumerate() {
+        for v in v {
             out.push((
                 k.clone(),
                 Input {
-                    dep_name: String::new(),
+                    dep_name: k.clone(),
                     r#ref: TargetAddr::parse(&v, pkg)?,
                     mode: InputMode::Tool,
-                    origin_id: format!("tool|{}|{}", k, i),
+                    origin_id: origin_id(TOOL, &k),
                     annotations: tool_annotations(),
                     hashed: true,
                     runtime: true,
@@ -367,8 +410,8 @@ pub(crate) fn build_tool_inputs(
 /// by basename, so it needs individual files listed — not the single
 /// subtree-root symlink the default staging emits.
 ///
-/// Hashed with the rest of `tool_group_inputs`, deliberately: a staged file has
-/// its write bits stripped, which a run can observe (and copy into an output).
+/// In the key, through each tool's record: a staged file has its write bits
+/// stripped, which a run can observe (and copy into an output).
 fn tool_annotations() -> BTreeMap<String, String> {
     BTreeMap::from([
         ("unpack_root".to_string(), TOOLS_UNPACK_ROOT.to_string()),
@@ -404,10 +447,17 @@ pub(crate) fn fold_transitive_inputs(
 ) {
     for tool in &sandbox.tools {
         let input = Input {
-            dep_name: String::new(),
+            dep_name: tool.group.clone(),
             r#ref: tool.r#ref.clone(),
             mode: InputMode::Tool,
-            origin_id: tool.id.clone(),
+            origin_id: origin_id(
+                if tool.hash {
+                    TRANSITIVE_TOOL
+                } else {
+                    TRANSITIVE_RUNTIME_TOOL
+                },
+                &tool.group,
+            ),
             annotations: tool_annotations(),
             hashed: tool.hash,
             runtime: true,
@@ -423,10 +473,20 @@ pub(crate) fn fold_transitive_inputs(
     }
     for dep in &sandbox.deps {
         let input = Input {
-            dep_name: String::new(),
+            dep_name: dep.group.clone(),
             r#ref: dep.r#ref.clone(),
             mode: InputMode::Standard,
-            origin_id: dep.id.clone(),
+            // Never the target that declared it: two deps handing down the
+            // same file hand down the same input.
+            origin_id: origin_id(
+                match (dep.hash, dep.runtime) {
+                    (true, true) => TRANSITIVE_DEP,
+                    (true, false) => TRANSITIVE_HASH_DEP,
+                    (false, true) => TRANSITIVE_RUNTIME_DEP,
+                    (false, false) => TRANSITIVE_UNUSED_DEP,
+                },
+                &dep.group,
+            ),
             annotations: BTreeMap::new(),
             hashed: dep.hash,
             runtime: dep.runtime,
@@ -602,6 +662,48 @@ pub(crate) fn merged_dep_groups<'d>(
             .extend(inputs.iter());
     }
     merged
+}
+
+/// `inputs` by `origin_id`, in the order each id is first seen: the inputs of
+/// one id share one list file, which holds the files of all of them.
+fn by_origin<'i>(inputs: impl IntoIterator<Item = &'i Input>) -> Vec<(&'i str, Vec<&'i Input>)> {
+    // A group's inputs have a handful of ids at most, one per prefix.
+    let mut out: Vec<(&str, Vec<&Input>)> = Vec::new();
+    for input in inputs {
+        match out.iter_mut().find(|(id, _)| *id == input.origin_id) {
+            Some((_, same)) => same.push(input),
+            None => out.push((&input.origin_id, vec![input])),
+        }
+    }
+    out
+}
+
+/// The tools of `group` by `origin_id`, the ones that win a file name first:
+/// the target's own, then those merged from a dep's `transitive`, the hashed
+/// before the runtime-only. By kind and not by where the group lists them,
+/// which for merged tools is the order of the deps, no part of the cache key.
+fn tools_by_precedence<'i>(group: &str, tools: &'i [Input]) -> Vec<(&'i str, Vec<&'i Input>)> {
+    let kinds =
+        [TOOL, TRANSITIVE_TOOL, TRANSITIVE_RUNTIME_TOOL].map(|prefix| origin_id(prefix, group));
+    let mut by_id = by_origin(tools);
+    by_id.sort_by_key(|(id, _)| kinds.iter().position(|kind| kind == id));
+    by_id
+}
+
+/// The references of `inputs` for a message about all of them, the first few
+/// spelled out: a group can hold hundreds.
+fn refs_label(inputs: &[&Input]) -> String {
+    const SHOWN: usize = 3;
+    let mut label = inputs
+        .iter()
+        .take(SHOWN)
+        .map(|i| i.r#ref.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if let Some(more) = inputs.len().checked_sub(SHOWN).filter(|n| *n > 0) {
+        label.push_str(&format!(" and {more} more"));
+    }
+    label
 }
 
 fn render_shell_init(run: &[String]) -> anyhow::Result<String> {
@@ -1701,7 +1803,7 @@ impl hdriver_support::driver_managed::ManagedDriver for Driver {
         let dep_inputs = build_dep_inputs(
             &pkg,
             spec.deps,
-            "dep",
+            DEP,
             InputOrigin::Deps,
             true,
             true,
@@ -1711,7 +1813,7 @@ impl hdriver_support::driver_managed::ManagedDriver for Driver {
         let hash_dep_inputs = build_dep_inputs(
             &pkg,
             spec.hash_deps,
-            "hash_dep",
+            HASH_DEP,
             InputOrigin::HashDeps,
             true,
             false,
@@ -1721,7 +1823,7 @@ impl hdriver_support::driver_managed::ManagedDriver for Driver {
         let runtime_dep_inputs = build_dep_inputs(
             &pkg,
             spec.runtime_deps,
-            "runtime_dep",
+            RUNTIME_DEP,
             InputOrigin::RuntimeDeps,
             false,
             true,
@@ -2239,9 +2341,9 @@ impl Driver {
 
         // Merge hashed and runtime-only dep groups so each group ends up
         // with a single SRC_*/LIST_* env entry covering both sources.
-        // `deps` come first to preserve their established input ordering;
-        // `runtime_deps` (also `runtime=true` transitives with `hash=false`)
-        // append after.
+        // The files are listed by staged path, compared bytewise: no order a
+        // target or a group lists its deps in reaches the run, which is what
+        // lets the cache key leave it out.
         let merged_dep_groups =
             merged_dep_groups(&def.dep_group_inputs, &def.runtime_dep_group_inputs);
 
@@ -2287,34 +2389,33 @@ impl Driver {
                     .with_context(|| format!("create dep list file {:?}", path))?;
                 std::io::BufWriter::new(f)
             };
-            let entry = env.entry(src_key).or_default();
-
-            for input in inputs {
-                if let Some(m) = dep_members_of(&input.origin_id).next() {
+            let mut files: Vec<String> = Vec::new();
+            for (origin_id, inputs) in by_origin(inputs.iter().copied()) {
+                if let Some(m) = dep_members_of(origin_id).next() {
                     let list_path = m.require_list_path()?;
-                    // Never the list's path: its name carries the origin id (O1).
+                    // Not the list's path, which says nothing to a user.
                     let managed_list_f = std::fs::File::open(list_path)
-                        .with_context(|| format!("open the dep list of {}", input.r#ref))?;
+                        .with_context(|| format!("open the dep list of {}", refs_label(&inputs)))?;
                     for line in std::io::BufReader::new(managed_list_f).lines() {
-                        let line =
-                            line.with_context(|| format!("read the dep list of {}", input.r#ref))?;
-                        if line.is_empty() {
-                            continue;
-                        }
-
-                        if !entry.is_empty() {
-                            entry.push(' ');
-                        }
-                        entry.push_str(&line);
-
-                        list_f
-                            .write_all(line.as_bytes())
-                            .with_context(|| format!("write to dep list (group={group})"))?;
-                        list_f.write_all("\n".as_bytes()).with_context(|| {
-                            format!("write newline to dep list (group={group})")
+                        let line = line.with_context(|| {
+                            format!("read the dep list of {}", refs_label(&inputs))
                         })?;
+                        if !line.is_empty() {
+                            files.push(line);
+                        }
                     }
                 }
+            }
+            files.sort_unstable();
+
+            let entry = env.entry(src_key).or_default();
+            for file in &files {
+                if !entry.is_empty() {
+                    entry.push(' ');
+                }
+                entry.push_str(file);
+                writeln!(list_f, "{file}")
+                    .with_context(|| format!("write to dep list (group={group})"))?;
             }
             // Explicit, so a failed write is an error rather than lost in
             // `BufWriter`'s drop.
@@ -2335,17 +2436,17 @@ impl Driver {
                 .with_context(|| format!("create tool bin dir {:?}", bin_dir))?;
 
             // Symlink each unique `bin/<filename>` exactly once. Two tool
-            // inputs producing the same filename — whether from the same
-            // source target referenced through multiple groups, or from
-            // distinct fs:* wrappers around the same on-disk binary — are
-            // treated as the same logical entry. The address-level
-            // invariant (no two engine inputs share `(r#ref, group)`) is
-            // enforced upstream by `Sandbox::merge_sandbox`; here we just
-            // skip the redundant symlink to avoid EEXIST.
+            // inputs can produce the same filename: the same source target
+            // referenced through multiple groups, distinct fs:* wrappers
+            // around the same on-disk binary, or two different tools. The
+            // first group by name wins, then in it the target's own tool over
+            // an inherited one (`tools_by_precedence`), then the smallest
+            // staged path: never the order the tools are listed in, which the
+            // cache key leaves out.
             //
-            // Multi-output tool refs produce N RunInputs sharing one
-            // origin_id; the bridge appends every output's file path to the
-            // same list file. The engine holds each output to 1 file: at link
+            // The tools of a group, and the outputs of each, are RunInputs
+            // sharing one origin_id; the bridge appends every one's file path
+            // to the same list file. The engine holds each output to 1 file: at link
             // (engine/link.rs) when its declaration counts them, else at run
             // over its artifacts (`Engine::inputs_result_exec`).
             let mut linked: std::collections::HashSet<std::ffi::OsString> =
@@ -2366,15 +2467,15 @@ impl Driver {
                 // when one group lists the same filename via multiple inputs.
                 let mut group_seen: std::collections::HashSet<std::ffi::OsString> =
                     std::collections::HashSet::new();
-                for input in inputs {
+                let mut files: Vec<String> = Vec::new();
+                for (origin_id, inputs) in tools_by_precedence(group, inputs) {
                     // Filter to Dep-type — Support inputs that travel with the
                     // tool target's deps share its origin_id but must not be
                     // symlinked into bin/.
                     //
-                    // Every member, not the first: a `group` used as a tool
-                    // expands into members sharing its origin_id, each with its
-                    // own `source_addr`, all appending to the one list file.
-                    let mut members = dep_members_of(&input.origin_id);
+                    // Every member, not the first: each tool of the id has its
+                    // own `source_addr`, and all append to the one list file.
+                    let mut members = dep_members_of(origin_id);
                     let Some(m) = members.next() else {
                         continue;
                     };
@@ -2406,18 +2507,21 @@ impl Driver {
                         }
                     }
                     let list_path = m.require_list_path()?;
-                    // Never the list's path: its name carries the origin id (O1).
+                    // Not the list's path, which says nothing to a user.
                     let list_f = std::fs::File::open(list_path).with_context(|| {
-                        format!("open the tool list of {} (group={group})", input.r#ref)
+                        format!(
+                            "open the tool list of {} (group={group})",
+                            refs_label(&inputs)
+                        )
                     })?;
-                    let mut any = false;
+                    let mut id_files: Vec<String> = Vec::new();
                     for line in std::io::BufReader::new(list_f).lines() {
-                        let file_path =
-                            line.with_context(|| format!("read the tool list of {}", input.r#ref))?;
+                        let file_path = line.with_context(|| {
+                            format!("read the tool list of {}", refs_label(&inputs))
+                        })?;
                         if file_path.is_empty() {
                             continue;
                         }
-                        any = true;
                         // Component-wise: `exec_tools/sdk` is not a prefix of
                         // `exec_tools/sdkx/…`. List lines are absolute paths
                         // under the unpack root, in OS and FUSE staging alike.
@@ -2426,44 +2530,49 @@ impl Driver {
                                 *holds_files = true;
                             }
                         }
-                        let filename = std::path::Path::new(&file_path)
-                            .file_name()
-                            .ok_or_else(|| {
-                                anyhow::anyhow!("tool file path has no filename: {}", file_path)
-                            })?
-                            .to_os_string();
-                        let bin_path = bin_dir.join(&filename);
-
-                        if group_seen.insert(filename.clone()) {
-                            let bin_path_str = bin_path.to_str().ok_or_else(|| {
-                                anyhow::anyhow!("bin path is not valid UTF-8: {:?}", bin_path)
-                            })?;
-                            let entry = env.entry(tool_key.clone()).or_default();
-                            if !entry.is_empty() {
-                                entry.push(' ');
-                            }
-                            entry.push_str(bin_path_str);
-                        }
-
-                        if !linked.insert(filename.clone()) {
-                            continue;
-                        }
-                        #[cfg(unix)]
-                        std::os::unix::fs::symlink(&file_path, &bin_path).with_context(|| {
-                            format!("symlink tool {file_path:?} -> {bin_path:?}")
-                        })?;
-                        #[cfg(not(unix))]
-                        std::fs::copy(&file_path, &bin_path)
-                            .with_context(|| format!("copy tool {file_path:?} -> {bin_path:?}"))?;
+                        id_files.push(file_path);
                     }
-                    if !any {
-                        anyhow::bail!("tool {} produced no files", input.r#ref);
+                    if id_files.is_empty() {
+                        anyhow::bail!("tool {} produced no files", refs_label(&inputs));
                     }
+                    id_files.sort_unstable();
+                    files.append(&mut id_files);
                     roots.extend(
                         candidates
                             .into_iter()
                             .filter_map(|(root, holds_files)| holds_files.then_some(root)),
                     );
+                }
+
+                for file_path in files {
+                    let filename = std::path::Path::new(&file_path)
+                        .file_name()
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("tool file path has no filename: {}", file_path)
+                        })?
+                        .to_os_string();
+                    let bin_path = bin_dir.join(&filename);
+
+                    if group_seen.insert(filename.clone()) {
+                        let bin_path_str = bin_path.to_str().ok_or_else(|| {
+                            anyhow::anyhow!("bin path is not valid UTF-8: {:?}", bin_path)
+                        })?;
+                        let entry = env.entry(tool_key.clone()).or_default();
+                        if !entry.is_empty() {
+                            entry.push(' ');
+                        }
+                        entry.push_str(bin_path_str);
+                    }
+
+                    if !linked.insert(filename) {
+                        continue;
+                    }
+                    #[cfg(unix)]
+                    std::os::unix::fs::symlink(&file_path, &bin_path)
+                        .with_context(|| format!("symlink tool {file_path:?} -> {bin_path:?}"))?;
+                    #[cfg(not(unix))]
+                    std::fs::copy(&file_path, &bin_path)
+                        .with_context(|| format!("copy tool {file_path:?} -> {bin_path:?}"))?;
                 }
             }
 
@@ -5277,7 +5386,7 @@ mod tests {
         def.hash(&mut h);
         assert_eq!(
             format!("{:016x}", h.finish()),
-            "7004d3d29737c598",
+            "d1190213987d3ea9",
             "retyping `run` must not move the def hash — see the doc comment"
         );
 
@@ -5618,34 +5727,147 @@ mod tests {
         Ok(())
     }
 
-    const EXEC_DEF_GOLDEN_POPULATED: &str = r#"exec parse: 2db0f453468bbcdb
-  dep|sdk|0 //tools/go:sdk hashed=true runtime=true {}
-  dep|srcs|0 //app:a hashed=true runtime=true {}
-  dep|srcs|1 //app:b hashed=true runtime=true {}
-  hash_dep||0 //app:hashed hashed=true runtime=false {}
-  runtime_dep||0 //app:rt hashed=false runtime=true {}
-  tool||0 //tools:jq hashed=true runtime=true {"read_only": "true", "stage_per_file": "true", "unpack_root": "tools"}
-  tool||1 //tools:yq hashed=true runtime=true {"read_only": "true", "stage_per_file": "true", "unpack_root": "tools"}
-  tool|cc|0 //toolchain:gcc hashed=true runtime=true {"read_only": "true", "stage_per_file": "true", "unpack_root": "tools"}
+    /// One id per (kind, group), whatever the group's name holds: a hashed and
+    /// an unhashed input never share one, nor a merged one and the target's
+    /// own. Every input goes by the name of its group.
+    #[test]
+    fn an_origin_id_is_of_one_kind_and_one_group() -> anyhow::Result<()> {
+        use hplugin::driver::sandbox::{Dep, Mode, Sandbox, Tool};
+        let pkg = hmodel::htpkg::PkgBuf::from("");
+        let groups = ["", "a", "a|b", "b", "dep|a", "transitive_dep|a"];
+        let declared = || -> HashMap<String, Vec<String>> {
+            groups
+                .iter()
+                .map(|g| {
+                    (
+                        (*g).to_owned(),
+                        vec!["//p:x".to_owned(), "//p:y".to_owned()],
+                    )
+                })
+                .collect()
+        };
+        let mut inputs: Vec<Input> = Vec::new();
+        for (prefix, origin, hashed, runtime) in [
+            (DEP, InputOrigin::Deps, true, true),
+            (HASH_DEP, InputOrigin::HashDeps, true, false),
+            (RUNTIME_DEP, InputOrigin::RuntimeDeps, false, true),
+        ] {
+            let built = build_dep_inputs(
+                &pkg,
+                declared(),
+                prefix,
+                origin,
+                hashed,
+                runtime,
+                &Default::default(),
+            )?;
+            inputs.extend(built.into_iter().map(|(_, i)| i));
+        }
+        inputs.extend(
+            build_tool_inputs(&pkg, declared())?
+                .into_iter()
+                .map(|(_, i)| i),
+        );
+
+        let mut sandbox = Sandbox::default();
+        let mut n = 0_usize;
+        for group in groups {
+            for hash in [true, false] {
+                for runtime in [true, false] {
+                    n += 1;
+                    sandbox.push_dep(Dep {
+                        r#ref: TargetAddr::parse(&format!("//t:d{n}"), &pkg)?,
+                        mode: Mode::None,
+                        group: group.to_owned(),
+                        runtime,
+                        hash,
+                        // What an own dep's id could look like.
+                        id: "dep|a".to_owned(),
+                    });
+                }
+                sandbox.push_tool(Tool {
+                    r#ref: TargetAddr::parse(&format!("//t:t{n}"), &pkg)?,
+                    group: group.to_owned(),
+                    hash,
+                    id: "tool|a".to_owned(),
+                });
+            }
+        }
+        fold_transitive_inputs(
+            &sandbox,
+            &mut inputs,
+            &mut BTreeMap::new(),
+            &mut BTreeMap::new(),
+            &mut BTreeMap::new(),
+        );
+
+        let mut kinds: HashMap<&str, _> = HashMap::new();
+        for i in &inputs {
+            let kind = (
+                i.origin.label(),
+                matches!(i.mode, InputMode::Tool),
+                i.hashed,
+                i.runtime,
+                i.dep_name.as_str(),
+            );
+            assert_eq!(
+                *kinds.entry(&i.origin_id).or_insert(kind),
+                kind,
+                "{}",
+                i.origin_id
+            );
+        }
+        // Own deps, hash deps, runtime deps and tools; merged deps of each
+        // (hash, runtime) and tools of each hash.
+        assert_eq!(kinds.len(), groups.len() * (4 + 4 + 2));
+        Ok(())
+    }
+
+    /// A message about a group names its first deps, and says how many more.
+    #[test]
+    fn refs_label_is_bounded() -> anyhow::Result<()> {
+        let inputs = build_tool_inputs(
+            &hmodel::htpkg::PkgBuf::from("p"),
+            HashMap::from([(
+                String::new(),
+                [":a", ":b", ":c", ":d", ":e"].map(str::to_owned).to_vec(),
+            )]),
+        )?;
+        let inputs: Vec<&Input> = inputs.iter().map(|(_, i)| i).collect();
+        assert_eq!(refs_label(&inputs[..1]), "//p:a");
+        assert_eq!(refs_label(&inputs[..3]), "//p:a, //p:b, //p:c");
+        assert_eq!(refs_label(&inputs), "//p:a, //p:b, //p:c and 2 more");
+        Ok(())
+    }
+
+    const EXEC_DEF_GOLDEN_POPULATED: &str = r#"exec parse: f1fc277eba179fb9
+  dep|sdk //tools/go:sdk hashed=true runtime=true {}
+  dep|srcs //app:a hashed=true runtime=true {}
+  dep|srcs //app:b hashed=true runtime=true {}
+  hash_dep| //app:hashed hashed=true runtime=false {}
+  runtime_dep| //app:rt hashed=false runtime=true {}
+  tool| //tools:jq hashed=true runtime=true {"read_only": "true", "stage_per_file": "true", "unpack_root": "tools"}
+  tool| //tools:yq hashed=true runtime=true {"read_only": "true", "stage_per_file": "true", "unpack_root": "tools"}
+  tool|cc //toolchain:gcc hashed=true runtime=true {"read_only": "true", "stage_per_file": "true", "unpack_root": "tools"}
   runner //tools/devenv:runner hashed=true runtime=false {}
-exec apply_transitive: fe449c83c9d9db5e
-  dep|sdk|0 //tools/go:sdk hashed=true runtime=true {}
-  dep|srcs|0 //app:a hashed=true runtime=true {}
-  dep|srcs|1 //app:b hashed=true runtime=true {}
-  hash_dep||0 //app:hashed hashed=true runtime=false {}
-  runtime_dep||0 //app:rt hashed=false runtime=true {}
-  tool||0 //tools:jq hashed=true runtime=true {"read_only": "true", "stage_per_file": "true", "unpack_root": "tools"}
-  tool||1 //tools:yq hashed=true runtime=true {"read_only": "true", "stage_per_file": "true", "unpack_root": "tools"}
-  tool|cc|0 //toolchain:gcc hashed=true runtime=true {"read_only": "true", "stage_per_file": "true", "unpack_root": "tools"}
+exec apply_transitive: f365ab36edbd818e
+  dep|sdk //tools/go:sdk hashed=true runtime=true {}
+  dep|srcs //app:a hashed=true runtime=true {}
+  dep|srcs //app:b hashed=true runtime=true {}
+  hash_dep| //app:hashed hashed=true runtime=false {}
+  runtime_dep| //app:rt hashed=false runtime=true {}
+  tool| //tools:jq hashed=true runtime=true {"read_only": "true", "stage_per_file": "true", "unpack_root": "tools"}
+  tool| //tools:yq hashed=true runtime=true {"read_only": "true", "stage_per_file": "true", "unpack_root": "tools"}
+  tool|cc //toolchain:gcc hashed=true runtime=true {"read_only": "true", "stage_per_file": "true", "unpack_root": "tools"}
   runner //tools/devenv:runner hashed=true runtime=false {}
-  _transitive_x_0_tool_t0 //tools/node:node hashed=true runtime=true {"read_only": "true", "stage_per_file": "true", "unpack_root": "tools"}
-  _transitive_x_0_dep_d0 //lib:mods hashed=true runtime=true {}
-  _transitive_x_0_dep_d1 //lib:rt_only hashed=false runtime=true {}
-  _transitive_x_0_dep_d2 //lib:hash_only hashed=true runtime=false {}
-exec+coreutils parse: d4f9869fc82e648b
-exec+coreutils apply_transitive: a6a30f5238850bcb
-bash parse: 2db0f453468bbcdb
-bash apply_transitive: fe449c83c9d9db5e
+  transitive_tool|node //tools/node:node hashed=true runtime=true {"read_only": "true", "stage_per_file": "true", "unpack_root": "tools"}
+  transitive_dep|lib //lib:mods hashed=true runtime=true {}
+  transitive_runtime_dep|lib //lib:rt_only hashed=false runtime=true {}
+  transitive_hash_dep|lib //lib:hash_only hashed=true runtime=false {}
+exec+coreutils parse: 574b5c0f9125ac13
+exec+coreutils apply_transitive: a3774218652d6cc5
+bash parse: f1fc277eba179fb9
+bash apply_transitive: f365ab36edbd818e
 "#;
 
     /// `entrypoint = False` is no flag at all: the golden's exec and bash def
@@ -5681,7 +5903,7 @@ bash apply_transitive: fe449c83c9d9db5e
             let mut config = golden_populated_config();
             config.insert("entrypoint".to_string(), Value::Bool(false));
             let def = parse(driver(), config).await?;
-            assert_eq!(String::from_utf8_lossy(&def.hash), "2db0f453468bbcdb");
+            assert_eq!(String::from_utf8_lossy(&def.hash), "f1fc277eba179fb9");
             assert!(def.entrypoint.is_none());
             let json = serde_json::to_string(&def)?;
             assert!(!json.contains("entrypoint"), "{json}");
@@ -5782,7 +6004,7 @@ bash apply_transitive: fe449c83c9d9db5e
         let sdk = td
             .inputs
             .iter()
-            .find(|i| i.origin_id.starts_with("dep|gosdk|"))
+            .find(|i| i.origin_id == "dep|gosdk")
             .expect("gosdk dep input present");
         assert_eq!(
             sdk.annotations
@@ -5795,7 +6017,7 @@ bash apply_transitive: fe449c83c9d9db5e
         let src = td
             .inputs
             .iter()
-            .find(|i| i.origin_id.starts_with("dep|src|"))
+            .find(|i| i.origin_id == "dep|src")
             .expect("src dep input present");
         assert!(
             !src.annotations
@@ -6675,12 +6897,10 @@ bash apply_transitive: fe449c83c9d9db5e
         Ok(())
     }
 
-    /// `LIST_SRC_<G>` lists a group's deps in the order the def declares them,
-    /// whatever order the inputs arrive in and however their origin ids sort
-    /// as strings (`dep|libs|10` before `dep|libs|2`). The go plugin's links
-    /// pair the n-th line with the n-th import path on this (SANDBOX.md).
+    /// `LIST_SRC_<G>` lists a group's files by staged path, whatever order the
+    /// def declares its deps in: the cache key leaves that order out.
     #[tokio::test]
-    async fn dep_list_follows_the_declared_order() -> anyhow::Result<()> {
+    async fn dep_list_is_sorted_by_path() -> anyhow::Result<()> {
         let driver = Driver::new_exec().with_host_path();
         let ctoken = StdCancellationToken::new();
         let tmp = tempfile::tempdir()?;
@@ -6755,7 +6975,7 @@ bash apply_transitive: fe449c83c9d9db5e
             )
             .await?;
 
-        let want: String = (0..N).map(|i| format!("{}\n", file(i))).collect();
+        let want: String = (0..N).rev().map(|i| format!("{}\n", file(i))).collect();
         assert_eq!(std::fs::read_to_string(&out)?, want);
         Ok(())
     }
@@ -7721,14 +7941,13 @@ bash apply_transitive: fe449c83c9d9db5e
              with transitive inputs"
         );
 
-        // With the toolbox off the transitive def hash is pinned to what it was
-        // before the toolbox's version reached this path: a workspace that
-        // leaves the toolbox off keeps every key it has. (It moved once, when a
-        // hashed transitive literal like `TR_VAR` moved from `pass_env` to `env`.)
+        // With the toolbox off the transitive def hash is pinned: a workspace
+        // that leaves the toolbox off keeps every key it has. Update only
+        // alongside a deliberate `EXEC_DEF_FORMAT_VERSION` bump.
         let off = parse_and_apply_transitive(&Driver::new_exec(), sandbox).await?;
         assert_eq!(
             String::from_utf8_lossy(&off.hash),
-            "29ceb3f7543c5520",
+            "5c91d58c23b71a63",
             "the toolbox-off transitive def hash must not move"
         );
         Ok(())

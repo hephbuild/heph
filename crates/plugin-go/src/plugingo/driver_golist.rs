@@ -291,9 +291,11 @@ impl Hash for GolistDefHash<'_> {
         // Flips the `go list` command line, and with it which fields come back
         // populated — so it must key the cache.
         def.with_test.hash(state);
-        // A slice hashes exactly as the `Vec` the def used to hold did (length
-        // prefix, then each element), so the def hash did not move.
-        dep_inputs.hash(state);
+        // Sorted: `go list` reads the staged tree, so the order the deps are
+        // listed in changes nothing.
+        let mut sorted: Vec<&Input> = dep_inputs.iter().collect();
+        sorted.sort_by_cached_key(|i| (i.origin_id.as_str(), i.r#ref.to_string()));
+        sorted.hash(state);
         def.thirdparty_download_addr.hash(state);
         def.firstparty.hash(state);
         // The toolchain's content reaches the key through its tool input's
@@ -326,10 +328,13 @@ impl ManagedDriver for GoGolistDriver {
 
         let spec = GoGolistSpec::from(&req.target_spec.config).context("parse go_golist config")?;
 
-        // Parse deps (srcfiles, modfiles). Source deps keep the source-map
-        // annotation so golist can map codegen output back to its target.
-        let dep_inputs = crate::plugingo::deps::dep_inputs(&spec.deps, &pkg, |_, _| {
-            DepShape::staged(&[hdriver_support::driver_managed::SOURCE_MAP_ANNOTATION])
+        // Parse deps (srcfiles, modfiles). Every one of them is in the source
+        // map, so golist can map codegen output back to its target. The run
+        // writes those addresses into `package_addrs.bin`, and the annotation
+        // is what puts the producer's address, a group's members' included, in
+        // the key. `go list` reads the staged tree, so the groups are sets.
+        let (dep_inputs, _) = crate::plugingo::deps::dep_inputs(&spec.deps, &pkg, &[], |_, _| {
+            DepShape::staged(&[hplugin::driver::targetdef::SOURCE_MAP_ANNOTATION])
         })?;
 
         // The toolchain, as the tool `go`: read-only and staged per file (I3).
@@ -1294,7 +1299,7 @@ mod tests {
 
         let src = inputs
             .iter()
-            .find(|i| i.origin_id == "dep|srcfiles|0")
+            .find(|i| i.origin_id == "dep|srcfiles")
             .expect("srcfiles input present");
         assert!(
             !src.annotations
@@ -1316,8 +1321,40 @@ mod tests {
         );
         let resp = driver().parse(req, &ct).await.unwrap();
         let inputs = &resp.target_def.inputs;
-        assert!(inputs.iter().any(|i| i.origin_id == "dep|modfiles|0"));
-        assert!(inputs.iter().any(|i| i.origin_id == "dep|srcfiles|0"));
+        assert!(inputs.iter().any(|i| i.origin_id == "dep|modfiles"));
+        assert!(inputs.iter().any(|i| i.origin_id == "dep|srcfiles"));
+    }
+
+    /// `package_addrs.bin` holds the address of the target behind each source
+    /// file. The annotation is what puts that address in the key: a dep without
+    /// it would let a renamed producer hit a result naming the old one.
+    #[tokio::test]
+    async fn every_dep_puts_its_producers_address_in_the_key() {
+        let ct = noop_ctoken();
+        let req = make_parse_request(
+            "mylib",
+            "example.com/mylib",
+            vec![
+                ("modfiles", vec!["//go.mod:_go_mod"]),
+                ("srcfiles", vec!["//mylib:_go_src", "//mylib:gen"]),
+                ("anything_else", vec!["//mylib:x"]),
+            ],
+        );
+        let resp = driver().parse(req, &ct).await.expect("parse");
+        let deps: Vec<_> = resp
+            .target_def
+            .inputs
+            .iter()
+            .filter(|i| i.origin == hplugin::driver::targetdef::InputOrigin::Deps)
+            .collect();
+        assert_eq!(deps.len(), 4);
+        for i in deps {
+            assert!(
+                hplugin::driver::targetdef::wants_source_map(&i.annotations),
+                "{} is not in the source map",
+                i.r#ref.r#ref.format()
+            );
+        }
     }
 
     // Regression: dep groups came from a HashMap, so dep_inputs Vec order varied
@@ -1357,8 +1394,32 @@ mod tests {
 
         assert_eq!(ids_a, ids_b, "dep input order must be stable across parses");
         // Verify it's sorted by group name (asrc < modfiles < zsrc).
-        assert_eq!(ids_a, vec!["dep|asrc|0", "dep|modfiles|0", "dep|zsrc|0"]);
+        assert_eq!(ids_a, vec!["dep|asrc", "dep|modfiles", "dep|zsrc"]);
         assert_eq!(resp_a.target_def.hash, resp_b.target_def.hash);
+    }
+
+    /// The deps of a group are a set: listing them in another order keeps the
+    /// def hash. What each dep is, its output and filters included, does not.
+    #[tokio::test]
+    async fn the_order_of_a_groups_deps_is_not_in_the_def_hash() {
+        let ct = noop_ctoken();
+        let hash = |deps: Vec<&'static str>| {
+            let req = make_parse_request("mylib", "example.com/mylib", vec![("srcfiles", deps)]);
+            let ct = &ct;
+            async move {
+                let resp = driver().parse(req, ct).await.expect("parse");
+                resp.target_def.hash
+            }
+        };
+        let listed = hash(vec!["//mylib:a", "//mylib:b|x", "//mylib:b|y[*.go]"]).await;
+        assert_eq!(
+            listed,
+            hash(vec!["//mylib:b|y[*.go]", "//mylib:b|x", "//mylib:a"]).await
+        );
+        assert_ne!(
+            listed,
+            hash(vec!["//mylib:a", "//mylib:b|x", "//mylib:b|y"]).await
+        );
     }
 
     #[tokio::test]

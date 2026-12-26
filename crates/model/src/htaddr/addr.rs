@@ -401,10 +401,9 @@ mod tests {
         assert_eq!(a.hash_str(), b.hash_str());
     }
 
-    /// `frozen_hash_str` reaches def hashes (transitive origin ids, a query
-    /// input's `_origin`), so its bytes must not move. Pinned to a constant:
-    /// a comparison against something that also changed would pass while both
-    /// drifted.
+    /// `frozen_hash_str` reaches def hashes (a query input's `_origin`), so
+    /// its bytes must not move. Pinned to a constant: a comparison against
+    /// something that also changed would pass while both drifted.
     #[test]
     fn frozen_hash_str_is_pinned() {
         assert_eq!(

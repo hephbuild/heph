@@ -357,6 +357,7 @@ inspect hashin	addr	string	free	default
 inspect hashin	hashin	string	free	default
 inspect hashin	inputs	[object]?	free	default
 inspect hashin	inputs[].addr	string	free	default
+inspect hashin	inputs[].address_keyed	bool	free	default
 inspect hashin	inputs[].filters	[string]	free	default
 inspect hashin	inputs[].filters_ignored_by_content	bool	free	default
 inspect hashin	inputs[].keyed	[object]	free	default
@@ -373,6 +374,7 @@ inspect hashin	inputs[].mode	"link"	free	default
 inspect hashin	inputs[].mode	"standard"	free	default
 inspect hashin	inputs[].mode	"tool"	free	default
 inspect hashin	inputs[].mode	string	free	default
+inspect hashin	inputs[].origin_id	string	free	default
 inspect hashin	inputs[].selection	string	free	default
 inspect hashin	inputs[].skipped	[object]	free	default
 inspect hashin	inputs[].skipped[].group	string	free	default

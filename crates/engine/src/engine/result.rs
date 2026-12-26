@@ -8430,7 +8430,7 @@ impl Engine {
         // (deferred and credential edges carry no name and would read as
         // mixed). Defs are memoized: one scan per def.
         let parsed_def = res.target_def;
-        check_dep_names(&parsed_def, &driver.name)?;
+        check_inputs(&parsed_def, &driver.name)?;
         let mut def = rewrite_query_inputs(parsed_def, addr, &spec.provider);
         // Expand the engine-baked `//@heph/introspect:outputs` magic input into
         // one `@heph/fs` input per declared output path of this target. Done
@@ -8488,7 +8488,7 @@ impl Engine {
         def.inputs
             .extend(crate::engine::deferred::inputs_for(&deferred_refs));
 
-        let (all_transitive, merged_transitives) = if apply_transitive {
+        let (all_transitive, mut merged_transitives) = if apply_transitive {
             let (sb, merged) = Arc::clone(&self)
                 .collect_transitive_deps(rs.clone(), addr, &def.inputs)
                 .await?;
@@ -8513,6 +8513,13 @@ impl Engine {
             Some(sb) if !sb.empty() => {
                 let parsed_resources = def.resources.clone();
                 let parsed_timeout = def.timeout;
+                let mut parsed_ids = rustc_hash::FxHashSet::default();
+                for Input { origin_id, .. } in &def.inputs {
+                    if !parsed_ids.contains(origin_id) {
+                        parsed_ids.insert(origin_id.clone());
+                    }
+                }
+                let parsed_len = def.inputs.len();
                 let res = driver
                     .driver
                     .apply_transitive(
@@ -8538,6 +8545,8 @@ impl Engine {
                 }
                 transitive.resources = parsed_resources;
                 transitive.timeout = parsed_timeout;
+                check_merged_inputs(&transitive, &driver.name, &parsed_ids, parsed_len)?;
+                merged_transitives.note_inputs(&parsed_ids, &transitive.inputs);
                 transitive
             }
             _ => def,
@@ -8605,19 +8614,22 @@ impl Engine {
         // all. A value that shapes a run and moves no cache key is the
         // silently-wrong-build direction; carrying it here makes the producer an
         // ordinary hashed dependency of the thing that actually uses it.
-        for rc in &resolved_credentials {
-            def.inputs
-                .extend(crate::engine::deferred::inputs_for_labelled(
-                    &rc.deferred,
-                    Some(&rc.addr),
-                ));
-        }
+        def.inputs
+            .extend(crate::engine::deferred::inputs_through_credentials(
+                resolved_credentials.iter().map(|rc| rc.deferred.as_slice()),
+            ));
 
         // Validate approval notices against the finalized input set at definition
-        // time — before any result resolution or execution — so a notice naming a
-        // non-existent input group fails fast and identically on every path.
-        Self::validate_approval(&spec, addr, def.inputs.iter().map(|i| i.origin_id.as_str()))
-            .with_context(|| "approval")?;
+        // time — before any result resolution or execution — so a notice naming
+        // no input fails fast and identically on every path.
+        Self::validate_approval(
+            &spec,
+            addr,
+            def.inputs
+                .iter()
+                .map(|i| crate::engine::approval::notice_name(&i.dep_name, i.origin)),
+        )
+        .with_context(|| "approval")?;
         // Same seam for `resources`: a pool the engine does not have fails at
         // definition time, on every path, and so in `heph validate`.
         def.demand = self.validate_resources(addr, &def.resources)?;
@@ -8724,7 +8736,7 @@ impl Engine {
                     if let Some(transitive) = transitive {
                         // `frozen_hash_str` digests the whole addr and formats it, so
                         // build the id only once something will actually merge under
-                        // it. Frozen: the id reaches the consumer's def hash.
+                        // it.
                         let hash = spec.addr.frozen_hash_str();
                         let id = crate::engine::expand::transitive_id(&hash, i);
                         anyhow::Ok(Some((id, transitive, spec, group)))
@@ -9030,29 +9042,31 @@ impl Engine {
     }
 }
 
-/// D13: refuses a parsed def whose dep names group expansion could not read
-/// one way. Only a transparent def may name its deps ([`Input::dep_name`]),
-/// and then every dep, so `|x` on it has one meaning; its names are its
-/// inputs' distinct names ([`dep_names`](crate::engine::group_select::dep_names)).
-/// Enforced here rather than left to the group driver, since any driver can
-/// return a transparent def.
+/// Refuses a parsed def with an input that has no [`Input::origin_id`]: the
+/// cache key could not say where the run reads it.
+///
+/// D13: also one whose dep names group expansion could not read one way. Any
+/// def may name its deps ([`Input::dep_name`]), but a transparent one names every dep or none, so `|x` on it has one meaning; its names are
+/// its inputs' distinct names
+/// ([`dep_names`](crate::engine::group_select::dep_names)). Enforced here
+/// rather than left to the group driver, since any driver can return a
+/// transparent def.
 ///
 /// Runs on the driver's inputs alone: the engine appends deferred and
 /// credential edges, unnamed, after it.
-fn check_dep_names(def: &TargetDef, driver: &str) -> anyhow::Result<()> {
-    let Some(named) = def.inputs.iter().find(|i| !i.dep_name.is_empty()) else {
-        return Ok(());
-    };
-    let addr = &def.addr;
-    if !def.transparent {
+fn check_inputs(def: &TargetDef, driver: &str) -> anyhow::Result<()> {
+    if let Some(i) = def.inputs.iter().find(|i| i.origin_id.is_empty()) {
+        let addr = &def.addr;
         anyhow::bail!(
-            "{addr}: driver {driver} named the dep {} \"{}\", but only a transparent def may \
-             name its deps",
-            named.r#ref,
-            named.dep_name,
+            "{addr}: driver {driver} returned its input {} with no origin_id",
+            i.r#ref
         );
     }
+    if !def.transparent || !crate::engine::group_select::names_deps(def) {
+        return Ok(());
+    }
     if let Some(unnamed) = def.inputs.iter().find(|i| i.dep_name.is_empty()) {
+        let addr = &def.addr;
         anyhow::bail!(
             "{addr}: driver {driver} returned a transparent def that mixes named and unnamed deps \
              ({} is unnamed, the def declares [{}]); name every dep or none",
@@ -9063,9 +9077,45 @@ fn check_dep_names(def: &TargetDef, driver: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Refuses a def after `apply_transitive` when an input the driver merged into
+/// it has no [`Input::origin_id`], or one of the target's own inputs' ids: the
+/// key could not tell what the target declares from what it inherits.
+///
+/// `parsed` holds the ids of the `parsed_len` inputs the def had before. A
+/// driver hands those back beside the merged ones, so more inputs than that
+/// under their ids means a merged one took one.
+fn check_merged_inputs(
+    def: &TargetDef,
+    driver: &str,
+    parsed: &rustc_hash::FxHashSet<String>,
+    parsed_len: usize,
+) -> anyhow::Result<()> {
+    let addr = &def.addr;
+    if let Some(i) = def.inputs.iter().find(|i| i.origin_id.is_empty()) {
+        anyhow::bail!(
+            "{addr}: driver {driver} merged the transitive input {} with no origin_id",
+            i.r#ref
+        );
+    }
+    let mut under_parsed = def
+        .inputs
+        .iter()
+        .filter(|i| parsed.contains(&i.origin_id))
+        .skip(parsed_len);
+    if let Some(i) = under_parsed.next() {
+        anyhow::bail!(
+            "{addr}: driver {driver} merged a transitive input ({}) under origin_id {:?}, which \
+             one of the target's own inputs has; a merged input needs an id of its own",
+            i.r#ref,
+            i.origin_id,
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod dep_name_check_tests {
-    use super::check_dep_names;
+    use super::{check_inputs, check_merged_inputs};
     use crate::engine::driver::TargetAddr;
     use crate::engine::driver::targetdef::{Input, InputMode, TargetDef};
     use hmodel::htpkg::PkgBuf;
@@ -9074,11 +9124,51 @@ mod dep_name_check_tests {
         let mut i = Input::standard(
             TargetAddr::parse(addr, &PkgBuf::from("")).expect("addr"),
             InputMode::Standard,
-            String::new(),
+            "id".to_owned(),
             Default::default(),
         );
         i.dep_name = name.to_owned();
         i
+    }
+
+    #[test]
+    fn an_input_without_an_origin_id_is_refused() {
+        let mut d = def(false, vec![dep("//p:a", ""), dep("//p:b", "")]);
+        d.inputs[1].origin_id.clear();
+        let err = refusal(&d, "exec");
+        assert_eq!(
+            err,
+            "//p:G: driver exec returned its input //p:b with no origin_id"
+        );
+    }
+
+    #[test]
+    fn a_merged_input_without_an_id_of_its_own_is_refused() {
+        // Two of the target's own inputs share an id: they are one set.
+        let own = [dep("//p:a", ""), dep("//p:b", "")];
+        let parsed: rustc_hash::FxHashSet<String> =
+            own.iter().map(|i| i.origin_id.clone()).collect();
+        let check = |merged: &[&str]| {
+            let inputs = own.iter().cloned().chain(merged.iter().map(|id| {
+                let mut i = dep("//p:t", "");
+                i.origin_id = (*id).to_owned();
+                i
+            }));
+            check_merged_inputs(&def(false, inputs.collect()), "exec", &parsed, own.len())
+                .map_err(|e| e.to_string())
+        };
+
+        check(&[]).expect("nothing merged");
+        check(&["transitive", "transitive"]).expect("ids of their own");
+        assert_eq!(
+            check(&["transitive", ""]).expect_err("no id"),
+            "//p:G: driver exec merged the transitive input //p:t with no origin_id"
+        );
+        assert_eq!(
+            check(&["transitive", "id"]).expect_err("an own input's id"),
+            "//p:G: driver exec merged a transitive input (//p:t) under origin_id \"id\", which \
+             one of the target's own inputs has; a merged input needs an id of its own"
+        );
     }
 
     fn def(transparent: bool, inputs: Vec<Input>) -> TargetDef {
@@ -9091,7 +9181,7 @@ mod dep_name_check_tests {
     }
 
     fn refusal(d: &TargetDef, driver: &str) -> String {
-        check_dep_names(d, driver).expect_err("refused").to_string()
+        check_inputs(d, driver).expect_err("refused").to_string()
     }
 
     /// A transparent def names every dep or none; the mixed refusal lists
@@ -9118,29 +9208,29 @@ mod dep_name_check_tests {
         );
 
         let all_named = def(true, vec![dep("//p:b", "lib"), dep("//p:a", "data")]);
-        check_dep_names(&all_named, "group").expect("all named");
+        check_inputs(&all_named, "group").expect("all named");
         let none_named = def(true, vec![dep("//p:a", ""), dep("//p:b", "")]);
-        check_dep_names(&none_named, "group").expect("none named");
-        check_dep_names(&def(true, vec![]), "group").expect("no deps");
+        check_inputs(&none_named, "group").expect("none named");
+        check_inputs(&def(true, vec![]), "group").expect("no deps");
     }
 
-    /// A name is refused on any def that is not transparent. The check sees
-    /// the driver's inputs only: the engine appends its unnamed deferred and
-    /// credential edges after it (`get_def_inner`), so a named transparent
-    /// def plus those is not taken for mixed.
+    /// A def that is not transparent names any of its deps, or none: nobody
+    /// selects by them. The check sees the driver's inputs only: the engine
+    /// appends its unnamed deferred and credential edges after it
+    /// (`get_def_inner`), so a named transparent def plus those is not taken
+    /// for mixed.
     #[test]
-    fn dep_name_only_on_transparent_defs() {
-        let err = refusal(&def(false, vec![dep("//p:a", "lib")]), "exec");
-        assert!(err.contains("only a transparent def"), "{err}");
-        assert!(err.contains("exec") && err.contains("\"lib\""), "{err}");
-        check_dep_names(&def(false, vec![dep("//p:a", "")]), "exec").expect("unnamed is fine");
+    fn only_a_transparent_def_names_all_or_none() {
+        let mixed = vec![dep("//p:a", "lib"), dep("//p:b", "")];
+        check_inputs(&def(false, mixed), "exec").expect("mixed is fine");
+        check_inputs(&def(false, vec![dep("//p:a", "")]), "exec").expect("unnamed is fine");
 
         // What the engine appends after the check: an unnamed edge would read
         // as mixed, which is why the check runs before it.
         let mut parsed = def(true, vec![dep("//p:a", "lib")]);
-        check_dep_names(&parsed, "group").expect("named transparent def");
+        check_inputs(&parsed, "group").expect("named transparent def");
         parsed.inputs.push(dep("//p:read", ""));
-        assert!(check_dep_names(&parsed, "group").is_err());
+        assert!(check_inputs(&parsed, "group").is_err());
     }
 }
 

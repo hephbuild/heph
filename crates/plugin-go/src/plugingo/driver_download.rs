@@ -391,8 +391,8 @@ impl ManagedDriver for GoDownloadDriver {
             "go.download: `version` is required"
         );
 
-        let mut inputs =
-            crate::plugingo::deps::dep_inputs(&spec.deps, &pkg, |_, _| DepShape::staged(&[]))?;
+        let (mut inputs, _) =
+            crate::plugingo::deps::dep_inputs(&spec.deps, &pkg, &[], |_, _| DepShape::staged(&[]))?;
 
         // The toolchain, as the tool `go`: read-only and staged per file (I3).
         let (toolchain, toolchain_name) =

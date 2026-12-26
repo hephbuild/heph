@@ -678,7 +678,7 @@ async fn missing_dep_names_the_declaring_call() -> anyhow::Result<()> {
         .expect("deps on line 2")
         + 1;
     // The declarer's words alone: no dependent's internal option id
-    // (`dep||0` of //b:x), and not the not-found again after them.
+    // (`dep|` of //b:x), and not the not-found again after them.
     assert_eq!(
         f.record.diagnostic.message,
         format!(
@@ -753,6 +753,37 @@ async fn missing_transitive_dep_blames_declarer() -> anyhow::Result<()> {
     assert_eq!(m.declarer.format(), "//c:y");
     m.assert_says_option(Some("transitive.deps"));
     assert_not_blamed(&r, &["//a:root", "//b:x"]);
+    Ok(())
+}
+
+/// `//c:y` declares `//d:present|tpyo`, an output group `//d:present` has not,
+/// in its `deps`, and also inherits it from `//c:lib`, which hands it down.
+/// Each of the two mistakes is named after its own declaration.
+#[tokio::test]
+async fn a_dep_declared_and_inherited_is_blamed_on_its_own_declaration() -> anyhow::Result<()> {
+    for deps in [
+        r#"deps = ["//d:present|tpyo", "//c:lib"]"#,
+        r#"deps = ["//c:lib", "//d:present|tpyo"]"#,
+    ] {
+        let ws = chain_to_c("", &[("d", D_PRESENT)]);
+        let lib = t("lib", r#"transitive = {"deps": ["//d:present|tpyo"]}"#);
+        ws.write_build_file("c", &format!("{lib}\n{}", t("y", deps)));
+        let r = run(&ws.engine, "//a:root").await;
+        let causes = &r.assert_blames("//c:y").record.causes;
+        let mut named: Vec<&str> = causes
+            .iter()
+            .filter_map(|said| Some(said.split_once(": //d:present declares no")?.0))
+            .collect();
+        named.sort_unstable();
+        assert_eq!(
+            named,
+            [
+                r#"//c:lib: input "//d:present|tpyo" in `transitive.deps`"#,
+                r#"//c:y: input "//d:present|tpyo" in `deps`"#,
+            ],
+            "{deps}"
+        );
+    }
     Ok(())
 }
 

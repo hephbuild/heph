@@ -8,9 +8,17 @@
 //!
 //! - `hash` is the def hash itself, readable.
 //! - `inputs`, `outputs` and `raw_def` are an xxh3 of their JSON serialization.
+//! - `ids` is each input's `origin_id`, in input order, readable: `inputs`
+//!   covers them too.
 //!
 //! A moved `hash` invalidates every cached target of that driver: update it only
 //! alongside a deliberate format-version bump.
+//!
+//! Every `inputs`, and the `raw_def` of each driver that keeps its dep groups on
+//! it, moved when a dep's id became its group's (or its place in an ordered
+//! group), and with them the `hash` of `golist`, `compile` and `testmain`, which
+//! hold ids. No format version moved with it: the key format `k3` of the same
+//! change moved every key.
 
 use super::driver_compile::GoCompileDriver;
 use super::driver_download::GoDownloadDriver;
@@ -47,14 +55,16 @@ struct Pin {
     inputs: u64,
     outputs: u64,
     raw_def: u64,
+    ids: Vec<String>,
 }
 
-fn golden(hash: &str, inputs: u64, outputs: u64, raw_def: u64) -> Pin {
+fn golden(hash: &str, inputs: u64, outputs: u64, raw_def: u64, ids: &[&str]) -> Pin {
     Pin {
         hash: hash.to_string(),
         inputs,
         outputs,
         raw_def,
+        ids: ids.iter().map(|id| id.to_string()).collect(),
     }
 }
 
@@ -80,6 +90,7 @@ async fn pin(driver: &impl ManagedDriver, spec: TargetSpec) -> Pin {
         inputs: xxh3_json(&def.inputs),
         outputs: xxh3_json(&def.outputs),
         raw_def: xxh3_json(&*def.raw_def),
+        ids: def.inputs.iter().map(|i| i.origin_id.clone()).collect(),
     }
 }
 
@@ -151,10 +162,21 @@ async fn compile() {
     assert_eq!(
         pin(&driver, spec).await,
         golden(
-            "1295e51d639792ec",
-            13766703830203519830,
+            "9742abe9552fd94b",
+            2139656455397443645,
             10521890657529364954,
-            8852280943964926235
+            11694811752405077846,
+            &[
+                "ordered_dep|0|",
+                "ordered_dep|1|",
+                "dep|embed_src",
+                "dep|embed_src",
+                "dep|golist",
+                "dep|lib",
+                "tool|go",
+                "runner",
+                "scratch|0",
+            ]
         )
     );
 }
@@ -198,10 +220,18 @@ async fn golist() {
     assert_eq!(
         pin(&driver, spec).await,
         golden(
-            "4e69625215da074d",
-            2414018511364007198,
+            "a6be05c5c8e4d997",
+            13362641135854464002,
             14850982951679174278,
-            10067372677690474052
+            10067372677690474052,
+            &[
+                "dep|modfiles",
+                "dep|srcfiles",
+                "dep|srcfiles",
+                "runner",
+                "tool|go",
+                "scratch|0",
+            ]
         )
     );
 }
@@ -240,9 +270,16 @@ async fn lint() {
         pin(&driver, spec).await,
         golden(
             "2788e645b4eefd22",
-            16675999465236129799,
+            1247890772536014872,
             1760905735178133697,
-            12540567007242450015
+            11916531079875452250,
+            &[
+                "ordered_dep|0|",
+                "dep|govet_tool",
+                "dep|lib",
+                "dep|std_facts",
+                "runner",
+            ]
         )
     );
 }
@@ -282,9 +319,17 @@ async fn lint_facts() {
         pin(&driver, spec).await,
         golden(
             "29ff301c5f5c804c",
-            7238797024172024311,
+            17775197695660789327,
             13400901634279069699,
-            2567582979433793028
+            6499587937982863148,
+            &[
+                "ordered_dep|0|",
+                "dep|facts_example_com_other",
+                "dep|govet_tool",
+                "dep|lib_io",
+                "dep|std_facts",
+                "runner",
+            ]
         )
     );
 }
@@ -311,9 +356,10 @@ async fn lint_std_facts() {
         pin(&driver, spec).await,
         golden(
             "7da65d82dac49af0",
-            15119662138548630288,
+            6324673030186227949,
             14731874694752946588,
-            10815478826754342418
+            15169614812831549214,
+            &["dep|govet_tool", "tool|go", "runner"]
         )
     );
 }
@@ -325,6 +371,14 @@ fn report_deps() -> Value {
         ("", &["//app/lib:a.go"]),
     ])
 }
+
+/// The ids of [`report_deps`].
+const REPORT_IDS: &[&str] = &[
+    "dep|",
+    "dep|config",
+    "ordered_dep|0|report",
+    "ordered_dep|1|report",
+];
 
 #[tokio::test]
 async fn lint_gate() {
@@ -339,9 +393,10 @@ async fn lint_gate() {
         pin(&GoLintGateDriver::new(), spec).await,
         golden(
             "8b1a0743a988b02a",
-            561984990895316533,
+            13753831968713311870,
             9444422325801888874,
-            14804639945453709835
+            2119275398982815444,
+            REPORT_IDS
         )
     );
 }
@@ -360,9 +415,10 @@ async fn lint_fix() {
         pin(&GoLintFixDriver::new(), spec).await,
         golden(
             "8b1a0743a988b02a",
-            561984990895316533,
+            13753831968713311870,
             7464485803555944410,
-            14804639945453709835
+            2119275398982815444,
+            REPORT_IDS
         )
     );
 }
@@ -390,9 +446,16 @@ async fn lint_inspect() {
         pin(&driver, spec).await,
         golden(
             "a9dfc29a36c2e8a2",
-            185385327930870833,
+            8245645976752040948,
             8416522964742841179,
-            11090311864318981379
+            1815768191593274430,
+            &[
+                "dep|config",
+                "dep|govet_tool",
+                "ordered_dep|0|report",
+                "ordered_dep|1|report",
+                "runner",
+            ]
         )
     );
 }
@@ -411,6 +474,9 @@ fn format_spec(driver: &str) -> TargetSpec {
     )
 }
 
+/// The ids of [`format_spec`].
+const FORMAT_IDS: &[&str] = &["dep|", "dep|", "dep|config", "dep|govet_tool", "runner"];
+
 #[tokio::test]
 async fn format() {
     let driver = GoFormatDriver::fix().with_default_runner(Some(RUNNER.to_string()));
@@ -418,9 +484,10 @@ async fn format() {
         pin(&driver, format_spec("go_format")).await,
         golden(
             "6f840dba3c8960a2",
-            7132676117301867560,
+            17387409079030362943,
             9887955642903338788,
-            9852110652163183987
+            12625720049536090569,
+            FORMAT_IDS
         )
     );
 }
@@ -432,9 +499,10 @@ async fn format_check() {
         pin(&driver, format_spec("go_format_check")).await,
         golden(
             "b826610abe9904c0",
-            7132676117301867560,
+            17387409079030362943,
             9444422325801888874,
-            14868607915334334841
+            7776065526241545597,
+            FORMAT_IDS
         )
     );
 }
@@ -462,9 +530,10 @@ async fn download() {
         pin(&driver, spec).await,
         golden(
             "fb6dd787db4c9bb6",
-            1492208509732696999,
+            14776155187340786240,
             15567405449820001154,
-            2403700923670545465
+            2403700923670545465,
+            &["tool|go", "runner", "scratch|0"]
         )
     );
 }
@@ -508,9 +577,17 @@ async fn link() {
         pin(&driver, spec).await,
         golden(
             "747838461db719c7",
-            9290822630863787891,
+            5716814595557719309,
             6768305426914331700,
-            8555262861495075733
+            8555262861495075733,
+            &[
+                "dep|lib_example_com_app_dep",
+                "dep|lib_fmt",
+                "dep|link_deps",
+                "dep|testmain",
+                "tool|go",
+                "runner",
+            ]
         )
     );
 }
@@ -536,10 +613,17 @@ async fn testmain() {
         pin(&GoTestmainDriver, spec).await,
         golden(
             // Moved by GO_TESTMAIN_FORMAT_VERSION 4 (D16's check after the run).
-            "2382d7db813fd701",
-            13364168438215395042,
+            "1e26741c47d062a4",
+            10405318663693461409,
             15317576171529450432,
-            4012289759480614559
+            14639456915884861670,
+            &[
+                "dep|golist",
+                "dep|golist",
+                "dep|test",
+                "dep|xtest",
+                "dep|xtest",
+            ]
         )
     );
 }
@@ -563,7 +647,8 @@ async fn toolchain() {
             "11c569d9ea4b4a56",
             9444422325801888874,
             11215949886407070152,
-            3845124157220098524
+            3845124157220098524,
+            &[]
         )
     );
 }

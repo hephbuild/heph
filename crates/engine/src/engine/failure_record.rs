@@ -2672,8 +2672,7 @@ mod tests {
 
     /// `//a:root → //b:x → //c:y`, `//c:y` declaring `//d:missing`: the
     /// declarer's message is its `MissingDep`'s words alone. No dependent's
-    /// `InputDefFailed` puts its internal option id (`dep||0`) or `//c:y`
-    /// before it, and the not-found under it, which it says, does not
+    /// `InputDefFailed` puts its `origin_id` (`dep|lib`) or `//c:y` before it, and the not-found under it, which it says, does not
     /// follow it (`: target not found: //d:missing`).
     #[test]
     fn a_missing_dep_message_is_its_own_words_once() {
@@ -2700,7 +2699,7 @@ mod tests {
                 shared.context(InputDefFailed {
                     input: addr(input),
                     declarer: addr(declarer),
-                    origin_id: "dep||0".to_owned(),
+                    origin_id: "dep|lib".to_owned(),
                 }),
                 Boundary::GetDef,
                 &addr(declarer),

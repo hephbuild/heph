@@ -361,7 +361,7 @@ pub(crate) const GO_TOOLS_UNPACK_ROOT: &str = "gotools";
 pub(crate) const TOOLCHAIN_TOOL_GROUP: &str = "go";
 
 /// The `origin_id` of the toolchain tool input: the tool group `go` (D8).
-pub(crate) const TOOLCHAIN_TOOL_ORIGIN: &str = "tool|go|0";
+pub(crate) const TOOLCHAIN_TOOL_ORIGIN: &str = "tool|go";
 
 /// What the engine's error says when a toolchain is not one file (D19, D33):
 /// the migration from a directory output, before and after. The engine
@@ -484,7 +484,7 @@ pub(crate) struct GoToolchain {
 const STAGED_LISTED_MAX: usize = 20;
 
 /// `paths` relative to `root` where they are under it, one per line, capped.
-fn staged_listing(paths: &[std::path::PathBuf], root: &std::path::Path) -> String {
+pub(crate) fn staged_listing(paths: &[std::path::PathBuf], root: &std::path::Path) -> String {
     if paths.is_empty() {
         return "  (nothing)".to_string();
     }
