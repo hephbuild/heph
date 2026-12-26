@@ -52,10 +52,11 @@ A driver never puts a dep's address in its def hash: a test
 first-party driver, renames its deps, and fails on a driver it has no entry
 for.
 
-The consumers of a `group` that moves files follow the same rule. Their keys
-hold the paths its transform gives, not the transform and not the package its
-patterns matched against, so moving one of its deps moves their keys when a
-path comes out different, and only then.
+A [`relocate`](RELOCATE.md) follows the same rule. It places a file by the path
+its dep gives and by its own options, never by the dep's package or address, so
+its key holds neither. Its consumers' keys hold each file's path in the dep and
+its new path, not the options that gave them, so moving the dep moves their
+keys when a path comes out different, and only then.
 
 These still hold an address:
 
@@ -63,7 +64,6 @@ These still hold an address:
 |---|---|
 | `${read://…}`, `${src://…}` and `${runtime_read://…}` in a driver option | The def hash covers the option as written, and the address is part of its text. The run gets only the value or the path, so renaming the producer reruns the consumer for nothing. |
 | `go.golist` | Its run writes the address of each file's target to its output, and the address of the module download. Its `deps` are source-mapped. |
-| A `group` that moves files | Its patterns match relative to the package of the target each file came from, so its own key holds its deps' addresses (they are source-mapped). It is never cached itself, and its consumers' keys hold no address. |
 | `oci.load` without a `tag` | The repository it loads into the daemon is named after the image's address. Set `tag` to choose the name. |
 
 A plugin's own driver can also hash the addresses it was given. Nothing in the
@@ -136,7 +136,7 @@ What the builtin drivers do:
 | `oci.layer`'s `srcs`, `oci.docker_build`'s context groups | a set |
 | the sources of a Go compile or lint, and the reports a Go lint gate reads | the position: they are read in that order |
 | the other deps of a Go target | the dep's name |
-| `go.golist`'s deps, a relocating `group`'s deps | the dep's name, with `source_map=true`: the listing holds the addresses, and the paths a group matches are relative to each producer's package |
+| `go.golist`'s deps | the dep's name, with `source_map=true`: the listing holds the addresses |
 | `${read://…}` and `${src://…}` in an option | the option's path and which of its producers it is, so two references in one option are two places. A target named by two options is one input, under the first |
 | `${read://…}` in a credential's declaration | the same, after the credential's position among those the target names that read something |
 

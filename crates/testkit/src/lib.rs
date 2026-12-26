@@ -399,7 +399,7 @@ impl Workspace {
             }
             return Err(anyhow::anyhow!("{}", msg.trim_end()));
         }
-        Ok(batch.ok)
+        Ok(batch.ok.into_iter().map(|(_, result)| result).collect())
     }
 
     pub async fn get_spec(&self, addr_str: &str) -> anyhow::Result<Arc<EngineTargetSpec>> {

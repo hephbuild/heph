@@ -510,7 +510,7 @@ mod tests {
     }
 
     /// An input produced by `//pkg:_<name>`.
-    fn tar_input(name: &str, content: ThreadRecordingTar) -> RunInput {
+    fn tar_input(name: &str, content: impl Content + 'static) -> RunInput {
         RunInput {
             artifact: InputArtifact {
                 r#type: Type::Dep,
@@ -585,6 +585,51 @@ mod tests {
                 unpack_root.join("pkg/x.txt").display()
             )
         );
+    }
+
+    /// A view has no seekable tar, so its group is unpacked rather than
+    /// layered, and it collides where it puts a file, not where its source has
+    /// it.
+    #[tokio::test]
+    async fn a_view_is_unpacked_and_collides_at_its_new_path() {
+        let view = || {
+            hcore::hartifactcontent::ViewContent::new(
+                Arc::new(ThreadRecordingTar::new(&["pkg/old.txt"])),
+                [(PathBuf::from("pkg/old.txt"), PathBuf::from("lib/new.txt"))]
+                    .into_iter()
+                    .collect(),
+            )
+        };
+        let addr = hmodel::htaddr::parse_addr("//app:t").expect("addr");
+        let ct = hcore::hasync::StdCancellationToken::new();
+        let prepare = async |plain: &str| {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (unpack_root, list_dir) = fuse_dirs(dir.path());
+            let groups = BTreeMap::from([(
+                unpack_root.clone(),
+                vec![
+                    tar_input("view", view()),
+                    tar_input("plain", ThreadRecordingTar::new(&[plain])),
+                ],
+            )]);
+            let lists = ListPaths::new(list_dir, groups.values().flatten());
+            let prepared = prepare_groups_blocking(groups, lists, &addr, &ct).await;
+            (unpack_root, prepared)
+        };
+
+        let (_, prepared) = prepare("pkg/old.txt").await;
+        let prepared = prepared.expect("nothing else is at the new path");
+        assert!(prepared[0].layers.is_none(), "a view is not seekable");
+
+        let (unpack_root, prepared) = prepare("lib/new.txt").await;
+        let Err(err) = prepared else {
+            panic!("a collision must fail the preparation");
+        };
+        let at = format!(
+            "{} is produced by two different targets (//pkg:_view and //pkg:_plain)",
+            unpack_root.join("lib/new.txt").display()
+        );
+        assert!(format!("{err:#}").contains(&at), "{err:#}");
     }
 
     /// Writes `report.txt` into its package dir and exits 1.

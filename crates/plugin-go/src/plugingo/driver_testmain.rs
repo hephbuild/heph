@@ -259,7 +259,7 @@ mod tests {
         assert_eq!(resp.name, "testmain");
     }
 
-    /// Two packages staged by the golist dep, a relocating group's: the order
+    /// Two packages staged by the golist dep, a group's: the order
     /// they are listed in is not in the key, so neither is picked.
     #[test]
     fn two_golist_packages_are_refused() {

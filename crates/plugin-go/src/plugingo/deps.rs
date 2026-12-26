@@ -74,9 +74,9 @@ fn listed_producers(inputs: &[ManagedRunInput], origin: &str) -> String {
 }
 
 /// The one file of `list` that `wanted` accepts, where a run reads exactly one
-/// `what`. More than one is refused, never picked from: the order a relocating
-/// group lists its deps in reaches the list, but not the key of the target
-/// that reads it. `producer` names the dep in an error, which shows paths
+/// `what`. More than one is refused, never picked from: the order a group
+/// lists its deps in reaches the list, but not the key of the target that
+/// reads it. `producer` names the dep in an error, which shows paths
 /// relative to `root`.
 pub(crate) fn one_listed(
     list: &Path,
@@ -255,9 +255,8 @@ impl DepGroups {
     /// dep that staged nothing. For a driver that pairs each dep with something
     /// its spec says about that dep.
     ///
-    /// An entry is sorted by path: the order a group, transparent or
-    /// relocating, lists its deps in, and the order of a set's deps, reach the
-    /// list file but not this target's key
+    /// An entry is sorted by path: the order a group lists its deps in, and the
+    /// order of a set's deps, reach the list file but not this target's key
     /// ([`origin_id`](hplugin::driver::targetdef::Input::origin_id)).
     pub(crate) fn staged_paths_by_dep(
         &self,

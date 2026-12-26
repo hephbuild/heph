@@ -23,6 +23,10 @@ const EXEMPT: &[(&str, &str)] = &[
         "a credential is obtained through the credential store, not built",
     ),
     (
+        "crates/builtins/src/plugingroup/mod.rs",
+        "a group is transparent, so it never runs, and `resources` on one fails at parse",
+    ),
+    (
         "crates/builtins/src/pluginscratch/mod.rs",
         "a scratch names a directory the engine's scratch store manages; it runs no work",
     ),
@@ -82,7 +86,7 @@ fn every_driver_parse_carries_resources() {
             }
         }
     }
-    // exec, fs, group, template, the go and oci drivers, ...: well over 20.
+    // exec, fs, relocate, template, the go and oci drivers, ...: well over 20.
     assert!(
         drivers > 20,
         "found only {drivers} driver parse sites — the pattern no longer matches how drivers \

@@ -365,7 +365,7 @@ struct ReleaseAssetArgs {
     #[spec(ty = ParamType::Int)]
     max_entries: Option<NonZeroU64>,
     /// With `extract` only: glob patterns (a string or a list, the syntax of
-    /// `group`'s `include`) over the unpacked paths; only the files that
+    /// `relocate`'s `include`) over the unpacked paths; only the files that
     /// match one are extracted, and each must match one. Default: every
     /// entry.
     include: Vec<String>,

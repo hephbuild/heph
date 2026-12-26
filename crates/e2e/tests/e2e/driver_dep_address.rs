@@ -27,12 +27,10 @@
 //!   image, so the row sets one;
 //! - the text of a `${read://…}` or `${src://…}` reference in an option.
 //!
-//! Two drivers have deps whose addresses are in the key on purpose, though not
-//! in the def hash: `go.golist`, whose run writes them to its output, and a
-//! `group` that moves files, whose patterns match relative to each dep's
-//! package. They annotate those inputs `source_map=true`, and the host keys the
-//! address. Their rows list those deps, and hold the rest of their inputs to
-//! the rules above.
+//! One driver has deps whose addresses are in the key on purpose, though not in
+//! the def hash: `go.golist`, whose run writes them to its output. It annotates
+//! those inputs `source_map=true`, and the host keys the address. Its row lists
+//! those deps, and holds the rest of its inputs to the rules above.
 //!
 //! What this cannot see:
 //!
@@ -189,10 +187,8 @@ fn rows() -> Vec<Row> {
         exec_row("bash"),
         row("template", json!({"src": "$0", "out": "o"})),
         row("group", json!({"deps": {"one": ["$0"], "two": ["$1"]}})).swaps(&[(0, 1)]),
-        Row {
-            source_mapped: &[0, 1],
-            ..row("group", json!({"deps": ["$0", "$1"], "prefix": "x"})).same_place(&[(0, 1)])
-        },
+        row("group", json!({"deps": ["$0", "$1"]})).same_place(&[(0, 1)]),
+        row("relocate", json!({"dep": "$0", "prefix": "x"})),
         row(
             "archive.create",
             json!({"deps": ["$0", "$1"], "format": "tar", "out": "o.tar"}),
@@ -593,10 +589,6 @@ const NOT_DEPS: &[(&[&str], &[&str])] = &[
     (&["go.testmain"], &["mode"]),
     (&["go.toolchain"], &["sha256", "version"]),
     (
-        &["group"],
-        &["exclude", "include", "rename", "strip_prefix"],
-    ),
-    (
         &["http_fetch"],
         &["headers", "refresh", "sha256", "unpinned", "url"],
     ),
@@ -619,6 +611,10 @@ const NOT_DEPS: &[(&[&str], &[&str])] = &[
     (&["oci.pull"], &["all_platforms"]),
     (&["oci.runner"], &["run_args"]),
     (&["oci.tag"], &["tags"]),
+    (
+        &["relocate"],
+        &["exclude", "include", "rename", "strip_prefix"],
+    ),
     (
         &["scratch"],
         &["access", "max_size", "path", "remote", "version"],
