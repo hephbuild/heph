@@ -26,24 +26,24 @@
 //!
 //! ## GC integration
 //!
-//! `Engine::gc_entry` reads the manifest (primary), then calls
-//! [`LocalCache::delete_all`] for the named artifacts, then for the manifest
-//! itself. Because [`delete`](LocalCacheSpill::delete) and
+//! `Engine::gc_entry` lists a revision's entries
+//! ([`list_entry_names`](LocalCacheSpill::list_entry_names), over both
+//! backends), then calls [`LocalCache::delete_all`] for its blobs, then for its
+//! manifests. Because [`delete`](LocalCacheSpill::delete) and
 //! [`delete_all`](LocalCacheSpill::delete_all) remove from both backends and
 //! the FS backend prunes now-empty revision/target dirs, a trimmed or orphaned
 //! revision's large blobs are reclaimed from the filesystem exactly as its
-//! sqlite blobs are. Enumeration ([`list_targets`](LocalCacheSpill::list_targets)
-//! / [`list_target_entries`](LocalCacheSpill::list_target_entries)) delegates to
-//! the primary, which is complete because every revision writes its manifest
-//! there.
+//! sqlite blobs are. [`list_target_entries`](LocalCacheSpill::list_target_entries)
+//! covers both backends too. [`list_targets`](LocalCacheSpill::list_targets)
+//! asks the primary alone, since a directory name does not give an address
+//! back: large blobs of a target with no row at all wait for its next write.
 //!
-//! ## Determinism assumption
+//! ## Rewritten keys
 //!
-//! A blob is not cross-invalidated when rewritten: the same `(addr, hashin,
-//! name)` is assumed to carry byte-identical content across writes (the engine's
-//! reproducibility contract — `hashin` is the input hash), so it never flips
-//! size class between the two backends. Non-deterministic targets use the
-//! ephemeral tmp store, not this one.
+//! This version never writes a blob name twice with other bytes (see
+//! `cache_codec::Generation`), but an older heph's names are rewritten in
+//! place, by an older heph or a pull from a remote. Such a rewrite can change
+//! size class, so every write drops the other backend's copy of its key.
 
 use crate::engine::local_cache::{
     EntryWriter, Existence, LocalCache, NotFoundError, SizedReader, StampedEntry, TargetStream,
@@ -84,6 +84,16 @@ impl LocalCacheSpill {
     /// True for the manifest blob, which must always live in the primary.
     fn is_manifest(name: &str) -> bool {
         is_manifest_name(name)
+    }
+}
+
+/// Add to `out` what `more` has and it lacks. `more` is what the FS store
+/// lists, few names, mostly none.
+fn union(out: &mut Vec<String>, more: Vec<String>) {
+    for name in more {
+        if !out.contains(&name) {
+            out.push(name);
+        }
     }
 }
 
@@ -240,16 +250,28 @@ impl LocalCache for LocalCacheSpill {
         // A blob lives in exactly one backend, but the deleter (GC) doesn't know
         // which — both deletes are no-ops on the absent side. The FS delete also
         // prunes now-empty revision/target dirs.
-        self.primary.delete(addr, hashin, name)?;
-        self.blobs.delete(addr, hashin, name)?;
-        Ok(())
+        //
+        // Both run whatever the first says, here and in the two below: on a
+        // full disk sqlite cannot commit, and unlinking the large blobs is
+        // what frees the space it needs.
+        let primary = self.primary.delete(addr, hashin, name);
+        let blobs = self.blobs.delete(addr, hashin, name);
+        primary.and(blobs)
     }
 
     fn delete_all(&self, addr: &Addr, hashin: &str, names: &[&str]) -> Result<()> {
         // Both backends, as `delete` does; the primary in one batch.
-        self.primary.delete_all(addr, hashin, names)?;
-        self.blobs.delete_all(addr, hashin, names)?;
-        Ok(())
+        let primary = self.primary.delete_all(addr, hashin, names);
+        let blobs = self.blobs.delete_all(addr, hashin, names);
+        primary.and(blobs)
+    }
+
+    /// The primary's is queued. The FS store has no queue: its files are
+    /// unlinked here.
+    fn queue_delete_all(&self, addr: &Addr, hashin: &str, names: &[&str]) -> Result<()> {
+        let primary = self.primary.queue_delete_all(addr, hashin, names);
+        let blobs = self.blobs.delete_all(addr, hashin, names);
+        primary.and(blobs)
     }
 
     fn list_targets(&self) -> Result<TargetStream> {
@@ -257,8 +279,18 @@ impl LocalCache for LocalCacheSpill {
         self.primary.list_targets()
     }
 
+    /// Both backends: a write cut short before its manifest can leave large
+    /// blobs in the FS store and no row in the primary.
     fn list_target_entries(&self, addr: &Addr) -> Result<Vec<String>> {
-        self.primary.list_target_entries(addr)
+        let mut out = self.primary.list_target_entries(addr)?;
+        union(&mut out, self.blobs.list_target_entries(addr)?);
+        Ok(out)
+    }
+
+    fn list_entry_names(&self, addr: &Addr, hashin: &str) -> Result<Vec<String>> {
+        let mut out = self.primary.list_entry_names(addr, hashin)?;
+        union(&mut out, self.blobs.list_entry_names(addr, hashin)?);
+        Ok(out)
     }
 
     fn seekable_reader(
@@ -490,6 +522,40 @@ mod tests {
             .read_to_end(&mut out)
             .expect("read");
         out
+    }
+
+    /// A revision's entries are listed from both backends, once each, writes
+    /// still queued included. A killed writer's temp file is no entry, and a
+    /// revision with only large blobs is found.
+    #[test]
+    fn lists_the_entries_of_both_backends() {
+        let dir = tempdir().expect("tempdir");
+        let (cache, sqlite, fs) = spill(dir.path(), 16);
+        let a = addr();
+        assert_eq!(
+            cache.list_entry_names(&a, "h").expect("empty"),
+            Vec::<String>::new()
+        );
+
+        write(&cache, &a, "large", &[7; 64]);
+        assert_eq!(cache.list_target_entries(&a).expect("fs only"), ["h"]);
+        assert!(sqlite.list_target_entries(&a).expect("sqlite").is_empty());
+
+        write(&cache, &a, "small", b"s");
+        write(&cache, &a, MANIFEST_V2, b"m");
+        // In both, as an interrupted size-class change leaves it.
+        write(sqlite.as_ref(), &a, "large", b"l");
+        let blob = fs.file_path(&a, "h", "large").expect("on disk");
+        std::fs::write(blob.with_file_name(".0a.tmp"), b"cut short").expect("temp");
+
+        let mut names = cache.list_entry_names(&a, "h").expect("list");
+        names.sort();
+        assert_eq!(names, ["large", MANIFEST_V2, "small"]);
+        assert_eq!(cache.list_target_entries(&a).expect("both"), ["h"]);
+        assert_eq!(
+            cache.list_entry_names(&a, "other").expect("other"),
+            Vec::<String>::new()
+        );
     }
 
     /// Small blobs land in the primary (sqlite); large blobs land in the FS blob
@@ -803,6 +869,37 @@ mod tests {
         assert!(!cache.exists(&a, "h", "large").expect("ex"));
         // FS revision dir pruned once its last blob is gone.
         assert!(!fs.exists(&a, "h", "large").expect("ex"));
+    }
+
+    /// A primary that cannot commit a delete, as on a full disk, does not keep
+    /// the large blobs: unlinking them is what frees the space. The failure is
+    /// still reported.
+    #[test]
+    fn a_failing_primary_does_not_keep_the_large_blobs() {
+        let dir = tempdir().expect("tempdir");
+        let (cache, sqlite, fs) = spill(dir.path(), 64);
+        let a = addr();
+        for name in ["batched", "single"] {
+            write(&cache, &a, name, &[2u8; 256]);
+            // A row of the same name, for the primary to fail on.
+            write(sqlite.as_ref(), &a, name, &[1u8; 16]);
+            assert!(sqlite.exists(&a, "h", name).expect("ex"), "barrier");
+            assert!(fs.exists(&a, "h", name).expect("ex"));
+        }
+        rusqlite::Connection::open(dir.path().join("cache.db"))
+            .expect("open")
+            .execute_batch(
+                "CREATE TRIGGER stuck BEFORE DELETE ON artifacts \
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+            )
+            .expect("trigger");
+
+        assert!(cache.delete_all(&a, "h", &["batched"]).is_err());
+        assert!(cache.delete(&a, "h", "single").is_err());
+        for name in ["batched", "single"] {
+            assert!(!fs.exists(&a, "h", name).expect("ex"), "{name}");
+            assert!(sqlite.exists(&a, "h", name).expect("ex"), "{name}");
+        }
     }
 
     /// `delete_all` reaches both backends the same way, in one call each.

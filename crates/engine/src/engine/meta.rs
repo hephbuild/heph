@@ -58,6 +58,7 @@ impl Engine {
             rs.track_dep(addr).map_err(anyhow::Error::new)?;
             rs.with_parent(addr.clone())
         };
+        let _resolving = self.resolving(&rs).await?;
         let res = rs
             .memoized(&rs.data.mem_meta, AddrKey(addr.clone()), || {
                 enclose!((self => engine, rs, addr) move || async move {

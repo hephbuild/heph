@@ -872,6 +872,7 @@ impl BuildState {
             // clock works during a gc sweep.
             BuildEventKind::GcTargetSwept { .. }
             | BuildEventKind::GcFailureLogsSwept { .. }
+            | BuildEventKind::GcReplacedBlobsSwept { .. }
             | BuildEventKind::GcCacheDb { .. } => {}
             // Emitted once at the end, after the live view; the command prints
             // its own "incomplete selection" block.
@@ -1463,6 +1464,10 @@ pub struct GcHeader {
     targets: usize,
     revisions_removed: usize,
     bytes_removed: u64,
+    /// The outputs that rebuilds replaced, rendered, once a
+    /// [`BuildEventKind::GcReplacedBlobsSwept`] arrives. `None` for a sweep
+    /// that found none.
+    replaced: Option<String>,
     /// Failure logs removed and their bytes, once a
     /// [`BuildEventKind::GcFailureLogsSwept`] arrives. `None` for a sweep that
     /// has none (`heph tool clean`), whose summary keeps its old shape.
@@ -1479,10 +1484,34 @@ impl GcHeader {
             targets: 0,
             revisions_removed: 0,
             bytes_removed: 0,
+            replaced: None,
             failure_logs: None,
             cache_db: None,
         }
     }
+}
+
+/// One `GcReplacedBlobsSwept` event as a header segment, which says why some
+/// were left, e.g. `3 replaced outputs, 2.0 GiB freed (more left in 1 cache
+/// entry: in use, or replaced under a day ago while another heph runs)`.
+fn replaced_segment(removed: usize, bytes_removed: u64, revisions_left: usize) -> String {
+    let outputs = if removed == 1 { "output" } else { "outputs" };
+    let mut s = format!(
+        "{removed} replaced {outputs}, {} freed",
+        human_bytes(bytes_removed)
+    );
+    if revisions_left > 0 {
+        let entries = if revisions_left == 1 {
+            "entry"
+        } else {
+            "entries"
+        };
+        s.push_str(&format!(
+            " (more left in {revisions_left} cache {entries}: in use, \
+             or replaced under a day ago while another heph runs)"
+        ));
+    }
+    s
 }
 
 /// One `GcCacheDb` event as a header segment: the file as the pass left it,
@@ -1541,6 +1570,13 @@ impl ProgressHeader for GcHeader {
                 self.revisions_removed += revisions_removed;
                 self.bytes_removed = self.bytes_removed.saturating_add(*bytes_removed);
             }
+            BuildEventKind::GcReplacedBlobsSwept {
+                removed,
+                bytes_removed,
+                revisions_left,
+            } => {
+                self.replaced = Some(replaced_segment(*removed, *bytes_removed, *revisions_left));
+            }
             BuildEventKind::GcFailureLogsSwept {
                 removed,
                 bytes_removed,
@@ -1583,6 +1619,10 @@ impl ProgressHeader for GcHeader {
             self.targets,
             human_bytes(self.bytes_removed),
         );
+        if let Some(replaced) = &self.replaced {
+            s.push_str(" · ");
+            s.push_str(replaced);
+        }
         if let Some((n, bytes)) = self.failure_logs {
             s.push_str(&format!(
                 " · {n} failure logs, {} freed",
@@ -6039,6 +6079,33 @@ mod tests {
         assert!(seg.contains("1.0 KiB"), "{seg}");
         assert_eq!(h.label(), "GC");
         assert!(!h.last_render(&core).is_empty());
+    }
+
+    /// What gc freed of replaced outputs is shown, and why it left the others.
+    #[test]
+    fn gc_header_shows_replaced_outputs() {
+        let render = |removed, bytes_removed, revisions_left| {
+            let mut h = GcHeader::new("GC");
+            h.apply(&ev(0, gc_swept(0, 0)));
+            h.apply(&ev(
+                1,
+                BuildEventKind::GcReplacedBlobsSwept {
+                    removed,
+                    bytes_removed,
+                    revisions_left,
+                },
+            ));
+            ProgressHeader::segment(&h)
+        };
+        assert_eq!(
+            render(3, 2048, 0),
+            "1 targets · 0 B freed · 3 replaced outputs, 2.0 KiB freed"
+        );
+        assert_eq!(
+            render(0, 0, 1),
+            "1 targets · 0 B freed · 0 replaced outputs, 0 B freed (more left in 1 cache entry: \
+             in use, or replaced under a day ago while another heph runs)"
+        );
     }
 
     /// The failure-log sweep is appended after the unchanged revision segment,

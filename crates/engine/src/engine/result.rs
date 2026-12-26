@@ -8,6 +8,7 @@ use crate::engine::error::{
     MissingDep, MultiError, RevisionChangedError, ShellNeedsSingleTarget, TargetFailure,
     TargetNotFoundError, UpstreamFailed,
 };
+use crate::engine::event::ScopeEnd;
 use crate::engine::provider::{
     GetError, GetRequest, GetResponse, ListRequest, ProbeRequest, ProviderExecutor, State,
     TargetSpec,
@@ -28,8 +29,10 @@ use hplugin::diagnostic::{Boundary, StageContext, StageFrame};
 use crate::engine::driver::sandbox::Sandbox;
 use crate::engine::expand::MergedTransitives;
 use crate::engine::link::LinkedTargetDef;
-use crate::engine::local_cache::{BlobResidency, CacheArtifact, Manifest, ManifestArtifactType};
-use crate::engine::remote_cache::RemoteRevision;
+use crate::engine::local_cache::{
+    BlobResidency, CacheArtifact, Manifest, ManifestArtifactType, ResolvedManifest,
+};
+use crate::engine::remote_cache::{RemoteBlob, RemoteRevision};
 use crate::engine::result_lock::ResultReadGuard;
 use anyhow::Context;
 use futures::{FutureExt, StreamExt, TryStreamExt};
@@ -50,64 +53,6 @@ pub(crate) const RESULT_LOCK_NOTICE: std::time::Duration = std::time::Duration::
 /// path is testable without a five-second sleep per row.
 #[cfg(test)]
 pub(crate) const RESULT_LOCK_NOTICE: std::time::Duration = std::time::Duration::from_millis(50);
-
-/// The first and the longest pause of a contended miss's retry
-/// ([`contend_for_write`]), before jitter.
-const CONTEND_BACKOFF_MIN: std::time::Duration = std::time::Duration::from_millis(5);
-const CONTEND_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_millis(100);
-
-/// How a contended miss ([`contend_for_write`]) ended.
-enum Contended<W, H> {
-    /// This caller holds the write lock: it builds.
-    Won(W),
-    /// Someone else built it meanwhile: share their hit.
-    Hit(H),
-}
-
-/// A miss whose write lock was taken: wait for the target's gateway (free
-/// once any build of it ends) — never for the readers a blocking `write`
-/// queues behind — then re-probe under a read and share a hit; still a miss,
-/// take the write lock if it is free now (the winner failed, or the holder was
-/// a passing prober), else back off, with jitter, and go round again.
-///
-/// Every wait is cancellable: the gateway and the read through their own
-/// token, the backoff here. Generic over the three steps so each arm can be
-/// driven in a test.
-async fn contend_for_write<W, G, H, GF, PF>(
-    mut try_write: impl FnMut() -> anyhow::Result<Option<W>>,
-    mut gateway: impl FnMut() -> GF,
-    mut probe: impl FnMut() -> PF,
-    ctoken: &(dyn hcore::hasync::Cancellable + Send + Sync),
-) -> anyhow::Result<Contended<W, H>>
-where
-    GF: Future<Output = anyhow::Result<G>>,
-    PF: Future<Output = anyhow::Result<Option<H>>>,
-{
-    let mut backoff = CONTEND_BACKOFF_MIN;
-    loop {
-        drop(gateway().await?);
-        if let Some(hit) = probe().await? {
-            return Ok(Contended::Hit(hit));
-        }
-        if let Some(write) = try_write()? {
-            return Ok(Contended::Won(write));
-        }
-        tokio::select! {
-            () = ctoken.cancelled() => {
-                return Err(anyhow::Error::new(hplugin::error::CancelledError));
-            }
-            () = tokio::time::sleep(jittered(backoff)) => {}
-        }
-        backoff = (backoff * 2).min(CONTEND_BACKOFF_MAX);
-    }
-}
-
-/// `d` scaled by a random factor in [0.5, 1.5), so waiters that lost the same
-/// race do not retry in lockstep.
-fn jittered(d: std::time::Duration) -> std::time::Duration {
-    let per_mille = (uuid::Uuid::new_v4().as_u128() % 1000) as u32;
-    d * (500 + per_mille) / 1000
-}
 
 /// The boxed future produced by `#[async_recursion]` for `result_addr_impl`.
 type BoxedResultFuture<'a> =
@@ -2203,11 +2148,11 @@ fn summarize_outputs<'a>(
 
 /// A caller's copy of a memoized `eresult`, every artifact carrying `read` —
 /// the read lock on the revision — for as long as that artifact is alive.
-fn guard_eresult(eresult: &EResult, read: &Arc<ResultReadGuard>) -> EResult {
+fn guard_eresult(eresult: &EResult, held: &Held) -> EResult {
     let wrap = |content: &Arc<dyn Content>| -> Arc<dyn Content> {
         Arc::new(GuardedArtifact {
-            inner: Arc::clone(content),
-            _lock: Arc::clone(read),
+            inner: held.current(content),
+            _lock: Arc::clone(&held.read),
         })
     };
     EResult {
@@ -2350,13 +2295,13 @@ pub(crate) enum Probe {
     Absent,
     /// A manifest whose declared host paths all exist, within its target's
     /// `max_age_local` if it has one: a local hit.
-    Live(Arc<Manifest>),
+    Live(Arc<ResolvedManifest>),
     /// A manifest that may not be served: a miss with a reason. The manifest
     /// rides along so a re-run can tell whether its outputs differ from the
     /// entry it replaces.
     Stale {
         reason: StaleReason,
-        manifest: Arc<Manifest>,
+        manifest: Arc<ResolvedManifest>,
     },
 }
 
@@ -2478,17 +2423,10 @@ pub(crate) struct LockedResolution {
     /// remote cache pulls just the blobs each caller asked for rather than every
     /// output group (the lazy-pull invariant this preserves).
     executed: Option<Arc<ExecutedArtifacts>>,
-    /// The parsed manifest of a pre-existing cache hit, captured once by the
-    /// presence-probe and reused by every `(outputs, is_top)` caller in
-    /// [`execute_and_cache`] — so each caller filters its own outputs from this
-    /// shared manifest instead of re-reading + re-deserializing it from the cache
-    /// backend. `Some` exactly when `executed` is `None` (a pre-existing hit);
-    /// `None` on the execute / force / shell paths (no pre-existing manifest).
-    manifest: Option<Arc<Manifest>>,
-    /// `manifest`'s [`Manifest::artifacts_meta`], built once with it: the
-    /// revision's contribution to its dependents' keys, shared by every caller
-    /// rather than rebuilt per `(outputs, is_top)` cell. `Some` exactly when
-    /// `manifest` is.
+    /// The [`Manifest::artifacts_meta`] of a pre-existing hit's manifest, which
+    /// `guard` holds: the revision's contribution to its dependents' keys,
+    /// built once and shared by every caller rather than rebuilt per
+    /// `(outputs, is_top)` cell. `Some` exactly when `executed` is `None`.
     manifest_meta: Option<Arc<[ArtifactMeta]>>,
     /// The remote revision this hit's blobs can be pulled from — resolved
     /// **lazily**, by the first caller that finds a blob it needs is not local.
@@ -2544,8 +2482,8 @@ impl LockedResolution {
 /// then. The memoizers holding a resolution live as long as the request, and a
 /// request can live as long as its process — a `heph run` of a server, an LSP,
 /// a daemon. A strong guard in a memoized value would pin the revision for all
-/// of that, blocking every `--force` rebuild and GC of it machine-wide long
-/// after the last artifact was dropped. So the memoized side keeps a `Weak`,
+/// of that, keeping every `heph clean` and GC of it from deleting it
+/// machine-wide, long after the last artifact was dropped. So the memoized side keeps a `Weak`,
 /// and the strong guard lives only in the artifacts handed out
 /// ([`GuardedArtifact`]): the read is released when the last one drops.
 ///
@@ -2564,19 +2502,19 @@ impl LockedResolution {
 /// Every other caller (one that joined an existing cell, or came back to it
 /// later in the request) goes through [`hold`](Self::hold): it upgrades the
 /// `Weak` when some guard from this slot is still alive — then the revision has
-/// been read-locked continuously since it was validated, and nothing can have
-/// changed it — and otherwise **re-acquires and revalidates**. While no read
-/// was held, another process may have `clean`ed the revision (its blobs are
-/// gone) or `--force`-rebuilt it (blobs are keyed by inputs, not content, so a
-/// non-reproducible target leaves new bytes under the old key). Either would
-/// make the memoized artifacts wrong, so the re-acquired read checks the
-/// on-disk manifest still carries exactly the hashouts this request handed
-/// out, and fails with [`RevisionChangedError`] when it does not. (A caller
-/// about to read a hit builds one that is gone again instead:
-/// [`hold_or_gone`](Self::hold_or_gone).) Hashouts, not
-/// `created_at_nanos`: a reproducible rebuild wrote the same bytes and must
-/// pass. Blob presence is not required — a matching manifest names the same
-/// bytes, and a partial / remote-backed cache pulls them lazily as before.
+/// been read-locked continuously since it was checked, so none of its blobs can
+/// have been deleted — and otherwise **re-acquires and rechecks**.
+///
+/// The read keeps blobs from being deleted, and nothing else: a rebuild takes
+/// no notice of it. It stores its outputs under names of their own and replaces
+/// the manifest, so what this request resolved stays readable beside it. While
+/// no read was held, though, the revision may have been `clean`ed, or rebuilt
+/// and its replaced blobs deleted. [`recheck`](Self::recheck) decides, from the
+/// durable manifest and under the new read, whether the resolved bytes are
+/// still there, whether another write of the same outputs can stand in for them
+/// ([`Held::current`] then points the artifacts at it), or neither, which is
+/// [`RevisionChangedError`]. (A caller about to read a hit builds one that is
+/// gone again instead: [`hold_unless_gone`](Self::hold_unless_gone).)
 ///
 /// The cost of that choice: a caller that finds the read lapsed pays a `flock`
 /// plus one manifest read. That is the joiner whose creator already let go, and
@@ -2586,50 +2524,103 @@ impl LockedResolution {
 pub(crate) struct GuardSlot {
     addr: Addr,
     hashin: String,
-    /// What the revision looked like when this request resolved it.
-    resolved: Resolved,
-    weak: parking_lot::Mutex<Weak<ResultReadGuard>>,
+    /// The manifest this request resolved, read or written by it: it names the
+    /// blobs the memoized artifacts read.
+    resolved: Arc<ResolvedManifest>,
+    last: parking_lot::Mutex<LastRead>,
+}
+
+/// The last read a [`GuardSlot`] took, and the manifest whose blobs it covers:
+/// the resolved one, or a later write of the same outputs this request adopted
+/// in its place, which is then what the next recheck starts from.
+struct LastRead {
+    read: Weak<ResultReadGuard>,
+    manifest: Arc<ResolvedManifest>,
+}
+
+/// A strong read on a revision, and where its bytes are now.
+struct Held {
+    read: Arc<ResultReadGuard>,
+    addr: Addr,
+    hashin: String,
+    /// The manifest whose blobs `read` covers (see [`LastRead`]).
+    manifest: Arc<ResolvedManifest>,
+    /// `manifest` is another write of the outputs than the one the request
+    /// resolved, so its blobs have other names than the memoized artifacts'.
+    adopted: bool,
+    cache: Arc<dyn crate::engine::local_cache::LocalCache>,
+}
+
+impl Held {
+    /// `content`, read from the revision's current blob when a rebuild gave it
+    /// another name. Matched by hashout, which is what says two blobs hold the
+    /// same content; anything the manifest does not name is left as it is.
+    fn current(&self, content: &Arc<dyn Content>) -> Arc<dyn Content> {
+        if !self.adopted {
+            return Arc::clone(content);
+        }
+        let Some(hcore::hartifactcontent::Origin::Cache { hashout, .. }) = content.origin() else {
+            return Arc::clone(content);
+        };
+        self.manifest
+            .artifacts
+            .iter()
+            .find(|a| a.r#type.reaches_dependents() && a.hashout == hashout)
+            .map_or_else(
+                || Arc::clone(content),
+                |a| -> Arc<dyn Content> {
+                    Arc::new(CacheArtifact::from_manifest(
+                        &self.addr,
+                        &self.hashin,
+                        a,
+                        Arc::clone(&self.cache),
+                    ))
+                },
+            )
+    }
 }
 
 /// A strong read guard on its way out of a memoizer cell to the caller that
 /// created the cell, outside the memoized value. See [`GuardSlot`].
 type Handoff = Arc<parking_lot::Mutex<Option<Arc<ResultReadGuard>>>>;
 
-/// The revision as this request resolved it, kept as the `Arc` the resolution
-/// already holds — recording it costs nothing, and its hashouts are only
-/// computed on the rare re-acquire ([`GuardSlot::hold`]).
-enum Resolved {
-    /// A pre-existing cache hit: the manifest the probe parsed.
-    Hit(Arc<Manifest>),
-    /// This request built it: what it produced.
-    Executed(Arc<ExecutedArtifacts>),
-}
+/// One artifact a dependent can have folded into its key: its type, its output
+/// group and its hashout.
+type DependentOutput<'a> = (&'a ManifestArtifactType, &'a str, &'a str);
 
-impl Resolved {
-    /// The hashouts handed out — every Output and SupportFile — sorted. The
-    /// same set `artifacts_meta` carries, in either case.
-    fn hashouts(&self) -> Vec<&str> {
-        let mut out: Vec<&str> = match self {
-            Resolved::Hit(manifest) => return manifest_hashouts(manifest),
-            Resolved::Executed(ex) => ex.meta.iter().map(|m| m.hashout.as_str()).collect(),
-        };
-        out.sort_unstable();
-        out
-    }
-}
-
-/// A manifest's Output and SupportFile hashouts, sorted — what a dependent can
-/// have folded into its key. Logs are excluded, as `artifacts_meta` excludes
-/// them.
-fn manifest_hashouts(manifest: &Manifest) -> Vec<&str> {
-    let mut out: Vec<&str> = manifest
-        .artifacts
-        .iter()
-        .filter(|a| a.r#type.reaches_dependents())
-        .map(|a| a.hashout.as_str())
-        .collect();
+/// The outputs of a revision as its dependents see them, sorted: two writes of
+/// a revision that agree on this are interchangeable. Logs reach no dependent.
+///
+/// The group is part of it. By hashout alone, a rebuild that only swapped which
+/// group holds which bytes would pass, and a dependent reading one group would
+/// get other bytes under an unchanged key.
+fn dependent_outputs<'a>(
+    outputs: impl Iterator<Item = DependentOutput<'a>>,
+) -> Vec<DependentOutput<'a>> {
+    let mut out: Vec<_> = outputs.filter(|(t, _, _)| t.reaches_dependents()).collect();
     out.sort_unstable();
     out
+}
+
+/// [`dependent_outputs`] of what `manifest` names.
+fn manifest_outputs(manifest: &Manifest) -> Vec<DependentOutput<'_>> {
+    dependent_outputs(
+        manifest
+            .artifacts
+            .iter()
+            .map(|a| (&a.r#type, a.group.as_str(), a.hashout.as_str())),
+    )
+}
+
+/// Whether both manifests name the same blobs, holding the same content.
+fn same_blobs(a: &Manifest, b: &Manifest) -> bool {
+    fn blobs(m: &Manifest) -> std::collections::BTreeSet<[&str; 3]> {
+        m.artifacts
+            .iter()
+            .map(|a| [a.name.as_str(), a.group.as_str(), a.hashout.as_str()])
+            .collect()
+    }
+    blobs(a) == blobs(b)
 }
 
 impl GuardSlot {
@@ -2637,42 +2628,86 @@ impl GuardSlot {
     fn new(
         addr: &Addr,
         hashin: &str,
-        resolved: Resolved,
+        resolved: Arc<ResolvedManifest>,
         read: ResultReadGuard,
     ) -> (Arc<Self>, Arc<ResultReadGuard>) {
         let read = Arc::new(read);
         let slot = Arc::new(Self {
             addr: addr.clone(),
             hashin: hashin.to_owned(),
+            last: parking_lot::Mutex::new(LastRead {
+                read: Arc::downgrade(&read),
+                manifest: Arc::clone(&resolved),
+            }),
             resolved,
-            weak: parking_lot::Mutex::new(Arc::downgrade(&read)),
         });
         (slot, read)
     }
 
-    /// A strong read on the revision: one some caller still holds, else a fresh
-    /// acquire, validated against what this request already handed out.
-    async fn hold(
+    fn held(
         &self,
         engine: &Engine,
-        rs: &Arc<RequestState>,
-    ) -> anyhow::Result<Arc<ResultReadGuard>> {
-        match self.hold_or_gone(engine, rs).await? {
-            (read, OnDisk::Unchanged) => Ok(read),
-            (_, OnDisk::Gone) => Err(self.changed()),
+        read: Arc<ResultReadGuard>,
+        manifest: Arc<ResolvedManifest>,
+    ) -> Held {
+        Held {
+            read,
+            addr: self.addr.clone(),
+            hashin: self.hashin.clone(),
+            adopted: !Arc::ptr_eq(&manifest, &self.resolved),
+            manifest,
+            cache: Arc::clone(&engine.local_cache),
         }
     }
 
-    /// [`hold`](Self::hold) for a caller that builds a revision which is gone
-    /// again, under the read it gets, and holds the build to the hashouts this
-    /// request resolved.
-    async fn hold_or_gone(
+    /// Record `read`, taken before `manifest` was found or written, as the last
+    /// one, for later callers to share.
+    fn keep(
+        &self,
+        engine: &Engine,
+        read: ResultReadGuard,
+        manifest: Arc<ResolvedManifest>,
+    ) -> Held {
+        let read = Arc::new(read);
+        *self.last.lock() = LastRead {
+            read: Arc::downgrade(&read),
+            manifest: Arc::clone(&manifest),
+        };
+        self.held(engine, read, manifest)
+    }
+
+    /// The manifest this request reads the revision by (see [`LastRead`]).
+    fn manifest(&self) -> Arc<ResolvedManifest> {
+        Arc::clone(&self.last.lock().manifest)
+    }
+
+    fn changed(&self) -> RevisionChangedError {
+        RevisionChangedError {
+            addr: self.addr.clone(),
+            hashin: self.hashin.clone(),
+        }
+    }
+
+    /// A strong read on the revision: one some caller still holds, else a fresh
+    /// acquire, validated against what this request already handed out.
+    async fn hold(&self, engine: &Engine, rs: &Arc<RequestState>) -> anyhow::Result<Held> {
+        self.hold_unless_gone(engine, rs)
+            .await?
+            .ok_or_else(|| self.changed().into())
+    }
+
+    /// [`hold`](Self::hold) for a caller that can build a revision which is
+    /// gone again: `None` then, with no read held.
+    async fn hold_unless_gone(
         &self,
         engine: &Engine,
         rs: &Arc<RequestState>,
-    ) -> anyhow::Result<(Arc<ResultReadGuard>, OnDisk)> {
-        if let Some(read) = self.weak.lock().upgrade() {
-            return Ok((read, OnDisk::Unchanged));
+    ) -> anyhow::Result<Option<Held>> {
+        {
+            let last = self.last.lock();
+            if let Some(read) = last.read.upgrade() {
+                return Ok(Some(self.held(engine, read, Arc::clone(&last.manifest))));
+            }
         }
         let read = engine
             .acquire_with_notice(
@@ -2689,48 +2724,77 @@ impl GuardSlot {
             )
             .await
             .with_context(|| format!("re-acquiring read lock for {}", self.addr))?;
-        // Under the new read: nothing can change the revision from here on, so
+        // Under the new read: no blob found now can be deleted from here on, so
         // one check settles it for as long as this guard lives.
-        let on_disk = self.validate(engine, rs).await?;
-        let read = Arc::new(read);
-        // Not shared when it is gone: the caller builds it again under this
-        // read, and an upgrade would tell another caller that the new bytes are
-        // the ones this request resolved. That caller looks for itself.
-        if on_disk == OnDisk::Unchanged {
-            *self.weak.lock() = Arc::downgrade(&read);
-        }
-        Ok((read, on_disk))
+        let manifest = self.recheck(engine).await?;
+        Ok(manifest.map(|manifest| self.keep(engine, read, manifest)))
     }
 
-    /// What is on disk of the revision this request resolved. Another one in
-    /// its place is an error.
-    async fn validate(&self, engine: &Engine, rs: &RequestState) -> anyhow::Result<OnDisk> {
-        let manifest = engine
-            .read_manifest_blocking(rs.ctoken(), &self.addr, &self.hashin)
+    /// The manifest to read this revision by from now on, under a read just
+    /// taken: the one this request already reads it by, or a later write of the
+    /// same outputs. `None` when the revision is gone, and
+    /// [`RevisionChangedError`] when it holds other outputs now.
+    async fn recheck(&self, engine: &Engine) -> anyhow::Result<Option<Arc<ResolvedManifest>>> {
+        let ours = self.manifest();
+        let current = engine
+            .read_resolved_manifest_blocking(&self.addr, &self.hashin)
             .await
             .with_context(|| format!("revalidating {} {}", self.addr, self.hashin))?;
-        match manifest {
-            None => Ok(OnDisk::Gone),
-            Some(m) if manifest_hashouts(&m) == self.resolved.hashouts() => Ok(OnDisk::Unchanged),
-            Some(_) => Err(self.changed()),
+        // Still ours. Its blobs may be absent: a remote hit's are pulled when
+        // something reads them.
+        if current.as_ref().is_some_and(|m| same_blobs(m, &ours)) {
+            return Ok(Some(ours));
+        }
+        // Replaced or gone, with every byte we resolved still in place.
+        if self.blobs_remain(engine, &ours).await? {
+            return Ok(Some(ours));
+        }
+        match current {
+            None => Ok(None),
+            Some(m) if manifest_outputs(&m) == manifest_outputs(&ours) => Ok(Some(Arc::new(m))),
+            Some(_) => Err(self.changed().into()),
         }
     }
 
-    fn changed(&self) -> anyhow::Error {
-        RevisionChangedError {
-            addr: self.addr.clone(),
-            hashin: self.hashin.clone(),
+    /// Whether every blob of `manifest` a dependent can read is still stored,
+    /// under a name only its own write ever used. An older heph's name says
+    /// nothing: that heph rebuilds over it in place.
+    async fn blobs_remain(
+        &self,
+        engine: &Engine,
+        manifest: &ResolvedManifest,
+    ) -> anyhow::Result<bool> {
+        let mut names = Vec::with_capacity(manifest.artifacts.len());
+        for a in &manifest.artifacts {
+            // A log is normally absent after a remote hit.
+            if !a.r#type.reaches_dependents() {
+                continue;
+            }
+            if !crate::engine::cache_codec::LocalName::parse(&a.name).is_identity() {
+                return Ok(false);
+            }
+            names.push(a.name.clone());
         }
-        .into()
+        let (cache, addr, hashin) = (
+            Arc::clone(&engine.local_cache),
+            self.addr.clone(),
+            self.hashin.clone(),
+        );
+        hcore::blocking::run(move || {
+            for name in &names {
+                // The durable tier: a blob another process deleted may still be
+                // in memory, and gone from there by the time it is read.
+                if !cache
+                    .exists_durable(&addr, &hashin, name)
+                    .with_context(|| format!("looking for blob {name} of {addr} {hashin}"))?
+                {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })
+        .await
     }
-}
-
-/// What a re-acquired read finds of the revision this request resolved.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OnDisk {
-    Unchanged,
-    /// No manifest: another process removed the entry.
-    Gone,
 }
 
 /// The value a `mem_result` cell keeps: the caller-filtered result with its
@@ -2765,11 +2829,11 @@ impl MemoResult {
             }
             _ => return Ok(Arc::clone(&self.eresult)),
         };
-        let read = match handed {
-            Some(read) => read,
+        let held = match handed {
+            Some(read) => slot.held(engine, read, Arc::clone(&slot.resolved)),
             None => slot.hold(engine, rs).await?,
         };
-        Ok(Arc::new(guard_eresult(&self.eresult, &read)))
+        Ok(Arc::new(guard_eresult(&self.eresult, &held)))
     }
 }
 
@@ -2803,29 +2867,16 @@ fn known_remote(rev: Option<Arc<RemoteRevision>>) -> RemoteCell {
 /// a dependent's key folds the hashouts sorted anyway (`Engine::inner_meta` sorts
 /// before hashing), so a pure re-ordering changes nothing downstream.
 ///
-/// The compared element is `(type, group, hashout)`, not the bare hashout. The
-/// bare-hashout multiset would pass a rebuild that merely *permuted* which group
-/// holds which bytes — and a dependent asking `Exact(["a"])` would then get
-/// different bytes under an unchanged `hashin`, because the group→hashout mapping
-/// is itself absent from the cache key. That gap is pre-existing and wider than
-/// this branch, but the guard is here, so it checks the stronger property.
-///
-/// **In-process only.** It reconciles this process's rebuild against the manifest
-/// this process read. Another process holding its own riding read of the same
-/// revision is not covered — see the exemption written up at the call site.
+/// Another request that resolved the same revision is not this function's
+/// business: it reads the bytes it resolved, or finds out in
+/// [`GuardSlot::recheck`] that they are gone.
 fn reconcile_rebuilt_hashouts(
     addr: &Addr,
     hashin: &str,
     manifest: &Manifest,
     produced: &[ResultArtifact],
 ) -> anyhow::Result<()> {
-    // A log is surfaced by no read path, so neither side compares it.
-    let mut promised: Vec<(&ManifestArtifactType, &str, &str)> = manifest
-        .artifacts
-        .iter()
-        .filter(|a| a.r#type.reaches_dependents())
-        .map(|a| (&a.r#type, a.group.as_str(), a.hashout.as_str()))
-        .collect();
+    let promised = manifest_outputs(manifest);
     // Owned first: `hashout()` yields a `String` per artifact, which the borrowed
     // comparison tuples below then point into.
     let rebuilt_owned: Vec<(&ManifestArtifactType, &str, String)> = produced
@@ -2840,12 +2891,7 @@ fn reconcile_rebuilt_hashouts(
             anyhow::Ok((&a.r#type, group, hashout))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
-    let mut rebuilt: Vec<(&ManifestArtifactType, &str, &str)> = rebuilt_owned
-        .iter()
-        .map(|(t, g, h)| (*t, *g, h.as_str()))
-        .collect();
-    promised.sort_unstable();
-    rebuilt.sort_unstable();
+    let rebuilt = dependent_outputs(rebuilt_owned.iter().map(|(t, g, h)| (*t, *g, h.as_str())));
     if promised == rebuilt {
         return Ok(());
     }
@@ -2879,12 +2925,23 @@ async fn pull_one_remote_blob(
     rev: Arc<RemoteRevision>,
     addr: Addr,
     hashin: String,
-    name: String,
+    blob: RemoteBlob,
 ) -> anyhow::Result<bool> {
     let ctoken = rs.ctoken().clone_arc();
     engine
-        .pull_remote_blobs(ctoken.as_ref(), &addr, &hashin, &rev, &[name])
+        .pull_remote_blobs(ctoken.as_ref(), &addr, &hashin, &rev, &[blob])
         .await
+}
+
+/// What one caller of [`Engine::execute_and_cache`] is served.
+struct Served {
+    cached: Vec<ResultArtifact>,
+    meta: Arc<[ArtifactMeta]>,
+    /// Whether the run the artifacts came from wrote to the terminal. False on
+    /// a hit, which ran nothing.
+    streamed: bool,
+    /// The manifest naming the artifacts.
+    revision: Option<Arc<ResolvedManifest>>,
 }
 
 /// The full freshly-produced artifact set of an executing [`LockedResolution`]
@@ -2895,10 +2952,22 @@ pub(crate) struct ExecutedArtifacts {
     cached: Vec<ResultArtifact>,
     /// Every Output and SupportFile of the run, built once for the revision.
     meta: Arc<[ArtifactMeta]>,
+    /// The manifest this run wrote, naming its cached blobs. `None` when it
+    /// stored no revision a later run can read (uncacheable, forced shell).
+    manifest: Option<Arc<ResolvedManifest>>,
     /// The run wrote some of its output to the user's terminal (D6.1). A
     /// failure after the memoized execute, the codegen write-back, records it
     /// from here, as the cache store records it inside. Reaches no hash (E9).
     streamed: bool,
+}
+
+impl ExecutedArtifacts {
+    /// The manifest of a durable run, which always stored one.
+    fn stored(&self, addr: &Addr) -> anyhow::Result<Arc<ResolvedManifest>> {
+        self.manifest
+            .clone()
+            .with_context(|| format!("{addr}: a cacheable run stored no revision"))
+    }
 }
 
 /// The refusal for `--shell=ADDR` asked for when the client has no terminal.
@@ -3742,7 +3811,7 @@ fn result_end_event(
 /// The `ResultEnd` of a target whose end was
 /// [withheld](RequestState::withhold_end) and that nobody built after that.
 pub(crate) fn never_built(addr: Addr) -> crate::engine::event::BuildEventKind {
-    let why = "not built: a query looked at what needs it, and skipped that";
+    let why = "not built: what asked for it went on, or ended, without it";
     bare_end(addr, Some(why.to_owned()))
 }
 
@@ -3798,7 +3867,8 @@ enum EndBlame {
     /// None yet ([`RequestState::withhold_end`]): it failed for a cycle met
     /// under a query's look. The query skips its candidate for that and says
     /// so; nobody's build failed, and whoever needs this target builds it
-    /// again.
+    /// again. (A scope that is dropped is withheld too, as
+    /// [`ScopeEnd::Dropped`]: it has no failure to decide this by.)
     Withheld,
 }
 
@@ -4470,6 +4540,7 @@ impl Engine {
         if rs.ctoken().is_cancelled() {
             return Err(CancelledError.into());
         }
+        let _resolving = self.resolving(&rs).await?;
 
         // Announce worker capacity once per request. Covers the single-target
         // entry (`run` of one addr) that bypasses `Engine::result`; the once-guard
@@ -4631,9 +4702,10 @@ impl Engine {
     ///
     /// This does **not** make request memory `O(limit)`. `query`'s `seen` set,
     /// the `ok` batch, the `mem_result` cells and the recursive dep fan-out are
-    /// all structurally `O(matched)` — and so is the peak flock-fd count, since
-    /// a read guard rides on the artifact and lives as long as anything holds
-    /// it, so this bounds the rate of acquisition and not the count. What it
+    /// all structurally `O(matched)` — and so is the peak flock-fd count when
+    /// outputs are asked for, since the batch is handed out with a read guard on
+    /// each artifact, so this bounds the rate of acquisition and not the count.
+    /// What it
     /// bounds is live *task* state, blocking-queue depth, and waker churn.
     pub(crate) fn top_level_spawn_limit(fan_out: usize) -> usize {
         fan_out.saturating_mul(8).clamp(16, 2048)
@@ -4751,6 +4823,9 @@ impl Engine {
             }
             opts.interactive = None;
         }
+        // One hold for the batch: a target resolved for one selected target is
+        // staged by another later on.
+        let _resolving = self.resolving(&rs).await?;
 
         // Announce worker capacity up front so the client can paint a fixed
         // worker-slot indicator before any execute lands.
@@ -5320,12 +5395,23 @@ impl Engine {
             // a consumer learns a target's outcome, so it is where `upstream_of`
             // (root vs collateral), the exit status, the log tail and a timeout
             // belong.
-            move |error| {
+            move |end| {
                 let blame = std::mem::take(&mut *end_blame.lock());
-                if matches!(blame, EndBlame::Withheld) {
-                    end_rs.withhold_end(end_addr);
-                    return None;
-                }
+                let error = match end {
+                    // Dropped, it made nothing and failed no one: a look that
+                    // is given up drops the build its `get` had under way.
+                    // Whoever needs this target builds it again.
+                    ScopeEnd::Dropped => {
+                        end_rs.withhold_end(end_addr);
+                        return None;
+                    }
+                    ScopeEnd::Failed(_) if matches!(blame, EndBlame::Withheld) => {
+                        end_rs.withhold_end(end_addr);
+                        return None;
+                    }
+                    ScopeEnd::Failed(e) => Some(*e),
+                    ScopeEnd::Ok => None,
+                };
                 Some(result_end_event(
                     &end_rs,
                     &end_addr,
@@ -5805,18 +5891,20 @@ impl Engine {
         // support files and no output, whose stager realizes for it
         // (`inputs_result_exec`).
         let unrealized = locked.executed.is_none() && rs.unrealized(opts.realize);
-        let mut on_disk = OnDisk::Unchanged;
+        // A hit removed while no read of it was held, as when its set was
+        // realized: built again below, never read in part.
+        let mut gone = false;
         let mut riding = match (&locked.guard, handed) {
-            (Some(_), Some(read)) => Some(read),
+            (Some(slot), Some(read)) => Some(slot.held(&self, read, Arc::clone(&slot.resolved))),
             (Some(slot), None) if !outputs.is_empty() && !unrealized => {
                 // What this request built itself is not built a second time.
-                Some(if locked.executed.is_some() {
-                    slot.hold(&self, &rs).await?
+                if locked.executed.is_some() {
+                    Some(slot.hold(&self, &rs).await?)
                 } else {
-                    let (read, found) = slot.hold_or_gone(&self, &rs).await?;
-                    on_disk = found;
-                    read
-                })
+                    let held = slot.hold_unless_gone(&self, &rs).await?;
+                    gone = held.is_none();
+                    held
+                }
             }
             _ => None,
         };
@@ -5826,210 +5914,106 @@ impl Engine {
                 compared = Box::pin(self.compare_write_back(&rs, opts, &locked)).await?;
             }
             if compared == Compared::Differs {
-                on_disk = Box::pin(self.realize_released(&rs, opts, &locked, &mut riding)).await?;
+                riding = Box::pin(self.realize_released(&rs, opts, &locked, riding)).await?;
+                gone = riding.is_none();
             }
         }
-        // `streamed`: whether the run this caller's artifacts came from wrote to
-        // the terminal. False on a hit, which ran nothing.
-        let (cached, meta, streamed): (Vec<ResultArtifact>, Arc<[ArtifactMeta]>, bool) =
-            match &locked.executed {
-                // This cell produced the artifacts; filter the full set to `outputs`.
-                // Already `ResultArtifact`s (cache-backed or passthrough).
-                Some(ex) => (ex.cached.clone(), ex.meta.clone(), ex.streamed),
-                // Pre-existing hit: read only this caller's outputs under the shared
-                // riding read. Silent — the shared cell already emitted the addr's
-                // hit/miss event; re-emitting per caller would double-count. Reuse the
-                // manifest the probe already parsed (shared across all callers of this
-                // single-flight cell) instead of re-reading + re-deserializing it;
-                // fall back to a fresh read only if it is somehow absent. A cache hit
-                // is always cache-backed (a passthrough never wrote a manifest), so
-                // every artifact maps through `from_cache`.
-                None => {
-                    // Destructured once for the whole arm: the same manifest that
-                    // decides the read below is the one the rebuild is reconciled
-                    // against, so the two can never disagree about which revision was
-                    // announced.
-                    let manifest = locked.manifest.as_deref();
-                    let res = match (manifest, &locked.manifest_meta) {
-                        // Removed while no read of it was held, as when its set
-                        // was realized: built again below, never read in part.
-                        _ if on_disk == OnDisk::Gone => None,
-                        (Some(manifest), Some(meta)) => {
-                            // Lazy materialization: probe just the blobs THIS caller
-                            // reads, and pull only those it doesn't already have.
-                            // A hashout-only caller needs none, so it neither probes
-                            // nor touches the network.
-                            //
-                            // An unservable blob answers `false` instead of failing —
-                            // the entry was confirmed, then the bytes went away. Both
-                            // that and a local blob that vanished fall through to
-                            // `unavailable` below.
-                            // The residency token is the only way to get
-                            // `Established`, and it means: every blob this caller
-                            // reads was just confirmed present or pulled, over exactly
-                            // the set the read below walks (`needed_artifacts` defines
-                            // both). So the read skips its own probe — which would have
-                            // nothing to learn, and on freshly pulled keys would park a
-                            // worker on the sqlite writer's next batch commit.
-                            match self
-                                .materialize_blobs(
-                                    &rs,
-                                    manifest,
-                                    &locked.remote,
-                                    def,
-                                    opts.hashin.as_str(),
-                                    &outputs,
-                                )
-                                .await?
-                            {
-                                Some(residency) => self
-                                    .artifacts_from_manifest(
-                                        rs.ctoken(),
-                                        &def.target.addr,
-                                        opts.hashin.as_str(),
-                                        manifest,
-                                        &outputs,
-                                        residency,
-                                    )
-                                    .await?
-                                    .map(|arts| (arts, Arc::clone(meta))),
-                                None => None,
-                            }
-                        }
-                        _ => {
-                            self.clone()
-                                .artifacts_from_local_cache(
-                                    rs.ctoken(),
-                                    def,
-                                    opts.hashin.as_str(),
-                                    outputs.clone(),
-                                )
-                                .await?
-                        }
-                    };
-                    match res {
-                        Some((cache_arts, meta)) => (
-                            cache_arts
-                                .into_iter()
-                                .map(ResultArtifact::from_cache)
-                                .collect(),
-                            meta,
-                            false,
-                        ),
-                        // The entry was confirmed but its bytes are unavailable: a
-                        // remote object expired before the read, a transfer failed, or
-                        // a local blob went missing. Build the target instead of
-                        // failing the run — the same outcome a plain cache miss would
-                        // have had, just decided later. Debug, not warn: a shared cache
-                        // reclaiming an old revision mid-build is ordinary, and the
-                        // rebuild is the correct response.
-                        //
-                        // This executes under the riding *read* lock of the revision
-                        // rather than the gateway + write lock the miss path holds.
-                        // The *run* itself is still exclusive per addr: `execute`
-                        // takes the target's execute lock, so it cannot share the
-                        // per-addr sandbox with any other build of this target. What
-                        // remains open is the cache entry, a real, accepted exemption
-                        // rather than a proof of safety:
-                        //
-                        // - In-process, the execute memoizer collapses concurrent
-                        //   callers to one run, and `reconcile_rebuilt_hashouts` below
-                        //   catches a rebuild that disagrees with the manifest.
-                        // - Across *processes* it is not closed. Reads do not exclude
-                        //   reads, so process B can be holding its own riding read of
-                        //   this revision while A rebuilds. Blobs are keyed by
-                        //   `(addr, hashin, name)` — by inputs, NOT by content — so A's
-                        //   write lands on the same key B is reading, and
-                        //   `CacheArtifact::hashout()` reports the *manifest's* recorded
-                        //   hashout, which nothing re-verifies against the bytes. If the
-                        //   target is not reproducible, B can read A's new bytes under
-                        //   the old hashout.
-                        //
-                        // Closing that would mean taking the write lock here — and this
-                        // branch runs while THIS request holds a riding read on the
-                        // same addr, which the write acquire would block on forever
-                        // (the lock is not reentrant and a read cannot upgrade). It
-                        // would take restructuring, not a line, and that restructuring
-                        // is the per-addr write-lock cost this path exists to avoid.
-                        //
-                        // Note the frequency changed with the lazy remote lookup: the
-                        // trigger used to be "an eviction raced a concurrent build",
-                        // and is now "a needed blob is not local and cannot be
-                        // fetched" — which is every interior node of a
-                        // remote-mirrored cache during a remote outage. So two
-                        // processes concurrently rebuilding the same target is no
-                        // longer exotic. For a hermetic target that is wasted work,
-                        // not a wrong answer; the exposure is a target that is not
-                        // reproducible, which is a model violation the reconcile
-                        // below catches in-process. Accepted deliberately.
-                        None => {
-                            // A hash-only request may hash, probe and read, but must
-                            // never build: the caller it is nested inside (the in_place
-                            // write-back guard, the fixpoint recompute) is holding
-                            // guards it cannot release until this returns. Building
-                            // here would also write a revision, spawn a remote upload
-                            // and enqueue a GC on its behalf. The miss path guards this
-                            // at the lock acquire; this branch reaches
-                            // `execute_and_cache_inner` without one, so it needs its
-                            // own. Answer "unknown" and let the caller decide.
-                            if rs.hash_only() {
-                                return Err(HashUnknownError {
-                                    addr: def.target.addr.clone(),
-                                }
-                                .into());
-                            }
-                            tracing::debug!(
-                                addr = %def.target.addr,
-                                hashin = opts.hashin.as_str(),
-                                "cache entry confirmed but its artifacts are unavailable; rebuilding",
-                            );
-                            // It is about to run. Not realized yet only when
-                            // support files alone were missing.
-                            if rs.unrealized(opts.realize) {
-                                Box::pin(self.realize_released(&rs, opts, &locked, &mut riding))
-                                    .await?;
-                            }
-                            // This addr was already announced as a cache hit; take it
-                            // back, once per addr however many callers land here.
-                            // Every consumer (TUI, GHA, telemetry) moves one count
-                            // from `was` to misses.
-                            if let Some(was) = locked.take_rebuilt() {
-                                rs.emit(crate::engine::event::BuildEventKind::CacheHitRebuilt {
-                                    addr: def.target.addr.format(),
-                                    was,
-                                });
-                            }
-                            let ExecutedArtifacts {
-                                cached,
-                                meta,
-                                streamed,
-                            } = self
-                                .clone()
-                                .execute_and_cache_inner(rs.clone(), opts)
-                                .await?;
-                            // The revision was already accepted as a hit before this
-                            // rebuild, so a dependent may already have folded the
-                            // manifest's `hashout`s into its own `hashin`. If the
-                            // rebuild produced different ones, that dependent's key
-                            // now describes bytes that never existed — a silent wrong
-                            // build. Reconcile, and fail loudly if they diverge.
-                            // `Some` on every path that announced a hit. The
-                            // `artifacts_from_local_cache` fallback above is the only
-                            // way to arrive without one, and it cannot be reached for
-                            // a pre-existing hit (which always carries its manifest).
-                            if let Some(manifest) = manifest {
-                                reconcile_rebuilt_hashouts(
-                                    &def.target.addr,
-                                    opts.hashin.as_str(),
-                                    manifest,
-                                    &cached,
-                                )?;
-                            }
-                            (cached, meta, streamed)
-                        }
+        let Served {
+            cached,
+            meta,
+            streamed,
+            revision,
+        } = match &locked.executed {
+            // This cell produced the artifacts; filter the full set to `outputs`.
+            // Already `ResultArtifact`s (cache-backed or passthrough).
+            Some(ex) => {
+                let mut cached = ex.cached.clone();
+                if let Some(held) = &riding {
+                    for a in &mut cached {
+                        a.content = held.current(&a.content);
                     }
                 }
-            };
+                let revision = riding
+                    .as_ref()
+                    .map(|held| Arc::clone(&held.manifest))
+                    .or_else(|| ex.manifest.clone());
+                Served {
+                    cached,
+                    meta: Arc::clone(&ex.meta),
+                    streamed: ex.streamed,
+                    revision,
+                }
+            }
+            // Pre-existing hit: read only this caller's outputs under the shared
+            // riding read. Silent — the shared cell already emitted the addr's
+            // hit/miss event; re-emitting per caller would double-count. Reuse the
+            // manifest the probe already parsed (shared across all callers of this
+            // single-flight cell) instead of re-reading + re-deserializing it.
+            None => {
+                let (Some(slot), Some(meta)) = (&locked.guard, &locked.manifest_meta) else {
+                    anyhow::bail!(
+                        "{}: a cache hit with no revision to read",
+                        def.target.addr.format()
+                    );
+                };
+                let manifest = riding
+                    .as_ref()
+                    .map_or_else(|| slot.manifest(), |held| Arc::clone(&held.manifest));
+                let read = if gone {
+                    None
+                } else {
+                    self.read_revision(
+                        &rs,
+                        def,
+                        opts.hashin.as_str(),
+                        &locked.remote,
+                        &manifest,
+                        &outputs,
+                    )
+                    .await?
+                };
+                match read {
+                    Some(cached) => Served {
+                        cached,
+                        meta: Arc::clone(meta),
+                        streamed: false,
+                        revision: Some(manifest),
+                    },
+                    // The entry was confirmed but its bytes are unavailable: a
+                    // remote object expired before the read, a transfer failed, or
+                    // a local blob went missing. Build the target instead of
+                    // failing the run — the same outcome a plain cache miss would
+                    // have had, just decided later. Debug, not warn: a shared cache
+                    // reclaiming an old revision mid-build is ordinary, and the
+                    // rebuild is the correct response.
+                    None => {
+                        // A hash-only request may hash, probe and read, but must
+                        // never build: the caller it is nested inside (the in_place
+                        // write-back guard, the fixpoint recompute) is holding
+                        // guards it cannot release until this returns. Building
+                        // here would also write a revision, spawn a remote upload
+                        // and enqueue a GC on its behalf. The miss path guards this
+                        // at the lock acquire; this branch needs its own. Answer
+                        // "unknown" and let the caller decide.
+                        if rs.hash_only() {
+                            return Err(HashUnknownError {
+                                addr: def.target.addr.clone(),
+                            }
+                            .into());
+                        }
+                        // It waits for the target, so it holds no read of it.
+                        drop(riding.take());
+                        // Boxed: this rare path would otherwise size the future
+                        // of every hit.
+                        let rebuild =
+                            Arc::clone(&self).rebuild_unavailable(&rs, opts, &locked, &outputs);
+                        let (served, held) = Box::pin(rebuild).await?;
+                        riding = Some(held);
+                        served
+                    }
+                }
+            }
+        };
 
         // Codegen tree reconcile: not is_top-gated — what a codegen target says
         // the tree should hold does not depend on how the run reached it. Runs on
@@ -6042,7 +6026,7 @@ impl Engine {
         // It runs outside the memoized execute, so a write-back that fails
         // after a run that streamed is marked so here, as the cache store's
         // failure is inside it (D6.1c).
-        self.materialize_codegen(&rs, opts, &locked, &cached, compared)
+        self.materialize_codegen(&rs, opts, &locked, &cached, revision, compared)
             .await
             .map_err(|e| crate::engine::failure_slot::RunStreamed::mark(e, streamed))?;
 
@@ -6065,31 +6049,33 @@ impl Engine {
                 eresult: Arc::new(build_eresult(cached, meta, &outputs)),
                 slot: locked.guard.clone(),
             },
-            riding,
+            // The caller re-wraps the artifacts built above, which already read
+            // the current blobs, so only the read is handed on.
+            riding.map(|held| held.read),
         ))
     }
 
     /// Realize a hit's set with its read `riding` released, then take the read
     /// again: nothing that waits on another target's build keeps the revision
     /// locked. The new read is validated, so a revision another process
-    /// replaced meanwhile fails with [`RevisionChangedError`] rather than
-    /// handing out bytes this request never resolved. One it removed (a
-    /// `clean`, a GC) answers [`OnDisk::Gone`]: the caller builds it again.
+    /// replaced meanwhile by other outputs fails with [`RevisionChangedError`]
+    /// rather than handing out bytes this request never resolved. `None` for
+    /// one it removed (a `clean`, a GC): the caller builds it again.
     async fn realize_released(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         opts: &ExecuteOptions<'_>,
         locked: &LockedResolution,
-        riding: &mut Option<Arc<ResultReadGuard>>,
-    ) -> anyhow::Result<OnDisk> {
-        drop(riding.take());
+        riding: Option<Held>,
+    ) -> anyhow::Result<Option<Held>> {
+        drop(riding);
         self.realize(rs, opts.realize).await?;
-        let Some(slot) = &locked.guard else {
-            return Ok(OnDisk::Unchanged);
-        };
-        let (read, on_disk) = slot.hold_or_gone(self, rs).await?;
-        *riding = Some(read);
-        Ok(on_disk)
+        let addr = &opts.def.target.addr;
+        let slot = locked
+            .guard
+            .as_ref()
+            .with_context(|| format!("{addr}: a cache hit with no revision to guard"))?;
+        slot.hold_unless_gone(self, rs).await
     }
 
     /// What the codegen write-back of a hit whose set is not realized would
@@ -6123,7 +6109,8 @@ impl Engine {
         if groups.is_empty() {
             return Ok(Compared::Same);
         }
-        let Some(cached) = self
+        // `_read` is held for as long as the artifacts are read.
+        let Some((cached, _read)) = self
             .fetch_output_artifacts(rs, def, opts.hashin, locked, &groups)
             .await?
         else {
@@ -6140,6 +6127,170 @@ impl Engine {
             })
         })
         .await
+    }
+
+    /// `outputs` of a hit whose blobs are unavailable: as another build left
+    /// them meanwhile, else rebuilt. Under the target's gateway, like every
+    /// other build, and released before returning, so the caller's codegen
+    /// write-back runs outside it. The caller holds no read of the revision.
+    async fn rebuild_unavailable(
+        self: Arc<Self>,
+        rs: &Arc<RequestState>,
+        opts: &ExecuteOptions<'_>,
+        locked: &LockedResolution,
+        outputs: &[String],
+    ) -> anyhow::Result<(Served, Held)> {
+        let def = opts.def;
+        let addr = &def.target.addr;
+        let hashin = opts.hashin.as_str();
+        let slot = locked
+            .guard
+            .as_ref()
+            .with_context(|| format!("{addr}: a cache hit with no revision to guard"))?;
+        // It is about to run, so what it was keyed over does first (H3), before
+        // the gateway (I3). Not realized yet only when support files alone were
+        // missing.
+        if rs.unrealized(opts.realize) {
+            self.realize(rs, opts.realize).await?;
+        }
+        self.bootstrap_for_build(rs, def, opts.no_scratch).await;
+        self.refuse_build_cycle(rs, addr).await?;
+        let gateway = self.lock_for_build(rs, addr).await?;
+
+        // Whoever held the gateway may have rebuilt it, or pulled the blobs.
+        let read = self
+            .result_lock()
+            .read(addr, hashin, rs.ctoken())
+            .await
+            .with_context(|| format!("read-locking {addr} to recheck its stored outputs"))?;
+        let promised = match slot.recheck(&self).await? {
+            Some(manifest) => {
+                let cached = self
+                    .read_revision(rs, def, hashin, &locked.remote, &manifest, outputs)
+                    .await?;
+                if let Some(cached) = cached {
+                    let served = Served {
+                        cached,
+                        meta: manifest.artifacts_meta(),
+                        streamed: false,
+                        revision: Some(Arc::clone(&manifest)),
+                    };
+                    return Ok((served, slot.keep(&self, read, manifest)));
+                }
+                manifest
+            }
+            None => slot.manifest(),
+        };
+        // The gateway alone keeps the revision from being deleted.
+        drop(read);
+
+        tracing::debug!(
+            %addr,
+            hashin,
+            "cache entry confirmed but its artifacts are unavailable; rebuilding",
+        );
+        // This addr was already announced as a cache hit; take it back, once
+        // per addr however many callers land here. Every consumer (TUI, GHA,
+        // telemetry) moves one count from `was` to misses.
+        if let Some(was) = locked.take_rebuilt() {
+            rs.emit(crate::engine::event::BuildEventKind::CacheHitRebuilt {
+                addr: addr.format(),
+                was,
+            });
+        }
+        let ExecutedArtifacts {
+            cached,
+            meta,
+            manifest,
+            streamed,
+        } = Arc::clone(&self)
+            .execute_and_cache_inner(rs.clone(), opts)
+            .await?;
+        // The revision was already accepted as a hit before this rebuild, so a
+        // dependent may already have folded the manifest's `hashout`s into its
+        // own `hashin`. If the rebuild produced different ones, that
+        // dependent's key now describes bytes that never existed — a silent
+        // wrong build. Reconcile, and fail loudly if they diverge.
+        reconcile_rebuilt_hashouts(addr, hashin, &promised, &cached)?;
+        let manifest =
+            manifest.with_context(|| format!("{addr}: the rebuild stored no revision"))?;
+        let read = self
+            .result_lock()
+            .read(addr, hashin, rs.ctoken())
+            .await
+            .with_context(|| format!("read-locking {addr} after rebuilding it"))?;
+        drop(gateway);
+        let served = Served {
+            cached,
+            meta,
+            streamed,
+            revision: Some(Arc::clone(&manifest)),
+        };
+        Ok((served, slot.keep(&self, read, manifest)))
+    }
+
+    /// Exclusive against every other build of `addr`, in any process, and
+    /// against every delete of its revisions. It does not wait for readers: a
+    /// build replaces nothing they read.
+    async fn lock_for_build(
+        &self,
+        rs: &Arc<RequestState>,
+        addr: &Addr,
+    ) -> anyhow::Result<crate::engine::result_lock::TargetGuard> {
+        let gateway = self.result_lock().lock_target(addr, rs.ctoken());
+        self.acquire_with_notice(rs, addr, None, self.announce_if_blocked(rs, addr, gateway))
+            .await
+    }
+
+    /// The first fetch of a credentialed remote cache, for a target that would
+    /// look in it or write to it, or whose run would restore a scratch from it.
+    /// Before the gateway (D18). A failed fetch disables the cache, never the
+    /// target (I12).
+    async fn bootstrap_for_build(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        def: &LinkedTargetDef,
+        no_scratch: bool,
+    ) {
+        let addr = &def.target.addr;
+        let remote = (def.target.cache.remote()
+            && (self.remote_caches.has_readable() || self.remote_caches.has_writable()))
+            || self
+                .wants_remote_scratch(rs, addr, &def.target.inputs, no_scratch)
+                .await;
+        self.bootstrap_cache_credentials(rs, addr, remote).await;
+    }
+
+    /// The artifacts of `outputs` as `manifest` names them, pulling only the
+    /// blobs they need that are not local. `None` when one is neither local nor
+    /// obtainable: the entry was confirmed, then its bytes went away.
+    ///
+    /// The residency token is the only way to get `Established`, and it means:
+    /// every blob this caller reads was just confirmed present or pulled, over
+    /// exactly the set the read walks (`needed_artifacts` defines both). So the
+    /// read skips its own probe — which would have nothing to learn, and on
+    /// freshly pulled keys would park a worker on the sqlite writer's next batch
+    /// commit.
+    async fn read_revision(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        def: &LinkedTargetDef,
+        hashin: &str,
+        remote: &RemoteCell,
+        manifest: &Manifest,
+        outputs: &[String],
+    ) -> anyhow::Result<Option<Vec<ResultArtifact>>> {
+        let Some(residency) = self
+            .materialize_blobs(rs, manifest, remote, def, hashin, outputs)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let addr = &def.target.addr;
+        let arts = self
+            .artifacts_from_manifest(rs.ctoken(), addr, hashin, manifest, outputs, residency)
+            .await?;
+        Ok(arts.map(|arts| arts.into_iter().map(ResultArtifact::from_cache).collect()))
     }
 
     /// Make every blob this caller reads local, and touch nothing else.
@@ -6184,21 +6335,28 @@ impl Engine {
         let Some(rev) = self.remote_revision(rs, remote, def, hashin).await? else {
             return Ok(None);
         };
-        // The local manifest and the remote one can disagree on blob names: a
-        // `manifest-v1.borsh` an older heph mirrored names bare blobs, and the
-        // remote now holds a v2 revision of the same hashin under suffixed
-        // names. Such a blob is unobtainable, not a bug: rebuild.
-        if let Some(name) = missing.iter().find(|name| !rev.names_blob(name)) {
-            tracing::debug!(
-                %addr,
-                hashin,
-                blob = %name,
-                "remote revision does not name a blob the local manifest needs; rebuilding"
-            );
-            return Ok(None);
+        // The remote may hold another run's revision of this hashin by now, or
+        // the local manifest be a v1 an older heph mirrored, whose blobs the
+        // remote no longer has. Such a blob is unobtainable, not a bug: rebuild.
+        let missing: std::collections::HashSet<&str> = missing.iter().map(String::as_str).collect();
+        let mut blobs = Vec::with_capacity(missing.len());
+        for artifact in &manifest.artifacts {
+            if !missing.contains(artifact.name.as_str()) {
+                continue;
+            }
+            let Some(blob) = rev.blob(artifact) else {
+                tracing::debug!(
+                    %addr,
+                    hashin,
+                    blob = %artifact.name,
+                    "remote revision does not hold a blob the local manifest needs; rebuilding"
+                );
+                return Ok(None);
+            };
+            blobs.push(blob);
         }
         Ok(self
-            .pull_missing_blobs(rs, addr, hashin, rev, missing)
+            .pull_missing_blobs(rs, addr, hashin, rev, blobs)
             .await?
             .then_some(BlobResidency::Established))
     }
@@ -6264,7 +6422,7 @@ impl Engine {
         addr: &Addr,
         hashin: &str,
         rev: &Arc<RemoteRevision>,
-        missing: Vec<String>,
+        missing: Vec<RemoteBlob>,
     ) -> anyhow::Result<bool> {
         let addr_s = addr.format();
         let hashin = hashin.to_string();
@@ -6279,16 +6437,19 @@ impl Engine {
             },
             async {
                 let mut pulls = Vec::with_capacity(missing.len());
-                for name in &missing {
-                    let key = (AddrKey(addr.clone()), hashin.clone(), name.clone());
+                for blob in missing {
+                    let key = (
+                        AddrKey(addr.clone()),
+                        hashin.clone(),
+                        blob.local_name().to_owned(),
+                    );
                     let engine = Arc::clone(self);
                     let rs_owned = Arc::clone(rs);
                     let rev = Arc::clone(rev);
                     let addr = addr.clone();
                     let hashin = hashin.clone();
-                    let name = name.clone();
                     pulls.push(rs.data.mem_remote_blob.once(key, move || {
-                        pull_one_remote_blob(engine, rs_owned, rev, addr, hashin, name)
+                        pull_one_remote_blob(engine, rs_owned, rev, addr, hashin, blob)
                     }));
                 }
                 // Bounded: one in-flight pull holds a temp file plus a live
@@ -6320,7 +6481,7 @@ impl Engine {
     /// flock acquire here; other processes have their own `mem_locked_result`),
     /// cross-request contention (the cell is per-`RequestStateData`), and
     /// read-pinning while in use (the riding read is a real flock read —
-    /// `try_write` fails while any artifact carrying it is alive, and succeeds
+    /// `try_write_revision` fails while any artifact carrying it is alive, and succeeds
     /// once the last one drops, even though the cell lives on; see
     /// [`GuardSlot`]). Only the *duplicate* same-addr acquire is removed.
     ///
@@ -6398,25 +6559,25 @@ impl Engine {
     }
 
     /// A local hit under `read`, from either the optimistic probe (branch A) or
-    /// a contended write that found the revision built while it waited: the
+    /// a miss that found the revision built while it waited for the target: the
     /// resolution sharing `read`, and the strong guard for the cell's creator.
     async fn local_hit(
         &self,
         rs: &RequestState,
         addr: &Addr,
         hashin: &str,
-        manifest: Arc<Manifest>,
+        manifest: Arc<ResolvedManifest>,
         read: ResultReadGuard,
     ) -> (Arc<LockedResolution>, Option<Arc<ResultReadGuard>>) {
         // The target resolved: its last failure is stale. Under the read.
         rs.clear_failure(&self.failure_slots, addr).await;
-        let (slot, read) = GuardSlot::new(addr, hashin, Resolved::Hit(Arc::clone(&manifest)), read);
+        let meta = manifest.artifacts_meta();
+        let (slot, read) = GuardSlot::new(addr, hashin, manifest, read);
         (
             Arc::new(LockedResolution {
                 guard: Some(slot),
                 executed: None,
-                manifest_meta: Some(manifest.artifacts_meta()),
-                manifest: Some(manifest),
+                manifest_meta: Some(meta),
                 remote: RemoteCell::new(),
                 // Announced only outside a hash-only request (see
                 // `probe_cache_manifest`), so only then is it a hit to take back.
@@ -6428,7 +6589,7 @@ impl Engine {
     }
 
     /// Body of the per-addr lock dance: the optimistic read → miss → drop →
-    /// write → re-check → execute → downgrade → riding-read sequence (and the
+    /// gateway → re-check → execute → riding read → drop gateway sequence (and the
     /// non-cacheable force/shell branch). Runs once per addr per request via
     /// [`resolve_locked`].
     ///
@@ -6454,13 +6615,15 @@ impl Engine {
     ///   rebuild there, which is where the missing half of the old presence
     ///   guarantee is now handled.
     /// - *Hazard:* that per-caller pull writes blobs into the local cache while
-    ///   holding only the riding **read** lock. The read excludes GC (whose
-    ///   `try_write` fails while it is alive), and a pulled blob is a copy of the
-    ///   revision a manifest already fixed, so a concurrent puller writes
-    ///   identical bytes; the FS backend renames into place and the SQLite backend
-    ///   writes in one transaction, so no reader ever observes a half-written blob.
-    ///   (A *rebuild* under that same read lock is a stronger claim and is
-    ///   written up at its own site in [`execute_and_cache`].)
+    ///   holding only the riding **read** lock. The read excludes every delete
+    ///   (`try_write_revision` fails while it is alive), and a pulled blob is
+    ///   stored under a name only its own content is ever stored under, so a
+    ///   concurrent puller writes the same content; the FS backend renames into
+    ///   place and the SQLite backend writes in one transaction, so no reader
+    ///   ever observes a half-written blob. The exception is a revision an older
+    ///   heph stored under legacy names: one still sharing this home rebuilds
+    ///   those in place, and a late pull can land over its bytes (see
+    ///   `docs/CACHE_LOCKING.md`).
     async fn resolve_locked_inner(
         self: Arc<Self>,
         rs: Arc<RequestState>,
@@ -6473,8 +6636,9 @@ impl Engine {
         let ctoken = rs.ctoken();
         let hashin = opts.hashin.as_str();
 
-        // Non-cacheable (force/shell): execute under an exclusive write lock —
-        // serializing per addr across requests/processes.
+        // Non-cacheable (force/shell): execute under the target's gateway —
+        // serializing per addr across requests/processes, and waiting for no
+        // reader of the revision.
         //
         // A shell run, or a target with caching off, writes nowhere durable and
         // returns ephemeral artifacts with no long-lived read lock. A forced (or
@@ -6482,112 +6646,96 @@ impl Engine {
         // the durable entry at the same `(addr, hashin)`, and on a forced
         // selector run it is every selected target, wherever in the request it
         // is first resolved (see `Selection`) — so a dependent folds this
-        // output's `hashout` into its own key and then stages the bytes. Without
-        // a riding read, another process forcing the same addr in between could
-        // rename different bytes over them (blobs are keyed by inputs, not by
-        // content), and the dependent would be cached under a key that names
-        // the first output while built from the second. So it downgrades to a
-        // riding read exactly as the miss path below does.
+        // output's `hashout` into its own key and then stages the bytes. Another
+        // process forcing the same addr in between stores its bytes beside
+        // these; the riding read, taken before the gateway goes, exactly as on
+        // the miss path below, is what keeps these from being deleted.
         //
         // That read covers the bytes while artifacts carrying it are alive, not
         // the whole request: between the meta edge that folded the hashout and
         // the exec edge that stages the bytes, it can lapse. The exec edge then
-        // re-acquires it and checks the manifest still carries the hashouts
-        // this run produced ([`GuardSlot::hold`]); a non-reproducible rebuild by
-        // another process in between fails the resolution with
-        // `RevisionChangedError` rather than staging bytes the key never named.
+        // re-acquires it and rechecks the revision ([`GuardSlot::hold`]): with
+        // this run's bytes gone and others in their place, the resolution fails
+        // with `RevisionChangedError` rather than staging bytes the key never
+        // named.
         if !can_cache {
             // It runs, whatever the cache holds: realize first (H3), before
-            // the write lock (I3).
+            // the gateway (I3).
             if rs.unrealized(opts.realize) {
                 Box::pin(self.realize(&rs, opts.realize)).await?;
             }
             let durable = def.target.cache.enabled && !opts.shell && !rs.hash_only();
             // pluginfs targets are pure, ephemeral filesystem reads (cache off):
             // no cross-process state to serialize and GC never touches them, so
-            // the per-addr write lock is pure overhead. Skip it.
+            // the per-addr lock is pure overhead. Skip it.
             // TODO(targetdef): expose this as an explicit flag on TargetDef
             // (e.g. `needs_lock`) instead of hardcoding the fs driver name here.
             let skip_lock = opts.spec.driver == hbuiltins::pluginfs::DRIVER_NAME;
             // This path looks in no remote cache, but its run may restore a
-            // scratch from one. Before the write lock, as on the miss path
+            // scratch from one. Before the gateway, as on the miss path
             // below (D18).
             let scratch = self
                 .wants_remote_scratch(&rs, addr, &def.target.inputs, opts.no_scratch)
                 .await;
             self.bootstrap_cache_credentials(&rs, addr, scratch).await;
-            let write = if skip_lock {
+            let gateway = if skip_lock {
                 None
             } else {
-                // Hash-only requests may take THIS write lock, unlike the
-                // cacheable paths below. The self-deadlock they guard against
-                // needs the outer request to be riding a read guard on the
-                // addr, and the resolutions a hash-only request can reach here
-                // hand out no guard at all: it never carries `force` or
-                // `no_scratch` (no `Selection` reaches it either), so only a
-                // cache-off or shell target lands in this branch, and those keep
-                // `guard: None` below. By the time a nested recompute runs, the
-                // outer request holds nothing here. Blanket-refusing made the
-                // in_place write-back guard structurally unable to verify any
-                // target whose meta chain crosses a cache-off dep (e.g. a
-                // toolchain reached through `//@heph/bin:*` — hostbin is
+                self.refuse_build_cycle(&rs, addr).await?;
+                // A hash-only request may build here, unlike on the cacheable
+                // paths below: it carries neither `force` nor `no_scratch` (no
+                // `Selection` reaches it either), so only a cache-off or shell
+                // target lands in this branch, and running one stores nothing.
+                // The request it is nested in holds no gateway by then: every
+                // one is released before the codegen write-back that recomputes
+                // hashes. Refusing made the in_place write-back guard unable to
+                // verify any target whose meta chain crosses a cache-off dep
+                // (e.g. a toolchain reached through `//@heph/bin:*` — hostbin is
                 // cache-off), failing `r lint //...` on already-linted trees.
-                Some(
-                    self.acquire_with_notice(
-                        &rs,
-                        addr,
-                        Some(hashin),
-                        self.announce_if_blocked(
-                            &rs,
-                            addr,
-                            self.result_lock().write(addr, hashin, ctoken),
-                        ),
-                    )
-                    .await?,
-                )
+                Some(self.lock_for_build(&rs, addr).await?)
             };
-            // The entry a durable re-run of an "inputs" target is about to
-            // replace, read under the write lock: its dependents are not
-            // keyed on its output, so nothing else would say that it moved
-            // (H5). Only a warning rests on it, so an entry that cannot be
-            // read compares with nothing rather than failing the run.
-            let old = if durable && def.target.dependents_key() == DependentsKey::Hashin {
-                self.read_manifest_blocking(ctoken, addr, hashin)
-                    .await
-                    .unwrap_or_else(|e| {
-                        tracing::debug!(
-                            addr = %addr,
-                            error = %format!("{e:#}"),
-                            "could not read the entry a re-run replaces"
-                        );
-                        None
-                    })
-            } else {
-                None
-            };
+            // This run looks for no hit, but others do meanwhile, and after it
+            // if it fails: a stale entry goes first here too. One that cannot
+            // be read is what `--force` may be here to replace.
+            let mut old = None;
+            if durable && gateway.is_some() {
+                let max_age = def.target.cache.max_age_local;
+                match self.probe_entry(&rs, addr, hashin, max_age).await {
+                    Ok(Probe::Stale { manifest, .. }) => {
+                        self.delete_stale_entry(addr, hashin).await?;
+                        old = Some(manifest);
+                    }
+                    Ok(Probe::Live(manifest)) => old = Some(manifest),
+                    Ok(Probe::Absent) => {}
+                    Err(e) => tracing::debug!(
+                        %addr, hashin, error = %format!("{e:#}"),
+                        "forced run: the entry it replaces cannot be read"
+                    ),
+                }
+            }
             let executed = Arc::new(
                 self.clone()
                     .execute_and_cache_inner(rs.clone(), opts)
                     .await?,
             );
-            if let Some(changed) = old.and_then(|old| changed_outputs(&old, &executed.meta)) {
+            // The dependents of an "inputs" target are not keyed on its output,
+            // so nothing else would say that it moved (H5).
+            if def.target.dependents_key() == DependentsKey::Hashin
+                && let Some(changed) = old.and_then(|old| changed_outputs(&old, &executed.meta))
+            {
                 warn_dependents_kept(&addr.format(), None, &changed);
             }
-            let (guard, handed) = match write {
-                Some(write) if durable => {
+            let (guard, handed) = match gateway {
+                Some(gateway) if durable => {
                     // Same gap-free hand-off as the miss path below.
-                    let up = write
-                        .downgrade(ctoken)
+                    let manifest = executed.stored(addr)?;
+                    let read = self
+                        .result_lock()
+                        .read(addr, hashin, ctoken)
                         .await
-                        .with_context(|| format!("downgrading result lock for {addr}"))?;
-                    let read = self.result_lock().read(addr, hashin, ctoken).await?;
-                    drop(up);
-                    let (slot, read) = GuardSlot::new(
-                        addr,
-                        hashin,
-                        Resolved::Executed(Arc::clone(&executed)),
-                        read,
-                    );
+                        .with_context(|| format!("read-locking {addr} after building it"))?;
+                    drop(gateway);
+                    let (slot, read) = GuardSlot::new(addr, hashin, manifest, read);
                     (Some(slot), Some(read))
                 }
                 _ => (None, None),
@@ -6596,7 +6744,6 @@ impl Engine {
                 Arc::new(LockedResolution {
                     guard,
                     executed: Some(executed),
-                    manifest: None,
                     manifest_meta: None,
                     remote: known_remote(None),
                     hit: None,
@@ -6619,7 +6766,7 @@ impl Engine {
             .await?;
         // A stale entry falls through as a miss: a hash-only request answers
         // "unknown" below, running nothing and leaving the entry alone (I3),
-        // and anything else re-probes under the write lock and rebuilds.
+        // and anything else re-probes under the gateway and rebuilds.
         let max_age = def.target.cache.max_age_local;
         if let Probe::Live(manifest) = self
             .probe_cache_manifest(&rs, addr, hashin, max_age)
@@ -6635,150 +6782,69 @@ impl Engine {
             return Ok(self.local_hit(&rs, addr, hashin, manifest, read).await);
         }
 
-        // B. Miss: a plain read cannot upgrade. Drop it and take the exclusive
-        //    write lock directly — after a miss we'll almost certainly execute,
-        //    so this skips the upgradable→upgrade two-step. It also serializes
-        //    the execute phase per addr, replacing the old exclusive result lock.
+        // B. Miss: drop the read and take the target's gateway, which every
+        //    build of it holds from here until its outputs are stored.
         //
-        //    Unless this is a hash-only request. Then the write acquire below
-        //    would contend a riding read held by the very request we are nested
-        //    inside, which cannot release it until we return. Answer "unknown"
-        //    and let the caller decide — that is a deadlock, not contention.
+        //    Unless this is a hash-only request, which must not build: the
+        //    request it is nested inside only asked what the hash is. Answer
+        //    "unknown" and let the caller decide.
         if rs.hash_only() {
             return Err(HashUnknownError { addr: addr.clone() }.into());
         }
         drop(read);
-        // Before the write lock (D18): the first fetch of a credentialed
-        // remote cache, for a target that would look in it or write to it, or
-        // whose run would restore a scratch from it. A failed fetch disables
-        // the cache, never the target (I12).
-        let remote = (def.target.cache.remote()
-            && (self.remote_caches.has_readable() || self.remote_caches.has_writable()))
-            || self
-                .wants_remote_scratch(&rs, addr, &def.target.inputs, opts.no_scratch)
-                .await;
-        self.bootstrap_cache_credentials(&rs, addr, remote).await;
-        // The write lock, without queueing behind readers of a revision that
-        // has become a hit since the probe. A blocking `write` waits for every
-        // reader to drain, and a reader may be a long-running consumer riding
-        // the entry a concurrent builder just produced — an entrypoint's tool
-        // holds its closure's reads for its whole run — so a miss that lost
-        // the race to build would wait for that consumer to exit rather than
-        // share the result (N10). Instead: try; when taken, wait for the
-        // target's gateway (free once any build of it is done), re-probe
-        // under a read, and share a hit; a miss still contended was a passing
-        // prober's read (or the winner failed), so try again, backing off.
-        //
-        // The whole contended wait is one notice, whichever arm it is in —
-        // the gateway, the read, or the backoff — so a target held by another
-        // process or request is announced once after `RESULT_LOCK_NOTICE`,
-        // with the holder where it is known, and cleared when the wait ends.
-        //
+        self.bootstrap_for_build(&rs, def, opts.no_scratch).await;
         // A miss that is about to run first realizes its set (H3), and never
-        // under this lock (I3): the first pass that settles on running drops
-        // the lock, realizes, and goes round once more, since the entry may
-        // have been built, or its host path brought back, meanwhile. The
-        // second pass finds the set realized, so there are at most two. What
-        // the first one learned is kept: a remote is asked once, and an entry
-        // seen stale is the reason of the miss and keeps the remote out of it
-        // (I6), also when it is gone by the second pass.
+        // under the gateway (I3): the first pass that settles on running drops
+        // it, realizes, and goes round once more, since the entry may have been
+        // built, or its host path brought back, meanwhile. The second pass
+        // finds the set realized, so there are at most two. What the first one
+        // learned is kept: a remote is asked once, and an entry seen stale is
+        // the reason of the miss and keeps the remote out of it (I6), also when
+        // it is gone by the second pass.
         let (mut asked_remote, mut stale) = (false, None);
-        let (write, executed, manifest, remote, hit) = loop {
-            let write = match self
-                .result_lock()
-                .try_write(addr, hashin)
-                .with_context(|| format!("acquiring result lock for {addr}"))?
-            {
-                Some(write) => write,
-                None => {
-                    let (engine, rs_ref) = (&*self, &rs);
-                    let contended = contend_for_write(
-                        || engine.result_lock().try_write(addr, hashin),
-                        || engine.result_lock().lock_target(addr, ctoken),
-                        // A probe failure ends the wait as a "hit" carrying the
-                        // error, so it surfaces with its own context rather than
-                        // under the lock-acquire one the notice wrapper adds.
-                        || async move {
-                            let read = engine.result_lock().read(addr, hashin, ctoken).await?;
-                            Ok(
-                                match engine
-                                    .probe_cache_manifest(rs_ref, addr, hashin, max_age)
-                                    .await
-                                    .with_context(|| format!("probing the local cache for {addr}"))
-                                {
-                                    Ok(Probe::Live(manifest)) => Some(Ok((manifest, read))),
-                                    // Stale: still a miss, so keep contending; the
-                                    // winner's re-check rebuilds it.
-                                    Ok(Probe::Absent | Probe::Stale { .. }) => None,
-                                    Err(e) => Some(Err(e)),
-                                },
-                            )
-                        },
-                        ctoken,
-                    );
-                    // The whole wait, whichever arm it is in: `try_write` above
-                    // found the lock taken.
-                    let contended = self.announce_if_blocked(&rs, addr, contended);
-                    match self
-                        .acquire_with_notice(&rs, addr, Some(hashin), contended)
-                        .await?
-                    {
-                        Contended::Won(write) => write,
-                        Contended::Hit(Err(e)) => return Err(e),
-                        Contended::Hit(Ok((manifest, read))) => {
-                            // Branch A, reached late.
-                            return Ok(self.local_hit(&rs, addr, hashin, manifest, read).await);
-                        }
-                    }
-                }
-            };
+        let (gateway, executed, manifest, remote, hit) = loop {
+            self.refuse_build_cycle(&rs, addr).await?;
+            let gateway = self.lock_for_build(&rs, addr).await?;
 
-            // Re-check (manifest level) under the write lock: covers the drop window
-            // above and any writer that produced the artifacts while we waited. The
-            // write lock excludes all others, so one re-check suffices. On the rare
-            // race-win we share without executing; otherwise we execute + cache the
+            // Re-check (manifest level) under the gateway: covers the drop window
+            // above and any build that stored the artifacts while we waited. The
+            // gateway excludes every other build and delete, so one re-check
+            // suffices. A miss that lost the race shares the winner's result here,
+            // whoever is still reading it (N10); otherwise we execute + cache the
             // full set, which `build_eresult` filters per caller.
-            let settled = match self
+            let (executed, manifest, remote, hit) = match self
                 .probe_cache_manifest(&rs, addr, hashin, max_age)
-                .await?
+                .await
+                .with_context(|| format!("probing the local cache for {addr}"))?
             {
-                // Same as branch A: where the blobs live stays unresolved until a
-                // caller needs them.
-                Probe::Live(manifest) => (
-                    None,
-                    Some(manifest),
-                    RemoteCell::new(),
-                    (!rs.hash_only()).then_some(hcore::events::CacheHitKind::Local),
-                ),
+                // Branch A, reached late.
+                Probe::Live(manifest) => {
+                    let read = self
+                        .result_lock()
+                        .read(addr, hashin, ctoken)
+                        .await
+                        .with_context(|| format!("read-locking {addr}, built by another run"))?;
+                    drop(gateway);
+                    return Ok(self.local_hit(&rs, addr, hashin, manifest, read).await);
+                }
                 probe @ (Probe::Absent | Probe::Stale { .. }) => {
-                    // A stale entry (I5) is a miss with a reason. Its manifest
-                    // is deleted here, under this write lock and before the
-                    // re-run: a re-run cut short (cancelled, or a write error)
-                    // after committing some of its blobs would otherwise
-                    // leave the old manifest naming the new bytes under the
-                    // old `hashout`s, and live again once the path is back.
-                    // Deleted, the entry is absent until a re-run commits a
-                    // whole one. The manifest stays in memory for
-                    // `report_stale_rebuild`. An expired one (D27) goes the
-                    // same way, so a re-run cut short leaves nothing that
-                    // names its bytes under the old `hashout`s.
-                    //
-                    // Not on a pass that realizes first: that may fail, or bring
-                    // the path back.
+                    // A stale entry (I5, D27) is a miss with a reason, and is gone
+                    // before its re-run (see `delete_stale_entry`). Not on a pass that
+                    // realizes first: that may fail, or bring the path back.
                     let unrealized = rs.unrealized(opts.realize);
                     if let Probe::Stale { reason, manifest } = probe {
                         if !unrealized {
-                            self.delete_stale_manifest(addr, hashin, &reason).await?;
+                            self.delete_stale_entry(addr, hashin).await?;
                         }
                         stale = Some((reason, manifest));
                     }
-                    // The settled local miss: both probes came back empty under the
-                    // write lock, so this fires exactly once per cold target — the
+                    // The settled local miss: both probes came back empty, the last
+                    // under the gateway, so this fires exactly once per cold target — the
                     // probe itself stays silent on a miss (see
                     // `probe_cache_manifest`). Uncacheable targets never reach this
                     // path (early return above), so the hit/miss stats cover only
                     // targets that could have hit. A hash-only request returned
-                    // before the write lock, so none of the events below is one.
+                    // before the gateway, so none of the events below is one.
                     //
                     // Not settled on a pass that may realize and look again: then
                     // it is emitted below, once the remote answered.
@@ -6793,13 +6859,13 @@ impl Engine {
                     if !unrealized {
                         local_miss();
                     }
-                    // Local miss under the write lock: ask the remote caches whether
+                    // Local miss under the gateway: ask the remote caches whether
                     // this revision exists. A dependent that just needs this target's
                     // `hashout` must not pay for its outputs, so no output blob is
                     // downloaded here unless the caller is about to read all of them
                     // and they are small (see `probe_remote_revision`). The
-                    // manifest is mirrored into the local cache (safe under the write
-                    // lock, which excludes GC and other writers) and each caller pulls
+                    // manifest is mirrored into the local cache (safe under the
+                    // gateway, which excludes GC and other writers) and each caller pulls
                     // the groups it reads in `execute_and_cache`.
                     //
                     // Bracket the pull with one `RemoteCacheRead` span per target
@@ -6859,7 +6925,7 @@ impl Engine {
                         if located.is_none() {
                             // Nobody has it: it runs. No lock is held while what
                             // it was keyed over does (I3).
-                            drop(write);
+                            drop(gateway);
                             Box::pin(self.realize(&rs, opts.realize)).await?;
                             continue;
                         }
@@ -6886,7 +6952,11 @@ impl Engine {
                             // resolved and no caller re-fetches the manifest.
                             (
                                 None,
-                                Some(Arc::new(manifest)),
+                                Some(Arc::new(ResolvedManifest {
+                                    manifest,
+                                    name: crate::engine::local_cache::MANIFEST_CURRENT,
+                                    written_at: None,
+                                })),
                                 known_remote(Some(Arc::new(rev))),
                                 (!rs.hash_only()).then_some(hcore::events::CacheHitKind::Remote),
                             )
@@ -6926,31 +6996,30 @@ impl Engine {
                     }
                 }
             };
-            let (executed, manifest, remote, hit) = settled;
-            break (write, executed, manifest, remote, hit);
+            break (gateway, executed, manifest, remote, hit);
         };
 
-        // A hit after all (the re-check, or the remote): the last failure is
-        // stale. Under the write lock. An execute cleared it itself.
+        // A hit after all, on the remote: the last failure is stale. Under the
+        // gateway. An execute cleared it itself.
         if executed.is_none() {
             rs.clear_failure(&self.failure_slots, addr).await;
         }
 
-        // Downgrade to an upgradable read, then take a plain read while still
-        // holding the gateway (gap-free — no writer can delete what we just
-        // confirmed/wrote), and release the gateway. The plain read rides with
-        // the artifacts.
-        let up = write
-            .downgrade(ctoken)
+        // Take the read while still holding the gateway (gap-free: a delete
+        // needs the gateway too, so nothing can delete what we just confirmed or
+        // wrote), then release the gateway. The read rides with the artifacts.
+        let read = self
+            .result_lock()
+            .read(addr, hashin, ctoken)
             .await
-            .with_context(|| format!("downgrading result lock for {addr}"))?;
-        let read = self.result_lock().read(addr, hashin, ctoken).await?;
-        drop(up);
-        // Exactly one of the two is `Some`: the re-check hit, the remote hit,
-        // or this cell executed.
-        let resolved = match (&executed, &manifest) {
-            (Some(ex), _) => Resolved::Executed(Arc::clone(ex)),
-            (None, Some(m)) => Resolved::Hit(Arc::clone(m)),
+            .with_context(|| format!("read-locking {addr} after building or pulling it"))?;
+        drop(gateway);
+        // Exactly one of the two is `Some`: the remote hit, or this cell
+        // executed.
+        let manifest_meta = manifest.as_deref().map(|m| m.artifacts_meta());
+        let resolved = match (&executed, manifest) {
+            (Some(ex), _) => ex.stored(addr)?,
+            (None, Some(m)) => m,
             (None, None) => anyhow::bail!("{addr}: resolved with neither a manifest nor outputs"),
         };
         let (slot, read) = GuardSlot::new(addr, hashin, resolved, read);
@@ -6958,8 +7027,7 @@ impl Engine {
             Arc::new(LockedResolution {
                 guard: Some(slot),
                 executed,
-                manifest_meta: manifest.as_deref().map(Manifest::artifacts_meta),
-                manifest,
+                manifest_meta,
                 remote,
                 hit,
                 rebuilt: Default::default(),
@@ -6998,6 +7066,7 @@ impl Engine {
         opts: &ExecuteOptions<'_>,
         locked: &Arc<LockedResolution>,
         cached: &[ResultArtifact],
+        revision: Option<Arc<ResolvedManifest>>,
         compared: Compared,
     ) -> anyhow::Result<()> {
         if rs.hash_only() || rs.ctoken().is_cancelled() {
@@ -7010,6 +7079,7 @@ impl Engine {
         // force/shell never cache, so they never register a fixpoint.
         let can_cache =
             !opts.force && !opts.no_scratch && opts.def.target.cache.enabled && !opts.shell;
+        let fixpoint_source = revision.filter(|_| can_cache);
         let engine = Arc::clone(self);
         let def = Arc::clone(opts.def);
         let hashin = opts.hashin.clone();
@@ -7023,7 +7093,14 @@ impl Engine {
                 AddrKey(opts.def.target.addr.clone()),
                 enclose!((rs, locked) move || async move {
                     engine
-                        .materialize_codegen_inner(rs, &def, &hashin, &locked, outputs, can_cache)
+                        .materialize_codegen_inner(
+                            rs,
+                            &def,
+                            &hashin,
+                            &locked,
+                            outputs,
+                            fixpoint_source,
+                        )
                         .await
                 }),
             )
@@ -7042,7 +7119,8 @@ impl Engine {
             mut cached,
             compared,
         }: FrameOutputs,
-        can_cache: bool,
+        // The revision a fixpoint would file: `None` files none.
+        fixpoint_source: Option<Arc<ResolvedManifest>>,
     ) -> anyhow::Result<()> {
         let frozen = rs.frozen();
         // Whether the `in_place` outputs, or on a frozen run all of them, are
@@ -7067,12 +7145,17 @@ impl Engine {
             })
             .cloned()
             .collect();
+        // Held to the end of the write-back, which reads the artifacts.
+        let mut _read = None;
         if !missing.is_empty() {
             match self
                 .fetch_output_artifacts(&rs, def, hashin, locked, &missing)
                 .await?
             {
-                Some(arts) => cached.extend(arts),
+                Some((arts, held)) => {
+                    cached.extend(arts);
+                    _read = Some(held);
+                }
                 // The revision is cached but its bytes are gone (evicted remote,
                 // failed transfer). The frame that actually reads those outputs
                 // rebuilds — see the `unavailable` branch of `execute_and_cache` —
@@ -7139,8 +7222,11 @@ impl Engine {
         // fixpoint would recompute that same key and early-return. Skipping it
         // there saves a full input re-hash on the steady-state path (an
         // already-formatted tree), which is the common case.
-        if !frozen && can_cache && !written.is_empty() {
-            self.maybe_store_fixpoint(&rs, def, hashin, &written)
+        if !frozen
+            && !written.is_empty()
+            && let Some(source) = fixpoint_source
+        {
+            self.maybe_store_fixpoint(&rs, def, hashin, &written, source)
                 .await?;
         }
         Ok(())
@@ -7482,36 +7568,21 @@ impl Engine {
         hashin: &str,
         locked: &LockedResolution,
         outputs: &[String],
-    ) -> anyhow::Result<Option<Vec<ResultArtifact>>> {
-        // No manifest means this resolution executed (a settled miss, or an
-        // uncacheable force/shell run), and an execute hands back the *full* output
-        // set — so a caller that got here with something missing cannot exist, and
-        // there is nothing to read a manifest for.
-        let Some(manifest) = locked.manifest.as_deref() else {
+    ) -> anyhow::Result<Option<(Vec<ResultArtifact>, Held)>> {
+        // An execute hands back the *full* output set, so a caller that got
+        // here with something missing cannot exist, and there is nothing to
+        // read. A hit always has a guard.
+        let (None, Some(slot)) = (&locked.executed, &locked.guard) else {
             return Ok(None);
         };
-        let Some(residency) = self
-            .materialize_blobs(rs, manifest, &locked.remote, def, hashin, outputs)
-            .await?
-        else {
-            return Ok(None);
-        };
-        let Some(arts) = self
-            .artifacts_from_manifest(
-                rs.ctoken(),
-                &def.target.addr,
-                hashin,
-                manifest,
-                outputs,
-                residency,
-            )
-            .await?
-        else {
-            return Ok(None);
-        };
-        Ok(Some(
-            arts.into_iter().map(ResultArtifact::from_cache).collect(),
-        ))
+        // The frame may hold no read (a `meta` edge), so the revision may have
+        // been replaced since it was resolved. The caller keeps this one for as
+        // long as it reads the artifacts.
+        let held = slot.hold(self, rs).await?;
+        let arts = self
+            .read_revision(rs, def, hashin, &locked.remote, &held.manifest, outputs)
+            .await?;
+        Ok(arts.map(|arts| (arts, held)))
     }
 
     /// The byte-moving half of [`Self::materialize_codegen`]. For each codegen
@@ -7931,8 +8002,8 @@ impl Engine {
                 // read side already treats an empty-artifact manifest as a
                 // hit. Skip only the tmp/all-passthrough path
                 // (`use_tmp_cache`), which persists nothing.
-                let cached = if to_cache.is_empty() && use_tmp_cache {
-                    Ok(Vec::new())
+                let stored = if to_cache.is_empty() && use_tmp_cache {
+                    Ok((Vec::new(), None))
                 } else {
                     let write_addr = addr.format();
                     crate::engine::event::emit_scope(
@@ -7947,7 +8018,6 @@ impl Engine {
                             }
                         },
                         engine.cache_locally_with_host_paths(
-                            rs.ctoken(),
                             &addr,
                             &hashin,
                             to_cache,
@@ -7956,16 +8026,24 @@ impl Engine {
                         ),
                     )
                     .await
+                    .map(|s| {
+                        if s.superseded {
+                            rs.defer_superseded(&addr, hashin.clone());
+                        }
+                        // A tmp revision has a key no later run reads.
+                        (s.artifacts, (!use_tmp_cache).then_some(s.manifest))
+                    })
                 };
 
-                let out = cached
-                    .map(move |cached| {
+                let out = stored
+                    .map(move |(cached, manifest)| {
                         let mut produced = passthrough;
                         produced
                             .extend(cached.into_iter().map(ResultArtifact::from_cache));
                         ExecutedArtifacts {
                             cached: produced,
                             meta: artifacts_meta,
+                            manifest,
                             streamed,
                         }
                     })
@@ -8401,7 +8479,9 @@ impl Engine {
     /// against that post-write-back state using a *fresh* request (the `@heph/fs`
     /// inputs are cache-off and memoized per request, so a new request re-reads
     /// the just-written files and yields exactly the `hashin` the next run will
-    /// see), then duplicate this run's primary cache revision under it.
+    /// see), then duplicate `source`, the revision this run resolved and wrote
+    /// back, under it. Never the primary key read again: another run may have
+    /// replaced the revision there, with output this tree did not produce.
     ///
     /// This is faithful to how `@heph/fs` actually hashes inputs (content +
     /// exec-bit): the key is derived from the real tree, not from output content
@@ -8430,6 +8510,7 @@ impl Engine {
         def: &LinkedTargetDef,
         hashin: &str,
         written: &WrittenPaths,
+        source: Arc<ResolvedManifest>,
     ) -> anyhow::Result<()> {
         // The fresh request below runs on its own cancellation token (unlinked
         // from this build), so refuse to start once the original build is
@@ -8501,17 +8582,36 @@ impl Engine {
         // Blob copy is synchronous IO — run it off the async poll like every
         // other cache write (see `cache_artifact_locally`).
         let primary = hashin.to_string();
+        // Under the gateway, like every durable write, and taken inside the job
+        // so that it covers the write even when this future is dropped. Never
+        // waited for: whoever builds the target meanwhile files its own.
         let dup = hcore::blocking::run(enclose!(
             (self => engine, addr, fixpoint, primary) move || {
-                engine.duplicate_cache_revision(&addr, &primary, &fixpoint)
+                let gateway = engine
+                    .result_lock()
+                    .try_lock_target(&addr)
+                    .with_context(|| format!("locking {addr} to file its fixpoint revision"))?;
+                let Some(_gateway) = gateway else {
+                    return Ok(None);
+                };
+                engine
+                    .duplicate_cache_entry(&addr, &primary, &fixpoint, &source)
+                    .map(Some)
             }
         ))
         .await;
-        if let Err(e) = dup {
+        match dup {
+            Ok(Some(landed)) if landed.superseded => rs.defer_superseded(&addr, fixpoint),
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                tracing::debug!(%addr, "fixpoint: the target is being built; not stored");
+            }
             // Best-effort: the primary cache entry is already written, so a
             // failure here just means the next run re-executes instead of
             // hitting the fixpoint. Never fail a successful build over it.
-            tracing::debug!(error = %format!("{e:#}"), %addr, "fixpoint: duplicate cache revision failed");
+            Err(e) => {
+                tracing::debug!(error = %format!("{e:#}"), %addr, "fixpoint: duplicate cache revision failed");
+            }
         }
         Ok(())
     }
@@ -8524,10 +8624,10 @@ impl Engine {
     /// re-reading + re-deserializing it from the cache backend.
     ///
     /// A miss emits **nothing** here: this runs twice per cold target (the
-    /// optimistic probe under the read lock, then the re-check under the write
-    /// lock), so emitting the miss inside the probe double-counted every cold
+    /// optimistic probe under the read lock, then the re-check under the
+    /// gateway), so emitting the miss inside the probe double-counted every cold
     /// target in the hit/miss stats. The caller emits `LocalCacheMiss` exactly
-    /// once, at the settled miss under the write lock — see
+    /// once, at the settled miss under the gateway — see
     /// [`resolve_locked_inner`](Self::resolve_locked_inner). Only one probe can
     /// hit (a hit returns before the second probe runs), so the hit emission
     /// stays here.
@@ -8584,26 +8684,12 @@ impl Engine {
         hashin: &str,
         max_age: Option<hplugin::driver::MaxAgeLocal>,
     ) -> anyhow::Result<Probe> {
-        let max_age = max_age.map(|max_age| crate::engine::local_cache::MaxAgeProbe {
-            max_age,
-            request_start_ms: rs.data.started_at_ms,
-        });
-        let probe = match self.probe_manifest_blocking(addr, hashin, max_age).await? {
-            None => Probe::Absent,
-            Some((manifest, None)) => Probe::Live(Arc::new(manifest)),
-            Some((manifest, Some(reason))) => {
-                tracing::debug!(%addr, hashin, ?reason, "local cache entry is stale");
-                Probe::Stale {
-                    reason,
-                    manifest: Arc::new(manifest),
-                }
-            }
-        };
+        let probe = self.probe_entry(rs, addr, hashin, max_age).await?;
         if matches!(probe, Probe::Live(_)) && !rs.hash_only() {
             // Every `Live` returned here settles the cell as a local hit — the
-            // optimistic probe, the contended late hit and the write-lock
-            // re-check all return it straight away — so the target's outcome
-            // goes out with the tier event, once.
+            // optimistic probe and the re-check under the gateway both return
+            // it straight away — so the target's outcome goes out with the tier
+            // event, once.
             let addr_s = addr.format();
             rs.emit(crate::engine::event::BuildEventKind::LocalCacheHit {
                 addr: addr_s.clone(),
@@ -8618,26 +8704,49 @@ impl Engine {
         Ok(probe)
     }
 
-    /// Delete the manifest(s) of a [`Probe::Stale`] entry. Only a
-    /// [`MANIFEST_V3`](crate::engine::local_cache::MANIFEST_V3) declares host
-    /// paths, so it is the only manifest an entry can be stale by a gone path;
-    /// an expired entry loses every manifest it has, since an older one left
-    /// behind would be read next. The caller holds the entry's write lock (I5):
-    /// no reader is riding it and no other writer is replacing it. Its blobs
-    /// are left to GC, or overwritten by the re-run under the same names.
-    async fn delete_stale_manifest(
+    /// [`probe_cache_manifest`](Self::probe_cache_manifest) without the events:
+    /// what the entry is, whoever asks.
+    async fn probe_entry(
         &self,
+        rs: &RequestState,
         addr: &Addr,
         hashin: &str,
-        reason: &StaleReason,
-    ) -> anyhow::Result<()> {
-        use crate::engine::local_cache::{MANIFEST_V3, MANIFESTS};
-        let names: &'static [&'static str] = match reason {
-            StaleReason::HostPathGone { .. } => &[MANIFEST_V3],
-            StaleReason::MaxAgeLocal { .. } => &MANIFESTS,
-        };
+        max_age: Option<hplugin::driver::MaxAgeLocal>,
+    ) -> anyhow::Result<Probe> {
+        let max_age = max_age.map(|max_age| crate::engine::local_cache::MaxAgeProbe {
+            max_age,
+            request_start_ms: rs.data.started_at_ms,
+        });
+        Ok(
+            match self.probe_manifest_blocking(addr, hashin, max_age).await? {
+                None => Probe::Absent,
+                Some((manifest, None)) => Probe::Live(Arc::new(manifest)),
+                Some((manifest, Some(reason))) => {
+                    tracing::debug!(%addr, hashin, ?reason, "local cache entry is stale");
+                    Probe::Stale {
+                        reason,
+                        manifest: Arc::new(manifest),
+                    }
+                }
+            },
+        )
+    }
+
+    /// Delete a stale entry before its re-run (I5, D27), so that nothing takes
+    /// it for a hit again: a re-run may bring a host path back long before it
+    /// is done, or fail after it did, and an entry dated ahead of the clock
+    /// comes of age. Every manifest goes: an older one left behind would be
+    /// read next, and declares no host path. Oldest first, since they may not
+    /// go in one commit: the one that says why the entry is stale is read
+    /// until the others are gone.
+    ///
+    /// The caller holds the target's gateway, which is enough: the blobs stay,
+    /// for a request that already resolved the entry.
+    async fn delete_stale_entry(&self, addr: &Addr, hashin: &str) -> anyhow::Result<()> {
+        let mut oldest_first = crate::engine::local_cache::MANIFESTS;
+        oldest_first.reverse();
         let (cache, a, h) = (self.local_cache.clone(), addr.clone(), hashin.to_owned());
-        hcore::blocking::run(move || cache.delete_all(&a, &h, names))
+        hcore::blocking::run(move || cache.delete_all(&a, &h, &oldest_first))
             .await
             .with_context(|| format!("deleting the stale cache entry of {addr}"))
     }
@@ -10448,30 +10557,16 @@ mod tests {
         // A dependent clones the artifact handle into its own structures.
         let cloned = Arc::clone(&guarded);
 
-        // A writer for the same revision blocks while any handle is alive.
-        let lock2 = SArc::clone(&lock);
-        let addr2 = addr.clone();
-        let writer = tokio::spawn(async move {
-            let tok = StdCancellationToken::new();
-            lock2.write(&addr2, "h", &tok).await.map(|_| ())
-        });
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(!writer.is_finished(), "writer blocked while artifact alive");
+        // The revision cannot be deleted while any handle is alive.
+        let deletable = || lock.try_write(&addr, "h").expect("try").is_some();
+        assert!(!deletable(), "deletable while the artifact is alive");
 
         // Producer's EResult drops, but the dependent still holds `cloned`.
         drop(guarded);
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(
-            !writer.is_finished(),
-            "still blocked: the cloned handle keeps the read lock alive"
-        );
+        assert!(!deletable(), "the cloned handle keeps the read lock alive");
 
         drop(cloned);
-        tokio::time::timeout(Duration::from_secs(2), writer)
-            .await
-            .expect("did not hang")
-            .expect("join")
-            .expect("writer acquires once the last artifact handle drops");
+        assert!(deletable(), "still read after the last handle dropped");
     }
 
     struct CountingProvider {
@@ -12204,7 +12299,7 @@ mod tests {
                 .artifacts
                 .iter()
                 .map(|a| {
-                    let v2_name = crate::engine::cache_codec::remote_entry_name(&a.name);
+                    let v2_name = crate::engine::cache_codec::logical_entry_name(&a.name);
                     let bare = crate::engine::cache_codec::V2_SUFFIXES
                         .iter()
                         .find_map(|s| v2_name.strip_suffix(s))
@@ -12558,12 +12653,10 @@ mod tests {
         drain_bg(seed_rs).await;
 
         let (engine, _home) = engine_with_remote_bash(vec![target()], &remote_uri)?;
-        // The writer stays shut through the hit, so the mirrored manifest is
-        // queued, not listed, when the open starts.
+        // The writer stays shut, so the mirrored manifest is queued, not
+        // listed, when the open starts.
         let hold = engine.hold_local_cache_writes();
-        let rs = engine.new_state();
-        resolve(&engine, &rs, &addr, OutputMatcher::None).await?;
-        drop(rs);
+        let hit = resolve_until_manifest_queued(&engine, &seeder, &addr).await?;
 
         let opener = tokio::spawn({
             let engine = Arc::clone(&engine);
@@ -12590,7 +12683,43 @@ mod tests {
         let mut text = String::new();
         std::io::Read::read_to_string(&mut log.reader()?, &mut text)?;
         assert_eq!(text, "a log line\n");
+        hit.await??;
         Ok(())
+    }
+
+    /// Resolve `addr`, a remote hit `seeder` uploaded, in a task, and return
+    /// once its mirrored manifest is queued. With the writer shut the task
+    /// stays there: a hit is answered only once its manifest landed.
+    async fn resolve_until_manifest_queued(
+        engine: &Arc<Engine>,
+        seeder: &Engine,
+        addr: &Addr,
+    ) -> anyhow::Result<tokio::task::JoinHandle<anyhow::Result<()>>> {
+        use crate::engine::local_cache::{Existence, MANIFEST_CURRENT};
+        let hashins = seeder.local_cache.list_target_entries(addr)?;
+        let hashin = hashins.first().context("the seeder's revision")?;
+        let hit = tokio::spawn({
+            let (engine, addr) = (Arc::clone(engine), addr.clone());
+            async move {
+                let rs = engine.new_state();
+                resolve(&engine, &rs, &addr, OutputMatcher::None).await?;
+                Ok(())
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while !matches!(
+                engine
+                    .local_cache
+                    .existence(addr, hashin, MANIFEST_CURRENT)?,
+                Existence::Queued(_)
+            ) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            anyhow::Ok(())
+        })
+        .await
+        .context("the mirrored manifest was never queued")??;
+        Ok(hit)
     }
 
     /// The last-line column's open (no `fetch_remote`) never waits on the
@@ -12614,9 +12743,7 @@ mod tests {
 
         let (engine, _home) = engine_with_remote_bash(vec![target()], &remote_uri)?;
         let hold = engine.hold_local_cache_writes();
-        let rs = engine.new_state();
-        resolve(&engine, &rs, &addr, OutputMatcher::None).await?;
-        drop(rs);
+        let hit = resolve_until_manifest_queued(&engine, &seeder, &addr).await?;
 
         let opts = crate::engine::log_api::LogOptions::default();
         let open = tokio::time::timeout(
@@ -12627,6 +12754,7 @@ mod tests {
         .context("a no-fetch open waited on the queued writes")??;
         assert!(open.is_none(), "the queued manifest is not listed yet");
         drop(hold);
+        hit.await??;
         Ok(())
     }
 
@@ -16454,7 +16582,6 @@ mod tests {
         let cell = |hit| LockedResolution {
             guard: None,
             executed: None,
-            manifest: None,
             manifest_meta: None,
             remote: RemoteCell::new(),
             hit,
@@ -17759,18 +17886,16 @@ mod tests {
     }
 
     /// A stale entry another request is still reading (its result held, so a
-    /// riding read on the entry) cannot be rebuilt until that read is
-    /// released: the second request waits on the write lock, re-probing the
-    /// entry as stale each time it looks. The wait is announced once it
-    /// outlasts `RESULT_LOCK_NOTICE` (in-use by readers), and cancelling the
-    /// waiter ends it at once, as a cancellation, without running anything.
+    /// riding read on the entry) is rebuilt at once, and that request goes on
+    /// reading the bytes it was given.
     #[tokio::test]
-    async fn a_stale_wait_on_a_held_entry_is_announced_and_cancellable() -> anyhow::Result<()> {
+    async fn a_stale_entry_is_rebuilt_while_it_is_read() -> anyhow::Result<()> {
         let store = tempdir()?;
         let path = store.path().join("x");
         let count = SArc::new(AtomicUsize::new(0));
         let mut driver = HostPathDriver::new(count.clone(), vec![path.clone()]);
         driver.create = true;
+        driver.vary_hashout = true;
         let (engine, _home, addr) = host_path_engine(driver)?;
 
         let held = engine
@@ -17784,54 +17909,56 @@ mod tests {
             .await?;
         std::fs::remove_file(&path)?;
 
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let rs = engine.new_state_with_events(true, Some(tx));
-        let waiter = tokio::spawn({
-            let (engine, rs, addr) = (engine.clone(), rs.clone(), addr.clone());
-            async move { run_host_path_target(&engine, rs, &addr).await }
-        });
+        let read = |r: &EResult| -> anyhow::Result<Vec<u8>> {
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut r.artifacts[0].reader()?, &mut bytes)?;
+            Ok(bytes)
+        };
+        let before = read(&held)?;
 
-        let announced = tokio::time::timeout(Duration::from_secs(30), async {
-            while let Some(ev) = rx.recv().await {
-                if let BuildEventKind::ResultLockWaitStart {
-                    addr: a,
-                    in_use_by_readers,
-                    ..
-                } = ev.kind
-                    && a == addr.format()
-                {
-                    return Some(in_use_by_readers);
-                }
-            }
-            None
-        })
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            run_host_path_target(&engine, engine.new_state(), &addr),
+        )
         .await
-        .expect("the wait is announced");
-        assert_eq!(announced, Some(true), "the wait names the entry's readers");
-
-        rs.ctoken().cancel();
-        let res = tokio::time::timeout(Duration::from_secs(10), waiter)
-            .await
-            .expect("a cancelled wait returns promptly")
-            .expect("waiter task");
-        let err = res.expect_err("a cancelled wait fails");
-        // The lock wait reports a plain "cancelled" under its own context; the
-        // engine classifies it by the request's token (`is_cancellation`).
-        assert!(
-            format!("{err:#}").ends_with("cancelled"),
-            "expected a cancellation, got: {err:#}"
-        );
-        assert_eq!(count.load(Ordering::SeqCst), 1, "the waiter ran nothing");
-        drop(held);
+        .expect("a rebuild waited for the entry's reader")?;
+        assert_eq!(count.load(Ordering::SeqCst), 2, "the stale entry re-ran");
+        assert_eq!(read(&held)?, before, "the reader keeps its bytes");
         Ok(())
     }
 
-    /// I5: a stale entry's manifest is deleted under the write lock before its
-    /// re-run. A re-run that commits a blob and then fails leaves the entry
-    /// absent, so the next run misses — not the old manifest naming the new
-    /// bytes, live again once the path is back.
+    /// I5: a stale entry is deleted before its re-run, forced or not. A re-run
+    /// that brings the path back and then fails leaves the entry absent, so the
+    /// next run misses instead of taking the old entry for a hit.
     #[tokio::test]
     async fn stale_rerun_failing_after_a_blob_leaves_no_entry() -> anyhow::Result<()> {
+        for (force, older, expired) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+            (true, false, true),
+        ] {
+            stale_rerun_leaves_no_entry(force, older, expired)
+                .await
+                .with_context(|| format!("force={force}, older={older}, expired={expired}"))?;
+        }
+        Ok(())
+    }
+
+    /// `older`: an older heph wrote the revision as well, in a manifest that
+    /// declares no host path. `expired`: the entry is stale for its
+    /// `max_age_local`, and its host path is there all along.
+    async fn stale_rerun_leaves_no_entry(
+        force: bool,
+        older: bool,
+        expired: bool,
+    ) -> anyhow::Result<()> {
+        use crate::engine::local_cache::{
+            MANIFEST_V2, MANIFEST_V2_VERSION, MANIFEST_V3, ManifestV2,
+        };
+        use crate::engine::local_cache_test_double::ForwardingCache;
+        const HOUR: Duration = Duration::from_secs(60 * 60);
         let store = tempdir()?;
         let path = store.path().join("x");
         let count = SArc::new(AtomicUsize::new(0));
@@ -17839,22 +17966,66 @@ mod tests {
         driver.vary_hashout = true;
         driver.create = true;
         driver.broken_rerun = true;
-        let (engine, _home, addr) = host_path_engine(driver)?;
+        if expired {
+            driver.cache.max_age_local =
+                Some(hplugin::driver::MaxAgeLocal::from_millis(3_600_000)?);
+        }
+        let (mut engine, _home, addr) = host_path_engine(driver)?;
+        // The deletes may land in more than one commit. Between two of them a
+        // lookup must still find the manifest that says the entry is stale.
+        let cache = engine.local_cache.clone();
+        let deleted = SArc::new(AtomicUsize::new(0));
+        let hooked =
+            ForwardingCache::new(cache.clone()).on_delete(enclose!((deleted) move |a, h, name| {
+                if name == MANIFEST_V2 {
+                    deleted.fetch_add(1, Ordering::SeqCst);
+                    assert!(
+                        cache.exists(a, h, MANIFEST_V3).expect("exists"),
+                        "the newest manifest goes last"
+                    );
+                }
+            }));
+        Arc::get_mut(&mut engine)
+            .context("nothing else holds the engine")?
+            .local_cache = Arc::new(hooked);
 
         run_host_path_target(&engine, engine.new_state(), &addr).await?;
-        assert_eq!(
-            manifests_of(&engine, &addr)?.len(),
-            1,
-            "the first run wrote"
-        );
-        std::fs::remove_file(&path)?;
+        let first = manifests_of(&engine, &addr)?;
+        assert_eq!(first.len(), 1, "the first run wrote");
+        if older {
+            let first = first.into_iter().next().context("the first manifest")?;
+            let v2 = ManifestV2 {
+                version: MANIFEST_V2_VERSION.to_string(),
+                target: first.target,
+                created_at_nanos: first.created_at_nanos,
+                hashin: first.hashin.clone(),
+                artifacts: first.artifacts,
+            };
+            let mut w = engine
+                .local_cache
+                .writer(&addr, &first.hashin, MANIFEST_V2)?;
+            borsh::to_writer(&mut w, &v2)?;
+            w.commit()?;
+        }
+        if expired {
+            engine.advance_wall_clock(2 * HOUR);
+        } else {
+            std::fs::remove_file(&path)?;
+        }
 
-        let err = run_host_path_target(&engine, engine.new_state(), &addr)
+        let opts = ResultOptions {
+            force,
+            ..Default::default()
+        };
+        let err = Arc::clone(&engine)
+            .result_addr(engine.new_state(), &addr, OutputMatcher::All, &opts)
             .await
+            .map(drop)
             .expect_err("the re-run's second artifact cannot be written");
         assert!(format!("{err:#}").contains("broken"), "{err:#}");
         assert_eq!(count.load(Ordering::SeqCst), 2, "the stale entry re-ran");
         assert!(path.exists(), "the re-run brought the path back");
+        assert_eq!(deleted.load(Ordering::SeqCst), 1, "deleted once");
         assert!(
             manifests_of(&engine, &addr)?.is_empty(),
             "the stale manifest is gone and the failed re-run committed none"
@@ -17863,6 +18034,123 @@ mod tests {
         // Absent, not live: the next run misses and runs again.
         drop(run_host_path_target(&engine, engine.new_state(), &addr).await);
         assert_eq!(count.load(Ordering::SeqCst), 3, "the next run missed");
+        Ok(())
+    }
+
+    /// I5: a rebuild elsewhere deletes the stale entry and brings its host path
+    /// back between a lookup's read of the manifest and its look at the path.
+    /// The entry it read is not a hit.
+    #[tokio::test]
+    async fn an_entry_deleted_between_its_read_and_its_path_check_is_not_a_hit()
+    -> anyhow::Result<()> {
+        use crate::engine::local_cache::MANIFEST_V3;
+        use crate::engine::local_cache_test_double::ForwardingCache;
+        let store = tempdir()?;
+        let path = store.path().join("x");
+        std::fs::write(&path, b"")?;
+        let count = SArc::new(AtomicUsize::new(0));
+        let driver = HostPathDriver::new(count.clone(), vec![path.clone()]);
+        let (mut engine, _home, addr) = host_path_engine(driver)?;
+        let armed = SArc::new(std::sync::atomic::AtomicBool::new(false));
+        let cache = engine.local_cache.clone();
+        let (is_armed, back) = (armed.clone(), path.clone());
+        let hooked = ForwardingCache::new(cache.clone()).on_stamped(move |a, h, name| {
+            if name == MANIFEST_V3 && is_armed.swap(false, Ordering::SeqCst) {
+                cache.delete(a, h, name).expect("delete the manifest");
+                std::fs::write(&back, b"").expect("bring the path back");
+            }
+        });
+        Arc::get_mut(&mut engine)
+            .context("nothing else holds the engine")?
+            .local_cache = Arc::new(hooked);
+
+        run_host_path_target(&engine, engine.new_state(), &addr).await?;
+        run_host_path_target(&engine, engine.new_state(), &addr).await?;
+        assert_eq!(count.load(Ordering::SeqCst), 1, "live: a hit");
+
+        std::fs::remove_file(&path)?;
+        armed.store(true, Ordering::SeqCst);
+        run_host_path_target(&engine, engine.new_state(), &addr).await?;
+        assert!(!armed.load(Ordering::SeqCst), "the lookup met the rebuild");
+        assert_eq!(count.load(Ordering::SeqCst), 2, "the entry was gone");
+        Ok(())
+    }
+
+    /// A rebuild elsewhere replaces the manifest between a lookup's read of it
+    /// and its look at the host path: the lookup takes the new one, and judges
+    /// it as it would have judged the first.
+    #[tokio::test]
+    async fn an_entry_replaced_between_its_read_and_its_path_check_is_judged_anew()
+    -> anyhow::Result<()> {
+        use crate::engine::local_cache::MANIFEST_V3;
+        use crate::engine::local_cache_test_double::ForwardingCache;
+        for live in [true, false] {
+            let store = tempdir()?;
+            let (path, gone) = (store.path().join("x"), store.path().join("gone"));
+            std::fs::write(&path, b"")?;
+            let count = SArc::new(AtomicUsize::new(0));
+            let driver = HostPathDriver::new(count.clone(), vec![path.clone()]);
+            let (mut engine, _home, addr) = host_path_engine(driver)?;
+            let armed = SArc::new(std::sync::atomic::AtomicBool::new(false));
+            let cache = engine.local_cache.clone();
+            let now_needs = if live { path.clone() } else { gone };
+            let hooked = ForwardingCache::new(cache.clone()).on_stamped(
+                enclose!((armed) move |a, h, name| {
+                    if name != MANIFEST_V3 || !armed.swap(false, Ordering::SeqCst) {
+                        return;
+                    }
+                    let mut new = Engine::read_manifest_from(&cache, a, h)
+                        .expect("read the manifest")
+                        .expect("a manifest");
+                    new.created_at_nanos += 1;
+                    new.host_paths = vec![path_str(&now_needs)];
+                    let mut w = cache.writer(a, h, name).expect("writer");
+                    borsh::to_writer(&mut w, &new).expect("write the manifest");
+                    w.commit().expect("commit the manifest");
+                }),
+            );
+            Arc::get_mut(&mut engine)
+                .context("nothing else holds the engine")?
+                .local_cache = Arc::new(hooked);
+
+            run_host_path_target(&engine, engine.new_state(), &addr).await?;
+            armed.store(true, Ordering::SeqCst);
+            run_host_path_target(&engine, engine.new_state(), &addr).await?;
+            assert!(!armed.load(Ordering::SeqCst), "the lookup met the rebuild");
+            let runs = if live { 1 } else { 2 };
+            assert_eq!(count.load(Ordering::SeqCst), runs, "live={live}");
+        }
+        Ok(())
+    }
+
+    /// `--force` replaces an entry nothing can read.
+    #[tokio::test]
+    async fn a_forced_run_replaces_an_unreadable_manifest() -> anyhow::Result<()> {
+        use crate::engine::local_cache::MANIFEST_V3;
+        let store = tempdir()?;
+        let path = store.path().join("x");
+        std::fs::write(&path, b"")?;
+        let count = SArc::new(AtomicUsize::new(0));
+        let driver = HostPathDriver::new(count.clone(), vec![path]);
+        let (engine, _home, addr) = host_path_engine(driver)?;
+        run_host_path_target(&engine, engine.new_state(), &addr).await?;
+
+        let hashin = manifests_of(&engine, &addr)?.remove(0).hashin;
+        let mut w = engine.local_cache.writer(&addr, &hashin, MANIFEST_V3)?;
+        std::io::Write::write_all(&mut w, b"not a manifest")?;
+        w.commit()?;
+        manifests_of(&engine, &addr).expect_err("unreadable");
+
+        let opts = ResultOptions {
+            force: true,
+            ..Default::default()
+        };
+        let forced =
+            Arc::clone(&engine).result_addr(engine.new_state(), &addr, OutputMatcher::All, &opts);
+        drop(forced.await?);
+        assert_eq!(count.load(Ordering::SeqCst), 2, "the forced run ran");
+        run_host_path_target(&engine, engine.new_state(), &addr).await?;
+        assert_eq!(count.load(Ordering::SeqCst), 2, "its entry is a hit");
         Ok(())
     }
 
@@ -19458,6 +19746,182 @@ mod tests {
             "run 2 hit a fixpoint keyed over a file run 1 never processed: {ev2:?}"
         );
         assert_eq!(std::fs::read(pkg_dir.join("new.txt"))?, b"HELLO\n");
+        Ok(())
+    }
+
+    /// The fixpoint files the revision the run resolved, not whatever its key
+    /// holds by then: another process taking the manifest away in between
+    /// changes nothing, since the blobs it named are still the run's.
+    #[tokio::test]
+    async fn the_fixpoint_does_not_read_the_primary_key_again() -> anyhow::Result<()> {
+        let removed = SArc::new(AtomicUsize::new(0));
+        let (engine, root) = engine_with_home_fs_with(
+            vec![codegen_run_target(
+                "//pkg:fmt",
+                "in_place",
+                &["*.txt"],
+                UPPERCASE_TXT,
+            )],
+            |engine, _| {
+                use crate::engine::local_cache::LocalCache as _;
+                let db = crate::engine::local_cache::cache_db_path(&engine.home);
+                let removed = SArc::clone(&removed);
+                engine.set_codegen_written_hook(once_after_write_back(move || {
+                    let other =
+                        crate::engine::local_cache_sqlite::LocalCacheSQLite::with_pipe_limit(
+                            db.clone(),
+                            1 << 20,
+                            1,
+                        )
+                        .expect("open the database as another process");
+                    let addr = hmodel::htaddr::parse_addr("//pkg:fmt").expect("addr");
+                    for hashin in other.list_target_entries(&addr).expect("revisions") {
+                        other
+                            .delete(&addr, &hashin, crate::engine::local_cache::MANIFEST_CURRENT)
+                            .expect("delete the manifest");
+                        removed.fetch_add(1, Ordering::SeqCst);
+                    }
+                }));
+            },
+        )?;
+        let pkg_dir = root.path().join("pkg");
+        std::fs::create_dir_all(&pkg_dir)?;
+        std::fs::write(pkg_dir.join("a.txt"), b"hello")?;
+
+        let addr = hmodel::htaddr::parse_addr("//pkg:fmt")?;
+        let (first, ev1) = resolve_collecting_events(&engine, &addr).await;
+        first?;
+        assert_eq!(executions(&ev1, "//pkg:fmt"), 1, "{ev1:?}");
+        assert_eq!(removed.load(Ordering::SeqCst), 1, "the race happened");
+
+        let (second, ev2) = resolve_collecting_events(&engine, &addr).await;
+        second?;
+        assert_eq!(
+            executions(&ev2, "//pkg:fmt"),
+            0,
+            "the run's own revision was not filed at the fixpoint: {ev2:?}"
+        );
+        assert_eq!(std::fs::read(pkg_dir.join("a.txt"))?, b"HELLO\n");
+        Ok(())
+    }
+
+    /// `//pkg:fmt` over `pkg/a.txt`, whose first run is over when `between` has
+    /// run between its write-back and its fixpoint copy, with another engine on
+    /// the same home and the key of the revision just written.
+    async fn first_fmt_run_with(
+        between: impl Fn(&Arc<Engine>, &str) + Send + Sync + 'static,
+    ) -> anyhow::Result<(Arc<Engine>, tempfile::TempDir)> {
+        let (engine, root) = engine_with_home_fs_with(
+            vec![codegen_run_target(
+                "//pkg:fmt",
+                "in_place",
+                &["*.txt"],
+                UPPERCASE_TXT,
+            )],
+            |engine, root| {
+                let other = Arc::new(Engine::new(Config::for_tests(root)).expect("other"));
+                engine.set_codegen_written_hook(once_after_write_back(move || {
+                    let hashins = other
+                        .local_cache
+                        .list_target_entries(&fmt_addr())
+                        .expect("revisions");
+                    assert_eq!(hashins.len(), 1, "only the run's own so far");
+                    between(&other, &hashins[0]);
+                }));
+            },
+        )?;
+        std::fs::create_dir_all(root.path().join("pkg"))?;
+        std::fs::write(root.path().join("pkg/a.txt"), b"hello")?;
+        let addr = fmt_addr();
+        let run = resolve_collecting_events(&engine, &addr);
+        let (first, ev) = tokio::time::timeout(std::time::Duration::from_secs(30), run)
+            .await
+            .context("the first run did not end")?;
+        first?;
+        assert_eq!(executions(&ev, "//pkg:fmt"), 1, "{ev:?}");
+        Ok((engine, root))
+    }
+
+    fn fmt_addr() -> Addr {
+        hmodel::htaddr::parse_addr("//pkg:fmt").expect("addr")
+    }
+
+    /// Another process rebuilds the source key, to other bytes, before the
+    /// fixpoint is copied from it: what is filed is still this run's output, so
+    /// the next run hits it and leaves the tree alone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_fixpoint_copied_beside_a_rebuild_of_its_source_holds_this_runs_bytes()
+    -> anyhow::Result<()> {
+        let (engine, root) = first_fmt_run_with(|other, hashin| {
+            let theirs = outputartifact::OutputArtifact {
+                group: String::new(),
+                name: "theirs".to_string(),
+                r#type: outputartifact::Type::Output,
+                content: outputartifact::Content::Raw(outputartifact::ContentRaw {
+                    data: b"THEIRS\n".to_vec(),
+                    path: "pkg/a.txt".to_string(),
+                    x: false,
+                }),
+                hashout: "theirs".to_string(),
+            };
+            // The hook is sync, on a runtime's thread.
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    let _gateway = other
+                        .result_lock()
+                        .try_lock_target(&fmt_addr())
+                        .expect("gateway")
+                        .expect("the run let go of its gateway");
+                    tokio::runtime::Runtime::new()
+                        .expect("runtime")
+                        .block_on(other.cache_locally(
+                            &StdCancellationToken::new(),
+                            &fmt_addr(),
+                            hashin,
+                            vec![theirs],
+                            false,
+                        ))
+                        .expect("rebuild");
+                });
+            });
+        })
+        .await?;
+
+        let (second, ev) = resolve_collecting_events(&engine, &fmt_addr()).await;
+        second?;
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("pkg/a.txt"))?,
+            "HELLO\n",
+            "the fixpoint holds the rebuild's bytes"
+        );
+        assert_eq!(executions(&ev, "//pkg:fmt"), 0, "no fixpoint: {ev:?}");
+        Ok(())
+    }
+
+    /// While another process builds the target, the fixpoint is neither waited
+    /// for nor written: the run ends, and the next one executes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_fixpoint_while_the_target_is_being_built() -> anyhow::Result<()> {
+        let building = SArc::new(std::sync::Mutex::new(None));
+        let (engine, _root) = first_fmt_run_with({
+            let building = SArc::clone(&building);
+            move |other, _| {
+                let gateway = other
+                    .result_lock()
+                    .try_lock_target(&fmt_addr())
+                    .expect("gateway")
+                    .expect("the run let go of its gateway");
+                *building.lock().expect("building") = Some(gateway);
+            }
+        })
+        .await?;
+        let stored = engine.local_cache.list_target_entries(&fmt_addr())?;
+        assert_eq!(stored.len(), 1, "written beside the target's build");
+        drop(building.lock().expect("building").take());
+
+        let (second, ev) = resolve_collecting_events(&engine, &fmt_addr()).await;
+        second?;
+        assert_eq!(executions(&ev, "//pkg:fmt"), 1, "{ev:?}");
         Ok(())
     }
 
@@ -21916,7 +22380,6 @@ mod tests {
         let locked = LockedResolution {
             guard: None,
             executed: None,
-            manifest: None,
             manifest_meta: None,
             remote: RemoteCell::new(),
             hit: None,
@@ -21932,7 +22395,7 @@ mod tests {
                     cached,
                     compared: Compared::Differs,
                 },
-                false,
+                None,
             )
             .await?;
         assert_eq!(
@@ -22027,7 +22490,6 @@ mod tests {
             let locked = LockedResolution {
                 guard: None,
                 executed: None,
-                manifest: None,
                 manifest_meta: None,
                 remote: RemoteCell::new(),
                 hit: None,
@@ -22044,7 +22506,7 @@ mod tests {
                     "hashin",
                     &locked,
                     FrameOutputs { cached, compared },
-                    false,
+                    None,
                 )
                 .await
                 .with_context(|| case.clone())?;
@@ -23716,15 +24178,22 @@ mod tests {
     }
 }
 
-/// The contended-miss loop (D1, N10): each arm, and that the whole wait is
-/// announced once whichever arm it spends its time in.
+/// What a request that let go of its read on a revision gets back.
 #[cfg(test)]
-mod contend_tests {
+#[path = "guard_slot_tests.rs"]
+mod guard_slot_tests;
+
+/// Builds of one revision that overlap.
+#[cfg(test)]
+#[path = "rebuild_race_tests.rs"]
+mod rebuild_race_tests;
+
+/// What a build waits for before it runs.
+#[cfg(test)]
+mod build_lock_tests {
     use super::*;
     use crate::engine::event::BuildEventKind;
     use hcore::hasync::StdCancellationToken;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
 
     #[derive(Default)]
     struct Rec {
@@ -23753,208 +24222,61 @@ mod contend_tests {
         (Arc::new(e), rec)
     }
 
-    /// The winner failed: its build ends (the gateway frees), the re-probe
-    /// still misses, and this caller takes the write lock and builds.
-    #[tokio::test]
-    async fn contended_miss_wins_when_the_winner_failed() {
-        let (tries, probes) = (AtomicUsize::new(0), AtomicUsize::new(0));
-        let ct = StdCancellationToken::new();
-        let out = contend_for_write(
-            || {
-                tries.fetch_add(1, Ordering::SeqCst);
-                Ok(Some("write"))
-            },
-            || async { anyhow::Ok(()) },
-            || async {
-                probes.fetch_add(1, Ordering::SeqCst);
-                anyhow::Ok(None::<()>)
-            },
-            &ct,
-        )
-        .await
-        .expect("contend");
-        assert!(matches!(out, Contended::Won("write")));
-        assert_eq!(probes.load(Ordering::SeqCst), 1, "re-probed once");
-        assert_eq!(tries.load(Ordering::SeqCst), 1, "then took the lock");
-    }
-
-    /// Someone built it meanwhile: the late hit is shared, and the write lock
-    /// is never tried.
-    #[tokio::test]
-    async fn contended_miss_shares_a_late_hit() {
-        let tries = AtomicUsize::new(0);
-        let ct = StdCancellationToken::new();
-        let out = contend_for_write(
-            || {
-                tries.fetch_add(1, Ordering::SeqCst);
-                Ok(Some(()))
-            },
-            || async { anyhow::Ok(()) },
-            || async { anyhow::Ok(Some("hit")) },
-            &ct,
-        )
-        .await
-        .expect("contend");
-        assert!(matches!(out, Contended::Hit("hit")));
-        assert_eq!(tries.load(Ordering::SeqCst), 0);
-    }
-
-    /// The backoff arm: the write lock stays taken (a passing prober's read)
-    /// for a few rounds, the caller backs off between them — growing, and
-    /// jittered — and wins once it frees.
-    #[tokio::test]
-    async fn contended_miss_backs_off_until_free() {
-        let (tries, gateways) = (AtomicUsize::new(0), AtomicUsize::new(0));
-        let ct = StdCancellationToken::new();
-        let started = std::time::Instant::now();
-        let out = contend_for_write(
-            || Ok((tries.fetch_add(1, Ordering::SeqCst) >= 3).then_some("write")),
-            || async {
-                gateways.fetch_add(1, Ordering::SeqCst);
-                anyhow::Ok(())
-            },
-            || async { anyhow::Ok(None::<()>) },
-            &ct,
-        )
-        .await
-        .expect("contend");
-        assert!(matches!(out, Contended::Won("write")));
-        assert_eq!(tries.load(Ordering::SeqCst), 4);
-        assert_eq!(gateways.load(Ordering::SeqCst), 4, "the gateway each round");
-        // Three backoffs of at least half of 5, 10 and 20ms.
-        assert!(started.elapsed() >= Duration::from_micros(17_500));
-    }
-
-    /// A cancel during the backoff sleep ends the wait at once, as a
-    /// cancellation.
-    #[tokio::test]
-    async fn contended_miss_cancelled_in_backoff() {
-        let ct = StdCancellationToken::new();
-        let canceller = {
-            let ct = ct.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(30)).await;
-                ct.cancel();
+    fn waits(rec: &Rec) -> Vec<BuildEventKind> {
+        let seen = rec.seen.lock();
+        seen.iter()
+            .filter(|k| {
+                matches!(
+                    k,
+                    BuildEventKind::ResultLockWaitStart { .. }
+                        | BuildEventKind::ResultLockWaitEnd { .. }
+                )
             })
-        };
-        let out = tokio::time::timeout(
-            Duration::from_secs(10),
-            contend_for_write(
-                || Ok(None::<()>),
-                || async { anyhow::Ok(()) },
-                || async { anyhow::Ok(None::<()>) },
-                &ct,
-            ),
-        )
-        .await
-        .expect("a cancel must end the backoff");
-        let Err(err) = out else {
-            panic!("a cancelled wait must fail");
-        };
-        assert!(
-            err.downcast_ref::<hplugin::error::CancelledError>()
-                .is_some(),
-            "{err:#}"
-        );
-        canceller.await.expect("canceller");
+            .cloned()
+            .collect()
     }
 
-    #[derive(Clone, Copy, Debug)]
-    enum Arm {
-        Gateway,
-        Probe,
-        Backoff,
-    }
-
-    /// Diagnosability (D1): a contended wait that outlasts the notice
-    /// threshold is announced — one `ResultLockWaitStart` for the addr, then
-    /// one `ResultLockWaitEnd` once it ends — whether it waits on the
-    /// gateway, on the read and re-probe, or loops in the backoff. A wait
-    /// under the threshold says nothing.
+    /// Diagnosability (D1): a build waiting for another build of its target
+    /// past the notice threshold is announced once, and cleared when the wait
+    /// ends. A target nobody builds says nothing, and neither does one whose
+    /// revision is only being read: a build does not wait for readers.
     #[tokio::test]
-    async fn contended_wait_is_announced_in_every_arm() {
+    async fn a_build_announces_its_wait_for_another_build_and_none_for_readers() {
         let _rt = crate::engine::test_rt_enter();
-        let slow = RESULT_LOCK_NOTICE * 4;
-        for arm in [Arm::Gateway, Arm::Probe, Arm::Backoff] {
-            let tmp = tempfile::tempdir().expect("tempdir");
-            let (engine, rec) = recording_engine(tmp.path());
-            let rs = engine.new_state_with_events(true, None);
-            let addr = hmodel::htaddr::parse_addr("//app:dep").expect("addr");
-            let ct = StdCancellationToken::new();
-            let started = std::time::Instant::now();
-            let wait = contend_for_write(
-                || {
-                    // Backoff: taken until the wait has outlasted the notice.
-                    let free = !matches!(arm, Arm::Backoff) || started.elapsed() >= slow;
-                    Ok(free.then_some("write"))
-                },
-                || async move {
-                    if matches!(arm, Arm::Gateway) {
-                        tokio::time::sleep(slow).await;
-                    }
-                    anyhow::Ok(())
-                },
-                || async move {
-                    if matches!(arm, Arm::Probe) {
-                        tokio::time::sleep(slow).await;
-                    }
-                    anyhow::Ok(None::<()>)
-                },
-                &ct,
-            );
-            let out = engine
-                .acquire_with_notice(&rs, &addr, Some("h"), wait)
-                .await
-                .expect("contend");
-            assert!(matches!(out, Contended::Won("write")), "{arm:?}");
-            drop(rs);
+        let addr = hmodel::htaddr::parse_addr("//app:dep").expect("addr");
+        let ct = StdCancellationToken::new();
 
-            let seen = rec.seen.lock().clone();
-            let starts = seen
-                .iter()
-                .filter(|k| {
-                    matches!(k, BuildEventKind::ResultLockWaitStart { addr, .. } if addr == "//app:dep")
-                })
-                .count();
-            let ends: Vec<usize> = seen
-                .iter()
-                .enumerate()
-                .filter(|(_, k)| {
-                    matches!(k, BuildEventKind::ResultLockWaitEnd { addr } if addr == "//app:dep")
-                })
-                .map(|(i, _)| i)
-                .collect();
-            let start_at = seen
-                .iter()
-                .position(|k| matches!(k, BuildEventKind::ResultLockWaitStart { .. }));
-            assert_eq!(starts, 1, "{arm:?}: announced once\n{seen:?}");
-            assert_eq!(ends.len(), 1, "{arm:?}: cleared once\n{seen:?}");
-            assert!(start_at < ends.first().copied(), "{arm:?}: start, then end");
-        }
-
-        // Under the threshold: silent.
         let tmp = tempfile::tempdir().expect("tempdir");
         let (engine, rec) = recording_engine(tmp.path());
         let rs = engine.new_state_with_events(true, None);
-        let addr = hmodel::htaddr::parse_addr("//app:dep").expect("addr");
-        let ct = StdCancellationToken::new();
-        let wait = contend_for_write(
-            || Ok(Some(())),
-            || async { anyhow::Ok(()) },
-            || async { anyhow::Ok(None::<()>) },
-            &ct,
-        );
-        engine
-            .acquire_with_notice(&rs, &addr, Some("h"), wait)
-            .await
-            .expect("contend");
-        drop(rs);
+        let other = engine.result_lock().lock_target(&addr, &ct);
+        let other = other.await.expect("the other build");
+        let (gateway, ()) = tokio::join!(engine.lock_for_build(&rs, &addr), async {
+            tokio::time::sleep(RESULT_LOCK_NOTICE * 4).await;
+            drop(other);
+        });
+        drop(gateway.expect("the target frees"));
+        let seen = waits(&rec);
         assert!(
-            !rec.seen
-                .lock()
-                .iter()
-                .any(|k| matches!(k, BuildEventKind::ResultLockWaitStart { .. })),
-            "a short wait is not announced"
+            matches!(
+                &seen[..],
+                [
+                    BuildEventKind::ResultLockWaitStart { addr: a, .. },
+                    BuildEventKind::ResultLockWaitEnd { addr: b },
+                ] if a == "//app:dep" && b == "//app:dep"
+            ),
+            "{seen:?}"
         );
+
+        let (engine, rec) = recording_engine(tmp.path());
+        let rs = engine.new_state_with_events(true, None);
+        let read = engine.result_lock().read(&addr, "h", &ct);
+        let _read = read.await.expect("a reader");
+        let gateway = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            engine.lock_for_build(&rs, &addr),
+        );
+        let _gateway = gateway.await.expect("waited for a reader").expect("lock");
+        assert!(waits(&rec).is_empty(), "{:?}", waits(&rec));
     }
 }

@@ -397,13 +397,22 @@ fn remote_objects(dir: &Path) -> Vec<(String, Vec<u8>)> {
     out
 }
 
+/// Whether `name` is `c<64 hex>.<base>.zst` or `.raw`.
+fn is_digest_name(name: &str) -> bool {
+    let Some((digest, entry)) = name.strip_prefix('c').and_then(|n| n.split_once('.')) else {
+        return false;
+    };
+    digest.len() == 64
+        && digest.bytes().all(|b| b.is_ascii_hexdigit())
+        && (entry.ends_with(".zst") || entry.ends_with(".raw"))
+}
+
 /// The local cache moved to v3 manifests and v3 blob names; the remote did
-/// not (Decision 11). A v3 entry uploads under the previous version's keys —
-/// a `manifest-v2.borsh` naming `<base>.zst` / `<base>.raw` blobs, nothing
-/// `v3.` anywhere — so an older heph reads what this one uploads, and an entry
-/// laid out as the older heph lays it out is pulled by this one and hits.
+/// not (Decision 11). A v3 entry uploads a `manifest-v2.borsh` naming its
+/// blobs by the digest of their bytes, nothing `v3.` anywhere, which an older
+/// heph reads as opaque names, and a cold local cache pulls it and hits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn remote_names_unchanged_for_v3() {
+async fn an_upload_names_its_blobs_by_digest_under_a_v2_manifest() {
     let root = tempfile::tempdir().expect("root tempdir");
     let remote = tempfile::tempdir().expect("remote tempdir");
     let remote_uri = format!("file://{}", remote.path().display());
@@ -435,8 +444,8 @@ async fn remote_names_unchanged_for_v3() {
     assert!(!blobs.is_empty(), "the cold run uploads its blobs");
     for name in &blobs {
         assert!(
-            !name.starts_with("v3.") && (name.ends_with(".zst") || name.ends_with(".raw")),
-            "remote blob {name} is not a v2 entry name"
+            is_digest_name(name),
+            "remote blob {name} is not named by a digest"
         );
         assert!(
             manifest.windows(name.len()).any(|w| w == name.as_bytes()),
@@ -454,9 +463,8 @@ async fn remote_names_unchanged_for_v3() {
         "no v3 manifest on the remote"
     );
 
-    // The remote now holds exactly what the previous version uploads. A cold
-    // local cache pulls it, mirrors it as v3, and hits rather than re-running
-    // the (random) target.
+    // A cold local cache pulls it, mirrors it as v3, and hits rather than
+    // re-running the (random) target.
     std::fs::remove_dir_all(HomeDir::for_tests(root.path()).join("cache")).expect("rm local cache");
     let warm = build_engine(root.path(), &remote_uri);
     assert_eq!(
@@ -469,6 +477,84 @@ async fn remote_names_unchanged_for_v3() {
         out_cold,
         "and its mirrored v3 entry hits locally"
     );
+}
+
+/// A machine that mirrored a remote entry without fetching its output finds,
+/// when it needs it, that another machine's build of the same inputs replaced
+/// the entry. The output it was promised is gone, so it rebuilds; it is never
+/// handed the other build's bytes under the hashout it already keyed on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "a test asserts, and propagates set-up errors with `?`"
+)]
+async fn a_replaced_remote_entry_never_serves_a_mirrored_one() -> anyhow::Result<()> {
+    let remote = tempfile::tempdir()?;
+    let uri = format!("file://{}", remote.path().display());
+    // `dep` writes what its machine's file says: three builds of one key.
+    let says = tempfile::tempdir()?;
+    let machine = |name: &str| -> anyhow::Result<tempfile::TempDir> {
+        let root = tempfile::tempdir()?;
+        std::fs::create_dir_all(root.path().join("pkg"))?;
+        std::fs::write(
+            root.path().join("pkg").join("BUILD"),
+            format!(
+                r#"
+target(name = "dep", driver = "bash", run = "cat {says}/now > $OUT", out = "dep.txt")
+target(name = "top", driver = "bash", deps = [":dep"], run = "echo top > $OUT", out = "top.txt")
+"#,
+                says = says.path().display()
+            ),
+        )?;
+        std::fs::write(says.path().join("now"), name)?;
+        Ok(root)
+    };
+
+    let first = machine("one")?;
+    let engine = build_engine(first.path(), &uri);
+    assert_eq!(run_drain(&engine, "//pkg:top").await, "top\n");
+    drop(engine);
+
+    // The reader hits `top`, which needs only `dep`'s hashout: its manifest is
+    // mirrored, its blob is not fetched.
+    let reader = machine("three")?;
+    let engine = build_engine(reader.path(), &uri);
+    assert_eq!(run_drain(&engine, "//pkg:top").await, "top\n");
+    drop(engine);
+
+    // Another build of the same key replaces the entry, whole.
+    std::fs::remove_dir_all(remote.path())?;
+    std::fs::create_dir_all(remote.path())?;
+    let second = machine("two")?;
+    let engine = build_engine(second.path(), &uri);
+    assert_eq!(run_drain(&engine, "//pkg:dep").await, "two");
+    drop(engine);
+
+    std::fs::write(says.path().join("now"), "three")?;
+    let engine = build_engine(reader.path(), &uri);
+    let rs = engine.new_state();
+    let res = Arc::clone(&engine)
+        .result_addr(
+            Arc::clone(&rs),
+            &heph::htaddr::parse_addr("//pkg:dep")?,
+            heph::engine::OutputMatcher::All,
+            &heph::engine::ResultOptions::default(),
+        )
+        .await;
+    // Rebuilt here, to something else than was promised: refused, since a
+    // dependent may already have keyed on the promise. Not a hit on `two`.
+    let err = match res {
+        Ok(r) => anyhow::bail!("served {:?}", artifact_string(&r)),
+        Err(e) => format!("{e:#}"),
+    };
+    crate::common::drain(rs).await;
+    assert!(err.contains("differs from cached revision"), "{err}");
+    drop(engine);
+
+    // The rebuild is what this machine has cached now.
+    let engine = build_engine(reader.path(), &uri);
+    assert_eq!(run_drain(&engine, "//pkg:dep").await, "three");
+    Ok(())
 }
 
 /// The address of every target a [`Counted`] driver ran, in order.

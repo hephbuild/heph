@@ -35,20 +35,24 @@
 //! holds the matched addrs, which is bounded by the *selection*, never by the
 //! cache.
 //!
-//! Either way the deletion itself is serialized through each addr's
-//! [`ResultLock`](crate::engine::result_lock::ResultLock) write lock, exactly as
-//! GC's phase 2 is, so `clean` can never pull a revision out from under a
-//! concurrent reader or builder in this or another process.
+//! Either way a revision is deleted under its target's gateway and its own write
+//! lock ([`ResultLock`](crate::engine::result_lock::ResultLock)), exactly as in
+//! GC's phase 2, so `clean` can never pull a revision out from under a
+//! concurrent reader or builder in this or another process. Unlike GC it waits
+//! for those readers, and it holds no lock while it does.
 
 use crate::engine::Engine;
 use crate::engine::discovery::Discovery;
-use crate::engine::gc::{bounded_join, emit_target_swept};
+use crate::engine::gc::{GcEntry, bounded_join, emit_target_swept};
 use crate::engine::request_state::RequestState;
+use crate::engine::result_lock::TargetGuard;
 use anyhow::{Context, Result};
 use futures::TryStreamExt;
+use hcore::hasync::Cancellable as _;
 use hmodel::htaddr::Addr;
 use hmodel::htmatcher::{MatchResult, Matcher};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Outcome of an [`Engine::clean`] run.
 ///
@@ -67,8 +71,9 @@ pub struct CleanStats {
     pub revisions_removed: usize,
     /// Total bytes freed (summed from the manifests of the deleted revisions).
     pub bytes_removed: u64,
-    /// Selected targets whose deletion failed. Each is logged and the run keeps
-    /// going — one unwritable entry never aborts the rest.
+    /// Selected targets with a revision that could not be deleted, one this heph
+    /// cannot read included. Each is logged and the run keeps going — one unwritable entry never aborts the
+    /// rest, and what else the target lost is in the counts above.
     pub errored: usize,
     /// `<home>/runs/<id>/` run-log directories of hephs that ended without
     /// removing them (their `lock` was free). Swept whatever the selection:
@@ -81,6 +86,13 @@ pub struct CleanStats {
 struct TargetOutcome {
     removed: usize,
     bytes: u64,
+}
+
+impl TargetOutcome {
+    fn add(&mut self, more: &Self) {
+        self.removed += more.removed;
+        self.bytes = self.bytes.saturating_add(more.bytes);
+    }
 }
 
 impl Engine {
@@ -159,8 +171,9 @@ impl Engine {
                 let engine = Arc::clone(&self);
                 let crs = rs.clone();
                 async move {
-                    let out = engine.clean_addr(crs, &addr).await;
-                    (addr, out)
+                    let mut total = TargetOutcome::default();
+                    let res = engine.clean_addr(crs, &addr, &mut total).await;
+                    (addr, total, res)
                 }
             },
             |joined| fold_clean_outcome(joined, rs, &mut stats),
@@ -229,29 +242,33 @@ impl Engine {
         Ok(addrs)
     }
 
-    /// Delete every revision of one target, under its write lock.
+    /// Delete every revision of one target, waiting for the readers of those in
+    /// use.
     ///
     /// Cheap unlocked pre-check first, mirroring
     /// [`gc_apply`](Engine::gc_apply): a target with no entries has nothing to
     /// delete, so it never pays for the lock's file open/`unlink`/close. Skipping
     /// deletes nothing, so it needs no lock to be correct; the authoritative
     /// enumeration is re-taken under the lock below.
+    ///
+    /// A revision that cannot be deleted does not keep the others. What was
+    /// deleted is added to `total`, on an error too.
     async fn clean_addr(
         self: Arc<Self>,
         rs: Arc<RequestState>,
         addr: &Addr,
-    ) -> Result<TargetOutcome> {
+        total: &mut TargetOutcome,
+    ) -> Result<()> {
         let pre = self
             .local_cache
             .list_target_entries(addr)
             .with_context(|| format!("clean: list entries for {addr}"))?;
         if pre.is_empty() {
-            return Ok(TargetOutcome::default());
+            return Ok(());
         }
 
-        // The target's gateway first: no build of it can start, so the listing
-        // below stays authoritative. Then each revision's write lock, waiting
-        // for its readers — an explicit clean deletes what it was asked to.
+        // The target's gateway: no build of it can start, so the pass's listing
+        // stays authoritative.
         let target = self
             .acquire_with_notice(
                 &rs,
@@ -260,46 +277,155 @@ impl Engine {
                 self.result_lock().lock_target(addr, rs.ctoken()),
             )
             .await?;
+        let mut pass = Arc::clone(&self).clean_pass(&rs, addr, target).await?;
+        total.add(&pass.outcome);
 
-        let hashins = self
-            .local_cache
-            .list_target_entries(addr)
-            .with_context(|| format!("clean: list entries for {addr}"))?;
-        let removed = hashins.len();
-        let mut bytes = 0u64;
-        // Each revision is deleted as soon as its lock is held, so one revision
-        // a long-running command is still reading does not keep the idle ones
-        // write-locked — blocking their cache hits — while clean waits on it.
-        for hashin in hashins {
-            let revision = self
-                .acquire_with_notice(
-                    &rs,
-                    addr,
-                    Some(&hashin),
-                    self.result_lock()
-                        .write_revision(&target, addr, &hashin, rs.ctoken()),
-                )
-                .await?;
-            // `LocalCache::delete` parks the calling thread until the sqlite
-            // writer commits its batch, and `limit` of these run at once —
-            // parking that many runtime workers would take the reactor, the timer
-            // wheel and the TUI with them. Onto the blocking pool, with the guard
-            // moved in so the lock spans the delete.
-            let engine = Arc::clone(&self);
-            let addr_owned = addr.clone();
-            let freed = hcore::blocking::run(move || {
-                let _revision = revision;
-                engine
-                    .gc_entry(&addr_owned, &hashin)
-                    .with_context(|| format!("clean: drop revision of {addr_owned}"))
-            })
-            .await?;
-            bytes = bytes.saturating_add(freed);
+        // An explicit clean deletes what it was asked to, so it waits for the
+        // readers of a revision in use, but holding nothing: a reader may itself
+        // wait for this target's gateway before it lets go. One notice covers
+        // the whole wait.
+        while let Some(in_use) = pass.in_use.take() {
+            let retried = async {
+                let mut backoff = BUSY_BACKOFF_MIN;
+                loop {
+                    tokio::select! {
+                        () = rs.ctoken().cancelled() => {
+                            return Err(anyhow::Error::new(hplugin::error::CancelledError));
+                        }
+                        () = tokio::time::sleep(jittered(backoff)) => {}
+                    }
+                    let target = self
+                        .result_lock()
+                        .lock_target(addr, rs.ctoken())
+                        .await
+                        .with_context(|| format!("locking {addr} to clean it"))?;
+                    // Its failure is not one to acquire a lock, which is the
+                    // context the notice adds to an `Err`.
+                    let pass = Arc::clone(&self).clean_pass(&rs, addr, target).await;
+                    match &pass {
+                        // Still the same reader, as far as the notice says.
+                        Ok(p) if p.in_use.as_ref() == Some(&in_use) && p.outcome.removed == 0 => {}
+                        _ => return Ok(pass),
+                    }
+                    backoff = (backoff * 2).min(BUSY_BACKOFF_MAX);
+                }
+            };
+            pass = self
+                .acquire_with_notice(&rs, addr, Some(&in_use), retried)
+                .await??;
+            total.add(&pass.outcome);
         }
-        drop(target);
-
-        Ok(TargetOutcome { removed, bytes })
+        // The last pass tried every revision still there, so an earlier one's
+        // failure that did not last is not reported.
+        pass.failed.map_or(Ok(()), Err)
     }
+
+    /// List `addr`'s revisions and delete each one nothing reads. Never waits
+    /// for a reader, and lets go of `target` when it returns.
+    ///
+    /// One blocking job: `LocalCache::delete` parks its thread until the sqlite
+    /// writer commits, and `limit` of these run at once, which on runtime
+    /// workers would take the reactor, the timer wheel and the TUI with them.
+    /// The guards move in, so they span the deletes even if the caller is
+    /// dropped meanwhile.
+    async fn clean_pass(
+        self: Arc<Self>,
+        rs: &Arc<RequestState>,
+        addr: &Addr,
+        target: TargetGuard,
+    ) -> Result<CleanPass> {
+        let (addr, ctoken) = (addr.clone(), rs.ctoken().clone_arc());
+        hcore::blocking::run(move || {
+            let mut pass = CleanPass::default();
+            let hashins = self
+                .local_cache
+                .list_target_entries(&addr)
+                .with_context(|| format!("clean: list entries for {addr}"))?;
+            for hashin in hashins {
+                if ctoken.is_cancelled() {
+                    pass.in_use = None;
+                    pass.failed = Some(anyhow::Error::new(hplugin::error::CancelledError));
+                    break;
+                }
+                match self.clean_revision(&target, &addr, &hashin) {
+                    Ok(Revision::InUse) => {
+                        pass.in_use.get_or_insert(hashin);
+                    }
+                    Ok(Revision::Kept) => {}
+                    Ok(Revision::Deleted { bytes }) => {
+                        pass.outcome.removed += 1;
+                        pass.outcome.bytes = pass.outcome.bytes.saturating_add(bytes);
+                    }
+                    Err(e) if pass.failed.is_none() => pass.failed = Some(e),
+                    Err(e) => {
+                        // Not a warning: a pass is repeated while a reader is
+                        // waited for.
+                        tracing::debug!(%addr, hashin, error = %format!("{e:#}"), "clean: another revision failed, continuing");
+                    }
+                }
+            }
+            Ok(pass)
+        })
+        .await
+    }
+
+    /// Delete one revision, unless something reads it.
+    fn clean_revision(&self, target: &TargetGuard, addr: &Addr, hashin: &str) -> Result<Revision> {
+        let Some(_revision) = self
+            .result_lock()
+            .try_write_revision(target, addr, hashin)
+            .with_context(|| format!("clean: lock revision {hashin} of {addr}"))?
+        else {
+            return Ok(Revision::InUse);
+        };
+        let entry = self
+            .gc_entry(addr, hashin)
+            .with_context(|| format!("clean: drop revision {hashin} of {addr}"))?;
+        match entry {
+            GcEntry::Deleted { bytes } => Ok(Revision::Deleted { bytes }),
+            GcEntry::MaybeInUse => Ok(Revision::Kept),
+            // It was asked for, and it is still there.
+            GcEntry::Unreadable(why) => anyhow::bail!(
+                "kept revision {hashin} of {addr}, which this heph cannot read ({why}): \
+                 if a newer heph wrote it, clean it with that one"
+            ),
+        }
+    }
+}
+
+/// What [`Engine::clean_revision`] did.
+enum Revision {
+    /// Left alone: something reads it.
+    InUse,
+    /// Left alone: an uncacheable run's, which may still use it
+    /// ([`GcEntry::MaybeInUse`]).
+    Kept,
+    Deleted {
+        bytes: u64,
+    },
+}
+
+/// The first and the longest pause between two passes over a target with a
+/// revision in use, before jitter.
+const BUSY_BACKOFF_MIN: Duration = Duration::from_millis(5);
+const BUSY_BACKOFF_MAX: Duration = Duration::from_millis(100);
+
+/// What one [`Engine::clean_pass`] did.
+#[derive(Debug, Default)]
+struct CleanPass {
+    outcome: TargetOutcome,
+    /// The first revision left alone because something reads it.
+    in_use: Option<String>,
+    /// The first revision that could not be deleted. The others were still
+    /// tried, and the next pass tries this one again.
+    failed: Option<anyhow::Error>,
+}
+
+/// `d` scaled by a random factor in [0.5, 1.5), so two cleans waiting for the
+/// same reader do not retry in lockstep.
+fn jittered(d: Duration) -> Duration {
+    let per_mille = (uuid::Uuid::new_v4().as_u128() % 1000) as u32;
+    d * (500 + per_mille) / 1000
 }
 
 /// Fold one finished clean task into `stats`. Per-target errors and task
@@ -307,23 +433,22 @@ impl Engine {
 /// per target — including failures — so the TUI's explored count advances in
 /// step with the work.
 fn fold_clean_outcome(
-    joined: std::result::Result<(Addr, Result<TargetOutcome>), tokio::task::JoinError>,
+    joined: std::result::Result<(Addr, TargetOutcome, Result<()>), tokio::task::JoinError>,
     rs: &RequestState,
     stats: &mut CleanStats,
 ) {
     match joined {
-        Ok((_, Ok(o))) => {
+        Ok((addr, o, res)) => {
             if o.removed > 0 {
                 stats.targets_cleaned += 1;
             }
             stats.revisions_removed += o.removed;
             stats.bytes_removed = stats.bytes_removed.saturating_add(o.bytes);
+            if let Err(e) = res {
+                tracing::warn!(%addr, error = %format!("{e:#}"), "clean: target failed, continuing");
+                stats.errored += 1;
+            }
             emit_target_swept(rs, o.removed, o.bytes);
-        }
-        Ok((addr, Err(e))) => {
-            tracing::warn!(%addr, error = %format!("{e:#}"), "clean: target failed, continuing");
-            stats.errored += 1;
-            emit_target_swept(rs, 0, 0);
         }
         Err(join_err) => {
             tracing::warn!(error = %join_err, "clean: target task panicked, continuing");
@@ -379,6 +504,68 @@ mod tests {
                 .exists(&a, "h3", "out_x.tar")
                 .expect("exists")
         );
+    }
+
+    #[tokio::test]
+    async fn a_revision_that_cannot_be_deleted_keeps_no_other() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut engine = Engine::new(Config::for_tests(dir.path())).expect("engine");
+        engine.local_cache = Arc::new(
+            ForwardingCache::new(Arc::clone(&engine.local_cache))
+                .fails_delete(|_, hashin, _| hashin == "h2"),
+        );
+        let engine = Arc::new(engine);
+        let a = addr("t");
+        for (at, hashin) in (100..).zip(["h1", "h2", "h3"]) {
+            write_revision(&engine, &a, hashin, at, &["out.tar"]);
+        }
+
+        let stats = Arc::clone(&engine)
+            .clean(engine.new_state(), &everything(), Discovery::Complete)
+            .await
+            .expect("clean");
+
+        assert_eq!(
+            ["h1", "h2", "h3"].map(|h| present(&engine, &a, h)),
+            [false, true, false]
+        );
+        assert_eq!((stats.targets_cleaned, stats.revisions_removed), (1, 2));
+        assert!(stats.bytes_removed > 0);
+        assert_eq!(stats.errored, 1, "the failure is still reported");
+    }
+
+    /// What this heph cannot read it keeps, and says so: it was asked to delete
+    /// it. An uncacheable run's leftovers are no cache entry, and no failure.
+    #[tokio::test]
+    async fn an_unreadable_revision_is_kept_and_reported() {
+        for (hashin, name, errored) in [
+            ("h1", "manifest-v9.borsh", 1),
+            ("h1", crate::engine::local_cache::MANIFEST_CURRENT, 1),
+            ("h1_123", "v3.g0123456789abcdef.o.raw", 0),
+        ] {
+            let (engine, _dir) = test_engine();
+            let a = addr("t");
+            let mut w = engine.local_cache.writer(&a, hashin, name).expect("writer");
+            std::io::Write::write_all(&mut w, b"not one this heph reads").expect("write");
+            w.commit().expect("commit");
+            write_revision(&engine, &a, "h2", 100, &["out.tar"]);
+
+            let stats = Arc::clone(&engine)
+                .clean(engine.new_state(), &everything(), Discovery::Complete)
+                .await
+                .expect("clean");
+
+            assert!(
+                engine.local_cache.exists(&a, hashin, name).expect("exists"),
+                "{hashin} {name} was deleted"
+            );
+            assert!(!present(&engine, &a, "h2"), "{name}: the other goes");
+            assert_eq!(
+                (stats.revisions_removed, stats.errored),
+                (1, errored),
+                "{hashin} {name}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -800,13 +987,13 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
 
-        // Drop the sweep, then open the gate.
         cleaner.abort();
         assert!(cleaner.await.expect_err("aborted").is_cancelled());
-        drop(gate);
 
-        // A detached task would now take the lock, delete, and only then let
-        // go of its handle; an aborted one is already gone.
+        // Every delete task ends with the gate still shut. A detached one would
+        // stay parked on it. An abort only lands where its task next yields, so
+        // a gate opened before this wait could let a task that was mid-poll
+        // take the lock and delete.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while Arc::strong_count(&probe) > 1 {
             assert!(
@@ -815,9 +1002,122 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        drop(gate);
+        assert!(present(&engine, &a, "h1"), "a dropped clean deleted");
+    }
+
+    /// An engine with one revision, "read", that the returned guard reads, and
+    /// a clean of it that has met that reader.
+    async fn clean_waiting_on_a_reader(
+        backend: crate::engine::result_lock::LockBackend,
+    ) -> (
+        Arc<Engine>,
+        tempfile::TempDir,
+        crate::engine::result_lock::ResultReadGuard,
+        Arc<RequestState>,
+        tokio::task::JoinHandle<Result<CleanStats>>,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = Arc::new(
+            Engine::new(Config {
+                lock_backend: backend,
+                ..Config::for_tests(dir.path())
+            })
+            .expect("engine"),
+        );
+        let a = addr("t");
+        write_revision(&engine, &a, "read", 100, &["out.tar"]);
+        write_revision(&engine, &a, "idle", 200, &["out.tar"]);
+        let riding = engine
+            .result_lock()
+            .read(&a, "read", &hcore::hasync::StdCancellationToken::new())
+            .await
+            .expect("read");
+        let rs = engine.new_state();
+        let cleaner = tokio::spawn({
+            let (engine, rs) = (Arc::clone(&engine), Arc::clone(&rs));
+            async move {
+                engine
+                    .clean(rs, &Matcher::Addr(addr("t")), Discovery::Complete)
+                    .await
+            }
+        });
+        // The first pass deletes the idle revision.
+        until("the first pass", || !present(&engine, &a, "idle")).await;
+        (engine, dir, riding, rs, cleaner)
+    }
+
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(tokio::time::Instant::now() < deadline, "never: {what}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// While clean waits for a reader, a build of the target can start: the
+    /// reader may be waiting for one. What that build stores is listed by the
+    /// next pass, and goes too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn clean_holds_no_gateway_while_it_waits_and_lists_again() {
+        use crate::engine::result_lock::LockBackend;
+        for backend in [LockBackend::Fs, LockBackend::Mem] {
+            let (engine, _dir, riding, _rs, cleaner) = clean_waiting_on_a_reader(backend).await;
+            let a = addr("t");
+
+            let gateway = tokio::time::timeout(
+                Duration::from_secs(10),
+                crate::engine::cache_test_support::wlock(&engine, &a),
+            )
+            .await
+            .expect("clean kept the gateway while it waited for a reader");
+            write_revision(&engine, &a, "built meanwhile", 300, &["out.tar"]);
+            drop(gateway);
+
+            until("the re-listing", || {
+                !present(&engine, &a, "built meanwhile")
+            })
+            .await;
+            assert!(present(&engine, &a, "read"), "{backend:?}: deleted in use");
+            assert!(!cleaner.is_finished(), "{backend:?}: gave up on the reader");
+
+            drop(riding);
+            let stats = tokio::time::timeout(Duration::from_secs(10), cleaner)
+                .await
+                .expect("clean never saw the reader let go")
+                .expect("join")
+                .expect("clean");
+            assert_eq!(stats.revisions_removed, 3, "{backend:?}");
+            assert_eq!(stats.errored, 0, "{backend:?}");
+            assert!(!present(&engine, &a, "read"), "{backend:?}");
+        }
+    }
+
+    /// A clean cancelled while it waits for a reader ends at once, and leaves
+    /// that revision whole and no lock behind.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn clean_cancelled_while_waiting_for_a_reader_ends() {
+        use crate::engine::result_lock::LockBackend;
+        let (engine, _dir, riding, rs, cleaner) = clean_waiting_on_a_reader(LockBackend::Fs).await;
+        rs.ctoken().cancel();
+        let ended = tokio::time::timeout(Duration::from_secs(10), cleaner)
+            .await
+            .expect("a cancelled clean kept waiting")
+            .expect("join");
+        // One target's failure is counted, or the whole clean's reported.
+        assert!(ended.map_or(true, |stats| stats.errored == 1));
+
+        drop(riding);
+        let a = addr("t");
+        assert!(present(&engine, &a, "read"), "deleted after the cancel");
+        let locks = engine.result_lock();
+        let target = locks.try_lock_target(&a).expect("try").expect("free");
         assert!(
-            present(&engine, &a, "h1"),
-            "a dropped clean deleted after the gate opened"
+            locks
+                .try_write_revision(&target, &a, "read")
+                .expect("try")
+                .is_some(),
+            "a cancelled clean kept the revision locked"
         );
     }
 

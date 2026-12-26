@@ -58,7 +58,7 @@ pub struct CleanView {
     revisions_removed: usize,
     /// Bytes freed by the deleted revisions.
     bytes_removed: u64,
-    /// Selected targets whose deletion failed; each is logged.
+    /// Selected targets not fully deleted; each is logged, and any fails the command.
     errored: usize,
     /// Run-log directories of hephs that ended without removing them.
     run_log_dirs_removed: usize,
@@ -154,10 +154,12 @@ impl App for CleanApp {
         let cancelled = || rs.ctoken().is_cancelled();
         crate::commands::errors::finalize(&ctx, &rs, res, Some(&gaps), |stats| {
             if out.enabled() {
-                return out.record(&CleanView::new(&stats, scratch), &cancelled);
+                out.record(&CleanView::new(&stats, scratch), &cancelled)?;
+            } else {
+                print_summary(&mut std::io::stdout().lock(), &stats, &selection)
+                    .context("writing the clean summary")?;
             }
-            print_summary(&mut std::io::stdout().lock(), &stats, &selection)
-                .context("writing the clean summary")
+            all_cleaned(&stats)
         })
         .await
     }
@@ -180,17 +182,17 @@ fn print_summary(out: &mut impl Write, stats: &CleanStats, selection: &str) -> s
         stats.targets_cleaned,
         stats.revisions_removed,
         human_bytes(stats.bytes_removed),
-    )?;
-    if stats.errored > 0 {
-        // Counted, not fatal: the run kept going past a target it could not
-        // delete, and a summary that hid that would claim a cleaner cache than
-        // there is.
-        writeln!(
-            out,
-            "{} target(s) could not be cleaned; see the logs above",
-            stats.errored
-        )?;
-    }
+    )
+}
+
+/// The command's own failure, once it has said what it did delete: something
+/// it was asked to delete is still there.
+fn all_cleaned(stats: &CleanStats) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        stats.errored == 0,
+        "{} target(s) could not be fully cleaned; see the logs above",
+        stats.errored
+    );
     Ok(())
 }
 

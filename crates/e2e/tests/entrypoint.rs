@@ -1716,19 +1716,31 @@ target(name = "ep", driver = "bash", entrypoint = True,
     Ok(())
 }
 
-/// A `--force` rebuild of a dep revision the running tool came from waits for
-/// the tool, whose closure carries the revision's read lock (N3).
+/// A `--force` rebuild of a dep revision the running tool came from finishes
+/// while the tool runs, and the tool still reads the bytes it started with: its
+/// closure's read lock (N3) only means "do not delete".
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn force_rebuild_waits_for_running_tool() -> anyhow::Result<()> {
+async fn force_rebuild_leaves_running_tool_its_deps() -> anyhow::Result<()> {
     let ws = Workspace::new();
     let gate = tempfile::tempdir()?;
-    ws.write_build_file("tools", TOOLS_BUILD);
+    let counter = gate.path().join("builds");
+    // Each build of `data` writes how many there have been.
+    ws.write_build_file(
+        "tools",
+        &format!(
+            r#"
+target(name = "data", driver = "bash", out = "data.txt",
+       run = "echo x >> {c}; n=0; while read -r l; do n=$((n+1)); done < {c}; printf %s $n > $OUT")
+"#,
+            c = counter.display()
+        ),
+    );
     ws.write_build_file(
         "app",
         &format!(
             r#"
 target(name = "ep", driver = "bash", entrypoint = True, deps = {{"d": "//tools:data"}},
-       run = "g={gate}; touch \"$g/started\"; i=0; while [ ! -e \"$g/go\" ]; do i=$((i+1)); [ $i -gt 2400 ] && exit 7; sleep 0.05; done")
+       run = "g={gate}; first=$(cat \"$SRC_D\"); touch \"$g/started\"; i=0; while [ ! -e \"$g/go\" ]; do i=$((i+1)); [ $i -gt 2400 ] && exit 7; sleep 0.05; done; printf '%s %s' \"$first\" \"$(cat \"$SRC_D\")\" > \"$HEPH_TEST_OUT\"")
 "#,
             gate = gate.path().display()
         ),
@@ -1755,8 +1767,15 @@ target(name = "ep", driver = "bash", entrypoint = True, deps = {{"d": "//tools:d
             .await
             .map(drop)
     });
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert!(!rebuild.is_finished(), "the rebuild must wait for the tool");
+    tokio::time::timeout(Duration::from_secs(60), rebuild)
+        .await
+        .context("the rebuild waited for the running tool")???;
+    assert!(!run.is_finished(), "the tool runs until it is told to go");
+    assert_eq!(
+        read(&counter)?.lines().count(),
+        2,
+        "the forced run built the dep again"
+    );
     std::fs::write(gate.path().join("go"), b"")?;
     let exit = exited(
         tokio::time::timeout(Duration::from_secs(120), run)
@@ -1764,9 +1783,11 @@ target(name = "ep", driver = "bash", entrypoint = True, deps = {{"d": "//tools:d
             .context("the tool never finished")??,
     );
     assert_eq!(exit, Exit::Code(0));
-    tokio::time::timeout(Duration::from_secs(60), rebuild)
-        .await
-        .context("the rebuild never finished once the tool was done")???;
+    assert_eq!(
+        read(&out)?,
+        "1 1",
+        "the tool keeps the build it started with"
+    );
     Ok(())
 }
 

@@ -325,7 +325,15 @@ through `Engine::result_for` (a gate test holds it) — and `runtime_deps` are
 staged into the build sandbox unkeyed. `heph inspect hashin --inputs` says why.
 A dep with `cache.key_on = "inputs"` is keyed without having run here, so any
 new path that runs a target or hands out its files must call `Engine::realize`
-first, and never while holding that target's write lock.
+first, and never while holding that target's gateway.
+
+### Cache locks and cleanup
+
+`docs/CACHE_LOCKING.md`: the target's gateway, the revision's read lock, and
+when the blobs a rebuild replaced are deleted. The one thing to know going in:
+a read lock only means "do not delete", so a rebuild must never write over a
+stored blob, and **nothing may wait for a reader while it holds a lock**, or
+two runs can wait on each other forever.
 
 ### Relocated files
 

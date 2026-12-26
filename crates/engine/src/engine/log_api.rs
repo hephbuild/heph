@@ -36,6 +36,7 @@ use crate::engine::local_cache::{
     LocalCache, Manifest, ManifestArtifact, ManifestArtifactEncoding, ManifestArtifactType,
     NotFoundError,
 };
+use crate::engine::remote_cache::{RemoteManifest, same_artifact};
 use crate::engine::run_log::{LiveRun, RunLog};
 use anyhow::Context as _;
 use hcore::hartifactcontent::ReadSeek;
@@ -708,14 +709,19 @@ impl Engine {
                 "the log was never fetched for this entry, and no remote cache holds it".into(),
             ));
         };
-        let remote = crate::engine::remote_cache::local_manifest_from_remote(&rev.manifest, hashin);
-        if !same_revision(local, &remote)? {
+        let blob = local
+            .artifacts
+            .iter()
+            .find(|a| a.name == name)
+            .and_then(|a| rev.blob(a))
+            .filter(|_| same_revision(local, &rev.manifest));
+        let Some(blob) = blob else {
             return Ok(Err(
                 "the remote entry is not the one the local entry mirrored".into(),
             ));
-        }
+        };
         if !self
-            .pull_remote_blobs(&ctoken, addr, hashin, &rev, &[name.to_owned()])
+            .pull_remote_blobs(&ctoken, addr, hashin, &rev, &[blob])
             .await
             .with_context(|| format!("fetching the log of {addr} {hashin}"))?
         {
@@ -725,8 +731,6 @@ impl Engine {
     }
 }
 
-/// Whether two manifests name the same revision: target, input hash and
-/// every artifact, whenever each was written.
 /// Whether a run that started at `start_ms` on a driver that does not stream
 /// its log is the answer over the newest stored log, stamped `stored_ms`. A
 /// stored log from the same millisecond is an older run's (this run stores its
@@ -736,22 +740,18 @@ fn start_outranks(stored_ms: Option<u64>, start_ms: u64) -> bool {
     stored_ms.is_none_or(|stored| stored <= start_ms)
 }
 
-fn same_revision(a: &Manifest, b: &Manifest) -> anyhow::Result<bool> {
-    // Blob names compared as the remote stores them: a v2 entry an older heph
-    // mirrored and this version's v3 view of the same remote revision differ
-    // only in the v3 prefix.
-    let key = |m: &Manifest| {
-        let artifacts: Vec<ManifestArtifact> = m
+/// Whether a local manifest and a remote one describe the same revision:
+/// target, input hash and every artifact's content in order, however each names
+/// its blobs ([`same_artifact`]) and whenever each was written.
+fn same_revision(local: &Manifest, remote: &RemoteManifest) -> bool {
+    local.target == remote.target
+        && local.hashin == remote.hashin
+        && local.artifacts.len() == remote.artifacts.len()
+        && local
             .artifacts
             .iter()
-            .map(|x| ManifestArtifact {
-                name: cache_codec::remote_entry_name(&x.name).to_owned(),
-                ..x.clone()
-            })
-            .collect();
-        borsh::to_vec(&(&m.target, &m.hashin, &artifacts))
-    };
-    Ok(key(a).context("encoding a manifest")? == key(b).context("encoding a manifest")?)
+            .zip(&remote.artifacts)
+            .all(|(a, b)| same_artifact(a, b))
 }
 
 /// Open a plain log file for reading, refusing a symlink. `None` when it is
@@ -1319,6 +1319,83 @@ mod tests {
             .collect();
         out.extend_from_slice(b"\nlast line\n");
         out
+    }
+
+    /// A local entry and the remote one are the same revision whatever kind of
+    /// name each gives its blobs, and not once any content differs.
+    #[test]
+    fn same_revision_ignores_how_blobs_are_named() {
+        use crate::engine::local_cache::ManifestArtifactContentType;
+        use crate::engine::remote_cache::RemoteManifestArtifact;
+        let log = |hashout: &str, name: String| RemoteManifestArtifact {
+            hashout: hashout.to_owned(),
+            group: String::new(),
+            name,
+            size: 7,
+            r#type: ManifestArtifactType::Log,
+            content_type: ManifestArtifactContentType::Tar,
+            encoding: ManifestArtifactEncoding::Zstd,
+        };
+        let remote = |artifacts: Vec<RemoteManifestArtifact>| RemoteManifest {
+            version: "2.0.0".to_owned(),
+            target: "//p:t".to_owned(),
+            hashin: "h".to_owned(),
+            artifacts,
+        };
+        let local = |name: &str| Manifest {
+            version: "3.0.0".to_owned(),
+            target: "//p:t".to_owned(),
+            created_at_nanos: 1,
+            hashin: "h".to_owned(),
+            artifacts: vec![ManifestArtifact {
+                hashout: "ho".to_owned(),
+                group: String::new(),
+                name: name.to_owned(),
+                size: 7,
+                r#type: ManifestArtifactType::Log,
+                content_type: ManifestArtifactContentType::Tar,
+                encoding: ManifestArtifactEncoding::Zstd,
+            }],
+            host_paths: Vec::new(),
+        };
+        let entry = "log_log.tar.zst";
+        let digest = format!("c{}.{entry}", "0a".repeat(32));
+        for theirs in [entry.to_owned(), digest.clone()] {
+            let same = remote(vec![log("ho", theirs.clone())]);
+            for ours in [
+                entry.to_owned(),
+                format!("v3.{entry}"),
+                format!("v3.g0123456789abcdef.{entry}"),
+                format!("v3.{digest}"),
+            ] {
+                assert!(same_revision(&local(&ours), &same), "{ours} {theirs}");
+            }
+            let ours = local(&format!("v3.{theirs}"));
+            for (what, other) in [
+                ("hashout", remote(vec![log("other", theirs.clone())])),
+                ("no artifact", remote(Vec::new())),
+                (
+                    "one more artifact",
+                    remote(vec![log("ho", theirs.clone()), log("ho", theirs.clone())]),
+                ),
+                (
+                    "hashin",
+                    RemoteManifest {
+                        hashin: "h2".to_owned(),
+                        ..same.clone()
+                    },
+                ),
+                (
+                    "target",
+                    RemoteManifest {
+                        target: "//p:u".to_owned(),
+                        ..same.clone()
+                    },
+                ),
+            ] {
+                assert!(!same_revision(&ours, &other), "{what} {theirs}");
+            }
+        }
     }
 
     /// spec `log_tail_is_bounded`: whatever is asked, a tail returns at most

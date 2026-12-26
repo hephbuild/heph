@@ -157,7 +157,7 @@ impl<R: io::Read> io::Read for GuardedReader<R> {
 ///
 /// Both kinds of waiter are real: GC and the FUSE reader are on OS threads where
 /// parking is exactly right, while the engine's read path is a tokio task where
-/// parking is the bug. [`complete`](Self::complete) serves both out of one
+/// parking is the bug. [`settle`](Self::settle) serves both out of one
 /// critical section.
 struct PendingSlot {
     state: Mutex<SlotState>,
@@ -167,6 +167,8 @@ struct PendingSlot {
 #[derive(Default)]
 struct SlotState {
     done: bool,
+    /// The command was given up on: its batch did not commit.
+    lost: bool,
     /// Tasks awaiting this slot.
     ///
     /// Raw wakers rather than a `tokio::sync::Notify`/`oneshot` so the slot
@@ -184,9 +186,9 @@ impl PendingSlot {
         })
     }
 
-    /// Park the calling thread until the command lands. For OS-thread callers
-    /// only — see [`PendingSlot`].
-    fn wait(&self) {
+    /// Park the calling thread until the command is settled, and say whether it
+    /// landed. For OS-thread callers only — see [`PendingSlot`].
+    fn wait(&self) -> bool {
         let mut state = self.state.lock().expect("pending slot mutex poisoned");
         while !state.done {
             state = self
@@ -194,6 +196,7 @@ impl PendingSlot {
                 .wait(state)
                 .expect("pending slot condvar wait failed");
         }
+        !state.lost
     }
 
     /// Suspend the calling *task* until the command lands, leaving its worker
@@ -219,10 +222,12 @@ impl PendingSlot {
         })
     }
 
-    fn complete(&self) {
+    /// Release every waiter; `landed` is whether the command's batch committed.
+    fn settle(&self, landed: bool) {
         let wakers = {
             let mut state = self.state.lock().expect("pending slot mutex poisoned");
             state.done = true;
+            state.lost = !landed;
             std::mem::take(&mut state.wakers)
         };
         self.cond.notify_all();
@@ -286,7 +291,7 @@ impl PendingTracker {
         m.remove(&key);
         drop(m);
         if let Some(previous) = superseded {
-            previous.complete();
+            previous.settle(false);
         }
         None
     }
@@ -314,6 +319,28 @@ impl PendingTracker {
         }
     }
 
+    /// [`wait_if_pending`](Self::wait_if_pending), for every key of a revision.
+    fn wait_revision(&self, addr: &str, hashin: &str) {
+        for slot in self.of_revision(addr, hashin) {
+            slot.wait();
+        }
+    }
+
+    /// The in-flight slot of every key of a revision.
+    fn of_revision(&self, addr: &str, hashin: &str) -> Vec<Arc<PendingSlot>> {
+        let m = self.map.lock().expect("pending tracker poisoned");
+        m.iter()
+            .filter(|(k, _)| k.0 == addr && k.1 == hashin)
+            .map(|(_, slot)| Arc::clone(slot))
+            .collect()
+    }
+
+    /// Every in-flight slot.
+    fn all(&self) -> Vec<Arc<PendingSlot>> {
+        let m = self.map.lock().expect("pending tracker poisoned");
+        m.values().cloned().collect()
+    }
+
     /// Map holds only in-flight writes/deletes (typically empty on the read hot
     /// path), so a borrowed scan beats allocating an owned `Key` tuple purely to
     /// call `get`.
@@ -328,7 +355,7 @@ impl PendingTracker {
             .map(|(_, slot)| slot.clone())
     }
 
-    fn complete(&self, key: &Key, slot: &Arc<PendingSlot>) {
+    fn settle(&self, key: &Key, slot: &Arc<PendingSlot>, landed: bool) {
         {
             let mut m = self.map.lock().expect("pending tracker poisoned");
             // Only remove if this slot is still the latest registered. Otherwise a newer
@@ -339,7 +366,7 @@ impl PendingTracker {
                 m.remove(key);
             }
         }
-        slot.complete();
+        slot.settle(landed);
     }
 }
 
@@ -631,17 +658,60 @@ impl LocalCacheSQLite {
     /// freshly built deps must be cached when the tool exits (D43). Writes
     /// queued after the call are not waited for. Awaits; never parks a worker.
     pub(crate) async fn drain_queued_writes(&self) {
-        let slots: Vec<Arc<PendingSlot>> = self
-            .pending
-            .map
-            .lock()
-            .expect("pending tracker poisoned")
-            .values()
-            .cloned()
-            .collect();
-        for slot in slots {
+        for slot in self.pending.all() {
             slot.wait_async().await;
         }
+    }
+
+    /// [`drain_queued_writes`](Self::drain_queued_writes) for a blocking job:
+    /// parks the thread.
+    pub(crate) fn drain_queued_writes_blocking(&self) {
+        for slot in self.pending.all() {
+            slot.wait();
+        }
+    }
+
+    /// Whether a write or a delete of an entry of `(addr, hashin)` is queued,
+    /// so that reading the revision would wait for its commit.
+    pub(crate) fn has_queued(&self, addr: &Addr, hashin: &str) -> bool {
+        !self
+            .pending
+            .of_revision(&Self::key(addr), hashin)
+            .is_empty()
+    }
+
+    /// Queue the delete of each of `names`, handing each one's slot to `queued`.
+    fn queue_deletes(
+        &self,
+        addr: &Addr,
+        hashin: &str,
+        names: &[&str],
+        mut queued: impl FnMut(Arc<PendingSlot>),
+    ) -> Result<()> {
+        // Nothing to delete opens no writer, as a loop of zero deletes would not.
+        if names.is_empty() {
+            return Ok(());
+        }
+        let addr_key = Self::key(addr);
+        let tx = self.writer_tx()?;
+        // A name repeated in one call is queued once: a second registration
+        // would supersede the first slot in the tracker, and only the slot the
+        // tracker holds is released if the writer thread dies.
+        let mut seen = HashSet::with_capacity(names.len());
+        for &name in names {
+            if !seen.insert(name) {
+                continue;
+            }
+            let key = (addr_key.clone(), hashin.to_string(), name.to_string());
+            let slot = self
+                .pending
+                .register_and_send(tx, key, |key, slot| {
+                    WriterCmd::Delete(DeleteJob { key, slot })
+                })
+                .context("queueing a cache delete: sqlite writer thread is gone")?;
+            queued(slot);
+        }
+        Ok(())
     }
 
     pub fn with_pipe_limit(
@@ -1197,7 +1267,7 @@ impl Drop for DrainOnExit<'_> {
             );
         }
         for slot in stranded {
-            slot.complete();
+            slot.settle(false);
         }
     }
 }
@@ -1375,17 +1445,20 @@ fn write_batch(
 
     // Its slots stay pending while it is retried: a reader of one of its keys
     // waits for the write rather than reading the key as absent.
-    if let Err(e) = commit_with_retry(conn, &mut batch, env) {
+    let committed = commit_with_retry(conn, &mut batch, env);
+    if let Err(e) = &committed {
         tracing::error!(error = %format!("{e:#}"), "sqlite cache writer: batch failed");
     }
 
     // Whether the batch succeeded or not, the pending slots must be released so that
     // readers don't hang. On failure the readers will simply observe NotFound from the
-    // DB, which is the correct behavior for a write that didn't land.
+    // DB, which is the correct behavior for a write that didn't land; a delete that
+    // didn't is an error to whoever waits for it.
+    let landed = committed.is_ok();
     for cmd in &batch {
         match cmd {
-            WriterCmd::Write(j) => pending.complete(&j.key, &j.slot),
-            WriterCmd::Delete(j) => pending.complete(&j.key, &j.slot),
+            WriterCmd::Write(j) => pending.settle(&j.key, &j.slot, landed),
+            WriterCmd::Delete(j) => pending.settle(&j.key, &j.slot, landed),
             WriterCmd::Maintain(_) => {}
         }
     }
@@ -1676,6 +1749,20 @@ impl LocalCache for LocalCacheSQLite {
             .with_context(|| format!("collecting entries for {addr}"))
     }
 
+    fn list_entry_names(&self, addr: &Addr, hashin: &str) -> Result<Vec<String>> {
+        let key = Self::key(addr);
+        self.pending.wait_revision(&key, hashin);
+        let conn = self.read_conn()?;
+        let mut stmt = conn
+            .prepare_cached("SELECT name FROM artifacts WHERE addr=?1 AND hashin=?2")
+            .context("preparing list_entry_names query")?;
+        let rows = stmt
+            .query_map([key.as_str(), hashin], |row| row.get::<_, String>(0))
+            .with_context(|| format!("listing the entry names of {addr} {hashin}"))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .with_context(|| format!("collecting the entry names of {addr} {hashin}"))
+    }
+
     fn delete(&self, addr: &Addr, hashin: &str, name: &str) -> Result<()> {
         let key = (Self::key(addr), hashin.to_string(), name.to_string());
         let slot = self
@@ -1689,50 +1776,35 @@ impl LocalCache for LocalCacheSQLite {
         // `existence` does. That makes `delete` a thread-parking call by contract:
         // its callers (`gc_entry`, `SpillWriter::spill`) must be on the blocking
         // pool or a dedicated OS thread, never on a runtime worker.
-        slot.wait();
+        anyhow::ensure!(
+            slot.wait(),
+            "the cache could not commit the delete of {name}"
+        );
         Ok(())
     }
 
     /// Queue every delete, then wait on them all: the writer thread drains
     /// them into one batch, so a revision costs one commit instead of one per
-    /// artifact. Parks the thread, like [`delete`](Self::delete).
+    /// artifact. An error when any did not commit. Parks the thread, like
+    /// [`delete`](Self::delete).
     fn delete_all(&self, addr: &Addr, hashin: &str, names: &[&str]) -> Result<()> {
-        // Nothing to delete opens no writer, as a loop of zero deletes would not.
-        if names.is_empty() {
-            return Ok(());
-        }
-        let addr_key = Self::key(addr);
-        let tx = self.writer_tx()?;
-        // A name repeated in one call is queued once: a second registration
-        // would supersede the first slot in the tracker, and only the slot the
-        // tracker holds is released if the writer thread dies.
-        let mut seen = HashSet::with_capacity(names.len());
         let mut slots = Vec::with_capacity(names.len());
-        let mut queued = Ok(());
-        for &name in names {
-            if !seen.insert(name) {
-                continue;
-            }
-            let key = (addr_key.clone(), hashin.to_string(), name.to_string());
-            match self.pending.register_and_send(tx, key, |key, slot| {
-                WriterCmd::Delete(DeleteJob { key, slot })
-            }) {
-                Some(slot) => slots.push(slot),
-                None => {
-                    queued = Err(anyhow::anyhow!(
-                        "queueing a cache delete: sqlite writer thread is gone"
-                    ));
-                    break;
-                }
-            }
-        }
+        let queued = self.queue_deletes(addr, hashin, names, |slot| slots.push(slot));
         // Waited on even when a later send failed, so whatever was queued has
         // settled before the caller sees the error — as with one delete at a
         // time, where the deletes before the failing one had landed.
-        for slot in slots {
-            slot.wait();
-        }
-        queued
+        let lost = slots.iter().filter(|slot| !slot.wait()).count();
+        queued?;
+        anyhow::ensure!(
+            lost == 0,
+            "the cache could not commit {lost} of {} deletes",
+            slots.len()
+        );
+        Ok(())
+    }
+
+    fn queue_delete_all(&self, addr: &Addr, hashin: &str, names: &[&str]) -> Result<()> {
+        self.queue_deletes(addr, hashin, names, |_| {})
     }
 
     fn seekable_reader(
@@ -2517,6 +2589,28 @@ mod tests {
         Ok(())
     }
 
+    /// A batch that does not commit, as on a full disk, deleted nothing: whoever
+    /// waited for its deletes must hear so, or it counts bytes still on disk as
+    /// freed.
+    #[test]
+    fn deletes_whose_batch_fails_are_errors() -> Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("cache.db");
+        let cache = open(&path)?;
+        let addr = make_addr("pkg", "undeletable");
+        put(&cache, &addr, "stuck", b"bytes")?;
+        assert!(cache.exists(&addr, "h", "stuck")?, "barrier");
+        Connection::open(&path)?.execute_batch(
+            "CREATE TRIGGER stuck BEFORE DELETE ON artifacts \
+             BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+        )?;
+
+        assert!(cache.delete_all(&addr, "h", &["stuck"]).is_err());
+        assert!(cache.delete(&addr, "h", "stuck").is_err());
+        assert!(cache.exists(&addr, "h", "stuck")?, "nothing was deleted");
+        Ok(())
+    }
+
     /// Blobs whose streaming reads are held open, each with a pooled connection.
     ///
     /// Small, so a saturated cache is cheap to build: the tests below need the
@@ -2879,7 +2973,7 @@ mod tests {
                     }
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
-                slot.complete();
+                slot.settle(true);
             }
         });
 
@@ -2901,13 +2995,13 @@ mod tests {
     #[tokio::test]
     async fn a_slot_completed_before_the_first_poll_resolves_at_once() {
         let slot = PendingSlot::new();
-        slot.complete();
+        slot.settle(true);
         tokio::time::timeout(std::time::Duration::from_secs(5), slot.wait_async())
             .await
             .expect("a slot completed before the first poll must resolve at once");
     }
 
-    /// `complete` drains a `Vec` of wakers, so every task parked on one slot has to
+    /// `settle` drains a `Vec` of wakers, so every task parked on one slot has to
     /// be woken — a single-waiter test would pass against a `notify_one`-shaped
     /// implementation that strands the rest.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2922,7 +3016,7 @@ mod tests {
 
         // Give them a chance to register before the completion lands.
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        slot.complete();
+        slot.settle(true);
 
         for w in waiters {
             tokio::time::timeout(std::time::Duration::from_secs(5), w)
@@ -3339,7 +3433,7 @@ mod tests {
     }
 
     /// A waiter that goes away mid-wait leaves its `Waker` in the slot until
-    /// `complete` drains it. Waking a dropped task must be a harmless no-op, and it
+    /// `settle` drains it. Waking a dropped task must be a harmless no-op, and it
     /// must not consume the completion that the surviving waiter needs.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn dropping_one_awaiter_does_not_strand_the_others() {
@@ -3355,7 +3449,7 @@ mod tests {
 
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         doomed.abort();
-        slot.complete();
+        slot.settle(true);
 
         tokio::time::timeout(std::time::Duration::from_secs(5), survivor)
             .await

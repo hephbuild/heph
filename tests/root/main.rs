@@ -27,6 +27,7 @@ mod cache_tier_gate;
 mod ci_failure_output;
 mod ci_gate;
 mod cla;
+mod clean_cli;
 mod codegen_json_cli;
 mod codegen_removed_cli;
 mod config_schema_cli;

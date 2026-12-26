@@ -234,7 +234,7 @@ heph tool scratch push --all --producer "$CI_RUN_ID"
 ```
 
 When a cache names a [credential](CREDENTIALS.md#remote-caches), a build
-fetches it for a cold scratch before the target takes its write lock, and a
+fetches it for a cold scratch before the target takes its build lock, and a
 credential that fails means a cold build. The commands fetch it themselves and
 say what failed, with the sign-in command: `push` still uploads to the other
 writable caches, then fails; `pull` reports the scratch as `failed` when no

@@ -1,3 +1,4 @@
+use crate::engine::cache_codec::LocalName;
 use crate::engine::local_cache::{
     EntryWriter, Existence, LocalCache, SizedReader, StampedEntry, TargetStream,
 };
@@ -65,8 +66,17 @@ impl LocalCacheMem {
     }
 }
 
+/// Only an entry whose name stands for its bytes forever is kept
+/// ([`LocalName::is_identity`]). Another process can replace a manifest, or a
+/// blob under an older heph's name, and nothing tells this tier: a resident
+/// copy would go on answering for what the durable tier no longer holds. Those
+/// are always read from the inner backend.
 impl LocalCache for LocalCacheMem {
     fn reader(&self, addr: &Addr, hashin: &str, name: &str) -> Result<SizedReader> {
+        // Never resident, since this is the one place that inserts.
+        if !LocalName::parse(name).is_identity() {
+            return self.inner.reader(addr, hashin, name);
+        }
         // Hit: skip the inner backend entirely.
         if let Some(buf) = self.cache.get(&KeyRef(addr, hashin, name)) {
             let size = buf.len() as u64;
@@ -157,6 +167,10 @@ impl LocalCache for LocalCacheMem {
         self.inner.exists(addr, hashin, name)
     }
 
+    fn exists_durable(&self, addr: &Addr, hashin: &str, name: &str) -> Result<bool> {
+        self.inner.exists_durable(addr, hashin, name)
+    }
+
     fn existence(&self, addr: &Addr, hashin: &str, name: &str) -> Result<Existence> {
         // Must mirror `exists`, not just delegate. A resident entry is readable
         // from this tier alone, and the durable row behind it can disappear
@@ -202,6 +216,13 @@ impl LocalCache for LocalCacheMem {
         self.inner.delete_all(addr, hashin, names)
     }
 
+    fn queue_delete_all(&self, addr: &Addr, hashin: &str, names: &[&str]) -> Result<()> {
+        for name in names {
+            self.cache.remove(&KeyRef(addr, hashin, name));
+        }
+        self.inner.queue_delete_all(addr, hashin, names)
+    }
+
     fn list_targets(&self) -> Result<TargetStream> {
         // Enumeration is authoritative at the durable backend; the mem layer
         // only fronts reads, so delegate.
@@ -210,6 +231,10 @@ impl LocalCache for LocalCacheMem {
 
     fn list_target_entries(&self, addr: &Addr) -> Result<Vec<String>> {
         self.inner.list_target_entries(addr)
+    }
+
+    fn list_entry_names(&self, addr: &Addr, hashin: &str) -> Result<Vec<String>> {
+        self.inner.list_entry_names(addr, hashin)
     }
 
     fn seekable_reader(
@@ -311,7 +336,18 @@ mod tests {
         }
     }
 
+    /// A name this tier keeps.
+    const K: &str = "v3.g0123456789abcdef.out_k.tar.zst";
+    /// Another.
+    const K2: &str = "v3.g0123456789abcdef.out_k2.tar.zst";
+
     impl LocalCache for CountingCache {
+        fn list_entry_names(&self, addr: &Addr, hashin: &str) -> Result<Vec<String>> {
+            let addr = addr.format();
+            let g = self.store.lock();
+            let names = g.keys().filter(|k| k.0 == addr && k.1 == hashin);
+            Ok(names.map(|k| k.2.clone()).collect())
+        }
         fn reader(&self, addr: &Addr, hashin: &str, name: &str) -> Result<SizedReader> {
             self.reader_calls.fetch_add(1, Ordering::Relaxed);
             let key = CountingCache::key(addr, hashin, name);
@@ -422,15 +458,15 @@ mod tests {
         let dec = LocalCacheMem::new(inner, 1024, 64 * 1024);
         let addr = make_addr();
 
-        write_blob(&dec, &addr, "out.tar", b"blob bytes");
+        write_blob(&dec, &addr, K, b"blob bytes");
         // Read once so the entry is mem-resident; the answer must not change.
         assert_eq!(
-            drain(dec.reader(&addr, "h1", "out.tar").expect("read").reader),
+            drain(dec.reader(&addr, "h1", K).expect("read").reader),
             b"blob bytes"
         );
 
         let path = dec
-            .file_path(&addr, "h1", "out.tar")
+            .file_path(&addr, "h1", K)
             .expect("durable backend has a file for this blob");
         assert_eq!(std::fs::read(&path).expect("read"), b"blob bytes");
     }
@@ -448,22 +484,22 @@ mod tests {
         let dec = LocalCacheMem::new(inner, 1024, 64 * 1024);
         let addr = make_addr();
 
-        write_blob(&dec, &addr, "out.tar", b"before");
+        write_blob(&dec, &addr, K, b"before");
         // Read it in, so the stale bytes are resident and would shadow.
         assert_eq!(
-            drain(dec.reader(&addr, "h1", "out.tar").expect("read").reader),
+            drain(dec.reader(&addr, "h1", K).expect("read").reader),
             b"before"
         );
 
         let src = dir.path().join("after.tar");
         std::fs::write(&src, b"after").expect("write src");
         assert!(
-            dec.adopt_file(&addr, "h1", "out.tar", &src).expect("adopt"),
+            dec.adopt_file(&addr, "h1", K, &src).expect("adopt"),
             "the fs backend below takes the file"
         );
 
         assert_eq!(
-            drain(dec.reader(&addr, "h1", "out.tar").expect("read").reader),
+            drain(dec.reader(&addr, "h1", K).expect("read").reader),
             b"after"
         );
     }
@@ -474,16 +510,16 @@ mod tests {
         let dec = LocalCacheMem::new(inner.clone(), 1024, 64 * 1024);
         let addr = make_addr();
 
-        write_blob(&dec, &addr, "small", b"hello");
+        write_blob(&dec, &addr, K, b"hello");
 
         // First read: miss → inner called once.
-        let r = dec.reader(&addr, "h1", "small").expect("first read");
+        let r = dec.reader(&addr, "h1", K).expect("first read");
         assert_eq!(r.size, 5);
         assert_eq!(drain(r.reader), b"hello");
         assert_eq!(inner.reader_calls.load(Ordering::Relaxed), 1);
 
         // Second read: hit → inner not called again.
-        let r = dec.reader(&addr, "h1", "small").expect("second read");
+        let r = dec.reader(&addr, "h1", K).expect("second read");
         assert_eq!(drain(r.reader), b"hello");
         assert_eq!(inner.reader_calls.load(Ordering::Relaxed), 1);
     }
@@ -496,36 +532,29 @@ mod tests {
     fn a_rebuilt_addr_hits_the_entry_another_wrote() {
         let inner = Arc::new(CountingCache::default());
         let dec = LocalCacheMem::new(inner.clone(), 1024, 64 * 1024);
-        write_blob(&dec, &make_addr(), "small", b"hello");
-        drain(
-            dec.reader(&make_addr(), "h1", "small")
-                .expect("fill")
-                .reader,
-        );
+        write_blob(&dec, &make_addr(), K, b"hello");
+        drain(dec.reader(&make_addr(), "h1", K).expect("fill").reader);
         assert_eq!(inner.reader_calls.load(Ordering::Relaxed), 1);
 
         let again = make_addr();
-        let r = dec.reader(&again, "h1", "small").expect("hit");
+        let r = dec.reader(&again, "h1", K).expect("hit");
         assert_eq!(drain(r.reader), b"hello");
         assert_eq!(
             inner.reader_calls.load(Ordering::Relaxed),
             1,
             "a rebuilt, equal addr must hit the mem tier"
         );
-        assert_eq!(
-            dec.stored_size(&again, "h1", "small").expect("size"),
-            Some(5)
-        );
-        assert!(dec.resident(&again, "h1", "small").is_some());
+        assert_eq!(dec.stored_size(&again, "h1", K).expect("size"), Some(5));
+        assert!(dec.resident(&again, "h1", K).is_some());
 
         let other = Addr::new(
             hmodel::htpkg::PkgBuf::from("pkg"),
             "other".to_string(),
             Default::default(),
         );
-        assert!(dec.resident(&other, "h1", "small").is_none());
-        assert!(dec.resident(&again, "h2", "small").is_none());
-        assert!(dec.resident(&again, "h1", "smal").is_none());
+        assert!(dec.resident(&other, "h1", K).is_none());
+        assert!(dec.resident(&again, "h2", K).is_none());
+        assert!(dec.resident(&again, "h1", K2).is_none());
     }
 
     #[test]
@@ -534,10 +563,10 @@ mod tests {
         let dec = LocalCacheMem::new(inner.clone(), 8, 64 * 1024);
         let addr = make_addr();
 
-        write_blob(&dec, &addr, "big", b"0123456789"); // 10 bytes > 8
+        write_blob(&dec, &addr, K, b"0123456789"); // 10 bytes > 8
 
-        let _ = drain(dec.reader(&addr, "h1", "big").expect("first read").reader);
-        let _ = drain(dec.reader(&addr, "h1", "big").expect("second read").reader);
+        let _ = drain(dec.reader(&addr, "h1", K).expect("first read").reader);
+        let _ = drain(dec.reader(&addr, "h1", K).expect("second read").reader);
 
         // Both reads fall through to inner — no caching.
         assert_eq!(inner.reader_calls.load(Ordering::Relaxed), 2);
@@ -555,13 +584,13 @@ mod tests {
         let dec = LocalCacheMem::new(inner.clone(), 1024, 64 * 1024);
         let addr = make_addr();
 
-        write_blob(&dec, &addr, "k", b"0123456789");
+        write_blob(&dec, &addr, K, b"0123456789");
         // Prime the mem cache with a regular read.
-        let _ = drain(dec.reader(&addr, "h1", "k").expect("first read").reader);
+        let _ = drain(dec.reader(&addr, "h1", K).expect("first read").reader);
         let inner_before = inner.reader_calls.load(Ordering::Relaxed);
 
         let mut sk = dec
-            .seekable_reader(&addr, "h1", "k")
+            .seekable_reader(&addr, "h1", K)
             .expect("ok")
             .expect("some");
         sk.seek(SeekFrom::Start(4)).expect("seek");
@@ -579,10 +608,10 @@ mod tests {
         let dec = LocalCacheMem::new(inner.clone(), 1024, 64 * 1024);
         let addr = make_addr();
 
-        write_blob(&dec, &addr, "k", b"abcdef");
+        write_blob(&dec, &addr, K, b"abcdef");
         // No prior reader() call — cache cold.
         let mut sk = dec
-            .seekable_reader(&addr, "h1", "k")
+            .seekable_reader(&addr, "h1", K)
             .expect("ok")
             .expect("some");
         sk.seek(SeekFrom::Start(3)).expect("seek");
@@ -597,15 +626,45 @@ mod tests {
         let dec = LocalCacheMem::new(inner.clone(), 1024, 64 * 1024);
         let addr = make_addr();
 
-        write_blob(&dec, &addr, "k", b"A");
-        let r = dec.reader(&addr, "h1", "k").expect("rA");
+        write_blob(&dec, &addr, K, b"A");
+        let r = dec.reader(&addr, "h1", K).expect("rA");
         assert_eq!(drain(r.reader), b"A"); // populates
 
         // Overwrite — must invalidate.
-        write_blob(&dec, &addr, "k", b"BB");
+        write_blob(&dec, &addr, K, b"BB");
 
-        let r = dec.reader(&addr, "h1", "k").expect("rB");
+        let r = dec.reader(&addr, "h1", K).expect("rB");
         assert_eq!(drain(r.reader), b"BB");
+    }
+
+    /// An entry another process can replace is read from the durable tier every
+    /// time: this tier would never hear of the replacement.
+    #[test]
+    fn a_replaceable_name_is_never_resident() {
+        let inner = Arc::new(CountingCache::default());
+        let dec = LocalCacheMem::new(inner.clone(), 1024, 64 * 1024);
+        let addr = make_addr();
+        for name in [
+            "out_k.tar",
+            "out_k.tar.zst",
+            "v3.out_k.tar.zst",
+            crate::engine::local_cache::MANIFEST_CURRENT,
+        ] {
+            write_blob(&dec, &addr, name, b"old");
+            assert_eq!(
+                drain(dec.reader(&addr, "h1", name).expect("old").reader),
+                b"old"
+            );
+            // Another process: behind this tier's back.
+            write_blob(inner.as_ref(), &addr, name, b"new");
+            assert_eq!(
+                drain(dec.reader(&addr, "h1", name).expect("new").reader),
+                b"new",
+                "{name}"
+            );
+            inner.delete(&addr, "h1", name).expect("delete");
+            assert!(!dec.exists(&addr, "h1", name).expect("exists"), "{name}");
+        }
     }
 
     /// Inner that always returns a pre-built `Arc<[u8]>` via `bytes: Some(...)`.
@@ -637,6 +696,9 @@ mod tests {
         fn delete(&self, _: &Addr, _: &str, _: &str) -> Result<()> {
             Ok(())
         }
+        fn list_entry_names(&self, _: &Addr, _: &str) -> Result<Vec<String>> {
+            unreachable!()
+        }
     }
 
     #[test]
@@ -647,12 +709,12 @@ mod tests {
         let addr = make_addr();
 
         // First read: miss path with bytes=Some → cache the inner Arc directly.
-        let first = dec.reader(&addr, "h1", "k").expect("first read");
+        let first = dec.reader(&addr, "h1", K).expect("first read");
         let b1 = first.bytes.expect("bytes set by inner");
         assert!(Arc::ptr_eq(&b1, &arc), "miss path must reuse the inner Arc");
 
         // Second read: hit → same Arc.
-        let second = dec.reader(&addr, "h1", "k").expect("second read");
+        let second = dec.reader(&addr, "h1", K).expect("second read");
         let b2 = second.bytes.expect("bytes set on hit");
         assert!(Arc::ptr_eq(&b2, &arc), "hit path must return cached Arc");
     }
@@ -663,14 +725,14 @@ mod tests {
         let dec = LocalCacheMem::new(inner.clone(), 1024, 64 * 1024);
         let addr = make_addr();
 
-        write_blob(&dec, &addr, "k", b"v");
+        write_blob(&dec, &addr, K, b"v");
 
         // Populate the cache.
-        let _ = drain(dec.reader(&addr, "h1", "k").expect("r").reader);
+        let _ = drain(dec.reader(&addr, "h1", K).expect("r").reader);
 
         // exists must answer from the cache; inner.exists is not invoked.
         let before = inner.exists_calls.load(Ordering::Relaxed);
-        assert!(dec.exists(&addr, "h1", "k").expect("exists"));
+        assert!(dec.exists(&addr, "h1", K).expect("exists"));
         assert_eq!(inner.exists_calls.load(Ordering::Relaxed), before);
     }
 
@@ -694,14 +756,14 @@ mod tests {
 
         // A read first, to make the key resident and prove the short-circuit is
         // otherwise live (see `exists_short_circuits_on_cache_hit`).
-        write_blob(&dec, &addr, "k", b"v");
-        let _ = drain(dec.reader(&addr, "h1", "k").expect("r").reader);
+        write_blob(&dec, &addr, K, b"v");
+        let _ = drain(dec.reader(&addr, "h1", K).expect("r").reader);
 
         // Now rewrite it, with no read in between.
-        write_blob(&dec, &addr, "k", b"v2");
+        write_blob(&dec, &addr, K, b"v2");
 
         let before = inner.exists_calls.load(Ordering::Relaxed);
-        assert!(dec.exists(&addr, "h1", "k").expect("exists"));
+        assert!(dec.exists(&addr, "h1", K).expect("exists"));
         assert_eq!(
             inner.exists_calls.load(Ordering::Relaxed),
             before + 1,
@@ -716,12 +778,12 @@ mod tests {
         let dec = LocalCacheMem::new(inner.clone(), 1024, 64 * 1024);
         let addr = make_addr();
 
-        write_blob(&dec, &addr, "k", b"x");
-        let _ = drain(dec.reader(&addr, "h1", "k").expect("r").reader); // populate
-        dec.delete(&addr, "h1", "k").expect("delete");
+        write_blob(&dec, &addr, K, b"x");
+        let _ = drain(dec.reader(&addr, "h1", K).expect("r").reader); // populate
+        dec.delete(&addr, "h1", K).expect("delete");
 
-        assert!(!dec.exists(&addr, "h1", "k").expect("exists"));
-        match dec.reader(&addr, "h1", "k") {
+        assert!(!dec.exists(&addr, "h1", K).expect("exists"));
+        match dec.reader(&addr, "h1", K) {
             Ok(_) => panic!("expected NotFoundError after delete"),
             Err(e) => assert!(e.is::<NotFoundError>(), "{e:#}"),
         }
@@ -735,16 +797,15 @@ mod tests {
         let dec = LocalCacheMem::new(inner.clone(), 1024, 64 * 1024);
         let addr = make_addr();
 
-        for name in ["a", "b"] {
+        for name in [K, K2] {
             write_blob(&dec, &addr, name, b"x");
             let _ = drain(dec.reader(&addr, "h1", name).expect("r").reader); // populate
         }
-        dec.delete_all(&addr, "h1", &["a", "b"])
-            .expect("delete_all");
+        dec.delete_all(&addr, "h1", &[K, K2]).expect("delete_all");
 
         assert_eq!(inner.delete_all_calls.load(Ordering::Relaxed), 1);
         assert_eq!(inner.delete_calls.load(Ordering::Relaxed), 0);
-        for name in ["a", "b"] {
+        for name in [K, K2] {
             match dec.reader(&addr, "h1", name) {
                 Ok(_) => panic!("{name}: expected NotFoundError after delete_all"),
                 Err(e) => assert!(e.is::<NotFoundError>(), "{e:#}"),

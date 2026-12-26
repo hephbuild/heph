@@ -814,6 +814,9 @@ impl Engine {
         addr: &Addr,
         target: &Arc<crate::engine::driver::targetdef::TargetDef>,
     ) -> anyhow::Result<Vec<hplugin::driver::RunInput>> {
+        // For the closure only: the tool then runs for as long as it likes, and
+        // the reads on its inputs are what keeps them.
+        let _resolving = self.resolving(rs).await?;
         // The closure. Expanding the inputs is what refuses an entrypoint
         // among them (N2); linking selects the runtime ones and their outputs.
         let expanded = Arc::clone(self)

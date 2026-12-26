@@ -275,8 +275,9 @@ impl ApprovalHandler for CountsPrompts {
     }
 }
 
-/// As above with a target that needs an approval, which is asked for before
-/// its inputs are resolved: the second attempt does not ask again.
+/// As above with a target that needs an approval: the query's look meets the
+/// cycle before it asks, since it could never run the target, and the attempt
+/// that runs it asks once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_target_run_again_after_a_querys_cycle_asks_for_approval_once() -> anyhow::Result<()> {
     let (ws, _gets) = workspace_with(
@@ -304,8 +305,8 @@ async fn a_target_run_again_after_a_querys_cycle_asks_for_approval_once() -> any
     start(&ws, &rs, "//tools:dep").await??;
     assert_eq!(
         prompts.0.load(Ordering::SeqCst),
-        1,
-        "the query's look got as far as the prompt"
+        0,
+        "the query's look asked about a target it cannot run"
     );
     start(&ws, &rs, "//gen:a").await??;
     assert_eq!(prompts.0.load(Ordering::SeqCst), 1);
