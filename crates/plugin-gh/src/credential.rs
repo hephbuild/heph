@@ -6,11 +6,13 @@
 //! that does not configure the `gh` plugin is refused at parse, naming the
 //! component.
 //!
-//! The functions are GitHub's sources and presentation, as pure functions
-//! that expand to the builtin `auth` plugin's sources (D3, D21). The gh
-//! plugin ships no source of its own: every token comes from a user-declared
+//! The functions are GitHub's sources and presentation, as pure functions.
+//! All but one expand to the builtin `auth` plugin's sources (D3, D21), whose
+//! token comes from a user-declared
 //! tool (`cli_token`), the job's environment (`job_token`), or one HTTP
 //! request to the Actions OIDC endpoint (`actions_id_token`, I11, I16).
+//! `app_token` declares this plugin's own source, `gh.app_token`
+//! ([`crate::app_token`]): signing a JWT is beyond every generic source.
 //! The plugin registers GitHub Actions as a CI detector and as an
 //! identity-token provider (G8), so `when = "ci:gh.actions"` and
 //! `heph.auth.oidc("gh.actions", …)` (which calls `actions_id_token`)
@@ -45,6 +47,11 @@ use std::sync::Arc;
 /// Every presenter the gh plugin provides.
 pub fn presenters() -> Vec<Arc<dyn CredentialPresenter>> {
     vec![Arc::new(Git)]
+}
+
+/// Every credential source the gh plugin provides (`gh.app_token`).
+pub fn sources() -> Vec<Arc<dyn hplugin::credential::source::CredentialSource>> {
+    vec![Arc::new(crate::app_token::AppTokenSource)]
 }
 
 /// What the gh plugin declares as a whole (G8): GitHub Actions sets
@@ -571,6 +578,7 @@ pub fn functions(plugin: &str) -> Vec<PluginFnDef> {
              `heph.auth.oidc(\"gh.actions\", …)` calls it with the same arguments.",
             |_, args| actions_id_token(args),
         ),
+        crate::app_token::function(plugin),
         pure_fn(
             plugin,
             "present",

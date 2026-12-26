@@ -116,7 +116,7 @@ use them in a real setup:
 | `gcp` | `heph-gcp-plugin` | the `gcp` presenter; `heph.gcp.access_token`, `token_env`, `workload_identity` | [docs/plugins/gcp.md](plugins/gcp.md) |
 | `k8s` | `heph-k8s-plugin` | the `k8s.kubernetes` presenter; `heph.k8s.exec_credential` | [docs/plugins/k8s.md](plugins/k8s.md) |
 | `oci` | `heph-oci-plugin` | the `oci.docker` presenter; `heph.oci.docker`; the registry drivers' credentials | [docs/plugins/oci.md](plugins/oci.md) |
-| `gh` | `heph-gh-plugin` | the `gh.git` presenter; `heph.gh.cli_token`, `job_token`, `actions_id_token`, `present`, `git`; the `gh.actions` CI detector and identity-token provider | [docs/plugins/gh.md](plugins/gh.md) |
+| `gh` | `heph-gh-plugin` | the `gh.git` presenter; the `gh.app_token` source; `heph.gh.cli_token`, `job_token`, `actions_id_token`, `app_token`, `present`, `git`; the `gh.actions` CI detector and identity-token provider | [docs/plugins/gh.md](plugins/gh.md) |
 | `azure` | `heph-azure-plugin` | `heph.azure.workload` (no presenter: it presents through `auth`'s template presenter); the `az://` cache backend | [docs/plugins/azure.md](plugins/azure.md) |
 
 Each needs its entry in `plugins:` in `.hephconfig` (see "What to list in
@@ -626,6 +626,12 @@ expansion parses, keys and runs exactly as the hand-written form does, and an
 engine test holds each expansion's resolution key to the hand-written one's.
 The functions heph's own plugins ship are the next section.
 
+Two functions declare a source of their plugin's own instead, for what no
+generic source can do: `heph.aws.sso_account` keeps a sign-in (see
+[Sources that sign in themselves](#sources-that-sign-in-themselves)), and
+[`heph.gh.app_token`](plugins/gh.md#hephghapp_token) signs its requests with a
+private key.
+
 ### Vendor functions
 
 The `aws`, `gcp`, `k8s`, `oci` and `gh` plugins ship these. Each plugin's page
@@ -655,7 +661,7 @@ than read as "not given".
 | `gcp` | [`access_token`, `token_env`, `workload_identity`](plugins/gcp.md#credentials) |
 | `k8s` | [`exec_credential`](plugins/k8s.md#credentials), and why GKE and EKS need none |
 | `oci` | [`docker`](plugins/oci.md#credentials) |
-| `gh` | [`cli_token`, `job_token`, `actions_id_token`, `present`, `git`](plugins/gh.md#credentials) |
+| `gh` | [`cli_token`, `job_token`, `actions_id_token`, `app_token`, `present`, `git`](plugins/gh.md#credentials) |
 | `azure` | [`workload`](plugins/azure.md#credentials): an identity token as a `0600` file named by `AZURE_FEDERATED_TOKEN_FILE`, beside `AZURE_CLIENT_ID` and `AZURE_TENANT_ID` |
 
 **`heph.auth.oidc(provider, …)` names its provider.** There is no default and
@@ -1891,7 +1897,7 @@ neither is material derived from the host environment.
 its expiry, a `ttl` included. That is material, or the request that fetched
 it, derived from values of variables the declaration names: an `env` source's
 names, an `oidc` token (minted from the CI job's environment), a `$NAME` in an
-`http` or `socket` request. On a reused machine — a self-hosted runner — the
+`http` or `socket` request, the private key a `gh.app_token` source signs with. On a reused machine — a self-hosted runner — the
 next job's environment is another identity, and a persisted entry would hand
 job 2 job 1's token. The `HOME` every `exec` command is handed and `~`
 expansion in a path do not count: an `exec` or `file` source is persisted as

@@ -2,7 +2,7 @@
 
 The `gh` plugin carries what heph knows about GitHub. For credentials: the
 `gh.git` presenter (git's credential helper), the sources `heph.gh.cli_token`,
-`heph.gh.job_token` and `heph.gh.actions_id_token`, the presentations
+`heph.gh.job_token`, `heph.gh.actions_id_token` and `heph.gh.app_token`, the presentations
 `heph.gh.present` and `heph.gh.git`, the `gh.actions` CI detector (for
 `when = "ci:gh.actions"`) and the `gh.actions` identity-token provider
 (for `heph.auth.oidc("gh.actions")`). It also ships release-asset fetching
@@ -128,14 +128,15 @@ It is set from the material the run started with.
 
 ### Functions
 
-GitHub's functions each return the same dict as the `heph.auth.*` source it
-stands for:
+GitHub's functions, but for `app_token`, each return the same dict as the
+`heph.auth.*` source it stands for:
 
 | Function | Expands to | Yields | Applies |
 |---|---|---|---|
 | `heph.gh.cli_token(tools, bin = "gh", hostname = None, pass_env = ["GH_CONFIG_DIR", "GH_HOST"])` | `heph.auth.exec([bin, "auth", "token"], tools = tools, pass_env = pass_env)` (one address or a list, in order), `login` `gh auth login`; `--hostname` on both when given | `bearer`, no expiry: never written to disk | wherever `bin` runs |
 | `heph.gh.job_token()` | `heph.auth.env(["GITHUB_TOKEN"], kind = "bearer")` | `bearer` | `when = "env:GITHUB_ACTIONS"` |
 | `heph.gh.actions_id_token(audience = None)` | `heph.auth.http("$ACTIONS_ID_TOKEN_REQUEST_URL&audience=<audience, percent-encoded>", headers = {"Authorization": "Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN"}, fields = {"id_token": "value"}, expires = {"jwt_exp": "value"})` | `id_token`, read from the job's environment: never written to disk. It expires at the JWT's `exp` | `when = "env:GITHUB_ACTIONS"`; the hint names `permissions: { id-token: write }` |
+| [`heph.gh.app_token(app_id, private_key_env, owner, …)`](#hephghapp_token) | the plugin's own source, `gh.app_token` | `bearer`, derived from a host variable: never written to disk. It expires at GitHub's `expires_at`, an hour out | wherever the variable `private_key_env` names is set |
 | `heph.gh.present(hosts = "github.com")` | a presentation: `GH_TOKEN` and the `git` helper | — | — |
 | `heph.gh.git(hosts)` | a presentation: the `git` helper for `hosts` | — | — |
 
@@ -160,6 +161,67 @@ The source reads the job's environment, so the job needs `permissions: {
 id-token: write }`; the other cloud plugins take its token as a subject token
 ([`heph.aws.web_identity`](aws.md#hephawsprocess-and-hephawsweb_identity),
 [`heph.gcp.workload_identity`](gcp.md#hephgcpworkload_identity)).
+
+### `heph.gh.app_token`
+
+An installation access token of a GitHub App: a bearer that reaches the
+repositories the app is installed on, in any organization, with no personal
+token and no CI step minting one.
+
+```python
+heph.gh.app_token(
+    app_id          = "123456",
+    private_key_env = "GH_APP_PRIVATE_KEY",
+    owner           = "acme",
+    repositories    = ["private-tool"],
+    permissions     = {"contents": "read"},
+)
+```
+
+| Argument | |
+|---|---|
+| `app_id` | The app's id, or its client id (`Iv23…`), a string |
+| `private_key_env` | The *name* of the host variable holding the app's private key: the PEM file GitHub generates on the app's settings page (PKCS#1; PKCS#8 works too). Its line breaks may be written `\n`, for a secret store that keeps one line |
+| `owner` | The organization or user the app is installed on |
+| `repositories` | One name or a list, without the owner. Left out: every repository the installation can access |
+| `permissions` | API name to `read`, `write` or `admin`. Left out: every permission the installation has |
+| `api_url` | The REST API's base URL, default `https://api.github.com`; `https://<host>/api/v3` on GitHub Enterprise Server. `https` only, but for a loopback address |
+
+`when`, `credentials`, `present` and `hint` are every source's. An empty
+`repositories` or `permissions` is refused, since GitHub reads one as "no
+limit": leave it out to mean that.
+
+It declares the plugin's own source, not an `heph.auth.*` one, because no
+generic source can sign:
+
+```python
+{"kind": "gh.app_token",
+ "config": {"app_id": "123456", "private_key_env": "GH_APP_PRIVATE_KEY", "owner": "acme",
+            "repositories": ["private-tool"], "permissions": {"contents": "read"},
+            "api_url": "https://api.github.com"}}
+```
+
+- **It applies where its variable is set** and not empty. The probe reads
+  neither the key nor the network, so a key that turns out to be bad fails the
+  credential; it does not fall to the next source.
+- **Acquiring makes two or three requests**: `GET /orgs/{owner}/installation`
+  (then `/users/{owner}/installation` when no organization answers), and `POST
+  /app/installations/{id}/access_tokens` with the scope above. They are signed
+  with an RS256 JWT issued a minute in the past and expiring nine minutes out.
+  As for `heph.auth.http`, redirects are not followed, no proxy is used, and
+  each request is given 30s.
+- **It expires** at the response's `expires_at`, an hour out. heph mints
+  another as it nears, so a run longer than an hour works through the `gh.git`
+  helper, which asks again. `GH_TOKEN` in a running process, like every
+  presented variable, keeps the token the run started with.
+- **Neither the key nor the token is written to heph's disk store.** The
+  material derives from a host variable (see
+  [Caching acquired material](../CREDENTIALS.md#caching-acquired-material)), so
+  each `heph` process mints its own. What tells one key from another in a
+  credential's own resolution key is a digest of its public half; the private
+  key is hashed nowhere, and no target's cache key holds any of it.
+- **No error quotes a secret**: not the key, the JWT, the token, or a response
+  body.
 
 ### The `gh.actions` CI detector
 
@@ -261,10 +323,50 @@ steps:
 ```
 
 The job token reaches only the repository the workflow runs in. For another
-private repository, store a token that can read it (a fine-grained personal
-access token, or a GitHub App's) as a secret, export it under another name,
-and put a source for it first: `heph.auth.env(["ORG_TOKEN"], kind = "bearer",
-when = "ci:gh.actions")`.
+private repository, use a GitHub App
+([below](#a-github-app-private-repositories-of-another-organization)), or store a
+fine-grained personal access token that can read it as a secret, export it
+under another name, and put a source for it first:
+`heph.auth.env(["ORG_TOKEN"], kind = "bearer", when = "ci:gh.actions")`.
+
+### A GitHub App: private repositories of another organization
+
+The job token stops at its own repository. An app installed on the other
+organization reads what it was given there, and its token goes wherever a
+bearer does:
+
+<!-- tested: crates/e2e/tests/credential.rs::{gh_app_token_fetches_a_private_release_asset, gh_app_token_is_minted_again_once_it_expires, gh_app_token_failures_reach_the_consumer}; the git helper, crates/plugin-gh/src/app_token/tests.rs::the_git_helper_presents_the_token_and_its_expiry -->
+```python
+# //auth/BUILD
+ACME = [
+    # CI: the app's key is a secret of this repository.
+    heph.gh.app_token(
+        app_id          = "123456",
+        private_key_env = "GH_APP_PRIVATE_KEY",
+        owner           = "acme",
+        repositories    = ["private-tool"],
+        permissions     = {"contents": "read"},
+        when            = "ci",
+    ),
+    # Laptop: your own login.
+    heph.gh.cli_token(tools = "//tools:gh"),
+]
+
+# For heph.gh.release_asset and http_fetch.
+target(name = "acme_api", driver = "auth.credential", sources = ACME,
+       present = heph.auth.netrc(["api.github.com"], login = "x-access-token"))
+# For git, go and gh.
+target(name = "acme", driver = "auth.credential", sources = ACME,
+       present = heph.gh.present())
+```
+
+```yaml
+env:
+  GH_APP_PRIVATE_KEY: ${{ secrets.GH_APP_PRIVATE_KEY }}
+```
+
+GitHub passes no secret to a pull request from a fork: the variable is empty
+there, the source is skipped, and the chain goes on to the next one.
 
 ### Private repositories over HTTPS: `git clone` and `go mod download`
 
@@ -520,6 +622,24 @@ and CLIs that read this are on [the `oci` page](oci.md#recipes).
   it does not cover fails on stderr with ``the request for "https://gitlab.com"
   matches none of the declared github.com``.
   <!-- tested: crates/plugin-gh/src/credential_tests.rs::an_unmatched_helper_request_fails_naming_the_declared_ones -->
+- `heph.gh.app_token` (labelled `gh.app_token`):
+  <!-- tested: crates/plugin-gh/src/app_token/tests.rs -->
+  - `GH_APP_PRIVATE_KEY unset`: the variable `private_key_env` names is unset
+    or empty here. On Actions, export the secret in the job's `env:`.
+  - `` `GH_APP_PRIVATE_KEY` holds no PEM private key ``: the value is not the
+    file GitHub gave you, or lost its line breaks. `does not decode as an RSA
+    key` is a PEM cut short.
+  - `answered 401 Unauthorized: GitHub did not accept the app's signature`:
+    the key is another app's or was deleted, `app_id` is wrong, or this
+    machine's clock is off by minutes.
+  - `` GitHub App `123456` is not installed on `acme` ``: install it from the
+    app's settings page, or check `owner`.
+  - `` does not grant `contents: write` (it grants `read`) ``: add the
+    permission to the app, then have the owner accept the change; until they
+    do, the installation keeps its old permissions.
+  - ``has no access to at least one of the `repositories` ``: a name is
+    misspelled, or the installation is limited to selected repositories and
+    this one is not among them. GitHub does not say which.
 - `remote: Repository not found` or a 403 from git or `gh` on Actions: the job
   token cannot see another repository, or the job's `permissions` do not
   grant what the command does. See

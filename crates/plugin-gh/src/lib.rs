@@ -17,6 +17,8 @@
 //!   release JSON.
 //! - **The `gh.git` presenter** ([`credential`]): a credential presented
 //!   through the git credential-helper protocol.
+//! - **The `gh.app_token` source** ([`app_token`]): a GitHub App's
+//!   installation token, minted from the app's private key.
 //!
 //! The plugin's `options:` are one [`GhOptions`]: the hook's, under `hook:`.
 //! `release_asset` reads no option; its server is an argument of each call.
@@ -63,6 +65,7 @@
 //! `BuildState`: that aggregator is coupled to ratatui and lives in the
 //! (terminal) `tui` crate.
 
+pub mod app_token;
 pub mod asset_url;
 #[cfg(test)]
 mod comment_tests;
@@ -372,7 +375,9 @@ fn run_url_from_env() -> Option<String> {
 fn gh_headers(token: &str) -> reqwest::header::HeaderMap {
     use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, USER_AGENT};
     let mut h = HeaderMap::new();
-    if let Ok(v) = HeaderValue::from_str(&format!("Bearer {token}")) {
+    if let Ok(mut v) = HeaderValue::from_str(&format!("Bearer {token}")) {
+        // Left out of the HTTP stack's own logs.
+        v.set_sensitive(true);
         h.insert(AUTHORIZATION, v);
     }
     h.insert(

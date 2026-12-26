@@ -151,7 +151,7 @@ fn scheme_and_host(url: &str) -> Option<(&str, &str)> {
 /// A base URL argument, trimmed of trailing `/`s: a scheme, a host and an
 /// optional path, nothing a path could not be appended to. An error names the
 /// argument, `arg`.
-fn base_url(arg: &str, url: &str) -> anyhow::Result<String> {
+pub(crate) fn base_url(arg: &str, url: &str) -> anyhow::Result<String> {
     // Before anything echoes the URL: a `user:password@` in it is a secret,
     // and this URL is written into every target's config and log line.
     let authority = url

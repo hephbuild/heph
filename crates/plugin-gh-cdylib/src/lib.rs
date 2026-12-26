@@ -22,7 +22,7 @@ use hplugin_gh::{ConfigErrorHook, GhOptions, GhaHook, credential, release};
 use plugin_sdk::stabby::abi::{DynFunctionRegistry, NamedHook, PluginComponents};
 use plugin_sdk::stabby::{
     CreateConfig, create_entry, encode_credential_decl, make_dyn_hook, make_plugin_functions,
-    named_boxed_managed_driver, named_presenters,
+    named_boxed_managed_driver, named_presenters, named_sources,
 };
 
 plugin_sdk::export_host_entries!();
@@ -61,7 +61,7 @@ fn build(cfg: CreateConfig) -> anyhow::Result<PluginComponents> {
     // `heph.<name>.release_asset`, declaring drivers under this plugin's
     // manifest name.
     let mut defs = release::functions(&cfg.name);
-    // `heph.<name>.cli_token`, `job_token`, `actions_id_token`, `present`.
+    // `heph.<name>.cli_token`, `job_token`, `app_token`, `present`, ….
     defs.extend(credential::functions(&cfg.name));
     let (functions, function_handle) = make_plugin_functions(&cfg.name, defs)?;
 
@@ -80,6 +80,8 @@ fn build(cfg: CreateConfig) -> anyhow::Result<PluginComponents> {
         // `gh.actions`, both a CI detector (`ci:gh.actions`) and an
         // identity-token provider.
         credential_decl: encode_credential_decl(&credential::credential_decl())?,
+        // `gh.app_token`: a GitHub App's installation token.
+        sources: named_sources(credential::sources()),
         ..PluginComponents::empty()
     })
 }
