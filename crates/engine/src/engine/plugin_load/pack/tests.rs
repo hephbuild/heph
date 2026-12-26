@@ -168,6 +168,29 @@ fn pack_keeps_credential_and_cache_entries() {
     );
 }
 
+/// A loader skips a kind it does not know; `pack` refuses it, so a misspelled
+/// one is not published. Nothing is written.
+#[test]
+fn pack_refuses_unknown_entry_kind() {
+    let (_dir, root) = dev(r#"{"src": [{"local": "src"}]}"#);
+    let path = root.join("plugin.json");
+    let mut doc: Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("json");
+    doc["entries"]["function"] = doc["entries"]["functions"].clone();
+    std::fs::write(&path, doc.to_string()).expect("write manifest");
+    let opts = opts(&root);
+    let err = pack(&path, &opts).expect_err("unknown kind").to_string();
+    assert!(
+        err.ends_with(
+            "entries key \"function\" is not known to this heph; use one of providers, drivers, \
+             functions, hooks, runners, presenters, sources, cache_backends, or a heph that knows \
+             it"
+        ),
+        "{err}"
+    );
+    assert!(!opts.out.exists(), "nothing written");
+}
+
 /// Two outputs with one file name are refused, naming both assets.
 #[test]
 fn pack_refuses_output_collision() {

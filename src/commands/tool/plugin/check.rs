@@ -1,5 +1,6 @@
-//! `heph tool plugin check <dir|manifest|url>`: everything `pack` checks,
-//! the platforms each asset covers, then the plugin loaded into a
+//! `heph tool plugin check <dir|manifest|url>`: everything `pack` checks
+//! (except that a kind of component this heph does not know is listed as
+//! skipped, not refused, as a load skips it), the platforms each asset covers, then the plugin loaded into a
 //! throwaway engine and every module of a Starlark plugin evaluated.
 
 use std::io::Write as _;
@@ -10,7 +11,7 @@ use anyhow::Context as _;
 use crate::commands::bootstrap;
 use crate::engine::config_yaml::{self, Options, PluginIdentifier, PluginSpec};
 use crate::engine::plugin_manifest::{
-    self, Manifest, ManifestBase, ManifestOrigin, Platform,
+    self, Manifest, ManifestBase, ManifestOrigin, Platform, skipped_entry_text,
 };
 use crate::engine::{ConfigYamlExt as _, Engine, PluginLoad, plugin_pack, plugin_remote};
 use crate::pluginbuildfile::scripted::PluginEvalFailed;
@@ -36,6 +37,9 @@ pub struct CheckReport {
     manifest: String,
     /// A url manifest's checksum, `sha256:<hex>`; `null` for a path.
     checksum: Option<String>,
+    /// The manifest's `entries` keys this heph does not know, sorted: it
+    /// skips those components, and `pack` refuses them.
+    skipped_entries: Vec<String>,
     /// Each asset by name, `{name, startup, platforms}`.
     assets: Vec<CheckAsset>,
     /// Publisher warnings (plain `http`).
@@ -143,6 +147,7 @@ pub async fn check(target: &str, load: &PluginLoad) -> anyhow::Result<Checked> {
             ManifestBase::Path(_) => m.src.clone(),
         },
         checksum,
+        skipped_entries: m.skipped_entries.clone(),
         assets: assets(&m),
         warnings,
         error: None,
@@ -204,11 +209,14 @@ async fn load_and_evaluate(spec: PluginSpec, load: &PluginLoad) -> anyhow::Resul
     }
 }
 
-/// The text `check` prints: the plugin, each asset with its platforms,
-/// warnings, and whether every module evaluated.
+/// The text `check` prints: the plugin, each kind this heph skips, each
+/// asset with its platforms, warnings, and whether every module evaluated.
 pub fn render_text(c: &Checked) -> Vec<String> {
     let r = &c.report;
     let mut lines = vec![format!("plugin {} {} ({})", r.name, r.version, r.manifest)];
+    for key in &r.skipped_entries {
+        lines.push(format!("  skipped  {}", skipped_entry_text(key)));
+    }
     for a in &r.assets {
         let when = if a.startup { "start-up" } else { "lazy" };
         lines.push(format!(

@@ -202,6 +202,15 @@ impl fmt::Display for Platform {
 /// the decoder cannot disagree on a spelling.
 pub use hplugin_store::Encoding;
 
+/// What `list`, `check` and `add` say of an `entries` key this heph skipped.
+/// The key is the publisher's text, so it is quoted and escaped.
+pub fn skipped_entry_text(key: &str) -> String {
+    format!(
+        "{}  a kind of component this heph does not know; upgrade heph to use it",
+        quoted(key)
+    )
+}
+
 /// How a host words a `requires` it refuses: the value itself for a number or
 /// a string, the type otherwise (`the number 1`, `an array`).
 pub fn describe_json(value: &Json) -> String {
@@ -874,6 +883,20 @@ impl Manifest {
             encoding,
             source,
         })
+    }
+
+    /// What `heph tool plugin pack` alone adds: every `entries` key is a kind
+    /// this heph knows. A loader skips an unknown one, so a misspelled kind
+    /// would otherwise ship a plugin that is silently missing a component.
+    pub fn check_entry_kinds(&self) -> Result<(), ManifestError> {
+        let Some(key) = self.skipped_entries.first() else {
+            return Ok(());
+        };
+        Err(self.err(format!(
+            "entries key {} is not known to this heph; use one of {}, or a heph that knows it",
+            quoted(key),
+            EntryKind::ALL.map(EntryKind::key).join(", ")
+        )))
     }
 
     /// What `heph tool plugin pack` and `check` add to the parse: every

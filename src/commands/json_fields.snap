@@ -865,6 +865,7 @@ tool plugin check	error.message	string	free	default
 tool plugin check	error.module	string?	free	default
 tool plugin check	manifest	string	free	default
 tool plugin check	name	string	free	default
+tool plugin check	skipped_entries	[string]	free	default
 tool plugin check	version	string	free	default
 tool plugin check	warnings	[string]	free	default
 tool plugin list	assets	[object]	free	default
@@ -893,6 +894,7 @@ tool plugin list	runs_on	[object]	free	default
 tool plugin list	runs_on[].kinds	[string]	free	default
 tool plugin list	runs_on[].name	string	free	default
 tool plugin list	runs_on[].requires	any	free	default
+tool plugin list	skipped_entries	[string]	free	default
 tool plugin list	source	string	free	default
 tool plugin list	sources	[string]	free	default
 tool plugin list	version	string?	free	default

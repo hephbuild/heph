@@ -11,7 +11,7 @@ use anyhow::Context as _;
 use crate::commands::GlobalOptions;
 use crate::commands::bootstrap;
 use crate::engine::config_yaml::{self, ConfigYaml, Options, PluginIdentifier, PluginSpec};
-use crate::engine::plugin_manifest::ManifestBase;
+use crate::engine::plugin_manifest::{ManifestBase, skipped_entry_text};
 use crate::engine::{Engine, plugin_remote};
 use crate::tui::LogSink;
 use crate::tui::session::SessionSlot;
@@ -31,6 +31,8 @@ pub struct Added {
     /// Each host the plugin's entries run on, sorted by name, with the
     /// `entries` kinds it runs.
     pub hosts: Vec<(String, Vec<&'static str>)>,
+    /// The `entries` keys this heph does not know and skips, sorted.
+    pub skipped_entries: Vec<String>,
     /// The url as messages show it: no userinfo, no query.
     pub url: String,
     /// `sha256:<hex>` of the manifest's bytes.
@@ -74,18 +76,22 @@ pub async fn add(engine: &Engine, root: &Path, url: &str) -> anyhow::Result<Adde
                 (h.host.name.clone(), kinds)
             })
             .collect(),
+        skipped_entries: m.skipped_entries.clone(),
         url: hcore::redact::redact_url(url).into_owned(),
         checksum: fetched.checksum,
         config,
     })
 }
 
-/// The text `add` prints: the plugin, the hosts it runs on, the trust
-/// statement, and the entry written.
+/// The text `add` prints: the plugin, the hosts it runs on, the kinds this
+/// heph skips, the trust statement, and the entry written.
 pub fn render_text(a: &Added) -> Vec<String> {
     let mut lines = vec![format!("plugin {} {}", a.name, a.version)];
     for (host, kinds) in &a.hosts {
         lines.push(format!("  runs on  {host}  {}", kinds.join(", ")));
+    }
+    for key in &a.skipped_entries {
+        lines.push(format!("  skipped  {}", skipped_entry_text(key)));
     }
     lines.push(TRUST.to_owned());
     lines.push(format!(
