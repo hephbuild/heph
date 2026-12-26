@@ -365,6 +365,37 @@ async fn the_loser_of_a_miss_shares_the_result_the_winner_still_holds() -> anyho
     Ok(())
 }
 
+/// A request cancelled while its build waits for another heph's build of the
+/// target ends at once, as a cancellation. It runs nothing, and leaves nothing
+/// behind that would take the gateway once it is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_cancelled_while_it_waits_for_another_build_ends() -> anyhow::Result<()> {
+    let home = hcore::fsutil::tempdir()?;
+    let runs = Arc::new(AtomicUsize::new(0));
+    let other = engine(home.path(), "one", &runs, Setup::default())?;
+    let waiter = engine(home.path(), "two", &runs, Setup::default())?;
+    let (addr, ct) = (target(), StdCancellationToken::new());
+    let building = other.result_lock().lock_target(&addr, &ct).await?;
+
+    let mut waiting = Build::start(&waiter, false);
+    waiting.waits_for_the_gateway().await;
+    waiting.rs.ctoken().cancel();
+    // While the gateway is still held: it is the cancel that ends the wait.
+    let (res, _) = waiting.end().await;
+    let err = res.err().context("a cancelled request succeeded")?;
+    assert!(
+        hplugin::error::is_cancelled(&err),
+        "not a cancellation: {err:#}"
+    );
+
+    drop(building);
+    let again = other.result_lock().lock_target(&addr, &ct);
+    drop(within("the cancelled request kept the gateway", again).await?);
+    assert_eq!(runs.load(Ordering::SeqCst), 0, "it ran the target");
+    assert_eq!(files(&*build(&waiter, false).await?)?, said("two"));
+    Ok(())
+}
+
 /// A rebuild cancelled with a new blob stored and its manifest not yet queued
 /// leaves the revision it was replacing: a hit, on its own bytes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
