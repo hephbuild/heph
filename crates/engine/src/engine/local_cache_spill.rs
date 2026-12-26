@@ -36,8 +36,7 @@
 //! sqlite blobs are. [`list_target_entries`](LocalCacheSpill::list_target_entries)
 //! covers both backends too. [`list_targets`](LocalCacheSpill::list_targets)
 //! asks the primary alone, since a directory name does not give an address
-//! back: large blobs of a target with no row at all wait for its next write, or
-//! for a `heph clean` that names it.
+//! back: large blobs of a target with no row at all wait for its next write.
 //!
 //! ## Rewritten keys
 //!

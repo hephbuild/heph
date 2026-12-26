@@ -609,10 +609,9 @@ async fn storing_a_notice_input_does_not_hold_up_a_build_of_it() -> anyhow::Resu
     running.reached().await;
 
     let mut storing = std::pin::pin!(asking.persist_origin(&origin, rs.ctoken()));
-    assert!(
-        futures::poll!(storing.as_mut()).is_pending(),
-        "stored without the gateway"
-    );
+    // Long enough for it to finish if nothing held it up.
+    let early = tokio::time::timeout(Duration::from_millis(200), storing.as_mut()).await;
+    assert!(early.is_err(), "stored without the gateway");
     // The waiter is not polled meanwhile, so nothing it would do later helps.
     running.open();
     let built = building.end().await.0?;

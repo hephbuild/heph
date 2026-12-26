@@ -61,9 +61,14 @@ read or built:
 Ctrl-C and a `--fail-fast` stop skip the cleanup after a run. What is left goes
 with the next rebuild of that revision, or the next `heph tool gc`.
 
+`heph tool gc` says how many replaced outputs it freed, and in how many cache
+entries it left some.
+
 heph deletes nothing on a remote cache. Its blobs are named by their digest and
-never overwritten, so the blobs of a replaced manifest stay there: expire them
-with a lifecycle rule on the bucket.
+never overwritten, so the blobs of a replaced manifest stay there. Nothing
+depends on removing them: a lifecycle rule on the bucket only bounds its size.
+Expiring by age is safe, since a blob that is gone is a miss and the target is
+built again.
 
 ## Limits
 
@@ -83,6 +88,11 @@ An older heph on the same home knows neither the home lock nor the fresh names:
   one deletes or replaces what it resolved;
 - it may rebuild a target instead of pulling the blobs of an entry a newer one
   mirrored from a remote;
+- its `gc` and `clean` leave replaced blobs behind. A newer `heph tool gc`
+  deletes them, except large ones of a target with no other cache entry, which
+  wait for the target's next build;
+- the entries it wrote before it knew host paths declare none, so a newer one
+  cannot tell that a path they need is gone;
 - it still rebuilds its own blobs in place. With a target whose output is not
   reproducible, that can lead to wrong bytes in three cases: it is killed in the
   middle of a rebuild; a pull it cancelled lands late, over its rebuild; or its

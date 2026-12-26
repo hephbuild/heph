@@ -354,13 +354,13 @@ impl Home {
     /// passing, was settled before its inputs.
     async fn staged(engine: &Engine, rev: &Revision, inputs: &Gate) -> anyhow::Result<bool> {
         let addr = parse_addr(rev.addr)?;
-        let looked = std::time::Instant::now();
         if tokio::time::timeout(STAGE, inputs.reached("a run's inputs"))
             .await
             .is_err()
         {
             return Ok(false);
         }
+        let looked = std::time::Instant::now();
         while looked.elapsed() < STAGE {
             if engine.result_lock().revision_in_use(&addr, &rev.hashin) {
                 return Ok(true);
