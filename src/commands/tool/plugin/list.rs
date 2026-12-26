@@ -9,6 +9,7 @@ use std::sync::Arc;
 use crate::commands::GlobalOptions;
 use crate::commands::bootstrap;
 use crate::engine::plugin_listing::{AssetInfo, HostInfo, ManifestPluginInfo};
+use crate::engine::plugin_manifest::skipped_entry_text;
 use crate::engine::{CacheBackendInfo, Engine, PluginInfo};
 use crate::tui::LogSink;
 
@@ -48,6 +49,9 @@ pub struct PluginRow<'a> {
     /// Each host its entries run on, sorted by name, `{name, requires,
     /// provides}`; empty for a builtin.
     hosts: Vec<HostRow>,
+    /// The `entries` keys of its manifest this heph does not know, sorted:
+    /// those components are not loaded. Empty for a builtin.
+    skipped_entries: Vec<String>,
     /// Where `.hephconfig` pins its manifest: a url without userinfo or
     /// query, or a path relative to the workspace root; `null` for a builtin.
     manifest: Option<String>,
@@ -165,6 +169,9 @@ impl<'a> PluginRow<'a> {
             hosts: manifest
                 .map(|m| m.hosts.iter().map(HostRow::from).collect())
                 .unwrap_or_default(),
+            skipped_entries: manifest
+                .map(|m| m.skipped_entries.clone())
+                .unwrap_or_default(),
             manifest: manifest.map(|m| m.manifest.clone()),
             assets: manifest
                 .map(|m| m.assets.iter().map(AssetRow::from).collect())
@@ -220,7 +227,7 @@ const KIND_WIDTH: usize = 9;
 /// component under the full name it is reachable by, with the host that
 /// runs it (a cache backend's line also names the schemes it serves, and is
 /// followed by one line per `https://` host suffix it claims); then its
-/// hosts and its assets.
+/// hosts, the kinds this heph skipped, and its assets.
 pub fn render_text(rows: &[PluginRow<'_>]) -> Vec<String> {
     let mut lines = Vec::new();
     for p in rows {
@@ -292,6 +299,13 @@ pub fn render_text(rows: &[PluginRow<'_>]) -> Vec<String> {
                 h.name,
                 h.requires,
                 h.provides.join(", ")
+            ));
+        }
+        for key in &p.skipped_entries {
+            lines.push(format!(
+                "  {:<KIND_WIDTH$}  {}",
+                "skipped",
+                skipped_entry_text(key)
             ));
         }
         for a in &p.assets {

@@ -831,6 +831,15 @@ fn parse_host(ctx: &Ctx<'_>, path: &str, value: &Json) -> Result<HostRef, Manife
     })
 }
 
+/// What `list`, `check` and `add` say of an `entries` key this heph skipped.
+/// The key is the publisher's text, so it is quoted and escaped.
+pub fn skipped_entry_text(key: &str) -> String {
+    format!(
+        "{}  a kind of component this heph does not know; upgrade heph to use it",
+        quoted(key)
+    )
+}
+
 /// An `entries` value before its paths and hosts are checked.
 enum RawEntry {
     Plain(String),
@@ -1494,6 +1503,24 @@ impl Manifest {
                 )),
             },
         }
+    }
+
+    /// What `heph tool plugin pack` alone adds: every `entries` key is a kind
+    /// this heph knows. A loader skips an unknown one, so a misspelled kind
+    /// would otherwise ship a plugin that is silently missing a component.
+    pub fn check_entry_kinds(&self) -> Result<(), ManifestError> {
+        let Some(key) = self.skipped_entries.first() else {
+            return Ok(());
+        };
+        Err(self.ctx().err_has(
+            ManifestErrorKind::Publish,
+            format!(
+                "has entries key {}, which this heph does not know; use one of {}, or a heph \
+                 that knows it",
+                quoted(key),
+                EntryKind::ALL.map(EntryKind::key).join(", ")
+            ),
+        ))
     }
 
     /// What `heph tool plugin pack` and `check` add to the parse: every

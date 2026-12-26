@@ -739,6 +739,7 @@ removed.
 | `presenters`, `sources` | its credential presenters and credential sources (see `docs/CREDENTIALS.md`) |
 | `version` | a manifest plugin's own version; null for a builtin |
 | `hosts` | each host its entries run on, sorted by name, `{name, requires, provides}`: the host's `<plugin>.<local>` name, what the plugin requires of it in the host's own format (any JSON value), and the `entries` kinds it runs. Empty for a builtin |
+| `skipped_entries` | the `entries` keys of its manifest this heph does not know, sorted: a kind of component a later heph added, which this one does not load. Empty for a builtin |
 | `manifest` | where `.hephconfig` pins its manifest: a url without userinfo or query, or a path relative to the workspace root; null for a builtin |
 | `assets` | each asset by name, `{name, startup, fetched, url, platform}`: named by `entries` and fetched at load, or lazy; whether it is in the plugin store (null for a `local` asset); the resolved url without userinfo or query (null for a `local` asset); the selected variant's platform, `linux/amd64` (null for a platform-less one). Empty for a builtin |
 | `local` | whether its assets are `local`: used in place, and live |

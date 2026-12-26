@@ -184,6 +184,7 @@ pub fn pack(manifest_path: &Path, opts: &PackOptions) -> anyhow::Result<Packed> 
     let bytes =
         std::fs::read(manifest_path).with_context(|| format!("reading plugin manifest {src}"))?;
     let m = manifest::parse_manifest_bytes(&bytes, &src, ManifestOrigin::Path)?;
+    m.check_entry_kinds()?;
     m.check_publishable(None)?;
     let raw: Map<String, Value> =
         serde_json::from_slice(&bytes).with_context(|| format!("reading plugin manifest {src}"))?;

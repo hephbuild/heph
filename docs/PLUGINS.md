@@ -101,12 +101,18 @@ one zip per platform from its upstream release.
 | `manifest` | Format version | Must be `1`. Read before anything else, so a version error is never hidden behind an unknown-field error. |
 | `name` | The plugin's `heph.<name>` namespace | `[a-z_][a-z0-9_]*`, unique across every plugin. `core`, `plugin` and `heph` are reserved, as is every builtin's name. |
 | `version` | The plugin's own version | Shown in messages and `heph tool plugin list`. Never hashed. |
-| `host` | The plugin's default host, `{ "name", "requires" }` | Runs every entry written as a plain path. Required when an entry is a plain path; refused when no entry uses it. |
-| `entries` | Which plugin path serves each component kind, and on which host: `providers`, `drivers`, `functions`, `hooks`, `runners`, `presenters` and `sources` (credentials, see [CREDENTIALS.md](CREDENTIALS.md)), `cache_backends` (remote cache backends) | At least one. A plain path runs on the default `host`; an object `{ "host": {…}, "path": "…" }` runs on its own host. |
+| `host` | The plugin's default host, `{ "name", "requires" }` | Runs every entry written as a plain path. Required when an entry is a plain path; refused when no entry uses it (unless an entry is skipped, which may be the one). |
+| `entries` | Which plugin path serves each component kind, and on which host: `providers`, `drivers`, `functions`, `hooks`, `runners`, `presenters` and `sources` (credentials, see [CREDENTIALS.md](CREDENTIALS.md)), `cache_backends` (remote cache backends) | At least one. A key this heph does not know is skipped (below). A plain path runs on the default `host`; an object `{ "host": {…}, "path": "…" }` runs on its own host. |
 | `assets` | The files the plugin ships: asset name → variants | At most 1,000. See [Assets](#assets). |
 
-The parse is strict: an unknown field at any level, a key given twice in
-`assets` or `entries`, or a manifest over 1 MiB is refused. A manifest wrong
+An `entries` key this heph does not know is skipped, whatever its value: a
+later heph may add a kind of component, and the rest of the plugin still
+works on this one. A plugin with no kind this heph knows loads and provides
+nothing. `heph tool plugin list`, `check` and `add` name what is skipped, and
+`pack` refuses it, so a misspelled kind is not published.
+
+Otherwise the parse is strict: an unknown field at any level, a key given
+twice in `assets` or `entries`, or a manifest over 1 MiB is refused. A manifest wrong
 in two ways reports the first failed check in this order: format version,
 strict parse, names, entry forms, `requires` agreement, entry paths against
 assets, then (at load) hosts, kinds, `requires`, and the selected variant's
@@ -664,15 +670,16 @@ Current limits:
 
 | Command | Does |
 | --- | --- |
-| `heph tool plugin list` | Every registered plugin: where it came from, its version, each component under the name a BUILD file uses and the host that runs it, each host with its `requires` and the kinds it runs, and each asset as start-up or lazy, fetched or not. A `local` plugin shows `local (live)`. Never fetches. |
+| `heph tool plugin list` | Every registered plugin: where it came from, its version, each component under the name a BUILD file uses and the host that runs it, each host with its `requires` and the kinds it runs, each `entries` key this heph skips, and each asset as start-up or lazy, fetched or not. A `local` plugin shows `local (live)`. Never fetches. |
 | `heph tool plugin pack <dir>` | Publishes a development manifest (see below). |
-| `heph tool plugin add <manifest-url>` | Fetches the manifest, never an asset; checks it against this heph (each host and its `requires`, the entries, a variant of every start-up asset for this platform); prints its name, version and each host with what it provides; says that installing a plugin trusts its author with code execution; and writes the `url:` entry with the manifest's checksum into `.hephconfig`. A manifest it refuses writes nothing. |
-| `heph tool plugin check <dir\|manifest\|url>` | Everything `pack` checks, and lists the platforms each asset covers. It fetches the start-up assets of a url manifest and nothing else (a `local` plugin needs no fetch), then evaluates every module of a Starlark plugin and reports the first error with its `@<name>/<relpath>:<line>`. |
+| `heph tool plugin add <manifest-url>` | Fetches the manifest, never an asset; checks it against this heph (each host and its `requires`, the entries, a variant of every start-up asset for this platform); prints its name, version, each host with what it provides and each `entries` key this heph skips; says that installing a plugin trusts its author with code execution; and writes the `url:` entry with the manifest's checksum into `.hephconfig`. A manifest it refuses writes nothing. |
+| `heph tool plugin check <dir\|manifest\|url>` | Everything `pack` checks, except that an `entries` key this heph does not know is listed as skipped, not refused; and lists the platforms each asset covers. It fetches the start-up assets of a url manifest and nothing else (a `local` plugin needs no fetch), then evaluates every module of a Starlark plugin and reports the first error with its `@<name>/<relpath>:<line>`. |
 | `heph tool resolve-plugins` | Loads every configured plugin, fetching its start-up assets; `--force` re-fetches them. |
 | `heph tool gc` | Among the rest, removes unused store entries (see [The plugin store](#the-plugin-store)). |
 
 `add` takes the manifest's url and no flags of its own. It prints
 `plugin <name> <version>`, one `host <name> provides <kinds>` line per host,
+one `skipped "<key>"` line per `entries` key this heph does not know,
 the trust statement, then `added to <config file>: url <url>, checksum
 sha256:…`. It appends the entry at the end of the `plugins:` list, keeping
 the rest of the file as written, and writes only if the file parses back with
@@ -687,7 +694,8 @@ would refuse, is an error. Otherwise it loads the plugin into an empty
 workspace and evaluates every module; text output lists each asset as
 `asset <name> start-up|lazy <platforms>` and ends with `loads, and every
 module evaluates`. `--json` prints one record `{name, version, manifest,
-checksum, assets: [{name, startup, platforms}], warnings, error}`:
+checksum, skipped_entries, assets: [{name, startup, platforms}], warnings,
+error}`: `skipped_entries` holds the `entries` keys this heph does not know,
 `checksum` is set for a url only, a platform is `linux/amd64` or `all`, and
 `error` (`{at, module, message}`, `null` on success) is also the command's
 failure, so it exits non-zero after printing it.
@@ -697,7 +705,8 @@ Its `--json` keeps the old keys with their meaning (`name`, `source`,
 `provider`, `drivers`, `functions`, `runners`, `hooks`, `cache_backends`,
 `presenters`, `sources`) and adds `version`,
 `hosts` (`{name, requires, provides}`, sorted by name; `requires` is in its
-host's format, so read it by `name`), `manifest`, `assets`
+host's format, so read it by `name`), `skipped_entries` (the `entries` keys
+this heph does not know, whose components are not loaded), `manifest`, `assets`
 (`{name, startup, fetched, url, platform}`) and `local`. See
 [JSON_OUTPUT.md](JSON_OUTPUT.md).
 
@@ -736,7 +745,7 @@ with the manifest".
 
 - With a base url, `pack` writes absolute urls, for assets hosted elsewhere.
 - `pack` refuses a development manifest with `url` assets (it publishes
-  `local` ones), an asset whose variants mix files and directories, any `os`,
+  `local` ones), an `entries` key it does not know, an asset whose variants mix files and directories, any `os`,
   `arch` or `encoding` outside the known lists, and two outputs with one file
   name: `pack: assets b and b_linux_amd64 both write p-b_linux_amd64.zst; rename one`.
 - It checks the published manifest by parsing it back before writing
@@ -825,6 +834,7 @@ plugin manifest <src> has no format version: it was published for an older heph;
   removes it.
 
 A manifest of a newer format is refused with "this heph reads up to 1;
-upgrade heph". A later field or meaning is a new `manifest` number, and
+upgrade heph". A later kind of component is a new `entries` key, which an
+older heph skips; a later field or meaning is a new `manifest` number, and
 `pack` and `tools/pluginmanifest` write the lowest number that expresses the
 manifest, so no publisher cuts off older hephs by accident.
