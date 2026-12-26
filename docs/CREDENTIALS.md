@@ -116,7 +116,7 @@ use them in a real setup:
 | `gcp` | `heph-gcp-plugin` | the `gcp` presenter; `heph.gcp.access_token`, `token_env`, `workload_identity` | [docs/plugins/gcp.md](plugins/gcp.md) |
 | `k8s` | `heph-k8s-plugin` | the `k8s.kubernetes` presenter; `heph.k8s.exec_credential` | [docs/plugins/k8s.md](plugins/k8s.md) |
 | `oci` | `heph-oci-plugin` | the `oci.docker` presenter; `heph.oci.docker`; the registry drivers' credentials | [docs/plugins/oci.md](plugins/oci.md) |
-| `gh` | `heph-gh-plugin` | the `gh.git` presenter; the `gh.app_token` source; `heph.gh.cli_token`, `job_token`, `actions_id_token`, `app_token`, `present`, `git`; the `gh.actions` CI detector and identity-token provider | [docs/plugins/gh.md](plugins/gh.md) |
+| `gh` | `heph-gh-plugin` | the `gh.git` presenter; the `gh.app_token` source; `heph.gh.cli_token`, `job_token`, `actions_id_token`, `app_token`, `present`, `git`, `netrc`; the `gh.actions` CI detector and identity-token provider | [docs/plugins/gh.md](plugins/gh.md) |
 | `azure` | `heph-azure-plugin` | `heph.azure.workload` (no presenter: it presents through `auth`'s template presenter); the `az://` cache backend | [docs/plugins/azure.md](plugins/azure.md) |
 
 Each needs its entry in `plugins:` in `.hephconfig` (see "What to list in
@@ -661,7 +661,7 @@ than read as "not given".
 | `gcp` | [`access_token`, `token_env`, `workload_identity`](plugins/gcp.md#credentials) |
 | `k8s` | [`exec_credential`](plugins/k8s.md#credentials), and why GKE and EKS need none |
 | `oci` | [`docker`](plugins/oci.md#credentials) |
-| `gh` | [`cli_token`, `job_token`, `actions_id_token`, `app_token`, `present`, `git`](plugins/gh.md#credentials) |
+| `gh` | [`cli_token`, `job_token`, `actions_id_token`, `app_token`, `present`, `git`, `netrc`](plugins/gh.md#credentials) |
 | `azure` | [`workload`](plugins/azure.md#credentials): an identity token as a `0600` file named by `AZURE_FEDERATED_TOKEN_FILE`, beside `AZURE_CLIENT_ID` and `AZURE_TENANT_ID` |
 
 **`heph.auth.oidc(provider, …)` names its provider.** There is no default and
@@ -3018,7 +3018,9 @@ token as the password of basic auth, under a username they document.
 Non-secret headers go on the target as `headers = {...}`: they are hashed, and
 `Authorization`, `Proxy-Authorization` and `Cookie` are refused there. A GitHub
 release asset through the API, for one, needs `headers = {"Accept":
-"application/octet-stream"}` next to its `credentials`. Host
+"application/octet-stream"}` next to its `credentials`
+(`heph.gh.release_asset` writes both fetches, and
+[`heph.gh.netrc()`](plugins/gh.md#credentials) the presentation). Host
 matching is exact and ignores case, path and port, so two services on one host
 share one entry. The rules are the registry drivers' rules:
 

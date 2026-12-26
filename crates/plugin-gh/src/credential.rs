@@ -6,7 +6,7 @@
 //! that does not configure the `gh` plugin is refused at parse, naming the
 //! component.
 //!
-//! The functions are GitHub's sources and presentation, as pure functions.
+//! The functions are GitHub's sources and presentations, as pure functions.
 //! All but one expand to the builtin `auth` plugin's sources (D3, D21), whose
 //! token comes from a user-declared
 //! tool (`cli_token`), the job's environment (`job_token`), or one HTTP
@@ -322,7 +322,7 @@ impl CredentialPresenter for Git {
         // Not `<token>` here: git sends the username as basic-auth, and GitHub
         // (the dominant case) accepts any non-empty username with a token as
         // the password.
-        let username = m.field(USERNAME).unwrap_or("x-access-token");
+        let username = m.field(USERNAME).unwrap_or(TOKEN_LOGIN);
         let mut out = String::new();
         // Echo back the protocol/host git asked about. Git tolerates their
         // absence, but returning them is what lets a helper be scoped to one
@@ -602,7 +602,50 @@ pub fn functions(plugin: &str) -> Vec<PluginFnDef> {
              never touched.",
             git,
         ),
+        declare::pure_fn_positional(
+            plugin,
+            "netrc",
+            vec![Param::optional("hosts", declare::strs(), s(API_HOST))],
+            vec![],
+            presentation_ty(),
+            "Present a GitHub token as netrc entries for `hosts` (one host or a list), which is \
+             what `http_fetch`, and so a `heph.gh.release_asset` with `credentials`, reads. The \
+             default is the API's host, `api.github.com`, not `github.com`; on GitHub Enterprise \
+             Server give the server's. It is exactly `heph.auth.netrc(hosts, login = \
+             \"x-access-token\")`: the source must yield a `token`.",
+            netrc,
+        ),
     ]
+}
+
+/// The host of [`GITHUB_API_URL`](crate::release::GITHUB_API_URL).
+const API_HOST: &str = "api.github.com";
+
+/// The login GitHub's convention pairs with a token over basic auth. It
+/// ignores the login, but netrc needs one.
+const TOKEN_LOGIN: &str = "x-access-token";
+
+/// `heph.gh.netrc(hosts)`: exactly what `heph.auth.netrc(hosts, login =
+/// "x-access-token")` returns (held by an e2e test), so the two key alike.
+fn netrc(plugin: &str, args: &FnArgs) -> anyhow::Result<Value> {
+    let func = format!("heph.{plugin}.netrc");
+    let hosts = declare::positional_strings(args, &func, "`hosts`")?;
+    // A netrc entry is looked up by host: a URL would match no request, and
+    // the fetch would go out anonymous.
+    if let Some(url) = hosts.iter().find(|h| h.contains('/')) {
+        anyhow::bail!("{func}: `hosts` holds {url:?}: write the host alone, as `api.github.com`");
+    }
+    Ok(Value::Map(HashMap::from([(
+        "netrc".to_string(),
+        Value::Map(HashMap::from([
+            (
+                "machines".to_string(),
+                Value::List(hosts.into_iter().map(Value::String).collect()),
+            ),
+            ("login".to_string(), s(TOKEN_LOGIN)),
+            ("password".to_string(), s("${netrc:token}")),
+        ])),
+    )])))
 }
 
 /// `heph.gh.git(hosts)`: the `gh.git` helper for `hosts`, and nothing else.
@@ -896,9 +939,48 @@ mod function_tests {
         );
     }
 
+    /// The API host by default, one host or a list of them, and the login
+    /// GitHub's convention names. That it is `heph.auth.netrc`'s own dict is
+    /// `credential_vendor_keys::gh_netrc_is_auth_netrc` in `crates/e2e`.
+    #[test]
+    fn netrc_is_the_api_host_unless_given_others() {
+        use hplugin::credential::declare::testing::{call_with, canonical};
+        let def = functions("gh")
+            .into_iter()
+            .find(|d| d.name == "netrc")
+            .expect("heph.gh.netrc");
+        let ghe = "github.acme.com";
+        for (hosts, want) in [
+            (vec![], vec!["api.github.com"]),
+            (vec![s(ghe)], vec![ghe]),
+            (
+                vec![Value::List(vec![s("api.github.com"), s(ghe)])],
+                vec!["api.github.com", ghe],
+            ),
+        ] {
+            let got = call_with(&def, hosts, &[]).expect("call");
+            assert_eq!(
+                canonical(&got),
+                serde_json::json!({"netrc": {
+                    "machines": want,
+                    "login": "x-access-token",
+                    "password": "${netrc:token}",
+                }})
+            );
+        }
+        for (bad, want) in [
+            (Value::List(vec![]), "must not be empty"),
+            (s("https://github.acme.com/api/v3"), "write the host alone"),
+        ] {
+            let err = call_with(&def, vec![bad], &[]).expect_err(want);
+            assert!(format!("{err:#}").contains(want), "{err:#}");
+        }
+    }
+
     #[test]
     fn every_return_matches_its_declared_type() {
-        let cases: [(&str, FnArgs); 5] = [
+        let cases: [(&str, FnArgs); 6] = [
+            ("netrc", args(&[])),
             ("cli_token", args(&[("tools", s("//t:gh"))])),
             ("job_token", args(&[])),
             ("actions_id_token", args(&[("audience", s("a"))])),

@@ -7780,7 +7780,7 @@ impl GhApp {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn gh_app_token_fetches_a_private_release_asset() -> anyhow::Result<()> {
     use sha2::Digest as _;
-    let app = GhApp::start(r#"heph.auth.netrc(["127.0.0.1"], login = "x-access-token")"#).await;
+    let app = GhApp::start(r#"heph.gh.netrc("127.0.0.1")"#).await;
     let asset = hplugin_gh::app_token::fake::ASSET;
     app.ws.write_build_file(
         "p",

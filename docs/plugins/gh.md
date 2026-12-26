@@ -3,7 +3,7 @@
 The `gh` plugin carries what heph knows about GitHub. For credentials: the
 `gh.git` presenter (git's credential helper), the sources `heph.gh.cli_token`,
 `heph.gh.job_token`, `heph.gh.actions_id_token` and `heph.gh.app_token`, the presentations
-`heph.gh.present` and `heph.gh.git`, the `gh.actions` CI detector (for
+`heph.gh.present`, `heph.gh.git` and `heph.gh.netrc`, the `gh.actions` CI detector (for
 `when = "ci:gh.actions"`) and the `gh.actions` identity-token provider
 (for `heph.auth.oidc("gh.actions")`). It also ships release-asset fetching
 ([docs/GH_RELEASES.md](../GH_RELEASES.md)) and Actions reporting
@@ -108,7 +108,7 @@ Other ways:
 |---|---|---|
 | `heph.gh.present(hosts)` | `GH_TOKEN` (the token), plus the `git` helper's variables below | none |
 | `heph.gh.git(hosts)` | `GIT_CONFIG_COUNT` (one per host, across every `gh.git` credential of the target), `GIT_CONFIG_KEY_<n>` = `credential.https://<host>.helper`, `GIT_CONFIG_VALUE_<n>` = `!<heph> __auth-helper gh.git --socket … --token …` | none |
-| `heph.auth.netrc(["api.github.com"], login = "x-access-token")` | `NETRC` | a `0600` netrc, gone with the sandbox |
+| `heph.gh.netrc(hosts = "api.github.com")` | `NETRC` | a `0600` netrc, gone with the sandbox |
 
 No gitconfig is written, and the developer's own is never read or touched:
 git (2.31 or later) reads the `GIT_CONFIG_*` variables as configuration, so
@@ -139,6 +139,7 @@ GitHub's functions, but for `app_token`, each return the same dict as the
 | [`heph.gh.app_token(app_id, private_key_env, owner, …)`](#hephghapp_token) | the plugin's own source, `gh.app_token` | `bearer`, derived from a host variable: never written to disk. It expires at GitHub's `expires_at`, an hour out | wherever the variable `private_key_env` names is set |
 | `heph.gh.present(hosts = "github.com")` | a presentation: `GH_TOKEN` and the `git` helper | — | — |
 | `heph.gh.git(hosts)` | a presentation: the `git` helper for `hosts` | — | — |
+| `heph.gh.netrc(hosts = "api.github.com")` | a presentation: `heph.auth.netrc(hosts, login = "x-access-token")`, the same value and the same key | — | — |
 
 `heph.gh.present` replaced `heph.auth.github` and returns the presentation it
 returned, so a key made with the old spelling is the key the new one makes.
@@ -354,7 +355,7 @@ ACME = [
 
 # For heph.gh.release_asset and http_fetch.
 target(name = "acme_api", driver = "auth.credential", sources = ACME,
-       present = heph.auth.netrc(["api.github.com"], login = "x-access-token"))
+       present = heph.gh.netrc())
 # For git, go and gh.
 target(name = "acme", driver = "auth.credential", sources = ACME,
        present = heph.gh.present())
@@ -460,17 +461,18 @@ target's to guess. Hosts compare case-insensitively.
 ### A private release asset
 
 `heph.gh.release_asset` with `credentials` fetches through the API, and
-`http_fetch` reads a netrc presentation for the API host. The same chain
-yields the token; netrc needs a login, which GitHub ignores:
+`http_fetch` reads a netrc presentation for the API host, `api.github.com` and
+not `github.com`. `heph.gh.netrc` writes one from the same chain. Its `hosts`
+is one host or a list, each a bare host, not a URL:
 
-<!-- tested: the fetch through a netrc credential, crates/e2e/tests/e2e/gh_release_asset.rs::release_asset_with_credentials_fetches_a_private_asset -->
+<!-- tested: crates/e2e/tests/credential.rs::gh_app_token_fetches_a_private_release_asset; the equality with heph.auth.netrc, crates/e2e/tests/e2e/credential_vendor_keys.rs::gh_netrc_is_auth_netrc -->
 ```python
 # //auth/BUILD
 target(
     name    = "github_api",
     driver  = "auth.credential",
     sources = GITHUB,
-    present = heph.auth.netrc(["api.github.com"], login = "x-access-token"),  # password: ${token}
+    present = heph.gh.netrc(),   # api.github.com; heph.gh.netrc("github.acme.com") on GHES
 )
 
 # //tools/BUILD
