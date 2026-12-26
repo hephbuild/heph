@@ -26,6 +26,8 @@
 )]
 
 pub mod abi;
+#[cfg(all(test, feature = "host"))]
+mod abi_tests;
 pub mod backend_wire;
 pub mod credential_wire;
 pub mod seam;

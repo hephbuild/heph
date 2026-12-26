@@ -2086,8 +2086,9 @@ fn cdylib_host_paths_reach_the_manifest() {
 /// ABI before create errors: a create that failed there left `meta` empty,
 /// which this host would read as success, so the minimum (0.22 then, 0.23
 /// since `${runtime_read://}`, 0.24 since attached targets, 0.25 since
-/// credential presenters, 0.26 since cache backends) refuses it,
-/// naming both versions, before calling anything in it.
+/// credential presenters, 0.26 since cache backends, 0.27 since `origin_id` is
+/// keyed, 0.28 since `ctx.asset`) refuses it, naming both versions, before
+/// calling anything in it.
 #[test]
 fn an_old_cdylib_is_refused_by_the_minimum() {
     let dist = Dist::locate();
@@ -2106,24 +2107,24 @@ fn an_old_cdylib_is_refused_by_the_minimum() {
         &String::from_utf8_lossy(&out.stderr),
         &[
             "was built against a different heph ABI (plugin 0.21.3; host ",
-            ", which loads ^0.27.0)",
+            ", which loads ^0.28.0)",
         ],
     );
 }
 
-/// **D24: a plugin from the 0.26 lane is refused at load**, naming both
-/// versions. 0.27.0 is the floor since the host keys an input's `origin_id`
-/// as it is: loaded, an older plugin's targets would be keyed on ids that
-/// were not made to say where a run reads an input.
+/// **D24: a plugin from the 0.27 lane is refused at load**, naming both
+/// versions. 0.28.0 is the floor since `ctx.asset` joined the registry
+/// handle's vtable, a layout a 0.27 plugin does not have: loaded, it would
+/// call the host's registry with the wrong layout.
 #[test]
 fn a_plugin_below_the_abi_floor_is_refused() {
     let dist = Dist::locate();
-    let (ws, dylib, stderr) = load_refused_fixture(&dist, &fixture_source(Some("0.26.2")));
+    let (ws, dylib, stderr) = load_refused_fixture(&dist, &fixture_source(Some("0.27.1")));
     assert_contains_all(
         &stderr,
         &[
-            "was built against a different heph ABI (plugin 0.26.2; host ",
-            ", which loads ^0.27.0)",
+            "was built against a different heph ABI (plugin 0.27.1; host ",
+            ", which loads ^0.28.0)",
             "rebuild it against this heph",
             &format!("plugin {} was built against", in_message(&ws, &dylib)),
         ],
