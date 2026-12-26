@@ -106,6 +106,8 @@ impl Engine {
             .into());
         }
 
+        self.refuse_unhashed_runner_env(&rs, &def.target).await?;
+
         hcore::hmemoizer::set_phase("execute:inputs_result_exec");
         let deps_result = self
             .clone()
@@ -1073,22 +1075,47 @@ impl Engine {
         let fail_fast = rc.fail_fast();
         let futs = inputs.iter().map(|input| {
             enclose!((self => engine, rc) async move {
-                let res = engine.clone().result_for(rc.clone(), &input.r#ref, &ResultOptions::default()).await?;
+                let mut res = engine.clone().result_for(rc.clone(), &input.r#ref, &ResultOptions::default()).await?;
+                // A dep that hands out files realizes its own set first
+                // (`Engine::execute_and_cache`). One staged for its support
+                // files alone looks there like a caller that wants only
+                // hashes, so it is done here. Set by now if any dep has such
+                // a target below it: the result above keyed this one.
+                if input.output_names.is_empty() && !rc.data.realize_sets.is_empty() {
+                    let set = engine.clone().meta(rc.clone(), &input.target.addr).await?.realize;
+                    if rc.unrealized(&set) {
+                        // No read of the dep held while others build. If a
+                        // `clean` or a GC removes its entry meanwhile, the
+                        // second read fails with `RevisionChangedError`: rare,
+                        // and the next run works.
+                        drop(res);
+                        engine.realize(&rc, &set).await?;
+                        res = engine.clone().result_for(rc.clone(), &input.r#ref, &ResultOptions::default()).await?;
+                    }
+                }
                 if input.hashed {
                     // The record's entries, from the result the key read:
                     // memoized by now.
-                    let full = engine.clone().key_result(rc.clone(), &input.target.addr).await?;
+                    use hplugin::driver::targetdef::DependentsKey;
+                    let key = engine.clone().dep_key(rc.clone(), &input.target).await?;
                     let hashouts = |arts: &[Arc<dyn hcore::hartifactcontent::Content>]| {
                         arts.iter()
                             .map(|a| a.hashout().with_context(|| format!("hashout of a staged artifact of {}", input.target.addr)))
                             .collect::<anyhow::Result<Vec<_>>>()
                     };
-                    let staged = crate::engine::meta::StagedHashouts {
-                        groups: &input.output_names,
-                        outputs: hashouts(&res.artifacts)?,
-                        support: hashouts(&res.support_artifacts)?,
-                    };
-                    crate::engine::meta::check_staged_within_key(consumer, &input.r#ref, &full.artifacts_meta, &staged)?;
+                    match key.keyed_on {
+                        DependentsKey::Hashin => {
+                            crate::engine::meta::check_staged_groups_within_key(consumer, &input.r#ref, &key.entries, &input.output_names)?;
+                        }
+                        DependentsKey::Hashout => {
+                            let staged = crate::engine::meta::StagedHashouts {
+                                groups: &input.output_names,
+                                outputs: hashouts(&res.artifacts)?,
+                                support: hashouts(&res.support_artifacts)?,
+                            };
+                            crate::engine::meta::check_staged_within_key(consumer, &input.r#ref, &key.entries, &staged)?;
+                        }
+                    }
                 }
                 for output in &input.tool_outputs_counted_at_run {
                     // The one selected output's artifacts are `res`'s; with

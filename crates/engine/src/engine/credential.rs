@@ -2086,8 +2086,10 @@ impl Engine {
                         .collect::<anyhow::Result<Vec<_>>>()?;
                     let mut results = Vec::with_capacity(tools.len());
                     for (tool, ta) in tools.into_iter().zip(&parsed) {
+                        // On the edge credential → tool, as what the tools
+                        // hand down is below.
                         let result = engine
-                            .build_credential_input(&rs_cred, ta)
+                            .result_realized(&rs_cred, ta)
                             .await
                             .with_context(|| format!("build credential {addr}'s tool {tool}"))?;
                         results.push(crate::engine::credential_sandbox::ToolResult {
@@ -2114,27 +2116,6 @@ impl Engine {
         )
         .await
             .map_err(hcore::hmemoizer::unwrap_arc_err)
-    }
-
-    /// Build one of a credential's tools, or what they hand down, on the
-    /// edge credential → it (`rs` has the credential as its parent).
-    async fn build_credential_input(
-        self: &Arc<Self>,
-        rs: &Arc<RequestState>,
-        ta: &hplugin::driver::TargetAddr,
-    ) -> anyhow::Result<Arc<crate::engine::result::EResult>> {
-        let outputs = match &ta.output {
-            Some(o) => crate::engine::result::OutputMatcher::Exact(vec![o.clone()]),
-            None => crate::engine::result::OutputMatcher::All,
-        };
-        Arc::clone(self)
-            .result_addr(
-                rs.clone(),
-                &ta.r#ref,
-                outputs,
-                &crate::engine::result::ResultOptions::default(),
-            )
-            .await
     }
 
     /// What `tools` hand down through their `transitive`, merged as for a
@@ -2170,12 +2151,9 @@ impl Engine {
                 continue;
             }
             let shown = t.r#ref.to_string();
-            let result = self
-                .build_credential_input(rs, &t.r#ref)
-                .await
-                .with_context(|| {
-                    format!("build {shown}, a tool credential {credential}'s tools hand down")
-                })?;
+            let result = self.result_realized(rs, &t.r#ref).await.with_context(|| {
+                format!("build {shown}, a tool credential {credential}'s tools hand down")
+            })?;
             out.tools.push(ToolResult {
                 addr: shown,
                 result,
@@ -2183,14 +2161,9 @@ impl Engine {
         }
         for d in merged.deps().iter().filter(|d| d.runtime) {
             let shown = d.r#ref.to_string();
-            let result = self
-                .build_credential_input(rs, &d.r#ref)
-                .await
-                .with_context(|| {
-                    format!(
-                        "build {shown}, a runtime dep credential {credential}'s tools hand down"
-                    )
-                })?;
+            let result = self.result_realized(rs, &d.r#ref).await.with_context(|| {
+                format!("build {shown}, a runtime dep credential {credential}'s tools hand down")
+            })?;
             out.deps.push((
                 ToolResult {
                     addr: shown,
@@ -3715,6 +3688,13 @@ impl Engine {
                     .meta(crs.clone(), target)
                     .await
                     .with_context(|| format!("credential {addr} via {}", source.label()))?;
+                // P is about to run (H3). For the same reason, before the
+                // flight.
+                if crs.unrealized(&meta.realize) {
+                    self.realize(crs, &meta.realize)
+                        .await
+                        .with_context(|| format!("credential {addr} via {}", source.label()))?;
+                }
                 self.join_producer_flight(crs, cell, addr, res, meta.hashin)
                     .await
             }
@@ -4320,7 +4300,7 @@ impl Engine {
                     }
                     let own = &def.target_def;
                     if own.cache.enabled || !own.inputs.iter().any(|i| i.hashed) {
-                        resolve.push((Arc::clone(nrs), dep.clone()));
+                        resolve.push((Arc::clone(nrs), Arc::clone(own)));
                     } else {
                         held.insert(
                             dep.clone(),
@@ -4339,14 +4319,12 @@ impl Engine {
             let resolved: Vec<(Addr, Held)> = futures::stream::iter(resolve)
                 .map(|(nrs, dep)| {
                     enclose::enclose!((self => engine) async move {
-                        let res = Arc::clone(&engine)
-                            .key_result(nrs, &dep)
+                        let key = Arc::clone(&engine)
+                            .dep_key(nrs, &dep)
                             .await
-                            .with_context(|| format!("resolve {dep}"))?;
-                        // Its meta alone: the result holds a read lock.
-                        let meta = Arc::clone(&res.artifacts_meta);
-                        let from = ProducerInputFrom::Record;
-                        anyhow::Ok((dep, Held { meta, from }))
+                            .with_context(|| format!("resolve {}", dep.addr))?;
+                        let (meta, from) = (key.entries, ProducerInputFrom::Record);
+                        anyhow::Ok((dep.addr.clone(), Held { meta, from }))
                     })
                 })
                 .buffer_unordered(concurrency)

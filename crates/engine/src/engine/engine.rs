@@ -744,6 +744,16 @@ impl Engine {
         LocalCacheWriteHold(Arc::clone(&self.sqlite_writer_gate))
     }
 
+    /// Resolve once every cache write queued before the call is on disk.
+    ///
+    /// A blob downloaded from a remote is queued when its result is handed out,
+    /// and this engine's own readers wait for it. Anything else that looks at
+    /// the home, a second engine or a test reading its files, sees it only
+    /// after this.
+    pub async fn local_cache_writes_committed(&self) {
+        self.sqlite_writes.drain_queued_writes().await;
+    }
+
     /// Move this engine's wall clock `by` forward: requests started after the
     /// call, and entries written after it, read the later time. What ages a
     /// local entry past its target's `max_age_local` without waiting.

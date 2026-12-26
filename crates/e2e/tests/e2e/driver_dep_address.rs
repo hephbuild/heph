@@ -592,7 +592,16 @@ const NOT_DEPS: &[(&[&str], &[&str])] = &[
         &["http_fetch"],
         &["headers", "refresh", "sha256", "unpinned", "url"],
     ),
-    (&["nix"], &["nixpkgs", "packages", "programs", "system"]),
+    (
+        &["nix"],
+        &[
+            "allow_import_from_derivation",
+            "nixpkgs",
+            "packages",
+            "programs",
+            "system",
+        ],
+    ),
     (
         &["oci.docker_build"],
         &[

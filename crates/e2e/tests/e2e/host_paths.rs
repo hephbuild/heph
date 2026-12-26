@@ -28,6 +28,7 @@ use heph::engine::{
 };
 use heph::htaddr::parse_addr;
 use heph::{pluginbuildfile, pluginexec};
+use hplugin::driver::targetdef::DependentsKey;
 use hplugin::error::HashUnknownError;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -48,12 +49,14 @@ pub(crate) struct Knobs {
     /// Overrides the parsed target's `cache.remote`. The def hash is the bash
     /// driver's and does not see it, so the target keeps its `hashin`.
     remote: Mutex<Option<bool>>,
+    /// The driver's own `runner:` option, for an engine made after it is set.
+    runner: Mutex<Option<String>>,
     /// Runs started, per target name.
     runs: Mutex<HashMap<String, usize>>,
 }
 
 impl Knobs {
-    fn new(paths: Vec<PathBuf>) -> Arc<Self> {
+    pub(crate) fn new(paths: Vec<PathBuf>) -> Arc<Self> {
         Arc::new(Self {
             paths: Mutex::new(paths),
             create: AtomicBool::new(true),
@@ -74,8 +77,17 @@ impl Knobs {
         *self.paths.lock().expect("paths") = paths;
     }
 
-    fn set_remote(&self, remote: Option<bool>) {
+    /// Whether each run fails before it starts.
+    pub(crate) fn set_fail(&self, fail: bool) {
+        self.fail.store(fail, Ordering::SeqCst);
+    }
+
+    pub(crate) fn set_remote(&self, remote: Option<bool>) {
         *self.remote.lock().expect("remote") = remote;
+    }
+
+    pub(crate) fn set_runner(&self, runner: &str) {
+        *self.runner.lock().expect("runner") = Some(runner.to_owned());
     }
 
     pub(crate) fn runs(&self, name: &str) -> usize {
@@ -97,8 +109,16 @@ pub(crate) struct HostPaths {
 
 impl HostPaths {
     pub(crate) fn new(knobs: Arc<Knobs>) -> Self {
+        // As `new_bash`, which takes no options: no coreutils of heph's.
+        let mut opts = hplugin::config::Options::new();
+        opts.insert("coreutils".to_owned(), false.into());
+        if let Some(runner) = knobs.runner.lock().expect("runner").clone() {
+            opts.insert("runner".to_owned(), runner.into());
+        }
         Self {
-            bash: pluginexec::Driver::new_bash().with_host_path(),
+            bash: pluginexec::Driver::from_options_bash(&opts)
+                .expect("the bash driver's options")
+                .with_host_path(),
             knobs,
         }
     }
@@ -123,7 +143,10 @@ impl ManagedDriver for HostPaths {
         ctoken: &(dyn hcore::hasync::Cancellable + Send + Sync),
     ) -> anyhow::Result<hplugin::driver::ParseResponse> {
         let mut res = ManagedDriver::parse(&self.bash, req, ctoken).await?;
-        if let Some(remote) = *self.knobs.remote.lock().expect("remote") {
+        // A target keyed on its inputs keeps what it says.
+        if let Some(remote) = *self.knobs.remote.lock().expect("remote")
+            && res.target_def.dependents_key() == DependentsKey::Hashout
+        {
             res.target_def.cache.remote_enabled = remote;
         }
         Ok(res)
@@ -175,7 +198,11 @@ impl ManagedDriver for HostPaths {
 /// An engine over `root` with the buildfile provider, `bash`, and `hostpaths`
 /// driven by `knobs`; with a read+write `file://` remote at `remote` if given.
 /// Each call is a fresh `heph` invocation over the same on-disk cache.
-fn engine(root: &Path, knobs: &Arc<Knobs>, remote: Option<&Path>) -> anyhow::Result<Arc<Engine>> {
+pub(crate) fn engine(
+    root: &Path,
+    knobs: &Arc<Knobs>,
+    remote: Option<&Path>,
+) -> anyhow::Result<Arc<Engine>> {
     let mut e = Engine::new(Config {
         remote_caches: remote
             .map(|dir| RemoteCacheDef {
@@ -202,10 +229,12 @@ fn engine(root: &Path, knobs: &Arc<Knobs>, remote: Option<&Path>) -> anyhow::Res
     e.register_managed_driver(|_| Box::new(pluginexec::Driver::new_bash().with_host_path()))?;
     let knobs = Arc::clone(knobs);
     e.register_managed_driver(move |_| Box::new(HostPaths::new(knobs)))?;
-    Ok(Arc::new(e))
+    let e = Arc::new(e);
+    e.install_exec_runner_host();
+    Ok(e)
 }
 
-fn write_pkg(root: &Path, build: &str) {
+pub(crate) fn write_pkg(root: &Path, build: &str) {
     std::fs::create_dir_all(root.join("pkg")).expect("mkdir pkg");
     std::fs::write(root.join("pkg").join("BUILD"), build).expect("write BUILD");
 }
@@ -227,13 +256,13 @@ target(name = "dep", driver = "bash", deps = {"in": ["//pkg:hp"]},
 "#;
 
 /// One request's answer and every event it emitted.
-struct Ran {
+pub(crate) struct Ran {
     res: anyhow::Result<Arc<EResult>>,
     events: Vec<BuildEventKind>,
 }
 
 impl Ran {
-    fn ok(&self) -> &EResult {
+    pub(crate) fn ok(&self) -> &EResult {
         self.res
             .as_ref()
             .map_err(|e| format!("{e:#}"))
@@ -252,7 +281,7 @@ impl Ran {
     /// `stale_host_path` is checked against its reason here, so every
     /// assertion on a stale miss's reason also pins the machine signal: the
     /// path is set exactly when the reason names it.
-    fn outcomes(&self, addr: &str) -> Vec<(CacheOutcomeKind, Option<String>)> {
+    pub(crate) fn outcomes(&self, addr: &str) -> Vec<(CacheOutcomeKind, Option<String>)> {
         self.events
             .iter()
             .filter_map(|e| match e {
@@ -279,7 +308,7 @@ impl Ran {
             .collect()
     }
 
-    fn count(&self, pred: impl Fn(&BuildEventKind) -> bool) -> usize {
+    pub(crate) fn count(&self, pred: impl Fn(&BuildEventKind) -> bool) -> usize {
         self.events.iter().filter(|e| pred(e)).count()
     }
 
@@ -291,7 +320,7 @@ impl Ran {
 /// `heph run <addr>` on one event-collecting request, its background work
 /// drained. A failure carries the root causes the request recorded, as the
 /// CLI renders them.
-async fn run(engine: &Arc<Engine>, addr: &str) -> Ran {
+pub(crate) async fn run(engine: &Arc<Engine>, addr: &str) -> Ran {
     run_with(engine, addr, &ResultOptions::default()).await
 }
 
@@ -351,7 +380,7 @@ async fn def_hash(engine: &Arc<Engine>, addr: &str) -> anyhow::Result<Vec<u8>> {
         .clone())
 }
 
-fn stale_reason(path: &Path) -> Option<String> {
+pub(crate) fn stale_reason(path: &Path) -> Option<String> {
     Some(format!("stale: host path {} is gone", path.display()))
 }
 

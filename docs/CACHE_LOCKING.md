@@ -29,6 +29,12 @@ Nothing waits for a reader while it holds a lock. `heph tool gc` skips a
 revision that is being read. `heph tool clean` waits for its readers, holding
 nothing while it does.
 
+A target keyed over a dep with `cache.key_on = "inputs"` needs that dep to have
+run here before it runs or hands out files
+([CACHE_KEYS.md](CACHE_KEYS.md)). That run happens with the target's gateway
+and its read released. A miss then takes the gateway again and looks once more,
+and a hit that was cleaned meanwhile is built again.
+
 ### Loops
 
 A build holds its target's gateway while it builds what only its run needs: its

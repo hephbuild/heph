@@ -1,6 +1,7 @@
 use crate::engine::Engine;
+use crate::engine::codegen_compare::{Compared, Generated};
 use crate::engine::discovery::{Discovery, InProvider};
-use crate::engine::driver::targetdef::{Input, TargetDef};
+use crate::engine::driver::targetdef::{DependentsKey, Input, TargetDef};
 use crate::engine::driver::{ApplyTransitiveRequest, ParseRequest, outputartifact};
 use crate::engine::error::{
     CancelledError, Culprit, CycleError, FileEvalFailed, HashUnknownError, InputDefFailed,
@@ -15,6 +16,7 @@ use crate::engine::provider::{
 use crate::engine::query::{Candidate, FamilyListing, reconcile_by_name};
 use crate::engine::request_state::{AddrKey, LookState, RequestState};
 use crate::engine::spec::EngineTargetSpec;
+use crate::engine::transparent_merge::GroupRead;
 use async_recursion::async_recursion;
 use enclose::enclose;
 use hcore::hasync::Cancellable;
@@ -198,13 +200,14 @@ impl ProviderExecutor for EngineProviderExecutor {
             if engine.has_credentialed_cache() {
                 self.rs().needs_built(addr);
             }
-            Arc::clone(&engine)
-                .result_addr(
-                    self.rs().clone(),
-                    addr,
-                    OutputMatcher::All,
-                    &ResultOptions::default(),
-                )
+            // The provider reads what it is handed, support files included.
+            let all = crate::engine::driver::TargetAddr {
+                r#ref: addr.clone(),
+                output: None,
+                filters: Vec::new(),
+            };
+            engine
+                .result_realized(self.rs(), &all)
                 .await
                 .map_err(|e| self.failed(e))
         }))
@@ -1527,7 +1530,7 @@ fn has_codegen_output(outputs: &[crate::engine::driver::targetdef::Output]) -> b
 }
 
 /// Each codegen output group's declared mode (first non-`None` path wins).
-fn codegen_group_modes(
+pub(crate) fn codegen_group_modes(
     target: &crate::engine::driver::targetdef::TargetDef,
 ) -> rustc_hash::FxHashMap<&str, &crate::engine::driver::targetdef::path::CodegenMode> {
     use crate::engine::driver::targetdef::path::CodegenMode;
@@ -1547,7 +1550,10 @@ fn codegen_group_modes(
 }
 
 /// A codegen entry's path as the index keys it: root-relative, normalised.
-fn codegen_rel(root: &std::path::Path, path: &std::path::Path) -> anyhow::Result<Vec<u8>> {
+pub(crate) fn codegen_rel(
+    root: &std::path::Path,
+    path: &std::path::Path,
+) -> anyhow::Result<Vec<u8>> {
     hwalk::codegen_index::normalize_rel(root, path)
         .map(std::borrow::Cow::into_owned)
         .with_context(|| format!("codegen output {} is outside the workspace", path.display()))
@@ -1729,6 +1735,14 @@ impl CopyOutputs {
     }
 }
 
+/// What a frame offers the write-back of its target.
+struct FrameOutputs {
+    /// The outputs it holds already: all, some or none of the codegen groups.
+    cached: Vec<ResultArtifact>,
+    /// What its own comparison with the tree found, when it made one.
+    compared: Compared,
+}
+
 /// What one pass of [`Engine::materialize_codegen_tree`] may do.
 struct CodegenWrite<'a> {
     /// Diff against the tree instead of writing.
@@ -1736,6 +1750,9 @@ struct CodegenWrite<'a> {
     /// The `copy` entries to write (root-relative), as the write protocol
     /// selected them; `None` for every entry (the frozen check compares all).
     copy_writes: Option<&'a rustc_hash::FxHashSet<Vec<u8>>>,
+    /// Whether to look at the `in_place` entries at all: not when they were
+    /// found equal to the tree ([`Compared::Same`]).
+    in_place: bool,
     /// What the `in_place` guard reads. `None` only for a target with no
     /// `in_place` group.
     snapshot: Option<&'a hwalk::codegen_index::Snapshot>,
@@ -2242,8 +2259,23 @@ pub enum OutputMatcher {
     Exact(Vec<String>),
 }
 
+impl OutputMatcher {
+    /// Whether `def` declares every output this names.
+    fn declared_by(&self, def: &TargetDef) -> bool {
+        match self {
+            Self::None | Self::All => true,
+            Self::Exact(names) => names
+                .iter()
+                .all(|name| def.outputs.iter().any(|out| out.group == *name)),
+        }
+    }
+}
+
 struct ExecuteOptions<'a> {
     hashin: &'a String,
+    /// [`ResultMeta::realize`](crate::engine::meta::ResultMeta): what must
+    /// have run here before this target runs or hands out files.
+    realize: &'a Arc<[Addr]>,
     /// Shared, not borrowed plainly: the memoizer closures below need owned,
     /// `'static` copies, and an `Arc::clone` is all that costs.
     spec: &'a Arc<TargetSpec>,
@@ -2313,33 +2345,63 @@ impl StaleReason {
 ///
 /// The log names each output group and kind whose entries moved (D8): what
 /// a dependent's key reads, so what makes it rebuild.
+///
+/// The dependents of a `cache.key_on = "inputs"` target do not rebuild: it is a warning then,
+/// and no event says they do (H5).
 fn report_stale_rebuild(
     rs: &RequestState,
-    addr: String,
+    target: &TargetDef,
     path: &str,
     old: &Manifest,
     new: &[ArtifactMeta],
 ) {
-    let was: Vec<ArtifactMeta> = old
-        .artifacts
-        .iter()
-        .filter_map(|a| a.r#type.meta(a.hashout.clone(), a.group.clone()))
-        .collect();
-    let changed = crate::engine::key_record::changed_groups(&was, new);
-    if changed.is_empty() {
+    let Some(changed) = changed_outputs(old, new) else {
         return;
+    };
+    let addr = target.addr.format();
+    match target.dependents_key() {
+        DependentsKey::Hashin => warn_dependents_kept(&addr, Some(path), &changed),
+        DependentsKey::Hashout => {
+            tracing::info!(
+                addr = %addr,
+                path,
+                changed = %changed,
+                "rebuilt a stale cache entry and its output changed: its dependents rebuild too"
+            );
+            rs.emit(crate::engine::event::BuildEventKind::StaleOutputChanged { addr });
+        }
+    }
+}
+
+/// H5: the output of `addr`, an "inputs" target, `changed` in a re-run, and
+/// nothing else will say that its dependents do not follow. `path` is the gone
+/// host path that made it run again, if one did.
+///
+/// Its author may never have written `"inputs"`, which a driver can default
+/// to, so the warning says what the mode does and does not blame them for it.
+fn warn_dependents_kept(addr: &str, path: Option<&str>, changed: &str) {
+    tracing::warn!(
+        addr = %addr,
+        path,
+        changed = %changed,
+        "ran again and its output changed, but its dependents keep their results: they are keyed \
+         on its inputs, not on its output. Run them with `--force` to rebuild them, or, if its \
+         output is meant to vary, set `\"key_on\": \"output\"` in `cache` on it"
+    );
+}
+
+/// The groups and kinds whose entries differ between the revision `old` and a
+/// re-run's `new`, as `output|lib, support|lib`; `None` when none does.
+fn changed_outputs(old: &Manifest, new: &[ArtifactMeta]) -> Option<String> {
+    let changed = crate::engine::key_record::changed_groups(&old.artifacts_meta(), new);
+    if changed.is_empty() {
+        return None;
     }
     let changed: Vec<String> = changed
         .iter()
         .map(|(group, kind)| format!("{}|{group}", kind.name()))
         .collect();
-    tracing::info!(
-        addr = %addr,
-        path,
-        changed = %changed.join(", "),
-        "rebuilt a stale cache entry and its output changed: its dependents rebuild too"
-    );
-    rs.emit(crate::engine::event::BuildEventKind::StaleOutputChanged { addr });
+    Some(changed.join(", "))
 }
 
 /// Output-independent result of the per-addr lock dance, single-flighted by
@@ -2451,7 +2513,8 @@ impl LockedResolution {
 /// durable manifest and under the new read, whether the resolved bytes are
 /// still there, whether another write of the same outputs can stand in for them
 /// ([`Held::current`] then points the artifacts at it), or neither, which is
-/// [`RevisionChangedError`].
+/// [`RevisionChangedError`]. (A caller about to read a hit builds one that is
+/// gone again instead: [`hold_unless_gone`](Self::hold_unless_gone).)
 ///
 /// The cost of that choice: a caller that finds the read lapsed pays a `flock`
 /// plus one manifest read. That is the joiner whose creator already let go, and
@@ -2628,10 +2691,22 @@ impl GuardSlot {
     /// A strong read on the revision: one some caller still holds, else a fresh
     /// acquire, validated against what this request already handed out.
     async fn hold(&self, engine: &Engine, rs: &Arc<RequestState>) -> anyhow::Result<Held> {
+        self.hold_unless_gone(engine, rs)
+            .await?
+            .ok_or_else(|| self.changed().into())
+    }
+
+    /// [`hold`](Self::hold) for a caller that can build a revision which is
+    /// gone again: `None` then, with no read held.
+    async fn hold_unless_gone(
+        &self,
+        engine: &Engine,
+        rs: &Arc<RequestState>,
+    ) -> anyhow::Result<Option<Held>> {
         {
             let last = self.last.lock();
             if let Some(read) = last.read.upgrade() {
-                return Ok(self.held(engine, read, Arc::clone(&last.manifest)));
+                return Ok(Some(self.held(engine, read, Arc::clone(&last.manifest))));
             }
         }
         let read = engine
@@ -2651,8 +2726,8 @@ impl GuardSlot {
             .with_context(|| format!("re-acquiring read lock for {}", self.addr))?;
         // Under the new read: no blob found now can be deleted from here on, so
         // one check settles it for as long as this guard lives.
-        let manifest = self.recheck(engine).await?.ok_or_else(|| self.changed())?;
-        Ok(self.keep(engine, read, manifest))
+        let manifest = self.recheck(engine).await?;
+        Ok(manifest.map(|manifest| self.keep(engine, read, manifest)))
     }
 
     /// The manifest to read this revision by from now on, under a read just
@@ -3063,6 +3138,12 @@ fn culprit_location(
     }
     // A runner named with a `|group`: at its `runner` option.
     if let Some(r) = hcore::hmemoizer::find::<crate::engine::expand::RunnerGroupSelection>(e)
+        && r.consumer.as_ref() == Some(culprit)
+    {
+        return r.at.clone();
+    }
+    // A runner whose dependents are keyed on its `hashin`: likewise.
+    if let Some(r) = hcore::hmemoizer::find::<crate::engine::expand::HashinRunner>(e)
         && r.consumer.as_ref() == Some(culprit)
     {
         return r.at.clone();
@@ -3609,25 +3690,27 @@ fn blame_walk_failure(rs: &RequestState, matcher: &Matcher, e: anyhow::Error) ->
 /// The matcher's first named address in package `pkg`, else (when `any`)
 /// its first named address: what a failed walk of `pkg` was resolving for.
 fn walk_entry(matcher: &Matcher, pkg: &str, any: bool) -> Option<Addr> {
-    fn named<'m>(m: &'m Matcher, out: &mut Vec<&'m Addr>) {
-        match m {
-            Matcher::Addr(a) => out.push(a),
-            Matcher::Or(ms) | Matcher::And(ms) => ms.iter().for_each(|m| named(m, out)),
-            Matcher::Not(_)
-            | Matcher::Label(_)
-            | Matcher::Driver(_)
-            | Matcher::Package(_)
-            | Matcher::PackagePrefix(_)
-            | Matcher::TreeOutputTo(_) => {}
-        }
-    }
     let mut addrs = Vec::new();
-    named(matcher, &mut addrs);
+    named_addrs(matcher, &mut addrs);
     addrs
         .iter()
         .find(|a| a.package.as_str() == pkg)
         .or_else(|| addrs.first().filter(|_| any))
         .map(|a| (*a).clone())
+}
+
+/// The addresses `m` selects by name, in its order. One it excludes is not.
+fn named_addrs<'m>(m: &'m Matcher, out: &mut Vec<&'m Addr>) {
+    match m {
+        Matcher::Addr(a) => out.push(a),
+        Matcher::Or(ms) | Matcher::And(ms) => ms.iter().for_each(|m| named_addrs(m, out)),
+        Matcher::Not(_)
+        | Matcher::Label(_)
+        | Matcher::Driver(_)
+        | Matcher::Package(_)
+        | Matcher::PackagePrefix(_)
+        | Matcher::TreeOutputTo(_) => {}
+    }
 }
 
 /// The address a collateral end names as `upstream_of` for `root`: the
@@ -4284,7 +4367,7 @@ impl Engine {
         opts: &'a ResultOptions,
     ) -> BoxedResultFuture<'a> {
         crate::engine::credential_flight::debug_assert_no_producer_flight("result_addr", addr);
-        self.result_addr_impl(rs, addr, outputs, opts)
+        self.result_addr_impl(rs, addr, outputs, opts, false)
     }
 
     /// A dep's result as a consumer referencing it as `r` reads it (D2): the
@@ -4299,7 +4382,23 @@ impl Engine {
         r: &'a crate::engine::driver::TargetAddr,
         opts: &'a ResultOptions,
     ) -> BoxedResultFuture<'a> {
-        self.result_addr_impl(rs, &r.r#ref, crate::engine::meta::matcher_for(r), opts)
+        let outputs = crate::engine::meta::matcher_for(r);
+        self.result_addr_impl(rs, &r.r#ref, outputs, opts, false)
+    }
+
+    /// [`result_for`](Self::result_for) for the member `r` of a group that a
+    /// selection matched without naming it, and asks no files of: `r`, and the
+    /// members of a nested group, are resolved as if the selection had matched
+    /// them itself. Each is found cached or built, and its files are not
+    /// fetched.
+    pub(crate) fn result_for_no_files<'a>(
+        self: Arc<Self>,
+        rs: Arc<RequestState>,
+        r: &'a crate::engine::driver::TargetAddr,
+        opts: &'a ResultOptions,
+    ) -> BoxedResultFuture<'a> {
+        let outputs = crate::engine::meta::matcher_for(r);
+        self.result_addr_impl(rs, &r.r#ref, outputs, opts, true)
     }
 
     /// [`classify_failure`] for a failure `result_addr` meets outside the
@@ -4412,6 +4511,11 @@ impl Engine {
         Err(CycleError::through(addr.clone()).into())
     }
 
+    /// `no_files`: whether the hashes of `outputs` are enough, so no files are
+    /// fetched. A transparent group passes it on to its members
+    /// ([`result_for_no_files`]). An output the target lacks stays an error.
+    ///
+    /// [`result_for_no_files`]: Self::result_for_no_files
     #[async_recursion]
     async fn result_addr_impl(
         self: Arc<Self>,
@@ -4419,6 +4523,7 @@ impl Engine {
         addr: &Addr,
         outputs: OutputMatcher,
         opts: &ResultOptions,
+        no_files: bool,
     ) -> anyhow::Result<Arc<EResult>> {
         if opts.shell && opts.interactive.is_none() {
             return Err(ShellNeedsSingleTarget::NotInteractive { addr: addr.clone() }.into());
@@ -4496,10 +4601,19 @@ impl Engine {
             }
         };
         if def.target_def.transparent {
-            return self
-                .transparent_result(rs, addr, &def, &outputs, opts, is_top)
-                .await;
+            let read = GroupRead {
+                outputs: &outputs,
+                opts,
+                is_top,
+                no_files,
+            };
+            return self.transparent_result(rs, addr, &def, read).await;
         }
+        // Below the group's: there `outputs` says which members are read.
+        let outputs = match no_files && outputs.declared_by(&def.target_def) {
+            true => OutputMatcher::None,
+            false => outputs,
+        };
 
         // Sort Exact output names so distinct caller-side orderings of the same
         // logical output set share one memoizer entry.
@@ -4924,6 +5038,10 @@ impl Engine {
         // How many matched addrs were admitted: the selection's size once the
         // walk finished, which an entrypoint's refusal names (R18).
         let mut admitted = 0usize;
+        // A group asked for by name has its files, a matched one does not.
+        let mut named = Vec::new();
+        named_addrs(matcher, &mut named);
+        let named: rustc_hash::FxHashSet<&Addr> = named.into_iter().collect();
         loop {
             let Some(next) = matched_rx.recv().await else {
                 walk_finished = true;
@@ -4988,6 +5106,11 @@ impl Engine {
                 break;
             }
             admitted += 1;
+            // Forcing a group, which `no_scratch` implies, reads its files.
+            let no_files = outputs == OutputMatcher::None
+                && !opts.force
+                && !opts.no_scratch
+                && !named.contains(&addr);
             hcore::hmemoizer::join_set_spawn(
                 &mut set,
                 enclose!((self => engine, rs, opts, addr, outputs) async move {
@@ -5009,7 +5132,11 @@ impl Engine {
                         // single addr (`heph run`), and `result_addr` announces
                         // it with a `ResultEnd` the live views show. Returned
                         // from here, it reached only the end-of-run report.
-                        Ok(()) | Err(_) => engine.result_addr(rs, &addr, outputs, &opts).await,
+                        Ok(()) | Err(_) => {
+                            engine
+                                .result_addr_impl(rs, &addr, outputs, &opts, no_files)
+                                .await
+                        }
                     };
                     (addr, r)
                 }),
@@ -5405,6 +5532,7 @@ impl Engine {
                             output_names,
                             &ExecuteOptions {
                                 hashin: &meta.hashin,
+                                realize: &meta.realize,
                                 spec: &spec.spec,
                                 def: &def,
                                 force,
@@ -5755,11 +5883,41 @@ impl Engine {
         // no read: the hashouts it gets are the ones the resolution already
         // validated. Taking one anyway would cost a meta edge a `flock` and a
         // manifest read whenever the resolution's read had lapsed.
+        //
+        // A hit found without some target it was keyed over having run here
+        // (H3) hands out no file before that target has (I5). Everything that
+        // executed realized before it did. A target asked for with no output
+        // group hands out none, so it costs nothing here: also one that has
+        // support files and no output, whose stager realizes for it
+        // (`inputs_result_exec`).
+        let unrealized = locked.executed.is_none() && rs.unrealized(opts.realize);
+        // A hit removed while no read of it was held, as when its set was
+        // realized: built again below, never read in part.
+        let mut gone = false;
         let mut riding = match (&locked.guard, handed) {
             (Some(slot), Some(read)) => Some(slot.held(&self, read, Arc::clone(&slot.resolved))),
-            (Some(slot), None) if !outputs.is_empty() => Some(slot.hold(&self, &rs).await?),
+            (Some(slot), None) if !outputs.is_empty() && !unrealized => {
+                // What this request built itself is not built a second time.
+                if locked.executed.is_some() {
+                    Some(slot.hold(&self, &rs).await?)
+                } else {
+                    let held = slot.hold_unless_gone(&self, &rs).await?;
+                    gone = held.is_none();
+                    held
+                }
+            }
             _ => None,
         };
+        let mut compared = Compared::Differs;
+        if unrealized {
+            if outputs.is_empty() {
+                compared = Box::pin(self.compare_write_back(&rs, opts, &locked)).await?;
+            }
+            if compared == Compared::Differs {
+                riding = Box::pin(self.realize_released(&rs, opts, &locked, riding)).await?;
+                gone = riding.is_none();
+            }
+        }
         let Served {
             cached,
             meta,
@@ -5801,8 +5959,10 @@ impl Engine {
                 let manifest = riding
                     .as_ref()
                     .map_or_else(|| slot.manifest(), |held| Arc::clone(&held.manifest));
-                let read = self
-                    .read_revision(
+                let read = if gone {
+                    None
+                } else {
+                    self.read_revision(
                         &rs,
                         def,
                         opts.hashin.as_str(),
@@ -5810,7 +5970,8 @@ impl Engine {
                         &manifest,
                         &outputs,
                     )
-                    .await?;
+                    .await?
+                };
                 match read {
                     Some(cached) => Served {
                         cached,
@@ -5865,7 +6026,7 @@ impl Engine {
         // It runs outside the memoized execute, so a write-back that fails
         // after a run that streamed is marked so here, as the cache store's
         // failure is inside it (D6.1c).
-        self.materialize_codegen(&rs, opts, &locked, &cached, revision)
+        self.materialize_codegen(&rs, opts, &locked, &cached, revision, compared)
             .await
             .map_err(|e| crate::engine::failure_slot::RunStreamed::mark(e, streamed))?;
 
@@ -5894,6 +6055,80 @@ impl Engine {
         ))
     }
 
+    /// Realize a hit's set with its read `riding` released, then take the read
+    /// again: nothing that waits on another target's build keeps the revision
+    /// locked. The new read is validated, so a revision another process
+    /// replaced meanwhile by other outputs fails with [`RevisionChangedError`]
+    /// rather than handing out bytes this request never resolved. `None` for
+    /// one it removed (a `clean`, a GC): the caller builds it again.
+    async fn realize_released(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        opts: &ExecuteOptions<'_>,
+        locked: &LockedResolution,
+        riding: Option<Held>,
+    ) -> anyhow::Result<Option<Held>> {
+        drop(riding);
+        self.realize(rs, opts.realize).await?;
+        let addr = &opts.def.target.addr;
+        let slot = locked
+            .guard
+            .as_ref()
+            .with_context(|| format!("{addr}: a cache hit with no revision to guard"))?;
+        slot.hold_unless_gone(self, rs).await
+    }
+
+    /// What the codegen write-back of a hit whose set is not realized would
+    /// find. When it [`Differs`](Compared::Differs) the write-back must wait
+    /// for the set (E5): it would change a file through an `in_place` output,
+    /// or, on a frozen run, report a difference. A `copy` output alone never
+    /// does, so a cold run over generated files realizes nothing.
+    ///
+    /// Answers from the same bytes the write-back reads. Ones that cannot be
+    /// had now (it then writes nothing) answer that they differ: they may be
+    /// back by the time it looks.
+    async fn compare_write_back(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        opts: &ExecuteOptions<'_>,
+        locked: &LockedResolution,
+    ) -> anyhow::Result<Compared> {
+        use crate::engine::driver::targetdef::path::CodegenMode;
+
+        // As `materialize_codegen`, which then does nothing.
+        if rs.hash_only() || rs.ctoken().is_cancelled() {
+            return Ok(Compared::Same);
+        }
+        let def = opts.def;
+        let frozen = rs.frozen();
+        let groups: Vec<String> = codegen_group_modes(&def.target)
+            .into_iter()
+            .filter(|(_, mode)| frozen || matches!(mode, CodegenMode::InPlace { .. }))
+            .map(|(group, _)| group.to_owned())
+            .collect();
+        if groups.is_empty() {
+            return Ok(Compared::Same);
+        }
+        // `_read` is held for as long as the artifacts are read.
+        let Some((cached, _read)) = self
+            .fetch_output_artifacts(rs, def, opts.hashin, locked, &groups)
+            .await?
+        else {
+            return Ok(Compared::Differs);
+        };
+        self.open_codegen_index(rs).await?;
+        let (target, root) = (Arc::clone(&def.target), self.cfg.root.clone());
+        let index = Arc::clone(&self.codegen_index);
+        hcore::blocking::run(move || {
+            let snap = index.snapshot()?;
+            let addr = target.addr.format();
+            Compared::of(&target, &cached, &root, frozen, &|rel| {
+                in_place_skips(Some(&snap), &addr, rel)
+            })
+        })
+        .await
+    }
+
     /// `outputs` of a hit whose blobs are unavailable: as another build left
     /// them meanwhile, else rebuilt. Under the target's gateway, like every
     /// other build, and released before returning, so the caller's codegen
@@ -5912,6 +6147,12 @@ impl Engine {
             .guard
             .as_ref()
             .with_context(|| format!("{addr}: a cache hit with no revision to guard"))?;
+        // It is about to run, so what it was keyed over does first (H3), before
+        // the gateway (I3). Not realized yet only when support files alone were
+        // missing.
+        if rs.unrealized(opts.realize) {
+            self.realize(rs, opts.realize).await?;
+        }
         self.bootstrap_for_build(rs, def, opts.no_scratch).await;
         self.refuse_build_cycle(rs, addr).await?;
         let gateway = self.lock_for_build(rs, addr).await?;
@@ -6265,6 +6506,7 @@ impl Engine {
         // Owned copies so the memoizer closure is `'static`.
         let def_owned = Arc::clone(opts.def);
         let hashin = opts.hashin.clone();
+        let realize = Arc::clone(opts.realize);
         let spec = Arc::clone(opts.spec);
         // Whichever caller creates the cell decides `force` and `no_scratch` for
         // every later one. On a selector run neither is per-caller for a
@@ -6286,7 +6528,7 @@ impl Engine {
         let resolution = rs
             .memoized(&rs.data.mem_locked_result, AddrKey(addr.clone()), || {
                 enclose!((
-                    self => engine, rs, handoff, hashin, spec, def_owned, interactive, reads
+                    self => engine, rs, handoff, hashin, realize, spec, def_owned, interactive, reads
                 ) move || async move {
                     // The shared cell is addr-keyed and output/is_top-agnostic: it
                     // decides build-vs-hit and nothing else. The codegen write-back
@@ -6296,6 +6538,7 @@ impl Engine {
                     // how a remote hit is proven (`reads`).
                     let opts = ExecuteOptions {
                         hashin: &hashin,
+                        realize: &realize,
                         spec: &spec,
                         def: &def_owned,
                         force,
@@ -6416,6 +6659,11 @@ impl Engine {
         // with `RevisionChangedError` rather than staging bytes the key never
         // named.
         if !can_cache {
+            // It runs, whatever the cache holds: realize first (H3), before
+            // the gateway (I3).
+            if rs.unrealized(opts.realize) {
+                Box::pin(self.realize(&rs, opts.realize)).await?;
+            }
             let durable = def.target.cache.enabled && !opts.shell && !rs.hash_only();
             // pluginfs targets are pure, ephemeral filesystem reads (cache off):
             // no cross-process state to serialize and GC never touches them, so
@@ -6449,11 +6697,16 @@ impl Engine {
             // This run looks for no hit, but others do meanwhile, and after it
             // if it fails: a stale entry goes first here too. One that cannot
             // be read is what `--force` may be here to replace.
+            let mut old = None;
             if durable && gateway.is_some() {
                 let max_age = def.target.cache.max_age_local;
                 match self.probe_entry(&rs, addr, hashin, max_age).await {
-                    Ok(Probe::Stale { .. }) => self.delete_stale_entry(addr, hashin).await?,
-                    Ok(_) => {}
+                    Ok(Probe::Stale { manifest, .. }) => {
+                        self.delete_stale_entry(addr, hashin).await?;
+                        old = Some(manifest);
+                    }
+                    Ok(Probe::Live(manifest)) => old = Some(manifest),
+                    Ok(Probe::Absent) => {}
                     Err(e) => tracing::debug!(
                         %addr, hashin, error = %format!("{e:#}"),
                         "forced run: the entry it replaces cannot be read"
@@ -6465,6 +6718,13 @@ impl Engine {
                     .execute_and_cache_inner(rs.clone(), opts)
                     .await?,
             );
+            // The dependents of an "inputs" target are not keyed on its output,
+            // so nothing else would say that it moved (H5).
+            if def.target.dependents_key() == DependentsKey::Hashin
+                && let Some(changed) = old.and_then(|old| changed_outputs(&old, &executed.meta))
+            {
+                warn_dependents_kept(&addr.format(), None, &changed);
+            }
             let (guard, handed) = match gateway {
                 Some(gateway) if durable => {
                     // Same gap-free hand-off as the miss path below.
@@ -6533,177 +6793,210 @@ impl Engine {
         }
         drop(read);
         self.bootstrap_for_build(&rs, def, opts.no_scratch).await;
-        self.refuse_build_cycle(&rs, addr).await?;
-        let gateway = self.lock_for_build(&rs, addr).await?;
+        // A miss that is about to run first realizes its set (H3), and never
+        // under the gateway (I3): the first pass that settles on running drops
+        // it, realizes, and goes round once more, since the entry may have been
+        // built, or its host path brought back, meanwhile. The second pass
+        // finds the set realized, so there are at most two. What the first one
+        // learned is kept: a remote is asked once, and an entry seen stale is
+        // the reason of the miss and keeps the remote out of it (I6), also when
+        // it is gone by the second pass.
+        let (mut asked_remote, mut stale) = (false, None);
+        let (gateway, executed, manifest, remote, hit) = loop {
+            self.refuse_build_cycle(&rs, addr).await?;
+            let gateway = self.lock_for_build(&rs, addr).await?;
 
-        // Re-check (manifest level) under the gateway: covers the drop window
-        // above and any build that stored the artifacts while we waited. The
-        // gateway excludes every other build and delete, so one re-check
-        // suffices. A miss that lost the race shares the winner's result here,
-        // whoever is still reading it (N10); otherwise we execute + cache the
-        // full set, which `build_eresult` filters per caller.
-        let (executed, manifest, remote, hit) = match self
-            .probe_cache_manifest(&rs, addr, hashin, max_age)
-            .await
-            .with_context(|| format!("probing the local cache for {addr}"))?
-        {
-            // Branch A, reached late.
-            Probe::Live(manifest) => {
-                let read = self
-                    .result_lock()
-                    .read(addr, hashin, ctoken)
-                    .await
-                    .with_context(|| format!("read-locking {addr}, built by another run"))?;
-                drop(gateway);
-                return Ok(self.local_hit(&rs, addr, hashin, manifest, read).await);
-            }
-            probe @ (Probe::Absent | Probe::Stale { .. }) => {
-                // A stale entry (I5, D27) is a miss with a reason, and is gone
-                // before its re-run (see `delete_stale_entry`).
-                let stale = match probe {
-                    Probe::Stale { reason, manifest } => {
-                        self.delete_stale_entry(addr, hashin).await?;
-                        Some((reason, manifest))
+            // Re-check (manifest level) under the gateway: covers the drop window
+            // above and any build that stored the artifacts while we waited. The
+            // gateway excludes every other build and delete, so one re-check
+            // suffices. A miss that lost the race shares the winner's result here,
+            // whoever is still reading it (N10); otherwise we execute + cache the
+            // full set, which `build_eresult` filters per caller.
+            let (executed, manifest, remote, hit) = match self
+                .probe_cache_manifest(&rs, addr, hashin, max_age)
+                .await
+                .with_context(|| format!("probing the local cache for {addr}"))?
+            {
+                // Branch A, reached late.
+                Probe::Live(manifest) => {
+                    let read = self
+                        .result_lock()
+                        .read(addr, hashin, ctoken)
+                        .await
+                        .with_context(|| format!("read-locking {addr}, built by another run"))?;
+                    drop(gateway);
+                    return Ok(self.local_hit(&rs, addr, hashin, manifest, read).await);
+                }
+                probe @ (Probe::Absent | Probe::Stale { .. }) => {
+                    // A stale entry (I5, D27) is a miss with a reason, and is gone
+                    // before its re-run (see `delete_stale_entry`). Not on a pass that
+                    // realizes first: that may fail, or bring the path back.
+                    let unrealized = rs.unrealized(opts.realize);
+                    if let Probe::Stale { reason, manifest } = probe {
+                        if !unrealized {
+                            self.delete_stale_entry(addr, hashin).await?;
+                        }
+                        stale = Some((reason, manifest));
                     }
-                    _ => None,
-                };
-                // The settled local miss: both probes came back empty, the last
-                // under the gateway, so this fires exactly once per cold target — the
-                // probe itself stays silent on a miss (see
-                // `probe_cache_manifest`). Uncacheable targets never reach this
-                // path (early return above), so the hit/miss stats cover only
-                // targets that could have hit. A hash-only request returned
-                // before the gateway, so none of the events below is one.
-                //
-                // Formatted once for every event this branch emits.
-                let addr_s = addr.format();
-                rs.emit(crate::engine::event::BuildEventKind::LocalCacheMiss {
-                    addr: addr_s.clone(),
-                });
-                // Local miss under the gateway: ask the remote caches whether
-                // this revision exists. A dependent that just needs this target's
-                // `hashout` must not pay for its outputs, so no output blob is
-                // downloaded here unless the caller is about to read all of them
-                // and they are small (see `probe_remote_revision`). The
-                // manifest is mirrored into the local cache (safe under the
-                // gateway, which excludes GC and other writers) and each caller pulls
-                // the groups it reads in `execute_and_cache`.
-                //
-                // Bracket the pull with one `RemoteCacheRead` span per target
-                // (only when a readable cache exists) so a slow download shows as
-                // a single `↓` op in the per-target timeline — never one per
-                // blob/cache.
-                // Honor the target's `remote_enabled`: drivers whose output
-                // embeds host-local paths (e.g. the nix driver bakes absolute
-                // `/nix/store/...` wrapper paths) set it false so a wrapper built
-                // on one machine is never pulled onto another that lacks that
-                // store path — which would `exec` a missing path (status 127).
-                // `remote()` is also false for a `max_age_local` target
-                // (D17): the remote keeps no write time.
-                //
-                // After a stale miss the remote is skipped for this run
-                // (I6): what it holds names no host path, so it is either
-                // a revision built on another machine or the same stale
-                // output, and neither is checked here.
-                let remote_attempted = stale.is_none()
-                    && def.target.cache.remote()
-                    && self.remote_caches.has_readable();
-                let located = if remote_attempted {
-                    let span_addr = addr_s.clone();
-                    // Every blob a caller of this addr could read must still be on
-                    // the remote for the hit to stand (see `probe_remote_revision`).
-                    let needed: Vec<String> = def.target.output_names();
-                    // A backend read error is not an error here: the remote
-                    // set reports it as absence (breaker), so the target is a
-                    // plain `Miss`. Only a local error the probe propagates
-                    // (storing a blob, mirroring the manifest) or a
-                    // cancellation returns here, before any outcome: the
-                    // resolution failed, nothing was settled.
-                    crate::engine::event::emit_scope(
-                        &rs,
-                        crate::engine::event::BuildEventKind::RemoteCacheReadStart {
+                    // The settled local miss: both probes came back empty, the last
+                    // under the gateway, so this fires exactly once per cold target — the
+                    // probe itself stays silent on a miss (see
+                    // `probe_cache_manifest`). Uncacheable targets never reach this
+                    // path (early return above), so the hit/miss stats cover only
+                    // targets that could have hit. A hash-only request returned
+                    // before the gateway, so none of the events below is one.
+                    //
+                    // Not settled on a pass that may realize and look again: then
+                    // it is emitted below, once the remote answered.
+                    //
+                    // Formatted once for every event this branch emits.
+                    let addr_s = addr.format();
+                    let local_miss = || {
+                        rs.emit(crate::engine::event::BuildEventKind::LocalCacheMiss {
                             addr: addr_s.clone(),
-                        },
-                        move |error| crate::engine::event::BuildEventKind::RemoteCacheReadEnd {
-                            addr: span_addr,
-                            error: error.map(crate::engine::event::ErrorDetail::into_message),
-                        },
-                        self.probe_remote_revision(
-                            ctoken,
-                            addr,
-                            opts.hashin.as_str(),
-                            &needed,
-                            reads,
-                        ),
-                    )
-                    .await?
-                } else {
-                    None
-                };
-                match located {
-                    Some((manifest, rev)) => {
-                        // A revision located on the remote is a cache hit —
-                        // "already built elsewhere", execution skipped. Emit it so
-                        // the cached count (TUI, GHA, telemetry) reflects remote
-                        // hits, not just local ones.
-                        rs.emit(crate::engine::event::BuildEventKind::RemoteCacheHit {
-                            addr: addr_s.clone(),
-                            cache: self.remote_caches.cache_name(&rev).map(str::to_owned),
                         });
-                        rs.emit(crate::engine::event::BuildEventKind::CacheOutcome {
-                            addr: addr_s,
-                            outcome: hcore::events::CacheOutcomeKind::RemoteHit,
-                            reason: None,
-                            stale_host_path: None,
-                        });
-                        // The one place the answer is already in hand: this cell
-                        // just located the revision, so the lazy cell starts
-                        // resolved and no caller re-fetches the manifest.
-                        (
-                            None,
-                            Some(Arc::new(ResolvedManifest {
-                                manifest,
-                                name: crate::engine::local_cache::MANIFEST_CURRENT,
-                                written_at: None,
-                            })),
-                            known_remote(Some(Arc::new(rev))),
-                            (!rs.hash_only()).then_some(hcore::events::CacheHitKind::Remote),
-                        )
+                    };
+                    if !unrealized {
+                        local_miss();
                     }
-                    None => {
-                        // Only a real remote lookup that came back empty is a
-                        // remote miss; skip the event when no readable remote was
-                        // consulted at all.
-                        if remote_attempted {
-                            rs.emit(crate::engine::event::BuildEventKind::RemoteCacheMiss {
+                    // Local miss under the gateway: ask the remote caches whether
+                    // this revision exists. A dependent that just needs this target's
+                    // `hashout` must not pay for its outputs, so no output blob is
+                    // downloaded here unless the caller is about to read all of them
+                    // and they are small (see `probe_remote_revision`). The
+                    // manifest is mirrored into the local cache (safe under the
+                    // gateway, which excludes GC and other writers) and each caller pulls
+                    // the groups it reads in `execute_and_cache`.
+                    //
+                    // Bracket the pull with one `RemoteCacheRead` span per target
+                    // (only when a readable cache exists) so a slow download shows as
+                    // a single `↓` op in the per-target timeline — never one per
+                    // blob/cache.
+                    // Honor the target's `remote_enabled`: drivers whose output
+                    // embeds host-local paths (e.g. the nix driver bakes absolute
+                    // `/nix/store/...` wrapper paths) set it false so a wrapper built
+                    // on one machine is never pulled onto another that lacks that
+                    // store path — which would `exec` a missing path (status 127).
+                    // `remote()` is also false for a `max_age_local` target
+                    // (D17): the remote keeps no write time.
+                    //
+                    // After a stale miss the remote is skipped for this run
+                    // (I6): what it holds names no host path, so it is either
+                    // a revision built on another machine or the same stale
+                    // output, and neither is checked here.
+                    let ask_remote = !asked_remote
+                        && stale.is_none()
+                        && def.target.cache.remote()
+                        && self.remote_caches.has_readable();
+                    let located = if ask_remote {
+                        asked_remote = true;
+                        let span_addr = addr_s.clone();
+                        // Every blob a caller of this addr could read must still be on
+                        // the remote for the hit to stand (see `probe_remote_revision`).
+                        let needed: Vec<String> = def.target.output_names();
+                        // A backend read error is not an error here: the remote
+                        // set reports it as absence (breaker), so the target is a
+                        // plain `Miss`. Only a local error the probe propagates
+                        // (storing a blob, mirroring the manifest) or a
+                        // cancellation returns here, before any outcome: the
+                        // resolution failed, nothing was settled.
+                        crate::engine::event::emit_scope(
+                            &rs,
+                            crate::engine::event::BuildEventKind::RemoteCacheReadStart {
                                 addr: addr_s.clone(),
+                            },
+                            move |error| crate::engine::event::BuildEventKind::RemoteCacheReadEnd {
+                                addr: span_addr,
+                                error: error.map(crate::engine::event::ErrorDetail::into_message),
+                            },
+                            self.probe_remote_revision(
+                                ctoken,
+                                addr,
+                                opts.hashin.as_str(),
+                                &needed,
+                                reads,
+                            ),
+                        )
+                        .await?
+                    } else {
+                        None
+                    };
+                    if unrealized {
+                        if located.is_none() {
+                            // Nobody has it: it runs. No lock is held while what
+                            // it was keyed over does (I3).
+                            drop(gateway);
+                            Box::pin(self.realize(&rs, opts.realize)).await?;
+                            continue;
+                        }
+                        local_miss();
+                    }
+                    match located {
+                        Some((manifest, rev)) => {
+                            // A revision located on the remote is a cache hit —
+                            // "already built elsewhere", execution skipped. Emit it so
+                            // the cached count (TUI, GHA, telemetry) reflects remote
+                            // hits, not just local ones.
+                            rs.emit(crate::engine::event::BuildEventKind::RemoteCacheHit {
+                                addr: addr_s.clone(),
+                                cache: self.remote_caches.cache_name(&rev).map(str::to_owned),
                             });
+                            rs.emit(crate::engine::event::BuildEventKind::CacheOutcome {
+                                addr: addr_s,
+                                outcome: hcore::events::CacheOutcomeKind::RemoteHit,
+                                reason: None,
+                                stale_host_path: None,
+                            });
+                            // The one place the answer is already in hand: this cell
+                            // just located the revision, so the lazy cell starts
+                            // resolved and no caller re-fetches the manifest.
+                            (
+                                None,
+                                Some(Arc::new(ResolvedManifest {
+                                    manifest,
+                                    name: crate::engine::local_cache::MANIFEST_CURRENT,
+                                    written_at: None,
+                                })),
+                                known_remote(Some(Arc::new(rev))),
+                                (!rs.hash_only()).then_some(hcore::events::CacheHitKind::Remote),
+                            )
                         }
-                        // The target's outcome, remote or not, and before the
-                        // build: a build that then fails still had to build.
-                        rs.emit(crate::engine::event::BuildEventKind::CacheOutcome {
-                            addr: addr_s.clone(),
-                            outcome: hcore::events::CacheOutcomeKind::Miss,
-                            reason: stale.as_ref().map(|(reason, _)| reason.message()),
-                            stale_host_path: stale
-                                .as_ref()
-                                .and_then(|(reason, _)| reason.host_path())
-                                .map(str::to_owned),
-                        });
-                        let executed = self
-                            .clone()
-                            .execute_and_cache_inner(rs.clone(), opts)
-                            .await?;
-                        // An expired entry's re-run is expected to differ
-                        // now and then (live state); only a gone host
-                        // path's is reported (I5).
-                        if let Some((StaleReason::HostPathGone { path }, old)) = &stale {
-                            report_stale_rebuild(&rs, addr_s, path, old, &executed.meta);
+                        None => {
+                            // Only a real remote lookup that came back empty is a
+                            // remote miss; skip the event when no readable remote was
+                            // consulted at all.
+                            if asked_remote {
+                                rs.emit(crate::engine::event::BuildEventKind::RemoteCacheMiss {
+                                    addr: addr_s.clone(),
+                                });
+                            }
+                            // The target's outcome, remote or not, and before the
+                            // build: a build that then fails still had to build.
+                            rs.emit(crate::engine::event::BuildEventKind::CacheOutcome {
+                                addr: addr_s.clone(),
+                                outcome: hcore::events::CacheOutcomeKind::Miss,
+                                reason: stale.as_ref().map(|(reason, _)| reason.message()),
+                                stale_host_path: stale
+                                    .as_ref()
+                                    .and_then(|(reason, _)| reason.host_path())
+                                    .map(str::to_owned),
+                            });
+                            let executed = self
+                                .clone()
+                                .execute_and_cache_inner(rs.clone(), opts)
+                                .await?;
+                            // An expired entry's re-run is expected to differ
+                            // now and then (live state); only a gone host
+                            // path's is reported (I5).
+                            if let Some((StaleReason::HostPathGone { path }, old)) = &stale {
+                                report_stale_rebuild(&rs, &def.target, path, old, &executed.meta);
+                            }
+                            (Some(Arc::new(executed)), None, known_remote(None), None)
                         }
-                        (Some(Arc::new(executed)), None, known_remote(None), None)
                     }
                 }
-            }
+            };
+            break (gateway, executed, manifest, remote, hit);
         };
 
         // A hit after all, on the remote: the last failure is stale. Under the
@@ -6762,6 +7055,11 @@ impl Engine {
     /// Skipped on a hash-only request: those are nested inside a live resolution
     /// (the write-back guard, the fixpoint recompute) and must not touch the tree.
     /// A frozen run does not write but still runs — that is where it diffs.
+    ///
+    /// `compared` is what this frame found when it compared the same outputs.
+    /// On [`Compared::Same`] a frozen run has no more to do, and any other
+    /// writes the `copy` outputs alone. Those still go through the codegen
+    /// index, which records a file whether or not its bytes had to move.
     async fn materialize_codegen(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -6769,6 +7067,7 @@ impl Engine {
         locked: &Arc<LockedResolution>,
         cached: &[ResultArtifact],
         revision: Option<Arc<ResolvedManifest>>,
+        compared: Compared,
     ) -> anyhow::Result<()> {
         if rs.hash_only() || rs.ctoken().is_cancelled() {
             return Ok(());
@@ -6784,7 +7083,10 @@ impl Engine {
         let engine = Arc::clone(self);
         let def = Arc::clone(opts.def);
         let hashin = opts.hashin.clone();
-        let cached = cached.to_vec();
+        let outputs = FrameOutputs {
+            cached: cached.to_vec(),
+            compared,
+        };
         rs.data
             .mem_codegen_tree
             .once(
@@ -6796,7 +7098,7 @@ impl Engine {
                             &def,
                             &hashin,
                             &locked,
-                            cached,
+                            outputs,
                             fixpoint_source,
                         )
                         .await
@@ -6813,11 +7115,20 @@ impl Engine {
         def: &LinkedTargetDef,
         hashin: &str,
         locked: &LockedResolution,
-        mut cached: Vec<ResultArtifact>,
+        FrameOutputs {
+            mut cached,
+            compared,
+        }: FrameOutputs,
         // The revision a fixpoint would file: `None` files none.
         fixpoint_source: Option<Arc<ResolvedManifest>>,
     ) -> anyhow::Result<()> {
         let frozen = rs.frozen();
+        // Whether the `in_place` outputs, or on a frozen run all of them, are
+        // still to be looked at.
+        let pending = compared == Compared::Differs;
+        if !pending && (frozen || !codegen_modes(&def.target).0) {
+            return Ok(());
+        }
         let groups = codegen_groups(def);
 
         // The calling frame's artifacts cover the codegen groups when it executed
@@ -6864,8 +7175,9 @@ impl Engine {
         // Guard the write against a tree that moved under us — an in_place target
         // is about to overwrite the very files it hashed as inputs. It lives here,
         // inside the single flight, because it exists to protect this write: one
-        // write, one guard, whichever frame got here first.
-        if !frozen {
+        // write, one guard, whichever frame got here first. No such write, no
+        // guard.
+        if !frozen && pending {
             Arc::clone(&self)
                 .check_in_place_inputs_unchanged(&rs, def)
                 .await?;
@@ -6886,13 +7198,14 @@ impl Engine {
                     &CodegenWrite {
                         frozen: true,
                         copy_writes: None,
+                        in_place: true,
                         snapshot: Some(&snap),
                     },
                 )
             })
             .await?
         } else {
-            self.codegen_write_back(&rs, def, cached).await?
+            self.codegen_write_back(&rs, def, cached, pending).await?
         };
 
         // Test-only seam: an edit landing here reaches the fixpoint recompute
@@ -6933,14 +7246,18 @@ impl Engine {
     ///    held while waiting); its guard moves into a second blocking job that
     ///    marks the rows pending, moves only the selected bytes, and settles.
     ///    A failed settle fails the write-back.
+    ///
+    /// `in_place`: whether to write the `in_place` groups, if there are any.
     async fn codegen_write_back(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         def: &LinkedTargetDef,
         cached: Vec<ResultArtifact>,
+        in_place: bool,
     ) -> anyhow::Result<WrittenPaths> {
         let target = Arc::clone(&def.target);
         let (has_copy, has_in_place) = codegen_modes(&target);
+        let in_place = in_place && has_in_place;
         let root = self.cfg.root.clone();
         let index = Arc::clone(&self.codegen_index);
         let addr = target.addr.format();
@@ -6959,7 +7276,7 @@ impl Engine {
         };
 
         let Some(plan) = plan else {
-            if !has_in_place {
+            if !in_place {
                 return Ok(WrittenPaths::default());
             }
             return self.write_in_place_only(target, cached).await;
@@ -7001,6 +7318,7 @@ impl Engine {
                 &CodegenWrite {
                     frozen: false,
                     copy_writes: Some(&writes),
+                    in_place,
                     snapshot: Some(&snap),
                 },
             )?;
@@ -7066,6 +7384,7 @@ impl Engine {
                 &CodegenWrite {
                     frozen: false,
                     copy_writes: Some(&none),
+                    in_place: true,
                     snapshot: Some(&snap),
                 },
             )
@@ -7330,6 +7649,9 @@ impl Engine {
             let Some(mode) = group_mode.get(artifact.group.as_str()).copied() else {
                 continue;
             };
+            if !w.in_place && matches!(mode, CodegenMode::InPlace { .. }) {
+                continue;
+            }
             let group = artifact.group.as_str();
 
             if frozen {
@@ -7341,16 +7663,9 @@ impl Engine {
                 for entry in walker {
                     let entry = entry
                         .with_context(|| format!("read codegen entry for frozen check: {group}"))?;
-                    let (new_bytes, x) = match entry.kind {
-                        WalkEntryKind::File { mut data, x, .. } => {
-                            let mut buf = Vec::new();
-                            std::io::Read::read_to_end(&mut data, &mut buf)
-                                .with_context(|| format!("read generated file {:?}", entry.path))?;
-                            (buf, x)
-                        }
-                        WalkEntryKind::Symlink { .. } => continue,
-                    };
-                    let tree_path = root.join(&entry.path);
+                    if matches!(entry.kind, WalkEntryKind::Symlink { .. }) {
+                        continue;
+                    }
                     // Symmetric with the write-back guard below: an `in_place`
                     // target never touches a copy-owned tree file, so a
                     // divergence there is not drift this target would reconcile —
@@ -7360,44 +7675,19 @@ impl Engine {
                     {
                         continue;
                     }
-                    let old_bytes = match std::fs::read(&tree_path) {
-                        Ok(b) => b,
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-                        Err(e) => {
-                            return Err(e).with_context(|| {
-                                format!("read tree file {:?} for frozen check", tree_path)
-                            });
-                        }
-                    };
-                    let content_same = old_bytes == new_bytes;
-                    // The exec bit is part of the (content + exec-bit) fs hash, so
-                    // a mode-only divergence is real drift the non-frozen run
-                    // would write back — flag it here too, symmetric with the
-                    // write-back reconcile.
-                    #[cfg(unix)]
-                    let exec_same = {
-                        use std::os::unix::fs::PermissionsExt;
-                        std::fs::metadata(&tree_path)
-                            .map(|m| (m.permissions().mode() & 0o111 != 0) == x)
-                            .unwrap_or(!x)
-                    };
-                    #[cfg(not(unix))]
-                    let exec_same = {
-                        // No exec-bit concept on this platform.
-                        let _ = x;
-                        true
-                    };
-                    if content_same && exec_same {
+                    let generated = Generated::read(&entry.path, entry.kind)?;
+                    let differs = generated.diff(&root.join(&entry.path), true)?;
+                    let Generated::File { bytes, x } = generated else {
                         continue;
-                    }
+                    };
                     let path_label = entry.path.display().to_string();
-                    if !content_same {
-                        let old = String::from_utf8_lossy(&old_bytes);
-                        let new = String::from_utf8_lossy(&new_bytes);
+                    if differs.content {
+                        let old = String::from_utf8_lossy(&differs.old);
+                        let new = String::from_utf8_lossy(&bytes);
                         push_unified_diff(&mut frozen_diff, &path_label, &old, &new);
                     }
-                    #[cfg(unix)]
-                    if !exec_same {
+                    // Real drift too: the non-frozen run would write it back.
+                    if differs.exec {
                         let want = if x { "executable" } else { "non-executable" };
                         frozen_diff.push(
                             hcore::failure::DiffOp::Note,
@@ -7441,18 +7731,18 @@ impl Engine {
                     {
                         continue;
                     }
-                    match kind {
-                        WalkEntryKind::File { mut data, x, .. } => {
-                            let mut new_bytes = Vec::new();
-                            std::io::Read::read_to_end(&mut data, &mut new_bytes)
-                                .with_context(|| format!("read generated file {:?}", path))?;
+                    let generated = Generated::read(&path, kind)?;
+                    let differs = generated.diff(&dest, false)?;
+                    match generated {
+                        Generated::File {
+                            bytes: new_bytes,
+                            x,
+                        } => {
                             // Whether this entry moved the tree: its bytes, its
                             // exec bit, or both. Recorded once, below, with the
                             // hash of the final (bytes, `x`).
                             let mut moved = false;
-                            let unchanged =
-                                matches!(std::fs::read(&dest), Ok(old) if old == new_bytes);
-                            if !unchanged {
+                            if differs.content {
                                 create_in_dir(&dest, || std::fs::write(&dest, &new_bytes))
                                     .with_context(|| format!("write codegen file {:?}", dest))?;
                                 moved = true;
@@ -7465,9 +7755,9 @@ impl Engine {
                             // fixpoint key would disagree with what ran. Touch
                             // only the exec bits, and only when the boolean
                             // actually differs, so other mode bits stay put and
-                            // an already-correct file sees no spurious churn.
-                            #[cfg(unix)]
-                            {
+                            // an already-correct file sees no spurious churn. Read
+                            // again here: a file just written has a new mode.
+                            if differs.any() {
                                 use std::os::unix::fs::PermissionsExt;
                                 if let Ok(meta) = std::fs::metadata(&dest) {
                                     let cur = meta.permissions().mode();
@@ -7501,16 +7791,12 @@ impl Engine {
                                 written.insert(path, Some(hwalk::bytes_hashout(&new_bytes, x)));
                             }
                         }
-                        WalkEntryKind::Symlink { target } => {
+                        Generated::Symlink(target) => {
                             // Codegen outputs are regular files in practice;
                             // recreate symlinks only when missing or divergent.
                             #[cfg(unix)]
                             {
-                                let recreate = match std::fs::read_link(&dest) {
-                                    Ok(cur) => cur != target,
-                                    Err(_) => true,
-                                };
-                                if recreate {
+                                if differs.content {
                                     create_in_dir(&dest, || {
                                         match std::fs::remove_file(&dest) {
                                             Ok(()) => {}
@@ -7988,16 +8274,13 @@ impl Engine {
         rs: Arc<RequestState>,
         input: &Input,
     ) -> anyhow::Result<Vec<ArtifactMeta>> {
-        let res = self
-            .result_addr(
-                rs,
-                &input.r#ref.r#ref,
-                OutputMatcher::None,
-                &ResultOptions::default(),
-            )
+        // Memoized: the expansion that listed `input` resolved it.
+        let dep = Arc::clone(&self)
+            .get_def_no_track(rs.clone(), &input.r#ref.r#ref)
             .await?;
+        let key = self.dep_key(rs, &dep.target_def).await?;
         let mut keyed: Vec<ArtifactMeta> =
-            crate::engine::meta::keyed_entries(&input.r#ref, &res.artifacts_meta)?
+            crate::engine::meta::keyed_entries(&input.r#ref, &key.entries)?
                 .cloned()
                 .collect();
         keyed.sort_unstable_by(|a, b| {
@@ -8726,6 +9009,16 @@ impl Engine {
             def.hash
                 .extend_from_slice(crate::engine::deferred::RUNTIME_READ_DEF_HASH_MARKER);
         }
+        // On the final def: what a dep's `transitive` brings in, and what the
+        // engine appended, can go against "inputs" as well as what the driver
+        // parsed.
+        crate::engine::hashin_mode::check(
+            &def,
+            all_transitive.as_ref(),
+            &merged_transitives,
+            &deferred_refs,
+        )
+        .with_context(|| addr.format())?;
 
         // Scratch references: resolve each to its declaration and reject an
         // incoherent set (a non-scratch addr, two claiming one env var, two
@@ -17515,6 +17808,83 @@ mod tests {
         Ok(())
     }
 
+    /// H5: an "inputs" target that runs again, forced or because a host path is
+    /// gone, and whose output changed warns once that its dependents keep
+    /// their results; nothing says that they rebuild. Unchanged, or in the
+    /// default mode when forced, it says nothing.
+    #[tokio::test]
+    async fn a_hashin_rerun_whose_output_changed_warns() -> anyhow::Result<()> {
+        const KEPT: &str = "its dependents keep their results";
+        for (forced, hashin, vary_hashout) in [
+            (true, true, true),
+            (true, true, false),
+            (true, false, true),
+            (false, true, true),
+            (false, true, false),
+        ] {
+            let case = format!("forced={forced} hashin={hashin} vary={vary_hashout}");
+            let store = tempdir()?;
+            let path = store.path().join("x");
+            let count = SArc::new(AtomicUsize::new(0));
+            let mut driver = HostPathDriver::new(count.clone(), vec![path.clone()]);
+            driver.vary_hashout = vary_hashout;
+            driver.create = true;
+            if hashin {
+                driver.cache.dependents_key = DependentsKey::Hashin;
+            }
+            let (engine, _home, addr) = host_path_engine(driver)?;
+            let opts = ResultOptions {
+                force: forced,
+                ..Default::default()
+            };
+
+            // The first run replaces nothing.
+            let run = |rs| {
+                engine
+                    .clone()
+                    .result_addr(rs, &addr, OutputMatcher::All, &opts)
+            };
+            let warn = tracing_subscriber::filter::LevelFilter::WARN;
+            let (res, log) = capture_logs(warn, run(engine.new_state())).await;
+            drop(res.with_context(|| case.clone())?);
+            assert!(!log.contains(KEPT), "{case}: the first run: {log}");
+            if !forced {
+                std::fs::remove_file(&path)?;
+            }
+
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let rs = engine.new_state_with_events(true, Some(tx));
+            let (res, log) = capture_logs(warn, run(rs.clone())).await;
+            drop(res.with_context(|| case.clone())?);
+            drop(rs);
+            assert_eq!(count.load(Ordering::SeqCst), 2, "{case}: it ran again");
+            let warned = usize::from(hashin && vary_hashout);
+            assert_eq!(log.matches(KEPT).count(), warned, "{case}: {log}");
+            if warned == 1 {
+                assert!(log.contains("addr=//pkg:a"), "{case}: {log}");
+                assert!(log.contains("changed=output|main"), "{case}: {log}");
+                assert_eq!(log.contains("path="), !forced, "{case}: {log}");
+                // What to do, whoever chose the mode.
+                assert!(
+                    log.contains("Run them with `--force`"),
+                    "{case}: no next step: {log}"
+                );
+                assert!(
+                    log.contains("set `\"key_on\": \"output\"` in `cache` on it"),
+                    "{case}: no way out: {log}"
+                );
+                assert!(!log.contains("\"inputs\""), "{case}: {log}");
+            }
+            while let Ok(ev) = rx.try_recv() {
+                assert!(
+                    !matches!(ev.kind, BuildEventKind::StaleOutputChanged { .. }),
+                    "{case}: an event says its dependents rebuild"
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// A stale entry another request is still reading (its result held, so a
     /// riding read on the entry) is rebuilt at once, and that request goes on
     /// reading the bytes it was given.
@@ -22016,7 +22386,17 @@ mod tests {
             rebuilt: Default::default(),
         };
         Arc::clone(&engine)
-            .materialize_codegen_inner(engine.new_state(), &def, "hashin", &locked, cached, None)
+            .materialize_codegen_inner(
+                engine.new_state(),
+                &def,
+                "hashin",
+                &locked,
+                FrameOutputs {
+                    cached,
+                    compared: Compared::Differs,
+                },
+                None,
+            )
             .await?;
         assert_eq!(
             std::fs::read_to_string(root.path().join("gen.txt"))?,
@@ -22028,6 +22408,117 @@ mod tests {
             Some(true),
             "the codegen write-back must run inside a blocking::run job (None = never walked)"
         );
+        Ok(())
+    }
+
+    /// A frame whose own comparison found nothing to write has settled its
+    /// `in_place` outputs, or on a frozen run all of them: they are not
+    /// compared again, and an edit made since is left alone and not reported.
+    /// A `copy` output the tree already holds is still recorded in the index.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_write_back_compares_an_in_place_output_once() -> anyhow::Result<()> {
+        use crate::engine::driver::targetdef::{Output, path};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        /// One file holding `new`; counts its reads.
+        struct One(&'static str, AtomicUsize);
+
+        impl Content for One {
+            fn reader(&self) -> anyhow::Result<Box<dyn std::io::Read>> {
+                Ok(Box::new(std::io::empty()))
+            }
+            fn walk(
+                &self,
+            ) -> anyhow::Result<Box<dyn Iterator<Item = anyhow::Result<WalkEntry>> + '_>>
+            {
+                self.1.fetch_add(1, Ordering::Relaxed);
+                Ok(Box::new(std::iter::once(Ok(WalkEntry {
+                    path: self.0.into(),
+                    kind: WalkEntryKind::File {
+                        data: Box::new(&b"new"[..]),
+                        x: false,
+                        size: 3,
+                    },
+                }))))
+            }
+            fn hashout(&self) -> anyhow::Result<String> {
+                Ok("h".to_string())
+            }
+        }
+
+        let (src, copied) = ("src.txt", "gen.txt");
+        let in_place = path::CodegenMode::InPlace {
+            write_on_failure: false,
+        };
+        for (frozen, with_copy) in [(false, false), (false, true), (true, true)] {
+            let case = format!("frozen={frozen} with_copy={with_copy}");
+            let (engine, _dir) = crate::engine::cache_test_support::test_engine();
+            let rs = engine.new_state();
+            rs.set_frozen(frozen);
+            let root = engine.root().to_path_buf();
+            let rewritten = Arc::new(One(src, AtomicUsize::new(0)));
+            let mut files = vec![(src, in_place.clone(), Arc::clone(&rewritten))];
+            if with_copy {
+                let content = Arc::new(One(copied, AtomicUsize::new(0)));
+                files.push((copied, path::CodegenMode::Copy, content));
+            }
+            let (mut outputs, mut cached) = (Vec::new(), Vec::new());
+            for (name, mode, content) in files {
+                std::fs::write(root.join(name), "new")?;
+                outputs.push(Output {
+                    group: name.to_string(),
+                    paths: vec![path::Path {
+                        content: path::Content::FilePath(name.to_string()),
+                        codegen_tree: mode,
+                        collect: true,
+                    }],
+                });
+                cached.push(ResultArtifact {
+                    content,
+                    group: name.to_string(),
+                    r#type: ManifestArtifactType::Output,
+                });
+            }
+            let def = LinkedTargetDef {
+                target: Arc::new(TargetDef {
+                    addr: hmodel::htaddr::parse_addr("//pkg:gen")?,
+                    outputs,
+                    ..Default::default()
+                }),
+                inputs: Vec::new(),
+            };
+            let locked = LockedResolution {
+                guard: None,
+                executed: None,
+                manifest_meta: None,
+                remote: RemoteCell::new(),
+                hit: None,
+                rebuilt: Default::default(),
+            };
+
+            let compared = Compared::of(&def.target, &cached, &root, frozen, &|_| Ok(false))?;
+            assert_eq!(compared, Compared::Same, "{case}");
+            std::fs::write(root.join(src), "edited")?;
+            Arc::clone(&engine)
+                .materialize_codegen_inner(
+                    Arc::clone(&rs),
+                    &def,
+                    "hashin",
+                    &locked,
+                    FrameOutputs { cached, compared },
+                    None,
+                )
+                .await
+                .with_context(|| case.clone())?;
+
+            assert_eq!(rewritten.1.load(Ordering::Relaxed), 1, "{case}: reads");
+            assert_eq!(std::fs::read(root.join(src))?, b"edited", "{case}");
+            engine.open_codegen_index(&rs).await?;
+            let point = hwalk::codegen_index::LookupMeta::point(false);
+            let snap = engine.codegen_index.snapshot()?;
+            let row = snap.status(copied.as_bytes(), &point)?.row;
+            assert_eq!(row.is_some(), with_copy && !frozen, "{case}: recorded");
+        }
         Ok(())
     }
 

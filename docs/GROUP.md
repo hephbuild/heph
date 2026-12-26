@@ -7,8 +7,15 @@ written. To leave files out or give them other paths, use a
 [`relocate`](RELOCATE.md), or `heph.relocate.files(...)` for those of several
 deps.
 
-This page is about selecting part of a group, `//p:G|x`, and what that does to
-a consumer's cache key ([CACHE_KEYS.md](CACHE_KEYS.md)).
+When a pattern such as `//...`, or a label, matches a group, its
+members are cached or built as if the pattern had matched them. **heph does not
+download the output files of a member that is in the remote cache.** To get
+them, name the group (`heph run //p:G`), add `--force`, or ask for output
+(`--list-out`, `--cat-out`, `--copy-out`). A member that has support files and
+no outputs is the exception: its files are always fetched.
+
+The rest of this page is about selecting part of a group, `//p:G|x`, and what
+that does to a consumer's cache key ([CACHE_KEYS.md](CACHE_KEYS.md)).
 
 ## Named deps
 
