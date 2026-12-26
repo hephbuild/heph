@@ -13,7 +13,7 @@
 //! `measure_once` still split the same way as `inprocess`'s for a uniform
 //! orchestrator shape, not because a compatibility seam requires it here.
 
-use crate::inprocess::{cache_dir, wipe_cache};
+use crate::inprocess::{cache_dir, side_home, wipe_cache};
 use anyhow::{Context, Result, bail};
 use bench_corpus::CorpusManifest;
 use clap::ValueEnum;
@@ -106,8 +106,11 @@ fn write_go_config(corpus: &Path, dist: &Dist) -> Result<()> {
     std::fs::write(&manifest_path, serde_json::to_vec_pretty(&doc)?)
         .with_context(|| format!("write {}", manifest_path.display()))?;
 
-    std::fs::write(corpus.join(".hephconfig"), go_config_yaml(&manifest_path))
-        .context("write .hephconfig")
+    std::fs::write(
+        corpus.join(".hephconfig"),
+        go_config_yaml(&manifest_path, &side_home(&dist.root)),
+    )
+    .context("write .hephconfig")
 }
 
 /// The `.hephconfig` Tier B runs under. Every `builtin:` here must be one the
@@ -124,9 +127,9 @@ fn write_go_config(corpus: &Path, dist: &Dist) -> Result<()> {
 ///
 /// `bash` is not optional: the go provider's generated targets (stdlib
 /// `build_lib` included) are bash-driven.
-fn go_config_yaml(manifest_path: &Path) -> String {
+fn go_config_yaml(manifest_path: &Path, home: &str) -> String {
     format!(
-        "plugins:\n  \
+        "homeDir: {home}\nplugins:\n  \
          - builtin: buildfile\n    options:\n      patterns:\n        - BUILD\n  \
          - builtin: exec\n  \
          - builtin: bash\n  \
@@ -306,26 +309,12 @@ pub(crate) fn write_codegen_config(corpus: &Path) -> Result<()> {
     std::fs::write(corpus.join(".hephconfig"), CODEGEN_CONFIG).context("write .hephconfig")
 }
 
-/// The heph home a codegen scenario gives `dist`'s binary: one per binary,
-/// so the baseline's prepare (which wipes its home) cannot delete the
-/// candidate's `<home>/codegen` db. In one shared home it did: the warmup
-/// prepares the candidate, then the baseline, and N-1 predates the index,
-/// so every candidate glob rep ran against the section with no rows. The
-/// name is under `.heph*`, which every tree walk prunes, both binaries'
-/// included.
-fn codegen_home(dist: &Dist) -> String {
-    use sha2::{Digest as _, Sha256};
-    use std::os::unix::ffi::OsStrExt as _;
-    let digest = Sha256::digest(dist.root.as_os_str().as_bytes());
-    let id: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
-    format!(".heph-bench-{id}")
-}
-
 /// The codegen config for `dist`'s binary, with its own home
-/// ([`codegen_home`]). Written before each of its prepares and reps, so
+/// ([`side_home`]): in a shared one the baseline's prepare also deleted the
+/// candidate's `<home>/codegen` db. Written before each of its prepares and reps, so
 /// `cache_dir` resolves the home of the binary about to run.
 fn write_dist_codegen_config(dist: &Dist, corpus: &Path) -> Result<()> {
-    let config = format!("{CODEGEN_CONFIG}homeDir: {}\n", codegen_home(dist));
+    let config = format!("{CODEGEN_CONFIG}homeDir: {}\n", side_home(&dist.root));
     std::fs::write(corpus.join(".hephconfig"), config).context("write .hephconfig")
 }
 
@@ -419,16 +408,28 @@ pub fn prepare(
     Ok(())
 }
 
-/// One measured rep. `mutate_seed` only matters for `Incremental` (ignored
-/// otherwise) — the caller must vary it across repeated calls against the
-/// same corpus, or every call mutates the same files again. `corpus` must
-/// already be absolute, same as `prepare`.
+/// The edit an `incremental` round starts with; nothing for the others. Once
+/// per round, not per side: each side has its own cache, so an edit made for
+/// one is a rebuild for the other too. The caller varies `seed` per round, or
+/// every round edits the same files.
+pub fn mutate(corpus: &Path, scenario: Scenario, seed: u64) -> Result<()> {
+    if let Scenario::Incremental = scenario {
+        // Mutates the go/ subtree being built here, not the bash pkgN
+        // packages `bench_corpus::incrementalize` touches — Tier B only
+        // builds `//go/...`.
+        bench_corpus::incrementalize_go(&corpus.join("go"), 0.01, 0xDEC1 ^ seed)
+            .context("mutate go corpus for incremental scenario")?;
+    }
+    Ok(())
+}
+
+/// One measured rep over the corpus as it stands: it edits no source.
+/// `corpus` must already be absolute, same as `prepare`.
 pub fn measure_once(
     dist: &Dist,
     corpus: &Path,
     manifest: &CorpusManifest,
     scenario: Scenario,
-    mutate_seed: u64,
 ) -> Result<f64> {
     if scenario.is_codegen() {
         return measure_codegen(dist, corpus, manifest, scenario);
@@ -443,13 +444,6 @@ pub fn measure_once(
     if let Scenario::Cold = scenario {
         wipe_cache(corpus)?;
     }
-    if let Scenario::Incremental = scenario {
-        // Mutates the go/ subtree being built here, not the bash pkgN
-        // packages `bench_corpus::incrementalize` touches — Tier B only
-        // builds `//go/...`.
-        bench_corpus::incrementalize_go(&corpus.join("go"), 0.01, 0xDEC1 ^ mutate_seed)
-            .context("mutate go corpus for incremental scenario")?;
-    }
     build_go_tree(dist, corpus)
 }
 
@@ -463,21 +457,29 @@ mod tests {
     /// cannot reach the candidate's db.
     #[test]
     fn each_binary_gets_its_own_home() {
-        use super::{Dist, codegen_home, write_dist_codegen_config};
+        use super::{Dist, side_home, write_dist_codegen_config, write_go_config};
         let corpus = tempfile::tempdir().expect("tempdir");
-        let candidate = Dist {
-            root: "/dists/candidate".into(),
-        };
-        let baseline = Dist {
-            root: "/dists/baseline".into(),
-        };
-        assert_ne!(codegen_home(&candidate), codegen_home(&baseline));
-        for dist in [&candidate, &baseline] {
-            let name = codegen_home(dist);
+        let dists = ["candidate", "baseline"].map(|name| {
+            let root = corpus.path().join(name);
+            std::fs::create_dir(&root).expect("create dist dir");
+            let dist = Dist { root };
+            std::fs::write(dist.plugin("go"), "plugin").expect("write go plugin");
+            dist
+        });
+        let [candidate, baseline] = &dists;
+        assert_ne!(side_home(&candidate.root), side_home(&baseline.root));
+        for dist in &dists {
+            let name = side_home(&dist.root);
             assert!(name.starts_with(".heph"), "{name} is not pruned");
-            write_dist_codegen_config(dist, corpus.path()).expect("config");
-            let home = crate::inprocess::cache_dir(corpus.path()).expect("home");
-            assert_eq!(&*home, corpus.path().join(&name));
+            for write in [
+                write_dist_codegen_config as fn(&Dist, &std::path::Path) -> _,
+                |dist, corpus| write_go_config(corpus, dist),
+            ] {
+                std::fs::write(corpus.path().join(".hephconfig"), "").expect("reset config");
+                write(dist, corpus.path()).expect("config");
+                let home = crate::inprocess::cache_dir(corpus.path()).expect("home");
+                assert_eq!(&*home, corpus.path().join(&name));
+            }
         }
     }
 
@@ -561,7 +563,7 @@ mod tests {
         let path = dir.path().join(".hephconfig");
         std::fs::write(
             &path,
-            super::go_config_yaml(&dir.path().join("heph-go-plugin.json")),
+            super::go_config_yaml(&dir.path().join("heph-go-plugin.json"), ".heph-bench-x"),
         )
         .expect("write config");
         let file = config_yaml::load(&path).expect("parse generated config");

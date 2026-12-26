@@ -32,12 +32,24 @@ pub enum Scenario {
     Cold,
     /// `prepare` populates the cache; every `measure_once` hits it.
     FullHit,
-    /// Like `full-hit`, but each `measure_once` first rewrites a small
-    /// fraction of BUILD files, so it does a partial rebuild.
+    /// Like `full-hit`, but a small fraction of BUILD files is rewritten
+    /// before each round, by the orchestrator (`run inprocess`), so both
+    /// sides rebuild from the same one edit.
     Incremental,
 }
 
 impl Scenario {
+    /// The scenario a subject binary is asked to run a rep of. An
+    /// `incremental` rep is a `full-hit` rep over sources the orchestrator
+    /// has already edited: a baseline released before it did would edit them
+    /// itself if asked for `incremental`, and rebuild two edits, not one.
+    pub fn subject(self) -> Self {
+        match self {
+            Scenario::Incremental => Scenario::FullHit,
+            s => s,
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Scenario::Cold => "cold",
@@ -92,6 +104,31 @@ pub(crate) fn cache_dir(corpus: &Path) -> Result<HomeDir> {
         .home_dir)
 }
 
+/// The heph home of the binary (or dist dir) at `subject`, a name under the
+/// corpus root: one per side of a comparison. In one shared home the
+/// baseline's prepare wipes what the candidate's just built, which goes
+/// unnoticed only while both compute the same cache keys. When they don't,
+/// the candidate's first "full-hit" rep is a cold build (#876), and in Tier B
+/// each side's writes trim the other's only revision, so no rep hits at all.
+/// The name is under `.heph*`, which every tree walk prunes, both binaries'
+/// included.
+pub(crate) fn side_home(subject: &Path) -> String {
+    use sha2::{Digest as _, Sha256};
+    use std::os::unix::ffi::OsStrExt as _;
+    let digest = Sha256::digest(subject.as_os_str().as_bytes());
+    let id: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
+    format!(".heph-bench-{id}")
+}
+
+/// Point `corpus` at `bin`'s own home ([`side_home`]). Written before each of
+/// its spawns: `measure-inprocess` resolves its home from this file, in a
+/// baseline of any age, so no flag has to reach an old binary.
+pub(crate) fn write_inprocess_config(corpus: &Path, bin: &Path) -> Result<()> {
+    let path = corpus.join(bench_corpus::CONFIG_FILE);
+    std::fs::write(&path, format!("homeDir: {}\n", side_home(bin)))
+        .with_context(|| format!("write {}", path.display()))
+}
+
 /// Delete the corpus's heph home. A Tier B build leaves read-only directories
 /// in it (the Go module cache is `0555`), which a plain `remove_dir_all`
 /// cannot empty, so the removal makes them writable and retries.
@@ -119,21 +156,25 @@ pub async fn prepare(corpus: &Path, scenario: Scenario) -> Result<()> {
     Ok(())
 }
 
-/// One measured rep. `mutate_seed` only matters for `Incremental` (ignored
-/// otherwise) — the caller must vary it across repeated calls against the
-/// same corpus, or every call mutates the same files again.
-pub async fn measure_once(
+/// The edit an `incremental` round starts with; nothing for the others. The
+/// caller varies `seed` per round, or every round edits the same files.
+pub fn mutate(
     corpus: &Path,
     manifest: &CorpusManifest,
     scenario: Scenario,
-    mutate_seed: u64,
-) -> Result<f64> {
+    seed: u64,
+) -> Result<()> {
+    if let Scenario::Incremental = scenario {
+        bench_corpus::incrementalize(manifest, corpus, 0.01, 0xDEC1 ^ seed)
+            .context("mutate corpus for incremental scenario")?;
+    }
+    Ok(())
+}
+
+/// One measured rep over the corpus as it stands: it edits no source.
+pub async fn measure_once(corpus: &Path, scenario: Scenario) -> Result<f64> {
     if let Scenario::Cold = scenario {
         wipe_cache(corpus)?;
-    }
-    if let Scenario::Incremental = scenario {
-        bench_corpus::incrementalize(manifest, corpus, 0.01, 0xDEC1 ^ mutate_seed)
-            .context("mutate corpus for incremental scenario")?;
     }
     let start = Instant::now();
     resolve_all(corpus).await?;
@@ -159,15 +200,50 @@ mod tests {
             fan_out: 2,
             ..Default::default()
         };
-        let manifest = bench_corpus::generate(&params, dir.path()).expect("generate corpus");
+        bench_corpus::generate(&params, dir.path()).expect("generate corpus");
 
         prepare(dir.path(), Scenario::FullHit)
             .await
             .expect("prepare a generated corpus");
-        let ms = measure_once(dir.path(), &manifest, Scenario::FullHit, 0)
+        let ms = measure_once(dir.path(), Scenario::FullHit)
             .await
             .expect("measure a generated corpus");
         assert!(ms > 0.0, "a rep that resolved targets took no time: {ms}");
+    }
+
+    /// A side's prepare must leave the other side's cache alone: the baseline
+    /// is prepared after the candidate, so in a shared home its wipe made the
+    /// candidate's first full-hit rep a cold build whenever the two computed
+    /// different cache keys (#876).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn preparing_one_side_keeps_the_others_cache() {
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
+        let params = bench_corpus::CorpusParams {
+            seed: 1,
+            target_count: 4,
+            packages: 1,
+            layers: 1,
+            fan_out: 1,
+            ..Default::default()
+        };
+        bench_corpus::generate(&params, dir.path()).expect("generate corpus");
+        let (candidate, baseline) = (Path::new("/c/heph-bench"), Path::new("/b/heph-bench"));
+
+        write_inprocess_config(dir.path(), candidate).expect("candidate config");
+        prepare(dir.path(), Scenario::FullHit)
+            .await
+            .expect("prepare candidate");
+        let home = cache_dir(dir.path()).expect("candidate home");
+        // A file only the candidate wrote, as an entry under its own keys is.
+        let entry = home.join("candidate-entry");
+        std::fs::write(&entry, "").expect("write entry");
+
+        write_inprocess_config(dir.path(), baseline).expect("baseline config");
+        prepare(dir.path(), Scenario::FullHit)
+            .await
+            .expect("prepare baseline");
+        assert!(entry.exists(), "the baseline's prepare wiped the candidate");
+        assert_ne!(*home, *cache_dir(dir.path()).expect("baseline home"));
     }
 
     /// A Tier B build leaves read-only directories in the corpus home (the Go
