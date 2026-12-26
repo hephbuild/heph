@@ -398,6 +398,13 @@ impl Engine {
                     m.name
                 );
             }
+            if !m.skipped_entries.is_empty() {
+                tracing::debug!(
+                    plugin = %m.name,
+                    entries = ?m.skipped_entries,
+                    "skipped component kinds this heph does not know"
+                );
+            }
             self.check_manifest_hosts(m)?;
             selected.push(m.select_startup(platform, &p.base)?);
         }
