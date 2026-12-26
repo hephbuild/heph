@@ -11,40 +11,35 @@ on:
   # is visible, explainable, and opt-outable.
   #
   # Naming `types:` replaces the default set, so the three default events are
-  # spelled out and three more are added. All three exist for the gate:
+  # spelled out and `edited` is added: the base-branch change GitHub performs
+  # *itself* when a stack's base merges — retargeting the child at master —
+  # starts a run. Nothing else reports that: a retarget fires no `synchronize`,
+  # so without this the child would sit at `master` still carrying the
+  # `skipped` checks from its stacked days, which branch protection reads as
+  # success. That is code reaching master with nothing ever built.
   #
-  #   - `labeled`, so adding `ci/force-ci` starts a run by itself rather than
-  #     needing a push to notice the label. (It also makes `ci/perf-test`
-  #     self-triggering, which it previously was not.)
-  #   - `unlabeled`, so removing `ci/force-ci` from a middle layer *stops* its
-  #     build. The new run lands in the same concurrency group, cancels the
-  #     forced run in flight, and the gate then skips. Without it the forced
-  #     run went on to completion: a whole run of ~29 jobs held against the
-  #     account's concurrent-job limit for nothing.
-  #   - `edited`, so the base-branch change GitHub performs *itself* when a
-  #     stack's base merges — retargeting the child at master — starts a run.
-  #     Nothing else reports that: a retarget fires no `synchronize`, so
-  #     without this the child would sit at `master` still carrying the
-  #     `skipped` checks from its stacked days, which branch protection reads
-  #     as success. That is code reaching master with nothing ever built.
+  # `edited` also fires on any title or body edit, and the gate cannot suppress
+  # those without concluding "skip" on a master-targeting PR, which would
+  # replace its green required checks with skipped ones. So **editing the body
+  # of a PR restarts its CI from zero**. In practice the dominant case is
+  # `gh stack submit`, which pushes and rewrites PR bodies seconds apart — same
+  # concurrency group, so those collapse into one run.
   #
-  # All three fire on things that are not code changes — any label added or
-  # removed, any title or body edit — and the gate cannot suppress those
-  # without concluding "skip" on a master-targeting PR, which would replace its
-  # green required checks with skipped ones. Re-running is the safe direction,
-  # so the cost is real and taken deliberately: **adding or removing a label,
-  # or editing the body, on a master-targeting PR runs CI again, and because
-  # this workflow cancels in-progress PR runs, doing it mid-run kills that run
-  # and restarts it from zero.** So `ci/force-ci` is never added to or removed
-  # from a master-targeting PR: it does nothing there. In practice the
-  # dominant case is `gh stack submit`, which pushes and rewrites PR bodies
-  # seconds apart — same concurrency group, so those collapse into one run.
+  # `labeled` and `unlabeled` are left out on purpose: they cannot be filtered
+  # by label name, so any label change would cancel the run in progress and
+  # start over. Labels are read live by the gate instead, and so apply from the
+  # next run (a push, or "Re-run all jobs"). Two act without one:
+  # `ci/force-ci`, through `force-ci.yml`, and `ci/premium-mac-runner-test`,
+  # through `move-darwin-test.yml`.
+  #
+  # `test-darwin.yml` has the same trigger and gate, and runs a PR's
+  # `Test darwin/arm64`.
   #
   # The ABI guard diffs against `github.base_ref` rather than a hardcoded
   # master, so it keeps working on a stacked PR and reports the ABI delta for
   # that layer alone.
   pull_request:
-    types: [opened, synchronize, reopened, labeled, unlabeled, edited]
+    types: [opened, synchronize, reopened, edited]
 
 # PR: cancel superseded runs so a new push doesn't leave the old run burning
 # runners (and showing up as a noisy "cancelled"). master: every commit gets
@@ -160,24 +155,59 @@ jobs:
     name: Gate
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    # Exhaustive for this job: listing the PRs stacked on this one is all the
-    # gate reads, and it writes nothing.
+    # Exhaustive for this job: it reads the PR's labels and base and the PRs
+    # stacked on this one, and it writes nothing.
     permissions:
       pull-requests: read
     outputs:
       run: ${{ steps.decide.outputs.run }}
       reason: ${{ steps.decide.outputs.reason }}
+      perf: ${{ steps.labels.outputs.perf }}
       macos_runner_build: ${{ steps.macos.outputs.build }}
       macos_runner_test: ${{ steps.macos.outputs.test }}
     steps:
+      # From the API, not `github.event`: a re-run replays the event as it was
+      # when the run was created, with the labels and base of that moment. No
+      # other job reads a label itself, so one run never sees two answers. The
+      # event is the fallback, and the timeout keeps a stalled call from failing
+      # the gate.
+      - name: Read the PR's labels and base
+        id: labels
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          SNAPSHOT: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          SNAPSHOT_BASE: ${{ github.event.pull_request.base.ref }}
+        run: |
+          set -euo pipefail
+          labels='[]'
+          base="$SNAPSHOT_BASE"
+          if [ -n "$PR" ]; then
+            if pr=$(timeout 30 gh api "repos/$GH_REPO/pulls/$PR" --jq '{labels: [.labels[].name], base: .base.ref}'); then
+              labels=$(jq -c .labels <<<"$pr")
+              base=$(jq -r .base <<<"$pr")
+            else
+              echo "::warning title=PR labels::Reading the PR failed, so this run uses the labels and base it had when it was created."
+              labels="$SNAPSHOT"
+            fi
+          fi
+          has() { jq -r --arg l "$1" 'index($l) != null' <<<"$labels"; }
+          {
+            echo "base=$base"
+            echo "force=$(has ci/force-ci)"
+            echo "perf=$(has ci/perf-test)"
+            echo "premium_build=$(has ci/premium-mac-runner-build)"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Decide
         id: decide
         env:
           EVENT: ${{ github.event_name }}
-          BASE: ${{ github.event.pull_request.base.ref }}
+          BASE: ${{ steps.labels.outputs.base }}
           HEAD: ${{ github.event.pull_request.head.ref }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          FORCED: ${{ contains(github.event.pull_request.labels.*.name, 'ci/force-ci') }}
+          FORCED: ${{ steps.labels.outputs.force }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
@@ -191,8 +221,8 @@ jobs:
           elif [ "$FORCED" = "true" ]; then
             run=true
             why="this PR carries the 'ci/force-ci' label."
-          # Asked only here, so a master-targeting PR's verdict never waits on
-          # (or fails with) the API. A failed lookup builds: a wasted run is
+          # Asked only here, so a master-targeting PR's verdict never depends on
+          # this answer. A failed lookup builds: a wasted run is
           # recoverable, a top of stack nobody built is not.
           elif ! children=$(gh pr list --base "$HEAD" --state open --json number --jq 'map("#\(.number)") | join(" ")'); then
             run=true
@@ -225,15 +255,21 @@ jobs:
             echo "::notice title=CI skipped::$why"
           fi
 
-      # The runners for `Build` and `Test darwin/arm64`. Repository variables,
-      # so moving between providers is a settings change. Each job is chosen
-      # independently of the other (<JOB> is BUILD or TEST):
+      # Not in `Decide`, which `test-darwin.yml` has a copy of.
+      - name: Say where the darwin test is
+        if: github.event_name == 'pull_request' && steps.decide.outputs.run == 'true'
+        run: echo "::notice title=Test darwin/arm64::On a pull request, this check runs in the 'Test darwin' workflow, not in this run."
+
+      # The runners for `Build darwin/arm64`, and for `Test darwin/arm64` on a
+      # push. Repository variables, so moving between providers is a settings
+      # change. <JOB> is BUILD or TEST:
       #   MACOS_RUNNER_MASTER_<JOB>   pushes to master
-      #   MACOS_RUNNER_PREMIUM_<JOB>  PRs labelled `ci/premium-mac-runner-<job>`
+      #   MACOS_RUNNER_PREMIUM_BUILD  PRs labelled `ci/premium-mac-runner-build`
       #   MACOS_RUNNER                any other PR from a branch of this
       #                               repository, and a push to any branch
       #                               but master
-      # A fork's PR always gets GitHub's free runner, whatever its labels.
+      # A fork's PR always gets GitHub's free runner, whatever its labels. A
+      # PR's darwin test is in `test-darwin.yml`, which picks its own.
       #
       # An unset variable falls back to MACOS_RUNNER with a warning. MACOS_RUNNER
       # itself has no fallback: unset it and the macOS jobs fail to start. The
@@ -246,13 +282,11 @@ jobs:
           REF: ${{ github.ref }}
           # False when the fork was deleted too: `head.repo` is then null.
           SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
-          PREMIUM_BUILD: ${{ contains(github.event.pull_request.labels.*.name, 'ci/premium-mac-runner-build') }}
-          PREMIUM_TEST: ${{ contains(github.event.pull_request.labels.*.name, 'ci/premium-mac-runner-test') }}
+          PREMIUM_BUILD: ${{ steps.labels.outputs.premium_build }}
           MACOS_RUNNER: ${{ vars.MACOS_RUNNER }}
           MACOS_RUNNER_MASTER_BUILD: ${{ vars.MACOS_RUNNER_MASTER_BUILD }}
           MACOS_RUNNER_MASTER_TEST: ${{ vars.MACOS_RUNNER_MASTER_TEST }}
           MACOS_RUNNER_PREMIUM_BUILD: ${{ vars.MACOS_RUNNER_PREMIUM_BUILD }}
-          MACOS_RUNNER_PREMIUM_TEST: ${{ vars.MACOS_RUNNER_PREMIUM_TEST }}
         run: |
           set -euo pipefail
           free=macos-latest
@@ -278,7 +312,7 @@ jobs:
             echo "$1=$runner" >> "$GITHUB_OUTPUT"
           }
           pick build BUILD
-          pick test TEST
+          if [ "$EVENT" != "pull_request" ]; then pick test TEST; fi
 
   gen:
     name: Codegen
@@ -319,6 +353,8 @@ jobs:
             .
             !.devenv/
           include-hidden-files: true
+          # For a run whose `cleanup` never deletes it.
+          retention-days: 7
 
   # `heph-govet` — the go/analysis unitchecker + formatter binary the go plugin's
   # lint/format targets exec. It is heph's own tool, not the user's: a workspace
@@ -609,7 +645,7 @@ jobs:
     # six release-LTO leaves. Every push to master builds and publishes it:
     # N-1 baselines are downloaded from master's releases.
     env:
-      BUILD_BENCH: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci/perf-test') }}
+      BUILD_BENCH: ${{ github.event_name != 'pull_request' || needs.gate.outputs.perf == 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -1394,13 +1430,14 @@ jobs:
   # they launch with the dylib absent. `support_check` finds no macfuse.fs and
   # reports Unavailable, so FUSE mount tests skip. Linux exercises the real
   # pure-Rust FUSE path.
+  #
+  # The Linux legs are here for every event. darwin/arm64 is `test_darwin`
+  # below on a push, and `test-darwin.yml` on a pull request, so that a label
+  # can move it to another runner without touching this run.
   test:
     name: Test ${{ matrix.os }}/${{ matrix.arch }}
     runs-on: ${{ matrix.runs-on }}
-    # darwin is the slow one: a runner that runs the engine unit tests ~10x
-    # slower than linux/amd64. It takes 47 to 54 minutes, and 60 cut a run
-    # with no failure whose change recompiled most crates (run 51050587420).
-    timeout-minutes: ${{ matrix.os == 'darwin' && 75 || 45 }}
+    timeout-minutes: 45
     needs: [gate, gen]
     strategy:
       fail-fast: false
@@ -1428,16 +1465,9 @@ jobs:
             tst-scope: "--workspace --exclude bin-e2e"
             nextest-profile: ci-go-smoke
             go-smoke: "1"
-
-          # macOS ARM64 (Apple Silicon). `gate` picks the runner.
-          - os: darwin
-            arch: arm64
-            runs-on: ${{ needs.gate.outputs.macos_runner_test }}
-            target: aarch64-apple-darwin
-            tst-scope: "--workspace --exclude bin-e2e"
-            nextest-profile: ci-go-smoke
-            go-smoke: "1"
-    steps:
+    # `test_darwin` runs these too, and `test-darwin.yml` has a copy that
+    # `tests/root/darwin_test.rs` holds equal.
+    steps: &test_steps
       - name: Download repo
         uses: actions/download-artifact@v8
         with:
@@ -1553,6 +1583,34 @@ jobs:
           path: kache-report.json
           if-no-files-found: ignore
           retention-days: 7
+
+  # `Test darwin/arm64` for a push, which `release` waits for. A pull request's
+  # is in `test-darwin.yml`: exactly one of the two exists for any event. A
+  # one-entry matrix, so that where this is skipped it reports the unexpanded
+  # `Test ${{ matrix.os }}/${{ matrix.arch }}`, and never a `Test darwin/arm64`
+  # that branch protection would read as a pass.
+  test_darwin:
+    name: Test ${{ matrix.os }}/${{ matrix.arch }}
+    runs-on: ${{ matrix.runs-on }}
+    # A runner that runs the engine unit tests ~10x slower than linux/amd64.
+    # It takes 47 to 54 minutes, and 60 cut a run with no failure whose change
+    # recompiled most crates (run 51050587420).
+    timeout-minutes: 75
+    needs: [gate, gen]
+    if: github.event_name != 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # macOS ARM64 (Apple Silicon). `gate` picks the runner.
+          - os: darwin
+            arch: arm64
+            runs-on: ${{ needs.gate.outputs.macos_runner_test }}
+            target: aarch64-apple-darwin
+            tst-scope: "--workspace --exclude bin-e2e"
+            nextest-profile: ci-go-smoke
+            go-smoke: "1"
+    steps: *test_steps
 
   # `plugingo-e2e`, compiled once and run in shards, on linux/amd64 only.
   #
@@ -2099,10 +2157,8 @@ jobs:
   #     thresholds are still being proven out; an unlabeled PR skips this job
   #     entirely rather than running it just to fail on the missing label —
   #     cheaper, and the `if:` below is the single source of truth for
-  #     whether perf runs at all. Labelling an already-open PR does start a
-  #     run on its own — `labeled` is in this workflow's `pull_request` types
-  #     (added for the gate's `ci/force-ci`), so no push or manual re-run is
-  #     needed. On a *middle* layer of a stack it still gets nothing: this
+  #     whether perf runs at all. Labelling an already-open PR applies from
+  #     its next run: push, or "Re-run all jobs". On a *middle* layer of a stack it still gets nothing: this
   #     job needs `build`, which the gate skipped there. On the top of a
   #     stack, which the gate builds, it runs.
   #   - `push` to `master`: nothing is blocked at this point (the merge
@@ -2120,9 +2176,9 @@ jobs:
   perfbench:
     name: Perf
     if: |
-      (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci/perf-test')) ||
+      (github.event_name == 'pull_request' && needs.gate.outputs.perf == 'true') ||
       (github.event_name == 'push' && github.ref == 'refs/heads/master')
-    needs: [build]
+    needs: [gate, build]
     uses: ./.github/workflows/perf.yml
     secrets: inherit
 
@@ -2134,7 +2190,7 @@ jobs:
   # that, and holds every other job to never promoting.
   release:
     name: Release
-    needs: [gen, manifests, lint, test, go_e2e, go_e2e_count, bin_e2e]
+    needs: [gen, manifests, lint, test, test_darwin, go_e2e, go_e2e_count, bin_e2e]
     if: github.ref == 'refs/heads/master'
     # Build/test run concurrently for every master commit (see top-level
     # concurrency), but only the latest landed commit should ever mark a
@@ -2189,6 +2245,7 @@ jobs:
         # base is always a branch of *this* repo — one `env:` is cheaper than
         # relying on that staying true.
         env:
+          EVENT: ${{ github.event_name }}
           GATE_RUN: ${{ needs.gate.outputs.run }}
           GATE_REASON: ${{ needs.gate.outputs.reason }}
           GATE_RESULT: ${{ needs.gate.result }}
@@ -2226,10 +2283,20 @@ jobs:
           else
             echo "**Release:** [$VERSION]($RELEASE_URL) — partial: the plugin manifests job concluded \`${MANIFESTS:-not run}\`, so some platform's build did not finish" >> $GITHUB_STEP_SUMMARY
           fi
+          if [ "$EVENT" = "pull_request" ]; then
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "**Test darwin/arm64:** not in this run; on a pull request it runs in the \`Test darwin\` workflow" >> $GITHUB_STEP_SUMMARY
+          fi
 
   cleanup:
     name: Cleanup
-    needs: [gen, build, lint, test, go_e2e_build, go_e2e, go_e2e_count, bin_e2e, manifests]
+    # Every job before these too: one that fails leaves the jobs after it
+    # skipped, not failed.
+    needs: [gen, govet, prerelease_create, build, lint, test, test_darwin, go_e2e_build, go_e2e, go_e2e_count, bin_e2e_warm, bin_e2e, manifests]
+    # Spelled out because `test_darwin` is skipped on a pull request, and the
+    # default condition skips a job when anything it needs was skipped. A failed
+    # or cancelled job keeps the artifact, for "Re-run failed jobs".
+    if: ${{ !cancelled() && needs.gen.result == 'success' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

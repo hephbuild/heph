@@ -21,11 +21,13 @@
 //!
 //!   - a new job added with no `needs:` builds on every stacked PR forever,
 //!     and no check ever complains;
-//!   - dropping `labeled` from the trigger list leaves `ci/force-ci` inert —
-//!     the label is accepted, and simply never starts a run;
-//!   - dropping `unlabeled` means taking the label off a middle layer no
-//!     longer stops its build, which keeps a whole run in the queue for the
-//!     account's limited concurrent jobs;
+//!   - losing `force-ci.yml`, or its `labeled`/`unlabeled` triggers, leaves
+//!     `ci/force-ci` inert: the label is accepted and never starts a run, or
+//!     taking it off never stops one;
+//!   - `labeled` back in `heph.yml`'s trigger makes every label change cancel
+//!     the run in progress and start it over;
+//!   - a job that reads labels from `github.event` sees, on a re-run, those the
+//!     PR had when the run was created, so `force-ci.yml` would re-run a skip;
 //!   - a gate script that decides wrongly — skips a master PR or the top of a
 //!     stack, builds a middle layer — which `the_gate_script_decides_*` runs
 //!     case by case rather than reading;
@@ -273,11 +275,7 @@ fn the_gate_decides_on_the_base_branch_and_the_force_label() {
     );
 }
 
-/// Labelling a PR, and retargeting one, must each be able to start a run.
-///
-/// `labeled`: without it, labelling a stacked PR does nothing at all — the
-/// label sticks, no run is queued, and the only way to build the PR is to push
-/// to it, which is precisely what someone reaching for the label is avoiding.
+/// Retargeting a PR starts a run, and labelling one does not.
 ///
 /// `edited`: without it, GitHub's automatic retarget of a child PR onto master
 /// (when the base merges) queues nothing, and the child keeps the `skipped`
@@ -286,7 +284,7 @@ fn the_gate_decides_on_the_base_branch_and_the_force_label() {
 /// never built. This is the single assertion the gate's safety argument rests
 /// on that is not enforced anywhere else in the tree.
 #[test]
-fn a_label_or_a_retarget_can_start_a_run() {
+fn a_retarget_starts_a_run_and_a_label_does_not() {
     let workflow = workflow();
     let trigger = without_comments(&pull_request_trigger(&workflow));
     let types = trigger
@@ -296,12 +294,10 @@ fn a_label_or_a_retarget_can_start_a_run() {
         .unwrap_or_else(|| {
             panic!(
                 "`on.pull_request` declares no `types:`, so it uses the default \
-                 (opened/synchronize/reopened) and the `ci/force-ci` label \
-                 cannot start a run"
+                 (opened/synchronize/reopened) and a retarget cannot start a \
+                 run"
             )
         });
-    // Whole tokens: `unlabeled` contains `labeled`, so a substring check would
-    // pass with `labeled` itself gone.
     let listed: Vec<&str> = types
         .trim_start_matches("types:")
         .trim()
@@ -311,16 +307,10 @@ fn a_label_or_a_retarget_can_start_a_run() {
         .collect();
     let types = listed.join(", ");
     assert!(
-        listed.contains(&"labeled"),
-        "`on.pull_request.types` omits `labeled`, so adding `ci/force-ci` to a \
-         stacked PR queues nothing. Found: {types}"
-    );
-    assert!(
-        listed.contains(&"unlabeled"),
-        "`on.pull_request.types` omits `unlabeled`, so removing `ci/force-ci` \
-         from a stacked PR leaves its forced run building to completion, \
-         holding a whole run's worth of the account's concurrent jobs. \
-         Found: {types}"
+        !listed.contains(&"labeled") && !listed.contains(&"unlabeled"),
+        "`on.pull_request.types` lists a label event, so any label change \
+         cancels the PR's run and starts it over. `ci/force-ci` has its own \
+         workflow, `force-ci.yml`. Found: {types}"
     );
     assert!(
         listed.contains(&"edited"),
@@ -721,10 +711,14 @@ fn the_gate_script_decides_who_builds() {
         .expect("the `gate` job has a step with `id: decide`");
     assert_eq!(
         env_of(decide, "FORCED"),
-        Some("${{ contains(github.event.pull_request.labels.*.name, 'ci/force-ci') }}"),
-        "`FORCED` must be exactly whether the PR's *current* labels include \
-         `ci/force-ci` — on `unlabeled` too, where the payload's label list \
-         no longer has it."
+        Some("${{ steps.labels.outputs.force }}"),
+        "`FORCED` must be the label as it is now, not as the event had it"
+    );
+    assert_eq!(
+        env_of(decide, "BASE"),
+        Some("${{ steps.labels.outputs.base }}"),
+        "`BASE` must be the base as it is now: a re-run replays the old event, \
+         and would skip a PR that was retargeted at master since"
     );
     assert_eq!(
         env_of(decide, "HEAD"),
@@ -893,39 +887,31 @@ fn the_gate_picks_the_macos_runners() {
             "SAME_REPO",
             "${{ github.event.pull_request.head.repo.full_name == github.repository }}",
         ),
-        (
-            "PREMIUM_BUILD",
-            "${{ contains(github.event.pull_request.labels.*.name, 'ci/premium-mac-runner-build') }}",
-        ),
-        (
-            "PREMIUM_TEST",
-            "${{ contains(github.event.pull_request.labels.*.name, 'ci/premium-mac-runner-test') }}",
-        ),
+        ("PREMIUM_BUILD", "${{ steps.labels.outputs.premium_build }}"),
     ] {
         assert_eq!(env_of(pick, key), Some(expr), "`{key}`");
     }
-    const VARS: [&str; 5] = [
+    const VARS: [&str; 4] = [
         "MACOS_RUNNER",
         "MACOS_RUNNER_MASTER_BUILD",
         "MACOS_RUNNER_MASTER_TEST",
         "MACOS_RUNNER_PREMIUM_BUILD",
-        "MACOS_RUNNER_PREMIUM_TEST",
     ];
     for var in VARS {
         let expr = format!("${{{{ vars.{var} }}}}");
         assert_eq!(env_of(pick, var), Some(expr.as_str()));
     }
     let outputs = gate.get("outputs").expect("the gate has outputs");
-    for id in ["build", "test"] {
+    for (id, output) in [("build", "build"), ("test_darwin", "test")] {
         assert_eq!(
-            field(outputs, &format!("macos_runner_{id}")),
-            format!("${{{{ steps.macos.outputs.{id} }}}}")
+            field(outputs, &format!("macos_runner_{output}")),
+            format!("${{{{ steps.macos.outputs.{output} }}}}")
         );
         let j = job(&wf, id).expect("a job per macOS leg");
         let entry = leg(j, "darwin/arm64").expect("a darwin/arm64 leg");
         assert_eq!(
             field(entry, "runs-on"),
-            format!("${{{{ needs.gate.outputs.macos_runner_{id} }}}}"),
+            format!("${{{{ needs.gate.outputs.macos_runner_{output} }}}}"),
             "`{id}`"
         );
         assert!(
@@ -940,33 +926,29 @@ fn the_gate_picks_the_macos_runners() {
     const TAG: (&str, &str) = ("push", "refs/tags/master");
     const PR: (&str, &str) = ("pull_request", "refs/pull/1/merge");
     const FREE: &str = "macos-latest";
-    const NONE: [bool; 2] = [false; 2];
-    const ALL: [bool; 2] = [true; 2];
-    let set = ["def", "m-b", "m-t", "p-b", "p-t"];
-    let only_default = ["def", "", "", "", ""];
-    let unset = [""; 5];
-    // ((event, ref), same repo, [build, test] labels, VARS' values,
-    //  [build, test] runners)
+    let set = ["def", "m-b", "m-t", "p-b"];
+    let only_default = ["def", "", "", ""];
+    let unset = [""; 4];
+    // ((event, ref), same repo, the build label, VARS' values, the build's
+    //  runner, the test's: a PR's is `test-darwin.yml`'s to pick)
     let cases = [
-        (PUSH, false, NONE, set, ["m-b", "m-t"]),
+        (PUSH, false, false, set, "m-b", Some("m-t")),
         // The master runners are for master alone.
-        (OTHER_BRANCH, false, NONE, set, ["def"; 2]),
-        (TAG, false, NONE, set, ["def"; 2]),
-        (PR, true, NONE, set, ["def"; 2]),
-        (PR, true, [true, false], set, ["p-b", "def"]),
-        (PR, true, [false, true], set, ["def", "p-t"]),
-        (PR, true, ALL, set, ["p-b", "p-t"]),
-        (PR, false, NONE, set, [FREE; 2]),
-        (PR, false, ALL, set, [FREE; 2]),
-        (PUSH, false, NONE, only_default, ["def"; 2]),
-        (PR, true, ALL, only_default, ["def"; 2]),
+        (OTHER_BRANCH, false, false, set, "def", Some("def")),
+        (TAG, false, false, set, "def", Some("def")),
+        (PR, true, false, set, "def", None),
+        (PR, true, true, set, "p-b", None),
+        (PR, false, false, set, FREE, None),
+        (PR, false, true, set, FREE, None),
+        (PUSH, false, false, only_default, "def", Some("def")),
+        (PR, true, true, only_default, "def", None),
         // Never the free runner: only a fork gets that.
-        (PUSH, false, NONE, unset, [""; 2]),
-        (PR, true, ALL, unset, [""; 2]),
-        (PR, true, NONE, unset, [""; 2]),
-        (PR, false, ALL, unset, [FREE; 2]),
+        (PUSH, false, false, unset, "", Some("")),
+        (PR, true, true, unset, "", None),
+        (PR, true, false, unset, "", None),
+        (PR, false, true, unset, FREE, None),
     ];
-    for ((event, git_ref), same_repo, labels, vars, [build, test]) in cases {
+    for ((event, git_ref), same_repo, label, vars, build, test) in cases {
         let dir = tempfile::tempdir().expect("tempdir");
         let output = dir.path().join("github_output");
         let ran = std::process::Command::new("bash")
@@ -976,17 +958,17 @@ fn the_gate_picks_the_macos_runners() {
             .env("EVENT", event)
             .env("REF", git_ref)
             .env("SAME_REPO", same_repo.to_string())
-            .env("PREMIUM_BUILD", labels[0].to_string())
-            .env("PREMIUM_TEST", labels[1].to_string())
+            .env("PREMIUM_BUILD", label.to_string())
             .envs(VARS.into_iter().zip(vars))
             .output()
             .expect("running the runner script with bash");
         let what = format!(
-            "event={event} ref={git_ref} same_repo={same_repo} labels={labels:?} vars={vars:?}"
+            "event={event} ref={git_ref} same_repo={same_repo} label={label} vars={vars:?}"
         );
         assert!(ran.status.success(), "{what}: the script failed: {ran:?}");
         let written = std::fs::read_to_string(&output).expect("reading $GITHUB_OUTPUT");
-        assert_eq!(written, format!("build={build}\ntest={test}\n"), "{what}");
+        let test = test.map(|t| format!("test={t}\n")).unwrap_or_default();
+        assert_eq!(written, format!("build={build}\n{test}"), "{what}");
     }
 }
 
@@ -1006,6 +988,26 @@ fn go_e2e_jobs_are_behind_the_gate() {
             "`{id}` does not wait for `gate`, so it runs on stacked PRs"
         );
     }
+}
+
+/// `cleanup` deletes the tree every job starts from, so it waits for each job a
+/// re-run could still need, and keeps the tree when one failed or was cancelled.
+#[test]
+fn cleanup_keeps_the_tree_a_rerun_needs() {
+    let wf = parsed();
+    let cleanup = job(&wf, "cleanup").expect("a `cleanup` job");
+    assert_eq!(
+        field(cleanup, "if"),
+        "${{ !cancelled() && needs.gen.result == 'success' \
+         && !contains(needs.*.result, 'failure') \
+         && !contains(needs.*.result, 'cancelled') }}"
+    );
+    // `needs.*` is the direct ones. A job behind a failed one is `skipped`,
+    // which the condition lets through. A failed `gate` skips `gen`.
+    let mut before = needs_closure(&wf, "cleanup");
+    before.remove("gate");
+    let direct: BTreeSet<String> = needs_of(cleanup).into_iter().collect();
+    assert_eq!(direct, before, "`cleanup` does not see these jobs fail");
 }
 
 /// Lint runs on every supported platform, each leg in the `lint` job, and no
@@ -1036,6 +1038,19 @@ fn every_platform_lints_in_its_own_job() {
         "`test` runs `lint`, which puts it on that test job's critical path; \
          lint belongs to the `lint` job"
     );
+}
+
+/// The job that tests `coord` on a push, with its matrix entry. A PR's
+/// darwin/arm64 is `test-darwin.yml`'s, which `darwin_test.rs` holds equal.
+fn test_leg<'a>(wf: &'a Value, coord: &str) -> (&'a Value, &'a Value) {
+    let id = if coord == "darwin/arm64" {
+        "test_darwin"
+    } else {
+        "test"
+    };
+    let j = job(wf, id).unwrap_or_else(|| panic!("no `{id}` job"));
+    let entry = leg(j, coord).unwrap_or_else(|| panic!("`{id}` has no {coord} leg"));
+    (j, entry)
 }
 
 /// The `strategy.matrix.include` entry of `job` for `os/arch`.
@@ -1075,18 +1090,21 @@ fn excluded_by(scope: &str) -> BTreeSet<&str> {
 #[test]
 fn test_plus_go_e2e_covers_the_workspace() {
     let wf = parsed();
-    let test = job(&wf, "test").expect("a `test` job");
-    let mut legs = coords(test);
+    let mut legs: Vec<String> = ["test", "test_darwin"]
+        .into_iter()
+        .filter_map(|id| job(&wf, id))
+        .flat_map(coords)
+        .collect();
     legs.sort();
-    assert_eq!(legs, PLATFORMS, "`test` has one leg per supported platform");
-    let step = step_running_exactly(test, "tst").expect("`test` runs `tst`");
-    assert_eq!(
-        env_of(step, "TST_SCOPE"),
-        Some("${{ matrix.tst-scope }}"),
-        "each leg's scope is its matrix entry's"
-    );
+    assert_eq!(legs, PLATFORMS, "one test leg per supported platform");
     for coord in PLATFORMS {
-        let entry = leg(test, coord).expect("a matrix entry per leg");
+        let (test, entry) = test_leg(&wf, coord);
+        let step = step_running_exactly(test, "tst").expect("the job runs `tst`");
+        assert_eq!(
+            env_of(step, "TST_SCOPE"),
+            Some("${{ matrix.tst-scope }}"),
+            "{coord}: the leg's scope is its matrix entry's"
+        );
         let mut excluded = excluded_by(field(entry, "tst-scope"));
         if coord != "linux/amd64" {
             assert!(
@@ -1129,23 +1147,22 @@ fn test_plus_go_e2e_covers_the_workspace() {
 #[test]
 fn go_smoke_runs_inside_tst() {
     let wf = parsed();
-    let test = job(&wf, "test").expect("a `test` job");
-    let step = step_running_exactly(test, "tst").expect("`test` runs `tst`");
-    assert_eq!(
-        env_of(step, "NEXTEST_PROFILE"),
-        Some("${{ matrix.nextest-profile }}")
-    );
-    assert_eq!(
-        env_of(step, "HEPH_E2E_DEVENV_GO_SMOKE"),
-        Some("${{ matrix.go-smoke }}")
-    );
-    assert_eq!(
-        env_of(step, "HEPH_E2E_DEVENV"),
-        None,
-        "HEPH_E2E_DEVENV would run crates/e2e's devenv suite too"
-    );
     for coord in PLATFORMS {
-        let entry = leg(test, coord).expect("a matrix entry per leg");
+        let (test, entry) = test_leg(&wf, coord);
+        let step = step_running_exactly(test, "tst").expect("the job runs `tst`");
+        assert_eq!(
+            env_of(step, "NEXTEST_PROFILE"),
+            Some("${{ matrix.nextest-profile }}")
+        );
+        assert_eq!(
+            env_of(step, "HEPH_E2E_DEVENV_GO_SMOKE"),
+            Some("${{ matrix.go-smoke }}")
+        );
+        assert_eq!(
+            env_of(step, "HEPH_E2E_DEVENV"),
+            None,
+            "HEPH_E2E_DEVENV would run crates/e2e's devenv suite too"
+        );
         let (profile, smoke) = if coord == "linux/amd64" {
             ("ci", "")
         } else {
@@ -1337,9 +1354,10 @@ fn test_steps_record_no_backtrace_in_errors() {
 
 /// Jobs whose result says something about the code rather than about the
 /// artifacts. Publishing must never wait on one of them.
-const CHECK_JOBS: [&str; 8] = [
+const CHECK_JOBS: [&str; 9] = [
     "lint",
     "test",
+    "test_darwin",
     "go_e2e_build",
     "go_e2e",
     "go_e2e_count",
@@ -1440,6 +1458,7 @@ fn only_release_promotes_to_mainline() {
         "manifests",
         "lint",
         "test",
+        "test_darwin",
         "go_e2e",
         "go_e2e_count",
         "bin_e2e",
@@ -1826,8 +1845,9 @@ fn a_run_uses_three_macos_jobs() {
     mac_jobs.sort();
     assert_eq!(
         mac_jobs,
-        ["bin_e2e", "build", "test"],
-        "the jobs that take a macOS runner; run a new one on Linux if it can"
+        ["bin_e2e", "build", "test_darwin"],
+        "the jobs that take a macOS runner; run a new one on Linux if it can. \
+         On a PR, `test-darwin.yml` has the third"
     );
 }
 
@@ -1856,7 +1876,7 @@ fn master_always_builds_heph_bench() {
         "BUILD_BENCH is not true for every push: {inner}"
     );
     assert!(
-        arms.iter().any(|a| a.contains("'ci/perf-test'")),
+        arms.contains(&"needs.gate.outputs.perf == 'true'"),
         "BUILD_BENCH must be true for a PR labelled ci/perf-test, which runs \
          perfbench against this build: {inner}"
     );
@@ -1873,9 +1893,15 @@ fn master_always_builds_heph_bench() {
     );
     let perf = job(&wf, "perfbench").expect("a `perfbench` job");
     assert!(
-        field(perf, "if").contains("'ci/perf-test'"),
+        field(perf, "if").contains("needs.gate.outputs.perf == 'true'"),
         "perfbench and BUILD_BENCH key on the same label"
     );
+    for (id, j) in [("build", build), ("perfbench", perf)] {
+        assert!(
+            needs_of(j).iter().any(|n| n == "gate"),
+            "`{id}` reads needs.gate but does not need it, so the label is never seen"
+        );
+    }
 }
 
 fn workflow_script(name: &str) -> std::path::PathBuf {
