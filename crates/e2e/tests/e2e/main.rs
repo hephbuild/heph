@@ -80,6 +80,7 @@ mod gh_release_asset;
 mod glob_metachar_package;
 mod go_format_glob;
 mod group;
+mod group_by_pattern;
 mod group_scoped_keys;
 mod group_selection;
 mod hashin_mode;

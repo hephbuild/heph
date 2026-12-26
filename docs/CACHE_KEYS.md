@@ -165,6 +165,11 @@ It runs, or is found in a cache, before anything that needs its files:
   tree, and before a frozen run reports a difference;
 - when you ask for it by name.
 
+A pattern such as `//...`, or a label, runs an `"inputs"` target it matches,
+unless that is in a cache. The members of a transparent `group` it matches are
+treated the same way: a cached one does not run the `"inputs"` targets it was
+built with.
+
 A cache hit whose files nobody asks for does not run it. Neither does writing
 a cached `codegen = "copy"` output to the tree, so a generated file that names
 a path on the machine that made it can name one that does not exist here.

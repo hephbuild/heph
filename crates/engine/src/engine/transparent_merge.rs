@@ -3,7 +3,8 @@
 //! as that member's own reference selects it (D2), so a member `:m|y`
 //! contributes its `y` group alone, as it does to a consumer's key.
 //!
-//! Every member read goes through [`Engine::result_for`]; `tests/root`'s
+//! Every member read goes through [`Engine::result_for`], or
+//! [`Engine::result_for_no_files`] when no files are asked for; `tests/root`'s
 //! `consumer_reads_go_through_result_for` gate refuses a direct
 //! `result_addr` here (D9).
 
@@ -46,9 +47,21 @@ pub(crate) fn distinct_members<'a>(inputs: impl IntoIterator<Item = &'a Input>) 
     out
 }
 
+/// How a transparent target is read: what
+/// [`transparent_result`](Engine::transparent_result) is asked for.
+pub(crate) struct GroupRead<'a> {
+    pub(crate) outputs: &'a OutputMatcher,
+    pub(crate) opts: &'a ResultOptions,
+    pub(crate) is_top: bool,
+    /// Whether the members' hashes are enough: their files are not fetched
+    /// ([`Engine::result_for_no_files`]), in a nested group too, and the
+    /// merged result has hashes and no artifacts.
+    pub(crate) no_files: bool,
+}
+
 impl Engine {
     /// The result of the transparent target `addr`, whose def is `def`: the
-    /// results of the members `outputs` selects ([`select`], the function
+    /// results of the members `read.outputs` selects ([`select`], the function
     /// expansion uses, so a read takes what a consumer's records key: K4),
     /// merged in declaration order.
     pub(crate) async fn transparent_result(
@@ -56,10 +69,14 @@ impl Engine {
         rs: Arc<RequestState>,
         addr: &Addr,
         def: &ExtendedTargetDef,
-        outputs: &OutputMatcher,
-        opts: &ResultOptions,
-        is_top: bool,
+        read: GroupRead<'_>,
     ) -> anyhow::Result<Arc<EResult>> {
+        let GroupRead {
+            outputs,
+            opts,
+            is_top,
+            no_files,
+        } = read;
         let selection = match select(&def.target_def, outputs) {
             Ok(selection) => selection,
             Err(refusal) => {
@@ -163,10 +180,11 @@ impl Engine {
                     // to memoize), so a deep group chain nests one boxed
                     // poll frame per level. See the pinned 2 MiB
                     // deep_transparent_group test.
-                    crate::engine::grow_stack::grow_stack(
-                        engine.result_for(rs, &member, &opts),
-                    )
-                    .await
+                    let result = match no_files {
+                        true => engine.result_for_no_files(rs, &member, &opts),
+                        false => engine.result_for(rs, &member, &opts),
+                    };
+                    crate::engine::grow_stack::grow_stack(result).await
                 })
             })
             .collect();

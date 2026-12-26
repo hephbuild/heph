@@ -19,6 +19,7 @@ use crate::host_paths::{Knobs, engine, write_pkg};
 use anyhow::Context as _;
 use heph::engine::{Engine, OutputMatcher, ResultOptions};
 use heph::htaddr::parse_addr;
+use heph::htmatcher::Matcher;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -189,9 +190,9 @@ target(name = "miss", driver = "bash", deps = {"in": [":tool"]}, out = "m.txt",
 const REALIZE: &str = r#"
 target(name = "hp", driver = "hostpaths", out = "o.txt", cache = {"remote": False, "key_on": "inputs"},
        run = "touch @STORE@/started; while [ -e @STORE@/slow ]; do sleep 0.05; done; echo $RANDOM$RANDOM > $OUT")
-target(name = "mid", driver = "bash", deps = {"in": ["//pkg:hp"]}, out = "m.txt",
+target(name = "mid", driver = "bash", deps = {"in": ["//pkg:hp"]}, out = "m.txt", labels = ["mids"],
        run = "test -e @STORE@/path || exit 7; echo mid > $OUT")
-target(name = "mid2", driver = "bash", deps = {"in": ["//pkg:hp"]}, out = "m2.txt",
+target(name = "mid2", driver = "bash", deps = {"in": ["//pkg:hp"]}, out = "m2.txt", labels = ["mids"],
        run = "test -e @STORE@/path || exit 7; echo mid2 > $OUT")
 target(name = "both", driver = "bash", deps = {"in": ["//pkg:mid", "//pkg:mid2"]}, out = "b.txt",
        run = "cat $SRC_IN > $OUT")
@@ -199,6 +200,8 @@ target(name = "test", driver = "bash", deps = {"in": ["//pkg:mid"]}, out = "t.tx
        run = "test -e @STORE@/path || exit 7; cat $SRC_IN > $OUT")
 target(name = "g", driver = "group", deps = ["//pkg:hp"])
 target(name = "forced", driver = "group", deps = ["//pkg:test"])
+target(name = "of_mids", driver = "group", deps = ["//pkg:mid", "//pkg:mid2"], labels = ["grouped"])
+target(name = "of_group", driver = "group", deps = ["//pkg:of_mids", "//pkg:test"], labels = ["grouped"])
 target(name = "through_group", driver = "bash", deps = {"in": ["//pkg:g"]}, out = "o.txt",
        run = "echo a > $OUT")
 target(name = "through_hash", driver = "bash", hash_deps = ["//pkg:hp"], out = "o.txt",
@@ -1045,6 +1048,38 @@ async fn an_in_place_write_back_realizes_before_a_change() -> anyhow::Result<()>
     Ok(())
 }
 
+/// `heph run` of the targets labelled `label`: how many resolved, else what
+/// failed, by address.
+async fn labelled(engine: &Arc<Engine>, label: &str) -> anyhow::Result<Result<usize, Vec<String>>> {
+    let rs = engine.new_state();
+    let matcher = Matcher::Label(label.to_owned());
+    let opts = ResultOptions::default();
+    let run = Arc::clone(engine).result(rs.clone(), &matcher, OutputMatcher::None, &opts);
+    let res = tokio::time::timeout(std::time::Duration::from_secs(60), run).await?;
+    let failures = rs.take_failures();
+    drain(rs).await;
+    Ok(match failures.is_empty() {
+        true => Ok(res?.ok.len()),
+        false => Err(failures.iter().map(|f| f.addr.format()).collect()),
+    })
+}
+
+/// A cached dependent in a group a pattern matched, a nested one too, is a hit
+/// that runs nothing, as it is when the pattern matches it. Naming the group
+/// asks for its files, so runs what they rest on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cold_hit_in_a_matched_group_runs_nothing() -> anyhow::Result<()> {
+    let fleet = Fleet::new()?;
+    let warm = ["//pkg:mid", "//pkg:mid2", "//pkg:test"];
+    let cold = fleet.cold("x", &warm).await?;
+    assert_eq!(labelled(&cold.engine, "grouped").await?, Ok(2));
+    assert_eq!(cold.runs(), 0, "a matched group ran it");
+    let named = cold.files("//pkg:of_group", ResultOptions::default());
+    assert_eq!(named.await?, Ok(()));
+    assert_eq!(cold.runs(), 1);
+    Ok(())
+}
+
 /// A broken one fails only what has to run, and is the one blamed.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_broken_one_fails_only_a_miss() -> anyhow::Result<()> {
@@ -1057,6 +1092,56 @@ async fn a_broken_one_fails_only_a_miss() -> anyhow::Result<()> {
         cold.files("//pkg:test", ResultOptions::default()).await?,
         Err(vec!["//pkg:hp".to_owned()])
     );
+    Ok(())
+}
+
+/// Dependents a pattern matched, all on the remote: each is a hit, and what
+/// they are built over runs nowhere. A second one is served from here.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cold_hit_by_pattern_runs_nothing() -> anyhow::Result<()> {
+    let fleet = Fleet::new()?;
+    let cold = fleet.cold("x", &["//pkg:mid", "//pkg:mid2"]).await?;
+    for pass in ["cold", "warm"] {
+        assert_eq!(labelled(&cold.engine, "mids").await?, Ok(2), "{pass}");
+        assert_eq!(cold.runs(), 0, "{pass}");
+    }
+    // The hits are real: their files need it.
+    let files = cold.files("//pkg:mid2", ResultOptions::default());
+    assert_eq!(files.await?, Ok(()));
+    assert_eq!(cold.runs(), 1);
+    Ok(())
+}
+
+/// H5: run again with another output, an `"inputs"` target leaves its
+/// dependents cached. With `"output"` they are built again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_output_leaves_dependents_cached() -> anyhow::Result<()> {
+    // Under the counting driver, whose targets may not upload their files.
+    let inputs = BUILD
+        .replace("driver = \"bash\"", "driver = \"hostpaths\"")
+        .replace("\"m.txt\"", "\"m.txt\", cache = {\"remote\": False}");
+    let output = inputs.replace("\"inputs\"", "\"output\"");
+    for (build, reruns) in [(inputs, 0), (output, 1)] {
+        let root = hcore::fsutil::tempdir()?;
+        write_pkg(root.path(), &build);
+        let knobs = knobs(root.path());
+        let engine = engine(root.path(), &knobs, None)?;
+        assert_eq!(
+            files(&engine, "//pkg:mid", ResultOptions::default()).await?,
+            Ok(())
+        );
+        let forced = ResultOptions {
+            force: true,
+            ..Default::default()
+        };
+        assert_eq!(files(&engine, "//pkg:hp", forced).await?, Ok(()));
+        assert_eq!(knobs.runs("hp"), 2);
+        assert_eq!(
+            files(&engine, "//pkg:mid", ResultOptions::default()).await?,
+            Ok(())
+        );
+        assert_eq!((knobs.runs("hp"), knobs.runs("mid")), (2, 1 + reruns));
+    }
     Ok(())
 }
 
