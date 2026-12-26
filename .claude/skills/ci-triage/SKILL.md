@@ -28,10 +28,10 @@ take a minute to appear, and `gh pr checks` meanwhile prints "no checks reported
 Wait with `gh run watch "$RUN" --exit-status`, using `run_in_background`, never a sleep loop. Read the
 result from `gh run view "$RUN" --json conclusion,jobs`, not from the watcher alone.
 
-If the run was skipped, the PR is a middle layer of a stack: its base is not `master`, and another
-open PR is stacked on it. The `gate` job's notice names that PR. Its run builds this layer's
+If the run was skipped, or cancelled with no newer one, another open PR is stacked on this one, and
+only the top of a stack builds. The `gate` job's notice names that PR. The top's run builds this layer's
 changes too, so triage that PR instead. Don't rerun the skip, and don't add `ci/force-ci`: Actions
-concurrency is limited, and a forced middle layer is one more full run in the queue that tells you
+concurrency is limited, and a forced lower layer is one more full run in the queue that tells you
 nothing new (see CLAUDE.md, "Stacked PRs"). If the top was skipped, the gate's answer is stale: it
 was decided while a PR above it was still open. `gh run rerun <run-id>` fixes it: the gate lists
 the stacked PRs again, live.
@@ -49,8 +49,10 @@ which reads as a pass.
 
 ## 3. Classify, in this order
 
-1. **Stacked base.** `gh pr view --json baseRefName`. If the base is not `master`, run `gh pr checks <base-pr>`.
-   If the same job is red there, the failure is **INHERITED**. Say so; the fix belongs in the base.
+1. **Stacked base.** `gh pr view --json baseRefName`. If the base is not `master`, this run tested every layer
+   below too, and is the only run they have: the checks on the base PR are copies of it, not evidence.
+   Compare the failing test and the code it covers with `git diff origin/<base>...HEAD`. If this layer
+   touches neither and a lower one does, the failure is **INHERITED**. Name that layer; the fix belongs there.
 2. **Known flakes.** If the signature matches, rerun the failed jobs with `gh run rerun "$RUN" --failed`:
 
    | Signature | Where | What it is |

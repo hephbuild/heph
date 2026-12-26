@@ -13,14 +13,15 @@ import (
 )
 
 // fakeGitHub serves GETs from fixtures keyed by path (plus `head` for the PR
-// list), records each status posted, and answers 404 to anything else — so a
-// case also proves what the mirror does *not* ask.
+// list), records each status and check run posted, and answers 404 to anything
+// else — so a case also proves what the mirror does *not* ask.
 type fakeGitHub struct {
-	t        *testing.T
-	mu       sync.Mutex
-	fixtures map[string]any
-	posts    []post
-	hits     map[string]bool
+	t         *testing.T
+	mu        sync.Mutex
+	fixtures  map[string]any
+	posts     []post
+	checkRuns []string // "<sha> <name> <conclusion>"
+	hits      map[string]bool
 }
 
 type post struct{ sha, context, state, description, url string }
@@ -52,9 +53,28 @@ func stack(t *testing.T) *fakeGitHub {
 		}},
 	}
 	f.jobs(map[string]any{"Gate": "success", "Test linux/amd64": "success", "Lint darwin/arm64": "success"})
-	f.compare("s2", "ahead")
-	f.compare("s3", "ahead")
+	for _, layer := range []string{"s1", "s2", "s3"} {
+		f.compare(layer, "ahead")
+		f.own(layer, own{"Test ${{ matrix.os }}/${{ matrix.arch }}", "skipped"})
+	}
 	return f
+}
+
+// own is a check run of a layer's own; a nil conclusion is one still running.
+type own struct {
+	name       string
+	conclusion any
+}
+
+// own sets the check runs on a layer's head, oldest first.
+func (f *fakeGitHub) own(sha string, runs ...own) {
+	var body []any
+	for i, r := range runs {
+		body = append(body, map[string]any{"id": i + 1, "name": r.name, "conclusion": r.conclusion})
+	}
+	// Newest first, so taking the last one listed is not taking the newest.
+	slices.Reverse(body)
+	f.fixtures["commits/"+sha+"/check-runs?page=1"] = map[string]any{"check_runs": body}
 }
 
 func (f *fakeGitHub) run(body any) { f.fixtures["actions/runs/7"] = body }
@@ -90,6 +110,19 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "no token", http.StatusUnauthorized)
 		return
 	}
+	if r.Method == http.MethodPost && path == "check-runs" {
+		var b struct {
+			Name, Status, Conclusion string
+			HeadSHA                  string `json:"head_sha"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&b); err != nil || b.Status != "completed" {
+			http.Error(w, "not a completed check run", http.StatusBadRequest)
+			return
+		}
+		f.checkRuns = append(f.checkRuns, b.HeadSHA+" "+b.Name+" "+b.Conclusion)
+		w.WriteHeader(http.StatusCreated)
+		return
+	}
 	if r.Method == http.MethodPost {
 		sha, ok := strings.CutPrefix(path, "statuses/")
 		if !ok {
@@ -113,9 +146,9 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		key += "?head=" + r.URL.Query().Get("head")
-	case strings.HasSuffix(path, "/jobs"):
+	case strings.HasSuffix(path, "/jobs"), strings.HasSuffix(path, "/check-runs"):
 		if r.URL.Query().Get("filter") != "latest" {
-			http.Error(w, "the mirror reads each job's latest attempt", http.StatusBadRequest)
+			http.Error(w, "the mirror reads each one's latest attempt", http.StatusBadRequest)
 			return
 		}
 		key += "?page=" + r.URL.Query().Get("page")
@@ -148,55 +181,169 @@ func (f *fakeGitHub) mirror(t *testing.T) ([]post, string) {
 	return posts, out.String()
 }
 
-func both(sha, test, lint string) []post {
-	return []post{
-		{sha, "Lint darwin/arm64", lint, "#4's run: " + lint, "https://ci/Lint darwin/arm64"},
-		{sha, "Test linux/amd64", test, "#4's run: " + test, "https://ci/Test linux/amd64"},
+// passed is a pass of each of the required checks on each of the layers shas.
+func passed(checks []string, shas ...string) []post {
+	var posts []post
+	for _, sha := range shas {
+		for _, c := range checks {
+			posts = append(posts, post{sha, c, "success", "#4's run: success", "https://ci/" + c})
+		}
 	}
+	return posts
 }
 
-// The top's green run makes every middle layer carry each required check,
-// green, and leaves the bottom (its own run) and the top (its own checks)
-// alone.
-func TestTheTopsRunReachesEveryMiddleLayer(t *testing.T) {
-	posts, _ := stack(t).mirror(t)
-	want := slices.Concat(both("s2", "success", "success"), both("s3", "success", "success"))
-	if !slices.Equal(posts, want) {
-		t.Fatalf("posted\n%v\nwant\n%v", posts, want)
-	}
-}
+var both = []string{"Lint darwin/arm64", "Test linux/amd64"}
 
-// A red check in the top's run is red on the layers too, not left pending:
-// the PR page then says which run to read.
-func TestAFailedCheckIsMirroredAsAFailure(t *testing.T) {
+// The top's green run makes every layer below it carry each required check,
+// green, the bottom included, and leaves the top (its own checks) alone. A
+// layer whose own run was skipped has nothing to replace: no check run.
+func TestTheTopsRunReachesEveryLayerBelow(t *testing.T) {
 	f := stack(t)
-	f.jobs(map[string]any{"Test linux/amd64": "failure", "Lint darwin/arm64": "success"})
 	posts, _ := f.mirror(t)
-	want := slices.Concat(both("s2", "failure", "success"), both("s3", "failure", "success"))
-	if !slices.Equal(posts, want) {
+	if want := passed(both, "s1", "s2", "s3"); !slices.Equal(posts, want) {
+		t.Fatalf("posted\n%v\nwant\n%v", posts, want)
+	}
+	if len(f.checkRuns) != 0 {
+		t.Fatalf("posted check runs %q", f.checkRuns)
+	}
+}
+
+// A two-layer stack: the bottom is the only layer below the top.
+func TestABottomDirectlyUnderTheTop(t *testing.T) {
+	f := stack(t)
+	f.pr(4, "b1", "s4")
+	posts, _ := f.mirror(t)
+	if want := passed(both, "s1"); !slices.Equal(posts, want) {
 		t.Fatalf("posted\n%v\nwant\n%v", posts, want)
 	}
 }
 
-// Dispatched on a run still going: its checks are pending, and pending is
-// what the layers get.
-func TestAnUnfinishedCheckIsPending(t *testing.T) {
+// Stacking a PR on a layer cancels the layer's run. The cancelled check blocks
+// it whatever the status says, so the top's pass replaces it, and nothing else
+// of the layer's own is touched.
+func TestACancelledCheckIsReplacedByTheTopsPass(t *testing.T) {
+	const check = "Test linux/amd64"
+	cases := []struct {
+		what string
+		runs []own
+		top  string
+		want []string
+	}{
+		{"cancelled", []own{{check, "cancelled"}}, "success", []string{"s1 " + check + " success"}},
+		{"cancelled again after a pass", []own{{check, "success"}, {check, "cancelled"}}, "success", []string{"s1 " + check + " success"}},
+		{"cancelled, then built", []own{{check, "cancelled"}, {check, "success"}}, "success", nil},
+		{"failed by itself", []own{{check, "failure"}}, "success", nil},
+		{"still running", []own{{check, nil}}, "success", nil},
+		{"cancelled, and the top is red", []own{{check, "cancelled"}}, "failure", nil},
+		{"another check cancelled", []own{{"Codegen", "cancelled"}}, "success", nil},
+	}
+	for _, c := range cases {
+		t.Run(c.what, func(t *testing.T) {
+			f := stack(t)
+			f.jobs(map[string]any{check: c.top, "Lint darwin/arm64": "success"})
+			f.own("s1", c.runs...)
+			f.mirror(t)
+			if !slices.Equal(f.checkRuns, c.want) {
+				t.Fatalf("posted check runs %q, want %q", f.checkRuns, c.want)
+			}
+		})
+	}
+}
+
+// A check the top did not pass is left missing on the layers, which blocks
+// them. Nothing but a pass is ever posted, not even on a layer that passed the
+// check by itself: a status cannot be deleted, so a failed one would block that
+// layer for good once it is taken off the stack. The log names the check.
+func TestOnlyPassesArePosted(t *testing.T) {
+	for what, conclusion := range map[string]any{
+		"failed": "failure", "cancelled": "cancelled", "skipped": "skipped", "still running": nil,
+	} {
+		t.Run(what, func(t *testing.T) {
+			f := stack(t)
+			f.jobs(map[string]any{"Test linux/amd64": conclusion, "Lint darwin/arm64": "success"})
+			f.own("s1", own{"Test linux/amd64", "success"})
+			posts, out := f.mirror(t)
+			if want := passed([]string{"Lint darwin/arm64"}, "s1", "s2", "s3"); !slices.Equal(posts, want) {
+				t.Fatalf("posted\n%v\nwant\n%v", posts, want)
+			}
+			if !strings.Contains(out, `"Test linux/amd64" is`) {
+				t.Fatalf("the log does not name the check that blocks the layers:\n%s", out)
+			}
+		})
+	}
+}
+
+// How a layer's head relates to the commit that was built, in the compare
+// API's words. Only a tree that holds the layer vouches for it.
+func TestWhichTreesHoldALayer(t *testing.T) {
+	for status, holds := range map[string]bool{
+		"ahead": true, "identical": true, "behind": false, "diverged": false,
+	} {
+		t.Run(status, func(t *testing.T) {
+			f := stack(t)
+			f.compare("s1", status)
+			posts, out := f.mirror(t)
+			want := passed(both, "s2", "s3")
+			if holds {
+				want = passed(both, "s1", "s2", "s3")
+			}
+			if !slices.Equal(posts, want) {
+				t.Fatalf("posted\n%v\nwant\n%v", posts, want)
+			}
+			if warned := strings.Contains(out, "#1's head s1 is not in the tree"); warned == holds {
+				t.Fatalf("warned = %v\n%s", warned, out)
+			}
+		})
+	}
+}
+
+// A base with no open PR ends the walk: the layers above it got theirs.
+func TestABrokenChainStopsThere(t *testing.T) {
 	f := stack(t)
-	f.jobs(map[string]any{"Test linux/amd64": nil, "Lint darwin/arm64": "success"})
-	posts, _ := f.mirror(t)
-	want := slices.Concat(both("s2", "pending", "success"), both("s3", "pending", "success"))
-	if !slices.Equal(posts, want) {
+	f.fixtures["pulls?head=o:b2"] = []any{}
+	posts, out := f.mirror(t)
+	if want := passed(both, "s3"); !slices.Equal(posts, want) {
 		t.Fatalf("posted\n%v\nwant\n%v", posts, want)
+	}
+	if !strings.Contains(out, `::warning title=Stack status::no single open PR has "b2"`) {
+		t.Fatalf("no warning:\n%s", out)
+	}
+}
+
+// A cancelled check on the second page of a layer's check runs is replaced.
+func TestCheckRunsArePaged(t *testing.T) {
+	f := stack(t)
+	var filler []own
+	for i := range 100 {
+		filler = append(filler, own{fmt.Sprintf("filler %d", i), "success"})
+	}
+	f.own("s1", filler...)
+	f.fixtures["commits/s1/check-runs?page=2"] = map[string]any{"check_runs": []any{
+		map[string]any{"id": 900, "name": "Test linux/amd64", "conclusion": "cancelled"},
+	}}
+	f.mirror(t)
+	if want := []string{"s1 Test linux/amd64 success"}; !slices.Equal(f.checkRuns, want) {
+		t.Fatalf("posted check runs %q, want %q", f.checkRuns, want)
+	}
+}
+
+// A failure of the layer's own blocks it whatever the top says, so the log
+// says which job to rerun.
+func TestALayersOwnFailureIsNamed(t *testing.T) {
+	f := stack(t)
+	f.own("s1", own{"Test linux/amd64", "failure"})
+	if _, out := f.mirror(t); !strings.Contains(out, `#1's own "Test linux/amd64" concluded failure`) {
+		t.Fatalf("no warning:\n%s", out)
 	}
 }
 
 // A layer pushed without the top rebased onto it is not in the tree that ran:
-// it gets nothing, and the layer under it, which is, still does.
+// it gets nothing, and the layers under it, which are, still do.
 func TestALayerOutsideTheTopsTreeGetsNothing(t *testing.T) {
 	f := stack(t)
 	f.compare("s3", "diverged")
 	posts, out := f.mirror(t)
-	if want := both("s2", "success", "success"); !slices.Equal(posts, want) {
+	if want := passed(both, "s1", "s2"); !slices.Equal(posts, want) {
 		t.Fatalf("posted\n%v\nwant\n%v", posts, want)
 	}
 	if !strings.Contains(out, "#3's head s3 is not in the tree") {
@@ -217,7 +364,7 @@ func TestJobsArePaged(t *testing.T) {
 		map[string]any{"name": "Lint darwin/arm64", "conclusion": "success", "html_url": "https://ci/Lint darwin/arm64"},
 	}}
 	posts, _ := f.mirror(t)
-	if len(posts) != 4 {
+	if len(posts) != 6 {
 		t.Fatalf("posted %v", posts)
 	}
 }
@@ -229,7 +376,12 @@ func TestARunThatVouchesForNothingPostsNothing(t *testing.T) {
 		what  string
 		setup func(*fakeGitHub)
 	}{
-		{"a middle layer's own run, whose matrix jobs never expanded", func(f *fakeGitHub) {
+		{"a run cancelled because a layer was stacked on it", func(f *fakeGitHub) {
+			f.run(map[string]any{"event": "pull_request", "conclusion": "cancelled",
+				"head_sha": "s4", "head_branch": "b4", "head_repository": map[string]any{"full_name": repo}})
+			f.jobs(map[string]any{"Test linux/amd64": "cancelled", "Lint darwin/arm64": "success"})
+		}},
+		{"a lower layer's own run, whose matrix jobs never expanded", func(f *fakeGitHub) {
 			f.jobs(map[string]any{
 				"Gate": "success",
 				"Test ${{ matrix.os }}/${{ matrix.arch }}": "skipped",
@@ -272,21 +424,31 @@ func TestARunThatVouchesForNothingPostsNothing(t *testing.T) {
 }
 
 // An API error fails the mirror rather than reading as "nothing to mirror".
+// The posts too: without `checks: write` a check run is a 403.
 func TestAnAPIErrorFails(t *testing.T) {
-	f := stack(t)
-	delete(f.fixtures, "compare/s3...s4")
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.Contains(r.URL.Path, "/compare/") {
-			http.Error(w, "boom", http.StatusBadGateway)
-			return
-		}
-		f.ServeHTTP(w, r)
-	}))
-	defer srv.Close()
-	gh := &github{api: srv.URL, repo: repo, token: "tok", client: srv.Client()}
-	var out strings.Builder
-	err := mirror(context.Background(), gh, "7", "master", &out)
-	if err == nil || !strings.Contains(err.Error(), "502") {
-		t.Fatalf("mirror = %v, want the 502\n%s", err, out.String())
+	for what, broken := range map[string]struct{ method, path string }{
+		"compare":          {http.MethodGet, "/compare/"},
+		"a layer's checks": {http.MethodGet, "/check-runs"},
+		"post a status":    {http.MethodPost, "/statuses/"},
+		"post a check run": {http.MethodPost, "/check-runs"},
+	} {
+		t.Run(what, func(t *testing.T) {
+			f := stack(t)
+			f.own("s3", own{"Test linux/amd64", "cancelled"})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == broken.method && strings.Contains(r.URL.Path, broken.path) {
+					http.Error(w, "boom", http.StatusForbidden)
+					return
+				}
+				f.ServeHTTP(w, r)
+			}))
+			defer srv.Close()
+			gh := &github{api: srv.URL, repo: repo, token: "tok", client: srv.Client()}
+			var out strings.Builder
+			err := mirror(context.Background(), gh, "7", "master", &out)
+			if err == nil || !strings.Contains(err.Error(), "403") {
+				t.Fatalf("mirror = %v, want the 403\n%s", err, out.String())
+			}
+		})
 	}
 }
