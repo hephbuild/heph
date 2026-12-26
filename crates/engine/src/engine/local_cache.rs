@@ -3849,7 +3849,11 @@ mod tests {
             assert_eq!(decoded_output(&engine, &def, "H").await, bytes, "{lost}");
             let stored = engine.local_cache.list_entry_names(&addr, "H");
             assert!(stored.expect("names").len() > 3, "{lost}: orphans landed");
-            engine.gc_entry(&addr, "H").expect("gc").expect("collected");
+            let entry = engine.gc_entry(&addr, "H").expect("gc");
+            assert!(
+                matches!(entry, crate::engine::gc::GcEntry::Deleted { .. }),
+                "{entry:?}"
+            );
             let left = engine.local_cache.list_entry_names(&addr, "H");
             assert_eq!(left.expect("names"), Vec::<String>::new(), "{lost}");
         }
@@ -3971,7 +3975,11 @@ mod tests {
                 .exists(&addr, "H", plain)
                 .expect("exists")
         );
-        engine.gc_entry(&addr, "H").expect("gc").expect("collected");
+        let entry = engine.gc_entry(&addr, "H").expect("gc");
+        assert!(
+            matches!(entry, crate::engine::gc::GcEntry::Deleted { .. }),
+            "{entry:?}"
+        );
         assert!(
             !engine
                 .local_cache

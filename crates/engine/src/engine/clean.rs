@@ -43,7 +43,7 @@
 
 use crate::engine::Engine;
 use crate::engine::discovery::Discovery;
-use crate::engine::gc::{bounded_join, emit_target_swept};
+use crate::engine::gc::{GcEntry, bounded_join, emit_target_swept};
 use crate::engine::request_state::RequestState;
 use crate::engine::result_lock::TargetGuard;
 use anyhow::{Context, Result};
@@ -71,8 +71,8 @@ pub struct CleanStats {
     pub revisions_removed: usize,
     /// Total bytes freed (summed from the manifests of the deleted revisions).
     pub bytes_removed: u64,
-    /// Selected targets with a revision that could not be deleted. Each is
-    /// logged and the run keeps going — one unwritable entry never aborts the
+    /// Selected targets with a revision that could not be deleted, one this heph
+    /// cannot read included. Each is logged and the run keeps going — one unwritable entry never aborts the
     /// rest, and what else the target lost is in the counts above.
     pub errored: usize,
     /// `<home>/runs/<id>/` run-log directories of hephs that ended without
@@ -378,10 +378,18 @@ impl Engine {
         else {
             return Ok(Revision::InUse);
         };
-        let freed = self
+        let entry = self
             .gc_entry(addr, hashin)
             .with_context(|| format!("clean: drop revision {hashin} of {addr}"))?;
-        Ok(freed.map_or(Revision::Kept, |bytes| Revision::Deleted { bytes }))
+        match entry {
+            GcEntry::Deleted { bytes } => Ok(Revision::Deleted { bytes }),
+            GcEntry::MaybeInUse => Ok(Revision::Kept),
+            // It was asked for, and it is still there.
+            GcEntry::Unreadable(why) => anyhow::bail!(
+                "kept revision {hashin} of {addr}, which this heph cannot read ({why}): \
+                 if a newer heph wrote it, clean it with that one"
+            ),
+        }
     }
 }
 
@@ -389,7 +397,8 @@ impl Engine {
 enum Revision {
     /// Left alone: something reads it.
     InUse,
-    /// Left alone: not one this heph may delete ([`Engine::gc_entry`]).
+    /// Left alone: an uncacheable run's, which may still use it
+    /// ([`GcEntry::MaybeInUse`]).
     Kept,
     Deleted {
         bytes: u64,
@@ -523,6 +532,40 @@ mod tests {
         assert_eq!((stats.targets_cleaned, stats.revisions_removed), (1, 2));
         assert!(stats.bytes_removed > 0);
         assert_eq!(stats.errored, 1, "the failure is still reported");
+    }
+
+    /// What this heph cannot read it keeps, and says so: it was asked to delete
+    /// it. An uncacheable run's leftovers are no cache entry, and no failure.
+    #[tokio::test]
+    async fn an_unreadable_revision_is_kept_and_reported() {
+        for (hashin, name, errored) in [
+            ("h1", "manifest-v9.borsh", 1),
+            ("h1", crate::engine::local_cache::MANIFEST_CURRENT, 1),
+            ("h1_123", "v3.g0123456789abcdef.o.raw", 0),
+        ] {
+            let (engine, _dir) = test_engine();
+            let a = addr("t");
+            let mut w = engine.local_cache.writer(&a, hashin, name).expect("writer");
+            std::io::Write::write_all(&mut w, b"not one this heph reads").expect("write");
+            w.commit().expect("commit");
+            write_revision(&engine, &a, "h2", 100, &["out.tar"]);
+
+            let stats = Arc::clone(&engine)
+                .clean(engine.new_state(), &everything(), Discovery::Complete)
+                .await
+                .expect("clean");
+
+            assert!(
+                engine.local_cache.exists(&a, hashin, name).expect("exists"),
+                "{hashin} {name} was deleted"
+            );
+            assert!(!present(&engine, &a, "h2"), "{name}: the other goes");
+            assert_eq!(
+                (stats.revisions_removed, stats.errored),
+                (1, errored),
+                "{hashin} {name}"
+            );
+        }
     }
 
     #[tokio::test]

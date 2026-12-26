@@ -63,6 +63,11 @@ pub enum ToolCommands {
     /// an entry whose target has since been deleted is still cleanable.
     /// `label(...)` resolves the graph.
     ///
+    /// An entry that cannot be deleted does not stop the others, and the command
+    /// then exits non-zero. One written by a newer version sharing the cache is
+    /// kept, since this version cannot tell what it holds: clean it with that
+    /// version.
+    ///
     /// Examples:
     ///
     /// `heph tool clean //cmd/server:bin` — one target (that exact variant)

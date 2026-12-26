@@ -67,6 +67,10 @@ with the next rebuild of that revision, or the next `heph tool gc`.
 `heph tool gc` says how many replaced outputs it freed, and in how many cache
 entries it left some.
 
+Neither `heph tool gc` nor `heph tool clean` deletes an entry whose manifest it
+cannot read, such as a newer heph's: it cannot tell what the entry holds. `clean`
+was asked to delete it, so it says which one it kept and exits non-zero.
+
 heph deletes nothing on a remote cache. Its blobs are named by their digest and
 never overwritten, so the blobs of a replaced manifest stay there. Nothing
 depends on removing them: a lifecycle rule on the bucket only bounds its size.

@@ -158,7 +158,7 @@ the document, inside heph: no `jq` needs to be installed.
 
 | Code | When |
 |---|---|
-| the command's own | the document was printed; a command's exit code is the same with or without the flags (`auth status` is non-zero unless every credential is `ok`, the derived ones it lists only under `--all` included, `tool codegen … --check` exits 1 on findings and still prints its record) |
+| the command's own | the document was printed; a command's exit code is the same with or without the flags (`auth status` is non-zero unless every credential is `ok`, the derived ones it lists only under `--all` included, `tool codegen … --check` exits 1 on findings and still prints its record, `tool clean` exits 1 when `errored` is not 0 and still prints its record) |
 | 0 | `--fields help`; a reader closed the pipe; `inspect failure` of an existing target with no recorded failure, which prints `null` (its text form exits 1, the one command whose code differs) |
 | 1 | a `--jq` filter that does not compile, before anything runs; a `--jq` filter that failed while it ran; an exact address that does not exist, after `[]` or `null` (see "An address that does not exist" under Commands) |
 | 2 | an unknown `--fields` name, or an output flag on a command without JSON (or `--json`, `--fields` or `--jq` without `--json-out` on a `run` of an entrypoint), a `--json-out` path that cannot be opened, all usage errors refused before anything runs |

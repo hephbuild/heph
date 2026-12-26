@@ -208,48 +208,49 @@ enum Decision {
     Skip,
 }
 
+/// What [`Engine::gc_entry`] did with a revision. One it kept may still be
+/// needed by something this version cannot see.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum GcEntry {
+    /// Gone, with the bytes freed: the stored size of every blob deleted, which
+    /// for a compressed blob is less than the manifest's decoded `size`.
+    Deleted { bytes: u64 },
+    /// Kept: an uncacheable revision with no manifest here. Its entries over
+    /// the memory limits are in this cache, its manifest is in the memory of
+    /// the process that wrote it, and no lock says that process is done.
+    MaybeInUse,
+    /// Kept: it has a manifest this version does not know the name of, or
+    /// cannot decode (a newer heph's, sharing this cache). Says which and why.
+    Unreadable(String),
+}
+
 impl Engine {
     /// Delete one cache revision: every blob stored under it, whether a manifest
-    /// names it or not, then its manifests. `Some` with the bytes freed: the
-    /// stored size of every blob deleted, which for a compressed blob is less
-    /// than the manifest's decoded `size`.
-    ///
-    /// `None` for a revision left alone, because something this version cannot
-    /// see may still need its blobs:
-    /// - a manifest it does not know the name of, or cannot decode (a newer
-    ///   heph's, sharing this cache);
-    /// - an uncacheable revision with no manifest here. Its entries over the
-    ///   memory limits are in this cache, its manifest is in the memory of the
-    ///   process that wrote it, and no lock says that process is done.
+    /// names it or not, then its manifests. Not the ones [`GcEntry`] lists.
     ///
     /// Shared with [`Engine::clean`]: both commands delete revisions, and only
     /// the *choice* of which ones differs. Callers must hold the addr's target
     /// lock and this revision's write lock
     /// (`ResultLock::try_write_revision`). Parks the thread on the cache's write queue.
-    pub(crate) fn gc_entry(&self, addr: &Addr, hashin: &str) -> Result<Option<u64>> {
+    pub(crate) fn gc_entry(&self, addr: &Addr, hashin: &str) -> Result<GcEntry> {
         // Listed first, so an entry stored since is never deleted unseen.
         let names = self
             .local_cache
             .list_entry_names(addr, hashin)
             .with_context(|| format!("list the cache entry {addr} {hashin}"))?;
         if let Some(name) = names.iter().find(|n| is_unknown_manifest_name(n)) {
-            tracing::warn!(%addr, hashin, name, "kept a cached revision whose manifest is of an unknown kind");
-            return Ok(None);
+            return Ok(GcEntry::Unreadable(format!("unknown manifest {name}")));
         }
         let known = match Self::read_all_manifests(&self.local_cache, addr, hashin) {
             Ok(manifests) => manifests.len(),
             Err(e) if e.is::<UndecodableManifest>() => {
-                tracing::warn!(
-                    %addr, hashin, error = %format!("{e:#}"),
-                    "kept a cached revision whose manifest cannot be decoded"
-                );
-                return Ok(None);
+                return Ok(GcEntry::Unreadable(format!("{e:#}")));
             }
             Err(e) => return Err(e),
         };
         if known == 0 && is_tmp_revision_key(hashin) && !names.is_empty() {
             tracing::debug!(%addr, hashin, "gc: uncacheable revision may be in use, kept");
-            return Ok(None);
+            return Ok(GcEntry::MaybeInUse);
         }
         let (manifests, blobs): (Vec<&str>, Vec<&str>) = names
             .iter()
@@ -261,7 +262,20 @@ impl Engine {
         self.local_cache
             .delete_all(addr, hashin, &manifests)
             .with_context(|| format!("delete manifests for {addr} {hashin}"))?;
-        Ok(Some(bytes))
+        Ok(GcEntry::Deleted { bytes })
+    }
+
+    /// Store a revision this version cannot read, as a newer heph sharing the
+    /// cache leaves one.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn store_unreadable_revision(&self, addr: &Addr, hashin: &str) -> Result<()> {
+        let name = "manifest-v9999.borsh";
+        let mut w = self.local_cache.writer(addr, hashin, name)?;
+        std::io::Write::write_all(&mut w, b"a newer heph's")?;
+        w.commit()?;
+        // Waits for the write to land.
+        anyhow::ensure!(self.local_cache.exists(addr, hashin, name)?, "not stored");
+        Ok(())
     }
 
     /// Delete `blobs` of one revision as one batch. Returns their stored bytes.
@@ -372,8 +386,17 @@ impl Engine {
             tracing::debug!(%addr, hashin, "gc: revision in use, kept");
             return Ok(None);
         };
-        self.gc_entry(addr, hashin)
-            .with_context(|| format!("drop revision {hashin} of {addr}"))
+        let entry = self
+            .gc_entry(addr, hashin)
+            .with_context(|| format!("drop revision {hashin} of {addr}"))?;
+        Ok(match entry {
+            GcEntry::Deleted { bytes } => Some(bytes),
+            GcEntry::MaybeInUse => None,
+            GcEntry::Unreadable(why) => {
+                tracing::warn!(%addr, hashin, why, "kept a cached revision this heph cannot read");
+                None
+            }
+        })
     }
 
     /// The target's cached revisions, logged under `stage` when the read fails.
@@ -2692,7 +2715,11 @@ mod tests {
             let before = names(&engine, &a, "h1");
             assert_eq!(before.len(), 2);
 
-            assert_eq!(engine.gc_entry(&a, "h1").expect("gc_entry"), None);
+            let entry = engine.gc_entry(&a, "h1").expect("gc_entry");
+            assert!(
+                matches!(&entry, GcEntry::Unreadable(why) if why.contains(manifest)),
+                "{entry:?}"
+            );
             engine.try_trim_after_write(&a, 1, "h3");
 
             assert_eq!(names(&engine, &a, "h1"), before, "{manifest}");
@@ -2709,11 +2736,17 @@ mod tests {
         let (engine, _dir) = test_engine();
         let a = addr("t");
         put(&engine, &a, "h1_123", "v3.g0123456789abcdef.o.raw", b"blob");
-        assert_eq!(engine.gc_entry(&a, "h1_123").expect("gc_entry"), None);
+        assert_eq!(
+            engine.gc_entry(&a, "h1_123").expect("gc_entry"),
+            GcEntry::MaybeInUse
+        );
         assert_eq!(names(&engine, &a, "h1_123").len(), 1);
 
         write_revision(&engine, &a, "h1_123", 100, &["o.tar"]);
-        assert_eq!(engine.gc_entry(&a, "h1_123").expect("gc_entry"), Some(8));
+        assert_eq!(
+            engine.gc_entry(&a, "h1_123").expect("gc_entry"),
+            GcEntry::Deleted { bytes: 8 }
+        );
         assert!(names(&engine, &a, "h1_123").is_empty());
     }
 
@@ -2731,7 +2764,10 @@ mod tests {
         put(&engine, &a, "h0", "v3.g0123456789abcdef.o.raw", &large);
         write_revision(&engine, &a, "h2", 200, &["o.tar"]);
 
-        assert_eq!(engine.gc_entry(&a, "h1").expect("gc_entry"), Some(69));
+        assert_eq!(
+            engine.gc_entry(&a, "h1").expect("gc_entry"),
+            GcEntry::Deleted { bytes: 69 }
+        );
         assert!(names(&engine, &a, "h1").is_empty());
 
         engine.try_trim_after_write(&a, 1, "h2");
@@ -2773,9 +2809,13 @@ mod tests {
             "a run of one byte compresses: stored {stored}"
         );
 
-        let bytes = engine.gc_entry(&a, "h1").expect("gc_entry");
+        let entry = engine.gc_entry(&a, "h1").expect("gc_entry");
 
-        assert_eq!(bytes, Some(stored), "GC reports the stored bytes it freed");
+        assert_eq!(
+            entry,
+            GcEntry::Deleted { bytes: stored },
+            "GC reports the stored bytes it freed"
+        );
         assert!(!present(&engine, &a, "h1"));
         assert!(!engine.local_cache.exists(&a, "h1", name).expect("exists"));
     }
@@ -2905,9 +2945,13 @@ mod tests {
             })
             .sum();
 
-        let bytes = engine.gc_entry(&a, "h1").expect("gc_entry");
+        let entry = engine.gc_entry(&a, "h1").expect("gc_entry");
 
-        assert_eq!(bytes, Some(stored), "each blob's stored bytes, once");
+        assert_eq!(
+            entry,
+            GcEntry::Deleted { bytes: stored },
+            "each blob's stored bytes, once"
+        );
         for name in [MANIFEST_V1, MANIFEST_V2, shared, own] {
             assert!(
                 !engine.local_cache.exists(&a, "h1", name).expect("exists"),
