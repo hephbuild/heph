@@ -230,6 +230,7 @@ fn plugin_list_json() {
                 {"name": "core.native", "requires": "0.28.0",
                  "provides": ["drivers", "hooks", "providers"]},
             ],
+            "skipped_entries": [],
             "manifest": "https://h/rel/go-plugin.json",
             "assets": [
                 {"name": "lib", "startup": true, "fetched": true,
@@ -344,6 +345,55 @@ fn credential_and_cache_kinds_are_listed_on_their_host() {
     );
 }
 
+/// A kind this heph does not know is named, escaped, and changes nothing
+/// else in the row: its asset is lazy, as nothing loads it.
+#[test]
+fn skipped_kinds_are_listed() {
+    let src = "https://h/rel/go-plugin.json";
+    let m = json!({
+        "manifest": 1, "name": "go", "version": "0.42.0",
+        "host": {"name": "core.native", "requires": "0.28.0"},
+        "entries": {"widgets": "ui/w", "drivers": "lib", "a\u{1b}[2J": 3},
+        "assets": {
+            "lib": [{"url": "go-lib", "checksum": SUM}],
+            "ui": [{"url": "go-ui.tar", "encoding": "tar", "checksum": SUM}],
+        },
+    });
+    let m = parse_manifest_bytes(m.to_string().as_bytes(), src, ManifestOrigin::Url)
+        .expect("an unknown kind is skipped");
+    let info = describe(
+        &m,
+        &ManifestBase::Url(src.to_owned()),
+        &Platform::new("linux", "amd64"),
+        Path::new(ROOT),
+        |_| Some(false),
+    );
+    let plugin = PluginInfo {
+        provider: None,
+        functions: vec![],
+        hooks: 0,
+        ..go()
+    };
+    let row = PluginRow::new(&plugin, Some(&info));
+    let text = render_text(std::slice::from_ref(&row));
+    assert_eq!(
+        text[5..],
+        [
+            "  host       core.native  requires \"0.28.0\"  provides drivers",
+            "  skipped    \"a\\u{1b}[2J\"  a kind of component this heph does not know; upgrade \
+             heph to use it",
+            "  skipped    \"widgets\"  a kind of component this heph does not know; upgrade heph \
+             to use it",
+            "  asset      lib  start-up, not fetched  https://h/rel/go-lib",
+            "  asset      ui  lazy, not fetched  https://h/rel/go-ui.tar",
+        ]
+    );
+    assert_eq!(
+        json_of(vec![row])[0]["skipped_entries"],
+        json!(["a\u{1b}[2J", "widgets"])
+    );
+}
+
 /// Today's keys keep their values, the new ones are added, and nothing
 /// else is at top level (no `host` or `provides`). `cache_backends`,
 /// `presenters` and `sources` (master's, since contract 2) are among
@@ -384,7 +434,14 @@ fn list_json_keeps_keys() {
         (&json!([]), &json!([])),
         "a plugin with none has empty lists"
     );
-    let added = ["version", "hosts", "manifest", "assets", "local"];
+    let added = [
+        "version",
+        "hosts",
+        "skipped_entries",
+        "manifest",
+        "assets",
+        "local",
+    ];
     for (row, old) in doc
         .as_array()
         .expect("rows")

@@ -236,6 +236,7 @@ async fn plugin_list_json_hosts() {
                 "presenters",
                 "provider",
                 "runners",
+                "skipped_entries",
                 "source",
                 "sources",
                 "version"
@@ -900,6 +901,33 @@ async fn plugin_check_reports_eval_error() {
     );
 }
 
+/// A manifest listing a kind of component this heph does not know loads, and
+/// `check` names what it skips instead of refusing the plugin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_check_names_skipped_kinds() {
+    let ws = Ws::new(&[("node/src/functions.star", FUNCTIONS)]);
+    let mut m = dev_manifest("src", "src/functions.star", &json!({}));
+    m["entries"]["widgets"] = json!({"host": {"name": "nope.host"}, "path": "ui/w", "v": 2});
+    ws.write_manifest(&m);
+    let load = PluginLoad::new(&ws.store(), Platform::host());
+    let checked = check::check(ws.root.join("node").to_str().expect("utf-8"), &load)
+        .await
+        .expect("checks");
+    assert!(checked.failure.is_none(), "{:?}", checked.failure);
+    let report = serde_json::to_value(&checked.report).expect("report");
+    assert_eq!(report["skipped_entries"], json!(["widgets"]));
+    let text = check::render_text(&checked);
+    assert_eq!(
+        text[1],
+        "  skipped  \"widgets\"  a kind of component this heph does not know; upgrade heph to \
+         use it"
+    );
+    assert_eq!(
+        text.last().map(String::as_str),
+        Some("loads, and every module evaluates")
+    );
+}
+
 /// `check` lists the platforms each asset covers; on a `url` manifest it
 /// fetches the start-up assets and no lazy one; it refuses `arch: aarch64`,
 /// `os: Linux` and an unknown encoding. DEVIATION: the spec puts this test
@@ -993,7 +1021,8 @@ async fn plugin_check_lists_platforms() {
 }
 
 /// `add` writes a `url:` entry whose checksum is the manifest's, prints the
-/// hosts with what they provide and the trust statement, and fetches no
+/// hosts with what they provide, what this heph skips and the trust
+/// statement, and fetches no
 /// asset; the plugin then loads from the pin. A manifest it refuses, or a
 /// plugin already loaded, leaves `.hephconfig` byte-identical.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1007,7 +1036,7 @@ async fn plugin_add_writes_pin() {
     let published = json!({
         "manifest": 1, "name": "node", "version": "1.2.0",
         "host": {"name": "buildfile.starlark", "requires": 1},
-        "entries": {"functions": "src/functions.star"},
+        "entries": {"functions": "src/functions.star", "widgets": "src/w.star"},
         "assets": {
             "src": [{"url": "node-src.tar", "encoding": "tar", "checksum": sum(&src)}],
             "data": [{"url": "node-data", "checksum": sum(&data)}],
@@ -1061,6 +1090,9 @@ async fn plugin_add_writes_pin() {
         [
             "plugin node 1.2.0".to_owned(),
             "  host  buildfile.starlark  provides functions".to_owned(),
+            "  skipped  \"widgets\"  a kind of component this heph does not know; upgrade heph to \
+             use it"
+                .to_owned(),
             add::TRUST.to_owned(),
             format!(
                 "added to {}: url {url}, checksum {}",

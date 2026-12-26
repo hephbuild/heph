@@ -21,6 +21,8 @@ pub struct ManifestPluginInfo {
     pub local: bool,
     /// One row per host it runs on, by name.
     pub hosts: Vec<HostInfo>,
+    /// The `entries` keys this heph does not know and skipped, sorted.
+    pub skipped_entries: Vec<String>,
     /// One row per asset, by name.
     pub assets: Vec<AssetInfo>,
 }
@@ -137,6 +139,7 @@ pub fn describe(
         manifest,
         local,
         hosts,
+        skipped_entries: m.skipped_entries.clone(),
         assets,
     }
 }
