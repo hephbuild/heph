@@ -10,6 +10,9 @@
 # Deps have names on the drivers built into heph, such as `exec` and `bash`. A dep
 # of a plugin's driver has none: a notice can't show the `image` of an `oci.push`.
 #
+# An entrypoint (`entrypoint = True`) can't declare `approval`: running one never
+# asks. Gate a target it depends on instead, with `cache = False` as below.
+#
 # In the interactive TUI the prompt renders on the live view ([y] approve /
 # [n] reject / enter to read the notice). In non-TUI mode the notice is logged
 # and the target runs only with `--auto-approve`:

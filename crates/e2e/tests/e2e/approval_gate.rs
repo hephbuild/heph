@@ -14,10 +14,11 @@ use anyhow::Context as _;
 use async_trait::async_trait;
 use hcore::approval_notice::{NoticeOrigin, NoticeRoots, NoticeSource};
 use hcore::hasync::StdCancellationToken;
+use hcore::process::Exit;
 use heph::engine::approval::{
     ApprovalHandler, ApprovalRequest, read_notice_capped, read_notice_from_store,
 };
-use heph::engine::{Config, Engine, OutputMatcher, ResultOptions};
+use heph::engine::{Config, Engine, InvokeOutcome, InvokeRequest, OutputMatcher, ResultOptions};
 use heph::htaddr::parse_addr;
 use heph::{pluginbuildfile, pluginexec};
 use std::path::Path;
@@ -342,6 +343,180 @@ async fn a_notice_naming_no_input_is_refused() -> anyhow::Result<()> {
             "deps = {deps}, notice = {notice}: {err}"
         );
     }
+    Ok(())
+}
+
+/// Answers every request with `approve`, keeping the addresses that asked.
+struct Answering {
+    approve: bool,
+    asked: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl ApprovalHandler for Answering {
+    async fn request_approval(
+        &self,
+        req: ApprovalRequest,
+        _ctoken: &StdCancellationToken,
+    ) -> anyhow::Result<bool> {
+        self.asked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(req.addr);
+        Ok(self.approve)
+    }
+}
+
+/// Invoke the entrypoint `//p:dev` as `heph run` does, every approval answered
+/// with `approve`. Returns how it ended, what asked, and whether its program
+/// ran (it writes the file `$HEPH_TEST_OUT` names).
+async fn invoke_dev(
+    engine: &Arc<Engine>,
+    approve: bool,
+) -> anyhow::Result<(anyhow::Result<InvokeOutcome>, Vec<String>, bool)> {
+    let caller = tempfile::tempdir()?;
+    let out = caller.path().join("ran");
+    let handler = Arc::new(Answering {
+        approve,
+        asked: Mutex::new(Vec::new()),
+    });
+    let rs = engine.new_state_full(
+        true,
+        None,
+        hcore::pending::Pending::new_counter(),
+        Engine::DEFAULT_LOG_TAIL_LINES,
+        Some(handler.clone()),
+    );
+    let env = vec![
+        ("PATH".into(), "/usr/bin:/bin".into()),
+        ("HEPH_TEST_OUT".into(), out.as_os_str().to_owned()),
+    ];
+    let req = InvokeRequest::new(parse_addr("//p:dev")?, caller.path(), env);
+    let outcome = Arc::clone(engine).invoke(rs, req).await;
+    let asked = std::mem::take(&mut *handler.asked.lock().unwrap_or_else(PoisonError::into_inner));
+    Ok((outcome, asked, out.exists()))
+}
+
+fn dev_workspace(build: &str) -> anyhow::Result<(hcore::fsutil::TempDir, Arc<Engine>)> {
+    let ws = hcore::fsutil::tempdir()?;
+    std::fs::create_dir_all(ws.path().join("p"))?;
+    std::fs::write(ws.path().join("p/BUILD"), build)?;
+    let engine = engine(ws.path())?;
+    Ok((ws, engine))
+}
+
+/// An entrypoint's run never reaches the gate, so one that declares `approval`
+/// is refused with its def, in either spelling: before, it ran unasked.
+#[tokio::test]
+async fn approval_on_an_entrypoint_is_refused() -> anyhow::Result<()> {
+    for approval in [
+        "True",
+        r#"{"required": True}"#,
+        r#"{"required": True, "notice": ["plan"]}"#,
+        // The notice is not the mistake to report.
+        r#"{"required": True, "notice": ["nope"]}"#,
+    ] {
+        let (_ws, engine) = dev_workspace(&format!(
+            r#"
+target(name = "plan", driver = "bash", run = "echo plan > $OUT", out = "plan.txt")
+target(name = "dev", driver = "bash", entrypoint = True, deps = {{"plan": ":plan"}},
+       approval = {approval}, run = 'echo ran > "$HEPH_TEST_OUT"')
+"#
+        ))?;
+        let (outcome, asked, ran) = invoke_dev(&engine, true).await?;
+        assert!(
+            !ran,
+            "approval = {approval}: the program ran, and what asked first was {asked:?}"
+        );
+        let err = match outcome {
+            Err(e) => format!("{e:#}"),
+            Ok(outcome) => panic!("approval = {approval}: not refused with the def: {outcome:?}"),
+        };
+        assert!(
+            err.contains("`approval` is not accepted on //p:dev, an entrypoint"),
+            "approval = {approval}: {err}"
+        );
+
+        // The def itself is refused: what validating or inspecting reads.
+        let Err(def) = Arc::clone(&engine)
+            .get_def(engine.new_state(), &parse_addr("//p:dev")?)
+            .await
+        else {
+            panic!("approval = {approval}: the def resolved");
+        };
+        let def = format!("{def:#}");
+        assert!(
+            def.contains("`approval` is not accepted on //p:dev, an entrypoint"),
+            "approval = {approval}: {def}"
+        );
+
+        // Its neighbours in the file are not.
+        Arc::clone(&engine)
+            .result_addr(
+                engine.new_state(),
+                &parse_addr("//p:plan")?,
+                OutputMatcher::All,
+                &ResultOptions::default(),
+            )
+            .await
+            .with_context(|| format!("approval = {approval}: //p:plan"))?;
+    }
+    Ok(())
+}
+
+/// `approval` that asks for nothing is no declaration of it.
+#[tokio::test]
+async fn an_entrypoint_that_requires_no_approval_runs() -> anyhow::Result<()> {
+    for approval in ["False", r#"{"required": False}"#] {
+        let (_ws, engine) = dev_workspace(&format!(
+            r#"
+target(name = "dev", driver = "bash", entrypoint = True, approval = {approval},
+       run = 'echo ran > "$HEPH_TEST_OUT"')
+"#
+        ))?;
+        let (outcome, asked, ran) = invoke_dev(&engine, false).await?;
+        assert!(
+            matches!(outcome, Ok(InvokeOutcome::Exited(Exit::Code(0)))),
+            "approval = {approval}: {outcome:?}"
+        );
+        assert!(ran, "approval = {approval}: the program did not run");
+        assert!(asked.is_empty(), "approval = {approval}: {asked:?}");
+    }
+    Ok(())
+}
+
+/// What the refusal says to do instead works: a gated dep with `cache = False`
+/// asks before every run of the entrypoint, and a "no" stops the run before
+/// the program starts.
+#[tokio::test]
+async fn a_gated_dep_asks_before_every_run_of_an_entrypoint() -> anyhow::Result<()> {
+    let (_ws, engine) = dev_workspace(
+        r#"
+target(name = "confirm", driver = "bash", run = "true", cache = False, approval = True)
+target(name = "dev", driver = "bash", entrypoint = True, deps = [":confirm"],
+       run = 'echo ran > "$HEPH_TEST_OUT"')
+"#,
+    )?;
+    for run in ["first", "second"] {
+        let (outcome, asked, ran) = invoke_dev(&engine, true).await?;
+        assert!(
+            matches!(outcome, Ok(InvokeOutcome::Exited(Exit::Code(0)))),
+            "{run} run: {outcome:?}"
+        );
+        assert_eq!(asked, ["//p:confirm"], "{run} run");
+        assert!(ran, "{run} run: the program did not run");
+    }
+
+    let (outcome, asked, ran) = invoke_dev(&engine, false).await?;
+    assert_eq!(asked, ["//p:confirm"]);
+    assert!(!ran, "the program ran after a refused approval");
+    let Ok(InvokeOutcome::Failed(e)) = outcome else {
+        panic!("a refused approval must fail the run: {outcome:?}");
+    };
+    assert!(
+        format!("{e:#}").contains("//p:confirm"),
+        "names what was refused: {e:#}"
+    );
     Ok(())
 }
 

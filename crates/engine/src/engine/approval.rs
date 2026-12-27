@@ -110,18 +110,31 @@ fn no_such_notice<'a>(
 }
 
 impl Engine {
-    /// Validate that every `approval.notice` name shows at least one input of
-    /// the target. Called from `get_def_inner` once the def's input set is
-    /// finalized — so a notice naming nothing fails at definition time, before
-    /// any result resolution or execution, and the error is the same on every
-    /// path (cache hit or miss). `names` are the inputs' ([`notice_name`]).
+    /// Validate that the target can be gated at all, and that every
+    /// `approval.notice` name shows at least one input of it. Called from
+    /// `get_def_inner` once the def's input set is finalized — so a bad
+    /// declaration fails at definition time, before any result resolution or
+    /// execution, and the error is the same on every path (cache hit or miss).
+    /// `names` are the inputs' ([`notice_name`]).
+    ///
+    /// An `entrypoint` cannot: [`Self::gate_approval`] stands before a build,
+    /// and an entrypoint is never built, only invoked (`Engine::invoke`), so
+    /// the declaration would be ignored without a word.
     pub(crate) fn validate_approval<'a>(
         spec: &TargetSpec,
         addr: &Addr,
+        entrypoint: bool,
         names: impl Iterator<Item = Option<&'a str>> + Clone,
     ) -> anyhow::Result<()> {
         if !spec.approval.required {
             return Ok(());
+        }
+        if entrypoint {
+            anyhow::bail!(
+                "`approval` is not accepted on {addr}, an entrypoint (`entrypoint = True`): \
+                 running one never asks. Drop `approval`; to be asked before each run, put it on \
+                 a build target with `cache = False` and add that target to the entrypoint's `deps`"
+            );
         }
         for name in &spec.approval.notice {
             if !names.clone().any(|n| n == Some(name.as_str())) {
@@ -569,7 +582,10 @@ impl CappedText {
 
 #[cfg(test)]
 mod tests {
-    use super::{CappedText, InputOrigin, no_such_notice, notice_name, parse_addr};
+    use super::{
+        CappedText, Engine, InputOrigin, TargetSpec, no_such_notice, notice_name, parse_addr,
+    };
+    use hplugin::provider::Approval;
 
     fn render(cap: usize, files: &[(&str, &[u8])]) -> String {
         let mut text = CappedText::new(cap);
@@ -689,6 +705,38 @@ mod tests {
         // Merged from a dep's `transitive`: the name it joins, if any.
         assert_eq!(notice_name("plan", InputOrigin::Unspecified), Some("plan"));
         assert_eq!(notice_name("", InputOrigin::Unspecified), None);
+    }
+
+    /// Decided by the def's entrypoint attribute, whichever driver set it,
+    /// and only for a target that requires approval.
+    #[test]
+    fn a_gated_entrypoint_is_refused_with_what_to_do_instead() {
+        let validate = |required: bool, entrypoint: bool| {
+            let addr = parse_addr("//p:dev").expect("addr");
+            let spec = TargetSpec {
+                addr: addr.clone(),
+                driver: "any".to_owned(),
+                approval: Approval {
+                    required,
+                    notice: vec![],
+                },
+                ..Default::default()
+            };
+            Engine::validate_approval(&spec, &addr, entrypoint, std::iter::empty())
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(
+            validate(true, true),
+            Err(
+                "`approval` is not accepted on //p:dev, an entrypoint (`entrypoint = True`): \
+                 running one never asks. Drop `approval`; to be asked before each run, put it on \
+                 a build target with `cache = False` and add that target to the entrypoint's \
+                 `deps`"
+                    .to_owned()
+            )
+        );
+        assert_eq!(validate(true, false), Ok(()));
+        assert_eq!(validate(false, true), Ok(()));
     }
 
     /// The refusal lists each usable name once, and counts the inputs that
