@@ -7703,3 +7703,196 @@ target(name = "t", driver = "auth.credential",
     );
     Ok(())
 }
+
+/// The private key's variable, which [`GhApp::start`] holds the lock of.
+const APP_KEY: &str = "HEPH_E2E_GH_APP_KEY";
+static GH_APP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// A fake GitHub API, and a workspace whose `//auth:app` is
+/// `heph.gh.app_token` over it, presented as `present`. The key's variable is
+/// set for as long as this lives.
+struct GhApp {
+    gh: hplugin_gh::app_token::fake::FakeGitHub,
+    ws: Workspace,
+    _key: EnvVar,
+    _lock: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl GhApp {
+    async fn start(present: &str) -> Self {
+        let lock = GH_APP.lock().await;
+        let gh = hplugin_gh::app_token::fake::FakeGitHub::start();
+        let key = EnvVar::set(APP_KEY, &gh.pem());
+        let ws = Workspace::new();
+        ws.write_build_file(
+            "auth",
+            &format!(
+                r#"target(name = "app", driver = "auth.credential",
+       sources = [heph.gh.app_token(app_id = "{}", private_key_env = "{APP_KEY}", owner = "acme",
+                                    repositories = ["private-tool"],
+                                    permissions = {{"contents": "read"}}, api_url = "{}")],
+       present = {present})"#,
+                hplugin_gh::app_token::fake::APP_ID,
+                gh.base,
+            ),
+        );
+        // `$GH_TOKEN`, as `heph.gh.present` hands it over.
+        ws.write_build_file(
+            "app",
+            r#"target(name = "a", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:app"], run = ["printf '%s' \"$GH_TOKEN\" > o.txt"])"#,
+        );
+        Self {
+            gh,
+            ws,
+            _key: key,
+            _lock: lock,
+        }
+    }
+
+    async fn acquire(
+        &self,
+        engine: &Arc<heph::engine::Engine>,
+    ) -> anyhow::Result<heph::engine::credential::Acquired> {
+        engine
+            .acquire_credential(
+                &engine.new_state(),
+                &heph::htaddr::parse_addr("//auth:app")?,
+                &heph::engine::credential::Chain::root(),
+            )
+            .await
+    }
+
+    /// No file under heph's home holds the key, a JWT or a token.
+    fn assert_nothing_on_disk(&self) {
+        for f in walkdir(&self.ws.engine.home) {
+            let body = std::fs::read(&f).unwrap_or_default();
+            let leak = self.gh.leak_in(&String::from_utf8_lossy(&body));
+            assert_eq!(leak, None, "{}", f.display());
+        }
+    }
+}
+
+/// A private release asset through an app: every request of the
+/// `release_asset` chain is authenticated by one minted token, over netrc.
+/// Nothing of it is on disk, and the asset's key does not hold it: another
+/// process, with no key at all, is served the cached asset.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gh_app_token_fetches_a_private_release_asset() -> anyhow::Result<()> {
+    use sha2::Digest as _;
+    let app = GhApp::start(r#"heph.gh.netrc("127.0.0.1")"#).await;
+    let asset = hplugin_gh::app_token::fake::ASSET;
+    app.ws.write_build_file(
+        "p",
+        &format!(
+            r#"heph.gh.release_asset(name = "tool", repo = "acme/private-tool", tag = "v1",
+    asset = "tool.sh", sha256 = "{}", credentials = ["//auth:app"],
+    server_url = "{}", api_url = "{}")"#,
+            hex::encode(sha2::Sha256::digest(asset)),
+            app.gh.base,
+            app.gh.base,
+        ),
+    );
+    let got = common::artifact_string(&*app.ws.run("//p:tool").await?);
+    assert_eq!(got.as_bytes(), asset);
+    let lines = app.gh.lines();
+    assert_eq!(
+        lines,
+        [
+            "GET /orgs/acme/installation",
+            "POST /app/installations/42/access_tokens",
+            "GET /repos/acme/private-tool/releases/tags/v1",
+            "GET /repos/acme/private-tool/releases/assets/7",
+        ],
+        "one token serves the whole chain"
+    );
+    app.assert_nothing_on_disk();
+
+    let _unset = EnvVar::unset(APP_KEY);
+    common::run_drain(&app.ws.reopen()?, "//p:tool").await;
+    assert_eq!(app.gh.lines(), lines, "served from the cache");
+    Ok(())
+}
+
+/// A token is held until GitHub's `expires_at` nears, then minted again: by
+/// the next acquire and by a helper's refresh (what git's helper calls) alike.
+/// Another process mints its own, since none is stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gh_app_token_is_minted_again_once_it_expires() -> anyhow::Result<()> {
+    let app = GhApp::start("heph.gh.present()").await;
+    let engine = &app.ws.engine;
+    let token = |a: &heph::engine::credential::Acquired| a.material.fields["token"].clone();
+    let first = app.acquire(engine).await?;
+    assert_eq!(token(&app.acquire(engine).await?), token(&first), "held");
+    assert_eq!(
+        common::artifact_string(&*app.ws.run("//app:a").await?),
+        token(&first),
+        "presented as $GH_TOKEN"
+    );
+    assert_eq!(app.gh.tokens().len(), 1);
+
+    // The API stamps by the real clock, the engine reads this one.
+    app.gh.set(|s| s.lifetime = 2 * 3600);
+    engine.advance_wall_clock(std::time::Duration::from_secs(61 * 60));
+    let second = app.acquire(engine).await?;
+    assert_ne!(token(&second), token(&first));
+    assert_eq!(app.gh.tokens().len(), 2, "lapsed, so minted once more");
+
+    app.gh.set(|s| s.lifetime = 4 * 3600);
+    engine.advance_wall_clock(std::time::Duration::from_secs(61 * 60));
+    let live = engine
+        .live_credential(
+            &engine.new_state(),
+            &heph::htaddr::parse_addr("//auth:app")?,
+            second,
+        )
+        .await?;
+    let refreshed = live.current().await?;
+    assert_eq!(app.gh.tokens().len(), 3);
+    assert_eq!(refreshed.fields["token"], app.gh.tokens()[2]);
+
+    app.acquire(&app.ws.reopen()?).await?;
+    assert_eq!(app.gh.tokens().len(), 4, "none was stored");
+    app.assert_nothing_on_disk();
+    Ok(())
+}
+
+/// What a consumer's author reads when the app cannot be used: the source's
+/// own sentence, across the plugin seam, and never a secret.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gh_app_token_failures_reach_the_consumer() -> anyhow::Result<()> {
+    let app = GhApp::start("heph.gh.present()").await;
+    let refused = async |what: &str, wants: &[&str]| -> anyhow::Result<()> {
+        // A new engine: a failed acquire is not asked again within one.
+        let engine = app.ws.reopen()?;
+        let err = expect_err(app.acquire(&engine).await, what);
+        let msg = format!("{err:#}");
+        for want in wants {
+            assert!(msg.contains(want), "{what}: no {want:?} in: {msg}");
+        }
+        assert_eq!(app.gh.leak_in(&msg), None, "{what}: {msg}");
+        Ok(())
+    };
+    app.gh.set(|s| s.repositories.clear());
+    refused("no repository", &["//auth:app", "`private-tool`"]).await?;
+    app.gh.set(|s| s.granted.clear());
+    refused("no permission", &["does not grant `contents: read`"]).await?;
+    app.gh.set(|s| s.owner = "globex".into());
+    refused("not installed", &["is not installed on `acme`"]).await?;
+    {
+        let _bad = EnvVar::set(APP_KEY, "hunter2");
+        refused("a bad key", &[APP_KEY, "holds no PEM private key"]).await?;
+    }
+    let _unset = EnvVar::unset(APP_KEY);
+    refused(
+        "no key",
+        &[
+            "no source applies here",
+            &format!("{APP_KEY} unset"),
+            "set HEPH_E2E_GH_APP_KEY to",
+        ],
+    )
+    .await?;
+    app.assert_nothing_on_disk();
+    Ok(())
+}

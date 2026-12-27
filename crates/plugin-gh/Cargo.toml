@@ -38,6 +38,16 @@ percent-encoding = "2.3"
 # request the codec feature (cargo may still unify it on when built alongside
 # heph), and the linker drops the codecs from the cdylib since nothing calls them.
 harchive = { package = "archive", path = "../archive", default-features = false }
+# `gh.app_token` signs the app's JWT. Both are what reqwest's rustls already
+# links here: the RS256 signature, and the PEM the key comes in.
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
+rustls-pki-types = { version = "1.16", features = ["std"] }
+base64 = "0.22"
+chrono = "0.4"
+
+[features]
+# `app_token::fake`: a loopback GitHub API that verifies the app's signature.
+test-support = []
 
 [dev-dependencies]
 # The presenter fixtures (`hplugin::credential::kit::testing`).
@@ -46,3 +56,5 @@ tempfile = "3"
 hcore = { package = "core", path = "../core", features = ["test-support"] }
 hmodel = { package = "model", path = "../model" }
 tokio = { version = "1", features = ["rt", "macros"] }
+# What a mint logs, down to the HTTP client's TRACE.
+tracing-subscriber = "0.3"

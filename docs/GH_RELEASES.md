@@ -353,7 +353,7 @@ cache too when it is stored there, from a machine that writes the remote
 cache; a read-only client refreshes only its own.
 
 The credential is a netrc presentation for the API host (`docs/CREDENTIALS.md`),
-the token as the password. GitHub ignores the login, but netrc needs one:
+which `heph.gh.netrc()` writes for any source yielding a `token`:
 
 ```python
 target(
@@ -361,9 +361,8 @@ target(
     driver  = "auth.credential",
     # Set in Actions; give the job `permissions: contents: read`. Locally, a
     # personal access token that can read the repository.
-    sources = [heph.auth.env(["GITHUB_TOKEN"])],
-    present = heph.auth.netrc(["api.github.com"],
-                              login = "x-access-token", password = "${github_token}"),
+    sources = [heph.auth.env(["GITHUB_TOKEN"], kind = "bearer")],
+    present = heph.gh.netrc(),   # api.github.com
 )
 
 heph.gh.release_asset(
@@ -376,7 +375,10 @@ heph.gh.release_asset(
 )
 ```
 
-For GitHub Enterprise the `machine` is the server's host. The API answers the
+For GitHub Enterprise give the server's host, `heph.gh.netrc("github.acme.com")`.
+The job's token reads its own repository only; for one in another organization,
+[a GitHub App](plugins/gh.md#a-github-app-private-repositories-of-another-organization)
+can be the source instead. The API answers the
 asset fetch with a redirect to its storage host. The credential is not sent
 there: `http_fetch` drops it on any redirect to another origin.
 

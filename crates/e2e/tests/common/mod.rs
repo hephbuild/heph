@@ -52,6 +52,13 @@ fn no_presenters() -> Vec<Arc<dyn CredentialPresenter>> {
     Vec::new()
 }
 
+/// Every function the `gh` cdylib exports.
+fn gh_functions(plugin: &str) -> Vec<PluginFnDef> {
+    let mut defs = hplugin_gh::release::functions(plugin);
+    defs.extend(hplugin_gh::credential::functions(plugin));
+    defs
+}
+
 pub const PRESENTER_PLUGINS: [PresenterPlugin; 6] = [
     (
         hplugin_aws::PLUGIN,
@@ -68,7 +75,7 @@ pub const PRESENTER_PLUGINS: [PresenterPlugin; 6] = [
     (
         "gh",
         hplugin_gh::credential::presenters,
-        hplugin_gh::credential::functions,
+        gh_functions,
         hplugin_gh::credential::credential_decl,
     ),
     (
@@ -105,25 +112,30 @@ fn presenter_plugin_parts(
         .with_presenters(presenters())
         .with_credential_decl(credential_decl())
         .with_functions(functions);
-    // aws's source kinds (`aws.sso_account`), across the seam as its cdylib
-    // hands them over.
-    Ok(if name == hplugin_aws::PLUGIN {
-        parts.with_sources(
-            hplugin_aws::sources(name)
-                .into_iter()
-                .map(|s| {
-                    let local = s.name().to_owned();
-                    Arc::new(hplugin_stabby::credential::PluginSource::new(
-                        name,
-                        local,
-                        hplugin_sdk::stabby::make_dyn_source(s),
-                    )) as Arc<dyn hplugin::credential::source::CredentialSource>
-                })
-                .collect(),
-        )
-    } else {
-        parts
-    })
+    // The source kinds (`aws.sso_account`, `gh.app_token`), across the seam as
+    // each plugin's cdylib hands them over, and what `heph.gh.release_asset`
+    // declares.
+    let (sources, parts) = match name {
+        hplugin_aws::PLUGIN => (hplugin_aws::sources(name), parts),
+        "gh" => (
+            hplugin_gh::credential::sources(),
+            parts.with_managed_driver(Box::new(hplugin_gh::asset_url::Driver)),
+        ),
+        _ => return Ok(parts),
+    };
+    Ok(parts.with_sources(
+        sources
+            .into_iter()
+            .map(|s| {
+                let local = s.name().to_owned();
+                Arc::new(hplugin_stabby::credential::PluginSource::new(
+                    name,
+                    local,
+                    hplugin_sdk::stabby::make_dyn_source(s),
+                )) as Arc<dyn hplugin::credential::source::CredentialSource>
+            })
+            .collect(),
+    ))
 }
 
 /// A fresh engine rooted at `root` — buildfile provider, bash driver — wired
