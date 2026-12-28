@@ -7374,6 +7374,7 @@ dependencies = [
  "output-derive",
  "plugin",
  "posthog-rs",
+ "proc",
  "reqwest",
  "rusqlite",
  "serde",

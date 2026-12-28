@@ -241,14 +241,14 @@ fn shallow_grafts(work_dir: &Path) -> Vec<String> {
 /// Run `git <args>` in `work_dir`, returning trimmed stdout on a clean exit, or
 /// `None` on any failure (git missing, non-repo, non-zero exit, timeout).
 fn git(work_dir: &Path, args: &[&str]) -> Option<String> {
-    let mut child = Command::new("git")
-        .args(args)
+    let mut cmd = Command::new("git");
+    cmd.args(args)
         .current_dir(work_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::null());
+    hproc::descriptors::pass_only_stdio(&mut cmd);
+    let mut child = cmd.spawn().ok()?;
 
     let started = Instant::now();
     loop {

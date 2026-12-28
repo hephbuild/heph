@@ -700,6 +700,7 @@ fn spawn_detached(mut cmd: std::process::Command) -> anyhow::Result<std::process
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    hproc::descriptors::pass_only_stdio(&mut cmd);
     #[expect(
         clippy::multiple_unsafe_ops_per_block,
         reason = "pre_exec installer + the setsid call it installs"
@@ -2922,6 +2923,21 @@ mod flush_tests {
         let tmp = marker.with_extension("tmp");
         std::fs::write(&tmp, format!("{sid}\n{}\n", cwd.display())).expect("write marker");
         std::fs::rename(&tmp, &marker).expect("publish marker");
+    }
+
+    /// The flusher outlives heph: a pipe it was given by accident would keep a
+    /// target's output open for as long (`hproc::descriptors`).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_flusher_is_not_given_a_half_open_pipe() {
+        let mut cmd = std::process::Command::new("/bin/sleep");
+        cmd.arg("30");
+        let pipe = hproc::descriptors::testing::HalfOpenPipe::open();
+        let mut child = spawn_detached(cmd).expect("spawn");
+        let ended = pipe.ends_once_closed();
+        child.kill().expect("kill");
+        child.wait().expect("wait");
+        assert!(ended, "the flusher holds a stranger's pipe");
     }
 
     /// The flusher hand-off: `spawn_detached` returns while the child is

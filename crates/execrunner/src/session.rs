@@ -258,6 +258,7 @@ impl SessionRunner {
             // `process::exit`, and a `SIGKILL` — none of which any teardown
             // hook would see.
             .stdin(std::process::Stdio::piped());
+        hproc::descriptors::pass_only_stdio(&mut cmd);
 
         use std::os::unix::process::CommandExt as _;
         // Its own session, so one target's cancellation cannot reach another's
@@ -836,6 +837,44 @@ mod tests {
             ..SessionConfig::default()
         };
         build_launch_argv(&cfg, Path::new("/heph"), Path::new("/s.sock")).expect("absolute");
+    }
+
+    /// An agent lives as long as heph does: a pipe it was given by accident
+    /// would never end (`hproc::descriptors`).
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn an_agent_is_not_given_a_half_open_pipe() {
+        let root = tempfile::tempdir_in("/tmp").expect("tempdir");
+        let up = root.path().join("up");
+        // Stands in for the agent, and never opens its socket.
+        let cfg = SessionConfig {
+            launch: ["/bin/sh", "-c", "echo > \"$UP\"; exec /bin/sleep 30"]
+                .map(String::from)
+                .to_vec(),
+            launch_env: BTreeMap::from([("UP".to_string(), up.display().to_string())]),
+            ..SessionConfig::default()
+        };
+        let runner = SessionRunner::with_socket_root(root.path().to_path_buf());
+        let ctx = RunnerCtx {
+            addr: "//r:r",
+            fingerprint: "fp",
+            config: &serde_json::Value::Null,
+            ctoken: &hcore::hasync::StdCancellationToken::new(),
+            tty: false,
+        };
+        let pipe = hproc::descriptors::testing::HalfOpenPipe::open();
+        let started = async {
+            while !up.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            res = runner.launch(&ctx, &cfg) => panic!("it has no socket: {:?}", res.err()),
+            () = started => {}
+        }
+        let ended = pipe.ends_once_closed();
+        runner.shutdown();
+        assert!(ended, "the agent holds a stranger's pipe");
     }
 
     /// No `cwd` means `/`, not the directory heph was started from: the

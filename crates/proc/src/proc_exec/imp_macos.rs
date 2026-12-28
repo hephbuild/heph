@@ -607,8 +607,6 @@ pub(super) fn spawn(spec: Spec) -> io::Result<Handle> {
 
 fn spawn_with(spec: Spec, capacity: DrainCapacity) -> io::Result<Handle> {
     let (mut cmd, own_group) = super::build_command(spec)?;
-    // A `pre_exec` closure makes this a `fork`: see `fork_safety`.
-    crate::fork_safety::prime();
     let mut child = cmd.spawn()?;
     let pid = child.id() as i32;
 

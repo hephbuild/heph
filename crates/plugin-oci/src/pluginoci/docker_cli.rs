@@ -108,13 +108,13 @@ where
     if ctoken.is_cancelled() {
         return Err(anyhow::Error::new(hplugin::error::CancelledError));
     }
-    let mut child = Command::new(docker)
-        .args(args)
+    let mut cmd = Command::new(docker);
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("start `{docker}`"))?;
+        .stderr(Stdio::piped());
+    hproc::descriptors::pass_only_stdio(&mut cmd);
+    let mut child = cmd.spawn().with_context(|| format!("start `{docker}`"))?;
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let child = Arc::new(Mutex::new(child));

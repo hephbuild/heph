@@ -260,6 +260,7 @@ fn build_command(spec: Spec) -> io::Result<(std::process::Command, bool)> {
         .stdin(stdin.into_stdio())
         .stdout(stdout.into_stdio())
         .stderr(stderr.into_stdio());
+    crate::descriptors::pass_only_stdio(&mut cmd);
 
     if setsid || ctty {
         #[expect(
@@ -358,6 +359,21 @@ mod tests {
             stderr: StdioSpec::Piped,
             setsid: matches!(session, Session::Own),
             ctty: false,
+        }
+    }
+
+    /// A child is not given a pipe another thread is in the middle of opening
+    /// (`descriptors`): the pipe ends while the child is still running.
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_child_is_not_given_a_half_open_pipe() {
+        for (name, session) in [("its own", Session::Own), ("heph's", Session::Inherited)] {
+            let pipe = crate::descriptors::testing::HalfOpenPipe::open();
+            let _child = spawn(sh_spec(session, "exec /bin/sleep 30")).expect("spawn");
+            assert!(
+                pipe.ends_once_closed(),
+                "a child in {name} session holds a stranger's pipe"
+            );
         }
     }
 

@@ -525,11 +525,10 @@ impl Drop for Unrecorded<'_> {
 /// Synchronous on purpose, for `shutdown` (which runs from a `Drop`) and for
 /// [`Unrecorded`]'s own thread.
 fn remove(docker: &str, id: &str) {
-    drop(
-        std::process::Command::new(docker)
-            .args(["rm", "-f", id])
-            .output(),
-    );
+    let mut cmd = std::process::Command::new(docker);
+    cmd.args(["rm", "-f", id]);
+    hproc::descriptors::pass_only_stdio(&mut cmd);
+    drop(cmd.output());
 }
 
 /// The `docker exec` argv for one target.

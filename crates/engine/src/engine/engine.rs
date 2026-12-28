@@ -850,12 +850,10 @@ pub(crate) fn force_umount(path: &Path) {
     }
     #[cfg(target_os = "macos")]
     {
-        drop(
-            std::process::Command::new("umount")
-                .arg("-f")
-                .arg(path)
-                .output(),
-        );
+        let mut cmd = std::process::Command::new("umount");
+        cmd.arg("-f").arg(path);
+        hproc::descriptors::pass_only_stdio(&mut cmd);
+        drop(cmd.output());
     }
 }
 
