@@ -1466,7 +1466,8 @@ pub(crate) fn target_base_fields() -> Vec<hplugin::driver::DriverField> {
             transitive_ty(),
             "Sandbox applied transitively: `deps` and `tools` (an address, a list of them, or a \
              `{group: [addr, …]}` map), `env` (map[string]), and `pass_env`/`runtime_pass_env` \
-             (a variable name or a list of them).",
+             (a variable name or a list of them). Refused on an entrypoint, which nothing can \
+             depend on.",
             false,
         ),
         f(

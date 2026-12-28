@@ -9053,14 +9053,13 @@ impl Engine {
                 resolved_credentials.iter().map(|rc| rc.deferred.as_slice()),
             ));
 
-        // Validate `approval` against the finalized def at definition time —
-        // before any result resolution or execution — so a notice naming no
-        // input, or a gate on an entrypoint, fails fast and identically on
-        // every path.
+        // On the finalized def, at definition time — before any result
+        // resolution or execution — so what an entrypoint would ignore, or a
+        // notice naming no input, fails fast and identically on every path.
+        crate::engine::entrypoint_fields::validate(&spec, spec.meta.as_deref(), &def)?;
         Self::validate_approval(
             &spec,
             addr,
-            def.entrypoint.is_some(),
             def.inputs
                 .iter()
                 .map(|i| crate::engine::approval::notice_name(&i.dep_name, i.origin)),

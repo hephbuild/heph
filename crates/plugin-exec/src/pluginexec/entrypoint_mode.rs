@@ -14,6 +14,7 @@
 //! - reports the engine's [`Entrypoint`](hplugin::driver::targetdef::Entrypoint)
 //!   attribute ([`EntrypointMode::engine_attribute`]).
 
+use super::spec::TargetSpec;
 use hcore::htvalue::Value;
 use std::collections::HashMap;
 
@@ -61,52 +62,99 @@ impl EntrypointMode {
     }
 }
 
-/// Fields that mean something only on an entrypoint; refused without the flag.
-pub(crate) const ENTRYPOINT_ONLY_FIELDS: &[&str] = &["args", "workdir"];
+/// What a field of [`TargetSpec`] means on an entrypoint.
+enum OnEntrypoint {
+    /// The invocation uses it.
+    Used,
+    /// Used, and only by an invocation: refused without the flag.
+    Only,
+    /// Refused unless `workdir = "sandbox"`: why and what to do instead.
+    SandboxOnly(&'static str),
+    /// Refused: why and what to do instead.
+    Refused(&'static str),
+}
+use OnEntrypoint::{Only, Refused, SandboxOnly, Used};
 
-/// Fields an entrypoint refuses, each with why and what to do instead. The
-/// error names the field and the target.
-const REFUSED_FIELDS: &[(&str, &str)] = &[
-    (
-        "out",
+/// Decides every field of [`TargetSpec`], as `field "key" => decision`.
+///
+/// The one place that does: the destructuring has no `..`, so a field added to
+/// the spec without a row here fails to compile, and so does a row for a field
+/// that is gone. The engine decides its own fields (`approval`, `transitive`,
+/// …) the same way, for every driver.
+macro_rules! on_entrypoint {
+    ($($field:ident $key:literal => $on:expr,)*) => {
+        const FIELDS: &[(&str, OnEntrypoint)] = &[$(($key, $on)),*];
+        const _: fn(&TargetSpec) = |TargetSpec { $($field: _),* }| ();
+    };
+}
+
+on_entrypoint! {
+    run "run" => Used,
+    deps "deps" => Used,
+    // Not staged, but built before the tool starts.
+    hash_deps "hash_deps" => Used,
+    runtime_deps "runtime_deps" => Used,
+    read_only_deps "read_only_deps" => Used,
+    tools "tools" => Used,
+    credentials "credentials" => Used,
+    env "env" => Used,
+    timeout "timeout" => Used,
+    entrypoint "entrypoint" => Used,
+    args "args" => Only,
+    workdir "workdir" => Only,
+    // A scratch mounts in the sandbox package dir, which is the working
+    // directory only in sandbox mode (E21).
+    scratch "scratch" => SandboxOnly(
+        "a scratch is mounted in the sandbox package dir, which is the working directory only \
+         with `workdir = \"sandbox\"`. Set that, or drop `scratch`",
+    ),
+    // Kept from the sandbox, which the invocation removes: in the tree,
+    // whatever the program wrote is already where it wrote it.
+    failure_out "failure_out" => SandboxOnly(
+        "what a failed invocation wrote is kept from its sandbox package dir, which is the \
+         working directory only with `workdir = \"sandbox\"`. Anywhere else, what it wrote is \
+         already where it wrote it. Set that, or drop `failure_out`",
+    ),
+    outputs "out" => Refused(
         "an entrypoint has no outputs: it runs in your world, and nothing it writes is collected \
          or cached. Drop `out`; to produce files for other targets, make a separate build target",
     ),
-    ("cache", "an entrypoint is never cached. Drop `cache`"),
-    (
-        "resources",
+    cache "cache" => Refused("an entrypoint is never cached. Drop `cache`"),
+    resources "resources" => Refused(
         "an entrypoint reserves nothing: it runs one at a time in your world and is told the \
          whole `cpu` capacity. Drop `resources`",
     ),
-    (
-        "codegen",
+    codegen "codegen" => Refused(
         "an entrypoint has no outputs to write back. Drop `codegen`, or make the generator a \
          build target with `codegen`",
     ),
-    (
-        "support_files",
+    support_files "support_files" => Refused(
         "an entrypoint collects nothing, so it has no support files. Reach a file through a dep \
          (`deps` and `$SRC_<group>`) instead",
     ),
-    (
-        "pass_env",
+    pass_env "pass_env" => Refused(
         "an entrypoint already runs with the caller's whole environment. Drop `pass_env`",
     ),
-    (
-        "runtime_pass_env",
+    runtime_pass_env "runtime_pass_env" => Refused(
         "an entrypoint already runs with the caller's whole environment. Drop `runtime_pass_env`",
     ),
-    (
-        "runtime_env",
+    runtime_env "runtime_env" => Refused(
         "an entrypoint is never hashed, so `env` is already runtime-only. Move these into `env`",
     ),
-    (
-        "runner",
+    runner "runner" => Refused(
         "not supported yet: an entrypoint under a runner needs the runner protocol to carry the \
          caller's environment. Drop `runner`; the workspace default runner does not apply to an \
          entrypoint",
     ),
-];
+}
+
+/// Fields that mean something only on an entrypoint; refused without the flag.
+pub(crate) fn entrypoint_only_fields() -> impl Iterator<Item = &'static str> {
+    FIELDS
+        .iter()
+        .filter(|(_, on)| matches!(on, Only))
+        .map(|(key, _)| *key)
+}
 
 /// Refuse the fields an entrypoint does not take, by name, before the generic
 /// parser sees them.
@@ -118,35 +166,24 @@ pub(crate) fn refuse_fields(
     // Sorted, so a target with several gets the same error every time.
     let mut keys: Vec<&str> = config.keys().map(String::as_str).collect();
     keys.sort_unstable();
+    let sandbox_workdir = matches!(config.get("workdir"), Some(Value::String(w)) if w == "sandbox");
     for key in keys {
-        if let Some((_, why)) = REFUSED_FIELDS.iter().find(|(f, _)| *f == key) {
-            anyhow::bail!(
+        // The spec's own parse refuses a key it does not know.
+        let Some((_, on)) = FIELDS.iter().find(|(f, _)| *f == key) else {
+            continue;
+        };
+        match on {
+            Used | Only => {}
+            SandboxOnly(_) if sandbox_workdir => {}
+            SandboxOnly(why) => anyhow::bail!(
+                "`{key}` is not accepted on {addr}, an entrypoint `{driver}` target \
+                 (`entrypoint = True`), unless it runs in its sandbox: {why}"
+            ),
+            Refused(why) => anyhow::bail!(
                 "`{key}` is not accepted on {addr}, an entrypoint `{driver}` target \
                  (`entrypoint = True`): {why}"
-            );
+            ),
         }
-    }
-    // A scratch mounts in the sandbox package dir, which is the working
-    // directory only in sandbox mode (E21).
-    let sandbox_workdir = matches!(config.get("workdir"), Some(Value::String(w)) if w == "sandbox");
-    if config.contains_key("scratch") && !sandbox_workdir {
-        anyhow::bail!(
-            "`scratch` is not accepted on {addr}, an entrypoint `{driver}` target \
-             (`entrypoint = True`), unless it runs in its sandbox: a scratch is mounted in the \
-             sandbox package dir, which is the working directory only with \
-             `workdir = \"sandbox\"`. Set that, or drop `scratch`"
-        );
-    }
-    // Kept from the sandbox, which the invocation removes: in the tree,
-    // whatever the program wrote is already where it wrote it.
-    if config.contains_key("failure_out") && !sandbox_workdir {
-        anyhow::bail!(
-            "`failure_out` is not accepted on {addr}, an entrypoint `{driver}` target \
-             (`entrypoint = True`), unless it runs in its sandbox: what a failed invocation \
-             wrote is kept from its sandbox package dir, which is the working directory only \
-             with `workdir = \"sandbox\"`. Anywhere else, what it wrote is already where it \
-             wrote it. Set that, or drop `failure_out`"
-        );
     }
     Ok(())
 }
@@ -449,6 +486,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A decision is looked up by the key a BUILD file writes, so the keys are
+    /// the schema's, renamed fields included.
+    #[test]
+    fn every_decision_is_under_the_fields_key() {
+        let mut decided: Vec<String> = FIELDS.iter().map(|(k, _)| (*k).to_owned()).collect();
+        let mut keys: Vec<String> = TargetSpec::schema()
+            .fields
+            .into_iter()
+            .map(|f| f.name)
+            .collect();
+        decided.sort();
+        keys.sort();
+        assert_eq!(decided, keys);
     }
 
     /// What an entrypoint does accept, on both drivers: credentials (E18),
