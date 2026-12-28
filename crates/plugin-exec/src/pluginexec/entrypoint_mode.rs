@@ -77,14 +77,17 @@ use OnEntrypoint::{Only, Refused, SandboxOnly, Used};
 
 /// Decides every field of [`TargetSpec`], as `field "key" => decision`.
 ///
-/// The one place that does: the destructuring has no `..`, so a field added to
-/// the spec without a row here fails to compile, and so does a row for a field
-/// that is gone. The engine decides its own fields (`approval`, `transitive`,
+/// The one place that does: a field added to the spec without a row here fails
+/// to compile, and so does a row for a field that is gone. The engine decides its own fields (`approval`, `transitive`,
 /// …) the same way, for every driver.
+///
+/// The spec is rebuilt from the rows, not destructured: of a pattern inside a
+/// macro, the compiler does not say which field is missing.
 macro_rules! on_entrypoint {
     ($($field:ident $key:literal => $on:expr,)*) => {
         const FIELDS: &[(&str, OnEntrypoint)] = &[$(($key, $on)),*];
-        const _: fn(&TargetSpec) = |TargetSpec { $($field: _),* }| ();
+        // "missing field": decide for it in a row below, never add `..`.
+        const _: fn(TargetSpec) -> TargetSpec = |s| TargetSpec { $($field: s.$field),* };
     };
 }
 
