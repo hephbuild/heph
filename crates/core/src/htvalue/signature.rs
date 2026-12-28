@@ -580,8 +580,15 @@ impl FnSignature {
             }
         }
 
-        if let Some(key) = named.keys().next() {
-            anyhow::bail!("{fn_display}: unknown keyword argument `{key}`");
+        if !named.is_empty() {
+            // Sorted: a `HashMap`'s order changes from call to call.
+            let mut unknown: Vec<String> = named.keys().map(|k| format!("`{k}`")).collect();
+            unknown.sort_unstable();
+            anyhow::bail!(
+                "{fn_display}: unknown keyword argument{} {}",
+                if unknown.len() == 1 { "" } else { "s" },
+                unknown.join(", ")
+            );
         }
 
         Ok((out_positional, out_named))
@@ -1017,6 +1024,30 @@ mod tests {
         };
         let (_, named) = sig.validate_args("f", vec![], HashMap::new()).unwrap();
         assert_eq!(named.get("abs"), Some(&Value::Bool(false)));
+    }
+
+    /// Each `HashMap` iterates in an order of its own, so one that decided what
+    /// the error says would show within a few rounds.
+    #[test]
+    fn every_unknown_named_argument_is_named_in_a_fixed_order() {
+        let sig = sig_one_string();
+        let error_for = |names: &[&str]| {
+            let named = names
+                .iter()
+                .map(|n| (n.to_string(), Value::Int(1)))
+                .collect();
+            let err = sig
+                .validate_args("f", vec![Value::String("a".into())], named)
+                .unwrap_err();
+            format!("{err:#}")
+        };
+        for _ in 0..50 {
+            assert_eq!(
+                error_for(&["zeta", "alpha", "mid"]),
+                "f: unknown keyword arguments `alpha`, `mid`, `zeta`"
+            );
+        }
+        assert_eq!(error_for(&["zeta"]), "f: unknown keyword argument `zeta`");
     }
 
     #[test]
