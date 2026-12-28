@@ -1,5 +1,5 @@
 //! What a converter does is in its number's digest, and nothing about it can be forgotten. The toy
-//! protocol has one converter, number 5's; [`with_number_2`] gives a copy of the real one another.
+//! protocol has one converter, number 5's; [`with_the_next_number`] gives a copy of the real one another.
 
 mod common;
 
@@ -62,16 +62,20 @@ fn vectors_without_a_converter_are_refused() {
     );
 }
 
-/// The real protocol at `root` with a number 2 that changes a field.
-fn with_number_2(root: &Path) {
+/// The real protocol at `root` with one more number, which changes a field.
+fn with_the_next_number(root: &Path) -> u32 {
     let records = root.join("proto/protocol/records.proto");
     let text = std::fs::read_to_string(&records).expect("read");
-    let old = "  bytes source = 2;";
-    let new = "  bytes source = 2 [(heph.until) = 2];\n  string origin = 9 [(heph.since) = 2];";
-    write(&records, &with(&text, &[(old, new)]));
     let ledger = root.join(LEDGER);
-    let text = std::fs::read_to_string(&ledger).expect("read");
-    write(&ledger, &format!("{text}2 0000000000000000 a source\n"));
+    let lines = std::fs::read_to_string(&ledger).expect("read");
+    let next = u32::try_from(lines.lines().count() + 1).expect("a number");
+    let old = "  bytes source = 2;";
+    let new = format!(
+        "  bytes source = 2 [(heph.until) = {next}];\n  string origin = 9 [(heph.since) = {next}];"
+    );
+    write(&records, &with(&text, &[(old, &new)]));
+    write(&ledger, &format!("{lines}{next} 0000000000000000 a source\n"));
+    next
 }
 
 /// The steps for a new converter, and what each edit afterwards runs into.
@@ -79,17 +83,19 @@ fn with_number_2(root: &Path) {
 fn a_number_is_sealed_with_its_vectors() {
     let dir = checkout();
     let root = dir.path();
-    with_number_2(root);
+    let next = with_the_next_number(root);
+    let merged = next - 1;
     let fails = || format!("{:#}", protogen::load(root).expect_err("refused"));
 
     // Without the generated code nothing can write the vectors.
-    let left = seal::seal(root, 1).expect("sealed");
+    let left = seal::seal(root, merged).expect("sealed");
     assert_eq!(left.0.len(), 1, "{left}");
     generate::checkout(root).expect("generated");
     let err = fails();
     assert!(err.contains(&left.0.concat()), "{err}");
 
-    let file = root.join(REVS).join("r0002.vectors");
+    let name = format!("{REVS}/r{next:04}.vectors");
+    let file = root.join(&name);
     let text = with(
         DEF,
         &[("up Def", "up InputEntry"), ("down Def", "down InputEntry")],
@@ -97,16 +103,18 @@ fn a_number_is_sealed_with_its_vectors() {
     write(&file, &text);
     let err = fails();
     assert!(
-        err.contains("number 2: its elements and its converter's vectors"),
+        err.contains(&format!(
+            "number {next}: its elements and its converter's vectors"
+        )),
         "{err}"
     );
     let err = generate::checkout(root)
         .expect_err("not sealed")
         .to_string();
     assert!(err.contains("protogen -- seal"), "{err}");
-    assert_eq!(seal::seal(root, 1).expect("sealed").0, [""; 0]);
+    assert_eq!(seal::seal(root, merged).expect("sealed").0, [""; 0]);
     protogen::load(root).expect("it fits");
-    let golden = std::fs::read_to_string(root.join(seal::golden(2))).expect("the golden");
+    let golden = std::fs::read_to_string(root.join(seal::golden(next))).expect("the golden");
     assert!(golden.contains("\nfield InputEntry.9 ") && golden.starts_with("converter sha256="));
 
     // Merged as it is, and then edited.
@@ -131,11 +139,11 @@ fn a_number_is_sealed_with_its_vectors() {
     let found: Vec<_> = breaks().iter().map(ToString::to_string).collect();
     assert_eq!(
         found,
-        [
-            "crates/plugin-abi/src/revs/r0002.vectors:9: what a merged converter does never changes\n    \
+        [format!(
+            "{name}:9: what a merged converter does never changes\n    \
              instead: leave it as it is, and give what you add a feature with `since` the next number; \
              what has to change is retired with `until` and replaced at the next number, with a converter"
-        ]
+        )]
     );
     assert!(fails().contains("something merged was changed"));
 }

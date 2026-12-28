@@ -39,9 +39,11 @@ pub fn checkout() -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("tempdir");
     let abi =
         ["ledger", "marks", "exceptions"].map(|n| format!("crates/plugin-abi/protocol/{n}.txt"));
-    let golden = seal::golden(1);
     copy(Path::new("buf.yaml"), dir.path());
-    copy(&golden, dir.path());
+    let goldens = (1..).map(seal::golden);
+    for golden in goldens.take_while(|golden| root().join(golden).exists()) {
+        copy(&golden, dir.path());
+    }
     for path in abi.iter().map(String::as_str).chain(SOURCES) {
         copy(Path::new(path), dir.path());
     }
