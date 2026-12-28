@@ -1000,8 +1000,6 @@ fn relative_url_grammar() {
         ("a\n.tar", "\\n"),
         ("\ta.tar", "\\t"),
         (" a.tar", " "),
-        ("a.tar#x", "#"),
-        ("?x=1", "?"),
     ] {
         assert_eq!(
             check_url(url).unwrap_err().message("src", url),
@@ -1020,6 +1018,40 @@ fn relative_url_grammar() {
             )
         );
     }
+}
+
+/// A url that is refused may be a misspelt one with a password or a token.
+#[test]
+fn a_malformed_url_is_shown_without_its_secrets() {
+    for (url, shown, holds) in [
+        ("a.tar#x", "a.tar", Some("#")),
+        ("a.tar?token=s3cret", "a.tar", Some("?")),
+        ("?token=s3cret", "<redacted>", Some("?")),
+        ("a.tar?to=me@h&token=s3cret", "a.tar", Some("?")),
+        ("\u{e9}.tar?token=s3cret", "\\u{e9}.tar", Some("\\u{e9}")),
+        ("me:s3cret@h/a.tar", "h/a.tar", None),
+        ("me:s3cret@h/\u{e9}?token=s3cret", "h/\\u{e9}", None),
+        (
+            "https:/me:s3cret@h/a.tar?token=s3cret",
+            "https://h/a.tar",
+            None,
+        ),
+        ("//me:s3cret@h/a.tar?token=s3cret", "h/a.tar", None),
+    ] {
+        let said = check_url(url).unwrap_err().message("src", url);
+        assert!(
+            said.starts_with(&format!("asset src url \"{shown}\" ")),
+            "{url}: {said}"
+        );
+        if let Some(c) = holds {
+            assert!(
+                said.contains(&format!("\" holds \"{c}\";")),
+                "{url}: {said}"
+            );
+        }
+        assert!(!said.contains("s3cret"), "{said}");
+    }
+    assert_eq!(redact_url(""), "");
 }
 
 #[test]

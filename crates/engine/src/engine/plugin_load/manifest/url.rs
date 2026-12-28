@@ -209,7 +209,8 @@ pub fn check_url(url: &str) -> Result<UrlForm<'_>, UrlError> {
 /// `url` with its userinfo, query and fragment removed, for messages and
 /// `--json`. Lexical: the authority is everything between `://` and the next
 /// `/`, so a `?` or `#` written inside userinfo still goes with it. A url
-/// without `://` is returned as written.
+/// without `://`, which nothing is fetched from, loses the same, and is
+/// `<redacted>` if that leaves nothing.
 pub fn redact_url(url: &str) -> String {
     match url.split_once("://") {
         Some((scheme, rest)) => {
@@ -219,10 +220,12 @@ pub fn redact_url(url: &str) -> String {
             let path = path.split(['?', '#']).next().unwrap_or("");
             format!("{scheme}://{host}{path}")
         }
-        // Not `<scheme>://…`: nothing is fetched from it (a relative url
-        // with `?` or `#` is refused), and the message must show the
-        // character it is refused for.
-        None => url.to_owned(),
+        // Not `<scheme>://…`: where its parts are is a guess, which this
+        // helper makes.
+        None => match hfetch::redact_url(url).as_ref() {
+            "" if !url.is_empty() => "<redacted>".to_owned(),
+            shown => shown.to_owned(),
+        },
     }
 }
 
