@@ -25,8 +25,8 @@
 use anyhow::Context as _;
 use async_trait::async_trait;
 use cache_objstore::{
-    MaterialCredential, NoCredential, ObjStoreBackend, SchemeEnv, Signing, build_with_opts,
-    ensure_rustls_provider_installed, env_prefixes, retry_config,
+    MaterialCredential, NoCredential, ObjStoreBackend, SchemeEnv, Signing, StatusConnector,
+    build_with_opts, ensure_rustls_provider_installed, env_prefixes, retry_config,
 };
 use hplugin::cache_backend::{
     BackendContext, BackendDecl, CacheBackendFactory, HostRewrite, HttpsHost, OpenRequest, Opened,
@@ -196,7 +196,9 @@ pub fn open_backend(
             .opts(url.scheme());
     // A cdylib has its own statics, so its own TLS provider.
     ensure_rustls_provider_installed();
-    let builder = build_with_opts!(MicrosoftAzureBuilder, uri, opts).with_retry(retry_config());
+    let builder = build_with_opts!(MicrosoftAzureBuilder, uri, opts)
+        .with_retry(retry_config())
+        .with_http_connector(<StatusConnector>::default());
     // Either way the store is handed its credential provider, so its build
     // resolves none of its own (a CLI login, a managed identity).
     let builder = if req.credentialed {

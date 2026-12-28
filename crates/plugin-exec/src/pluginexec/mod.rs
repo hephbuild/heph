@@ -1759,8 +1759,8 @@ impl hdriver_support::driver_managed::ManagedDriver for Driver {
         } else {
             // `args` and `workdir` shape an invocation; without the flag there
             // is none. Refused by name, saying where they belong.
-            for field in entrypoint_mode::ENTRYPOINT_ONLY_FIELDS {
-                if req.target_spec.config.contains_key(*field) {
+            for field in entrypoint_mode::entrypoint_only_fields() {
+                if req.target_spec.config.contains_key(field) {
                     anyhow::bail!(
                         "`{field}` is only accepted with `entrypoint = True`; {} is a `{}` \
                          target built in a sandbox, not invoked in the caller's world. Add \

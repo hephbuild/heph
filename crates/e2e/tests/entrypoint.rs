@@ -1791,6 +1791,50 @@ target(name = "ep", driver = "bash", entrypoint = True, deps = {{"d": "//tools:d
     Ok(())
 }
 
+/// `transitive` is for a target's consumers and an entrypoint has none, so one
+/// that declares it is refused with its def instead of ignored. One that sets
+/// it to nothing has not declared it.
+#[tokio::test]
+async fn transitive_on_an_entrypoint_is_refused() -> anyhow::Result<()> {
+    for (transitive, refused) in [
+        (r#"{"deps": [":dep"]}"#, true),
+        (r#"{"tools": [":dep"]}"#, true),
+        (r#"{"env": {"A": "1"}}"#, true),
+        (r#"{"runtime_pass_env": ["A"]}"#, true),
+        ("{}", false),
+        (r#"{"deps": []}"#, false),
+        ("None", false),
+    ] {
+        let ws = Workspace::new();
+        ws.write_build_file(
+            "app",
+            &format!(
+                r#"
+target(name = "dep", driver = "bash", run = "printf d > $OUT", out = "d")
+target(name = "ep", driver = "bash", entrypoint = True, transitive = {transitive},
+       run = 'echo ran > "$HEPH_TEST_OUT"')
+"#
+            ),
+        );
+        let out = ws.dir.path().join("out.txt");
+        let outcome = invoke(&ws.engine, request("//app:ep", ws.dir.path(), &[], &out)?).await;
+        if !refused {
+            assert_eq!(exited(outcome), Exit::Code(0), "transitive = {transitive}");
+            continue;
+        }
+        let Err(err) = outcome else {
+            panic!("transitive = {transitive}: not refused with the def: {outcome:?}");
+        };
+        let err = format!("{err:#}");
+        assert!(
+            err.contains("`transitive` is not accepted on //app:ep, an entrypoint"),
+            "transitive = {transitive}: {err}"
+        );
+        assert!(!out.exists(), "transitive = {transitive}: the program ran");
+    }
+    Ok(())
+}
+
 /// The process exits as soon as the tool does, so `invoke` drains the cache
 /// writes its dep builds queued before the tool starts: with the writer held,
 /// it does not finish; released, it does, and a second engine finds the dep

@@ -1576,8 +1576,15 @@ fn race_entry_base(name: &str) -> Option<&'static str> {
     }
 }
 
-/// Import paths a link needs on top of what the source graph reveals. Empty
-/// unless this is a race build.
+/// Import paths a link needs on top of what the source graph reveals: cmd/go's
+/// `LinkerDeps`, for the builds heph has (no msan, asan or coverage).
+///
+/// Everything links `runtime`. Most imports reach it. A program without
+/// imports, or with only the likes of `unsafe`, `cmp` or `unicode/utf8`, gets
+/// it from here alone. It did not link without it, so no key of a program that
+/// built moved.
+/// cmd/go adds `math` on arm, for GOARM=5 without floating point hardware; it
+/// is left out, since it would move the key of every arm program without it.
 ///
 /// `runtime/race` carries the prebuilt TSan runtime the linker resolves the
 /// instrumentation calls against, but **nothing imports it** — `go build -race`
@@ -1592,11 +1599,11 @@ fn race_entry_base(name: &str) -> Option<&'static str> {
 /// there, so its only *listed* import is the pseudo-package `C` — which the walk
 /// drops along with `unsafe` — and the real edge to `runtime/cgo` is one the go
 /// command synthesises rather than something in the source.
-fn race_link_imports(factors: &Factors) -> Vec<String> {
-    if !factors.race {
-        return Vec::new();
+fn linker_imports(factors: &Factors) -> Vec<String> {
+    let mut imports = vec!["runtime".to_string()];
+    if factors.race {
+        imports.push("runtime/race".to_string());
     }
-    let mut imports = vec!["runtime/race".to_string()];
     if factors::cgo_required(&factors.goos, factors.race) {
         imports.push("runtime/cgo".to_string());
     }
@@ -3260,7 +3267,7 @@ impl ProviderInner {
                     .collect_transitive_libs(
                         Arc::clone(&req.executor),
                         &pkg.imports,
-                        &race_link_imports(&factors),
+                        &linker_imports(&factors),
                         &vref,
                         &module_root,
                     )
@@ -3567,7 +3574,7 @@ impl ProviderInner {
                     .iter()
                     .cloned()
                     .chain(TESTMAIN_IMPORTS.map(String::from))
-                    .chain(race_link_imports(&factors))
+                    .chain(linker_imports(&factors))
                     .collect();
                 let transitive = self
                     .collect_transitive_libs(
@@ -3643,7 +3650,7 @@ impl ProviderInner {
                     .chain(p_test_imports)
                     .cloned()
                     .chain(TESTMAIN_IMPORTS.map(String::from))
-                    .chain(race_link_imports(&factors))
+                    .chain(linker_imports(&factors))
                     .collect();
                 // Walk from the xtest root's imports; pkg.imports are already in
                 // there, so the transitive closure covers everything both P

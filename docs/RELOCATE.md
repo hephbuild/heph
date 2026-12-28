@@ -128,9 +128,23 @@ the options say:
 - **A dep that gives its files no content hash** is refused: the new paths
   would be in no consumer's key.
 
-These hold within one `relocate`. A target that takes two of them is refused if
-they put different files on one path, as for any two deps. If their paths differ
-only by case it is not refused, also as for any two deps.
+These hold within one `relocate`. A target that takes two of them gets the rule
+for any two deps, whatever their order. It is refused if:
+
+- two targets bring one path, even with the same bytes. Only two targets of
+  `@heph/fs` may, such as a `glob()` and a `file()`: they bring the same file of
+  the workspace.
+- two outputs of one target bring one path, but only one as an executable, or
+  as links to different places.
+- one dep brings a file or a link at a path (`lib -> real`), and another brings
+  something below it (`lib/x`), even if the link leads to a directory.
+
+The error names both deps and both paths. Taking one dep twice is no clash. If
+the paths differ only by case it is not refused.
+
+The check runs when a target runs. A result that is already cached is still
+served, so one machine can pass while another fails, until the target runs
+there too.
 
 ## What does not move
 

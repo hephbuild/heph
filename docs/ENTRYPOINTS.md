@@ -44,6 +44,17 @@ on a build target with `cache = False` and add it to the entrypoint's `deps`; a
 "no" there stops the run before the command starts. (Without `cache = False`,
 the target asks only when it is rebuilt.)
 
+`transitive` is refused the same way: it is for the targets that depend on this
+one, and nothing can depend on an entrypoint. What the entrypoint's own run
+needs goes in its own `deps`, `tools` and `env`. (`hash_deps` is accepted: its
+targets are built before the command starts, but the command does not see their
+files.)
+
+A field added to `target()`, or to the `exec`/`bash` options, does not compile
+until it is decided what an entrypoint does with it: in
+`crates/engine/src/engine/entrypoint_fields.rs` for what every driver shares, in
+`crates/plugin-exec/src/pluginexec/entrypoint_mode.rs` for the options.
+
 Entrypoints always run on the OS sandbox: `fuse.enabled` is ignored for them.
 
 ## What the tool sees

@@ -1,6 +1,7 @@
 use anyhow::Context;
 use async_trait::async_trait;
-use hcore::hartifactcontent;
+use hcore::hartifactcontent::tar_index::{IndexEntry, IndexEntryKind, TarIndex};
+use hcore::hartifactcontent::{self, WalkEntryKind};
 use hcore::hasync::{self, Cancellable};
 use hmodel::htaddr::Addr;
 use hplugin::diagnostic::DriverCall;
@@ -14,9 +15,11 @@ use hplugin::driver::{
     ParseRequest, ParseResponse, RunInput, RunRequest, outputartifact,
 };
 use hplugin::provider::TargetSpec;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::cell::OnceCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::{fs, io};
 use xxhash_rust::xxh3::Xxh3;
@@ -687,7 +690,7 @@ pub(crate) fn collect_write_back_inner(
 /// map when no input opts in — callers skip writing the file in that case.
 ///
 /// A file two sources expose (which only the fs provider's may, see
-/// [`OutputClaims::claim`]) maps to the first address in sorted order: the key
+/// [`check_shared`]) maps to the first address in sorted order: the key
 /// holds both addresses, not the order of the inputs.
 pub(crate) fn build_source_map(
     inputs: &[ManagedRunInput],
@@ -919,11 +922,13 @@ pub async fn unpack_input(
 /// sandbox. Keyed on producer identity (`source_addr`), per the sandbox
 /// isolation model: a materialized path has exactly one owning target. A path
 /// claimed by the *same* `source_addr` more than once — a diamond dependency, or
-/// a target depended on twice — resolves to a single owner and is allowed.
+/// a target depended on twice — resolves to a single owner and is allowed, as
+/// long as its outputs agree on what is there (see [`check_shared`]).
 ///
-/// Only file and symlink paths are compared — directory entries are excluded,
+/// Only file and symlink paths are claimed — directory entries are excluded,
 /// so shared parent directories never trip the check (two targets may populate
-/// disjoint files under a common dir). `filters` are honored so a
+/// disjoint files under a common dir). A path below another input's file or
+/// symlink is refused (see [`check_nested`]). `filters` are honored so a
 /// partially-consumed input only claims the paths it exposes.
 ///
 /// Path enumeration goes through [`Content::entry_paths`], which the tar-backed
@@ -963,19 +968,172 @@ pub fn detect_output_collisions_with_stop(
 }
 
 /// The core of [`detect_output_collisions`]: every absolute sandbox path
-/// claimed so far, and the target that owns it. A runner that already holds an
-/// input's paths (the FUSE runner's layer indexes) claims them with
-/// [`OutputClaims::claim`] rather than enumerating the content again.
+/// claimed so far, and the input that brought it first. A runner that already
+/// holds an input's index (the FUSE runner's layers) claims it with
+/// [`OutputClaims::claim_indexed`] rather than enumerating the content again.
 #[derive(Debug, Default)]
-pub struct OutputClaims {
-    owners: HashMap<PathBuf, Addr>,
+pub struct OutputClaims<'a> {
+    owners: HashMap<PathBuf, Rc<Claimant<'a>>>,
+    /// Every directory above a claimed path. Unless `nested`, no input brings a
+    /// file or a link at any of them, so nothing above one needs a look again.
+    dirs: HashSet<PathBuf>,
+    /// One artifact holds both a file or a link and a path below it, which only
+    /// a tar a plugin made can. It is not in its own way, but another input may
+    /// be, so every directory above a path is looked at from then on.
+    nested: bool,
 }
 
-impl OutputClaims {
+/// An input that claims paths. What it takes a read to know is read once, and
+/// only when one of its paths meets another input's.
+#[derive(Debug)]
+struct Claimant<'a> {
+    unpack_root: &'a Path,
+    input: &'a RunInput,
+    index: Option<&'a TarIndex>,
+    hashout: OnceCell<String>,
+    entries: OnceCell<HashMap<PathBuf, ClaimedEntry>>,
+}
+
+/// What an input brings at a path, its bytes aside.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ClaimedEntry {
+    File { x: bool },
+    Link(PathBuf),
+}
+
+impl std::fmt::Display for ClaimedEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::File { x: true } => f.write_str("an executable file"),
+            Self::File { x: false } => f.write_str("a file that is not executable"),
+            Self::Link(target) => write!(f, "a symlink to '{}'", target.display()),
+        }
+    }
+}
+
+impl ClaimedEntry {
+    /// `None` for a directory.
+    fn from_index(entry: &IndexEntry) -> Option<Self> {
+        match &entry.kind {
+            IndexEntryKind::File => Some(Self::File {
+                x: entry.mode & 0o111 != 0,
+            }),
+            IndexEntryKind::Symlink(target) => Some(Self::Link(target.clone())),
+            IndexEntryKind::Dir => None,
+        }
+    }
+}
+
+impl<'a> Claimant<'a> {
+    fn new(unpack_root: &'a Path, input: &'a RunInput, index: Option<&'a TarIndex>) -> Rc<Self> {
+        Rc::new(Self {
+            unpack_root,
+            input,
+            index,
+            hashout: OnceCell::new(),
+            entries: OnceCell::new(),
+        })
+    }
+
+    fn addr(&self) -> &'a Addr {
+        &self.input.source_addr
+    }
+
+    fn hashout(&self) -> anyhow::Result<&str> {
+        if let Some(hashout) = self.hashout.get() {
+            return Ok(hashout);
+        }
+        let hashout = self.input.artifact.content.hashout().with_context(|| {
+            format!(
+                "hash the input from {} for output-collision check",
+                self.addr().format()
+            )
+        })?;
+        Ok(self.hashout.get_or_init(|| hashout))
+    }
+
+    /// `abs` as a message names it: without the sandbox directory, which
+    /// changes from run to run and under FUSE holds a process id.
+    fn shown<'p>(&self, abs: &'p Path) -> std::path::Display<'p> {
+        abs.strip_prefix(self.unpack_root).unwrap_or(abs).display()
+    }
+
+    /// Whether both hold one artifact of one target: a diamond, or a target
+    /// depended on twice. It cannot be in its own way.
+    fn same_artifact(&self, other: &Self) -> anyhow::Result<bool> {
+        Ok(self.addr() == other.addr() && self.hashout()? == other.hashout()?)
+    }
+
+    /// What this input brings at the sandbox path `abs`, one of its own.
+    fn entry(&self, abs: &Path) -> anyhow::Result<ClaimedEntry> {
+        let rel = abs
+            .strip_prefix(self.unpack_root)
+            .with_context(|| format!("place {abs:?} under {:?}", self.unpack_root))?;
+        let entry = match self.index {
+            Some(index) => index.entries.get(rel).and_then(ClaimedEntry::from_index),
+            None => self.entries()?.get(rel).cloned(),
+        };
+        entry.with_context(|| format!("find {rel:?} in the input from {}", self.addr().format()))
+    }
+
+    fn entries(&self) -> anyhow::Result<&HashMap<PathBuf, ClaimedEntry>> {
+        if let Some(entries) = self.entries.get() {
+            return Ok(entries);
+        }
+        let entries = self.read_entries().with_context(|| {
+            format!(
+                "read the modes of the input from {} for output-collision check",
+                self.addr().format()
+            )
+        })?;
+        Ok(self.entries.get_or_init(|| entries))
+    }
+
+    fn read_entries(&self) -> anyhow::Result<HashMap<PathBuf, ClaimedEntry>> {
+        let content = &self.input.artifact.content;
+        if let Some(reader) = content.seekable_reader()? {
+            return Ok(TarIndex::build(reader)?
+                .entries
+                .into_iter()
+                .filter_map(|(path, e)| Some((path, ClaimedEntry::from_index(&e)?)))
+                .collect());
+        }
+        content
+            .walk()?
+            .map(|entry| {
+                let entry = entry?;
+                let kind = match entry.kind {
+                    WalkEntryKind::File { x, .. } => ClaimedEntry::File { x },
+                    WalkEntryKind::Symlink { target } => ClaimedEntry::Link(target),
+                };
+                Ok((entry.path, kind))
+            })
+            .collect()
+    }
+
+    /// Both inputs as a message names them.
+    fn names(&self, other: &Self) -> [String; 2] {
+        let (a, b) = (self.addr().format(), other.addr().format());
+        if a == b {
+            [
+                format!("one output of {a}"),
+                format!("another output of {b}"),
+            ]
+        } else {
+            [a, b]
+        }
+    }
+}
+
+impl<'a> OutputClaims<'a> {
     /// Claim the paths `input` exposes under `unpack_root`, enumerated through
     /// [`Content::entry_paths`](hartifactcontent::Content::entry_paths) and
     /// narrowed by its `filters`.
-    pub fn claim_input(&mut self, unpack_root: &Path, input: &RunInput) -> anyhow::Result<()> {
+    pub fn claim_input(
+        &mut self,
+        unpack_root: &'a Path,
+        input: &'a RunInput,
+    ) -> anyhow::Result<()> {
         let paths = input.artifact.content.entry_paths().with_context(|| {
             format!(
                 "enumerate paths of the input from {} for output-collision check",
@@ -984,8 +1142,7 @@ impl OutputClaims {
         })?;
         let filters = hartifactcontent::PathFilter::new(&input.filters);
         self.claim(
-            unpack_root,
-            &input.source_addr,
+            &Claimant::new(unpack_root, input, None),
             paths
                 .iter()
                 .map(PathBuf::as_path)
@@ -993,47 +1150,119 @@ impl OutputClaims {
         )
     }
 
-    /// Claim `rel_paths` under `unpack_root` for `producer`: the file and
-    /// symlink paths it exposes, already narrowed by its filters. Errors on the
-    /// first path another target already owns.
-    pub fn claim<'p>(
+    /// [`Self::claim_input`] for an input whose `index`, already narrowed by
+    /// its filters, the caller holds.
+    pub fn claim_indexed(
         &mut self,
-        unpack_root: &Path,
-        producer: &Addr,
+        unpack_root: &'a Path,
+        input: &'a RunInput,
+        index: &'a TarIndex,
+    ) -> anyhow::Result<()> {
+        self.claim(
+            &Claimant::new(unpack_root, input, Some(index)),
+            index
+                .entries
+                .iter()
+                .filter(|(_, e)| !matches!(e.kind, IndexEntryKind::Dir))
+                .map(|(p, _)| p.as_path()),
+        )
+    }
+
+    /// Claim `rel_paths`, the file and symlink paths `claimant` exposes. Errors
+    /// on the first that is in the way of another input's.
+    fn claim<'p>(
+        &mut self,
+        claimant: &Rc<Claimant<'a>>,
         rel_paths: impl IntoIterator<Item = &'p Path>,
     ) -> anyhow::Result<()> {
         for rel in rel_paths {
-            let abs = unpack_root.join(rel);
-            match self.owners.get(&abs) {
-                Some(existing) if existing != producer => {
-                    // Two fs-provider inputs (e.g. a `glob` and a specific
-                    // `file`) claiming the same path expose the *same*
-                    // workspace source bytes — the fs provider only surfaces
-                    // existing files, it never materializes — so this overlap
-                    // is benign (last-writer-wins is safe when the bytes
-                    // match). Allow it, keeping the first owner. Mirrors the
-                    // `validate` codegen-overlap exemption. Any collision
-                    // involving a non-fs producer is still a hard error.
-                    if is_fs_source(existing) && is_fs_source(producer) {
-                        continue;
-                    }
-                    anyhow::bail!(
-                        "output collision: {} is produced by two different targets \
-                         ({} and {}); a sandbox file may be provided by only one target",
-                        abs.display(),
-                        existing.format(),
-                        producer.format(),
-                    )
-                }
-                // Same producer (diamond / depended twice) — one owner, allowed.
-                Some(_) => {}
-                None => {
-                    self.owners.insert(abs, producer.clone());
-                }
+            let abs = claimant.unpack_root.join(rel);
+            if let Some(owner) = self.owners.get(&abs) {
+                check_shared(&abs, owner, claimant)?;
+                continue;
             }
+            for dir in abs.ancestors().skip(1) {
+                if !self.nested && self.dirs.contains(dir) {
+                    break;
+                }
+                if let Some(owner) = self.owners.get(dir) {
+                    check_nested((dir, owner), (&abs, claimant))?;
+                    self.nested = true;
+                }
+                self.dirs.insert(dir.to_path_buf());
+            }
+            if self.dirs.contains(&abs) {
+                // Someone brings a path below this one: name the first.
+                let mut below: Vec<_> = self
+                    .owners
+                    .iter()
+                    .filter(|(path, _)| path.starts_with(&abs))
+                    .collect();
+                below.sort_unstable_by_key(|(path, _)| *path);
+                for (path, owner) in below {
+                    check_nested((&abs, claimant), (path, owner))?;
+                }
+                self.nested = true;
+            }
+            self.owners.insert(abs, Rc::clone(claimant));
         }
         Ok(())
     }
+}
+
+/// Whether two inputs may both bring `abs`.
+fn check_shared(abs: &Path, first: &Claimant, second: &Claimant) -> anyhow::Result<()> {
+    // Two fs-provider inputs (e.g. a `glob` and a specific `file`) expose the
+    // *same* workspace source — the fs provider only surfaces existing files,
+    // it never materializes — so their overlap is benign. Mirrors the
+    // `validate` codegen-overlap exemption. Any other two targets collide,
+    // whatever they bring.
+    if first.addr() != second.addr() && !(is_fs_source(first.addr()) && is_fs_source(second.addr()))
+    {
+        anyhow::bail!(
+            "output collision: {} is produced by two different targets \
+             ({} and {}); a sandbox file may be provided by only one target",
+            first.shown(abs),
+            first.addr().format(),
+            second.addr().format(),
+        )
+    }
+    if first.same_artifact(second)? {
+        return Ok(());
+    }
+    let (a, b) = (first.entry(abs)?, second.entry(abs)?);
+    if a == b {
+        return Ok(());
+    }
+    let [first_name, second_name] = first.names(second);
+    anyhow::bail!(
+        "output collision: {} is {a} in {first_name} and {b} in {second_name}; which one the \
+         sandbox gets would depend on the order of the inputs. Make the two the same, or depend \
+         on only one",
+        first.shown(abs),
+    )
+}
+
+/// Refuse `below`, a path under `above`, where another input brings a file or a
+/// link: no directory can be there for it. Through a link to a directory it
+/// would land in the link's target or replace the link, depending on the order
+/// of the inputs and on how the sandbox places them.
+fn check_nested(
+    (above, above_claimant): (&Path, &Claimant),
+    (below, below_claimant): (&Path, &Claimant),
+) -> anyhow::Result<()> {
+    if above_claimant.same_artifact(below_claimant)? {
+        return Ok(());
+    }
+    let entry = above_claimant.entry(above)?;
+    let [above_name, below_name] = above_claimant.names(below_claimant);
+    anyhow::bail!(
+        "output collision: {} is {entry} in {above_name}, and {below_name} brings {}, which is \
+         below it; the sandbox cannot hold both. Write one of them to another path, or depend on \
+         only one",
+        above_claimant.shown(above),
+        above_claimant.shown(below),
+    )
 }
 
 /// [`hartifactcontent::unpack::unpack`] through `hcore::blocking::run`.
@@ -2544,6 +2773,190 @@ mod source_map_tests {
 /// A managed run's staging and collection stop when the run is cancelled or
 /// dropped (see [`crate::stop`]): a job that ran on would keep writing into the
 /// per-addr sandbox the next run of the target reuses.
+/// Inputs of the kinds [`check_shared`] and [`check_nested`] tell apart.
+#[cfg(test)]
+mod input_clash_tests {
+    use super::*;
+    use hcore::hartifactcontent::{Content, WalkEntry};
+    use hmodel::htaddr::parse_addr;
+    use hplugin::driver::inputartifact::{InputArtifact, Type};
+
+    const FILE: ClaimedEntry = ClaimedEntry::File { x: false };
+    const EXE: ClaimedEntry = ClaimedEntry::File { x: true };
+
+    fn link(target: &str) -> ClaimedEntry {
+        ClaimedEntry::Link(target.into())
+    }
+
+    /// An artifact of these entries, its hashout a function of them.
+    struct Listed(Vec<(&'static str, ClaimedEntry)>);
+
+    impl Content for Listed {
+        fn reader(&self) -> anyhow::Result<Box<dyn io::Read>> {
+            anyhow::bail!("the check reads no bytes")
+        }
+        fn walk(&self) -> anyhow::Result<Box<dyn Iterator<Item = anyhow::Result<WalkEntry>> + '_>> {
+            Ok(Box::new(self.0.iter().map(|(path, entry)| {
+                Ok(WalkEntry {
+                    path: path.into(),
+                    kind: match entry {
+                        ClaimedEntry::File { x } => WalkEntryKind::File {
+                            data: Box::new(io::empty()),
+                            x: *x,
+                            size: 0,
+                        },
+                        ClaimedEntry::Link(target) => WalkEntryKind::Symlink {
+                            target: target.clone(),
+                        },
+                    },
+                })
+            })))
+        }
+        fn hashout(&self) -> anyhow::Result<String> {
+            Ok(format!("{:?}", self.0))
+        }
+    }
+
+    fn input(addr: &str, entries: &[(&'static str, ClaimedEntry)]) -> RunInput {
+        RunInput {
+            artifact: InputArtifact {
+                r#type: Type::Dep,
+                origin_id: "dep||0".to_string(),
+                content: Arc::new(Listed(entries.to_vec())),
+            },
+            origin_id: "dep||0".to_string(),
+            source_addr: parse_addr(addr).expect("addr"),
+            filters: vec![],
+            annotations: BTreeMap::new(),
+        }
+    }
+
+    fn check(inputs: &[&RunInput]) -> Result<(), String> {
+        let inputs = inputs.iter().map(|i| (*i).clone()).collect();
+        detect_output_collisions(&BTreeMap::from([(PathBuf::from("/ws"), inputs)]))
+            .map_err(|e| format!("{e:#}"))
+    }
+
+    #[test]
+    fn a_path_two_outputs_of_one_target_disagree_on_is_refused() {
+        let plain = input("//p:a", &[("p/run.sh", FILE)]);
+        let exe = input("//p:a", &[("p/other", FILE), ("p/run.sh", EXE)]);
+        assert_eq!(
+            check(&[&plain, &exe]).expect_err("the modes differ"),
+            "output collision: p/run.sh is a file that is not executable in one output of \
+             //p:a and an executable file in another output of //p:a; which one the sandbox gets \
+             would depend on the order of the inputs. Make the two the same, or depend on only one"
+        );
+        check(&[&exe, &plain]).expect_err("in either order");
+
+        let to_a = input("//p:a", &[("p/to", link("a"))]);
+        let to_b = input("//p:a", &[("p/to", link("b"))]);
+        let msg = check(&[&to_a, &to_b]).expect_err("the links differ");
+        assert!(
+            msg.contains("a symlink to 'a'") && msg.contains("a symlink to 'b'"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn a_workspace_file_two_fs_targets_disagree_on_is_refused() {
+        let glob = input("//@heph/fs:glob@p=p/*", &[("p/run.sh", FILE)]);
+        let file = input("//@heph/fs:file@f=p/run.sh", &[("p/run.sh", EXE)]);
+        let msg = check(&[&glob, &file]).expect_err("the modes differ");
+        assert!(
+            msg.contains(&glob.source_addr.format()) && msg.contains(&file.source_addr.format()),
+            "must name both: {msg}"
+        );
+    }
+
+    /// Whatever brings the two, and in either order, the message is one.
+    #[test]
+    fn a_path_below_what_another_input_brings_is_refused() {
+        for (entry, is) in [
+            (link("real"), "a symlink to 'real'"),
+            (FILE, "a file that is not executable"),
+        ] {
+            for (below, names) in [
+                ("//p:b", ["//p:a", "//p:b"]),
+                ("//p:a", ["one output of //p:a", "another output of //p:a"]),
+                ("//@heph/fs:file@f=p", ["//p:a", "//@heph/fs:file@f=p"]),
+            ] {
+                let above = input("//p:a", &[("p/real/y", FILE), ("p/to", entry.clone())]);
+                let below = input(below, &[("p/to/z", FILE), ("p/to/d/x", FILE)]);
+                let want = |path: &str| {
+                    let [above, below] = names;
+                    Err(format!(
+                        "output collision: p/to is {is} in {above}, and {below} brings \
+                         p/to/{path}, which is below it; the sandbox cannot hold both. Write \
+                         one of them to another path, or depend on only one"
+                    ))
+                };
+                assert_eq!(check(&[&above, &below]), want("z"));
+                assert_eq!(check(&[&below, &above]), want("d/x"));
+            }
+        }
+    }
+
+    #[test]
+    fn inputs_that_agree_are_no_clash() {
+        // The same link in two outputs of one target.
+        let a = input("//p:a", &[("p/real/x", FILE), ("p/to", link("real"))]);
+        let b = input(
+            "//p:a",
+            &[("p/real/x", FILE), ("p/to", link("real")), ("p/z", FILE)],
+        );
+        assert_eq!(check(&[&a, &b]), Ok(()));
+
+        // Files into one directory, beside a name that only starts the same.
+        let x = input("//p:x", &[("p/to/x", FILE), ("p/to.d", FILE)]);
+        let y = input("//p:y", &[("p/to/y", FILE), ("p/to2", FILE), ("p/t", FILE)]);
+        assert_eq!(check(&[&x, &y]), Ok(()));
+
+        // One artifact taken twice, each time for a part of it, is in nobody's
+        // way, itself included.
+        let whole = input("//p:a", &[("p/to", link("real")), ("p/to/x", FILE)]);
+        let part = |filter: &str| {
+            let mut part = whole.clone();
+            part.filters = vec![filter.to_string()];
+            part
+        };
+        assert_eq!(check(&[&part("p/to"), &part("p/to/x"), &whole]), Ok(()));
+        assert_eq!(check(&[&part("p/to/x"), &part("p/to"), &whole]), Ok(()));
+    }
+
+    /// One artifact may hold a link and a path below it (a tar a plugin made),
+    /// and is not in its own way. Another input below that link still is.
+    #[test]
+    fn an_artifact_in_its_own_way_hides_no_other_clash() {
+        let link = ("p/to", link("real"));
+        for own in [
+            [link.clone(), ("p/to/d/x", FILE)],
+            [("p/to/d/x", FILE), link],
+        ] {
+            for path in ["p/to/y", "p/to/d/y"] {
+                let own = input("//p:a", &own);
+                let other = input("//p:b", &[(path, FILE)]);
+                let want = Err(format!(
+                    "output collision: p/to is a symlink to 'real' in //p:a, and //p:b brings \
+                     {path}, which is below it; the sandbox cannot hold both. Write one of them to \
+                     another path, or depend on only one"
+                ));
+                assert_eq!(check(&[&own, &other]), want);
+                assert_eq!(check(&[&other, &own]), want);
+            }
+        }
+    }
+
+    /// A path its filter leaves out is not brought.
+    #[test]
+    fn a_link_a_filter_leaves_out_is_in_nobodys_way() {
+        let mut above = input("//p:a", &[("p/real/y", FILE), ("p/to", link("real"))]);
+        above.filters = vec!["p/real/y".to_string()];
+        let below = input("//p:b", &[("p/to/x", FILE)]);
+        assert_eq!(check(&[&above, &below]), Ok(()));
+    }
+}
+
 #[cfg(test)]
 mod cancel_tests {
     use super::*;

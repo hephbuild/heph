@@ -3023,6 +3023,10 @@ fn classify_failure_fresh(
     let (culprit, entry) = match failure_fate(addr, &e) {
         FailureFate::Propagate => return (e, false),
         FailureFate::Cancelled => return (anyhow::Error::new(CancelledError), false),
+        FailureFate::Stopped(of) => {
+            let marker = StoppedAt { addr: of.clone() };
+            return (anyhow::Error::new(CancelledError).context(marker), false);
+        }
         FailureFate::Upstream(root) => return (UpstreamFailed { root }.into(), false),
         FailureFate::Shell(shell) => return (anyhow::Error::new(shell.clone()), false),
         FailureFate::Each {
@@ -3035,6 +3039,36 @@ fn classify_failure_fresh(
         Culprit::Target(_) => without_stops(e),
     };
     record_culprit(rs, addr, e, culprit, entry)
+}
+
+/// On the chain of a stop, the target it stopped: put there as that target's
+/// result scope ends ([`mark_stopped`]), so what waited for it names it as
+/// its cause. Its `Display` is empty, as a [`FailureSlot`]'s is: no message
+/// shows it.
+///
+/// [`FailureSlot`]: crate::engine::failure_slot::FailureSlot
+#[derive(Debug)]
+struct StoppedAt {
+    addr: Addr,
+}
+
+impl std::fmt::Display for StoppedAt {
+    fn fmt(&self, _f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        Ok(())
+    }
+}
+
+impl std::error::Error for StoppedAt {}
+
+/// `e`, the error `addr`'s result scope ends with, naming `addr` as the
+/// target that was stopped when `e` is a stop that names none yet. Only a
+/// scope does this: any other address (a group, a target the stop kept from
+/// starting) has no end for a consumer to look up.
+fn mark_stopped(addr: &Addr, e: anyhow::Error) -> anyhow::Error {
+    if hplugin::error::is_cancelled(&e) && hcore::hmemoizer::find::<StoppedAt>(&e).is_none() {
+        return e.context(StoppedAt { addr: addr.clone() });
+    }
+    e
 }
 
 /// A keep-going fan-out's aggregate with each member shared, as an
@@ -3756,6 +3790,10 @@ fn result_end_event(
                     d.upstream_of = Some(of);
                     (file, Vec::new(), None)
                 }
+                EndBlame::Stopped { of } => {
+                    d.upstream_of = Some(of);
+                    (None, Vec::new(), None)
+                }
                 EndBlame::Culprit { path, record } => (None, path, record),
             };
             let addr_str = addr.format();
@@ -3849,6 +3887,10 @@ enum EndBlame {
     /// Skipped because `of` failed: the culprit target, or the address that
     /// led into `file`, a source file that did not evaluate.
     Skipped { of: String, file: Option<String> },
+    /// Stopped while it waited for `of`, the target the stop ended. Apart
+    /// from [`Skipped`](Self::Skipped): nothing failed, and a requested group
+    /// gets no end for it ([`Engine::fail_unscoped`]).
+    Stopped { of: String },
     /// This end is the culprit's: the shortest path from a requested target,
     /// inclusive, and its record once the claim is decided
     /// ([`with_record`](Self::with_record)): what the end carries as
@@ -3921,6 +3963,7 @@ impl EndBlame {
                 path: rs.culprit_path_strings(addr),
                 record: None,
             },
+            FailureFate::Stopped(of) => Self::Stopped { of: of.format() },
             FailureFate::Propagate | FailureFate::Cancelled | FailureFate::Shell(_) => {
                 Self::Unknown
             }
@@ -3939,6 +3982,10 @@ enum FailureFate<'a> {
     /// `CancelledError`, so a Ctrl-C during deps never reads as a failure of
     /// this target.
     Cancelled,
+    /// A stop that ended another target this one waited for (the first, in
+    /// input order, of several): surfaced as a fresh `CancelledError` that
+    /// still names it.
+    Stopped(&'a Addr),
     /// Collateral: a fresh marker naming the root, never recorded.
     Upstream(Culprit),
     /// A request-shape error aggregated with its identical siblings,
@@ -4135,6 +4182,11 @@ fn failure_fate<'a>(addr: &Addr, e: &'a anyhow::Error) -> FailureFate<'a> {
     // chain, propagated unchanged; an aggregate of nothing but stops, a
     // fresh `CancelledError`.
     if hplugin::error::is_cancelled(e) {
+        if let Some(at) = hcore::hmemoizer::find::<StoppedAt>(e)
+            && at.addr != *addr
+        {
+            return FailureFate::Stopped(&at.addr);
+        }
         return if downcast_chain_ref::<CancelledError>(e).is_none()
             && downcast_chain_ref::<MultiError>(e).is_some()
         {
@@ -5433,6 +5485,7 @@ impl Engine {
                 // end that lost it (another scope of the same target, or a
                 // dependent that announced it first) closes non-announcing.
                 let (e, fresh) = classify_failure_fresh(&fate_rs, addr, e);
+                let e = mark_stopped(addr, e);
                 *blame.lock() = if withhold {
                     EndBlame::Withheld
                 } else if own && !fresh {
@@ -9053,14 +9106,13 @@ impl Engine {
                 resolved_credentials.iter().map(|rc| rc.deferred.as_slice()),
             ));
 
-        // Validate `approval` against the finalized def at definition time —
-        // before any result resolution or execution — so a notice naming no
-        // input, or a gate on an entrypoint, fails fast and identically on
-        // every path.
+        // On the finalized def, at definition time — before any result
+        // resolution or execution — so what an entrypoint would ignore, or a
+        // notice naming no input, fails fast and identically on every path.
+        crate::engine::entrypoint_fields::validate(&spec, spec.meta.as_deref(), &def)?;
         Self::validate_approval(
             &spec,
             addr,
-            def.entrypoint.is_some(),
             def.inputs
                 .iter()
                 .map(|i| crate::engine::approval::notice_name(&i.dep_name, i.origin)),
@@ -9831,6 +9883,7 @@ mod failure_fate_tests {
             FailureFate::Blame { culprit, entry } => (culprit, entry),
             FailureFate::Propagate => panic!("propagated: {e:#}"),
             FailureFate::Cancelled => panic!("cancelled: {e:#}"),
+            FailureFate::Stopped(of) => panic!("stopped behind {of}: {e:#}"),
             FailureFate::Upstream(root) => panic!("upstream of {root}: {e:#}"),
             FailureFate::Shell(_) => panic!("shell: {e:#}"),
             FailureFate::Each { culprit, .. } => panic!("each, led by {culprit}: {e:#}"),
@@ -23405,6 +23458,242 @@ mod tests {
                 assert_eq!(stopped.running, vec!["//pkg:wait".to_string()]);
             }
         }
+        Ok(())
+    }
+
+    /// A target whose run holds until it is told to stop.
+    fn wait_spec(addr: &str, deps: &[&str]) -> anyhow::Result<TargetSpec> {
+        let mut spec = leaf_with_deps_spec(addr, deps)?;
+        spec.config
+            .insert("wait".to_string(), hcore::htvalue::Value::Bool(true));
+        Ok(spec)
+    }
+
+    /// How many consumers wait on a result of `//<pkg>:<name>` now, in any
+    /// request of this process: `pkg` is the test's own.
+    fn consumers_waiting_on(pkg: &str, name: &str) -> usize {
+        let (pkg, name) = (format!("{pkg:?}"), format!("{name:?}"));
+        hcore::hmemoizer::inventory()
+            .iter()
+            .filter(|c| c.tag == "result" && c.key.contains(&pkg) && c.key.contains(&name))
+            .filter_map(|c| c.waiters)
+            .sum()
+    }
+
+    /// Every failing end in `events`: the target, whether it was a stop, and
+    /// the target it names as its cause.
+    fn failing_ends(
+        events: &mut tokio::sync::mpsc::UnboundedReceiver<crate::engine::event::BuildEvent>,
+    ) -> BTreeMap<String, (bool, Option<String>)> {
+        let mut ends = BTreeMap::new();
+        while let Ok(ev) = events.try_recv() {
+            if let crate::engine::event::BuildEventKind::ResultEnd {
+                addr,
+                error: Some(_),
+                cancelled,
+                upstream_of,
+                ..
+            } = ev.kind
+            {
+                ends.insert(addr.format(), (cancelled, upstream_of));
+            }
+        }
+        ends
+    }
+
+    /// Build `select`, all in package `pkg`, stop the request as Ctrl-C does
+    /// once `ready`, and return the [`failing_ends`]. Whatever they name, the
+    /// build ends as a stop: no failure is recorded, and only the targets in
+    /// `ran` ran.
+    async fn stopped_ends(
+        targets: Vec<TargetSpec>,
+        select: &[&str],
+        ran: usize,
+        ready: impl Fn() -> bool,
+    ) -> anyhow::Result<BTreeMap<String, (bool, Option<String>)>> {
+        let h = terminal_harness(targets)?;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let rs = h.engine.new_state_with_events(false, Some(tx));
+        let matcher = Matcher::Or(
+            select
+                .iter()
+                .map(|s| Ok(Matcher::Addr(hmodel::htaddr::parse_addr(s)?)))
+                .collect::<anyhow::Result<_>>()?,
+        );
+        let opts = ResultOptions::default();
+        let build = Arc::clone(&h.engine).result(rs.clone(), &matcher, OutputMatcher::All, &opts);
+        let stop = async {
+            let started = std::time::Instant::now();
+            while !(ready() && h.runs.load(Ordering::SeqCst) == ran) {
+                assert!(
+                    started.elapsed() < Duration::from_secs(15),
+                    "never got to where the stop lands"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            rs.ctoken().cancel();
+        };
+        let (res, ()) = tokio::join!(build, stop);
+        let err = res.map(drop).expect_err("a stopped build is no success");
+        assert!(hplugin::error::is_cancelled(&err), "exits 130: {err:#}");
+        assert!(!h.never_stopped.load(Ordering::SeqCst));
+        assert_eq!(h.runs.load(Ordering::SeqCst), ran, "nothing started since");
+        assert!(rs.take_failures().is_empty(), "a stop is no failure");
+        Ok(failing_ends(&mut rx))
+    }
+
+    fn stop_of(cause: Option<&str>) -> (bool, Option<String>) {
+        (true, cause.map(str::to_owned))
+    }
+
+    /// Ctrl-C while the lowest of three targets runs: both that waited for it
+    /// name it, the far one included, and not the one in between.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stop_names_the_stopped_target_up_a_chain() -> anyhow::Result<()> {
+        let ends = stopped_ends(
+            vec![
+                wait_spec("//stop_chain:low", &[])?,
+                leaf_with_deps_spec("//stop_chain:mid", &["//stop_chain:low"])?,
+                leaf_with_deps_spec("//stop_chain:top", &["//stop_chain:mid"])?,
+            ],
+            &["//stop_chain:top"],
+            1,
+            || consumers_waiting_on("stop_chain", "mid") == 1,
+        )
+        .await?;
+        assert_eq!(
+            ends,
+            BTreeMap::from([
+                ("//stop_chain:low".into(), stop_of(None)),
+                ("//stop_chain:mid".into(), stop_of(Some("//stop_chain:low"))),
+                ("//stop_chain:top".into(), stop_of(Some("//stop_chain:low"))),
+            ])
+        );
+        Ok(())
+    }
+
+    /// Two paths to one stopped target: every one above it names it, `top`
+    /// too, whose two inputs both ended for it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stop_names_the_stopped_target_of_a_diamond() -> anyhow::Result<()> {
+        let ends = stopped_ends(
+            vec![
+                wait_spec("//stop_diamond:low", &[])?,
+                leaf_with_deps_spec("//stop_diamond:l", &["//stop_diamond:low"])?,
+                leaf_with_deps_spec("//stop_diamond:r", &["//stop_diamond:low"])?,
+                leaf_with_deps_spec(
+                    "//stop_diamond:top",
+                    &["//stop_diamond:l", "//stop_diamond:r"],
+                )?,
+            ],
+            &["//stop_diamond:top"],
+            1,
+            || consumers_waiting_on("stop_diamond", "low") == 2,
+        )
+        .await?;
+        let low = || stop_of(Some("//stop_diamond:low"));
+        assert_eq!(
+            ends,
+            BTreeMap::from([
+                ("//stop_diamond:low".into(), stop_of(None)),
+                ("//stop_diamond:l".into(), low()),
+                ("//stop_diamond:r".into(), low()),
+                ("//stop_diamond:top".into(), low()),
+            ])
+        );
+        Ok(())
+    }
+
+    /// A group is no target of its own: what waited for one names the member
+    /// that was stopped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stop_names_the_stopped_member_of_a_group() -> anyhow::Result<()> {
+        let ends = stopped_ends(
+            vec![
+                wait_spec("//stop_group:low", &[])?,
+                group_spec("//stop_group:g", &["//stop_group:low"])?,
+                leaf_with_deps_spec("//stop_group:top", &["//stop_group:g"])?,
+            ],
+            &["//stop_group:top"],
+            1,
+            || consumers_waiting_on("stop_group", "low") == 1,
+        )
+        .await?;
+        assert_eq!(
+            ends,
+            BTreeMap::from([
+                ("//stop_group:low".into(), stop_of(None)),
+                ("//stop_group:top".into(), stop_of(Some("//stop_group:low"))),
+            ])
+        );
+        Ok(())
+    }
+
+    /// Two targets running when the stop came, one of them with an input that
+    /// was done: nobody waited for anybody, so neither names a cause.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stopped_run_names_no_cause() -> anyhow::Result<()> {
+        let ends = stopped_ends(
+            vec![
+                leaf_spec("//stop_runs:done", false)?,
+                wait_spec("//stop_runs:a", &["//stop_runs:done"])?,
+                wait_spec("//stop_runs:b", &[])?,
+            ],
+            &["//stop_runs:a", "//stop_runs:b"],
+            3,
+            || true,
+        )
+        .await?;
+        assert_eq!(
+            ends,
+            BTreeMap::from([
+                ("//stop_runs:a".into(), stop_of(None)),
+                ("//stop_runs:b".into(), stop_of(None)),
+            ])
+        );
+        Ok(())
+    }
+
+    /// `--fail-fast`: the failure names no cause, the run it stopped neither,
+    /// and what waited for that run names the run, not the failure. The
+    /// report still counts it among the queued.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_fail_fast_stop_names_the_stopped_target() -> anyhow::Result<()> {
+        let mut bad = leaf_spec("//stop_ff:bad", false)?;
+        bad.config
+            .insert("fail_late".to_string(), hcore::htvalue::Value::Bool(true));
+        let h = terminal_harness(vec![
+            bad,
+            wait_spec("//stop_ff:low", &[])?,
+            leaf_with_deps_spec("//stop_ff:top", &["//stop_ff:low"])?,
+        ])?;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let rs = h.engine.new_state_with_events(true, Some(tx));
+        let matcher = Matcher::Or(vec![
+            Matcher::Addr(hmodel::htaddr::parse_addr("//stop_ff:bad")?),
+            Matcher::Addr(hmodel::htaddr::parse_addr("//stop_ff:top")?),
+        ]);
+        let opts = ResultOptions::default();
+        let err = Arc::clone(&h.engine)
+            .result(rs.clone(), &matcher, OutputMatcher::All, &opts)
+            .await
+            .map(drop)
+            .expect_err("the build fails");
+        assert!(!hplugin::error::is_cancelled(&err), "a failure: {err:#}");
+        assert_eq!(
+            failing_ends(&mut rx),
+            BTreeMap::from([
+                ("//stop_ff:bad".into(), (false, None)),
+                ("//stop_ff:low".into(), stop_of(None)),
+                ("//stop_ff:top".into(), stop_of(Some("//stop_ff:low"))),
+            ])
+        );
+        let stopped = rs.fail_fast_stopped().expect("fail-fast stopped a run");
+        assert_eq!(
+            (stopped.running, stopped.queued),
+            (vec!["//stop_ff:low".to_string()], 1)
+        );
+        assert_eq!(rs.take_failures().len(), 1, "`bad` alone");
         Ok(())
     }
 

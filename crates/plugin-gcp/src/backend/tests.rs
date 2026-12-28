@@ -258,6 +258,8 @@ async fn a_private_bucket_refusing_an_unsigned_cache_is_an_auth_failure() {
     assert_eq!(BackendFailure::kind_of(&e), FailureKind::Auth, "{e:#}");
     let e = backend.write_small("k", b"v").await.expect_err("private");
     assert_eq!(BackendFailure::kind_of(&e), FailureKind::Auth, "{e:#}");
+    let e = backend.list_names("t").await.expect_err("private");
+    assert_eq!(BackendFailure::kind_of(&e), FailureKind::Auth, "{e:#}");
     assert!(fake.state().auth.iter().all(String::is_empty));
 }
 

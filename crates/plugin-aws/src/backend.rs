@@ -27,7 +27,7 @@
 
 use cache_objstore::{
     AuthError, MaterialCredential, NoCredential, ObjStoreBackend, SchemeEnv, Signing,
-    build_with_opts, ensure_rustls_provider_installed, env_prefixes, retry_config,
+    StatusConnector, build_with_opts, ensure_rustls_provider_installed, env_prefixes, retry_config,
 };
 use hplugin::cache_backend::{
     BackendContext, BackendDecl, CacheBackendFactory, HostRewrite, HttpsHost, OpenRequest, Opened,
@@ -202,7 +202,9 @@ pub fn build(
     let opts =
         SchemeEnv::split_signing::<AmazonS3ConfigKey>(&prefixes, req.env.iter().cloned(), signing)?
             .opts(url.scheme());
-    let mut builder = build_with_opts!(AmazonS3Builder, uri, opts).with_retry(retry_config());
+    let mut builder = build_with_opts!(AmazonS3Builder, uri, opts)
+        .with_retry(retry_config())
+        .with_http_connector(<StatusConnector>::default());
     // Applied *after* the env fold so an endpoint/region written in
     // `.hephconfig` wins over an ambient `AWS_ENDPOINT_URL` / `AWS_REGION` —
     // the repo's own config is the more specific statement of where its cache

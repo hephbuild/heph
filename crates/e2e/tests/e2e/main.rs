@@ -88,6 +88,7 @@ mod hashin_mode;
 mod home_dir;
 mod host_paths;
 mod http_fetch;
+mod input_clash;
 mod inspect_failure;
 mod json_field_costs;
 mod label_select;

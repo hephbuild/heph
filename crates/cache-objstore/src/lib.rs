@@ -36,8 +36,8 @@ mod plugin_support;
 pub use auth::{AuthError, is_auth_chain, mark};
 pub use backend::{InactivityReader, ObjStoreBackend, ReadCounter, StoreErrorClassifier};
 pub use client::{
-    INACTIVITY_TIMEOUT, NegotiatingConnector, REQUEST_TIMEOUT, ensure_rustls_provider_installed,
-    retry_config, transfer_opts,
+    INACTIVITY_TIMEOUT, NegotiatingConnector, REQUEST_TIMEOUT, StatusConnector,
+    ensure_rustls_provider_installed, retry_config, transfer_opts,
 };
 pub use env::{SchemeEnv, Signing, SigningSetting};
 pub use object_store;

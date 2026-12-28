@@ -52,6 +52,7 @@ pub mod credential_store;
 mod cwd;
 pub mod deferred;
 pub mod discovery;
+mod entrypoint_fields;
 pub mod file_targets;
 pub mod file_view;
 pub mod live_credential;
