@@ -1,0 +1,124 @@
+name: Force CI
+
+# `ci/force-ci` builds a middle layer of a stack that `heph.yml`'s gate skips.
+#
+# Its own workflow because GitHub cannot filter `labeled` by label name: with
+# the trigger in `heph.yml`, every label change on a PR cancelled its CI and
+# started it over. Here any other label is one skipped job, under a name no
+# ruleset requires. Never make "Re-run CI" a required check: skipped passes.
+#
+# A PR's CI is two runs, `heph.yml`'s and `test-darwin.yml`'s, each behind a
+# gate of its own. The gates read labels live, so re-running both is enough for
+# them to see this one, added or removed. A PR that targets the default branch always
+# builds, so the label does nothing there.
+
+on:
+  pull_request:
+    types: [labeled, unlabeled]
+
+permissions:
+  actions: write
+  pull-requests: read
+
+jobs:
+  rerun:
+    name: Re-run CI
+    if: >-
+      github.event.label.name == 'ci/force-ci' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.ref != github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    # More than twice the script's own limit on a wait.
+    timeout-minutes: 20
+    # The label is in the name so that another label's skipped job cannot take
+    # the pending one's place.
+    concurrency: force-ci-${{ github.event.pull_request.number }}-${{ github.event.label.name }}
+    steps:
+      - name: Re-run the PR's CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          poll=${POLL:-5}
+          # Seconds to wait for a cancelled run to end: GitHub gives it 5 minutes.
+          limit=${LIMIT:-360}
+          gh() { timeout 30 gh "$@"; }
+          # The PR's head commit, and the workflow's newest run for it.
+          look() {
+            head=$(gh pr view "$PR" --json headRefOid --jq .headRefOid)
+            newest=$(gh run list --workflow "$workflow" --event pull_request \
+              --branch "$BRANCH" --commit "$head" --limit 1 \
+              --json databaseId --jq '.[0].databaseId // empty')
+          }
+          # Whether a run newer than $run has taken over. Its gate reads the
+          # label, and re-running $run would cancel it: same concurrency group.
+          superseded() {
+            [ "$head" != "$SHA" ] || { [ -n "$newest" ] && [ "$newest" != "$run" ]; }
+          }
+          over() {
+            state=$(gh run view "$run" --json status,conclusion --jq '"\(.status) \(.conclusion)"') || return 1
+            [ "${state%% *}" = completed ]
+          }
+          wait_until_over() {
+            local end=$((SECONDS + limit))
+            until over; do
+              [ "$SECONDS" -lt "$end" ] || return 1
+              sleep "$poll"
+            done
+          }
+          # Any failure from here on leaves $run without its re-run.
+          name_the_way_out() {
+            trap '[ $? = 0 ] || echo "::error title=Force CI::Run $run was not re-run, and may be cancelled. To bring it back: gh run rerun $run --repo $GH_REPO"' EXIT
+          }
+          rerun() {
+            workflow=$1
+            look
+            if [ "$head" != "$SHA" ]; then
+              echo "::notice::The PR is now at $head, which has a run of its own."
+              exit 0
+            fi
+            if [ -z "$newest" ]; then
+              echo "::notice::No $workflow run for $SHA yet. Its gate will read the label when it starts."
+              exit 0
+            fi
+            run=$newest
+            name_the_way_out
+            if ! over; then
+              gh run cancel "$run" || true
+              wait_until_over
+            fi
+            look
+            if superseded; then
+              echo "::notice::The PR has a newer $workflow run, whose gate reads the label."
+              exit 0
+            fi
+            gh run rerun "$run"
+            trap - EXIT
+
+            # A push just before that re-run: its run is the one cancelled.
+            look
+            if ! superseded || [ -z "$newest" ]; then exit 0; fi
+            run=$newest
+            name_the_way_out
+            if wait_until_over && [ "$state" = "completed cancelled" ]; then
+              look
+              if [ "$newest" = "$run" ]; then gh run rerun "$run"; fi
+            fi
+          }
+          # Each in a subshell of its own, so that neither one's failure or
+          # `exit` stops the other. In the background, because `rerun || …`
+          # would turn `set -e` off inside it.
+          pids=()
+          for workflow in heph.yml test-darwin.yml; do
+            rerun "$workflow" &
+            pids+=("$!")
+          done
+          failed=0
+          for pid in "${pids[@]}"; do
+            wait "$pid" || failed=1
+          done
+          exit "$failed"

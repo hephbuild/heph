@@ -1,15 +1,18 @@
 //! Guards on `.github/workflows/stack-status.yml`, which lets a stack merge on
-//! its top's run.
+//! its top's runs.
 //!
 //! `gh stack merge` holds every layer of a stack to the `master` ruleset's
-//! required checks. The gate in `heph.yml` skips the middle layers, so they
-//! have none. `tools/stack-status` posts the top's results onto them; its own
-//! `go test` covers what it posts and when. Here: that the workflow still
-//! reaches it. Each way this breaks fails quietly, as a stack that will not
-//! merge, long after the change that broke it:
+//! required checks. The gate in `heph.yml` and `test-darwin.yml` skips the
+//! middle layers, so they have none. `tools/stack-status` posts the top's
+//! results onto them; its own `go test` covers what it posts and when. Here:
+//! that the workflow still reaches it. Each way this breaks fails quietly, as a
+//! stack that will not merge, long after the change that broke it:
 //!
-//!   - `workflow_run` matches workflows by `name:`, so renaming `heph.yml`'s
-//!     `name: CI` stops every mirror;
+//!   - `workflow_run` matches workflows by `name:`, so renaming one stops the
+//!     mirror its completion starts, and nothing is posted when it is the last
+//!     to finish;
+//!   - the program reads the runs of the files in `WORKFLOWS`, so a file left
+//!     out of it leaves its checks missing;
 //!   - without `statuses: write` every post is a 403;
 //!   - the program's tests run in `heph.yml` (the workflow that runs it comes
 //!     after, on the default branch only), so dropping that step leaves it
@@ -40,11 +43,33 @@ fn str_of<'a>(v: &'a Value, key: &str) -> &'a str {
 }
 
 #[test]
-fn the_mirror_follows_ci_and_can_post_statuses() {
+fn the_mirror_follows_both_runs_and_can_post_statuses() {
     let wf = load("stack-status.yml");
-    let ci = load("heph.yml");
-    let ci_name = str_of(&ci, "name");
-    assert!(!ci_name.is_empty(), "heph.yml has a `name:`");
+    let mirror = steps(&wf, "mirror")
+        .iter()
+        .find(|s| {
+            str_of(s, "working-directory") == "tools/stack-status" && str_of(s, "run") == "go run ."
+        })
+        .expect("the mirror job runs `go run .` in tools/stack-status");
+    let files: Vec<&str> = mirror
+        .get("env")
+        .map(|e| str_of(e, "WORKFLOWS"))
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect();
+    assert_eq!(
+        files,
+        ["heph.yml", "test-darwin.yml"],
+        "the workflows a PR's required checks come from"
+    );
+    let names: Vec<String> = files
+        .iter()
+        .map(|f| {
+            let name = str_of(&load(f), "name").to_string();
+            assert!(!name.is_empty(), "{f} has a `name:`");
+            name
+        })
+        .collect();
     let followed: Vec<&str> = wf
         .get("on")
         .and_then(|o| o.get("workflow_run"))
@@ -53,9 +78,8 @@ fn the_mirror_follows_ci_and_can_post_statuses() {
         .map(|s| s.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
     assert_eq!(
-        followed,
-        [ci_name],
-        "`workflow_run` matches workflows by `name:`; renaming heph.yml without this silently stops every mirror"
+        followed, names,
+        "`workflow_run` matches workflows by `name:`, and must follow exactly the files in `WORKFLOWS`: whichever run finishes last posts"
     );
     assert_eq!(
         wf.get("permissions")
@@ -73,10 +97,6 @@ fn the_mirror_follows_ci_and_can_post_statuses() {
             && cond.contains("base.ref != github.event.repository.default_branch"),
         "pushes and master-targeting PRs must not take a runner: {cond}"
     );
-    let runs = steps(&wf, "mirror").iter().any(|s| {
-        str_of(s, "working-directory") == "tools/stack-status" && str_of(s, "run") == "go run ."
-    });
-    assert!(runs, "the mirror job runs `go run .` in tools/stack-status");
 }
 
 #[test]
