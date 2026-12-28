@@ -255,8 +255,18 @@ impl Store {
                 return Ok(held);
             }
             let lock = FRWLock::new(self.sidecar(&key, LOCK));
-            let guard = acquire(|| lock.try_write(), cancelled)
-                .with_context(|| format!("lock {key} to build it"))?;
+            // Whoever builds it meanwhile then holds it shared until its
+            // process ends, so the wait is over once it is ready.
+            let ready = self.sidecar(&key, READY);
+            let build_or_hold = || match lock.try_write()? {
+                Some(guard) => Ok(Some(Some(guard))),
+                None => Ok(ready.exists().then_some(None)),
+            };
+            let Some(guard) = acquire(build_or_hold, cancelled)
+                .with_context(|| format!("lock {key} to build it"))?
+            else {
+                continue;
+            };
             stamp_pid(&guard);
             let built = self.build_locked(variant, &key, source, cancelled);
             drop(guard);
