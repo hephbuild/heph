@@ -1475,7 +1475,9 @@ pub(crate) fn target_base_fields() -> Vec<hplugin::driver::DriverField> {
                 ParamType::Bool,
                 ParamType::strukt(vec![("required", ParamType::Bool), ("notice", strs())]),
             ]),
-            "Require explicit approval before executing: `True`, or `{required, notice}` where `notice` lists input groups shown to the user.",
+            "Require explicit approval before executing: `True`, or `{required, notice}` where \
+             `notice` lists input groups shown to the user. Refused on an entrypoint, which runs \
+             without asking: gate a target it depends on.",
             false,
         ),
         // The metadata keywords. None of them reaches the driver or any hash.

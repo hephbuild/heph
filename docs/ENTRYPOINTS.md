@@ -38,6 +38,12 @@ literal text handed to the program. Use `${src://<pkg>:<name>}` for a dep's
 path, or `driver = "bash"`, where the shell expands `$SRC_x` (single-quote a
 literal `$`, as in awk's `'$OUT'`).
 
+`approval` is refused on an entrypoint of any driver: running one never asks,
+since you start it yourself. To be asked before each run, put `approval = True`
+on a build target with `cache = False` and add it to the entrypoint's `deps`; a
+"no" there stops the run before the command starts. (Without `cache = False`,
+the target asks only when it is rebuilt.)
+
 Entrypoints always run on the OS sandbox: `fuse.enabled` is ignored for them.
 
 ## What the tool sees
