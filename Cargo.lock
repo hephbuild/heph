@@ -2736,6 +2736,7 @@ dependencies = [
  "plugin-stabby",
  "pprof",
  "proc",
+ "proc-macro2",
  "ratatui",
  "sandboxfuse",
  "selfupdate",

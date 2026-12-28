@@ -13,7 +13,10 @@
 //! on the right command. Test code is left out.
 
 use crate::execrunner_gate::{repo_root, rust_files, workspace_members};
+use proc_macro2::token_stream::IntoIter;
+use proc_macro2::{Delimiter, Group, TokenStream, TokenTree};
 use std::collections::BTreeMap;
+use std::iter::Peekable;
 use std::path::Path;
 
 /// How many commands a file starts without the call, and why that is right.
@@ -56,31 +59,133 @@ const UNMARKED: &[(&str, usize, &str)] = &[
     ),
 ];
 
-/// `text` without comments and without the items under a `#[cfg(..test..)]`.
+/// The code of `text` that a build without tests has: no comments, no contents
+/// of literals, and nothing under a `#[cfg(..)]` that only tests satisfy.
 fn production_code(text: &str) -> String {
+    let tokens: TokenStream = text.parse().expect("split a source file into tokens");
     let mut out = String::new();
-    let mut lines = text.lines();
-    while let Some(line) = lines.next() {
-        let code = line.split_once("//").map_or(line, |(code, _)| code);
-        let item = code.trim_start();
-        if !(item.starts_with("#[cfg(") && item.contains("test") && !item.contains("not(")) {
-            out.push_str(code);
-            out.push('\n');
-            continue;
-        }
-        let indent = code.len() - item.len();
-        let end = format!("{}}}", " ".repeat(indent));
-        // To the end of the item: a line closing it, or a one-line item.
-        for line in lines.by_ref() {
-            let attribute = line.trim_start().starts_with("#[");
-            let one_line = line.len() - line.trim_start().len() == indent && line.ends_with(';');
-            if line == end || (one_line && !attribute) {
-                break;
+    push_production(tokens, &mut out);
+    out
+}
+
+fn push_production(tokens: TokenStream, out: &mut String) {
+    let mut tokens = tokens.into_iter().peekable();
+    while let Some(token) = tokens.next() {
+        match token {
+            TokenTree::Punct(p) if p.as_char() == '#' => {
+                if let Some(attribute) = next_bracketed(&mut tokens)
+                    && only_in_tests(attribute)
+                {
+                    skip_item(&mut tokens);
+                }
+            }
+            TokenTree::Punct(p) => out.push(p.as_char()),
+            TokenTree::Ident(ident) => {
+                // Two words in a row are two words.
+                if out.ends_with(|c: char| c.is_alphanumeric() || c == '_') {
+                    out.push(' ');
+                }
+                out.push_str(&ident.to_string());
+            }
+            TokenTree::Literal(_) => out.push_str("\"\""),
+            TokenTree::Group(group) => {
+                let (open, close) = match group.delimiter() {
+                    Delimiter::Parenthesis => ("(", ")"),
+                    Delimiter::Brace => ("{", "}\n"),
+                    Delimiter::Bracket => ("[", "]"),
+                    Delimiter::None => ("", ""),
+                };
+                out.push_str(open);
+                push_production(group.stream(), out);
+                out.push_str(close);
             }
         }
     }
-    out
 }
+
+/// The contents of the `[..]` that comes next, if one does.
+fn next_bracketed(tokens: &mut Peekable<IntoIter>) -> Option<TokenStream> {
+    match tokens.peek() {
+        Some(TokenTree::Group(group)) if group.delimiter() == Delimiter::Bracket => {
+            let contents = group.stream();
+            tokens.next();
+            Some(contents)
+        }
+        _ => None,
+    }
+}
+
+/// Whether an attribute is a `cfg` that no build without tests satisfies.
+fn only_in_tests(attribute: TokenStream) -> bool {
+    let mut tokens = attribute.into_iter();
+    match (tokens.next(), tokens.next()) {
+        (Some(TokenTree::Ident(name)), Some(TokenTree::Group(predicate))) if name == "cfg" => {
+            needs_tests(&predicate.stream().into_iter().collect::<Vec<_>>())
+        }
+        _ => false,
+    }
+}
+
+/// `any(unix, test)` holds without tests, `all(unix, test)` does not.
+fn needs_tests(predicate: &[TokenTree]) -> bool {
+    let parts = |group: &Group| {
+        let tokens: Vec<TokenTree> = group.stream().into_iter().collect();
+        tokens
+            .split(|t| matches!(t, TokenTree::Punct(p) if p.as_char() == ','))
+            .filter(|part| !part.is_empty())
+            .map(needs_tests)
+            .collect::<Vec<_>>()
+    };
+    match predicate {
+        [TokenTree::Ident(name)] => name == "test" || name == "doctest",
+        [TokenTree::Ident(name), _, TokenTree::Literal(value)] => {
+            name == "feature" && value.to_string() == "\"test-support\""
+        }
+        [TokenTree::Ident(name), TokenTree::Group(group)] if name == "all" => {
+            parts(group).contains(&true)
+        }
+        [TokenTree::Ident(name), TokenTree::Group(group)] if name == "any" => {
+            !parts(group).contains(&false)
+        }
+        _ => false,
+    }
+}
+
+/// Skip what an attribute is on: an item, a statement, a field or a match arm.
+///
+/// It ends at a `;`, at the first `{..}`, or with the group it is in, and what
+/// is no item also at a `,`. That can be too early (`A { b } => ..`,
+/// `HashMap<K, V>`), never too late: the rest of a test's code is then counted
+/// and fails the gate, where skipping too much would hide a command from it.
+fn skip_item(tokens: &mut Peekable<IntoIter>) {
+    while matches!(tokens.peek(), Some(TokenTree::Punct(p)) if p.as_char() == '#') {
+        tokens.next();
+        next_bracketed(tokens);
+    }
+    if matches!(tokens.peek(), Some(TokenTree::Ident(i)) if i == "pub") {
+        tokens.next();
+        if matches!(tokens.peek(), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis)
+        {
+            tokens.next();
+        }
+    }
+    let is_item = matches!(tokens.peek(), Some(TokenTree::Ident(i)) if ITEMS.contains(&i.to_string().as_str()));
+    for token in tokens.by_ref() {
+        match token {
+            TokenTree::Punct(p) if p.as_char() == ';' => return,
+            TokenTree::Punct(p) if p.as_char() == ',' && !is_item => return,
+            TokenTree::Group(g) if g.delimiter() == Delimiter::Brace => return,
+            _ => {}
+        }
+    }
+}
+
+/// What starts an item, in which a `,` outside of any bracket is one of its
+/// generics.
+const ITEMS: &[&str] = &[
+    "async", "const", "enum", "extern", "fn", "impl", "let", "mod", "static", "struct", "trait",
+    "type", "unsafe", "use",
+];
 
 /// The process commands built in `code`: `Command::new` of std or tokio, not
 /// clap's and not a type whose name ends in `Command`.
@@ -182,4 +287,59 @@ fn c() {
 "#;
     let code = production_code(text);
     assert_eq!((commands(&code), marked(&code)), (2, 1), "{code}");
+}
+
+/// `#[cfg(test)]` on something that is no item hides that alone, not what comes
+/// after it. Each case has one production command, right behind the test code.
+#[test]
+fn test_code_ends_where_its_item_does() {
+    for text in [
+        // A field, and the value given to it.
+        r#"struct S {
+            #[cfg(test)]
+            pub(crate) hook: Option<Hook>,
+            child: Child,
+        }
+        impl S {
+            fn a() -> S {
+                S {
+                    #[cfg(test)]
+                    hook: Command::new("no"),
+                    child: Command::new("y"),
+                }
+            }
+        }"#,
+        // A match arm, with and without braces.
+        r#"match x {
+            #[cfg(test)]
+            Kind::A => Command::new("no"),
+            #[cfg(test)]
+            Kind::B => { Command::new("no") }
+            Kind::C => { Command::new("y") }
+        }"#,
+        // A statement, a parameter, the last field.
+        r#"fn a(#[cfg(test)] hook: Hook, b: B) {
+            #[cfg(test)]
+            hook(Command::new("no"));
+            Command::new("y");
+            S { b, #[cfg(test)] hook }
+        }"#,
+        // Items of one line, and one whose signature has commas and braces.
+        r#"#[cfg(test)]
+        pub(crate) type Hooks = HashMap<String, Hook>;
+        #[cfg(all(test, unix))]
+        #[expect(clippy::panic, reason = "a test")]
+        fn b<A, B>(a: A) -> Vec<(A, B)> { "}"; '{'; Command::new("no") }
+        fn c() { Command::new("y") }"#,
+        // Not only in tests.
+        r#"#[cfg(any(unix, test))]
+        fn a() { Command::new("y") }
+        #[cfg(any(test, feature = "test-support"))]
+        fn b() { Command::new("no") }"#,
+        r#"#[cfg(not(test))]
+        fn a() { Command::new("y") }"#,
+    ] {
+        let code = production_code(text);
+        assert_eq!(commands(&code), 1, "{text}\n\nread as\n\n{code}");
+    }
 }
