@@ -6,6 +6,10 @@ edition = "2024"
 [lints]
 workspace = true
 
+[features]
+# `descriptors::testing`, for the tests of the crates that start processes.
+test-support = []
+
 [dependencies]
 hcore = { package = "core", path = "../core" }
 anyhow = "1.0.104"

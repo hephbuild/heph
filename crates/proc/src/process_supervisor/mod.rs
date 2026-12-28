@@ -255,8 +255,12 @@ fn spawn_sidecar(exe: &std::path::Path, child_end: &std::os::fd::OwnedFd) -> any
             libc::posix_spawnattr_setsigmask(&mut attr.0, &mask),
             "posix_spawn: signal mask",
         )?;
+        let flags = libc::POSIX_SPAWN_SETSIGMASK;
+        // Only the descriptors named above: `crate::descriptors`.
+        #[cfg(target_os = "macos")]
+        let flags = flags | libc::POSIX_SPAWN_CLOEXEC_DEFAULT;
         check(
-            libc::posix_spawnattr_setflags(&mut attr.0, libc::POSIX_SPAWN_SETSIGMASK as _),
+            libc::posix_spawnattr_setflags(&mut attr.0, flags as _),
             "posix_spawn: flags",
         )?;
         check(
@@ -718,6 +722,24 @@ mod tests {
             } else {
                 format!("raw wait status {status}")
             }
+        );
+    }
+
+    /// The supervisor outlives heph, so a pipe it was given by accident would
+    /// not end before heph itself does (`crate::descriptors`).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_sidecar_is_not_given_a_half_open_pipe() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let exe = dir.path().join("fake-sidecar");
+        write_fake_sidecar(&exe);
+        let (parent, child_end) = socketpair();
+        let pipe = crate::descriptors::testing::HalfOpenPipe::open();
+        spawn_sidecar(&exe, &child_end).expect("spawn");
+        assert_sidecar_echoes(&parent, SIDECAR_IPC_FD);
+        assert!(
+            pipe.ends_once_closed(),
+            "the supervisor holds a stranger's pipe"
         );
     }
 

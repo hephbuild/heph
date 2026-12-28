@@ -304,6 +304,9 @@ fn spawn_inherited(
         }
     }
 
+    // Before the closure below, which lowers the open-file limit.
+    hproc::descriptors::pass_only_stdio(&mut cmd);
+
     // Everything the child needs is computed here, in the parent: the closure
     // below runs between fork and exec and must not allocate (R8).
     let handlers: Vec<(libc::c_int, libc::sighandler_t)> = RESET_TO_DEFAULT
@@ -358,10 +361,6 @@ fn spawn_inherited(
 
     // D2: with its own group the child would `setpgid(0, 0)` here and heph
     // would hand it the terminal with `tcsetpgrp`, taking it back on exit.
-    // The `pre_exec` closure makes this a `fork`; on macOS a child forked
-    // while another thread forks for the first time can die in libSystem's
-    // atfork handler before it reaches exec (`hproc::fork_safety`).
-    hproc::fork_safety::prime();
     let child = cmd.spawn()?;
     // D2: report and track the pgid instead (`track(pgid)`), as every
     // captured spawn does.
@@ -1191,6 +1190,19 @@ mod tests {
         .expect("runner");
         let err = child.expect_err("must not spawn");
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    /// An entrypoint can run for hours: a pipe it was given by accident would
+    /// keep another target's output open for as long (`hproc::descriptors`).
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_foreground_child_is_not_given_a_half_open_pipe() {
+        let pipe = hproc::descriptors::testing::HalfOpenPipe::open();
+        let _child = spawn(sh("exec sleep 30")).await;
+        assert!(
+            pipe.ends_once_closed(),
+            "the foreground child holds a stranger's pipe"
+        );
     }
 
     /// Set in the re-executed copy of this test binary that re-raises a signal.

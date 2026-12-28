@@ -69,6 +69,7 @@ fn main() -> ExitCode {
     // them back (N4, R8). The self-upgrade restores them before its `execv`,
     // so the pinned binary records the caller's too.
     hcore::process::record_inherited();
+    hproc::descriptors::record_inherited();
 
     // Once, while this process is still single-threaded, so every later fork
     // from any thread — the runner agent's, telemetry's, a build's, an

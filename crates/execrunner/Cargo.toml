@@ -22,5 +22,6 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "macros", "time", "sync"] }
 
 [dev-dependencies]
+hproc = { package = "proc", path = "../proc", features = ["test-support"] }
 tempfile = "3"
 tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "macros"] }

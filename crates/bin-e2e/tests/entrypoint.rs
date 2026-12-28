@@ -164,6 +164,31 @@ fn entrypoint_stdin_passes_through() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A descriptor above 2 the caller gave heph reaches the program, on macOS too,
+/// where heph's children are given nothing else of heph's
+/// (`hproc::descriptors`): `heph run //x -- <(cmd)` is one.
+#[test]
+fn entrypoint_gets_a_descriptor_of_the_caller() -> anyhow::Result<()> {
+    let dist = Dist::locate();
+    let ws = workspace()?;
+    ws.write(
+        "fd/BUILD",
+        r#"target(name = "nine", driver = "exec", entrypoint = True,
+       run = ["/bin/sh", "-c", "cat <&9"])
+"#,
+    )?;
+    ws.write("given", "from the caller")?;
+    let out = output(via_shell(&ws, &dist, "exec 9<given", &["run", "//fd:nine"]))?;
+    assert!(out.status.success(), "{}", describe(&out));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "from the caller",
+        "{}",
+        describe(&out)
+    );
+    Ok(())
+}
+
 /// A program killed by a signal heph never received — it signals itself —
 /// makes heph exit 1, not die of the signal (U19), even an INT or a TERM:
 /// only a stop heph receives is a cancel. heph dumps no core of its own even
