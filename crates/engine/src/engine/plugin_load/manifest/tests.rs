@@ -1029,6 +1029,10 @@ fn a_malformed_url_is_shown_without_its_secrets() {
         ("?token=s3cret", "<redacted>", Some("?")),
         ("a.tar?to=me@h&token=s3cret", "a.tar", Some("?")),
         ("\u{e9}.tar?token=s3cret", "\\u{e9}.tar", Some("\\u{e9}")),
+        // A `?` or `#` in the password, and nothing says where that ends.
+        ("me:s3cret?w@h", "<redacted>", None),
+        ("me:s3cret#w@h/a.tar", "<redacted>", None),
+        ("https:/me:s3cret?w@h/a.tar", "<redacted>", None),
         ("me:s3cret@h/a.tar", "h/a.tar", None),
         ("me:s3cret@h/\u{e9}?token=s3cret", "h/\\u{e9}", None),
         (

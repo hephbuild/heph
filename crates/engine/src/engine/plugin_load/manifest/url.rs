@@ -221,11 +221,18 @@ pub fn redact_url(url: &str) -> String {
             format!("{scheme}://{host}{path}")
         }
         // Not `<scheme>://…`: where its parts are is a guess, which this
-        // helper makes.
-        None => match hfetch::redact_url(url).as_ref() {
-            "" if !url.is_empty() => "<redacted>".to_owned(),
-            shown => shown.to_owned(),
-        },
+        // helper makes. It cuts at the first `?` or `#`, which can be in a
+        // password: `u:p?w@h`. That is not told from `a:b?to=me@h`.
+        None => {
+            let (before, after) = url.split_at(url.find(['?', '#']).unwrap_or(url.len()));
+            if before.contains(':') && after.contains('@') {
+                return "<redacted>".to_owned();
+            }
+            match hfetch::redact_url(url).as_ref() {
+                "" if !url.is_empty() => "<redacted>".to_owned(),
+                shown => shown.to_owned(),
+            }
+        }
     }
 }
 
