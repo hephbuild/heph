@@ -549,6 +549,22 @@ async fn an_auth_refusal_is_sent_once() {
             "{status}: {e:#}"
         );
         assert_eq!(served.load(Ordering::Relaxed), 1, "{status} retried");
+
+        let (endpoint, served, _) = canned_http_server(status, AZURE_AUTH_FAILED).await;
+        let e = open(&local_azure(&endpoint))
+            .list_names("k")
+            .await
+            .expect_err("refused");
+        assert_eq!(
+            BackendFailure::kind_of(&e),
+            FailureKind::Auth,
+            "{status} on a listing: {e:#}"
+        );
+        assert_eq!(
+            served.load(Ordering::Relaxed),
+            1,
+            "{status} on a listing retried"
+        );
     }
 }
 

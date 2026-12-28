@@ -7,7 +7,7 @@
 //! per write), and types a refused credential with [`BackendFailure::auth`].
 
 use crate::auth::mark;
-use crate::client::INACTIVITY_TIMEOUT;
+use crate::client::{INACTIVITY_TIMEOUT, last_status};
 use anyhow::Context;
 use async_trait::async_trait;
 use enclose::enclose;
@@ -406,21 +406,39 @@ impl ObjStoreBackend {
 
     async fn list_names_inner(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
         let path = self.object_path(prefix);
-        let mut names = Vec::new();
-        let mut objects = self.store.list(Some(&path));
-        while let Some(meta) = objects
-            .try_next()
-            .await
-            .map_err(self.classify)
-            .with_context(|| format!("list remote objects under {path}"))?
-        {
-            // Keys never nest below a revision, so the filename is the artifact
-            // name as the host's key layout wrote it.
-            if let Some(name) = meta.location.filename() {
-                names.push(name.to_string());
-            }
-        }
-        Ok(names)
+        // Keys never nest below a revision, so the filename is the artifact
+        // name as the host's key layout wrote it.
+        let names = self
+            .store
+            .list(Some(&path))
+            .try_filter_map(|meta| async move { Ok(meta.location.filename().map(str::to_owned)) })
+            .try_collect();
+        let (names, status) = last_status(names).await;
+        names
+            .map_err(|e| (self.classify)(typed_refusal(e, status, &path)))
+            .with_context(|| format!("list remote objects under {path}"))
+    }
+}
+
+/// `e` as object_store reports a refused read, when the store answered with
+/// `status` and object_store dropped it: a listing's failure is a `Generic`
+/// whatever its status was.
+fn typed_refusal(
+    e: object_store::Error,
+    status: Option<u16>,
+    path: &ObjPath,
+) -> object_store::Error {
+    let path = path.to_string();
+    match (&e, status) {
+        (object_store::Error::Generic { .. }, Some(401)) => object_store::Error::Unauthenticated {
+            path,
+            source: Box::new(e),
+        },
+        (object_store::Error::Generic { .. }, Some(403)) => object_store::Error::PermissionDenied {
+            path,
+            source: Box::new(e),
+        },
+        _ => e,
     }
 }
 

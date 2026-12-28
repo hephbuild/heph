@@ -697,6 +697,7 @@ fn s3_backend_retrying(endpoint: &str, max_retries: usize) -> ObjStoreBackend {
         .with_allow_http(true)
         .with_access_key_id("AKID")
         .with_secret_access_key("secret")
+        .with_http_connector(<StatusConnector>::default())
         .with_retry(RetryConfig {
             max_retries,
             ..Default::default()
@@ -799,10 +800,30 @@ async fn an_auth_refusal_is_sent_once() {
             .expect("refused");
         assert!(is_auth(&e), "S3 {status}: {e:#}");
         assert_eq!(served.load(Ordering::Relaxed), 1, "S3 {status} retried");
+
+        let (endpoint, served) = counting_http_server(status, body).await;
+        let e = s3_backend_retrying(&endpoint, 3)
+            .list_names("k")
+            .await
+            .expect_err("refused");
+        assert!(is_auth(&e), "S3 {status} on a listing: {e:#}");
+        assert_eq!(
+            served.load(Ordering::Relaxed),
+            1,
+            "S3 {status} on a listing retried"
+        );
     }
 
     let (endpoint, served) = counting_http_server("503 Service Unavailable", "").await;
     let _unavailable = s3_backend_retrying(&endpoint, 3).open_read("k").await;
+    assert_eq!(served.load(Ordering::Relaxed), 4, "a 503 is retried");
+
+    let (endpoint, served) = counting_http_server("503 Service Unavailable", "").await;
+    let e = s3_backend_retrying(&endpoint, 3)
+        .list_names("k")
+        .await
+        .expect_err("unavailable");
+    assert!(!is_auth(&e), "{e:#}");
     assert_eq!(served.load(Ordering::Relaxed), 4, "a 503 is retried");
 }
 
@@ -1141,6 +1162,8 @@ async fn the_backend_round_trips_across_the_seam() {
         .expect("open");
     let e = opened.backend.read_small("k").await.expect_err("403");
     assert!(is_auth(&e), "{e:#}");
+    let e = opened.backend.list_names("k").await.expect_err("403");
+    assert!(is_auth(&e), "listing: {e:#}");
 }
 
 // --- Caches naming no credential go out unsigned ---------------------------

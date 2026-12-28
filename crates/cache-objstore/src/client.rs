@@ -4,9 +4,12 @@ use async_trait::async_trait;
 use hyper_util::client::legacy::connect::HttpInfo;
 use object_store::client::{
     HttpClient, HttpConnector, HttpError, HttpErrorKind, HttpRequest, HttpResponse, HttpService,
+    ReqwestConnector,
 };
 use object_store::{ClientOptions, RetryConfig};
+use std::cell::Cell;
 use std::collections::HashSet;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -207,6 +210,51 @@ impl HttpService for SpreadClient {
         let res = self.next_client()?.execute(req).await?;
         self.log_connection(&res);
         Ok(res)
+    }
+}
+
+tokio::task_local! {
+    /// The HTTP status of the last response in this [`last_status`] scope.
+    static LAST_STATUS: Cell<Option<u16>>;
+}
+
+/// Runs `fut`, a store operation, and says which HTTP status answered its last
+/// request; `None` when nothing was answered, or when the store's client is not
+/// under a [`StatusConnector`].
+///
+/// For the operations whose failure object_store reports without the status (a
+/// listing): the status is otherwise in the message only.
+pub(crate) async fn last_status<F: Future>(fut: F) -> (F::Output, Option<u16>) {
+    LAST_STATUS
+        .scope(Cell::new(None), async {
+            let out = fut.await;
+            (out, LAST_STATUS.with(Cell::get))
+        })
+        .await
+}
+
+/// `C`'s client (object_store's own by default), telling [`last_status`] what
+/// each response's status was. Every networked store is built with it.
+#[derive(Debug, Default)]
+pub struct StatusConnector<C = ReqwestConnector>(pub C);
+
+impl<C: HttpConnector> HttpConnector for StatusConnector<C> {
+    fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {
+        Ok(HttpClient::new(StatusClient(self.0.connect(options)?)))
+    }
+}
+
+#[derive(Debug)]
+struct StatusClient(HttpClient);
+
+#[async_trait]
+impl HttpService for StatusClient {
+    async fn call(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
+        let res = self.0.execute(req).await;
+        let status = res.as_ref().ok().map(|r| r.status().as_u16());
+        // An error here is a request outside any `last_status`: nobody asks.
+        let _unobserved = LAST_STATUS.try_with(|last| last.set(status));
+        res
     }
 }
 
