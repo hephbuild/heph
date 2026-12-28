@@ -1791,8 +1791,8 @@ struct FailFastLog {
     open: FxHashSet<String>,
     /// `open` when the first failure stopped the request; `None` until then.
     running_at_stop: Option<FxHashSet<String>>,
-    /// Every target whose end was a stop of its own (no `upstream_of`), in
-    /// end order.
+    /// Every target the stop itself ended, running or still waiting, in end
+    /// order: not one a recorded root took down.
     stopped_roots: indexmap::IndexSet<String>,
 }
 
@@ -2525,17 +2525,19 @@ impl RequestState {
     /// on its result), so the set is filled before they ask.
     pub fn end_is_cancelled(&self, addr: &str, d: &crate::engine::event::ErrorDetail) -> bool {
         let mut set = self.data.cancelled.lock();
-        let cancelled = match &d.upstream_of {
-            Some(root) => set.contains(root),
-            None => {
-                d.cancelled || (!d.kept && self.ctoken().is_cancelled() && d.timed_out.is_none())
-            }
-        };
+        // A stop on its own chain, whether or not it names the target it
+        // waited for.
+        let own = d.cancelled || d.upstream_of.is_none();
+        let cancelled = d.cancelled
+            || match &d.upstream_of {
+                Some(root) => set.contains(root),
+                None => !d.kept && self.ctoken().is_cancelled() && d.timed_out.is_none(),
+            };
         if cancelled {
             set.insert(addr.to_owned());
         }
         drop(set);
-        if cancelled && d.upstream_of.is_none() && self.fail_fast() {
+        if cancelled && own && self.fail_fast() {
             self.data
                 .fail_fast_log
                 .lock()

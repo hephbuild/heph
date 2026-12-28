@@ -1175,6 +1175,47 @@ mod tests {
         );
     }
 
+    /// A Ctrl-C that stopped one run is one entry of the report, with the
+    /// targets that waited for it blocked behind it, not an entry each.
+    #[test]
+    fn a_stopped_target_blocks_those_that_waited_for_it() {
+        let mut t = Tally::default();
+        for (addr, upstream_of) in [
+            ("//base:slow", None),
+            ("//app:lib", Some("//base:slow")),
+            ("//app:bin", Some("//base:slow")),
+        ] {
+            t.apply(&ev(
+                10,
+                BuildEventKind::ResultEnd {
+                    failure: None,
+                    duplicate: false,
+                    upstream_file: None,
+                    path: Vec::new(),
+                    left_behind: None,
+                    cancelled: true,
+                    timed_out: None,
+                    addr: hcore::events::test_support::addr(addr),
+                    error: Some("cancelled".into()),
+                    upstream_of: upstream_of.map(str::to_owned),
+                    exit_status: None,
+                    exit_code: None,
+                    log_tail: None,
+                },
+            ));
+        }
+
+        let c = t.counters();
+        assert_eq!((c.roots_total, c.blocked), (1, 2));
+        let [root] = t.roots() else {
+            panic!("one root, got {:?}", t.roots());
+        };
+        assert_eq!((root.addr.as_str(), root.blocked), ("//base:slow", 2));
+        let doc = crate::report::full_document(&t, &c, 20, "run //...", None);
+        assert_eq!(doc["failures"][0]["addr"], "//base:slow");
+        assert_eq!(doc["failures"].as_array().map(Vec::len), Some(1));
+    }
+
     /// A broken source file is one root however many requested targets live in
     /// it: its `FileFailed` is the root, keyed by the address that led into
     /// it, the targets it took down count against that root, and a

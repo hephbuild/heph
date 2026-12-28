@@ -400,6 +400,8 @@ pub enum BuildEventKind {
         /// the root. Lets a consumer separate the one thing a human has to fix
         /// from the collateral cone — which at 20k targets can be thousands of
         /// targets reporting the same underlying failure.
+        ///
+        /// On a `cancelled` end, the target it waited for when the stop came.
         #[serde(default)]
         upstream_of: Option<String>,
         /// The workspace-relative source file a provider reported as not
