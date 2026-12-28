@@ -18,7 +18,7 @@ use std::io::{self, Write as _};
 use std::process::{Child, ChildStdin, ExitStatus, Output};
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -103,6 +103,22 @@ enum DrainMsg {
     Err(StreamId, io::Error),
 }
 
+impl DrainMsg {
+    fn stream(&self) -> StreamId {
+        match self {
+            Self::Chunk(id, _) | Self::Err(id, _) => *id,
+        }
+    }
+
+    /// How many bytes of the child's output it carries.
+    fn len(&self) -> usize {
+        match self {
+            Self::Chunk(_, chunk) => chunk.len(),
+            Self::Err(..) => 0,
+        }
+    }
+}
+
 /// How much the drain threads may buffer ahead of the consumer.
 ///
 /// Deliberately per-call-site rather than one global policy:
@@ -149,10 +165,48 @@ impl DrainCapacity {
 pub struct OutputReader {
     rx: Receiver<DrainMsg>,
     end: Arc<DrainEnd>,
-    /// How many bytes read since `end.unwatched` can still be the child's: what
-    /// was queued, in the drains' hands and in the pipes when it was reaped.
-    /// Everything past them was written by a process it left behind.
+    /// The streams that were piped.
+    streams: Vec<StreamTail>,
+}
+
+/// What the [`OutputReader`] knows of one stream, to tell when the child's own
+/// part of it is over although a process it left behind keeps the pipe open.
+///
+/// Per stream, so that a job flooding one of them does not use up what the
+/// child may still have in the other.
+struct StreamTail {
+    id: StreamId,
+    drain: Arc<DrainState>,
+    /// Messages taken off the channel, against [`DrainState::handed`].
+    seen: usize,
+    /// How many bytes read since [`DrainEnd::unwatched`] can still be the
+    /// child's. Everything past them was written by a process it left behind,
+    /// and is discarded.
     of_the_child: usize,
+}
+
+impl StreamTail {
+    fn new(id: StreamId, drain: &DrainHandle) -> Self {
+        Self {
+            id,
+            drain: Arc::clone(&drain.state),
+            seen: 0,
+            of_the_child: LEFT_BY_THE_CHILD,
+        }
+    }
+
+    /// Whether nothing of the child's is still to come, given whether the
+    /// stream has been `quiet` for long enough.
+    fn over(&self, quiet: bool) -> bool {
+        if self.of_the_child == 0 {
+            return true;
+        }
+        // The flags before the count: the drain raises the count first, so
+        // this one includes every message handed over before the flag changed.
+        let handing_over_nothing = self.drain.done.load(Ordering::Acquire)
+            || (quiet && !self.drain.sending.load(Ordering::Acquire));
+        handing_over_nothing && self.seen >= self.drain.handed.load(Ordering::Acquire)
+    }
 }
 
 /// What the [`Handle`] side tells the [`OutputReader`] about drains that have
@@ -170,39 +224,60 @@ struct DrainEnd {
     unwatched: AtomicBool,
 }
 
-/// The most a child can have left behind when it is reaped: a full channel, and
-/// for each stream the chunk its drain holds and a full pipe.
-const LEFT_BY_THE_CHILD: usize = STREAM_DRAIN_CHUNKS * CHUNK_SIZE + 2 * (CHUNK_SIZE + 64 * 1024);
+/// The most a child can have left behind in one stream when it is reaped: a full
+/// channel, the chunk the stream's drain holds and a full pipe.
+const LEFT_BY_THE_CHILD: usize = STREAM_DRAIN_CHUNKS * CHUNK_SIZE + CHUNK_SIZE + 64 * 1024;
 
-/// One spawned drain thread plus a flag the thread flips to `true` right
-/// before returning. Lets `Handle::wait` poll for completion under a
-/// deadline without calling `JoinHandle::join` (which has no timeout).
+/// One spawned drain thread and what it says of itself.
 struct DrainHandle {
     join: JoinHandle<()>,
-    done: Arc<AtomicBool>,
+    state: Arc<DrainState>,
+}
+
+/// What a drain thread publishes, for the wait and for the [`OutputReader`].
+#[derive(Default)]
+struct DrainState {
+    /// Set right before the thread returns. Lets `Handle::wait` poll for
+    /// completion under a deadline without calling `JoinHandle::join` (which
+    /// has no timeout).
+    done: AtomicBool,
     /// True while the thread is parked handing a chunk to the consumer rather
     /// than reading the pipe. The two are opposite diagnoses: a thread stuck
     /// in `read` is waiting on a stray descendant and only `killpg` can help
     /// it, while one stuck in `send` is waiting on *our* consumer, which no
     /// signal can hurry and which always releases it in the end (a dropped
     /// receiver fails the `send` outright).
-    sending: Arc<AtomicBool>,
+    sending: AtomicBool,
+    /// Messages handed over so far. Raised before `sending` is cleared and
+    /// `done` is set, so whoever sees either of those sees this too.
+    handed: AtomicUsize,
+}
+
+impl DrainState {
+    /// Hand `msg` to the consumer. Returns `false` if there is none any more.
+    fn hand_over(&self, tx: &Sender<DrainMsg>, msg: DrainMsg) -> bool {
+        self.sending.store(true, Ordering::Release);
+        let taken = tx.send(msg).is_ok();
+        self.handed.fetch_add(1, Ordering::Release);
+        self.sending.store(false, Ordering::Release);
+        taken
+    }
 }
 
 impl DrainHandle {
     fn finished(&self) -> bool {
-        self.done.load(Ordering::Acquire)
+        self.state.done.load(Ordering::Acquire)
     }
 
     /// Blocked on something only the consumer can end, so neither the
     /// escalation nor the abandon applies.
     fn waiting_on_consumer(&self) -> bool {
-        !self.finished() && self.sending.load(Ordering::Acquire)
+        !self.finished() && self.state.sending.load(Ordering::Acquire)
     }
 
     /// Blocked on a `read` that may never return.
     fn waiting_on_pipe(&self) -> bool {
-        !self.finished() && !self.sending.load(Ordering::Acquire)
+        !self.finished() && !self.state.sending.load(Ordering::Acquire)
     }
 }
 
@@ -364,76 +439,92 @@ impl OutputReader {
     /// flag, it does not re-enter the runtime. Deliberately not
     /// `tokio::task::yield_now` between ticks — see [`OUTPUT_PARK_TICK`].
     async fn recv_msg(&mut self) -> Option<DrainMsg> {
-        if self.of_the_child == 0 {
-            return None;
-        }
-        // Since when the channel has been empty with nobody watching the
-        // drains.
+        // Since when this call has had nothing of the child's, with nobody
+        // watching the drains.
         let mut quiet = None;
-        let msg = if is_multi_thread() {
-            let rx = &self.rx;
-            let end = &self.end;
-            tokio::task::block_in_place(move || {
+        if is_multi_thread() {
+            tokio::task::block_in_place(|| {
                 loop {
-                    match rx.recv_timeout(OUTPUT_PARK_TICK) {
-                        Ok(msg) => return Some(msg),
+                    match self.rx.recv_timeout(OUTPUT_PARK_TICK) {
+                        Ok(msg) => {
+                            if let Some(msg) = self.accept(msg) {
+                                return Some(msg);
+                            }
+                        }
                         Err(RecvTimeoutError::Disconnected) => return None,
                         // Queued messages always win: `recv_timeout` only
                         // times out on an *empty* channel, so giving up here
                         // cannot drop anything already handed over.
                         Err(RecvTimeoutError::Timeout) => {
-                            if end.nothing_more(&mut quiet) {
+                            if self.end.abandoned.load(Ordering::Acquire) {
                                 return None;
                             }
                         }
+                    }
+                    if self.nothing_more(&mut quiet) {
+                        return None;
                     }
                 }
             })
         } else {
             loop {
                 match self.rx.try_recv() {
-                    Ok(msg) => break Some(msg),
-                    Err(TryRecvError::Disconnected) => break None,
-                    Err(TryRecvError::Empty) => {
-                        if self.end.nothing_more(&mut quiet) {
-                            break None;
+                    Ok(msg) => {
+                        if let Some(msg) = self.accept(msg) {
+                            return Some(msg);
                         }
-                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    Err(TryRecvError::Disconnected) => return None,
+                    Err(TryRecvError::Empty) => {
+                        if self.end.abandoned.load(Ordering::Acquire) {
+                            return None;
+                        }
                     }
                 }
-            }
-        };
-        if let Some(DrainMsg::Chunk(_, chunk)) = &msg
-            && self.end.unwatched.load(Ordering::Acquire)
-        {
-            self.of_the_child = self.of_the_child.saturating_sub(chunk.len());
-            if self.of_the_child == 0 {
-                tracing::warn!(
-                    "proc_exec: a process the child left behind keeps writing to its \
-                     output; no longer reading it"
-                );
+                if self.nothing_more(&mut quiet) {
+                    return None;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
         }
-        msg
     }
-}
 
-impl DrainEnd {
-    /// Whether to stop waiting on an empty channel. Once nobody watches the
-    /// drains that takes [`DRAIN_JOIN_BUDGET`] of quiet, the window the wait
-    /// itself gives a drain; `quiet` carries its start between calls.
-    fn nothing_more(&self, quiet: &mut Option<Instant>) -> bool {
-        if self.abandoned.load(Ordering::Acquire) {
-            return true;
+    /// `msg`, unless it is past what the child can have left in its stream.
+    fn accept(&mut self, msg: DrainMsg) -> Option<DrainMsg> {
+        let id = msg.stream();
+        let Some(stream) = self.streams.iter_mut().find(|s| s.id == id) else {
+            return Some(msg);
+        };
+        stream.seen += 1;
+        if !self.end.unwatched.load(Ordering::Acquire) {
+            return Some(msg);
         }
-        if !self.unwatched.load(Ordering::Acquire)
-            || quiet.get_or_insert_with(Instant::now).elapsed() < DRAIN_JOIN_BUDGET
-        {
+        if stream.of_the_child == 0 {
+            return None;
+        }
+        stream.of_the_child = stream.of_the_child.saturating_sub(msg.len());
+        Some(msg)
+    }
+
+    /// Whether to stop although the pipes are still open. Once nobody watches
+    /// the drains, that is when each stream has ended, has brought all that can
+    /// be the child's, or has been quiet for [`DRAIN_JOIN_BUDGET`], the window
+    /// the wait itself gives a drain.
+    ///
+    /// `quiet` carries the start of that window within one `recv`. One clock
+    /// serves both streams, because whatever a stream brings of the child's
+    /// ends the call; and it covers no time the consumer spent elsewhere.
+    fn nothing_more(&self, quiet: &mut Option<Instant>) -> bool {
+        if !self.end.unwatched.load(Ordering::Acquire) {
+            return false;
+        }
+        let quiet = quiet.get_or_insert_with(Instant::now).elapsed() >= DRAIN_JOIN_BUDGET;
+        if !self.streams.iter().all(|s| s.over(quiet)) {
             return false;
         }
         tracing::warn!(
-            "proc_exec: the child is gone and its output is still open and quiet \
-             (a process it left behind holds it); no longer reading it"
+            "proc_exec: the child is gone and a process it left behind holds its \
+             output open; no longer reading it"
         );
         true
     }
@@ -678,18 +769,23 @@ fn spawn_with(spec: Spec, capacity: DrainCapacity) -> io::Result<Handle> {
     // stream finishes — that disconnect is the merged reader's EOF.
     let (tx, rx) = capacity.channel();
     let mut drains = Vec::with_capacity(2);
+    let mut streams = Vec::with_capacity(2);
     if let Some(s) = child.stdout.take() {
-        drains.push(spawn_drain_thread(s, StreamId::Stdout, tx.clone()));
+        let drain = spawn_drain_thread(s, StreamId::Stdout, tx.clone());
+        streams.push(StreamTail::new(StreamId::Stdout, &drain));
+        drains.push(drain);
     }
     if let Some(s) = child.stderr.take() {
-        drains.push(spawn_drain_thread(s, StreamId::Stderr, tx.clone()));
+        let drain = spawn_drain_thread(s, StreamId::Stderr, tx.clone());
+        streams.push(StreamTail::new(StreamId::Stderr, &drain));
+        drains.push(drain);
     }
     drop(tx);
     let end = Arc::new(DrainEnd::default());
     let output = (!drains.is_empty()).then_some(OutputReader {
         rx,
         end: Arc::clone(&end),
-        of_the_child: LEFT_BY_THE_CHILD,
+        streams,
     });
 
     let track_guard = process_supervisor::register_child(pid);
@@ -785,10 +881,8 @@ fn spawn_drain_thread<R: io::Read + Send + 'static>(
     id: StreamId,
     tx: Sender<DrainMsg>,
 ) -> DrainHandle {
-    let done = Arc::new(AtomicBool::new(false));
-    let sending = Arc::new(AtomicBool::new(false));
-    let done_for_thread = Arc::clone(&done);
-    let sending_for_thread = Arc::clone(&sending);
+    let state = Arc::new(DrainState::default());
+    let state_for_thread = Arc::clone(&state);
     let jh = std::thread::Builder::new()
         .name("heph-proc-drain".into())
         .spawn(move || {
@@ -802,16 +896,14 @@ fn spawn_drain_thread<R: io::Read + Send + 'static>(
                     Ok(n) => n,
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(e) => {
-                        // Bracket this send exactly like the chunk path below:
-                        // on a full bounded channel it blocks on *our*
+                        // Through `hand_over` exactly like the chunk path
+                        // below: on a full bounded channel it blocks on *our*
                         // consumer, not on the child, and `waiting_on_pipe`
                         // must not misread that as a stray descendant still
                         // holding the read end — that misread escalates to
                         // `killpg` on a pid the watcher may have already
                         // reaped and macOS may have already recycled.
-                        sending_for_thread.store(true, Ordering::Release);
-                        _ = tx.send(DrainMsg::Err(id, e));
-                        sending_for_thread.store(false, Ordering::Release);
+                        state_for_thread.hand_over(&tx, DrainMsg::Err(id, e));
                         break;
                     }
                 };
@@ -825,22 +917,15 @@ fn spawn_drain_thread<R: io::Read + Send + 'static>(
                 // lets the pipe fill — deliberate backpressure onto the
                 // child's `write(2)`. Published so `drain_with_deadline` can
                 // tell that apart from a `read` that will never return; see
-                // `DrainHandle::sending`.
-                sending_for_thread.store(true, Ordering::Release);
-                let handed_over = tx.send(DrainMsg::Chunk(id, slice));
-                sending_for_thread.store(false, Ordering::Release);
-                if handed_over.is_err() {
+                // `DrainState::sending`.
+                if !state_for_thread.hand_over(&tx, DrainMsg::Chunk(id, slice)) {
                     break; // receiver dropped: stop reading
                 }
             }
-            done_for_thread.store(true, Ordering::Release);
+            state_for_thread.done.store(true, Ordering::Release);
         })
         .expect("spawn heph-proc-drain thread");
-    DrainHandle {
-        join: jh,
-        done,
-        sending,
-    }
+    DrainHandle { join: jh, state }
 }
 
 #[cfg(test)]
@@ -851,15 +936,9 @@ mod tests {
     use std::ffi::OsString;
     use std::path::PathBuf;
 
-    /// Run `script`, which leaves a job behind that holds its stdout, and read
-    /// its output only once the wait has returned: a consumer that is behind at
-    /// the drain's deadline. Returns the bytes read up to the reader's EOF, or
-    /// `None` if it had none within ten seconds.
-    ///
-    /// One chunk of buffer, so any three chunks leave the drain blocked handing
-    /// one over, whatever the machine's load.
-    async fn read_after_the_wait(script: &str) -> Option<usize> {
-        let spec = Spec {
+    /// `script` in a session of its own, with its stdout piped.
+    fn sh(script: &str) -> Spec {
+        Spec {
             program: PathBuf::from("/bin/sh"),
             args: vec![OsString::from("-c"), OsString::from(script)],
             env: vec![(OsString::from("PATH"), OsString::from("/usr/bin:/bin"))],
@@ -869,8 +948,18 @@ mod tests {
             stderr: StdioSpec::Null,
             setsid: true,
             ctty: false,
-        };
-        let mut handle = spawn_with(spec, DrainCapacity::Bounded(1)).expect("spawn");
+        }
+    }
+
+    /// Run `script`, which leaves a job behind that holds its stdout, and read
+    /// its output only once the wait has returned: a consumer that is behind at
+    /// the drain's deadline. Returns the bytes read up to the reader's EOF, or
+    /// `None` if it had none within ten seconds.
+    ///
+    /// One chunk of buffer, so any three chunks leave the drain blocked handing
+    /// one over, whatever the machine's load.
+    async fn read_after_the_wait(script: &str) -> Option<usize> {
+        let mut handle = spawn_with(sh(script), DrainCapacity::Bounded(1)).expect("spawn");
         let pid = handle.pid();
         let mut reader = handle.take_output().expect("stdout is piped");
         let cancel: Arc<StdCancellationToken> = Arc::new(StdCancellationToken::new());
@@ -907,5 +996,163 @@ mod tests {
     async fn a_job_that_keeps_writing_does_not_hold_the_reader() {
         let read = read_after_the_wait("yes & exit 0").await;
         assert!(read.is_some(), "the reader follows a stray job for ever");
+    }
+
+    /// The most a child can leave behind once the channel is full: the chunk in
+    /// the drain's hands and a full pipe.
+    const LAST_WORDS: usize = CHUNK_SIZE + 64 * 1024;
+
+    /// The stream the stray job never stops writing to.
+    struct Flood;
+
+    impl io::Read for Flood {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            buf.fill(b'y');
+            Ok(buf.len())
+        }
+    }
+
+    /// The other stream: the child's last words, then what `after` says.
+    struct LastWords {
+        left: usize,
+        after: After,
+    }
+
+    enum After {
+        Eof,
+        /// The job holds the pipe open, silent, until the sender is dropped.
+        Held(mpsc::Receiver<()>),
+    }
+
+    impl io::Read for LastWords {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.left == 0 {
+                if let After::Held(open) = &self.after {
+                    _ = open.recv();
+                }
+                return Ok(0);
+            }
+            // A drain thread the machine is slow to schedule, so the flood
+            // brings many chunks for each of these.
+            std::thread::sleep(Duration::from_millis(5));
+            let n = buf.len().min(self.left);
+            buf[..n].fill(b'x');
+            self.left -= n;
+            Ok(n)
+        }
+    }
+
+    /// Read both streams of a child that is gone, with nobody watching the
+    /// drains, from a channel the job has already filled. Returns the bytes
+    /// read of `quiet`, and how long the reader took to end.
+    async fn read_beside_a_flood(quiet: StreamId, after: After) -> (usize, Duration) {
+        let flooded = match quiet {
+            StreamId::Stdout => StreamId::Stderr,
+            StreamId::Stderr => StreamId::Stdout,
+        };
+        let (tx, rx) = DrainCapacity::Bounded(STREAM_DRAIN_CHUNKS).channel();
+        let flood = spawn_drain_thread(Flood, flooded, tx.clone());
+        while !rx.is_full() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let last_words = LastWords {
+            left: LAST_WORDS,
+            after,
+        };
+        let rest = spawn_drain_thread(last_words, quiet, tx);
+        let end = Arc::new(DrainEnd::default());
+        end.unwatched.store(true, Ordering::Release);
+        let mut reader = OutputReader {
+            rx,
+            end,
+            streams: vec![
+                StreamTail::new(flooded, &flood),
+                StreamTail::new(quiet, &rest),
+            ],
+        };
+
+        let read = tokio::spawn(async move {
+            let started = Instant::now();
+            let mut total = 0;
+            while let Some((id, chunk)) = reader.recv().await.expect("no read error") {
+                if id == quiet {
+                    total += chunk.len();
+                }
+            }
+            (total, started.elapsed())
+        });
+        tokio::time::timeout(Duration::from_secs(10), read)
+            .await
+            .expect("the reader follows a stray job for ever")
+            .expect("read task")
+    }
+
+    /// A job flooding one stream does not use up what the child left in the
+    /// other, whichever is which, and the reader still ends: at the other
+    /// stream's end, or once that has been silent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_flood_on_one_stream_does_not_cut_the_other() {
+        for quiet in [StreamId::Stderr, StreamId::Stdout] {
+            let (read, _) = read_beside_a_flood(quiet, After::Eof).await;
+            assert_eq!(read, LAST_WORDS, "the child's last {quiet} is cut");
+
+            let (open, held) = mpsc::channel();
+            let (read, took) = read_beside_a_flood(quiet, After::Held(held)).await;
+            assert_eq!(read, LAST_WORDS, "the child's last {quiet} is cut");
+            assert!(took >= DRAIN_JOIN_BUDGET, "gave up on {quiet} in {took:?}");
+            drop(open);
+        }
+    }
+
+    /// The same with a real child, whose job floods one stream and holds both:
+    /// all the child wrote arrives, in both. The consumer starts only once the
+    /// wait has returned.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn all_a_child_wrote_arrives_beside_a_flooding_job() {
+        // What fits in a pipe, so that the child ends without a reader.
+        const LAST: usize = 56 * 1024;
+        // The job writes `y` lines, the child zeros.
+        for (quiet, script) in [
+            (
+                StreamId::Stderr,
+                format!(
+                    "head -c {LAST} /dev/zero; yes & sleep 0.3; head -c {LAST} /dev/zero >&2; exit 0"
+                ),
+            ),
+            (
+                StreamId::Stdout,
+                format!(
+                    "head -c {LAST} /dev/zero >&2; yes >&2 & sleep 0.3; head -c {LAST} /dev/zero; exit 0"
+                ),
+            ),
+        ] {
+            let mut handle = spawn(Spec {
+                stderr: StdioSpec::Piped,
+                ..sh(&script)
+            })
+            .expect("spawn");
+            let pid = handle.pid();
+            let mut reader = handle.take_output().expect("both are piped");
+            let cancel: Arc<StdCancellationToken> = Arc::new(StdCancellationToken::new());
+            let status = handle.spawn_wait(cancel).await.expect("wait task");
+            assert!(status.expect("wait").success());
+
+            let read = tokio::spawn(async move {
+                let (mut stdout, mut stderr) = (0, 0);
+                while let Some((id, chunk)) = reader.recv().await.expect("no read error") {
+                    let of_the_child = chunk.iter().filter(|b| **b == 0).count();
+                    match id {
+                        StreamId::Stdout => stdout += of_the_child,
+                        StreamId::Stderr => stderr += of_the_child,
+                    }
+                }
+                (stdout, stderr)
+            });
+            let read = tokio::time::timeout(Duration::from_secs(10), read).await;
+            // The job is still in the group, so its id names nobody else.
+            process_supervisor::kill_group(pid);
+            let read = read.expect("the reader ends").expect("read task");
+            assert_eq!(read, (LAST, LAST), "(stdout, stderr), {quiet} not flooded");
+        }
     }
 }
