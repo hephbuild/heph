@@ -11,10 +11,16 @@
 //! No care taken where the pipe is opened closes it: a plugin's library has its
 //! own copy of this crate and of std. So the *child* does, on its way to `exec`:
 //! [`pass_only_stdio`] marks every other descriptor it was given close-on-exec,
-//! whoever opened it. Every spawn in the tree goes through it.
+//! whoever opened it. Every command heph starts goes through it but for a few,
+//! each listed with its reason in `tests/root/descriptors_gate.rs`, which fails
+//! on a new one. A third-party library or a plugin that starts a process itself
+//! is not covered.
 //!
-//! Linux is not affected, and nothing here does anything there: std opens pipes
-//! with `pipe2(O_CLOEXEC)` and sockets with `SOCK_CLOEXEC`, one syscall each.
+//! Linux opens each of these close-on-exec in the one syscall: std its pipes
+//! (`pipe2`) and sockets, the session agent the descriptors it receives
+//! (`MSG_CMSG_CLOEXEC`). So [`pass_only_stdio`] does nothing there.
+//! [`pass_only_stdio_detached`] does, on both: what the caller passed to heph is
+//! no accident, and still not for a child that outlives heph.
 
 use std::process::Command;
 
@@ -40,6 +46,40 @@ pub fn pass_only_stdio(cmd: &mut Command) {
     imp::pass_only_stdio(cmd);
     #[cfg(not(target_os = "macos"))]
     let _: &mut Command = cmd;
+}
+
+/// Have the child `cmd` starts get 0–2 only, on both systems: for one that
+/// outlives heph. What heph's caller passed is a pipe that caller may be reading
+/// to its end (`x=$(heph run //t 3>&1)`), so a child that keeps it makes the
+/// caller wait for that child too. Call it as [`pass_only_stdio`].
+pub fn pass_only_stdio_detached(cmd: &mut Command) {
+    #[cfg(target_os = "macos")]
+    imp::pass_only(cmd, &[]);
+    #[cfg(not(target_os = "macos"))]
+    {
+        use std::os::unix::process::CommandExt as _;
+
+        // Listed here, since the forked child may not allocate. What is not
+        // close-on-exec was there when heph started, so the list is complete.
+        let open: Vec<libc::c_int> = std::fs::read_dir("/proc/self/fd")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+            .filter(|&fd| fd > 2)
+            .collect();
+        let mark = move || {
+            for &fd in &open {
+                // SAFETY: async-signal-safe, on a descriptor number of this
+                // child's own table. It can only fail on one not open.
+                unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+            }
+            Ok(())
+        };
+        // SAFETY: the closure runs between fork and exec, allocates nothing and
+        // makes only `fcntl` calls.
+        unsafe { cmd.pre_exec(mark) };
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -71,12 +111,16 @@ mod imp {
     }
 
     pub(super) fn pass_only_stdio(cmd: &mut Command) {
+        pass_only(cmd, INHERITED.get().map_or(&[][..], Vec::as_slice));
+    }
+
+    /// 0–2 and `keep`.
+    pub(super) fn pass_only(cmd: &mut Command, keep: &'static [RawFd]) {
         use std::os::unix::process::CommandExt as _;
 
         crate::fork_safety::prime();
         // Allocated here: the closure runs in the forked child, which must not.
         let mut buf = buffer();
-        let keep = INHERITED.get().map_or(&[][..], Vec::as_slice);
         let mark = move || {
             each_open(&mut buf, |fd| {
                 if !keep.contains(&fd) {
@@ -149,7 +193,7 @@ mod imp {
 }
 
 /// For the tests of every crate that starts a process.
-#[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
+#[cfg(any(test, feature = "test-support"))]
 pub mod testing {
     use std::io::{PipeReader, PipeWriter};
     use std::os::fd::AsRawFd as _;

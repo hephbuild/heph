@@ -664,8 +664,10 @@ fn claim_flush(spool: &Spool, now_ms: i64) -> anyhow::Result<bool> {
 ///
 /// Detached in every sense: its own session (`setsid` — no controlling
 /// terminal, so closing the terminal does not SIGHUP it, and not in heph's
-/// process group, so a Ctrl-C to heph does not reach it), stdio on `/dev/null`,
-/// cwd `/` (it must not pin the workspace), and never waited on. It is
+/// process group, so a Ctrl-C to heph does not reach it), stdio on `/dev/null`
+/// and no other descriptor (a shell reading one to its end, `x=$(heph run //t
+/// 3>&1)`, would wait for the flusher), cwd `/` (it must not pin the
+/// workspace), and never waited on. It is
 /// deliberately *not* spawned through `proc_exec`: that registers every child
 /// with the process supervisor, which kills them when heph exits — and this one
 /// exists to outlive heph. Nor through `hexecrunner`: that seam is for a
@@ -700,7 +702,7 @@ fn spawn_detached(mut cmd: std::process::Command) -> anyhow::Result<std::process
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    hproc::descriptors::pass_only_stdio(&mut cmd);
+    hproc::descriptors::pass_only_stdio_detached(&mut cmd);
     #[expect(
         clippy::multiple_unsafe_ops_per_block,
         reason = "pre_exec installer + the setsid call it installs"
@@ -2927,10 +2929,9 @@ mod flush_tests {
 
     /// The flusher outlives heph: a pipe it was given by accident would keep a
     /// target's output open for as long (`hproc::descriptors`).
-    #[cfg(target_os = "macos")]
     #[test]
     fn the_flusher_is_not_given_a_half_open_pipe() {
-        let mut cmd = std::process::Command::new("/bin/sleep");
+        let mut cmd = std::process::Command::new("sleep");
         cmd.arg("30");
         let pipe = hproc::descriptors::testing::HalfOpenPipe::open();
         let mut child = spawn_detached(cmd).expect("spawn");
@@ -2938,6 +2939,58 @@ mod flush_tests {
         child.kill().expect("kill");
         child.wait().expect("wait");
         assert!(ended, "the flusher holds a stranger's pipe");
+    }
+
+    /// Makes [`stands_in_for_heph`] do something.
+    const STAND_IN_ENV: &str = "HEPH_TELEMETRY_TEST_STAND_IN";
+
+    /// `x=$(heph run //t 3>&1)`: the shell reads until every holder of the pipe
+    /// is gone. A target is given what heph's caller passed; the flusher, which
+    /// goes on after heph, is not.
+    #[test]
+    fn the_flusher_does_not_hold_what_the_caller_passed_to_heph() {
+        // Not close-on-exec: the process started here gets its write end, as
+        // heph does from a shell.
+        let pipe = hproc::descriptors::testing::HalfOpenPipe::open();
+        let out = std::process::Command::new(std::env::current_exe().expect("test exe"))
+            .args([
+                "--exact",
+                "telemetry::flush_tests::stands_in_for_heph",
+                "--nocapture",
+            ])
+            .env(STAND_IN_ENV, "1")
+            .output()
+            .expect("re-exec the test binary");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let flusher: i32 = stdout
+            .split_once("flusher=")
+            .and_then(|(_, rest)| rest.split_whitespace().next()?.parse().ok())
+            .expect("the stand-in names its flusher");
+        let ended = pipe.ends_once_closed();
+        // SAFETY: the child of a child, still asleep; a signal to nobody if not.
+        let killed = unsafe { libc::kill(flusher, libc::SIGKILL) };
+        assert_eq!(
+            killed, 0,
+            "the flusher was gone before the pipe was looked at"
+        );
+        assert!(ended, "the caller waits for the flusher");
+    }
+
+    /// Only does anything in the re-executed binary (see above).
+    #[test]
+    #[expect(
+        clippy::zombie_processes,
+        reason = "outliving this process is what the test is about; it is killed there"
+    )]
+    fn stands_in_for_heph() {
+        if std::env::var_os(STAND_IN_ENV).is_none() {
+            return;
+        }
+        hproc::descriptors::record_inherited();
+        let mut cmd = std::process::Command::new("sleep");
+        cmd.arg("30");
+        let flusher = spawn_detached(cmd).expect("spawn");
+        println!("\nflusher={} ", flusher.id());
     }
 
     /// The flusher hand-off: `spawn_detached` returns while the child is
