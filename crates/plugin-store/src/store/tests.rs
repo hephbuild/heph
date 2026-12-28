@@ -661,6 +661,30 @@ fn with_blocked_build(store: &Store, body: impl FnOnce(&StoreKey)) {
 /// Resolving key 1 does not touch key 2's staging directory while key 2 is
 /// being built, nor does a `gc` that would otherwise remove it.
 #[test]
+fn waiting_for_a_build_ends_while_its_builder_holds_it() {
+    let tmp = hcore::fsutil::tempdir().unwrap();
+    let store = store_in(tmp.path());
+    let data = b"shared by two plugins".to_vec();
+    let v = variant(Encoding::Identity, &data);
+    let src = Gated::new(data);
+    let (waits, tries) = (std::sync::Once::new(), AtomicUsize::new(0));
+    // Asked after each try for the lock: the build goes on after the first.
+    let give_up = || {
+        waits.call_once(|| {
+            src.release.wait();
+        });
+        tries.fetch_add(1, Ordering::SeqCst) > 50
+    };
+    std::thread::scope(|s| {
+        let builder = s.spawn(|| store.ensure(&v, &src, &never));
+        src.started.wait();
+        let waiter = store.ensure(&v, &Bytes::new("unused", ""), &give_up);
+        let built = builder.join().unwrap().unwrap();
+        assert_eq!(waiter.expect("holds it too").dir(), built.dir());
+    });
+}
+
+#[test]
 fn temps_swept_only_under_lock() {
     let tmp = hcore::fsutil::tempdir().unwrap();
     let store = store_in(tmp.path());
