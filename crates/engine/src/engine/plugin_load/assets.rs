@@ -128,7 +128,9 @@ pub(super) fn read_url_manifest(
     checksum: &str,
 ) -> anyhow::Result<Vec<u8>> {
     let variant = url_manifest_variant(url, checksum)?;
-    let file = url.rsplit('/').next().unwrap_or(url);
+    // The label is drawn and logged: a query may hold a token.
+    let shown = hfetch::redact_url(url);
+    let file = shown.rsplit('/').next().unwrap_or(&shown);
     let source = ProgressSource {
         url,
         label: format!("plugin manifest {file}"),
