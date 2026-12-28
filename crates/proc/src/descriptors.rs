@@ -225,8 +225,16 @@ mod tests {
         ])
         .env(CHILD, "1");
         let give = move || {
-            // SAFETY: async-signal-safe; both numbers are this child's own.
-            if unsafe { libc::dup2(from, 9) } < 0 {
+            // `dup2` clears close-on-exec on the copy, and does nothing at all
+            // when the pipe is 9 already.
+            let rc = if from == 9 {
+                // SAFETY: async-signal-safe, on this child's own descriptor.
+                unsafe { libc::fcntl(9, libc::F_SETFD, 0) }
+            } else {
+                // SAFETY: as above; both numbers are this child's own.
+                unsafe { libc::dup2(from, 9) }
+            };
+            if rc < 0 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
@@ -263,6 +271,57 @@ mod tests {
         child.wait().expect("wait");
         assert_eq!(got, "from the caller");
         assert!(ended, "the pipe opened after the record was passed on too");
+    }
+
+    const STRANGER: &str = "HEPH_PROC_STRANGER";
+
+    /// `Command::spawn` returns once its own pipe, the one that reports a failed
+    /// `exec`, has ended. Nothing bounds that read, so a child another thread
+    /// forked before std had marked the pipe held the spawn up for as long as
+    /// that child ran.
+    ///
+    /// Here the process being spawned keeps its end of that pipe, as if not
+    /// marked yet, and starts the other child itself, the way heph does.
+    #[test]
+    fn a_spawn_does_not_wait_for_another_child() {
+        let mut cmd = Command::new(std::env::current_exe().expect("current_exe"));
+        cmd.args(["--exact", "descriptors::tests::starts_a_child_and_exits"])
+            .env(STRANGER, "1")
+            .stdout(Stdio::null());
+        let unmark = || {
+            // SAFETY: async-signal-safe, on numbers of this child's own table;
+            // it can only fail on one not open.
+            (3..256).for_each(|fd| unsafe {
+                libc::fcntl(fd, libc::F_SETFD, 0);
+            });
+            Ok(())
+        };
+        // SAFETY: the closure makes async-signal-safe calls only.
+        unsafe { cmd.pre_exec(unmark) };
+        let started = std::time::Instant::now();
+        let mut child = cmd.spawn().expect("re-exec the test binary");
+        let took = started.elapsed();
+        assert!(child.wait().expect("wait").success());
+        assert!(
+            took < std::time::Duration::from_secs(10),
+            "the spawn returned after {took:?}, when a stranger's child had ended"
+        );
+    }
+
+    /// Only does anything in the re-executed binary (see above).
+    #[test]
+    #[expect(
+        clippy::zombie_processes,
+        reason = "outliving this process is what the test is about"
+    )]
+    fn starts_a_child_and_exits() {
+        if std::env::var_os(STRANGER).is_none() {
+            return;
+        }
+        let mut cmd = Command::new("/bin/sleep");
+        cmd.arg("20");
+        pass_only_stdio(&mut cmd);
+        cmd.spawn().expect("spawn");
     }
 
     /// A failed `exec` is still the spawn's error: std reports it through a
