@@ -273,6 +273,18 @@ fn send_fds(sock: &UnixStream, fds: [BorrowedFd<'_>; 3]) -> std::io::Result<()> 
     Ok(())
 }
 
+/// The descriptors arrive close-on-exec, in the same syscall: an earlier
+/// request's target may be forked at any moment (see [`serve`]), and one that
+/// was given this request's pipes would keep heph's reader from seeing EOF for
+/// as long as it runs.
+#[cfg(target_os = "linux")]
+const RECV_FLAGS: RecvFlags = RecvFlags::CMSG_CLOEXEC;
+/// macOS has no such flag. [`recv_fds`] marks them right after, and a target
+/// forked in between marks them on its own way to `exec`
+/// ([`hproc::descriptors`]).
+#[cfg(not(target_os = "linux"))]
+const RECV_FLAGS: RecvFlags = RecvFlags::empty();
+
 /// Receive exactly the three stdio descriptors.
 ///
 /// Reads **one** byte, which is what keeps the descriptors associated with this
@@ -282,7 +294,7 @@ fn recv_fds(sock: &UnixStream) -> std::io::Result<[OwnedFd; 3]> {
     let mut buf = RecvAncillaryBuffer::new(&mut space);
     let mut byte = [0u8; 1];
     let mut iov = [IoSliceMut::new(&mut byte)];
-    let msg = retry_eintr(|| recvmsg(sock.as_fd(), &mut iov, &mut buf, RecvFlags::empty()))?;
+    let msg = retry_eintr(|| recvmsg(sock.as_fd(), &mut iov, &mut buf, RECV_FLAGS))?;
     if msg.bytes == 0 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
@@ -310,16 +322,8 @@ fn recv_fds(sock: &UnixStream) -> std::io::Result<[OwnedFd; 3]> {
         ));
     }
 
-    // Mark them close-on-exec before any other connection can fork.
-    //
-    // Linux could have done this atomically in `recvmsg` via `MSG_CMSG_CLOEXEC`;
-    // macOS has no such flag, so it is a separate syscall on both for one
-    // implementation. Without it a concurrently-forked target inherits this
-    // request's pipes — heph's reader then never sees EOF, because a process it
-    // knows nothing about is holding the write end — and inherits the control
-    // socket too, which is what cancellation's EOF depends on. The agent
-    // serialises receive-and-spawn (see `serve`) so nothing forks inside this
-    // window.
+    // Linux received them close-on-exec already (`RECV_FLAGS`).
+    #[cfg(not(target_os = "linux"))]
     for fd in &fds {
         rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::CLOEXEC)?;
     }
@@ -724,11 +728,10 @@ fn serve(socket: &Path, in_flight: Arc<InFlight>) -> anyhow::Result<()> {
                 continue;
             }
         };
-        // Receive-and-mark runs here, on the accept thread, *before* any spawn
-        // is started — so no fork can observe a descriptor between `recvmsg`
-        // and its `FD_CLOEXEC`. macOS has neither `MSG_CMSG_CLOEXEC` nor
-        // `accept4(SOCK_CLOEXEC)`, so serialising is what makes the two
-        // platforms behave the same rather than the Darwin one racing.
+        // Received here, on the accept thread, before this request's own spawn.
+        // Earlier requests are spawning on the runtime meanwhile, so what keeps
+        // these descriptors out of their targets is not the order: it is
+        // `RECV_FLAGS` on Linux, and the forked child's own marking on macOS.
         let fds = match recv_fds(&conn) {
             Ok(f) => f,
             Err(e) => {
@@ -1114,6 +1117,18 @@ mod tests {
             env: vec![(OsString::from("K"), OsString::from("V"))],
             cwd: PathBuf::from("/sandbox"),
             ctty: true,
+        }
+    }
+
+    /// On Linux only `RECV_FLAGS` sees to it; nothing sets the flag afterwards.
+    #[test]
+    fn received_descriptors_are_close_on_exec() {
+        let (client, agent) = UnixStream::pair().expect("socketpair");
+        let null = std::fs::File::open("/dev/null").expect("open /dev/null");
+        send_fds(&client, [null.as_fd(), null.as_fd(), null.as_fd()]).expect("send");
+        for fd in recv_fds(&agent).expect("receive") {
+            let flags = rustix::io::fcntl_getfd(&fd).expect("flags");
+            assert!(flags.contains(rustix::io::FdFlags::CLOEXEC));
         }
     }
 
