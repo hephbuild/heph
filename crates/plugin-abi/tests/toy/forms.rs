@@ -234,6 +234,7 @@ forms! {
     }
     LocalFile {
         path: text("/p"),
+        modified: text("m"),
     }
     LocalReply {
         artifact: fields(wire::Artifact::all()),

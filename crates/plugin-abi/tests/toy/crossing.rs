@@ -220,6 +220,18 @@ fn a_sender_leaves_out_what_is_dropped() {
     let artifact = sent.artifacts.first().expect("the artifact");
     assert_eq!((artifact.file.is_set(), artifact.content), (false, Some(0)));
 
+    // A feature inside a message that a number brought, of that same number: the message stays.
+    let mut reply = result();
+    let of = |reply: &pb::ResultReply| reply.artifacts.first().map(|a| (*a.file).clone());
+    let file = pb::LocalFile::default().with_path("/a");
+    reply.artifacts[0].file = file.clone().with_modified("noon").into();
+    let on = without(&[]);
+    reply.outgoing(&on).expect("goes out");
+    assert_eq!(of(&reply), Some(file.clone().with_modified("noon")));
+    let unmodified = without(&[&features::ARTIFACT_MODIFIED]);
+    reply.outgoing(&unmodified).expect("goes out");
+    assert_eq!(of(&reply), Some(file));
+
     let bytes = log().encode_to_vec();
     let mut view = pb::LogRequestView::decode_view(&bytes).expect("a view");
     let mut owned = log();

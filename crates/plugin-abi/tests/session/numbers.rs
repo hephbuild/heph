@@ -51,7 +51,7 @@ impl driver::Driver for Compile {
     ) -> anyhow::Result<pb::ParseReply> {
         polled_again().await;
         let deps = executor::Handle::new(refs.take(request.asker.executor)?);
-        let (content, path) = {
+        let (content, path, modified) = {
             let request = pb::FilesRequestView {
                 addrs: vec![dep("dep")].into(),
                 ..Default::default()
@@ -59,13 +59,16 @@ impl driver::Driver for Compile {
             let (reply, mut refs) = deps.files(request)?;
             let artifact = reply.artifacts().first().context("an artifact")?;
             let path = artifact.file.path.map(str::to_owned);
-            (refs.take(artifact.content)?, path)
+            let modified = artifact.file.modified.map(str::to_owned);
+            (refs.take(artifact.content)?, path, modified)
         };
         let content = artifact::Handle::new(content);
         let bytes = content.read(pb::ReadRequest::default()).await?;
         let terminal = pb::Terminal::default().with_pty(true);
         let mut def = pb::Def::default().with_hash(String::from_utf8(bytes.to_vec())?);
         def.labels.insert("path".into(), path.unwrap_or_default());
+        let modified = modified.map(|modified| ("modified".into(), modified));
+        def.labels.extend(modified);
         def.terminal = terminal.into();
         Ok(pb::ParseReply {
             def: def.into(),
@@ -110,6 +113,7 @@ impl executor::Executor for Deps {
         });
         let file = pb::LocalFileView {
             path: self.path,
+            modified: self.path.map(|_| "noon"),
             ..Default::default()
         };
         let artifact = pb::ArtifactView {
@@ -168,6 +172,10 @@ fn both_sides_call_at_every_number() {
         let def = parsed.unwrap_or_else(|e| panic!("at {number}: {e:#}")).def;
         assert_eq!(def.hash.as_deref(), Some("content"), "at {number}");
         assert_eq!(def.labels["path"], "/a/path", "at {number}");
+        // The message that has it came with the same number, whose converter never sees it.
+        let modified = def.labels.get("modified").map(String::as_str);
+        let expected = (number >= 12).then_some("noon");
+        assert_eq!(modified, expected, "at {number}");
         assert_eq!(def.terminal.pty, Some(true), "at {number}");
         assert_eq!(all(&to_plugin), [2]);
         let files = if number < 12 { 24 } else { 25 };

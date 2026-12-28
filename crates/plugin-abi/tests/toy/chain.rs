@@ -154,8 +154,8 @@ pub const RESHAPES: &[u32] = &[5, 12, 13, 14, 15];
 /// How many forms each converter does not take.
 #[rustfmt::skip]
 const REFUSED: &[&str] = &[
-    // A file without a path.
-    "Artifact, down from 12: 4 of 12",
+    // A file without a path, or with a feature's field, which the fallback takes out before.
+    "Artifact, down from 12: 12 of 20",
     // A terminal without a kind that is known. The value 0 is, but it says nothing.
     "Def, down from 5: 48 of 120",
     "Def, up to 12: 24 of 120",
@@ -170,10 +170,10 @@ const REFUSED: &[&str] = &[
     "driver.preflight request, down from 5: 48 of 121",
     "driver.preflight request, up to 12: 24 of 121",
     "executor.result request, down from 12: 8 of 14",
-    "executor.result reply, down from 12: 29 of 58",
+    "executor.result reply, down from 12: 117 of 146",
     // Two targets, two artifacts, and two that were taken.
     "executor.files request, down from 12: 1 of 10",
-    "executor.files reply, down from 12: 49 of 58",
+    "executor.files reply, down from 12: 137 of 146",
     "executor.advise request, down from 14: 8 of 14",
     "executor.advise reply, down from 14: 1 of 4",
     // The terminals again.

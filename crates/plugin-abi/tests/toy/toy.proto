@@ -25,6 +25,7 @@ option (heph.declare) = { name: "shape.size" since: 8 side: HEPH absent { drop {
 option (heph.declare) = { name: "event.finished" since: 9 side: PLUGIN absent { drop { old_meaning: "it was not told" } } effect: "the plugin does not learn that a target finished" };
 option (heph.declare) = { name: "heph.uptime" since: 10 side: HEPH absent { default { reply: "{\"seconds\": \"0\"}" } } effect: "heph seems to have just started" };
 option (heph.declare) = { name: "log.target" since: 11 side: HEPH absent { drop { old_meaning: "the text alone" } } effect: "log lines do not link to a target" };
+option (heph.declare) = { name: "artifact.modified" since: 12 side: HEPH absent { drop { old_meaning: "nobody knew" } } effect: "a file does not say when it was made" };
 option (heph.declare) = { name: "artifact.local_path" since: 1 side: HEPH link: true absent { drop { old_meaning: "it is read through the connection" } } effect: "artifacts are copied" };
 
 message CreateRequest {
@@ -351,6 +352,8 @@ message Artifact {
 message LocalFile {
   option (heph.view) = true;
   string path = 1;
+  // A feature of the number that brings the message itself.
+  string modified = 2 [(heph.feature) = "artifact.modified"];
 }
 message LocalRequest {
   option (heph.view) = true;

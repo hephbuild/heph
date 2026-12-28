@@ -353,6 +353,8 @@ fn a_refusal_arrives_as_it_is() {
     }
     // It would take 2^32 of them.
     assert!(whys.remove(&(15, "too many targets".to_owned())));
+    // In a call the fallback of `artifact.modified` has taken it out before.
+    assert!(whys.remove(&(12, "a file that says when it was made".to_owned())));
     assert_eq!(refusals.whys, whys);
 }
 

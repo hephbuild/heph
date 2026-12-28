@@ -21,6 +21,10 @@ impl Reshape0012 for R0012 {
 
     fn down_artifact(&self, m: &mut wire::Artifact, _: &mut Hop<'_>) -> Result<(), Refuse> {
         if let Some(file) = m.file.take() {
+            // `artifact.modified` is off below this number, and its fallback comes first.
+            if file.modified.is_some() {
+                return Err(Refuse::malformed("a file that says when it was made"));
+            }
             let path = file.path;
             m.path = Some(path.ok_or_else(|| Refuse::malformed("a file without a path"))?);
         }
