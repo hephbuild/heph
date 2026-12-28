@@ -205,6 +205,53 @@ async fn run_binary(ws: &Workspace, addr: &str) -> anyhow::Result<String> {
     Ok(String::from_utf8(out.stdout)?)
 }
 
+/// The linker needs `runtime` whether or not anything imports it: a program
+/// with no imports, with `unsafe` alone (which names no archive), or with a
+/// package that itself imports nothing, links and runs, and so does the test
+/// binary of a package without imports.
+#[tokio::test]
+async fn a_program_without_imports_links_and_runs() -> anyhow::Result<()> {
+    require_go!();
+    let dir = hcore::fsutil::tempdir()?;
+    let root = dir.path();
+    let write = |file: &str, src: &str| -> anyhow::Result<()> {
+        let path = root.join(file);
+        std::fs::create_dir_all(path.parent().context("a file in a package")?)?;
+        Ok(std::fs::write(path, src)?)
+    };
+    write("go.mod", "module example.com/bare\n\ngo 1.21\n")?;
+    write("none/main.go", "package main\n\nfunc main() {}\n")?;
+    write(
+        "unsafeonly/main.go",
+        "package main\n\nimport _ \"unsafe\"\n\nfunc main() {}\n",
+    )?;
+    write(
+        "leafonly/main.go",
+        "package main\n\nimport _ \"unicode/utf8\"\n\nfunc main() {}\n",
+    )?;
+    write("lib/lib.go", "package lib\n\nfunc One() int { return 1 }\n")?;
+    write(
+        "lib/lib_test.go",
+        "package lib\n\nimport \"testing\"\n\nfunc TestOne(t *testing.T) {\n\tif One() != 1 {\n\t\tt.Fatal()\n\t}\n}\n",
+    )?;
+    let ws = make_workspace(dir)?;
+
+    ws.run("//lib:test@v=host").await?;
+    let mut failed = Vec::new();
+    for pkg in ["none", "unsafeonly", "leafonly"] {
+        if let Err(e) = run_binary(&ws, &format!("//{pkg}:build@v=host")).await {
+            failed.push(format!("{pkg}: {e:#}"));
+        }
+    }
+    // Race binaries are macOS only; `runtime/race` does not import `runtime`.
+    #[cfg(target_os = "macos")]
+    if let Err(e) = run_binary(&ws, "//none:build@race=1,v=host").await {
+        failed.push(format!("none, race: {e:#}"));
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+    Ok(())
+}
+
 async fn hashin(ws: &Workspace, addr: &str) -> anyhow::Result<String> {
     Ok(ws
         .engine
