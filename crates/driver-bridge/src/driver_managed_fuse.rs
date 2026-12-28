@@ -1,5 +1,5 @@
 use anyhow::Context;
-use hcore::hartifactcontent::tar_index::{IndexEntryKind, TarIndex};
+use hcore::hartifactcontent::tar_index::TarIndex;
 use hcore::hasync::Cancellable;
 use hdriver_support::driver_managed::{
     GroupedInputs, ListPaths, ManagedDriver, ManagedRunInput, ManagedRunResponse, OutputClaims,
@@ -283,13 +283,7 @@ fn claim_outputs(prepared: &[PreparedGroup], stop: &dyn Fn() -> bool) -> anyhow:
         match &group.layers {
             Some((layers, _)) => {
                 for (input, layer) in group.inputs.iter().zip(layers) {
-                    let paths = layer
-                        .index
-                        .entries
-                        .iter()
-                        .filter(|(_, e)| !matches!(e.kind, IndexEntryKind::Dir))
-                        .map(|(p, _)| p.as_path());
-                    claims.claim(&group.unpack_root, &input.source_addr, paths)?;
+                    claims.claim_indexed(&group.unpack_root, input, &layer.index)?;
                 }
             }
             None => {
@@ -467,9 +461,14 @@ mod tests {
 
     impl ThreadRecordingTar {
         fn new(files: &[&str]) -> Self {
+            Self::with_modes(&files.iter().map(|path| (*path, false)).collect::<Vec<_>>())
+        }
+
+        /// Files, each executable or not.
+        fn with_modes(files: &[(&str, bool)]) -> Self {
             let mut packer = TarPacker::new();
-            for path in files {
-                packer.create_raw(b"payload".to_vec(), (*path).to_string(), false);
+            for (path, x) in files {
+                packer.create_raw(b"payload".to_vec(), (*path).to_string(), *x);
             }
             let mut bytes = Vec::new();
             packer.pack(&mut bytes).expect("pack");
@@ -491,7 +490,7 @@ mod tests {
             )?))
         }
         fn hashout(&self) -> anyhow::Result<String> {
-            Ok("HO".to_string())
+            Ok(format!("{:?}", self.bytes))
         }
         fn seekable_reader(&self) -> anyhow::Result<Option<Box<dyn ReadSeek + Send>>> {
             // Not an `expect`: this returns a `Result`, and a poisoned slot would
@@ -564,7 +563,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let (unpack_root, list_dir) = fuse_dirs(dir.path());
         let groups = BTreeMap::from([(
-            unpack_root.clone(),
+            unpack_root,
             vec![
                 tar_input("a", ThreadRecordingTar::new(&["pkg/x.txt"])),
                 tar_input("b", ThreadRecordingTar::new(&["pkg/x.txt"])),
@@ -578,13 +577,53 @@ mod tests {
         };
         assert_eq!(
             format!("{err:#}"),
-            format!(
-                "output-collision check for //app:t: output collision: {} is produced by two \
-                 different targets (//pkg:_a and //pkg:_b); a sandbox file may be provided by \
-                 only one target",
-                unpack_root.join("pkg/x.txt").display()
-            )
+            "output-collision check for //app:t: output collision: pkg/x.txt is produced by two \
+             different targets (//pkg:_a and //pkg:_b); a sandbox file may be provided by only \
+             one target",
+            "the mount path differs from run to run, so it must not be named"
         );
+    }
+
+    /// A layered group is refused for what a copied one is refused for, in the
+    /// same words: a mode two outputs disagree on, and a path below a file.
+    #[tokio::test]
+    async fn a_layered_clash_reads_as_the_copied_one() {
+        let one_target =
+            |files: &[(&str, bool)]| tar_input("a", ThreadRecordingTar::with_modes(files));
+        for (inputs, says) in [
+            (
+                vec![
+                    one_target(&[("pkg/run", false)]),
+                    one_target(&[("pkg/run", true), ("pkg/z", false)]),
+                ],
+                "pkg/run is a file that is not executable in one output of //pkg:_a and an \
+                 executable file in another",
+            ),
+            (
+                vec![
+                    tar_input("a", ThreadRecordingTar::new(&["pkg/to/x"])),
+                    tar_input("b", ThreadRecordingTar::new(&["pkg/to"])),
+                ],
+                "pkg/to is a file that is not executable in //pkg:_b, and //pkg:_a brings",
+            ),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (unpack_root, list_dir) = fuse_dirs(dir.path());
+            let groups = BTreeMap::from([(unpack_root, inputs)]);
+            let copied = hdriver_support::driver_managed::detect_output_collisions(&groups)
+                .expect_err("a clash must fail the copied group");
+            let lists = ListPaths::new(list_dir, groups.values().flatten());
+            let ct = hcore::hasync::StdCancellationToken::new();
+            let addr = hmodel::htaddr::parse_addr("//app:t").expect("addr");
+            let Err(layered) = prepare_groups_blocking(groups, lists, &addr, &ct).await else {
+                panic!("a clash must fail the preparation");
+            };
+            assert_eq!(
+                format!("{layered:#}"),
+                format!("output-collision check for //app:t: {copied:#}")
+            );
+            assert!(format!("{copied:#}").contains(says), "{copied:#}");
+        }
     }
 
     /// A view has no seekable tar, so its group is unpacked rather than
@@ -606,30 +645,26 @@ mod tests {
             let dir = tempfile::tempdir().expect("tempdir");
             let (unpack_root, list_dir) = fuse_dirs(dir.path());
             let groups = BTreeMap::from([(
-                unpack_root.clone(),
+                unpack_root,
                 vec![
                     tar_input("view", view()),
                     tar_input("plain", ThreadRecordingTar::new(&[plain])),
                 ],
             )]);
             let lists = ListPaths::new(list_dir, groups.values().flatten());
-            let prepared = prepare_groups_blocking(groups, lists, &addr, &ct).await;
-            (unpack_root, prepared)
+            prepare_groups_blocking(groups, lists, &addr, &ct).await
         };
 
-        let (_, prepared) = prepare("pkg/old.txt").await;
+        let prepared = prepare("pkg/old.txt").await;
         let prepared = prepared.expect("nothing else is at the new path");
         assert!(prepared[0].layers.is_none(), "a view is not seekable");
 
-        let (unpack_root, prepared) = prepare("lib/new.txt").await;
-        let Err(err) = prepared else {
+        let Err(err) = prepare("lib/new.txt").await else {
             panic!("a collision must fail the preparation");
         };
-        let at = format!(
-            "{} is produced by two different targets (//pkg:_view and //pkg:_plain)",
-            unpack_root.join("lib/new.txt").display()
-        );
-        assert!(format!("{err:#}").contains(&at), "{err:#}");
+        let at = "output collision: lib/new.txt is produced by two different targets \
+                  (//pkg:_view and //pkg:_plain)";
+        assert!(format!("{err:#}").contains(at), "{err:#}");
     }
 
     /// Writes `report.txt` into its package dir and exits 1.
