@@ -3,7 +3,8 @@
 //! number from one to an open number, for whoever edits the schema edits the ledger too.
 //!
 //! Held, once the other tree has a ledger:
-//! - every merged number: its line in the ledger, its elements, its golden and its vectors;
+//! - every merged number: its line in the ledger, its elements, its golden, its vectors and its
+//!   recordings;
 //! - the first handshake and the C layer, the format of digests, and the exceptions;
 //! - the limits and heph's own hello, in the direction that breaks no plugin;
 //! - the transcripts and the pinned plugins, which only grow.
@@ -29,6 +30,7 @@ const RULES: &str = "crates/plugin-abi/include/heph_plugin.rules.md";
 const HELLO: &str = "proto/protocol/hello.proto";
 const DIGEST_FORMS: &str = "tools/protogen/tests/toy/toy.lines";
 const PINS: &str = "crates/bin-e2e/fixtures/plugins.lock";
+const RECORDED: &str = "crates/plugin-test-fixture/tests/conformance/recorded";
 
 const NEXT_NUMBER: &str = "leave it as it is, and give what you add a feature with `since` the next number; \
      what has to change is retired with `until` and replaced at the next number, with a converter";
@@ -499,6 +501,16 @@ impl Gate<'_> {
             .filter(|f| f.iter().any(|part| part == "transcripts"))
         {
             self.appended(file, "what an old peer is sent", grows)?;
+        }
+        for file in files(&self.master.join(RECORDED), Path::new(RECORDED))? {
+            // Number 1's are beside the folders of the later ones.
+            let folder = file.parent().and_then(Path::file_name);
+            let folder = folder.and_then(|name| name.to_str()?.parse().ok());
+            if !self.decided.contains_key(&folder.unwrap_or(1)) {
+                let what = "what a plugin and heph say at a merged number";
+                let anew = "restore it; what is new is recorded in a scenario of its own";
+                self.whole(&file, what, anew)?;
+            }
         }
         Ok(())
     }

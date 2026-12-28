@@ -47,7 +47,7 @@ if [ -n "$only_changed" ]; then
   # refused, so that a file cannot be held and forgotten here. A failing `git diff` says `true`.
   if git diff --quiet "$base" -- proto/protocol buf.yaml ':(glob)crates/plugin-abi/*' \
     crates/plugin-abi/include crates/plugin-abi/protocol crates/plugin-abi/src/revs \
-    crates/plugin-abi/src/ledger.rs \
+    crates/plugin-abi/src/ledger.rs crates/plugin-test-fixture/tests/conformance/recorded \
     crates/bin-e2e/fixtures ':(glob)crates/**/transcripts/**' tools/protogen \
     ':(glob)scripts/protocol-frozen*'; then
     echo "changed=false"

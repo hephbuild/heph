@@ -27,6 +27,7 @@ records=proto/protocol/records.proto
 hello=proto/protocol/hello.proto
 transcript=crates/plugin-test-fixture/tests/transcripts/r1/slice.json
 pins=crates/bin-e2e/fixtures/plugins.lock
+recorded=crates/plugin-test-fixture/tests/conformance/recorded
 ran=0
 
 commit() { git add -A && git commit -q --allow-empty -m "${1:-a change}"; }
@@ -74,16 +75,20 @@ fails() {
   fi
 }
 
-# Number 2: a field that a plugin may send with a hint, under a feature of heph's.
-add_number_2() {
+# The next number: a field that a plugin may send with a hint, under a feature of heph's.
+newest=$(sed -n 's/^\([0-9][0-9]*\) .*/\1/p' $ledger | tail -n 1)
+next=$((newest + 1))
+next_lines=tools/protogen/tests/number-$next.lines
+next_vectors=$(printf 'r%04d.vectors' "$next")
+add_next() {
   swap proto/protocol/error.proto '  string text = 2;
 }' '  string text = 2;
   uint32 rank = 3 [(heph.feature) = "hint.rank"];
 }'
-  cat >>proto/protocol/features.proto <<'EOF'
+  cat >>proto/protocol/features.proto <<EOF
 option (heph.declare) = {
   name: "hint.rank"
-  since: 2
+  since: $next
   side: HEPH
   absent: {
     drop: {old_meaning: "hints are shown in the order they came in"}
@@ -91,14 +96,14 @@ option (heph.declare) = {
   effect: "hints are not sorted"
 };
 EOF
-  echo '2 0000000000000000 a rank for hints' >>$ledger
+  echo "$next 0000000000000000 a rank for hints" >>$ledger
   echo 'provides hint.rank' >>$abi/protocol/heph.txt
   "$PROTOGEN" seal
 }
 
 mkdir "$tmp/repo" "$tmp/files"
 tar -cf - buf.yaml proto/protocol $abi/include $abi/protocol \
-  tools/protogen/tests/number-1.lines tools/protogen/tests/toy/toy.lines scripts/protocol-frozen.sh |
+  tools/protogen/tests/number-*.lines tools/protogen/tests/toy/toy.lines scripts/protocol-frozen.sh |
   tar -xf - -C "$tmp/files"
 cd "$tmp/repo"
 git init -q -b master
@@ -107,11 +112,11 @@ git init -q -b master
 echo heph >README && commit "no protocol yet"
 merge
 git checkout -q -b first
-mkdir -p "$(dirname $transcript)" "$(dirname $pins)"
+mkdir -p "$(dirname $transcript)" "$(dirname $pins)" $recorded
 cp -R "$tmp/files/." .
-printf '{"sent": 1}\n' >$transcript
+printf '{"sent": 1}\n' | tee $transcript >$recorded/hooks.json
 printf 'r1 https://example.com/r1.tar sha256=00\n' >$pins
-commit "number 1"
+commit "every number there is"
 passes "nothing is merged yet"
 case "$out" in *"nothing to compare with"*) ;; *) echo "FAIL: does not say that nothing is merged: $out"; exit 1 ;; esac
 swap $records '  bytes source = 2;' '  string source = 2;'
@@ -121,7 +126,7 @@ passes "a number that is not merged changes"
 git reset -q --hard HEAD~1
 merge
 
-# Number 1 is merged.
+# Every number there is, is merged.
 branch same && passes "nothing changed"
 [ "$(scripts/protocol-frozen.sh --changed)" = changed=false ] || { echo "FAIL: --changed without a change"; exit 1; }
 mkdir -p $abi/src/link crates/bin-e2e/tests
@@ -264,17 +269,32 @@ printf 'r2 https://example.com/r2.tar sha256=01\n' >>$pins
 printf '{"sent": 2}\n' >>$transcript && commit
 passes "a pin and a line of a transcript more"
 
+branch recording
+echo '{"sent": 2}' >>$recorded/hooks.json && commit
+fails "a recording, also at its end" "$recorded/hooks.json:2:" "say at a merged number never changes"
+echo '2 break nothing really' >>$abi/protocol/exceptions.txt && commit
+fails "a decision about another number" "$recorded/hooks.json:2:"
+branch recording_decided
+echo '{"sent": 2}' >>$recorded/hooks.json
+echo '1 break a hook is told more, decided by the owner' >>$abi/protocol/exceptions.txt && commit
+passes "a recording of a number whose break the owner decided"
+branch recording_more
+mkdir $recorded/$next
+echo '{"sent": 2}' | tee $recorded/$next/hooks.json >$recorded/new.json && commit
+passes "a later number's recording, and one of a new scenario"
+echo '{"sent": 3}' >$recorded/$next/hooks.json && commit
+passes "a recording of a number that is not merged changes"
+
 branch marks
 swap $abi/protocol/marks.txt '# ' '# Another remark: ' && commit
 passes "protocol/marks.txt"
 
 # An addition, and a stack on it.
 branch addition
-add_number_2 && commit
+add_next && commit
 passes "an addition with a feature"
-git rm -q --cached tools/protogen/tests/number-2.lines && rm tools/protogen/tests/number-2.lines
-commit
-fails "a new number without its lines" "number-2.lines:" "protogen -- seal"
+git rm -q "$next_lines" && commit
+fails "a new number without its lines" "$next_lines:" "protogen -- seal"
 git reset -q --hard HEAD~1
 git checkout -q -b above
 swap proto/protocol/error.proto 'uint32 rank = 3' 'uint64 rank = 3' && "$PROTOGEN" seal && commit
@@ -284,17 +304,21 @@ swap $records '  bytes source = 2;' '  string source = 2;' && commit "a lower la
 git checkout -q -b top && echo more >README && commit "the top does not"
 fails "a break in a lower layer of a stack" "\`field InputEntry.2 "
 
-# Number 2 is merged too.
-branch second && add_number_2 && commit "number 2" && merge
+# The next number is merged too.
+branch second && add_next && mkdir $recorded/$next
+echo '{"sent": 2}' >$recorded/$next/hooks.json && commit "the next number" && merge
+echo '{"sent": 3}' >$recorded/$next/hooks.json && commit
+fails "a later number's recording" "$recorded/$next/hooks.json:1:" "say at a merged number never changes"
+branch revert
 git revert --no-edit HEAD >/dev/null
-fails "a revert" "$ledger:2: the line of a merged number" "a merged change is not undone by a revert" "stop using what it added"
+fails "a revert" "$ledger:$next: the line of a merged number" "a merged change is not undone by a revert" "stop using what it added"
 branch late
-mkdir -p $abi/src/revs && echo 'heph-vectors 1' >$abi/src/revs/r0002.vectors && commit
-fails "a converter for a merged number" "r0002.vectors:1: a merged number gets no converter later"
+mkdir -p $abi/src/revs && echo 'heph-vectors 1' >"$abi/src/revs/$next_vectors" && commit
+fails "a converter for a merged number" "$next_vectors:1: a merged number gets no converter later"
 merge
 branch converter
-echo 'more' >>$abi/src/revs/r0002.vectors && commit
-fails "a merged converter's vectors" "r0002.vectors:2: what a merged converter does"
+echo 'more' >>"$abi/src/revs/$next_vectors" && commit
+fails "a merged converter's vectors" "$next_vectors:2: what a merged converter does"
 
 # The first published plugin is not pinned yet.
 branch wait && : >$pins && commit && merge
