@@ -12,8 +12,9 @@ use hcore::htvalue::signature::{FnSignature, Param, ParamType};
 use hplugin::function::{
     FnArgs, FnCallContext, FnOutcome, FunctionRegistry, PluginFn, PluginFnDef, RegisteredFn,
 };
+use hplugin::load_error::PluginFileError;
 pub use hplugin_host::host::FileError;
-use starlark::codemap::Span;
+use starlark::codemap::{FileSpan, Span};
 use starlark::syntax::AstModule;
 use starlark::syntax::ast::{
     AssignTarget, AstAssignTarget, AstExpr, AstLiteral, AstStmt, BinOp, DefP, Expr, ParameterP,
@@ -148,14 +149,13 @@ impl ScriptedPlugin {
         parser.visit(entry, None)?;
         let modules = parser.modules;
         for (path, module) in &modules {
-            check_top_level_calls(name, &module.ast)
+            check_top_level_calls(&Within::module(name, module))
                 .with_context(|| format!("checking plugin module {path}"))?;
         }
-        let entry_ast = &modules
+        let entry_module = modules
             .get(entry)
-            .context("the entry module was not parsed")?
-            .ast;
-        let exports = exports(entry_ast)?;
+            .context("the entry module was not parsed")?;
+        let exports = exports(&Within::module(name, entry_module))?;
         Ok(Self {
             name: name.to_owned(),
             version: version.to_owned(),
@@ -207,6 +207,14 @@ impl ScriptedPlugin {
             .iter()
             .find(|(_, m)| m.file.as_deref() == Some(file))
             .map(|(path, _)| path.as_str())
+    }
+
+    /// The module whose spans name `file` ([`module_name`]).
+    pub(crate) fn module_named(&self, file: &str) -> Option<&PluginModule> {
+        self.modules
+            .iter()
+            .find(|(path, _)| module_name(&self.name, path) == file)
+            .map(|(_, m)| m)
     }
 
     /// The file on disk `load(spec)` in module `current` reaches, for the
@@ -324,6 +332,14 @@ pub(crate) fn module_name(plugin: &str, path: &str) -> String {
     format!("@{plugin}/{path}")
 }
 
+/// The plugin whose module a span's file name names ([`module_name`]).
+pub(crate) fn plugin_named<'r>(
+    registry: &'r FunctionRegistry,
+    file: &str,
+) -> Option<&'r Arc<ScriptedPlugin>> {
+    plugins(registry).find(|p| p.module_named(file).is_some())
+}
+
 /// Whether a span's file name is a plugin module's ([`module_name`]): a
 /// workspace file is parsed under its absolute path, which never starts
 /// with `@`.
@@ -341,6 +357,59 @@ fn line_of(ast: &AstModule, span: Span) -> usize {
     ast.file_span(span).resolve_span().begin.line + 1
 }
 
+/// `message` about `at`, a span of the module of `plugin` whose file on disk
+/// is `file`.
+pub(crate) fn in_file(
+    plugin: &str,
+    file: &std::path::Path,
+    at: &FileSpan,
+    message: String,
+) -> PluginFileError {
+    let span = at.resolve_span();
+    PluginFileError {
+        plugin: plugin.to_owned(),
+        file: file.to_path_buf(),
+        begin: (span.begin.line, span.begin.column),
+        end: (span.end.line, span.end.column),
+        message,
+    }
+}
+
+/// A module being checked, for an error in it to say where it is.
+struct Within<'a> {
+    plugin: &'a str,
+    file: Option<&'a std::path::Path>,
+    ast: &'a AstModule,
+}
+
+impl<'a> Within<'a> {
+    fn module(plugin: &'a str, module: &'a PluginModule) -> Self {
+        Self {
+            plugin,
+            file: module.file.as_deref(),
+            ast: &module.ast,
+        }
+    }
+
+    /// `message` about `span`: `@node/src/functions.star:12: <message>`, with
+    /// the place on disk beside it, by type.
+    fn refuse(&self, span: Span, message: String) -> anyhow::Error {
+        let e = anyhow::anyhow!("{}: {message}", site(self.ast, span));
+        match self.file {
+            Some(file) => in_file(self.plugin, file, &self.ast.file_span(span), message).mark(e),
+            None => e,
+        }
+    }
+}
+
+/// The `load()` that reaches a module.
+struct Reached<'a> {
+    from: &'a Within<'a>,
+    /// The string as written, and where.
+    spec: &'a str,
+    span: Span,
+}
+
 struct Parser<'a> {
     name: &'a str,
     files: &'a dyn PluginFiles,
@@ -351,19 +420,21 @@ struct Parser<'a> {
 }
 
 impl Parser<'_> {
-    /// Parses `path` and, depth first, everything it loads. `from` is the
-    /// load that reached it (`site` and the string as written); `None` for
-    /// the entry.
-    fn visit(&mut self, path: &str, from: Option<(&str, &str)>) -> anyhow::Result<()> {
+    /// Parses `path` and, depth first, everything it loads. `by` is the load
+    /// that reached it; `None` for the entry.
+    fn visit(&mut self, path: &str, by: Option<&Reached<'_>>) -> anyhow::Result<()> {
         if let Some(at) = self.stack.iter().position(|p| p == path) {
             let mut cycle: Vec<&str> = self.stack.iter().skip(at).map(String::as_str).collect();
             cycle.push(path);
-            let site = from.map_or_else(String::new, |(site, _)| format!("{site}: "));
-            anyhow::bail!(
-                "{site}load cycle in plugin {:?}: {}",
+            let message = format!(
+                "load cycle in plugin {:?}: {}",
                 self.name,
                 cycle.join(" -> ")
             );
+            return Err(match by {
+                Some(by) => by.from.refuse(by.span, message),
+                None => anyhow::anyhow!(message),
+            });
         }
         if self.modules.contains_key(path) {
             return Ok(());
@@ -371,13 +442,28 @@ impl Parser<'_> {
         let text = self
             .files
             .read(path)
-            .map_err(|e| self.read_error(path, from, e))?;
+            .map_err(|e| self.read_error(path, by, e))?;
+        // Canonical, so the editor's path for the document compares equal.
+        let file = self
+            .files
+            .locate(path)
+            .map(|f| std::fs::canonicalize(&f).unwrap_or(f));
         let ast = AstModule::parse(
             &module_name(self.name, path),
             text,
             &hxstarlark_fmt::DIALECT,
         )
-        .map_err(starlark::Error::into_anyhow)?;
+        .map_err(|e| {
+            let place = file
+                .as_deref()
+                .zip(e.span())
+                .map(|(file, at)| in_file(self.name, file, at, e.without_diagnostic().to_string()));
+            let e = e.into_anyhow();
+            match place {
+                Some(place) => place.mark(e),
+                None => e,
+            }
+        })?;
         self.stack.push(path.to_owned());
         let mut loads = Vec::new();
         for stmt in top_level(&ast) {
@@ -385,38 +471,45 @@ impl Parser<'_> {
                 continue;
             };
             let spec = load.module.node.as_str();
-            let site = site(&ast, load.module.span);
+            let span = load.module.span;
+            let from = Within {
+                plugin: self.name,
+                file: file.as_deref(),
+                ast: &ast,
+            };
             let target = resolve_plugin_load(path, spec)
-                .with_context(|| format!("{site}: load({spec:?})"))?;
-            self.visit(&target, Some((&site, spec)))?;
+                .map_err(|e| from.refuse(span, format!("load({spec:?}): {e:#}")))?;
+            let by = Reached {
+                from: &from,
+                spec,
+                span,
+            };
+            self.visit(&target, Some(&by))?;
             loads.push((spec.to_owned(), target));
         }
         self.stack.pop();
-        // Canonical, so the editor's path for the document compares equal.
-        let file = self
-            .files
-            .locate(path)
-            .map(|f| std::fs::canonicalize(&f).unwrap_or(f));
         self.modules
             .insert(path.to_owned(), PluginModule { ast, loads, file });
         Ok(())
     }
 
-    fn read_error(&self, path: &str, from: Option<(&str, &str)>, e: FileError) -> anyhow::Error {
-        let at = match from {
-            Some((site, spec)) => format!("{site}: load({spec:?})"),
+    fn read_error(&self, path: &str, by: Option<&Reached<'_>>, e: FileError) -> anyhow::Error {
+        let at = match by {
+            Some(by) => format!("load({:?})", by.spec),
             None => format!("entries.functions {path:?}"),
         };
-        match e {
-            FileError::NotStartup { asset } => anyhow::anyhow!(
+        let message = match e {
+            FileError::NotStartup { asset } => format!(
                 "{at} reaches asset {asset:?}, which plugin {:?} does not fetch at start-up; a \
                  plugin module loads files of start-up assets only",
                 self.name
             ),
-            FileError::Missing => {
-                anyhow::anyhow!("{at}: plugin {:?} has no file {path}", self.name)
-            }
-            FileError::Other(e) => e.context(at),
+            FileError::Missing => format!("{at}: plugin {:?} has no file {path}", self.name),
+            FileError::Other(e) => format!("{at}: {e:#}"),
+        };
+        match by {
+            Some(by) => by.from.refuse(by.span, message),
+            None => anyhow::anyhow!(message),
         }
     }
 }
@@ -495,7 +588,8 @@ fn walk_top_level<'a>(ast: &'a AstModule, f: &mut impl FnMut(&'a AstExpr)) {
 /// a def of this module or a name it loads (every load of a plugin module is
 /// of another plugin module). A top level defines; it calls nothing of the
 /// plugin (I9). Builtins that need a package fail when evaluated instead.
-fn check_top_level_calls(plugin: &str, ast: &AstModule) -> anyhow::Result<()> {
+fn check_top_level_calls(module: &Within<'_>) -> anyhow::Result<()> {
+    let ast = module.ast;
     let mut own: HashSet<&str> = HashSet::new();
     for s in top_level(ast) {
         collect_defs(s, &mut own);
@@ -516,10 +610,13 @@ fn check_top_level_calls(plugin: &str, ast: &AstModule) -> anyhow::Result<()> {
         }
     });
     match found {
-        Some((callee, span)) => anyhow::bail!(
-            "{}: {callee:?} is a def of plugin {plugin:?}; call this inside a def",
-            site(ast, span)
-        ),
+        Some((callee, span)) => Err(module.refuse(
+            span,
+            format!(
+                "{callee:?} is a def of plugin {:?}; call this inside a def",
+                module.plugin
+            ),
+        )),
         None => Ok(()),
     }
 }
@@ -607,7 +704,8 @@ fn module_bindings(ast: &AstModule) -> Vec<Bound<'_>> {
 /// one top-level `def` and nothing else. A public name the parse cannot read
 /// as one is refused, naming the line: bound twice, an alias of a function
 /// (`app = _impl`) or loaded. A public value (`T = str`) is not exported.
-fn exports(ast: &AstModule) -> anyhow::Result<Vec<Export>> {
+fn exports(module: &Within<'_>) -> anyhow::Result<Vec<Export>> {
+    let ast = module.ast;
     let bindings = module_bindings(ast);
     // The module's functions: what an alias copies.
     let functions: HashSet<&str> = bindings
@@ -621,29 +719,41 @@ fn exports(ast: &AstModule) -> anyhow::Result<Vec<Export>> {
         if !crate::pluginbuildfile::run_file::is_exported(name) {
             continue;
         }
-        let at = site(ast, *span);
         let private = format!("_{name}");
         match how {
-            Binding::Load => anyhow::bail!(
-                "{at}: public name {name:?} is loaded; a plugin exports only its entry file's own \
-                 defs. Load it under a private name ({private:?})"
-            ),
+            Binding::Load => {
+                return Err(module.refuse(
+                    *span,
+                    format!(
+                        "public name {name:?} is loaded; a plugin exports only its entry file's \
+                         own defs. Load it under a private name ({private:?})"
+                    ),
+                ));
+            }
             Binding::NestedDef if !seen.contains_key(name) => continue,
             _ => {}
         }
         if let Some(first) = seen.insert(name, *span) {
-            anyhow::bail!(
-                "{at}: public name {name:?} is bound twice (first at line {}); an exported \
-                 function is bound by exactly one top-level def",
-                line_of(ast, first)
-            );
+            return Err(module.refuse(
+                *span,
+                format!(
+                    "public name {name:?} is bound twice (first at line {}); an exported \
+                     function is bound by exactly one top-level def",
+                    line_of(ast, first)
+                ),
+            ));
         }
         match how {
             Binding::Def => defs.push(name),
-            Binding::Assign(Some(of)) if functions.contains(of) => anyhow::bail!(
-                "{at}: public name {name:?} is an alias of {of:?}; an exported function is a \
-                 top-level def. Rename the def, or make the alias private ({private:?})"
-            ),
+            Binding::Assign(Some(of)) if functions.contains(of) => {
+                return Err(module.refuse(
+                    *span,
+                    format!(
+                        "public name {name:?} is an alias of {of:?}; an exported function is a \
+                         top-level def. Rename the def, or make the alias private ({private:?})"
+                    ),
+                ));
+            }
             Binding::Assign(_) | Binding::NestedDef | Binding::Load => {}
         }
     }
@@ -655,14 +765,17 @@ fn exports(ast: &AstModule) -> anyhow::Result<Vec<Export>> {
         if !defs.contains(&name) {
             continue;
         }
-        let at = site(ast, d.name.span);
         if !name.is_ascii() {
-            anyhow::bail!("{at}: exported function {name:?} is not an ASCII identifier");
+            return Err(module.refuse(
+                d.name.span,
+                format!("exported function {name:?} is not an ASCII identifier"),
+            ));
         }
         if reserved.contains(name) {
-            anyhow::bail!(
-                "{at}: exported function {name:?} takes the name of a builtin; rename it"
-            );
+            return Err(module.refuse(
+                d.name.span,
+                format!("exported function {name:?} takes the name of a builtin; rename it"),
+            ));
         }
         out.push(Export {
             name: name.to_owned(),

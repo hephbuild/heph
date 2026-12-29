@@ -3170,6 +3170,21 @@ impl StarlarkError {
     }
 }
 
+/// The starlark error `e` is, when [`eval_parsed`] raised it.
+pub(crate) fn starlark_error(e: &anyhow::Error) -> Option<&starlark::Error> {
+    e.downcast_ref::<StarlarkError>().map(|e| &e.0)
+}
+
+/// What `e` says, without its place and its traceback.
+pub(crate) fn error_text(e: &starlark::Error) -> String {
+    match e.kind() {
+        starlark::ErrorKind::Other(inner) | starlark::ErrorKind::Native(inner) => {
+            hcore::hmemoizer::chain_message(inner)
+        }
+        kind => format!("{kind:#}"),
+    }
+}
+
 impl std::fmt::Display for StarlarkError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         std::fmt::Display::fmt(&self.0, f)
@@ -3267,12 +3282,7 @@ fn eval_diagnostic(root: &Path, file: &Path, e: anyhow::Error) -> anyhow::Error 
         (loc, span_file, resolved.begin, snippet)
     });
 
-    let mut message = match se.kind() {
-        ErrorKind::Other(inner) | ErrorKind::Native(inner) => {
-            hcore::hmemoizer::chain_message(inner)
-        }
-        kind => format!("{kind:#}"),
-    };
+    let mut message = error_text(&se);
     if let Some(site) = plugin_site {
         message = format!("{site}: {message}");
     }

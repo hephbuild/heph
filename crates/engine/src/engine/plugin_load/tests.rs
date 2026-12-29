@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use hcore::hmemoizer::downcast_chain_ref;
 use serde_json::json;
 
 use super::*;
@@ -727,9 +728,7 @@ fn relative_url_in_path_manifest() {
         .load(&[path_spec(&write_manifest(&dir, &v))])
         .expect_err("wrong bytes");
     assert!(
-        err.chain().any(|c| c
-            .downcast_ref::<hplugin_store::ChecksumMismatch>()
-            .is_some()),
+        downcast_chain_ref::<hplugin_store::ChecksumMismatch>(&err).is_some(),
         "{err:#}"
     );
     assert!(!e.load.store.entry_dir(&file_key(b"lib")).exists());

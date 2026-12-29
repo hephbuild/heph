@@ -312,7 +312,7 @@ impl LspContext for HephLspContext {
             overlay: Some(&overlay),
             ast: super::site::AstState::Current,
         };
-        let diagnostics = super::diagnostics::validate(&ast, &doc, &*self.shared.engine);
+        let mut diagnostics = super::diagnostics::validate(&ast, &doc, &*self.shared.engine);
         self.shared.set_overlay(uri.clone(), overlay);
 
         // Best-effort evaluation to populate the provenance / driver index. A
@@ -320,19 +320,24 @@ impl LspContext for HephLspContext {
         // macro call fails the whole evaluation) simply yields no provenance;
         // the source and its `load(...)` imports survive, so completion, hover
         // and goto-definition keep working. We do not surface eval errors as
-        // diagnostics (they would be noisy while typing).
+        // diagnostics (they would be noisy while typing), but for one: a call
+        // that fails inside a Starlark plugin, whose code is not this file's.
         //
         // A Starlark plugin's module is not a workspace file: evaluated as
         // one it would resolve its loads against the workspace and declare
         // nothing anyway (its top level declares nothing), so it is not.
         let pkg = pkg_of(&self.root, &path);
         let plugin_module = scripted::module_at(&self.registry, &path).is_some();
-        if !plugin_module && let Ok(result) = eval_parsed(ast.clone(), &pkg, &self.loader()) {
+        let evaluated = (!plugin_module).then(|| eval_parsed(ast.clone(), &pkg, &self.loader()));
+        if let Some(Ok(result)) = evaluated {
             self.shared.set_index(
                 uri.clone(),
                 DocIndex::build(&result, &pkg, &filename, content),
             );
         } else {
+            if let Some(Err(e)) = &evaluated {
+                diagnostics.extend(super::plugin_errors::of_call(e, &self.registry, &filename));
+            }
             self.shared
                 .set_index(uri.clone(), DocIndex::unevaluated(content));
         }

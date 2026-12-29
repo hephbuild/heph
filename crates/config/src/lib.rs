@@ -26,6 +26,7 @@
 )]
 
 mod config_yaml;
+mod entry_at;
 mod home_dir;
 mod options;
 mod root;
@@ -33,6 +34,7 @@ mod schema;
 mod unknown;
 
 pub use config_yaml::*;
+pub use entry_at::{LinePart, PluginsBlock, plugin_entry_at, plugins_block};
 pub use home_dir::{DEFAULT_HOME_DIR, HEPH_DIR_PREFIX, HomeDir, NonUtf8HomeDir, normalize};
 pub use options::{Options, decode_opt, deny_unknown};
 pub use root::{get_cwd, get_root};

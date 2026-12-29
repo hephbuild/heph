@@ -529,7 +529,14 @@ impl StableFunctionRegistry for HostFunctionRegistry {
             // the reply when the calling plugin says it carries them; otherwise
             // they are an error, not a drop.
             let accepts = req.accepts_declarations;
-            let res = match rf.func.call(&ctx, req.args).await {
+            let called = hplugin::function_calls::call_between(
+                &req.plugin,
+                &req.name,
+                &*rf.func,
+                &ctx,
+                req.args,
+            );
+            let res = match called.await {
                 Ok(o) => {
                     tracing::debug!(
                         plugin = %req.plugin,

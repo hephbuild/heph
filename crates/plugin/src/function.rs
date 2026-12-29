@@ -6,6 +6,7 @@
 //! engine gathers every plugin's functions into one [`FunctionRegistry`] keyed
 //! by `(plugin, fn)`; see `docs/PLUGIN_FUNCTIONS.md`.
 
+use crate::function_calls::call_between;
 use crate::provider::Approval;
 use async_trait::async_trait;
 use hcore::htvalue::Value;
@@ -378,6 +379,8 @@ pub struct FnArgs {
 /// entry. Either way it is per engine: two engines in one process never see
 /// each other's functions.
 ///
+/// Calls that nest without end are refused ([`call_between`]).
+///
 /// Relay what the inner call declared with [`FnOutcome::absorb`].
 #[async_trait]
 pub trait FunctionCaller: Send + Sync {
@@ -634,7 +637,7 @@ impl FunctionCaller for FunctionRegistry {
         args: FnArgs,
     ) -> anyhow::Result<FnOutcome> {
         let rf = self.resolve(plugin, name)?;
-        rf.func.call(ctx, args).await
+        call_between(plugin, name, &*rf.func, ctx, args).await
     }
 }
 
@@ -731,7 +734,7 @@ impl FunctionCaller for FunctionSlot {
     ) -> anyhow::Result<FnOutcome> {
         let registry = self.get()?;
         let rf = registry.resolve(plugin, name)?.func.clone();
-        rf.call(ctx, args).await
+        call_between(plugin, name, &*rf, ctx, args).await
     }
 }
 

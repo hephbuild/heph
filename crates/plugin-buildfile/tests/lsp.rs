@@ -278,6 +278,7 @@ fn registry() -> Arc<FunctionRegistry> {
 /// Where the Starlark plugin `node` lives in the workspace: its one asset,
 /// `src`, is this directory (a `local` tree).
 const NODE_PLUGIN_DIR: &str = "plugins/node";
+const NODE_MANIFEST: &str = "plugins/node/plugin.json";
 
 /// The `node` plugin's files: `src/functions.star` exports `app` (its `def`
 /// on line 2, 0-based), which loads a helper from `src/lib/util.star`
@@ -798,13 +799,23 @@ impl Lsp {
     /// fails when it does not parse. Also returns how many engines were
     /// built.
     fn with_rebuilt_node_plugin() -> (Lsp, Arc<std::sync::atomic::AtomicUsize>) {
+        Lsp::with_node_files(&[])
+    }
+
+    /// [`Lsp::with_rebuilt_node_plugin`], `files` written over the plugin's
+    /// before the server starts. While [`NODE_MANIFEST`] is there and says
+    /// `bad`, a build fails as the engine's does for a plugin it cannot load.
+    fn with_node_files(files: &[(&str, &str)]) -> (Lsp, Arc<std::sync::atomic::AtomicUsize>) {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().canonicalize().expect("canonical root");
         let _first = registry_with_node(&root);
+        for (rel, text) in files {
+            std::fs::write(root.join(rel), text).expect("write file");
+        }
         let listed = Arc::new(Listed::default());
         let attached = Arc::new(Attached::default());
         let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let engines = plugin_buildfile::pluginbuildfile::LspEngineFactory::new({
+        let engines = plugin_buildfile::pluginbuildfile::LspEngineFactory::new(root.clone(), {
             let (listed, attached, builds) = (
                 Arc::clone(&listed),
                 Arc::clone(&attached),
@@ -812,9 +823,27 @@ impl Lsp {
             );
             move || {
                 builds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let bad =
+                    std::fs::read_to_string(root.join(NODE_MANIFEST)).is_ok_and(|m| m == "bad");
+                let registry = if bad {
+                    Err(anyhow::anyhow!("plugin \"node\": asset \"src\" is missing"))
+                } else {
+                    node_registry(&root)
+                };
+                let registry = registry.map_err(|e| {
+                    let failed = hplugin::load_error::PluginsNotLoaded {
+                        entries: vec![hplugin::load_error::NotLoadedEntry {
+                            entry: hconfig::PluginIdentifier::Path(format!("./{NODE_MANIFEST}")),
+                            message: format!("{e:#}"),
+                            in_a_file: !bad,
+                        }],
+                        local_paths: vec![root.join(NODE_PLUGIN_DIR)],
+                    };
+                    failed.mark(e)
+                })?;
                 Ok(Arc::new(FakeEngine {
                     root: root.clone(),
-                    registry: node_registry(&root)?,
+                    registry,
                     gate: None,
                     buildfile: hplugin::config::Options::default(),
                     listed: Arc::clone(&listed),
@@ -823,18 +852,13 @@ impl Lsp {
                 }) as Arc<dyn LspEngine>)
             }
         });
-        let engine = engines.build().expect("first engine");
-        let mut lsp = Lsp::serve(
-            dir,
-            None,
-            engine,
-            plugin_buildfile::pluginbuildfile::LspRunOptions {
-                rebuild: Some(engines),
-                ..plugin_buildfile::pluginbuildfile::LspRunOptions::default()
-            },
-            listed,
-            attached,
-        );
+        let mut lsp = Lsp::serve_with(dir, None, listed, attached, move |connection| {
+            plugin_buildfile::pluginbuildfile::lsp_run(
+                connection,
+                engines,
+                plugin_buildfile::pluginbuildfile::LspRunOptions::default(),
+            )
+        });
         lsp.initialize();
         (lsp, builds)
     }
@@ -848,6 +872,19 @@ impl Lsp {
         listed: Arc<Listed>,
         attached: Arc<Attached>,
     ) -> Lsp {
+        Lsp::serve_with(dir, gate, listed, attached, move |connection| {
+            plugin_buildfile::pluginbuildfile::lsp_run_with(connection, engine, options)
+        })
+    }
+
+    /// Run `server` over the workspace `dir` on a server thread.
+    fn serve_with(
+        dir: tempfile::TempDir,
+        gate: Option<Arc<Gate>>,
+        listed: Arc<Listed>,
+        attached: Arc<Attached>,
+        server: impl FnOnce(Connection) -> anyhow::Result<()> + Send + 'static,
+    ) -> Lsp {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -857,7 +894,7 @@ impl Lsp {
         let handle = rt.handle().clone();
         let server = std::thread::spawn(move || {
             let _guard = handle.enter();
-            plugin_buildfile::pluginbuildfile::lsp_run_with(server_end, engine, options)
+            server(server_end)
         });
         Lsp {
             client,
@@ -3758,6 +3795,282 @@ fn local_plugin_that_breaks_keeps_the_old_engine() {
     assert_eq!(labels(&lsp.completion(&doc)), vec!["api", "app"]);
     assert_eq!(built(), 3);
     assert_eq!(lsp.messages.len(), 1, "{:?}", lsp.messages);
+}
+
+const NODE_FUNCTIONS: &str = "plugins/node/functions.star";
+const NODE_LIB: &str = "plugins/node/lib/util.star";
+
+impl Lsp {
+    /// Save `text` as `rel`, a file the editor has not open.
+    fn save(&self, rel: &str, text: &str) {
+        self.write(rel, text);
+        self.notify(
+            "textDocument/didSave",
+            json!({"textDocument": {"uri": self.uri(rel)}}),
+        );
+    }
+
+    /// Wait (bounded) for the next diagnostics of `rel`, sending nothing that
+    /// could ask the server for them.
+    fn next_diagnostics(&mut self, rel: &str) -> Vec<Value> {
+        let uri = self.uri(rel);
+        loop {
+            if let Some(i) = self.diagnostics.iter().position(|p| p["uri"] == json!(uri)) {
+                let params = self.diagnostics.remove(i);
+                return params["diagnostics"].as_array().expect("array").clone();
+            }
+            let msg = self.client.receiver.recv_timeout(TIMEOUT);
+            self.collect(msg.unwrap_or_else(|e| panic!("no diagnostics of {rel}: {e}")));
+        }
+    }
+
+    /// The one diagnostic `rel` gets next, as `(line, column, message)`.
+    fn next_plugin_error(&mut self, rel: &str) -> (u64, u64, String) {
+        let all = self.next_diagnostics(rel);
+        let [d] = all.as_slice() else {
+            panic!("one diagnostic of {rel}, not {all:?}");
+        };
+        assert_eq!(d["source"], json!("heph"), "{d}");
+        assert_eq!(d["severity"], json!(1), "{d}");
+        let at = |k: &str| d["range"]["start"][k].as_u64().expect("position");
+        let message = d["message"].as_str().expect("message").to_owned();
+        (at("line"), at("character"), message)
+    }
+}
+
+/// Each way a plugin's code can be broken is shown in the plugin's own file,
+/// at its place, with no request asking for it, and cleared once it is
+/// mended: in the entry, in a second module, at load and in a top level that
+/// fails.
+#[test]
+fn a_plugins_error_is_shown_in_its_file() {
+    let (mut lsp, _builds) = Lsp::with_rebuilt_node_plugin();
+    let load = "load(\"//src/lib/util.star\", _label = \"label\")\n";
+    for (rel, text, line, column, starts, popup) in [
+        (
+            NODE_FUNCTIONS,
+            "x = 1\ndef app(:\n".to_owned(),
+            1,
+            8,
+            "Parse error: ",
+            true,
+        ),
+        (
+            NODE_FUNCTIONS,
+            "\nload(\"./no.star\", _a = \"a\")\n".to_owned(),
+            1,
+            5,
+            "load(\"./no.star\"): plugin \"node\" has no file src/no.star",
+            true,
+        ),
+        (
+            NODE_FUNCTIONS,
+            format!("{load}\ndef app():\n    pass\napp = 1\n"),
+            4,
+            0,
+            "public name \"app\" is bound twice (first at line 3)",
+            true,
+        ),
+        (
+            NODE_FUNCTIONS,
+            format!("{load}_x = _label(\"é\")\n"),
+            1,
+            5,
+            "\"_label\" is a def of plugin \"node\"; call this inside a def",
+            true,
+        ),
+        (
+            NODE_LIB,
+            "load(\"../functions.star\", _f = \"app\")\ndef label(n):\n    pass\n".to_owned(),
+            0,
+            5,
+            "load cycle in plugin \"node\": src/functions.star -> src/lib/util.star -> \
+             src/functions.star",
+            true,
+        ),
+        (
+            NODE_LIB,
+            "def label(n)\n".to_owned(),
+            0,
+            12,
+            "Parse error: ",
+            true,
+        ),
+        // The engine builds with this one: only an evaluation finds it.
+        (
+            NODE_LIB,
+            "def label(n):\n    pass\n_e = \"é\" + 1 // 0\n".to_owned(),
+            2,
+            11,
+            "",
+            false,
+        ),
+    ] {
+        lsp.messages.clear();
+        lsp.save(rel, &text);
+        let (l, c, message) = lsp.next_plugin_error(rel);
+        assert_eq!((l, c), (line, column), "{text:?}: {message}");
+        assert!(
+            message.starts_with(&format!("plugin \"node\": {starts}")),
+            "{text:?}: {message}"
+        );
+        assert_eq!(lsp.messages.len(), usize::from(popup), "{text:?}");
+        lsp.save(
+            rel,
+            if rel == NODE_LIB {
+                NODE_UTIL
+            } else {
+                NODE_ENTRY
+            },
+        );
+        assert_eq!(lsp.next_diagnostics(rel), Vec::<Value>::new(), "{text:?}");
+    }
+}
+
+/// An error that moves to another file leaves the first one, and one in an
+/// open document takes the place of what the parse says there, goes with an
+/// edit and stays when the document is closed.
+#[test]
+fn a_plugins_error_follows_the_code() {
+    let (mut lsp, _builds) = Lsp::with_rebuilt_node_plugin();
+    lsp.save(NODE_LIB, "def label(n)\n");
+    lsp.next_plugin_error(NODE_LIB);
+    lsp.write(NODE_LIB, NODE_UTIL);
+    lsp.save(NODE_FUNCTIONS, "def app(:\n");
+    lsp.next_plugin_error(NODE_FUNCTIONS);
+    assert_eq!(lsp.next_diagnostics(NODE_LIB), Vec::<Value>::new());
+
+    let doc = lsp.open(NODE_FUNCTIONS, "def app(:│\n");
+    let (line, _, message) = lsp.next_plugin_error(NODE_FUNCTIONS);
+    assert_eq!(line, 0);
+    assert!(
+        message.starts_with("plugin \"node\": Parse error"),
+        "{message}"
+    );
+    let doc = lsp.change(&doc, "\n\ndef app():\n    pass│\n");
+    assert_eq!(lsp.next_diagnostics(NODE_FUNCTIONS), Vec::<Value>::new());
+    lsp.close(&doc);
+    lsp.next_plugin_error(NODE_FUNCTIONS);
+}
+
+/// A plugin that fails with no place in a file is shown at its entry of the
+/// config file, which is found again when it moved; a server that starts so
+/// serves on, and is whole once the plugin is mended.
+#[test]
+fn a_plugin_without_a_place_is_shown_at_its_entry() {
+    let config = "plugins:\n  - builtin: buildfile\n  - path: ./plugins/node/plugin.json # ours\n";
+    let (mut lsp, builds) =
+        Lsp::with_node_files(&[(".hephconfig", config), (NODE_MANIFEST, "bad")]);
+    let error = "plugin \"node\": asset \"src\" is missing";
+    assert_eq!(
+        lsp.next_plugin_error(".hephconfig"),
+        (2, 4, error.to_owned())
+    );
+    assert_eq!(lsp.messages.len(), 1, "{:?}", lsp.messages);
+    let said = lsp.messages[0]["message"].as_str().expect("message");
+    assert!(
+        said.starts_with("heph: building the engine failed; "),
+        "{said}"
+    );
+
+    // Served, and no error of the missing plugin's own on its calls.
+    let doc = lsp.open("BUILD", "heph.node.│app(name = \"x\")\n");
+    assert_eq!(lsp.next_diagnostics("BUILD"), Vec::<Value>::new());
+    assert_eq!(labels(&lsp.completion(&doc)), Vec::<String>::new());
+
+    lsp.save(".hephconfig", &format!("# moved\n{config}"));
+    assert_eq!(
+        lsp.next_plugin_error(".hephconfig"),
+        (3, 4, error.to_owned())
+    );
+    lsp.save(
+        ".hephconfig",
+        "plugins: [{path: ./plugins/node/plugin.json}]\n",
+    );
+    assert_eq!(
+        lsp.next_plugin_error(".hephconfig"),
+        (0, 0, error.to_owned())
+    );
+
+    lsp.save(NODE_MANIFEST, "good");
+    assert_eq!(lsp.next_diagnostics(".hephconfig"), Vec::<Value>::new());
+    assert_eq!(labels(&lsp.completion(&doc)), vec!["app"]);
+    assert_eq!(builds.load(std::sync::atomic::Ordering::SeqCst), 4);
+}
+
+/// A server that starts with a plugin that does not parse, and with one whose
+/// top level fails, shows each in the plugin's file.
+#[test]
+fn a_plugin_broken_at_start_is_shown() {
+    let (mut lsp, _builds) = Lsp::with_node_files(&[(NODE_LIB, "\ndef label(n)\n")]);
+    let (line, _, message) = lsp.next_plugin_error(NODE_LIB);
+    assert_eq!(line, 1, "{message}");
+    lsp.save(NODE_LIB, NODE_UTIL);
+    assert_eq!(lsp.next_diagnostics(NODE_LIB), Vec::<Value>::new());
+
+    let fails = "def label(n):\n    pass\n_z = 1 // 0\n";
+    let (mut lsp, _builds) = Lsp::with_node_files(&[(NODE_LIB, fails)]);
+    let (line, _, message) = lsp.next_plugin_error(NODE_LIB);
+    assert_eq!(line, 2, "{message}");
+    assert!(lsp.messages.is_empty(), "{:?}", lsp.messages);
+}
+
+/// A call that fails inside a plugin is marked in the BUILD file, on the
+/// call, naming the plugin, its file and its line; so are one through a macro
+/// of the file, one whose plugin does not evaluate, and one that never ends.
+/// An error of the BUILD file's own stays unsaid while typing.
+#[test]
+fn a_call_that_fails_inside_a_plugin_is_marked() {
+    let entry = "def app(name):\n    _fail(name)\n\ndef _fail(name):\n    fail(\"no app \" + name)\n\ndef again(n):\n    return again(n + 1)\n\ndef other():\n    heph.other.g()\n";
+    let (mut lsp, _builds) = Lsp::with_node_files(&[(NODE_FUNCTIONS, entry)]);
+    let at = "plugin \"node\": @node/src/functions.star";
+    for (i, (build, line, column, starts)) in [
+        (
+            "x = 1\ny = heph.node.app(\"é\")│\n",
+            1,
+            4,
+            ":5: fail: no app é",
+        ),
+        (
+            "def m():\n    heph.node.app(\"b\")\n\nm()│\n",
+            1,
+            4,
+            ":5: fail: no app b",
+        ),
+        (
+            "heph.node.again(1)│\n",
+            0,
+            0,
+            ":8: Starlark call stack overflow",
+        ),
+        (
+            "heph.node.other()│\n",
+            0,
+            0,
+            ":11: Object of type `namespace` has no attribute `other`",
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let rel = format!("p{i}/BUILD");
+        lsp.open(&rel, build);
+        let (l, c, message) = lsp.next_plugin_error(&rel);
+        assert_eq!((l, c), (*line, *column), "{build:?}: {message}");
+        assert!(
+            message.starts_with(&format!("{at}{starts}")),
+            "{build:?}: {message}"
+        );
+    }
+    lsp.open("own/BUILD", "fail(\"mine\")│\n");
+    assert_eq!(lsp.next_diagnostics("own/BUILD"), Vec::<Value>::new());
+
+    lsp.save(NODE_FUNCTIONS, "_z = 1 // 0\ndef app(name):\n    pass\n");
+    lsp.next_plugin_error(NODE_FUNCTIONS);
+    lsp.open("q/BUILD", "heph.node.app(\"a\")│\n");
+    let (line, _, message) = lsp.next_plugin_error("q/BUILD");
+    assert_eq!(line, 0);
+    assert!(message.starts_with(&format!("{at}:1: ")), "{message}");
 }
 
 #[test]

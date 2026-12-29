@@ -514,7 +514,7 @@ pub fn workspace_plugins() -> anyhow::Result<(std::path::PathBuf, Vec<config_yam
 }
 
 /// The workspace root resolved from the cwd.
-fn workspace_root() -> anyhow::Result<std::path::PathBuf> {
+pub(crate) fn workspace_root() -> anyhow::Result<std::path::PathBuf> {
     match engine::get_root() {
         Ok(r) => Ok(r),
         Err(inner) => anyhow::bail!("Error: {}", inner),

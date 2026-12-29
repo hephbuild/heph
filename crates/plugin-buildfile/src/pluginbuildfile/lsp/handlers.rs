@@ -58,6 +58,9 @@ pub(crate) struct Registry {
     pub driver_source: DriverSource,
     pub providers: Vec<String>,
     pub provider_schemas: HashMap<String, StateSchema>,
+    /// The Starlark plugins whose top level fails, which no engine build
+    /// finds: it evaluates none.
+    pub plugin_errors: Vec<super::plugin_errors::FileError>,
 }
 
 impl Registry {
@@ -73,7 +76,15 @@ impl Registry {
             .iter()
             .filter_map(|p| engine.provider_state_schema(p).map(|s| (p.clone(), s)))
             .collect();
+        let plugin_errors = super::plugin_errors::of_evaluation(
+            &engine.function_registry(),
+            &driver_source
+                .kwargs()
+                .unwrap_or_else(|_| DriverKwargs::empty()),
+            engine.root(),
+        );
         Registry {
+            plugin_errors,
             drivers,
             driver_schemas,
             driver_source,

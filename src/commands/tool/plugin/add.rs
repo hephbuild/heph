@@ -177,11 +177,7 @@ fn entry_lines(url: &str, checksum: &str, indent: &str) -> [String; 2] {
 /// (`plugins: []`) this edit cannot extend.
 fn insert_pin(text: &str, url: &str, checksum: &str) -> Option<String> {
     let lines: Vec<&str> = text.lines().collect();
-    let header = lines.iter().position(|l| {
-        l.strip_prefix("plugins:")
-            .is_some_and(|rest| rest.trim().is_empty() || rest.trim_start().starts_with('#'))
-    });
-    let Some(header) = header else {
+    let Some(block) = config_yaml::plugins_block(&lines) else {
         if lines.iter().any(|l| l.starts_with("plugins:")) {
             return None;
         }
@@ -196,30 +192,11 @@ fn insert_pin(text: &str, url: &str, checksum: &str) -> Option<String> {
         }
         return Some(out);
     };
-    // The block: every following line that is blank, indented, a comment or
-    // a `-` item; it ends after its last item or indented line.
-    let mut last = header;
-    let mut indent: Option<&str> = None;
-    for (i, l) in lines.iter().enumerate().skip(header + 1) {
-        let content = l.trim_start();
-        let is_item = content.starts_with('-');
-        let indented = l.starts_with([' ', '\t']);
-        if content.is_empty() || content.starts_with('#') && !indented {
-            continue;
-        }
-        if !(indented || is_item) {
-            break;
-        }
-        if is_item && indent.is_none() {
-            indent = l.get(..l.len() - content.len());
-        }
-        last = i;
-    }
-    let entry = entry_lines(url, checksum, indent.unwrap_or("  "));
+    let entry = entry_lines(url, checksum, block.indent.unwrap_or("  "));
     let mut out: Vec<&str> = Vec::with_capacity(lines.len() + 2);
-    out.extend(lines.iter().take(last + 1));
+    out.extend(lines.iter().take(block.last + 1));
     out.extend(entry.iter().map(String::as_str));
-    out.extend(lines.iter().skip(last + 1));
+    out.extend(lines.iter().skip(block.last + 1));
     let mut joined = out.join("\n");
     joined.push('\n');
     Some(joined)

@@ -21,6 +21,7 @@ use anyhow::Context;
 
 use super::config_yaml::Options;
 use super::engine::{Engine, PluginInit, PluginParts};
+use super::plugin_load::{EntryFailed, EntrySource};
 use super::plugin_manifest::{Manifest, ManifestBase, Platform, ResolvedSource, Selected};
 
 pub use hplugin_host::host::{
@@ -258,13 +259,15 @@ impl Engine {
         for p in &pending {
             let m = &p.manifest;
             let source = manifest_source(m);
-            self.check_plugin_name(&m.name, &source)?;
+            self.check_plugin_name(&m.name, &source)
+                .map_err(|e| of_entry(p, e))?;
             if let Some(first) = seen.insert(&m.name, source.clone()) {
-                anyhow::bail!(
+                let e = anyhow::anyhow!(
                     "plugin name {:?} is taken twice: by {first}, and by {source}. Plugin names \
                      are unique across builtins and cdylibs; rename one of them",
                     m.name
                 );
+                return Err(of_entry(p, e));
             }
             if !m.skipped_entries.is_empty() {
                 tracing::debug!(
@@ -273,8 +276,11 @@ impl Engine {
                     "skipped component kinds this heph does not know"
                 );
             }
-            self.check_manifest_hosts(m)?;
-            selected.push(m.select_startup(platform, &p.base)?);
+            self.check_manifest_hosts(m).map_err(|e| of_entry(p, e))?;
+            let startup = m
+                .select_startup(platform, &p.base)
+                .map_err(|e| of_entry(p, e.into()))?;
+            selected.push(startup);
         }
         let blocking: Vec<&str> = pending
             .iter()
@@ -319,7 +325,8 @@ impl Engine {
             .zip(inits.into_par_iter())
             .zip(shared.par_iter())
             .map(|(((p, selected), init), shared)| -> anyhow::Result<_> {
-                let tree = Arc::new(fetch.fetch(&p.manifest, &selected)?);
+                let tree = fetch.fetch(&p.manifest, &selected);
+                let tree = Arc::new(tree.map_err(|e| of_entry(p, e))?);
                 let assets = Arc::new(crate::engine::plugin_files::PluginAssetReader::new(
                     p.manifest.name.clone(),
                     Arc::clone(shared),
@@ -327,13 +334,15 @@ impl Engine {
                     plugin_files,
                 ));
                 let parts =
-                    instantiate_hosts(&hosts, &init, &p.manifest, &tree, &p.options, assets)?;
+                    instantiate_hosts(&hosts, &init, &p.manifest, &tree, &p.options, assets)
+                        .map_err(|e| of_entry(p, e))?;
                 Ok((parts, tree))
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
 
         for ((p, (parts, tree)), shared) in pending.into_iter().zip(loaded).zip(shared) {
-            self.insert_plugin(&p.manifest.name, manifest_source(&p.manifest), parts)?;
+            self.insert_plugin(&p.manifest.name, manifest_source(&p.manifest), parts)
+                .map_err(|e| of_entry(&p, e))?;
             self.plugin_trees.insert(p.manifest.name.clone(), tree);
             self.plugin_files.insert(p.manifest.name, shared);
         }
@@ -351,6 +360,11 @@ impl Engine {
     pub fn plugin_tree(&self, plugin: &str) -> Option<&Arc<PluginAssets>> {
         self.plugin_trees.get(plugin)
     }
+}
+
+/// `e`, known to be the error of `p`'s entry.
+fn of_entry(p: &PendingPlugin, e: anyhow::Error) -> anyhow::Error {
+    EntryFailed(EntrySource::Manifest(p.base.clone())).mark(e)
 }
 
 /// Runs each host of `m` once, in bytewise name order, stopping at the first

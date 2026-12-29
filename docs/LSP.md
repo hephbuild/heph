@@ -84,7 +84,19 @@ the engine it took; a lens answer from the old engine is never current.
 keeps the old engine, whose answers keep working, logs the error and sends
 one `window/showMessage` error, `heph: rebuilding the engine after a plugin
 change failed; answers come from the previous one: <error>`. It is not
-retried until the next change. It never ends the server.
+retried until the next change. It never ends the server. The errors are also
+diagnostics, each at its place (see "A plugin's errors").
+
+The rebuild waits for the next request, or for the client to be quiet for
+200 ms (`RunOptions::rebuild_quiet`), so a save shows its errors, and the save
+that mends them clears them, with nobody asking for a completion.
+
+**A first build that fails** does not end the server either
+(`lsp::server::run`). A stand-in engine that knows only the root serves the
+syntax, the errors are shown the same way, with one `window/showMessage`
+error, `heph: building the engine failed; only the syntax is checked until
+this is fixed: <error>`, and the first rebuild that succeeds takes over.
+Only a directory outside any workspace is still the command's error.
 
 Each engine is built without the per-process wiring a command's engine gets
 (`bootstrap::new_rebuildable_engine`): Ctrl-C is wired once
@@ -183,6 +195,39 @@ sites are the same; the file's origin changes what a load means there:
   workspace.
 - It is served outside the workspace root too (a stored asset reached
   through a go-to-definition), not answered `outside_root`.
+
+### A plugin's errors
+
+`lsp/plugin_errors.rs`. A plugin that does not load is an error diagnostic,
+source `heph`. In a plugin's file its message starts with
+`plugin "<name>": `; at an entry it is the engine's own, which names the
+plugin or its manifest:
+
+| The error | Where it is shown |
+|---|---|
+| has a place in a Starlark plugin's module: the syntax, a `load()` with no target or in a cycle, a refused signature, a top level that fails | that file, that place |
+| has none: a bad manifest, a missing asset, a plugin that is not Starlark | the plugin's `path:`/`url:`/`builtin:` in the root's config file; its line 1 when the entry is not found (a flow-style list) |
+| is no plugin's: the config file itself | line 1 of the config file |
+
+- **The place is typed, never read out of the text.** The host marks the
+  error with a `PluginFileError` (the module's file on disk and the span),
+  the engine marks it with `PluginsNotLoaded` (each failed entry, and the
+  `local` paths to watch), both in `crates/plugin/src/load_error.rs`. A mark
+  adds nothing to the error's text.
+- **A failing top level** is found by evaluating the plugins when the
+  registry snapshot is taken: an engine builds without evaluating any. The
+  engine is then the new one, so there is no pop-up. All of them together get
+  2 s; one that takes longer shows nothing.
+- A file is published whether it is open or not, and cleared when the next
+  build succeeds or the error moves elsewhere. An open document shows the
+  errors while its text is what was on disk when they were found, in place of
+  what the parse alone says at the same spot.
+
+A call in a BUILD file that fails inside a Starlark plugin is marked on the
+call, the innermost one in that file:
+`plugin "node": @node/src/functions.star:12: <error>`. It is the one
+evaluation error the editor shows; the file's own stay unsaid while typing. A
+native function's failure is not shown: it has no file and line.
 
 ## The merge policy
 

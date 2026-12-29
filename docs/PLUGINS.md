@@ -651,6 +651,12 @@ LSP's engine before its next answer, so the new exports show without
 restarting the server; if the plugin no longer loads, the server keeps the
 previous engine and says so ([LSP.md](LSP.md#the-engine)).
 
+A plugin's error is marked in the plugin's own file, on its line, open or
+not; one with no place in a file is marked on the plugin's entry in
+`.hephconfig`. A call in a BUILD file that fails inside a plugin is marked on
+the call, naming the plugin, its file and its line
+([LSP.md](LSP.md#a-plugins-errors)).
+
 Current limits:
 
 - A plugin module the entry's loads never reach is not recognized as a plugin

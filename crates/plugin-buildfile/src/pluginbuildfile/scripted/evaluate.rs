@@ -6,6 +6,7 @@ use super::ScriptedPlugin;
 use crate::pluginbuildfile::run_file::{Extra, plugin_globals};
 use crate::pluginbuildfile::types::DriverKwargs;
 use hplugin::function::FunctionRegistry;
+use hplugin::load_error::PluginFileError;
 use starlark::codemap::FileSpanRef;
 use starlark::environment::{FrozenModule, Globals, Module};
 use starlark::eval::{BeforeStmtFunc, BeforeStmtFuncDyn, Evaluator, FileLoader};
@@ -58,6 +59,8 @@ pub(crate) enum EvalFailure {
     Failed {
         at: Option<String>,
         file: String,
+        /// The failing statement in the module's file on disk, for an editor.
+        place: Option<Box<PluginFileError>>,
         error: starlark::Error,
     },
 }
@@ -129,6 +132,20 @@ impl PluginEvalFailed {
         match &self.failure {
             EvalFailure::Cancelled => None,
             EvalFailure::Failed { file, .. } => Some(file),
+        }
+    }
+
+    /// Why, without the plugin and the place.
+    pub(crate) fn reason(&self) -> String {
+        self.failure.to_string()
+    }
+
+    /// The failing statement in the module's file on disk, for an editor
+    /// alone; `None` without a span, or for a module with no file.
+    pub(crate) fn place(&self) -> Option<&PluginFileError> {
+        match &self.failure {
+            EvalFailure::Cancelled => None,
+            EvalFailure::Failed { place, .. } => place.as_deref(),
         }
     }
 
@@ -217,7 +234,17 @@ impl ScriptedPlugin {
                 || super::module_name(&self.name, &self.entry),
                 |span| span.filename().to_owned(),
             );
-            EvalFailure::Failed { at, file, error }
+            let place = span.and_then(|span| {
+                let on_disk = self.module_named(span.filename())?.file.as_deref()?;
+                let message = error.without_diagnostic().to_string();
+                Some(Box::new(super::in_file(&self.name, on_disk, span, message)))
+            });
+            EvalFailure::Failed {
+                at,
+                file,
+                place,
+                error,
+            }
         })
     }
 }

@@ -23,6 +23,7 @@ use heph::engine::{
 use heph::htaddr::parse_addr;
 use heph::htmatcher::Matcher;
 use heph::pluginexec;
+use hplugin::load_error::{PluginFileError, PluginsNotLoaded};
 use serde_json::{Value, json};
 
 use crate::common::{artifact_string, drain, run_drain_events};
@@ -347,6 +348,69 @@ async fn load_into_lazy_asset_refused() {
     ws.write_manifest(&m);
     let text = ws.load_error();
     assert!(text.contains("reaches asset \"docs\""), "{text}");
+}
+
+/// What an editor marks when plugins do not load: the engine's error carries,
+/// beside its text, each error's place in a plugin's file, and for a plugin
+/// whose error has none its entry of the config file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_load_error_carries_its_places() {
+    let ws = Ws::new(FUNCTIONS, &[]);
+    let failed = || {
+        let built = ws.engine_at(None, &ws.store(), |_| {});
+        built.err().expect("the plugin is refused")
+    };
+    let entry = config_yaml::PluginIdentifier::Path("node/plugin.json".to_owned());
+
+    ws.write(
+        "node/src/functions.star",
+        "\nload(\"./no.star\", _x = \"x\")\n",
+    );
+    let e = failed();
+    let places = PluginFileError::all(&e);
+    let [place] = places.as_slice() else {
+        panic!("one place, not {places:?}");
+    };
+    assert_eq!(place.plugin, "node");
+    let file = ws.root.join("node/src/functions.star");
+    let same = |a: &Path, b: &Path| a.canonicalize().ok() == b.canonicalize().ok();
+    assert!(same(&place.file, &file), "{place:?}");
+    assert_eq!(place.begin, (1, 5), "{place:?}");
+    let not_loaded = PluginsNotLoaded::of(&e).expect("the entries");
+    let [of_node] = not_loaded.entries.as_slice() else {
+        panic!("one entry, not {not_loaded:?}");
+    };
+    assert!(of_node.in_a_file, "{not_loaded:?}");
+    let watched = |f: &Path| not_loaded.local_paths.iter().any(|p| f.starts_with(p));
+    assert!(watched(&file), "{not_loaded:?}");
+
+    // A manifest that does not parse, then one whose asset is missing.
+    for (manifest, names) in [
+        ("{".to_owned(), "node/plugin.json"),
+        (
+            manifest("1.0.0", json!({"local": "gone"})).to_string(),
+            "plugin \"node\"",
+        ),
+    ] {
+        ws.write("node/plugin.json", &manifest);
+        let e = failed();
+        assert!(PluginFileError::all(&e).is_empty(), "{e:#}");
+        let not_loaded = PluginsNotLoaded::of(&e).expect("the entries");
+        let [of_node] = not_loaded.entries.as_slice() else {
+            panic!("one entry, not {not_loaded:?}");
+        };
+        assert!(!of_node.in_a_file);
+        assert_eq!(of_node.entry, entry);
+        assert!(of_node.message.contains(names), "{not_loaded:?}");
+        let manifest = ws.root.join("node/plugin.json");
+        assert!(
+            not_loaded
+                .local_paths
+                .iter()
+                .any(|p| manifest.starts_with(p)),
+            "{not_loaded:?}"
+        );
+    }
 }
 
 /// D7: `heph validate` evaluates every plugin, so one no BUILD file calls

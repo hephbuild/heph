@@ -93,7 +93,10 @@ pub fn execute(
         let current = Arc::clone(&current);
         move || current.lock().ok()?.upgrade()
     });
-    let engines = crate::pluginbuildfile::LspEngineFactory::new({
+    // No workspace is the command's error; an engine that does not build in
+    // one is shown in the editor.
+    let root = bootstrap::workspace_root()?;
+    let engines = crate::pluginbuildfile::LspEngineFactory::new(root, {
         let (global, session) = (global.clone(), Arc::clone(session));
         move || {
             // An editor's server: a missing cache backend leaves that cache

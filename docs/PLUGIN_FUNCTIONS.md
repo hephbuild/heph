@@ -127,6 +127,14 @@ A Starlark plugin's function cannot be called this way (it runs in a BUILD
 file's evaluator): the call fails with `heph.<plugin>.<fn>: starlark function;
 callable from BUILD files only`. Starlark plugins do not call each other.
 
+Functions that call each other without end are stopped 64 calls deep, or, when
+each call runs as a task of its own (a cdylib's do), at 256 calls open for one
+package: `heph.a.f: plugin functions call each other without end: stopped 64
+calls deep (… -> heph.a.f -> heph.b.g -> heph.a.f)`. A Starlark function that
+calls itself ends in Starlark's own `call stack overflow`. A native function
+that recurses inside its own code, not through a `FunctionCaller`, is the
+plugin's to bound.
+
 ## When a name is wrong
 
 A reference to a plugin or function that does not exist fails before the BUILD
