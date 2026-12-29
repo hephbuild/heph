@@ -19,7 +19,7 @@
 //!    pass are inserted, both in `.hephconfig` order (I15). The engine keeps each
 //!    tree for the plugin's life (I5).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -27,16 +27,16 @@ use hplugin_abi::agree::{OnHost, PluginId, Refused, Switches};
 use hplugin_runtime::requires::Unmet;
 
 use super::config_yaml::Options;
-use super::engine::{Engine, PluginInit, PluginParts, PreparedPlugin};
+use super::engine::{Engine, PluginInit, PluginParts};
 use super::plugin_load::NotLoaded;
 use super::plugin_manifest::{Manifest, ManifestBase, Platform, Selected};
-use chain::{Blocks, Chain, why_writes_are_off};
+use chain::{Chain, why_writes_are_off};
 use loading::{Candidate, Loaded};
 
 pub(crate) use chain::RunsOn;
 pub use hplugin_runtime::host::{
     GuestFailed, HostDef, HostedEntry, HostedSource, PluginAssets, PluginHost, RequiresError,
-    Revision, TreeHold,
+    TreeHold,
 };
 pub use hplugin_runtime::parts::ComponentKind;
 
@@ -87,7 +87,7 @@ impl HostRegistry {
             hosts: vec![Registered {
                 name: CORE_NATIVE.to_owned(),
                 host: Arc::new(native::NativeHost::default()),
-                // It never matters for results, and is heph itself.
+                // It is heph itself.
                 chain: Chain::default(),
                 version: None,
             }],
@@ -113,15 +113,11 @@ impl HostRegistry {
 
     /// Adds a host of a plugin that runs `on` these itself.
     pub(crate) fn insert(&mut self, host: NamedHost, on: &RunsOn) -> anyhow::Result<()> {
-        let NamedHost {
-            name,
-            host,
-            revision,
-        } = host;
+        let NamedHost { name, host } = host;
         if self.get(&name).is_some() {
             anyhow::bail!("host {name:?} is registered twice");
         }
-        let chain = Chain::of_host(&name, revision, on);
+        let chain = Chain::of_host(&name, on);
         self.hosts.push(Registered {
             name,
             host,
@@ -154,8 +150,7 @@ impl HostRegistry {
 
     /// Whether each host that `m` runs on, all of them registered, agrees to
     /// it: each entry's kind is one its host produces, then each host accepts
-    /// its `requires` (I14). A runner is refused on one that has a part in
-    /// results.
+    /// its `requires` (I14).
     fn agree(&self, m: &Manifest) -> anyhow::Result<()> {
         let groups = m.hosts();
         for group in &groups {
@@ -178,12 +173,6 @@ impl HostRegistry {
                 match guest {
                     Some(guest) => anyhow::bail!(guest.unfit(&why)),
                     None => anyhow::bail!("{}: {why}", manifest_source(m)),
-                }
-            }
-            if let Some(refused) = on.chain.refuses(group) {
-                match guest.and_then(|guest| guest.as_guest()) {
-                    Some(guest) => anyhow::bail!("{guest}: {refused}"),
-                    None => anyhow::bail!("{}: {refused}", manifest_source(m)),
                 }
             }
         }
@@ -226,8 +215,6 @@ pub(crate) struct NamedHost {
     /// Its full name.
     pub(crate) name: String,
     pub(crate) host: Arc<dyn PluginHost>,
-    /// Asked for once, and not under a lock: a plugin may answer it.
-    pub(crate) revision: Revision,
 }
 
 /// All hosts of one plugin.
@@ -259,7 +246,6 @@ pub(crate) fn named_hosts(plugin: &str, hosts: &[HostDef]) -> anyhow::Result<Nam
         }
         named.push(NamedHost {
             name,
-            revision: host.revision(),
             host: Arc::clone(host),
         });
     }
@@ -392,95 +378,6 @@ impl Engine {
             tracing::warn!("{why}");
         }
         Ok(())
-    }
-
-    /// Inserts those of `candidates` that are `loaded`, in order, and returns
-    /// for each by its name why it turns remote-cache writes off. All are
-    /// checked first: one that is refused takes along those that run on its
-    /// hosts, which may be listed before it. What is not inserted is
-    /// `not_loaded`.
-    fn insert_loaded<'c>(
-        &mut self,
-        candidates: &'c [Candidate<'_>],
-        mut loaded: BTreeMap<usize, anyhow::Result<Loaded>>,
-        not_loaded: &mut NotLoaded,
-    ) -> Vec<(&'c str, Vec<Blocks>)> {
-        struct Ready {
-            plugin: PreparedPlugin,
-            tree: Arc<PluginAssets>,
-            files: Arc<super::plugin_files::LoadedPlugin>,
-        }
-
-        let mut shared = self.shared_names();
-        let mut ready: Vec<Option<Ready>> = Vec::with_capacity(candidates.len());
-        let mut hostless = Vec::new();
-        for (at, c) in candidates.iter().enumerate() {
-            let Some(loaded) = loaded.remove(&at) else {
-                hostless.push(c);
-                ready.push(None);
-                continue;
-            };
-            let prepared = loaded.and_then(|loaded| {
-                let Loaded {
-                    parts,
-                    hosts,
-                    on,
-                    tree,
-                    files,
-                } = loaded;
-                let by = super::plugin_claims::Claimant::loaded(c.name());
-                let source = manifest_source(&c.plugin.manifest);
-                let mut plugin = self.prepare_plugin(by, source, parts, hosts, &mut shared)?;
-                plugin.on = on;
-                Ok(Ready {
-                    plugin,
-                    tree,
-                    files,
-                })
-            });
-            ready.push(
-                prepared
-                    .map_err(|why| not_loaded.plugin(c.at, c.plugin, why))
-                    .ok(),
-            );
-        }
-
-        // Again after each, since a plugin that goes may have a host itself.
-        while let Some((at, c, host)) = candidates.iter().enumerate().find_map(|(at, c)| {
-            ready.get(at)?.as_ref()?;
-            let has = |host: &str| {
-                self.hosts.get(host).is_some()
-                    || ready.iter().flatten().any(|r| r.plugin.has_host(host))
-            };
-            Some((at, c, c.runs_on().find(|host| !has(host))?))
-        }) {
-            let refused = (c.plugin.manifest.id()).host_refused(host, provider_of(host));
-            not_loaded.plugin(c.at, c.plugin, refused.into());
-            drop(ready.get_mut(at).and_then(Option::take));
-        }
-
-        let mut blocking = Vec::new();
-        for (c, ready) in candidates.iter().zip(ready) {
-            let Some(Ready {
-                mut plugin,
-                tree,
-                files,
-            }) = ready
-            else {
-                continue;
-            };
-            let blocks = std::mem::take(&mut plugin.on.blocks);
-            if let Err(why) = self.insert_prepared(plugin) {
-                not_loaded.plugin(c.at, c.plugin, why);
-                continue;
-            }
-            self.plugin_trees.insert(c.name().to_owned(), tree);
-            self.plugin_files.insert(c.name().to_owned(), files);
-            blocking.push((c.name(), blocks));
-        }
-
-        self.explain_hostless(hostless, not_loaded);
-        blocking
     }
 
     /// Everything about `p` that needs no host: its name, which none of `seen`
@@ -649,6 +546,7 @@ fn instantiate_hosts(
 }
 
 mod chain;
+mod insert;
 mod loading;
 mod missing_host;
 mod native;
