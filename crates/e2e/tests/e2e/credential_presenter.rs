@@ -14,6 +14,9 @@
 )]
 
 use crate::common::Workspace;
+use anyhow::Context as _;
+use heph::engine::driver_managed::{ManagedDriver, ManagedRunRequest, ManagedRunResponse};
+use heph::engine::fault_provider::{FaultProvider, Faults, Heard};
 use hplugin::credential::{
     CredentialPresenter, EnvName, Material, PresentRequest, PresenterDecl, Rendered,
 };
@@ -540,6 +543,210 @@ async fn a_listeners_secret_is_scrubbed_from_the_consumers_failure() -> anyhow::
     ] {
         assert!(!text.contains(&secret), "{what} holds the secret:\n{text}");
     }
+    Ok(())
+}
+
+/// The variable that [`Handing`] renders.
+const HANDED: &str = "HEPH_E2E_HANDED";
+
+/// Hands the target the secret of its listener in [`HANDED`].
+struct Handing;
+
+#[async_trait::async_trait]
+impl CredentialPresenter for Handing {
+    fn name(&self) -> &str {
+        "handing"
+    }
+
+    fn declaration(&self) -> PresenterDecl {
+        PresenterDecl {
+            env: vec![EnvName::Exact(HANDED.to_owned())],
+            listener: Some(hplugin::credential::ListenerDecl::default()),
+            ..PresenterDecl::default()
+        }
+    }
+
+    async fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered> {
+        let listener = req.listener.as_ref().context("no listener")?;
+        let mut out = Rendered::default();
+        out.env.insert(HANDED.to_owned(), listener.secret.clone());
+        Ok(out)
+    }
+}
+
+/// `secret` in base64, alone and behind a user as in a `Basic` header, where it begins elsewhere in a
+/// group of three bytes.
+fn in_base64(secret: &str) -> [String; 2] {
+    use base64::Engine as _;
+    [secret.to_owned(), format!("user:{secret}")]
+        .map(|text| base64::engine::general_purpose::STANDARD.encode(text))
+}
+
+/// The bash driver, which fails after the command and quotes [`HANDED`] in its error and in how the
+/// process ended: as it is, in a URL and in base64. It keeps the value for the test.
+struct Quoting {
+    bash: heph::pluginexec::Driver,
+    secret: Arc<std::sync::OnceLock<String>>,
+}
+
+#[async_trait::async_trait]
+impl ManagedDriver for Quoting {
+    fn config(
+        &self,
+        _req: hplugin::driver::ConfigRequest,
+    ) -> anyhow::Result<hplugin::driver::ConfigResponse> {
+        Ok(hplugin::driver::ConfigResponse {
+            name: "quoting".to_owned(),
+        })
+    }
+
+    fn schema(&self) -> hplugin::driver::DriverSchema {
+        ManagedDriver::schema(&self.bash)
+    }
+
+    async fn parse(
+        &self,
+        req: hplugin::driver::ParseRequest,
+        ctoken: &(dyn hcore::hasync::Cancellable + Send + Sync),
+    ) -> anyhow::Result<hplugin::driver::ParseResponse> {
+        ManagedDriver::parse(&self.bash, req, ctoken).await
+    }
+
+    async fn apply_transitive(
+        &self,
+        req: hplugin::driver::ApplyTransitiveRequest,
+        ctoken: &(dyn hcore::hasync::Cancellable + Send + Sync),
+    ) -> anyhow::Result<hplugin::driver::ApplyTransitiveResponse> {
+        ManagedDriver::apply_transitive(&self.bash, req, ctoken).await
+    }
+
+    async fn run<'a, 'io>(
+        &self,
+        req: ManagedRunRequest<'a, 'io>,
+        ctoken: &(dyn hcore::hasync::Cancellable + Send + Sync),
+    ) -> anyhow::Result<ManagedRunResponse> {
+        let mut mounts = req.request.credentials.iter();
+        let secret = mounts.find_map(|mount| mount.env.get(HANDED).cloned());
+        let secret = secret.context("the presenter rendered nothing")?;
+        drop(self.secret.set(secret.clone()));
+        ManagedDriver::run(&self.bash, req, ctoken).await?;
+        let [alone, basic] = in_base64(&secret);
+        let status = format!("ended with token={secret}, id {alone} and Basic {basic}");
+        let ended = hplugin::error::ProcessFailed::new(status, None);
+        Err(anyhow::Error::from(ended).context(format!(
+            "asked http://user:{secret}@127.0.0.1/?t={secret} with id {alone} and Basic {basic}"
+        )))
+    }
+}
+
+/// What a driver quotes of the listener's secret, which its presenter handed the target, is nowhere that a
+/// failed run is told of: not as it is, and not in base64.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_run_says_its_listeners_secret_in_no_form() -> anyhow::Result<()> {
+    let secret = Arc::new(std::sync::OnceLock::new());
+    let app = heph::htaddr::parse_addr("//app:a")?;
+    let made = heph::htaddr::parse_addr("//gen:made")?;
+    // A provider that builds the target to answer.
+    let heard = Heard::default();
+    let provider = FaultProvider::new(
+        vec![heph::pluginstatictarget::Target {
+            addr: made.format(),
+            driver: "quoting".to_owned(),
+            ..Default::default()
+        }],
+        Faults {
+            builds: vec![(made.clone(), app.clone())],
+            heard: Some(heard.clone()),
+            ..Faults::default()
+        },
+    )?;
+    let ws = htestkit::WorkspaceBuilder::new()?
+        .with_provider(|init| crate::common::buildfile_provider(init.root.to_path_buf(), init))
+        .with_provider(move |_| Box::new(provider))
+        .with_managed_driver(Box::new(Quoting {
+            bash: heph::pluginexec::Driver::new_bash(),
+            secret: Arc::clone(&secret),
+        }))
+        .with_plugin(PLUGIN, |_| {
+            Ok(heph::engine::PluginParts::default().with_presenters(vec![Arc::new(Handing)]))
+        })
+        .build()?;
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"target(name = "t", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf '{{\"token\":\"handing-material\"}}'"],
+           fields = {{"token": "token"}})],
+       present = {{"helper": {{"presenter": "{PLUGIN}.handing"}}}})"#
+        ),
+    );
+    ws.write_build_file(
+        "app",
+        &format!(
+            r#"target(name = "a", driver = "quoting", cache = False,
+       credentials = ["//auth:t"], run = ["echo printed ${HANDED}"])"#
+        ),
+    );
+    let both = [&app, &made].map(|addr| heph::htmatcher::Matcher::Addr(addr.clone()));
+    let both = heph::htmatcher::Matcher::Or(both.to_vec());
+    let run = crate::run_json::run_json(&ws.engine, &both, &["--json"], None).await;
+    assert!(run.res.is_err(), "//app:a must fail");
+    ws.engine.failure_slots().writes_drained().await;
+    let secret = secret.get().cloned().expect("the driver ran");
+    assert!(secret.len() >= 32, "{secret}");
+
+    let slot = ws.engine.failure_slots().slot_dir(&app);
+    let read = |name: &str| {
+        std::fs::read_to_string(slot.join(name)).with_context(|| format!("the slot's {name}"))
+    };
+    let heard = std::mem::take(&mut *heard.lock());
+    assert_eq!(heard.len(), 1, "the provider built //app:a once");
+    let entries = serde_json::to_string(&run.entries)?;
+    let events = serde_json::to_string(&run.events)?;
+    let inspected = crate::failure_secrets::inspect_json(&ws.engine, "//app:a")?;
+    let log = read("log.txt")?;
+    let texts = [
+        ("an event", events.clone()),
+        ("run --json", entries.clone()),
+        ("a box", run.boxes.clone()),
+        ("the report", run.report.clone()),
+        ("inspect failure --json", inspected.clone()),
+        ("the kept log", log.clone()),
+        ("the kept record", read("diagnostic.json")?),
+        ("what the provider hears", format!("{heard:?}")),
+    ];
+    // Of base64 the last characters may stay, which have a bit or two of the secret: a piece is 16.
+    let encoded = in_base64(&secret);
+    let pieces = encoded.iter().flat_map(|e| {
+        let ends = 16..=e.len();
+        ends.filter_map(|end| e.get(end - 16..end))
+    });
+    let pieces: Vec<&str> = pieces.collect();
+    let mut leaks = Vec::new();
+    for (what, text) in &texts {
+        if text.contains(&secret) {
+            leaks.push(format!("{what}, as it is"));
+        }
+        if pieces.iter().any(|piece| text.contains(piece)) {
+            leaks.push(format!("{what}, in base64"));
+        }
+    }
+    assert!(leaks.is_empty(), "the secret is in: {leaks:#?}");
+
+    // The texts are there, and say the rest.
+    for text in [&events, &entries, &inspected] {
+        assert!(
+            text.contains(
+                "asked http://user:[redacted]@127.0.0.1/?t=[redacted] with id [redacted]"
+            ),
+            "{text}"
+        );
+    }
+    assert!(
+        events.contains("ended with token=[redacted], id"),
+        "{events}"
+    );
+    assert!(log.contains("printed [redacted]"), "{log}");
     Ok(())
 }
 
