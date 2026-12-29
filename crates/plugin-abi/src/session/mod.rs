@@ -128,7 +128,7 @@ struct Shared {
     whole: Arc<Whole>,
     /// Of what this side sends.
     sending: Terms,
-    /// Of what it gets. The other side may send what this one must not, over a link that lacks it.
+    /// Of what it gets. Behind a relay the other side may send what this one must not.
     receiving: Terms,
 }
 

@@ -69,7 +69,10 @@ fn build(cx: CreateCx) -> anyhow::Result<Plugin> {
         }
         "panics" => panic!("a panic in create"),
         "gives_up" => Err(CancelledError.into()),
-        "defines" => Ok(Plugin::new().driver(Arc::new(defines::Defines))),
+        "defines" => {
+            let driver = defines::Defines { entrypoint: true };
+            Ok(Plugin::new().driver(Arc::new(driver)))
+        }
         "drives" => Ok(Plugin::new().driver(Arc::new(driver::Reads))),
         "makes" => Ok(Plugin::new()
             .driver(makes("makes", false))

@@ -15,9 +15,10 @@ use super::{
     ErrorEncoder, Failure, Message, Object, Outcome, Payload, Peer, PortFns, Ref, Refs, Refusal,
     Remote, ReplyFuture, Request, Scope, Start, guarded,
 };
-use crate::capi::{ForeignFuture, raw};
+use crate::capi::raw;
 use std::cell::OnceCell;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::task::{Context, Poll};
 
 /// In an id of a message's references: the object is the receiver's own, and
 /// comes back.
@@ -82,11 +83,52 @@ pub trait Transport: Send + Sync {
     fn call(&self, obj: u64, op: u32, data: &[u8], objs: &[u64]) -> RawReply;
     /// Must not wait for the other side.
     fn notify(&self, obj: u64, op: u32, data: &[u8]);
-    fn start(&self, obj: u64, op: u32, data: &[u8], objs: &[u64]) -> ForeignFuture;
+    fn start(&self, obj: u64, op: u32, data: &[u8], objs: &[u64]) -> RawFuture;
     fn release(&self, obj: u64);
     /// heph's end only: tells the plugin that the connection is closed. Nothing
     /// is called after it.
     fn close(&self);
+}
+
+/// A future of the other side. Its drop abandons the op.
+pub struct RawFuture(Raw);
+
+enum Raw {
+    Foreign(crate::capi::ForeignFuture),
+    Link(Box<dyn LinkFuture>),
+}
+
+/// A future of a link other than the native one.
+pub trait LinkFuture: Send {
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<RawReply>;
+    fn cancel(&mut self, why: &[u8]);
+}
+
+impl RawFuture {
+    pub fn new(future: impl LinkFuture + 'static) -> Self {
+        Self(Raw::Link(Box::new(future)))
+    }
+
+    /// `conn` is the connection that it came from.
+    pub(super) fn poll(&mut self, cx: &mut Context<'_>, conn: &'static Conn) -> Poll<RawReply> {
+        match &mut self.0 {
+            Raw::Foreign(future) => future.poll(cx, conn),
+            Raw::Link(future) => future.poll(cx),
+        }
+    }
+
+    pub(super) fn cancel(&mut self, why: &[u8]) {
+        match &mut self.0 {
+            Raw::Foreign(future) => future.cancel(why),
+            Raw::Link(future) => future.cancel(why),
+        }
+    }
+}
+
+impl From<crate::capi::ForeignFuture> for RawFuture {
+    fn from(future: crate::capi::ForeignFuture) -> Self {
+        Self(Raw::Foreign(future))
+    }
 }
 
 /// Which end of the connection this is. Only heph closes one.

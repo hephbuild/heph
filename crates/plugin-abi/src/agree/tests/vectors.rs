@@ -178,9 +178,10 @@ const ALL_AT_3: Expected = On(concat!(
 /// plugin at 5 with everything agrees on with it.
 struct Held {
     what: &'static str,
-    /// For a relay in between, which this heph has no code for. A later one does,
-    /// and the plugins of today have to agree with it.
-    relay: bool,
+    /// The list of the relay in between.
+    carries: Option<&'static [&'static str]>,
+    /// The number that relay was built at.
+    relay_at: u32,
     max: Option<&'static str>,
     without: Option<&'static str>,
     hello: Hello,
@@ -194,7 +195,8 @@ struct Held {
 fn held_back() -> Vec<Held> {
     let held = |what, hello, expected| Held {
         what,
-        relay: false,
+        carries: None,
+        relay_at: 5,
         max: None,
         without: None,
         hello,
@@ -202,7 +204,7 @@ fn held_back() -> Vec<Held> {
     };
     vec![
         Held {
-            relay: true,
+            carries: Some(&[]),
             ..held(
                 "behind a relay that carries nothing",
                 says(1..=5, &["read", "address", LONG]),
@@ -216,7 +218,7 @@ fn held_back() -> Vec<Held> {
             )
         },
         Held {
-            relay: true,
+            carries: Some(&["driver", "assets"]),
             ..held(
                 "behind a relay that carries one `link` feature",
                 says(1..=5, &["assets", "read", "address", LONG]),
@@ -230,7 +232,7 @@ fn held_back() -> Vec<Held> {
             )
         },
         Held {
-            relay: true,
+            carries: Some(&["big"]),
             ..held(
                 "behind a relay that carries a raised limit",
                 says(1..=5, &["read", "address", "big", LONG]),
@@ -244,7 +246,8 @@ fn held_back() -> Vec<Held> {
             )
         },
         Held {
-            relay: true,
+            carries: Some(&["path", "assets", "big"]),
+            relay_at: 3,
             ..held(
                 "behind a relay that lists what is off for the relay itself",
                 says(1..=5, &["path", "assets", "read", "address", LONG]),
@@ -975,20 +978,39 @@ fn agree_gives_the_answers_in_the_file() {
 
 /// The hellos of [`held_back`] are what heph sends.
 #[test]
-fn heph_says_what_the_records_of_variables_say() {
+fn heph_says_what_the_records_of_relays_and_variables_say() {
     let full = says(1..=5, &HEPH);
-    for held in held_back().into_iter().filter(|held| !held.relay) {
+    for held in held_back() {
         let switches = Switches::parse(
             held.max.map(OsStr::new),
             held.without.map(OsStr::new),
             &full,
         );
         let switches = switches.expect("parse");
-        let offer = Offer {
+        let direct = Offer {
             full: &full,
             features: TABLE,
             switches: &switches,
             over: Over::ANYTHING,
+            relay: None,
+        };
+        let count = [3, 4, 7, 9, 10][held.relay_at as usize - 1];
+        let relay = says(1..=held.relay_at, &PLUGIN[..count]);
+        let own = direct.settle(&relay).expect("the relay connects");
+        let carries: BTreeSet<String> = held
+            .carries
+            .into_iter()
+            .flatten()
+            .map(|n| (*n).into())
+            .collect();
+        let relay = Relay {
+            name: "wasm.module",
+            carries: &carries,
+            own: &own,
+        };
+        let offer = Offer {
+            relay: held.carries.map(|_| relay),
+            ..direct
         };
         assert_eq!(offer.hello(), held.hello, "{}", held.what);
     }

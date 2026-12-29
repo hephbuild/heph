@@ -3,7 +3,7 @@
 
 use super::raw::*;
 use super::{PortFns, msg, tables, waker};
-use crate::link::wire::{Conn, End, RawReply, ServedFuture, Status, Transport};
+use crate::link::wire::{Conn, End, RawFuture, RawReply, ServedFuture, Status, Transport};
 use std::ffi::c_void;
 use std::mem::offset_of;
 use std::ptr::without_provenance_mut;
@@ -244,10 +244,10 @@ impl Transport for PeerPort {
         drop(self.call(obj, op, data, &[]));
     }
 
-    fn start(&self, obj: u64, op: u32, data: &[u8], objs: &[u64]) -> ForeignFuture {
+    fn start(&self, obj: u64, op: u32, data: &[u8], objs: &[u64]) -> RawFuture {
         let request = msg::lend(data, objs);
         // SAFETY: as in `call`.
-        ForeignFuture(unsafe { (self.start)(self.ctx, obj, op, &raw const request) })
+        ForeignFuture(unsafe { (self.start)(self.ctx, obj, op, &raw const request) }).into()
     }
 
     fn release(&self, obj: u64) {
@@ -262,7 +262,7 @@ impl Transport for PeerPort {
     }
 }
 
-/// A future of the other side. Its drop abandons the op.
+/// A future of the other side.
 pub struct ForeignFuture(HephFuture);
 
 // SAFETY: rule "Futures and wakers": it may move between threads between calls.

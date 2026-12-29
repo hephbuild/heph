@@ -6,13 +6,16 @@ use super::ops::plugin::op::Create;
 use super::pb;
 use super::session::{self, Answer, Arrived, Handshake, Limits, Protocol, Refs, Schema};
 use super::setup::{Objects, SCHEMA, block_on, line};
-use plugin_abi::agree::{self, Class, Hello, Offer, PluginId, Reason, Refused, Switches};
+use plugin_abi::agree::{
+    self, Class, Hello, KindUse, Offer, PluginId, Reason, Refused, Relay, Switches,
+};
 use plugin_abi::capi::Entry;
 use plugin_abi::feature::{Feature, Features, Side};
 use plugin_abi::limits::DIGEST_BYTES;
 use plugin_abi::link::{self, Object, PortFns};
 use plugin_abi::op::{Arrived as _, Op as _, Remote as _, Starts as _};
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::ops::RangeInclusive;
 use std::sync::{Arc, mpsc};
@@ -64,35 +67,19 @@ pub fn hello(side: Side, numbers: RangeInclusive<u32>) -> Hello {
     }
 }
 
-/// The toy's features, of which `runner.routes` and `hook` need something of the link: that makes an
-/// ability and a kind that a link can be without.
+/// The toy's features, of which `runner.routes` needs something of the link: that makes an ability
+/// that a relay can be without.
 fn known() -> Vec<&'static Feature> {
     static ROUTES: Feature = Feature {
         class: Class::Link,
         ..features::RUNNER_ROUTES
     };
-    static HOOK: Feature = Feature {
-        class: Class::Link,
-        ..features::HOOK
+    let routes = |feature: &&'static Feature| match feature.index == ROUTES.index {
+        true => &ROUTES,
+        false => *feature,
     };
-    let of_link = |feature: &&'static Feature| match feature.index {
-        index if index == ROUTES.index => &ROUTES,
-        index if index == HOOK.index => &HOOK,
-        _ => *feature,
-    };
-    features::ALL.iter().map(of_link).collect()
+    features::ALL.iter().map(routes).collect()
 }
-
-/// The toy over a link that lacks what these need, and so does a port over it.
-pub struct Narrow;
-impl Protocol for Narrow {
-    const SCHEMA: &'static Schema = &Schema {
-        carries: |feature, _| !NARROW.contains(&feature.name),
-        crosses: |feature, _| !NARROW.contains(&feature.name),
-        ..*Toy::SCHEMA
-    };
-}
-const NARROW: [&str; 3] = ["runner.routes", "hook", "artifact.local_path"];
 
 pub fn id() -> PluginId {
     PluginId {
@@ -145,13 +132,18 @@ impl Sides {
         })
     }
 
-    pub fn open<P: Protocol>(&self, accept: Accept) -> Result<Handshake, Refused> {
-        self.open_with::<P>(accept, |arrived| arrived.unknown(), |_| ())
+    pub fn open<P: Protocol>(
+        &self,
+        relay: Option<Relay<'_>>,
+        accept: Accept,
+    ) -> Result<Handshake, Refused> {
+        self.open_with::<P>(relay, accept, |arrived| arrived.unknown(), |_| ())
     }
 
     /// `route` is heph's, and `see` gets heph's root object as the link does.
     pub fn open_with<P: Protocol>(
         &self,
+        relay: Option<Relay<'_>>,
         accept: Accept,
         route: impl Fn(Arrived<'_>) -> Answer + Send + Sync + 'static,
         see: impl FnOnce(&Arc<dyn Object>),
@@ -162,6 +154,7 @@ impl Sides {
             features: &known(),
             switches: &self.switches,
             over: P::over(Entry::of::<Told>().link()),
+            relay,
         };
         let held = self.roots.hold();
         let route = move |arrived: Arrived<'_>| {
@@ -176,7 +169,7 @@ impl Sides {
     }
 
     fn connect(&self) -> Result<Handshake, Refused> {
-        self.open::<Toy>(self.accept::<Toy>())
+        self.open::<Toy>(None, self.accept::<Toy>())
     }
 
     /// What both said, where neither goes on: the plugin alone, and heph with that answer.
@@ -200,7 +193,7 @@ impl Sides {
             let root = Some(held.own(&line()).into_object());
             link::Answer { hello, root }
         });
-        let by_heph = self.open::<Toy>(lax).expect_err("a refusal");
+        let by_heph = self.open::<Toy>(None, lax).expect_err("a refusal");
         assert_eq!(by_heph, by_both);
         assert_eq!(self.roots.held(), 0);
         (words, by_heph)
@@ -323,7 +316,7 @@ fn a_hello_that_cannot_be_decoded_is_refused() {
     // Whether the plugin says yes or no.
     let root = sides.roots.own(&line());
     for root in [Some(root), None] {
-        let refused = sides.open::<Toy>(says(CUT_SHORT, root));
+        let refused = sides.open::<Toy>(None, says(CUT_SHORT, root));
         assert_eq!(refused.expect_err("a refusal").message, wrong);
         assert_eq!(sides.roots.held(), 0);
     }
@@ -335,7 +328,7 @@ fn a_hello_that_cannot_be_decoded_is_refused() {
     let words = "this heph is broken: its hello is wrong: a hello that cannot be decoded";
     assert_eq!(said.refusal, words);
     // heph finds nothing wrong itself, so it shows them.
-    let refused = sides.open::<Toy>(says(answer.hello, None));
+    let refused = sides.open::<Toy>(None, says(answer.hello, None));
     let refused = refused.expect_err("a refusal");
     let shown = (Reason::Broken, broken(words));
     assert_eq!((refused.reason, refused.message), shown);
@@ -350,7 +343,7 @@ fn a_refusal_is_told_in_the_words_that_help() {
         let own = sides.plugin.clone();
         let refusal = words.to_owned();
         let hello = Hello { refusal, ..own }.encode();
-        let refused = sides.open::<Toy>(says(hello, None));
+        let refused = sides.open::<Toy>(None, says(hello, None));
         refused.expect_err("a refusal").message
     };
     assert!(told(&old, "no").contains("this heph needs 5 or newer"));
@@ -361,11 +354,11 @@ fn a_refusal_is_told_in_the_words_that_help() {
 
     // One that is too long for a hello is cut, and still arrives.
     let long = session::refuse(&fine.plugin, &"a".repeat(2 << 20));
-    let refused = fine.open::<Toy>(says(long, None));
+    let refused = fine.open::<Toy>(None, says(long, None));
     assert!(refused.expect_err("a refusal").message.contains("aaa"));
     // The link's own reasons go the same way.
     let panics: Accept = Box::new(|_, _| panic!("no luck"));
-    let refused = fine.open::<Toy>(panics).expect_err("a refusal");
+    let refused = fine.open::<Toy>(None, panics).expect_err("a refusal");
     let panicked = "the plugin panicked while it was connecting: no luck";
     assert_eq!(refused.message, broken(panicked));
     assert_eq!(fine.roots.held(), 0);
@@ -383,14 +376,14 @@ impl Protocol for Functions {
 #[test]
 fn a_feature_that_is_on_needs_its_function() {
     let sides = Sides::newest();
-    let refused = sides.open::<Functions>(sides.accept::<Toy>());
+    let refused = sides.open::<Functions>(None, sides.accept::<Toy>());
     let refused = refused.expect_err("heph refuses");
     let what = "`runner` is on, and its port has no function for it";
     assert_eq!(refused.message, broken(what));
     assert_eq!(refused.reason, Reason::Broken);
     assert_eq!(sides.roots.held(), 0);
 
-    let refused = sides.open::<Toy>(sides.accept::<Functions>());
+    let refused = sides.open::<Toy>(None, sides.accept::<Functions>());
     let refused = refused.expect_err("the plugin refuses");
     let what = "this heph is broken: `plugin.assets` is on, and its port has no function for it";
     assert_eq!(refused.message, broken(what));
@@ -400,27 +393,34 @@ fn a_feature_that_is_on_needs_its_function() {
     let mut sides = Sides::newest();
     sides.plugin.provides.retain(|name| name != "runner");
     sides.heph.provides.retain(|name| name != "plugin.assets");
-    let handshake = sides.open::<Functions>(sides.accept::<Functions>());
+    let handshake = sides.open::<Functions>(None, sides.accept::<Functions>());
     handshake.expect("a connection");
 }
 
-/// What a link does not carry stays on in the agreement, which the plugin computes too. heph does not
-/// use it, so that the plugin's port need not have it either.
+/// What a relay does not carry stays on in the agreement, which the plugin computes too. heph does
+/// not use it, so that the relay's port need not have it either.
 #[test]
-fn a_port_may_lack_what_heph_does_not_use() {
+fn a_relay_may_lack_what_heph_does_not_use() {
     let sides = Sides::newest();
-    let handshake = sides.open::<Narrow>(sides.accept::<Toy>());
+    let own = sides.connect().expect("a connection");
+    let carries = ["driver", "hook", "plugin.assets"].map(str::to_owned);
+    let relay = Relay {
+        name: "wasm.module",
+        carries: &BTreeSet::from(carries),
+        own: own.agreement(),
+    };
+    let handshake = sides.open::<Functions>(Some(relay), sides.accept::<Toy>());
     let handshake = handshake.expect("a connection");
     let agreement = handshake.agreement();
-    let hook = (agree::Side::Plugin, "hook");
-    assert!(agreement.agreed().is_on(hook.0, hook.1));
-    assert!(!agreement.usable(hook.0, hook.1));
+    assert!(agreement.agreed().is_on(agree::Side::Plugin, "runner"));
+    assert_eq!(agreement.kind("runner"), KindUse::Skipped);
     // One of heph's is off for both.
     let local = (agree::Side::Heph, "artifact.local_path");
     assert!(!agreement.agreed().is_on(local.0, local.1));
 }
 
-/// The toy of a plugin whose port to heph cannot open an artifact where it lies.
+/// The toy of a plugin whose port to heph, or to the relay in front of it, cannot open an artifact
+/// where it lies.
 struct Apart;
 impl Protocol for Apart {
     const SCHEMA: &'static Schema = &Schema {
@@ -429,19 +429,26 @@ impl Protocol for Apart {
     };
 }
 
-/// The plugin judges the port it gets by what is on.
+/// The plugin judges the relay's port as it would heph's: by what is on.
 #[test]
-fn a_port_has_what_heph_says_it_carries() {
+fn a_relays_port_has_what_the_relay_says_it_carries() {
     let sides = Sides::newest();
-    let handshake = sides.open::<Narrow>(sides.accept::<Apart>());
-    let handshake = handshake.expect("the plugin does without");
+    let own = sides.connect().expect("a connection");
+    let open = |carries: &[&str]| {
+        let relay = Relay {
+            name: "wasm.module",
+            carries: &carries.iter().map(|&name| name.to_owned()).collect(),
+            own: own.agreement(),
+        };
+        sides.open::<Toy>(Some(relay), sides.accept::<Apart>())
+    };
+    let handshake = open(&["driver"]).expect("the plugin does without");
     let agreed = handshake.agreement().agreed();
     assert!(!agreed.is_on(agree::Side::Heph, "artifact.local_path"));
     drop(handshake);
 
     let held = sides.roots.held();
-    let refused = sides.open::<Toy>(sides.accept::<Apart>());
-    let refused = refused.expect_err("the plugin refuses");
+    let refused = open(&["driver", "artifact.local_path"]).expect_err("the plugin refuses");
     let what =
         "this heph is broken: `artifact.local_path` is on, and its port has no function for it";
     assert_eq!(refused.message, broken(what));
@@ -464,7 +471,7 @@ fn told(sides: &Sides, feature: &'static Feature) -> [String; 2] {
             answer.with(async move { Ok((reply, Refs::default())) })
         })
     });
-    let handshake = sides.open::<Toy>(accept).expect("a handshake");
+    let handshake = sides.open::<Toy>(None, accept).expect("a handshake");
     let created = handshake.create::<Create, _>(request, |_| Ok(()));
     let (open, ()) = block_on(created).expect("a connection");
     let by_heph = says(&open.root().terms().features);

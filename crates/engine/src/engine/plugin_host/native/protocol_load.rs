@@ -164,6 +164,8 @@ fn parts(plugin: &str, entries: &[HostedEntry], loaded: Loaded) -> anyhow::Resul
         mut credentials,
         sources,
         cache_backends,
+        // `load` has warned about them.
+        skipped,
         off,
         connection,
         hold,
@@ -181,7 +183,8 @@ fn parts(plugin: &str, entries: &[HostedEntry], loaded: Loaded) -> anyhow::Resul
         );
         // One line for one thing. What heph holds back the plugin tells itself,
         // each component by its name, as it does to a heph that lacks the kind.
-        let told = matches!(reason, OffReason::Switch(_));
+        let told = matches!(reason, OffReason::Switch(_))
+            || skipped.iter().any(|skipped| skipped.kind == off);
         if !told {
             tracing::warn!(plugin, %kind, "the plugin is loaded without them: {why}");
         }
@@ -220,6 +223,7 @@ fn parts(plugin: &str, entries: &[HostedEntry], loaded: Loaded) -> anyhow::Resul
 mod tests {
     use super::*;
     use hplugin_abi::feature::Class;
+    use hplugin_host::load::Skipped;
 
     /// What `engine` says to whoever asks it for the plugin `toy`'s component of
     /// `kind`, none of which is there. `None`: nobody can ask.
@@ -315,16 +319,27 @@ mod tests {
     }
 
     /// By the plugin, for what heph holds back
-    /// (`a_kind_that_heph_lacks_is_left_out_and_told` in `plugin-host`).
-    /// Whoever names one still reads why.
+    /// (`a_kind_that_heph_lacks_is_left_out_and_told` in `plugin-host`), and by
+    /// the loader, for what it had to skip. Whoever names one still reads why.
     #[test]
     fn what_was_told_is_not_told_again() {
         let kind = ComponentKind::Drivers;
         let of = feature(kind);
-        for (reason, lines) in [(OffReason::Switch(Switch::Max), 0), (OffReason::Host, 1)] {
-            let at = format!("{reason:?}");
+        let skipped = |kind| Skipped {
+            name: "it".to_owned(),
+            kind,
+        };
+        for (reason, skipped, lines) in [
+            (OffReason::Switch(Switch::Max), vec![], 0),
+            (OffReason::Host, vec![skipped(of)], 0),
+            // Of the drivers nobody has said anything.
+            (OffReason::Host, vec![skipped(&features::RUNNER)], 1),
+            (OffReason::Host, vec![], 1),
+        ] {
+            let at = format!("{reason:?}, {skipped:?}");
             let loaded = Loaded {
                 off: vec![(of, reason)],
+                skipped,
                 ..Loaded::default()
             };
             let (parts, warned) = warnings(|| parts("toy", &[entry(kind)], loaded));

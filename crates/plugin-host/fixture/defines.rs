@@ -1,5 +1,6 @@
 //! A driver whose defs have something in every field that a driver sets, and a hash over all that heph
-//! gives it. The tests ask it in the library, and linked in.
+//! gives it. The tests ask it in the library, linked in, and over the pipe: those of `plugin-link-pipe`
+//! have this file too.
 
 use hcore::hasync::Cancellable;
 use hcore::htvalue::Value;
@@ -19,7 +20,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
-pub struct Defines;
+pub struct Defines {
+    /// Its targets are entrypoints, which not every link can carry.
+    pub entrypoint: bool,
+}
 
 /// The same for the same value, whatever order a map has here.
 fn text(value: &Value) -> String {
@@ -129,7 +133,9 @@ impl ManagedDriver for Defines {
                 max_age_local: Some(MaxAgeLocal::new(Duration::from_secs(60))?),
                 dependents_key: DependentsKey::Hashin,
             },
-            entrypoint: Some(Entrypoint::new(true, Workdir::TreePackage).with_pty()),
+            entrypoint: self
+                .entrypoint
+                .then(|| Entrypoint::new(true, Workdir::TreePackage).with_pty()),
             hash: hash.into_bytes(),
             transparent: true,
             resources: Resources::try_from_pairs(pools)?,

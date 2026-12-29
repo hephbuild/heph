@@ -180,10 +180,12 @@ pub(super) fn built_in(
             credentials,
             sources,
             cache_backends,
+            skipped,
             off,
             connection,
             hold,
         } = load(&library(), &given, Handle::current()).expect("a plugin");
+        assert_eq!(skipped, []);
         let drivers = drivers.into_iter();
         let drivers = drivers.map(|(_, driver)| PluginDriver::Managed(driver));
         let off = off.into_iter();

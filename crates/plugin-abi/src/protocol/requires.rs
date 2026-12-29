@@ -195,6 +195,7 @@ mod tests {
                 features: features::ALL,
                 switches: &Switches::default(),
                 over: PluginProtocol::over(Link::C { layer: 1 }),
+                relay: None,
             };
             let why = requires.check(&offer).err();
             why.map(|why| id().no_connection(&why).message)

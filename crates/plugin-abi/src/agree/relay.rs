@@ -2,21 +2,28 @@
 //! of what they agreed on.
 //!
 //! The link to a plugin may lack something: a file system in common, a process.
-//! heph knows what its own link has ([`Over`]), and acts on it alone:
+//! heph knows what its own link has ([`Over`]).
+//!
+//! A plugin may also sit behind a *relay*, a host that is itself a plugin and
+//! passes every message on unread, over a link of its own. The relay tells heph
+//! what it carries, and heph acts on that, never the relay: one that edited a
+//! hello would make the two ends agree on different things.
 //!
 //! - A feature of heph's that is not carried is missing from the hello heph
 //!   sends to that plugin, so both ends see it off.
 //! - A feature of the plugin's stays on in the agreement, which the plugin
 //!   computes too, and heph does not use it. A sender may always do without.
 //!
-//! None of this is part of the agreement: [`agree`] does not know about links.
+//! None of this is part of the agreement: [`agree`] does not know about links
+//! and relays.
 
 use super::off::{Off, OffReason, candidates, why_off};
 use super::{
-    Agreed, Class, Feature, Hello, NoNumber, Refusal, Side, Switches, agree, check_ranges, meet,
+    Agreed, Class, Fallback, Feature, Hello, NoNumber, Refusal, Side, Switches, agree,
+    check_ranges, meet,
 };
 use crate::link::{Link, Shares};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Whether a `link` feature works between two sides that share this much.
 pub type Crosses = fn(&Feature, Shares) -> bool;
@@ -55,6 +62,46 @@ impl Over {
     }
 }
 
+/// The host between heph and a guest.
+#[derive(Debug, Clone, Copy)]
+pub struct Relay<'a> {
+    /// The host's name, as in a manifest: `wasm.module`.
+    pub name: &'a str,
+    /// What the relay says it carries: kinds of component, `link` features and
+    /// raised limits. Every other name in it, one this heph has never heard of
+    /// included, says nothing.
+    pub carries: &'a BTreeSet<String>,
+    /// heph's connection with the relay itself.
+    pub own: &'a Connection,
+}
+
+impl Relay<'_> {
+    /// Why a guest does without `feature`, or `None` where it is no business
+    /// of the relay's or the relay carries it.
+    fn lacks(&self, feature: &Feature) -> Option<OffReason> {
+        let needs_link = match feature.class {
+            // heph and the guest would follow different conventions with
+            // nobody noticing, so a marker is never the relay's to stop.
+            Class::Always | Class::Marker => return None,
+            // heph asks the guest for a component; the relay has none to give.
+            Class::Kind => false,
+            Class::Link | Class::RaisedLimit => true,
+        };
+        if !self.carries.contains(feature.name) {
+            return Some(OffReason::Host);
+        }
+        if !needs_link || self.own.usable(feature.side, feature.name) {
+            return None;
+        }
+        // What does not cross to the relay cannot cross to its guest.
+        let own = self.own.off.get(&(feature.side, feature.name.to_owned()));
+        Some(match own {
+            Some(&switch @ OffReason::Switch(_)) => switch,
+            _ => OffReason::Host,
+        })
+    }
+}
+
 /// What heph brings to a handshake with one plugin.
 #[derive(Debug, Clone, Copy)]
 pub struct Offer<'a> {
@@ -63,8 +110,10 @@ pub struct Offer<'a> {
     /// Every feature this build knows.
     pub features: &'a [&'a Feature],
     pub switches: &'a Switches,
-    /// The link to the plugin.
+    /// heph's own link: to the plugin, or to the relay in front of it.
     pub over: Over,
+    /// `None` for a plugin that heph talks to directly.
+    pub relay: Option<Relay<'a>>,
 }
 
 impl Offer<'_> {
@@ -74,7 +123,7 @@ impl Offer<'_> {
         let mut hello = self.switches.apply(self.full, self.features);
         hello.provides.retain(|name| {
             let own = self.feature(Side::Heph, name);
-            own.is_none_or(|f| self.over.lacks(f).is_none())
+            own.is_none_or(|f| self.lacks(f).is_none())
         });
         hello
     }
@@ -85,16 +134,16 @@ impl Offer<'_> {
         let hello = self.hello();
         let agreed = agree(&hello, plugin, self.features)
             .map_err(|refusal| self.no_connection(refusal, plugin))?;
-        let unused: BTreeSet<&'static str> = self
+        let unused: BTreeMap<&'static str, Fallback> = self
             .features
             .iter()
             .filter(|f| f.side == Side::Plugin && agreed.is_on(f.side, f.name))
-            .filter(|f| self.over.lacks(f).is_some())
-            .map(|f| f.name)
+            .filter(|f| self.lacks(f).is_some())
+            .map(|f| (f.name, f.fallback))
             .collect();
-        // The plugin cannot know this one: to it, the feature is on.
+        // The guest cannot know this one: to it, the feature is on.
         let mut of_plugin = hello.needs;
-        of_plugin.retain(|name| unused.contains(name.as_str()));
+        of_plugin.retain(|name| unused.contains_key(name.as_str()));
         if !of_plugin.is_empty() {
             of_plugin.sort_unstable();
             let of_heph = Vec::new();
@@ -104,6 +153,7 @@ impl Offer<'_> {
             agreed,
             unused,
             off: Off::new(),
+            host: self.host(),
         };
         let names = candidates(self.full, plugin, self.features).into_iter();
         connection.off = names
@@ -121,11 +171,16 @@ impl Offer<'_> {
             .map_err(|no| self.refuse(Refusal::NoNumber(no), Off::new()))
     }
 
+    fn host(&self) -> Option<String> {
+        self.relay.map(|relay| relay.name.to_owned())
+    }
+
     fn refuse(&self, refusal: Refusal, reasons: Off) -> Box<NoConnection> {
         Box::new(NoConnection {
             refusal,
             reasons,
             speaks: self.full.max,
+            host: self.host(),
         })
     }
 
@@ -134,17 +189,22 @@ impl Offer<'_> {
         known.find(|f| f.side == side && f.name == name)
     }
 
+    fn lacks(&self, feature: &Feature) -> Option<OffReason> {
+        let relay = self.relay.as_ref();
+        let by_relay = relay.and_then(|relay| relay.lacks(feature));
+        by_relay.or_else(|| self.over.lacks(feature))
+    }
+
     /// Why one feature cannot be used. Both hellos are well formed and share a
     /// number.
     ///
-    /// The link is asked first: where it does not carry something, neither an
-    /// upgrade nor an unset variable would bring it. After that it is the
+    /// The relay and the link are asked first: where they do not carry something,
+    /// neither an upgrade nor an unset variable would bring it. After that it is the
     /// variables, where the feature is on without them. What is left is told
     /// as if none were set, so that a variable is never mistaken for an old
     /// heph.
     fn why(&self, (side, name): (Side, &str), plugin: &Hello) -> OffReason {
-        let known = self.feature(side, name);
-        if let Some(lacks) = known.and_then(|f| self.over.lacks(f)) {
+        if let Some(lacks) = self.feature(side, name).and_then(|f| self.lacks(f)) {
             return lacks;
         }
         match meet(self.full, plugin, self.features) {
@@ -180,13 +240,15 @@ impl Offer<'_> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NoConnection {
     /// What the plugin computes too, with one exception: a feature of the
-    /// plugin's that heph needs and the link does not carry. Only heph
+    /// plugin's that heph needs and a relay or the link does not carry. Only heph
     /// knows that, and it refuses alone.
     pub refusal: Refusal,
     /// Why each name in [`Refusal::Unmet`] is off.
     pub reasons: Off,
     /// The highest number this heph speaks when no variable holds it back.
     pub speaks: u32,
+    /// The relay in between, by the name of the host it is.
+    pub host: Option<String>,
 }
 
 impl NoConnection {
@@ -200,19 +262,35 @@ impl NoConnection {
     }
 }
 
+/// What heph makes of a component of one kind, in the reply to `create`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KindUse {
+    Used,
+    /// The host does not carry the kind. The component is left out, with a
+    /// warning, and the plugin loads.
+    Skipped,
+    /// The host does not carry it, and the plugin is not loaded: nobody names
+    /// such a component, so its loss would be silent.
+    Refused,
+    /// The kind is off in the agreement, so the plugin had to leave the
+    /// component out itself.
+    Off,
+}
+
 /// heph's side of an open connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Connection {
     agreed: Agreed,
     /// The plugin's features that are on and that heph does not use, because
-    /// the link does not carry them.
-    unused: BTreeSet<&'static str>,
+    /// the relay or the link does not carry them.
+    unused: BTreeMap<&'static str, Fallback>,
     off: Off,
+    host: Option<String>,
 }
 
 impl Connection {
     /// What both ends agreed on. What a peer may *send* is judged by this:
-    /// the plugin does not know what the link does not carry.
+    /// the guest does not know what the relay does not carry.
     #[must_use]
     pub fn agreed(&self) -> &Agreed {
         &self.agreed
@@ -222,7 +300,7 @@ impl Connection {
     /// feature's fallback.
     #[must_use]
     pub fn usable(&self, side: Side, name: &str) -> bool {
-        let unused = side == Side::Plugin && self.unused.contains(name);
+        let unused = side == Side::Plugin && self.unused.contains_key(name);
         self.agreed.is_on(side, name) && !unused
     }
 
@@ -230,5 +308,24 @@ impl Connection {
     #[must_use]
     pub fn off(&self) -> &Off {
         &self.off
+    }
+
+    /// The relay in between, by the name of the host it is.
+    #[must_use]
+    pub fn host(&self) -> Option<&str> {
+        self.host.as_deref()
+    }
+
+    /// What becomes of a component whose kind is the feature `kind`.
+    #[must_use]
+    pub fn kind(&self, kind: &str) -> KindUse {
+        if !self.agreed.is_on(Side::Plugin, kind) {
+            return KindUse::Off;
+        }
+        match self.unused.get(kind) {
+            None => KindUse::Used,
+            Some(Fallback::Refuse) => KindUse::Refused,
+            Some(Fallback::Drop | Fallback::Default | Fallback::Marker) => KindUse::Skipped,
+        }
     }
 }

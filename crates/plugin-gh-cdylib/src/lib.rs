@@ -73,7 +73,7 @@ mod tests {
             let hook = serde_yaml::from_str(hook).expect("yaml");
             load.options.insert("hook".to_owned(), hook);
             let loaded = loaded_with(load, build).expect("load");
-            assert!(loaded.off.is_empty(), "{loaded:?}");
+            assert!(loaded.skipped.is_empty(), "{loaded:?}");
             let hooks: Vec<_> = loaded.hooks.iter().map(|(name, _)| &**name).collect();
             let drivers: Vec<_> = loaded.drivers.iter().map(|(name, _)| &**name).collect();
             let functions: Vec<_> = loaded.functions.iter().map(|f| &*f.name).collect();

@@ -1,7 +1,7 @@
 //! Components: each has its own abilities, and a list that is wrong closes the connection.
 
 use super::create::{SHUT, request, shake, sides};
-use super::handshake::{Accept, Narrow, Sides, Toy};
+use super::handshake::{Accept, Sides, Toy};
 use super::ops::plugin::op::Create;
 use super::ops::{driver, runner};
 use super::session::{Answer, Arrived, Cx, Line, Open, Own, Refs, Remote};
@@ -9,6 +9,7 @@ use super::setup::{Objects, block_on, line};
 use super::{features, pb};
 use pb::component::Kind;
 use plugin_abi::ability::{Served, With};
+use plugin_abi::agree::Relay;
 use plugin_abi::feature::{BadAbility, Fault, Feature, Features, Why};
 use plugin_abi::op::{Arrived as _, Remote as _, Starts as _};
 use std::sync::Arc;
@@ -297,22 +298,29 @@ fn ability_needs_its_details() {
     assert_eq!(refused(&sides, &[preflight], true, true), None);
 }
 
-/// Over a link that does not carry it, a plugin lists its ability and does not know better. heph
+/// Behind a relay that does not carry it, a guest lists its ability and does not know better. heph
 /// takes the component and does without.
 #[test]
-fn a_plugin_may_list_what_the_link_lacks() {
+fn a_guest_may_list_what_its_relay_lacks() {
     let sides = sides();
+    let (own, _) = shake(&sides, offering(&sides, |_, _| Offered::default()));
+    let relay = Relay {
+        name: "wasm.module",
+        carries: &["runner".to_owned()].into(),
+        own: own.agreement(),
+    };
     let accept = offering(&sides, |line, _| {
         let mut offered = Offered::default();
         let own = line
             .serve_component(&runner::ABILITIES, &[ROUTES.name], |arrived| {
                 arrived.unknown()
             })
-            .expect("the plugin has it");
+            .expect("the guest has it");
         offered.push("local", &[ROUTES.name], pb::RunnerDecl::default(), own);
         offered
     });
-    let handshake = sides.open_with::<Narrow>(accept, |arrived| arrived.unknown(), |_| ());
+    let handshake =
+        sides.open_with::<Toy>(Some(relay), accept, |arrived| arrived.unknown(), |_| ());
     let created = handshake
         .expect("a handshake")
         .create::<Create, _>(request, |reply| components(reply, false));

@@ -5624,6 +5624,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "plugin-link-pipe"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "buffa",
+ "core",
+ "driver-support",
+ "futures",
+ "model",
+ "plugin",
+ "plugin-abi",
+ "plugin-sdk",
+ "serde_json",
+]
+
+[[package]]
 name = "plugin-nix"
 version = "0.1.0"
 dependencies = [

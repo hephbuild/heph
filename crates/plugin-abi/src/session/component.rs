@@ -25,8 +25,8 @@ impl Line {
         // The list is judged by what both agreed on, which is all that the plugin knows of.
         let listed = implements.iter().map(AsRef::as_ref);
         let received = (receiving.features).of_component(abilities, listed.clone())?;
-        // What this side alone does without is no mistake of the list: the plugin does not know what
-        // the link lacks.
+        // What this side alone does without is no mistake of the list: a relay's guest does not know
+        // what its relay lacks.
         let lacks = |name: &str| {
             let mut kind = abilities.iter();
             kind.any(|ability| ability.name == name && !sending.features.has(ability))

@@ -1,5 +1,5 @@
 //! What a user reads when a plugin is refused, and when a target needs what
-//! its plugin, its heph or the link in between lacks.
+//! its plugin, its heph or the host in between lacks.
 //!
 //! A [`Refused`] is made by the [`PluginId`] it is about. Its `reason` and
 //! `upgrade` are for `--json`, its message is one line for a human. Whatever
@@ -161,8 +161,9 @@ struct Needs<'a> {
     who: &'a dyn fmt::Display,
     /// The two sides, where they were built from different trees.
     both: &'a dyn fmt::Display,
-    /// What is between the two.
-    link: &'a dyn fmt::Display,
+    /// After the name of the host: whose host it is, unless `who` says so.
+    of: &'a str,
+    host: Option<&'a str>,
 }
 
 impl PluginId {
@@ -448,6 +449,29 @@ impl PluginId {
         }
     }
 
+    /// The plugin has a component that nobody may miss, of a kind its host
+    /// does not carry ([`KindUse::Refused`]).
+    ///
+    /// [`KindUse::Refused`]: super::KindUse::Refused
+    #[must_use]
+    pub fn kind_refused(&self, kind: &str, host: &str) -> Refused {
+        self.as_plugin(Some(host), |needs| needs.not_carried(&[kind]))
+    }
+
+    /// What heph warns with where it leaves a component out
+    /// ([`KindUse::Skipped`]).
+    ///
+    /// [`KindUse::Skipped`]: super::KindUse::Skipped
+    #[must_use]
+    pub fn kind_skipped(&self, kind: &str, host: &str) -> String {
+        format!(
+            "{}: host {} does not carry {}, so heph does without what this plugin has of that kind.",
+            self.full(),
+            quoted(host),
+            quoted(kind)
+        )
+    }
+
     /// One target needs a feature that is off, or an ability that the
     /// component does not implement.
     #[must_use]
@@ -499,26 +523,33 @@ impl PluginId {
             .iter()
             .filter(|((s, _), r)| (*s, **r) == (side, reason));
         let names: Vec<&str> = same.map(|((_, name), _)| name.as_str()).collect();
+        let host = no.host.as_deref();
         match side {
             Side::Heph => {
-                let needs = Needs {
-                    who: &self.full(),
-                    both: &"it and this heph",
-                    link: &"its connection to heph",
-                };
-                let lacks = needs.lacks(&names, side, reason);
+                let lacks = self.as_plugin(host, |needs| needs.lacks(&names, side, reason));
                 lacks.unwrap_or_else(|| self.heph_lacks(&names, reason))
             }
             Side::Plugin => {
                 let needs = Needs {
                     who: &"this heph",
-                    both: &format!("it and {}", self.versioned()),
-                    link: &format!("the connection of {} to heph", self.bare()),
+                    both: &format_args!("it and {}", self.versioned()),
+                    of: &format!(" of {}", self.bare()),
+                    host,
                 };
                 let lacks = needs.lacks(&names, side, reason);
                 lacks.unwrap_or_else(|| self.plugin_lacks("this heph", &names, reason))
             }
         }
+    }
+
+    /// The plugin as the one who needs something.
+    fn as_plugin<T>(&self, host: Option<&str>, say: impl FnOnce(Needs) -> T) -> T {
+        say(Needs {
+            who: &self.full(),
+            both: &"it and this heph",
+            of: "",
+            host,
+        })
     }
 
     fn heph_lacks(&self, names: &[&str], reason: OffReason) -> Refused {
@@ -563,20 +594,25 @@ impl PluginId {
 
 impl Needs<'_> {
     fn not_carried(&self, names: &[&str]) -> Refused {
+        let between = match self.host {
+            Some(host) => format!("host {}{}", quoted(host), self.of),
+            // With no host in between, it is the link itself.
+            None if self.of.is_empty() => "its connection to heph".to_owned(),
+            None => format!("the connection{} to heph", self.of),
+        };
         Refused {
             reason: Reason::HostLacksFeature,
             feature: first(names),
             upgrade: None,
             message: format!(
-                "{} needs {}, which {} does not carry.",
+                "{} needs {}, which {between} does not carry.",
                 self.who,
                 features(names),
-                self.link,
             ),
         }
     }
 
-    /// The reasons for which neither side is too old: the link, two trees, a
+    /// The reasons for which neither side is too old: the host, two trees, a
     /// variable. `None` for the others.
     fn lacks(&self, names: &[&str], side: Side, reason: OffReason) -> Option<Refused> {
         let (who, listed) = (self.who, features(names));

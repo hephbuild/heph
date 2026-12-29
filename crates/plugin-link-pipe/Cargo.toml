@@ -1,0 +1,32 @@
+[package]
+name = "plugin-link-pipe"
+version = "0.1.0"
+edition = "2024"
+
+[lints]
+workspace = true
+
+[dependencies]
+plugin-abi = { path = "../plugin-abi" }
+
+[dev-dependencies]
+anyhow = "1.0.104"
+# heph's typed errors, for the plugin that fails with them.
+hcore = { package = "core", path = "../core" }
+hplugin = { package = "plugin", path = "../plugin" }
+# A plugin as authors write it, over a link that shares no files.
+futures = "0.3.34"
+plugin-sdk = { path = "../plugin-sdk" }
+# The driver of `plugin-host`'s tests, and what those ask it.
+async-trait = "0.1.92"
+buffa = { workspace = true }
+hdriver-support = { package = "driver-support", path = "../driver-support", features = ["in-tree"] }
+hmodel = { package = "model", path = "../model" }
+serde_json = "1.0"
+
+# A plugin for the tests that want a real child process. A test binary can't be
+# its own: libtest prints to stdout.
+[[bin]]
+name = "plugin-link-pipe-program"
+path = "tests/pipe/program/main.rs"
+test = false

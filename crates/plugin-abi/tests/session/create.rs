@@ -1,6 +1,6 @@
 //! `create`: what may be sent and served before it, and what is over after it failed.
 
-use super::handshake::{Accept, Narrow, Sides, Toy};
+use super::handshake::{Accept, Sides, Toy};
 use super::ops::executor::op::NoteDep;
 use super::ops::plugin::op::Create;
 use super::session::{Answer, Arrived, Cx, Handshake, Open, Own, Refs};
@@ -103,7 +103,7 @@ impl Raw {
 /// heph's half, with a second way to its root object.
 pub fn shake(sides: &Sides, accept: Accept) -> (Handshake, Raw) {
     let mut root = None;
-    let shaken = sides.open_with::<Toy>(accept, note_dep, |object| {
+    let shaken = sides.open_with::<Toy>(None, accept, note_dep, |object| {
         root = Some(Raw::of(object.clone()));
     });
     (shaken.expect("a handshake"), root.expect("a root"))
@@ -149,7 +149,7 @@ fn heph_opens_in_two_steps() {
         })
     });
     let mut before = None;
-    let handshake = sides.open_with::<Toy>(accept, note_dep, |root| {
+    let handshake = sides.open_with::<Toy>(None, accept, note_dep, |root| {
         let root = Raw::of(root.clone());
         assert_eq!(root.note_dep().expect_err("no agreement"), NOT_YET);
         before = Some(root);
@@ -384,12 +384,20 @@ fn second_create_is_refused() {
     assert_eq!(objects.held(), 0);
 }
 
-/// heph does without what the link does not carry. The plugin does not know, and may send it.
+/// Behind a relay heph does without what the relay does not carry. The plugin does not know, and may
+/// send it.
 #[test]
 fn heph_takes_what_it_would_not_send() {
     let sides = sides();
+    let own = sides.serving::<Toy>(|arrived| arrived.unknown());
+    let (own, _) = shake(&sides, own);
+    let relay = plugin_abi::agree::Relay {
+        name: "wasm.module",
+        carries: &["driver".to_owned()].into(),
+        own: own.agreement(),
+    };
     let accept = sides.serving::<Toy>(route(&Arc::default(), &Arc::default()));
-    let handshake = sides.open_with::<Narrow>(accept, note_dep, |_| ());
+    let handshake = sides.open_with::<Toy>(Some(relay), accept, note_dep, |_| ());
     let (open, refs) = create(handshake.expect("a handshake")).expect("a hook is taken");
     assert_eq!(plugin_abi::positions::Refs::len(&refs), 1);
     let root = open.root();

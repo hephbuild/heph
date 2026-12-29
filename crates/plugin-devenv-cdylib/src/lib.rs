@@ -47,7 +47,7 @@ mod tests {
     #[tokio::test]
     async fn the_driver_is_there_and_an_unknown_option_is_refused() {
         let good = loaded("bin", "/opt/devenv").expect("load");
-        assert!(good.off.is_empty(), "{good:?}");
+        assert!(good.skipped.is_empty(), "{good:?}");
         let drivers: Vec<_> = good.drivers.iter().map(|(name, _)| &**name).collect();
         assert_eq!(drivers, ["runner"]);
 

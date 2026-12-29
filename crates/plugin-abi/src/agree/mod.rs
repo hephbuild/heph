@@ -22,10 +22,10 @@
 //! mean, is in `wire.rs`, and frozen as well.
 
 mod off;
-mod offer;
 #[cfg(test)]
 mod properties;
 mod refused;
+mod relay;
 mod show;
 mod spoken;
 mod switches;
@@ -34,8 +34,8 @@ mod tests;
 mod wire;
 
 pub use off::{Off, OffReason, off};
-pub use offer::{Connection, Crosses, NoConnection, Offer, Over};
 pub use refused::{Entry, Lacking, PluginId, Reason, Refused, TargetLacks};
+pub use relay::{Connection, Crosses, KindUse, NoConnection, Offer, Over, Relay};
 pub use show::shown;
 pub use spoken::Spoken;
 pub use switches::{BadSwitch, Switch, Switches};

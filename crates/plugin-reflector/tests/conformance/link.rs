@@ -215,7 +215,10 @@ impl Protocol {
             switches: Default::default(),
         };
         let c = plugin_host::load::load(library, &load, runtime)?;
-        anyhow::ensure!(c.off.is_empty(), "no kind is off for the fixture: {c:?}");
+        anyhow::ensure!(
+            c.skipped.is_empty(),
+            "the fixture has only known kinds: {c:?}"
+        );
         Ok(Loaded {
             provider: c.provider.map(|p| Box::new(p) as _),
             drivers: c.drivers,

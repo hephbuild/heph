@@ -9,7 +9,7 @@ use crate::function::Functions;
 pub use crate::hold::ProcessHold;
 use crate::hold::Processes;
 use crate::kinds;
-pub use crate::kinds::why_off;
+pub use crate::kinds::{Skipped, why_off};
 use crate::logs::{self, EventField};
 use crate::provider::RemoteProvider;
 use crate::{backend, driver, function, hook, presenter, runner, source};
@@ -27,7 +27,7 @@ use pb::LogLevel;
 use pb::component::Kind;
 use plugin_abi::agree::{Connection, Hello, OffReason, Offer, PluginId, Refused, Switches};
 use plugin_abi::convert1::diag::errors::failed_call;
-use plugin_abi::feature::{Feature, Side};
+use plugin_abi::feature::Feature;
 use plugin_abi::link::{ConnectError, Connected, ErrorEncoder, Link, Object};
 use plugin_abi::op::ReplyIn;
 use plugin_abi::protocol::ops::{self, heph, plugin};
@@ -133,6 +133,8 @@ pub struct Loaded {
     pub credentials: PluginCredentialDecl,
     pub sources: Vec<Arc<dyn CredentialSource>>,
     pub cache_backends: Vec<Arc<dyn CacheBackendFactory>>,
+    /// Those that the plugin has and heph cannot use.
+    pub skipped: Vec<Skipped>,
     /// The kinds that are off on this connection, and why: for the error when somebody names a
     /// component of one ([`why_off`]). The plugin may have had some and left them out.
     pub off: Vec<(&'static Feature, OffReason)>,
@@ -145,6 +147,7 @@ impl std::fmt::Debug for Loaded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Loaded")
             .field("provider", &self.provider)
+            .field("skipped", &self.skipped)
             .field("off", &self.off)
             .finish_non_exhaustive()
     }
@@ -206,6 +209,7 @@ fn required_over(
         features: features::ALL,
         switches: &Switches::default(),
         over: HephProtocol::over(link),
+        relay: None,
     };
     let ours = offer.hello().encode();
     let error = session::encode_error::<HephProtocol>;
@@ -296,6 +300,7 @@ fn over(
         features: features::ALL,
         switches: &load.switches,
         over: HephProtocol::over(link),
+        relay: None,
     };
     let config = load.to_pb(logs::plugin_log_filter());
     let config = config.with_context(|| format!("the settings of the plugin `{name}`"))?;
@@ -347,6 +352,10 @@ fn over(
         open: Arc::new(open),
         runtime,
     };
+    for (kind, said) in said_of_skipped(id, &agreement, &answer.skipped) {
+        let components = listed(&answer.skipped, kind);
+        tracing::warn!(components, effect = kind.effect, "{said}");
+    }
     let not_implemented = connection::not_implemented(&agreement, &answer.implements);
     let connection = PluginConnection::new(&hello, &plugin, &agreement, not_implemented);
     let loaded = loaded(answer, &caller, hold).map_err(wrong)?;
@@ -356,9 +365,36 @@ fn over(
     })
 }
 
-/// The refusal for `why`, which is what is wrong with a component of the plugin.
+/// The refusal for `why`, which is what is wrong with a component of the plugin. If it is a [`Refused`]
+/// already, the plugin is fine, and nobody is told to correct it.
 fn wrong(id: &PluginId, why: anyhow::Error) -> Refused {
-    id.broken(&format!("{why:#}"))
+    let broken = |why: anyhow::Error| id.broken(&format!("{why:#}"));
+    why.downcast().unwrap_or_else(broken)
+}
+
+/// One line for each kind of which a component is left out, however many components it has.
+fn said_of_skipped(
+    id: &PluginId,
+    agreement: &Connection,
+    skipped: &[Skipped],
+) -> Vec<(&'static Feature, String)> {
+    // Only a host in between can lack a kind that both sides have.
+    let host = agreement.host().unwrap_or_default();
+    let is_skipped = |kind: &&Feature| skipped.iter().any(|skipped| skipped.kind == *kind);
+    let kinds = features::ALL.iter().copied().filter(is_skipped);
+    kinds
+        .map(|kind| (kind, id.kind_skipped(kind.name, host)))
+        .collect()
+}
+
+/// The names of the components of `kind`, of which one may be empty.
+fn listed(skipped: &[Skipped], kind: &Feature) -> String {
+    let of_it = skipped.iter().filter(|skipped| skipped.kind == kind);
+    let names = of_it.map(|skipped| match skipped.name.as_str() {
+        "" => "unnamed",
+        name => name,
+    });
+    names.collect::<Vec<_>>().join(", ")
 }
 
 /// What a plugin's `create` answered, once it has been judged.
@@ -367,6 +403,7 @@ struct Answer {
     components: Vec<(String, Remote, Kind)>,
     implements: Vec<Implements>,
     credentials: Option<pb::CredentialDecl>,
+    skipped: Vec<Skipped>,
     off: Vec<(&'static Feature, OffReason)>,
 }
 
@@ -391,10 +428,11 @@ fn answered(
         // A plugin that is newer than this heph has left out what no heph had before.
         let kind = component.kind.context("a component has no kind")?;
         let (word, feature, abilities) = known(&kind);
-        ensure!(
-            agreement.usable(Side::Plugin, feature.name),
-            "it has the {word} {name:?}, and said that it has no such thing"
-        );
+        if !kinds::used(agreement, id, feature, word, &name)? {
+            let kind = feature;
+            answer.skipped.push(Skipped { name, kind });
+            continue;
+        }
         names.add(word, &name)?;
         let remote = refs.take(component.object)?;
         let remote = remote.component(abilities, &component.implements)?;
@@ -482,6 +520,7 @@ pub(crate) struct Created {
 
 fn loaded(answer: Answer, caller: &Caller, hold: ProcessHold) -> anyhow::Result<Loaded> {
     let mut loaded = Loaded {
+        skipped: answer.skipped,
         off: answer.off,
         hold,
         ..Loaded::default()
@@ -522,6 +561,8 @@ fn loaded(answer: Answer, caller: &Caller, hold: ProcessHold) -> anyhow::Result<
 mod tests {
     use super::*;
     use crate::provider;
+    use plugin_abi::agree::{Hello, Over, Relay, Switches};
+    use plugin_abi::link::Link;
     use plugin_abi::protocol::plugin_hello;
     use plugin_abi::session::Refs;
 
@@ -533,18 +574,33 @@ mod tests {
         }
     }
 
-    /// With a plugin that has all kinds but those `without`.
-    fn agreement(without: &[&str]) -> Connection {
+    /// Of a plugin that has all kinds but those `without`, behind a host that carries those that
+    /// `carries`. `None`: there is no host.
+    fn agreement(without: &[&str], carries: Option<&dyn Fn(&Feature) -> bool>) -> Connection {
         let heph = heph_hello("heph").expect("heph's hello");
         let mut plugin = plugin_hello("toy", &[]).expect("the plugin's hello");
-        plugin.provides.retain(|name| !without.contains(&&**name));
-        let offer = Offer {
-            full: &heph,
-            features: features::ALL,
-            switches: &Switches::default(),
-            over: HephProtocol::over(Link::C { layer: 1 }),
+        let settle = |relay, plugin: &Hello| {
+            let offer = Offer {
+                full: &heph,
+                features: features::ALL,
+                switches: &Switches::default(),
+                over: Over::new(Link::Pipe, |_, _| true),
+                relay,
+            };
+            offer.settle(plugin).expect("a connection")
         };
-        offer.settle(&plugin).expect("a connection")
+        let own = settle(None, &plugin);
+        plugin.provides.retain(|name| !without.contains(&&**name));
+        let Some(carries) = carries else {
+            return settle(None, &plugin);
+        };
+        let carried = features::ALL.iter().filter(|f| carries(f));
+        let relay = Relay {
+            name: "a.host",
+            carries: &carried.map(|f| f.name.to_owned()).collect(),
+            own: &own,
+        };
+        settle(Some(relay), &plugin)
     }
 
     fn toy() -> PluginId {
@@ -579,11 +635,11 @@ mod tests {
     /// These have no object, and heph asks for it. The name is looked at before that.
     #[test]
     fn a_component_of_a_kind_that_is_on_is_used() {
-        let all = agreement(&[]);
+        let all = agreement(&[], None);
         for kind in kinds() {
             let misnamed = |name| {
                 let why = answer(&all, &[component(name, Some(kind.clone()))]).err();
-                let why = why.expect("it has no object").to_string();
+                let why = why.expect("it is skipped").to_string();
                 why.contains("name of the")
             };
             assert!(misnamed("Known"), "{kind:?}");
@@ -600,7 +656,7 @@ mod tests {
             let refused = answer(agreement, &[component]).err();
             refused.expect("a refusal").to_string()
         };
-        let all = agreement(&[]);
+        let all = agreement(&[], None);
         assert_eq!(
             refused(&all, component("later", None)),
             "a component has no kind"
@@ -608,7 +664,7 @@ mod tests {
         // It has said that it has none.
         for kind in kinds() {
             let (word, feature, _) = known(&kind);
-            let without = agreement(&[feature.name]);
+            let without = agreement(&[feature.name], None);
             assert_eq!(
                 refused(&without, component("it", Some(kind))),
                 format!("it has the {word} \"it\", and said that it has no such thing")
@@ -660,6 +716,60 @@ mod tests {
         // A provider need not say.
         let none = provider::state_schema_of("it", None);
         assert!(none.expect("no schema").is_none());
+    }
+
+    /// What a host does not carry is no fault of the plugin's, which cannot know it. It does without all
+    /// kinds but a provider, whose loss nobody would see.
+    #[test]
+    fn a_kind_that_the_host_does_not_carry_is_left_out() {
+        for kind in kinds() {
+            let (_, feature, _) = known(&kind);
+            let behind = agreement(&[], Some(&|f| f.name != feature.name));
+            // Of a name that would be refused, were it used.
+            let answered = answer(&behind, &[component("No Name", Some(kind))]);
+            if feature.name == "provider" {
+                // Said for the host, with no word of correcting the plugin.
+                let why = wrong(&toy(), answered.err().expect("a refusal"));
+                assert_eq!(why.reason.code(), "host_lacks_feature");
+                assert_eq!(
+                    why.to_string(),
+                    "plugin \"toy\" needs \"provider\", which host \"a.host\" does not carry."
+                );
+                continue;
+            }
+            let answered = answered.expect("an answer");
+            let name = "No Name".to_owned();
+            let kind = feature;
+            assert_eq!(answered.skipped, [Skipped { name, kind }]);
+            assert_eq!(answered.off, [(feature, OffReason::Host)]);
+            assert!(answered.components.is_empty());
+            // However many the plugin has of it, that is said once.
+            let two = [answered.skipped.clone(), answered.skipped].concat();
+            let said = format!(
+                "plugin \"toy\": host \"a.host\" does not carry \"{}\", so heph does without what \
+                 this plugin has of that kind.",
+                feature.name
+            );
+            assert_eq!(said_of_skipped(&toy(), &behind, &two), [(feature, said)]);
+        }
+    }
+
+    #[test]
+    fn what_is_left_out_is_listed_by_its_kind() {
+        let (hook, driver) = (&features::HOOK, &features::DRIVER);
+        let odd = [
+            ("later", hook),
+            ("a", driver),
+            ("", hook),
+            ("No Name", hook),
+        ];
+        let odd = odd.map(|(name, kind)| Skipped {
+            name: name.to_owned(),
+            kind,
+        });
+        assert_eq!(listed(&odd, hook), "later, unnamed, No Name");
+        assert_eq!(listed(&odd, driver), "a");
+        assert_eq!(listed(&odd, &features::RUNNER), "");
     }
 
     #[test]
