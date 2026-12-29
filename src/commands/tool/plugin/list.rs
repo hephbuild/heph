@@ -130,6 +130,12 @@ pub struct AssetRow {
     /// The selected variant's platform, `linux/amd64`; `null` for a
     /// platform-less one.
     platform: Option<String>,
+    /// This platform, when the asset has no file for it. For the text.
+    #[serde(skip)]
+    no_file_for: Option<String>,
+    /// The path of a `local` asset. For the text.
+    #[serde(skip)]
+    local_path: Option<String>,
 }
 
 impl From<&HostInfo> for HostRow {
@@ -150,6 +156,8 @@ impl From<&AssetInfo> for AssetRow {
             fetched: a.fetched,
             url: a.url.clone(),
             platform: a.platform.clone(),
+            no_file_for: a.no_file_for.clone(),
+            local_path: a.local_path.clone(),
         }
     }
 }
@@ -226,22 +234,68 @@ async fn execute_async(
 /// The kind column's width: the longest kind, `presenter`.
 const KIND_WIDTH: usize = 9;
 
-/// One header line per plugin (its name and where it came from); for a
-/// manifest plugin its version, its manifest and one line per host it runs
-/// on; then one indented line per
+/// The first line of `p`: its name and its version, or that it is a builtin.
+/// Both are the publisher's text, so they are escaped.
+fn header(p: &PluginRow<'_>) -> String {
+    let name = p.name.escape_debug();
+    match (&p.version, &p.manifest) {
+        (_, None) => format!("{name}  (builtin)"),
+        (Some(version), _) => format!("{name}  {}", version.escape_debug()),
+        (None, _) => name.to_string(),
+    }
+}
+
+/// `address`, or the file name alone when it lies beside `manifest`.
+fn beside<'a>(address: &'a str, manifest: &str) -> &'a str {
+    let dir = manifest.rsplit_once('/').map(|(dir, _)| dir);
+    match address.rsplit_once('/') {
+        Some((of, file)) if Some(of) == dir && !file.is_empty() => file,
+        _ => address,
+    }
+}
+
+/// An asset of the plugin whose manifest is at `manifest`: its name if
+/// `named`, its file, its platform, and whether it is here.
+fn asset_text(a: &AssetRow, manifest: &str, named: bool) -> String {
+    let mut columns = Vec::new();
+    columns.extend(named.then(|| a.name.clone()));
+    let address = a.url.as_ref().or(a.local_path.as_ref());
+    // A `local` asset can be the workspace root itself.
+    let address = address.filter(|address| !address.is_empty());
+    columns.extend(address.map(|address| beside(address, manifest).to_owned()));
+    // The selected variant's platform is always this machine's.
+    columns.extend(a.platform.iter().map(|p| format!("{p} (this machine)")));
+    columns.push(match (&a.no_file_for, a.fetched) {
+        (Some(platform), _) => format!("no file for {platform} (this machine)"),
+        (None, None) => "local (live)".to_owned(),
+        (None, Some(true)) => "downloaded".to_owned(),
+        (None, Some(false)) => "not downloaded yet".to_owned(),
+    });
+    columns.join("  ")
+}
+
+/// One header line per plugin (its name, and its version or that it is a
+/// builtin); for a manifest plugin its manifest, one `code` line per asset
+/// that is the plugin itself, as `entries` name it, and one line per host it
+/// runs on; then one indented line per
 /// component under the full name it is reachable by, a host it provides
 /// included, with the host that runs it where the plugin runs on several (a
 /// cache backend's line also names the schemes it serves, and is
 /// followed by one line per `https://` host suffix it claims); then the
-/// kinds this heph skipped, and its assets.
+/// kinds this heph skipped, and its other assets.
 pub fn render_text(rows: &[PluginRow<'_>]) -> Vec<String> {
     let mut lines = Vec::new();
     for p in rows {
-        lines.push(format!("{}  ({})", p.name, p.source));
-        if let (Some(version), Some(manifest)) = (&p.version, &p.manifest) {
+        lines.push(header(p));
+        if let Some(manifest) = &p.manifest {
             let live = if p.local { ", local (live)" } else { "" };
-            lines.push(format!("  {:<KIND_WIDTH$}  {version}", "version"));
             lines.push(format!("  {:<KIND_WIDTH$}  {manifest}{live}", "manifest"));
+        }
+        let manifest = p.manifest.as_deref().unwrap_or_default();
+        let (code, assets): (Vec<_>, Vec<_>) = p.assets.iter().partition(|a| a.startup);
+        for a in &code {
+            let code = asset_text(a, manifest, code.len() > 1);
+            lines.push(format!("  {:<KIND_WIDTH$}  {code}", "code"));
         }
         for h in &p.runs_on {
             let (host, requires) = (&h.name, &h.requires);
@@ -317,21 +371,9 @@ pub fn render_text(rows: &[PluginRow<'_>]) -> Vec<String> {
                 skipped_entry_text(key)
             ));
         }
-        for a in &p.assets {
-            let when = if a.startup { "start-up" } else { "lazy" };
-            let state = match a.fetched {
-                None => "local (live)",
-                Some(true) => "fetched",
-                Some(false) => "not fetched",
-            };
-            let mut line = format!("  {:<KIND_WIDTH$}  {}  {when}, {state}", "asset", a.name);
-            if let Some(platform) = &a.platform {
-                line.push_str(&format!("  {platform}"));
-            }
-            if let Some(url) = &a.url {
-                line.push_str(&format!("  {url}"));
-            }
-            lines.push(line);
+        for a in assets {
+            let asset = asset_text(a, manifest, true);
+            lines.push(format!("  {:<KIND_WIDTH$}  {asset}", "asset"));
         }
     }
     lines

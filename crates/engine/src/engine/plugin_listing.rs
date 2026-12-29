@@ -55,6 +55,10 @@ pub struct AssetInfo {
     pub url: Option<String>,
     /// The selected variant's platform, `None` for a platform-less one.
     pub platform: Option<String>,
+    /// This platform, when no variant serves it: the asset has no file here.
+    pub no_file_for: Option<String>,
+    /// Where a `local` asset is; `None` for any other.
+    pub local_path: Option<String>,
 }
 
 impl Engine {
@@ -103,8 +107,10 @@ pub fn describe(
     let mut local = false;
     let assets = m
         .assets
-        .keys()
-        .map(|name| {
+        .iter()
+        .map(|(name, asset)| {
+            let no_file = asset.select(platform).is_none();
+            let no_file_for = no_file.then(|| platform.to_string());
             let selected = m.select_asset(name, platform, base).ok();
             let platform = selected
                 .as_ref()
@@ -114,9 +120,11 @@ pub fn describe(
                 let variant = stored_variant(selected.as_ref()?.variant)?;
                 Some(is_fetched(&variant).unwrap_or(false))
             };
+            let mut local_path = None;
             let (url, fetched) = match selected.as_ref().map(|s| &s.source) {
-                Some(ResolvedSource::Local { .. }) => {
+                Some(ResolvedSource::Local { path }) => {
                     local = true;
+                    local_path = Some(shown_path(path, root));
                     (None, None)
                 }
                 Some(ResolvedSource::Url(url)) => {
@@ -131,6 +139,8 @@ pub fn describe(
                 fetched,
                 url,
                 platform,
+                no_file_for,
+                local_path,
             }
         })
         .collect();

@@ -269,9 +269,10 @@ fn plugin_list_json() {
     assert_eq!(
         text,
         vec![
-            "go  (plugin \"go\" 0.42.0 (manifest https://h/rel/go-plugin.json))",
-            "  version    0.42.0",
+            "go  0.42.0",
             "  manifest   https://h/rel/go-plugin.json",
+            "  code       lib  go-lib_linux_amd64.zst  linux/amd64 (this machine)  downloaded",
+            "  code       src  go-src.tar.zst  not downloaded yet",
             "  runs on    buildfile.starlark  requires 1",
             "  runs on    core.native  requires \"0.28.0\"",
             "  provider   go  (on core.native)",
@@ -279,32 +280,33 @@ fn plugin_list_json() {
             "  driver     go.test  (on core.native)",
             "  function   heph.go.mod  (on buildfile.starlark)",
             "  hooks      1  (on core.native)",
-            "  asset      lib  start-up, fetched  linux/amd64  https://h/rel/go-lib_linux_amd64.zst",
-            "  asset      protoc  lazy, not fetched  https://cdn.example/protoc.tar.zst",
-            "  asset      src  start-up, not fetched  https://h/rel/go-src.tar.zst",
-            "node  (plugin \"node\" 1.0.0 (manifest /ws/node/plugin.json))",
-            "  version    1.0.0",
+            "  asset      protoc  https://cdn.example/protoc.tar.zst  not downloaded yet",
+            "node  1.0.0",
             "  manifest   node/plugin.json, local (live)",
+            "  code       src  local (live)",
             "  runs on    buildfile.starlark  requires 1",
             "  function   heph.node.app",
-            "  asset      src  start-up, local (live)",
         ]
     );
 }
 
 #[test]
 fn components_are_listed_by_full_name_under_their_plugin() {
-    let (auth, go) = (auth(), go());
+    let go = PluginInfo {
+        source: "builtin plugin \"go\"".to_string(),
+        ..go()
+    };
+    let auth = auth();
     assert_eq!(
         render_text(&[PluginRow::new(&auth, None), PluginRow::new(&go, None)]),
         vec![
-            "auth  (builtin plugin \"auth\")",
+            "auth  (builtin)",
             "  driver     auth.credential",
             "  function   heph.auth.oidc",
             "  presenter  auth.netrc",
             "  presenter  auth.template",
             "  source     auth.env",
-            "go  (plugin \"go\" 0.42.0 (manifest https://h/rel/go-plugin.json))",
+            "go  (builtin)",
             "  provider   go",
             "  driver     go",
             "  driver     go.test",
@@ -312,6 +314,97 @@ fn components_are_listed_by_full_name_under_their_plugin() {
             "  hooks      1",
         ]
     );
+}
+
+/// `node` with `version` and `assets`, whose manifest is at `base`, on
+/// linux/amd64 with nothing downloaded, as text.
+fn node_text(base: ManifestBase, version: &str, assets: Value) -> Vec<String> {
+    let mut all = json!({"src": [{"url": "node-src.tar", "encoding": "tar", "checksum": SUM}]});
+    let more = assets.as_object().expect("assets").clone();
+    all.as_object_mut().expect("assets").extend(more);
+    let m = json!({
+        "manifest": 1, "name": "node", "version": version,
+        "host": {"name": "buildfile.starlark", "requires": 1},
+        "entries": {"functions": "src/functions.star"},
+        "assets": all,
+    });
+    let origin = match &base {
+        ManifestBase::Url(_) => ManifestOrigin::Url,
+        ManifestBase::Path(_) => ManifestOrigin::Path,
+    };
+    let m = parse_manifest_bytes(m.to_string().as_bytes(), "src", origin).expect("parses");
+    let platform = Platform::new("linux", "amd64");
+    let info = describe(&m, &base, &platform, Path::new(ROOT), |_| Some(false));
+    render_text(&[PluginRow::new(&node(), Some(&info))])
+}
+
+/// A file beside the manifest is shown by its name, any other by its whole
+/// address: for a url and for a path, in the workspace, at its root and
+/// outside it. The one asset that is the plugin is its `code`, unnamed.
+#[test]
+fn an_asset_beside_its_manifest_is_shown_by_file_name() {
+    let url = |url: &str| json!([{"url": url, "checksum": SUM}]);
+    let assets = json!({
+        "deep": url("sub/tool"),
+        "far": url("https://cdn.example/rel/tool"),
+        "near": [{"os": "linux", "arch": "amd64", "url": "tool", "checksum": SUM}],
+    });
+    let far = "  asset      far  https://cdn.example/rel/tool  not downloaded yet";
+    let near = "  asset      near  tool  linux/amd64 (this machine)  not downloaded yet";
+    let path = |p: &str| ManifestBase::Path(PathBuf::from(p));
+    for (base, deep) in [
+        (
+            ManifestBase::Url("https://u:pw@h/rel/node.json?token=a/b".to_owned()),
+            "https://h/rel/sub/tool",
+        ),
+        (path("/ws/rel/node.json"), "rel/sub/tool"),
+        (path("/ws/node.json"), "sub/tool"),
+        (path("/opt/rel/node.json"), "/opt/rel/sub/tool"),
+    ] {
+        let text = node_text(base, "1.0.0", assets.clone());
+        let deep = format!("  asset      deep  {deep}  not downloaded yet");
+        assert_eq!(text[2], "  code       node-src.tar  not downloaded yet");
+        assert_eq!(text[5..], [&deep, far, near], "{text:#?}");
+    }
+}
+
+/// A `local` asset is shown with where it is, and as live: the plugin's own
+/// files as its `code`, any other by name.
+#[test]
+fn a_local_asset_is_shown_where_it_is() {
+    let base = |p: &str| ManifestBase::Path(PathBuf::from(p));
+    let assets = json!({"src": [{"local": "src"}], "data": [{"local": "a/data.txt"}]});
+    let text = node_text(base("/ws/node/plugin.json"), "dev", assets);
+    assert_eq!(text[2], "  code       src  local (live)");
+    assert_eq!(text[5], "  asset      data  node/a/data.txt  local (live)");
+    // The workspace itself is the plugin.
+    let assets = json!({"src": [{"local": "."}]});
+    let text = node_text(base("/ws/plugin.json"), "dev", assets);
+    assert_eq!(text[2], "  code       local (live)");
+}
+
+/// An asset for other machines alone says so, and not that it can be
+/// downloaded.
+#[test]
+fn an_asset_without_a_file_for_this_machine_says_so() {
+    let assets = json!({"tool": [
+        {"os": "darwin", "arch": "arm64", "url": "tool-mac", "checksum": SUM},
+    ]});
+    let base = ManifestBase::Url("https://h/rel/node.json".to_owned());
+    let text = node_text(base, "1.0.0", assets);
+    assert_eq!(
+        text.last().map(String::as_str),
+        Some("  asset      tool  no file for linux/amd64 (this machine)")
+    );
+}
+
+/// The version is the publisher's: it neither reaches the terminal as a
+/// control sequence nor adds a line.
+#[test]
+fn a_version_is_shown_escaped() {
+    let base = ManifestBase::Url("https://h/rel/node.json".to_owned());
+    let text = node_text(base, "1\u{1b}[2J\n  status", json!({}));
+    assert_eq!(text[0], "node  1\\u{1b}[2J\\n  status");
 }
 
 /// A host that a plugin provides is a component of it, by full name. The host
@@ -362,17 +455,15 @@ fn credential_and_cache_kinds_are_listed_on_their_host() {
     assert_eq!(
         render_text(std::slice::from_ref(&row)),
         vec![
-            "cloud  (plugin \"cloud\" 2.0.0 (manifest https://h/rel/cloud-plugin.json))",
-            "  version    2.0.0",
+            "cloud  2.0.0",
             "  manifest   https://h/rel/cloud-plugin.json",
+            "  code       cloud-lib_linux_amd64.zst  linux/amd64 (this machine)  downloaded",
             "  runs on    core.native  requires \"0.28.0\"",
             "  backend    cloud.store  (objstore://, objs://)",
             "               https  {bucket}.api.**, api-*.store.example  (under store.example)",
             "               https  **  (under compat.example)",
             "  presenter  cloud.config",
             "  source     cloud.account",
-            "  asset      lib  start-up, fetched  linux/amd64  \
-             https://h/rel/cloud-lib_linux_amd64.zst",
         ]
     );
     let doc = json_of(vec![row]);
@@ -421,8 +512,7 @@ fn skipped_kinds_are_listed() {
              heph to use it",
             "  skipped    \"widgets\"  a kind of component this heph does not know; upgrade heph \
              to use it",
-            "  asset      lib  start-up, not fetched  https://h/rel/go-lib",
-            "  asset      ui  lazy, not fetched  https://h/rel/go-ui.tar",
+            "  asset      ui  go-ui.tar  not downloaded yet",
         ]
     );
     assert_eq!(

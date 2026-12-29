@@ -332,8 +332,11 @@ async fn plugin_list_asset_states() {
         json!(srv.url("/data"))
     );
     assert!(
-        text.iter()
-            .any(|l| l.starts_with("  asset      data  lazy, not fetched")),
+        text.iter().any(|l| l
+            == &format!(
+                "  asset      data  {}  not downloaded yet",
+                srv.url("/data")
+            )),
         "{text:#?}"
     );
     assert_eq!(srv.hits("/data"), 0, "listing fetches nothing");
@@ -353,7 +356,7 @@ async fn plugin_list_asset_states() {
     );
     assert!(
         text.iter()
-            .any(|l| l.starts_with("  asset      data  lazy, fetched")),
+            .any(|l| l == &format!("  asset      data  {}  downloaded", srv.url("/data"))),
         "{text:#?}"
     );
 }
