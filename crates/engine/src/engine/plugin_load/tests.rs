@@ -456,7 +456,7 @@ fn a_plugin_from_before_the_protocol_says_what_to_do() {
     ] {
         let loaded = e.engine.register_plugins_with(&[spec], &e.load);
         let err = loaded.expect_err("from before the protocol");
-        let refused = err.downcast_ref::<Refused>().expect("typed");
+        let refused = downcast_chain_ref::<Refused>(&err).expect("typed");
         assert_eq!(refused.reason, Reason::BuiltBeforeProtocol);
         assert_eq!(
             format!("{err:#}"),
@@ -507,7 +507,7 @@ fn every_stage_is_in_one_error_and_the_good_go_on() {
     };
     with_hosts(&mut e);
     let err = e.load(&specs).expect_err("four are bad");
-    let all = err.downcast::<hcore::hmemoizer::MultiError>();
+    let all = downcast_chain_ref::<hcore::hmemoizer::MultiError>(&err);
     let all: Vec<_> = (all.expect("one error for all").0.iter())
         .map(|why| format!("{why:#}"))
         .collect();
@@ -618,9 +618,7 @@ fn a_plugin_on_a_refused_host_says_whose_fault_it_is() {
                 to be wrong with \"guest\" itself: fix \"wasm\" first.";
     let entries = [guest.clone(), provider];
     let err = e.load(&entries).expect_err("both are refused");
-    let all = err
-        .downcast::<hcore::hmemoizer::MultiError>()
-        .expect("both");
+    let all = downcast_chain_ref::<hcore::hmemoizer::MultiError>(&err).expect("both");
     let guests = format!("{:#}", all.0[0]);
     assert!(guests.ends_with(says), "{guests}");
     let providers = format!("{:#}", all.0[1]);

@@ -371,7 +371,7 @@ async fn protocol_a_plugin_with_two_providers_is_refused() {
             at.display()
         )
     );
-    let refused = refused.downcast_ref::<Refused>();
+    let refused = downcast_chain_ref::<Refused>(&refused);
     assert_eq!(refused.expect("a refusal").reason.code(), "broken");
     assert!(engine.plugins().iter().all(|it| it.name != "every"));
     assert!(!engine.drivers_by_name.contains_key("every.makes"));
