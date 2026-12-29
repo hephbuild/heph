@@ -173,7 +173,7 @@ pub enum ToolCommands {
     /// Example: `heph tool plugin list --json`
     Plugin(plugin::PluginArgs),
     /// Print what a built plugin library requires of heph and its component
-    /// kinds, as JSON (release tooling: `tools/pluginmanifest`).
+    /// kinds, as JSON: what the author of a native plugin writes in its manifest.
     #[command(name = "probe-native", hide = true)]
     ProbeNative(probe_native::Args),
     /// Inspect anonymous usage telemetry

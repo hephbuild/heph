@@ -42,6 +42,12 @@ mod tests {
     use hplugin::provider::{ConfigRequest, Provider as _};
     use std::path::Path;
 
+    #[tokio::test]
+    async fn its_release_manifest_is_true() {
+        plugin_testkit::release_manifest::<HephPlugin>(env!("CARGO_MANIFEST_DIR"), &[])
+            .expect("true");
+    }
+
     /// Every component is there under its name, though nothing runs yet where
     /// the plugin is made.
     #[tokio::test]

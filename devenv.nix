@@ -182,15 +182,11 @@ let
   # Always a release build — it's a runtime artifact. The cdylib keeps its
   # native extension (.so on Linux, .dylib on macOS). The `manifest: 1` beside
   # it (one `local` variant for this machine, naming the sibling cdylib) is
-  # written by this tree's tools/pluginmanifest, whose `requires` and `entries`
-  # come from this tree's (debug) heph probing the installed library: `heph
-  # tool probe-native`. A `local` asset is only accepted from a `path:` entry.
-  # The go library's `create` needs `gotool`; its kinds do not depend on it.
-  installPluginOptions = p:
-    lib.optionalString (p == "go") "-options '{\"gotool\":\"host\"}' ";
+  # written by this tree's tools/pluginmanifest, from what the crate's
+  # heph-plugin.json says. A `local` asset is only accepted from a `path:`
+  # entry.
   installPlugin = p: ''
     cargo build --release -p plugin-${p}-cdylib
-    cargo build -p heph --bin heph
     target="$(target-dir .)"
     root="$(dirname "$(cargo locate-project --workspace --message-format plain)")"
     if [ "$(uname -s)" = "Darwin" ]; then
@@ -206,7 +202,7 @@ let
     cp "$lib" "$dest/$name.new"
     mv -f "$dest/$name.new" "$dest/$name"
     ( cd "$root/tools/pluginmanifest" \
-        && go run . -heph "$target/debug/heph" -name ${p} ${installPluginOptions p}-local "$name" \
+        && go run . -crate "$root/crates/plugin-${p}-cdylib" -name ${p} -local "$name" \
              -out "$dest/heph-${p}-plugin.json" )
     echo "installed ${p} plugin -> $dest"
   '';

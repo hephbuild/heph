@@ -13,6 +13,7 @@ anyhow = "1.0.104"
 hcore = { package = "core", path = "../core" }
 hengine = { package = "engine", path = "../engine", features = ["test-support"] }
 hplugin = { package = "plugin", path = "../plugin", features = ["in-tree", "test-support"] }
+hproc = { package = "proc", path = "../proc" }
 plugin-runtime = { path = "../plugin-runtime", features = ["test-support"] }
 plugin-sdk = { path = "../plugin-sdk" }
 serde_json = "1"

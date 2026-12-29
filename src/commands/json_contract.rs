@@ -88,7 +88,7 @@ pub const NO_JSON: &[Exempt] = &[
     Exempt {
         path: "tool probe-native",
         refusal: Refusal::NoFlags,
-        reason: "hidden; its output is always one JSON object, which tools/pluginmanifest reads",
+        reason: "hidden; its output is always one JSON object, which heph-bench reads",
     },
     Exempt {
         path: "__auth-helper",

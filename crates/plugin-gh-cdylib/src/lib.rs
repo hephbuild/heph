@@ -56,6 +56,12 @@ mod tests {
     use super::*;
     use plugin_testkit::{Load, load, loaded_with};
 
+    #[tokio::test]
+    async fn its_release_manifest_is_true() {
+        plugin_testkit::release_manifest::<HephPlugin>(env!("CARGO_MANIFEST_DIR"), &[])
+            .expect("true");
+    }
+
     /// Every component is there under its name, whatever the hook's options say.
     #[tokio::test]
     async fn every_component_is_there() {

@@ -258,9 +258,9 @@ pub struct NativeProbe {
     pub kinds: Vec<String>,
 }
 
-/// Ask the shipped `heph` what `lib` exports (`heph tool probe-native`), the
-/// way `tools/pluginmanifest` does before it writes a manifest. `options` is
-/// the plugin's options as JSON, for a library whose `create` needs one.
+/// Ask the shipped `heph` what `lib` exports (`heph tool probe-native`).
+/// `options` is the plugin's options as JSON, for a library whose `create`
+/// needs one.
 pub fn probe_native(lib: &Path, options: Option<&str>) -> Result<NativeProbe> {
     let dist = Dist::locate();
     let mut cmd = Command::new(dist.heph());

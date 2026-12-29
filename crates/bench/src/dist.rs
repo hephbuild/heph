@@ -92,8 +92,7 @@ struct NativeProbe {
 /// Write the go plugin's `manifest: 1` beside its cdylib in the dist root
 /// (a `local` asset must sit beside its manifest) and return its path.
 /// `requires` and `entries` come from the dist's own `heph` probing the
-/// library, the same answer `tools/pluginmanifest` publishes, so each side
-/// of a comparison describes its own library.
+/// library, so each side of a comparison describes its own library.
 fn write_go_manifest(dist: &Dist) -> Result<PathBuf> {
     let file = format!("heph-go-plugin.{DYLIB_EXT}");
     let dylib = dist.plugin("go");

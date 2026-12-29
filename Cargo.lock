@@ -5825,6 +5825,7 @@ dependencies = [
  "plugin-example",
  "plugin-runtime",
  "plugin-sdk",
+ "proc",
  "serde_json",
  "tempfile",
  "tokio",

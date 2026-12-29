@@ -2,7 +2,7 @@
 
 These files are the written record of what heph has promised to the plugins that people have built. They
 are plain text because CI compares them with `master` (`scripts/protocol-frozen.sh`), and because a tool
-in any language can read them.
+in any language can read them: `tools/pluginmanifest`, in Go, reads the ledger.
 
 | File | What it records | What changes it |
 |---|---|---|

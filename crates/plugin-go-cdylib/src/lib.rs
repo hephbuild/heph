@@ -108,6 +108,14 @@ mod tests {
         loaded_with(load, build).map(drop)
     }
 
+    /// The plugin is not made without `gotool`. Its kinds are the same with any.
+    #[tokio::test]
+    async fn its_release_manifest_is_true() {
+        let options = [("gotool", "host")];
+        plugin_testkit::release_manifest::<HephPlugin>(env!("CARGO_MANIFEST_DIR"), &options)
+            .expect("true");
+    }
+
     fn files(dir: &Path) -> Vec<String> {
         let mut names: Vec<_> = fs::read_dir(dir)
             .expect("read_dir")
