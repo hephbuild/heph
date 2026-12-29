@@ -139,11 +139,12 @@ pass_c_tsan() {
 # `cargo $1` with the pinned nightly, in a target directory that no other build
 # uses. kache is off: it knows neither Miri nor a rebuilt standard library. The
 # shell's feature unification is off: it would build the whole workspace's
-# features, with crates neither checker can take.
+# features, with crates neither checker can take. CI's `NEXTEST_PROFILE` is off:
+# the planted crate has no such profile, and the real tests name theirs.
 nightly() {
   local subcommand=$1
   shift
-  env -u __CARGO_TEST_CHANNEL_OVERRIDE_DO_NOT_USE_THIS \
+  env -u __CARGO_TEST_CHANNEL_OVERRIDE_DO_NOT_USE_THIS -u NEXTEST_PROFILE \
     -u CARGO_UNSTABLE_FEATURE_UNIFICATION -u CARGO_RESOLVER_FEATURE_UNIFICATION \
     RUSTC_WRAPPER= \
     nix --extra-experimental-features nix-command \

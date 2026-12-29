@@ -218,11 +218,14 @@ case "$*" in
     echo 'ThreadSanitizer: data race'; echo 'Undefined Behavior'; exit 1" ;;
   *--no-tests=fail*) [ -z "$EMPTY" ] || does="exit 4" ;;
 esac
+# The planted crate has no `.config/nextest.toml`, so no profile of heph's.
+[ -z "$NEXTEST_PROFILE" ] || case "$*" in *nextest*/planted/*) does="exit 96" ;; esac
 [ -n "$out" ] || eval "$does"
 printf '#!/bin/sh\n%s\n' "$does" > "$out" && chmod +x "$out"
 "#;
 
-/// The exit code and the output of `run.sh` with fake tools.
+/// The exit code and the output of `run.sh` with fake tools, and with the
+/// profile that `heph.yml` sets for every job.
 fn run_sh(passes: &[&str], env: &[(&str, &str)]) -> (Option<i32>, String) {
     let dir = tempfile::tempdir().expect("tempdir");
     let programs = dir.path().join("programs");
@@ -244,6 +247,7 @@ fn run_sh(passes: &[&str], env: &[(&str, &str)]) -> (Option<i32>, String) {
         .env("HEPH_C_LAYER_PROGRAMS", &programs)
         .env_remove("HEPH_C_LAYER_TESTS")
         .envs([("REAL", "0"), ("SILENT", "nothing"), ("EMPTY", "")])
+        .env("NEXTEST_PROFILE", "ci")
         .envs(env.iter().copied())
         .output()
         .expect("running run.sh");
