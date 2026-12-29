@@ -1,18 +1,33 @@
-//! A plugin host belongs to the plugin that provides it, never to the binary.
+//! heph's own hosts are no exception: whoever writes a plugin host, builtin or
+//! not, writes a `host_api::Adapter`.
 //!
-//! A host is one of a plugin's parts (`PluginParts::with_host`), and all it
-//! takes to write one is in `crates/plugin-runtime`. A `PluginHost` implemented in
-//! the root crate is a plugin that only the binary can assemble: it would work,
-//! and no other plugin could do the same.
+//! `PluginHost` is what the engine asks of any host, and is none of an
+//! author's business. A builtin that implements it would work, and no third
+//! party could do the same: it is given what a plugin's library can't have (the
+//! engine's walker, its codegen index, its plugin store's paths).
 //!
-//! What it scans: the non-test code of the root crate's `src/`. A test may
-//! implement a host of its own there.
+//! What it scans: the non-test code of every crate. A test may implement a
+//! host of its own there.
 
+use super::execrunner_gate::repo_root;
 use super::plugin_agnostic_gate::{Scanned, non_test_sources, scan};
 
-/// The lines of `source` at which an `impl .. PluginHost for ..` names the
-/// trait, however the header is broken into lines.
-fn hosts_implemented(source: &Scanned) -> Vec<usize> {
+/// Everything that is a `PluginHost`, by its file and the type that is it.
+const HOSTS: [(&str, &str); 3] = [
+    // `core.native`, which opens a plugin's library.
+    (
+        "crates/engine/src/engine/plugin_host/native.rs",
+        "NativeHost",
+    ),
+    // The bridge to an `Adapter` that is linked into heph.
+    ("crates/plugin-runtime/src/adapter.rs", "Linked"),
+    // The bridge to a host in a plugin's library, behind the protocol.
+    ("crates/plugin-runtime/src/components/host.rs", "RemoteHost"),
+];
+
+/// Each `impl .. PluginHost for X` of `source`, however the header is broken
+/// into lines: its line and `X`.
+fn hosts_implemented(source: &Scanned) -> Vec<(usize, &str)> {
     let words: Vec<(usize, &str)> = source
         .code
         .iter()
@@ -23,37 +38,53 @@ fn hosts_implemented(source: &Scanned) -> Vec<usize> {
         })
         .collect();
     words
-        .windows(2)
-        .filter_map(|pair| match pair {
-            [(line, "PluginHost"), (_, "for")] => Some(*line),
+        .windows(3)
+        .filter_map(|three| match three {
+            [(line, "PluginHost"), (_, "for"), (_, of)] => Some((*line, *of)),
             _ => None,
         })
         .collect()
 }
 
-#[test]
-fn the_binary_implements_no_plugin_host() {
-    let sources = non_test_sources(&["."]);
-    assert!(
-        sources.len() > 50,
-        "scanned only {} files: the crate layout changed and this gate now \
-         covers almost nothing",
-        sources.len()
-    );
-    let offenders: Vec<String> = sources
-        .iter()
-        .flat_map(|(rel, source)| {
-            hosts_implemented(source)
-                .into_iter()
-                .map(move |line| format!("{}:{line}", rel.display()))
-        })
+/// The root crate and every crate of `crates/`.
+fn all_crates() -> Vec<String> {
+    let crates = std::fs::read_dir(repo_root().join("crates")).expect("list the crates");
+    let mut all: Vec<_> = crates
+        .map(|entry| entry.expect("a crate").file_name())
+        .map(|name| format!("crates/{}", name.to_str().expect("UTF-8")))
         .collect();
+    all.sort_unstable();
+    all.push(".".to_owned());
+    all
+}
+
+#[test]
+fn only_three_things_are_a_plugin_host() {
+    let crates = all_crates();
+    let crates: Vec<&str> = crates.iter().map(String::as_str).collect();
+    let sources = non_test_sources(&crates);
     assert!(
-        offenders.is_empty(),
-        "the root crate implements a plugin host:\n  {}\n\nMove it to the crate \
-         of the plugin that provides it, and return it from that plugin's parts \
-         with `PluginParts::with_host` (as `pluginbuildfile::plugin_parts` does).",
-        offenders.join("\n  ")
+        crates.len() > 40 && sources.len() > 500,
+        "scanned only {} files of {} crates: the layout changed and this gate \
+         now covers almost nothing",
+        sources.len(),
+        crates.len()
+    );
+    let mut found: Vec<(String, &str)> = Vec::new();
+    for (file, source) in &sources {
+        let file = file.display().to_string();
+        let file = file.strip_prefix("./").unwrap_or(&file);
+        let of = hosts_implemented(source).into_iter();
+        found.extend(of.map(|(_, of)| (file.to_owned(), of)));
+    }
+    found.sort_unstable();
+    let known = HOSTS.map(|(file, of)| (file.to_owned(), of));
+    assert_eq!(
+        found, known,
+        "what implements `PluginHost` has changed. Write a host as a third \
+         party does: implement `host_api::Adapter`, and return it from its \
+         plugin's parts with `PluginParts::with_adapter` (as \
+         `pluginbuildfile::plugin_parts` does)"
     );
 }
 
@@ -74,5 +105,5 @@ impl NotAPluginHost for D {}
 mod tests { impl PluginHost for E {} }
 "#,
     );
-    assert_eq!(hosts_implemented(&source), [3, 4]);
+    assert_eq!(hosts_implemented(&source), [(3, "A"), (4, "B")]);
 }

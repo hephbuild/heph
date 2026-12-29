@@ -18,7 +18,8 @@ hmodel = { package = "model", path = "../model" }
 hwalk = { package = "walk", path = "../walk" }
 hproc = { package = "proc", path = "../proc" }
 hplugin = { package = "plugin", path = "../plugin" }
-# The host this plugin provides, and what it reads a plugin's files from.
+# What the author of any plugin host writes against, as this plugin's is.
+host-api = { path = "../host-api" }
 hplugin-runtime = { package = "plugin-runtime", path = "../plugin-runtime" }
 hbuiltins = { package = "builtins", path = "../builtins" }
 hplugin_query = { package = "plugin-query", path = "../plugin-query" }

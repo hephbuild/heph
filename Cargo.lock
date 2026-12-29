@@ -5311,6 +5311,7 @@ dependencies = [
  "enclose",
  "futures",
  "glob",
+ "host-api",
  "lsp-server",
  "lsp-types",
  "model",

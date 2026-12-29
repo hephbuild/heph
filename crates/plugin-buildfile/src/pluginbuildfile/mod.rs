@@ -69,7 +69,7 @@ pub fn plugin_parts(
     .with_shadowed_checks(shadowed);
     let parts = PluginParts::default()
         .with_provider(Box::new(provider))
-        .with_host(scripted::HOST_LOCAL, Arc::new(scripted::host::StarlarkHost));
+        .with_adapter(Arc::new(scripted::host::StarlarkHost))?;
     Ok(checks::targets::CheckKind::ALL
         .into_iter()
         .fold(parts, |parts, kind| {
