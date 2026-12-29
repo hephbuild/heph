@@ -9,19 +9,22 @@ mod adapter;
 mod asset;
 mod components;
 mod guest;
-mod hashed;
 mod kind;
+#[cfg(feature = "unstable-relay")]
+mod relay;
 mod tree;
 
-pub use adapter::{Adapter, AdapterInfo, RequiresError, Revision};
+pub use adapter::{Adapter, AdapterInfo, RequiresError};
 pub use asset::GuestAsset;
-pub use components::{Components, GuestCode};
+pub use components::Components;
 pub use guest::{Guest, GuestFiles, WalkIgnore};
 pub use kind::ComponentKind;
+#[cfg(feature = "unstable-relay")]
+pub use relay::{GuestEnd, HephEnd, Relay, RelayInfo};
 pub use tree::{FileDigest, NoSuchFile, PluginTree, VerifiedFile};
 
 /// For heph and the SDK alone.
 #[doc(hidden)]
 pub use {
-    adapter::AdapterHost, adapter::check_lengths, asset::Directory, components::ComponentParts,
+    adapter::AdapterHost, adapter::check_summary, asset::Directory, components::ComponentParts,
 };

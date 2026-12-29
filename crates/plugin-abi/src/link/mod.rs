@@ -146,6 +146,7 @@ mod entry;
 mod future;
 mod gate;
 mod one_copy;
+pub mod relay;
 mod table;
 #[cfg(test)]
 mod tests;

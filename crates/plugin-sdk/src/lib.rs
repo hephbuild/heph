@@ -43,8 +43,21 @@ pub mod cache_backend {
 /// Hosts, on which other plugins run.
 pub mod host {
     pub use host_api::{
-        Adapter, AdapterInfo, ComponentKind, Components, Guest, GuestAsset, GuestCode, GuestFiles,
-        NoSuchFile, RequiresError, Revision,
+        Adapter, AdapterInfo, ComponentKind, Components, Guest, GuestAsset, GuestFiles, NoSuchFile,
+        RequiresError,
+    };
+}
+
+/// A host whose guests speak heph's plugin protocol themselves ([`Plugin::relay`]). Unstable: it can
+/// change in any release.
+#[cfg(feature = "unstable-relay")]
+pub mod relay {
+    pub use crate::serve::relay::{encode_error, pass_guest_on, pass_heph_on};
+    pub use host_api::{GuestEnd, HephEnd, Relay, RelayInfo};
+    // What the two ends are made of: an `Object` is served, a `Remote` is called.
+    pub use plugin_abi::link::{
+        Cancel, Failure, Message, Object, Outcome, Payload, Peer, Ref, Refs, Refusal, Remote,
+        ReplyFuture, Request, Start, Started,
     };
 }
 

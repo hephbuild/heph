@@ -191,6 +191,8 @@ pub(super) fn reply(
         sources,
         backends,
         adapters,
+        #[cfg(feature = "unstable-relay")]
+        relays,
     } = built;
     let features = &cx.terms().features;
     let on = Kinds { plugin, features };
@@ -214,6 +216,8 @@ pub(super) fn reply(
         it.name().to_owned()
     })?;
     let adapters = on.usable(&features::HOST, adapters, |it| host::name(&**it))?;
+    #[cfg(feature = "unstable-relay")]
+    let relays = on.usable(&features::HOST, relays, |it| super::relay::name(&**it))?;
     let mut to = Components {
         plugin,
         workspace_root,
@@ -231,6 +235,8 @@ pub(super) fn reply(
     sources.serve(&mut to)?;
     backends.serve(&mut to)?;
     adapters.serve(&mut to)?;
+    #[cfg(feature = "unstable-relay")]
+    relays.serve(&mut to)?;
     let reply = pb::CreateReply {
         agreed: Some(cx.line().agreed().to_vec()),
         components: to.served,

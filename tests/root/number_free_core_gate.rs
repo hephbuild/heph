@@ -51,11 +51,18 @@ const ALLOWED: [(&str, &str, &str); 3] = [
 ];
 
 /// What a crate may hand on of `plugin-abi`, so that whoever depends on it can name that too.
-const HANDED_ON: [(&str, &str, &str); 1] = [(
-    "crates/plugin-sdk/src/serve/mod.rs",
-    "pub use plugin_abi::capi;",
-    "`export!` writes the C entry with it, and the C layer has no number",
-)];
+const HANDED_ON: [(&str, &str, &str); 2] = [
+    (
+        "crates/plugin-sdk/src/serve/mod.rs",
+        "pub use plugin_abi::capi;",
+        "`export!` writes the C entry with it, and the C layer has no number",
+    ),
+    (
+        "crates/plugin-sdk/src/lib.rs",
+        "pub use plugin_abi::link::{",
+        "a relay calls and serves objects of the link, which knows bytes and no number",
+    ),
+];
 
 fn is_ident(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'

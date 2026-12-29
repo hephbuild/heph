@@ -363,6 +363,18 @@ impl Conn {
         refs: Refs,
     ) -> Result<Message, Failure> {
         Scope::assert_may_call(self);
+        self.call_unchecked(id, op, data, refs)
+    }
+
+    /// [`call`](Self::call) for a relay, which cannot know whether the op is a one-way one: that may be
+    /// sent from anywhere.
+    pub(super) fn call_unchecked(
+        &'static self,
+        id: u64,
+        op: u32,
+        data: &[u8],
+        refs: Refs,
+    ) -> Result<Message, Failure> {
         let (Some(_used), Some(transport)) = (self.enter(), self.transport.get()) else {
             return Err(Failure::Gone);
         };

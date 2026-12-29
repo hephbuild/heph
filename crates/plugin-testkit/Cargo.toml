@@ -11,6 +11,8 @@ workspace = true
 [dependencies]
 anyhow = "1.0.104"
 hcore = { package = "core", path = "../core" }
+# The path of an entry in its plugin.
+hmodel = { package = "model", path = "../model" }
 hengine = { package = "engine", path = "../engine", features = ["test-support"] }
 hplugin = { package = "plugin", path = "../plugin", features = ["in-tree", "test-support"] }
 hproc = { package = "proc", path = "../proc" }

@@ -9,6 +9,8 @@ workspace = true
 [features]
 # See `plugin`'s.
 in-tree = []
+# `Relay`, which no real relay has used yet. It can change in any release.
+unstable-relay = []
 
 # What ends up in every plugin through `plugin-sdk`: never heph's side of the
 # protocol (`plugin-runtime`), what opens libraries, or the store.
@@ -22,7 +24,7 @@ hplugin = { package = "plugin", path = "../plugin" }
 hmodel = { package = "model", path = "../model" }
 anyhow = "1.0.104"
 async-trait = "0.1.92"
-# `Asset`, which a tree is made from.
+# `Asset`, which a tree is made from, and the objects of a relay.
 plugin-abi = { path = "../plugin-abi" }
 # What a manifest requires of the host.
 serde_json = "1.0"
@@ -31,5 +33,7 @@ sha2 = "0.11"
 hex = "0.4"
 
 [dev-dependencies]
+# So that `cargo test -p host-api` has `Relay`.
+host-api = { path = ".", features = ["unstable-relay"] }
 futures = "0.3.34"
 tempfile = "3"

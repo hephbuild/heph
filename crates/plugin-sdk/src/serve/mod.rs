@@ -28,6 +28,8 @@ mod logs;
 mod presenter;
 mod processes;
 mod provider;
+#[cfg(feature = "unstable-relay")]
+pub(crate) mod relay;
 mod run;
 mod runner;
 pub(crate) mod runs;
@@ -77,6 +79,8 @@ pub struct Plugin {
     sources: Kind<Arc<dyn CredentialSource>>,
     backends: Kind<Arc<dyn CacheBackendFactory>>,
     adapters: Kind<Arc<dyn Adapter>>,
+    #[cfg(feature = "unstable-relay")]
+    relays: Kind<Arc<dyn host_api::Relay>>,
 }
 
 impl Plugin {
@@ -153,6 +157,18 @@ impl Plugin {
     #[must_use]
     pub fn adapter(mut self, adapter: Arc<dyn Adapter>) -> Self {
         self.adapters.add(adapter, host::serve);
+        self
+    }
+
+    /// A host that passes messages on, to guests that speak heph's plugin protocol themselves. Else as
+    /// [`adapter`](Self::adapter). Only `open` is a call here, so whatever else the relay logs or starts
+    /// is the host's.
+    ///
+    /// Unstable: it can change in any release.
+    #[cfg(feature = "unstable-relay")]
+    #[must_use]
+    pub fn relay(mut self, relay: Arc<dyn host_api::Relay>) -> Self {
+        self.relays.add(relay, relay::serve);
         self
     }
 }
