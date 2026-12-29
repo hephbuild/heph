@@ -792,6 +792,7 @@ keys print different documents. Without it none of these is written:
 | `key_format` | the key's format, which the `hashin` begins with (`k4`) |
 | `driver` | the driver's name |
 | `def_hash` | the driver's hash of the target's definition, in hex. It covers the options that decide the output, whichever those are for the driver. `heph inspect def` prints what the driver read |
+| `hosts` | the plugin hosts below the driver's plugin that have a part in what its targets produce, `{host, revision}`, the outermost first. They are in the key beside `def_hash`. Empty for most targets |
 | `references` | each kind of `${…}` that heph resolves in the target's options, once, `{kind, text}`: `kind` is `read`, `runtime_read`, `src`, `resource` or `endpoint`. `text` is the whole reference, such as `${resource:cpu}`, for a `resource` or an `endpoint`, and null for the others: the key holds no address there, and what a `read` or a `src` brings is among the `inputs` |
 | `outputs` | each output group the target declares, `{group, paths}`, sorted by group |
 | `support_files` | the support files it declares, a list of paths |
@@ -804,7 +805,7 @@ kind, then path. These are the paths the target declares; `heph inspect outputs`
 lists the files a run made.
 
 The text output has, after the key, the lines `driver …` and `def_hash …`, one
-`reference …` per reference, `output|<group>` per group with an indented line
+`host <name> revision "…"` per host, one `reference …` per reference, `output|<group>` per group with an indented line
 per path (`file p/k.txt`, and `not_collected` behind one that is not), and
 `support_files` with its paths when there are any. Then comes one
 line per input (`//p:a (via //p:G|lib) id=dep|one selection=all`, and

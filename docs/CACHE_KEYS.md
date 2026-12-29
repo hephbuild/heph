@@ -303,7 +303,9 @@ hashes it into its def hash:
 - **The machine**: the operating system and the architecture. In every key they
   would end the sharing between Linux and macOS.
 - **The target's own name**, which a run can read in its def.
-- **The plugin's own options** in `.hephconfig`.
+- **The plugin's own options** in `.hephconfig`, its **code**, and the version of
+  the host it runs on. heph puts nothing of a host or of a guest's code into a
+  key ([PLUGINS.md](PLUGINS.md#writing-a-host)).
 - **The order** of the outputs, of a group's paths, of the support files and of
   an input's filters. The key sorts them, and a run gets them as the def has
   them.

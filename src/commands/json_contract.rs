@@ -588,6 +588,7 @@ mod tests {
             "ExplainRow" => Derived(crate::engine::file_view::ExplainRow::__OUTPUT_SHAPE),
             "ExplainCode" => Derived(crate::engine::file_view::ExplainCode::__OUTPUT_SHAPE),
             "PatternRow" => Derived(crate::engine::file_view::PatternRow::__OUTPUT_SHAPE),
+            "HostRevision" => Derived(crate::engine::guest_hash::HostRevision::__OUTPUT_SHAPE),
             "KeyReference" => Derived(crate::engine::key_record::KeyReference::__OUTPUT_SHAPE),
             "KeyReferenceKind" => {
                 Derived(crate::engine::key_record::KeyReferenceKind::__OUTPUT_SHAPE)

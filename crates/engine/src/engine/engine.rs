@@ -838,6 +838,9 @@ pub struct Driver {
     /// handover itself, right before the inner driver spawns
     /// (`RunOptions::fire_handover`). For a plain driver the engine fires it.
     pub managed: bool,
+    /// The hosts it runs on that have a part in what its targets produce, the
+    /// outermost first: folded into the def hash of each of them.
+    pub(crate) hosts: Arc<[crate::engine::guest_hash::HostRevision]>,
 }
 
 /// Create the home if needed and make it ignore itself: a `<home>/.gitignore`
@@ -1759,6 +1762,7 @@ impl Engine {
                 name: full,
                 driver,
                 managed,
+                hosts: Arc::default(),
             }));
         }
 

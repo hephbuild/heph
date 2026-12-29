@@ -133,6 +133,8 @@ tempfile = "3.27"
 # `test-support` for the integration tests under `tests/`, so `cargo test -p
 # engine` builds them with it whatever else is selected.
 engine = { path = ".", features = ["test-support"] }
+# `load::linked`: a plugin with a host that is linked in.
+hplugin-runtime = { package = "plugin-runtime", path = "../plugin-runtime", features = ["test-support"] }
 hplugin-buildfile = { package = "plugin-buildfile", path = "../plugin-buildfile" }
 # The plugin protocol's schema and `protocol/marks.txt`, and messages of it changed
 # field by field (`meta/tests/protocol_key.rs`). protogen depends on no crate of heph.

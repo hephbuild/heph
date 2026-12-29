@@ -369,6 +369,9 @@ inspect hashin	addr	string	free	default
 inspect hashin	def_hash	string?	free	default
 inspect hashin	driver	string?	free	default
 inspect hashin	hashin	string	free	default
+inspect hashin	hosts	[object]?	free	default
+inspect hashin	hosts[].host	string	free	default
+inspect hashin	hosts[].revision	string	free	default
 inspect hashin	inputs	[object]?	free	default
 inspect hashin	inputs[].addr	string	free	default
 inspect hashin	inputs[].address_keyed	bool	free	default
