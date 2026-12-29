@@ -350,11 +350,81 @@ fn hephs_diagnostic_is_never_shown_as_a_plugins() {
     others.extend(holding(&exited()));
     others.push(around(absent(known(), Why::Predates)));
     for error in others {
-        let sent = error_from_heph(&error, &on());
+        let sent = error_from_heph(&error, &on(), None);
         assert_eq!(sent, message(&error));
-        let below = error_from_heph(&error.context(full()), &on());
+        let below = error_from_heph(&error.context(full()), &on(), None);
         assert_eq!(below.typed, sent.typed);
     }
+}
+
+const SECRET: &str = "tok-0123456789";
+
+fn blanked(error: &anyhow::Error) -> pb::Error {
+    let blank = |text: &mut String| *text = text.replace(SECRET, "[redacted]");
+    error_from_heph(error, &on(), Some(&blank))
+}
+
+/// In a text above the typed error, in its own words and in one below, also in an error that a memoizer
+/// shares. What the engine asks of the error, and every other text, is as it was.
+#[test]
+fn a_blanked_error_is_still_what_it_was() {
+    let failed = ProcessFailed::new(format!("exit status: 3 of {SECRET}"), Some(Exit::Code(3)));
+    let reworded = MissingFeature {
+        feature: known().name.to_owned(),
+        lacks: None,
+        message: Some(format!("no way for {SECRET}")),
+    };
+    let around = |typed: anyhow::Error| {
+        let texts = format!("reading //p:a in /x with {SECRET}");
+        nest(typed.context(texts)).context(format!("outer {SECRET}"))
+    };
+    let below = || anyhow::anyhow!("io: {SECRET}");
+    for error in [
+        around(below().context(CancelledError)),
+        around(below().context(ring())),
+        around(below().context(failed)),
+        around(below().context(reworded)),
+        around(below()),
+    ] {
+        let sent = blanked(&error);
+        let has = format!("{sent:?}");
+        assert!(!has.contains(SECRET), "{has}");
+        let back = read::<pb::Error>(&sent.encode_to_vec(), &on());
+        assert_eq!(facts(&back), facts(&error));
+        let texts = chain(&error).into_iter();
+        let texts: Vec<_> = texts.map(|t| t.replace(SECRET, "[redacted]")).collect();
+        assert_eq!(chain(&back), texts);
+        let missing = |error: &anyhow::Error| Some(find::<MissingFeature>(error)?.feature.clone());
+        assert_eq!(missing(&back), missing(&error));
+    }
+}
+
+/// The middle of a long text is cut out. A secret where the cut goes through would leave a half.
+#[test]
+fn a_secret_is_blanked_before_the_cut() {
+    let half = (ERROR_TEXT_MAX_BYTES - "…".len()) / 2;
+    for at in half - SECRET.len()..=half {
+        let text = format!("{}{SECRET}{}", "x".repeat(at), "y".repeat(half * 2));
+        let sent = blanked(&anyhow::Error::msg(text));
+        let [text] = &*sent.frames else {
+            panic!("{} texts", sent.frames.len());
+        };
+        assert!(text.len() <= ERROR_TEXT_MAX_BYTES, "{at}");
+        assert!(!text.contains("tok"), "{at}");
+    }
+}
+
+/// A plugin asks for the feature by this name, so it is no secret even if somebody's password is in it.
+#[test]
+fn a_features_name_is_not_blanked() {
+    let error = anyhow::Error::msg(absent(known(), Why::Predates));
+    let blank = |text: &mut String| *text = "gone".to_owned();
+    let sent = error_from_heph(&error, &on(), Some(&blank));
+    let Some(Typed::Absent(sent)) = sent.typed else {
+        panic!("{sent:?}");
+    };
+    assert_eq!(sent.feature.as_deref(), Some(known().name));
+    assert_eq!(sent.message.as_deref(), Some("gone"));
 }
 
 #[test]

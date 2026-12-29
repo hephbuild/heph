@@ -443,7 +443,7 @@ fn a_material_is_shown_by_no_debug_output() {
         fields: BTreeMap::from([("token".to_owned(), SECRET.to_owned())]),
         ..Default::default()
     };
-    let reply = material_reply_to_pb(Ok(material.clone()), &f);
+    let reply = material_reply_to_pb(Ok(material.clone()), &f, None);
     assert!(!format!("{reply:?}").contains(SECRET), "{reply:?}");
     let back = material_reply_from_pb(sent(&reply), &f).expect("a material");
     assert_eq!(back, material);
@@ -455,7 +455,7 @@ fn a_material_is_shown_by_no_debug_output() {
 fn a_skip_comes_back_on_the_failure_of_the_op() {
     let f = on();
     let skip = BackendFailure::skip(anyhow::anyhow!("lapsed"));
-    let got = material_reply_from_pb(sent(&material_reply_to_pb(Err(skip), &f)), &f)
+    let got = material_reply_from_pb(sent(&material_reply_to_pb(Err(skip), &f, None)), &f)
         .expect_err("no material");
     assert_eq!(BackendFailure::kind_of(&got), FailureKind::Skip);
     let of_a_library: Box<dyn std::error::Error + Send + Sync> = got.into();
@@ -470,7 +470,7 @@ fn a_skip_comes_back_on_the_failure_of_the_op() {
 fn a_diagnostic_of_heph_is_text_for_the_backend() {
     let f = on();
     let d = anyhow::Error::new(Diagnostic::new(Stage::Parse, "no such credential"));
-    let e = material_reply_from_pb(sent(&material_reply_to_pb(Err(d), &f)), &f)
+    let e = material_reply_from_pb(sent(&material_reply_to_pb(Err(d), &f, None)), &f)
         .expect_err("no material");
     assert!(find_diagnostic(&e).is_none(), "{e:?}");
     assert!(format!("{e:#}").contains("no such credential"), "{e:#}");

@@ -4,6 +4,7 @@
 //! No call here takes a token: heph drops one that it no longer wants, and the plugin hears of that.
 
 use crate::call::{Asked, Caller, Stops, work};
+use crate::errors::blanked;
 use crate::load::Created;
 use crate::logs::shown_on_a_line;
 use anyhow::Context as _;
@@ -162,7 +163,10 @@ impl backend_cx::BackendCx for Lent {
             context.context("a cache backend's context was used after its cache was closed");
         let body = async move { material_to_pb(context?.material().await?) };
         let material = self.stops.told(work(&self.runtime, body).await, &cx);
-        Ok(material_reply_to_pb(material, &cx.terms().features))
+        let features = &cx.terms().features;
+        Ok(blanked(|blank| {
+            material_reply_to_pb(material, features, blank)
+        }))
     }
 }
 

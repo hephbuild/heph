@@ -744,6 +744,21 @@ impl Targets {
                 let gave_up = gives_up(Path::new(arg("dir")?), asks).await?;
                 Ok(Some(gave_up.to_owned()))
             }
+            // Fails with the text of its arg.
+            "quotes" => Err(anyhow::anyhow!(arg("of")?.to_owned()).context("reading the target")),
+            // What it hears where heph has no answer.
+            "hears" => {
+                let (heph, below) = (&request.executor, Matcher::PackagePrefix("b".into()));
+                let heard = match arg("of")? {
+                    "result" => heph.result(&parse_addr("//a:asked")?).await.map(drop),
+                    "query" => heph.query(&below, &[]).await.map(drop),
+                    "states_under" => heph.states_under(&"b".into()).await.map(drop),
+                    "states_at" => heph.states_at(&"b".into()).await.map(drop),
+                    of => anyhow::bail!("no question {of}"),
+                };
+                let why = heard.err().context("it was answered")?;
+                Ok(Some(format!("{why:#}")))
+            }
             "asks" => self.uses(request, "//a:asked").await,
             // Uses each other's outputs.
             "one" => self.uses(request, "//a:two").await,

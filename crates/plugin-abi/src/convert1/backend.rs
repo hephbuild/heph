@@ -13,7 +13,7 @@ use super::{each, missing, not_empty, required, required_msg};
 use crate::feature::Features;
 use crate::limits::CACHE_KEY_PART_MAX_BYTES;
 use crate::protocol::pb;
-use crate::session::error::{from_message, to_message};
+use crate::session::error::{Blank, from_message, to_message};
 use anyhow::{Context as _, bail};
 use buffa::EnumValue;
 use hplugin::cache_backend::{
@@ -286,15 +286,17 @@ fn failure_from_pb(
 // ---- The material ----
 
 /// heph's answer to [`BackendContext::material`](hplugin::cache_backend::BackendContext::material).
+/// `blank` is that of [`error_from_heph`].
 pub fn material_reply_to_pb(
     out: anyhow::Result<pb::Material>,
     features: &Features,
+    blank: Option<Blank<'_>>,
 ) -> pb::MaterialReply {
     use pb::material_reply::Outcome;
     pb::MaterialReply {
         outcome: Some(match out {
             Ok(material) => material.into(),
-            Err(e) => Outcome::from(failure_as(&e, error_from_heph(&e, features))),
+            Err(e) => Outcome::from(failure_as(&e, error_from_heph(&e, features, blank))),
         }),
         __buffa_unknown_fields: Default::default(),
     }

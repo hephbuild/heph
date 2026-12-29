@@ -13,6 +13,7 @@ mod call;
 mod config;
 pub mod connection;
 mod driver;
+mod errors;
 mod function;
 mod hold;
 mod hook;

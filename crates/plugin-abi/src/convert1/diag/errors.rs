@@ -8,7 +8,7 @@ use crate::convert1::unless_empty;
 use crate::feature::{self, Features, Side, Why};
 use crate::limits::{ERROR_CYCLE_MAX, ERROR_TEXT_MAX_BYTES};
 use crate::protocol::{features, pb};
-use crate::session::error::{Arm, ErrorMessage, Link, Parts, Words, to_message_with};
+use crate::session::error::{Arm, Blank, ErrorMessage, Link, Parts, Words, to_message_with};
 use buffa::{EnumValue, Message as _};
 use hcore::diagnostic::{MESSAGE_CAP, bound_text, is_terminal_control};
 use hcore::hmemoizer::{ErrorFrame, MultiError, WaitCycle, find, frames, only_where};
@@ -208,13 +208,28 @@ const FROM_HEPH: &[Arm<Typed>] = &[
 
 /// `error`, which heph answers a plugin's call with. Its diagnostic is text: typed, the plugin's own
 /// failure would carry it back to heph, which would show it as the plugin's.
-pub fn error_from_heph(error: &anyhow::Error, features: &Features) -> pb::Error {
-    to_message_with(error, features, FROM_HEPH)
+///
+/// `blank` takes out what this plugin must not read. The name of a feature stays: heph and the plugin
+/// decide by it.
+pub fn error_from_heph(
+    error: &anyhow::Error,
+    features: &Features,
+    blank: Option<Blank<'_>>,
+) -> pb::Error {
+    let Some(blank) = blank else {
+        return to_message_with(error, features, FROM_HEPH, None);
+    };
+    let but_names = |text: &mut String| {
+        if !features::ALL.iter().any(|feature| feature.name == text) {
+            blank(text);
+        }
+    };
+    to_message_with(error, features, FROM_HEPH, Some(&but_names))
 }
 
 /// The same as bytes: what heph's end of a session writes its errors with.
 pub fn write_from_heph(error: &anyhow::Error, features: &Features) -> Vec<u8> {
-    error_from_heph(error, features).encode_to_vec()
+    error_from_heph(error, features, None).encode_to_vec()
 }
 
 /// `error` over `causes`, and itself if there are none.
