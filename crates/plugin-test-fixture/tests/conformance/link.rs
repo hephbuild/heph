@@ -15,6 +15,8 @@ use hplugin::provider::Provider;
 use plugin_abi::agree::Switches;
 use plugin_abi::protocol::heph_hello;
 use plugin_runtime::assets::{HostAssetFile, HostAssetTree, HostAssets};
+use plugin_runtime::components::host::RemoteHost;
+use plugin_runtime::host::HostedEntry;
 use serde_json::Value as Json;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -59,6 +61,7 @@ pub struct Loaded {
     pub credential_decl: PluginCredentialDecl,
     pub sources: Vec<Arc<dyn CredentialSource>>,
     pub cache_backends: Vec<Arc<dyn CacheBackendFactory>>,
+    pub hosts: Vec<RemoteHost>,
     /// What an engine holds until it ends. Without it, heph kills what the plugin starts.
     pub _hold: Box<dyn std::any::Any + Send + Sync>,
 }
@@ -70,6 +73,10 @@ pub trait Link: Sync {
     /// The newest protocol number that heph speaks over it.
     fn number(&self) -> u32;
     fn load(&self, load: Load) -> anyhow::Result<Loaded>;
+    /// What works for a plugin while this thread waits for its start.
+    fn works_on(&self) -> anyhow::Result<tokio::runtime::Handle> {
+        Ok(tokio::runtime::Handle::current())
+    }
     /// What heph's log shows from now on, as `HEPH_LOG` says it, and the most
     /// verbose level in it. The whole process has one, as it has all below.
     fn shows(&self, directives: &str, max: LevelFilter) {
@@ -209,44 +216,65 @@ impl Protocol {
         load: Load,
         runtime: tokio::runtime::Handle,
     ) -> anyhow::Result<Loaded> {
-        let Load {
-            name,
-            root,
-            home,
-            options,
-            functions,
-            assets,
-        } = load;
-        let full = heph_hello("the conformance suite")?;
-        let held = (self.number != full.max).then(|| self.number.to_string());
-        let load = plugin_runtime::load::Load {
-            assets: assets.map(|a| Arc::new(OfScenario(a)) as _),
-            name,
-            version: None,
-            manifest: None,
-            options: yaml(options)?,
-            workspace_root: root,
-            home,
-            skip_dirs: Vec::new(),
-            skip_globs: Vec::new(),
-            functions,
-            switches: Switches::parse(held.as_deref().map(OsStr::new), None, &full)?,
-        };
-        let c = plugin_runtime::load::load(library, &load, runtime)?;
-        anyhow::ensure!(c.off.is_empty(), "no kind is off for the fixture: {c:?}");
-        Ok(Loaded {
-            provider: c.provider.map(|p| Box::new(p) as _),
-            drivers: c.drivers,
-            functions: c.functions,
-            hooks: c.hooks,
-            runners: c.runners,
-            presenters: c.presenters,
-            credential_decl: c.credentials,
-            sources: c.sources,
-            cache_backends: c.cache_backends,
-            _hold: Box::new(c.hold),
-        })
+        let load = given(load, self.number)?;
+        loaded(plugin_runtime::load::load(library, &load, runtime)?)
     }
+}
+
+/// [`Link::load`] of a plugin that runs on `host`.
+pub fn guest(
+    link: &dyn Link,
+    host: &RemoteHost,
+    load: Load,
+    requires: &Json,
+    entries: &[HostedEntry],
+) -> anyhow::Result<Loaded> {
+    let load = given(load, link.number())?;
+    loaded(host.guest(&load, requires, entries, link.works_on()?)?)
+}
+
+/// What a heph that speaks up to `number` gives.
+fn given(load: Load, number: u32) -> anyhow::Result<plugin_runtime::load::Load> {
+    let Load {
+        name,
+        root,
+        home,
+        options,
+        functions,
+        assets,
+    } = load;
+    let full = heph_hello("the conformance suite")?;
+    let held = (number != full.max).then(|| number.to_string());
+    Ok(plugin_runtime::load::Load {
+        assets: assets.map(|a| Arc::new(OfScenario(a)) as _),
+        name,
+        version: None,
+        manifest: None,
+        options: yaml(options)?,
+        workspace_root: root,
+        home,
+        skip_dirs: Vec::new(),
+        skip_globs: Vec::new(),
+        functions,
+        switches: Switches::parse(held.as_deref().map(OsStr::new), None, &full)?,
+    })
+}
+
+fn loaded(c: plugin_runtime::load::Loaded) -> anyhow::Result<Loaded> {
+    anyhow::ensure!(c.off.is_empty(), "no kind is off for the fixture: {c:?}");
+    Ok(Loaded {
+        provider: c.provider.map(|p| Box::new(p) as _),
+        drivers: c.drivers,
+        functions: c.functions,
+        hooks: c.hooks,
+        runners: c.runners,
+        presenters: c.presenters,
+        credential_decl: c.credentials,
+        sources: c.sources,
+        cache_backends: c.cache_backends,
+        hosts: c.hosts,
+        _hold: Box::new(c.hold),
+    })
 }
 
 /// The scenario's [`Assets`] as heph has them.

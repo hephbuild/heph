@@ -25,7 +25,12 @@ use tokio::runtime::{Builder, Handle, RuntimeFlavor};
 
 /// The ops for which heph blocks its thread on purpose, each with why. On a runtime with several
 /// threads the others go on: `create_may_pend`.
-const BLOCKS: [(&str, &str); 2] = [
+const BLOCKS: [(&str, &str); 4] = [
+    (
+        "host.check_requires",
+        "heph asks it as it loads its plugins",
+    ),
+    ("host.open", "the same"),
     (
         "runner.shutdown",
         "the engine gives each a thread of its own, and heph waits for 10 s at most",
@@ -131,12 +136,16 @@ impl Link for Late {
     }
 
     fn load(&self, load: Load) -> anyhow::Result<Loaded> {
+        self.protocol()
+            .load_from(&library()?, load, self.works_on()?)
+    }
+
+    fn works_on(&self) -> anyhow::Result<Handle> {
         let here = Handle::current();
-        let heph = match here.runtime_flavor() {
-            RuntimeFlavor::CurrentThread => beside()?,
-            _ => here,
-        };
-        self.protocol().load_from(&library()?, load, heph)
+        match here.runtime_flavor() {
+            RuntimeFlavor::CurrentThread => beside(),
+            _ => Ok(here),
+        }
     }
 }
 

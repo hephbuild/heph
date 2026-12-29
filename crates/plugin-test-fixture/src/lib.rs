@@ -21,6 +21,7 @@ pub mod cost;
 pub mod credentials;
 pub mod errors;
 pub mod exec;
+pub mod hosts;
 mod logs;
 pub mod plain;
 pub mod provider;
@@ -108,6 +109,7 @@ pub struct Fixture {
     pub credential_decl: hplugin::credential::PluginCredentialDecl,
     pub sources: Vec<Arc<dyn hplugin::credential::source::CredentialSource>>,
     pub backends: Vec<Arc<dyn hplugin::cache_backend::CacheBackendFactory>>,
+    pub hosts: Vec<Arc<dyn host_api::Adapter>>,
 }
 
 /// The components under `kind`, by name.
@@ -178,6 +180,9 @@ pub fn create(created: Created, host: Arc<dyn HostSide>) -> anyhow::Result<Fixtu
             .collect(),
         backends: names(s, "backends")
             .map(|n| Arc::new(credentials::Backends(Arc::clone(&core), n)) as _)
+            .collect(),
+        hosts: names(s, "hosts")
+            .map(|n| Arc::new(hosts::Hosts(Arc::clone(&core), n)) as _)
             .collect(),
     })
 }

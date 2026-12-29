@@ -15,7 +15,7 @@ use serde_json::json;
 use tempfile::TempDir;
 
 /// The names of the plugins whose root of heph's has gone, in this order.
-type Gone = Arc<Mutex<Vec<String>>>;
+pub(super) type Gone = Arc<Mutex<Vec<String>>>;
 
 /// The files of one plugin: `code`, which says how it starts. They go with heph's root for the plugin,
 /// which goes as the plugin's connection is closed or its host ends the reference.
@@ -58,7 +58,7 @@ impl PluginFn for Whose {
 }
 
 /// The plugin `name`, whose `x.whose` says so. The registry has to be kept for that.
-fn known_as(name: &str, code: &str, gone: &Gone) -> (Load, Arc<FunctionRegistry>) {
+pub(super) fn known_as(name: &str, code: &str, gone: &Gone) -> (Load, Arc<FunctionRegistry>) {
     let dir = tempfile::tempdir().expect("a directory");
     std::fs::write(dir.path().join("code"), code).expect("an asset");
     let slot = FunctionSlot::new();
@@ -92,16 +92,16 @@ fn known_as(name: &str, code: &str, gone: &Gone) -> (Load, Arc<FunctionRegistry>
 }
 
 /// A plugin, and what its calls of heph find.
-type Known = (Loaded, Arc<FunctionRegistry>);
+pub(super) type Known = (Loaded, Arc<FunctionRegistry>);
 
 /// The fixture as a host, and the rest of what it has.
-fn hosts(gone: &Gone) -> (RemoteHost, Known) {
+pub(super) fn hosts(gone: &Gone) -> (RemoteHost, Known) {
     let (given, all) = known_as("hosts", "", gone);
     let mut loaded = load(&library(), &given, Handle::current()).expect("the host");
     (loaded.hosts.remove(0), (loaded, all))
 }
 
-fn entries() -> Vec<HostedEntry> {
+pub(super) fn entries() -> Vec<HostedEntry> {
     let path = PluginPath::parse("src/code").expect("a path");
     let kind = ComponentKind::Providers;
     vec![HostedEntry { kind, path }]
@@ -117,11 +117,11 @@ fn guest(host: &RemoteHost, name: &str, gone: &Gone) -> Known {
     started(host, name, "runs", gone).expect("a guest")
 }
 
-fn provider_of((loaded, _): &Known) -> &RemoteProvider {
+pub(super) fn provider_of((loaded, _): &Known) -> &RemoteProvider {
     loaded.provider.as_ref().expect("a provider")
 }
 
-async fn called((loaded, _): &Known, name: &str, args: Vec<Value>) -> Value {
+pub(super) async fn called((loaded, _): &Known, name: &str, args: Vec<Value>) -> Value {
     let mut functions = loaded.functions.iter();
     let function = functions.find(|it| it.name == name).expect("the function");
     let ctx = FnCallContext {
@@ -137,16 +137,16 @@ async fn called((loaded, _): &Known, name: &str, args: Vec<Value>) -> Value {
 }
 
 /// Whose functions of heph's the plugin calls.
-async fn whose(plugin: &Known) -> Value {
+pub(super) async fn whose(plugin: &Known) -> Value {
     let whose = ["x", "whose"].map(|it| Value::String(it.to_owned()));
     called(plugin, "relays", whose.into()).await
 }
 
-fn text(text: &str) -> Value {
+pub(super) fn text(text: &str) -> Value {
     Value::String(text.to_owned())
 }
 
-async fn until_gone(gone: &Gone, names: &[&str]) {
+pub(super) async fn until_gone(gone: &Gone, names: &[&str]) {
     let all = async {
         while gone.lock().expect("the names").len() < names.len() {
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -163,8 +163,15 @@ async fn a_guest_is_created_and_its_function_answers() {
     let gone = Gone::default();
     let (host, _own) = hosts(&gone);
     assert_eq!((host.name(), host.full_name()), ("here", "hosts.here"));
-    let kinds = [ComponentKind::Providers, ComponentKind::Functions];
-    assert_eq!(host.kinds(), kinds);
+    let kinds = host.kinds();
+    for kind in [
+        ComponentKind::Providers,
+        ComponentKind::Functions,
+        ComponentKind::Hooks,
+    ] {
+        assert!(kinds.contains(&kind), "{kind}");
+    }
+    assert_eq!(kinds.len(), 3);
     let guest = guest(&host, "guest", &gone);
     let seven = called(&guest, "echoes", vec![Value::Int(7)]).await;
     assert_eq!(seven, Value::Int(7));
@@ -177,6 +184,7 @@ async fn a_guest_is_created_and_its_function_answers() {
 /// is left. The host goes on.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_guest_that_its_host_or_its_create_refuses_is_not_loaded() {
+    init_with_sink(Box::new(Supervisor));
     let gone = Gone::default();
     let (host, own) = hosts(&gone);
     let why = started(&host, "guest", "fails", &gone).expect_err("its code");
@@ -184,16 +192,54 @@ async fn a_guest_that_its_host_or_its_create_refuses_is_not_loaded() {
     assert_eq!(why, "starting the plugin \"guest\": no such code");
     until_gone(&gone, &["guest"]).await;
 
-    let why = started(&host, "other", "panics", &gone).expect_err("its code");
+    // Nor is a process that it had started by then.
+    let dir = tempfile::tempdir().expect("a directory");
+    let left = dir.path().join("left");
+    std::fs::write(&left, "").expect("a file");
+    let code = format!("leaves {}", left.display());
+    started(&host, "other", &code, &gone).expect_err("its code");
+    until_gone(&gone, &["guest", "other"]).await;
+    runs::until(&left, "ended").await;
+    assert_eq!(whose(&own).await, text("hosts"));
+}
+
+/// The error says what of the host panicked, and for which guest. The plugin that has the host is what
+/// is broken, and not the one that it was asked about. A guest that runs notices nothing, and others
+/// can come after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_panic_in_an_adapter_fails_the_guest() {
+    let gone = Gone::default();
+    let (host, own) = hosts(&gone);
+    let before = guest(&host, "before", &gone);
+
+    // Without a host there is no guest. The host above is of the same library.
+    let why = loaded("host_panics_in_info").expect_err("no plugin");
+    let why = format!("{why:#}");
+    let says = "starting the plugin \"host_panics_in_info\": plugin `host_panics_in_info` panicked in \
+                a host during info: a panic in its info";
+    assert!(why.starts_with(says), "{why}");
+
+    let why = host.check_requires("other", &json!(99));
+    let why = why.expect_err("a panic").to_string();
+    assert!(why.starts_with("plugin \"hosts\" 1.2.3"), "{why}");
+    let says = "its host \"here\" did not say whether it can run the plugin \"other\": plugin `hosts` \
+                panicked in host `hosts.here` during check_requires(other): a panic in check_requires";
+    assert!(why.contains(says), "{why}");
+
+    let why = started(&host, "other", "panics", &gone).expect_err("a panic");
     let why = format!("{why:#}");
     let says = "starting the plugin \"other\": plugin `hosts` panicked in host `hosts.here` during \
                 start(other): a panic in start";
     assert!(why.starts_with(says), "{why}");
-    until_gone(&gone, &["guest", "other"]).await;
-    assert_eq!(whose(&own).await, text("hosts"));
+    until_gone(&gone, &["other"]).await;
+
+    host.check_requires("after", &json!(1)).expect("it fits");
+    let after = guest(&host, "after", &gone);
+    for (plugin, name) in [(&before, "before"), (&after, "after"), (&own, "hosts")] {
+        assert_eq!(whose(plugin).await, text(name));
+    }
 }
 
-/// A host that panics is what is broken, and not the plugin that it was asked about.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_host_says_what_it_can_run() {
     let (host, _own) = hosts(&Gone::default());
@@ -208,9 +254,6 @@ async fn a_host_says_what_it_can_run() {
         typed(json!({"level": 1})).expect("typed"),
         RequiresError::Misshapen("host.requires must be a number".to_owned())
     );
-    let why = check(json!(99)).expect_err("a panic").to_string();
-    assert!(why.starts_with("plugin \"hosts\" 1.2.3"), "{why}");
-    assert!(why.contains("a panic in check_requires"), "{why}");
 }
 
 /// What each asks heph for, and the processes that it starts, go to its own root of heph's.
@@ -240,11 +283,62 @@ async fn a_host_is_there_for_as_long_as_its_guest() {
     let gone = Gone::default();
     let (host, own) = hosts(&gone);
     let guest = guest(&host, "guest", &gone);
+    let dir = tempfile::tempdir().expect("a directory");
+    let stays = dir.path().join("stays");
+    std::fs::write(&stays, "").expect("a file");
+    let args = [("file".to_owned(), stays.display().to_string())];
+    let mut staying = request("//a:a");
+    staying.addr = Addr::new("a".into(), "stays".to_owned(), args.into());
+    let token = StdCancellationToken::new();
+    let staying = provider_of(&guest).get(staying, &token).await;
+    staying.expect("a target");
+
     drop((host, own));
     // The guest still answers after it, and the host can't have gone before that.
     assert_eq!(whose(&guest).await, text("guest"));
     until_gone(&gone, &[]).await;
-    drop(guest);
+
+    // One component of the guest is enough.
+    let (loaded, _all) = guest;
+    let provider = only(loaded);
+    get(&provider, "//a:thread").await.expect("a target");
+    until_gone(&gone, &[]).await;
+    assert_eq!(std::fs::read_to_string(&stays).expect("a file"), "");
+    drop(provider);
+    until_gone(&gone, &["guest", "hosts"]).await;
+    runs::until(&stays, "gone").await;
+}
+
+/// A hook hears the end of the build after heph has let go of everything else. What the host's plugin
+/// has started may run the guest, so it is there until the hook has ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_guests_hook_holds_the_hosts_processes() {
+    init_with_sink(Box::new(Supervisor));
+    let gone = Gone::default();
+    let (host, own) = hosts(&gone);
+    let dir = tempfile::tempdir().expect("a directory");
+    let file = dir.path().join("heard");
+    std::fs::write(&file, "").expect("the hook's file");
+    let (mut load, all) = known_as("guest", "runs", &gone);
+    let path = file.to_str().expect("its path").to_owned();
+    load.options.insert("file".to_owned(), path.into());
+    let loaded = host.guest(&load, &json!(1), &entries(), Handle::current());
+    drop(load);
+    let mut guest = (loaded.expect("a guest"), all);
+
+    let by_host = Left::by(provider_of(&own), "leaves", &dir.path().join("hosts")).await;
+    let by_guest = Left::by(provider_of(&guest), "leaves", &dir.path().join("guest")).await;
+    let (_, hook) = guest.0.hooks.remove(0);
+    drop((guest, host, own));
+    by_host.lives().await;
+    by_guest.lives().await;
+    until_gone(&gone, &[]).await;
+
+    hook.on_close();
+    let drained = tokio::time::timeout(LONG, hook.drain()).await;
+    drained.expect("it is drained");
+    by_guest.ends().await;
+    by_host.ends().await;
     until_gone(&gone, &["guest", "hosts"]).await;
 }
 

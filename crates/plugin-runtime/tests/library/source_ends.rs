@@ -110,6 +110,7 @@ async fn an_answer_that_cannot_be_sent_is_a_failure() {
     let (source, heph) = (source_of("signs_in"), Heph::new(Answers::Well));
     let why = asked(&*source, &heph, "acquire", &json!({"path": "no text"})).await;
     let said = format!("{:#}", why.expect_err("acquire"));
+    let said = without_guest("signs_in", &said);
     let of = "credential source `signs_in.does` during acquire: Acquired.material";
     assert!(said.starts_with(of), "{said}");
     let again = asked(&*source, &heph, "acquire", &json!({})).await;

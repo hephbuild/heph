@@ -45,6 +45,7 @@ fn build(cx: CreateCx) -> anyhow::Result<Plugin> {
         credential_decl,
         sources,
         backends,
+        hosts,
     } = plugin_test_fixture::create(created, Arc::new(host))?;
     let mut plugin = Plugin::new().credentials(credential_decl);
     if let Some(provider) = provider {
@@ -59,6 +60,7 @@ fn build(cx: CreateCx) -> anyhow::Result<Plugin> {
     plugin = presenters.into_iter().fold(plugin, Plugin::presenter);
     plugin = sources.into_iter().fold(plugin, Plugin::source);
     plugin = backends.into_iter().fold(plugin, Plugin::cache_backend);
+    plugin = hosts.into_iter().fold(plugin, Plugin::adapter);
     Ok(plugin)
 }
 

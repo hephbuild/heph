@@ -8,17 +8,27 @@ use plugin_abi::feature::Class;
 use plugin_abi::link::ConnectError;
 use plugin_abi::protocol::ops::{heph, plugin};
 use plugin_abi::protocol::{PluginProtocol, features, heph_hello, pb};
-use plugin_abi::session::{self, Cx, Handshake, Limits, Open, Protocol as _};
+use plugin_abi::session::{self, Cx, Handshake, Limits, Open, Protocol as _, Refs};
 use std::collections::BTreeSet;
 
-/// The heph of one plugin, with the lines that it is sent.
+/// The heph of one plugin, with the lines that it is sent, and one for each time that it is told of a
+/// process: `tracks` or `untracks`.
 #[derive(Default)]
-struct Hears(Mutex<Vec<String>>);
+pub(super) struct Hears(Mutex<Vec<String>>);
+
+impl Hears {
+    fn hears(&self, line: &str) {
+        self.0.lock().expect("the lines").push(line.to_owned());
+    }
+
+    pub(super) fn heard(&self) -> Vec<String> {
+        self.0.lock().expect("the lines").clone()
+    }
+}
 
 impl heph::Heph for Hears {
     fn log(&self, event: pb::LogRequestView<'_>, _: Cx) {
-        let line = event.message.unwrap_or_default().to_owned();
-        self.0.lock().expect("the lines").push(line);
+        self.hears(event.message.unwrap_or_default());
     }
 
     async fn call_function(
@@ -33,9 +43,13 @@ impl heph::Heph for Hears {
         anyhow::bail!("there are no files")
     }
 
-    fn track_process(&self, _: pb::TrackProcessRequest, _: Cx) {}
+    fn track_process(&self, _: pb::TrackProcessRequest, _: Cx) {
+        self.hears("tracks");
+    }
 
-    fn untrack_process(&self, _: pb::UntrackProcessRequest, _: Cx) {}
+    fn untrack_process(&self, _: pb::UntrackProcessRequest, _: Cx) {
+        self.hears("untracks");
+    }
 }
 
 /// Opens the library once more, and what it said then, by the bytes.
@@ -43,7 +57,11 @@ fn opened(heard: &Arc<Hears>, switches: &Switches) -> (Handshake, Vec<u8>) {
     opened_at(&library(), heard, switches)
 }
 
-fn opened_at(library: &Path, heard: &Arc<Hears>, switches: &Switches) -> (Handshake, Vec<u8>) {
+pub(super) fn opened_at(
+    library: &Path,
+    heard: &Arc<Hears>,
+    switches: &Switches,
+) -> (Handshake, Vec<u8>) {
     let library = plugin_link_native::load(library).expect("the library");
     let full = heph_hello("heph").expect("a hello");
     let offer = Offer {
@@ -71,7 +89,7 @@ fn created(shaken: Handshake, name: &str) -> anyhow::Result<()> {
     created_with(shaken, config(name))
 }
 
-fn config(name: &str) -> pb::CreateConfig {
+pub(super) fn config(name: &str) -> pb::CreateConfig {
     pb::CreateConfig::default()
         .with_name(name)
         .with_workspace_root("/workspace")
@@ -82,18 +100,27 @@ fn created_with(shaken: Handshake, config: pb::CreateConfig) -> anyhow::Result<(
     open(shaken, config).map(drop)
 }
 
-fn open(shaken: Handshake, config: pb::CreateConfig) -> anyhow::Result<Open> {
+pub(super) fn open(shaken: Handshake, config: pb::CreateConfig) -> anyhow::Result<Open> {
     replied(shaken, config).map(|(open, _)| open)
 }
 
 fn replied(shaken: Handshake, config: pb::CreateConfig) -> anyhow::Result<(Open, pb::CreateReply)> {
+    futures::executor::block_on(answers(shaken, config, |(reply, _)| Ok(reply)))
+}
+
+/// What the plugin answers to `create`, as `check` takes it. Dropping this drops the plugin.
+pub(super) async fn answers<T>(
+    shaken: Handshake,
+    config: pb::CreateConfig,
+    check: impl FnOnce((pb::CreateReply, Refs)) -> anyhow::Result<T>,
+) -> anyhow::Result<(Open, T)> {
     let request = |agreed: [u8; 16]| pb::CreateRequest {
         agreed: Some(agreed.into()),
         config: config.into(),
         ..Default::default()
     };
-    let created = shaken.create::<plugin::op::Create, _>(request, |(reply, _)| Ok(reply));
-    futures::executor::block_on(created)
+    let created = shaken.create::<plugin::op::Create, _>(request, check);
+    created.await
 }
 
 /// `load` sends none: heph's filter is the one that it started with. A filter is of the whole library,

@@ -48,14 +48,14 @@ impl Content for Staged {
 
 /// A sink that takes its time, and one that fails.
 #[derive(Default)]
-struct Sink {
-    written: Vec<u8>,
+pub(super) struct Sink {
+    pub(super) written: Vec<u8>,
     fails: bool,
     waited: bool,
     /// Takes nothing, and tells of each time that it is asked to.
-    stuck: Option<Arc<tokio::sync::Notify>>,
+    pub(super) stuck: Option<Arc<tokio::sync::Notify>>,
     /// The end of that. Without it, it is for ever.
-    opens: Option<oneshot::Receiver<()>>,
+    pub(super) opens: Option<oneshot::Receiver<()>>,
 }
 
 impl AsyncWrite for Sink {
@@ -145,7 +145,7 @@ fn driver() -> Held<Box<dyn ManagedDriver>> {
 }
 
 /// [`run_with`] by `driver`, whose plugin stays when the run is dropped.
-async fn run_by(
+pub(super) async fn run_by(
     driver: &dyn ManagedDriver,
     options: RunOptions,
     target: &str,
@@ -521,6 +521,11 @@ async fn only_the_exit_that_a_run_says_is_the_targets() {
         let why = failure(addr).await;
         assert_eq!(process_exit(&why), exit, "{addr}: {why:#}");
         let words = hcore::hmemoizer::chain_message(&why);
+        // The end of a process is no failure of the plugin's.
+        let words = match why.is::<ProcessFailed>() {
+            true => words,
+            false => without_guest("drives", &words),
+        };
         assert!(words.starts_with(says), "{addr}: {words}");
         assert!(!is_cancelled(&why), "{addr}");
     }
@@ -1476,14 +1481,10 @@ async fn an_archive_that_readers_could_disagree_on_is_refused() {
             (["a/f", "a/f/g"], "the entry \"a/f/g\" is below \"a/f\""),
         ] {
             let why = packs(target, &files).await.err().expect("a bad one");
-            let why = format!("{why:#}");
-            assert!(why.starts_with("plugin `"), "{why}");
-            assert!(
-                why.contains(
-                    "answered `run` with what heph does not take: the artifact \"packed\""
-                ),
-                "{why}"
-            );
+            let why = without_name("drives", "plugin `drives`: ", &format!("{why:#}"));
+            let says = "driver `reads` answered `run` with what heph does not take: the artifact \
+                        \"packed\"";
+            assert!(why.starts_with(says), "{why}");
             assert!(why.contains(expected), "{why}");
         }
     }

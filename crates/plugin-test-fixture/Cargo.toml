@@ -16,6 +16,8 @@ hmodel = { package = "model", path = "../model" }
 hattach = { package = "attach", path = "../attach" }
 hdriver-support = { package = "driver-support", path = "../driver-support", features = ["in-tree"] }
 hexecrunner = { package = "execrunner", path = "../execrunner" }
+# What the author of a plugin host writes against.
+host-api = { path = "../host-api", features = ["in-tree"] }
 hproc = { package = "proc", path = "../proc" }
 anyhow = "1.0.104"
 async-trait = "0.1"

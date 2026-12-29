@@ -290,12 +290,27 @@ proc-macro2 = "1"
 hengine = { package = "engine", path = "crates/engine", features = ["test-support"] }
 # What the library of `tests/fixture/` is written with.
 hdriver-support = { package = "driver-support", path = "crates/driver-support" }
-plugin-sdk = { path = "crates/plugin-sdk" }
+plugin-sdk = { path = "crates/plugin-sdk", features = ["unstable-relay"] }
+# `built::example`: finds that library.
+hplugin-runtime = { package = "plugin-runtime", path = "crates/plugin-runtime", features = ["test-support"] }
 
 # The plugin `tests/root/limited_plugin_cli.rs` loads as a real library.
 [[example]]
 name = "attached_plugin"
 path = "tests/fixture/attached_plugin.rs"
+crate-type = ["cdylib"]
+
+# Its guests hang while they start, for `tests/root/tool_plugin_hosts_cli.rs`.
+[[example]]
+name = "hanging_host"
+path = "tests/fixture/hanging_host.rs"
+crate-type = ["cdylib"]
+
+# The one that `docs/PLUGINS.md` shows for a host, loaded by
+# `tests/root/tool_plugin_hosts_cli.rs`.
+[[example]]
+name = "text_host"
+path = "tests/fixture/text_host.rs"
 crate-type = ["cdylib"]
 
 # Fork with three fixes the TUI depends on:

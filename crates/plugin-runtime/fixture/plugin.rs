@@ -69,6 +69,11 @@ fn build(cx: CreateCx) -> anyhow::Result<Plugin> {
             anyhow::bail!("no such option")
         }
         "panics" => panic!("a panic in create"),
+        "leaves_and_fails" => {
+            let file = cx.options.get("file").and_then(|file| file.as_str());
+            leaves_one(Last(file.context("no file")?.into(), "ended"))?;
+            anyhow::bail!("it has left one")
+        }
         "gives_up" => Err(CancelledError.into()),
         "defines" => Ok(Plugin::new().driver(Arc::new(defines::Defines))),
         "drives" => Ok(Plugin::new().driver(Arc::new(driver::Reads))),
@@ -445,6 +450,32 @@ fn heard<T: std::fmt::Debug>(asked: impl Future<Output = anyhow::Result<T>>) -> 
     }
 }
 
+/// Starts a process that ends, and reports it.
+fn runs_one() -> anyhow::Result<i32> {
+    let mut child = Command::new("/bin/sleep").arg("0").spawn()?;
+    let pid = i32::try_from(child.id())?;
+    tracker().track(pid)?;
+    child.wait()?;
+    tracker().untrack(pid)?;
+    Ok(pid)
+}
+
+/// Starts one that does not end by itself, and drops `last` once it has ended.
+fn leaves_one(last: Last) -> anyhow::Result<i32> {
+    let mut child = Command::new("/bin/sleep")
+        .arg("1000")
+        .process_group(0)
+        .spawn()?;
+    let pid = i32::try_from(child.id())?;
+    tracker().track(pid)?;
+    std::thread::spawn(move || {
+        let _last = last;
+        child.wait()?;
+        tracker().untrack(pid)
+    });
+    Ok(pid)
+}
+
 struct Targets {
     name: &'static str,
     built_from: String,
@@ -579,6 +610,11 @@ impl Targets {
                 log::debug!(target: "prefix::long::by_log", "goes");
                 Ok(Some("logs".to_owned()))
             }
+            // Logs the text of its arg.
+            "says" => {
+                tracing::info!("{}", arg("of")?);
+                Ok(Some("said".to_owned()))
+            }
             "says_one_line" => {
                 tracing::info!(target: "one_line", n = 1, "a line");
                 Ok(Some("one".to_owned()))
@@ -587,20 +623,7 @@ impl Targets {
             // does so from a thread of its own, where nothing says which call it works for.
             leaves @ ("leaves" | "leaves_from_a_thread") => {
                 let last = Last(file()?, "ended");
-                let start = move || {
-                    let mut child = Command::new("/bin/sleep")
-                        .arg("1000")
-                        .process_group(0)
-                        .spawn()?;
-                    let pid = i32::try_from(child.id())?;
-                    tracker().track(pid)?;
-                    std::thread::spawn(move || {
-                        let _last = last;
-                        child.wait()?;
-                        tracker().untrack(pid)
-                    });
-                    anyhow::Ok(pid)
-                };
+                let start = move || leaves_one(last);
                 let pid = if leaves == "leaves" {
                     start()?
                 } else {
@@ -610,14 +633,7 @@ impl Targets {
                 Ok(Some(pid.to_string()))
             }
             // Starts one that ends.
-            "runs" => {
-                let mut child = Command::new("/bin/sleep").arg("0").spawn()?;
-                let pid = i32::try_from(child.id())?;
-                tracker().track(pid)?;
-                child.wait()?;
-                tracker().untrack(pid)?;
-                Ok(Some(pid.to_string()))
-            }
+            "runs" => Ok(Some(runs_one()?.to_string())),
             // Names a process that it did not start.
             "names" => {
                 tracker().track(arg("pid")?.parse()?)?;

@@ -34,6 +34,7 @@ pub(super) fn saying_in<T>(copy: &Path, edits: &str, f: impl FnOnce() -> T) -> a
     let say = |edits: &str| {
         // SAFETY: the bytes of a text, with their length.
         unsafe { says(edits.as_ptr(), edits.len()) }
+        super::relayed::SAYS.set(edits.to_owned());
     };
     say(edits);
     let done = f();

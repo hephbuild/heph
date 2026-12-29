@@ -440,5 +440,5 @@ async fn a_hook_that_panics_hears_nothing_more() {
     let says = "a plugin's hook failed, and hears nothing more of what heph does plugin=hooks \
                 hook=tells error=plugin `hooks` panicked in hook `hooks.tells` during on_event: \
                 a panic in a hook";
-    assert!(line.starts_with(says), "{line}");
+    assert!(without_guest("hooks", line).starts_with(says), "{line}");
 }

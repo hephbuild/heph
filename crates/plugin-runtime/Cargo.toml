@@ -74,8 +74,8 @@ libloading = "0.9"
 log = "0.4"
 # Evaluates a BUILD file that names a presenter of the plugin's.
 hplugin-buildfile = { package = "plugin-buildfile", path = "../plugin-buildfile" }
-# The tests' plugin is written with it.
-plugin-sdk = { path = "../plugin-sdk" }
+# The tests' plugins are written with it, a relay among them.
+plugin-sdk = { path = "../plugin-sdk", features = ["unstable-relay"] }
 # What an older heph compares versions with.
 semver = "1"
 # Reads the settings of the plugin's presenter.
@@ -90,4 +90,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 [[example]]
 name = "host_fixture"
 path = "fixture/plugin.rs"
+crate-type = ["cdylib"]
+
+# A host that runs the one above.
+[[example]]
+name = "relay_fixture"
+path = "fixture/passes.rs"
 crate-type = ["cdylib"]

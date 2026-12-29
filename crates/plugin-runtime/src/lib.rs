@@ -12,6 +12,8 @@ pub mod adapter;
 mod artifact;
 pub mod assets;
 mod attached;
+#[cfg(feature = "test-support")]
+pub mod built;
 mod call;
 pub mod components;
 mod config;

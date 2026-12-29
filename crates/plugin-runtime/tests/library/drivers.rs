@@ -124,7 +124,7 @@ fn empty_file() -> (tempfile::TempDir, PathBuf) {
 }
 
 /// Waits until `file` ends with `text`.
-async fn until(file: &Path, text: &str) {
+pub(super) async fn until(file: &Path, text: &str) {
     let waits = async {
         while !std::fs::read_to_string(file)
             .expect("a file")
@@ -142,14 +142,16 @@ async fn a_drivers_failure_keeps_its_type() {
     let driver = driver();
     for op in OPS {
         let why = op.failure(&*driver, "fails").await;
-        assert_eq!(format!("{why:#}"), "reading the options: no such option");
+        let words = words_of("drives", &why);
+        assert_eq!(words, "reading the options: no such option");
 
         let why = op.failure(&*driver, "is_diagnosed").await;
         let said = find_diagnostic(&why).expect("a diagnostic");
         assert_eq!(said.message, "bad option");
         assert_eq!(said.stage, op.stage());
         assert_eq!(said.plugin.as_deref(), Some("drives"));
-        assert_eq!(why.to_string(), "reading the options");
+        let words = words_of("drives", &why);
+        assert!(words.starts_with("reading the options: "), "{words}");
 
         let why = op.failure(&*driver, "exits").await;
         assert_eq!(process_exit(&why), Some(Exit::Code(3)), "{op:?}");
@@ -209,17 +211,19 @@ async fn a_def_that_heph_does_not_take_is_refused() {
         for (name, why) in &refused {
             let said = op.failure(&*driver, name).await;
             let expected = format!(
-                "plugin `drives`: driver `reads` answered `{asked}` with what heph does not take: \
-                 the def of //a:{name}: TargetDef.{why}"
+                "driver `reads` answered `{asked}` with what heph does not take: the def of \
+                 //a:{name}: TargetDef.{why}"
             );
-            assert_eq!(format!("{said:#}"), expected);
+            let said = format!("{said:#}");
+            assert_eq!(without_name("drives", "plugin `drives`: ", &said), expected);
         }
         let said = op.failure(&*driver, "is_another_target").await;
         let expected = format!(
-            "plugin `drives`: driver `reads` answered `{asked}` with what heph does not take: \
-             TargetDef.addr is //a:another, and heph asked for //a:is_another_target"
+            "driver `reads` answered `{asked}` with what heph does not take: TargetDef.addr is \
+             //a:another, and heph asked for //a:is_another_target"
         );
-        assert_eq!(format!("{said:#}"), expected);
+        let said = format!("{said:#}");
+        assert_eq!(without_name("drives", "plugin `drives`: ", &said), expected);
         let token = StdCancellationToken::new();
         let taken = op.ask(&*driver, "groups_are_fine", Path::new("unused"), &token);
         let taken = taken.await.expect("a def");
@@ -388,7 +392,8 @@ async fn a_drivers_panic_is_an_error() {
     let driver = driver();
     let token = StdCancellationToken::new();
     for (op, during) in OPS.into_iter().zip(["parse", "apply_transitive"]) {
-        let why = op.failure(&*driver, "panics").await.to_string();
+        let why = op.failure(&*driver, "panics").await;
+        let why = words_of("drives", &why);
         let says = format!(
             "plugin `drives` panicked in driver `drives.reads` during {during}(//a:panics): \
              a panic in a driver"

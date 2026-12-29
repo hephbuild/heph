@@ -212,6 +212,17 @@ pub fn places() -> BTreeMap<&'static str, Shape> {
     );
     add("gone", nothing());
 
+    // `host-api` has tests of its own for what an author gets out of these.
+    let solid = |names: &[&'static str]| {
+        let names = names.iter();
+        Shape::Fields(names.map(|name| (*name, Shape::Solid)).collect())
+    };
+    add("host.check_requires", solid(&["plugin", "requires"]));
+    let of_start = [
+        "name", "version", "requires", "entries", "files", "options", "root",
+    ];
+    add("host.start", solid(&of_start));
+
     add("function.call", called());
     for at in [
         "function.call call_function",
@@ -505,6 +516,7 @@ pub const ANSWERS: &[(&str, &str, Option<&str>)] = &[
     ("log_filter", "third", None),
     ("log_filter", "fourth", None),
     ("log*", "*", Some("function.call")),
+    ("guests", "* answers", Some("function.call")),
     ("function_calls", "create", None),
     ("function_calls", "sealed", None),
     ("function*", "declaration", Some("function.declaration")),
@@ -854,6 +866,8 @@ pub const PANICS: &[&str] = &[
     "backend.close",
     "hook.events",
     "hook.close",
+    // Its two refusals are answers.
+    "host.check_requires",
     "runner.route_to_client",
     "runner.shutdown",
 ];
@@ -865,6 +879,7 @@ pub const STOPS: &[&str] = &["runner.route_to_client"];
 pub const FAILS: &[(&str, &[&str])] = &[
     ("create", NONE),
     ("function.call", NONE),
+    ("host.start", NONE),
     ("provider.get", NONE),
     ("provider.probe", NONE),
     ("provider.list", NONE),

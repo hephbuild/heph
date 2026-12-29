@@ -78,6 +78,7 @@ mod scoped_dispatch_gate;
 mod stack_status;
 mod target_dir_script;
 mod test_layout;
+mod tool_plugin_hosts_cli;
 mod tst_script;
 mod vendor_word_gate;
 mod version_json;

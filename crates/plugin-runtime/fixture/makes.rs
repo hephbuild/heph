@@ -296,6 +296,15 @@ impl ManagedDriver for Makes {
             let code = own("says").context("no code")?.parse()?;
             return Err(ProcessFailed::new("it found some", Some(Exit::Code(code))).into());
         }
+        // Its first run does not end by itself, and prints all the time.
+        if name == "prints" && std::fs::read_to_string(&file)? == "prints " {
+            let stdout = request.request.stdout.context("no stdout")?;
+            stdout.write_all(b"a line\n").await?;
+            write(Path::new(&file), "printed ");
+            loop {
+                stdout.write_all(b"a line\n").await?;
+            }
+        }
         if let Some(why) = failure(name, &own("says").unwrap_or_default()) {
             std::fs::create_dir_all(&request.sandbox_pkg_dir)?;
             std::fs::write(request.sandbox_pkg_dir.join("report"), "a report")?;
