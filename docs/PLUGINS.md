@@ -862,6 +862,10 @@ evaluator, so its `target()` calls land in the caller's package exactly as a
 hand-written macro's do, and its traceback runs from the BUILD file into the
 plugin.
 
+[`plugins/jq`](../plugins/jq/README.md) is a small one to start from: one
+function, and another project's binary as a `url` asset. Every heph release
+publishes it, as `heph-jq-plugin.json`.
+
 The author's checkout:
 
 ```

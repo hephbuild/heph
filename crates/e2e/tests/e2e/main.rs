@@ -99,6 +99,7 @@ mod host_paths;
 mod http_fetch;
 mod input_clash;
 mod inspect_failure;
+mod jq_plugin;
 mod json_field_costs;
 mod label_select;
 mod listed_facts;
