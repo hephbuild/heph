@@ -771,6 +771,8 @@ async fn protocol_a_hook_hears_what_a_target_was_stopped_for() {
         assert!(gone.is_ok(), "{}", text());
         let text = text();
         let stopped = text.lines().filter(|line| line.starts_with("stopped"));
+        // Behind it is the whole event.
+        let stopped = stopped.filter_map(|line| Some(line.split_once(": ")?.0));
         let expected = [
             format!("stopped {needs} for itself"),
             format!("stopped //a:user for {of}"),
