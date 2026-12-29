@@ -208,7 +208,10 @@ async fn endpoint_ref_refused_outside_run_fields() -> anyhow::Result<()> {
                 r#"parse `present`: unknown template kind "endpoint" in `C`"#.to_owned(),
             ],
         ),
-        ("//p:inherits", vec![field("transitive `env.R`")]),
+        (
+            "//p:inherits",
+            vec!["`transitive` has a reference in `env.R`, `${endpoint:debug}`".to_owned()],
+        ),
         ("//p:outs", vec![field("parse `out`")]),
         (
             "//p:tpl",

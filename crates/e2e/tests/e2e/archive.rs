@@ -257,6 +257,71 @@ target(
     Ok(())
 }
 
+/// A chain of 32 links goes through a whole target: extracted, packed as its
+/// output, staged for a dependent and opened there. One link more, or a loop,
+/// fails the extraction with a text that names the link and the limit, not
+/// the packing after it.
+#[tokio::test]
+async fn an_archive_may_chain_32_symlinks() -> anyhow::Result<()> {
+    let ws = workspace()?;
+    ws.write_build_file(
+        "p",
+        r#"
+[
+    [
+        target(
+            name = "tar%d" % n,
+            driver = "bash",
+            run = 'mkdir t && printf end > t/a.txt && for i in $(seq 1 %d); do ln -s l$((i + 1)) t/l$i; done && ln -sfn a.txt t/l%d && tar -C t -cf "$OUT" .' % (n, n),
+            out = "chain%d.tar" % n,
+        ),
+        target(name = "x%d" % n, driver = "archive.extract", src = ":tar%d" % n),
+    ]
+    for n in [32, 33]
+]
+target(
+    name = "loop_tar",
+    driver = "bash",
+    run = 'mkdir t && ln -s m t/l && ln -s l t/m && tar -C t -cf "$OUT" l m',
+    out = "loop.tar",
+)
+target(name = "loop", driver = "archive.extract", src = ":loop_tar")
+target(
+    name = "read",
+    driver = "bash",
+    deps = [":x32"],
+    run = 'cat x32/l1 > "$OUT"',
+    out = "read.txt",
+)
+"#,
+    );
+
+    let extracted = ws.run("//p:x32").await?;
+    let links = links(&extracted);
+    assert_eq!(links.len(), 32);
+    assert!(links.contains(&("p/x32/l1".to_string(), "l2".to_string())));
+    assert!(links.contains(&("p/x32/l32".to_string(), "a.txt".to_string())));
+    let read = ws.run("//p:read").await?;
+    assert_eq!(
+        files(&read),
+        vec![("p/read.txt".to_string(), "end".to_string(), false)]
+    );
+
+    for (addr, link) in [("//p:x33", "l1"), ("//p:loop", "l")] {
+        let err = ws
+            .run(addr)
+            .await
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("{addr} must fail"))?;
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(&format!("symlink {link:?}")) && msg.contains("more than 32 symlinks"),
+            "{addr}: {msg}"
+        );
+    }
+    Ok(())
+}
+
 /// One file reached through two deps (directly and through a group) is
 /// packed once, not refused as a clash nor written twice.
 #[tokio::test]

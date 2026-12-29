@@ -341,7 +341,7 @@ target(name = "transitive", driver = "bash", run = "echo x > $OUT", out = "c.txt
         ),
         (
             "//app:transitive",
-            &["transitive `env.R`", "deferred value reference"],
+            &["`transitive` has a reference in `env.R`, `${runtime_read://infra:v}`"],
         ),
     ] {
         let err = link_error(&ws.engine, addr).await?;

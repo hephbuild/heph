@@ -29,6 +29,8 @@ hplugin-sdk = { package = "plugin-sdk", path = "../plugin-sdk", features = [
     "stabby",
 ] }
 hplugin-stabby = { package = "plugin-stabby", path = "../plugin-stabby" }
+# The fixture plugin, whose def says what `recorded_hashes` wants keyed.
+plugin-reflector = { path = "../plugin-reflector" }
 # The `CreateConfig` bytes a host hands `heph_plugin_create`, so a seam-served
 # driver learns the host's capabilities exactly as a cdylib does.
 hplugin-abi = { package = "plugin-abi", path = "../plugin-abi", features = [
@@ -40,6 +42,8 @@ hplugin = { package = "plugin", path = "../plugin" }
 # about the presented credential files, and a runner a test exports across
 # the plugin seam, in `credential_presenter`.
 hexecrunner = { package = "execrunner", path = "../execrunner" }
+# The command `execrunner_declared`'s driver runs under a runner.
+hproc = { package = "proc", path = "../proc" }
 async-trait = "0.1"
 hplugin-devenv = { package = "plugin-devenv", path = "../plugin-devenv" }
 # `heph.go.build_addr` in-process, for the def-hash pin in `plugin_functions`.

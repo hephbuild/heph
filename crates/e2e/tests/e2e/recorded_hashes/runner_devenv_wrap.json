@@ -1,0 +1,11 @@
+{
+  "config": {
+    "env": {
+      "CHANNEL": "stable",
+      "PATH": "/tools/bin"
+    }
+  },
+  "fingerprint": "devenv:0da8be7981f03826",
+  "runner": "wrap",
+  "version": 1
+}
