@@ -6,15 +6,30 @@ edition = "2024"
 [lints]
 workspace = true
 
+[features]
+# See `plugin`'s.
+in-tree = []
+
 # What ends up in every plugin through `plugin-sdk`: never heph's side of the
 # protocol (`plugin-runtime`), what opens libraries, or the store.
 [dependencies]
+# The components that a guest can have.
+hcore = { package = "core", path = "../core" }
+hdriver-support = { package = "driver-support", path = "../driver-support" }
+hexecrunner = { package = "execrunner", path = "../execrunner" }
+hplugin = { package = "plugin", path = "../plugin" }
+# The path of a file in its plugin.
+hmodel = { package = "model", path = "../model" }
 anyhow = "1.0.104"
+async-trait = "0.1.92"
 # `Asset`, which a tree is made from.
 plugin-abi = { path = "../plugin-abi" }
+# What a manifest requires of the host.
+serde_json = "1.0"
 # `PluginTree`'s verified reads and digests.
 sha2 = "0.11"
 hex = "0.4"
 
 [dev-dependencies]
+futures = "0.3.34"
 tempfile = "3"

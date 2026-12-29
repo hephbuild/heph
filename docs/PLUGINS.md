@@ -34,7 +34,7 @@ Where the code lives:
 | `pack` | `crates/engine/src/engine/plugin_load/pack.rs` |
 | The CLI | `src/commands/tool/plugin/` |
 | The SDK side: `plugin_file`; `CreateCx`; its `assets` | `crates/plugin-sdk/src/files.rs`; `serve/config.rs` and `serve/assets.rs` beside it |
-| What the SDK and heph's side share: `PluginTree`, `ComponentKind` | `crates/host-api` |
+| What the SDK and heph's side share: `PluginTree`, `ComponentKind`, and what the author of a host writes against (`Adapter`) | `crates/host-api` |
 | A cdylib's release manifest | `tools/pluginmanifest` |
 
 How a function is written, called and kept pure is in

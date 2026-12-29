@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use anyhow::Context as _;
 use sha2::{Digest as _, Sha256};
@@ -33,6 +33,10 @@ pub struct PluginTree {
     root: PathBuf,
     is_file: bool,
     files: Vec<TreeFile>,
+    /// Of its `local` files.
+    pins: SharedPins,
+    /// Whether an error may say where a file is on disk.
+    says_root: bool,
 }
 
 #[derive(Debug)]
@@ -43,8 +47,9 @@ struct TreeFile {
 }
 
 /// A `local` file's digest and exec bit, by absolute path, pinned on first
-/// request for the process.
-static LOCAL_PINS: LazyLock<Mutex<Pins>> = LazyLock::new(Mutex::default);
+/// request. Those of a plugin's own trees are the process's.
+static LOCAL_PINS: LazyLock<SharedPins> = LazyLock::new(SharedPins::default);
+pub(crate) type SharedPins = Arc<Mutex<Pins>>;
 
 /// A file's sha256 and exec bit.
 type Pinned = ([u8; 32], bool);
@@ -86,7 +91,54 @@ impl PluginTree {
             root,
             is_file,
             files,
+            pins: SharedPins::clone(&LOCAL_PINS),
+            says_root: true,
         })
+    }
+
+    /// No error of a file says where it is on disk. For heph's own crates.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn without_root_in_errors(mut self) -> Self {
+        self.says_root = false;
+        self
+    }
+
+    /// These `files` of the `local` directory `root`.
+    pub(crate) fn local(
+        name: &str,
+        root: PathBuf,
+        files: impl IntoIterator<Item = String>,
+        pins: &SharedPins,
+    ) -> Self {
+        let mut files: Vec<_> = files
+            .into_iter()
+            .map(|relpath| TreeFile {
+                relpath,
+                recorded: None,
+            })
+            .collect();
+        files.sort_unstable_by(|a, b| a.relpath.as_bytes().cmp(b.relpath.as_bytes()));
+        Self {
+            name: name.to_owned(),
+            root,
+            is_file: false,
+            files,
+            pins: SharedPins::clone(pins),
+            says_root: false,
+        }
+    }
+
+    /// Pins its `local` files in `pins` instead of for the process.
+    pub(crate) fn pin_with(&mut self, pins: &SharedPins) {
+        self.pins = SharedPins::clone(pins);
+    }
+
+    fn pins(&self) -> std::sync::MutexGuard<'_, Pins> {
+        // Every update is one insert: a panic leaves the map whole.
+        self.pins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// The asset's name.
@@ -111,12 +163,23 @@ impl PluginTree {
         self.files.iter().map(|f| f.relpath.as_str())
     }
 
-    fn file(&self, relpath: &str) -> anyhow::Result<&TreeFile> {
+    fn find(&self, relpath: &str) -> Option<&TreeFile> {
         self.files
             .binary_search_by(|f| f.relpath.as_bytes().cmp(relpath.as_bytes()))
             .ok()
             .and_then(|i| self.files.get(i))
-            .with_context(|| format!("asset {} has no file {relpath:?}", self.name))
+    }
+
+    pub(crate) fn has(&self, relpath: &str) -> bool {
+        self.find(relpath).is_some()
+    }
+
+    fn file(&self, relpath: &str) -> anyhow::Result<&TreeFile> {
+        let none = || NoSuchFile::File {
+            asset: self.name.clone(),
+            file: relpath.to_owned(),
+        };
+        self.find(relpath).ok_or_else(|| none().into())
     }
 
     fn path_of(&self, file: &TreeFile) -> PathBuf {
@@ -127,6 +190,15 @@ impl PluginTree {
         }
     }
 
+    /// Opens `file`. The error names it by its path on disk, where that is said.
+    fn open_regular(&self, file: &TreeFile) -> anyhow::Result<(std::fs::Metadata, std::fs::File)> {
+        let path = self.path_of(file);
+        match self.says_root {
+            true => open_regular(&path, &path),
+            false => open_regular(&path, Path::new(&file.relpath)),
+        }
+    }
+
     /// The digest and exec bit `file` is held to: the store's, or for a
     /// `local` file the one pinned on first request.
     fn expected(&self, file: &TreeFile) -> anyhow::Result<([u8; 32], bool)> {
@@ -134,10 +206,11 @@ impl PluginTree {
             return Ok(recorded);
         }
         let path = self.path_of(file);
-        if let Some(pinned) = pins().get(&path) {
+        if let Some(pinned) = self.pins().get(&path) {
             return Ok(*pinned);
         }
-        let (meta, mut reader) = open_regular(&path)
+        let (meta, mut reader) = self
+            .open_regular(file)
             .with_context(|| format!("asset {} file {:?}", self.name, file.relpath))?;
         let mut hasher = Sha256::new();
         let mut buf = vec![0u8; 64 * 1024];
@@ -151,7 +224,7 @@ impl PluginTree {
             }
         }
         let got = (hasher.finalize().into(), executable(&meta));
-        Ok(*pins().entry(path).or_insert(got))
+        Ok(*self.pins().entry(path).or_insert(got))
     }
 
     /// `relpath`'s digest and exec bit.
@@ -206,7 +279,7 @@ impl PluginTree {
         let file = self.file(relpath)?;
         let (want, executable) = self.expected(file)?;
         let label = format!("asset {} file {:?}", self.name, file.relpath);
-        let (meta, inner) = open_regular(&self.path_of(file)).with_context(|| label.clone())?;
+        let (meta, inner) = self.open_regular(file).with_context(|| label.clone())?;
         if self::executable(&meta) != executable {
             anyhow::bail!("{label}: its exec bit changed since it was recorded");
         }
@@ -222,6 +295,20 @@ impl PluginTree {
     /// `relpath`'s whole content, verified.
     pub fn read(&self, relpath: &str) -> anyhow::Result<Vec<u8>> {
         let mut out = Vec::new();
+        let file = self.file(relpath)?;
+        let path = self.path_of(file);
+        if file.recorded.is_none() && !self.pins().contains_key(&path) {
+            // Read once and pinned as read: an edit between two reads would fail it.
+            let label = || format!("asset {} file {relpath:?}", self.name);
+            let (meta, mut from) = self.open_regular(file).with_context(label)?;
+            from.read_to_end(&mut out).with_context(label)?;
+            let got = (Sha256::digest(&out).into(), executable(&meta));
+            if *self.pins().entry(path).or_insert(got) == got {
+                return Ok(out);
+            }
+            // Somebody else has pinned another content meanwhile.
+            out.clear();
+        }
         self.open(relpath)?
             .read_to_end(&mut out)
             .with_context(|| format!("asset {} file {relpath:?}", self.name))?;
@@ -229,28 +316,59 @@ impl PluginTree {
     }
 }
 
-fn pins() -> std::sync::MutexGuard<'static, Pins> {
-    // Every update is one insert: a panic leaves the map whole.
-    LOCAL_PINS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
 fn executable(meta: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::PermissionsExt as _;
     meta.permissions().mode() & 0o111 != 0
 }
 
-/// `path`, opened, if it is a regular file (never through a symlink).
-fn open_regular(path: &Path) -> anyhow::Result<(std::fs::Metadata, std::fs::File)> {
+/// `path`, opened, if it is a regular file (never through a symlink). An error
+/// calls it `said`.
+fn open_regular(path: &Path, said: &Path) -> anyhow::Result<(std::fs::Metadata, std::fs::File)> {
     let meta =
-        std::fs::symlink_metadata(path).with_context(|| format!("stat {}", path.display()))?;
+        std::fs::symlink_metadata(path).with_context(|| format!("stat {}", said.display()))?;
     if !meta.is_file() {
-        anyhow::bail!("{} is not a regular file", path.display());
+        anyhow::bail!("{} is not a regular file", said.display());
     }
-    let file = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let file = std::fs::File::open(path).with_context(|| format!("open {}", said.display()))?;
     Ok((meta, file))
 }
+
+/// Why there is nothing to read: a file is not there, rather than unreadable or
+/// against the rules. A failed read has it where this is the reason
+/// (`error.downcast_ref::<NoSuchFile>()`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
+pub enum NoSuchFile {
+    /// The guest was not given the asset.
+    #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
+    Asset {
+        plugin: String,
+        path: String,
+        asset: String,
+    },
+    /// The asset has no such file.
+    #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
+    File { asset: String, file: String },
+}
+
+impl std::fmt::Display for NoSuchFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Asset {
+                plugin,
+                path,
+                asset,
+            } => write!(
+                f,
+                "plugin {plugin} has no file {path:?} at start: only the assets that its entries \
+                 name are there, and {asset:?} is none of them"
+            ),
+            Self::File { asset, file } => write!(f, "asset {asset} has no file {file:?}"),
+        }
+    }
+}
+
+impl std::error::Error for NoSuchFile {}
 
 /// A file of a [`PluginTree`] being read: its bytes are checked against the
 /// recorded digest as they are read, and the read that reaches the end fails

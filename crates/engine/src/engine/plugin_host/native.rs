@@ -52,7 +52,7 @@ impl PluginHost for NativeHost {
     }
 
     fn components(&self) -> &[ComponentKind] {
-        &ComponentKind::ALL
+        ComponentKind::ALL
     }
 
     fn requires_summary(&self) -> String {

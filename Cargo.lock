@@ -2841,8 +2841,16 @@ name = "host-api"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
+ "core",
+ "driver-support",
+ "execrunner",
+ "futures",
  "hex",
+ "model",
+ "plugin",
  "plugin-abi",
+ "serde_json",
  "sha2 0.11.1",
  "tempfile",
 ]

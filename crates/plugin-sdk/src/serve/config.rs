@@ -11,6 +11,8 @@ use plugin_abi::protocol::{features, pb};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+pub use host_api::WalkIgnore;
+
 /// What a plugin is built from.
 #[derive(Clone)]
 #[non_exhaustive]
@@ -70,21 +72,6 @@ impl std::fmt::Debug for Has {
     }
 }
 
-/// Where a walk of the workspace does not go.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct WalkIgnore {
-    /// These directories.
-    pub dirs: Vec<PathBuf>,
-    /// Any directory whose own name starts with one of these.
-    pub dir_prefixes: Vec<String>,
-    /// What one of these patterns matches, tried on the path relative to the workspace root, in the
-    /// syntax of `wax`. A directory is not entered if one matches it that ends in a plain name, or if
-    /// one that ends in `/**` or `/**/*` matches it without that end; any other pattern leaves out
-    /// files only. `hwalk::Ignore::with_dir_prefixes` does all of this.
-    pub globs: Vec<String>,
-}
-
 impl std::fmt::Debug for CreateCx {
     /// Without the options' values, which may be secret.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -113,11 +100,11 @@ impl CreateCx {
             options: options_from_pb(config.options, "CreateConfig.options")?,
             workspace_root: path(config.workspace_root, "CreateConfig.workspace_root")?,
             state_dir: path(config.state_dir, "CreateConfig.state_dir")?,
-            walk_ignore: WalkIgnore {
-                dirs: config.skip_dirs.into_iter().map(PathBuf::from).collect(),
-                dir_prefixes: config.skip_dir_prefixes,
-                globs: config.skip_globs,
-            },
+            walk_ignore: WalkIgnore::of(
+                config.skip_dirs.into_iter().map(PathBuf::from).collect(),
+                config.skip_dir_prefixes,
+                config.skip_globs,
+            ),
             functions,
             assets,
             heph,

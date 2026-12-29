@@ -8,7 +8,7 @@ workspace = true
 
 [dependencies]
 # What the author of a plugin host writes against: `ComponentKind`.
-host-api = { path = "../host-api" }
+host-api = { path = "../host-api", features = ["in-tree"] }
 # What a plugin is given to make its parts (`parts::PluginInit`).
 hconfig = { package = "config", path = "../config" }
 hwalk = { package = "walk", path = "../walk" }

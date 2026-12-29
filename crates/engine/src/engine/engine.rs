@@ -1896,6 +1896,8 @@ impl Engine {
             ComponentKind::CacheBackends => self.remote_caches.cache_backends.leave_out(why),
             // Nobody names a hook, and no plugin is loaded without its provider.
             ComponentKind::Hooks | ComponentKind::Providers => {}
+            // No manifest can list one yet (`ComponentKind::ALL`).
+            ComponentKind::Hosts => {}
         }
         Ok(())
     }

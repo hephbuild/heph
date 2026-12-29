@@ -1017,10 +1017,11 @@ impl Manifest {
     /// a component or a setting.
     pub fn check_known_keys(&self) -> Result<(), ManifestError> {
         if let Some(key) = self.skipped_entries.first() {
+            let known: Vec<_> = EntryKind::ALL.iter().map(|kind| kind.key()).collect();
             return Err(self.err(format!(
                 "entries key {} is not known to this heph; use one of {}, or a heph that knows it",
                 quoted(key),
-                EntryKind::ALL.map(EntryKind::key).join(", ")
+                known.join(", ")
             )));
         }
         if let Some(key) = self.skipped_keys.first() {
