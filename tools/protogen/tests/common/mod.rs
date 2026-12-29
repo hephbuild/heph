@@ -37,7 +37,8 @@ pub fn read(schema: &str) -> anyhow::Result<Protocol> {
 /// generated is in it, as in a fresh clone.
 pub fn checkout() -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("tempdir");
-    let abi = ["ledger", "marks", "exceptions"].map(|n| format!("crates/plugin-abi/protocol.{n}"));
+    let abi =
+        ["ledger", "marks", "exceptions"].map(|n| format!("crates/plugin-abi/protocol/{n}.txt"));
     let golden = seal::golden(1);
     copy(Path::new("buf.yaml"), dir.path());
     copy(&golden, dir.path());
