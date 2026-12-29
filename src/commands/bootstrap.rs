@@ -53,6 +53,9 @@ pub fn build_runtime() -> std::io::Result<Runtime> {
 /// of a plugin's processes, the FUSE unmount — is only started there and waited
 /// for here, once the TUI has given the terminal back. The runtime drop only
 /// joins idle worker/blocking threads after that.
+///
+/// The first Ctrl-C (or a TERM or HUP that heph caught) ends that wait. The
+/// command is over, so it cancels nothing, and heph exits as it was about to.
 pub fn block_on<F: Future>(fut: F) -> anyhow::Result<F::Output> {
     block_on_draining(fut, &HOOKS, &ENDS)
 }
@@ -68,18 +71,40 @@ fn block_on_draining<F: Future>(
     // After the runtime, so dropped before it.
     let ends = ends.open();
     let out = runtime.block_on(fut);
+    hcore::shutdown::command_over();
     // On this runtime, not after it: a cdylib hook's delivery task was
     // spawned here, and dropping the runtime would cancel it. Not after the
     // ends: one over the new plugin interface is told to finish only here.
-    runtime.block_on(async {
+    let mut last = Box::pin(async {
         tokio::join!(ends.wait(END_NOTICE_AFTER), hooks.drain(HOOK_DRAIN_BUDGET))
+    });
+    let cut = runtime.block_on(async {
+        tokio::select! {
+            biased;
+            _ = &mut last => false,
+            () = PRESSED_AFTER.notified() => true,
+        }
     });
     // Only a runtime asked to record it has one (`HEPH_POLL_DELAY_TRACE=1`).
     if let Some(delay) = PollDelay::sample(&runtime.metrics()) {
         tracing::info!(%delay, "Poll delay: how long ready tasks waited for a worker");
     }
+    if cut {
+        WAIT_CUT.store(true, std::sync::atomic::Ordering::Release);
+        // Dropped, they would wait for the same plugins again.
+        let _never_dropped = std::mem::ManuallyDrop::new(last);
+        runtime.shutdown_background();
+    }
     Ok(out)
 }
+
+/// Told of each stop that is accepted once the command is over: it ends the
+/// wait for what the command left ([`block_on`]).
+static PRESSED_AFTER: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Whether a stop ended that wait: heph then waits for nothing more
+/// ([`end_at_a_signal`]).
+static WAIT_CUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The hooks of every engine [`new_engine`] built in this process.
 static HOOKS: HookDrain = HookDrain::new();
@@ -206,10 +231,10 @@ impl OpenEnds<'_> {
         runners.dedup();
         if runners.is_empty() {
             tracing::info!(
-                "waiting for the plugins' processes to end and the sandbox mount to be removed"
+                "waiting for the plugins' processes to end and the sandbox mount to be removed; press Ctrl-C to exit now"
             );
         } else {
-            tracing::info!(runners = %runners.join(", "), "waiting for exec runners to shut down");
+            tracing::info!(runners = %runners.join(", "), "waiting for exec runners to shut down; press Ctrl-C to exit now");
         }
         all.await;
     }
@@ -1103,7 +1128,8 @@ fn relay_one(
 /// cancellation to every in-flight request, letting drivers kill+reap their
 /// children and the TUI restore the terminal before unwinding naturally.
 /// Second press hard-exits with code 130 — the process supervisor sidecar
-/// reaps any remaining tracked process groups.
+/// reaps any remaining tracked process groups. A press once the command is
+/// over is neither: it ends the last wait of [`block_on`].
 ///
 /// Engine is held as a `Weak` so the spawned task can't keep the engine
 /// alive past the command's natural lifetime. Must be called from inside a
@@ -1122,6 +1148,12 @@ fn spawn_shutdown_handler_with(
     tokio::spawn(async move {
         let mut presses = 0usize;
         while rx.recv().await.is_some() {
+            // Nothing is left to cancel: the press ends the wait for what the
+            // command left, however many came before it.
+            if hcore::shutdown::is_command_over() {
+                PRESSED_AFTER.notify_one();
+                continue;
+            }
             // Gated at trigger time, not here: a press accepted before an
             // entrypoint was handed the terminal happened before its tool
             // existed, so it is heph's — a cancel, which the spawn's own
@@ -1301,7 +1333,14 @@ fn exit_now(code: i32) -> ! {
 ///
 /// A signal that nothing caught keeps its default action, and one that is
 /// ignored (`nohup`) stays ignored.
+///
+/// When a stop already ended [`block_on`]'s wait, heph ends here.
 pub fn end_at_a_signal(code: u8) {
+    if WAIT_CUT.load(std::sync::atomic::Ordering::Acquire) {
+        // A reader that is gone changes nothing about the exit.
+        let _flushed = std::io::Write::flush(&mut std::io::stdout());
+        exit_now(code.into());
+    }
     static CODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
     extern "C" fn end(_signal: libc::c_int) {
         exit_now(CODE.load(std::sync::atomic::Ordering::Acquire).into());
@@ -1437,19 +1476,22 @@ mod tests {
         assert_eq!(hook.drains.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
+    /// A hook whose final write never lands.
+    struct Hung;
+
+    impl engine::hook::Hook for Hung {
+        fn name(&self) -> String {
+            "hung".to_string()
+        }
+        fn on_event(&self, _: &hcore::events::BuildEvent) {}
+        fn on_close(&self) {}
+        fn drain(&self) -> futures::future::BoxFuture<'_, ()> {
+            Box::pin(futures::future::pending())
+        }
+    }
+
     #[test]
     fn a_hook_that_never_finishes_does_not_hold_the_exit() {
-        struct Hung;
-        impl engine::hook::Hook for Hung {
-            fn name(&self) -> String {
-                "hung".to_string()
-            }
-            fn on_event(&self, _: &hcore::events::BuildEvent) {}
-            fn on_close(&self) {}
-            fn drain(&self) -> futures::future::BoxFuture<'_, ()> {
-                Box::pin(futures::future::pending())
-            }
-        }
         let hooks = HookDrain::new();
         hooks.add([Arc::new(Hung) as Arc<dyn engine::hook::Hook>]);
         let runtime = build_runtime().expect("runtime");
@@ -1615,36 +1657,6 @@ mod tests {
         assert!(started.elapsed() < BEFORE_THE_LIMIT);
     }
 
-    /// Ctrl-C is still handled while a command waits for its engines: here a
-    /// press is what ends the wait.
-    #[test]
-    fn a_press_is_handled_while_a_command_waits_for_its_engines() {
-        let (open, shut) = gate();
-        let (engine, _dir) = engine_with_runner("p", shut);
-        let ends = EngineEnds::new();
-        let started = std::time::Instant::now();
-        let open = std::sync::Mutex::new(Some(open));
-        block_on_draining(
-            async {
-                ends.add(&engine);
-                let (trigger, rx) = ShutdownTrigger::new();
-                let on_press = move || {
-                    drop(open.lock().expect("lock").take());
-                    None
-                };
-                spawn_shutdown_handler_with(on_press, rx);
-                tokio::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                    trigger.trigger();
-                });
-            },
-            &HookDrain::new(),
-            &ends,
-        )
-        .expect("runtime");
-        assert!(started.elapsed() < BEFORE_THE_LIMIT);
-    }
-
     /// A command that panics leaves no engine behind that has not ended.
     #[test]
     fn the_engines_of_a_command_that_panics_still_end() {
@@ -1753,7 +1765,7 @@ mod tests {
         quick.ending().close_blocking();
         assert_eq!(
             end_notice(&ends, open),
-            " INFO waiting for exec runners to shut down runners=slow, slower\n"
+            " INFO waiting for exec runners to shut down; press Ctrl-C to exit now runners=slow, slower\n"
         );
 
         /// Stands for a plugin's process that takes long to end.
@@ -1773,7 +1785,7 @@ mod tests {
         ends.add(&engine);
         assert_eq!(
             end_notice(&ends, open),
-            " INFO waiting for the plugins' processes to end and the sandbox mount to be removed\n"
+            " INFO waiting for the plugins' processes to end and the sandbox mount to be removed; press Ctrl-C to exit now\n"
         );
     }
 
@@ -2239,6 +2251,9 @@ fs:
     /// What a copy says once its exit hangs.
     const HANGS: &str = "the exit hangs";
 
+    /// The last thing a copy prints, with no line break after it.
+    const PRINTED: &str = "the end of the output";
+
     /// A copy of this test binary that runs [`hung_exit_child`] alone.
     struct HungExit(std::process::Child);
 
@@ -2256,15 +2271,19 @@ fs:
             Self(child)
         }
 
-        /// Returns once the copy, whose log is on its stdout, says `what`.
-        fn wait_until_it_says(&mut self, what: &str) {
-            use std::io::BufRead as _;
+        /// Returns once the copy, whose log is on its stdout, says `what`, with
+        /// what it says after that.
+        fn wait_until_it_says(&mut self, what: &str) -> impl std::io::Read + use<> {
+            use std::io::{BufRead as _, Read as _};
             let out = self.0.stdout.take().expect("piped");
-            let said = std::io::BufReader::new(out)
+            let mut out = std::io::BufReader::new(out);
+            let said = out
+                .by_ref()
                 .lines()
                 .map_while(Result::ok)
                 .any(|line| line.contains(what));
             assert!(said, "the copy ended before it said {what:?}");
+            out
         }
 
         fn signal(&self, sig: libc::c_int) {
@@ -2308,9 +2327,16 @@ fs:
         // SAFETY: a function of this binary, which stays loaded.
         assert_eq!(unsafe { libc::atexit(hang) }, 0);
         let presses_twice = what == "presses twice";
+        let (hooks, ends) = (HookDrain::new(), EngineEnds::new());
+        // Neither ends within the time the test gives the copy.
+        let (_never, shut) = gate();
+        let engine = (what == "waits").then(|| engine_with_runner("stuck", shut));
+        if engine.is_some() {
+            hooks.add([Arc::new(Hung) as Arc<dyn engine::hook::Hook>]);
+        }
         block_on_draining(
             async {
-                let (trigger, rx) = ShutdownTrigger::new();
+                let (trigger, rx) = ShutdownTrigger::recording(&CANCEL_REQUESTED);
                 spawn_shutdown_handler_with(|| None, rx);
                 if presses_twice {
                     trigger.trigger();
@@ -2319,14 +2345,36 @@ fs:
                 }
                 spawn_sigint_producer(trigger.clone());
                 cancel_on_term_and_hup(&trigger);
+                if let Some((engine, _dir)) = &engine {
+                    ends.add(engine);
+                }
             },
-            &HookDrain::new(),
-            &EngineEnds::new(),
+            &hooks,
+            &ends,
         )
         .expect("runtime");
-        // As `main` ends.
-        end_at_a_signal(7);
-        std::process::exit(7);
+        // As `main` ends a command that failed, without a line break to flush
+        // what it printed.
+        let code = if cancel_requested() { 130 } else { 7 };
+        print!("{PRINTED}");
+        end_at_a_signal(code);
+        std::process::exit(code.into());
+    }
+
+    /// Once the command is over, one Ctrl-C ends the wait for its engines and
+    /// hooks, and the exit handlers with it. It cancels nothing, so heph exits
+    /// as it was about to, not with 130, and what it printed is all there.
+    #[test]
+    fn one_press_ends_the_wait_for_what_the_command_left() {
+        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            let mut heph = HungExit::start("waits");
+            let mut said = heph.wait_until_it_says("press Ctrl-C to exit now");
+            heph.signal(sig);
+            assert_eq!(heph.code(), Some(7), "signal {sig}");
+            let mut rest = String::new();
+            std::io::Read::read_to_string(&mut said, &mut rest).expect("the copy's stdout");
+            assert!(rest.ends_with(PRINTED), "signal {sig}: {rest}");
+        }
     }
 
     /// `exit` runs the exit handlers, and a plugin's may hang there: the second

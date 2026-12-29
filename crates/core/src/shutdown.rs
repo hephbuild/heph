@@ -40,6 +40,7 @@ impl ShutdownTrigger {
     /// not when the consumer reads it. A press accepted before an
     /// entrypoint's handover is heph's, a cancel, even when the consumer
     /// only gets to it after the tool exited (R27 would take it as late).
+    /// Nor does a press once the command is over ([`command_over`]).
     /// A trigger whose press means something else (a detach) is a plain
     /// [`ShutdownTrigger::new`].
     pub fn recording(cancel: &'static AtomicBool) -> (Self, mpsc::UnboundedReceiver<()>) {
@@ -65,6 +66,7 @@ impl ShutdownTrigger {
         }
         if let Some(cancel) = self.cancel
             && !is_after_tool()
+            && !is_command_over()
         {
             cancel.store(true, Ordering::Release);
         }
@@ -156,6 +158,20 @@ pub fn tool_exited(guard: TransparencyGuard) {
 /// ([`tool_exited`]). One atomic load: signal-handler safe.
 pub fn is_after_tool() -> bool {
     AFTER_TOOL.load(Ordering::Acquire)
+}
+
+/// Set once this process's command has returned.
+static COMMAND_OVER: AtomicBool = AtomicBool::new(false);
+
+/// This process's command has returned: how heph exits is settled, and a press
+/// from now on cancels nothing. All it can do is end what heph still waits for.
+pub fn command_over() {
+    COMMAND_OVER.store(true, Ordering::Release);
+}
+
+/// Whether this process's command has returned ([`command_over`]).
+pub fn is_command_over() -> bool {
+    COMMAND_OVER.load(Ordering::Acquire)
 }
 
 type RestoreFn = Arc<dyn Fn() + Send + Sync>;

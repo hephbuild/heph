@@ -1136,8 +1136,8 @@ fn waits_for_the_runner(s: &vt100::Screen) -> bool {
 
 /// A plugin's exec runner that takes long to shut down holds up heph's exit,
 /// and nothing else: the terminal is back by then, one line says what heph
-/// waits for, the exit code stays the build's, and a second ctrl-c still ends
-/// it. No target names the runner: loading its plugin is enough.
+/// waits for, one ctrl-c ends the wait, and the exit code stays the build's
+/// either way. No target names the runner: loading its plugin is enough.
 #[test]
 fn a_slow_runner_shutdown_is_waited_for_after_the_terminal_is_back() {
     struct Case {
@@ -1145,7 +1145,7 @@ fn a_slow_runner_shutdown_is_waited_for_after_the_terminal_is_back() {
         target: &'static str,
         /// What happens to the build.
         build: &'static [Step<'static>],
-        /// Ctrl-c twice during the wait, instead of letting the runner go.
+        /// Ctrl-c during the wait, instead of letting the runner go.
         abort: bool,
         code: u32,
     }
@@ -1177,11 +1177,11 @@ fn a_slow_runner_shutdown_is_waited_for_after_the_terminal_is_back() {
             code: 130,
         },
         Case {
-            name: "a second ctrl-c during the wait",
+            name: "a ctrl-c during the wait",
             target: "//pkg:ok",
             build: &[Step::OpenGate],
             abort: true,
-            code: 130,
+            code: 0,
         },
     ];
     let run = |case: &Case| {
@@ -1223,12 +1223,8 @@ fn a_slow_runner_shutdown_is_waited_for_after_the_terminal_is_back() {
 
         let started = Instant::now();
         if case.abort {
-            // A terminal that is back sends a signal for each, not a key.
-            g.play(&[
-                Step::Keys(CTRL_C),
-                Step::Until("the first press", |s| count_rows(s, "ctrl-c received") > 0),
-                Step::Keys(CTRL_C),
-            ]);
+            // A terminal that is back sends a signal for it, not a key.
+            g.play(&[Step::Keys(CTRL_C)]);
         } else {
             std::fs::write(&runner_gate, b"").expect("let the runner go");
         }
