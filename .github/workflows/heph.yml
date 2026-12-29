@@ -69,11 +69,13 @@ concurrency:
 # nextest run here (`tst` and the go_e2e shards): a per-test slow-timeout that
 # turns a hang into a named TIMEOUT, and no retries.
 #
-# CDYLIB_PLUGINS is every plugin shipped as its own cdylib: crate
-# `plugin-<p>-cdylib`, release asset `heph-<p>-plugin_<os>_<arch>.{so,dylib}`,
-# manifest `heph-<p>-plugin.json`. `build` and `manifests` loop over it. The
-# upload steps are YAML and cannot loop: each plugin's `plugin_<p>_name`
-# output is named there by hand (`ci_gate` checks every one is).
+# A release has every plugin with a `plugin.json` in `crates/plugin-<p>-cdylib`
+# or `plugins/<p>`: `manifests` packs each and publishes its manifest as
+# `heph-<p>-plugin.json`. To add a plugin, add its folder; one with a library
+# of its own is also a line in CDYLIB_PLUGINS.
+#
+# CDYLIB_PLUGINS is every plugin library that `build` compiles: crate
+# `plugin-<p>-cdylib`, workflow artifact `heph-<p>-plugin_<os>_<arch>.{so,dylib}`.
 #   go      the Go rules
 #   gh      GitHub release assets
 #   oci     docker_build / oci_pull / oci_push / oci_load
@@ -86,15 +88,6 @@ concurrency:
 # so it is not listed. `devenv.nix` keeps the same list, in the same order
 # (`plugins`), for the local install and e2e scripts; a new plugin goes in
 # both, and `ci_gate`'s `cdylib_plugins_match_devenv` fails until it does.
-#
-# PACKED_PLUGINS is every plugin without a library of heph's own: the folder
-# `plugins/<p>`, whose manifest `plugin.json` names it `<p>`. `manifests` packs
-# each with this build's heph (`heph tool plugin pack`) and publishes all that
-# this writes, the manifest as `heph-<p>-plugin.json`. To ship another, add its
-# folder and its name here (`ci_gate`'s `packed_plugins_lists_every_folder`).
-#   jq      `jq_value`: a filter's output as a target; written in Starlark
-#   hello_wasm
-#           a proof of concept: a WebAssembly module, for the host of `wasm`
 env:
   KACHE_MAX_SIZE: "10GiB"
   CARGO_INCREMENTAL: "0"
@@ -111,9 +104,6 @@ env:
     azure
     devenv
     wasm
-  PACKED_PLUGINS: >-
-    jq
-    hello_wasm
 
 jobs:
   # Which pull requests get a build.
@@ -629,7 +619,7 @@ jobs:
   # Artifacts publish as they land. This job creates the run's pre-release in
   # `hephbuild/heph-artifacts-v1` up front; each `build` leg uploads its own
   # files the moment its build and smoke test pass; `manifests` adds the
-  # plugin manifests and `heph-govet` once every build is done, and marks the
+  # plugins and `heph-govet` once every build is done, and marks the
   # release complete. No test, lint or bin-e2e result delays any of it — only
   # `release` waits for those, and only `release` promotes to mainline.
   # `tests/root/ci_gate.rs` checks both halves.
@@ -750,12 +740,10 @@ jobs:
           HEPH_GOVET_SHA256_DARWIN_AMD64: "${{needs.govet.outputs.sha256_darwin_amd64}}"
           HEPH_GOVET_SHA256_DARWIN_ARM64: "${{needs.govet.outputs.sha256_darwin_arm64}}"
         run: |
-          # Go plugin cdylib carries its native extension (.so on Linux, .dylib on
-          # macOS); the distribution manifest records each artifact's URL
-          # explicitly, so no uniform suffix is needed.
+          # The extension of this platform's plugin libraries.
           if [ "${{ matrix.os }}" = "darwin" ]; then ext=dylib; else ext=so; fi
-          # The release asset of plugin $1 (one of $CDYLIB_PLUGINS), and the
-          # library cargo builds it from.
+          # The uploaded library of plugin $1 (one of $CDYLIB_PLUGINS), and the
+          # one cargo builds.
           plugin_name() { echo "heph-$1-plugin_${{ matrix.os }}_${{ matrix.arch }}.$ext"; }
           plugin_lib() { echo "$OUT/libplugin_$1_cdylib.$ext"; }
           # A test fixture for `bin_e2e` (an entrypoint driver behind a real
@@ -777,10 +765,6 @@ jobs:
           # `[profile.release]` in the root Cargo.toml for why.
           DEBUG_BIN_NAME="heph_debug_${{ matrix.os }}_${{ matrix.arch }}"
           echo "bin_name=$BIN_NAME" >> $GITHUB_OUTPUT
-          # `plugin_<p>_name`, read by the upload steps.
-          for p in $CDYLIB_PLUGINS; do
-            echo "plugin_${p}_name=$(plugin_name "$p")" >> $GITHUB_OUTPUT
-          done
           echo "test_entrypoint_name=$TEST_ENTRYPOINT_NAME" >> $GITHUB_OUTPUT
           echo "bench_bin_name=$BENCH_BIN_NAME" >> $GITHUB_OUTPUT
           echo "debug_bin_name=$DEBUG_BIN_NAME" >> $GITHUB_OUTPUT
@@ -945,17 +929,13 @@ jobs:
           DEBUG_BIN_NAME: "heph_debug_${{ matrix.os }}_${{ matrix.arch }}"
           EXPECTED_VERSION: "${{needs.gen.outputs.version}}"
 
-      # A zstd copy of every published asset, `<asset>.zst`, published beside
-      # the plain one rather than in place of it: self-upgrade fetches the
-      # `.zst` and decodes it in-process (falling back to the plain asset on a
-      # 404, for releases from before this step), a plugin manifest names only
-      # the `.zst` (`encoding: zstd`), and install.sh uses it only where a
+      # A zstd copy of both flavours, `<asset>.zst`, published beside the plain
+      # one rather than in place of it: self-upgrade fetches the `.zst` and
+      # decodes it in-process (falling back to the plain asset on a 404, for
+      # releases from before this step), and install.sh uses it only where a
       # `zstd` binary is on PATH. The plain asset stays for every client that
-      # has no decoder.
-      #
-      # Runs on every build, publishing or not: the `manifests` job names each
-      # plugin's `.zst` (url and checksum) from the workflow artifacts, and
-      # fails on a manifest without one.
+      # has no decoder. The plugin libraries are compressed when `manifests`
+      # packs them.
       #
       # Compressed after stamping, stripping and signing, so the decoded bytes
       # are exactly the plain asset's.
@@ -967,7 +947,6 @@ jobs:
         env:
           OS: ${{ matrix.os }}
           ARCH: ${{ matrix.arch }}
-          EXT: ${{ matrix.os == 'darwin' && 'dylib' || 'so' }}
         run: |
           set -euo pipefail
           compress() {
@@ -979,25 +958,13 @@ jobs:
           }
           compress 19 "heph_${OS}_${ARCH}"
           compress 15 "heph_debug_${OS}_${ARCH}"
-          for p in $CDYLIB_PLUGINS; do
-            compress 19 "heph-${p}-plugin_${OS}_${ARCH}.${EXT}"
-          done
 
-      # Nine independent uploads of files already sitting on disk: none reads
+      # Independent uploads of files already sitting on disk: none reads
       # another's result, so they go up concurrently rather than one after the
       # other. `parallel:` rather than `background: true` on each, because it
       # waits at the end of the block — which is what keeps the drain step below
       # genuinely last (see its comment). Backgrounded uploads would be free to
       # still be running underneath it.
-      #
-      # GitHub runs at most ten background steps at once, so the block stays at
-      # ten or fewer: the four cloud plugins (aws, gcp, k8s, azure) share one
-      # artifact, `heph-cloud-plugins_<os>_<arch>`, rather than one each, and
-      # devenv and wasm share `heph-other-plugins_<os>_<arch>`. Every other
-      # artifact is named after the file it holds. Nothing downloads a
-      # plugin by name: every consumer takes a pattern with `merge-multiple`
-      # (`heph-*-plugin*_*` in `manifests`, `heph*_<os>_<arch>*` in `bin_e2e`
-      # and perf.yml), so each plugin file lands flat beside the others.
       - parallel:
           - name: Upload artifact
             uses: actions/upload-artifact@v7
@@ -1018,66 +985,14 @@ jobs:
               name: ${{steps.build.outputs.bench_bin_name}}
               path: ${{steps.build.outputs.bench_bin_name}}
 
-          # Each plugin with its `.zst`: `manifests` names the compressed copy
-          # in the plugin's manifest, and probes the plain one.
-          - name: Upload go plugin artifact
+          # The library of every plugin in $CDYLIB_PLUGINS, for `manifests`,
+          # `bin_e2e` and perf.yml.
+          - name: Upload plugin libraries
             uses: actions/upload-artifact@v7
             with:
-              name: ${{steps.build.outputs.plugin_go_name}}
+              name: heph-plugins_${{ matrix.os }}_${{ matrix.arch }}
               if-no-files-found: error
-              path: |
-                ${{steps.build.outputs.plugin_go_name}}
-                ${{steps.build.outputs.plugin_go_name}}.zst
-
-          - name: Upload gh plugin artifact
-            uses: actions/upload-artifact@v7
-            with:
-              name: ${{steps.build.outputs.plugin_gh_name}}
-              if-no-files-found: error
-              path: |
-                ${{steps.build.outputs.plugin_gh_name}}
-                ${{steps.build.outputs.plugin_gh_name}}.zst
-
-          - name: Upload oci plugin artifact
-            uses: actions/upload-artifact@v7
-            with:
-              name: ${{steps.build.outputs.plugin_oci_name}}
-              if-no-files-found: error
-              path: |
-                ${{steps.build.outputs.plugin_oci_name}}
-                ${{steps.build.outputs.plugin_oci_name}}.zst
-
-          # One artifact for the four cloud plugins, to stay under the cap
-          # (see above). `if-no-files-found` fires only when every path is
-          # missing. One missing file fails `Publish to the pre-release` below,
-          # which names each file, and `manifests` when it is missing on every
-          # platform (`pluginmanifest` finds no artifact for that plugin).
-          - name: Upload cloud plugin artifacts
-            uses: actions/upload-artifact@v7
-            with:
-              name: heph-cloud-plugins_${{ matrix.os }}_${{ matrix.arch }}
-              if-no-files-found: error
-              path: |
-                ${{steps.build.outputs.plugin_aws_name}}
-                ${{steps.build.outputs.plugin_aws_name}}.zst
-                ${{steps.build.outputs.plugin_gcp_name}}
-                ${{steps.build.outputs.plugin_gcp_name}}.zst
-                ${{steps.build.outputs.plugin_k8s_name}}
-                ${{steps.build.outputs.plugin_k8s_name}}.zst
-                ${{steps.build.outputs.plugin_azure_name}}
-                ${{steps.build.outputs.plugin_azure_name}}.zst
-
-          # One artifact for these two, as for the cloud plugins.
-          - name: Upload devenv and wasm plugin artifacts
-            uses: actions/upload-artifact@v7
-            with:
-              name: heph-other-plugins_${{ matrix.os }}_${{ matrix.arch }}
-              if-no-files-found: error
-              path: |
-                ${{steps.build.outputs.plugin_devenv_name}}
-                ${{steps.build.outputs.plugin_devenv_name}}.zst
-                ${{steps.build.outputs.plugin_wasm_name}}
-                ${{steps.build.outputs.plugin_wasm_name}}.zst
+              path: heph-*-plugin_${{ matrix.os }}_${{ matrix.arch }}.*
 
           # bin_e2e's fixture; `test-*`, so the Pre-release never sees it.
           - name: Upload entrypoint test plugin artifact
@@ -1102,16 +1017,11 @@ jobs:
           REPO: hephbuild/heph-artifacts-v1
           OS: ${{ matrix.os }}
           ARCH: ${{ matrix.arch }}
-          EXT: ${{ matrix.os == 'darwin' && 'dylib' || 'so' }}
         run: |
           set -euo pipefail
-          names=("heph_${OS}_${ARCH}" "heph_debug_${OS}_${ARCH}")
-          for p in $CDYLIB_PLUGINS; do
-            names+=("heph-${p}-plugin_${OS}_${ARCH}.${EXT}")
-          done
           files=()
-          # Each asset and its zstd copy (see "Compress release assets").
-          for f in "${names[@]}"; do
+          # Each flavour and its zstd copy (see "Compress release assets").
+          for f in "heph_${OS}_${ARCH}" "heph_debug_${OS}_${ARCH}"; do
             files+=("$f" "$f.zst")
           done
           if [ "$BUILD_BENCH" = "true" ]; then files+=("heph-bench_${OS}_${ARCH}"); fi
@@ -1178,38 +1088,29 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  # The rest of the pre-release: the plugin manifests (which need every
-  # platform's cdylib to checksum) and `heph-govet`, then the release body
-  # flips from "partial" to "complete". Runs only when every build succeeded —
-  # deliberately not `always()`, which would publish manifests with a platform
-  # missing from them.
+  # The rest of the pre-release: the plugins (a manifest needs the library of
+  # every platform) and `heph-govet`, then the release body flips from
+  # "partial" to "complete". Runs only when every build succeeded.
   manifests:
     name: Plugin manifests
     needs: [gen, govet, prerelease_create, build]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      # Checkout brings tools/pluginmanifest (the manifest generator); the built
-      # artifacts download into dist/ alongside it.
       - name: Checkout
         uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: tools/pluginmanifest/go.mod
-          # pluginmanifest has no external deps (no go.sum) — nothing to cache,
-          # and the default cache lookup warns about a missing root go.mod.
-          cache: false
 
-      # Every plugin cdylib (`heph-<name>-plugin_<os>_<arch>.{so,dylib}`) and
-      # its `.zst`, by pattern rather than a list, so a new platform cannot be
-      # silently absent from its manifest. `plugin*` so the shared
-      # `heph-cloud-plugins_<os>_<arch>` and `heph-other-plugins_<os>_<arch>`
-      # artifacts (see the build job's upload block) match too.
-      - name: Download plugin artifacts
+      - name: Download heph
         uses: actions/download-artifact@v8
         with:
-          pattern: "heph-*-plugin*_*"
-          path: dist
+          name: heph_linux_amd64
+          path: ${{ runner.temp }}
+
+      - name: Download plugin libraries
+        uses: actions/download-artifact@v8
+        with:
+          pattern: "heph-plugins_*"
+          path: libs
           merge-multiple: true
 
       - name: Download heph-govet
@@ -1218,53 +1119,11 @@ jobs:
           name: heph-govet
           path: dist
 
-      - name: List artifacts
-        run: ls -lahR dist
-
-      # One `manifest: 1` per plugin in $CDYLIB_PLUGINS, via
-      # tools/pluginmanifest: a `core.native` host whose `requires` has the
-      # protocol numbers of this commit's ledger, `entries` from the kinds in
-      # the crate's heph-plugin.json (a test of each crate holds both to what
-      # the plugin says and creates), and one `lib` variant per platform. Each
-      # variant's url is relative: the libraries are published beside the
-      # manifest, in the same release. A `<manifest>.sha256` sidecar (published
-      # too) holds the manifest's own checksum, which a `.hephconfig` `url:`
-      # entry must pin as `checksum:`.
-      - name: Generate plugin manifests
-        run: |
-          set -euo pipefail
-          VERSION="${{needs.gen.outputs.version}}"
-          for p in $CDYLIB_PLUGINS; do
-            ( cd tools/pluginmanifest && go run . -crate "../../crates/plugin-$p-cdylib" \
-                -name "$p" -version "$VERSION" \
-                -prefix "heph-$p-plugin" -from-dir "$GITHUB_WORKSPACE/dist" \
-                -out "$GITHUB_WORKSPACE/dist/heph-$p-plugin.json" )
-            cat "dist/heph-$p-plugin.json"
-            echo "manifest checksum: $(cat "dist/heph-$p-plugin.json.sha256")"
-          done
-          # Every library is published as its zstd copy, for every platform.
-          # pluginmanifest names the `.zst` only when it finds one beside the
-          # library, so a build leg that stopped producing them would otherwise
-          # ship plain variants without a word; a missing platform would ship a
-          # plugin that platform cannot load.
-          for m in dist/heph-*-plugin.json; do
-            jq -e '.manifest == 1
-                   and ([.assets.lib[] | "\(.os)/\(.arch)"] | sort) == ["darwin/arm64", "linux/amd64", "linux/arm64"]
-                   and all(.assets.lib[]; .encoding == "zstd")' "$m" >/dev/null \
-              || { echo "::error title=Plugin manifests::$m lacks a platform or a zstd variant"; exit 1; }
-          done
-
-      - name: Download heph
-        uses: actions/download-artifact@v8
-        with:
-          name: heph_linux_amd64
-          path: ${{ runner.temp }}
-
-      # Each of $PACKED_PLUGINS, into `dist/packed/<p>`. A manifest gets the name
-      # that `install-release-plugins` looks for. The urls in it are relative to
-      # it and do not hold its name; every file that pack writes starts with the
-      # plugin's name, so they can share a release.
-      - name: Pack the plugins without a library
+      # Every plugin with a `plugin.json`, all into `dist/plugins`: the name of
+      # each file starts with the plugin's. A library goes beside the manifest
+      # that names it; a missing one fails its plugin. Each plugin has its own
+      # log, because four are packed at once.
+      - name: Pack the plugins
         env:
           HEPH_DISABLE_TELEMETRY: "1"
           HEPH_NO_SELF_UPDATE: "1"
@@ -1272,22 +1131,39 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x "$RUNNER_TEMP/heph_linux_amd64"
-          mkdir "$RUNNER_TEMP/plugins"
-          for p in $PACKED_PLUGINS; do
-            src="$RUNNER_TEMP/plugins/$p" out="dist/packed/$p"
-            cp -R "plugins/$p" "$src"
-            jq --arg version "$VERSION" '.version = $version' "plugins/$p/plugin.json" > "$src/plugin.json"
-            "$RUNNER_TEMP/heph_linux_amd64" tool plugin pack "$src" --out "$out"
-            mv "$out/$p-plugin.json" "$out/heph-$p-plugin.json"
-            mv "$out/$p-plugin.json.sha256" "$out/heph-$p-plugin.json.sha256"
-            cat "$out/heph-$p-plugin.json"
+          for lib in libs/*; do
+            p="${lib#libs/heph-}"
+            mv "$lib" "crates/plugin-${p%%-plugin_*}-cdylib/"
           done
 
-      # The manifests, their `.sha256` sidecars and `heph-govet`, then mark the
-      # pre-release complete. Every file is named, so a missing one fails the
-      # upload rather than leaving a gap. Of a packed plugin that is its folder:
-      # pack writes all of its files or fails.
-      - name: Publish manifests and heph-govet
+          export LOGS="$RUNNER_TEMP/pack-logs"
+          mkdir "$LOGS"
+          pack() {
+            dir="$(dirname "$1")"
+            log="$LOGS/$(basename "$dir")"
+            "$RUNNER_TEMP/heph_linux_amd64" tool plugin pack "$dir" \
+              --out dist/plugins --version "$VERSION" >"$log" 2>&1 ||
+              { echo "::error title=Pack the plugins::$dir cannot be packed" >>"$log"; return 1; }
+          }
+          export -f pack
+          failed=""
+          printf '%s\n' crates/plugin-*-cdylib/plugin.json plugins/*/plugin.json |
+            xargs -P4 -I{} bash -c 'pack "$1"' _ {} || failed=1
+          cat "$LOGS"/*
+          if [ -n "$failed" ]; then exit 1; fi
+
+          # The name that `install-release-plugins` looks for.
+          for m in dist/plugins/*-plugin.json; do
+            released="dist/plugins/heph-${m##*/}"
+            mv "$m" "$released"
+            mv "$m.sha256" "$released.sha256"
+            echo "::group::$released"
+            cat "$released"
+            echo "::endgroup::"
+          done
+
+      # `dist/plugins` has all of every plugin, or the step before has failed.
+      - name: Publish the plugins and heph-govet
         if: needs.prerelease_create.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ secrets.HEPH_ARTIFACTS_PAT }}
@@ -1295,14 +1171,7 @@ jobs:
           REPO: hephbuild/heph-artifacts-v1
         run: |
           set -euo pipefail
-          files=()
-          for p in $CDYLIB_PLUGINS; do
-            files+=("dist/heph-$p-plugin.json" "dist/heph-$p-plugin.json.sha256")
-          done
-          for p in $PACKED_PLUGINS; do
-            files+=("dist/packed/$p"/*)
-          done
-          gh release upload "$VERSION" -R "$REPO" --clobber "${files[@]}" dist/heph-govet_*
+          gh release upload "$VERSION" -R "$REPO" --clobber dist/plugins/* dist/heph-govet_*
           gh release edit "$VERSION" -R "$REPO" \
             --notes "$(printf 'Artifacts automatically published from source-repo (rust).\n\nStatus: complete.')"
 

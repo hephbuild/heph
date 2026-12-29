@@ -225,23 +225,30 @@ jobs:
         run: |
           ext=so; [ "${{ matrix.os }}" = "darwin" ] && ext=dylib
           mkdir -p baseline-dist-raw baseline-dist
-          if gh release download "${{ steps.baseline_release.outputs.version }}" \
-              --repo hephbuild/heph-artifacts-v1 \
-              --dir baseline-dist-raw \
-              --pattern "heph_${{ matrix.os }}_${{ matrix.arch }}" \
-              --pattern "heph-go-plugin_${{ matrix.os }}_${{ matrix.arch }}.$ext"; then
+          fetch() {
+            gh release download "${{ steps.baseline_release.outputs.version }}" \
+              --repo hephbuild/heph-artifacts-v1 --dir baseline-dist-raw --pattern "$1"
+          }
+          # The go plugin's library as `heph tool plugin pack` publishes it, or
+          # the plain one of an older release.
+          fetch_go_plugin() {
+            packed="go-lib_${{ matrix.os }}_${{ matrix.arch }}.zst"
+            plain="heph-go-plugin_${{ matrix.os }}_${{ matrix.arch }}.$ext"
+            if fetch "$packed"; then
+              zstd -dq --long=27 "baseline-dist-raw/$packed" -o "baseline-dist/heph-go-plugin.$ext"
+            else
+              fetch "$plain" && cp "baseline-dist-raw/$plain" "baseline-dist/heph-go-plugin.$ext"
+            fi
+          }
+          if fetch "heph_${{ matrix.os }}_${{ matrix.arch }}" && fetch_go_plugin; then
             cp "baseline-dist-raw/heph_${{ matrix.os }}_${{ matrix.arch }}" baseline-dist/heph
-            cp "baseline-dist-raw/heph-go-plugin_${{ matrix.os }}_${{ matrix.arch }}.$ext" "baseline-dist/heph-go-plugin.$ext"
             chmod +x baseline-dist/heph
             echo "ok=true" >> "$GITHUB_OUTPUT"
           else
             echo "release ${{ steps.baseline_release.outputs.version }} found but missing heph/go-plugin for this leg"
             echo "ok=false" >> "$GITHUB_OUTPUT"
           fi
-          if gh release download "${{ steps.baseline_release.outputs.version }}" \
-              --repo hephbuild/heph-artifacts-v1 \
-              --dir baseline-dist-raw \
-              --pattern "heph-bench_${{ matrix.os }}_${{ matrix.arch }}"; then
+          if fetch "heph-bench_${{ matrix.os }}_${{ matrix.arch }}"; then
             cp "baseline-dist-raw/heph-bench_${{ matrix.os }}_${{ matrix.arch }}" baseline-dist/heph-bench
             chmod +x baseline-dist/heph-bench
             echo "bench_ok=true" >> "$GITHUB_OUTPUT"
