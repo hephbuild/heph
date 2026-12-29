@@ -1,4 +1,0 @@
-{
-  "description": "Proof of concept, may change or go: runs plugins that are WebAssembly modules",
-  "kinds": ["hosts"]
-}

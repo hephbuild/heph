@@ -1492,6 +1492,51 @@ fn shipped_cloud_cdylibs_load() {
     }
 }
 
+/// A release of a shipped plugin, as CI makes one: the shipped heph packs the `plugin.json` of the
+/// plugin's crate with the built library, and loads what it published.
+#[test]
+fn a_shipped_cdylib_is_packed_and_loaded() {
+    let dist = Dist::locate();
+    let ws = Workspace::new().expect("workspace");
+    let dev = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../plugin-k8s-cdylib");
+    let manifest = std::fs::read_to_string(dev.join("plugin.json")).expect("read plugin.json");
+    ws.write("k8s/plugin.json", &manifest).expect("write it");
+    let (os, arch) = common::host_os_arch();
+    for (o, a, ext) in [
+        ("darwin", "arm64", "dylib"),
+        ("linux", "amd64", "so"),
+        ("linux", "arm64", "so"),
+    ] {
+        let to = format!("k8s/heph-k8s-plugin_{o}_{a}.{ext}");
+        if (o, a) == (os, arch) {
+            std::fs::copy(dist.plugin("k8s"), ws.root().join(to)).expect("copy the library");
+        } else {
+            // `pack` opens this platform's alone.
+            ws.write(to, "another platform's").expect("a stand-in");
+        }
+    }
+    let pack = "tool plugin pack k8s --out released --version 1.2.3";
+    let pack: Vec<_> = pack.split(' ').collect();
+    let out = ws.run(&dist, &pack).expect("run");
+    assert!(out.status.success(), "{}", describe(&out));
+
+    // Under the name that a release has it by. Its urls are relative to it.
+    let released = ws.root().join("released");
+    let manifest = released.join("heph-k8s-plugin.json");
+    std::fs::rename(released.join("k8s-plugin.json"), &manifest).expect("rename the manifest");
+    ws.config(&format!("{BASE_CONFIG}  - path: {}\n", manifest.display()))
+        .expect("write config");
+    for (args, says) in [
+        (["tool", "plugin", "list"].as_slice(), "k8s  1.2.3\n"),
+        (&["inspect", "functions"], "k8s.exec_credential("),
+    ] {
+        let out = ws.run(&dist, args).expect("run");
+        assert!(out.status.success(), "{}", describe(&out));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains(says), "no {says}: {}", describe(&out));
+    }
+}
+
 /// Load a shipped cdylib under manifest name `name`, with `options` (YAML
 /// lines under `options:`, already indented, or empty).
 fn load_as(ws: &Workspace, dist: &Dist, plugin: &str, name: &str, options: &str) {

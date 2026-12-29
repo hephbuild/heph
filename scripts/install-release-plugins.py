@@ -246,8 +246,9 @@ def install_one(
         if f in keep:
             continue
         path = os.path.join(plugin_dir, f)
-        if f.startswith(f"heph-{name}-plugin_") and f.endswith(".zst"):
-            # A previous release's download, written by this script.
+        if f.startswith((f"{name}-", f"heph-{name}-plugin_")) and f.endswith(".zst"):
+            # A previous release's download, written by this script. Releases
+            # from before `pack` made them name it `heph-<name>-plugin_*`.
             os.remove(path)
         elif f.endswith((".so", ".dylib")):
             # A dev install's cdylib, which a `local` manifest named. The new

@@ -130,9 +130,10 @@ let
   binLocation = "$HOME/.local/bin/heph3";
 
   # Every plugin heph ships as its own cdylib, by name `p`: crate
-  # `plugin-<p>-cdylib`, library `libplugin_<p>_cdylib.<ext>`, released and
-  # staged as `heph-<p>-plugin.<ext>`. Each gets an `install-<p>-plugin` script
-  # (`installPlugin` below), and `e2e` stages every one of them. The release
+  # `plugin-<p>-cdylib`, library `libplugin_<p>_cdylib.<ext>`, staged as
+  # `heph-<p>-plugin.<ext>`, released as the crate's `plugin.json` says. Each
+  # gets an `install-<p>-plugin` script (`installPlugin` below), and `e2e`
+  # stages every one of them. The release
   # build keeps its own copy of this list (`CDYLIB_PLUGINS` in
   # `.github/workflows/heph.yml`); a new plugin goes in both, in the same
   # order. `tests/root/ci_gate.rs` (`cdylib_plugins_match_devenv`) fails until
@@ -181,31 +182,36 @@ let
   # manifest, into the user-global ~/.heph dir, so an installed `heph3` can load
   # it from any workspace via
   # `plugins: - path: ~/.heph/plugins/go/heph-go-plugin.json`.
-  # Always a release build — it's a runtime artifact. The cdylib keeps its
-  # native extension (.so on Linux, .dylib on macOS). The `manifest: 1` beside
-  # it (one `local` variant for this machine, naming the sibling cdylib) is
-  # written by this tree's tools/pluginmanifest, from what the crate's
-  # heph-plugin.json says. A `local` asset is only accepted from a `path:`
-  # entry.
+  # Always a release build — it's a runtime artifact. The manifest is the
+  # crate's own `plugin.json`, whose `local` variant for this machine names the
+  # library: a `local` asset is only accepted from a `path:` entry. What an
+  # older install left goes last, when no manifest names it: a library without
+  # a platform in its name, and the checksum of its manifest.
   installPlugin = p: ''
+    set -e
     cargo build --release -p plugin-${p}-cdylib
     target="$(target-dir .)"
     root="$(dirname "$(cargo locate-project --workspace --message-format plain)")"
+    case "$(uname -m)" in
+      arm64 | aarch64) arch=arm64 ;;
+      *) arch=amd64 ;;
+    esac
     if [ "$(uname -s)" = "Darwin" ]; then
       lib="$target/release/libplugin_${p}_cdylib.dylib"
-      name="heph-${p}-plugin.dylib"
+      name="heph-${p}-plugin_darwin_$arch.dylib"
       bash "$DEVENV_ROOT/scripts/macos-portable.sh" "$lib"
     else
       lib="$target/release/libplugin_${p}_cdylib.so"
-      name="heph-${p}-plugin.so"
+      name="heph-${p}-plugin_linux_$arch.so"
     fi
     dest="$HOME/.heph/plugins/${p}"
+    manifest="heph-${p}-plugin.json"
     mkdir -p "$dest"
     cp "$lib" "$dest/$name.new"
     mv -f "$dest/$name.new" "$dest/$name"
-    ( cd "$root/tools/pluginmanifest" \
-        && go run . -crate "$root/crates/plugin-${p}-cdylib" -name ${p} -local "$name" \
-             -out "$dest/heph-${p}-plugin.json" )
+    cp "$root/crates/plugin-${p}-cdylib/plugin.json" "$dest/$manifest.new"
+    mv -f "$dest/$manifest.new" "$dest/$manifest"
+    rm -f "$dest/heph-${p}-plugin.so" "$dest/heph-${p}-plugin.dylib" "$dest/$manifest.sha256"
     echo "installed ${p} plugin -> $dest"
   '';
   installPluginScripts = lib.listToAttrs (map (p:

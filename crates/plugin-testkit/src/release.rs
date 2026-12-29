@@ -1,22 +1,24 @@
 use crate::load;
-use anyhow::Context as _;
+use anyhow::{Context as _, ensure};
 use hengine::engine::plugin_host::linked_parts;
-use plugin_runtime::load::{linked, linked_required};
+use hengine::engine::plugin_manifest::{
+    CORE_NATIVE, EntryKind, ManifestOrigin, Platform, VariantSource, parse_manifest_bytes,
+};
+use plugin_runtime::load::linked;
 use plugin_sdk::{Exported, Library};
-use serde_json::{Map, Value, json};
+use std::collections::BTreeSet;
 use std::path::Path;
-use std::process::Command;
 use tokio::runtime::Handle;
 
-/// Whether the manifest that a release of the plugin `E` gets is true of it.
+/// Whether the `plugin.json` of the plugin `E`, in `crate_dir`, is true of it.
 ///
-/// `tools/pluginmanifest` writes it without the plugin, from the `heph-plugin.json` in `crate_dir`
-/// and the protocol's ledger. This runs that tool, and holds what it wrote to what `E` says that it
-/// requires and to the kinds of component that it creates with `options`, which are for a plugin
-/// that is not created without some.
+/// `heph tool plugin pack` makes the plugin's release of that file. This holds it to the kinds of
+/// component that `E` creates with `options`, which are for a plugin that is not created without
+/// some, and to the crate: `plugin-<p>-cdylib` is the plugin `<p>`, with a library for each platform
+/// that heph supports. What the library requires, `pack` reads from the library.
 ///
 /// Every plugin that heph releases has a test that calls this, and `tests/root/ci_gate.rs` fails for
-/// one without. It needs `go`, which the devenv shell has.
+/// one without.
 pub fn release_manifest<E: Exported>(
     crate_dir: &str,
     options: &[(&str, &str)],
@@ -27,38 +29,86 @@ pub fn release_manifest<E: Exported>(
     for (name, value) in options {
         load.options.insert((*name).into(), (*value).into());
     }
-    let parts = linked_parts("it", linked::<Library<E>>(&load, runtime)?)?;
-    let kinds = parts.kinds().into_iter();
-    let entries: Map<_, _> = kinds.map(|k| (k.key().to_owned(), "lib".into())).collect();
-    let requires = linked_required::<Library<E>>()?.to_json();
-    let is = json!({"entries": entries, "requires": requires});
+    let creates = linked_parts("it", linked::<Library<E>>(&load, runtime)?)?.kinds();
+    let path = Path::new(crate_dir).join("plugin.json");
+    let manifest = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+    check(&manifest, &path, &creates)
+}
 
-    let written = written(Path::new(crate_dir), dir.path())?;
-    let says = |at| written.pointer(at);
-    let says = json!({"entries": says("/entries"), "requires": says("/host/requires")});
-    anyhow::ensure!(
-        says == is,
-        "{crate_dir}/heph-plugin.json is not true of the plugin. The manifest of a release would \
-         say\n  {says}\nand the plugin is\n  {is}"
+fn check(manifest: &[u8], path: &Path, creates: &BTreeSet<EntryKind>) -> anyhow::Result<()> {
+    let src = path.display().to_string();
+    let manifest = parse_manifest_bytes(manifest, &src, ManifestOrigin::Pack)?;
+    manifest.check_known_keys()?;
+
+    let folder = path.parent().and_then(|dir| dir.file_name()?.to_str());
+    let plugin = folder.and_then(|name| name.strip_prefix("plugin-")?.strip_suffix("-cdylib"));
+    let plugin = plugin.with_context(|| format!("{src}: its folder is no plugin-<p>-cdylib"))?;
+    let name = &manifest.name;
+    ensure!(name == plugin, "{src}: its name is {name}, not {plugin}");
+
+    let listed = |kinds: &BTreeSet<EntryKind>| {
+        let keys: Vec<_> = kinds.iter().map(|kind| kind.key()).collect();
+        keys.join(", ")
+    };
+    let entries = manifest.entries.iter();
+    let native = entries.filter(|entry| entry.host.name == CORE_NATIVE);
+    let native: BTreeSet<_> = native.map(|entry| entry.kind).collect();
+    ensure!(
+        native == *creates && manifest.entries.len() == native.len(),
+        "{src}: its entries on {CORE_NATIVE} are {}, of {}, but the plugin creates {}",
+        listed(&native),
+        manifest.entries.len(),
+        listed(creates)
+    );
+
+    // All native entries of a manifest name one asset.
+    let library = manifest.entries.first().context("no entry")?.path.asset();
+    let library = manifest.assets.get(library).context("no library")?;
+    let variants = library.variants();
+    let variants: Vec<_> = variants.map(|v| (v.platform.clone(), &v.source)).collect();
+    let wanted = [
+        ("darwin", "arm64", "dylib"),
+        ("linux", "amd64", "so"),
+        ("linux", "arm64", "so"),
+    ];
+    let wanted = wanted.map(|(os, arch, ext)| {
+        let path = format!("heph-{plugin}-plugin_{os}_{arch}.{ext}");
+        (Some(Platform::new(os, arch)), VariantSource::Local { path })
+    });
+    let wanted: Vec<_> = wanted.iter().map(|(p, s)| (p.clone(), s)).collect();
+    ensure!(
+        variants == wanted,
+        "{src}: its libraries are {variants:?}, not {wanted:?}"
     );
     Ok(())
 }
 
-/// The manifest that the tool writes for a library of the plugin in `crate_dir`.
-fn written(crate_dir: &Path, dir: &Path) -> anyhow::Result<Value> {
-    std::fs::write(dir.join("lib.so"), "").context("write a library")?;
-    let out = dir.join("plugin.json");
-    let mut tool = Command::new("go");
-    tool.args(["run", ".", "-name", "it", "-local", "lib.so", "-crate"]);
-    tool.arg(crate_dir).arg("-out").arg(&out);
-    tool.current_dir(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../tools/pluginmanifest"
-    ));
-    hproc::descriptors::pass_only_stdio(&mut tool);
-    let ran = tool.output().context("running go")?;
-    let said = String::from_utf8_lossy(&ran.stderr);
-    anyhow::ensure!(ran.status.success(), "tools/pluginmanifest: {said}");
-    let manifest = std::fs::read(&out).context("read the manifest")?;
-    serde_json::from_slice(&manifest).context("the manifest is no JSON")
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What `pack` publishes all the same, and is not the plugin.
+    #[test]
+    fn what_is_not_true_is_refused() {
+        let good = include_str!("../../plugin-k8s-cdylib/plugin.json");
+        let creates = BTreeSet::from([EntryKind::Functions, EntryKind::Presenters]);
+        let path = Path::new("crates/plugin-k8s-cdylib/plugin.json");
+        check(good.as_bytes(), path, &creates).expect("the plugin's own");
+
+        for (from, to, why) in [
+            (r#""name": "k8s""#, r#""name": "k9s""#, "its name is k9s"),
+            (r#""functions": "lib","#, "", "are presenters, of 1,"),
+            (r#""functions""#, r#""drivers""#, "are drivers, presenters,"),
+            (r#""functions""#, r#""functoins""#, "functoins"),
+            (r#""arch": "amd64""#, r#""arch": "riscv64""#, "libraries"),
+            ("heph-k8s-plugin_linux_amd64", "k8s", "its libraries are"),
+        ] {
+            let bad = good.replacen(from, to, 1);
+            assert_ne!(bad, good, "{from}");
+            let said = check(bad.as_bytes(), path, &creates).expect_err(to);
+            assert!(said.to_string().contains(why), "{to}: {said}");
+        }
+        let elsewhere = check(good.as_bytes(), Path::new("k8s/plugin.json"), &creates);
+        assert!(elsewhere.is_err());
+    }
 }

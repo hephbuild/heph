@@ -1,10 +1,12 @@
 //! `heph tool plugin pack` of a plugin whose library is there: its manifest says what the library
-//! requires. And of a release, whose manifest `tools/pluginmanifest` writes.
+//! requires.
 
 use super::*;
 use hengine::engine::PluginLoad;
 use hengine::engine::config_yaml::{PluginIdentifier, PluginSpec};
-use hengine::engine::plugin_manifest::{ManifestOrigin, Platform, parse_manifest_bytes};
+use hengine::engine::plugin_manifest::{
+    ManifestOrigin, Platform, VariantSource, parse_manifest_bytes,
+};
 use hengine::engine::plugin_pack::{DirEncoding, PackOptions, Packed, pack};
 use plugin_abi::protocol::plugin_hello;
 use serde_json::{Value as Json, json};
@@ -275,52 +277,41 @@ async fn a_development_manifest_is_loaded_without_requires() {
     );
 }
 
-/// A release, from the built library to a plugin that heph has loaded: the generator writes the
-/// manifest from what the plugin's crate declares, and heph loads the library with it.
-/// Needs `go`, which the devenv shell has.
+/// A release, from the built library to a plugin that heph has loaded: `pack` is given a crate's
+/// `plugin.json`, with a library for each platform, and heph loads what it publishes.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_a_crate_declares_is_released_and_loaded() {
-    let dir = hcore::fsutil::tempdir().expect("a directory");
-    let [dist, root, of] = ["dist", "root", "crate"].map(|name| dir.path().join(name));
-    for dir in [&dist, &root, &of] {
-        std::fs::create_dir(dir).expect("a directory");
-    }
-    let Platform { os, arch } = Platform::host();
-    let suffix = std::env::consts::DLL_SUFFIX;
-    let file = format!("heph-it-plugin_{os}_{arch}{suffix}");
-    std::fs::copy(library(), dist.join(&file)).expect("a library of its own");
-    let kinds = r#"{"kinds": ["providers", "functions"]}"#;
-    std::fs::write(of.join("heph-plugin.json"), kinds).expect("a declaration");
+    let plugin = Plugin::of(&library());
+    let this = Platform::host();
+    let platforms = [("darwin", "arm64"), ("linux", "amd64"), ("linux", "arm64")];
+    let variants = platforms.map(|(os, arch)| {
+        // A stand-in for the library of another platform, which `pack` does not open.
+        let file = format!("lib_{os}_{arch}");
+        std::fs::write(plugin.dir.path().join(&file), &file).expect("a stand-in");
+        let own = Platform::new(os, arch) == this;
+        json!({"os": os, "arch": arch, "local": if own { "lib.so" } else { &file }})
+    });
+    let packed = plugin.packed_with(json!({
+        "manifest": 1, "name": "it", "version": "1.0.0", "host": {"name": "core.native"},
+        "entries": {"providers": "lib", "functions": "lib"}, "assets": {"lib": variants},
+    }));
+    let packed = packed.expect("packs");
+    assert!(packed.warnings.is_empty(), "{:?}", packed.warnings);
 
-    let manifest = dist.join("heph-it-plugin.json");
-    let mut generator = Command::new("go");
-    generator.args(["run", ".", "-name", "it", "-version", "1.0.0"]);
-    generator
-        .args(["-prefix", "heph-it-plugin", "-crate"])
-        .arg(&of);
-    generator.arg("-from-dir").arg(&dist);
-    generator.arg("-out").arg(&manifest);
-    let tool = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/pluginmanifest");
-    let ran = generator.current_dir(tool).output().expect("running go");
-    let said = String::from_utf8_lossy(&ran.stderr);
-    assert!(ran.status.success(), "{said}");
-
-    let written = std::fs::read(&manifest).expect("the manifest");
+    let written = std::fs::read(&packed.manifest).expect("the manifest");
     let read = parse_manifest_bytes(&written, "it.json", ManifestOrigin::Url);
     let read = read.expect("a manifest that heph reads");
-    let warnings = read.check_publishable(None).expect("a release");
-    assert!(warnings.is_empty(), "{warnings:?}");
+    let urls = read.assets["lib"].variants().map(|v| match &v.source {
+        VariantSource::Url { url, .. } => url.as_str(),
+        VariantSource::Local { path } => panic!("{path} is local"),
+    });
+    let urls: Vec<_> = urls.collect();
+    let released = platforms.map(|(os, arch)| format!("it-lib_{os}_{arch}.zst"));
+    assert_eq!(urls, released);
     assert_eq!(read.host.expect("a host").requires, own());
 
-    let mut engine = Engine::new(Config::for_tests(&root)).expect("an engine");
-    let load = PluginLoad::new(&dir.path().join("store"), Platform::host());
-    let entry = PluginSpec {
-        identifier: PluginIdentifier::Path(manifest.display().to_string()),
-        options: Default::default(),
-        checksum: None,
-        remote_cache_writes: false,
-    };
-    let loaded = engine.register_plugins_with(&[entry], &load);
+    let root = hcore::fsutil::tempdir().expect("a directory");
+    let (engine, loaded) = configured(root.path(), &packed.manifest);
     loaded.expect("heph loads what is released");
     let plugins = engine.plugins();
     let it = plugins.iter().find(|plugin| plugin.name == "it");

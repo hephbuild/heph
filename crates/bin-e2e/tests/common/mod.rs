@@ -302,10 +302,10 @@ pub fn probe_native(lib: &Path, options: Option<&str>) -> Result<NativeProbe> {
 }
 
 /// Write a `manifest: 1` plugin manifest (`*-plugin.json`) on the
-/// `core.native` host whose `lib` asset is `lib` — the shape
-/// `tools/pluginmanifest` emits, built here so the suite needs no Go
-/// toolchain. `requires` and `entries` come from [`probe_native`]; the go
-/// library (`heph-go-plugin.<ext>`, whatever `name` it loads under) is probed
+/// `core.native` host whose `lib` asset is `lib`: the shape that
+/// `heph tool plugin pack` publishes, but with the library as it is, since
+/// compressing one takes seconds. `requires` and `entries` come from
+/// [`probe_native`]; the go library (`heph-go-plugin.<ext>`, whatever `name` it loads under) is probed
 /// with `gotool: host`, which its `create` needs (its kinds do not depend on
 /// it).
 ///

@@ -68,7 +68,7 @@ mod plugin_host_gate;
 mod plugin_layout_gate;
 mod plugin_library_gate;
 mod plugin_log_table_gate;
-mod pluginmanifest_contract;
+mod plugin_scripts_contract;
 mod prepare_cli;
 mod resources_gate;
 mod result_for_gate;

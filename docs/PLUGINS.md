@@ -38,7 +38,7 @@ Where the code lives:
 | The CLI | `src/commands/tool/plugin/` |
 | The SDK side: `plugin_file`; `CreateCx`; its `assets` | `crates/plugin-sdk/src/files.rs`; `serve/config.rs` and `serve/assets.rs` beside it |
 | What the SDK and heph's side share: `PluginTree`, `ComponentKind`, and what the author of a host writes against (`Adapter`) | `crates/host-api` |
-| A cdylib's release manifest | `tools/pluginmanifest` |
+| heph's own native plugins | `crates/plugin-<name>-cdylib`, each with its `plugin.json` |
 
 How a function is written, called and kept pure is in
 [PLUGIN_FUNCTIONS.md](PLUGIN_FUNCTIONS.md). How heph and a native plugin talk,
@@ -68,7 +68,7 @@ file inside it.
 }
 ```
 
-A native plugin, as `tools/pluginmanifest` writes it. `lib` is the library,
+A native plugin, also as `pack` publishes it. `lib` is the library,
 one variant per platform; every `entries` value names it. `templates` is one
 archive for every platform, and `protoc` a binary the plugin's targets run,
 one zip per platform from its upstream release.
@@ -83,14 +83,14 @@ one zip per platform from its upstream release.
   "assets": {
     "lib": [
       { "os": "darwin", "arch": "arm64", "encoding": "zstd", "checksum": "sha256:41aa…",
-        "url": "heph-go-plugin_darwin_arm64.dylib.zst" },
+        "url": "go-lib_darwin_arm64.zst" },
       { "os": "linux", "arch": "amd64", "encoding": "zstd", "checksum": "sha256:c07e…",
-        "url": "heph-go-plugin_linux_amd64.so.zst" },
+        "url": "go-lib_linux_amd64.zst" },
       { "os": "linux", "arch": "arm64", "encoding": "zstd", "checksum": "sha256:5b19…",
-        "url": "heph-go-plugin_linux_arm64.so.zst" }
+        "url": "go-lib_linux_arm64.zst" }
     ],
     "templates": [
-      { "encoding": "tar+zstd", "checksum": "sha256:a7f2…", "url": "heph-go-plugin-templates.tar.zst" }
+      { "encoding": "tar+zstd", "checksum": "sha256:a7f2…", "url": "go-templates.tar.zst" }
     ],
     "protoc": [
       { "os": "darwin", "arch": "arm64", "encoding": "zip", "checksum": "sha256:b0a9…",
@@ -1378,37 +1378,24 @@ host. `pack` reads no workspace, so it can't ask that host; `check` does.
 
 ### Native plugin releases
 
-A cdylib's release manifest is written by `tools/pluginmanifest`, never by
-hand. It runs neither heph nor the plugin: it reads what the library is built
-from. The plugin's crate has a `heph-plugin.json` beside its `Cargo.toml`:
+heph's own native plugins are released by `pack`, as anyone's are. The crate of
+each has a development manifest, `plugin.json`, beside its `Cargo.toml`: its
+`entries`, and `lib` with a `local` variant for each platform that heph supports.
+A test in the crate, `plugin_testkit::release_manifest`, compares that file with
+the components that the plugin creates; `tests/root/ci_gate.rs` fails for a
+released plugin without that test.
 
-| Key | What it says |
-|---|---|
-| `kinds` | The component kinds that the plugin creates. They become the `entries`, each naming `lib`. |
-| `min_protocol` | The lowest protocol number that the plugin works with. Left out, it is 1. |
-| `needs` | The names of what the crate has in `PluginDef::needs`. |
+One GitHub release has them all. A library is there as `pack` names it,
+`go-lib_linux_amd64.zst`, and a manifest is `heph-go-plugin.json`, with its
+checksum in `heph-go-plugin.json.sha256`.
 
-The highest protocol number is the last one in
-`crates/plugin-abi/protocol/ledger.txt`. A test in each crate,
-`plugin_testkit::release_manifest`, runs the tool and compares the manifest with
-what the plugin says of itself and what it creates, so neither can drift from
-the library; `tests/root/ci_gate.rs` fails for a released plugin without that
-test.
+Two ways to install them under `~/.heph/plugins/<name>/`, for a `path:` entry on
+`heph-<name>-plugin.json` there:
 
-The tool (`go run .` inside `tools/pluginmanifest`; its header comment has full
-examples) takes the crate as `-crate` and has two modes:
-
-- `-from-dir <dir> -prefix <prefix>` writes a release manifest: each
-  `<prefix>_<os>_<arch>.{so,dylib}` in the directory is a `lib` variant with a
-  relative url, its `.zst` beside it used (`encoding: zstd`) when present.
-- `-local <library>` writes a development manifest with one `local` variant
-  for this machine, used in place (what the devenv `install-<name>-plugin`
-  scripts install under `~/.heph/plugins/<name>/`, for a `path:` entry).
-
-It writes the manifest's checksum to `<out>.sha256` and to stderr.
-`scripts/install-release-plugins.py` downloads this platform's variant beside
-the installed manifest, so a `path:` install resolves its relative urls on
-disk.
+- `install-<name>-plugin`, in the devenv shell, builds the library from your
+  checkout and puts the crate's `plugin.json` beside it.
+- `scripts/install-release-plugins.py` downloads each released manifest and this
+  platform's library, so its relative url is found on disk.
 
 A new major version of the SDK may change its source surface: an author who
 chooses to upgrade may have to edit code. No plugin that is already built is
@@ -1471,8 +1458,8 @@ whose `core.native` `requires` is a version string. For a plugin's author:
 
 - A `url:` entry without `checksum:` is refused.
 - A cdylib must be rebuilt with an SDK that has the
-  [plugin protocol](PLUGIN_PROTOCOL.md) and its manifest regenerated with
-  `tools/pluginmanifest`.
+  [plugin protocol](PLUGIN_PROTOCOL.md), and packed with
+  [`heph tool plugin pack`](#pack), which writes the new manifest.
 - The old `compressed` alternates are gone: each variant has one `encoding`.
 - `heph tool plugins` is now `heph tool plugin list`.
 - `HEPH_VERIFY_PLUGINS` does nothing.
@@ -1482,5 +1469,5 @@ whose `core.native` `requires` is a version string. For a plugin's author:
 A manifest of a newer format is refused with "this heph reads up to 1;
 upgrade heph". A later kind of component is a new `entries` key, which an
 older heph skips; a later field or meaning is a new `manifest` number, and
-`pack` and `tools/pluginmanifest` write the lowest number that expresses the
-manifest, so no publisher cuts off older hephs by accident.
+`pack` writes the lowest number that expresses the manifest, so no publisher
+cuts off older hephs by accident.
