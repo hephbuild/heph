@@ -5653,6 +5653,7 @@ dependencies = [
  "hex",
  "lock",
  "plugin",
+ "rustix",
  "sha2 0.11.1",
  "tar",
  "tracing",

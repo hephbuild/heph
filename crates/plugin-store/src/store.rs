@@ -18,6 +18,11 @@
 //! takes the exclusive lock without waiting and skips a held key. No tokio:
 //! the callers include rayon workers with no runtime, so every wait is a
 //! `try_*` retried with backoff, polling `cancelled`.
+//!
+//! `.ready` holds across a power cut too, since nothing reads an entry again
+//! to check it: what it vouches for is flushed before it is written, and its
+//! own removal before anything else of the entry goes. `.ready` itself is not
+//! flushed: losing it costs a rebuild. Using an entry flushes nothing.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write;
@@ -86,6 +91,18 @@ impl Default for StoreLimits {
 
 /// The current time, injected so tests can age entries.
 pub type Clock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
+
+/// How far a [`flush`] goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Flush {
+    /// To the disk, which on macOS may still hold it in its cache.
+    ToDisk,
+    /// The same, and all the disk's cache with it.
+    WholeCache,
+}
+
+/// [`flush`], injected so tests see what is flushed when.
+type Flusher = Arc<dyn Fn(&Path, Flush) -> std::io::Result<()> + Send + Sync>;
 
 /// The asset variant's bytes did not hash to its pinned checksum (I4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,6 +187,7 @@ pub struct Store {
     layout: PathBuf,
     gate: Arc<DownloadGate>,
     clock: Clock,
+    flusher: Flusher,
     limits: StoreLimits,
 }
 
@@ -192,6 +210,7 @@ impl Store {
             layout: root.as_ref().join(format!("v{STORE_LAYOUT_VERSION}")),
             gate: DownloadGate::global(),
             clock: Arc::new(SystemTime::now),
+            flusher: Arc::new(flush),
             limits: StoreLimits::default(),
         }
     }
@@ -366,8 +385,9 @@ impl Store {
         })
     }
 
-    /// Download, verify, decode, seal, rename into place, then publish. Runs
-    /// only under the key's exclusive lock, with nothing of the key on disk.
+    /// Download, verify, decode, seal, rename into place, flush, then publish.
+    /// Runs only under the key's exclusive lock, with nothing of the key on
+    /// disk.
     fn build(
         &self,
         variant: &Variant,
@@ -422,7 +442,40 @@ impl Store {
         std::fs::write(&list, files::render(&files))
             .with_context(|| format!("write {}", list.display()))?;
         std::fs::remove_dir(&staging).with_context(|| format!("remove {}", staging.display()))?;
+        self.flush_entry(key, &files, cancelled)?;
         self.publish_ready(key)
+    }
+
+    /// Flush all that `key`'s `.ready` will vouch for: each file with its
+    /// mode, the directories naming them, `.files`, and the layout directory
+    /// naming the entry. Only the last flush empties the disk's cache, for all
+    /// of them: on a Mac's SSD 10,000 small files take 0.2 s this way, and 1
+    /// to 15 s with [`Flush::WholeCache`] for each. One library takes 10 ms.
+    fn flush_entry(
+        &self,
+        key: &StoreKey,
+        files: &[DecodedFile],
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> anyhow::Result<()> {
+        let entry = self.entry_dir(key);
+        let dirs = dirs_of(files);
+        let inside = files
+            .iter()
+            .map(|f| Path::new(&f.relpath))
+            .chain(dirs.iter().map(|(_, dir)| dir.as_path()));
+        for path in inside {
+            if cancelled() {
+                return Err(CancelledError.into());
+            }
+            self.flush(&entry.join(path), Flush::ToDisk)?;
+        }
+        self.flush(&entry, Flush::ToDisk)?;
+        self.flush(&self.sidecar(key, FILES), Flush::ToDisk)?;
+        self.flush(&self.layout, Flush::WholeCache)
+    }
+
+    fn flush(&self, path: &Path, how: Flush) -> anyhow::Result<()> {
+        (self.flusher)(path, how).with_context(|| format!("flush {} to disk", path.display()))
     }
 
     /// The one place a `.ready` is written: the end of a verified build.
@@ -471,13 +524,14 @@ impl Store {
         Ok(Checksum::from_digest(out.hasher.finalize().into()))
     }
 
-    /// Remove everything of `key`: `.ready` first, so an interrupted sweep
-    /// leaves an entry that is not ready, never a `.ready` over half a tree.
-    /// Only under the key's exclusive lock.
+    /// Remove everything of `key`: `.ready` first, and on disk too, so an
+    /// interrupted sweep leaves an entry that is not ready, never a `.ready`
+    /// over half a tree. Only under the key's exclusive lock.
     fn sweep(&self, key: &StoreKey) -> anyhow::Result<()> {
         for suffix in [READY, FILES] {
             let path = self.sidecar(key, suffix);
             match std::fs::remove_file(&path) {
+                Ok(()) if suffix == READY => self.flush(&self.layout, Flush::WholeCache)?,
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => {
@@ -721,16 +775,49 @@ fn acquire<G>(
     }
 }
 
+/// Flush `path`, a file or a directory. A filesystem that has no such flush (a
+/// network home, some for a directory) is left to its own guarantees.
+fn flush(path: &Path, how: Flush) -> std::io::Result<()> {
+    use rustix::io::Errno;
+    let file = std::fs::File::open(path)?;
+    let flushed = match how {
+        Flush::ToDisk => rustix::fs::fsync(&file).map_err(Into::into),
+        // `F_FULLFSYNC` on macOS; on Linux an fsync empties the cache anyway.
+        Flush::WholeCache => file.sync_all(),
+    };
+    match flushed {
+        Err(err)
+            if Errno::from_io_error(&err).is_some_and(|errno| {
+                [Errno::INVAL, Errno::NOTSUP, Errno::OPNOTSUPP, Errno::NOTTY].contains(&errno)
+            }) =>
+        {
+            tracing::debug!(error = %err, path = %path.display(), "no flush to disk here");
+            Ok(())
+        }
+        flushed => flushed,
+    }
+}
+
 /// Make a decoded tree read-only: files 0444 (0555 executable), every
 /// directory below the root 0555, deepest first. The root is sealed after
 /// its rename.
 fn seal(tree: &Path, files: &[DecodedFile]) -> anyhow::Result<()> {
-    let mut dirs = BTreeSet::new();
     for f in files {
         set_mode(
             &tree.join(&f.relpath),
             if f.executable { 0o555 } else { 0o444 },
         )?;
+    }
+    for (_, dir) in dirs_of(files).iter().rev() {
+        set_mode(&tree.join(dir), 0o555)?;
+    }
+    Ok(())
+}
+
+/// Every directory below the root that holds `files`, with its depth.
+fn dirs_of(files: &[DecodedFile]) -> BTreeSet<(usize, PathBuf)> {
+    let mut dirs = BTreeSet::new();
+    for f in files {
         let mut rel = Path::new(&f.relpath).parent();
         while let Some(dir) = rel.filter(|d| !d.as_os_str().is_empty()) {
             if !dirs.insert((dir.components().count(), dir.to_path_buf())) {
@@ -739,10 +826,7 @@ fn seal(tree: &Path, files: &[DecodedFile]) -> anyhow::Result<()> {
             rel = dir.parent();
         }
     }
-    for (_, dir) in dirs.iter().rev() {
-        set_mode(&tree.join(dir), 0o555)?;
-    }
-    Ok(())
+    dirs
 }
 
 fn set_mode(path: &Path, mode: u32) -> anyhow::Result<()> {

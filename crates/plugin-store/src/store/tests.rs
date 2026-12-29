@@ -825,6 +825,132 @@ fn incomplete_asset_ignored() {
     assert!(!junk.exists());
 }
 
+/// What a power cut leaves of a build it stopped, a file that is short or
+/// empty with no `.ready`, is built again and not used.
+#[test]
+fn entry_cut_short_is_built_again() {
+    let tmp = hcore::fsutil::tempdir().unwrap();
+    let store = store_in(tmp.path());
+    let data = b"the whole library".to_vec();
+    let v = variant(Encoding::Identity, &data);
+    let src = Bytes::new("u", data.clone());
+    drop(store.ensure(&v, &src, &never).unwrap());
+    let file = store.entry_dir(&v.key()).join(FILE_TOKEN);
+    for (rebuilds, left) in [&data[..4], &[]].into_iter().enumerate() {
+        set_mode(&file, 0o644).unwrap();
+        std::fs::write(&file, left).unwrap();
+        std::fs::remove_file(store.sidecar(&v.key(), READY)).unwrap();
+
+        drop(store.ensure(&v, &src, &never).unwrap());
+        assert_eq!(src.fetches(), rebuilds + 2);
+        assert_eq!(std::fs::read(&file).unwrap(), data);
+    }
+}
+
+/// Each flush: its path in the layout directory, how far it went, and what of
+/// the entry was there then.
+type Flushes = Arc<Mutex<Vec<(String, Flush, Vec<String>)>>>;
+
+/// `store` with a flusher that also records what it flushes, `key` as `K`.
+fn recording(mut store: Store, key: StoreKey) -> (Store, Flushes) {
+    let flushes = Arc::new(Mutex::new(Vec::new()));
+    let (plain, log) = (store.clone(), flushes.clone());
+    store.flusher = Arc::new(move |path, how| {
+        let rel = path.strip_prefix(plain.layout_dir()).unwrap();
+        let rel = rel.to_string_lossy().replace(&key.dir_name(), "K");
+        log.lock().unwrap().push((rel, how, on_disk(&plain, &key)));
+        flush(path, how)
+    });
+    (store, flushes)
+}
+
+/// Each file is flushed once, with its final name and mode, then each
+/// directory and `.files`, then the disk's cache, all before `.ready` is
+/// there. Using the entry flushes nothing.
+#[test]
+fn entry_is_flushed_before_ready() {
+    let tmp = hcore::fsutil::tempdir().unwrap();
+    let tar = tar_of(TREE);
+    let v = variant(Encoding::Tar, &tar);
+    let key = v.key();
+    let (store, flushes) = recording(store_in(tmp.path()), key);
+    let src = Bytes::new("t", tar);
+    drop(store.ensure(&v, &src, &never).unwrap());
+
+    let whole = [
+        key.dir_name(),
+        format!("{}{FILES}", key.dir_name()),
+        format!("{}{LOCK}", key.dir_name()),
+    ];
+    let mut said = Vec::new();
+    for (path, how, there) in flushes.lock().unwrap().drain(..) {
+        assert_eq!(there, whole, "at the flush of {path:?}");
+        said.push((path, how));
+    }
+    let want = [
+        "K/README",
+        "K/bin/tool",
+        "K/lib/a.star",
+        "K/lib/sub/b.txt",
+        "K/bin",
+        "K/lib",
+        "K/lib/sub",
+        "K",
+        "K.files",
+    ];
+    let mut want: Vec<_> = want.map(|p| (p.to_owned(), Flush::ToDisk)).into();
+    want.push((String::new(), Flush::WholeCache));
+    assert_eq!(said, want);
+
+    drop(store.ensure(&v, &src, &never).unwrap());
+    drop(store.hold(&v, &never).unwrap().unwrap());
+    assert_eq!(flushes.lock().unwrap().len(), 0, "a warm start flushed");
+}
+
+/// `.ready` is gone from the disk before anything else of an entry is removed.
+#[test]
+fn ready_is_removed_on_disk_first() {
+    let tmp = hcore::fsutil::tempdir().unwrap();
+    let data = b"removed".to_vec();
+    let v = variant(Encoding::Identity, &data);
+    let key = v.key();
+    let (store, flushes) = recording(store_in(tmp.path()), key);
+    drop(store.ensure(&v, &Bytes::new("u", data), &never).unwrap());
+    flushes.lock().unwrap().clear();
+
+    assert_eq!(store.force([key]).unwrap().removed, [key]);
+    let there = [
+        key.dir_name(),
+        format!("{}{FILES}", key.dir_name()),
+        format!("{}{LOCK}", key.dir_name()),
+    ];
+    assert_eq!(
+        *flushes.lock().unwrap(),
+        [(String::new(), Flush::WholeCache, there.into())]
+    );
+}
+
+/// An entry the disk did not take is no entry.
+#[test]
+fn failed_flush_fails_the_build() {
+    let tmp = hcore::fsutil::tempdir().unwrap();
+    let mut store = store_in(tmp.path());
+    store.flusher = Arc::new(|path, _| match path.ends_with(FILE_TOKEN) {
+        true => Err(std::io::Error::other("the disk is gone")),
+        false => Ok(()),
+    });
+    let data = b"unflushed".to_vec();
+    let v = variant(Encoding::Identity, &data);
+    let err = store
+        .ensure(&v, &Bytes::new("u", data), &never)
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").ends_with("to disk: the disk is gone"),
+        "{err:#}"
+    );
+    assert_eq!(on_disk(&store, &v.key()), Vec::<String>::new());
+}
+
 /// `force` names each stored asset it skipped and its holder: this process,
 /// or the process building it.
 #[test]
