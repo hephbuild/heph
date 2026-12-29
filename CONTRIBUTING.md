@@ -58,7 +58,7 @@ They draw on the policies of [LLVM](https://llvm.org/docs/AIToolPolicy.html),
 
 ```sh
 devenv shell              # the Rust toolchain and every other tool
-gen                       # generate the protobuf bindings; rerun after a .proto change
+gen                       # generate the protobuf bindings and the plugin protocol's code; rerun after a .proto change
 cargo build
 cargo test -p <crate>     # the tests of the crate you changed
 lint                      # clippy and format checks, as CI runs them

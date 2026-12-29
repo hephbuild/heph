@@ -48,10 +48,18 @@ pub(crate) fn workspace_members(manifest: &str) -> Vec<String> {
         .split_once(']')
         .map(|(list, _)| list)
         .expect("workspace.members array is closed");
-    list.split(',')
+    let members: Vec<String> = list
+        .split(',')
         .map(|entry| entry.trim().trim_matches('"').to_string())
         .filter(|entry| !entry.is_empty())
-        .collect()
+        .collect();
+    // Each gate that scans the members would pass on what a changed layout
+    // leaves of them.
+    assert!(
+        members.iter().any(|member| member == "crates/engine"),
+        "crates/engine is no member in {members:?}"
+    );
+    members
 }
 
 /// Every `.rs` file under `dir`, recursively.

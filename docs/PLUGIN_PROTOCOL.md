@@ -1,0 +1,155 @@
+# The plugin protocol
+
+How heph and a loaded plugin talk, and how to add to it without breaking a plugin that is already built. How to write, install and release a plugin is in [PLUGINS.md](PLUGINS.md).
+
+**The one rule:** what is on `origin/master` stays as it is, forever. You only add. A plugin that was built once keeps loading.
+
+## How it is put together
+
+| Layer | What it is | Where |
+|---|---|---|
+| C layer | sends bytes and object references to an object, and gets bytes back. Knows nothing about builds. Frozen | `crates/plugin-abi/include/`: `heph_plugin.h`, and `heph_plugin.rules.md` with who may call what from where |
+| Handshake | each side says which protocol numbers and features it has. Frozen | `proto/protocol/hello.proto`, `crates/plugin-abi/src/agree` |
+| Messages and ops | protobuf. A `service` is an object, an `rpc` is an op | `proto/protocol/*.proto`; the annotations in `options.proto`, the features in `features.proto` |
+| heph's own types | each message to and from the types that heph and the SDK use | `crates/plugin-abi/src/convert1` |
+| Both ends | heph's side and the plugin's side | `crates/plugin-runtime`, `crates/plugin-sdk/src/serve` |
+
+`gen` writes the Rust code for the messages, with `tools/protogen`. It is in no commit.
+
+- **One number.** The protocol has one number. Each change that is merged takes the next one, and a line in `crates/plugin-abi/protocol.ledger`: the number, a digest of what it adds, a title.
+- **Features.** Each addition is a named feature: `run.attached`, say. It says which side has it, and what the other side does without it (its *fallback*).
+- **Meeting.** Each side sends its numbers, their digests and its features. They use the highest number that both have with the same digest. A feature is on if its side lists it and that number is not below the feature's. Both work this out by themselves and compare the result in `create`, the first call. A plugin can say that it `needs` a feature of heph's; without it, the plugin does not load.
+- **Each message is checked** as it leaves and as it arrives. A field that the other side does not know never gets there, and an unknown one fails the call.
+- **Converters.** If a number changes the shape of something, a converter turns the old shape into the new and back. The side with the higher number runs it, so heph converts for an old plugin and a new plugin converts for an old heph.
+- **heph's own code only knows the newest shape** (`pb`). The old ones (`wire`) are private to the session and the converters, so the engine never asks how old a plugin is. `tests/root/number_free_core_gate.rs` holds that.
+
+## I want to add …
+
+Each addition goes the same way. Only the first and the last step differ:
+
+1. Change the schema and declare a feature with the next number (`since`), as shown below.
+2. Say in `crates/plugin-abi/protocol.marks` what each new message and field is for: see [Cache keys](#cache-keys). `protogen` names each line that is missing. The lines are sorted.
+3. Append a line to `crates/plugin-abi/protocol.ledger`, with any digest: `2 0000000000000000 a target can give way to others`.
+4. `cargo run -p protogen -- seal` writes the digest, and the file `tools/protogen/tests/number-2.lines`. Read that file: it is all that your number adds. Commit it.
+5. `gen`. It refuses a ledger that is not sealed, so it comes after `seal`.
+6. `cargo check --workspace --all-targets --keep-going` lists what has to know about it. Fix each place.
+7. Run the tests of `protogen`, `plugin-abi`, `plugin-runtime`, `plugin-sdk` and `plugin-reflector`. Some fail until they know your addition:
+   - any feature: a row in `REFUSED` or `SAME` of `crates/plugin-runtime/tests/library/features_off.rs`, and the counts in `all_off.rs`;
+   - a feature of heph's: a line in `protocol.heph`, and the names in `features.rs`;
+   - an op: a scenario in `crates/plugin-reflector/tests/conformance` that calls it (`every_op.rs`), and one where its answer comes late (`late.rs`).
+8. `cargo run -p protogen -- check`, then `scripts/protocol-frozen.sh`.
+
+If you change the schema again before the merge, repeat 4 and 5. If somebody else merges your number first, take the next one: change `since` and your ledger line, rename your `.lines` file, take over the merged line and file, and repeat 4 and 5.
+
+### … a field
+
+```proto
+// features.proto
+option (heph.declare) = {
+  name: "target.low_priority"  since: 2  side: HEPH
+  absent: { drop: {old_meaning: "the target waits its turn like every other"} }
+  effect: "a target cannot give way to others"
+};
+// def.proto, in TargetDef, with the next free field number
+bool low_priority = 15 [(heph.feature) = "target.low_priority"];
+```
+
+`side` is who has to understand it: here heph, since the plugin writes it. Choose the fallback by what is right for a side that never heard of the field:
+
+- `drop`: the field is left out, and the other side does what it always did. `old_meaning` says why that is right.
+- `refuse`: the one target or call that uses it fails, and says which side to upgrade. Take it when a run would come out differently without the field, or when the field is in the cache key. `protogen` refuses `drop` there.
+
+In step 6 `convert1` does not compile until you say how the field crosses. A field of a message that is new itself needs no feature.
+
+**A plugin built last year** never sends it and never gets it. A new plugin on an old heph: the SDK leaves it out, or that target fails.
+
+### … a value of an enum, or an arm of a `oneof`
+
+As a field: `BLUE = 2 [(heph.value_feature) = "colour.blue"]` for a value, `(heph.feature)` for an arm. Take `refuse`. `drop` is only allowed in a message that is marked `display_only`, or for an arm of one that is marked `unset`. **A plugin built last year** never gets the value.
+
+### … a method
+
+An op that a component of a plugin can have is an *ability*. An author opts in, and heph never calls it on anyone else.
+
+```proto
+// features.proto
+option (heph.declare) = {
+  name: "driver.preflight"  since: 3  side: PLUGIN  scope: COMPONENT
+  absent: { default: {reply: "{\"done\": false}"} }
+  effect: "heph fetches a target's inputs before it knows whether the target has to run"
+};
+// driver.proto, in `service Driver`, with the next free id over all files
+rpc Preflight(PreflightRequest) returns (PreflightReply) {
+  option (heph.op) = { id: 66  kind: START  feature: "driver.preflight" };
+}
+```
+
+With `default`, heph takes the stated reply and does not call the plugin. It has to be what heph did before. With `refuse`, the caller gets an `Absent` that it has to handle. Toward a plugin an op is `START` or `ONEWAY`, never `CALL`. It has a request and a reply message of its own, even if they are empty, so that fields can come later.
+
+Then, in `crates/plugin-sdk/src/serve/driver.rs`, implement the generated trait `driver::Preflight` and list it: `type Abilities = With<driver::ability::Preflight>`. Where an author does without, `.without_preflight()` takes it off the entry (`source.rs` does that for `sign_in`). In `crates/plugin-runtime/src/driver.rs`, call `self.handle.preflight(…)`. Nothing there asks whether the plugin has it.
+
+**A plugin built last year** is never called. heph uses the stated reply.
+
+**The other way round,** an op that heph answers (`service Heph`, `Run`, `Executor`): a feature with `side: HEPH` and no `scope`. An author asks `cx.heph` for it, or lists it in `PluginDef::needs`, by a constant that you add to `plugin_sdk::heph`.
+
+### … a kind of component
+
+A feature `side: PLUGIN` with `drop`; an arm in `Component.kind` (`plugin.proto`) with a message for what it declares; a `service` with `(heph.object) = { name: "…"  exported_by: PLUGIN  kind: "<the feature>"  component: true }`. Then a module in `plugin-sdk/src/serve` and one in `plugin-runtime/src`, and a key in the manifest's `entries`. **A plugin built last year** has none. An old heph loads a new plugin without its components of that kind.
+
+### … a function of the C layer
+
+Only for what bytes cannot carry, such as an open file descriptor. Add one line at the **end** of a table in `heph_plugin.h` and its rules in `heph_plugin.rules.md`. In `crates/plugin-abi/src/capi`, `raw.rs` has the same table, and `tables.rs` says where the function goes (`PortFn`, `PortFns`, `added`). Declare a feature with `link: true` for each side that fills it. In `src/protocol/schema.rs`, `carries` says which feature needs the function and `crosses` over which links it works. Check with `tools/c-layer/run.sh`.
+
+**A plugin built last year** has a shorter table. Its first word is its size, so heph sees that and never reads past the end. In C, `HEPH_HAS(heph_port_vt, vt, fd)` asks.
+
+### … a change of meaning, or of shape
+
+**Meaning:** never in place. Add a new thing beside the old one, as above. The old one keeps its meaning, and heph keeps doing it for old plugins, forever.
+
+**Shape,** where each old value has exactly one new one and back (a bool `pty` that becomes a message `Terminal`): `(heph.until) = 4` on the old field and `(heph.since) = 4` on the new one, without a feature: it inherits the old one's. Write `crates/plugin-abi/src/revs/r0004.rs`, which implements the generated trait `Reshape0004` for `R0004`. A message without its two functions does not compile. `crates/plugin-abi/tests/toy/revs` has five to copy from. **A plugin built last year** goes on with the old shape and notices nothing.
+
+What the converter does is recorded beside it, in `r0004.vectors`: messages, and what each becomes. The number's digest has the hash of that file, so nobody can change by accident how a merged number is converted. After steps 1 to 3 above, in place of 4 and 5:
+
+1. Write `r0004.rs`. The first converter also declares the module, in `src/protocol/mod.rs`: `#[path = "../revs/mod.rs"] mod revs;`, on two lines.
+2. In the same file, write its examples: `#[cfg(test)] pub fn examples(to: &mut Recording)`. For a changed message, `to.message(older, newer)`; for an op, `to.inbound`, `to.outbound` or `to.removed` (`src/vectors/record.rs`; `crates/plugin-abi/tests/toy/vectors.rs` has one of each). Give each old value, the field left out, and each thing that the converter refuses. What no example shows can still change unnoticed. An example has only features of the numbers before.
+3. List it in `CONVERTERS` of `src/protocol/converters.rs`: `(4, revs::r0004::examples)`.
+4. `cargo run -p protogen -- seal`, then `gen`. `seal` says `left:` for the vectors, which are not there yet.
+5. `HEPH_VECTORS_UPDATE=1 cargo test -p plugin-abi --lib converters` writes `r0004.vectors`. Read it: this is what stays forever.
+6. `cargo run -p protogen -- seal` once more, for the hash. Commit the vectors with the rest.
+
+If you change the converter or its examples before the merge, repeat 5 and 6.
+
+## What is never allowed
+
+| Never | What stops you |
+|---|---|
+| change or remove anything merged: a field's type, name or number, an op, a feature, its fallback, a digest | `protogen seal` and `check`; `scripts/protocol-frozen.sh` compares with `origin/master` |
+| revert a merged number | the same. Stop using what it added, or reshape it back with the next number |
+| change what a merged converter does | the test `protocol::converters`; if its vectors are edited too, `protogen check` and `scripts/protocol-frozen.sh` |
+| add a converter without vectors, or vectors without a converter | `protogen check` |
+| add without a feature, or two features with one number | `protogen check` |
+| change `hello.proto`, or anything in the C layer but the end of a table | `scripts/protocol-frozen.sh`, `tests/root/hello_gate.rs`, `tools/c-layer/run.sh` |
+| take a feature away from heph, raise the lowest number it speaks, or need something of every plugin | the tests over `protocol.heph` |
+| refuse what an old plugin may send, or lower a limit | `protocol.limits` says for each which way it may go |
+
+The commands of `cargo run -p protogen --`: `check` checks the schema, the marks and the ledger; `lines 2` prints what number 2 adds; `seal` and `generate` (which `gen` runs) write; `frozen <tree>` is what `protocol-frozen.sh` runs. CI runs that script on a pull request that touches what it holds (the `Protocol frozen` check). To run it yourself, `git fetch origin` first. `protocol.exceptions` is for a break that the owner has decided. Nobody else adds a line.
+
+To see what a plugin does with an older heph, start heph with `HEPH_PROTOCOL_MAX=2`, or with `HEPH_PROTOCOL_WITHOUT=run.attached`. heph reads both once, before it loads any plugin, and does not start with a value it cannot use.
+
+## Cache keys
+
+**Never in a key:** the protocol's number, a digest, the hello, which features are on, how old the plugin is. Rebuilding a plugin moves no key, unless its driver computes another `def_hash`.
+
+**In the key:** what `protocol.marks` calls `keyed`, such as `TargetDef.def_hash`, `Input.origin_id` and `Input.mode`. `crates/engine/src/engine/meta.rs` computes it, and `meta/protocol_key.rs` changes each field in turn and fails where a mark is wrong. Its table `IN_NO_KEY` has the few that are marked `keyed` because they decide what is stored or served, and that move no key.
+
+| Mark | Says |
+|---|---|
+| `identity`, on a message | it carries a target's identity, so each field is `keyed` or `not_keyed` |
+| `no_key`, with a reason | heph folds nothing of the message itself into a key |
+| `display_only` | it is only shown |
+| `run_sees`, with a reason | no key holds the field, but a run can tell. The reason says who puts it in the key, usually the driver in `def_hash` |
+| `run_unseen`, with a reason | no run can tell, so `drop` is fine |
+
+**What stays with the driver.** heph holds none of these in a key, and a run can see each, so a driver whose output depends on one hashes it into `def_hash`: that an unhashed input exists, what a `${runtime_read://…}` names, that an input is there whose target is transparent and has no members, and `staging` left unsaid against `COPIED`. [CACHE_KEYS.md](CACHE_KEYS.md#what-stays-with-the-driver) has the whole list.
+
+A new `keyed` field takes `refuse`: a heph that cannot compute the key has to turn the target down. It goes into the key only where it is set, so that no other target's key moves. A `keyed` field is never reshaped.
