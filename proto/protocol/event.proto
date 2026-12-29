@@ -1,0 +1,500 @@
+edition = "2024";
+
+// What a hook is told: the events of a build. All of it is to be shown or counted, and nothing a hook
+// does with it changes the build.
+//
+// How this grows. An older plugin gets only what it knows: heph leaves an event of a newer kind out
+// of the batch, and a newer field out of its event. Where heph has a newer value for a field whose
+// type is an enum, or a message with a `oneof`, it leaves the field out; so every such field here can
+// be absent, which means that there is something to say that this plugin has no word for, unless its
+// comment gives absence another meaning. An event that says nothing without the field is left out.
+//
+// Texts are for people: a program decides by the typed fields, since the words change. heph blanks the
+// secrets it knows in the texts of a failure. It does not blank names, addresses and the paths of logs.
+package heph.protocol;
+
+import "protocol/common.proto";
+import "protocol/error.proto";
+import "protocol/options.proto";
+
+// One thing that happened. Events come in the order in which heph recorded them. Work goes on at many
+// targets at once, so those of one target are not next to each other. Where one process of heph does
+// several builds, their events are mixed, and nothing tells which is whose.
+message BuildEvent {
+  // When it happened: milliseconds since 1970 in UTC, by the clock of the machine. It can jump back.
+  uint64 at_unix_ms = 1;
+  // The work was done to get this credential, which a remote cache needs, and not for a target that
+  // the user asked for; if it fails, heph builds without that cache. Absent: ordinary work.
+  Addr for_cache_credential = 2;
+  oneof kind {
+    BuildConfig build_config = 3;
+    TargetsMatched targets_matched = 4;
+    SelectionIncomplete selection_incomplete = 5;
+    FamiliesSkipped families_skipped = 6;
+    TargetStart target_start = 7;
+    TargetEnd target_end = 8;
+    TargetOutputs target_outputs = 9;
+    FileFailed file_failed = 10;
+    ExecuteStart execute_start = 11;
+    ExecuteEnd execute_end = 12;
+    CacheLookup cache_lookup = 13;
+    CacheOutcome cache_outcome = 14;
+    CacheHitRebuilt cache_hit_rebuilt = 15;
+    LocalCacheWriteStart local_cache_write_start = 16;
+    LocalCacheWriteEnd local_cache_write_end = 17;
+    RemoteCacheReadStart remote_cache_read_start = 18;
+    RemoteCacheReadEnd remote_cache_read_end = 19;
+    RemoteCacheWriteStart remote_cache_write_start = 20;
+    RemoteCacheWriteEnd remote_cache_write_end = 21;
+    RemoteCacheDisabled remote_cache_disabled = 22;
+    CacheCredentialWaitStart cache_credential_wait_start = 23;
+    CacheCredentialWaitEnd cache_credential_wait_end = 24;
+    ResultLockWaitStart result_lock_wait_start = 25;
+    ResultLockWaitEnd result_lock_wait_end = 26;
+    AdmissionWaitStart admission_wait_start = 27;
+    AdmissionWaitEnd admission_wait_end = 28;
+    PoolUsage pool_usage = 29;
+    ScratchLockWaitStart scratch_lock_wait_start = 30;
+    ScratchLockWaitEnd scratch_lock_wait_end = 31;
+    ScratchPrepareStart scratch_prepare_start = 32;
+    ScratchPrepareEnd scratch_prepare_end = 33;
+  }
+}
+
+// How the build is set up. Once, at its start.
+message BuildConfig {
+  // It stops at the first target that fails, so one failure does not mean that there is only one.
+  bool fail_fast = 1;
+  // The user asked for a run without what scratch directories hold from before (`--no-scratch`): each
+  // target that uses one starts cold.
+  bool scratch_disabled = 2;
+  // What the running targets share, by the pool's name (`cpu`, `memory`, or the user's own).
+  map<string, Pool> pools = 3;
+}
+
+message Pool {
+  // How much of it the running targets may hold together, in `unit`. Absent: there is no bound.
+  uint64 capacity = 1;
+  // What every amount of this pool is counted in, here and in the other events.
+  PoolUnit unit = 2;
+}
+
+enum PoolUnit {
+  POOL_UNIT_UNSPECIFIED = 0;
+  POOL_UNIT_COUNT = 1;
+  // Millionths of one CPU.
+  POOL_UNIT_MICRO_CPU = 2;
+  POOL_UNIT_BYTE = 3;
+}
+
+// Targets that the user's selection turned out to have, besides those of the events before.
+message TargetsMatched {
+  repeated Addr targets = 1;
+  // There are no more. An event that says so is not sent at all if the selection failed.
+  bool complete = 2;
+}
+
+// heph could not look into a part of the workspace and went on without it: the selection may lack
+// targets. Once, after the rest of the selection.
+message SelectionIncomplete {
+  message Gap {
+    // The name of the provider that failed. Absent: not known.
+    string provider = 1;
+    // How many things it is about.
+    uint64 count = 2;
+    // Some of them, at most `count`.
+    repeated Example examples = 3;
+  }
+  // One thing that was left out. To be shown.
+  message Example {
+    // The address of a target, a package (`//p`), or a provider's list.
+    string scope = 1;
+    // Why heph could not look into it, in a few words. Absent: not known.
+    string cause = 2;
+  }
+
+  // How many things were left out, over all gaps: targets, packages and lists.
+  uint64 skipped = 1;
+  repeated Gap gaps = 2;
+}
+
+// The selection has targets with a param that needs a value and has none; they are not built. Once,
+// and only if there are some.
+message FamiliesSkipped {
+  uint64 count = 1;
+}
+
+// heph turns to a target that something needs: to take it from a cache or to run it.
+message TargetStart {
+  Addr addr = 1;
+}
+
+// heph is done with a target. A start has one end. A target can start and end more than once in a
+// build, when several things need it.
+//
+// A target that has ended can get one more end, `failed`, with no start before it: heph found later that
+// this target is why another one failed. The last end holds.
+message TargetEnd {
+  // It was built, or came from a cache.
+  message Succeeded {}
+  // It was not built because something that it needs has failed.
+  message Skipped {
+    // The target that failed, or for a `file` that failed, the one through which heph came to it.
+    // Absent: this target is one of `file`.
+    Addr culprit = 1;
+    // The source file that failed, relative to the workspace root: `file_failed` tells more. Absent:
+    // it was a target.
+    string file = 2;
+  }
+  // It failed, and another event has told of the same failure already. Not one more failure.
+  message FailedAgain {}
+  // The user stopped the build, or something that this target needs was stopped.
+  message Cancelled {
+    // The target that was stopped and that this one needs. Absent: this target was stopped itself, or
+    // heph does not say.
+    Addr culprit = 1;
+    // How it was stopped. To be shown. Absent: not said.
+    string message = 2;
+  }
+  // heph only looked at it and found no need to build it. It counts as nothing.
+  message NotBuilt {}
+
+  Addr addr = 1;
+  // How it ended. In a build, each failure of a target or a file is told once, by one `failed` or one
+  // `file_failed`. No event tells of a failure that ends the build before heph knows its targets.
+  // Absent: in a way that this plugin has no word for, and not known to be a success.
+  Outcome outcome = 2;
+
+  message Outcome {
+    oneof kind {
+      Succeeded succeeded = 1;
+      Failure failed = 2;
+      Skipped skipped = 3;
+      FailedAgain failed_again = 4;
+      Cancelled cancelled = 5;
+      NotBuilt not_built = 6;
+    }
+  }
+}
+
+// Something failed by itself, and not because something that it needs did.
+message Failure {
+  // What is wrong, where, and what to do about it.
+  Diagnostic diagnostic = 1;
+  // What the diagnostic rests on, outermost first; for a failure of many parts, one line for each.
+  // Empty: it says all there is.
+  repeated string causes = 2;
+  // How many more causes there are. Absent: none.
+  uint32 more_causes = 3;
+  // The shortest way from a target that the user asked for to the one that failed, both included.
+  // Empty: not known.
+  repeated Addr path = 4;
+  FailurePhase phase = 5;
+  // How the target's process ended. Absent: there was none, or it is known only as `exit_text`.
+  ExitStatus exit = 6;
+  // The same in words ("exit status: 1"). Absent: there was no process.
+  string exit_text = 7;
+  // The run took longer than the target's timeout. Absent: it did not.
+  TimedOut timed_out = 8;
+  // The file on heph's machine with all that the run wrote. The next failed run of the target
+  // replaces it, and a reader is not told that it did. Absent: there is none.
+  string log_file = 9;
+  // A directory on heph's machine with the files that the target keeps when it fails, under their
+  // paths in the workspace. Replaced as `log_file` is. Absent: there are none.
+  string outputs_dir = 10;
+}
+
+enum FailurePhase {
+  FAILURE_PHASE_UNSPECIFIED = 0;
+  // Before the target's process ran, or there is none: a BUILD file, an option, a dependency that
+  // does not exist.
+  FAILURE_PHASE_BEFORE_RUN = 1;
+  // The process itself: it exited with an error, was killed, or took too long.
+  FAILURE_PHASE_RUN = 2;
+  // After it: an output that is missing, a cache that could not be written.
+  FAILURE_PHASE_AFTER_RUN = 3;
+}
+
+message TimedOut {
+  uint64 timeout_ms = 1;
+  // The run did not stop when it was told to, and heph went on without it: its process may still be
+  // running. Absent: it stopped.
+  bool abandoned = 2;
+}
+
+// A source file that a provider could not read, such as a BUILD file with an error in it. It is about
+// the file and not about each target that needs it, whose `target_end` is `skipped`. There is not
+// always one for each such file: a hook may be told of a file again, or of one not at all.
+message FileFailed {
+  // Relative to the workspace root.
+  string file = 1;
+  // The address through which heph came to the file. `Failure.path` leads to it.
+  Addr entry = 2;
+  Failure failure = 3;
+}
+
+// What a target that ran has produced, just before its `target_end`. Not sent for a target that came
+// from a cache.
+message TargetOutputs {
+  message Group {
+    // The output group's name. Absent: the outputs without a name.
+    string name = 1;
+    // Its size in bytes as heph stores it. Absent: not known.
+    uint64 size = 2;
+  }
+
+  Addr addr = 1;
+  repeated Group groups = 2;
+}
+
+// The driver starts to run a target.
+message ExecuteStart {
+  Addr addr = 1;
+  // The driver, by the name a BUILD file uses.
+  string driver = 2;
+  // Whether heph caches the target's outputs.
+  bool cacheable = 3;
+  // How much of each pool heph holds for the run, by the pool's name. Empty: nothing.
+  map<string, uint64> reserved = 4;
+  // How long the run waited for that. Absent: it had nothing to wait for.
+  uint64 queued_ms = 5;
+}
+
+// The run is over. Why it failed is in the `target_end`.
+message ExecuteEnd {
+  Addr addr = 1;
+  // False also if it was stopped before its end.
+  bool succeeded = 2;
+}
+
+// heph looked for a target in one cache. A target can be looked for in several, so counting these
+// does not count targets: `cache_outcome` does.
+message CacheLookup {
+  Addr addr = 1;
+  CacheTier tier = 2;
+  // The remote cache's name in the configuration. Absent: the local cache, or not known which one.
+  string cache = 3;
+  bool found = 4;
+}
+
+enum CacheTier {
+  CACHE_TIER_UNSPECIFIED = 0;
+  // The cache on heph's own disk.
+  CACHE_TIER_LOCAL = 1;
+  CACHE_TIER_REMOTE = 2;
+}
+
+// Whether a target came from a cache: what a hit rate is made of. At most once for a target in a
+// build. Not sent for a target that no cache could have, such as one with `cache = False`, nor where
+// heph failed or was stopped before it knew, nor where it is neither a hit nor a miss, in a way that
+// this plugin has no word for.
+message CacheOutcome {
+  message Hit {
+    // Absent: from a cache of a kind that this plugin has no word for.
+    CacheTier tier = 1;
+  }
+  message Miss {
+    // Why, where it is not simply that no cache has it. Absent: that is why.
+    string reason = 1;
+    // The local cache has it, but the target relies on this path on heph's machine, which is gone.
+    // Absent: that is not why.
+    string gone_host_path = 2;
+  }
+
+  Addr addr = 1;
+  oneof outcome {
+    Hit hit = 2;
+    Miss miss = 3;
+  }
+}
+
+// A target whose `cache_outcome` was a hit has to be built after all, since the cache had lost its
+// files. It counts as a miss, and no longer as a hit.
+message CacheHitRebuilt {
+  Addr addr = 1;
+  // The tier of the hit.
+  CacheTier tier = 2;
+}
+
+// heph stores a target's outputs in the cache on its disk. Each start has one end, also when the build
+// is stopped; the same is true of every pair below.
+message LocalCacheWriteStart {
+  Addr addr = 1;
+}
+
+message LocalCacheWriteEnd {
+  Addr addr = 1;
+  // False also if it was stopped before its end.
+  bool succeeded = 2;
+}
+
+// heph fetches a target's outputs from a remote cache that has them.
+message RemoteCacheReadStart {
+  Addr addr = 1;
+}
+
+message RemoteCacheReadEnd {
+  Addr addr = 1;
+  // False also if it was stopped before its end.
+  bool succeeded = 2;
+}
+
+// heph sends a target's outputs to the remote caches. Nothing waits for it: it may start and end long
+// after the target's `target_end`, and if it fails the build does not.
+message RemoteCacheWriteStart {
+  Addr addr = 1;
+}
+
+message RemoteCacheWriteEnd {
+  Addr addr = 1;
+  // False also if it was stopped before its end.
+  bool succeeded = 2;
+}
+
+// heph goes on without a remote cache because of the credential that the cache needs.
+message RemoteCacheDisabled {
+  // The cache's name in the configuration.
+  string cache = 1;
+  Addr credential = 2;
+  CacheDisabledCause cause = 3;
+  // One line that says why.
+  string reason = 4;
+  // The command that signs the user in again, one argument each. Empty: signing in does not help.
+  repeated string remedy = 5;
+}
+
+enum CacheDisabledCause {
+  CACHE_DISABLED_CAUSE_UNSPECIFIED = 0;
+  // The credential could not be had.
+  CACHE_DISABLED_CAUSE_ACQUIRE = 1;
+  // It is not of a kind that the cache takes.
+  CACHE_DISABLED_CAUSE_KIND = 2;
+  // It ran out, and a new one could not be had.
+  CACHE_DISABLED_CAUSE_REFRESH = 3;
+  // To get it, heph has to build something that needs the credential itself.
+  CACHE_DISABLED_CAUSE_CLOSURE = 4;
+}
+
+// A target waits for a remote cache's credential before heph can look for it there.
+message CacheCredentialWaitStart {
+  Addr addr = 1;
+  Addr credential = 2;
+}
+
+message CacheCredentialWaitEnd {
+  Addr addr = 1;
+  Addr credential = 2;
+}
+
+// A target has waited for a while because its cache entry is in use elsewhere: something else is
+// building it, or reads it. Short waits are not told.
+message ResultLockWaitStart {
+  Addr addr = 1;
+  // The process that has it. Absent: not known.
+  uint32 holder_pid = 2;
+  // It is in use by readers, which cannot be named. Absent: no.
+  bool in_use_by_readers = 3;
+}
+
+message ResultLockWaitEnd {
+  Addr addr = 1;
+}
+
+// A target has waited for a while to run, since what it needs of the pools is not free. Short waits
+// are not told. The numbers are those of the moment.
+message AdmissionWaitStart {
+  // The target that has waited longest, for which heph keeps free what this one would take.
+  message YieldingTo {
+    // What that target needs, and of which pool: not always the pool below.
+    string pool = 1;
+    uint64 need = 2;
+  }
+
+  Addr addr = 1;
+  // The first pool that has too little left.
+  string pool = 2;
+  // What the target needs of it.
+  uint64 need = 3;
+  uint64 free = 4;
+  // How many others are before it.
+  uint64 ahead = 5;
+  // How many finished runs still hold their place, since heph has yet to delete their sandboxes. Only
+  // for the pool `sandbox`. Absent: another pool.
+  uint64 removals_pending = 6;
+  // Absent: it does not fit.
+  YieldingTo yielding_to = 7;
+}
+
+message AdmissionWaitEnd {
+  Addr addr = 1;
+}
+
+// How much of a pool is in use, for a gauge. Sent now and then while it changes; the latest one of a
+// pool holds. Never sent for a pool without a bound.
+message PoolUsage {
+  string pool = 1;
+  uint64 held = 2;
+  // How many runs wait that need some of it.
+  uint64 waiting = 3;
+}
+
+// A target has waited for a while for a scratch directory that others use. Short waits are not told.
+// Every target that waits is told by itself, so there can be hundreds for one directory.
+message ScratchLockWaitStart {
+  Addr addr = 1;
+  // The target that declares the scratch directory.
+  Addr scratch = 2;
+  // How `addr` wants it.
+  ScratchAccess access = 3;
+  // The process that has it. Absent: not known.
+  uint32 holder_pid = 4;
+}
+
+message ScratchLockWaitEnd {
+  Addr addr = 1;
+  Addr scratch = 2;
+}
+
+enum ScratchAccess {
+  SCRATCH_ACCESS_UNSPECIFIED = 0;
+  // One target at a time.
+  SCRATCH_ACCESS_EXCLUSIVE = 1;
+  // Together with others.
+  SCRATCH_ACCESS_SHARED = 2;
+}
+
+// heph gets a scratch directory ready for a target that is about to run.
+message ScratchPrepareStart {
+  Addr addr = 1;
+  Addr scratch = 2;
+}
+
+message ScratchPrepareEnd {
+  Addr addr = 1;
+  Addr scratch = 2;
+  ScratchOutcome outcome = 3;
+  // How many bytes came from the remote cache. Absent: none.
+  uint64 pulled_bytes = 4;
+  // What came from the remote cache was made at another path. Tools that write absolute paths into
+  // their files will find nothing of use in it. Absent: no.
+  bool path_mismatch = 5;
+}
+
+// What the scratch directory holds as the target starts.
+enum ScratchOutcome {
+  SCRATCH_OUTCOME_UNSPECIFIED = 0;
+  // What the run before left there.
+  SCRATCH_OUTCOME_WARM = 1;
+  // A copy of what the same scratch directory holds in another scope, one that it falls back to.
+  SCRATCH_OUTCOME_SEEDED = 2;
+  // What the remote cache had.
+  SCRATCH_OUTCOME_PULLED = 3;
+  // Nothing: there was nothing to have.
+  SCRATCH_OUTCOME_COLD = 4;
+  // Nothing: it had grown over its limit.
+  SCRATCH_OUTCOME_DROPPED_OVER_MAX = 5;
+  // Nothing, because of `BuildConfig.scratch_disabled`.
+  SCRATCH_OUTCOME_WITHHELD = 6;
+  // Not known: heph failed or was stopped before the directory was ready.
+  SCRATCH_OUTCOME_INTERRUPTED = 7;
+}

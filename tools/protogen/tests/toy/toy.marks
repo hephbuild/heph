@@ -1,0 +1,22 @@
+display_only LogRequest
+identity Def
+keyed Def.hash
+keyed Def.timeout_ms
+no_key Component what a plugin declares
+no_key CreateReply what a plugin declares
+no_key CreateRequest what a plugin declares
+no_key DriverDecl what a plugin declares
+no_key Entry a file for one run
+no_key ParseReply an envelope
+no_key ParseRequest an envelope
+no_key PreflightReply an envelope
+no_key PreflightRequest an envelope
+no_key Shape what a plugin declares
+no_key Stop sent beside an op
+not_keyed Def.labels
+not_keyed Def.note
+not_keyed Def.pty
+not_keyed Def.terminal
+not_keyed Terminal.rows
+run_sees Def.pty the driver's def hash holds it
+run_unseen Def.note a note is only shown

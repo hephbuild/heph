@@ -1,0 +1,186 @@
+edition = "2024";
+
+// How a call says that it failed. Every op answers a failure with `Error`, in both directions.
+package heph.protocol;
+
+import "protocol/common.proto";
+import "protocol/options.proto";
+
+// A failed call: the chain of errors that led to it, one text per error, and for one of them what
+// it is. Nothing in it is joined, split or trimmed, so that heph can show the chain as if the error
+// had been raised in heph itself.
+//
+// Its receiver never refuses it. It leaves out what it does not know, cuts what is over a limit,
+// and keeps the rest. No arm of `typed`: an ordinary error, and `frames` is the whole chain.
+//
+// heph writes out the control characters of every text here, as `\x1b`, but keeps newlines and tabs. No
+// text of `frames` and `causes` has a limit of its own, so one may be all that a compiler printed: they
+// share the limit of the whole error's text with the words of the arm, and where that is not enough, the
+// longest lose their middle.
+//
+// It is there to be shown. The only thing in it that decides anything is which arm is set, if that
+// is `cycle`, `cancelled` or `absent`. What else a caller has to act on ("there is no such target")
+// has a place of its own in the reply of the op.
+//
+// Its texts may be shown to people and to other plugins, so no secret may be in them. heph blanks the
+// secrets it knows.
+//
+// FROZEN with number 1: this message is what every failed op answers, and field 1 is the texts, at
+// every number. Whoever has to write one and does not know the number that was agreed on, such as a link
+// or something that stands between the two sides, writes field 1 alone.
+message Error {
+  option (heph.unset) = true;
+
+  // A dependency cycle, and nothing else: of several failures, all have to be cycles. A cycle beside
+  // another failure is text, so that it does not hide the other one.
+  message Cycle {
+    // Along the dependencies, ending on the address it starts with: `w, x, w`, or `a, a` for a
+    // target that depends on itself. One address: a cycle known only to pass through it. Empty: not
+    // known, and heph says that it passes through the target of the call, if the call is about one.
+    //
+    // heph never shortens it, which would name dependencies that are not there. It keeps only the first
+    // good address of a path over 256 KiB, of one with more than 1024 addresses, and of one with an
+    // address that breaks the rules of `Addr`: also an address over 2 KiB or with a control character.
+    repeated Addr path = 1;
+  }
+  // The work was stopped because its caller asked for that. heph believes a plugin only if it wanted
+  // this call to stop, or has itself answered `cancelled` to a question that the plugin asked for this
+  // call. What a plugin asks of the object `heph` belongs to no call and does not count. In every other
+  // case heph takes it for an ordinary failure of the plugin's.
+  //
+  // A run that heph stopped at its timeout is a failure and not this; heph knows which it asked for,
+  // whatever comes back.
+  message Cancelled {}
+  // A process ended in a way that is the failure. In the reply of `driver.run` heph takes the exit
+  // from `RunFailure.exit`; here it is for the user.
+  message ProcessFailed {
+    // How it ended, in the words of whoever ran it. Shown when there is neither `exit` nor
+    // `message`. Absent: not said.
+    string status = 1;
+    // Absent: not known.
+    ExitStatus exit = 2;
+    // The failure in full, already worded, to be shown instead of words made from the other two.
+    // Absent: heph finds the words.
+    string message = 3;
+  }
+  // The call needed a feature that one side lacks. A plugin whose own call to heph ended this way
+  // and that fails for it passes it on as it is, so heph can say what to upgrade.
+  //
+  // It never means that a plugin could do something and does not: no upgrade helps there, and the
+  // error is text.
+  message Absent {
+    // The feature's name, "plugin.assets". Whoever reads this may not know it. Absent: only `message`
+    // is shown, as text.
+    string feature = 1;
+    // The side that lacks it. Absent: neither does, and something between them does not carry it.
+    Side lacks = 2;
+    // What does not work without it and what to do, already worded, for a reader that does not know the
+    // feature. Absent: the reader finds the words.
+    string message = 3;
+  }
+
+  // The errors above the typed one, outermost first, each with its own text only. An empty text
+  // still counts. The whole chain when there is no typed error.
+  repeated string frames = 1;
+  // The errors below the typed one, in the same order: what caused it.
+  repeated string causes = 2;
+  // The one error of the chain that is more than text. It is not repeated in `frames` or `causes`.
+  // Where a chain holds several, the first in this order whose arm the connection has is sent, and the
+  // others are text: cycle, cancelled, absent, diagnostic, process_failed. Of several `process_failed`,
+  // one whose `exit` is known goes first. So a process's exit is lost here beside any of the other arms.
+  oneof typed {
+    // Only a plugin sends it. heph's own diagnostic crosses as text, for if a plugin passed it on, heph
+    // would show it as the plugin's.
+    Diagnostic diagnostic = 3;
+    Cycle cycle = 4;
+    Cancelled cancelled = 5;
+    ProcessFailed process_failed = 6;
+    Absent absent = 7;
+  }
+}
+
+// One end of a connection.
+enum Side {
+  SIDE_UNSPECIFIED = 0;
+  SIDE_HEPH = 1;
+  SIDE_PLUGIN = 2;
+}
+
+// How a process ended.
+message ExitStatus {
+  oneof status {
+    // It exited, with this code.
+    int32 code = 1;
+    // A signal ended it: its number on the system heph runs on.
+    int32 signal = 2;
+  }
+}
+
+// A failure in the user's words. Only shown: heph escapes control characters, and keeps 2 KiB of
+// `message`, 8 hints of 256 bytes and 10 lines of `snippet` with 200 characters each. It has no field for
+// the target it is about: that is the one heph made the call for.
+message Diagnostic {
+  // One sentence that says what is wrong. heph drops a diagnostic without one, and shows the texts
+  // around it.
+  string message = 1;
+  // Absent: it concerns no place in a file.
+  SourceLocation location = 2;
+  // The source lines around `location`, with whatever marks the sender drew. Absent: none.
+  string snippet = 3;
+  repeated Hint hints = 4;
+  // What heph was doing. heph sets it to the stage of the call that failed, whatever the plugin
+  // says, so a plugin leaves it out.
+  Stage stage = 5;
+  // The plugin that raised it, by the name it was loaded under. heph sets it, as it does `stage`.
+  string plugin = 6;
+  // The sender cut something to fit. Absent: no.
+  bool truncated = 7;
+  // `message` says all that `Error.causes` say, so heph does not show them below it. Absent: no.
+  bool restates_source = 8;
+}
+
+// A place in the user's source.
+message SourceLocation {
+  // Relative to the workspace root, with no `..`; a `\` counts as a separator too. heph drops a location
+  // whose file breaks that, is empty, has a control character or is longer than 1024 bytes.
+  string file = 1;
+  // Both count from 1, `col` in characters. Both absent: the file as a whole, and so it is if only one
+  // is there or one is 0.
+  uint32 line = 2;
+  uint32 col = 3;
+}
+
+// What the user can do about it.
+message Hint {
+  // Absent, or not known: OTHER.
+  HintKind kind = 1;
+  // heph drops a hint without one.
+  string text = 2;
+}
+
+enum HintKind {
+  HINT_KIND_UNSPECIFIED = 0;
+  HINT_KIND_OTHER = 1;
+  // `text` names something close to what was written.
+  HINT_KIND_DID_YOU_MEAN = 2;
+  HINT_KIND_VALID_VALUES = 3;
+  HINT_KIND_DECLARE_TOOL = 4;
+  HINT_KIND_SEE_LOG = 5;
+  HINT_KIND_CREDENTIAL_SOURCE = 6;
+  HINT_KIND_FRESH_INVOCATION_ID = 7;
+  HINT_KIND_ADD_CACHE_PLUGIN = 8;
+}
+
+enum Stage {
+  STAGE_UNSPECIFIED = 0;
+  // A provider was reading its sources.
+  STAGE_EVAL = 1;
+  STAGE_SPEC = 2;
+  // A driver was reading a target's options.
+  STAGE_PARSE = 3;
+  STAGE_LINK = 4;
+  STAGE_RUN = 5;
+  STAGE_CACHE = 6;
+  STAGE_CONFIG = 7;
+  STAGE_CLI = 8;
+}

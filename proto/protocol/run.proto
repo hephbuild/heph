@@ -1,0 +1,202 @@
+edition = "2024";
+
+// One run of a target: what `driver.run` is told, and how it ends.
+package heph.protocol;
+
+import "protocol/artifact.proto";
+import "protocol/attached.proto";
+import "protocol/common.proto";
+import "protocol/def.proto";
+import "protocol/error.proto";
+import "protocol/options.proto";
+import "protocol/records.proto";
+import "protocol/value.proto";
+
+// heph has put the inputs into the sandbox, and collects the outputs that the def asks it to collect
+// once the run has passed. A run may depend on nothing that the key does not cover. The key covers the
+// def's hash and the hashed inputs, and none of the other fields here: no path, id or amount below may
+// end up in an output.
+message RunRequest {
+  // Names the engine's request that this run serves. Opaque; many runs share it. Absent: the call
+  // serves none.
+  string request_id = 1;
+  // As `driver.parse` and `driver.apply_transitive` left it, with heph's own inputs added, and without the
+  // fields that `def.proto` calls absent in a run: `labels`, `cache`, `resources`, `timeout_ms`,
+  // `failure_outputs` and `strict_references`, `Path.codegen_mode`, and `tool_hint`, `declared` and
+  // `dep_name` of each input.
+  TargetDef target = 2;
+  // heph's end of the run, to send output and events to and to take input from.
+  uint32 run = 3 [(heph.ref) = "run"];
+  // The target's cache key: 1 to 64 bytes of `[a-z0-9-]`, the first a letter or a digit. Good as an
+  // image's tag or in a file's name. Nothing else in it can be relied on.
+  //
+  // Absent only on a run that has `options`, and then heph stores nothing of it and it has no key.
+  string hashin = 4;
+  // The root of the workspace itself. The target's files are in the sandbox, not here.
+  string tree_root_path = 5;
+  // This run's own directory. heph deletes it afterwards.
+  string sandbox_dir = 6;
+  // The workspace in it: outputs and inputs lie here under the paths they have in the workspace.
+  string sandbox_ws_dir = 7;
+  // The target's package in that, where a command is started.
+  string sandbox_pkg_dir = 8;
+  // The artifacts of the inputs that are in the sandbox. An input has one entry for each artifact, and
+  // a transparent target's members stand in its place.
+  //
+  // Their order means nothing, is in no key and can differ between two runs with one key. A driver finds
+  // an input by its `origin_id`. Before their order can reach the output, it sorts them by something the
+  // key covers: by `hashout` with the `filters` where every one has a `hashout`, else by `origin_id` and
+  // then by where their files lie below `unpack_dir`.
+  //
+  // No key covers the list of the files of an input whose target has `CacheConfig.dependents_key` HASHIN:
+  // that target has given its word that its files follow from its own key.
+  repeated RunInput inputs = 9;
+  // Which target the files of the inputs with `Input.source_map` came from. Absent: no input asked. It
+  // is there when one did, even if it holds nothing.
+  string source_map_file = 10 [(heph.records) = "SourceMapEntry"];
+  repeated ScratchMount scratch = 11;
+  repeated CredentialMount credentials = 12;
+  // What the references in the target's options stand for: one entry for each `Template` in its config.
+  repeated ResolvedTemplate templates = 13;
+  // Absent: heph does not say what it reserved.
+  Allotment allotment = 14;
+  // Absent: a build's run, in the sandbox and `captured`. heph sends it only for a def with an
+  // `entrypoint`.
+  //
+  // Nothing here says whether a `captured` run has standard input: to the plugin, none and an empty one
+  // look the same.
+  RunOptions options = 15 [(heph.feature) = "run.attached"];
+}
+
+// One artifact of an input, which heph has unpacked into the sandbox: the plugin gets files, never the
+// archive they came in.
+message RunInput {
+  InputArtifactType type = 1;
+  // The input's `Input.origin_id`, by which the driver finds what is what.
+  string origin_id = 2;
+  // The target that produced it. For messages only: the key does not cover it. An output that holds a
+  // producer's address takes it from `RunRequest.source_map_file`.
+  Addr source_addr = 3;
+  // The input's `TargetAddr.filters`; heph has applied them. Empty for a SUPPORT artifact, which they
+  // are not applied to.
+  repeated string filters = 4;
+  // The input's `Input.annotations` as this run sees them, repeated so that a driver need not look the
+  // input up.
+  map<string, string> annotations = 5;
+  // The directory it was unpacked into: `RunRequest.sandbox_ws_dir`, or the one that
+  // `Input.unpack_root` asked for.
+  string unpack_dir = 6;
+  // The files it has in the sandbox. Their times, owners and modes can differ between two runs with one
+  // key, so they belong in no output. The executable bit is the exception: it counts as content.
+  //
+  // Exactly one of the two is set, and which one says only how long the list is. heph sends a short list
+  // here and writes a long one to a file; where it draws the line can change, and differ between the
+  // inputs of a run, so a plugin reads both. The entries are the same in both, and in neither does the
+  // order mean anything: see `records.proto`. An input without files has an empty list, never neither.
+  //
+  // heph sends no kind of entry that the plugin's protocol does not have. A plugin that meets one it does
+  // not know fails the run: to pass over it would lose files without a word.
+  oneof entries {
+    InputEntries entries_inline = 7;
+    // The file is there for as long as the run lasts.
+    string entries_file = 8 [(heph.records) = "InputEntry"];
+  }
+  // The hash of its content, if the target's key covers it. Absent: heph does not know it, or the key
+  // covers something else or nothing in its place: the input is not hashed, or its target has
+  // `cache.key_on = "inputs"` (`CacheConfig.dependents_key` HASHIN).
+  string hashout = 9;
+}
+
+// A list of its own, where an empty one is not an absent one.
+message InputEntries {
+  // No `path` is there twice.
+  repeated InputEntry entries = 1;
+}
+
+enum InputArtifactType {
+  INPUT_ARTIFACT_TYPE_UNSPECIFIED = 0;
+  // An output of the input.
+  INPUT_ARTIFACT_TYPE_DEP = 1;
+  // A support file of it. It has to be there, but it is none of the files the target asked for.
+  INPUT_ARTIFACT_TYPE_SUPPORT = 2;
+}
+
+// A directory that lasts from run to run. heph has made and locked it. The driver links `path` to it and
+// puts its path into the variable.
+message ScratchMount {
+  // The target that declared it, for messages.
+  Addr addr = 1;
+  // Where to link to `dir`, relative to the target's package in the sandbox. Empty: nowhere, and only
+  // the variable says where the directory is. Otherwise as the scratch target's author wrote it, so
+  // unlike other relative paths it may have a `.`, a `..` or a `/` at its end. It is never absolute, and
+  // never leads out of the sandbox.
+  string path = 2;
+  // The environment variable's name.
+  string env = 3;
+  // The directory. It is the same for every target that uses it, and it is this and not the link that
+  // the variable has to hold: tools write such paths into what they keep there.
+  string dir = 4;
+}
+
+// A credential that heph has obtained for this run. Its files are already in the sandbox, and heph
+// deletes them afterwards. The driver sets `env`, extends `PATH`, and keeps the material out of what it
+// returns.
+message CredentialMount {
+  // The target that declared it, for messages.
+  Addr addr = 1;
+  // SECRET, the values. Variables for the target's process.
+  map<string, string> env = 2 [(heph.secret) = true];
+  // Directories to put on `PATH` right after the target's own tools.
+  repeated string path_prefix = 3;
+  // SECRET: the values that are. heph takes them out of the log it writes from `run.stdout` and
+  // `run.stderr`. The driver keeps them out of its errors and of any file it returns.
+  repeated string redact = 4 [(heph.secret) = true];
+  // This credential's own netrc file. `env` names one that holds the entries of all of the run's
+  // credentials, so a driver that has to know which one covers a host reads this. Absent: it has none.
+  string netrc = 5;
+}
+
+// What heph reserved for the run.
+message Allotment {
+  // By the name of the resource pool, in the pool's own unit: CPUs for `cpu`, bytes, or a count. Each is
+  // a whole number in decimal, without a sign and without zeros in front. `cpu` is always there and at
+  // least 1: a part of a CPU is rounded up. Another pool is there only if the run got some of it.
+  map<string, string> pools = 1;
+}
+
+// How the run ended. A run that failed can also answer with a plain `Error`, which is the same as a
+// `failure` with nothing but that error.
+message RunReply {
+  oneof outcome {
+    RunOutput output = 1;
+    RunFailure failure = 2;
+  }
+}
+
+// The run passed, and its results may be stored.
+message RunOutput {
+  // What the run hands over itself, beside the outputs that heph collects.
+  repeated OutputArtifactRef artifacts = 1;
+  // Paths outside the sandbox that the outputs name, such as one of the nix store. heph runs the target
+  // again rather than serve a stored result one of whose paths is gone. At most 64, absolute, each once,
+  // without `.`, `..` or an empty part, and only for a target whose `cache.remote_enabled` is off. Their
+  // order means nothing.
+  repeated string host_paths = 2;
+}
+
+// The run failed. Nothing is stored.
+message RunFailure {
+  // What went wrong.
+  Error error = 1;
+  // How the target's process ended, if that is the failure. Absent: the failure is another one.
+  //
+  // heph decides by it. It keeps the def's `failure_outputs` after a code other than 0 or a signal, and
+  // after the target's timeout whatever is said here. It writes back an IN_PLACE output only after a code
+  // from 1 to 127: another end may have cut the writing short.
+  ExitStatus exit = 2;
+  // What to keep for the user, such as a LOG that a run wrote itself instead of sending it. heph leaves
+  // out one whose content it cannot read or that breaks a rule of `artifact.proto`, and keeps the rest
+  // and the failure. One without any content set breaks the protocol, and heph refuses the whole reply
+  // for it.
+  repeated OutputArtifactRef artifacts = 3;
+}

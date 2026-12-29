@@ -1,0 +1,1394 @@
+feature artifact.local_path side=heph scope=connection fallback=drop link=1
+feature cache_backend side=plugin scope=connection fallback=drop
+feature credential_presenter side=plugin scope=connection fallback=drop
+feature credential_presenter.helper side=plugin scope=component fallback=refuse
+feature credential_presenter.listener side=plugin scope=component fallback=refuse
+feature credential_presenter.merge side=plugin scope=component fallback=refuse
+feature credential_source side=plugin scope=connection fallback=drop
+feature credential_source.sign_in side=plugin scope=component fallback=refuse
+feature driver side=plugin scope=connection fallback=drop
+feature function side=plugin scope=connection fallback=drop
+feature hook side=plugin scope=connection fallback=drop
+feature plugin.assets side=heph scope=connection fallback=refuse link=1
+feature provider side=plugin scope=connection fallback=refuse
+feature run.attached side=heph scope=connection fallback=refuse link=1
+feature runner side=plugin scope=connection fallback=drop
+feature runner.host_route side=plugin scope=component fallback=default:12400a3e7468652072756e6e657220646f6573206e6f742073617920686f7720612074617267657420746861742069742072756e7320726561636865732068657068
+field AcceptedField.1 name=name type=string label=optional gate=base
+field AcceptedField.2 name=spellings type=string label=repeated gate=base
+field AcceptedField.3 name=required type=bool label=optional gate=base
+field AcceptedField.4 name=hint type=string label=optional gate=base
+field AcceptsReply.1 name=fields type=message:AcceptedField label=repeated gate=base
+field AcceptsRequest.1 name=config type=message:Value label=optional gate=base
+field AcquireReply.1 name=acquired type=message:Acquired label=oneof:outcome gate=base
+field AcquireReply.2 name=needs_login type=message:NeedsLogin label=oneof:outcome gate=base
+field AcquireRequest.1 name=context type=message:SourceContext label=optional gate=base
+field AcquireRequest.2 name=config type=message:Value label=optional gate=base
+field Acquired.1 name=material type=message:Material label=optional gate=base
+field Acquired.2 name=env_digest type=string label=optional gate=base
+field Acquired.3 name=expiry_explanation type=message:ExpiryExplanation label=optional gate=base
+field Addr.1 name=package type=string label=optional gate=base
+field Addr.2 name=name type=string label=optional gate=base
+field Addr.3 name=args type=string,string label=map gate=base
+field AdmissionWaitEnd.1 name=addr type=message:Addr label=optional gate=base
+field AdmissionWaitStart.1 name=addr type=message:Addr label=optional gate=base
+field AdmissionWaitStart.2 name=pool type=string label=optional gate=base
+field AdmissionWaitStart.3 name=need type=uint64 label=optional gate=base
+field AdmissionWaitStart.4 name=free type=uint64 label=optional gate=base
+field AdmissionWaitStart.5 name=ahead type=uint64 label=optional gate=base
+field AdmissionWaitStart.6 name=removals_pending type=uint64 label=optional gate=base
+field AdmissionWaitStart.7 name=yielding_to type=message:AdmissionWaitStart.YieldingTo label=optional gate=base
+field AdmissionWaitStart.YieldingTo.1 name=pool type=string label=optional gate=base
+field AdmissionWaitStart.YieldingTo.2 name=need type=uint64 label=optional gate=base
+field AdmitReply.1 name=admitted type=message:AdmitReply.Admitted label=oneof:verdict gate=base
+field AdmitReply.2 name=refused type=message:HttpResponse label=oneof:verdict gate=base
+field AdmitRequest.1 name=request type=message:HttpRequest label=optional gate=base
+field AdmitRequest.2 name=secret type=string label=optional gate=base
+field AdmitRequest.3 name=config type=message:Value label=optional gate=base
+field Allotment.1 name=pools type=string,string label=map gate=base
+field ApplyTransitiveReply.1 name=target_def type=message:TargetDef label=optional gate=base
+field ApplyTransitiveRequest.1 name=request_id type=string label=optional gate=base
+field ApplyTransitiveRequest.2 name=target_def type=message:TargetDef label=optional gate=base
+field ApplyTransitiveRequest.3 name=transitive type=message:Transitive label=optional gate=base
+field Approval.1 name=required type=bool label=optional gate=base
+field Approval.2 name=notice type=string label=repeated gate=base
+field ArgList.1 name=args type=bytes label=repeated gate=base
+field ArtifactInfo.1 name=artifact type=ref:artifact label=optional gate=base
+field ArtifactInfo.2 name=hashout type=string label=optional gate=base
+field ArtifactInfo.3 name=byte_size type=uint64 label=optional gate=base
+field ArtifactInfo.4 name=path type=string label=optional gate=feature:artifact.local_path
+field ArtifactInfo.5 name=group type=string label=optional gate=base
+field ArtifactOpenReply.1 name=reader type=ref:reader label=optional gate=base
+field AssetReply.1 name=file type=message:AssetReply.File label=oneof:asset gate=base
+field AssetReply.2 name=directory type=message:AssetReply.Directory label=oneof:asset gate=base
+field AssetReply.Directory.1 name=root type=string label=optional gate=base
+field AssetReply.Directory.2 name=files type=message:AssetReply.Directory.Entry label=repeated gate=base
+field AssetReply.Directory.Entry.1 name=path type=string label=optional gate=base
+field AssetReply.Directory.Entry.2 name=facts type=message:AssetReply.FileFacts label=optional gate=base
+field AssetReply.File.1 name=path type=string label=optional gate=base
+field AssetReply.File.2 name=facts type=message:AssetReply.FileFacts label=optional gate=base
+field AssetReply.FileFacts.1 name=sha256 type=bytes label=optional gate=base
+field AssetReply.FileFacts.2 name=executable type=bool label=optional gate=base
+field AssetRequest.1 name=name type=string label=optional gate=base
+field AttachEntry.1 name=files type=string label=repeated gate=base
+field AttachEntry.2 name=line type=uint32 label=optional gate=base
+field AttachEntry.3 name=pattern type=string label=optional gate=base
+field AttachEntry.4 name=bind type=string,string label=map gate=base
+field BackendDecl.1 name=schemes type=string label=repeated gate=base
+field BackendDecl.2 name=accepts type=string label=repeated gate=base
+field BackendDecl.3 name=kind_label type=string label=optional gate=base
+field BackendDecl.4 name=https_hosts type=message:HttpsHost label=repeated gate=base
+field BackendFailure.1 name=kind type=enum:FailureKind label=optional gate=base
+field BackendFailure.2 name=error type=message:Error label=optional gate=base
+field BackendOpenReply.1 name=opened type=message:BackendOpened label=oneof:outcome gate=base
+field BackendOpenReply.2 name=failure type=message:BackendFailure label=oneof:outcome gate=base
+field BackendOpenRequest.1 name=cx type=ref:backend_cx label=optional gate=base
+field BackendOpenRequest.2 name=uri type=string label=optional gate=base
+field BackendOpenRequest.3 name=concurrency type=uint32 label=optional gate=base
+field BackendOpenRequest.4 name=options type=string,string label=map gate=base
+field BackendOpenRequest.5 name=cache_env_prefix type=string label=optional gate=base
+field BackendOpenRequest.6 name=env type=string,string label=map gate=base
+field BackendOpenRequest.7 name=credentialed type=bool label=optional gate=base
+field BackendOpened.1 name=instance type=ref:backend_instance label=optional gate=base
+field BackendOpened.2 name=remedy type=string label=optional gate=base
+field BuildConfig.1 name=fail_fast type=bool label=optional gate=base
+field BuildConfig.2 name=scratch_disabled type=bool label=optional gate=base
+field BuildConfig.3 name=pools type=string,message:Pool label=map gate=base
+field BuildEvent.1 name=at_unix_ms type=uint64 label=optional gate=base
+field BuildEvent.10 name=file_failed type=message:FileFailed label=oneof:kind gate=base
+field BuildEvent.11 name=execute_start type=message:ExecuteStart label=oneof:kind gate=base
+field BuildEvent.12 name=execute_end type=message:ExecuteEnd label=oneof:kind gate=base
+field BuildEvent.13 name=cache_lookup type=message:CacheLookup label=oneof:kind gate=base
+field BuildEvent.14 name=cache_outcome type=message:CacheOutcome label=oneof:kind gate=base
+field BuildEvent.15 name=cache_hit_rebuilt type=message:CacheHitRebuilt label=oneof:kind gate=base
+field BuildEvent.16 name=local_cache_write_start type=message:LocalCacheWriteStart label=oneof:kind gate=base
+field BuildEvent.17 name=local_cache_write_end type=message:LocalCacheWriteEnd label=oneof:kind gate=base
+field BuildEvent.18 name=remote_cache_read_start type=message:RemoteCacheReadStart label=oneof:kind gate=base
+field BuildEvent.19 name=remote_cache_read_end type=message:RemoteCacheReadEnd label=oneof:kind gate=base
+field BuildEvent.2 name=for_cache_credential type=message:Addr label=optional gate=base
+field BuildEvent.20 name=remote_cache_write_start type=message:RemoteCacheWriteStart label=oneof:kind gate=base
+field BuildEvent.21 name=remote_cache_write_end type=message:RemoteCacheWriteEnd label=oneof:kind gate=base
+field BuildEvent.22 name=remote_cache_disabled type=message:RemoteCacheDisabled label=oneof:kind gate=base
+field BuildEvent.23 name=cache_credential_wait_start type=message:CacheCredentialWaitStart label=oneof:kind gate=base
+field BuildEvent.24 name=cache_credential_wait_end type=message:CacheCredentialWaitEnd label=oneof:kind gate=base
+field BuildEvent.25 name=result_lock_wait_start type=message:ResultLockWaitStart label=oneof:kind gate=base
+field BuildEvent.26 name=result_lock_wait_end type=message:ResultLockWaitEnd label=oneof:kind gate=base
+field BuildEvent.27 name=admission_wait_start type=message:AdmissionWaitStart label=oneof:kind gate=base
+field BuildEvent.28 name=admission_wait_end type=message:AdmissionWaitEnd label=oneof:kind gate=base
+field BuildEvent.29 name=pool_usage type=message:PoolUsage label=oneof:kind gate=base
+field BuildEvent.3 name=build_config type=message:BuildConfig label=oneof:kind gate=base
+field BuildEvent.30 name=scratch_lock_wait_start type=message:ScratchLockWaitStart label=oneof:kind gate=base
+field BuildEvent.31 name=scratch_lock_wait_end type=message:ScratchLockWaitEnd label=oneof:kind gate=base
+field BuildEvent.32 name=scratch_prepare_start type=message:ScratchPrepareStart label=oneof:kind gate=base
+field BuildEvent.33 name=scratch_prepare_end type=message:ScratchPrepareEnd label=oneof:kind gate=base
+field BuildEvent.4 name=targets_matched type=message:TargetsMatched label=oneof:kind gate=base
+field BuildEvent.5 name=selection_incomplete type=message:SelectionIncomplete label=oneof:kind gate=base
+field BuildEvent.6 name=families_skipped type=message:FamiliesSkipped label=oneof:kind gate=base
+field BuildEvent.7 name=target_start type=message:TargetStart label=oneof:kind gate=base
+field BuildEvent.8 name=target_end type=message:TargetEnd label=oneof:kind gate=base
+field BuildEvent.9 name=target_outputs type=message:TargetOutputs label=oneof:kind gate=base
+field CacheConfig.1 name=enabled type=bool label=optional gate=base
+field CacheConfig.2 name=remote_enabled type=bool label=optional gate=base
+field CacheConfig.3 name=history type=uint32 label=optional gate=base
+field CacheConfig.4 name=max_age_local_ms type=uint64 label=optional gate=base
+field CacheConfig.5 name=dependents_key type=enum:DependentsKey label=optional gate=base
+field CacheCredentialWaitEnd.1 name=addr type=message:Addr label=optional gate=base
+field CacheCredentialWaitEnd.2 name=credential type=message:Addr label=optional gate=base
+field CacheCredentialWaitStart.1 name=addr type=message:Addr label=optional gate=base
+field CacheCredentialWaitStart.2 name=credential type=message:Addr label=optional gate=base
+field CacheHitRebuilt.1 name=addr type=message:Addr label=optional gate=base
+field CacheHitRebuilt.2 name=tier type=enum:CacheTier label=optional gate=base
+field CacheLookup.1 name=addr type=message:Addr label=optional gate=base
+field CacheLookup.2 name=tier type=enum:CacheTier label=optional gate=base
+field CacheLookup.3 name=cache type=string label=optional gate=base
+field CacheLookup.4 name=found type=bool label=optional gate=base
+field CacheOutcome.1 name=addr type=message:Addr label=optional gate=base
+field CacheOutcome.2 name=hit type=message:CacheOutcome.Hit label=oneof:outcome gate=base
+field CacheOutcome.3 name=miss type=message:CacheOutcome.Miss label=oneof:outcome gate=base
+field CacheOutcome.Hit.1 name=tier type=enum:CacheTier label=optional gate=base
+field CacheOutcome.Miss.1 name=reason type=string label=optional gate=base
+field CacheOutcome.Miss.2 name=gone_host_path type=string label=optional gate=base
+field CallFunctionReply.1 name=value type=message:Value label=optional gate=base
+field CallFunctionReply.2 name=targets type=message:DeclaredTarget label=repeated gate=base
+field CallFunctionReply.3 name=states type=message:DeclaredState label=repeated gate=base
+field CallFunctionRequest.1 name=request_id type=string label=optional gate=base
+field CallFunctionRequest.2 name=plugin type=string label=optional gate=base
+field CallFunctionRequest.3 name=function type=string label=optional gate=base
+field CallFunctionRequest.4 name=package type=string label=optional gate=base
+field CallFunctionRequest.5 name=positional type=message:Value label=repeated gate=base
+field CallFunctionRequest.6 name=named type=string,message:Value label=map gate=base
+field CallReply.1 name=value type=message:Value label=optional gate=base
+field CallReply.2 name=targets type=message:DeclaredTarget label=repeated gate=base
+field CallReply.3 name=states type=message:DeclaredState label=repeated gate=base
+field CallRequest.1 name=request_id type=string label=optional gate=base
+field CallRequest.2 name=package type=string label=optional gate=base
+field CallRequest.3 name=positional type=message:Value label=repeated gate=base
+field CallRequest.4 name=named type=string,message:Value label=map gate=base
+field CallerProcess.1 name=dispositions type=message:SignalDispositionEntry label=repeated gate=base
+field CallerProcess.2 name=nofile type=uint64 label=optional gate=base
+field CallerProcess.3 name=blocked_signals type=int32 label=repeated gate=base
+field Cancel.1 name=reason type=enum:CancelReason label=optional gate=base
+field CheckReply.1 name=claims type=message:Claim label=repeated gate=base
+field CheckRequest.1 name=credential type=message:Addr label=optional gate=base
+field CheckRequest.2 name=config type=message:Value label=optional gate=base
+field CheckRequest.3 name=env type=string,message:Value label=map gate=base
+field CheckRequest.4 name=files type=string,message:Value label=map gate=base
+field ChoiceOrigin.1 name=from type=enum:ChoiceFrom label=optional gate=base
+field ChoiceReply.1 name=value type=string label=optional gate=base
+field ChoiceRequest.1 name=id type=string label=optional gate=base
+field ChoiceRequest.2 name=scope type=string label=optional gate=base
+field ChooseReply.1 name=value type=string label=optional gate=base
+field ChooseReply.2 name=origin type=message:ChoiceOrigin label=optional gate=base
+field ChooseRequest.1 name=id type=string label=optional gate=base
+field ChooseRequest.2 name=scope type=string label=optional gate=base
+field ChooseRequest.3 name=subject type=string label=optional gate=base
+field ChooseRequest.4 name=options type=string label=repeated gate=base
+field ChooseRequest.5 name=hint type=string label=optional gate=base
+field CiDetector.1 name=name type=string label=optional gate=base
+field CiDetector.2 name=env type=string label=optional gate=base
+field CiDetector.3 name=value type=string label=optional gate=base
+field Claim.1 name=key type=string label=optional gate=base
+field Claim.2 name=label type=string label=optional gate=base
+field Claim.3 name=clash type=string label=optional gate=base
+field Command.1 name=program type=bytes label=optional gate=base
+field Command.2 name=args type=bytes label=repeated gate=base
+field Command.3 name=env type=message:EnvVar label=repeated gate=base
+field Command.4 name=cwd type=bytes label=optional gate=base
+field Component.1 name=name type=string label=optional gate=base
+field Component.10 name=source type=message:SourceDecl label=oneof:kind gate=feature:credential_source
+field Component.11 name=backend type=message:BackendDecl label=oneof:kind gate=feature:cache_backend
+field Component.2 name=object type=ref:component label=optional gate=base
+field Component.3 name=implements type=string label=repeated gate=base
+field Component.4 name=provider type=message:ProviderDecl label=oneof:kind gate=feature:provider
+field Component.5 name=driver type=message:DriverDecl label=oneof:kind gate=feature:driver
+field Component.6 name=function type=message:FunctionDecl label=oneof:kind gate=feature:function
+field Component.7 name=hook type=message:HookDecl label=oneof:kind gate=feature:hook
+field Component.8 name=runner type=message:RunnerDecl label=oneof:kind gate=feature:runner
+field Component.9 name=presenter type=message:PresenterDecl label=oneof:kind gate=feature:credential_presenter
+field ConfigEntry.1 name=key type=string label=optional gate=base
+field ConfigEntry.2 name=value type=string label=optional gate=base
+field ConfigSection.1 name=claims type=string label=repeated gate=base
+field ConfigSection.2 name=entries type=message:ConfigEntry label=repeated gate=base
+field ContentFile.1 name=source_path type=string label=optional gate=base
+field ContentFile.2 name=out_path type=string label=optional gate=base
+field ContentRaw.1 name=data type=bytes label=optional gate=base
+field ContentRaw.2 name=path type=string label=optional gate=base
+field ContentRaw.3 name=executable type=bool label=optional gate=base
+field CreateConfig.1 name=name type=string label=optional gate=base
+field CreateConfig.2 name=options type=string,message:Value label=map gate=base
+field CreateConfig.3 name=workspace_root type=string label=optional gate=base
+field CreateConfig.4 name=state_dir type=string label=optional gate=base
+field CreateConfig.5 name=skip_dirs type=string label=repeated gate=base
+field CreateConfig.6 name=skip_dir_prefixes type=string label=repeated gate=base
+field CreateConfig.7 name=log_filter type=message:LogFilter label=optional gate=base
+field CreateConfig.8 name=skip_globs type=string label=repeated gate=base
+field CreateReply.1 name=agreed type=bytes label=optional gate=base
+field CreateReply.2 name=components type=message:Component label=repeated gate=base
+field CreateReply.3 name=credentials type=message:CredentialDecl label=optional gate=base
+field CreateRequest.1 name=agreed type=bytes label=optional gate=base
+field CreateRequest.2 name=config type=message:CreateConfig label=optional gate=base
+field CredentialDecl.1 name=ci_detectors type=message:CiDetector label=repeated gate=base
+field CredentialDecl.2 name=id_token_providers type=message:IdTokenProvider label=repeated gate=base
+field CredentialMount.1 name=addr type=message:Addr label=optional gate=base
+field CredentialMount.2 name=env type=string,string label=map gate=base
+field CredentialMount.3 name=path_prefix type=string label=repeated gate=base
+field CredentialMount.4 name=redact type=string label=repeated gate=base
+field CredentialMount.5 name=netrc type=string label=optional gate=base
+field DeclaredState.1 name=provider type=string label=optional gate=base
+field DeclaredState.2 name=state type=string,message:Value label=map gate=base
+field DeclaredTarget.1 name=name type=string label=optional gate=base
+field DeclaredTarget.10 name=endpoints type=message:EndpointDecl label=repeated gate=base
+field DeclaredTarget.2 name=driver type=string label=optional gate=base
+field DeclaredTarget.3 name=labels type=string label=repeated gate=base
+field DeclaredTarget.4 name=transitive type=message:Value label=optional gate=base
+field DeclaredTarget.5 name=approval type=message:Approval label=optional gate=base
+field DeclaredTarget.6 name=config type=string,message:Value label=map gate=base
+field DeclaredTarget.7 name=doc type=string label=optional gate=base
+field DeclaredTarget.8 name=params type=message:MetaParam label=repeated gate=base
+field DeclaredTarget.9 name=attach type=message:AttachEntry label=repeated gate=base
+field Dep.1 name=ref type=message:TargetAddr label=optional gate=base
+field Dep.2 name=group type=string label=optional gate=base
+field Dep.3 name=staged type=bool label=optional gate=base
+field Dep.4 name=hashed type=bool label=optional gate=base
+field Dep.5 name=id type=string label=optional gate=base
+field DescribeSignInReply.1 name=sign_in type=message:SignInDecl label=optional gate=base
+field DescribeSignInRequest.1 name=config type=message:Value label=optional gate=base
+field Diagnostic.1 name=message type=string label=optional gate=base
+field Diagnostic.2 name=location type=message:SourceLocation label=optional gate=base
+field Diagnostic.3 name=snippet type=string label=optional gate=base
+field Diagnostic.4 name=hints type=message:Hint label=repeated gate=base
+field Diagnostic.5 name=stage type=enum:Stage label=optional gate=base
+field Diagnostic.6 name=plugin type=string label=optional gate=base
+field Diagnostic.7 name=truncated type=bool label=optional gate=base
+field Diagnostic.8 name=restates_source type=bool label=optional gate=base
+field DriverDecl.1 name=schema type=message:Schema label=optional gate=base
+field DriverDecl.2 name=streams_log type=bool label=optional gate=base
+field DriverDecl.3 name=arms_run_clock type=bool label=optional gate=base
+field DriverDecl.4 name=forwards_transitive type=bool label=optional gate=base
+field EndpointDecl.1 name=name type=string label=optional gate=base
+field EndpointDecl.2 name=protocol type=string label=optional gate=base
+field EndpointDecl.3 name=port type=int64 label=optional gate=base
+field EndpointDecl.4 name=program_addr type=string label=optional gate=base
+field Entrypoint.1 name=accepts_args type=bool label=optional gate=base
+field Entrypoint.2 name=workdir type=enum:EntrypointWorkdir label=optional gate=base
+field Entrypoint.3 name=offers_pty type=bool label=optional gate=base
+field Env.1 name=literal type=string label=oneof:value gate=base
+field Env.2 name=pass type=message:Env.Pass label=oneof:value gate=base
+field Env.3 name=hashed type=bool label=optional gate=base
+field EnvClaim.1 name=names type=string label=repeated gate=base
+field EnvClaim.2 name=claim type=message:Claim label=optional gate=base
+field EnvClaim.3 name=why type=string label=optional gate=base
+field EnvList.1 name=vars type=message:EnvVar label=repeated gate=base
+field EnvName.1 name=exact type=string label=oneof:name gate=base
+field EnvName.2 name=indexed type=string label=oneof:name gate=base
+field EnvReply.1 name=value type=string label=optional gate=base
+field EnvRequest.1 name=name type=string label=optional gate=base
+field EnvVar.1 name=key type=bytes label=optional gate=base
+field EnvVar.2 name=value type=bytes label=optional gate=base
+field Error.1 name=frames type=string label=repeated gate=base
+field Error.2 name=causes type=string label=repeated gate=base
+field Error.3 name=diagnostic type=message:Diagnostic label=oneof:typed gate=base
+field Error.4 name=cycle type=message:Error.Cycle label=oneof:typed gate=base
+field Error.5 name=cancelled type=message:Error.Cancelled label=oneof:typed gate=base
+field Error.6 name=process_failed type=message:Error.ProcessFailed label=oneof:typed gate=base
+field Error.7 name=absent type=message:Error.Absent label=oneof:typed gate=base
+field Error.Absent.1 name=feature type=string label=optional gate=base
+field Error.Absent.2 name=lacks type=enum:Side label=optional gate=base
+field Error.Absent.3 name=message type=string label=optional gate=base
+field Error.Cycle.1 name=path type=message:Addr label=repeated gate=base
+field Error.ProcessFailed.1 name=status type=string label=optional gate=base
+field Error.ProcessFailed.2 name=exit type=message:ExitStatus label=optional gate=base
+field Error.ProcessFailed.3 name=message type=string label=optional gate=base
+field EventRequest.1 name=clock_started type=message:EventRequest.ClockStarted label=oneof:event gate=base
+field EventRequest.2 name=clock_stopped type=message:EventRequest.ClockStopped label=oneof:event gate=base
+field EventRequest.3 name=stopped type=message:EventRequest.Stopped label=oneof:event gate=base
+field EventRequest.4 name=exited type=message:EventRequest.Exited label=oneof:event gate=base
+field EventsRequest.1 name=events type=message:BuildEvent label=repeated gate=base
+field ExecuteEnd.1 name=addr type=message:Addr label=optional gate=base
+field ExecuteEnd.2 name=succeeded type=bool label=optional gate=base
+field ExecuteStart.1 name=addr type=message:Addr label=optional gate=base
+field ExecuteStart.2 name=driver type=string label=optional gate=base
+field ExecuteStart.3 name=cacheable type=bool label=optional gate=base
+field ExecuteStart.4 name=reserved type=string,uint64 label=map gate=base
+field ExecuteStart.5 name=queued_ms type=uint64 label=optional gate=base
+field ExistsReply.1 name=object type=message:ExistsReply.Object label=oneof:outcome gate=base
+field ExistsReply.2 name=no_object type=message:NoObject label=oneof:outcome gate=base
+field ExistsReply.3 name=failure type=message:BackendFailure label=oneof:outcome gate=base
+field ExistsRequest.1 name=key type=string label=optional gate=base
+field ExitStatus.1 name=code type=int32 label=oneof:status gate=base
+field ExitStatus.2 name=signal type=int32 label=oneof:status gate=base
+field ExpiryExplanation.1 name=note type=enum:ExpiryNote label=optional gate=base
+field Failure.1 name=diagnostic type=message:Diagnostic label=optional gate=base
+field Failure.10 name=outputs_dir type=string label=optional gate=base
+field Failure.2 name=causes type=string label=repeated gate=base
+field Failure.3 name=more_causes type=uint32 label=optional gate=base
+field Failure.4 name=path type=message:Addr label=repeated gate=base
+field Failure.5 name=phase type=enum:FailurePhase label=optional gate=base
+field Failure.6 name=exit type=message:ExitStatus label=optional gate=base
+field Failure.7 name=exit_text type=string label=optional gate=base
+field Failure.8 name=timed_out type=message:TimedOut label=optional gate=base
+field Failure.9 name=log_file type=string label=optional gate=base
+field FailureOutput.1 name=group type=string label=optional gate=base
+field FailureOutput.2 name=paths type=message:PathContent label=repeated gate=base
+field FamiliesSkipped.1 name=count type=uint64 label=optional gate=base
+field FileFailed.1 name=file type=string label=optional gate=base
+field FileFailed.2 name=entry type=message:Addr label=optional gate=base
+field FileFailed.3 name=failure type=message:Failure label=optional gate=base
+field FnSignature.1 name=positional type=message:Param label=repeated gate=base
+field FnSignature.2 name=named type=message:Param label=repeated gate=base
+field FnSignature.3 name=variadic type=message:Param label=optional gate=base
+field FnSignature.4 name=returns type=message:ParamType label=optional gate=base
+field FoundTarget.1 name=spec type=message:TargetSpec label=optional gate=base
+field FoundTarget.2 name=meta type=message:TargetMeta label=optional gate=base
+field FunctionDecl.1 name=signature type=message:FnSignature label=optional gate=base
+field FunctionDecl.2 name=doc type=string label=optional gate=base
+field GetReply.1 name=found type=message:FoundTarget label=oneof:outcome gate=base
+field GetReply.2 name=not_found type=message:GetReply.NotFound label=oneof:outcome gate=base
+field GetRequest.1 name=executor type=ref:executor label=optional gate=base
+field GetRequest.2 name=request_id type=string label=optional gate=base
+field GetRequest.3 name=addr type=message:Addr label=optional gate=base
+field GetRequest.4 name=states type=message:State label=repeated gate=base
+field GetToFileReply.1 name=written type=message:GetToFileReply.Written label=oneof:outcome gate=base
+field GetToFileReply.2 name=no_object type=message:NoObject label=oneof:outcome gate=base
+field GetToFileReply.3 name=failure type=message:BackendFailure label=oneof:outcome gate=base
+field GetToFileReply.Written.1 name=size type=uint64 label=optional gate=base
+field GetToFileRequest.1 name=key type=string label=optional gate=base
+field GetToFileRequest.2 name=dest type=string label=optional gate=base
+field HelperCall.1 name=command type=string label=optional gate=base
+field HelperCall.2 name=args type=string label=repeated gate=base
+field HelperDecl.1 name=reads_request type=bool label=optional gate=base
+field Hint.1 name=kind type=enum:HintKind label=optional gate=base
+field Hint.2 name=text type=string label=optional gate=base
+field HostEndpoint.1 name=loopback type=message:Loopback label=oneof:kind gate=base
+field HostEndpoint.2 name=helper_socket type=message:HostEndpoint.HelperSocket label=oneof:kind gate=base
+field HostEndpoint.HelperSocket.1 name=path type=bytes label=optional gate=base
+field HostEndpoint.HelperSocket.2 name=command type=bytes label=optional gate=base
+field HostRewrite.1 name=host type=string label=optional gate=base
+field HostRewrite.2 name=uri type=string label=optional gate=base
+field HostRewrite.3 name=options type=string,string label=map gate=base
+field HostRouteReply.1 name=direct type=message:HostRouteReply.Direct label=oneof:route gate=base
+field HostRouteReply.2 name=unreachable type=message:HostRouteReply.Unreachable label=oneof:route gate=base
+field HostRouteReply.Unreachable.1 name=reason type=string label=optional gate=base
+field HostRouteRequest.1 name=addr type=message:Addr label=optional gate=base
+field HostRouteRequest.2 name=fingerprint type=string label=optional gate=base
+field HostRouteRequest.3 name=config type=message:Value label=optional gate=base
+field HostRouteRequest.4 name=visible_dirs type=string label=repeated gate=base
+field HostRouteRequest.5 name=endpoint type=message:HostEndpoint label=optional gate=base
+field HttpRequest.1 name=method type=string label=optional gate=base
+field HttpRequest.2 name=path type=string label=optional gate=base
+field HttpRequest.3 name=query type=string label=optional gate=base
+field HttpRequest.4 name=headers type=string,string label=map gate=base
+field HttpRequest.5 name=body type=bytes label=optional gate=base
+field HttpResponse.1 name=status type=uint32 label=optional gate=base
+field HttpResponse.2 name=headers type=message:HttpResponse.Header label=repeated gate=base
+field HttpResponse.3 name=body type=bytes label=optional gate=base
+field HttpResponse.Header.1 name=name type=string label=optional gate=base
+field HttpResponse.Header.2 name=value type=string label=optional gate=base
+field HttpsHost.1 name=suffix type=string label=optional gate=base
+field HttpsHost.2 name=rewrites type=message:HostRewrite label=repeated gate=base
+field IdTokenProvider.1 name=name type=string label=optional gate=base
+field IdTokenProvider.2 name=function type=string label=optional gate=base
+field Input.1 name=ref type=message:TargetAddr label=optional gate=base
+field Input.10 name=role type=enum:Role label=optional gate=base
+field Input.11 name=tool_hint type=string label=optional gate=base
+field Input.12 name=declared type=message:InputDeclared label=optional gate=base
+field Input.13 name=dep_name type=string label=optional gate=base
+field Input.2 name=mode type=enum:InputMode label=optional gate=base
+field Input.3 name=origin_id type=string label=optional gate=base
+field Input.4 name=annotations type=string,string label=map gate=base
+field Input.5 name=hashed type=bool label=optional gate=base
+field Input.6 name=staged type=bool label=optional gate=base
+field Input.7 name=staging type=enum:Staging label=optional gate=base
+field Input.8 name=unpack_root type=string label=optional gate=base
+field Input.9 name=source_map type=bool label=optional gate=base
+field InputDeclared.1 name=option type=string label=oneof:place gate=base
+field InputDeclared.2 name=reference type=enum:ReferenceKind label=oneof:place gate=base
+field InputEntries.1 name=entries type=message:InputEntry label=repeated gate=base
+field InputEntry.1 name=path type=bytes label=optional gate=base
+field InputEntry.2 name=source type=bytes label=optional gate=base
+field InputEntry.3 name=kind type=enum:EntryKind label=optional gate=base
+field ListNamesReply.1 name=names type=message:ListNamesReply.Names label=oneof:outcome gate=base
+field ListNamesReply.2 name=failure type=message:BackendFailure label=oneof:outcome gate=base
+field ListNamesReply.Names.1 name=names type=string label=repeated gate=base
+field ListNamesRequest.1 name=prefix type=string label=optional gate=base
+field ListPackagesReply.1 name=packages type=string label=repeated gate=base
+field ListPackagesReply.2 name=pages type=ref:package_pages label=optional gate=base
+field ListPackagesRequest.1 name=request_id type=string label=optional gate=base
+field ListPackagesRequest.2 name=prefix type=string label=optional gate=base
+field ListReply.1 name=targets type=message:ListedTarget label=repeated gate=base
+field ListReply.2 name=pages type=ref:target_pages label=optional gate=base
+field ListRequest.1 name=executor type=ref:executor label=optional gate=base
+field ListRequest.2 name=request_id type=string label=optional gate=base
+field ListRequest.3 name=package type=string label=optional gate=base
+field ListRequest.4 name=states type=message:State label=repeated gate=base
+field ListValue.1 name=items type=message:Value label=repeated gate=base
+field ListedFacts.1 name=labels type=message:StringSet label=optional gate=base
+field ListedFacts.2 name=driver type=string label=optional gate=base
+field ListedFacts.3 name=has_codegen type=bool label=optional gate=base
+field ListedFacts.4 name=attach_hint type=message:StringSet label=optional gate=base
+field ListedFacts.5 name=family type=bool label=optional gate=base
+field ListedTarget.1 name=addr type=message:Addr label=optional gate=base
+field ListedTarget.2 name=facts type=message:ListedFacts label=optional gate=base
+field ListenerDecl.1 name=headers type=string label=repeated gate=base
+field ListenerDecl.2 name=body type=bool label=optional gate=base
+field ListenerDecl.3 name=unreachable_hint type=string label=optional gate=base
+field ListenerHandle.1 name=address type=message:Loopback label=optional gate=base
+field ListenerHandle.2 name=secret type=string label=optional gate=base
+field LocalCacheWriteEnd.1 name=addr type=message:Addr label=optional gate=base
+field LocalCacheWriteEnd.2 name=succeeded type=bool label=optional gate=base
+field LocalCacheWriteStart.1 name=addr type=message:Addr label=optional gate=base
+field LogField.1 name=name type=string label=optional gate=base
+field LogField.2 name=value type=string label=optional gate=base
+field LogField.3 name=rendered type=bool label=optional gate=base
+field LogFilter.1 name=default_level type=enum:LogLevel label=optional gate=base
+field LogFilter.2 name=directives type=message:LogFilter.Directive label=repeated gate=base
+field LogFilter.Directive.1 name=target_prefix type=string label=optional gate=base
+field LogFilter.Directive.2 name=level type=enum:LogLevel label=optional gate=base
+field LogRequest.1 name=level type=enum:LogLevel label=optional gate=base
+field LogRequest.2 name=target type=string label=optional gate=base
+field LogRequest.3 name=message type=string label=optional gate=base
+field LogRequest.4 name=fields type=message:LogField label=repeated gate=base
+field LoginReply.1 name=subject type=string label=optional gate=base
+field LoginReply.2 name=selections type=message:LoginReply.Selection label=repeated gate=base
+field LoginReply.3 name=life type=message:SessionLife label=optional gate=base
+field LoginReply.Selection.1 name=id type=string label=optional gate=base
+field LoginReply.Selection.2 name=value type=string label=optional gate=base
+field LoginReply.Selection.3 name=origin type=message:ChoiceOrigin label=optional gate=base
+field LoginRequest.1 name=context type=message:SourceContext label=optional gate=base
+field LoginRequest.2 name=config type=message:Value label=optional gate=base
+field LoginRequest.3 name=reauth type=bool label=optional gate=base
+field LoginRequest.4 name=rechoose type=bool label=optional gate=base
+field Loopback.1 name=ip type=string label=optional gate=base
+field Loopback.2 name=port type=uint32 label=optional gate=base
+field MapValue.1 name=entries type=string,message:Value label=map gate=base
+field Matcher.1 name=addr type=message:Addr label=oneof:kind gate=base
+field Matcher.2 name=label type=string label=oneof:kind gate=base
+field Matcher.3 name=package type=string label=oneof:kind gate=base
+field Matcher.4 name=package_prefix type=string label=oneof:kind gate=base
+field Matcher.5 name=tree_output_to type=string label=oneof:kind gate=base
+field Matcher.6 name=or type=message:MatcherList label=oneof:kind gate=base
+field Matcher.7 name=and type=message:MatcherList label=oneof:kind gate=base
+field Matcher.8 name=not type=message:Matcher label=oneof:kind gate=base
+field Matcher.9 name=driver type=string label=oneof:kind gate=base
+field MatcherList.1 name=matchers type=message:Matcher label=repeated gate=base
+field Material.1 name=fields type=string,string label=map gate=base
+field Material.2 name=files type=string,string label=map gate=base
+field Material.3 name=expires_at_unix_s type=uint64 label=optional gate=base
+field MaterialKind.1 name=name type=string label=optional gate=base
+field MaterialKind.2 name=fields type=message:MaterialKind.Field label=repeated gate=base
+field MaterialKind.Field.1 name=name type=string label=optional gate=base
+field MaterialKind.Field.2 name=required type=bool label=optional gate=base
+field MaterialKind.Field.3 name=aliases type=string label=repeated gate=base
+field MaterialReply.1 name=material type=message:Material label=oneof:outcome gate=base
+field MaterialReply.2 name=failure type=message:BackendFailure label=oneof:outcome gate=base
+field MergeDecl.1 name=config_keys type=string label=repeated gate=base
+field MergeDecl.2 name=files type=string label=repeated gate=base
+field MergeReply.1 name=files type=string,bytes label=map gate=base
+field MergeReply.2 name=env type=string,string label=map gate=base
+field MergeRequest.1 name=dir type=string label=optional gate=base
+field MergeRequest.2 name=parts type=message:MergeRequest.Part label=repeated gate=base
+field MergeRequest.Part.1 name=credential type=message:Addr label=optional gate=base
+field MergeRequest.Part.2 name=sections type=message:ConfigSection label=repeated gate=base
+field MetaParam.1 name=name type=string label=optional gate=base
+field MetaParam.2 name=default type=string label=optional gate=base
+field NeedsLogin.1 name=commands type=message:NeedsLogin.Command label=repeated gate=base
+field NeedsLogin.2 name=reason type=string label=optional gate=base
+field NeedsLogin.Command.1 name=argv type=string label=repeated gate=base
+field NextInputReply.1 name=stdin type=bytes label=oneof:input gate=base
+field NextInputReply.2 name=stdin_end type=message:NextInputReply.StdinEnd label=oneof:input gate=base
+field NextInputReply.3 name=signal type=int32 label=oneof:input gate=base
+field NextInputReply.4 name=cont type=message:NextInputReply.Continue label=oneof:input gate=base
+field NoteDepRequest.1 name=addr type=message:Addr label=optional gate=base
+field Output.1 name=group type=string label=optional gate=base
+field Output.2 name=paths type=message:Path label=repeated gate=base
+field OutputArtifactRef.1 name=group type=string label=optional gate=base
+field OutputArtifactRef.2 name=name type=string label=optional gate=base
+field OutputArtifactRef.3 name=type type=enum:ArtifactType label=optional gate=base
+field OutputArtifactRef.4 name=file type=message:ContentFile label=oneof:content gate=base
+field OutputArtifactRef.5 name=raw type=message:ContentRaw label=oneof:content gate=base
+field OutputArtifactRef.6 name=tar_path type=string label=oneof:content gate=base
+field OutputArtifactRef.7 name=hashout type=string label=optional gate=base
+field PackagePagesNextReply.1 name=packages type=string label=repeated gate=base
+field PackagePagesNextReply.2 name=last type=bool label=optional gate=base
+field Param.1 name=name type=string label=optional gate=base
+field Param.2 name=ty type=message:ParamType label=optional gate=base
+field Param.3 name=default type=message:Value label=optional gate=base
+field ParamType.1 name=scalar type=enum:ParamType.Scalar label=oneof:kind gate=base
+field ParamType.2 name=list type=message:ParamType label=oneof:kind gate=base
+field ParamType.3 name=map type=message:ParamType label=oneof:kind gate=base
+field ParamType.4 name=union type=message:ParamType.Union label=oneof:kind gate=base
+field ParamType.5 name=struct type=message:ParamType.Struct label=oneof:kind gate=base
+field ParamType.6 name=literal type=string label=oneof:kind gate=base
+field ParamType.7 name=named type=message:ParamType.Named label=oneof:kind gate=base
+field ParamType.Named.1 name=name type=string label=optional gate=base
+field ParamType.Named.2 name=fallback type=message:ParamType label=optional gate=base
+field ParamType.Struct.1 name=fields type=message:ParamType.Struct.Field label=repeated gate=base
+field ParamType.Struct.Field.1 name=name type=string label=optional gate=base
+field ParamType.Struct.Field.2 name=ty type=message:ParamType label=optional gate=base
+field ParamType.Union.1 name=types type=message:ParamType label=repeated gate=base
+field ParseReply.1 name=target_def type=message:TargetDef label=optional gate=base
+field ParseRequest.1 name=request_id type=string label=optional gate=base
+field ParseRequest.2 name=target_spec type=message:TargetSpec label=optional gate=base
+field Path.1 name=file_path type=string label=oneof:content gate=base
+field Path.2 name=dir_path type=string label=oneof:content gate=base
+field Path.3 name=glob type=string label=oneof:content gate=base
+field Path.4 name=codegen_mode type=enum:CodegenMode label=optional gate=base
+field Path.5 name=collect type=bool label=optional gate=base
+field PathContent.1 name=file_path type=string label=oneof:content gate=base
+field PathContent.2 name=dir_path type=string label=oneof:content gate=base
+field PathContent.3 name=glob type=string label=oneof:content gate=base
+field Pool.1 name=capacity type=uint64 label=optional gate=base
+field Pool.2 name=unit type=enum:PoolUnit label=optional gate=base
+field PoolUsage.1 name=pool type=string label=optional gate=base
+field PoolUsage.2 name=held type=uint64 label=optional gate=base
+field PoolUsage.3 name=waiting type=uint64 label=optional gate=base
+field PrepareExecReply.1 name=command type=message:Command label=optional gate=base
+field PrepareExecRequest.1 name=runner_origin_id type=string label=optional gate=base
+field PrepareExecRequest.2 name=command type=message:Command label=optional gate=base
+field PrepareExecRequest.3 name=tty type=bool label=optional gate=base
+field PrepareExecRequest.4 name=path_suffix type=bytes label=repeated gate=base
+field PrepareExecRequest.5 name=path_fallback type=bytes label=optional gate=base
+field PresentReply.1 name=env type=string,string label=map gate=base
+field PresentReply.2 name=files type=string,bytes label=map gate=base
+field PresentReply.3 name=shims type=string label=repeated gate=base
+field PresentReply.4 name=sections type=message:ConfigSection label=repeated gate=base
+field PresentReply.5 name=netrc_file type=string label=optional gate=base
+field PresentRequest.1 name=credential type=message:Addr label=optional gate=base
+field PresentRequest.2 name=material type=message:Material label=optional gate=base
+field PresentRequest.3 name=config type=message:Value label=optional gate=base
+field PresentRequest.4 name=templates type=message:ResolvedTemplate label=repeated gate=base
+field PresentRequest.5 name=dir type=string label=optional gate=base
+field PresentRequest.6 name=files type=string,string label=map gate=base
+field PresentRequest.7 name=helper type=message:HelperCall label=optional gate=base
+field PresentRequest.8 name=listener type=message:ListenerHandle label=optional gate=base
+field PresentRequest.9 name=credential_shims type=string,string label=map gate=base
+field PresenterDecl.1 name=env type=message:EnvName label=repeated gate=base
+field PresenterDecl.10 name=owned_names type=string label=repeated gate=base
+field PresenterDecl.11 name=uniform_claims type=bool label=optional gate=base
+field PresenterDecl.12 name=env_claim type=message:EnvClaim label=optional gate=base
+field PresenterDecl.13 name=merge type=message:MergeDecl label=optional gate=base
+field PresenterDecl.14 name=helper type=message:HelperDecl label=optional gate=base
+field PresenterDecl.15 name=listener type=message:ListenerDecl label=optional gate=base
+field PresenterDecl.16 name=settings type=message:SettingDecl label=repeated gate=base
+field PresenterDecl.2 name=files type=string label=repeated gate=base
+field PresenterDecl.3 name=subdir type=string label=optional gate=base
+field PresenterDecl.4 name=shims type=string label=repeated gate=base
+field PresenterDecl.5 name=credential_shims type=string label=repeated gate=base
+field PresenterDecl.6 name=accepts type=message:AcceptedField label=repeated gate=base
+field PresenterDecl.7 name=kinds type=message:MaterialKind label=repeated gate=base
+field PresenterDecl.8 name=content_selectors type=string label=repeated gate=base
+field PresenterDecl.9 name=env_prefixes type=string label=repeated gate=base
+field ProviderDecl.1 name=state_schema type=message:Schema label=optional gate=base
+field ProviderDecl.2 name=address_args type=string label=repeated gate=base
+field ProviderProbeReply.1 name=states type=message:State label=repeated gate=base
+field ProviderProbeRequest.1 name=request_id type=string label=optional gate=base
+field ProviderProbeRequest.2 name=package type=string label=optional gate=base
+field PutFromFileReply.1 name=stored type=message:PutFromFileReply.Stored label=oneof:outcome gate=base
+field PutFromFileReply.2 name=failure type=message:BackendFailure label=oneof:outcome gate=base
+field PutFromFileRequest.1 name=key type=string label=optional gate=base
+field PutFromFileRequest.2 name=src type=string label=optional gate=base
+field QueryReply.1 name=addrs type=message:Addr label=repeated gate=base
+field QueryRequest.1 name=matcher type=message:Matcher label=optional gate=base
+field QueryRequest.2 name=extra_skip type=string label=repeated gate=base
+field ReadSmallReply.1 name=object type=message:ReadSmallReply.Object label=oneof:outcome gate=base
+field ReadSmallReply.2 name=no_object type=message:NoObject label=oneof:outcome gate=base
+field ReadSmallReply.3 name=failure type=message:BackendFailure label=oneof:outcome gate=base
+field ReadSmallReply.Object.1 name=content type=bytes label=optional gate=base
+field ReadSmallRequest.1 name=key type=string label=optional gate=base
+field Reference.1 name=kind type=enum:ReferenceKind label=optional gate=base
+field Reference.2 name=text type=string label=optional gate=base
+field RemoteCacheDisabled.1 name=cache type=string label=optional gate=base
+field RemoteCacheDisabled.2 name=credential type=message:Addr label=optional gate=base
+field RemoteCacheDisabled.3 name=cause type=enum:CacheDisabledCause label=optional gate=base
+field RemoteCacheDisabled.4 name=reason type=string label=optional gate=base
+field RemoteCacheDisabled.5 name=remedy type=string label=repeated gate=base
+field RemoteCacheReadEnd.1 name=addr type=message:Addr label=optional gate=base
+field RemoteCacheReadEnd.2 name=succeeded type=bool label=optional gate=base
+field RemoteCacheReadStart.1 name=addr type=message:Addr label=optional gate=base
+field RemoteCacheWriteEnd.1 name=addr type=message:Addr label=optional gate=base
+field RemoteCacheWriteEnd.2 name=succeeded type=bool label=optional gate=base
+field RemoteCacheWriteStart.1 name=addr type=message:Addr label=optional gate=base
+field ResolvedPart.1 name=text type=string label=oneof:part gate=base
+field ResolvedPart.2 name=reference type=message:ResolvedReference label=oneof:part gate=base
+field ResolvedReference.1 name=text type=string label=optional gate=base
+field ResolvedReference.2 name=value type=string label=optional gate=base
+field ResolvedTemplate.1 name=text type=string label=optional gate=base
+field ResolvedTemplate.2 name=parts type=message:ResolvedPart label=repeated gate=base
+field ResolvesReply.1 name=missing type=string label=optional gate=base
+field ResolvesRequest.1 name=program type=string label=optional gate=base
+field ResolvesRequest.2 name=runner type=string label=optional gate=base
+field RespondReply.1 name=output type=bytes label=optional gate=base
+field RespondRequest.1 name=operation type=string label=optional gate=base
+field RespondRequest.2 name=input type=string label=optional gate=base
+field RespondRequest.3 name=material type=message:Material label=optional gate=base
+field RespondRequest.4 name=config type=message:Value label=optional gate=base
+field ResultLockWaitEnd.1 name=addr type=message:Addr label=optional gate=base
+field ResultLockWaitStart.1 name=addr type=message:Addr label=optional gate=base
+field ResultLockWaitStart.2 name=holder_pid type=uint32 label=optional gate=base
+field ResultLockWaitStart.3 name=in_use_by_readers type=bool label=optional gate=base
+field ResultReply.1 name=artifacts type=message:ArtifactInfo label=repeated gate=base
+field ResultReply.2 name=support_artifacts type=message:ArtifactInfo label=repeated gate=base
+field ResultRequest.1 name=addr type=message:Addr label=optional gate=base
+field RunCommandReply.1 name=stdout type=bytes label=optional gate=base
+field RunCommandRequest.1 name=argv type=string label=repeated gate=base
+field RunCommandRequest.2 name=env type=string,string label=map gate=base
+field RunCommandRequest.3 name=runner type=string label=optional gate=base
+field RunCommandRequest.4 name=timeout_ms type=uint64 label=optional gate=base
+field RunFailure.1 name=error type=message:Error label=optional gate=base
+field RunFailure.2 name=exit type=message:ExitStatus label=optional gate=base
+field RunFailure.3 name=artifacts type=message:OutputArtifactRef label=repeated gate=base
+field RunInput.1 name=type type=enum:InputArtifactType label=optional gate=base
+field RunInput.2 name=origin_id type=string label=optional gate=base
+field RunInput.3 name=source_addr type=message:Addr label=optional gate=base
+field RunInput.4 name=filters type=string label=repeated gate=base
+field RunInput.5 name=annotations type=string,string label=map gate=base
+field RunInput.6 name=unpack_dir type=string label=optional gate=base
+field RunInput.7 name=entries_inline type=message:InputEntries label=oneof:entries gate=base
+field RunInput.8 name=entries_file type=string label=oneof:entries gate=base
+field RunInput.9 name=hashout type=string label=optional gate=base
+field RunInteractiveReply.1 name=exit type=message:ExitStatus label=oneof:end gate=base
+field RunInteractiveReply.2 name=timed_out type=message:RunInteractiveReply.TimedOut label=oneof:end gate=base
+field RunInteractiveRequest.1 name=argv type=string label=repeated gate=base
+field RunInteractiveRequest.2 name=env type=string,string label=map gate=base
+field RunInteractiveRequest.3 name=runner type=string label=optional gate=base
+field RunInteractiveRequest.4 name=timeout_ms type=uint64 label=optional gate=base
+field RunOptions.1 name=cwd type=bytes label=optional gate=base
+field RunOptions.2 name=base_env type=message:EnvList label=optional gate=base
+field RunOptions.3 name=args type=message:ArgList label=optional gate=base
+field RunOptions.4 name=captured type=message:RunOptions.Captured label=oneof:stdio gate=base
+field RunOptions.5 name=inherited type=message:RunOptions.Inherited label=oneof:stdio gate=base
+field RunOptions.6 name=terminal type=message:RunOptions.Terminal label=oneof:stdio gate=base
+field RunOptions.Inherited.1 name=caller type=message:CallerProcess label=optional gate=base
+field RunOptions.Terminal.1 name=path type=string label=optional gate=base
+field RunOptions.Terminal.2 name=caller type=message:CallerProcess label=optional gate=base
+field RunOutput.1 name=artifacts type=message:OutputArtifactRef label=repeated gate=base
+field RunOutput.2 name=host_paths type=string label=repeated gate=base
+field RunReply.1 name=output type=message:RunOutput label=oneof:outcome gate=base
+field RunReply.2 name=failure type=message:RunFailure label=oneof:outcome gate=base
+field RunRequest.1 name=request_id type=string label=optional gate=base
+field RunRequest.10 name=source_map_file type=string label=optional gate=base
+field RunRequest.11 name=scratch type=message:ScratchMount label=repeated gate=base
+field RunRequest.12 name=credentials type=message:CredentialMount label=repeated gate=base
+field RunRequest.13 name=templates type=message:ResolvedTemplate label=repeated gate=base
+field RunRequest.14 name=allotment type=message:Allotment label=optional gate=base
+field RunRequest.15 name=options type=message:RunOptions label=optional gate=feature:run.attached
+field RunRequest.2 name=target type=message:TargetDef label=optional gate=base
+field RunRequest.3 name=run type=ref:run label=optional gate=base
+field RunRequest.4 name=hashin type=string label=optional gate=base
+field RunRequest.5 name=tree_root_path type=string label=optional gate=base
+field RunRequest.6 name=sandbox_dir type=string label=optional gate=base
+field RunRequest.7 name=sandbox_ws_dir type=string label=optional gate=base
+field RunRequest.8 name=sandbox_pkg_dir type=string label=optional gate=base
+field RunRequest.9 name=inputs type=message:RunInput label=repeated gate=base
+field RunnerDecl.1 name=supplies_environment type=bool label=optional gate=base
+field RunnerDecl.2 name=pins_presented_files type=bool label=optional gate=base
+field RunnerPrepareReply.1 name=command type=message:Command label=optional gate=base
+field RunnerPrepareRequest.1 name=request_id type=string label=optional gate=base
+field RunnerPrepareRequest.2 name=addr type=message:Addr label=optional gate=base
+field RunnerPrepareRequest.3 name=fingerprint type=string label=optional gate=base
+field RunnerPrepareRequest.4 name=config type=message:Value label=optional gate=base
+field RunnerPrepareRequest.5 name=command type=message:Command label=optional gate=base
+field RunnerPrepareRequest.6 name=tty type=bool label=optional gate=base
+field RunnerPrepareRequest.7 name=visible_dirs type=string label=repeated gate=base
+field Schema.1 name=fields type=message:SchemaField label=repeated gate=base
+field SchemaField.1 name=name type=string label=optional gate=base
+field SchemaField.2 name=ty type=message:ParamType label=optional gate=base
+field SchemaField.3 name=doc type=string label=optional gate=base
+field SchemaField.4 name=required type=bool label=optional gate=base
+field SchemaField.5 name=deferred type=bool label=optional gate=base
+field ScratchLockWaitEnd.1 name=addr type=message:Addr label=optional gate=base
+field ScratchLockWaitEnd.2 name=scratch type=message:Addr label=optional gate=base
+field ScratchLockWaitStart.1 name=addr type=message:Addr label=optional gate=base
+field ScratchLockWaitStart.2 name=scratch type=message:Addr label=optional gate=base
+field ScratchLockWaitStart.3 name=access type=enum:ScratchAccess label=optional gate=base
+field ScratchLockWaitStart.4 name=holder_pid type=uint32 label=optional gate=base
+field ScratchMount.1 name=addr type=message:Addr label=optional gate=base
+field ScratchMount.2 name=path type=string label=optional gate=base
+field ScratchMount.3 name=env type=string label=optional gate=base
+field ScratchMount.4 name=dir type=string label=optional gate=base
+field ScratchPrepareEnd.1 name=addr type=message:Addr label=optional gate=base
+field ScratchPrepareEnd.2 name=scratch type=message:Addr label=optional gate=base
+field ScratchPrepareEnd.3 name=outcome type=enum:ScratchOutcome label=optional gate=base
+field ScratchPrepareEnd.4 name=pulled_bytes type=uint64 label=optional gate=base
+field ScratchPrepareEnd.5 name=path_mismatch type=bool label=optional gate=base
+field ScratchPrepareStart.1 name=addr type=message:Addr label=optional gate=base
+field ScratchPrepareStart.2 name=scratch type=message:Addr label=optional gate=base
+field SelectionIncomplete.1 name=skipped type=uint64 label=optional gate=base
+field SelectionIncomplete.2 name=gaps type=message:SelectionIncomplete.Gap label=repeated gate=base
+field SelectionIncomplete.Example.1 name=scope type=string label=optional gate=base
+field SelectionIncomplete.Example.2 name=cause type=string label=optional gate=base
+field SelectionIncomplete.Gap.1 name=provider type=string label=optional gate=base
+field SelectionIncomplete.Gap.2 name=count type=uint64 label=optional gate=base
+field SelectionIncomplete.Gap.3 name=examples type=message:SelectionIncomplete.Example label=repeated gate=base
+field ServeReply.1 name=response type=message:HttpResponse label=optional gate=base
+field ServeRequest.1 name=request type=message:HttpRequest label=optional gate=base
+field ServeRequest.2 name=secret type=string label=optional gate=base
+field ServeRequest.3 name=config type=message:Value label=optional gate=base
+field ServeRequest.4 name=material type=message:Material label=oneof:outcome gate=base
+field ServeRequest.5 name=material_error type=string label=oneof:outcome gate=base
+field SessionLife.1 name=session_expires_at_unix_s type=uint64 label=optional gate=base
+field SessionLife.2 name=token_expires_at_unix_s type=uint64 label=optional gate=base
+field SessionLife.3 name=refreshable type=bool label=optional gate=base
+field SetLogFilterRequest.1 name=filter type=message:LogFilter label=optional gate=base
+field SettingDecl.1 name=name type=string label=optional gate=base
+field SettingDecl.2 name=ty type=message:ParamType label=optional gate=base
+field SignInDecl.1 name=state_key type=string label=repeated gate=base
+field SignInDecl.2 name=pass_env type=string label=repeated gate=base
+field SignInDecl.3 name=scopes type=string label=repeated gate=base
+field SignInStatusReply.1 name=subject type=string label=optional gate=base
+field SignInStatusReply.2 name=choices type=message:SignInStatusReply.Choice label=repeated gate=base
+field SignInStatusReply.3 name=session type=string label=optional gate=base
+field SignInStatusReply.4 name=life type=message:SessionLife label=optional gate=base
+field SignInStatusReply.Choice.1 name=id type=string label=optional gate=base
+field SignInStatusReply.Choice.2 name=scope type=string label=optional gate=base
+field SignInStatusReply.Choice.3 name=declared type=string label=optional gate=base
+field SignInStatusRequest.1 name=context type=message:SourceContext label=optional gate=base
+field SignInStatusRequest.2 name=config type=message:Value label=optional gate=base
+field SignalDispositionEntry.1 name=signal type=int32 label=optional gate=base
+field SignalDispositionEntry.2 name=disposition type=enum:SignalDisposition label=optional gate=base
+field SourceContext.1 name=cx type=ref:source_cx label=optional gate=base
+field SourceContext.2 name=state_dir type=string label=optional gate=base
+field SourceContext.3 name=kinds type=message:MaterialKind label=repeated gate=base
+field SourceLocation.1 name=file type=string label=optional gate=base
+field SourceLocation.2 name=line type=uint32 label=optional gate=base
+field SourceLocation.3 name=col type=uint32 label=optional gate=base
+field SourceMapEntry.1 name=path type=bytes label=optional gate=base
+field SourceMapEntry.2 name=addr type=message:Addr label=optional gate=base
+field SourceProbeReply.1 name=applies type=message:SourceProbeReply.Applies label=oneof:outcome gate=base
+field SourceProbeReply.2 name=skip type=message:SourceProbeReply.Skip label=oneof:outcome gate=base
+field SourceProbeReply.Skip.1 name=reason type=string label=optional gate=base
+field SourceProbeReply.Skip.2 name=sign_in_repairs type=bool label=optional gate=base
+field SourceProbeRequest.1 name=context type=message:SourceContext label=optional gate=base
+field SourceProbeRequest.2 name=config type=message:Value label=optional gate=base
+field SpecSource.1 name=file type=string label=optional gate=base
+field SpecSource.2 name=start_line type=uint32 label=optional gate=base
+field SpecSource.3 name=start_col type=uint32 label=optional gate=base
+field SpecSource.4 name=end_line type=uint32 label=optional gate=base
+field SpecSource.5 name=end_col type=uint32 label=optional gate=base
+field State.1 name=package type=string label=optional gate=base
+field State.2 name=provider type=string label=optional gate=base
+field State.3 name=state type=string,message:Value label=map gate=base
+field StateReadReply.1 name=content type=bytes label=optional gate=base
+field StateReadRequest.1 name=path type=string label=optional gate=base
+field StateRemoveRequest.1 name=path type=string label=optional gate=base
+field StateWriteRequest.1 name=path type=string label=optional gate=base
+field StateWriteRequest.2 name=content type=bytes label=optional gate=base
+field StatesAtReply.1 name=states type=message:State label=repeated gate=base
+field StatesAtRequest.1 name=package type=string label=optional gate=base
+field StatesUnderReply.1 name=states type=message:State label=repeated gate=base
+field StatesUnderRequest.1 name=package type=string label=optional gate=base
+field StringSet.1 name=values type=string label=repeated gate=base
+field TargetAddr.1 name=ref type=message:Addr label=optional gate=base
+field TargetAddr.2 name=output type=string label=optional gate=base
+field TargetAddr.3 name=filters type=string label=repeated gate=base
+field TargetDef.1 name=addr type=message:Addr label=optional gate=base
+field TargetDef.10 name=entrypoint type=message:Entrypoint label=optional gate=feature:run.attached
+field TargetDef.11 name=resources type=string,string label=map gate=base
+field TargetDef.12 name=timeout_ms type=uint64 label=optional gate=base
+field TargetDef.13 name=failure_outputs type=message:FailureOutput label=repeated gate=base
+field TargetDef.14 name=strict_references type=bool label=optional gate=base
+field TargetDef.2 name=labels type=string label=repeated gate=base
+field TargetDef.3 name=raw_def type=bytes label=optional gate=base
+field TargetDef.4 name=inputs type=message:Input label=repeated gate=base
+field TargetDef.5 name=outputs type=message:Output label=repeated gate=base
+field TargetDef.6 name=support_files type=message:Path label=repeated gate=base
+field TargetDef.7 name=cache type=message:CacheConfig label=optional gate=base
+field TargetDef.8 name=def_hash type=bytes label=optional gate=base
+field TargetDef.9 name=transparent type=bool label=optional gate=base
+field TargetDoc.1 name=text type=string label=optional gate=base
+field TargetEnd.1 name=addr type=message:Addr label=optional gate=base
+field TargetEnd.2 name=outcome type=message:TargetEnd.Outcome label=optional gate=base
+field TargetEnd.Cancelled.1 name=culprit type=message:Addr label=optional gate=base
+field TargetEnd.Cancelled.2 name=message type=string label=optional gate=base
+field TargetEnd.Outcome.1 name=succeeded type=message:TargetEnd.Succeeded label=oneof:kind gate=base
+field TargetEnd.Outcome.2 name=failed type=message:Failure label=oneof:kind gate=base
+field TargetEnd.Outcome.3 name=skipped type=message:TargetEnd.Skipped label=oneof:kind gate=base
+field TargetEnd.Outcome.4 name=failed_again type=message:TargetEnd.FailedAgain label=oneof:kind gate=base
+field TargetEnd.Outcome.5 name=cancelled type=message:TargetEnd.Cancelled label=oneof:kind gate=base
+field TargetEnd.Outcome.6 name=not_built type=message:TargetEnd.NotBuilt label=oneof:kind gate=base
+field TargetEnd.Skipped.1 name=culprit type=message:Addr label=optional gate=base
+field TargetEnd.Skipped.2 name=file type=string label=optional gate=base
+field TargetMeta.1 name=doc type=message:TargetDoc label=optional gate=base
+field TargetMeta.2 name=params type=message:MetaParam label=repeated gate=base
+field TargetMeta.3 name=attach type=message:AttachEntry label=repeated gate=base
+field TargetMeta.4 name=endpoints type=message:EndpointDecl label=repeated gate=base
+field TargetMeta.5 name=listed_args type=string label=repeated gate=base
+field TargetOutputs.1 name=addr type=message:Addr label=optional gate=base
+field TargetOutputs.2 name=groups type=message:TargetOutputs.Group label=repeated gate=base
+field TargetOutputs.Group.1 name=name type=string label=optional gate=base
+field TargetOutputs.Group.2 name=size type=uint64 label=optional gate=base
+field TargetPagesNextReply.1 name=targets type=message:ListedTarget label=repeated gate=base
+field TargetPagesNextReply.2 name=last type=bool label=optional gate=base
+field TargetSpec.1 name=addr type=message:Addr label=optional gate=base
+field TargetSpec.2 name=driver type=string label=optional gate=base
+field TargetSpec.3 name=config type=string,message:Value label=map gate=base
+field TargetSpec.4 name=labels type=string label=repeated gate=base
+field TargetSpec.5 name=transitive type=message:Transitive label=optional gate=base
+field TargetSpec.6 name=approval type=message:Approval label=optional gate=base
+field TargetSpec.7 name=source type=message:SpecSource label=optional gate=base
+field TargetStart.1 name=addr type=message:Addr label=optional gate=base
+field TargetsMatched.1 name=targets type=message:Addr label=repeated gate=base
+field TargetsMatched.2 name=complete type=bool label=optional gate=base
+field Template.1 name=text type=string label=optional gate=base
+field Template.2 name=parts type=message:TemplatePart label=repeated gate=base
+field TemplatePart.1 name=text type=string label=oneof:part gate=base
+field TemplatePart.2 name=reference type=message:Reference label=oneof:part gate=base
+field TimedOut.1 name=timeout_ms type=uint64 label=optional gate=base
+field TimedOut.2 name=abandoned type=bool label=optional gate=base
+field Tool.1 name=ref type=message:TargetAddr label=optional gate=base
+field Tool.2 name=group type=string label=optional gate=base
+field Tool.3 name=hashed type=bool label=optional gate=base
+field Tool.4 name=id type=string label=optional gate=base
+field TrackProcessRequest.1 name=pid type=int32 label=optional gate=base
+field Transitive.1 name=tools type=message:Tool label=repeated gate=base
+field Transitive.2 name=deps type=message:Dep label=repeated gate=base
+field Transitive.3 name=env type=string,message:Env label=map gate=base
+field UntrackProcessRequest.1 name=pid type=int32 label=optional gate=base
+field Value.1 name=string_val type=string label=oneof:kind gate=base
+field Value.2 name=bool_val type=bool label=oneof:kind gate=base
+field Value.3 name=float_val type=double label=oneof:kind gate=base
+field Value.4 name=int_val type=int64 label=oneof:kind gate=base
+field Value.5 name=uint_val type=uint64 label=oneof:kind gate=base
+field Value.6 name=null_val type=message:NullValue label=oneof:kind gate=base
+field Value.7 name=map_val type=message:MapValue label=oneof:kind gate=base
+field Value.8 name=list_val type=message:ListValue label=oneof:kind gate=base
+field Value.9 name=template type=message:Template label=oneof:kind gate=base
+field WriteSmallReply.1 name=stored type=message:WriteSmallReply.Stored label=oneof:outcome gate=base
+field WriteSmallReply.2 name=failure type=message:BackendFailure label=oneof:outcome gate=base
+field WriteSmallRequest.1 name=key type=string label=optional gate=base
+field WriteSmallRequest.2 name=content type=bytes label=optional gate=base
+field YieldsReply.1 name=fields type=message:YieldsReply.Names label=oneof:yields gate=base
+field YieldsReply.2 name=files type=message:YieldsReply.Names label=oneof:yields gate=base
+field YieldsReply.3 name=unknown type=message:YieldsReply.Unknown label=oneof:yields gate=base
+field YieldsReply.Names.1 name=names type=string label=repeated gate=base
+field YieldsRequest.1 name=config type=message:Value label=optional gate=base
+field YieldsRequest.2 name=kinds type=message:MaterialKind label=repeated gate=base
+message AcceptedField
+message AcceptsReply
+message AcceptsRequest
+message AcquireReply
+message AcquireRequest
+message Acquired
+message Addr
+message AdmissionWaitEnd
+message AdmissionWaitStart
+message AdmissionWaitStart.YieldingTo
+message AdmitReply
+message AdmitReply.Admitted
+message AdmitRequest
+message Allotment
+message ApplyTransitiveReply
+message ApplyTransitiveRequest
+message Approval
+message ArgList
+message ArtifactInfo
+message ArtifactOpenReply
+message ArtifactOpenRequest
+message AssetReply
+message AssetReply.Directory
+message AssetReply.Directory.Entry
+message AssetReply.File
+message AssetReply.FileFacts
+message AssetRequest
+message AttachEntry
+message BackendDecl
+message BackendFailure
+message BackendOpenReply
+message BackendOpenRequest
+message BackendOpened
+message BuildConfig
+message BuildEvent
+message CacheConfig
+message CacheCredentialWaitEnd
+message CacheCredentialWaitStart
+message CacheHitRebuilt
+message CacheLookup
+message CacheOutcome
+message CacheOutcome.Hit
+message CacheOutcome.Miss
+message CallFunctionReply
+message CallFunctionRequest
+message CallReply
+message CallRequest
+message CallerProcess
+message Cancel cancel=1
+message CheckReply
+message CheckRequest
+message ChoiceOrigin
+message ChoiceReply
+message ChoiceRequest
+message ChooseReply
+message ChooseRequest
+message CiDetector
+message Claim
+message CloseReply
+message CloseRequest
+message Command
+message Component
+message ConfigEntry
+message ConfigSection
+message ContentFile
+message ContentRaw
+message CreateConfig
+message CreateReply
+message CreateRequest
+message CredentialDecl
+message CredentialMount
+message DeclaredState
+message DeclaredTarget
+message Dep
+message DescribeSignInReply
+message DescribeSignInRequest
+message Diagnostic
+message DriverDecl
+message EndpointDecl
+message Entrypoint
+message Env
+message Env.Pass
+message EnvClaim
+message EnvList
+message EnvName
+message EnvReply
+message EnvRequest
+message EnvVar
+message Error unset=1
+message Error.Absent
+message Error.Cancelled
+message Error.Cycle
+message Error.ProcessFailed
+message EventRequest
+message EventRequest.ClockStarted
+message EventRequest.ClockStopped
+message EventRequest.Exited
+message EventRequest.Stopped
+message EventsReply
+message EventsRequest
+message ExecuteEnd
+message ExecuteStart
+message ExistsReply
+message ExistsReply.Object
+message ExistsRequest
+message ExitStatus
+message ExpiryExplanation
+message Failure
+message FailureOutput
+message FamiliesSkipped
+message FileFailed
+message FnSignature
+message FoundTarget
+message FunctionDecl
+message GetReply
+message GetReply.NotFound
+message GetRequest
+message GetToFileReply
+message GetToFileReply.Written
+message GetToFileRequest
+message HelperCall
+message HelperDecl
+message Hint
+message HookDecl
+message HostEndpoint
+message HostEndpoint.HelperSocket
+message HostRewrite
+message HostRouteReply
+message HostRouteReply.Direct
+message HostRouteReply.Unreachable
+message HostRouteRequest
+message HttpRequest
+message HttpResponse
+message HttpResponse.Header
+message HttpsHost
+message IdTokenProvider
+message Input
+message InputDeclared
+message InputEntries
+message InputEntry
+message ListNamesReply
+message ListNamesReply.Names
+message ListNamesRequest
+message ListPackagesReply
+message ListPackagesRequest
+message ListReply
+message ListRequest
+message ListValue
+message ListedFacts
+message ListedTarget
+message ListenerDecl
+message ListenerHandle
+message LocalCacheWriteEnd
+message LocalCacheWriteStart
+message LogField
+message LogFilter
+message LogFilter.Directive
+message LogRequest
+message LoginReply
+message LoginReply.Selection
+message LoginRequest
+message Loopback
+message MapValue
+message Matcher
+message MatcherList
+message Material
+message MaterialKind
+message MaterialKind.Field
+message MaterialReply
+message MaterialRequest
+message MergeDecl
+message MergeReply
+message MergeRequest
+message MergeRequest.Part
+message MetaParam
+message NeedsLogin
+message NeedsLogin.Command
+message NextInputReply
+message NextInputReply.Continue
+message NextInputReply.StdinEnd
+message NextInputRequest
+message NoObject
+message NoteDepReply
+message NoteDepRequest
+message NullValue
+message Output
+message OutputArtifactRef
+message PackagePagesNextReply
+message PackagePagesNextRequest
+message Param
+message ParamType unset=1
+message ParamType.Named
+message ParamType.Struct
+message ParamType.Struct.Field
+message ParamType.Union
+message ParseReply
+message ParseRequest
+message Path
+message PathContent
+message Pool
+message PoolUsage
+message PrepareExecReply
+message PrepareExecRequest
+message PresentReply
+message PresentRequest
+message PresenterDecl
+message ProviderDecl
+message ProviderProbeReply
+message ProviderProbeRequest
+message PutFromFileReply
+message PutFromFileReply.Stored
+message PutFromFileRequest
+message QueryReply
+message QueryRequest
+message ReadRequest
+message ReadSmallReply
+message ReadSmallReply.Object
+message ReadSmallRequest
+message Reference
+message RemoteCacheDisabled
+message RemoteCacheReadEnd
+message RemoteCacheReadStart
+message RemoteCacheWriteEnd
+message RemoteCacheWriteStart
+message ResolvedPart
+message ResolvedReference
+message ResolvedTemplate
+message ResolvesReply
+message ResolvesRequest
+message RespondReply
+message RespondRequest
+message ResultLockWaitEnd
+message ResultLockWaitStart
+message ResultReply
+message ResultRequest
+message RunCommandReply
+message RunCommandRequest
+message RunFailure
+message RunInput
+message RunInteractiveReply
+message RunInteractiveReply.TimedOut
+message RunInteractiveRequest
+message RunOptions
+message RunOptions.Captured
+message RunOptions.Inherited
+message RunOptions.Terminal
+message RunOutput
+message RunReply
+message RunRequest
+message RunnerDecl
+message RunnerPrepareReply
+message RunnerPrepareRequest
+message Schema
+message SchemaField
+message ScratchLockWaitEnd
+message ScratchLockWaitStart
+message ScratchMount
+message ScratchPrepareEnd
+message ScratchPrepareStart
+message SelectionIncomplete
+message SelectionIncomplete.Example
+message SelectionIncomplete.Gap
+message ServeReply
+message ServeRequest
+message SessionLife
+message SetLogFilterRequest
+message SettingDecl
+message ShutdownReply
+message ShutdownRequest
+message SignInDecl
+message SignInStatusReply
+message SignInStatusReply.Choice
+message SignInStatusRequest
+message SignalDispositionEntry
+message SourceContext
+message SourceDecl
+message SourceLocation
+message SourceMapEntry
+message SourceProbeReply
+message SourceProbeReply.Applies
+message SourceProbeReply.Skip
+message SourceProbeRequest
+message SpecSource
+message State
+message StateReadReply
+message StateReadRequest
+message StateRemoveReply
+message StateRemoveRequest
+message StateWriteReply
+message StateWriteRequest
+message StatesAtReply
+message StatesAtRequest
+message StatesUnderReply
+message StatesUnderRequest
+message StderrReply
+message StdoutReply
+message StringSet
+message TargetAddr
+message TargetDef
+message TargetDoc
+message TargetEnd
+message TargetEnd.Cancelled
+message TargetEnd.FailedAgain
+message TargetEnd.NotBuilt
+message TargetEnd.Outcome
+message TargetEnd.Skipped
+message TargetEnd.Succeeded
+message TargetMeta
+message TargetOutputs
+message TargetOutputs.Group
+message TargetPagesNextReply
+message TargetPagesNextRequest
+message TargetSpec
+message TargetStart
+message TargetsMatched
+message Template
+message TemplatePart
+message TimedOut
+message Tool
+message TrackProcessRequest
+message Transitive
+message UntrackProcessRequest
+message Value
+message WriteSmallReply
+message WriteSmallReply.Stored
+message WriteSmallRequest
+message YieldsReply
+message YieldsReply.Names
+message YieldsReply.Unknown
+message YieldsRequest
+op 1 name=plugin.create to=plugin kind=start req=CreateRequest reply=CreateReply gate=base
+op 10 name=driver.apply_transitive to=plugin kind=start req=ApplyTransitiveRequest reply=ApplyTransitiveReply gate=feature:driver
+op 11 name=driver.run to=plugin kind=start req=RunRequest reply=RunReply gate=feature:driver
+op 12 name=function.call to=plugin kind=start req=CallRequest reply=CallReply gate=feature:function
+op 13 name=hook.events to=plugin kind=start req=EventsRequest reply=EventsReply gate=feature:hook
+op 14 name=hook.close to=plugin kind=start req=CloseRequest reply=CloseReply gate=feature:hook
+op 15 name=runner.prepare to=plugin kind=start req=RunnerPrepareRequest reply=RunnerPrepareReply gate=feature:runner
+op 16 name=runner.host_route to=plugin kind=start req=HostRouteRequest reply=HostRouteReply gate=feature:runner.host_route
+op 17 name=runner.shutdown to=plugin kind=start req=ShutdownRequest reply=ShutdownReply gate=feature:runner
+op 18 name=presenter.present to=plugin kind=start req=PresentRequest reply=PresentReply gate=feature:credential_presenter
+op 19 name=presenter.accepts to=plugin kind=start req=AcceptsRequest reply=AcceptsReply gate=feature:credential_presenter
+op 2 name=plugin.set_log_filter to=plugin kind=oneway req=SetLogFilterRequest reply=none gate=base
+op 20 name=presenter.check to=plugin kind=start req=CheckRequest reply=CheckReply gate=feature:credential_presenter
+op 21 name=presenter.merge to=plugin kind=start req=MergeRequest reply=MergeReply gate=feature:credential_presenter.merge
+op 22 name=presenter.respond to=plugin kind=start req=RespondRequest reply=RespondReply gate=feature:credential_presenter.helper
+op 23 name=presenter.admit to=plugin kind=start req=AdmitRequest reply=AdmitReply gate=feature:credential_presenter.listener
+op 24 name=presenter.serve to=plugin kind=start req=ServeRequest reply=ServeReply gate=feature:credential_presenter.listener
+op 25 name=source.yields to=plugin kind=start req=YieldsRequest reply=YieldsReply gate=feature:credential_source
+op 26 name=source.probe to=plugin kind=start req=SourceProbeRequest reply=SourceProbeReply gate=feature:credential_source
+op 27 name=source.acquire to=plugin kind=start req=AcquireRequest reply=AcquireReply gate=feature:credential_source
+op 28 name=source.describe_sign_in to=plugin kind=start req=DescribeSignInRequest reply=DescribeSignInReply gate=feature:credential_source.sign_in
+op 29 name=source.login to=plugin kind=start req=LoginRequest reply=LoginReply gate=feature:credential_source.sign_in
+op 3 name=provider.list to=plugin kind=start req=ListRequest reply=ListReply gate=feature:provider
+op 30 name=source.sign_in_status to=plugin kind=start req=SignInStatusRequest reply=SignInStatusReply gate=feature:credential_source.sign_in
+op 31 name=backend.open to=plugin kind=start req=BackendOpenRequest reply=BackendOpenReply gate=feature:cache_backend
+op 32 name=backend_instance.get_to_file to=plugin kind=start req=GetToFileRequest reply=GetToFileReply gate=feature:cache_backend
+op 33 name=backend_instance.put_from_file to=plugin kind=start req=PutFromFileRequest reply=PutFromFileReply gate=feature:cache_backend
+op 34 name=backend_instance.read_small to=plugin kind=start req=ReadSmallRequest reply=ReadSmallReply gate=feature:cache_backend
+op 35 name=backend_instance.write_small to=plugin kind=start req=WriteSmallRequest reply=WriteSmallReply gate=feature:cache_backend
+op 36 name=backend_instance.exists to=plugin kind=start req=ExistsRequest reply=ExistsReply gate=feature:cache_backend
+op 37 name=backend_instance.list_names to=plugin kind=start req=ListNamesRequest reply=ListNamesReply gate=feature:cache_backend
+op 38 name=heph.log to=heph kind=oneway req=LogRequest reply=none gate=base
+op 39 name=heph.call_function to=heph kind=start req=CallFunctionRequest reply=CallFunctionReply gate=base
+op 4 name=target_pages.next to=plugin kind=start req=TargetPagesNextRequest reply=TargetPagesNextReply gate=feature:provider
+op 40 name=heph.asset to=heph kind=start req=AssetRequest reply=AssetReply gate=feature:plugin.assets
+op 41 name=heph.track_process to=heph kind=oneway req=TrackProcessRequest reply=none gate=base
+op 42 name=heph.untrack_process to=heph kind=oneway req=UntrackProcessRequest reply=none gate=base
+op 44 name=run.prepare_exec to=heph kind=start req=PrepareExecRequest reply=PrepareExecReply gate=base
+op 45 name=executor.note_dep to=heph kind=call req=NoteDepRequest reply=NoteDepReply gate=base
+op 46 name=executor.result to=heph kind=start req=ResultRequest reply=ResultReply gate=base
+op 47 name=executor.query to=heph kind=start req=QueryRequest reply=QueryReply gate=base
+op 48 name=executor.states_under to=heph kind=start req=StatesUnderRequest reply=StatesUnderReply gate=base
+op 49 name=executor.states_at to=heph kind=start req=StatesAtRequest reply=StatesAtReply gate=base
+op 5 name=provider.list_packages to=plugin kind=start req=ListPackagesRequest reply=ListPackagesReply gate=feature:provider
+op 50 name=artifact.open to=heph kind=start req=ArtifactOpenRequest reply=ArtifactOpenReply gate=base
+op 51 name=reader.read to=heph kind=start req=ReadRequest reply=raw gate=base
+op 52 name=run.stdout to=heph kind=start req=raw reply=StdoutReply gate=base
+op 53 name=run.stderr to=heph kind=start req=raw reply=StderrReply gate=base
+op 54 name=run.event to=heph kind=oneway req=EventRequest reply=none gate=base
+op 55 name=run.next_input to=heph kind=start req=NextInputRequest reply=NextInputReply gate=base
+op 56 name=source_cx.env to=heph kind=call req=EnvRequest reply=EnvReply gate=base
+op 57 name=source_cx.resolves to=heph kind=start req=ResolvesRequest reply=ResolvesReply gate=base
+op 58 name=source_cx.run_command to=heph kind=start req=RunCommandRequest reply=RunCommandReply gate=base
+op 59 name=source_cx.run_interactive to=heph kind=start req=RunInteractiveRequest reply=RunInteractiveReply gate=base
+op 6 name=package_pages.next to=plugin kind=start req=PackagePagesNextRequest reply=PackagePagesNextReply gate=feature:provider
+op 60 name=source_cx.choose to=heph kind=start req=ChooseRequest reply=ChooseReply gate=base
+op 61 name=source_cx.choice to=heph kind=start req=ChoiceRequest reply=ChoiceReply gate=base
+op 62 name=source_cx.state_read to=heph kind=start req=StateReadRequest reply=StateReadReply gate=base
+op 63 name=source_cx.state_write to=heph kind=start req=StateWriteRequest reply=StateWriteReply gate=base
+op 64 name=source_cx.state_remove to=heph kind=start req=StateRemoveRequest reply=StateRemoveReply gate=base
+op 65 name=backend_cx.material to=heph kind=start req=MaterialRequest reply=MaterialReply gate=base
+op 7 name=provider.get to=plugin kind=start req=GetRequest reply=GetReply gate=feature:provider
+op 8 name=provider.probe to=plugin kind=start req=ProviderProbeRequest reply=ProviderProbeReply gate=feature:provider
+op 9 name=driver.parse to=plugin kind=start req=ParseRequest reply=ParseReply gate=feature:driver
+value ArtifactType.0 name=ARTIFACT_TYPE_UNSPECIFIED gate=base
+value ArtifactType.1 name=ARTIFACT_TYPE_OUTPUT gate=base
+value ArtifactType.2 name=ARTIFACT_TYPE_LOG gate=base
+value ArtifactType.3 name=ARTIFACT_TYPE_SUPPORT_FILE gate=base
+value CacheDisabledCause.0 name=CACHE_DISABLED_CAUSE_UNSPECIFIED gate=base
+value CacheDisabledCause.1 name=CACHE_DISABLED_CAUSE_ACQUIRE gate=base
+value CacheDisabledCause.2 name=CACHE_DISABLED_CAUSE_KIND gate=base
+value CacheDisabledCause.3 name=CACHE_DISABLED_CAUSE_REFRESH gate=base
+value CacheDisabledCause.4 name=CACHE_DISABLED_CAUSE_CLOSURE gate=base
+value CacheTier.0 name=CACHE_TIER_UNSPECIFIED gate=base
+value CacheTier.1 name=CACHE_TIER_LOCAL gate=base
+value CacheTier.2 name=CACHE_TIER_REMOTE gate=base
+value CancelReason.0 name=CANCEL_REASON_UNSPECIFIED gate=base
+value CancelReason.1 name=CANCEL_REASON_REQUEST gate=base
+value CancelReason.2 name=CANCEL_REASON_TIMEOUT gate=base
+value CancelReason.3 name=CANCEL_REASON_SHUTDOWN gate=base
+value ChoiceFrom.0 name=CHOICE_FROM_UNSPECIFIED gate=base
+value ChoiceFrom.1 name=CHOICE_FROM_DECLARED gate=base
+value ChoiceFrom.2 name=CHOICE_FROM_ENV gate=base
+value ChoiceFrom.3 name=CHOICE_FROM_STORED gate=base
+value ChoiceFrom.4 name=CHOICE_FROM_ONLY gate=base
+value ChoiceFrom.5 name=CHOICE_FROM_PROMPT gate=base
+value CodegenMode.0 name=CODEGEN_MODE_UNSPECIFIED gate=base
+value CodegenMode.1 name=CODEGEN_MODE_NONE gate=base
+value CodegenMode.2 name=CODEGEN_MODE_COPY gate=base
+value CodegenMode.3 name=CODEGEN_MODE_IN_PLACE gate=base
+value CodegenMode.4 name=CODEGEN_MODE_IN_PLACE_ON_SUCCESS gate=base
+value DependentsKey.0 name=DEPENDENTS_KEY_UNSPECIFIED gate=base
+value DependentsKey.1 name=DEPENDENTS_KEY_HASHIN gate=base
+value EntryKind.0 name=ENTRY_KIND_UNSPECIFIED gate=base
+value EntryKind.1 name=ENTRY_KIND_FILE gate=base
+value EntryKind.2 name=ENTRY_KIND_SYMLINK gate=base
+value EntryKind.3 name=ENTRY_KIND_TREE gate=base
+value EntrypointWorkdir.0 name=ENTRYPOINT_WORKDIR_UNSPECIFIED gate=base
+value EntrypointWorkdir.1 name=ENTRYPOINT_WORKDIR_CALLER gate=base
+value EntrypointWorkdir.2 name=ENTRYPOINT_WORKDIR_TREE_ROOT gate=base
+value EntrypointWorkdir.3 name=ENTRYPOINT_WORKDIR_SANDBOX gate=base
+value EntrypointWorkdir.4 name=ENTRYPOINT_WORKDIR_TREE_PACKAGE gate=base
+value ExpiryNote.0 name=EXPIRY_NOTE_UNSPECIFIED gate=base
+value ExpiryNote.1 name=EXPIRY_NOTE_TTL gate=base
+value ExpiryNote.10 name=EXPIRY_NOTE_JWT_PAST gate=base
+value ExpiryNote.11 name=EXPIRY_NOTE_JWT_TOO_FAR gate=base
+value ExpiryNote.2 name=EXPIRY_NOTE_JWT_EXP gate=base
+value ExpiryNote.3 name=EXPIRY_NOTE_JWT_NOT_A_STRING gate=base
+value ExpiryNote.4 name=EXPIRY_NOTE_JWT_NOT_A_JWT gate=base
+value ExpiryNote.5 name=EXPIRY_NOTE_JWT_TOO_LARGE gate=base
+value ExpiryNote.6 name=EXPIRY_NOTE_JWT_NOT_BASE64 gate=base
+value ExpiryNote.7 name=EXPIRY_NOTE_JWT_NOT_JSON gate=base
+value ExpiryNote.8 name=EXPIRY_NOTE_JWT_NO_EXP gate=base
+value ExpiryNote.9 name=EXPIRY_NOTE_JWT_NOT_AN_INTEGER gate=base
+value FailureKind.0 name=FAILURE_KIND_UNSPECIFIED gate=base
+value FailureKind.1 name=FAILURE_KIND_OTHER gate=base
+value FailureKind.2 name=FAILURE_KIND_AUTH gate=base
+value FailureKind.3 name=FAILURE_KIND_SKIP gate=base
+value FailurePhase.0 name=FAILURE_PHASE_UNSPECIFIED gate=base
+value FailurePhase.1 name=FAILURE_PHASE_BEFORE_RUN gate=base
+value FailurePhase.2 name=FAILURE_PHASE_RUN gate=base
+value FailurePhase.3 name=FAILURE_PHASE_AFTER_RUN gate=base
+value HintKind.0 name=HINT_KIND_UNSPECIFIED gate=base
+value HintKind.1 name=HINT_KIND_OTHER gate=base
+value HintKind.2 name=HINT_KIND_DID_YOU_MEAN gate=base
+value HintKind.3 name=HINT_KIND_VALID_VALUES gate=base
+value HintKind.4 name=HINT_KIND_DECLARE_TOOL gate=base
+value HintKind.5 name=HINT_KIND_SEE_LOG gate=base
+value HintKind.6 name=HINT_KIND_CREDENTIAL_SOURCE gate=base
+value HintKind.7 name=HINT_KIND_FRESH_INVOCATION_ID gate=base
+value HintKind.8 name=HINT_KIND_ADD_CACHE_PLUGIN gate=base
+value InputArtifactType.0 name=INPUT_ARTIFACT_TYPE_UNSPECIFIED gate=base
+value InputArtifactType.1 name=INPUT_ARTIFACT_TYPE_DEP gate=base
+value InputArtifactType.2 name=INPUT_ARTIFACT_TYPE_SUPPORT gate=base
+value InputMode.0 name=INPUT_MODE_UNSPECIFIED gate=base
+value InputMode.1 name=INPUT_MODE_STANDARD gate=base
+value InputMode.2 name=INPUT_MODE_TOOL gate=base
+value LogLevel.0 name=LOG_LEVEL_UNSPECIFIED gate=base
+value LogLevel.1 name=LOG_LEVEL_OFF gate=base
+value LogLevel.2 name=LOG_LEVEL_ERROR gate=base
+value LogLevel.3 name=LOG_LEVEL_WARN gate=base
+value LogLevel.4 name=LOG_LEVEL_INFO gate=base
+value LogLevel.5 name=LOG_LEVEL_DEBUG gate=base
+value LogLevel.6 name=LOG_LEVEL_TRACE gate=base
+value ParamType.Scalar.0 name=SCALAR_UNSPECIFIED gate=base
+value ParamType.Scalar.1 name=SCALAR_STRING gate=base
+value ParamType.Scalar.2 name=SCALAR_BOOL gate=base
+value ParamType.Scalar.3 name=SCALAR_INT gate=base
+value ParamType.Scalar.4 name=SCALAR_UINT gate=base
+value ParamType.Scalar.5 name=SCALAR_FLOAT gate=base
+value ParamType.Scalar.6 name=SCALAR_NULL gate=base
+value PoolUnit.0 name=POOL_UNIT_UNSPECIFIED gate=base
+value PoolUnit.1 name=POOL_UNIT_COUNT gate=base
+value PoolUnit.2 name=POOL_UNIT_MICRO_CPU gate=base
+value PoolUnit.3 name=POOL_UNIT_BYTE gate=base
+value ReferenceKind.0 name=REFERENCE_KIND_UNSPECIFIED gate=base
+value ReferenceKind.1 name=REFERENCE_KIND_READ gate=base
+value ReferenceKind.2 name=REFERENCE_KIND_RUNTIME_READ gate=base
+value ReferenceKind.3 name=REFERENCE_KIND_SRC gate=base
+value ReferenceKind.4 name=REFERENCE_KIND_RESOURCE gate=base
+value ReferenceKind.5 name=REFERENCE_KIND_ENDPOINT gate=base
+value Role.0 name=ROLE_UNSPECIFIED gate=base
+value Role.1 name=ROLE_DEP gate=base
+value Role.2 name=ROLE_SCRATCH gate=base
+value Role.3 name=ROLE_CREDENTIAL gate=base
+value Role.4 name=ROLE_RUNNER gate=base
+value Role.5 name=ROLE_RUNTIME_READ gate=base
+value Role.6 name=ROLE_SRC gate=base
+value Role.7 name=ROLE_DRIVER gate=base
+value ScratchAccess.0 name=SCRATCH_ACCESS_UNSPECIFIED gate=base
+value ScratchAccess.1 name=SCRATCH_ACCESS_EXCLUSIVE gate=base
+value ScratchAccess.2 name=SCRATCH_ACCESS_SHARED gate=base
+value ScratchOutcome.0 name=SCRATCH_OUTCOME_UNSPECIFIED gate=base
+value ScratchOutcome.1 name=SCRATCH_OUTCOME_WARM gate=base
+value ScratchOutcome.2 name=SCRATCH_OUTCOME_SEEDED gate=base
+value ScratchOutcome.3 name=SCRATCH_OUTCOME_PULLED gate=base
+value ScratchOutcome.4 name=SCRATCH_OUTCOME_COLD gate=base
+value ScratchOutcome.5 name=SCRATCH_OUTCOME_DROPPED_OVER_MAX gate=base
+value ScratchOutcome.6 name=SCRATCH_OUTCOME_WITHHELD gate=base
+value ScratchOutcome.7 name=SCRATCH_OUTCOME_INTERRUPTED gate=base
+value Side.0 name=SIDE_UNSPECIFIED gate=base
+value Side.1 name=SIDE_HEPH gate=base
+value Side.2 name=SIDE_PLUGIN gate=base
+value SignalDisposition.0 name=SIGNAL_DISPOSITION_UNSPECIFIED gate=base
+value SignalDisposition.1 name=SIGNAL_DISPOSITION_DEFAULT gate=base
+value SignalDisposition.2 name=SIGNAL_DISPOSITION_IGNORE gate=base
+value Stage.0 name=STAGE_UNSPECIFIED gate=base
+value Stage.1 name=STAGE_EVAL gate=base
+value Stage.2 name=STAGE_SPEC gate=base
+value Stage.3 name=STAGE_PARSE gate=base
+value Stage.4 name=STAGE_LINK gate=base
+value Stage.5 name=STAGE_RUN gate=base
+value Stage.6 name=STAGE_CACHE gate=base
+value Stage.7 name=STAGE_CONFIG gate=base
+value Stage.8 name=STAGE_CLI gate=base
+value Staging.0 name=STAGING_UNSPECIFIED gate=base
+value Staging.1 name=STAGING_COPIED gate=base
+value Staging.2 name=STAGING_READ_ONLY gate=base
+value Staging.3 name=STAGING_READ_ONLY_PER_FILE gate=base

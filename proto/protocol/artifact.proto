@@ -1,0 +1,108 @@
+edition = "2024";
+
+// What a run produced, and how a plugin reads what another target produced.
+//
+// What a tar archive holds that a plugin hands over (`OutputArtifactRef.tar_path`). heph refuses the
+// run's result for anything else, so that every reader of an archive finds the same files in it:
+// - Entries are regular files, symbolic links and directories. No hard link, device or FIFO, and no
+//   sparse file.
+// - A path is relative to the workspace root and made as `value.proto` says, so there is no `./` in front
+//   of it. It is UTF-8, and so is the target of a link. Only a directory's may end in `/`.
+// - A path is there once, and nothing is below the path of a file or a link. The directories above an
+//   entry need no entry of their own. One for a directory adds nothing, and an empty directory is not
+//   kept: a reader may not find it.
+// - No two paths are one file on a Mac, whose disk does not tell names apart that differ only in case or in
+//   how Unicode writes a character: `A.h` and `a.h`, and `A/x` and `a/y` for the directories above. This
+//   holds for all that a run hands over together, files and archives, of every output group and support
+//   files, and heph refuses it on every system.
+// - A link's target is relative to the directory the link is in. Resolved from there, it ends at a file or a
+//   directory of the same archive, where a directory is also what has an entry below it, and the root. It
+//   never leaves the archive on its way, and goes through directories only. That takes at most 32 links in
+//   all, the link itself included: macOS follows no more to open a file.
+// - Of a file's mode only one thing counts: it can be executed if any of the three `x` bits is set.
+//   Times, owners, the other bits and the mode of a link or a directory mean nothing.
+// - The format is ustar, with the additions of GNU tar for long names and large numbers, or PAX. Of the
+//   PAX records of an entry, `path`, `linkpath` and `size` count, one that starts with `GNU.sparse.` is
+//   refused, and the others mean nothing. No PAX records for the archive as a whole (type `g`).
+// - It is not compressed, and it ends in two blocks of zeroes.
+// Equal contents should also be equal bytes, or whoever depends on the target runs again for nothing: the
+// entries in a fixed order, with 0 for the times and the owners.
+package heph.protocol;
+
+import "protocol/options.proto";
+
+// Something a run hands to heph to store: one file, or an archive of files. Whoever depends on the
+// target reads it as `ArtifactInfo` says: heph packs a single file.
+message OutputArtifactRef {
+  // The output group it belongs to, as `Output.group`. Several artifacts can be of one group. Absent or
+  // empty: the unnamed group.
+  string group = 1;
+  // Names the artifact within the run, for heph's store: 1 to 128 bytes, without `/` and
+  // without a zero byte. A run has no two artifacts with one `type` and one name, those included that heph collects for the def: they are
+  // called `<group>.tar`, and `support.tar` for the support files. Nor is, for one `type`, a name another
+  // one with `.tar`, `.zst`, `.raw`, `.tar.zst` or `.tar.raw` behind it: heph's store adds those.
+  string name = 2;
+  ArtifactType type = 3;
+  oneof content {
+    ContentFile file = 4;
+    ContentRaw raw = 5;
+    // A tar archive on disk that follows the rules at the top of this file. heph copies it and leaves
+    // the file alone.
+    string tar_path = 6;
+  }
+  // The hash of the content, if the plugin has it. It goes into the keys of whoever depends on the
+  // target. So different contents have to give different texts, or a dependent gets a stale result; and
+  // equal contents give equal texts, or it runs again for nothing. The content is the paths, whether each
+  // file can be executed, the targets of the links, and the bytes. Absent: heph computes it. Never empty.
+  string hashout = 7;
+}
+
+enum ArtifactType {
+  ARTIFACT_TYPE_UNSPECIFIED = 0;
+  ARTIFACT_TYPE_OUTPUT = 1;
+  // The log of a run that failed. A plugin's log is otherwise what it sends with `run.stdout`.
+  ARTIFACT_TYPE_LOG = 2;
+  // Staged beside an output for whoever depends on the target, without being listed as one.
+  ARTIFACT_TYPE_SUPPORT_FILE = 3;
+}
+
+message ContentFile {
+  // The file on disk, which heph copies. Whether the copy can be executed is what this file's own mode
+  // says: it can if any of its three `x` bits is set.
+  string source_path = 1;
+  // Where it belongs, relative to the workspace root.
+  string out_path = 2;
+}
+
+// A small file sent in the message itself.
+message ContentRaw {
+  // Absent: an empty file.
+  bytes data = 1;
+  // Where it belongs, relative to the workspace root.
+  string path = 2;
+  // Whether it can be executed. Absent: no.
+  bool executable = 3;
+}
+
+// An artifact of a target's result, as `executor.result` hands it out.
+//
+// Its bytes are a tar archive, whose entries have paths relative to the workspace root. A reader has to
+// take every form that the rules at the top of this file allow. What heph keeps in another form, such as
+// a source file that it reads in place, it packs while it is read.
+message ArtifactInfo {
+  option (heph.view) = true;
+
+  // The artifact itself. heph keeps its bytes in place until the plugin releases it.
+  uint32 artifact = 1 [(heph.ref) = "artifact"];
+  // Stands for its content: two artifacts of one hash have the same entries. Opaque.
+  // Absent: heph has none. Never empty.
+  string hashout = 2;
+  // The size of the archive in bytes. Absent: heph does not know without reading it.
+  uint64 byte_size = 3;
+  // The archive on disk, to be opened instead of read through `artifact.open`; the bytes are the
+  // same. Good until the artifact is released. Absent: heph has no such file, or its path is not
+  // UTF-8. Use `artifact.open` then.
+  string path = 4 [(heph.feature) = "artifact.local_path"];
+  // The output group it belongs to, as `Output.group`. Empty: the unnamed group, and for a support file.
+  string group = 5;
+}

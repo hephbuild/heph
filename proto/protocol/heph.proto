@@ -1,0 +1,187 @@
+edition = "2024";
+
+// What a plugin asks of heph itself, at any time while it is loaded.
+package heph.protocol;
+
+import "protocol/common.proto";
+import "protocol/function.proto";
+import "protocol/options.proto";
+import "protocol/value.proto";
+
+// Object 0 of heph.
+service Heph {
+  option (heph.object) = {
+    name: "heph"
+    exported_by: HEPH
+  };
+
+  // One log event. A plugin has no other way to be seen: what it writes to its standard error may
+  // land in the middle of heph's display.
+  rpc Log(LogRequest) returns (heph.None) {
+    option (heph.op) = {
+      id: 38
+      kind: ONEWAY
+    };
+  }
+  // Calls a function of any plugin, heph's own included. It fails until every plugin is loaded, and
+  // so in `plugin.create`.
+  //
+  // No cache key holds the answer. So a driver does not call one during a run, unless
+  // `TargetDef.def_hash` covers what it answers.
+  rpc CallFunction(CallFunctionRequest) returns (CallFunctionReply) {
+    option (heph.op) = {
+      id: 39
+      kind: START
+    };
+  }
+  // One of the assets that the plugin's own manifest lists, on disk. heph fetches it if it is not there
+  // yet: once, for all who ask meanwhile, and again for the next one who asks when it failed. A fetch is
+  // stopped when nobody waits for it any more. It works in `plugin.create` too.
+  //
+  // It is for what the plugin itself reads. heph does not see what becomes of it, so the plugin sees to
+  // the cache keys: what it reads from an asset and lets decide about a target's outputs goes into the
+  // target's def hash, by `sha256` and `executable`. The paths are of this machine: they never go into a
+  // hash, an output or a target's command. A file that a target's process needs is an input of the
+  // target, by the asset's address.
+  rpc Asset(AssetRequest) returns (AssetReply) {
+    option (heph.op) = {
+      id: 40
+      kind: START
+      feature: "plugin.assets"
+    };
+  }
+  // A process that the plugin has just started. If heph dies, or the connection closes, before
+  // `untrack_process`, heph kills it with SIGKILL, and with it the process group that it leads if it
+  // leads one. So a plugin sends this for each process as soon as it runs. heph takes this op and
+  // `untrack_process` in the order they are sent, and logs it when it could not track the process.
+  rpc TrackProcess(TrackProcessRequest) returns (heph.None) {
+    option (heph.op) = {
+      id: 41
+      kind: ONEWAY
+    };
+  }
+  // The process has ended and the plugin has waited for it. Sent right after that: from then on the
+  // system can give its number to another process, which heph would kill. Without a `track_process`
+  // before it, it does nothing.
+  rpc UntrackProcess(UntrackProcessRequest) returns (heph.None) {
+    option (heph.op) = {
+      id: 42
+      kind: ONEWAY
+    };
+  }
+}
+
+// Shown to the user and kept in files: no secret may be in it.
+//
+// heph still looks for the secrets it knows, and cuts them out of `target`, of `message`, and of the
+// name and the value of each field, one by one. Only then does it put the line together: the message,
+// then the fields in their order. It finds a secret only where the exact text stands, so a plugin sends
+// every text as it is. A key with line breaks that the plugin has quoted or escaped gets through.
+message LogRequest {
+  option (heph.view) = true;
+
+  // An event with OFF is dropped.
+  LogLevel level = 1;
+  // The part of the plugin that logs, in a form that a filter by prefix is good for:
+  // `http_client::auth`. Never empty.
+  string target = 2;
+  // What the event says, without its fields: the plugin puts none of them into it. heph never takes it
+  // apart. Absent: the event has only fields.
+  string message = 3;
+  // What the event says beside its message: first its own fields, as they were written, then those of
+  // the spans around it, from the innermost to the outermost. At most 128: a sender with more sends the
+  // first 128, and heph shows no more than that.
+  repeated LogField fields = 4;
+}
+
+// One field of a log event.
+message LogField {
+  option (heph.view) = true;
+
+  // As the plugin's code has it. A span's field has the span's name and a `.` in front: `fetch.url` for
+  // `url` of the span `fetch`. heph shows it and never takes it apart. Never empty; a name can be there
+  // twice.
+  string name = 1;
+  // The text as it is, not quoted and not escaped: heph does that when it shows the line. Absent: empty.
+  string value = 2;
+  // `value` is no text but something written out: a number, `true`, or the form a programmer sees of a
+  // list or a struct. heph shows it without quoting it. A text is never sent that way, since its escapes
+  // hide a secret from heph, and a plugin that logs a struct with a secret in it hides it too. Absent:
+  // no, it is text.
+  bool rendered = 3;
+}
+
+message CallFunctionRequest {
+  // The request that the caller works for, as it was given to it. Absent: none.
+  string request_id = 1;
+  // The name the plugin was loaded under, and the function's name there: `fs` and `glob` for
+  // `heph.fs.glob`.
+  string plugin = 2;
+  string function = 3;
+  // The package the call is for, as `Addr.package`: the one the caller itself was called for.
+  string package = 4;
+  // heph passes them on unchecked, without filling in a default.
+  repeated Value positional = 5;
+  map<string, Value> named = 6;
+}
+
+// What the function answered, field by field as in `CallReply`, unchecked: neither the type of the
+// value nor the declarations. heph has not taken any of the targets and states. They are the
+// caller's now: it puts them into its own reply, or they are lost without a word.
+message CallFunctionReply {
+  Value value = 1;
+  repeated DeclaredTarget targets = 2;
+  repeated DeclaredState states = 3;
+}
+
+message AssetRequest {
+  // As the manifest names it. heph fails the call for one that is not there, or that has nothing for
+  // this platform.
+  string name = 1;
+}
+
+// The files stay where they are until the connection closes. They can be shared with other plugins and
+// other heph processes, so the plugin changes none. What a file holds can still have changed since:
+// whoever relies on `sha256` compares it with what they read.
+message AssetReply {
+  // One file. `path` is absolute.
+  message File {
+    string path = 1;
+    FileFacts facts = 2;
+  }
+  message Directory {
+    message Entry {
+      // Relative to `root`.
+      string path = 1;
+      FileFacts facts = 2;
+    }
+
+    string root = 1;
+    // Every file in it, in the order of the bytes of their paths. There is no link and nothing else that
+    // is neither file nor directory, and no two paths are one file on a Mac, as `artifact.proto` says. A
+    // directory without files is not told.
+    repeated Entry files = 2;
+  }
+  message FileFacts {
+    // Of its content: 32 bytes. Absent: the asset is a path on the user's own machine, whose files can
+    // change at any time. The plugin then reads and hashes them itself, once, and works with that.
+    bytes sha256 = 1;
+    // Someone may execute it.
+    bool executable = 2;
+  }
+
+  oneof asset {
+    File file = 1;
+    Directory directory = 2;
+  }
+}
+
+message TrackProcessRequest {
+  // The process's number on the system heph runs on. Greater than 1; heph ignores any other.
+  int32 pid = 1;
+}
+
+message UntrackProcessRequest {
+  // As in `TrackProcessRequest`.
+  int32 pid = 1;
+}

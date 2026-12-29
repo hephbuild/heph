@@ -1,0 +1,141 @@
+edition = "2024";
+
+// The plugin protocol: what heph and a plugin say to each other over the C layer. This file has the
+// values that configs, options, states and function arguments are made of, and heph's references.
+//
+// Rules that hold for every message of `heph.protocol`, unless a comment says otherwise:
+// - Every singular field has presence. Absent and present-but-zero differ. A comment that does not
+//   say what absence means describes a required field: a receiver fails the call without it.
+// - A repeated field or a map cannot be absent; empty and "not said" are one thing. Where they have
+//   to differ, the list has a message of its own around it.
+// - A oneof with no arm fails the call, except in a message marked `unset`.
+// - An enum's value 0 means nothing and fails the call, exactly as an absent value does.
+// - A field, an enum value or an arm the receiver does not know, or that belongs to a feature that
+//   is off on this connection, fails the call. A sender leaves those out.
+// - A sender writes a map's keys once each, in the order of their bytes. A receiver takes them in any
+//   order. Where a key is there twice, the last one holds.
+// - An op that the receiver does not know, or that comes by the wrong one of `call` and `start`, is
+//   answered with `HEPH_NO_SUCH_OP`. It is a mistake of the caller's.
+// - A one-way op that breaks a rule is dropped, and its sender does not learn of it.
+// - `string` is UTF-8. What need not be UTF-8 (a file name, an environment variable) is `bytes`.
+// - A path is absolute unless its comment says what it is relative to, and `/` separates its parts.
+// - A relative path does not start with `/`, is not empty, and has no empty part, no `.` and no `..`. One
+//   that names a directory may end in a single `/`, which changes nothing about what it names. The same
+//   holds for a pattern of such paths, and for the entries of a tar archive. The path or pattern of an
+//   output is freer, since an author may have written it: `Path`, `PathContent`, `ContentFile.out_path`,
+//   `ContentRaw.path` and `SourceMapEntry.path` may have a `.`, an empty part, a `/` at the end, and a
+//   `..` that stays in the workspace. Each crosses as it was written.
+//
+// Limits. A receiver fails the call for more, and a sender fails its own call rather than send more:
+// - a message, or one record of a file: 256 MiB;
+// - messages inside messages: 100 deep below the outermost one. A list or a map of a config takes two
+//   levels, the `Value` and what is in it; an entry of a map is no level of its own;
+// - references to objects in one message: 1,048,576;
+// - a payload that is no message but the bytes themselves: 4 MiB. Longer output is sent in pieces;
+// - a def's `resources`: 16 pools.
+// An `Error` is never refused, only cut by its receiver: 64 `frames` and 64 `causes`, of both the outer
+// and the inner halves are kept; 256 KiB of text in all; 1024 addresses of a cycle.
+// Any other limit is in the comment of what it holds for.
+package heph.protocol;
+
+import "protocol/options.proto";
+
+// A config value: what a BUILD file or `.hephconfig` can say. One arm is always set; null has its own.
+message Value {
+  oneof kind {
+    string string_val = 1;
+    bool bool_val = 2;
+    double float_val = 3;
+    // A whole number. 3 here and 3 in `uint_val` are two values that a hash may tell apart, so
+    // whoever passes a value on keeps the arm it came in. Whoever makes a new one takes this arm if the
+    // number fits it.
+    int64 int_val = 4;
+    uint64 uint_val = 5;
+    NullValue null_val = 6;
+    MapValue map_val = 7;
+    ListValue list_val = 8;
+    // An option string with a reference of heph's in it. Only in the config of a target that heph
+    // sends to `driver.parse`, in the config of a presenter, and in `CheckRequest.env` and
+    // `CheckRequest.files`; anywhere else it fails the call.
+    Template template = 9;
+  }
+}
+
+message NullValue {}
+
+message MapValue {
+  map<string, Value> entries = 1;
+}
+
+message ListValue {
+  repeated Value items = 1;
+}
+
+// An option string in which heph found at least one reference (`${read://infra:role}`). heph is the
+// only parser of its references: a plugin never looks for one in a string.
+message Template {
+  // Exactly as the author of the target wrote it. A def hash that covers it moves when a target it names
+  // is renamed. One may cover `parts` instead, and of a `read` or a `src` only the kind: it is a hashed
+  // input, and its record in the key says which content fills which place. Of any other kind it covers
+  // the text of the reference, which no record binds.
+  string text = 1;
+  // The same string cut into pieces, in order: their texts, put together, are `text`. At least one is a
+  // reference, no text is empty and no two texts are neighbours. A receiver joins such texts all the
+  // same, and refuses the call for the rest.
+  repeated TemplatePart parts = 2;
+}
+
+message TemplatePart {
+  oneof part {
+    // Plain text. A plugin that has a `${…}` form of its own looks for it here, one part at a time.
+    string text = 1;
+    Reference reference = 2;
+  }
+}
+
+// The two fields agree because heph wrote both. A receiver refuses a `kind` whose `text` has the
+// form of another kind that it knows, and takes a `text` in a form that it does not know.
+message Reference {
+  ReferenceKind kind = 1;
+  // As written, `${` and `}` included. To quote in a message, never to parse: what it names (an address,
+  // a pool) is heph's business, and a plugin gets it in no other form.
+  string text = 2;
+}
+
+enum ReferenceKind {
+  REFERENCE_KIND_UNSPECIFIED = 0;
+  // The contents of a target's single output.
+  REFERENCE_KIND_READ = 1;
+  // The same, but no cache key covers the contents.
+  REFERENCE_KIND_RUNTIME_READ = 2;
+  // The path of a target's output in the sandbox.
+  REFERENCE_KIND_SRC = 3;
+  // How much of a resource pool this run was given.
+  REFERENCE_KIND_RESOURCE = 4;
+  // The address of an endpoint this run listens on.
+  REFERENCE_KIND_ENDPOINT = 5;
+}
+
+// What the references of one template stand for in this run. heph sends one for each distinct
+// `Template.text` of the target's config, or fails the run before it calls the plugin.
+message ResolvedTemplate {
+  // Which template: its `Template.text`.
+  string text = 1;
+  // The same parts in the same order, each reference with its value. Never part of a hash.
+  repeated ResolvedPart parts = 2;
+}
+
+message ResolvedPart {
+  oneof part {
+    string text = 1;
+    ResolvedReference reference = 2;
+  }
+}
+
+message ResolvedReference {
+  // The reference as written.
+  string text = 1;
+  // SECRET, since what a reference reads may be one. What it stands for. Plain text: it is never
+  // searched for references or for a `${…}` again.
+  string value = 2 [(heph.secret) = true];
+}

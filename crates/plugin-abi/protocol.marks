@@ -1,0 +1,565 @@
+# What each message of the plugin protocol, and each field that carries a target's identity, is for.
+# protogen reads it and refuses the schema when a line is missing, wrong or left over.
+# No digest covers it. A change needs a review by `hermeticity`, never a protocol number.
+# The marks and their format: tools/protogen/src/marks.rs. `no_key` means that heph folds nothing
+# of the message itself into a key; its reason says where a fact in it still counts. `run_sees` means
+# that a run differs without the field, so no feature may leave it out for an older peer.
+display_only AdmissionWaitEnd
+display_only AdmissionWaitStart
+display_only AdmissionWaitStart.YieldingTo
+display_only AttachEntry
+display_only BuildConfig
+display_only BuildEvent
+display_only CacheCredentialWaitEnd
+display_only CacheCredentialWaitStart
+display_only CacheHitRebuilt
+display_only CacheLookup
+display_only CacheOutcome
+display_only CacheOutcome.Hit
+display_only CacheOutcome.Miss
+display_only ChoiceOrigin
+display_only Diagnostic
+display_only Error
+display_only Error.Absent
+display_only Error.Cancelled
+display_only Error.Cycle
+display_only Error.ProcessFailed
+display_only EventsRequest
+display_only ExecuteEnd
+display_only ExecuteStart
+display_only ExpiryExplanation
+display_only Failure
+display_only FamiliesSkipped
+display_only FileFailed
+display_only Hint
+display_only InputDeclared
+display_only LocalCacheWriteEnd
+display_only LocalCacheWriteStart
+display_only Pool
+display_only PoolUsage
+display_only RemoteCacheDisabled
+display_only RemoteCacheReadEnd
+display_only RemoteCacheReadStart
+display_only RemoteCacheWriteEnd
+display_only RemoteCacheWriteStart
+display_only ResultLockWaitEnd
+display_only ResultLockWaitStart
+display_only ScratchLockWaitEnd
+display_only ScratchLockWaitStart
+display_only ScratchPrepareEnd
+display_only ScratchPrepareStart
+display_only SelectionIncomplete
+display_only SelectionIncomplete.Example
+display_only SelectionIncomplete.Gap
+display_only SourceLocation
+display_only SpecSource
+display_only TargetDoc
+display_only TargetEnd
+display_only TargetEnd.Cancelled
+display_only TargetEnd.FailedAgain
+display_only TargetEnd.NotBuilt
+display_only TargetEnd.Outcome
+display_only TargetEnd.Skipped
+display_only TargetEnd.Succeeded
+display_only TargetOutputs
+display_only TargetOutputs.Group
+display_only TargetStart
+display_only TargetsMatched
+display_only TimedOut
+identity CacheConfig
+identity DeclaredState
+identity DeclaredTarget
+identity Input
+identity Output
+identity RunReply
+identity State
+identity TargetDef
+identity TargetMeta
+identity TargetSpec
+keyed Addr.args
+keyed Addr.name
+keyed Addr.package
+keyed CacheConfig.dependents_key
+keyed CacheConfig.enabled
+keyed CacheConfig.history
+keyed CacheConfig.max_age_local_ms
+keyed CacheConfig.remote_enabled
+keyed ContentFile.out_path
+keyed ContentFile.source_path
+keyed ContentRaw.data
+keyed ContentRaw.executable
+keyed ContentRaw.path
+keyed DeclaredState.provider
+keyed DeclaredState.state
+keyed DeclaredTarget.config
+keyed DeclaredTarget.driver
+keyed DeclaredTarget.name
+keyed DeclaredTarget.params
+keyed DeclaredTarget.transitive
+keyed Dep.group
+keyed Dep.hashed
+keyed Dep.id
+keyed Dep.ref
+keyed Dep.staged
+keyed Env.hashed
+keyed Env.literal
+keyed Env.pass
+keyed Input.annotations
+keyed Input.dep_name
+keyed Input.hashed
+keyed Input.mode
+keyed Input.origin_id
+keyed Input.ref
+keyed Input.role
+keyed Input.source_map
+keyed Input.staged
+keyed Input.staging
+keyed Input.unpack_root
+keyed ListValue.items
+keyed MapValue.entries
+keyed MetaParam.default
+keyed MetaParam.name
+keyed Output.group
+keyed Output.paths
+keyed OutputArtifactRef.file
+keyed OutputArtifactRef.group
+keyed OutputArtifactRef.hashout
+keyed OutputArtifactRef.name
+keyed OutputArtifactRef.raw
+keyed OutputArtifactRef.tar_path
+keyed OutputArtifactRef.type
+keyed Path.codegen_mode
+keyed Path.collect
+keyed Path.dir_path
+keyed Path.file_path
+keyed Path.glob
+keyed RunOutput.artifacts
+keyed RunOutput.host_paths
+keyed RunReply.failure
+keyed RunReply.output
+keyed State.package
+keyed State.provider
+keyed State.state
+keyed TargetAddr.filters
+keyed TargetAddr.output
+keyed TargetAddr.ref
+keyed TargetDef.addr
+keyed TargetDef.cache
+keyed TargetDef.def_hash
+keyed TargetDef.entrypoint
+keyed TargetDef.inputs
+keyed TargetDef.outputs
+keyed TargetDef.support_files
+keyed TargetDef.transparent
+keyed TargetMeta.params
+keyed TargetSpec.addr
+keyed TargetSpec.config
+keyed TargetSpec.driver
+keyed TargetSpec.transitive
+keyed Template.text
+keyed Tool.group
+keyed Tool.hashed
+keyed Tool.id
+keyed Tool.ref
+keyed Transitive.deps
+keyed Transitive.env
+keyed Transitive.tools
+keyed Value.bool_val
+keyed Value.float_val
+keyed Value.int_val
+keyed Value.list_val
+keyed Value.map_val
+keyed Value.null_val
+keyed Value.string_val
+keyed Value.template
+keyed Value.uint_val
+no_key AcceptedField no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key AcceptsReply no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key AcceptsRequest no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key AcquireReply no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key AcquireRequest no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key Acquired no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key AdmitReply no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key AdmitReply.Admitted no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key AdmitRequest no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key Allotment what a run was given, which may not change its output (docs/RESOURCES.md)
+no_key ApplyTransitiveReply carries a spec or a def, which is keyed itself
+no_key ApplyTransitiveRequest carries a spec or a def, which is keyed itself
+no_key ArgList input and terminal of a target that its caller runs, which heph never caches
+no_key ArtifactInfo stands for content that is keyed where an input holds it
+no_key ArtifactOpenReply stands for content that is keyed where an input holds it
+no_key ArtifactOpenRequest stands for content that is keyed where an input holds it
+no_key AssetReply files of the plugin's own; a component that lets them change an output has to put their sha256 into its def hash or declare them as inputs
+no_key AssetReply.Directory files of the plugin's own; a component that lets them change an output has to put their sha256 into its def hash or declare them as inputs
+no_key AssetReply.Directory.Entry files of the plugin's own; a component that lets them change an output has to put their sha256 into its def hash or declare them as inputs
+no_key AssetReply.File files of the plugin's own; a component that lets them change an output has to put their sha256 into its def hash or declare them as inputs
+no_key AssetReply.FileFacts files of the plugin's own; a component that lets them change an output has to put their sha256 into its def hash or declare them as inputs
+no_key AssetRequest files of the plugin's own; a component that lets them change an output has to put their sha256 into its def hash or declare them as inputs
+no_key BackendDecl where stored results are kept, not what they are stored under
+no_key BackendFailure where stored results are kept, not what they are stored under
+no_key BackendOpenReply where stored results are kept, not what they are stored under
+no_key BackendOpenRequest where stored results are kept, not what they are stored under
+no_key BackendOpened where stored results are kept, not what they are stored under
+no_key CallFunctionReply a default or a result becomes an option of a target when a BUILD file uses it, and is keyed there
+no_key CallFunctionRequest a default or a result becomes an option of a target when a BUILD file uses it, and is keyed there
+no_key CallReply a default or a result becomes an option of a target when a BUILD file uses it, and is keyed there
+no_key CallRequest a default or a result becomes an option of a target when a BUILD file uses it, and is keyed there
+no_key CallerProcess input and terminal of a target that its caller runs, which heph never caches
+no_key Cancel a cancelled or timed-out run stores nothing
+no_key CheckReply no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key CheckRequest no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key ChoiceReply no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key ChoiceRequest no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key ChooseReply no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key ChooseRequest no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key CiDetector no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key Claim no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key CloseReply the end of a hook, or what a hook says about itself
+no_key CloseRequest the end of a hook, or what a hook says about itself
+no_key Command a command and its environment: what the target asks for is in its def hash, and what the runner adds follows from runner.json, whose content is a hashed input
+no_key Component names a component; a driver's name reaches keys through TargetSpec.driver
+no_key ConfigEntry no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key ConfigSection no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key CreateConfig a plugin's options change what its components answer, and heph keys none of them: each component has to put what counts into its specs and def hashes
+no_key CreateReply says which side is talking, or carries what the two agreed on
+no_key CreateRequest says which side is talking, or carries what the two agreed on
+no_key CredentialDecl no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key CredentialMount a run sees a credential that no key covers: a credential input is never hashed, and may not select content
+no_key DescribeSignInReply no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key DescribeSignInRequest no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key DriverDecl forwards_transitive adds inputs to the defs of dependents, and those are keyed; the rest is about how a run is watched
+no_key EnvClaim no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key EnvList input and terminal of a target that its caller runs, which heph never caches
+no_key EnvName no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key EnvReply no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key EnvRequest no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key EnvVar a command and its environment: what the target asks for is in its def hash, and what the runner adds follows from runner.json, whose content is a hashed input
+no_key EventRequest a run's output on its way to the log, and how the run goes on; heph stores none of it as a result
+no_key EventRequest.ClockStarted a run's output on its way to the log, and how the run goes on; heph stores none of it as a result
+no_key EventRequest.ClockStopped a run's output on its way to the log, and how the run goes on; heph stores none of it as a result
+no_key EventRequest.Exited a run's output on its way to the log, and how the run goes on; heph stores none of it as a result
+no_key EventRequest.Stopped a run's output on its way to the log, and how the run goes on; heph stores none of it as a result
+no_key EventsReply the end of a hook, or what a hook says about itself
+no_key ExistsReply moves stored results under names that heph made from their keys, and may not change their bytes
+no_key ExistsReply.Object moves stored results under names that heph made from their keys, and may not change their bytes
+no_key ExistsRequest moves stored results under names that heph made from their keys, and may not change their bytes
+no_key FnSignature a default or a result becomes an option of a target when a BUILD file uses it, and is keyed there
+no_key FoundTarget carries a spec or states, which are keyed themselves
+no_key FunctionDecl a default or a result becomes an option of a target when a BUILD file uses it, and is keyed there
+no_key GetReply carries a spec or states, which are keyed themselves
+no_key GetReply.NotFound carries a spec or states, which are keyed themselves
+no_key GetRequest a request for targets or packages, whose answers are keyed as specs and as the inputs of whoever queries them
+no_key GetToFileReply moves stored results under names that heph made from their keys, and may not change their bytes
+no_key GetToFileReply.Written moves stored results under names that heph made from their keys, and may not change their bytes
+no_key GetToFileRequest moves stored results under names that heph made from their keys, and may not change their bytes
+no_key HelperCall no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key HelperDecl no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key HookDecl the end of a hook, or what a hook says about itself
+no_key HostEndpoint how a run reaches heph's own listener, which may not reach an output
+no_key HostEndpoint.HelperSocket how a run reaches heph's own listener, which may not reach an output
+no_key HostRewrite where stored results are kept, not what they are stored under
+no_key HostRouteReply how a run reaches heph's own listener, which may not reach an output
+no_key HostRouteReply.Direct how a run reaches heph's own listener, which may not reach an output
+no_key HostRouteReply.Unreachable how a run reaches heph's own listener, which may not reach an output
+no_key HostRouteRequest how a run reaches heph's own listener, which may not reach an output
+no_key HttpRequest no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key HttpResponse no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key HttpResponse.Header no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key HttpsHost where stored results are kept, not what they are stored under
+no_key IdTokenProvider no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key InputEntries the key covers the content of the files; where they lie is in no key and may not reach an output
+no_key InputEntry the key covers the content of the files; where they lie is in no key and may not reach an output
+no_key ListNamesReply moves stored results under names that heph made from their keys, and may not change their bytes
+no_key ListNamesReply.Names moves stored results under names that heph made from their keys, and may not change their bytes
+no_key ListNamesRequest moves stored results under names that heph made from their keys, and may not change their bytes
+no_key ListPackagesReply decides which targets a query finds, and those are keyed as the inputs of whoever depends on the query
+no_key ListPackagesRequest a request for targets or packages, whose answers are keyed as specs and as the inputs of whoever queries them
+no_key ListReply decides which targets a query finds, and those are keyed as the inputs of whoever depends on the query
+no_key ListRequest a request for targets or packages, whose answers are keyed as specs and as the inputs of whoever queries them
+no_key ListedFacts decides which targets a query finds, and those are keyed as the inputs of whoever depends on the query
+no_key ListedTarget decides which targets a query finds, and those are keyed as the inputs of whoever depends on the query
+no_key ListenerDecl no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key ListenerHandle no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key LogField log lines, which heph only writes out
+no_key LogFilter chooses which log lines are sent
+no_key LogFilter.Directive chooses which log lines are sent
+no_key LogRequest log lines, which heph only writes out
+no_key LoginReply no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key LoginReply.Selection no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key LoginRequest no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key Loopback how a run reaches heph's own listener, which may not reach an output
+no_key Matcher decides which targets a query finds, and those are keyed as the inputs of whoever depends on the query
+no_key MatcherList decides which targets a query finds, and those are keyed as the inputs of whoever depends on the query
+no_key Material no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key MaterialKind no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key MaterialKind.Field no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key MaterialReply where stored results are kept, not what they are stored under
+no_key MaterialRequest where stored results are kept, not what they are stored under
+no_key MergeDecl no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key MergeReply no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key MergeRequest no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key MergeRequest.Part no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key NeedsLogin no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key NeedsLogin.Command no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key NextInputReply input and terminal of a target that its caller runs, which heph never caches
+no_key NextInputReply.Continue input and terminal of a target that its caller runs, which heph never caches
+no_key NextInputReply.StdinEnd input and terminal of a target that its caller runs, which heph never caches
+no_key NextInputRequest input and terminal of a target that its caller runs, which heph never caches
+no_key NoObject where stored results are kept, not what they are stored under
+no_key NoteDepReply what a provider is told of other targets while it answers, whose answer is keyed as a spec
+no_key NoteDepRequest what a provider is told of other targets while it answers, whose answer is keyed as a spec
+no_key PackagePagesNextReply decides which targets a query finds, and those are keyed as the inputs of whoever depends on the query
+no_key PackagePagesNextRequest a request for targets or packages, whose answers are keyed as specs and as the inputs of whoever queries them
+no_key Param a default or a result becomes an option of a target when a BUILD file uses it, and is keyed there
+no_key ParamType option names and types reach only the def hash of heph's build-lint-check, which computes it from what heph received, so an option or type that is left out is neither checked nor hashed
+no_key ParamType.Named option names and types reach only the def hash of heph's build-lint-check, which computes it from what heph received, so an option or type that is left out is neither checked nor hashed
+no_key ParamType.Struct option names and types reach only the def hash of heph's build-lint-check, which computes it from what heph received, so an option or type that is left out is neither checked nor hashed
+no_key ParamType.Struct.Field option names and types reach only the def hash of heph's build-lint-check, which computes it from what heph received, so an option or type that is left out is neither checked nor hashed
+no_key ParamType.Union option names and types reach only the def hash of heph's build-lint-check, which computes it from what heph received, so an option or type that is left out is neither checked nor hashed
+no_key ParseReply carries a spec or a def, which is keyed itself
+no_key ParseRequest carries a spec or a def, which is keyed itself
+no_key PrepareExecReply a command and its environment: what the target asks for is in its def hash, and what the runner adds follows from runner.json, whose content is a hashed input
+no_key PrepareExecRequest a command and its environment: what the target asks for is in its def hash, and what the runner adds follows from runner.json, whose content is a hashed input
+no_key PresentReply no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key PresentRequest no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key PresenterDecl no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key ProviderDecl for the editor and for checking addresses
+no_key ProviderProbeReply carries a spec or states, which are keyed themselves
+no_key ProviderProbeRequest a request for targets or packages, whose answers are keyed as specs and as the inputs of whoever queries them
+no_key PutFromFileReply moves stored results under names that heph made from their keys, and may not change their bytes
+no_key PutFromFileReply.Stored moves stored results under names that heph made from their keys, and may not change their bytes
+no_key PutFromFileRequest moves stored results under names that heph made from their keys, and may not change their bytes
+no_key QueryReply what a provider is told of other targets while it answers, whose answer is keyed as a spec
+no_key QueryRequest what a provider is told of other targets while it answers, whose answer is keyed as a spec
+no_key ReadRequest stands for content that is keyed where an input holds it
+no_key ReadSmallReply moves stored results under names that heph made from their keys, and may not change their bytes
+no_key ReadSmallReply.Object moves stored results under names that heph made from their keys, and may not change their bytes
+no_key ReadSmallRequest moves stored results under names that heph made from their keys, and may not change their bytes
+no_key ResolvedPart a value for a reference: the reference's text is keyed but for the address in a read or a src, whose value is keyed through its input, and a runtime_read, resource or endpoint value by nothing, on purpose
+no_key ResolvedReference a value for a reference: the reference's text is keyed but for the address in a read or a src, whose value is keyed through its input, and a runtime_read, resource or endpoint value by nothing, on purpose
+no_key ResolvedTemplate a value for a reference: the reference's text is keyed but for the address in a read or a src, whose value is keyed through its input, and a runtime_read, resource or endpoint value by nothing, on purpose
+no_key ResolvesReply no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key ResolvesRequest no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key RespondReply no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key RespondRequest no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key ResultReply what a provider is told of other targets while it answers, whose answer is keyed as a spec
+no_key ResultRequest what a provider is told of other targets while it answers, whose answer is keyed as a spec
+no_key RunCommandReply no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key RunCommandRequest no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key RunInput the key covers the input it belongs to; paths and source_addr are not in the key and may not reach an output
+no_key RunInteractiveReply no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key RunInteractiveReply.TimedOut no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key RunInteractiveRequest no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key RunOptions input and terminal of a target that its caller runs, which heph never caches
+no_key RunOptions.Captured input and terminal of a target that its caller runs, which heph never caches
+no_key RunOptions.Inherited input and terminal of a target that its caller runs, which heph never caches
+no_key RunOptions.Terminal input and terminal of a target that its caller runs, which heph never caches
+no_key RunRequest a run sees paths, its allotment, scratch directories and credentials here that no key covers, and none may reach an output; its def and inputs are keyed themselves
+no_key RunnerDecl how heph uses a runner; the runner itself is keyed as an input, by the content of runner.json
+no_key RunnerPrepareReply a command and its environment: what the target asks for is in its def hash, and what the runner adds follows from runner.json, whose content is a hashed input
+no_key RunnerPrepareRequest a command and its environment: what the target asks for is in its def hash, and what the runner adds follows from runner.json, whose content is a hashed input
+no_key Schema option names and types reach only the def hash of heph's build-lint-check, which computes it from what heph received, so an option or type that is left out is neither checked nor hashed
+no_key SchemaField option names and types reach only the def hash of heph's build-lint-check, which computes it from what heph received, so an option or type that is left out is neither checked nor hashed
+no_key ScratchMount a run sees a directory that no key covers: a scratch input is never hashed, and its content may not decide an output
+no_key ServeReply no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key ServeRequest no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key SessionLife no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key SetLogFilterRequest chooses which log lines are sent
+no_key SettingDecl no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key ShutdownReply how heph uses a runner; the runner itself is keyed as an input, by the content of runner.json
+no_key ShutdownRequest how heph uses a runner; the runner itself is keyed as an input, by the content of runner.json
+no_key SignInDecl no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key SignInStatusReply no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key SignInStatusReply.Choice no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key SignInStatusRequest no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key SignalDispositionEntry input and terminal of a target that its caller runs, which heph never caches
+no_key SourceContext no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key SourceDecl no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key SourceMapEntry the key covers the addresses, through Input.source_map
+no_key SourceProbeReply no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key SourceProbeReply.Applies no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key SourceProbeReply.Skip no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key SourceProbeRequest no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key StateReadReply no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key StateReadRequest no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key StateRemoveReply no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key StateRemoveRequest no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key StateWriteReply no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key StateWriteRequest no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key StatesAtReply what a provider is told of other targets while it answers, whose answer is keyed as a spec
+no_key StatesAtRequest what a provider is told of other targets while it answers, whose answer is keyed as a spec
+no_key StatesUnderReply what a provider is told of other targets while it answers, whose answer is keyed as a spec
+no_key StatesUnderRequest what a provider is told of other targets while it answers, whose answer is keyed as a spec
+no_key StderrReply a run's output on its way to the log, and how the run goes on; heph stores none of it as a result
+no_key StdoutReply a run's output on its way to the log, and how the run goes on; heph stores none of it as a result
+no_key StringSet decides which targets a query finds, and those are keyed as the inputs of whoever depends on the query
+no_key TargetPagesNextReply decides which targets a query finds, and those are keyed as the inputs of whoever depends on the query
+no_key TargetPagesNextRequest a request for targets or packages, whose answers are keyed as specs and as the inputs of whoever queries them
+no_key TrackProcessRequest only which processes heph ends when it goes
+no_key UntrackProcessRequest only which processes heph ends when it goes
+no_key WriteSmallReply moves stored results under names that heph made from their keys, and may not change their bytes
+no_key WriteSmallReply.Stored moves stored results under names that heph made from their keys, and may not change their bytes
+no_key WriteSmallRequest moves stored results under names that heph made from their keys, and may not change their bytes
+no_key YieldsReply no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key YieldsReply.Names no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key YieldsReply.Unknown no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key YieldsRequest no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+not_keyed Approval.notice
+not_keyed Approval.required
+not_keyed DeclaredTarget.approval
+not_keyed DeclaredTarget.attach
+not_keyed DeclaredTarget.doc
+not_keyed DeclaredTarget.endpoints
+not_keyed DeclaredTarget.labels
+not_keyed EndpointDecl.name
+not_keyed EndpointDecl.port
+not_keyed EndpointDecl.program_addr
+not_keyed EndpointDecl.protocol
+not_keyed Entrypoint.accepts_args
+not_keyed Entrypoint.offers_pty
+not_keyed Entrypoint.workdir
+not_keyed ExitStatus.code
+not_keyed ExitStatus.signal
+not_keyed FailureOutput.group
+not_keyed FailureOutput.paths
+not_keyed Input.declared
+not_keyed Input.tool_hint
+not_keyed PathContent.dir_path
+not_keyed PathContent.file_path
+not_keyed PathContent.glob
+not_keyed Reference.kind
+not_keyed Reference.text
+not_keyed RunFailure.artifacts
+not_keyed RunFailure.error
+not_keyed RunFailure.exit
+not_keyed TargetDef.failure_outputs
+not_keyed TargetDef.labels
+not_keyed TargetDef.raw_def
+not_keyed TargetDef.resources
+not_keyed TargetDef.strict_references
+not_keyed TargetDef.timeout_ms
+not_keyed TargetMeta.attach
+not_keyed TargetMeta.doc
+not_keyed TargetMeta.endpoints
+not_keyed TargetMeta.listed_args
+not_keyed TargetSpec.approval
+not_keyed TargetSpec.labels
+not_keyed TargetSpec.source
+not_keyed Template.parts
+not_keyed TemplatePart.reference
+not_keyed TemplatePart.text
+run_sees Allotment.pools nothing puts it in the key: what a run was given may not change its output (docs/RESOURCES.md)
+run_sees ApplyTransitiveRequest.target_def its own fields say what puts them in the key
+run_sees ApplyTransitiveRequest.transitive TargetDef.def_hash is keyed, and the driver has to cover in it what counts
+run_sees ArgList.args heph never caches what its caller runs
+run_sees AssetReply.Directory.Entry.facts nothing puts it in the key but the driver, which covers in TargetDef.def_hash what it reads from an asset
+run_sees AssetReply.Directory.Entry.path nothing puts it in the key but the driver, which covers in TargetDef.def_hash what it reads from an asset
+run_sees AssetReply.Directory.files nothing puts it in the key but the driver, which covers in TargetDef.def_hash what it reads from an asset
+run_sees AssetReply.Directory.root nothing puts it in the key: a path of this machine may not reach an output
+run_sees AssetReply.File.facts nothing puts it in the key but the driver, which covers in TargetDef.def_hash what it reads from an asset
+run_sees AssetReply.File.path nothing puts it in the key: a path of this machine may not reach an output
+run_sees AssetReply.FileFacts.executable nothing puts it in the key but the driver, which covers in TargetDef.def_hash what it reads from an asset
+run_sees AssetReply.FileFacts.sha256 nothing puts it in the key but the driver, which covers in TargetDef.def_hash what it reads from an asset
+run_sees AssetReply.directory nothing puts it in the key but the driver, which covers in TargetDef.def_hash what it reads from an asset
+run_sees AssetReply.file nothing puts it in the key but the driver, which covers in TargetDef.def_hash what it reads from an asset
+run_sees CallerProcess.blocked_signals heph never caches what its caller runs
+run_sees CallerProcess.dispositions heph never caches what its caller runs
+run_sees CallerProcess.nofile heph never caches what its caller runs
+run_sees Command.args the def hash covers what the target asks for, and the content of runner.json what the runner adds
+run_sees Command.cwd nothing puts it in the key: a path of this machine may not reach an output
+run_sees Command.env the def hash covers what the target asks for, and the content of runner.json what the runner adds
+run_sees Command.program the def hash covers what the target asks for, and the content of runner.json what the runner adds
+run_sees CredentialMount.env nothing puts it in the key: a credential may not select content (docs/CREDENTIALS.md)
+run_sees CredentialMount.netrc nothing puts it in the key: a credential may not select content (docs/CREDENTIALS.md)
+run_sees CredentialMount.path_prefix nothing puts it in the key: a credential may not select content (docs/CREDENTIALS.md)
+run_sees CredentialMount.redact nothing puts it in the key: a driver keeps these values out of what it returns, and one that misses some could store a secret
+run_sees DeclaredTarget.endpoints heph never caches an entrypoint, and no other target has endpoints
+run_sees EndpointDecl.name heph never caches an entrypoint, and no other target has endpoints
+run_sees EndpointDecl.port heph never caches an entrypoint, and no other target has endpoints
+run_sees Entrypoint.accepts_args heph never caches an entrypoint
+run_sees Entrypoint.offers_pty heph never caches an entrypoint
+run_sees Entrypoint.workdir heph never caches an entrypoint
+run_sees EnvList.vars heph never caches what its caller runs
+run_sees EnvVar.key the def hash covers what the target asks for, and the content of runner.json what the runner adds
+run_sees EnvVar.value the def hash covers what the target asks for, and the content of runner.json what the runner adds
+run_sees InputEntries.entries the key covers the content of the files; where they lie may not reach an output
+run_sees InputEntry.kind the key covers the content of the files; how they are staged may not reach an output
+run_sees InputEntry.path the key covers the content of the files; where they lie may not reach an output
+run_sees InputEntry.source nothing puts it in the key: a path of this machine may not reach an output
+run_sees NextInputReply.cont heph never caches what its caller runs
+run_sees NextInputReply.signal heph never caches what its caller runs
+run_sees NextInputReply.stdin heph never caches what its caller runs
+run_sees NextInputReply.stdin_end heph never caches what its caller runs, and a build's run has no input
+run_sees ParseRequest.target_spec its own fields say what puts them in the key
+run_sees PrepareExecReply.command the def hash covers what the target asks for, and the content of runner.json what the runner adds
+run_sees PrepareExecRequest.command the def hash covers what the target asks for, and the content of runner.json what the runner adds
+run_sees PrepareExecRequest.path_fallback nothing puts it in the key but the driver, which covers in TargetDef.def_hash what it adds to PATH
+run_sees PrepareExecRequest.path_suffix nothing puts it in the key but the driver, which covers in TargetDef.def_hash what it adds to PATH
+run_sees PrepareExecRequest.runner_origin_id Input.origin_id is keyed, and the content of runner.json is that input's
+run_sees PrepareExecRequest.tty heph never caches what its caller runs, and no other process of a target has a terminal
+run_sees Reference.kind Template.text is keyed and holds it
+run_sees Reference.text Template.text is keyed and holds it, but for the address in a read or a src, whose content is keyed through its input
+run_sees ResolvedPart.reference Template.text is keyed but for the address in a read or a src, whose value is keyed through its input, and a runtime_read, resource or endpoint value is by nothing, on purpose
+run_sees ResolvedPart.text Template.text is keyed and holds it
+run_sees ResolvedReference.text Template.text is keyed and holds it, but for the address in a read or a src, whose content is keyed through its input
+run_sees ResolvedReference.value a read or src value is keyed through its input, and a runtime_read, resource or endpoint value by nothing, on purpose
+run_sees ResolvedTemplate.parts Template.text is keyed but for the address in a read or a src, whose value is keyed through its input, and a runtime_read, resource or endpoint value is by nothing, on purpose
+run_sees ResolvedTemplate.text Template.text is keyed, but for the address in a read or a src, whose content is keyed through its input
+run_sees RunInput.annotations Input.annotations is keyed
+run_sees RunInput.entries_file the key covers the content of the files; where they lie may not reach an output
+run_sees RunInput.entries_inline the key covers the content of the files; where they lie may not reach an output
+run_sees RunInput.filters TargetAddr.filters is keyed
+run_sees RunInput.hashout the key holds it; for an input that is not hashed, or that the key covers by something else, it is absent
+run_sees RunInput.origin_id Input.origin_id is keyed
+run_sees RunInput.source_addr nothing puts it in the key: it is for messages, and may not reach an output
+run_sees RunInput.type the key covers the type of each artifact of a hashed input
+run_sees RunInput.unpack_dir Input.unpack_root is keyed, and the path of this machine may not reach an output
+run_sees RunOptions.Inherited.caller heph never caches what its caller runs
+run_sees RunOptions.Terminal.caller heph never caches what its caller runs
+run_sees RunOptions.Terminal.path heph never caches what its caller runs
+run_sees RunOptions.args heph never caches what its caller runs
+run_sees RunOptions.base_env heph never caches what its caller runs
+run_sees RunOptions.captured heph never caches what its caller runs, and any other run is captured
+run_sees RunOptions.cwd heph never caches what its caller runs
+run_sees RunOptions.inherited heph never caches what its caller runs
+run_sees RunOptions.terminal heph never caches what its caller runs
+run_sees RunRequest.allotment nothing puts it in the key: what a run was given may not change its output (docs/RESOURCES.md)
+run_sees RunRequest.credentials nothing puts it in the key: a credential may not select content (docs/CREDENTIALS.md)
+run_sees RunRequest.hashin it is the key
+run_sees RunRequest.inputs the key covers the hashed inputs they belong to
+run_sees RunRequest.options heph never caches what its caller runs
+run_sees RunRequest.sandbox_dir nothing puts it in the key: a path of this machine may not reach an output
+run_sees RunRequest.sandbox_pkg_dir nothing puts it in the key: a path of this machine may not reach an output
+run_sees RunRequest.sandbox_ws_dir nothing puts it in the key: a path of this machine may not reach an output
+run_sees RunRequest.scratch nothing puts it in the key: the content of a scratch directory may not decide an output
+run_sees RunRequest.source_map_file Input.source_map is keyed, and with it the addresses that the file holds
+run_sees RunRequest.target its own fields say what puts them in the key
+run_sees RunRequest.templates Template.text is keyed but for the address in a read or a src, whose value is keyed through its input, and a runtime_read, resource or endpoint value is by nothing, on purpose
+run_sees RunRequest.tree_root_path nothing puts it in the key: a path of this machine may not reach an output
+run_sees RunnerPrepareReply.command the def hash covers what the target asks for, and the content of runner.json what the runner adds
+run_sees RunnerPrepareRequest.addr nothing puts it in the key: two environments with one fingerprint give a target the same
+run_sees RunnerPrepareRequest.command the def hash covers what the target asks for
+run_sees RunnerPrepareRequest.config the content of runner.json is a hashed input
+run_sees RunnerPrepareRequest.fingerprint the content of runner.json is a hashed input
+run_sees RunnerPrepareRequest.tty heph never caches what its caller runs, and no other process of a target has a terminal
+run_sees RunnerPrepareRequest.visible_dirs nothing puts it in the key: a path of this machine may not reach an output
+run_sees ScratchMount.dir nothing puts it in the key: the content of a scratch directory may not decide an output
+run_sees ScratchMount.env nothing puts it in the key: the content of a scratch directory may not decide an output
+run_sees ScratchMount.path nothing puts it in the key: the content of a scratch directory may not decide an output
+run_sees SignalDispositionEntry.disposition heph never caches what its caller runs
+run_sees SignalDispositionEntry.signal heph never caches what its caller runs
+run_sees SourceMapEntry.addr the key covers the addresses, through Input.source_map
+run_sees SourceMapEntry.path the key covers the content of the files; where they lie may not reach an output
+run_sees TargetDef.raw_def TargetDef.def_hash is keyed, and the driver has to cover in it what counts
+run_sees TargetMeta.endpoints heph never caches an entrypoint, and no other target has endpoints
+run_sees Template.parts Template.text is keyed and holds it, but for the address in a read or a src, whose content is keyed through its input
+run_sees TemplatePart.reference Template.text is keyed and holds it, but for the address in a read or a src, whose content is keyed through its input
+run_sees TemplatePart.text Template.text is keyed and holds it
+run_unseen ApplyTransitiveRequest.request_id names heph's own request, and stands in nothing a target gets
+run_unseen ArtifactInfo.path the same bytes are read through artifact.open
+run_unseen CredentialMount.addr for messages only
+run_unseen ParseRequest.request_id names heph's own request, and stands in nothing a target gets
+run_unseen RunRequest.request_id names heph's own request, and stands in nothing a target gets
+run_unseen RunRequest.run where a run's output and events go
+run_unseen RunnerPrepareRequest.request_id names heph's own request, and stands in nothing a target gets
+run_unseen ScratchMount.addr for messages only

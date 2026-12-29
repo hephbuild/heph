@@ -1,0 +1,52 @@
+edition = "2024";
+
+// Hooks: components that are told what a build does and answer nothing. What they are told is in
+// `event.proto`.
+package heph.protocol;
+
+import "protocol/event.proto";
+import "protocol/options.proto";
+
+service Hook {
+  option (heph.object) = {
+    name: "hook"
+    exported_by: PLUGIN
+    kind: "hook"
+    component: true
+  };
+
+  // The next events. heph calls again only after the reply, and keeps what happens meanwhile, however
+  // much it is; the build does not wait. A hook replies as soon as it has taken the events in, and does
+  // slow work by itself.
+  rpc Events(EventsRequest) returns (EventsReply) {
+    option (heph.op) = {
+      id: 13
+      kind: START
+      feature: "hook"
+    };
+  }
+
+  // There are no more events. The hook finishes what it still has to do, such as its last write, and
+  // then replies: heph waits for the reply before it exits, but not forever.
+  rpc Close(CloseRequest) returns (CloseReply) {
+    option (heph.op) = {
+      id: 14
+      kind: START
+      feature: "hook"
+    };
+  }
+}
+
+// A hook has no facts to declare.
+message HookDecl {}
+
+message EventsRequest {
+  // In order. 1024 at most.
+  repeated BuildEvent events = 1;
+}
+
+message EventsReply {}
+
+message CloseRequest {}
+
+message CloseReply {}

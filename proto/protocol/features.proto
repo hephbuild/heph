@@ -1,0 +1,160 @@
+edition = "2024";
+
+// Every feature of the plugin protocol. A name is shown to users and never changes.
+package heph.protocol;
+
+import "protocol/options.proto";
+
+option (heph.declare) = {
+  name: "provider"
+  since: 1
+  side: PLUGIN
+  absent: {
+    refuse: {}
+  }
+  effect: "a plugin that provides targets is not loaded"
+};
+option (heph.declare) = {
+  name: "driver"
+  since: 1
+  side: PLUGIN
+  absent: {
+    drop: {old_meaning: "the plugin is loaded without its drivers, and a target that names one of them fails and says why"}
+  }
+  effect: "targets cannot use the plugin's drivers"
+};
+option (heph.declare) = {
+  name: "function"
+  since: 1
+  side: PLUGIN
+  absent: {
+    drop: {}
+  }
+  effect: "a plugin's functions are not there in BUILD files"
+};
+option (heph.declare) = {
+  name: "hook"
+  since: 1
+  side: PLUGIN
+  absent: {
+    drop: {}
+  }
+  effect: "a plugin's hooks are not told what a build does"
+};
+option (heph.declare) = {
+  name: "runner"
+  since: 1
+  side: PLUGIN
+  absent: {
+    drop: {old_meaning: "the plugin is loaded without its runners, and a target whose runner.json names one of them fails and says why"}
+  }
+  effect: "targets cannot run in the environments of the plugin's runners"
+};
+option (heph.declare) = {
+  name: "credential_presenter"
+  since: 1
+  side: PLUGIN
+  absent: {
+    drop: {old_meaning: "the plugin is loaded without its credential presenters, and a credential that names one of them fails and says why"}
+  }
+  effect: "a plugin's credential presenters are not there"
+};
+option (heph.declare) = {
+  name: "credential_source"
+  since: 1
+  side: PLUGIN
+  absent: {
+    drop: {old_meaning: "the plugin is loaded without its credential sources, and a credential that names one of them fails and says why"}
+  }
+  effect: "a plugin's credential sources are not there"
+};
+option (heph.declare) = {
+  name: "cache_backend"
+  since: 1
+  side: PLUGIN
+  absent: {
+    drop: {old_meaning: "the plugin is loaded without its cache backends, and a cache with a scheme that one of them serves is refused, which says why"}
+  }
+  effect: "caches cannot be on the stores that the plugin serves"
+};
+option (heph.declare) = {
+  name: "runner.host_route"
+  since: 1
+  side: PLUGIN
+  scope: COMPONENT
+  absent: {
+    default: {reply: "{\"unreachable\": {\"reason\": \"the runner does not say how a target that it runs reaches heph\"}}"}
+  }
+  effect: "a credential that a target gets by a connection to heph cannot be used with the runner"
+};
+option (heph.declare) = {
+  name: "credential_presenter.merge"
+  since: 1
+  side: PLUGIN
+  scope: COMPONENT
+  absent: {
+    refuse: {}
+  }
+  effect: "a credential presenter cannot put several credentials into one file"
+};
+option (heph.declare) = {
+  name: "credential_presenter.helper"
+  since: 1
+  side: PLUGIN
+  scope: COMPONENT
+  absent: {
+    refuse: {}
+  }
+  effect: "a credential presenter cannot be used as a helper"
+};
+option (heph.declare) = {
+  name: "credential_presenter.listener"
+  since: 1
+  side: PLUGIN
+  scope: COMPONENT
+  absent: {
+    refuse: {}
+  }
+  effect: "a credential presenter cannot answer over HTTP"
+};
+option (heph.declare) = {
+  name: "credential_source.sign_in"
+  since: 1
+  side: PLUGIN
+  scope: COMPONENT
+  absent: {
+    refuse: {}
+  }
+  effect: "`heph auth login` cannot sign in to a credential source"
+};
+option (heph.declare) = {
+  name: "artifact.local_path"
+  since: 1
+  side: HEPH
+  link: true
+  absent: {
+    drop: {old_meaning: "the artifact has no path, and the plugin reads the same bytes through artifact.open"}
+  }
+  effect: "a plugin reads artifacts piece by piece instead of opening them on disk"
+};
+option (heph.declare) = {
+  name: "plugin.assets"
+  since: 1
+  side: HEPH
+  link: true
+  absent: {
+    refuse: {}
+  }
+  effect: "a plugin cannot read the assets that its manifest lists"
+};
+option (heph.declare) = {
+  name: "run.attached"
+  since: 1
+  side: HEPH
+  link: true
+  absent: {
+    refuse: {}
+  }
+  effect: "a target cannot be started in the caller's place, with its terminal, arguments and environment"
+};
+option (heph.unused_op) = 43;
