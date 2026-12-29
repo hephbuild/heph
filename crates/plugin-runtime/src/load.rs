@@ -7,6 +7,7 @@ use crate::components::provider::RemoteProvider;
 use crate::components::{backend, driver, function, hook, presenter, runner, source};
 pub use crate::config::Load;
 use crate::connection::{self, Implements, PluginConnection};
+use crate::errors::HephProtocol;
 pub use crate::hold::ProcessHold;
 use crate::hold::Processes;
 use crate::kinds;
@@ -30,7 +31,7 @@ use plugin_abi::feature::{Feature, Side};
 use plugin_abi::link::{ConnectError, Connected, ErrorEncoder, Link, Object};
 use plugin_abi::op::ReplyIn;
 use plugin_abi::protocol::ops::{self, heph, plugin};
-use plugin_abi::protocol::{PluginProtocol, Requires, features, heph_hello, pb};
+use plugin_abi::protocol::{Requires, features, heph_hello, pb};
 use plugin_abi::session::{self, Cx, Limits, Protocol as _, Remote, Session};
 use plugin_link_native::NativePlugin;
 pub use plugin_link_native::{LoadError, Reason};
@@ -184,10 +185,10 @@ pub fn required(path: &Path) -> anyhow::Result<Requires> {
         full: &full,
         features: features::ALL,
         switches: &Switches::default(),
-        over: PluginProtocol::over(library.link()),
+        over: HephProtocol::over(library.link()),
     };
     let ours = offer.hello().encode();
-    let error = session::encode_error::<PluginProtocol>;
+    let error = session::encode_error::<HephProtocol>;
     let said = match library.connect(&ours, Arc::new(Nobody), error) {
         Ok(connected) => Hello::decode(&connected.hello),
         // A plugin that wants another heph says who it is all the same.
@@ -274,7 +275,7 @@ fn over(
         full: &hello,
         features: features::ALL,
         switches: &load.switches,
-        over: PluginProtocol::over(link),
+        over: HephProtocol::over(link),
     };
     let config = load.to_pb(logs::plugin_log_filter());
     let config = config.with_context(|| format!("the settings of the plugin `{name}`"))?;
@@ -299,7 +300,7 @@ fn over(
         said = connected.hello.to_vec();
         Ok(connected)
     };
-    let shaken = session::connect::<PluginProtocol>(id, &offer, &limits, route, connect)?;
+    let shaken = session::connect::<HephProtocol>(id, &offer, &limits, route, connect)?;
     let plugin = Hello::decode(&said).map_err(|why| id.broken(&why.to_string()))?;
     if let Some(declared) = declared {
         declared.check_library(id, &plugin)?;
@@ -521,7 +522,7 @@ mod tests {
             full: &heph,
             features: features::ALL,
             switches: &Switches::default(),
-            over: PluginProtocol::over(Link::C { layer: 1 }),
+            over: HephProtocol::over(Link::C { layer: 1 }),
         };
         offer.settle(&plugin).expect("a connection")
     }

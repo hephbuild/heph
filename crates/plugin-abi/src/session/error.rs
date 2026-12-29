@@ -157,14 +157,21 @@ pub fn write_text<M: ErrorMessage>(text: &str) -> Vec<u8> {
 
 /// `error` for a peer with these features.
 pub fn to_message<M: ErrorMessage>(error: &anyhow::Error, features: &Features) -> M {
-    to_message_with(error, features, M::ARMS)
+    to_message_with(error, features, M::ARMS, None)
 }
 
+/// Takes out of a text what the other side must not read.
+pub type Blank<'b> = &'b dyn Fn(&mut String);
+
 /// The same for a side that sends only some of [`ErrorMessage::ARMS`]. The others are text.
+///
+/// `blank` sees each text whole, before it is cut, and the arm's [words](ErrorMessage::words) too. What
+/// the arm is stays as it was.
 pub fn to_message_with<M: ErrorMessage>(
     error: &anyhow::Error,
     features: &Features,
     arms: &[Arm<M::Typed>],
+    blank: Option<Blank<'_>>,
 ) -> M {
     let links = M::links(error);
     let mut arms = arms.iter().flat_map(|arm| {
@@ -174,9 +181,15 @@ pub fn to_message_with<M: ErrorMessage>(
     let sent = arms.find_map(|(at, typed)| Some((at, for_peer::<M>(typed, features)?)));
 
     let mut frames: Vec<String> = links.iter().map(Link::text).collect();
-    let Some((at, typed)) = sent else {
+    if let Some(blank) = blank {
+        frames.iter_mut().for_each(blank);
+    }
+    let Some((at, mut typed)) = sent else {
         return pack(frames, None, Vec::new());
     };
+    if let Some(blank) = blank {
+        M::words(&mut typed).texts.into_iter().for_each(blank);
+    }
     // Its own text is in the arm.
     let causes = frames.drain(at..).skip(1).collect();
     pack(frames, Some(typed), causes)

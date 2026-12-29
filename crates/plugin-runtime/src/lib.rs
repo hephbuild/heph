@@ -15,6 +15,7 @@ mod call;
 pub mod components;
 mod config;
 pub mod connection;
+mod errors;
 mod hold;
 pub mod host;
 mod kinds;

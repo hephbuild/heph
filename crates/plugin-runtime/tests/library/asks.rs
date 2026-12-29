@@ -313,6 +313,71 @@ async fn a_question_that_fails_is_named() {
     }
 }
 
+/// heph, that has no answer because another plugin fails with this text.
+struct Relays {
+    other: Held<RemoteProvider>,
+    says: String,
+}
+
+impl Relays {
+    async fn fails<T>(&self) -> anyhow::Result<T> {
+        Err(failure(&self.other, request_for(about("quotes", &self.says))).await)
+    }
+}
+
+fn request_for(addr: Addr) -> GetRequest {
+    GetRequest {
+        addr,
+        ..request("//a:asked")
+    }
+}
+
+impl ProviderExecutor for Relays {
+    fn result<'a>(&'a self, _: &'a Addr) -> BoxFuture<'a, anyhow::Result<Arc<EResult>>> {
+        Box::pin(self.fails())
+    }
+
+    fn query<'a>(
+        &'a self,
+        _: &'a Matcher,
+        _: &'a [String],
+    ) -> BoxFuture<'a, anyhow::Result<Vec<Addr>>> {
+        Box::pin(self.fails())
+    }
+
+    fn states_under<'a>(&'a self, _: &'a PkgBuf) -> BoxFuture<'a, anyhow::Result<Vec<State>>> {
+        Box::pin(self.fails())
+    }
+
+    fn states_at<'a>(&'a self, _: &'a PkgBuf) -> BoxFuture<'a, anyhow::Result<Vec<State>>> {
+        Box::pin(self.fails())
+    }
+}
+
+/// Two plugins: one fails with a secret that heph knows in its text, the other asks heph and says what
+/// it hears. The rest of the text, an address and a path, is there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plugin_does_not_hear_a_secret_in_anothers_error() {
+    const SECRET: &str = "asks-secret-0123456789";
+    logs::add_log_redaction("asks", [SECRET]);
+    let (asks, token) = (provider(), StdCancellationToken::new());
+    let heph = Arc::new(Relays {
+        other: provider(),
+        says: format!("no access to /etc/x of //p:t with {SECRET}!"),
+    });
+    for question in ["result", "query", "states_under", "states_at"] {
+        let request = GetRequest {
+            executor: heph.clone(),
+            ..request_for(about("hears", question))
+        };
+        let heard = asks.get(request, &token).await.expect(question);
+        let heard = says(&heard).expect("what it heard").to_owned();
+        assert!(!heard.contains(SECRET), "{question}: {heard}");
+        let rest = "reading the target: no access to /etc/x of //p:t with [redacted]!";
+        assert!(heard.ends_with(rest), "{question}: {heard}");
+    }
+}
+
 /// Unlike the states of one, a query with a package that cannot be is an error, which shows it. heph is
 /// not asked.
 #[tokio::test(flavor = "multi_thread")]
