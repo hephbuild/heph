@@ -167,6 +167,11 @@ fn posix_spawn(spec: Spec, candidates: &[PathBuf]) -> io::Result<libc::pid_t> {
     let (argv, envp) = (pointers(&argv), pointers(&env));
     let mut failed = libc::ENOENT;
     for candidate in candidates {
+        // A `posix_spawn` that fails has still made a process, and copied every
+        // descriptor of heph for it.
+        if looked_up && candidate.metadata().is_err() {
+            continue;
+        }
         let program = c_string(candidate.as_os_str())?;
         let mut pid = 0;
         // `p` for what `execvp` does and std relies on: a script without a `#!`
@@ -187,11 +192,7 @@ fn posix_spawn(spec: Spec, candidates: &[PathBuf]) -> io::Result<libc::pid_t> {
             0 => return Ok(pid),
             // As `execvp`: look on, and remember one that is there but may not
             // be run.
-            libc::EACCES if looked_up => {
-                if candidate.metadata().is_ok() {
-                    failed = rc;
-                }
-            }
+            libc::EACCES if looked_up => failed = rc,
             libc::ENOENT | libc::ENOTDIR | libc::ELOOP | libc::ENAMETOOLONG if looked_up => {}
             _ => return Err(io::Error::from_raw_os_error(rc)),
         }
@@ -324,7 +325,8 @@ mod tests {
     }
 
     /// A child cannot tell which way it was started, and a start that fails says
-    /// the same.
+    /// the same. A damaged executable alone differs: `posix_spawn` refuses it,
+    /// while a forked child starts and is killed.
     #[test]
     fn a_child_is_started_as_std_does() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -628,6 +630,14 @@ mod tests {
             assert_eq!(forks("true", setsid), 0, "looked up in PATH");
         }
         assert_eq!(forks("./true", false), 1, "left to std: the count counts");
+        let null = std::fs::File::open("/dev/null").expect("open");
+        let given = Spec {
+            stdin: StdioSpec::Fd(numbered_high(&null, libc::F_DUPFD_CLOEXEC)),
+            ..spec("/usr/bin/true", &[])
+        };
+        let before = FORKS.get();
+        start_below(high(), given, &["/usr/bin/true".into()]).expect("start");
+        assert_eq!(FORKS.get() - before, 1, "a descriptor posix_spawn refuses");
     }
 
     /// What a `posix_spawn` cannot do, or only in a way nobody documents.
