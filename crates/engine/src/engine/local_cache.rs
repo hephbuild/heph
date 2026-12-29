@@ -411,6 +411,12 @@ pub trait EntryWriter: io::Write + Send {
 
 pub trait LocalCache: Send + Sync {
     fn reader(&self, addr: &Addr, hashin: &str, name: &str) -> anyhow::Result<SizedReader>;
+    /// The bytes of a small entry, for a thread that must not wait for anything but the disk: no
+    /// queued write, no permit, no connection that is in use. `None`, also for a failure: ask
+    /// [`reader`](Self::reader), which may wait. A decorator forwards it.
+    fn read_now(&self, _addr: &Addr, _hashin: &str, _name: &str) -> Option<Arc<[u8]>> {
+        None
+    }
     fn writer(&self, addr: &Addr, hashin: &str, name: &str)
     -> anyhow::Result<Box<dyn EntryWriter>>;
     /// [`writer`](Self::writer), recording `written_at` (unix milliseconds) as
@@ -756,6 +762,11 @@ impl hartifactcontent::Content for CacheArtifact {
             .reader;
         cache_codec::decode_reader(stored, &self.encoding)
             .with_context(|| format!("decode cached artifact {} of {}", self.name, self.addr))
+    }
+
+    fn ready_reader(&self) -> Option<Box<dyn io::Read>> {
+        let stored = self.cache.read_now(&self.addr, &self.hashin, &self.name)?;
+        cache_codec::decode_reader(Box::new(io::Cursor::new(stored)), &self.encoding).ok()
     }
 
     fn walk(

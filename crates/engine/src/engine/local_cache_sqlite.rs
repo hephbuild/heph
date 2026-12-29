@@ -1626,6 +1626,25 @@ impl LocalCache for LocalCacheSQLite {
         })
     }
 
+    /// A blob that [`reader`](Self::reader) reads inline, without the rest that it may wait for: the
+    /// schema check, the commit of a queued write of the key, and a connection (one that is idle, or
+    /// none: opening one is up to the pool's helper thread).
+    fn read_now(&self, addr: &Addr, hashin: &str, name: &str) -> Option<Arc<[u8]>> {
+        self.schema.get()?.as_ref().ok()?;
+        let addr_key = Self::key(addr);
+        if self.pending.pending(&addr_key, hashin, name).is_some() {
+            return None;
+        }
+        let conn = self.read_pool.try_get()?;
+        let mut blob = open_blob(&conn, &addr_key, hashin, name).ok()?;
+        if blob.len() > self.inline_threshold {
+            return None;
+        }
+        let mut buf = Vec::with_capacity(blob.len());
+        io::copy(&mut blob, &mut buf).ok()?;
+        Some(buf.into())
+    }
+
     fn writer(&self, addr: &Addr, hashin: &str, name: &str) -> Result<Box<dyn EntryWriter>> {
         Ok(self.entry_writer(addr, hashin, name)?)
     }
@@ -2674,6 +2693,44 @@ mod tests {
         )?;
         assert!(found, "the blob was written, so exists must report it");
 
+        Ok(())
+    }
+
+    /// `read_now` gives up on each thing that `reader` waits for, and has the
+    /// blob once nothing is in the way.
+    #[test]
+    fn read_now_waits_for_nothing() -> Result<()> {
+        let dir = tempdir()?;
+        // One permit, and one connection for everything.
+        let path = || dir.path().join("cache.db");
+        let open = || LocalCacheSQLite::with_pool_config(path(), 1024, 1, 0, READ_POOL_TIMEOUT);
+        let addr = make_addr("pkg", "t");
+        let before = open()?;
+        put(&before, &addr, "long", &[3; 1025])?;
+        put(&before, &addr, "blob", b"old")?;
+        assert!(before.exists(&addr, "h", "blob")?, "barrier");
+        drop(before);
+
+        let cache = open()?;
+        let now = |name| cache.read_now(&addr, "h", name);
+        assert_eq!(now("blob"), None, "nobody has checked the schema");
+        assert!(cache.exists(&addr, "h", "blob")?);
+        assert_eq!(now("blob").as_deref(), Some(&b"old"[..]));
+        assert_eq!(now("long"), None, "it needs a permit");
+        assert_eq!(now("gone"), None);
+
+        cache.gate.close();
+        put(&cache, &addr, "blob", b"new")?;
+        let queued = now("blob");
+        cache.gate.open();
+        assert_eq!(queued, None, "its write is queued");
+        assert!(cache.exists(&addr, "h", "blob")?, "barrier");
+        assert_eq!(now("blob").as_deref(), Some(&b"new"[..]));
+
+        let held = cache.reader(&addr, "h", "long")?;
+        assert_eq!(now("blob"), None, "no connection is free");
+        drop(held);
+        assert_eq!(now("blob").as_deref(), Some(&b"new"[..]));
         Ok(())
     }
 
