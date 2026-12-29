@@ -338,17 +338,13 @@ fn fill_requires(
         );
     }
     let this = Platform::host();
-    let (found, at) = match asset.select(&this).map(|v| &v.source) {
-        Some(VariantSource::Local { path }) => {
-            let root = manifest::url::resolve_local(path, manifest_path);
-            let library = match entry.path.relpath() {
-                Some(relpath) => root.join(relpath),
-                None => root,
-            };
+    let variant = asset.select(&this);
+    let (found, at) = match variant.and_then(|v| entry.local_file(v, manifest_path)) {
+        Some(library) => {
             let found = library_requires(&library).with_context(|| prefix(m))?;
             (found, library.display().to_string())
         }
-        _ => {
+        None => {
             let platforms = asset.variants().filter_map(|v| v.platform.as_ref());
             let platforms: Vec<String> = platforms.map(ToString::to_string).collect();
             let found = LibraryRequires::NotOpened {

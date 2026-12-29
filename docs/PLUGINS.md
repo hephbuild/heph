@@ -1339,8 +1339,11 @@ manifest.
   published with a warning that it was not checked. Without one, or with one
   that heph does not read, `pack` fails and names the platforms to pack on.
 
-Only `pack` fills it in. `check`, and a `path:` entry on the development
-manifest, still need it written: `heph tool probe-native <library>` prints it.
+A `path:` entry on the development manifest, and `check`, need no `requires`
+either: heph reads it from this platform's library in the same way, which has
+to be a `local` file. One that is written is held to the library as ever, and a
+manifest from a `url:` always has it. `heph tool probe-native <library>` prints
+it.
 
 The extension follows the encoding: `zstd` → `.zst`, `tar+zstd` →
 `.tar.zst`, `tar` → `.tar`. The `<plugin>-` prefix lets one GitHub release hold

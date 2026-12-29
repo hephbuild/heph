@@ -27,8 +27,8 @@ use hplugin_store::{Removal, Store, StoreKey};
 
 use super::Engine;
 use super::config_yaml;
-use super::plugin_host::{PendingPlugin, protocol_switches};
-use super::plugin_manifest::{ManifestBase, ManifestOrigin, Platform};
+use super::plugin_host::{LibraryRequires, PendingPlugin, library_requires, protocol_switches};
+use super::plugin_manifest::{CORE_NATIVE, ManifestBase, ManifestOrigin, Platform};
 
 mod assets;
 mod configured;
@@ -243,7 +243,13 @@ impl Engine {
         let root = self.cfg.root.clone();
         let read: Vec<anyhow::Result<ReadManifest>> = specs
             .par_iter()
-            .map(|(_, spec)| read_manifest(spec, &root, load))
+            .map(|(_, spec)| {
+                let mut read = read_manifest(spec, &root, load)?;
+                if let Ok(plugin) = &mut read {
+                    read_requires(plugin, &load.platform)?;
+                }
+                Ok(read)
+            })
             .collect();
         let mut pending = Vec::with_capacity(read.len());
         for ((at, spec), read) in specs.iter().zip(read) {
@@ -337,6 +343,37 @@ fn read_manifest(
         options: spec.options.clone(),
         remote_cache_writes: spec.remote_cache_writes,
     }))
+}
+
+/// Fills in the `requires` of `core.native` that the manifest of a `path:`
+/// entry leaves out, from the library, which has to be `local` on `platform`.
+/// One that cannot be read is left out still: its load says what is wrong with
+/// it, as for every library.
+fn read_requires(plugin: &mut PendingPlugin, platform: &Platform) -> anyhow::Result<()> {
+    let ManifestBase::Path(at) = &plugin.base else {
+        return Ok(());
+    };
+    let m = &mut plugin.manifest;
+    let left_out = |e: &&manifest::Entry| e.host.name == CORE_NATIVE && e.host.requires.is_null();
+    let Some(entry) = m.entries.iter().find(left_out) else {
+        return Ok(());
+    };
+    let asset = m.assets.get(entry.path.asset());
+    // Without a variant for `platform`, the plugin is refused for that.
+    let Some(variant) = asset.and_then(|asset| asset.select(platform)) else {
+        return Ok(());
+    };
+    let Some(library) = entry.local_file(variant, at) else {
+        let refused = manifest::check_requires(&entry.host, ManifestOrigin::Url);
+        return refused.map_err(|why| m.err(why).into());
+    };
+    if let Ok(LibraryRequires::Says(requires)) = library_requires(&library) {
+        let hosts = m.entries.iter_mut().map(|e| &mut e.host);
+        for host in hosts.filter(|host| host.name == CORE_NATIVE) {
+            host.requires = requires.to_json();
+        }
+    }
+    Ok(())
 }
 
 /// The config files at `root` with an entry for `url`, as a message names

@@ -59,6 +59,7 @@ pub mod url;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::Read;
+use std::path::{Path, PathBuf};
 
 use hplugin::function::is_valid_name_segment;
 use hplugin_abi::agree::{Entry as Pinned, PluginId};
@@ -91,10 +92,10 @@ pub const KNOWN_ARCH: &[&str] = &["amd64", "arm64"];
 pub enum ManifestOrigin {
     /// Fetched by `url:`, pinned by its `.hephconfig` checksum.
     Url,
-    /// Read from disk by `path:`.
+    /// Read from disk by `path:`. The `requires` of [`CORE_NATIVE`] may be left
+    /// out: a load reads it from the plugin's library.
     Path,
-    /// Read from disk by `pack`, which fills in the `requires` of
-    /// [`CORE_NATIVE`] where it is left out.
+    /// Read from disk by `pack`, which reads that `requires` as a load does.
     Pack,
 }
 
@@ -140,8 +141,8 @@ impl ManifestError {
 pub struct HostRef {
     /// `<plugin>.<name>`, for a host that an entry of a known kind runs on.
     pub name: String,
-    /// `null` where it is left out, which only [`ManifestOrigin::Pack`] lets
-    /// pass.
+    /// `null` where it is left out, which only a manifest from disk may do, and
+    /// only for [`CORE_NATIVE`].
     #[serde(default)]
     pub requires: Json,
     /// Where the manifest of the host's plugin is, as written: advice for the
@@ -167,6 +168,19 @@ pub struct Entry {
     /// otherwise.
     pub host: HostRef,
     pub path: PluginPath,
+}
+
+impl Entry {
+    /// The file it names in `variant` of its asset, for a manifest at
+    /// `manifest`. `None` unless the variant is `local`.
+    pub(crate) fn local_file(&self, variant: &Variant, manifest: &Path) -> Option<PathBuf> {
+        let VariantSource::Local { path } = &variant.source else {
+            return None;
+        };
+        let mut file = url::resolve_local(path, manifest);
+        file.extend(self.path.relpath());
+        Some(file)
+    }
 }
 
 /// The entries one host runs, for one `instantiate`.
@@ -797,11 +811,11 @@ fn check_assets(assets: &BTreeMap<String, Asset>, origin: ManifestOrigin) -> Res
 const LOCAL_IN_URL_MANIFEST: &str = "a local asset, but the manifest was fetched from a URL; local \
                                      assets are for path: manifests only";
 
-/// Every host states what the plugin needs from it, but for the one that
-/// `pack` asks the library about.
-fn check_requires(host: &HostRef, origin: ManifestOrigin) -> Result<(), String> {
+/// Every host states what the plugin needs from it, but for the one whose
+/// library is beside the manifest and can be asked.
+pub(super) fn check_requires(host: &HostRef, origin: ManifestOrigin) -> Result<(), String> {
     let native = host.name == CORE_NATIVE;
-    if !host.requires.is_null() || native && origin == ManifestOrigin::Pack {
+    if !host.requires.is_null() || native && origin != ManifestOrigin::Url {
         return Ok(());
     }
     let hint = if native {
@@ -927,7 +941,7 @@ fn check_entries(
 
 impl Manifest {
     /// `detail` as an error, after the plugin and its manifest.
-    fn err(&self, detail: impl fmt::Display) -> ManifestError {
+    pub(super) fn err(&self, detail: impl fmt::Display) -> ManifestError {
         ManifestError::new(format!(
             "plugin {} (manifest {}): {detail}",
             quoted(&self.name),

@@ -347,29 +347,33 @@ fn pack_refuses_a_url_for_a_library() {
     }
 }
 
-/// Only `pack` reads a manifest whose `core.native` says no `requires`, and of
-/// no other host.
+/// Only a manifest from disk may leave out the `requires` of `core.native`, and
+/// of no other host.
 #[test]
-fn only_pack_fills_in_what_a_library_requires() {
+fn a_manifest_from_disk_may_leave_requires_to_the_library() {
     let dir = hcore::fsutil::tempdir().expect("tempdir");
     let root = dir.path().join("p");
-    let variants = serde_json::json!([{"local": "libp.so"}]);
-    let parsed = |host: &str, origin| {
+    let checksum = format!("sha256:{}", "0".repeat(64));
+    let url = serde_json::json!([{"url": "https://h/lib", "checksum": checksum}]);
+    let local = serde_json::json!([{"local": "libp.so"}]);
+    let parsed = |host: &str, variants: &Value, origin| {
         let host = serde_json::json!({"name": host});
-        let path = native(&root, ELSEWHERE, &host, &variants);
+        let path = native(&root, ELSEWHERE, &host, variants);
         let bytes = std::fs::read(path).expect("read");
         manifest::parse_manifest_bytes(&bytes, "m", origin).map_err(|e| e.to_string())
     };
     assert_eq!(
-        parsed("core.native", ManifestOrigin::Path).unwrap_err(),
+        parsed("core.native", &url, ManifestOrigin::Url).unwrap_err(),
         "plugin \"p\" (manifest m): host core.native has no requires; heph tool probe-native \
          <library> prints the requires of a built library"
     );
-    assert_eq!(
-        parsed("buildfile.starlark", ManifestOrigin::Pack).unwrap_err(),
-        "plugin \"p\" (manifest m): host buildfile.starlark has no requires"
-    );
-    parsed("core.native", ManifestOrigin::Pack).expect("pack reads it");
+    for origin in [ManifestOrigin::Pack, ManifestOrigin::Path] {
+        assert_eq!(
+            parsed("buildfile.starlark", &local, origin).unwrap_err(),
+            "plugin \"p\" (manifest m): host buildfile.starlark has no requires"
+        );
+        parsed("core.native", &local, origin).expect("the library says it");
+    }
 }
 
 /// `pack` publishes no `requires` that no heph loads: the version string of

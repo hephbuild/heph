@@ -31,6 +31,11 @@ impl NativeHost {
 
 impl PluginHost for NativeHost {
     fn check_requires(&self, _plugin: &str, requires: &serde_json::Value) -> anyhow::Result<()> {
+        // Left out by a `path:` manifest whose library could not be read
+        // (`plugin_load::read_requires`): its load says why.
+        if requires.is_null() {
+            return Ok(());
+        }
         // A later heph may add another form here, and this one is what reads
         // that manifest first: the message says so. The form before this one,
         // a version string, is refused where a manifest is parsed.
@@ -149,7 +154,6 @@ mod tests {
         for (value, shown) in [
             (serde_json::json!(1), "the number 1"),
             (serde_json::json!("1.2"), "the string \"1.2\""),
-            (serde_json::json!(null), "null"),
             (serde_json::json!([]), "an array"),
             (serde_json::json!({"protocol": 1}), "{\"protocol\":1}"),
         ] {

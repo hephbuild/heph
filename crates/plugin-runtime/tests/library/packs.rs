@@ -196,6 +196,85 @@ fn a_library_that_the_system_cannot_load_is_not_checked() {
     assert!(warning.contains("not checked against the library: "));
 }
 
+/// An engine with the plugin whose manifest is at `manifest`.
+fn configured(root: &Path, manifest: &Path) -> (Engine, anyhow::Result<()>) {
+    let mut engine = Engine::new(Config::for_tests(root)).expect("an engine");
+    let load = PluginLoad::new(&root.join("store"), Platform::host());
+    let entry = PluginSpec {
+        identifier: PluginIdentifier::Path(manifest.display().to_string()),
+        options: Default::default(),
+        checksum: None,
+        remote_cache_writes: false,
+    };
+    let loaded = engine.register_plugins_with(&[entry], &load);
+    (engine, loaded)
+}
+
+/// The manifest that `pack` publishes is also what a `path:` entry names: heph reads what the
+/// library requires as `pack` does, and lists it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_development_manifest_is_loaded_without_requires() {
+    let plugin = Plugin::of(&library());
+    let entries = json!({"providers": "lib", "functions": "lib"});
+    let of = |host: Json, lib: Json| {
+        json!({"manifest": 1, "name": "it", "version": "1.0.0", "host": host,
+               "entries": entries, "assets": {"lib": [lib]}})
+    };
+    let load = |manifest: Json| {
+        let path = plugin.dir.path().join("plugin.json");
+        std::fs::write(&path, manifest.to_string()).expect("a manifest");
+        configured(plugin.dir.path(), &path)
+    };
+    let refused = |manifest: Json| {
+        let why = load(manifest).1.expect_err("refused");
+        let why = format!("{why:#}");
+        let why = why.replace(&plugin.library.display().to_string(), "LIBRARY");
+        why.replace(&plugin.dir.path().display().to_string(), "DIR")
+    };
+    let native = json!({"name": "core.native"});
+    let local = json!({"local": "lib.so"});
+
+    let (engine, loaded) = load(of(native.clone(), local.clone()));
+    loaded.expect("heph loads it");
+    let listed = engine.manifest_plugin_info("it").expect("the plugin");
+    assert_eq!(listed.hosts[0].requires, own());
+    drop(engine);
+
+    // One that is written is held to the library as ever.
+    let other = json!({"name": "core.native", "requires": {"protocol": [1, 1], "needs": ["x"]}});
+    let said = refused(of(other, local.clone()));
+    assert!(said.contains("x"), "{said}");
+
+    // Only the library itself can be asked, not what is yet to be downloaded.
+    let checksum = format!("sha256:{}", "0".repeat(64));
+    let url = json!({"url": "https://h.invalid/lib", "checksum": checksum});
+    let said = refused(of(native.clone(), url));
+    assert!(
+        said.ends_with(
+            "plugin \"it\" (manifest DIR/plugin.json): host core.native has no requires; heph \
+             tool probe-native <library> prints the requires of a built library"
+        ),
+        "{said}"
+    );
+
+    // What cannot be read is refused as any library is, not for its `requires`.
+    std::fs::remove_file(&plugin.library).expect("the library goes");
+    let said = refused(of(native.clone(), local.clone()));
+    assert!(
+        said.contains("local asset lib (LIBRARY) is missing"),
+        "{said}"
+    );
+    let before = Plugin::in_c("int heph_plugin_create(void) { return 0; }");
+    // At a path of its own: Linux gives a process the library that it has already loaded from a path.
+    let old = plugin.dir.path().join("old.so");
+    std::fs::copy(&before.library, old).expect("another library");
+    let said = refused(of(native, json!({"local": "old.so"})));
+    assert!(
+        said.contains("was built before heph's plugin protocol."),
+        "{said}"
+    );
+}
+
 /// A release, from the built library to a plugin that heph has loaded: the generator writes the
 /// manifest from what the plugin's crate declares, and heph loads the library with it.
 /// Needs `go`, which the devenv shell has.
