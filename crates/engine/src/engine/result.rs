@@ -10384,7 +10384,7 @@ mod failure_fate_tests {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::engine::Config;
 
@@ -17897,7 +17897,7 @@ mod tests {
     }
 
     /// [`capture_info_logs`], at `level`.
-    async fn capture_logs<F: std::future::Future>(
+    pub(in crate::engine) async fn capture_logs<F: std::future::Future>(
         level: tracing_subscriber::filter::LevelFilter,
         fut: F,
     ) -> (F::Output, String) {
