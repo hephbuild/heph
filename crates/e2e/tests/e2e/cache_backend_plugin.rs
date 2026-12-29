@@ -7,7 +7,8 @@ use crate::common::{buildfile_provider, run_drain};
 use heph::engine::{Config, Engine, HomeDir, PluginParts, RemoteCacheDef};
 use heph::pluginexec;
 use hplugin::cache_backend::{
-    BackendContext, BackendDecl, CacheBackend, CacheBackendFactory, OpenRequest, Opened,
+    BackendContext, BackendDecl, BackendFailure, CacheBackend, CacheBackendFactory, OpenRequest,
+    Opened,
 };
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -22,6 +23,29 @@ struct BlobFactory {
     objects: Objects,
     opened: Arc<Mutex<Vec<String>>>,
     accepts: Vec<String>,
+    gate: Gate,
+}
+
+/// What the store was asked, by operation, and the operation whose requests it
+/// refuses.
+#[derive(Clone, Default)]
+struct Gate {
+    refused: Option<&'static str>,
+    asked: Arc<Mutex<Vec<&'static str>>>,
+}
+
+impl Gate {
+    fn pass(&self, op: &'static str) -> anyhow::Result<()> {
+        self.note(op);
+        if self.refused == Some(op) {
+            return Err(BackendFailure::auth(anyhow::anyhow!("no {op} for you")));
+        }
+        Ok(())
+    }
+
+    fn note(&self, op: &'static str) {
+        self.asked.lock().expect("asked").push(op);
+    }
 }
 
 #[async_trait::async_trait]
@@ -42,13 +66,13 @@ impl CacheBackendFactory for BlobFactory {
     async fn open(&self, _: Arc<dyn BackendContext>, req: OpenRequest) -> anyhow::Result<Opened> {
         self.opened.lock().expect("opened").push(req.uri);
         Ok(Opened {
-            backend: Arc::new(BlobBackend(Arc::clone(&self.objects))),
+            backend: Arc::new(BlobBackend(Arc::clone(&self.objects), self.gate.clone())),
             remedy: None,
         })
     }
 }
 
-struct BlobBackend(Objects);
+struct BlobBackend(Objects, Gate);
 
 impl BlobBackend {
     fn get(&self, key: &str) -> Option<Vec<u8>> {
@@ -66,6 +90,7 @@ impl BlobBackend {
 #[async_trait::async_trait]
 impl CacheBackend for BlobBackend {
     async fn get_to_file(&self, key: &str, dest: &Path) -> anyhow::Result<Option<u64>> {
+        self.1.pass("get_to_file")?;
         let Some(bytes) = self.get(key) else {
             return Ok(None);
         };
@@ -74,24 +99,29 @@ impl CacheBackend for BlobBackend {
     }
 
     async fn put_from_file(&self, key: &str, src: &Path) -> anyhow::Result<()> {
+        self.1.pass("put_from_file")?;
         self.put(key, tokio::fs::read(src).await?);
         Ok(())
     }
 
     async fn read_small(&self, key: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        self.1.pass("read_small")?;
         Ok(self.get(key))
     }
 
     async fn write_small(&self, key: &str, bytes: &[u8]) -> anyhow::Result<()> {
+        self.1.pass("write_small")?;
         self.put(key, bytes.to_vec());
         Ok(())
     }
 
     async fn exists(&self, key: &str) -> anyhow::Result<bool> {
+        self.1.pass("exists")?;
         Ok(self.get(key).is_some())
     }
 
     async fn list_names(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
+        self.1.pass("list_names")?;
         Ok(self
             .0
             .lock()
@@ -152,6 +182,7 @@ fn register_blob_accepting(
         objects: Arc::clone(objects),
         opened: Arc::clone(&opened),
         accepts: accepts.iter().map(|s| (*s).to_owned()).collect(),
+        gate: Gate::default(),
     };
     e.register_plugin(plugin, |_| {
         Ok(PluginParts::default().with_cache_backends(vec![Arc::new(factory)]))
@@ -164,7 +195,8 @@ fn write_random_target(root: &Path) {
     std::fs::create_dir_all(root.join("pkg")).expect("mkdir pkg");
     std::fs::write(
         root.join("pkg").join("BUILD"),
-        r#"target(name = "t", driver = "bash", run = "echo $RANDOM$RANDOM$RANDOM > $OUT", out = "out.txt")"#,
+        r#"target(name = "t", driver = "bash", run = "echo $RANDOM$RANDOM$RANDOM > $OUT", out = "out.txt")
+target(name = "u", driver = "bash", run = "echo u > $OUT", out = "u.txt")"#,
     )
     .expect("write BUILD");
 }
@@ -203,6 +235,73 @@ async fn a_plugin_backend_serves_a_custom_scheme_end_to_end() {
         "the warm run re-executed instead of reading the plugin's backend"
     );
     assert_eq!(*warm_opens.lock().expect("opened"), [URI]);
+}
+
+/// A loaded backend whose store refuses a manifest, an object or a listing: heph
+/// asks once, says so once, and builds on without the cache, which it asks
+/// nothing more, for the next target neither.
+#[tokio::test]
+async fn a_loaded_backend_that_is_refused_is_asked_once_and_told_once() {
+    use heph::engine::{OutputMatcher, ResultOptions};
+
+    let root = hcore::fsutil::tempdir().expect("root");
+    write_random_target(root.path());
+    let objects = Objects::default();
+    let mut cold = engine_with_blob_cache(root.path());
+    register_blob(&mut cold, "blobstore", &objects);
+    let out_cold = run_drain(&Arc::new(cold), "//pkg:t").await;
+    let stored = objects.lock().expect("objects").len();
+
+    // A caller that reads no output has heph list what is there.
+    for (outputs, asks) in [
+        (OutputMatcher::All, &["read_small"][..]),
+        (OutputMatcher::All, &["read_small", "get_to_file"]),
+        (OutputMatcher::None, &["read_small", "list_names"]),
+    ] {
+        let refused = *asks.last().expect("one is refused");
+        std::fs::remove_dir_all(HomeDir::for_tests(root.path()).join("cache")).expect("rm cache");
+        let gate = Gate {
+            refused: Some(refused),
+            ..Gate::default()
+        };
+        let factory = BlobFactory {
+            objects: Arc::clone(&objects),
+            opened: Arc::default(),
+            accepts: Vec::new(),
+            gate: gate.clone(),
+        };
+        let mut e = engine_with_blob_cache(root.path());
+        e.register_plugin("blobstore", |init| {
+            let parts = PluginParts::default().with_cache_backends(vec![Arc::new(factory)]);
+            plugin_testkit::over(init, parts)
+        })
+        .expect("register the loaded backend");
+        let e = Arc::new(e);
+        let (out, warnings) = crate::cache_credential::capture_warnings(async {
+            let addr = heph::htaddr::parse_addr("//pkg:t").expect("addr");
+            let rs = e.new_state();
+            let opts = ResultOptions::default();
+            let run = Arc::clone(&e).result_addr(rs.clone(), &addr, outputs, &opts);
+            drop(run.await.expect("it builds without the cache"));
+            crate::common::drain(rs).await;
+            run_drain(&e, "//pkg:u").await;
+            run_drain(&e, "//pkg:t").await
+        })
+        .await;
+        assert_ne!(out, out_cold, "{refused}: the target ran");
+        assert_eq!(*gate.asked.lock().expect("asked"), asks, "{refused}");
+        assert_eq!(
+            warnings.matches("remote cache").count(),
+            1,
+            "{refused}: {warnings}"
+        );
+        assert!(
+            warnings.contains("authentication failed")
+                && warnings.contains(&format!("no {refused} for you")),
+            "{refused}: {warnings}"
+        );
+        assert_eq!(objects.lock().expect("objects").len(), stored);
+    }
 }
 
 /// D23: the engine starts (`Engine::new` needs no plugin), and finishing its
@@ -428,6 +527,7 @@ async fn a_scheme_two_plugins_provide_is_refused_naming_both() {
         objects,
         opened: Arc::default(),
         accepts: Vec::new(),
+        gate: Gate::default(),
     };
     let err = e
         .register_plugin("second", |_| {

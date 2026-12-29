@@ -6,12 +6,12 @@
 //! the store's entry for as long as the library is mapped. A library that is
 //! opened anywhere else works too, and has none of that.
 //!
-//! `load_stable_gate` says the same of the interface that goes.
+//! `load_stable_gate` says that only `core.native` has a plugin loaded.
 //!
 //! It looks at the manifest and the `src/` of the root package and of each
 //! member. Integration tests may load what they have built.
 
-use super::execrunner_gate::{repo_root, rust_files, workspace_members};
+use super::execrunner_gate::{repo_root, rust_files, with_the_engine, workspace_members};
 use std::path::Path;
 
 /// Something that few may use, and the paths of those: each of a file, or of
@@ -27,13 +27,13 @@ struct Kept {
 const LINK: &str = "crates/plugin-link-native/";
 const HOST_LOAD: &str = "crates/plugin-host/src/load.rs";
 const NATIVE: &str = "crates/engine/src/engine/plugin_host/native";
+const TESTKIT: &str = "crates/plugin-testkit/";
 
-const KEPT: [Kept; 3] = [
+const KEPT: [Kept; 4] = [
     Kept {
         dependency: Some("libloading"),
         uses: opens,
-        // The second one until the old interface goes.
-        by: &[LINK, "crates/plugin-stabby/"],
+        by: &[LINK],
         instead: "only `plugin-link-native` opens a library",
     },
     Kept {
@@ -46,9 +46,17 @@ const KEPT: [Kept; 3] = [
     Kept {
         dependency: None,
         uses: |code| takes(code, "plugin_host", "load"),
-        by: &[NATIVE],
+        by: &[NATIVE, TESTKIT],
         instead: "load a plugin through a manifest (`Engine::register_plugins`): \
                   only `core.native` checks it and holds its store entry",
+    },
+    Kept {
+        dependency: Some("plugin-testkit"),
+        // A crate's own tests are in its `src/` too.
+        uses: |_| false,
+        by: &[TESTKIT],
+        instead: "`plugin-testkit` loads plugins that nothing has checked: only \
+                  tests may, so it is a dev-dependency",
     },
 ];
 
@@ -146,7 +154,7 @@ fn files() -> Vec<(String, String)> {
         let name = path.strip_prefix(&root).expect("below the root");
         (name.display().to_string(), text)
     };
-    found.iter().map(|path| read(path)).collect()
+    with_the_engine(found).iter().map(|p| read(p)).collect()
 }
 
 fn has(kept: &Kept, file: &str, text: &str) -> bool {
@@ -173,7 +181,7 @@ fn only_the_one_loader_opens_a_plugins_library() {
 #[test]
 fn the_loader_is_where_the_rules_have_it() {
     let read = |file: &str| std::fs::read_to_string(repo_root().join(file)).expect(file);
-    let [opens, asks, _] = &KEPT;
+    let [opens, asks, ..] = &KEPT;
     for (kept, file) in [
         (opens, "crates/plugin-link-native/src/lib.rs"),
         (opens, "crates/plugin-link-native/Cargo.toml"),
@@ -188,7 +196,7 @@ fn the_loader_is_where_the_rules_have_it() {
 
 #[test]
 fn what_the_rules_find() {
-    let [opens, _, loads] = &KEPT;
+    let [opens, _, loads, testkit] = &KEPT;
     let cases = [
         (opens, "use libloading::os::unix::Library;", true),
         (opens, "unsafe { libc::dlopen(path, 0) }", true),
@@ -231,5 +239,13 @@ fn what_the_rules_find() {
         ("stabby = { features = [\"libloading\"] }", false),
     ] {
         assert_eq!(has(opens, "Cargo.toml", manifest), found, "{manifest}");
+    }
+    let of = |table| format!("[{table}]\nplugin-testkit = {{ path = \"../plugin-testkit\" }}");
+    for (table, found) in [
+        ("dependencies", true),
+        ("build-dependencies", true),
+        ("dev-dependencies", false),
+    ] {
+        assert_eq!(has(testkit, "Cargo.toml", &of(table)), found, "{table}");
     }
 }

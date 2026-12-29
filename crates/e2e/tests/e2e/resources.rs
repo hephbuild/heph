@@ -519,6 +519,27 @@ async fn custom_pool_allotment_renders() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A large whole number of a BUILD file reaches the target's process digit by
+/// digit: 2^53 + 1, which a float rounds to 2^53, and the largest there is.
+#[tokio::test]
+async fn a_large_whole_number_is_exact_in_the_output() -> anyhow::Result<()> {
+    let ws = tempfile::tempdir()?;
+    write_build(
+        ws.path(),
+        "p",
+        r#"target(name = "t", driver = "bash", run = "echo $A $B > $OUT", out = "t.txt", env = {"A": "${resource:a}", "B": "${resource:b}"}, resources = {"a": 9007199254740993, "b": 18446744073709551615})"#,
+    );
+    let engine = engine(
+        ws.path(),
+        caps(&[("cpu", 4 * MICROS), ("a", u64::MAX), ("b", u64::MAX)]),
+    )?;
+    assert_eq!(
+        output(&engine, "//p:t").await?,
+        "9007199254740993 18446744073709551615"
+    );
+    Ok(())
+}
+
 /// The link error `get_def` of `addr` fails with, rendered as the CLI does.
 async fn link_error(engine: &Arc<Engine>, addr: &str) -> anyhow::Result<String> {
     Arc::clone(engine)

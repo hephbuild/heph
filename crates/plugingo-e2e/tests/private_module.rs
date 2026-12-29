@@ -20,7 +20,9 @@
 
 mod common;
 
-use common::{HERMETIC_GO, artifact_paths, make_workspace_hermetic, require_go};
+use common::{
+    HERMETIC_GO, artifact_paths, make_workspace_hermetic, make_workspace_hermetic_over, require_go,
+};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -227,11 +229,13 @@ async fn private_modules_fetched_with_git_under_the_hermetic_sdk() -> anyhow::Re
     );
 
     // Access comes back and the user runs heph again: a new engine over the same
-    // on-disk cache, which must not have recorded the failure.
+    // on-disk cache, which must not have recorded the failure. This time with the
+    // plugin as a loaded library: a module downloaded over the plugin interface,
+    // whose scratch mount has an empty path.
     std::fs::rename(&parked, &gone_repo)?;
     let dir = ws.dir;
     drop(ws.engine);
-    let ws = make_workspace_hermetic(dir)?;
+    let ws = make_workspace_hermetic_over(dir)?;
     let result = ws
         .run("//usesgone:build_lib@v=host")
         .await

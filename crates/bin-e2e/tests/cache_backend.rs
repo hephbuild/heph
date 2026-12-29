@@ -8,7 +8,7 @@
 //! cache against a loopback S3 this file runs.
 //!
 //! `crates/e2e` drives backends registered in-process, which never cross the
-//! stabby seam: a blob's path, a cancelled transfer's future, the host's stall
+//! plugin protocol: a blob's path, a cancelled transfer's future, the host's stall
 //! watchdog around a transfer it does not run itself, and a failure's type all
 //! cross it here and nowhere else.
 

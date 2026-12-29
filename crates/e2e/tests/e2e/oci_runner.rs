@@ -161,10 +161,9 @@ fn workspace() -> htestkit::Workspace {
         ))
         // The runner is what the cdylib hands the host through `NamedRunner`;
         // an in-process harness puts it in the plugin's parts directly.
-        .with_plugin("oci", |init| {
-            let mut parts = heph::engine::PluginParts::default().with_managed_driver(Box::new(
-                pluginoci::runner::Driver::new(init.home.to_path_buf()),
-            ));
+        .with_plugin("oci", |_| {
+            let mut parts = heph::engine::PluginParts::default()
+                .with_managed_driver(Box::new(pluginoci::runner::Driver::new()));
             parts
                 .runners
                 .push(std::sync::Arc::new(pluginoci::exec_runner::OciRunner::new()));
@@ -189,59 +188,47 @@ target(
     );
 }
 
-/// The container mounts heph's resolved home — the one the engine hands the
-/// driver — even for a runner in a package named `sandbox`. The home used to be
-/// derived by walking up the sandbox path to a component named `sandbox`, which
-/// a package of that name answered first.
+/// The container mounts the workspace's root and heph's home, though the
+/// `runner.json` names neither: the engine tells the runner both at run. The
+/// package is named `sandbox`, as a directory of the home is.
 ///
 /// No daemon needed: `docker` is a stub that reports a digest.
 #[cfg(unix)]
 #[tokio::test]
-async fn the_mounted_home_is_the_resolved_one_even_in_a_package_named_sandbox() -> anyhow::Result<()>
-{
-    use std::os::unix::fs::PermissionsExt;
+async fn the_container_mounts_the_root_and_the_home_that_runner_json_does_not_name()
+-> anyhow::Result<()> {
     let bin = tempfile::tempdir()?;
-    let docker = bin.path().join("docker");
-    std::fs::write(&docker, "#!/bin/sh\necho sha256:stub\n")?;
-    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755))?;
-
-    let ws = WorkspaceBuilder::new()?
-        .with_provider(|init| {
-            Box::new(heph::pluginbuildfile::Provider::new(
-                init.root.to_path_buf(),
-                init.runtime.clone(),
-                std::sync::Arc::clone(&init.functions),
-            ))
-        })
-        .with_plugin("oci", move |init| {
-            Ok(
-                heph::engine::PluginParts::default().with_managed_driver(Box::new(
-                    pluginoci::runner::Driver::new(init.home.to_path_buf())
-                        .with_docker_bin(docker.to_string_lossy().into_owned()),
-                )),
-            )
-        })
-        .build()?;
+    std::fs::write(bin.path().join("digest"), "sha256:one\n")?;
+    let ws = stub_docker_workspace(bin.path())?;
     ws.write_build_file(
         "sandbox/sandbox",
-        r#"target(name = "runner", driver = "oci.runner", image = "img")"#,
+        r#"
+target(name = "runner", driver = "oci.runner", image = "img")
+target(name = "user", driver = "bash", run = "true", runner = ":runner")
+"#,
     );
     let doc = common::artifact_string(&*ws.run("//sandbox/sandbox:runner").await?);
-    let doc: serde_json::Value = serde_json::from_str(&doc)?;
-    let mounts: Vec<&str> = doc["config"]["mounts"]
-        .as_array()
-        .map(|m| m.iter().filter_map(|v| v.as_str()).collect())
-        .unwrap_or_default();
+    let root = ws.dir.path().to_string_lossy().into_owned();
     let home = ws.engine.home.to_string_lossy().into_owned();
-    assert!(
-        mounts.contains(&home.as_str()),
-        "the mounts must carry the resolved home {home}; got {mounts:?}"
-    );
+    for place in [&root, &home] {
+        assert!(!doc.contains(place), "{place} is in {doc}");
+    }
+
+    ws.run("//sandbox/sandbox:user").await?;
+    let calls = std::fs::read_to_string(bin.path().join("calls.log"))?;
+    let started: Vec<&str> = calls.lines().filter(|c| c.starts_with("run ")).collect();
+    let [started] = started.as_slice() else {
+        panic!("one container: {calls}");
+    };
+    for place in [&root, &home] {
+        let mount = format!("-v {place}:{place} ");
+        assert!(started.contains(&mount), "{mount} is not in {started}");
+    }
     Ok(())
 }
 
 /// A workspace whose `docker` is a stub: it records its argv to `calls.log` and
-/// answers `image inspect` with whatever `digest` holds, beside it in `bin`.
+/// answers every call with whatever `digest` holds, beside it in `bin`.
 #[cfg(unix)]
 fn stub_docker_workspace(bin: &std::path::Path) -> anyhow::Result<htestkit::Workspace> {
     let docker = bin.join("docker");
@@ -261,13 +248,15 @@ fn stub_docker_workspace(bin: &std::path::Path) -> anyhow::Result<htestkit::Work
         .with_managed_driver(Box::new(
             heph::pluginexec::Driver::new_bash().with_host_path(),
         ))
-        .with_plugin("oci", move |init| {
-            Ok(
-                heph::engine::PluginParts::default().with_managed_driver(Box::new(
-                    pluginoci::runner::Driver::new(init.home.to_path_buf())
-                        .with_docker_bin(docker.to_string_lossy().into_owned()),
-                )),
-            )
+        .with_plugin("oci", move |_| {
+            let docker = docker.to_string_lossy().into_owned();
+            let mut parts = heph::engine::PluginParts::default().with_managed_driver(Box::new(
+                pluginoci::runner::Driver::new().with_docker_bin(docker),
+            ));
+            parts
+                .runners
+                .push(std::sync::Arc::new(pluginoci::exec_runner::OciRunner::new()));
+            Ok(parts)
         })
         .build()
 }

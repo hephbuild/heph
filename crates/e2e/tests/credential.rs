@@ -7862,6 +7862,32 @@ async fn gh_app_token_is_minted_again_once_it_expires() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// What a run tells whoever listens to it, a terminal, a session or a report,
+/// holds no secret: not of a run that worked, and not of one that failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gh_app_token_is_in_no_build_event() -> anyhow::Result<()> {
+    let app = GhApp::start("heph.gh.present()").await;
+    let consumer = heph::htmatcher::Matcher::Addr(heph::htaddr::parse_addr("//app:a")?);
+    for (works, says) in [(true, "//app:a"), (false, "`private-tool`")] {
+        if !works {
+            app.gh.set(|s| s.repositories.clear());
+        }
+        // A new engine: this one still has the first token.
+        let engine = app.ws.reopen()?;
+        let (res, events) = common::run_drain_events(&engine, &consumer).await;
+        let failed = match res {
+            Ok(batch) => !batch.errors.is_empty(),
+            Err(_) => true,
+        };
+        assert_eq!(failed, !works);
+        let events = format!("{events:?}");
+        assert!(events.contains(says), "no {says} in: {events}");
+        assert_eq!(app.gh.leak_in(&events), None, "{events}");
+    }
+    assert_eq!(app.gh.tokens().len(), 1);
+    Ok(())
+}
+
 /// What a consumer's author reads when the app cannot be used: the source's
 /// own sentence, across the plugin seam, and never a secret.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

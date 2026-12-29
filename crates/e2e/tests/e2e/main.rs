@@ -19,6 +19,10 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+// `#[derive(Spec)]` expands to `crate::htvalue` / `crate::htspec`.
+pub(crate) use hcore::htvalue;
+pub(crate) use hplugin::htspec;
+
 mod approval_gate;
 mod archive;
 mod attached_targets;
@@ -30,6 +34,7 @@ mod cache_credential_closure;
 mod cache_load;
 mod cache_object_paths;
 mod cache_outcome;
+mod case_clash;
 mod clean;
 mod codegen_commands;
 mod codegen_in_place;
@@ -58,6 +63,7 @@ mod credential_vendor_keys;
 mod credential_walk;
 mod cycles;
 mod decl_site_hashin;
+mod deferred_places;
 mod deps;
 mod devenv_runner;
 mod discovery;
@@ -86,6 +92,7 @@ mod group;
 mod group_by_pattern;
 mod group_scoped_keys;
 mod group_selection;
+mod hashes_golden;
 mod hashin_mode;
 mod home_dir;
 mod host_paths;
@@ -111,7 +118,9 @@ mod option_values;
 mod origin_id_keys;
 mod output_case;
 mod output_links;
+mod output_path_text;
 mod plugin_buildfile;
+mod plugin_callback_cause;
 mod plugin_cli;
 mod plugin_files;
 mod plugin_fn_declarations;
@@ -121,6 +130,7 @@ mod provider_address_args;
 mod query;
 mod query_shortened_answer;
 mod query_wait_cycle;
+mod recorded_entries;
 mod recorded_hashes;
 mod recorded_outputs;
 mod references;

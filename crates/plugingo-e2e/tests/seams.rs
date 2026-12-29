@@ -20,84 +20,15 @@ use anyhow::Context as _;
 use common::shared_std::cache_def;
 use common::{SEAM_VARIANT, Seam, cache_outcomes, fixture, linked, make_workspace_over};
 use hcore::events::CacheOutcomeKind;
-use heph::engine::{EResult, PluginDriver, PluginInit, PluginParts, RemoteCacheDef};
-use hplugin_sdk::stabby as guest;
-use hplugin_stabby::load_stable as host;
+use heph::engine::RemoteCacheDef;
 use htestkit::{Workspace, output_facts};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 
 /// Every way heph reaches a plugin. The others are compared with the first.
-const SEAMS: [(&str, Seam); 2] = [("linked", linked), ("stabby", stabby)];
+const SEAMS: [(&str, Seam); 2] = [("linked", linked), ("next", plugin_testkit::over)];
 
-/// The go plugin as a loaded cdylib's is: exported as `plugin-go-cdylib` does,
-/// taken in as the engine does.
-fn stabby(init: &PluginInit, parts: PluginParts) -> anyhow::Result<PluginParts> {
-    use buffa::Message as _;
-    let plugin = init.name.as_str();
-    // What heph hands a cdylib's create entry: the SDK learns from it what this
-    // heph knows.
-    let config = hplugin_abi::convert::CreateConfig::new(
-        &init.root,
-        &*init.home,
-        plugin,
-        Default::default(),
-    );
-    let config = hplugin_abi::convert::create_config_to_pb(&config).encode_to_vec();
-    guest::create_config_from_bytes(&config)?;
-
-    // Whatever else the plugin has one day has to cross too, or be left out
-    // here on purpose.
-    let PluginParts {
-        provider,
-        drivers,
-        functions,
-        hooks,
-        runners,
-        presenters,
-        credential_decl: _,
-        sources,
-        cache_backends,
-        hosts,
-        holds,
-        left_out,
-    } = parts;
-    anyhow::ensure!(
-        hooks.is_empty()
-            && runners.is_empty()
-            && presenters.is_empty()
-            && sources.is_empty()
-            && cache_backends.is_empty()
-            && hosts.is_empty()
-            && holds.is_empty()
-            && left_out.is_empty(),
-        "the go plugin has a kind of component this test does not carry over"
-    );
-
-    let (functions, handle) = guest::make_plugin_functions(plugin, functions)?;
-    let functions = host::decode_functions(plugin, functions.into_iter().collect(), handle)?;
-    let provider = provider.context("the go plugin's provider")?;
-    let provider = guest::make_dyn_plugin_provider(plugin, Arc::from(provider));
-    let provider = host::StableRemoteProvider::new(provider, plugin)?;
-    let drivers = drivers
-        .into_iter()
-        .map(|driver| match driver {
-            PluginDriver::Managed(d) => guest::named_boxed_managed_driver(plugin, d),
-            PluginDriver::Plain(_) => anyhow::bail!("a driver no cdylib can export"),
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    let parts = PluginParts::default()
-        .with_functions(functions)
-        .with_provider(Box::new(provider));
-    Ok(host::decode_drivers(drivers)?
-        .into_iter()
-        .fold(parts, |parts, (_, driver)| {
-            parts.with_managed_driver(Box::new(driver.with_plugin(plugin)))
-        }))
-}
-
-/// What is built: a binary whose library embeds a file, the library's test
-/// binary, and what checks the two packages.
+/// What is built: a binary whose library embeds a file and has a generated
+/// source, the library's test binary, and what checks the two packages.
 fn roots() -> [String; 6] {
     [
         format!("//cmd:build@v={SEAM_VARIANT}"),
@@ -190,34 +121,12 @@ async fn build(seam: Seam, std: RemoteCacheDef) -> anyhow::Result<Built> {
                 .drivers
                 .insert(ws.get_spec(&target).await?.driver.clone());
             let result = ws.run_addr(addr.clone()).await?;
-            let facts = output_facts(&ws.engine, &addr, &by_group(&result)?)
+            let facts = output_facts(&ws.engine, &addr, &result)
                 .with_context(|| format!("the outputs of {target}"))?;
             built.outputs.insert(target, facts);
         }
     }
     Ok(built)
-}
-
-/// `result` with its artifacts sorted by output group, each group's in the order
-/// they came in. The go drivers list a target's groups in the order of a
-/// `HashMap`, which is another one in every run, linked in or not. No key sees
-/// it. That an interface keeps the order it is given is held by
-/// `recorded_outputs`, whose fixture always gives the same.
-fn by_group(result: &EResult) -> anyhow::Result<EResult> {
-    let mut meta = result.artifacts_meta.to_vec();
-    meta.sort_by(|a, b| a.group.cmp(&b.group));
-    let mut artifacts = Vec::with_capacity(result.artifacts.len());
-    for artifact in &result.artifacts {
-        let hashout = artifact.hashout()?;
-        let group = meta.iter().position(|m| m.hashout == hashout);
-        artifacts.push((group, Arc::clone(artifact)));
-    }
-    artifacts.sort_by_key(|(group, _)| *group);
-    Ok(EResult {
-        artifacts: artifacts.into_iter().map(|(_, a)| a).collect(),
-        support_artifacts: result.support_artifacts.clone(),
-        artifacts_meta: meta.into(),
-    })
 }
 
 /// One line for each fact that only one of the two has.

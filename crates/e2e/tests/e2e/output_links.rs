@@ -159,8 +159,8 @@ async fn links_inside_the_artifact_pack() -> anyhow::Result<()> {
     assert_eq!(
         members(&result),
         [
-            "app/l -> a.txt",
             "app/a.txt",
+            "app/l -> a.txt",
             "app/out/inside -> real",
             "app/out/real/b.txt",
         ],

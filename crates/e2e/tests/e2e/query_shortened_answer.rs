@@ -25,6 +25,7 @@ use heph::htaddr::Addr;
 use heph::pluginexec;
 use heph::pluginstatictarget::Target;
 use hplugin::driver::sandbox::{Env, EnvValue};
+use hplugin::error::TargetFailure;
 use htestkit::Workspace;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -227,6 +228,14 @@ fn reported_failures(rs: &RequestState, events: &mut Events) -> Vec<String> {
 /// `get` of `.0` builds `.1` first. `//outer:a` and each target whose `get` builds have a provider of their
 /// own: a query under a `get` does not list the targets of that `get`'s
 /// provider.
+/// `err` with what the failed target's record says: the causes of a failure
+/// that a loaded plugin met are only there.
+fn whole_text(err: &anyhow::Error) -> String {
+    let failed = err.downcast_ref::<TargetFailure>();
+    let record = failed.map(common::failure_text).unwrap_or_default();
+    format!("{err:#}\n{record}")
+}
+
 fn graph(targets: Vec<Target>, builds: &[(&str, &str)]) -> anyhow::Result<Graph> {
     graph_with(targets, builds, Extra::default())
 }
@@ -462,7 +471,7 @@ async fn a_match_with_a_broken_dep_fails_the_query() -> anyhow::Result<()> {
             &[],
         )?;
         let err = graph.output(&graph.state(fail_fast), B).await;
-        let err = format!("{:#}", err.expect_err("a dep of its dep is missing"));
+        let err = whole_text(&err.expect_err("a dep of its dep is missing"));
         assert!(err.contains("//far:missing"), "{err}");
     }
     Ok(())
@@ -482,7 +491,7 @@ async fn a_candidate_that_does_not_parse_fails_the_query() -> anyhow::Result<()>
             &[],
         )?;
         let err = graph.output(&graph.state(fail_fast), B).await;
-        let err = format!("{:#}", err.expect_err("//inner:c does not parse"));
+        let err = whole_text(&err.expect_err("//inner:c does not parse"));
         assert!(err.contains(C) && err.contains("no such mode"), "{err}");
     }
     Ok(())
@@ -686,7 +695,7 @@ async fn a_failure_beside_a_cycle_stays_a_failure() -> anyhow::Result<()> {
         let rs = graph.state(false);
         for target in [first, B, C] {
             let err = graph.output(&rs, target).await;
-            let err = format!("{:#}", err.expect_err("a dep is missing"));
+            let err = whole_text(&err.expect_err("a dep is missing"));
             // `//tools:dep` may report the cycle in place of what is beside it.
             assert!(
                 target == DEP || err.contains("//far:missing"),

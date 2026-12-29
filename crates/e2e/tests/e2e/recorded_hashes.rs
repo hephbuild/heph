@@ -5,25 +5,29 @@
 //! - `recorded_hashes/runner_*.json`: the bytes of the `runner.json` that the
 //!   devenv and oci runner drivers write, which are in their consumers' keys.
 //!
+//! What each option of the plugins' drivers moves is in
+//! `recorded_hashes/options.json`, recorded by
+//! [`hashes_golden`](super::hashes_golden).
+//!
 //! What targets build is in `recorded_hashes/outputs.json`, recorded by
 //! [`recorded_outputs`](super::recorded_outputs).
 //!
 //! The targets are every row of [`driver_dep_address`](super::driver_dep_address),
 //! one of each driver that takes no dep, each kind of reference, each way an
 //! input can be staged or selected, and consumers of a runner. The drivers that
-//! ship in a cdylib are asked twice, linked in and behind the plugin
-//! interface, and so is the fixture plugin (`crates/plugin-reflector`), whose
-//! def says exactly which inputs to key. Both answers are held against one
-//! recording.
+//! ship in a cdylib are asked twice, linked in and behind the plugin interface,
+//! and so is the fixture plugin (`crates/plugin-reflector`), whose def says
+//! exactly which inputs to key. All answers are held against one recording, but
+//! for what the interface refuses ([`REFUSED`]).
 //!
 //! A recorded value is the same on every platform and in every checkout. What
 //! would not be is given a stand-in: see [`pinned`] and [`runner_json`].
 //!
 //! `HEPH_RECORD_KEYS=1 cargo test -p e2e --test e2e recorded_hashes::` rewrites
 //! the files: see [`RULE`] and [`runner_json_is_as_recorded`] for when that is
-//! allowed. Work on anything but the plugin interface that moves a key on
-//! purpose (a driver's own format version, `COREUTILS_VERSION`) rewrites them
-//! too, and says in its commit which targets moved and why.
+//! allowed. A change of what targets build (a driver's own format version,
+//! `COREUTILS_VERSION`) does so, and says in its commit which targets moved and
+//! why.
 
 #![expect(
     clippy::indexing_slicing,
@@ -47,6 +51,7 @@ use hplugin::function::{FunctionCaller, FunctionSlot};
 use hplugin::provider::TargetSpec;
 use plugin_reflector::plain::Plain as _;
 use plugin_reflector::{Asset, HostSide};
+use plugin_testkit::Plugin;
 use serde_json::{Value as Json, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::PermissionsExt as _;
@@ -57,9 +62,10 @@ use std::sync::Arc;
 const UPDATE: &str = "HEPH_RECORD_KEYS";
 
 /// Written at the top of `keys.json`.
-const RULE: &str = "Def hashes and cache keys. A changed value rebuilds every workspace: in the \
-    stack that replaces the plugin interface it is allowed once, in the change of the key format \
-    (k3 to k4). Adding a target adds a line and changes none. Rewrite with HEPH_RECORD_KEYS=1.";
+const RULE: &str = "Def hashes and cache keys. A changed value rebuilds every workspace, so undo \
+    what changed it: a value is recorded again only when what its target builds changed. See 'A \
+    recorded key never changes' in docs/CACHE_KEYS.md. Adding a target adds a line and changes \
+    none. Rewrite with HEPH_RECORD_KEYS=1.";
 
 /// The drivers with no recorded target, and why.
 const UNRECORDED: &[(&str, &str)] = &[
@@ -89,21 +95,56 @@ fn linked(_plugin: &str, driver: Box<dyn ManagedDriver>) -> anyhow::Result<Box<d
     Ok(driver)
 }
 
-/// The driver behind the plugin interface, as a loaded cdylib's is.
-fn loaded(plugin: &str, driver: Box<dyn ManagedDriver>) -> anyhow::Result<Box<dyn ManagedDriver>> {
-    use buffa::Message as _;
-    // What heph hands a cdylib's create entry: the SDK learns from it that this
-    // heph knows entrypoints.
-    let config = hplugin_abi::convert::CreateConfig::new("/", "/", plugin, Default::default());
-    let config = hplugin_abi::convert::create_config_to_pb(&config).encode_to_vec();
-    hplugin_sdk::stabby::create_config_from_bytes(&config)?;
-    let named = hplugin_sdk::stabby::named_boxed_managed_driver(plugin, driver)?;
-    let name = named.name.to_string();
-    let driver = hplugin_stabby::load_stable::StableRemoteManagedDriver::new(named.driver, name)?;
-    Ok(Box::new(driver.with_plugin(plugin)))
+/// The driver behind the plugin interface, in a plugin that is linked in.
+pub(super) fn protocol(
+    plugin: &str,
+    driver: Box<dyn ManagedDriver>,
+) -> anyhow::Result<Box<dyn ManagedDriver>> {
+    // Nothing here has a use for the directory that the plugin gets in it.
+    let home = hcore::fsutil::tempdir().context("tempdir")?;
+    let mut loaded = plugin_testkit::loaded(plugin, Path::new("/"), home.path(), |_| {
+        Ok(Plugin::new().driver(driver.into()))
+    })?;
+    // The hold may go: the processes of a plugin that is linked in are heph's own.
+    let (_, driver) = loaded.drivers.pop().context("the plugin's driver")?;
+    Ok(driver)
 }
 
-pub(super) const SEAMS: [(&str, Seam); 2] = [("linked", linked), ("loaded", loaded)];
+pub(super) const SEAMS: [(&str, Seam); 2] = [("linked", linked), ("protocol", protocol)];
+
+/// The targets, in either file, that `protocol` refuses, each with the end of its error: an input
+/// that no plugin of heph's declares, only the fixture here. `per file` is refused linked in too,
+/// since no key says that staging, so it has no recorded value.
+const REFUSED: [(&str, &str); 3] = [
+    (
+        "fixture: link",
+        "the input //d:dep1: an input that is a link does not cross",
+    ),
+    (
+        "fixture: per file",
+        "are None and Some(\"true\"), which is no way to stage an input",
+    ),
+    (
+        "reflector.keyed //o:received",
+        "the input //o:files|dir: an input that is a link does not cross",
+    ),
+];
+
+/// Whether `name` fails as [`REFUSED`] says. It has no facts then, which is a difference over every
+/// interface that does not refuse it.
+pub(super) fn refused(name: &str, why: &anyhow::Error) -> bool {
+    let why = format!("{why:#}");
+    let mut refused = REFUSED.iter();
+    refused.any(|(refused, end)| *refused == name && why.ends_with(end))
+}
+
+/// What of the recording `was` holds over `seam`.
+pub(super) fn held(seam: &str, mut was: Keys) -> Keys {
+    if seam == "protocol" {
+        was.retain(|name, _| !REFUSED.iter().any(|(refused, _)| refused == name));
+    }
+    was
+}
 
 /// One recorded target.
 pub(super) struct Case {
@@ -186,7 +227,7 @@ impl Case {
 
 /// Options that make a driver's hash the same on every machine, over a row that
 /// leaves them out: a stand-in for what the driver would read from the host.
-fn pinned(driver: &str, config: &mut Json) {
+pub(super) fn pinned(driver: &str, config: &mut Json) {
     match driver {
         // Without it, the values of `HOME`, `PATH` and `NIX_PATH`, among others.
         "devenv.runner" => config["pass_env"] = json!(["HEPH_RECORDED_UNSET"]),
@@ -214,7 +255,7 @@ pub(super) fn input(
 }
 
 /// The drivers that take no dep.
-fn without_deps() -> Vec<(&'static str, Json)> {
+pub(super) fn without_deps() -> Vec<(&'static str, Json)> {
     let lock = "github:NixOS/nixpkgs/0123456789abcdef0123456789abcdef01234567";
     let sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     vec![
@@ -582,6 +623,7 @@ async fn keys(seam: Seam, cases: &[Case]) -> anyhow::Result<Keys> {
                     case.name
                 );
             }
+            Err(e) if refused(&case.name, &e) => {}
             Err(e) => failed.push(format!("{}: {e:#}", case.name)),
         }
     }
@@ -636,25 +678,25 @@ fn a_changed_a_new_and_a_missing_target_each_differ() {
     assert_eq!(names, ["changed", "gone", "new"]);
 }
 
-#[tokio::test]
-async fn keys_are_as_recorded() -> anyhow::Result<()> {
-    let cases = cases()?;
-    let file = recorded("keys.json");
+/// Holds what each seam `found` against the recording in `file`; with
+/// [`UPDATE`], records what the first one did.
+pub(super) fn compare_or_record(file: &str, found: Vec<(&str, Keys)>) -> anyhow::Result<()> {
+    let file = recorded(file);
+    if std::env::var_os(UPDATE).is_some() {
+        let (_, now) = found.first().context("a seam")?;
+        let mut text = serde_json::to_string_pretty(&json!({"rule": RULE, "targets": now}))?;
+        text.push('\n');
+        std::fs::write(&file, text).context("writing the recording")?;
+    }
+    let mut was: Json = serde_json::from_slice(
+        &std::fs::read(&file).with_context(|| format!("run with {UPDATE}=1 to record it"))?,
+    )
+    .context("reading the recording")?;
+    let was: Keys = serde_json::from_value(was["targets"].take()).context("its targets")?;
     let mut wrong = Vec::new();
-    for (seam, wrap) in SEAMS {
-        let now = keys(wrap, &cases).await.context(seam)?;
-        if seam == "linked" && std::env::var_os(UPDATE).is_some() {
-            let mut text = serde_json::to_string_pretty(&json!({"rule": RULE, "targets": now}))?;
-            text.push('\n');
-            std::fs::write(&file, text).context("writing the recording")?;
-        }
-        let mut was: Json = serde_json::from_slice(
-            &std::fs::read(&file).with_context(|| format!("run with {UPDATE}=1 to record it"))?,
-        )
-        .context("reading the recording")?;
-        let was: Keys = serde_json::from_value(was["targets"].take()).context("its targets")?;
+    for (seam, now) in found {
         wrong.extend(
-            differences(&was, &now)
+            differences(&held(seam, was.clone()), &now)
                 .iter()
                 .map(|line| format!("{seam}: {line}")),
         );
@@ -666,6 +708,16 @@ async fn keys_are_as_recorded() -> anyhow::Result<()> {
         wrong.join("\n")
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn keys_are_as_recorded() -> anyhow::Result<()> {
+    let cases = cases()?;
+    let mut found = Vec::new();
+    for (seam, wrap) in SEAMS {
+        found.push((seam, keys(wrap, &cases).await.context(seam)?));
+    }
+    compare_or_record("keys.json", found)
 }
 
 /// Every driver the plugins register has a target in the recording.
@@ -718,7 +770,7 @@ async fn runner_json(seam: Seam) -> anyhow::Result<[(&'static str, String); 3]> 
         (
             "stand_in_oci",
             vec![Box::new(
-                hplugin_oci::pluginoci::runner::Driver::new(&home).with_docker_bin(docker),
+                hplugin_oci::pluginoci::runner::Driver::new().with_docker_bin(docker),
             )],
         ),
     ];
@@ -771,10 +823,10 @@ async fn runner_json(seam: Seam) -> anyhow::Result<[(&'static str, String); 3]> 
 }
 
 /// The bytes are in every consumer's key, and are build outputs: the rule of
-/// [`recorded_outputs`](super::recorded_outputs) holds for them. Two change once
-/// in the stack that replaces the plugin interface, in the change that moves
-/// the plugins over: `runner_oci.json`, when the plugin stops writing `mounts`,
-/// and `runner_devenv_session.json`, whose `cwd` holds the path of a checkout.
+/// [`recorded_outputs`](super::recorded_outputs) holds for them. They name no
+/// place of the machine: `runner_oci.json` has no `mounts`, and the `cwd` of
+/// `runner_devenv_session.json` is in the workspace. So neither may ever hold
+/// `<root>` or `<home>`.
 #[tokio::test]
 async fn runner_json_is_as_recorded() -> anyhow::Result<()> {
     for (seam, wrap) in SEAMS {

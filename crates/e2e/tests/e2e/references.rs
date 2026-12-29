@@ -8,13 +8,16 @@
     reason = "restriction/style lints scoped to production code; tests are exempt"
 )]
 
-use crate::common::Workspace;
-use crate::plugin_fn_declarations::{behind_the_abi, rule_def, workspace};
+use crate::common::{Workspace, function_parts};
+use crate::plugin_fn_declarations::{rule_def, workspace};
 use hcore::htvalue::Value;
-use heph::engine::PluginParts;
+use heph::engine::fault_provider::{FaultProvider, Faults};
 use heph::htaddr::parse_addr;
+use heph::pluginstatictarget::Target;
 use hplugin::driver::ParseRequest;
+use hplugin::driver::sandbox::{Env, EnvValue};
 use hplugin::function::{DeclaredTarget, FnArgs, FnCallContext, FnOutcome, PluginFn};
+use hplugin::provider::{MetaDecl, TargetMeta};
 use std::sync::Arc;
 
 /// One consumer per shape an option has, holding every kind of reference
@@ -81,7 +84,7 @@ async fn a_template_hashes_as_its_text() -> anyhow::Result<()> {
     let ctoken = hcore::hasync::StdCancellationToken::new();
     for name in TARGETS {
         let spec = ws.get_spec(&format!("//c:{name}")).await?;
-        let split = hengine::engine::deferred::split_spec(&spec.spec)?;
+        let split = hengine::engine::deferred::split_spec(&spec.spec)?.spec;
         assert!(!Arc::ptr_eq(&split, &spec.spec), "{name} is split");
         let driver = &ws.engine.drivers_by_name[&spec.driver].driver;
         let mut hashes = Vec::new();
@@ -146,6 +149,61 @@ target(name = "uses_ok", driver = "bash", out = "o", deps = [":ok"], run = 'prin
         htestkit::artifact_string(&got),
         "$${read://p:v} ${VAR:-x}|${secret://x}|${A:-${secret://x}} ${|${secret://x|"
     );
+    Ok(())
+}
+
+/// Whatever provider the target is from: heph checks the spec that it is
+/// given. Nothing fills a param in there, so the text would reach every
+/// consumer. Of a target without params it is a shell's own form.
+#[tokio::test]
+async fn a_param_in_any_providers_transitive_is_refused() -> anyhow::Result<()> {
+    let target = |addr: &str| {
+        let mut target = Target {
+            addr: addr.to_owned(),
+            driver: "bash".to_owned(),
+            run: Some("true".to_owned()),
+            ..Default::default()
+        };
+        let passed_on = Env {
+            value: EnvValue::Literal("a-${param:x}".to_owned()),
+            hash: true,
+            append: false,
+            append_prefix: String::new(),
+        };
+        target.transitive.env.insert("V".to_owned(), passed_on);
+        target
+    };
+    let meta = TargetMeta::check(&MetaDecl {
+        params: vec![("x".to_owned(), Some("1".to_owned()))],
+        ..MetaDecl::default()
+    })?;
+    let meta = meta.meta.expect("declares params");
+    let provider = FaultProvider::new(
+        vec![target("//p:with"), target("//p:without")],
+        Faults {
+            meta: vec![(parse_addr("//p:with")?, Arc::new(meta))],
+            ..Faults::default()
+        },
+    )?;
+    let ws = htestkit::WorkspaceBuilder::new()?
+        .with_provider(move |_| Box::new(provider))
+        .with_managed_driver(Box::new(heph::pluginexec::Driver::new_bash()))
+        .build()?;
+    let def = async |addr: &str| {
+        let engine = Arc::clone(&ws.engine);
+        let state = engine.new_state();
+        engine.get_def(state, &parse_addr(addr)?).await
+    };
+    let e = def("//p:with").await.map(drop).expect_err("a param");
+    let e = format!("{e:#}");
+    assert!(
+        e.contains(
+            "//p:with: `transitive` has a param in `env.V`, `${param:x}`; heph fills params \
+             into the target's own options only."
+        ),
+        "{e}"
+    );
+    def("//p:without").await?;
     Ok(())
 }
 
@@ -254,7 +312,7 @@ script("env", "o", 'printf "%s|" "$X" "$Y" > $OUT', {"X": "${secret://x}", "Y": 
         ] {
             let addr = format!("//p:{name}");
             let spec = ws.get_spec(&addr).await?.spec.clone();
-            let split = hengine::engine::deferred::split_spec(&spec)?;
+            let split = hengine::engine::deferred::split_spec(&spec)?.spec;
             assert_eq!(Arc::ptr_eq(&split, &spec), name != "beside", "{name}");
             let parsed = parse_addr(&addr)?;
             let def = Arc::clone(&ws.engine).get_def(ws.engine.new_state(), &parsed);
@@ -303,11 +361,8 @@ impl PluginFn for DeclareFn {
 async fn option_copied_into_a_declared_target_is_split() -> anyhow::Result<()> {
     let option = "printf 'v=%s' '${read://p:v}' > $OUT".to_owned();
     let ws = workspace(
-        htestkit::WorkspaceBuilder::new()?.with_plugin("copy", move |_| {
-            Ok(PluginParts::default().with_functions(behind_the_abi(
-                "copy",
-                vec![rule_def(Arc::new(DeclareFn { option }))],
-            )?))
+        htestkit::WorkspaceBuilder::new()?.with_plugin("copy", move |init| {
+            function_parts(init, vec![rule_def(Arc::new(DeclareFn { option }))])
         }),
     )?;
     ws.write_build_file(

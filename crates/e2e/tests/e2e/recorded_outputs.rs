@@ -24,7 +24,9 @@
 )]
 
 use super::driver_dep_address::{FixedTarget, Seam};
-use super::recorded_hashes::{Case, Keys, SEAMS, bench, differences, input, recorded};
+use super::recorded_hashes::{
+    Case, Keys, SEAMS, bench, differences, held, input, recorded, refused,
+};
 use anyhow::Context as _;
 use heph::engine::{OutputMatcher, ResultOptions};
 use hmodel::htaddr::parse_addr;
@@ -41,12 +43,11 @@ use std::sync::Arc;
 const UPDATE: &str = "HEPH_RECORD_OUTPUTS";
 
 /// Written at the top of `outputs.json`.
-const RULE: &str = "What targets build. In the stack that replaces the plugin interface nothing \
-    here changes, nor do the runner_*.json beside it, with two exceptions, both in the change \
-    that moves the plugins over: runner_oci.json and what is built from it, when the plugin stops \
-    writing `mounts`; and runner_devenv_session.json, whose `cwd` holds the path of a checkout. \
-    Adding a target adds a line and changes none. Outside that stack, a value changes only with \
-    its driver's format version. Rewrite with HEPH_RECORD_OUTPUTS=1.";
+const RULE: &str = "What targets build. A value here, and a runner_*.json beside it, changes only \
+    with its driver's format version: otherwise undo what changed it. See 'A recorded key never \
+    changes' in docs/CACHE_KEYS.md. //o:received is the test plugin's own and changes with what \
+    that writes of a request. Adding a target adds a line and changes none. Rewrite with \
+    HEPH_RECORD_OUTPUTS=1.";
 
 /// The drivers with no target here, and why.
 const NOT_BUILT: &[(&str, &str)] = &[
@@ -499,6 +500,7 @@ async fn build(seam: Seam, cases: &[Case]) -> anyhow::Result<Keys> {
             Ok(facts) => {
                 built.insert(case.name.clone(), facts);
             }
+            Err(e) if refused(&case.name, &e) => {}
             Err(e) => failed.push(format!("{}: {e:#}", case.name)),
         }
     }
@@ -529,7 +531,7 @@ async fn outputs_are_as_recorded() -> anyhow::Result<()> {
             text.push('\n');
             std::fs::write(recorded("outputs.json"), text).context("writing the recording")?;
         }
-        let lines = differences(&recording()?, &now);
+        let lines = differences(&held(seam, recording()?), &now);
         wrong.extend(lines.iter().map(|line| format!("{seam}: {line}")));
     }
     assert!(
@@ -560,6 +562,32 @@ async fn one_byte_or_one_mode_over_the_interface_differs() -> anyhow::Result<()>
             assert_ne!(was(changed)?, &now[changed], "{seam}: {changed}");
             assert_eq!(was(same)?, &now[same], "{seam}: {same}");
         }
+    }
+    Ok(())
+}
+
+/// A def that names its outputs and support files in another order builds the
+/// same: a driver may leave the order out of its def hash, since the key sorts
+/// them, so one key must have one hashout. Over the interface as linked in.
+#[tokio::test]
+async fn the_order_of_a_defs_paths_changes_no_output() -> anyhow::Result<()> {
+    let names = ["o/a", "o/c", "o/b"];
+    let made = |names: &[&str]| -> anyhow::Result<Vec<Case>> {
+        let paths: Vec<Content> = names
+            .iter()
+            .map(|p| Content::FilePath((*p).to_owned()))
+            .collect();
+        let steps = ["o/a", "o/b", "o/c"].map(|p| json!({"write_file": {"path": p, "text": p}}));
+        let mut case = fixture("ordered", &[("", paths.clone())], paths, json!(steps))?;
+        case.name = "ordered".to_owned();
+        Ok(vec![case])
+    };
+    let mut other_way = names;
+    other_way.reverse();
+    for (seam, wrap) in SEAMS {
+        let first = build(wrap, &made(&names)?).await.context(seam)?;
+        let second = build(wrap, &made(&other_way)?).await.context(seam)?;
+        assert_eq!(first, second, "{seam}");
     }
     Ok(())
 }

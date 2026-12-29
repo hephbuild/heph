@@ -1,5 +1,5 @@
 {
-  "rule": "What targets build. In the stack that replaces the plugin interface nothing here changes, nor do the runner_*.json beside it, with two exceptions, both in the change that moves the plugins over: runner_oci.json and what is built from it, when the plugin stops writing `mounts`; and runner_devenv_session.json, whose `cwd` holds the path of a checkout. //o:received is the test plugin's own and changes with what that writes of a request. Adding a target adds a line and changes none. Outside that stack, a value changes only with its driver's format version. Rewrite with HEPH_RECORD_OUTPUTS=1.",
+  "rule": "What targets build. A value here, and a runner_*.json beside it, changes only with its driver's format version: otherwise undo what changed it. See 'A recorded key never changes' in docs/CACHE_KEYS.md. //o:received is the test plugin's own and changes with what that writes of a request. Adding a target adds a line and changes none. Rewrite with HEPH_RECORD_OUTPUTS=1.",
   "targets": {
     "archive.create //o:create_tar": {
       "hash 00, Output of group \"\", name \"out_.tar.zst\"": "830338c03bef28e2",
@@ -108,14 +108,14 @@
     "go.lint_gate //o:lint_gate": {},
     "group //o:group": {
       "hash 00, Output of group \"\", not cached": "7ca0c5ad1dd11d38",
-      "hash 01, Output of group \"bin\", not cached": "68f89e754fdf76c3",
+      "hash 01, Output of group \"bin\", not cached": "2d800a7a91d25200",
       "hash 02, Output of group \"dir\", not cached": "86f88966bc9e6302",
       "hash 03, Output of group \"glob\", not cached": "275cbe293fec5e56",
       "hash 04, Support of group \"\", not cached": "6f728cd285b1a2bf",
       "hash 05, Output of group \"\", not cached": "347e2e598e663041",
-      "output 00": "68f89e754fdf76c3",
-      "output 00, entry 00 o/run": "executable, 19 bytes, sha256 a4e0317eafab5cf1bc4a0041c7c8aeb6ece56fe72e7b2b3017a8a6574614cd35",
-      "output 00, entry 01 o/not_run": "file, 19 bytes, sha256 a4e0317eafab5cf1bc4a0041c7c8aeb6ece56fe72e7b2b3017a8a6574614cd35",
+      "output 00": "2d800a7a91d25200",
+      "output 00, entry 00 o/not_run": "file, 19 bytes, sha256 a4e0317eafab5cf1bc4a0041c7c8aeb6ece56fe72e7b2b3017a8a6574614cd35",
+      "output 00, entry 01 o/run": "executable, 19 bytes, sha256 a4e0317eafab5cf1bc4a0041c7c8aeb6ece56fe72e7b2b3017a8a6574614cd35",
       "output 01": "347e2e598e663041",
       "output 01, entry 00 o/d/t.txt": "file, 6 bytes, sha256 3c48591d8d098a4538f5e013dfcf406e948eac4d3277b10bf614e295d6068179",
       "support 00": "6f728cd285b1a2bf",
@@ -123,26 +123,26 @@
     },
     "group //o:group_all": {
       "hash 00, Output of group \"\", not cached": "7ca0c5ad1dd11d38",
-      "hash 01, Output of group \"bin\", not cached": "68f89e754fdf76c3",
+      "hash 01, Output of group \"bin\", not cached": "2d800a7a91d25200",
       "hash 02, Output of group \"dir\", not cached": "86f88966bc9e6302",
       "hash 03, Output of group \"glob\", not cached": "275cbe293fec5e56",
       "hash 04, Support of group \"\", not cached": "6f728cd285b1a2bf",
       "hash 05, Output of group \"\", not cached": "7ca0c5ad1dd11d38",
-      "hash 06, Output of group \"bin\", not cached": "68f89e754fdf76c3",
+      "hash 06, Output of group \"bin\", not cached": "2d800a7a91d25200",
       "hash 07, Output of group \"dir\", not cached": "86f88966bc9e6302",
       "hash 08, Output of group \"glob\", not cached": "275cbe293fec5e56",
       "hash 09, Support of group \"\", not cached": "6f728cd285b1a2bf",
       "hash 10, Output of group \"\", not cached": "7ca0c5ad1dd11d38",
-      "hash 11, Output of group \"bin\", not cached": "68f89e754fdf76c3",
+      "hash 11, Output of group \"bin\", not cached": "2d800a7a91d25200",
       "hash 12, Output of group \"dir\", not cached": "86f88966bc9e6302",
       "hash 13, Output of group \"glob\", not cached": "275cbe293fec5e56",
       "hash 14, Support of group \"\", not cached": "6f728cd285b1a2bf",
       "hash 15, Output of group \"\", not cached": "347e2e598e663041",
       "output 00": "7ca0c5ad1dd11d38",
       "output 00, entry 00 o/a.txt": "file, 1 bytes, sha256 ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb",
-      "output 01": "68f89e754fdf76c3",
-      "output 01, entry 00 o/run": "executable, 19 bytes, sha256 a4e0317eafab5cf1bc4a0041c7c8aeb6ece56fe72e7b2b3017a8a6574614cd35",
-      "output 01, entry 01 o/not_run": "file, 19 bytes, sha256 a4e0317eafab5cf1bc4a0041c7c8aeb6ece56fe72e7b2b3017a8a6574614cd35",
+      "output 01": "2d800a7a91d25200",
+      "output 01, entry 00 o/not_run": "file, 19 bytes, sha256 a4e0317eafab5cf1bc4a0041c7c8aeb6ece56fe72e7b2b3017a8a6574614cd35",
+      "output 01, entry 01 o/run": "executable, 19 bytes, sha256 a4e0317eafab5cf1bc4a0041c7c8aeb6ece56fe72e7b2b3017a8a6574614cd35",
       "output 02": "86f88966bc9e6302",
       "output 02, entry 00 o/dir/bytes": "file, 5 bytes, sha256 896a425d1fade64e368ccca61003182138e59b7050bca9a7ec8f4ca99646f9fb",
       "output 02, entry 01 o/dir/deep/er/é ü.txt": "file, 1 bytes, sha256 2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881",
@@ -152,9 +152,9 @@
       "output 03": "275cbe293fec5e56",
       "output 03, entry 00 o/g/1.txt": "file, 1 bytes, sha256 6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b",
       "output 03, entry 01 o/g/2.txt": "file, 1 bytes, sha256 d4735e3a265e16eee03f59718b9b5d03019c07d8b6c51f90da3a666eec13ab35",
-      "output 04": "68f89e754fdf76c3",
-      "output 04, entry 00 o/run": "executable, 19 bytes, sha256 a4e0317eafab5cf1bc4a0041c7c8aeb6ece56fe72e7b2b3017a8a6574614cd35",
-      "output 04, entry 01 o/not_run": "file, 19 bytes, sha256 a4e0317eafab5cf1bc4a0041c7c8aeb6ece56fe72e7b2b3017a8a6574614cd35",
+      "output 04": "2d800a7a91d25200",
+      "output 04, entry 00 o/not_run": "file, 19 bytes, sha256 a4e0317eafab5cf1bc4a0041c7c8aeb6ece56fe72e7b2b3017a8a6574614cd35",
+      "output 04, entry 01 o/run": "executable, 19 bytes, sha256 a4e0317eafab5cf1bc4a0041c7c8aeb6ece56fe72e7b2b3017a8a6574614cd35",
       "output 05": "86f88966bc9e6302",
       "output 05, entry 00 o/dir/bytes": "file, 5 bytes, sha256 896a425d1fade64e368ccca61003182138e59b7050bca9a7ec8f4ca99646f9fb",
       "output 05, entry 01 o/dir/deep/er/é ü.txt": "file, 1 bytes, sha256 2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881",
@@ -234,34 +234,34 @@
       "output 01, entry 00 o/index.digest": "file, 71 bytes, sha256 b2141c29845fe6ddbc590a592e0aa163228b409eb60da3ef2b96e8fd344ccc84"
     },
     "oci.layer //o:layer": {
-      "hash 00, Output of group \"\", name \"out_.tar.zst\"": "92f88a4903848874",
-      "output 00": "92f88a4903848874",
-      "output 00, entry 00 o/layer.tar.gz": "file, 274 bytes, sha256 ddee17d7c4d97eac6b6fc0c73bdbb8c6efd21df7e1e18a419ef11eeaf3901727",
-      "output 00, entry 01 o/layer.oci-layer.json": "file, 164 bytes, sha256 c8e262cd2873bb381a6717c1be6c4b4f45305461b1bce7c79d1bf0034b3c05f3"
+      "hash 00, Output of group \"\", name \"out_.tar.zst\"": "dbff213a42bff946",
+      "output 00": "dbff213a42bff946",
+      "output 00, entry 00 o/layer.oci-layer.json": "file, 164 bytes, sha256 c8e262cd2873bb381a6717c1be6c4b4f45305461b1bce7c79d1bf0034b3c05f3",
+      "output 00, entry 01 o/layer.tar.gz": "file, 274 bytes, sha256 ddee17d7c4d97eac6b6fc0c73bdbb8c6efd21df7e1e18a419ef11eeaf3901727"
     },
     "oci.layer //o:layer_plain": {
-      "hash 00, Output of group \"\", name \"out_.tar.zst\"": "e535e05f2c257b1a",
-      "output 00": "e535e05f2c257b1a",
-      "output 00, entry 00 o/layer_plain.tar": "file, 2048 bytes, sha256 b0e57d5a4efce8f19e7cc9b55951e71b0cd3acec47eb65d40c8ca62b9b13860b",
-      "output 00, entry 01 o/layer_plain.oci-layer.json": "file, 162 bytes, sha256 3739427f85ed741764452b1c6eba0a5ea1cb4cbae6d1d4a55494453e449904cd"
+      "hash 00, Output of group \"\", name \"out_.tar.zst\"": "ee3729cfe7840d30",
+      "output 00": "ee3729cfe7840d30",
+      "output 00, entry 00 o/layer_plain.oci-layer.json": "file, 162 bytes, sha256 3739427f85ed741764452b1c6eba0a5ea1cb4cbae6d1d4a55494453e449904cd",
+      "output 00, entry 01 o/layer_plain.tar": "file, 2048 bytes, sha256 b0e57d5a4efce8f19e7cc9b55951e71b0cd3acec47eb65d40c8ca62b9b13860b"
     },
     "oci.layer //o:layer_tar": {
-      "hash 00, Output of group \"\", name \"out_.tar.zst\"": "6c45f1c75d101b56",
-      "output 00": "6c45f1c75d101b56",
-      "output 00, entry 00 o/layer_tar.tar.gz": "file, 261 bytes, sha256 35af1624625f7319ef040b8b7f4b2e5b1dd30a061d0ba12c7a82356822bddcb5",
-      "output 00, entry 01 o/layer_tar.oci-layer.json": "file, 168 bytes, sha256 84c72636616737f8074c3f0b430bb5ad13a2116497e8ec84397b12eca12c37c2"
+      "hash 00, Output of group \"\", name \"out_.tar.zst\"": "e22d2950fa8b7a02",
+      "output 00": "e22d2950fa8b7a02",
+      "output 00, entry 00 o/layer_tar.oci-layer.json": "file, 168 bytes, sha256 84c72636616737f8074c3f0b430bb5ad13a2116497e8ec84397b12eca12c37c2",
+      "output 00, entry 01 o/layer_tar.tar.gz": "file, 261 bytes, sha256 35af1624625f7319ef040b8b7f4b2e5b1dd30a061d0ba12c7a82356822bddcb5"
     },
     "reflector.keyed //o:files": {
       "hash 00, Output of group \"\", name \"out_.tar.zst\"": "7ca0c5ad1dd11d38",
-      "hash 01, Output of group \"bin\", name \"out_bin.tar.zst\"": "68f89e754fdf76c3",
+      "hash 01, Output of group \"bin\", name \"out_bin.tar.zst\"": "2d800a7a91d25200",
       "hash 02, Output of group \"dir\", name \"out_dir.tar.zst\"": "86f88966bc9e6302",
       "hash 03, Output of group \"glob\", name \"out_glob.tar.zst\"": "275cbe293fec5e56",
       "hash 04, Support of group \"\", name \"support_support.tar.zst\"": "6f728cd285b1a2bf",
       "output 00": "7ca0c5ad1dd11d38",
       "output 00, entry 00 o/a.txt": "file, 1 bytes, sha256 ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb",
-      "output 01": "68f89e754fdf76c3",
-      "output 01, entry 00 o/run": "executable, 19 bytes, sha256 a4e0317eafab5cf1bc4a0041c7c8aeb6ece56fe72e7b2b3017a8a6574614cd35",
-      "output 01, entry 01 o/not_run": "file, 19 bytes, sha256 a4e0317eafab5cf1bc4a0041c7c8aeb6ece56fe72e7b2b3017a8a6574614cd35",
+      "output 01": "2d800a7a91d25200",
+      "output 01, entry 00 o/not_run": "file, 19 bytes, sha256 a4e0317eafab5cf1bc4a0041c7c8aeb6ece56fe72e7b2b3017a8a6574614cd35",
+      "output 01, entry 01 o/run": "executable, 19 bytes, sha256 a4e0317eafab5cf1bc4a0041c7c8aeb6ece56fe72e7b2b3017a8a6574614cd35",
       "output 02": "86f88966bc9e6302",
       "output 02, entry 00 o/dir/bytes": "file, 5 bytes, sha256 896a425d1fade64e368ccca61003182138e59b7050bca9a7ec8f4ca99646f9fb",
       "output 02, entry 01 o/dir/deep/er/é ü.txt": "file, 1 bytes, sha256 2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881",
@@ -297,9 +297,9 @@
       "support 00, entry 00 o/support": "file, 1 bytes, sha256 043a718774c572bd8a25adbeb1bfcd5c0256ae11cecf9f9c3f925d0e52beaf89"
     },
     "reflector.keyed //o:received": {
-      "hash 00, Output of group \"\", not cached": "157541c0abee05ec",
-      "output 00": "157541c0abee05ec",
-      "output 00, entry 00 o/request.json": "file, 10121 bytes, sha256 6e86444bbe177784e99a7e86e49c077e955d80c2260aa56a9818f668d982dcce"
+      "hash 00, Output of group \"\", not cached": "7cb4b84210ada427",
+      "output 00": "7cb4b84210ada427",
+      "output 00, entry 00 o/request.json": "file, 10096 bytes, sha256 eabb6d3ef96f2a8a0076d28c25a0f669837440a324b5766d98912ff651df4635"
     },
     "relocate //o:relocate": {
       "hash 00, Output of group \"\", not cached": "76e7b165dae38e9f",

@@ -1,0 +1,925 @@
+{
+  "rule": "Def hashes and cache keys. A changed value rebuilds every workspace, so undo what changed it: a value is recorded again only when what its target builds changed. See 'A recorded key never changes' in docs/CACHE_KEYS.md. Adding a target adds a line and changes none. Rewrite with HEPH_RECORD_KEYS=1.",
+  "targets": {
+    "devenv.runner 1": {
+      "def": "65306438666361333866383463373835",
+      "input": "k4-895a97fdcb6abc2d"
+    },
+    "devenv.runner 1: deps": {
+      "def": "65306438666361333866383463373835",
+      "input": "k4-cce765b576aae2c4"
+    },
+    "devenv.runner 1: mode": {
+      "def": "34623635356265623033616330363332",
+      "input": "k4-8935d63429c29d71"
+    },
+    "devenv.runner 1: pass_env": {
+      "def": "35303863303362633762653461373634",
+      "input": "k4-e69430161ff1211d"
+    },
+    "devenv.runner 1: profile": {
+      "def": "34643234633965393535303838343064",
+      "input": "k4-49b1ad9e02ef0abd"
+    },
+    "devenv.runner 1: root": {
+      "def": "36656362373739366661393330366465",
+      "input": "k4-a28a5701dae0621c"
+    },
+    "gh.asset_url 1": {
+      "def": "66623830643238656561353533326438",
+      "input": "k4-0d3e1f2e238c470a"
+    },
+    "gh.asset_url 1: api": {
+      "def": "32353365363238373636316332666137",
+      "input": "k4-0125c61e613f78bc"
+    },
+    "gh.asset_url 1: asset": {
+      "def": "62663532393862303133313339313332",
+      "input": "k4-5043b6192afb3469"
+    },
+    "gh.asset_url 1: src": {
+      "def": "66623830643238656561353533326438",
+      "input": "k4-16500b158fdc622b"
+    },
+    "go.compile 1": {
+      "def": "34646439653335383330663561363130",
+      "input": "k4-b42efe1f19230450"
+    },
+    "go.compile 1, with {\"module_go_version\":\"1.21.3\"}": {
+      "def": "39383833636239396434363565633438",
+      "input": "k4-659fa845fabbfff3"
+    },
+    "go.compile 1: buildmode": {
+      "def": "36396466366166353639333766303365",
+      "input": "k4-e578088898e77d60"
+    },
+    "go.compile 1: deps": {
+      "def": "34646439653335383330663561363130",
+      "input": "k4-6797ec1cfd24aed9"
+    },
+    "go.compile 1: embed_variant": {
+      "def": "34613836363934393961323931633538",
+      "input": "k4-e10040ccf6ace3e3"
+    },
+    "go.compile 1: gcflags": {
+      "def": "65396362663134323032343337363732",
+      "input": "k4-2ec5f0ebbc406776"
+    },
+    "go.compile 1: go_version": {
+      "def": "65366561666135323462386537323062",
+      "input": "k4-f0a2cf428d8b25b2"
+    },
+    "go.compile 1: goarch": {
+      "def": "64663438663931656232343262623435",
+      "input": "k4-5092d055f6e75ca2"
+    },
+    "go.compile 1: goexperiment": {
+      "def": "62373062613766396434326639643636",
+      "input": "k4-783f0f8974a4fbfa"
+    },
+    "go.compile 1: goos": {
+      "def": "383761303537343166653364383334",
+      "input": "k4-a7081d273979986d"
+    },
+    "go.compile 1: import_paths": {
+      "def": "62636632383331643664633531643739",
+      "input": "k4-01e13838395475fd"
+    },
+    "go.compile 1: module_go_version": {
+      "def": "34663637666238363334393436623764",
+      "input": "k4-e52cbc6c1771aa03"
+    },
+    "go.compile 1: out": {
+      "def": "61343932373432663562373362393433",
+      "input": "k4-688a20650cc73d4d"
+    },
+    "go.compile 1: out_file": {
+      "def": "63313466623333383530343033383132",
+      "input": "k4-bab521e90686b6f2"
+    },
+    "go.compile 1: p_flag": {
+      "def": "66373862366230383633663335666563",
+      "input": "k4-7f5e5f926d3e883e"
+    },
+    "go.compile 1: race": {
+      "def": "63663263623637383062366139626265",
+      "input": "k4-c3e25e83ea59109d"
+    },
+    "go.compile 1: runner": {
+      "def": "34646439653335383330663561363130",
+      "input": "k4-025b28c2b87d0485"
+    },
+    "go.compile 1: s_files": {
+      "def": "37633661633237366165313932303532",
+      "input": "k4-2ea8d4c884ab164f"
+    },
+    "go.compile 1: toolchain_probe": {
+      "def": "66616434663337663739306430633562",
+      "input": "k4-51802e0ff63f43ca"
+    },
+    "go.download 1": {
+      "def": "37643436346162303365393736376532",
+      "input": "k4-93e477929f5350d9"
+    },
+    "go.download 1: deps": {
+      "def": "37643436346162303365393736376532",
+      "input": "k4-8111364434e6b8bf"
+    },
+    "go.download 1: go_version": {
+      "def": "35613032643763633464646337326531",
+      "input": "k4-f6aaa602825725f3"
+    },
+    "go.download 1: module": {
+      "def": "65373531356562663131326462376239",
+      "input": "k4-b80a00a4e5a072e2"
+    },
+    "go.download 1: runner": {
+      "def": "37643436346162303365393736376532",
+      "input": "k4-ad9c4c9498058f9f"
+    },
+    "go.download 1: toolchain_probe": {
+      "def": "37626334666161376630666635316238",
+      "input": "k4-c92de0b18ca2739f"
+    },
+    "go.download 1: version": {
+      "def": "35656534373639343637646233633666",
+      "input": "k4-4473687190ad86f8"
+    },
+    "go.format 1": {
+      "def": "36663834306462613363383936306132",
+      "input": "k4-279026a34427023f"
+    },
+    "go.format 1: deps": {
+      "def": "36663834306462613363383936306132",
+      "input": "k4-e88fd803d3d7507d"
+    },
+    "go.format 1: module_path": {
+      "def": "32363632393665613431393265616565",
+      "input": "k4-5bb8486161ba1279"
+    },
+    "go.format 1: run_go": {
+      "def": "39326339396465623930383765643030",
+      "input": "k4-90f6d1fa11895b96"
+    },
+    "go.format 1: runner": {
+      "def": "36663834306462613363383936306132",
+      "input": "k4-6c6a954fbfa878b7"
+    },
+    "go.format_check 1": {
+      "def": "62383236363130616265393930346330",
+      "input": "k4-d25319d247d09858"
+    },
+    "go.format_check 1: deps": {
+      "def": "62383236363130616265393930346330",
+      "input": "k4-a3c3aaf52f10accb"
+    },
+    "go.format_check 1: module_path": {
+      "def": "34343764336532623666336131323935",
+      "input": "k4-4cedf665d71a610d"
+    },
+    "go.format_check 1: run_go": {
+      "def": "38373632356364336436663732346530",
+      "input": "k4-c57f4c55df8d1d8a"
+    },
+    "go.format_check 1: runner": {
+      "def": "62383236363130616265393930346330",
+      "input": "k4-08e2855b97b2b859"
+    },
+    "go.golist 1": {
+      "def": "31323238386666616432396666363334",
+      "input": "k4-004e029be4333641"
+    },
+    "go.golist 1: build_tags": {
+      "def": "32313661363837643062653166353661",
+      "input": "k4-c2b71740ee133341"
+    },
+    "go.golist 1: deps": {
+      "def": "31323238386666616432396666363334",
+      "input": "k4-816b85ced9fae394"
+    },
+    "go.golist 1: firstparty": {
+      "def": "61383366363335623865656630306364",
+      "input": "k4-facad37fb1cac554"
+    },
+    "go.golist 1: go_version": {
+      "def": "37383531323835623936336564363064",
+      "input": "k4-b370ef1d6badf31a"
+    },
+    "go.golist 1: goarch": {
+      "def": "63643130353362373135313862666337",
+      "input": "k4-5d8a7e1858aba47c"
+    },
+    "go.golist 1: goexperiment": {
+      "def": "383535666363373032623261316137",
+      "input": "k4-5d15e18d11ab7e92"
+    },
+    "go.golist 1: goos": {
+      "def": "63633534653764333966383065343665",
+      "input": "k4-3c9a7b1f1843871b"
+    },
+    "go.golist 1: import_path": {
+      "def": "36343632303162303830383639653633",
+      "input": "k4-a5147ef3c1b84719"
+    },
+    "go.golist 1: out": {
+      "def": "31323238386666616432396666363334",
+      "input": "k4-66f69925d275e197"
+    },
+    "go.golist 1: race": {
+      "def": "61373562313535643565613833353837",
+      "input": "k4-b54195715cf6cba2"
+    },
+    "go.golist 1: runner": {
+      "def": "31323238386666616432396666363334",
+      "input": "k4-394d834bb13c8a55"
+    },
+    "go.golist 1: thirdparty_download_addr": {
+      "def": "396436396566323765663936383465",
+      "input": "k4-13983c5adcb621c1"
+    },
+    "go.golist 1: toolchain_probe": {
+      "def": "34643761343662373135636136373633",
+      "input": "k4-05ef99a778d93849"
+    },
+    "go.golist 1: with_test": {
+      "def": "61636136343830313737316536333161",
+      "input": "k4-d2baad8469b947eb"
+    },
+    "go.host_toolchain 1": {
+      "def": "663938666230303563643365633564",
+      "input": "k4-7c24df6b34ec32a6"
+    },
+    "go.host_toolchain 1: goarch": {
+      "def": "65666136623365623536376138613464",
+      "input": "k4-0def480a894341d7"
+    },
+    "go.host_toolchain 1: goos": {
+      "def": "65386165336164343138363265656137",
+      "input": "k4-6dc67fc8cd2f7343"
+    },
+    "go.host_toolchain 1: runner": {
+      "def": "663938666230303563643365633564",
+      "input": "k4-caae37c078e71479"
+    },
+    "go.link 1": {
+      "def": "34633731653238356366373033643264",
+      "input": "k4-ff51c079528e8a06"
+    },
+    "go.link 1: buildmode": {
+      "def": "62343362373330366165323835393039",
+      "input": "k4-422ff9f79d29796d"
+    },
+    "go.link 1: deps": {
+      "def": "34633731653238356366373033643264",
+      "input": "k4-99fb7ffde182f59b"
+    },
+    "go.link 1: flags": {
+      "def": "63333638393865343963393139383466",
+      "input": "k4-28147dfeca9064d2"
+    },
+    "go.link 1: go_version": {
+      "def": "39336535643965653766393531323965",
+      "input": "k4-b00b23f1a718fe50"
+    },
+    "go.link 1: goarch": {
+      "def": "39616365636636616234636263333562",
+      "input": "k4-89925ef13c500c6a"
+    },
+    "go.link 1: goexperiment": {
+      "def": "39626530336263616162616439343364",
+      "input": "k4-4c6d6a457dd8bb15"
+    },
+    "go.link 1: goos": {
+      "def": "65303838356636363861303530313232",
+      "input": "k4-88e5ced4f890ed51"
+    },
+    "go.link 1: import_paths": {
+      "def": "66373164646235306631366161383564",
+      "input": "k4-713e9a0dad83a0c4"
+    },
+    "go.link 1: main_import_path": {
+      "def": "36386435616433623662623030393833",
+      "input": "k4-e40287da6d3dfad5"
+    },
+    "go.link 1: out": {
+      "def": "33396136653961663966613766613763",
+      "input": "k4-1360f1b1d97bb128"
+    },
+    "go.link 1: race": {
+      "def": "61336461646565663934373662636135",
+      "input": "k4-83f9dc481979e33e"
+    },
+    "go.link 1: runner": {
+      "def": "34633731653238356366373033643264",
+      "input": "k4-1eb6c23bce2f5ea0"
+    },
+    "go.link 1: test_binary": {
+      "def": "33353736303766396263663038363933",
+      "input": "k4-16cdd2de53f0eec2"
+    },
+    "go.link 1: toolchain_probe": {
+      "def": "63633433306538333637323530383363",
+      "input": "k4-6916268d5c916299"
+    },
+    "go.lint 1": {
+      "def": "35396634653931383831313638396436",
+      "input": "k4-24d0e04c722e952e"
+    },
+    "go.lint 1: build_tags": {
+      "def": "61313134326536663130633534353831",
+      "input": "k4-02994e82f6fff8ac"
+    },
+    "go.lint 1: cgo_enabled": {
+      "def": "64363164363131306435653464393436",
+      "input": "k4-2c58b580d0edec31"
+    },
+    "go.lint 1: deps": {
+      "def": "35396634653931383831313638396436",
+      "input": "k4-5a9f050f7c355fe8"
+    },
+    "go.lint 1: go_version": {
+      "def": "66613664643635356235636162366238",
+      "input": "k4-ab4dd756864ab707"
+    },
+    "go.lint 1: goarch": {
+      "def": "31633165326539356262663661643132",
+      "input": "k4-63843272b5bf7120"
+    },
+    "go.lint 1: goexperiment": {
+      "def": "37306237613265643830386135333038",
+      "input": "k4-958721445080c012"
+    },
+    "go.lint 1: goos": {
+      "def": "64353864393933356631613130396531",
+      "input": "k4-4eb00da61e4c1df7"
+    },
+    "go.lint 1: gotool": {
+      "def": "34326163353230613432656263333763",
+      "input": "k4-ea943199f7281939"
+    },
+    "go.lint 1: import_path": {
+      "def": "37613063333731346664346238623738",
+      "input": "k4-02d01c94a88f1a64"
+    },
+    "go.lint 1: import_paths": {
+      "def": "32613764626433613562316133663336",
+      "input": "k4-60000045eac07165"
+    },
+    "go.lint 1: module_dir": {
+      "def": "63343663663433383264363736643261",
+      "input": "k4-66331140506521bd"
+    },
+    "go.lint 1: module_go_version": {
+      "def": "32636535306430393435663135613933",
+      "input": "k4-bbd5982bf8fc7e7a"
+    },
+    "go.lint 1: module_path": {
+      "def": "33653365323835646631376538353934",
+      "input": "k4-a9df4da07d2ab411"
+    },
+    "go.lint 1: out": {
+      "def": "35396634653931383831313638396436",
+      "input": "k4-7234bc0caab13e23"
+    },
+    "go.lint 1: run_go": {
+      "def": "31383732666332393535336437393336",
+      "input": "k4-d34e71c6369d23f0"
+    },
+    "go.lint 1: runner": {
+      "def": "35396634653931383831313638396436",
+      "input": "k4-df712a4d61f58bfa"
+    },
+    "go.lint 1: std_facts_imports": {
+      "def": "31303838353936663630613363663630",
+      "input": "k4-16345cc04374bd9a"
+    },
+    "go.lint 1: toolchain_probe": {
+      "def": "35633339666462363164323961313630",
+      "input": "k4-c85e9d89ff67094a"
+    },
+    "go.lint 1: variant": {
+      "def": "61393531656231646463363761306337",
+      "input": "k4-73c172af288fb4ea"
+    },
+    "go.lint_facts 1": {
+      "def": "34666334316161336136373036323861",
+      "input": "k4-df28b6a7e57c4e58"
+    },
+    "go.lint_facts 1: build_tags": {
+      "def": "35313630333663313838393164376433",
+      "input": "k4-3a20eb64117b2abb"
+    },
+    "go.lint_facts 1: cgo_enabled": {
+      "def": "66653461386534303433663564656232",
+      "input": "k4-63c796cfd59af0b5"
+    },
+    "go.lint_facts 1: deps": {
+      "def": "34666334316161336136373036323861",
+      "input": "k4-f8f7bb03352c95d1"
+    },
+    "go.lint_facts 1: goarch": {
+      "def": "64366461313065336163313365323031",
+      "input": "k4-618735a8f4ce6fdd"
+    },
+    "go.lint_facts 1: goexperiment": {
+      "def": "32623634313735363831346362343466",
+      "input": "k4-ecd7fc940f7c6a32"
+    },
+    "go.lint_facts 1: goos": {
+      "def": "36313161383561356231376338383631",
+      "input": "k4-689aab99063ed32a"
+    },
+    "go.lint_facts 1: import_path": {
+      "def": "363634353035356330346537383262",
+      "input": "k4-bdc2294db6fe857e"
+    },
+    "go.lint_facts 1: import_paths": {
+      "def": "33666464633332356135626635393865",
+      "input": "k4-ec483b8daa8b8ae5"
+    },
+    "go.lint_facts 1: lang_version": {
+      "def": "38376566353636333930346435326132",
+      "input": "k4-f5177fcacbf19376"
+    },
+    "go.lint_facts 1: module_path": {
+      "def": "36323863396536666661633037623561",
+      "input": "k4-030a713503de0a23"
+    },
+    "go.lint_facts 1: out": {
+      "def": "34666334316161336136373036323861",
+      "input": "k4-d88c88a48d0e5ded"
+    },
+    "go.lint_facts 1: run_go": {
+      "def": "37313630303634346430343264323036",
+      "input": "k4-6df60661223fcd78"
+    },
+    "go.lint_facts 1: runner": {
+      "def": "34666334316161336136373036323861",
+      "input": "k4-0243fb58d72a86b6"
+    },
+    "go.lint_facts 1: std_facts_imports": {
+      "def": "34646466646131336263623034376262",
+      "input": "k4-00ff8f53c3ad5a7a"
+    },
+    "go.lint_fix 1": {
+      "def": "38623161303734336139383862303261",
+      "input": "k4-e3cfa38e50f54e65"
+    },
+    "go.lint_fix 1: deps": {
+      "def": "38623161303734336139383862303261",
+      "input": "k4-0d8b55c881a58e86"
+    },
+    "go.lint_fix 1: out": {
+      "def": "38623161303734336139383862303261",
+      "input": "k4-908e80a1a2aab340"
+    },
+    "go.lint_fix 1: report_builds": {
+      "def": "39373361393634316636656565343961",
+      "input": "k4-f1dfe15b4760236c"
+    },
+    "go.lint_gate 1": {
+      "def": "38623161303734336139383862303261",
+      "input": "k4-6bd4d5145fb5ddef"
+    },
+    "go.lint_gate 1: deps": {
+      "def": "38623161303734336139383862303261",
+      "input": "k4-efc1fcf1c62398e8"
+    },
+    "go.lint_gate 1: report_builds": {
+      "def": "39373361393634316636656565343961",
+      "input": "k4-3059cbd9f81d1a4d"
+    },
+    "go.lint_inspect 1": {
+      "def": "65626162303362613835633764383561",
+      "input": "k4-b089110f80297956"
+    },
+    "go.lint_inspect 1: deps": {
+      "def": "65626162303362613835633764383561",
+      "input": "k4-c4d58b24734d9935"
+    },
+    "go.lint_inspect 1: module_path": {
+      "def": "63393761353131366434323432633761",
+      "input": "k4-ae10ff87c1b2ac6e"
+    },
+    "go.lint_inspect 1: report_builds": {
+      "def": "33656637383635643033666461666530",
+      "input": "k4-be1967b66f2fcda6"
+    },
+    "go.lint_inspect 1: run_go": {
+      "def": "62333031623739623234666664366335",
+      "input": "k4-a85dbe6f08edbfc1"
+    },
+    "go.lint_inspect 1: runner": {
+      "def": "65626162303362613835633764383561",
+      "input": "k4-2acfa4f0adce90e1"
+    },
+    "go.lint_std_facts 1": {
+      "def": "34623664363730643363633464353366",
+      "input": "k4-e70dc39449df37a3"
+    },
+    "go.lint_std_facts 1: deps": {
+      "def": "34623664363730643363633464353366",
+      "input": "k4-67048fa22db4b27c"
+    },
+    "go.lint_std_facts 1: go_version": {
+      "def": "33383265613666653730366536393339",
+      "input": "k4-f090266249b71c1d"
+    },
+    "go.lint_std_facts 1: goarch": {
+      "def": "64643537643163393530363035313365",
+      "input": "k4-89893ba350f50a09"
+    },
+    "go.lint_std_facts 1: goexperiment": {
+      "def": "31353061343935343862663362333464",
+      "input": "k4-4e2b880180309b71"
+    },
+    "go.lint_std_facts 1: goos": {
+      "def": "64326432646539323831333435663139",
+      "input": "k4-b0ff1cf21c281209"
+    },
+    "go.lint_std_facts 1: runner": {
+      "def": "34623664363730643363633464353366",
+      "input": "k4-6e1d890c603563d3"
+    },
+    "go.lint_std_facts 1: toolchain_probe": {
+      "def": "66353438353563653939643130336637",
+      "input": "k4-677a41a64766abba"
+    },
+    "go.testmain 1": {
+      "def": "31653236373431633437643036326134",
+      "input": "k4-1b8ca49b39636d3c"
+    },
+    "go.testmain 1: deps": {
+      "def": "31653236373431633437643036326134",
+      "input": "k4-d880092c48969d7c"
+    },
+    "go.testmain 1: mode": {
+      "def": "34666562666163396639303037633530",
+      "input": "k4-f67e48269561cd5b"
+    },
+    "go.testmain 1: out": {
+      "def": "31653236373431633437643036326134",
+      "input": "k4-c9fa91f4f2d7d9c1"
+    },
+    "go.toolchain 1": {
+      "def": "66313264663531393331623338303861",
+      "input": "k4-d69b13e786e17fd7"
+    },
+    "go.toolchain 1: goarch": {
+      "def": "39656437646231663330623661333635",
+      "input": "k4-9893fcb8f960ff6f"
+    },
+    "go.toolchain 1: goos": {
+      "def": "33333865633966643266376434356137",
+      "input": "k4-619d6ef4fa8afaea"
+    },
+    "go.toolchain 1: out": {
+      "def": "38656531396434373263343134316532",
+      "input": "k4-4c07d01e6d9d7892"
+    },
+    "go.toolchain 1: sha256": {
+      "def": "64656538396133346139323731326537",
+      "input": "k4-1e7eb9504b8ef862"
+    },
+    "go.toolchain 1: support_files": {
+      "def": "61326365316463386538323630393830",
+      "input": "k4-4f963a0e2d26297a"
+    },
+    "go.toolchain 1: version": {
+      "def": "34396565396133633730303932353663",
+      "input": "k4-832481136629f692"
+    },
+    "go.toolchain_probe 1": {
+      "def": "64623032333334653936643635373038",
+      "input": "k4-cc9cf828ee6efd7e"
+    },
+    "go.toolchain_probe 1: runner": {
+      "def": "64623032333334653936643635373038",
+      "input": "k4-ed672e7420ce248a"
+    },
+    "go.toolchain_probe 1: tool": {
+      "def": "64623032333334653936643635373038",
+      "input": "k4-a5c073ee732f30cb"
+    },
+    "nix 1": {
+      "def": "61656138613864343038316335666538",
+      "input": "k4-9608b62b7b12e922"
+    },
+    "nix 1: allow_import_from_derivation": {
+      "def": "62323162393635366364366232363232",
+      "input": "k4-c4bd0ded2c5a8edf"
+    },
+    "nix 1: nixpkgs": {
+      "def": "38616630633632393366633633353362",
+      "input": "k4-b200358e24a524dd"
+    },
+    "nix 1: packages": {
+      "def": "62646338316333663464303261643631",
+      "input": "k4-e07f5b9f354dc183"
+    },
+    "nix 1: programs": {
+      "def": "376437313133363665383139663864",
+      "input": "k4-c4e5aed5890d6942"
+    },
+    "nix 1: system": {
+      "def": "33346137663632393435366335643037",
+      "input": "k4-d1c3f75e2ccb78fe"
+    },
+    "oci.docker_build 1": {
+      "def": "313064343538386433623838313638",
+      "input": "k4-cefdd89b9567ffdb"
+    },
+    "oci.docker_build 1: bases": {
+      "def": "313064343538386433623838313638",
+      "input": "k4-28f2226be4b98217"
+    },
+    "oci.docker_build 1: bases (another name)": {
+      "def": "34653864343230633633353562326531",
+      "input": "k4-57fe4f9e8e110af9"
+    },
+    "oci.docker_build 1: build_args": {
+      "def": "38363539393163326531343136643666",
+      "input": "k4-749935c1fe64661c"
+    },
+    "oci.docker_build 1: builder": {
+      "def": "66336537613565383966353630656362",
+      "input": "k4-f6a8db0551d21a72"
+    },
+    "oci.docker_build 1: context": {
+      "def": "313064343538386433623838313638",
+      "input": "k4-29bdff91c7635554"
+    },
+    "oci.docker_build 1: context (another group)": {
+      "def": "62393432336663646561366163333434",
+      "input": "k4-f4019c67b3603d0f"
+    },
+    "oci.docker_build 1: context_by_platform": {
+      "def": "313064343538386433623838313638",
+      "input": "k4-7dbf507bac1494d5"
+    },
+    "oci.docker_build 1: context_by_platform (another group)": {
+      "def": "61333138373262613137333833363562",
+      "input": "k4-a2d8089fb1fb5a8c"
+    },
+    "oci.docker_build 1: dockerfile": {
+      "def": "313064343538386433623838313638",
+      "input": "k4-2ba3f59eccd3a8cf"
+    },
+    "oci.docker_build 1: dockerfile (a path)": {
+      "def": "62643133643531326333376530643766",
+      "input": "k4-4e86dcfef43d0120"
+    },
+    "oci.docker_build 1: format": {
+      "def": "39363030623932636262626139386266",
+      "input": "k4-111b81f103b3fd59"
+    },
+    "oci.docker_build 1: out": {
+      "def": "65353031626636323030353936306332",
+      "input": "k4-94f8b0fa2957f0f1"
+    },
+    "oci.docker_build 1: platforms": {
+      "def": "39626531336561373439623837313338",
+      "input": "k4-d3d86df85dfa3771"
+    },
+    "oci.docker_build 1: secrets": {
+      "def": "63383030373434633033326461376363",
+      "input": "k4-08cbcdb43c365788"
+    },
+    "oci.docker_build 1: ssh": {
+      "def": "32383764346338373531333432616131",
+      "input": "k4-8895d70464ab59a7"
+    },
+    "oci.docker_build 1: stage": {
+      "def": "32616239353530613361373537663131",
+      "input": "k4-2d64a606ec3c4681"
+    },
+    "oci.exists 1": {
+      "def": "32373132333438666538366634303965",
+      "input": "k4-3e6ac0a1573845cd"
+    },
+    "oci.exists 1: insecure": {
+      "def": "66383031396639326334303564373939",
+      "input": "k4-fdc7cff70c245120"
+    },
+    "oci.exists 1: ref": {
+      "def": "356434323031613839616463646638",
+      "input": "k4-96bf97bfe3e2e5f1"
+    },
+    "oci.image 1": {
+      "def": "65356666636136316632326265643531",
+      "input": "k4-92bebd75bb890f3e"
+    },
+    "oci.image 1: base": {
+      "def": "65356666636136316632326265643531",
+      "input": "k4-22ff672f31f44c47"
+    },
+    "oci.image 1: base (none)": {
+      "def": "33353562326532373838316434323862",
+      "input": "k4-17fa7852cf866d07"
+    },
+    "oci.image 1: cmd": {
+      "def": "34656334306361303932646461376462",
+      "input": "k4-dc648c321fb48686"
+    },
+    "oci.image 1: entrypoint": {
+      "def": "33343635646633623961396263646663",
+      "input": "k4-113dc394b7b0e7f8"
+    },
+    "oci.image 1: env": {
+      "def": "33383439663563313965636339333632",
+      "input": "k4-b21ebc05ac033242"
+    },
+    "oci.image 1: exposed_ports": {
+      "def": "35623065343532623261613934303431",
+      "input": "k4-cec705a38446aab6"
+    },
+    "oci.image 1: format": {
+      "def": "66613435653132303062376436316630",
+      "input": "k4-cc5854e822731e2c"
+    },
+    "oci.image 1: labels": {
+      "def": "39616637376162346132353265326533",
+      "input": "k4-349c22dcb13d90c6"
+    },
+    "oci.image 1: layers": {
+      "def": "65356666636136316632326265643531",
+      "input": "k4-01bfbef007683e2e"
+    },
+    "oci.image 1: layers (one more)": {
+      "def": "64656663326135666238326238643735",
+      "input": "k4-58259d85d96fb2a3"
+    },
+    "oci.image 1: layers_by_platform": {
+      "def": "65356666636136316632326265643531",
+      "input": "k4-47eebac7ff092896"
+    },
+    "oci.image 1: layers_by_platform (one more)": {
+      "def": "38323335346161303937643262396239",
+      "input": "k4-901d2b9a478456cb"
+    },
+    "oci.image 1: layout": {
+      "def": "35376639333262313736346465306462",
+      "input": "k4-ec4fc71a4710eb9e"
+    },
+    "oci.image 1: out": {
+      "def": "36363633653339376630643633363930",
+      "input": "k4-c27f5882004a71d4"
+    },
+    "oci.image 1: platforms": {
+      "def": "33613135353736306366376534376264",
+      "input": "k4-094727c4b8a1fd22"
+    },
+    "oci.image 1: user": {
+      "def": "336237306138313664653864656430",
+      "input": "k4-293834eb4c495ed0"
+    },
+    "oci.image 1: workdir": {
+      "def": "64393237373461336131613162346562",
+      "input": "k4-c8b7a05f5ec2b336"
+    },
+    "oci.index 1": {
+      "def": "39646237303164366232613562376566",
+      "input": "k4-d043041f2b836d48"
+    },
+    "oci.index 1: images": {
+      "def": "39646237303164366232613562376566",
+      "input": "k4-fb05d3afb9403968"
+    },
+    "oci.index 1: images (one more)": {
+      "def": "37316135656334383839323162646536",
+      "input": "k4-0b20a19e632600e3"
+    },
+    "oci.index 1: layout": {
+      "def": "35376333316164316236626233373931",
+      "input": "k4-496261984a763d3f"
+    },
+    "oci.index 1: out": {
+      "def": "36353430336264383566393761386466",
+      "input": "k4-9525aaf4516cd81e"
+    },
+    "oci.layer 1": {
+      "def": "35383731363932383431323462616361",
+      "input": "k4-4a66bd092b4a0e7e"
+    },
+    "oci.layer 1: compress": {
+      "def": "66313561653733353962353463376631",
+      "input": "k4-c3491da4c8c159e4"
+    },
+    "oci.layer 1: mode": {
+      "def": "623666343136363334343665633538",
+      "input": "k4-359766636c8da1ff"
+    },
+    "oci.layer 1: prefix": {
+      "def": "63666665636431613766663230393161",
+      "input": "k4-cda503e8733cf8b2"
+    },
+    "oci.layer 1: srcs": {
+      "def": "35383731363932383431323462616361",
+      "input": "k4-24df313ab303c0cd"
+    },
+    "oci.layer 1: srcs (one more)": {
+      "def": "35633931636665386266633436303130",
+      "input": "k4-cb07d297766f81c8"
+    },
+    "oci.layer 1: strip": {
+      "def": "65336465376661613661306466656664",
+      "input": "k4-556e1db1e6554dd5"
+    },
+    "oci.layer 1: tar": {
+      "def": "39306631343132343038636230656639",
+      "input": "k4-3932741a23785c09"
+    },
+    "oci.load 1": {
+      "def": "64643030626233396435306562663064",
+      "input": "k4-998f71ea855d427d"
+    },
+    "oci.load 1: image": {
+      "def": "64643030626233396435306562663064",
+      "input": "k4-bc3eb3c7137f1b64"
+    },
+    "oci.load 1: platform": {
+      "def": "386631366336346435656562333938",
+      "input": "k4-1a9ae7edd64ee2cf"
+    },
+    "oci.load 1: tag": {
+      "def": "36643235333837653235323232323564",
+      "input": "k4-5c2d67c3eba9e54d"
+    },
+    "oci.pull 1": {
+      "def": "63666662343130613235366635663039",
+      "input": "k4-fa42445556c364f9"
+    },
+    "oci.pull 1: all_platforms": {
+      "def": "64616432326564393730333463373237",
+      "input": "k4-fd274ac2aeafd659"
+    },
+    "oci.pull 1: insecure": {
+      "def": "646138343863343462646135363934",
+      "input": "k4-dca1bffca1509e6f"
+    },
+    "oci.pull 1: layout": {
+      "def": "61646663353062353939643364626164",
+      "input": "k4-49b95563075a7e57"
+    },
+    "oci.pull 1: out": {
+      "def": "39623463343235633462316661346534",
+      "input": "k4-c1167ba588141b11"
+    },
+    "oci.pull 1: platforms": {
+      "def": "623063363562613138353435646137",
+      "input": "k4-3c7d2c895312a32b"
+    },
+    "oci.pull 1: ref": {
+      "def": "62356530376431346663613663363666",
+      "input": "k4-a9e95d8345039e17"
+    },
+    "oci.push 1": {
+      "def": "36623433313338613834616339383430",
+      "input": "k4-005fd6c5f62411e5"
+    },
+    "oci.push 1: image": {
+      "def": "36623433313338613834616339383430",
+      "input": "k4-5bbca0d07a0246cb"
+    },
+    "oci.push 1: insecure": {
+      "def": "61656663336464626636396261663139",
+      "input": "k4-51abd58ad9419415"
+    },
+    "oci.push 1: ref": {
+      "def": "31666164313639333132393036343831",
+      "input": "k4-ef1c5bd1b7ac8b00"
+    },
+    "oci.runner 1": {
+      "def": "61383533333266326266313465616365",
+      "input": "k4-6c2aa9e45ce97beb"
+    },
+    "oci.runner 1: image": {
+      "def": "61383533333266326266313465616365",
+      "input": "k4-58abeb5a740c0e49"
+    },
+    "oci.runner 1: image (a reference)": {
+      "def": "63373061326564613064346137636532",
+      "input": "k4-2d24641f8e8635b7"
+    },
+    "oci.runner 1: run_args": {
+      "def": "66313332376636643837646462666438",
+      "input": "k4-33c1f659355634f2"
+    },
+    "oci.tag 1": {
+      "def": "666465616662376539633263656232",
+      "input": "k4-8e21787fed4e1f13"
+    },
+    "oci.tag 1: insecure": {
+      "def": "35613063656332376432333732623930",
+      "input": "k4-d1af7f9b808ca91d"
+    },
+    "oci.tag 1: ref": {
+      "def": "37313262326363343464346439326161",
+      "input": "k4-c5d3f03a99e57484"
+    },
+    "oci.tag 1: tags": {
+      "def": "64633463333532636435663538323632",
+      "input": "k4-1b14d69573bb47b4"
+    }
+  }
+}

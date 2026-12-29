@@ -1337,9 +1337,11 @@ fn test_steps_record_no_backtrace_in_errors() {
 
 /// Jobs whose result says something about the code rather than about the
 /// artifacts. Publishing must never wait on one of them.
-const CHECK_JOBS: [&str; 10] = [
+const CHECK_JOBS: [&str; 11] = [
     "c_layer_run",
     "c_layer",
+    "protocol_frozen_run",
+    "protocol_frozen",
     "lint",
     "test",
     "go_e2e_build",
@@ -1347,8 +1349,118 @@ const CHECK_JOBS: [&str; 10] = [
     "go_e2e_count",
     "bin_e2e_warm",
     "bin_e2e",
-    "abi",
 ];
+
+/// `Protocol frozen` is the check to require. It must not be green, nor skipped,
+/// which branch protection takes for green, unless what is merged was compared
+/// or the gate said that nothing of it changed. What the comparison finds is
+/// for `scripts/protocol-frozen.test.sh`, which the job runs.
+///
+/// That GitHub requires the check is a setting, which no test here can see.
+#[test]
+fn protocol_frozen_is_required() {
+    let wf = parsed();
+    let gate = job(&wf, "gate").expect("gate");
+    let all = steps(gate);
+    let asks = all.iter().position(|s| field(s, "id") == "protocol");
+    let asks = asks.expect("the gate's step that asks");
+    let checkout = all[..asks]
+        .iter()
+        .find_map(|s| s.get("with"))
+        .expect("a checkout before it");
+    assert!(
+        field(checkout, "sparse-checkout")
+            .lines()
+            .any(|dir| dir == "scripts"),
+        "without the script the gate has no answer, and every PR runs the checks"
+    );
+    // No base: the script's own is `origin/master`, and a PR's would hide the layers below.
+    assert_eq!(
+        field(all[asks], "run"),
+        "scripts/protocol-frozen.sh --changed >> \"$GITHUB_OUTPUT\""
+    );
+    assert_eq!(
+        all[asks].get("continue-on-error").and_then(Value::as_bool),
+        Some(true),
+        "a gate that fails skips every required check"
+    );
+    assert_eq!(
+        field(gate.get("outputs").expect("outputs"), "protocol"),
+        "${{ steps.protocol.outputs.changed }}"
+    );
+
+    let checks = job(&wf, "protocol_frozen_run").expect("protocol_frozen_run");
+    assert_eq!(
+        field(checks, "if"),
+        "github.event_name == 'pull_request' && needs.gate.outputs.run == 'true' \
+         && needs.gate.outputs.protocol != 'false'"
+    );
+    assert!(checks.get("continue-on-error").is_none());
+    let all = steps(checks);
+    assert_eq!(
+        all[0]
+            .get("with")
+            .and_then(|w| w.get("fetch-depth"))
+            .and_then(Value::as_u64),
+        Some(0),
+        "without the whole history nothing says what is merged"
+    );
+    let runs: Vec<&str> = all.iter().map(|s| field(s, "run")).collect();
+    assert_eq!(
+        runs[2..],
+        [
+            "gen",
+            "scripts/protocol-frozen.sh",
+            "scripts/protocol-frozen.test.sh"
+        ]
+    );
+    for step in &all {
+        assert!(step.get("if").is_none() && step.get("continue-on-error").is_none());
+    }
+    for id in job_ids(&wf) {
+        let needs = needs_of(job(&wf, &id).expect("the job"));
+        assert!(
+            id == "protocol_frozen" || !needs.iter().any(|n| n == "protocol_frozen_run"),
+            "`{id}` would be skipped with the checks"
+        );
+    }
+
+    let check = job(&wf, "protocol_frozen").expect("protocol_frozen");
+    assert_eq!(field(check, "name"), "Protocol frozen", "as in the ruleset");
+    assert_eq!(needs_of(check), ["gate", "protocol_frozen_run"]);
+    assert_eq!(
+        field(check, "if"),
+        "always() && github.event_name == 'pull_request' && needs.gate.outputs.run != 'false'"
+    );
+    assert!(check.get("continue-on-error").is_none());
+    let [step] = steps(check)[..] else {
+        panic!("`protocol_frozen` has one step")
+    };
+    assert!(step.get("continue-on-error").is_none());
+    let env = step.get("env").expect("its env");
+    assert_eq!(
+        field(env, "RESULT"),
+        "${{ needs.protocol_frozen_run.result }}"
+    );
+    assert_eq!(field(env, "CHANGED"), "${{ needs.gate.outputs.protocol }}");
+    for (result, changed, green) in [
+        ("success", "true", true),
+        ("success", "", true),
+        ("skipped", "false", true),
+        // The gate failed or was cancelled.
+        ("skipped", "", false),
+        ("skipped", "true", false),
+        ("failure", "true", false),
+        ("cancelled", "true", false),
+        ("cancelled", "", false),
+    ] {
+        let mut cmd = std::process::Command::new("bash");
+        cmd.args(["-e", "-c", field(step, "run")]);
+        cmd.env("RESULT", result).env("CHANGED", changed);
+        let ok = cmd.output().expect("running the step").status.success();
+        assert_eq!(ok, green, "{result}, changed: '{changed}'");
+    }
+}
 
 /// The step publishes to, or authenticates against, the artifacts repo.
 fn touches_the_release(step: &Value) -> bool {
@@ -1886,9 +1998,8 @@ fn a_run_uses_three_macos_jobs() {
     );
 }
 
-/// What `gen` writes is in no commit: `gen/proto`, without which cargo can't
-/// even read the workspace, and the plugin protocol's code. So a job that
-/// builds either runs `gen` itself or takes the tree of the job that did.
+/// What `gen` writes, the plugin protocol's code, is in no commit. So a job
+/// that builds either runs `gen` itself or takes the tree of the job that did.
 #[test]
 fn every_job_that_builds_has_what_gen_writes() {
     let takes_repo = |step: &Value| {
@@ -1926,7 +2037,7 @@ fn every_job_that_builds_has_what_gen_writes() {
         }
     }
     runs_gen.sort_unstable();
-    assert_eq!(runs_gen, ["gen", "rust"]);
+    assert_eq!(runs_gen, ["gen", "protocol_frozen_run", "rust"]);
     for id in ["build", "lint", "test", "bin_e2e"] {
         assert!(takes.iter().any(|t| t == id), "`{id}` was looked at");
     }

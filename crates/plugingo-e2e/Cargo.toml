@@ -31,15 +31,6 @@ futures = "0.3"
 object = { version = "0.41", default-features = false, features = ["read_core", "elf", "macho", "std"] }
 # Locates the host C compiler the race e2e stages as `//@heph/bin:cc`.
 which = "8.0.6"
-# Both sides of the plugin interface, for `tests/seams.rs`: the go plugin behind
-# it as a loaded cdylib's is, in this process.
-hplugin-sdk = { package = "plugin-sdk", path = "../plugin-sdk", features = [
-    "stabby",
-] }
-hplugin-stabby = { package = "plugin-stabby", path = "../plugin-stabby", features = [
-    "host",
-] }
-hplugin-abi = { package = "plugin-abi", path = "../plugin-abi", features = [
-    "convert",
-] }
-buffa = { workspace = true }
+# For `tests/seams.rs`: the go plugin behind the plugin interface as a loaded
+# cdylib's is, in this process.
+plugin-testkit = { path = "../plugin-testkit" }

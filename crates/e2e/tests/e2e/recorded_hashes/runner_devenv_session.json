@@ -1,6 +1,6 @@
 {
   "config": {
-    "cwd": "<root>/p",
+    "cwd": "p",
     "launch": [
       "<bin>/devenv",
       "--profile",

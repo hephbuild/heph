@@ -1,0 +1,26 @@
+[package]
+name = "plugin-testkit"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lints]
+workspace = true
+
+# Of heph and the SDK only: a plugin whose tests use this may depend on no plugin through it.
+[dependencies]
+anyhow = "1.0.104"
+hcore = { package = "core", path = "../core" }
+hengine = { package = "engine", path = "../engine", features = ["test-support"] }
+hplugin = { package = "plugin", path = "../plugin", features = ["in-tree", "test-support"] }
+plugin-host = { path = "../plugin-host", features = ["test-support"] }
+plugin-sdk = { path = "../plugin-sdk" }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1.54", features = ["rt"] }
+
+[dev-dependencies]
+# A plugin as small as an author's can be.
+plugin-smallest = { path = "../plugin-smallest" }
+async-trait = "0.1.92"
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros"] }

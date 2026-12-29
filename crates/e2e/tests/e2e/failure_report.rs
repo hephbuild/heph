@@ -10,6 +10,7 @@
     reason = "restriction/style lints scoped to production code; tests are exempt"
 )]
 
+use crate::codegen_in_place::{FIXERS, fixer_workspace};
 use crate::common::Workspace;
 use heph::commands::errors::ReportContext;
 use heph::engine::{Engine, OutputMatcher, ResultOptions};
@@ -930,125 +931,74 @@ async fn failure_report_abandoned_timeout_leaves_sandbox() -> anyhow::Result<()>
     Ok(())
 }
 
-/// A driver that parses as bash and whose run fails as a process that
-/// exited 1, joining what failed after the exit, as a
-/// driver's own managed layer does inside its run: why its fixes were not
-/// written and, for `both_*`, why its `failure_out` was not kept. Which
-/// kind of fixes fact follows the target's name: `both_*` a failed write,
-/// `unknown_*` one of a kind this build does not know (a newer plugin's).
-struct JoinsAfterExit {
-    bash: heph::pluginexec::Driver,
-    name: &'static str,
+/// The two ways heph's own work after an exit fails here, for the `Fixer`s of
+/// `codegen_in_place`: `blocked`, where neither the fixes nor the
+/// `failure_out` can be collected from the sandbox, and `read_only`, where the
+/// fixes cannot be written, since the source and its directory are read-only.
+/// (Not to root, for whom these tests fail.)
+const AFTER_EXIT: [&str; 2] = ["blocked", "read_only"];
+
+/// `text`, of the package `p` and without the names of the tars that could
+/// not be made in the sandbox: each has the run's key and a random part.
+fn after_exit_text(text: &str, package: &str) -> String {
+    const DIR: &str = "heph-collect-artifacts/";
+    let text = text.replace(package, "p");
+    let mut parts = text.split(DIR);
+    let first = parts.next().unwrap_or_default().to_owned();
+    parts.fold(first, |text, part| {
+        let (_, rest) = part.split_once(".tar").unwrap_or(("", part));
+        text + DIR + rest
+    })
 }
 
-#[async_trait::async_trait]
-impl heph::engine::driver_managed::ManagedDriver for JoinsAfterExit {
-    fn config(
-        &self,
-        _req: hplugin::driver::ConfigRequest,
-    ) -> anyhow::Result<hplugin::driver::ConfigResponse> {
-        Ok(hplugin::driver::ConfigResponse {
-            name: self.name.to_string(),
-        })
+fn after_exit_workspace() -> anyhow::Result<htestkit::Workspace> {
+    use std::os::unix::fs::PermissionsExt;
+    let ws = fixer_workspace(&AFTER_EXIT)?;
+    for fixer in FIXERS {
+        let package = ws.dir.path().join(format!("read_only_{fixer}"));
+        let mode = std::fs::Permissions::from_mode;
+        std::fs::set_permissions(package.join("src.txt"), mode(0o444))?;
+        std::fs::set_permissions(package, mode(0o555))?;
     }
-    fn schema(&self) -> hplugin::driver::DriverSchema {
-        heph::engine::driver_managed::ManagedDriver::schema(&self.bash)
-    }
-    async fn parse(
-        &self,
-        req: hplugin::driver::ParseRequest,
-        ctoken: &(dyn hcore::hasync::Cancellable + Send + Sync),
-    ) -> anyhow::Result<hplugin::driver::ParseResponse> {
-        heph::engine::driver_managed::ManagedDriver::parse(&self.bash, req, ctoken).await
-    }
-    async fn apply_transitive(
-        &self,
-        req: hplugin::driver::ApplyTransitiveRequest,
-        ctoken: &(dyn hcore::hasync::Cancellable + Send + Sync),
-    ) -> anyhow::Result<hplugin::driver::ApplyTransitiveResponse> {
-        heph::engine::driver_managed::ManagedDriver::apply_transitive(&self.bash, req, ctoken).await
-    }
-    /// A process that exited 1, without spawning one: the bash driver reads
-    /// its def in process only, and a def crosses the seam as bytes.
-    async fn run<'a, 'io>(
-        &self,
-        req: heph::engine::driver_managed::ManagedRunRequest<'a, 'io>,
-        _ctoken: &(dyn hcore::hasync::Cancellable + Send + Sync),
-    ) -> anyhow::Result<heph::engine::driver_managed::ManagedRunResponse> {
-        use hplugin::error::{FailureOutNotKept, FixesNotWrittenWhy, ProcessFailed};
-        let both = req.request.target.addr.name.starts_with("both");
-        let exited = anyhow::Error::new(ProcessFailed::new(
-            "exit status: 1",
-            Some(hcore::process::Exit::Code(1)),
-        ));
-        // The keep's error a chain of two frames, so each crosses the seam
-        // as a frame of its own.
-        Err(if both {
-            exited
-                .context(FixesNotWrittenWhy::WriteFailed(vec![
-                    "quota exceeded".into(),
-                ]))
-                .context(FailureOutNotKept(vec!["pack".into(), "disk full".into()]))
-        } else {
-            exited.context(FixesNotWrittenWhy::Unknown(vec!["quota exceeded".into()]))
-        })
-    }
+    Ok(ws)
 }
 
-/// U43, item 2 of review round 3: a cdylib driver's after-exit failure
-/// reads as a builtin's. [`JoinsAfterExit`] runs in process (`local`) and
-/// behind the stabby seam a cdylib's driver crosses (`seam`); each streamed
-/// failure's lines after its streamed line are the same, its streamed line
-/// leaves them out, and neither gets a box. A fixes fact of a kind this
-/// build does not know gets the generic row on both, never the
-/// write-failed one.
+/// What heph itself fails at after the exit of a loaded plugin's driver
+/// reads as after a builtin's: the lines after the streamed one are the same,
+/// the streamed line leaves them out, and neither gets a box.
 #[tokio::test]
-async fn a_cdylib_drivers_after_exit_lines_read_as_a_builtins() -> anyhow::Result<()> {
-    let ws = joins_after_exit_workspace()?;
-    for case in ["both", "unknown"] {
+async fn a_loaded_drivers_after_exit_lines_read_as_a_builtins() -> anyhow::Result<()> {
+    let ws = after_exit_workspace()?;
+    for case in AFTER_EXIT {
         let mut told = Vec::new();
-        for driver in ["local", "seam"] {
-            let addr = format!("//p:{case}_{driver}");
+        for fixer in FIXERS {
+            let package = format!("{case}_{fixer}");
+            let addr = format!("//{package}:fix");
             let (line, report) = told_then_report(&ws.engine, &addr).await?;
-            // The seam's line carries the plugin's message under the exit,
-            // as every cdylib's does: the host shows it unchanged. What
-            // failed after the exit is not in it.
-            let exit = format!("✗ {addr} · exit status 1 · heph log {addr}\n");
-            if driver == "local" {
-                told_once(&addr, &line);
-            } else {
-                assert!(line.starts_with(&exit), "{line}");
-            }
-            for after in ["quota exceeded", "disk full", "not written", "not kept"] {
-                assert!(!line.contains(after), "told once, by its own line:\n{line}");
-            }
+            told_once(&addr, &line);
             no_box(&report);
             assert!(
                 !report.contains("in_place fixes not written"),
                 "told once, by its own line:\n{report}"
             );
-            told.push(report.replace(&addr, "//p:t"));
+            told.push(after_exit_text(&report, &package));
         }
-        let [local, seam] = told.as_slice() else {
+        let [builtin, loaded] = told.as_slice() else {
             panic!("two runs");
         };
-        assert_eq!(local, seam, "{case}: the seam tells it as in process");
-        if case == "both" {
-            assert!(
-                local.contains("✗ //p:t · fixes not written: the write failed: quota exceeded\n"),
-                "{local}"
-            );
-            assert!(
-                local.contains("✗ //p:t · failure_out not kept: pack: disk full\n"),
-                "{local}"
-            );
+        assert_eq!(builtin, loaded, "{case}: told as after a builtin's");
+        let why = if case == "blocked" {
+            "create output tar"
         } else {
-            assert!(
-                !local.contains("the write failed: quota exceeded"),
-                "no guess at a known kind:\n{local}"
-            );
-            assert!(local.contains("\n  quota exceeded\n"), "{local}");
-            assert!(!local.contains("failure_out not kept"), "{local}");
+            "Permission denied"
+        };
+        let line = row(loaded, "✗ //p:fix · fixes not written: the write failed: ");
+        assert!(line.contains(why), "{loaded}");
+        if case == "blocked" {
+            let line = row(loaded, "✗ //p:fix · failure_out not kept: ");
+            assert!(line.contains(why), "{loaded}");
+        } else {
+            assert!(!loaded.contains("failure_out not kept"), "{loaded}");
         }
     }
     Ok(())
@@ -1056,28 +1006,35 @@ async fn a_cdylib_drivers_after_exit_lines_read_as_a_builtins() -> anyhow::Resul
 
 /// What failed after the exit reaches `--json` typed, from the record: a
 /// `failure_out` keep that failed is `failure.not_kept`, its error chain's
-/// frames, the write-back's failure `failure.fixes_not_written` with its
-/// cause's name and its error's frames, and a cause this build does not
-/// know reads `unknown`.
-/// `inspect failure --json` says the same, and a cdylib's driver (`seam`)
+/// frames, and the write-back's failure `failure.fixes_not_written` with its
+/// cause's name and its error's frames.
+/// `inspect failure --json` says the same, and a loaded plugin's driver
 /// reads as a builtin's.
 #[tokio::test]
 async fn after_exit_facts_are_typed_in_json() -> anyhow::Result<()> {
-    let ws = joins_after_exit_workspace()?;
-    for (case, not_kept, not_written) in [
-        (
-            "both",
-            serde_json::json!(["pack", "disk full"]),
-            serde_json::json!({"cause": "write_failed", "detail": ["quota exceeded"]}),
-        ),
-        (
-            "unknown",
-            serde_json::Value::Null,
-            serde_json::json!({"cause": "unknown", "detail": ["quota exceeded"]}),
-        ),
+    use serde_json::{Value, json};
+    let ws = after_exit_workspace()?;
+    let dir = "<heph home>/sandbox/p/__target_fix/heph-collect-artifacts";
+    let no_tar = json!([
+        format!("create output tar in \"{dir}\""),
+        format!("Not a directory (os error 20) at path \"{dir}/\""),
+    ]);
+    let no_write = json!([
+        "write codegen file \"p/src.txt\"",
+        "Permission denied (os error 13)",
+    ]);
+    for (case, not_kept, detail) in [
+        ("blocked", no_tar.clone(), no_tar),
+        ("read_only", Value::Null, no_write),
     ] {
-        for driver in ["local", "seam"] {
-            let addr = format!("//p:{case}_{driver}");
+        let not_written = json!({"cause": "write_failed", "detail": detail});
+        for fixer in FIXERS {
+            let package = format!("{case}_{fixer}");
+            let addr = format!("//{package}:fix");
+            let plain = |json: &Value| -> anyhow::Result<Value> {
+                let text = after_exit_text(&json.to_string(), &package);
+                Ok(serde_json::from_str(&text)?)
+            };
             let run = crate::run_json::run_json(
                 &ws.engine,
                 &heph::htmatcher::Matcher::Addr(parse_addr(&addr)?),
@@ -1086,67 +1043,18 @@ async fn after_exit_facts_are_typed_in_json() -> anyhow::Result<()> {
             )
             .await;
             assert!(run.res.is_err(), "{addr} must fail");
-            let entry = run.entry(&addr);
-            assert_eq!(entry["failure"]["not_kept"], not_kept, "{entry}");
-            assert_eq!(
-                entry["failure"]["fixes_not_written"], not_written,
-                "{entry}"
-            );
+            let failure = plain(&run.entry(&addr)["failure"])?;
+            assert_eq!(failure["not_kept"], not_kept, "{failure}");
+            assert_eq!(failure["fixes_not_written"], not_written, "{failure}");
             let view =
                 heph::commands::inspect::failure::inspect_view(&ws.engine, &parse_addr(&addr)?)?
                     .expect("a recorded failure");
-            let json = serde_json::to_value(&view)?;
-            assert_eq!(json["not_kept"], not_kept, "{json}");
-            assert_eq!(json["fixes_not_written"], not_written, "{json}");
+            let view = plain(&serde_json::to_value(&view)?)?;
+            assert_eq!(view["not_kept"], not_kept, "{view}");
+            assert_eq!(view["fixes_not_written"], not_written, "{view}");
         }
     }
     Ok(())
-}
-
-/// A workspace with [`JoinsAfterExit`] in process (`local`) and behind the
-/// stabby seam (`seam`), and a `both_*` and an `unknown_*` target on each.
-fn joins_after_exit_workspace() -> anyhow::Result<htestkit::Workspace> {
-    let joins = |name| JoinsAfterExit {
-        bash: heph::pluginexec::Driver::new_bash().with_host_path(),
-        name,
-    };
-    let seam = hplugin_stabby::load_stable::StableRemoteManagedDriver::new(
-        hplugin_sdk::stabby::make_dyn_managed_driver(Arc::new(joins("seam"))),
-        "seam",
-    )?
-    .with_plugin("seamplug");
-    let ws = htestkit::WorkspaceBuilder::new()?
-        .with_provider(|init| {
-            Box::new(heph::pluginbuildfile::Provider::new(
-                init.root.to_path_buf(),
-                init.runtime.clone(),
-                Arc::clone(&init.functions),
-            ))
-        })
-        .with_managed_driver(Box::new(joins("local")))
-        .with_managed_driver(Box::new(seam))
-        .build()?;
-    // An `in_place` run that writes none of its outputs: nothing to write
-    // back, so the fixes fact is the driver's alone. The `run` is for
-    // `parse`; the driver's run spawns nothing.
-    let mut build = String::new();
-    for case in ["both", "unknown"] {
-        for driver in ["local", "seam"] {
-            build.push_str(&format!(
-                r#"
-target(
-    name = "{case}_{driver}",
-    driver = "{driver}",
-    out = "gen.txt",
-    codegen = "in_place",
-    run = "exit 1",
-)
-"#
-            ));
-        }
-    }
-    ws.write_build_file("p", &build);
-    Ok(ws)
 }
 
 /// A driver that parses as bash and whose run fails under its own

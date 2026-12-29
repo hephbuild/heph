@@ -2132,8 +2132,8 @@ const AUTO_REJECTING: &str = "auto-rejecting (N)";
 
 /// Three approval-gated dependencies of `//pkg:sum`, the run's named target.
 /// `//pkg:one`'s notice is ready at once and carries control bytes (a colour,
-/// a bell, a screen clear); `//pkg:two`'s takes a second, so the two queue
-/// in that order; `//pkg:three` asks only once the gate is open.
+/// a bell, a screen clear); `//pkg:two`'s takes a second from then, so the two
+/// queue in that order; `//pkg:three` asks only once the gate is open.
 fn approval_build(gate: &std::path::Path) -> String {
     format!(
         concat!(
@@ -2142,6 +2142,7 @@ fn approval_build(gate: &std::path::Path) -> String {
             "target(name = \"plan_ctl\", driver = \"bash\", cache = False, out = \"plan.txt\",",
             " run = \"printf 'deploy \\\\033[31mALERT\\\\033[0m bell\\\\007 \\\\033[2J end\\\\n' > $OUT\")\n",
             "target(name = \"plan\", driver = \"bash\", cache = False, out = \"plan.txt\",",
+            " deps = {{\"after\": \":plan_ctl\"}},",
             " run = [\"sleep 1\", \"echo 'push api:prod' > $OUT\"])\n",
             "target(name = \"one\", driver = \"bash\", cache = False, run = \"true\",",
             " deps = {{\"plan\": \":plan_ctl\"}},",

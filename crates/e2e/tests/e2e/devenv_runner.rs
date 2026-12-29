@@ -100,7 +100,7 @@ fn workspace_recording(declared: Option<Declared>) -> htestkit::Workspace {
             heph::pluginexec::Driver::new_bash().with_host_path(),
         ))
         .with_plugin("devenv", move |init| {
-            let driver = plugindevenv::Driver::new(&init.home);
+            let driver = plugindevenv::Driver::new(&init.home.join("devenv-runner"));
             let parts = heph::engine::PluginParts::default();
             Ok(match declared {
                 Some(declared) => parts.with_managed_driver(Box::new(RecordsHostPaths {

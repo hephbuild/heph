@@ -308,8 +308,170 @@ async fn writes_fixes_on_failure_and_fails() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The two ways a [`Fixer`] is had: linked in, as a builtin, and loaded, over
+/// the plugin interface that a library's driver crosses.
+pub(crate) const FIXERS: [&str; 2] = ["builtin", "loaded"];
+
+/// A driver that parses as bash, and whose run uppercases `src.txt`, leaves a
+/// `report.txt` and fails as its package's name says: `killed_*` by signal 9,
+/// `exit_137_*` and `exit_0_*` with that code, any other with 1. Under
+/// `blocked_*` it first puts a file where heph makes the directory of what it
+/// collects from the sandbox, so heph can collect nothing.
+///
+/// It spawns nothing: the bash driver reads its def in process only.
+struct Fixer {
+    bash: heph::pluginexec::Driver,
+    name: &'static str,
+}
+
+#[async_trait::async_trait]
+impl heph::engine::driver_managed::ManagedDriver for Fixer {
+    fn config(
+        &self,
+        _req: hplugin::driver::ConfigRequest,
+    ) -> anyhow::Result<hplugin::driver::ConfigResponse> {
+        Ok(hplugin::driver::ConfigResponse {
+            name: self.name.to_string(),
+        })
+    }
+    fn schema(&self) -> hplugin::driver::DriverSchema {
+        heph::engine::driver_managed::ManagedDriver::schema(&self.bash)
+    }
+    async fn parse(
+        &self,
+        req: hplugin::driver::ParseRequest,
+        ctoken: &(dyn hcore::hasync::Cancellable + Send + Sync),
+    ) -> anyhow::Result<hplugin::driver::ParseResponse> {
+        let mut parsed =
+            heph::engine::driver_managed::ManagedDriver::parse(&self.bash, req, ctoken).await?;
+        parsed.target_def.raw_def = Arc::new(());
+        Ok(parsed)
+    }
+    async fn apply_transitive(
+        &self,
+        req: hplugin::driver::ApplyTransitiveRequest,
+        _ctoken: &(dyn hcore::hasync::Cancellable + Send + Sync),
+    ) -> anyhow::Result<hplugin::driver::ApplyTransitiveResponse> {
+        Ok(hplugin::driver::ApplyTransitiveResponse {
+            target_def: req.target_def,
+        })
+    }
+    async fn run<'a, 'io>(
+        &self,
+        req: heph::engine::driver_managed::ManagedRunRequest<'a, 'io>,
+        _ctoken: &(dyn hcore::hasync::Cancellable + Send + Sync),
+    ) -> anyhow::Result<heph::engine::driver_managed::ManagedRunResponse> {
+        use hcore::process::Exit;
+        let src = req.sandbox_pkg_dir.join("src.txt");
+        let fixed = std::fs::read_to_string(&src).context("read the source")?;
+        std::fs::write(&src, fixed.to_uppercase()).context("write the fix")?;
+        std::fs::write(req.sandbox_pkg_dir.join("report.txt"), "r").context("write a report")?;
+        let package = req.request.target.addr.package.to_string();
+        let is = |case: &str| package.starts_with(case);
+        if is("blocked") {
+            let taken = req.sandbox_dir.join("heph-collect-artifacts");
+            std::fs::write(taken, "x").context("be in heph's way")?;
+        }
+        let (status, exit) = if is("killed") {
+            ("signal: 9 (SIGKILL)", Exit::Signal(9))
+        } else if is("exit_137") {
+            ("exit status: 137", Exit::Code(137))
+        } else if is("exit_0") {
+            ("exit status: 0", Exit::Code(0))
+        } else {
+            ("exit status: 1", Exit::Code(1))
+        };
+        Err(hplugin::error::ProcessFailed::new(status, Some(exit)).into())
+    }
+}
+
+/// A workspace with a [`Fixer`] of each of [`FIXERS`], and for each of
+/// `cases` a package `<case>_<fixer>` of each: its `src.txt` says `hello`,
+/// and its target `fix` corrects it `in_place`.
+pub(crate) fn fixer_workspace(cases: &[&str]) -> anyhow::Result<htestkit::Workspace> {
+    let fixer = |name| Fixer {
+        bash: heph::pluginexec::Driver::new_bash().with_host_path(),
+        name,
+    };
+    let [builtin, loaded] = FIXERS;
+    let ws = htestkit::WorkspaceBuilder::new()?
+        .with_provider(|init| {
+            Box::new(heph::pluginbuildfile::Provider::new(
+                init.root.to_path_buf(),
+                init.runtime.clone(),
+                Arc::clone(&init.functions),
+            ))
+        })
+        .with_managed_driver(Box::new(fixer(builtin)))
+        .with_plugin(loaded, move |init| {
+            plugin_testkit::parts(loaded, &init.root, &init.home, move |_| {
+                Ok(plugin_testkit::Plugin::new().driver(Arc::new(fixer(loaded))))
+            })
+        })
+        .build()?;
+    for case in cases {
+        for driver in FIXERS {
+            let package = format!("{case}_{driver}");
+            // The `run` is for `parse`: the driver's run spawns nothing.
+            ws.write_build_file(
+                &package,
+                &format!(
+                    r#"
+target(
+    name = "fix",
+    driver = "{driver}",
+    deps = [file("src.txt")],
+    out = "src.txt",
+    codegen = "in_place",
+    failure_out = "report.txt",
+    run = "true",
+)
+"#
+                ),
+            );
+            ws.write_file(&format!("{package}/src.txt"), "hello");
+        }
+    }
+    Ok(ws)
+}
+
+/// What becomes of a failed run's fixes goes by how its process ended (D8),
+/// for a loaded plugin's driver as for a builtin: after an exit code from 1 to
+/// 127 heph writes them over the tree, after a signal or a shell's report of
+/// one it does not and says so, and a run that failed though its process
+/// passed leaves none.
+#[tokio::test]
+async fn a_loaded_drivers_fixes_are_written_as_a_builtins() -> anyhow::Result<()> {
+    let signal = FailureFixes::NotWritten(FixesNotWritten::Signal(9));
+    let high = FailureFixes::NotWritten(FixesNotWritten::HighExit(137));
+    let cases = [
+        ("exit_1", "HELLO", None),
+        ("killed", "hello", Some(signal)),
+        ("exit_137", "hello", Some(high)),
+        ("exit_0", "hello", None),
+    ];
+    let ws = fixer_workspace(&cases.each_ref().map(|(case, ..)| *case))?;
+    for (case, source, not_written) in cases {
+        for driver in FIXERS {
+            let addr = format!("//{case}_{driver}:fix");
+            let src = format!("{case}_{driver}/src.txt");
+            let failed = resolve_failing(&ws.engine, &addr, &ResultOptions::default()).await?;
+            let got = std::fs::read_to_string(ws.dir.path().join(&src))?;
+            assert_eq!(got, source, "{addr}: {}", failed.error);
+            let list = slot_dir(&ws.engine, &addr).join("fixes.txt");
+            let fixes = if case == "exit_1" {
+                written(ws.engine.root(), &[&src], Some(list))
+            } else {
+                not_written.clone()
+            };
+            assert_eq!(failed.of(&addr).fixes, fixes, "{addr}: {}", failed.error);
+        }
+    }
+    Ok(())
+}
+
 /// A fixer that died before writing one of its files must not lose the others
-/// (D18): a declared output missing from the sandbox is skipped, and the tree's
+/// (D18):a declared output missing from the sandbox is skipped, and the tree's
 /// copy of it is left alone.
 #[tokio::test]
 async fn failure_with_some_outputs_missing_still_writes_the_rest() -> anyhow::Result<()> {

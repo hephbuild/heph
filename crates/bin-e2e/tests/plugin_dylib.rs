@@ -15,6 +15,31 @@ use common::{
     BASE_CONFIG, Dist, RUN_DEADLINE, Workspace, describe, sha256_file, wait_output, write_manifest,
 };
 
+/// The k8s plugin has a presenter and a function, and its library has the SDK's code for those two
+/// kinds alone. Serving all eight in it is 6 MB more. Read from the symbols, which a published library
+/// keeps: a stripped one fails on the kinds that it has.
+#[test]
+fn a_shipped_library_serves_only_the_kinds_it_has() {
+    let bytes = std::fs::read(Dist::locate().plugin("k8s")).expect("read the k8s library");
+    let has = |kind: &str| {
+        let module = format!("10plugin_sdk5serve{}{kind}", kind.len());
+        let module = module.as_bytes();
+        bytes.windows(module.len()).any(|at| at == module)
+    };
+    let kinds = [
+        "provider",
+        "driver",
+        "function",
+        "hook",
+        "runner",
+        "presenter",
+        "source",
+        "backend",
+    ];
+    let served: Vec<_> = kinds.into_iter().filter(|kind| has(kind)).collect();
+    assert_eq!(served, ["function", "presenter"]);
+}
+
 /// A shipped cdylib must load *and answer*. Merely dlopening proves little —
 /// `inspect functions` renders the signatures the loaded plugin's function
 /// metadata carried across the ABI, so a passing assertion means a real
@@ -138,8 +163,7 @@ provider_state(
     // the cause rather than "the marker was missing".
     assert!(
         !combined.contains("no runner host is installed"),
-        "the cdylib was not handed the host's runner registry — \
-         `heph_plugin_set_runner_host` is the wiring that does it: {combined}"
+        "the cdylib has no runner host; the plugin SDK installs it when the plugin starts: {combined}"
     );
     // Only reachable if the rewrite crossed back: the driver in the cdylib built
     // a spec naming `go`, and what it actually tried to spawn was the host wrap
@@ -1200,10 +1224,9 @@ fn shipped_go_cdylib_listed_facts_decide_without_get() {
 }
 
 /// **A shipped plugin whose create fails fails the load, exit 1, with the
-/// reason** (ABI 0.22.0). Before, the go plugin logged the error and aborted:
-/// the log line was the only diagnostic, and only if the host had installed
-/// its log sink before calling `create`. Now the error crosses in
-/// `PluginComponents.meta` and is the run's error.
+/// reason**. Once, the go plugin logged the error and aborted: the log line was
+/// the only diagnostic, and only if the host had installed its log sink before
+/// calling `create`. Now the error crosses to heph and is the run's error.
 ///
 /// The shipped go plugin fails construction deterministically given a
 /// malformed `walk_db` option (it decodes as a `PathBuf`; a YAML sequence
@@ -1229,7 +1252,7 @@ fn plugin_construction_failure_fails_the_load_exit_1() {
     assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("plugin \"go\" failed to create") && stderr.contains("walk_db"),
+        stderr.contains("starting the plugin \"go\"") && stderr.contains("walk_db"),
         "the create error must be the run's error: {}",
         describe(&out)
     );
@@ -1243,7 +1266,7 @@ fn plugin_construction_failure_fails_the_load_exit_1() {
 ///
 /// The line is logged during the cdylib's create (`HEPH_TEST_PLUGIN_FAULT=
 /// create_log`), so the test also pins the load order: the host installs its
-/// log sink and filter before it calls `heph_plugin_create`, or the line is
+/// log sink and filter before the plugin is created, or the line is
 /// dropped and the first assertion fails.
 #[test]
 fn plugin_log_is_filtered_by_its_own_target() {
@@ -1640,79 +1663,162 @@ fn shipped_names_match_the_name_map() {
     }
 }
 
-/// The C body of a skewed plugin's create and log-sink entries: each exports
-/// its stabby probe, and the probe answers "not my layout" — what a plugin
-/// built against another `PluginComponents` layout looks like to the host.
-const SKEWED_ENTRIES: &str = "void *heph_plugin_create_stabbied_v3(const void *r) { (void)r; return 0; }\n\
-     void heph_plugin_create(void) {}\n\
-     void *heph_plugin_set_log_sink_stabbied_v3(const void *r) { (void)r; return 0; }\n\
-     void heph_plugin_set_log_sink(void) {}\n";
-
-/// The C source of a fixture reporting ABI `version` (none when `None`).
-fn fixture_source(version: Option<&str>) -> String {
-    match version {
-        Some(v) => {
-            format!(
-                "{SKEWED_ENTRIES}const char *heph_plugin_abi_semver(void) {{ return \"{v}\"; }}\n"
-            )
-        }
-        None => SKEWED_ENTRIES.to_string(),
-    }
-}
-
-/// Build `source` with the system C compiler as plugin `drift`, load it, and
-/// return the dylib's path and the run's stderr. The load must fail (exit 1).
+/// Compile `src` with the system C compiler as the library of plugin `name`,
+/// in `ws`.
 ///
 /// The system C compiler, because a checked-in binary per platform, or a whole
 /// fixture crate staged with the release artifacts, would cost more than the
 /// seam it covers.
-fn load_refused_fixture(dist: &Dist, source: &str) -> (Workspace, std::path::PathBuf, String) {
-    let ws = Workspace::new().expect("workspace");
-    let src = ws.root().join("drift.c");
-    std::fs::write(&src, source).expect("write fixture source");
+fn compile_plugin(
+    ws: &Workspace,
+    name: &str,
+    src: &std::path::Path,
+    flags: &[String],
+) -> std::path::PathBuf {
     let dylib = ws
         .root()
-        .join(format!("heph-drift-plugin.{}", common::DYLIB_EXT));
+        .join(format!("heph-{name}-plugin.{}", common::DYLIB_EXT));
     let cc = std::process::Command::new(std::env::var("CC").unwrap_or_else(|_| "cc".into()))
-        .args(["-shared", "-fPIC", "-o"])
+        .args(["-shared", "-fPIC"])
+        .args(flags)
+        .arg("-o")
         .arg(&dylib)
-        .arg(&src)
+        .arg(src)
         .output()
         .expect("run the C compiler (the fixture needs one: set CC)");
     assert!(cc.status.success(), "build fixture: {}", describe(&cc));
+    dylib
+}
 
-    let manifest = ws.root().join("heph-drift-plugin.json");
-    // Declared, not probed: the probe refuses a skewed library as the load
-    // does. The manifest requires this heph's ABI, so the refusal under test
-    // is the library's own report at `dlopen`, not the manifest's.
-    let host = common::host_abi().expect("this heph's plugin ABI");
-    common::write_manifest_declaring(&manifest, "drift", &dylib, None, &host, &["drivers"])
+/// The library of plugin `name` that `source` is, its manifest, and what heph
+/// writes to stderr when it refuses to load that: exit 1.
+///
+/// Its `requires` is declared, not probed: the probe refuses the library as the
+/// load does.
+fn refused(
+    ws: &Workspace,
+    name: &str,
+    source: &str,
+) -> (std::path::PathBuf, std::path::PathBuf, String) {
+    let src = ws.root().join(format!("{name}.c"));
+    std::fs::write(&src, source).expect("write fixture source");
+    let dylib = compile_plugin(ws, name, &src, &[]);
+    let manifest = ws.root().join(format!("heph-{name}-plugin.json"));
+    let requires = serde_json::json!({"protocol": [1, 1]});
+    common::write_manifest_declaring(&manifest, name, &dylib, None, &requires, &["drivers"])
         .expect("write manifest");
     ws.config(&format!("{BASE_CONFIG}  - path: {}\n", manifest.display()))
         .expect("write config");
-
-    let mut cmd = ws.cmd(dist, &["inspect", "functions"]);
-    cmd.env("HEPH_LOG", "warn");
+    let mut cmd = ws.cmd(&Dist::locate(), &["inspect", "functions"]);
     let out = cmd.output().expect("run");
     assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
-    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-    (ws, dylib, stderr)
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    (dylib, manifest, said)
 }
 
-/// The host's ABI version, as its refusal names it (`; host X.Y.Z`). This crate
-/// links no workspace crate, so the version is learned from the binary.
-fn host_abi(stderr: &str) -> String {
-    assert!(stderr.contains("; host "), "no host version in: {stderr}");
-    let (_, rest) = stderr.split_once("; host ").expect("checked above");
-    let version: String = rest
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.')
-        .collect();
-    assert!(
-        version.split('.').count() == 3,
-        "host version {version:?} in: {stderr}"
+/// **A library with only an entry that this heph does not know yet: exit 1, and
+/// the message says to upgrade heph.** What the other libraries that do not
+/// load are told is in the engine's `protocol_library` tests.
+#[test]
+fn a_plugin_for_a_newer_heph_is_refused() {
+    let ws = Workspace::new().expect("workspace");
+    let (_, manifest, said) = refused(&ws, "later", "void heph_plugin_connect_2(void) {}\n");
+    assert_contains_all(
+        &said,
+        &[
+            "plugin \"later\" e2e (manifest ",
+            &in_message(&ws, &manifest),
+            ") needs a newer heph than this one. Upgrade heph, or use an older release of \"later\".",
+        ],
     );
-    version
+}
+
+/// **A library with only the entries from before the plugin protocol: exit 1,
+/// from a load and from the probe, and neither calls it.** Each function would
+/// end heph with a signal.
+#[test]
+fn a_plugin_built_before_the_protocol_is_refused() {
+    let ws = Workspace::new().expect("workspace");
+    let (dylib, _, said) = refused(
+        &ws,
+        "old",
+        "#include <stdlib.h>\n\
+         const char *heph_plugin_abi_semver(void) { abort(); }\n\
+         void heph_plugin_create(void) { abort(); }\n",
+    );
+    let loaded = "plugin \"old\" e2e: its manifest says protocol 1 to 1, its library was built \
+                  before heph's plugin protocol. Use another release of \"old\", or report this to \
+                  its author. If you build it yourself, rebuild and repack it.";
+    assert_contains_all(&said, &[loaded]);
+
+    let probed = common::probe_native(&dylib, None).expect_err("it is old");
+    let probed = format!("{probed:#}");
+    assert_contains_all(
+        &probed,
+        &[
+            "exit status: 1",
+            "plugin \"heph_old_plugin\" (",
+            ") was built before heph's plugin protocol. Install a newer release of \
+             \"heph_old_plugin\", or rebuild it.",
+        ],
+    );
+}
+
+/// **A plugin that says "cancelled" though nobody cancelled has failed: exit
+/// 1, not 130.** Believed, it would end heph as if the user had stopped it,
+/// with the failure unreported. The plugin is `fixture/cancels.c`.
+#[test]
+fn a_plugin_that_says_cancelled_exits_1() {
+    let dist = Dist::locate();
+    let ws = Workspace::new().expect("workspace");
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("the crates directory");
+
+    // The digest of protocol number 1, as the bytes of a C string.
+    let ledger = std::fs::read_to_string(crates.join("plugin-abi/protocol.ledger"))
+        .expect("read the ledger");
+    let digest = ledger
+        .lines()
+        .find_map(|line| line.strip_prefix("1 "))
+        .and_then(|line| line.split(' ').next())
+        .expect("protocol number 1 in the ledger");
+    let digest: String = hex::decode(digest)
+        .expect("a digest in hex")
+        .iter()
+        .map(|byte| format!("\\x{byte:02x}"))
+        .collect();
+    let include = crates.join("plugin-abi/include");
+    let dylib = compile_plugin(
+        &ws,
+        "cancels",
+        &crates.join("bin-e2e/fixture/cancels.c"),
+        &[
+            format!("-I{}", include.display()),
+            format!("-DDIGEST=\"{digest}\""),
+        ],
+    );
+
+    let manifest = ws.root().join("heph-cancels-plugin.json");
+    let requires = serde_json::json!({"protocol": [1, 1]});
+    common::write_manifest_declaring(
+        &manifest,
+        "cancels",
+        &dylib,
+        None,
+        &requires,
+        &["providers"],
+    )
+    .expect("write manifest");
+    ws.config(&format!("{BASE_CONFIG}  - path: {}\n", manifest.display()))
+        .expect("write config");
+
+    let out = run_app(&ws, &dist, &["run", "//app:t"], &[]);
+    assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
+    assert_contains_all(
+        &String::from_utf8_lossy(&out.stderr),
+        &["✗ //app:t", "giving up: cancelled", "1 failed: //app:t"],
+    );
 }
 
 fn assert_contains_all(stderr: &str, wants: &[&str]) {
@@ -1731,105 +1837,11 @@ fn in_message(ws: &Workspace, path: &std::path::Path) -> String {
         .to_string()
 }
 
-/// **A plugin that reports no ABI version is refused at load, before anything
-/// in it is called.** Every plugin since 0.17.0 exports
-/// `heph_plugin_abi_semver`; one without it predates the check, and the skew it
-/// carries may be one stabby cannot see (0.17.0's was wire-only). Its log-sink
-/// entry is never probed: no warning about it means the version check ran
-/// first.
-#[test]
-fn a_plugin_without_an_abi_version_is_refused() {
-    let dist = Dist::locate();
-    let (ws, dylib, stderr) = load_refused_fixture(&dist, &fixture_source(None));
-    assert_contains_all(
-        &stderr,
-        &[
-            "was built against a different heph ABI (it reports no ABI version, so it \
-             predates 0.17.0; host ",
-            "rebuild it against this heph",
-            &format!("plugin {} was built against", in_message(&ws, &dylib)),
-        ],
-    );
-    assert!(
-        !stderr.contains("heph_plugin_set_log_sink"),
-        "the refused plugin's entries must not be probed: {stderr}"
-    );
-}
-
-/// **A plugin reporting an ABI outside the host's range is refused at load**,
-/// naming both versions — older and newer alike.
-#[test]
-fn a_plugin_reporting_another_abi_is_refused() {
-    let dist = Dist::locate();
-    let (ws, dylib, stderr) = load_refused_fixture(&dist, &fixture_source(Some("0.1.0")));
-    assert_contains_all(
-        &stderr,
-        &[
-            "was built against a different heph ABI (plugin 0.1.0; host ",
-            "rebuild it against this heph",
-            &format!("plugin {} was built against", in_message(&ws, &dylib)),
-        ],
-    );
-    let (_ws, _, stderr) = load_refused_fixture(&dist, &fixture_source(Some("999.0.0")));
-    assert_contains_all(
-        &stderr,
-        &["(plugin 999.0.0, newer than this heph, which is unsupported; host "],
-    );
-    let (_ws, _, stderr) = load_refused_fixture(&dist, &fixture_source(Some("0.17")));
-    assert_contains_all(
-        &stderr,
-        &["reports ABI version \"0.17\", which is not a version"],
-    );
-}
-
-/// **A plugin whose version is accepted but whose layout is not is refused,
-/// saying so.** The version check passes (the fixture reports the host's own
-/// ABI, then a newer patch of it); stabby's structural check on
-/// `heph_plugin_create` then refuses it.
-/// The log-sink entry with a mismatched report is warned about rather than
-/// skipped in silence.
-#[test]
-fn a_plugin_from_another_abi_is_refused() {
-    let dist = Dist::locate();
-    let (_ws, _, probe) = load_refused_fixture(&dist, &fixture_source(Some("0.1.0")));
-    let host = host_abi(&probe);
-
-    let (_ws, dylib, stderr) = load_refused_fixture(&dist, &fixture_source(Some(&host)));
-    assert_contains_all(
-        &stderr,
-        &[
-            &format!("was built against a different heph ABI (host {host})"),
-            "reinstall plugins from the same release",
-            &dylib.display().to_string(),
-            // The optional entry with a mismatched type is warned about.
-            "heph_plugin_set_log_sink",
-        ],
-    );
-
-    // A newer *patch* is additive: the version check lets it through (so it
-    // reaches the same layout refusal), never "newer than this heph".
-    let mut parts = host.split('.');
-    let (major, minor) = (parts.next().expect("major"), parts.next().expect("minor"));
-    let patch = format!("{major}.{minor}.99");
-    let (_ws, _, stderr) = load_refused_fixture(&dist, &fixture_source(Some(&patch)));
-    assert_contains_all(
-        &stderr,
-        &[&format!(
-            "was built against a different heph ABI (host {host})"
-        )],
-    );
-    assert!(
-        !stderr.contains("newer than this heph"),
-        "a newer patch is in the lane: {stderr}"
-    );
-}
-
 /// **The release binary hands a real cdylib driver its allotment.**
 ///
-/// The allotment rides `ManagedRunRequest.allotment` (field 15, since 0.17.4)
-/// from the host's run request, through the stabby seam, into the cdylib's own
-/// managed layer. `convert.rs`'s round-trip proves the encoding; only a real
-/// `dlopen` proves the host fills the field and the plugin's copy of the SDK
+/// The allotment rides `RunRequest.allotment` from the host's run request,
+/// over the plugin protocol, into the cdylib's own managed layer.
+/// `convert1/run/tests.rs` proves the encoding; only a real `dlopen` proves the host fills the field and the plugin's copy of the SDK
 /// reads it. The test cdylib's `allot` driver writes what it was told into its
 /// output (each granted pool as `<pool>=<amount>`, or `told-nothing`).
 ///
@@ -1913,7 +1925,7 @@ fn native_plugin_from_store() {
                     "manifest": 1,
                     "name": "entrypoint_test",
                     "version": "e2e",
-                    "host": {"name": "core.native", "requires": probe.abi},
+                    "host": {"name": "core.native", "requires": probe.requires},
                     "entries": kinds.iter().map(|k| ((*k).to_owned(), "lib".into()))
                         .collect::<serde_json::Map<_, _>>(),
                     "assets": {"lib": [{
@@ -1930,7 +1942,7 @@ fn native_plugin_from_store() {
                 "entrypoint_test",
                 &lib,
                 Some(&sum),
-                &probe.abi,
+                &probe.requires,
                 &kinds,
             )
             .expect("write manifest");
@@ -1972,11 +1984,12 @@ fn native_plugin_from_store() {
     let ws = Workspace::new().expect("workspace");
     let manifest = ws.root().join("heph-gh-plugin.json");
     let sum = sha256_file(&lib).expect("hash gh cdylib");
-    common::write_manifest_declaring(&manifest, "gh", &lib, Some(&sum), &probe.abi, listed)
+    common::write_manifest_declaring(&manifest, "gh", &lib, Some(&sum), &probe.requires, listed)
         .expect("write manifest");
     ws.config(&format!("{BASE_CONFIG}  - path: {}\n", manifest.display()))
         .expect("write config");
-    let out = ws.run(&dist, &["tool", "plugin", "list"]).expect("run");
+    // Not `tool plugin list`, which lists such a plugin as failed and exits 0.
+    let out = ws.run(&dist, &["inspect", "functions"]).expect("run");
     assert!(
         !out.status.success(),
         "loaded a plugin returning {dropped}, which its entries do not list: {}",
@@ -2044,8 +2057,7 @@ fn run_app(ws: &Workspace, dist: &Dist, args: &[&str], env: &[(&str, &str)]) -> 
 /// The test cdylib's `hostpaths` driver declares the path its target names
 /// and writes `run=<nanoseconds>`, so equal bytes are a hit and new bytes a
 /// re-run: a second run hits, and with the path deleted the entry is stale
-/// and re-runs. (A plugin from before host paths can no longer load: see
-/// [`an_old_cdylib_is_refused_by_the_minimum`].)
+/// and re-runs.
 #[test]
 fn cdylib_host_paths_reach_the_manifest() {
     let dist = Dist::locate();
@@ -2078,56 +2090,6 @@ fn cdylib_host_paths_reach_the_manifest() {
         run(),
         first,
         "the declared path is gone: the entry is stale"
-    );
-}
-
-/// **P14 / U40: a real cdylib from the 0.21 lane is refused at load, exit 1.**
-/// With `HEPH_TEST_PLUGIN_ABI_0_21` the test cdylib reports 0.21.3, the last
-/// ABI before create errors: a create that failed there left `meta` empty,
-/// which this host would read as success, so the minimum (0.22 then, 0.23
-/// since `${runtime_read://}`, 0.24 since attached targets, 0.25 since
-/// credential presenters, 0.26 since cache backends, 0.27 since `origin_id` is
-/// keyed, 0.28 since `ctx.asset`) refuses it, naming both versions, before
-/// calling anything in it.
-#[test]
-fn an_old_cdylib_is_refused_by_the_minimum() {
-    let dist = Dist::locate();
-    let ws = entrypoint_workspace(
-        &dist,
-        "target(name = \"t\", driver = \"entrypoint_test.fault\")\n",
-    );
-    let out = run_app(
-        &ws,
-        &dist,
-        &["run", "//app:t"],
-        &[("HEPH_TEST_PLUGIN_ABI_0_21", "1")],
-    );
-    assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
-    assert_contains_all(
-        &String::from_utf8_lossy(&out.stderr),
-        &[
-            "was built against a different heph ABI (plugin 0.21.3; host ",
-            ", which loads ^0.28.0)",
-        ],
-    );
-}
-
-/// **D24: a plugin from the 0.27 lane is refused at load**, naming both
-/// versions. 0.28.0 is the floor since `ctx.asset` joined the registry
-/// handle's vtable, a layout a 0.27 plugin does not have: loaded, it would
-/// call the host's registry with the wrong layout.
-#[test]
-fn a_plugin_below_the_abi_floor_is_refused() {
-    let dist = Dist::locate();
-    let (ws, dylib, stderr) = load_refused_fixture(&dist, &fixture_source(Some("0.27.1")));
-    assert_contains_all(
-        &stderr,
-        &[
-            "was built against a different heph ABI (plugin 0.27.1; host ",
-            ", which loads ^0.28.0)",
-            "rebuild it against this heph",
-            &format!("plugin {} was built against", in_message(&ws, &dylib)),
-        ],
     );
 }
 
@@ -2260,7 +2222,7 @@ fn assets_workspace(dist: &Dist) -> Workspace {
             "manifest": 1,
             "name": "entrypoint_test",
             "version": "e2e",
-            "host": {"name": "core.native", "requires": probe.abi},
+            "host": {"name": "core.native", "requires": probe.requires},
             // Every kind the library returns (I14), as the probe reports them.
             "entries": probe.kinds.iter()
                 .map(|k| (k.clone(), serde_json::Value::from("lib")))
@@ -2288,14 +2250,13 @@ fn assets_workspace(dist: &Dist) -> Workspace {
     ws
 }
 
-/// **A real cdylib reads its own files through `ctx.asset` (ABI 0.28.0).**
+/// **A real cdylib reads its own files.**
 ///
 /// The test cdylib's `assets` driver asks the host for `templates` and
-/// `protoc` across the ABI, reads `greeting.txt` through the verified
+/// `protoc` over the plugin interface, reads `greeting.txt` through the verified
 /// `PluginTree`, and runs `protoc` from its asset through `execrunner`. Its
 /// def hash folds the files' digests, never a path: two workspaces at other
-/// paths, with other homes (so other stores), give one `hashin`. A cdylib
-/// reporting 0.27.1, from before `ctx.asset`, is refused by the ABI check.
+/// paths, with other homes (so other stores), give one `hashin`.
 #[test]
 fn native_plugin_reads_an_asset() {
     let dist = Dist::locate();
@@ -2319,22 +2280,6 @@ fn native_plugin_reads_an_asset() {
     assert_eq!(
         hashins[0], hashins[1],
         "a path reached the def hash: the key moved with the workspace"
-    );
-
-    let ws = assets_workspace(&dist);
-    let out = run_app(
-        &ws,
-        &dist,
-        &["run", "//app:t"],
-        &[("HEPH_TEST_PLUGIN_ABI_0_27", "1")],
-    );
-    assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
-    assert_contains_all(
-        &String::from_utf8_lossy(&out.stderr),
-        &[
-            "was built against a different heph ABI (plugin 0.27.1; host ",
-            ", which loads ^0.28.0)",
-        ],
     );
 }
 
@@ -2382,7 +2327,7 @@ fn mixed_native_and_starlark() {
             "manifest": 1,
             "name": "entrypoint_test",
             "version": "e2e",
-            "host": {"name": "core.native", "requires": probe.abi},
+            "host": {"name": "core.native", "requires": probe.requires},
             "entries": entries,
             "assets": {
                 // A manifest's assets are all `local` or all `url`.
@@ -2454,7 +2399,7 @@ fn many_lazy_assets_held() {
             "manifest": 1,
             "name": "entrypoint_test",
             "version": "e2e",
-            "host": {"name": "core.native", "requires": probe.abi},
+            "host": {"name": "core.native", "requires": probe.requires},
             // Every kind the library returns (I14), as the probe reports them.
             "entries": probe.kinds.iter()
                 .map(|k| (k.clone(), serde_json::Value::from("lib")))
@@ -2549,8 +2494,8 @@ fn assert_no_raw_hook_output(out: &Output) {
 }
 
 /// **STAGE-14 (PR 7): a driver whose `config()` panics while the cdylib is
-/// created exits 1, never 134.** The SDK catches the panic and the export of
-/// that driver fails; since PR 9 that fails the create, and the load with it.
+/// created exits 1, never 134.** The cdylib asks its drivers for their names,
+/// so the create panics, and the load fails with it.
 #[test]
 fn cdylib_config_panic_exits_1() {
     let out = run_fault("config");
@@ -2559,16 +2504,15 @@ fn cdylib_config_panic_exits_1() {
     assert_contains_all(
         &String::from_utf8_lossy(&out.stderr),
         &[
-            "plugin \"entrypoint_test\" failed to create",
+            "starting the plugin \"entrypoint_test\"",
             "fault: config exploded",
         ],
     );
 }
 
 /// **STAGE-14 (PR 9): a cdylib whose create panics exits 1, never 134**,
-/// naming the plugin and the panic's payload. The SDK's `create_entry`
-/// catches it and reports it in `PluginComponents.meta`; std's panic hook
-/// prints nothing raw.
+/// naming the plugin and the panic's payload. The SDK catches it, and std's
+/// panic hook prints nothing raw.
 #[test]
 fn cdylib_create_panic_exits_1() {
     let out = run_fault("create_panic");
@@ -2577,7 +2521,7 @@ fn cdylib_create_panic_exits_1() {
     assert_contains_all(
         &String::from_utf8_lossy(&out.stderr),
         &[
-            "plugin \"entrypoint_test\" failed to create",
+            "starting the plugin \"entrypoint_test\"",
             "panicked during create: fault: create_panic exploded",
         ],
     );
@@ -2594,7 +2538,7 @@ fn cdylib_create_error_fails_load_exit_1() {
     assert_contains_all(
         &stderr,
         &[
-            "plugin \"entrypoint_test\" failed to create",
+            "starting the plugin \"entrypoint_test\"",
             "fault: create failed",
         ],
     );
@@ -2667,7 +2611,7 @@ fn assert_provider_panic_is_the_calls_error(call: &str, addr: &str, during: &str
         "entrypoint_test",
         &lib,
         Some(&sum),
-        &probe.abi,
+        &probe.requires,
         &kinds,
     )
     .expect("write manifest");

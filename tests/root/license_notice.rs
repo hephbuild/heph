@@ -33,7 +33,7 @@ fn licensed_dirs(root: &Path, dir: &Path, found: &mut Vec<PathBuf>) {
 fn notice_lists_every_directory_under_another_license() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut found = Vec::new();
-    for top in ["crates", "gen", "proto", "src", "tools", "example"] {
+    for top in ["crates", "proto", "src", "tools", "example"] {
         licensed_dirs(root, &root.join(top), &mut found);
     }
     let mut found: Vec<String> = found.iter().map(|p| p.display().to_string()).collect();

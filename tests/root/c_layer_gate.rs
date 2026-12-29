@@ -19,14 +19,11 @@ const PATHS: &str = include_str!("../../tools/c-layer/paths.txt");
 
 /// What of `plugin-abi` may change without the job: what only describes or
 /// converts messages, which shares no state between threads.
-const NOT_LISTED: [&str; 17] = [
+const NOT_LISTED: [&str; 15] = [
     "agree.vectors",
     "protocol.",
     "src/ability",
     "src/chain.rs",
-    // The old interface's.
-    "src/convert.rs",
-    "src/states_prefix.rs",
     "src/convert1/",
     "src/feature.rs",
     "src/ledger.rs",

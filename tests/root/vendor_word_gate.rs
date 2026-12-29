@@ -64,7 +64,6 @@ const GENERIC: &[&str] = &[
     "crates/plugin",
     "crates/plugin-sdk",
     "crates/plugin-abi",
-    "crates/plugin-stabby",
     "crates/plugin-host",
     "crates/config",
     "crates/builtins",
@@ -159,7 +158,6 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
     ("crates/plugin/src/credential/kit.rs", "netrc", 12, NETRC),
     ("crates/plugin/src/credential/declare.rs", "netrc", 1, NETRC),
     ("crates/plugin/src/driver.rs", "netrc", 4, NETRC),
-    ("crates/plugin-abi/src/convert.rs", "netrc", 4, NETRC),
     // The same field of a run's mount and of what a presenter renders, as the
     // schema calls it.
     ("crates/plugin-abi/src/convert1/run.rs", "netrc", 8, NETRC),
