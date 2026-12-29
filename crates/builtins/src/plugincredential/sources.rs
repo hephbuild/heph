@@ -160,7 +160,7 @@ impl CredentialSource for Env {
         "env"
     }
 
-    fn yields(
+    async fn yields(
         &self,
         config: &serde_json::Value,
         kinds: &[MaterialKindDecl],
@@ -236,7 +236,7 @@ impl CredentialSource for File {
         "file"
     }
 
-    fn yields(
+    async fn yields(
         &self,
         config: &serde_json::Value,
         kinds: &[MaterialKindDecl],
@@ -308,7 +308,7 @@ impl CredentialSource for Exec {
         "exec"
     }
 
-    fn yields(
+    async fn yields(
         &self,
         config: &serde_json::Value,
         kinds: &[MaterialKindDecl],
@@ -403,7 +403,11 @@ impl CredentialSource for Passthrough {
 
     /// Checked at acquire (E2, I14): what a passthrough exposes is whatever
     /// its tool's sign-in wrote, known once the paths are read.
-    fn yields(&self, config: &serde_json::Value, _: &[MaterialKindDecl]) -> anyhow::Result<Yield> {
+    async fn yields(
+        &self,
+        config: &serde_json::Value,
+        _: &[MaterialKindDecl],
+    ) -> anyhow::Result<Yield> {
         let _cfg: PassthroughConfig = self::config("passthrough", config)?;
         Ok(Yield::Deferred)
     }
@@ -459,7 +463,7 @@ impl CredentialSource for Oidc {
         "oidc"
     }
 
-    fn yields(&self, _: &serde_json::Value, _: &[MaterialKindDecl]) -> anyhow::Result<Yield> {
+    async fn yields(&self, _: &serde_json::Value, _: &[MaterialKindDecl]) -> anyhow::Result<Yield> {
         Ok(Yield::Fields(BTreeSet::from(["id_token".to_string()])))
     }
 

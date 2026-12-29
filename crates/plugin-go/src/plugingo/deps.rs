@@ -12,9 +12,8 @@
 
 use crate::plugingo::pkg_analysis::{GoPackage, decode_go_package};
 use crate::plugingo::toolchain::staged_listing;
-use hdriver_support::driver_managed::{ManagedRunInput, ManagedRunRequest};
+use hdriver_support::driver_managed::{InputList, ManagedRunInput, ManagedRunRequest};
 use std::collections::{BTreeMap, HashMap};
-use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
 /// The id every dep of the set `group` shares. The one place it is spelled:
@@ -52,19 +51,22 @@ impl DepShape {
     }
 }
 
-/// The list file of `origin`: the paths its deps staged. A support input can
-/// share its dep's origin but has no list, and which comes first is not in the
-/// key, so those are passed over.
-pub(crate) fn staged_list<'i>(inputs: &'i [ManagedRunInput], origin: &str) -> Option<&'i Path> {
+/// The list of `origin`: the paths its deps staged. A support input can share
+/// its dep's origin but has no list, and which comes first is not in the key,
+/// so those are passed over.
+pub(crate) fn staged_list<'i>(
+    inputs: &'i [ManagedRunInput],
+    origin: &str,
+) -> Option<&'i InputList> {
     inputs
         .iter()
         .filter(|m| m.input.origin_id == origin)
-        .find_map(|m| m.list_path.as_deref())
+        .find_map(|m| m.list_path.as_ref())
 }
 
 /// The targets whose files [`staged_list`] names, for a message: every dep of
 /// the origin that has a list shares that one.
-fn listed_producers(inputs: &[ManagedRunInput], origin: &str) -> String {
+pub(crate) fn listed_producers(inputs: &[ManagedRunInput], origin: &str) -> String {
     let producers: std::collections::BTreeSet<String> = inputs
         .iter()
         .filter(|m| m.input.origin_id == origin && m.list_path.is_some())
@@ -79,14 +81,15 @@ fn listed_producers(inputs: &[ManagedRunInput], origin: &str) -> String {
 /// reads it. `producer` names the dep in an error, which shows paths
 /// relative to `root`.
 pub(crate) fn one_listed(
-    list: &Path,
+    list: &InputList,
     producer: &str,
     root: &Path,
     what: &str,
     wanted: impl Fn(&Path) -> bool,
 ) -> anyhow::Result<PathBuf> {
     use anyhow::Context as _;
-    let mut found = hdriver_support::driver_managed::read_listed_paths(list)
+    let mut found = list
+        .paths()
         .with_context(|| format!("read the files {producer} staged"))?;
     found.retain(|p| wanted(p));
     found.sort_unstable();
@@ -266,22 +269,14 @@ impl DepGroups {
         use anyhow::Context as _;
         let mut by_dep: Vec<Vec<String>> = Vec::new();
         for origin in self.origins(group) {
-            let mut out: Vec<String> = Vec::new();
-            let Some(list_path) = staged_list(&req.inputs, &origin) else {
-                by_dep.push(out);
+            let Some(list) = staged_list(&req.inputs, &origin) else {
+                by_dep.push(Vec::new());
                 continue;
             };
-            // Named by its producers, never by the list's path, which is
-            // internal to the sandbox and says nothing about the deps (O1).
             let producers = || listed_producers(&req.inputs, &origin);
-            let f = std::fs::File::open(list_path)
+            let mut out = list
+                .texts()
                 .with_context(|| format!("open the dep list of {}", producers()))?;
-            for line in std::io::BufReader::new(f).lines() {
-                let line = line.with_context(|| format!("read the dep list of {}", producers()))?;
-                if !line.is_empty() {
-                    out.push(line);
-                }
-            }
             out.sort_unstable();
             by_dep.push(out);
         }
@@ -358,13 +353,15 @@ pub(crate) mod tests {
                         "unused",
                     )),
                 },
+                hash: Default::default(),
                 origin_id: origin.to_string(),
                 source_addr: hmodel::htaddr::parse_addr("//dep:x").expect("addr"),
                 filters: vec![],
                 annotations: Default::default(),
             },
-            list_path: list,
+            list_path: list.map(Into::into),
             unpack_root: std::path::PathBuf::new(),
+            stage: None,
         }
     }
 
@@ -505,6 +502,45 @@ pub(crate) mod tests {
             )
             .expect("staged");
             assert_eq!(got, ["lib/b.go", "lib/z.go"]);
+        }
+    }
+
+    /// Every reader of a list says the same over a list file and over what a
+    /// plugin on the numbered protocol has.
+    #[test]
+    fn both_ways_of_listing_read_the_same() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let read = |files: &[&str], by_file: bool| {
+            let file = list_file(dir.path(), "both.list", files);
+            let mut input = input(&dep_origin("lib"), Some(file));
+            if by_file {
+                let list = input.require_list_path().expect("a list");
+                input.list_path = Some(list.by_file().expect("by file"));
+            }
+            input.unpack_root = "/sb".into();
+            with_deps(vec![input], Some(DepGroup::Set), |deps, req| {
+                let list = staged_list(&req.inputs, &dep_origin("lib")).expect("a list");
+                let one = one_listed(list, "//dep:x", Path::new("/sb"), "archive", |p| {
+                    p.extension().is_some_and(|e| e == "a")
+                });
+                let toolchain =
+                    crate::plugingo::toolchain::ToolchainInput::from_inputs(&req.inputs, "dep|lib")
+                        .expect("a toolchain")
+                        .classify();
+                (
+                    deps.staged_paths(req, "lib").expect("staged"),
+                    deps.single_staged_path(req, "lib").ok(),
+                    one.map_err(|e| format!("{e:#}")),
+                    toolchain.map_err(|e| format!("{e:#}")),
+                )
+            })
+        };
+        for files in [
+            &["/sb/bin/go", "/sb/bin/gofmt", "/sb/lib/x.a"][..],
+            &["/sb/b/go", "/sb/z.a", "/sb/a/go", "/sb/b.a"],
+            &[],
+        ] {
+            assert_eq!(read(files, false), read(files, true), "{files:?}");
         }
     }
 

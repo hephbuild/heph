@@ -7,7 +7,7 @@
 //! whatever executes it, and only once it runs: a container's network is its
 //! daemon's, and a daemon in a VM (Docker Desktop) gives a `--network=host`
 //! container the VM's loopback, not this host's. So the question is asked of
-//! the runner at run time ([`ExecRunner::route_to_client`]), never read off a
+//! the runner at run time ([`HostRoute::route_to_client`]), never read off a
 //! def, and its answer reaches no hash.
 //!
 //! Today a runner answers [`ClientRoute::Direct`] (the endpoint as it is) or
@@ -16,7 +16,7 @@
 //! address the target should use there; no runner forwards yet, and the enum
 //! is non-exhaustive so that one can be added without breaking a runner.
 //!
-//! [`ExecRunner::route_to_client`]: crate::registry::ExecRunner::route_to_client
+//! [`HostRoute::route_to_client`]: crate::registry::HostRoute::route_to_client
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -32,7 +32,18 @@ pub enum ClientEndpoint {
     /// The credential helper's Unix socket at `path` on this host, which the
     /// target reaches by running `command` — heph's own binary, at its path
     /// on this host — with the socket's path as an argument.
+    #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
     HelperSocket { path: PathBuf, command: PathBuf },
+}
+
+impl ClientEndpoint {
+    /// [`ClientEndpoint::HelperSocket`].
+    pub fn helper_socket(path: impl Into<PathBuf>, command: impl Into<PathBuf>) -> Self {
+        Self::HelperSocket {
+            path: path.into(),
+            command: command.into(),
+        }
+    }
 }
 
 impl std::fmt::Display for ClientEndpoint {
@@ -57,6 +68,7 @@ pub enum ClientRoute {
     /// for a socket, its filesystem and binaries).
     Direct,
     /// It cannot: `reason` says why, for the refusal the engine reports.
+    #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
     Unreachable { reason: String },
 }
 

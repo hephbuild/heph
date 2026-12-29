@@ -2,6 +2,7 @@ use anyhow::Context as _;
 use async_trait::async_trait;
 use hcore::hasync;
 use hcore::htvalue::Value;
+use hcore::template::Substituted;
 use hmodel::htaddr;
 use hmodel::htaddr::Addr;
 use hmodel::htpkg::PkgBuf;
@@ -11,7 +12,12 @@ use std::collections::HashMap;
 use std::fmt::Display;
 use std::path::PathBuf;
 
+pub mod input_facts;
+mod run_def;
+pub use run_def::{RunDef, RunDefInput, RunDefOutput, RunDefPath};
+
 #[derive(Default, Clone, Hash, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct TargetAddr {
     pub r#ref: Addr,
     pub output: Option<String>,
@@ -152,6 +158,16 @@ impl From<Addr> for TargetAddr {
 }
 
 impl TargetAddr {
+    pub fn with_output(mut self, output: Option<String>) -> Self {
+        self.output = output;
+        self
+    }
+
+    pub fn with_filters(mut self, filters: Vec<String>) -> Self {
+        self.filters = filters;
+        self
+    }
+
     pub fn parse(v: &str, base: &PkgBuf) -> anyhow::Result<Self> {
         // Strip optional trailing [filter1,filter2] suffix.
         // bracket is a byte offset from rfind; '[' is ASCII so split_at is always on a char boundary.
@@ -538,6 +554,7 @@ pub mod sandbox {
     }
 
     #[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
     pub struct Tool {
         pub r#ref: TargetAddr,
         pub group: String,
@@ -545,7 +562,30 @@ pub mod sandbox {
         pub id: String,
     }
 
+    impl Tool {
+        /// A hashed tool in no group. `id` is its own in the sandbox.
+        pub fn new(r#ref: TargetAddr, id: impl Into<String>) -> Self {
+            Self {
+                r#ref,
+                group: String::new(),
+                hash: true,
+                id: id.into(),
+            }
+        }
+
+        pub fn with_group(mut self, group: impl Into<String>) -> Self {
+            self.group = group.into();
+            self
+        }
+
+        pub fn with_hash(mut self, hash: bool) -> Self {
+            self.hash = hash;
+            self
+        }
+    }
+
     #[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
     pub struct Dep {
         pub r#ref: TargetAddr,
         pub mode: Mode,
@@ -555,7 +595,43 @@ pub mod sandbox {
         pub id: String,
     }
 
+    impl Dep {
+        /// A hashed dep in no group, which the run sees. `id` is its own in
+        /// the sandbox.
+        pub fn new(r#ref: TargetAddr, id: impl Into<String>) -> Self {
+            Self {
+                r#ref,
+                mode: Mode::None,
+                group: String::new(),
+                runtime: true,
+                hash: true,
+                id: id.into(),
+            }
+        }
+
+        pub fn with_mode(mut self, mode: Mode) -> Self {
+            self.mode = mode;
+            self
+        }
+
+        pub fn with_group(mut self, group: impl Into<String>) -> Self {
+            self.group = group.into();
+            self
+        }
+
+        pub fn with_runtime(mut self, runtime: bool) -> Self {
+            self.runtime = runtime;
+            self
+        }
+
+        pub fn with_hash(mut self, hash: bool) -> Self {
+            self.hash = hash;
+            self
+        }
+    }
+
     #[derive(Clone, SmartDefault, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
     pub enum Mode {
         #[default]
         None,
@@ -563,6 +639,7 @@ pub mod sandbox {
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
     pub struct Env {
         pub value: EnvValue,
         pub hash: bool,
@@ -570,7 +647,35 @@ pub mod sandbox {
         pub append_prefix: String,
     }
 
+    impl Env {
+        /// Hashed, and not appended.
+        pub fn new(value: EnvValue) -> Self {
+            Self {
+                value,
+                hash: true,
+                append: false,
+                append_prefix: String::new(),
+            }
+        }
+
+        pub fn with_hash(mut self, hash: bool) -> Self {
+            self.hash = hash;
+            self
+        }
+
+        pub fn with_append(mut self, append: bool) -> Self {
+            self.append = append;
+            self
+        }
+
+        pub fn with_append_prefix(mut self, append_prefix: impl Into<String>) -> Self {
+            self.append_prefix = append_prefix.into();
+            self
+        }
+    }
+
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
     pub enum EnvValue {
         Literal(String),
         Pass,
@@ -789,14 +894,43 @@ pub mod sandbox {
     }
 }
 
+#[derive(Default)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct ConfigRequest {}
+
+impl ConfigRequest {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct ConfigResponse {
     pub name: String,
 }
 
+impl ConfigResponse {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self { name: name.into() }
+    }
+}
+
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct ParseRequest {
     pub request_id: String,
     pub target_spec: std::sync::Arc<crate::provider::TargetSpec>,
+}
+
+impl ParseRequest {
+    pub fn new(
+        request_id: impl Into<String>,
+        target_spec: std::sync::Arc<crate::provider::TargetSpec>,
+    ) -> Self {
+        Self {
+            request_id: request_id.into(),
+            target_spec,
+        }
+    }
 }
 
 pub mod targetdef {
@@ -912,6 +1046,7 @@ pub mod targetdef {
     /// `max_age_local` bounds how old a local entry may be and still hit (see
     /// [`MaxAgeLocal`](super::MaxAgeLocal)); none of it reaches any hash.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+    #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
     pub struct CacheConfig {
         pub enabled: bool,
         pub remote_enabled: bool,
@@ -931,6 +1066,7 @@ pub mod targetdef {
     /// writes it.
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
     #[serde(rename_all = "snake_case")]
+    #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
     pub enum DependentsKey {
         /// The hashes of its real output: it must have run, or be a cache
         /// hit, before a dependent has a key.
@@ -977,6 +1113,21 @@ pub mod targetdef {
             }
         }
 
+        pub fn with_history(mut self, history: u32) -> Self {
+            self.history = history;
+            self
+        }
+
+        pub fn with_max_age_local(mut self, max_age_local: Option<super::MaxAgeLocal>) -> Self {
+            self.max_age_local = max_age_local;
+            self
+        }
+
+        pub fn with_dependents_key(mut self, dependents_key: DependentsKey) -> Self {
+            self.dependents_key = dependents_key;
+            self
+        }
+
         /// Whether the remote cache may be read or written for this target:
         /// `remote_enabled`, and no `max_age_local` (D17). The remote keeps no
         /// write time, so a remote hit could hand back an entry older than the
@@ -990,13 +1141,14 @@ pub mod targetdef {
     /// What an entrypoint target declares to the engine: the one thing the
     /// engine needs to know about it beyond the def ([`TargetDef::entrypoint`]).
     ///
-    /// `#[non_exhaustive]`: built with [`Entrypoint::new`] outside this crate,
-    /// so a later field is not a source break for every declaring driver.
+    /// `#[non_exhaustive]` in a plugin author's build: built with
+    /// [`Entrypoint::new`] there, so a later field is not a source break for
+    /// every declaring driver.
     // `Hash` covers `offers_pty`, which is no part of what a driver may hash: it
     // says what the driver's code can do, not what the target is. A def hash takes
     // the fields it means, by name, and never this whole struct.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
-    #[non_exhaustive]
+    #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
     pub struct Entrypoint {
         /// The target takes the caller's trailing args (`heph run //x -- a b`).
         /// When `false`, the engine refuses any arg before a dep builds; when
@@ -1032,11 +1184,12 @@ pub mod targetdef {
     /// An entrypoint's working directory, resolved by the engine into
     /// `RunOptions.cwd`.
     ///
-    /// Deliberately exhaustive: drivers only construct it, and the host's
-    /// matches (the engine's cwd resolution, the ABI converter) must break at
-    /// compile time when a mode is added, rather than fall into a wildcard.
+    /// Exhaustive inside heph's tree: the host's matches (the engine's cwd
+    /// resolution, the ABI converter) must break at compile time when a mode is
+    /// added, rather than fall into a wildcard. A driver only constructs it.
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize)]
     #[serde(rename_all = "snake_case")]
+    #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
     pub enum Workdir {
         /// The caller's cwd, captured raw at startup. May be outside the
         /// workspace.
@@ -1051,6 +1204,7 @@ pub mod targetdef {
     }
 
     #[derive(Clone, Serialize)]
+    #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
     pub struct TargetDef {
         pub addr: Addr,
         pub labels: Vec<String>,
@@ -1133,16 +1287,33 @@ pub mod targetdef {
         /// other target is unchanged.
         #[serde(rename = "timeout_ms", skip_serializing_if = "Option::is_none")]
         pub timeout: Option<super::Timeout>,
+        /// The driver's word, for this target, that a `${word://…}` in its
+        /// options with a word heph does not know is a mistake: heph then
+        /// refuses the target once it is parsed, before anything runs. `false`
+        /// leaves such a one as text.
+        ///
+        /// Set by the driver's `parse`, and only heard there: what
+        /// `apply_transitive` says of it is not. For a driver whose run cannot
+        /// mean anything else by that text, as a shell's cannot.
+        /// `docs/DEFERRED_VALUES.md` has the rule. **Never part of a def
+        /// hash**: it only refuses. The older plugin interface does not carry
+        /// it, so a def from there decodes to `false`. Skipped when `false`,
+        /// so `inspect def --json` of every other target is unchanged.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        pub strict_references: bool,
     }
 
-    /// For tests and struct-update syntax (`..Default::default()`); `raw_def` is
-    /// a unit placeholder, caching is off.
+    /// What [`TargetDef::new`] starts from; `raw_def` is a unit placeholder,
+    /// caching is off.
     impl Default for TargetDef {
         fn default() -> Self {
+            // One for all: each def that crosses the plugin interface starts from here.
+            static UNIT: std::sync::LazyLock<Arc<dyn RawDef>> =
+                std::sync::LazyLock::new(|| Arc::new(()));
             Self {
                 addr: Addr::default(),
                 labels: Vec::new(),
-                raw_def: Arc::new(()),
+                raw_def: Arc::clone(&UNIT),
                 inputs: Vec::new(),
                 outputs: Vec::new(),
                 failure_outputs: Vec::new(),
@@ -1155,11 +1326,92 @@ pub mod targetdef {
                 resources: super::Resources::default(),
                 demand: super::Demand::default(),
                 timeout: None,
+                strict_references: false,
             }
         }
     }
 
     impl TargetDef {
+        /// With no inputs, no outputs, and caching off.
+        pub fn new(addr: Addr) -> Self {
+            Self {
+                addr,
+                ..Self::default()
+            }
+        }
+
+        pub fn with_labels(mut self, labels: Vec<String>) -> Self {
+            self.labels = labels;
+            self
+        }
+
+        /// The driver's own def, which [`def`](Self::def) and
+        /// [`def_de`](Self::def_de) give back.
+        pub fn with_def<T: serde::Serialize + Send + Sync + 'static>(mut self, def: T) -> Self {
+            self.set_def(def);
+            self
+        }
+
+        pub fn with_inputs(mut self, inputs: Vec<Input>) -> Self {
+            self.inputs = inputs;
+            self
+        }
+
+        pub fn with_outputs(mut self, outputs: Vec<Output>) -> Self {
+            self.outputs = outputs;
+            self
+        }
+
+        pub fn with_failure_outputs(mut self, failure_outputs: Vec<FailureOutput>) -> Self {
+            self.failure_outputs = failure_outputs;
+            self
+        }
+
+        pub fn with_support_files(mut self, support_files: Vec<path::Path>) -> Self {
+            self.support_files = support_files;
+            self
+        }
+
+        pub fn with_cache(mut self, cache: CacheConfig) -> Self {
+            self.cache = cache;
+            self
+        }
+
+        pub fn with_entrypoint(mut self, entrypoint: Option<Entrypoint>) -> Self {
+            self.entrypoint = entrypoint;
+            self
+        }
+
+        pub fn with_pty(mut self, pty: bool) -> Self {
+            self.pty = pty;
+            self
+        }
+
+        pub fn with_hash(mut self, hash: impl Into<Vec<u8>>) -> Self {
+            self.hash = hash.into();
+            self
+        }
+
+        pub fn with_transparent(mut self, transparent: bool) -> Self {
+            self.transparent = transparent;
+            self
+        }
+
+        pub fn with_resources(mut self, resources: super::Resources) -> Self {
+            self.resources = resources;
+            self
+        }
+
+        pub fn with_timeout(mut self, timeout: Option<super::Timeout>) -> Self {
+            self.timeout = timeout;
+            self
+        }
+
+        pub fn with_strict_references(mut self, strict_references: bool) -> Self {
+            self.strict_references = strict_references;
+            self
+        }
+
         /// The one answer to "what are this target's dependents keyed on?"
         /// (D1). Every place that makes a key asks it, so a run, a hit and a
         /// target that never ran on this machine give the same key (H2).
@@ -1353,6 +1605,7 @@ pub mod targetdef {
     }
 
     #[derive(Clone, Serialize, serde::Deserialize)]
+    #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
     pub struct Input {
         pub r#ref: TargetAddr,
         pub mode: InputMode,
@@ -1413,9 +1666,9 @@ pub mod targetdef {
         /// record of the input: where the run reads the input is
         /// [`Input::origin_id`]'s to say.
         ///
-        /// In-process only: it has no plugin wire field, and encoding a named
-        /// input for the seam is refused rather than dropping the name. The
-        /// inputs of a plugin's driver have no names.
+        /// It crosses the plugin protocol. The interface before that one has no
+        /// field for it, and refuses a def that names an input rather than
+        /// drop the name.
         ///
         /// Hashed and serialized **only when non-empty**, so a def that
         /// names no dep hashes and serializes byte-for-byte as before the
@@ -1487,12 +1740,33 @@ pub mod targetdef {
                 dep_name: String::new(),
             }
         }
+
+        pub fn with_hashed(mut self, hashed: bool) -> Self {
+            self.hashed = hashed;
+            self
+        }
+
+        pub fn with_runtime(mut self, runtime: bool) -> Self {
+            self.runtime = runtime;
+            self
+        }
+
+        pub fn with_origin(mut self, origin: InputOrigin) -> Self {
+            self.origin = origin;
+            self
+        }
+
+        pub fn with_dep_name(mut self, dep_name: impl Into<String>) -> Self {
+            self.dep_name = dep_name.into();
+            self
+        }
     }
 
     /// Where a target declared one of its inputs: the option it is listed in,
     /// or the deferred reference it came from. Display only — what a failure
     /// of the input says the author wrote — never part of a hash.
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
     pub enum InputOrigin {
         /// Not said: a driver that does not set it. A failure names no
         /// option, and never shows the `origin_id` in its place.
@@ -1578,6 +1852,7 @@ pub mod targetdef {
     }
 
     #[derive(Clone, Hash, PartialEq, Serialize, serde::Deserialize)]
+    #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
     pub enum InputMode {
         Standard,
         Link,
@@ -1585,9 +1860,19 @@ pub mod targetdef {
     }
 
     #[derive(Clone, Serialize)]
+    #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
     pub struct Output {
         pub group: String,
         pub paths: Vec<path::Path>,
+    }
+
+    impl Output {
+        pub fn new(group: impl Into<String>, paths: Vec<path::Path>) -> Self {
+            Self {
+                group: group.into(),
+                paths,
+            }
+        }
     }
 
     /// A group of paths a failed run leaves behind for the human fixing it
@@ -1597,9 +1882,19 @@ pub mod targetdef {
     /// mode mean nothing for a file that is never an output. The group only
     /// labels the failure box's line; the slot layout is workspace-relative.
     #[derive(Clone, Debug, Serialize)]
+    #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
     pub struct FailureOutput {
         pub group: String,
         pub paths: Vec<path::Content>,
+    }
+
+    impl FailureOutput {
+        pub fn new(group: impl Into<String>, paths: Vec<path::Content>) -> Self {
+            Self {
+                group: group.into(),
+                paths,
+            }
+        }
     }
 
     pub mod path {
@@ -1607,10 +1902,32 @@ pub mod targetdef {
         use std::fmt::Display;
 
         #[derive(Clone, Debug, Hash, Serialize)]
+        #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
         pub struct Path {
             pub content: Content,
             pub codegen_tree: CodegenMode,
             pub collect: bool,
+        }
+
+        impl Path {
+            /// Collected from the sandbox, and not written to the tree.
+            pub fn new(content: Content) -> Self {
+                Self {
+                    content,
+                    codegen_tree: CodegenMode::None,
+                    collect: true,
+                }
+            }
+
+            pub fn with_codegen_tree(mut self, codegen_tree: CodegenMode) -> Self {
+                self.codegen_tree = codegen_tree;
+                self
+            }
+
+            pub fn with_collect(mut self, collect: bool) -> Self {
+                self.collect = collect;
+                self
+            }
         }
 
         /// A declared output path, workspace-root-relative.
@@ -1632,6 +1949,7 @@ pub mod targetdef {
         /// literal components as the output's package); nothing collects,
         /// matches or ignores by them.
         #[derive(Clone, Debug, Hash, Serialize)]
+        #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
         pub enum Content {
             FilePath(String),
             DirPath(String),
@@ -1697,6 +2015,7 @@ pub mod targetdef {
         /// What happens to the tree after a run: an output path's codegen mode.
         /// A driver sets it from its own config (exec's `codegen` attribute).
         #[derive(Clone, Debug, Default, Hash, PartialEq, Eq)]
+        #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
         pub enum CodegenMode {
             /// A plain output: nothing reaches the tree.
             #[default]
@@ -1708,7 +2027,15 @@ pub mod targetdef {
             /// `write_on_failure`: also write back what a run that exited with
             /// a code from 1 to 127 left behind, while the target still fails.
             /// exec's `in_place` sets it; `in_place_on_success` does not.
+            #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
             InPlace { write_on_failure: bool },
+        }
+
+        impl CodegenMode {
+            /// [`CodegenMode::InPlace`].
+            pub fn in_place(write_on_failure: bool) -> Self {
+                Self::InPlace { write_on_failure }
+            }
         }
 
         /// Spelled as the unit variants it had before `InPlace` carried a
@@ -1732,17 +2059,47 @@ pub mod targetdef {
     }
 }
 
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct ParseResponse {
     pub target_def: targetdef::TargetDef,
 }
 
+impl ParseResponse {
+    pub fn new(target_def: targetdef::TargetDef) -> Self {
+        Self { target_def }
+    }
+}
+
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct ApplyTransitiveRequest {
     pub request_id: String,
     pub target_def: targetdef::TargetDef,
     pub sandbox: sandbox::Sandbox,
 }
+
+impl ApplyTransitiveRequest {
+    pub fn new(
+        request_id: impl Into<String>,
+        target_def: targetdef::TargetDef,
+        sandbox: sandbox::Sandbox,
+    ) -> Self {
+        Self {
+            request_id: request_id.into(),
+            target_def,
+            sandbox,
+        }
+    }
+}
+
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct ApplyTransitiveResponse {
     pub target_def: targetdef::TargetDef,
+}
+
+impl ApplyTransitiveResponse {
+    pub fn new(target_def: targetdef::TargetDef) -> Self {
+        Self { target_def }
+    }
 }
 
 pub mod inputartifact {
@@ -1750,6 +2107,7 @@ pub mod inputartifact {
     use std::sync::Arc;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
     pub enum Type {
         Dep,
         Support,
@@ -1757,10 +2115,21 @@ pub mod inputartifact {
 
     /// `Clone` is a second handle on the same content, not a copy of it.
     #[derive(Clone)]
+    #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
     pub struct InputArtifact {
         pub r#type: Type,
         pub origin_id: String,
         pub content: Arc<dyn Content>,
+    }
+
+    impl InputArtifact {
+        pub fn new(r#type: Type, origin_id: impl Into<String>, content: Arc<dyn Content>) -> Self {
+            Self {
+                r#type,
+                origin_id: origin_id.into(),
+                content,
+            }
+        }
     }
 
     impl std::fmt::Debug for InputArtifact {
@@ -1773,15 +2142,71 @@ pub mod inputartifact {
     }
 }
 
+/// Whether a driver is told the hash of an input's content, and why not.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
+pub enum InputHash {
+    /// It is: the content knows it.
+    #[default]
+    OfContent,
+    /// It isn't: the input's target has `cache.key_on = "inputs"`, so the key
+    /// of the target that runs covers this text in the hash's place, and two
+    /// contents can have one key. What is ordered by the hash is ordered by
+    /// this instead. It is no hash of the content, and no driver's to use.
+    KeyedOnInputs(std::sync::Arc<str>),
+    /// It isn't: the target that runs doesn't hash the input
+    /// (`Input.hashed`), so its key says nothing of it.
+    Unhashed,
+    /// It isn't, as a plugin sees it: heph sent none, and not why.
+    NotSent,
+}
+
 #[derive(Clone, Debug)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct RunInput {
+    /// Its content is for heph's own staging too, so it knows its hash
+    /// whatever `hash` says. A driver asks [`RunInput::hashout`].
     pub artifact: inputartifact::InputArtifact,
+    pub hash: InputHash,
     pub origin_id: String,
     /// The target that produced this artifact, used for source map generation.
     pub source_addr: Addr,
     /// If non-empty, only these file paths are exposed from this input's unpacked artifacts.
     pub filters: Vec<String>,
     pub annotations: std::collections::BTreeMap<String, String>,
+}
+
+impl RunInput {
+    /// With the `origin_id` of `artifact`, its hash known, and neither filters
+    /// nor annotations.
+    pub fn new(artifact: inputartifact::InputArtifact, source_addr: Addr) -> Self {
+        Self {
+            origin_id: artifact.origin_id.clone(),
+            artifact,
+            hash: InputHash::OfContent,
+            source_addr,
+            filters: Vec::new(),
+            annotations: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// The hash of the input's content, for a driver whose output may depend
+    /// on it. `None`: the key of the target that runs doesn't cover it, since
+    /// the input's target has `cache.key_on = "inputs"`, or the input isn't
+    /// hashed. An output made from it would then differ under one key.
+    ///
+    /// Fails for a content that has no hash.
+    pub fn hashout(&self) -> anyhow::Result<Option<String>> {
+        match self.hash {
+            InputHash::OfContent => {
+                let from = || format!("the hash of the content of {}", self.source_addr);
+                let hashout = self.artifact.content.hashout().with_context(from)?;
+                anyhow::ensure!(!hashout.is_empty(), "{} is not known", from());
+                Ok(Some(hashout))
+            }
+            InputHash::KeyedOnInputs(_) | InputHash::Unhashed | InputHash::NotSent => Ok(None),
+        }
+    }
 }
 
 pub mod outputartifact {
@@ -1792,6 +2217,7 @@ pub mod outputartifact {
     use std::path::PathBuf;
 
     #[derive(Clone, Debug, PartialEq, Eq)]
+    #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
     pub enum Type {
         Output,
         Log,
@@ -1799,13 +2225,31 @@ pub mod outputartifact {
     }
 
     #[derive(Clone)]
+    #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
     pub struct ContentRaw {
         pub data: Vec<u8>,
         pub path: String,
         pub x: bool,
     }
 
+    impl ContentRaw {
+        /// Not executable.
+        pub fn new(data: impl Into<Vec<u8>>, path: impl Into<String>) -> Self {
+            Self {
+                data: data.into(),
+                path: path.into(),
+                x: false,
+            }
+        }
+
+        pub fn with_x(mut self, x: bool) -> Self {
+            self.x = x;
+            self
+        }
+    }
+
     #[derive(Clone)]
+    #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
     pub struct ContentFile {
         pub source_path: String,
         pub out_path: String,
@@ -1823,8 +2267,31 @@ pub mod outputartifact {
         pub passthrough: bool,
     }
 
+    impl ContentFile {
+        /// Not executable, and no [`passthrough`](Self::passthrough).
+        pub fn new(source_path: impl Into<String>, out_path: impl Into<String>) -> Self {
+            Self {
+                source_path: source_path.into(),
+                out_path: out_path.into(),
+                x: false,
+                passthrough: false,
+            }
+        }
+
+        pub fn with_x(mut self, x: bool) -> Self {
+            self.x = x;
+            self
+        }
+
+        pub fn with_passthrough(mut self, passthrough: bool) -> Self {
+            self.passthrough = passthrough;
+            self
+        }
+    }
+
     /// A container (tar/cpio) the driver already wrote to disk.
     #[derive(Clone, Debug)]
+    #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
     pub struct ContentPath {
         pub path: String,
         /// True when `path` is a temp file the driver produced for the engine
@@ -1877,8 +2344,15 @@ pub mod outputartifact {
     /// [`output_artifact_to_pb`](../../../plugin_abi/convert/fn.output_artifact_to_pb.html)).
     /// Only in-process built-in drivers construct one.
     #[derive(Clone)]
+    #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
     pub struct ContentView {
         pub view: std::sync::Arc<hcore::hartifactcontent::ViewContent>,
+    }
+
+    impl ContentView {
+        pub fn new(view: std::sync::Arc<hcore::hartifactcontent::ViewContent>) -> Self {
+            Self { view }
+        }
     }
 
     /// A content an in-process engine component produced and owns, handed
@@ -1889,11 +2363,19 @@ pub mod outputartifact {
     /// uncached path it is a passthrough and is never written to the cache;
     /// and like a view it is host-only, refused at the plugin ABI.
     #[derive(Clone)]
+    #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
     pub struct ContentInProcess {
         pub content: std::sync::Arc<dyn HContent>,
     }
 
+    impl ContentInProcess {
+        pub fn new(content: std::sync::Arc<dyn HContent>) -> Self {
+            Self { content }
+        }
+    }
+
     #[derive(Clone)]
+    #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
     pub enum Content {
         File(ContentFile),
         Raw(ContentRaw),
@@ -1904,12 +2386,36 @@ pub mod outputartifact {
     }
 
     #[derive(Clone)]
+    #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
     pub struct OutputArtifact {
         pub group: String,
         pub name: String,
         pub r#type: Type,
         pub content: Content,
         pub hashout: String,
+    }
+
+    impl OutputArtifact {
+        /// With no name, in the output group with no name.
+        pub fn new(r#type: Type, content: Content, hashout: impl Into<String>) -> Self {
+            Self {
+                group: String::new(),
+                name: String::new(),
+                r#type,
+                content,
+                hashout: hashout.into(),
+            }
+        }
+
+        pub fn with_group(mut self, group: impl Into<String>) -> Self {
+            self.group = group.into();
+            self
+        }
+
+        pub fn with_name(mut self, name: impl Into<String>) -> Self {
+            self.name = name.into();
+            self
+        }
     }
 
     impl HContent for OutputArtifact {
@@ -2001,15 +2507,35 @@ pub mod outputartifact {
 /// point: tools bake absolute paths into their cache entries, so every consumer
 /// must see one stable string for the same cache or it is present and inert.
 #[derive(Clone, Debug)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct ScratchMount {
     /// The declaring target, for diagnostics.
     pub addr: Addr,
-    /// Mount point relative to the target's cwd.
+    /// Mount point relative to the target's cwd. Empty: it is linked nowhere, and
+    /// only `env` says where the directory is. Otherwise as the scratch target's
+    /// author wrote it (`./cache`, `cache/`), never absolute and never leading
+    /// out of the sandbox.
     pub path: String,
     /// Environment variable that carries `dir`.
     pub env: String,
     /// Canonical slot directory. Already created; the mount points here.
     pub dir: PathBuf,
+}
+
+impl ScratchMount {
+    pub fn new(
+        addr: Addr,
+        path: impl Into<String>,
+        env: impl Into<String>,
+        dir: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            addr,
+            path: path.into(),
+            env: env.into(),
+            dir: dir.into(),
+        }
+    }
 }
 
 /// The largest a single presented environment value may be.
@@ -2038,7 +2564,11 @@ pub const CREDENTIAL_ENV_MAX_BYTES: usize = 32 * 1024;
 /// its outcome, and the `env` templates that point at them already carry their
 /// paths. So a driver that does nothing but apply `env` and `path_prefix` is a
 /// complete implementation.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+///
+/// `Debug` is hand-written: of `env` it shows the names, of `redact` how many
+/// there are, and never a value.
+#[derive(Clone, Default, PartialEq, Eq)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct CredentialMount {
     /// The declaring target, for diagnostics.
     pub addr: Addr,
@@ -2075,6 +2605,42 @@ pub struct CredentialMount {
     /// (`http_fetch`, for its messages) reads this one instead. A path, never
     /// material, and never hashed.
     pub netrc: Option<std::path::PathBuf>,
+}
+
+impl std::fmt::Debug for CredentialMount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            addr,
+            env,
+            path_prefix,
+            redact,
+            netrc,
+        } = self;
+        f.debug_struct("CredentialMount")
+            .field("addr", addr)
+            .field("env_names", &env.keys().collect::<Vec<_>>())
+            .field("path_prefix", path_prefix)
+            .field("redact_count", &redact.len())
+            .field("netrc", netrc)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod credential_mount_tests {
+    use super::CredentialMount;
+
+    #[test]
+    fn debug_shows_no_secret() {
+        let mount = CredentialMount {
+            env: [("TOKEN".to_owned(), "sup3r-secret".to_owned())].into(),
+            redact: vec!["sup3r-secret".to_owned()],
+            ..Default::default()
+        };
+        let shown = format!("{mount:?}");
+        assert!(shown.contains("TOKEN"), "{shown}");
+        assert!(!shown.contains("sup3r"), "{shown}");
+    }
 }
 
 /// The shortest material value worth scrubbing from a target's output.
@@ -2370,6 +2936,16 @@ impl Resources {
         Ok(out)
     }
 
+    /// What heph sent to a plugin, held to nothing: heph has checked it, and a
+    /// later heph may allow more pools or other names than this build knows.
+    #[doc(hidden)]
+    pub fn received(pairs: impl IntoIterator<Item = (String, String)>) -> Self {
+        let pool = crate::provider::PoolName::received;
+        Self {
+            declared: pairs.into_iter().map(|(k, v)| (pool(k), v)).collect(),
+        }
+    }
+
     /// Every declared amount parsed in its pool's unit, `unit_of` naming the
     /// unit of each pool the engine has (`None`: not a pool, an error).
     /// Errors name the pool, not the target; the engine adds which target it
@@ -2539,6 +3115,7 @@ fn amount_text(v: &Value) -> anyhow::Result<String> {
             Ok(exact_int_float(*f).map_or_else(|| f.to_string(), |n| n.to_string()))
         }
         Value::String(s) => Ok(s.clone()),
+        Value::Template(t) => Ok(t.text().to_owned()),
         other => anyhow::bail!(
             "expected a number or a string such as \"2G\", got {}",
             value_kind(other)
@@ -2548,13 +3125,15 @@ fn amount_text(v: &Value) -> anyhow::Result<String> {
 
 fn value_kind(v: &Value) -> &'static str {
     match v {
-        Value::String(_) => "a string",
+        Value::String(_) | Value::Template(_) => "a string",
         Value::Bool(_) => "a bool",
         Value::Float(_) => "a float",
         Value::Int(_) | Value::Uint(_) => "an int",
         Value::Null() => "None",
         Value::Map(_) => "a dict",
         Value::List(_) => "a list",
+        #[cfg(not(feature = "in-tree"))]
+        _ => "another kind of value",
     }
 }
 
@@ -2700,6 +3279,7 @@ impl EndpointBinding {
 /// Every match on it is exhaustive, so a kind added here is handled by every
 /// site that reads one, or the build breaks.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub enum RuntimeRef {
     /// `${resource:<pool>}`: a share of the run's [`Allotment`].
     Resource(crate::provider::PoolName),
@@ -2737,6 +3317,7 @@ impl RuntimeRef {
 /// the managed layer's pass for a field that also names a `${src:…}`. Two
 /// resolvers would be two answers to what `${endpoint:debug}` means.
 #[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct RuntimeValues<'a> {
     /// `None`: the run was told no allotment, which only a heph bug produces.
     pub allotment: Option<&'a Allotment>,
@@ -2744,6 +3325,14 @@ pub struct RuntimeValues<'a> {
 }
 
 impl<'a> RuntimeValues<'a> {
+    /// Without an allotment.
+    pub fn new(endpoints: &'a EndpointBinding) -> Self {
+        Self {
+            allotment: None,
+            endpoints,
+        }
+    }
+
     /// The values `req` carries.
     pub fn of(req: &'a RunRequest<'_, '_>) -> Self {
         Self {
@@ -3248,11 +3837,21 @@ mod resources_tests {
 /// and field assignment outside this crate.
 #[non_exhaustive]
 pub struct RunRequest<'a, 'io> {
+    /// The request the run belongs to, shared by all its runs: what a memo of
+    /// the request is keyed by. In a plugin it is the [`run_id`](Self::run_id).
     pub request_id: &'a String,
-    pub target: &'a targetdef::TargetDef,
+    /// This run alone, while it goes on. An exec runner is asked for by it
+    /// (`hexecrunner::RunnerRef::target`), so that the host can hold the runner
+    /// to the ones this run's def declares. The request's id until the host
+    /// sets it.
+    pub run_id: &'a str,
+    pub target: RunDef<'a>,
     pub tree_root_path: PathBuf,
     pub inputs: Vec<RunInput>,
-    pub hashin: &'a str,
+    /// The target's cache key. `None` only where an entrypoint (a def with
+    /// [`TargetDef::entrypoint`](targetdef::TargetDef::entrypoint)) runs in its
+    /// caller's place: nothing of that run is stored, so it has none.
+    pub hashin: Option<&'a str>,
     pub stdin: Option<&'io mut (dyn tokio::io::AsyncRead + Send + Sync + Unpin)>,
     pub stdout: Option<&'io mut (dyn tokio::io::AsyncWrite + Send + Sync + Unpin)>,
     pub stderr: Option<&'io mut (dyn tokio::io::AsyncWrite + Send + Sync + Unpin)>,
@@ -3318,6 +3917,23 @@ pub struct RunRequest<'a, 'io> {
     /// as `ManagedRunRequest.log_capture` (since 0.21.1, so every plugin the
     /// host loads reads it).
     pub log_capture: bool,
+    /// Where the driver reads which target the files of the inputs that opted
+    /// in came from ([`SOURCE_MAP_ANNOTATION`](targetdef::SOURCE_MAP_ANNOTATION)).
+    pub source_map: SourceMap,
+}
+
+/// Where a run's source map is: which target each file of an input came from.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
+pub enum SourceMap {
+    /// The driver is linked into heph, and reads the package's
+    /// `source_map.json`, which is there if it has an entry.
+    #[default]
+    InPackage,
+    /// The run came over the plugin protocol, which hands over a file that the
+    /// driver reads with its SDK. `None`: heph sent no file, which is right
+    /// only where no input opted in.
+    Sent(Option<PathBuf>),
 }
 
 /// Where a run is on the clock its target's `timeout` runs on.
@@ -3349,35 +3965,57 @@ pub enum RunClockState {
 /// Nothing here reaches the run: the driver must not tell the process when
 /// its clock started, any more than its limit (`docs/TIMEOUTS.md`).
 #[derive(Debug, Clone, Default)]
-pub struct RunClock(Option<std::sync::Arc<tokio::sync::watch::Sender<RunClockState>>>);
+pub struct RunClock(Option<std::sync::Arc<Ticks>>);
+
+struct Ticks {
+    state: tokio::sync::watch::Sender<RunClockState>,
+    told: Box<dyn Fn(RunClockState) + Send + Sync>,
+}
+
+impl std::fmt::Debug for Ticks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.state.borrow().fmt(f)
+    }
+}
 
 impl RunClock {
     /// A live clock, and the engine's end of it.
     pub fn new() -> (Self, tokio::sync::watch::Receiver<RunClockState>) {
-        let (tx, rx) = tokio::sync::watch::channel(RunClockState::Idle);
-        (Self(Some(std::sync::Arc::new(tx))), rx)
+        let (state, rx) = tokio::sync::watch::channel(RunClockState::Idle);
+        let told = Box::new(|_| {});
+        (Self(Some(std::sync::Arc::new(Ticks { state, told }))), rx)
+    }
+
+    /// A clock for an engine that is not in this process: `told` hears of the
+    /// start and of the stop, each once and in this order, before the call
+    /// that makes it returns. So it may not wait, nor use the clock. A stop
+    /// without a start is told alone.
+    pub fn telling(told: impl Fn(RunClockState) + Send + Sync + 'static) -> Self {
+        let (state, _) = tokio::sync::watch::channel(RunClockState::Idle);
+        let told = Box::new(told);
+        Self(Some(std::sync::Arc::new(Ticks { state, told })))
     }
 
     /// The target's process has been spawned: its timeout runs from here.
     pub fn start(&self) {
-        if let Some(tx) = &self.0 {
-            tx.send_if_modified(|s| {
-                let idle = *s == RunClockState::Idle;
-                if idle {
-                    *s = RunClockState::Running;
-                }
-                idle
-            });
-        }
+        self.moves(RunClockState::Running, |s| s == RunClockState::Idle);
     }
 
     /// The target's process has exited: its timeout no longer runs.
     pub fn stop(&self) {
-        if let Some(tx) = &self.0 {
-            tx.send_if_modified(|s| {
-                let changed = *s != RunClockState::Stopped;
-                *s = RunClockState::Stopped;
-                changed
+        self.moves(RunClockState::Stopped, |s| s != RunClockState::Stopped);
+    }
+
+    fn moves(&self, to: RunClockState, from: impl Fn(RunClockState) -> bool) {
+        if let Some(ticks) = &self.0 {
+            ticks.state.send_if_modified(|s| {
+                let moves = from(*s);
+                if moves {
+                    *s = to;
+                    // Still under the lock, which keeps the two in order.
+                    (ticks.told)(to);
+                }
+                moves
             });
         }
     }
@@ -3760,10 +4398,12 @@ pub fn continue_channel() -> (ContinueSender, ContinueReceiver) {
 /// *representable* to be reportable: a separate pending list would be absent
 /// from this map, and an unfinished field would then look exactly like a field
 /// that was never deferred.
-#[derive(Clone, Debug)]
+///
+/// Its `Debug` shows how long a producer's contents are, never the contents.
+#[derive(Clone)]
 pub enum DeferredValue {
     /// Substituted by the host, ready to read.
-    Ready(String),
+    Ready(Substituted),
     /// Names a `${src://…}` — the sandbox *path* of an artifact, which only the
     /// layer that staged it knows. Completed into [`Ready`](Self::Ready) by the
     /// managed-driver layer, host-side, before any driver sees the request; it
@@ -3784,6 +4424,29 @@ pub enum DeferredValue {
     },
 }
 
+impl DeferredValue {
+    /// A finished value of which nobody says what it was made of.
+    pub fn ready(text: impl Into<String>) -> Self {
+        Self::Ready(text.into().into())
+    }
+}
+
+impl std::fmt::Debug for DeferredValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ready(value) => f.debug_tuple("Ready").field(value).finish(),
+            Self::NeedsSandbox { reads, srcs } => {
+                let bytes: std::collections::BTreeMap<&str, usize> =
+                    reads.iter().map(|(k, v)| (k.as_str(), v.len())).collect();
+                f.debug_struct("NeedsSandbox")
+                    .field("read_bytes", &bytes)
+                    .field("srcs", srcs)
+                    .finish()
+            }
+        }
+    }
+}
+
 impl<'a, 'io> RunRequest<'a, 'io> {
     /// A request with no inputs, no stdio, no mounts and default
     /// [`RunOptions`]; a sender sets the rest by assigning the public fields.
@@ -3795,12 +4458,18 @@ impl<'a, 'io> RunRequest<'a, 'io> {
         target: &'a targetdef::TargetDef,
         sandbox_dir: impl Into<PathBuf>,
     ) -> Self {
+        Self::of(request_id, target.into(), sandbox_dir)
+    }
+
+    /// As [`new`](Self::new), of a def that may not be whole.
+    pub fn of(request_id: &'a String, target: RunDef<'a>, sandbox_dir: impl Into<PathBuf>) -> Self {
         Self {
             request_id,
+            run_id: request_id,
             target,
             tree_root_path: PathBuf::new(),
             inputs: Vec::new(),
-            hashin: "",
+            hashin: None,
             stdin: None,
             stdout: None,
             stderr: None,
@@ -3814,6 +4483,7 @@ impl<'a, 'io> RunRequest<'a, 'io> {
             endpoints: EndpointBinding::default(),
             clock: RunClock::default(),
             log_capture: false,
+            source_map: SourceMap::default(),
         }
     }
 
@@ -3827,7 +4497,8 @@ impl<'a, 'io> RunRequest<'a, 'io> {
     {
         RunRequest {
             request_id: self.request_id,
-            target,
+            run_id: self.run_id,
+            target: target.into(),
             tree_root_path: self.tree_root_path,
             inputs: self.inputs,
             hashin: self.hashin,
@@ -3844,6 +4515,7 @@ impl<'a, 'io> RunRequest<'a, 'io> {
             endpoints: self.endpoints,
             clock: self.clock,
             log_capture: self.log_capture,
+            source_map: self.source_map,
         }
     }
 
@@ -3859,7 +4531,7 @@ impl<'a, 'io> RunRequest<'a, 'io> {
         d: &'d Deferred<String>,
     ) -> anyhow::Result<std::borrow::Cow<'r, str>> {
         match self.deferred.get(d.raw()) {
-            Some(DeferredValue::Ready(v)) => return Ok(std::borrow::Cow::Borrowed(v)),
+            Some(DeferredValue::Ready(v)) => return Ok(std::borrow::Cow::Borrowed(v.as_str())),
             // Only reachable if a request skipped the managed-driver layer that
             // completes these. Distinguishable from "never deferred" precisely
             // because the entry is here, which is why the two states share a map.
@@ -3910,6 +4582,22 @@ mod resolve_tests {
         }
     }
 
+    #[test]
+    fn a_deferred_value_shows_no_contents() {
+        let pending = DeferredValue::NeedsSandbox {
+            reads: BTreeMap::from([("//a:b".to_string(), "MARKER".to_string())]),
+            srcs: BTreeMap::from([("//c:d".to_string(), "dep|x".to_string())]),
+        };
+        for (value, says) in [
+            (DeferredValue::ready("MARKER"), "bytes: 6"),
+            (pending, r#""//a:b": 6"#),
+        ] {
+            let shown = format!("{value:?}");
+            assert!(shown.contains(says), "{shown}");
+            assert!(!shown.contains("MARKER"), "{shown}");
+        }
+    }
+
     /// The three states a driver can be handed, and only one of them is a value.
     #[test]
     fn resolve_distinguishes_ready_from_unfinished_from_never_deferred() {
@@ -3919,10 +4607,7 @@ mod resolve_tests {
         let r = req(
             &id,
             &t,
-            BTreeMap::from([(
-                "${read://a:b}".to_string(),
-                DeferredValue::Ready("1.4.2".to_string()),
-            )]),
+            BTreeMap::from([("${read://a:b}".to_string(), DeferredValue::ready("1.4.2"))]),
         );
         assert_eq!(
             r.resolve(&Deferred::new("${read://a:b}")).expect("ready"),
@@ -3970,6 +4655,27 @@ mod resolve_tests {
             .resolve(&Deferred::new("${read://a:b}"))
             .expect_err("must not be swallowed");
         assert!(format!("{err:#}").contains("did not resolve"), "{err:#}");
+    }
+
+    /// A driver that put a field's text into a longer one asks for a text the
+    /// host resolved nothing for: refused, not run with the reference in it.
+    /// The same text behind an escape is the author's literal.
+    #[test]
+    fn joined_text_is_refused() {
+        let (id, t) = ("r".to_string(), target());
+        let r = req(
+            &id,
+            &t,
+            BTreeMap::from([("${read://a:b}".to_string(), DeferredValue::ready("1"))]),
+        );
+        let err = r
+            .resolve(&Deferred::new("v=${read://a:b}"))
+            .expect_err("joined by the driver");
+        assert!(format!("{err:#}").contains("did not resolve"), "{err:#}");
+        assert_eq!(
+            r.resolve(&Deferred::new("$${read://a:b}")).expect("escape"),
+            "$${read://a:b}"
+        );
     }
 }
 
@@ -4144,6 +4850,7 @@ mod host_path_tests {
 }
 
 #[derive(Default)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct RunResponse {
     pub artifacts: Vec<outputartifact::OutputArtifact>,
     /// Host paths the outputs name, checked on every local hit (see
@@ -4166,10 +4873,33 @@ pub struct RunResponse {
     pub sandbox_guards: Vec<SandboxGuard>,
 }
 
+impl RunResponse {
+    pub fn with_artifacts(mut self, artifacts: Vec<outputartifact::OutputArtifact>) -> Self {
+        self.artifacts = artifacts;
+        self
+    }
+
+    pub fn with_host_paths(mut self, host_paths: Vec<HostPath>) -> Self {
+        self.host_paths = host_paths;
+        self
+    }
+
+    pub fn with_sandbox_cleanup(mut self, sandbox_cleanup: Option<SandboxCleanupJob>) -> Self {
+        self.sandbox_cleanup = sandbox_cleanup;
+        self
+    }
+
+    pub fn with_sandbox_guards(mut self, sandbox_guards: Vec<SandboxGuard>) -> Self {
+        self.sandbox_guards = sandbox_guards;
+        self
+    }
+}
+
 /// One config field a driver accepts in a `target(...)` call, with its type and
 /// documentation. Consumed by the BUILD-file LSP to offer completion and hover for
 /// a target's driver-specific keyword arguments.
 #[derive(Clone, Debug)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct DriverField {
     pub name: String,
     pub ty: hcore::htvalue::signature::ParamType,
@@ -4207,11 +4937,17 @@ impl DriverField {
             deferred: false,
         }
     }
+
+    pub fn with_deferred(mut self, deferred: bool) -> Self {
+        self.deferred = deferred;
+        self
+    }
 }
 
 /// Declarative description of the config a driver understands. Returned by
 /// [`Driver::schema`]; an empty `fields` means the driver accepts no config.
 #[derive(Clone, Debug, Default)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct DriverSchema {
     pub fields: Vec<DriverField>,
     /// Whether this driver understands **deferred values** — a
@@ -4235,6 +4971,18 @@ pub struct DriverSchema {
     /// path, including a schema decoded from an older plugin, so the host refuses
     /// references for anything that has not said otherwise.
     pub accepts_deferred: bool,
+}
+
+impl DriverSchema {
+    pub fn with_fields(mut self, fields: Vec<DriverField>) -> Self {
+        self.fields = fields;
+        self
+    }
+
+    pub fn with_accepts_deferred(mut self, accepts_deferred: bool) -> Self {
+        self.accepts_deferred = accepts_deferred;
+        self
+    }
 }
 
 /// Every registered driver's [`DriverSchema`], by registry name: sorted, so a
@@ -4482,7 +5230,7 @@ pub trait Driver: Send + Sync {
     ///
     /// True makes the engine build the target's def while it builds a
     /// consumer's, so it is asked of the driver, before any def is at hand.
-    /// In-process drivers only: it does not cross the plugin ABI.
+    /// It does not cross the `stabby` plugin ABI, where it is always false.
     fn forwards_transitive(&self) -> bool {
         false
     }

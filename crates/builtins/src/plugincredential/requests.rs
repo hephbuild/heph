@@ -426,7 +426,7 @@ impl CredentialSource for Http {
         "http"
     }
 
-    fn yields(
+    async fn yields(
         &self,
         config: &serde_json::Value,
         kinds: &[MaterialKindDecl],
@@ -550,7 +550,7 @@ impl CredentialSource for Socket {
         "socket"
     }
 
-    fn yields(
+    async fn yields(
         &self,
         config: &serde_json::Value,
         kinds: &[MaterialKindDecl],

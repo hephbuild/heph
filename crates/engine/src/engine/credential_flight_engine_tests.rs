@@ -79,7 +79,7 @@ impl CredentialSource for Fake {
     fn name(&self) -> &str {
         "exec"
     }
-    fn yields(
+    async fn yields(
         &self,
         _config: &serde_json::Value,
         _kinds: &[hplugin::credential::source::MaterialKindDecl],
@@ -827,7 +827,7 @@ impl CredentialSource for AsksThenFails {
     fn name(&self) -> &str {
         "exec"
     }
-    fn yields(
+    async fn yields(
         &self,
         _config: &serde_json::Value,
         _kinds: &[hplugin::credential::source::MaterialKindDecl],
@@ -1014,7 +1014,7 @@ impl CredentialSource for Pick {
     fn name(&self) -> &str {
         "exec"
     }
-    fn yields(
+    async fn yields(
         &self,
         _config: &serde_json::Value,
         _kinds: &[hplugin::credential::source::MaterialKindDecl],
@@ -1517,7 +1517,7 @@ impl CredentialSource for RefreshesNested {
     fn name(&self) -> &str {
         "exec"
     }
-    fn yields(
+    async fn yields(
         &self,
         _config: &serde_json::Value,
         _kinds: &[hplugin::credential::source::MaterialKindDecl],
@@ -1876,7 +1876,7 @@ mod r5_f4a {
         fn name(&self) -> &str {
             "exec"
         }
-        fn yields(
+        async fn yields(
             &self,
             _config: &serde_json::Value,
             _kinds: &[hplugin::credential::source::MaterialKindDecl],
@@ -2340,7 +2340,7 @@ impl CredentialSource for AsksItsHelper {
     fn name(&self) -> &str {
         "exec"
     }
-    fn yields(
+    async fn yields(
         &self,
         _config: &serde_json::Value,
         _kinds: &[hplugin::credential::source::MaterialKindDecl],

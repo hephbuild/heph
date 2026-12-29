@@ -181,6 +181,7 @@ fn section_entry<'a>(s: &'a ConfigSection, key: &str) -> anyhow::Result<&'a str>
         .ok_or_else(|| anyhow::anyhow!("a docker config section has no `{key}`"))
 }
 
+#[async_trait::async_trait]
 impl CredentialPresenter for Docker {
     fn name(&self) -> &str {
         "docker"
@@ -213,7 +214,7 @@ impl CredentialPresenter for Docker {
     /// for one the material lacks. Without it, the material must carry one:
     /// a bare token is refused at parse (or at acquire, for a source whose
     /// yield is known only then), never answered under a made-up name.
-    fn requires(&self, config: &serde_json::Value) -> anyhow::Result<Vec<AcceptedField>> {
+    async fn requires(&self, config: &serde_json::Value) -> anyhow::Result<Vec<AcceptedField>> {
         let cfg: DockerConfig = decode_config(COMPONENT, config)?;
         let username = accepts("username", USERNAME, cfg.username.is_none());
         Ok(vec![
@@ -229,7 +230,7 @@ impl CredentialPresenter for Docker {
     /// A credHelpers map with no registry authenticates nothing. Each
     /// registry is claimed: two credentials of one consumer presenting one
     /// registry are refused, naming both, since Docker asks one helper.
-    fn check(&self, req: &CheckRequest) -> anyhow::Result<Vec<Claim>> {
+    async fn check(&self, req: &CheckRequest) -> anyhow::Result<Vec<Claim>> {
         let cfg: DockerConfig = decode_config(COMPONENT, &req.config)?;
         no_deferred(COMPONENT, &req.config, &[])?;
         if cfg.registries.is_empty() {
@@ -260,7 +261,7 @@ impl CredentialPresenter for Docker {
 
     /// One section per registry, naming this credential's helper; the
     /// config itself is the merge's.
-    fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered> {
+    async fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered> {
         let cfg: DockerConfig = decode_config(COMPONENT, &req.config)?;
         let helper = credential_shim(DOCKER_HELPER, &req.credential);
         let sections = cfg
@@ -290,7 +291,7 @@ impl CredentialPresenter for Docker {
     ///
     /// A registry two credentials present is refused, naming both: Docker
     /// asks one helper per registry, so one identity would silently lose.
-    fn merge(&self, req: &MergeRequest) -> anyhow::Result<Merged> {
+    async fn merge(&self, req: &MergeRequest) -> anyhow::Result<Merged> {
         let mut by_registry: BTreeMap<&str, (&str, &str, &str)> = BTreeMap::new();
         for part in &req.parts {
             for s in &part.sections {
@@ -347,7 +348,7 @@ impl CredentialPresenter for Docker {
     ///
     /// The protocol carries no expiry field, so the tool re-asks only on its
     /// next registry interaction.
-    fn respond(&self, req: &RespondRequest) -> anyhow::Result<Vec<u8>> {
+    async fn respond(&self, req: &RespondRequest) -> anyhow::Result<Vec<u8>> {
         if is_write(req) {
             return Ok(Vec::new());
         }

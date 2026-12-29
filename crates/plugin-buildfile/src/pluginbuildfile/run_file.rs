@@ -802,6 +802,7 @@ fn rust_to_starlark<'v>(heap: starlark::values::Heap<'v>, v: &htvalue::Value) ->
     match v {
         htvalue::Value::Null() => Value::new_none(),
         htvalue::Value::String(s) => heap.alloc(s.as_str()),
+        htvalue::Value::Template(t) => heap.alloc(t.text()),
         htvalue::Value::Bool(b) => Value::new_bool(*b),
         htvalue::Value::Int(i) => heap.alloc(*i),
         htvalue::Value::Uint(u) => heap.alloc(*u),
@@ -3562,6 +3563,10 @@ pub(crate) fn check_function_refs(
                 None => format!("heph.{plugin}"),
             };
             let Some((_, fns)) = registry.plugins().find(|(p, _)| *p == plugin) else {
+                if let Some(why) = registry.why_left_out(plugin) {
+                    problem = Some(format!("{at}: {display}: {why}"));
+                    return;
+                }
                 let known: Vec<&str> = registry.plugins().map(|(p, _)| p).collect();
                 let hint = closest(plugin, known.iter().copied())
                     .map(|c| format!(" (did you mean \"{c}\"?)"))
@@ -4789,6 +4794,24 @@ target(
             causes[0].contains("heph.nope.x: no plugin named \"nope\""),
             "{causes:?}"
         );
+    }
+
+    /// A plugin that is loaded without its functions is configured, so the
+    /// error is why, and not that its entry is missing.
+    #[test]
+    fn a_function_that_is_left_out_says_why() {
+        let tmp_dir = tempdir().unwrap();
+        let pkg = tmp_dir.path().join("p");
+        fs::create_dir_all(&pkg).unwrap();
+        fs::write(pkg.join("BUILD"), "heph.toy.x()\n").unwrap();
+        let mut provider = make_provider(&tmp_dir);
+        let mut registry = FunctionRegistry::default();
+        registry.leave_out("toy", "the reason".to_owned());
+        provider.functions = FunctionSource::Fixed(Arc::new(registry));
+        let err = run_pkg_blocking(&provider, "p").unwrap_err();
+        let err = format!("{err:#}");
+        assert!(err.contains(": heph.toy.x: the reason"), "{err}");
+        assert!(!err.contains("no plugin named"), "{err}");
     }
 
     /// A span in a file outside the workspace: no location (a location is

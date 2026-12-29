@@ -67,11 +67,14 @@
 use crate::engine::Engine;
 use crate::engine::driver::targetdef::{Input, InputMode, InputOrigin, TargetDef};
 use crate::engine::driver::{DeferredValue, TargetAddr};
+use crate::engine::references::{ReferenceRefused, check_key};
 use crate::engine::request_state::RequestState;
 use anyhow::Context as _;
 use hcore::htvalue::Value;
+use hcore::references::{Read, Template, read};
 use hmodel::htaddr::Addr;
 use hmodel::htpkg::PkgBuf;
+use hplugin::provider::TargetSpec;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -256,7 +259,7 @@ pub fn collect(
     // `get_def` path — every target, every run, cache hits included. So the scan
     // comes first and allocates nothing: no key sort, no path `String`, no
     // tokenizing, just one `memchr`-shaped pass per string leaf looking for `${`.
-    if !config.values().any(any_ref) {
+    if !config_has_ref(config) {
         return Ok(Vec::new());
     }
 
@@ -265,6 +268,7 @@ pub fn collect(
     // Deterministic: a synthesized input's position must not depend on hash order.
     keys.sort_unstable();
     for k in keys {
+        check_key(k, "options")?;
         if let Some(v) = config.get(k)
             && any_ref(v)
         {
@@ -280,16 +284,62 @@ pub fn collect(
     Ok(out)
 }
 
-/// Whether any string anywhere under `v` contains a `${…}`.
+/// `spec` as a driver parses it: each string of its options that holds a
+/// reference split into a [`Value::Template`], or `spec` itself when none
+/// does. Refuses what [`collect`] refuses, before the driver sees it.
+///
+/// Only the driver is handed the split form. The spec heph keeps stays text,
+/// which is what every other reader of it (params, `heph inspect`, the
+/// credential declarations) works on.
+pub fn split_spec(spec: &Arc<TargetSpec>) -> anyhow::Result<Arc<TargetSpec>> {
+    if collect_for(spec)?.is_empty() {
+        return Ok(Arc::clone(spec));
+    }
+    let mut split = TargetSpec::clone(spec);
+    split.config.values_mut().for_each(split_value);
+    Ok(Arc::new(split))
+}
+
+fn split_value(v: &mut Value) {
+    match v {
+        Value::String(s) => {
+            if let Some(t) = Template::of(s) {
+                *v = Value::Template(Box::new(t));
+            }
+        }
+        Value::List(items) => items.iter_mut().for_each(split_value),
+        Value::Map(m) => m.values_mut().for_each(split_value),
+        _ => {}
+    }
+}
+
+/// [`collect`] over `spec`'s options, a refusal said as its target's.
+fn collect_for(spec: &TargetSpec) -> anyhow::Result<Vec<DeferredRef>> {
+    collect(&spec.config, &spec.addr.package).map_err(|e| match e.downcast::<ReferenceRefused>() {
+        Ok(refused) => refused.of(&spec.addr),
+        Err(e) => e.context(spec.addr.to_string()),
+    })
+}
+
+/// Whether any string anywhere in `config`, a map's keys included, contains a
+/// `${…}`.
 ///
 /// Deliberately not "any *deferred* reference": this is the cheap pre-scan, and
 /// `${` is rare enough in a config that paying the full tokenize on a hit is free,
 /// while paying it on every `${OUT}` would not be.
+fn config_has_ref(config: &std::collections::HashMap<String, Value>) -> bool {
+    config
+        .iter()
+        .any(|(k, v)| hcore::template::has_ref(k) || any_ref(v))
+}
+
+/// [`config_has_ref`] for one value.
 fn any_ref(v: &Value) -> bool {
     match v {
         Value::String(s) => hcore::template::has_ref(s),
+        Value::Template(_) => true,
         Value::List(items) => items.iter().any(any_ref),
-        Value::Map(m) => m.values().any(any_ref),
+        Value::Map(m) => config_has_ref(m),
         _ => false,
     }
 }
@@ -297,7 +347,7 @@ fn any_ref(v: &Value) -> bool {
 /// A map's key as a step of a [`DeferredRef::path`]: quoted when it holds what
 /// a path is made of, so two fields never spell one path (`a: {b: …}` and
 /// `"a.b": …`), which would make them one place in the cache key.
-fn path_key(key: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn path_key(key: &str) -> std::borrow::Cow<'_, str> {
     if key.is_empty() || key.contains(['.', '[', ']', '"', '|']) {
         format!("{key:?}").into()
     } else {
@@ -307,11 +357,19 @@ fn path_key(key: &str) -> std::borrow::Cow<'_, str> {
 
 fn walk(v: &Value, path: &str, pkg: &PkgBuf, out: &mut Vec<DeferredRef>) -> anyhow::Result<()> {
     match v {
-        Value::String(s) => {
-            if let Some(r) = parse_refs(s, pkg, path)? {
-                out.push(r);
+        Value::String(s) => match read(s) {
+            Read::Template(t) => out.push(deferred_ref(&t, pkg, path)?),
+            Read::Unsplittable { opening } => {
+                return Err(ReferenceRefused::Unsplittable {
+                    at: path.to_owned(),
+                    opening: opening.to_owned(),
+                }
+                .into());
             }
-        }
+            Read::Unclosed(e) => return Err(e.context(format!("in `{path}`"))),
+            Read::Plain => {}
+        },
+        Value::Template(t) => out.push(deferred_ref(t, pkg, path)?),
         Value::List(items) => {
             for (i, item) in items.iter().enumerate() {
                 // The path is a diagnostic, so it is built only for the branches
@@ -328,6 +386,7 @@ fn walk(v: &Value, path: &str, pkg: &PkgBuf, out: &mut Vec<DeferredRef>) -> anyh
             let mut keys: Vec<&String> = m.keys().collect();
             keys.sort_unstable();
             for k in keys {
+                check_key(k, path)?;
                 if let Some(item) = m.get(k)
                     && any_ref(item)
                 {
@@ -340,23 +399,12 @@ fn walk(v: &Value, path: &str, pkg: &PkgBuf, out: &mut Vec<DeferredRef>) -> anyh
     Ok(())
 }
 
-/// The references in one string, or `None` when it holds none.
-fn parse_refs(s: &str, pkg: &PkgBuf, path: &str) -> anyhow::Result<Option<DeferredRef>> {
-    if !hcore::template::has_ref(s) {
-        return Ok(None);
-    }
+/// What the references of one string name.
+fn deferred_ref(t: &Template, pkg: &PkgBuf, path: &str) -> anyhow::Result<DeferredRef> {
     let mut producers = Vec::new();
     let mut runtime = Vec::new();
-    for piece in hcore::template::parse(s).with_context(|| format!("in `{path}`"))? {
-        let hcore::template::Piece::Ref(r) = piece else {
-            continue;
-        };
-        // Not ours unless the kind is one heph resolves *and* the argument is an
-        // absolute address. `${FOO:-default}`, `${src:0:3}` and every other shell
-        // construct has to survive being written in a deferrable field.
-        if !hcore::template::claims(r.kind, r.arg, hcore::template::DEFERRED_KINDS) {
-            continue;
-        }
+    for reference in t.references() {
+        let r = reference.as_ref();
         // A value only the run knows — its allotment, its endpoint binding:
         // no producer, so no edge. Accepted in every deferrable field and
         // recorded typed, so the link-time checks read one list: whether a
@@ -368,11 +416,7 @@ fn parse_refs(s: &str, pkg: &PkgBuf, path: &str) -> anyhow::Result<Option<Deferr
             runtime.push(rr);
             continue;
         }
-        let kind = match r.kind {
-            Some(SRC) => SRC,
-            Some(RUNTIME_READ) => RUNTIME_READ,
-            _ => READ,
-        };
+        let kind = reference.kind().word();
         // `TargetAddr::parse`, not a bare address parse: `|group` and `[filters]`
         // are how every other dep narrows a multi-output producer, and a
         // reference has exactly the same need.
@@ -384,15 +428,12 @@ fn parse_refs(s: &str, pkg: &PkgBuf, path: &str) -> anyhow::Result<Option<Deferr
         })?;
         producers.push(Producer { kind, addr });
     }
-    if producers.is_empty() && runtime.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(DeferredRef {
-        raw: s.to_string(),
+    Ok(DeferredRef {
+        raw: t.text().to_string(),
         producers,
         runtime,
         path: path.to_string(),
-    }))
+    })
 }
 
 /// The edge one producer of a target's config gets.
@@ -543,12 +584,7 @@ impl Engine {
         // call (17 `DriverField`s for `exec`, 82 allocations and ~1.6 µs). Asking
         // the schema before knowing there is anything to gate put that on the
         // warm path of every workspace, including those using none of this.
-        if !spec.config.values().any(any_ref) {
-            return Ok(Vec::new());
-        }
-
-        let refs =
-            collect(&spec.config, &spec.addr.package).with_context(|| format!("{}", spec.addr))?;
+        let refs = collect_for(spec)?;
         // `${OUT}` and `${SRC_*}` pass the pre-scan above, so the schema is
         // still asked only once a reference has actually been found.
         if refs.is_empty() {
@@ -1293,6 +1329,134 @@ mod tests {
             "a failed read stays memoized"
         );
         Ok(())
+    }
+
+    fn spec_of(config: HashMap<String, Value>) -> Arc<TargetSpec> {
+        Arc::new(TargetSpec {
+            addr: Addr::new(pkg(), "b".to_owned(), BTreeMap::new()),
+            config,
+            ..TargetSpec::default()
+        })
+    }
+
+    fn refusal(config: HashMap<String, Value>) -> String {
+        let err = split_spec(&spec_of(config)).err().expect("refused");
+        hplugin::diagnostic::find_diagnostic(&err)
+            .expect("a diagnostic")
+            .message
+            .clone()
+    }
+
+    /// Each string that holds a reference is split, at any depth; the others
+    /// stay strings, and so does the spec the driver's is made from.
+    #[test]
+    fn the_driver_gets_each_reference_split() {
+        let spec = spec_of(cfg(&[
+            (
+                "run",
+                Value::List(vec![s("a ${read://a:b}"), s("${VAR:-x}")]),
+            ),
+            (
+                "env",
+                Value::Map(HashMap::from([("X".to_owned(), s("${resource:cpu}"))])),
+            ),
+            ("esc", s("$${read://a:b}")),
+        ]));
+        let split = split_spec(&spec).expect("split");
+        let is_template = |v: &Value| matches!(v, Value::Template(_));
+        match (&split.config["run"], &split.config["env"]) {
+            (Value::List(run), Value::Map(env)) => {
+                assert!(is_template(&run[0]) && !is_template(&run[1]));
+                assert!(is_template(&env["X"]));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(!is_template(&split.config["esc"]));
+        match &spec.config["env"] {
+            Value::Map(env) => assert!(!is_template(&env["X"])),
+            other => panic!("{other:?}"),
+        }
+        // Reading the split form again finds the same.
+        assert_eq!(
+            collect(&split.config, &pkg()).expect("split"),
+            collect(&spec.config, &pkg()).expect("text")
+        );
+        // Nothing to split: the spec itself, not a copy.
+        let plain = spec_of(cfg(&[("run", s("${VAR} $${read://a:b}"))]));
+        assert!(Arc::ptr_eq(&plain, &split_spec(&plain).expect("plain")));
+    }
+
+    /// A word heph does not know is text, in a value and in a key: the driver
+    /// gets the spec itself, so nothing of it moves its def hash.
+    #[test]
+    fn unknown_word_is_text() {
+        for text in [
+            "${secret://x}",
+            "$$${reader://x}",
+            "${resource://cpu}",
+            "${A:-${secret://x}}",
+        ] {
+            let map = Value::Map(HashMap::from([(text.to_owned(), s(text))]));
+            let spec = spec_of(cfg(&[("env", map.clone()), (text, Value::List(vec![map]))]));
+            let split = split_spec(&spec).expect(text);
+            assert!(Arc::ptr_eq(&spec, &split), "{text}");
+        }
+    }
+
+    #[test]
+    fn reference_that_cannot_be_split_is_refused() {
+        let at = |v: &str| refusal(env_cfg("env", v));
+        let b = spec_of(HashMap::new()).addr.format();
+        for (v, opening) in [
+            ("${read://a:b", "${read://"),
+            ("${A:-${read://a:b}}", "${read://"),
+            ("-j${resource:cpu", "${resource:"),
+        ] {
+            assert_eq!(
+                at(v),
+                format!(
+                    "{b}: `env.X` has `{opening}` where heph cannot read it: the reference is \
+                     not closed, or is inside another `${{…}}`. Give it a value of its own."
+                )
+            );
+        }
+        // Closed nowhere, and no reference begins in it: refused as ever.
+        let err = split_spec(&spec_of(env_cfg("env", "sed 's/${/X/'")))
+            .err()
+            .expect("unclosed");
+        assert!(format!("{err:#}").contains("in `env.X`"), "{err:#}");
+    }
+
+    /// A map key at any depth, the options' own names included.
+    #[test]
+    fn key_refuses() {
+        let map = |k: &str| Value::Map(HashMap::from([(k.to_owned(), s("v"))]));
+        let b = spec_of(HashMap::new()).addr.format();
+        let says = |at: &str| {
+            format!(
+                "{b}: `{at}` has a reference in a key, `x${{read://a:b}}`; heph resolves \
+                 references in values only."
+            )
+        };
+        let k = "x${read://a:b}";
+        assert_eq!(refusal(cfg(&[("env", map(k))])), says("env"));
+        assert_eq!(
+            refusal(cfg(&[("sources", Value::List(vec![map(k)]))])),
+            says("sources[0]")
+        );
+        assert_eq!(refusal(cfg(&[(k, s("v"))])), says("options"));
+        assert!(
+            refusal(cfg(&[("env", map("${read://a"))])).contains("`env` has `${read://` where")
+        );
+    }
+
+    #[test]
+    fn escape_in_a_key_is_kept() {
+        for k in ["$${read://a:b}", "${VAR}", "a${", "${read:"] {
+            let inner = Value::Map(HashMap::from([(k.to_owned(), s("v"))]));
+            let spec = spec_of(cfg(&[("a", Value::List(vec![inner]))]));
+            assert!(Arc::ptr_eq(&spec, &split_spec(&spec).expect(k)), "{k}");
+        }
     }
 
     #[test]

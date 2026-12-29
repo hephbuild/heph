@@ -653,6 +653,76 @@ mod tests {
             .expect("glob")
     }
 
+    /// A promise, to plugins since number 1 of their interface (`Path.glob`) and
+    /// to every BUILD file with an `out`: what heph accepts as an output glob,
+    /// every later heph accepts, with the same meaning. A pattern, files that it
+    /// matches and files that it does not. A row is never changed or removed.
+    /// Red after an upgrade of `glob`: the upgrade does not go in as it is.
+    #[test]
+    fn patterns_keep_their_meaning() {
+        #[rustfmt::skip]
+        const GLOBS: &[(&str, &[&str], &[&str])] = &[
+            ("gen/a.go", &["gen/a.go"], &["gen/a_go", "a.go"]),
+            // `?` and `*`: within one name, a leading dot too.
+            ("?.go", &["a.go", "é.go", "..go"], &[".go", "ab.go", "e\u{301}.go", "d/a.go"]),
+            ("*", &["a", ".a"], &["a/b"]),
+            ("*.go", &["a.go", ".go", ".a.go"], &["d/a.go", "a.gox", "a.GO"]),
+            ("a*b*c", &["abc", "axbxc"], &["ab", "a/b/c"]),
+            ("a/*/b", &["a/x/b"], &["a/b", "a/x/y/b"]),
+            // `**`: any number of directories, also none.
+            ("**/*.go", &["a.go", "d/e/a.go", ".d/.go"], &["a.gox"]),
+            ("a/**/b", &["a/b", "a/x/y/b"], &["ab", "a/xb", "xa/b"]),
+            ("a/**/*", &["a/b", "a/b/c"], &["ab", "b/a"]),
+            ("a/**/**/b", &["a/b", "a/x/b"], &["ab"]),
+            // `[…]`: one of these characters.
+            ("[ab].go", &["a.go", "b.go"], &["c.go", "ab.go", "A.go"]),
+            ("[a-cx]", &["b", "x"], &["d", "-"]),
+            ("[à-ï]", &["é"], &["e", "e\u{301}"]),
+            ("[*]", &["*"], &["a"]),
+            ("[?]", &["?"], &["a"]),
+            ("[[]a[]]", &["[a]"], &["a"]),
+            ("[a-][-a]", &["a-", "-a"], &["ab"]),
+            ("[a!]", &["a", "!"], &["b"]),
+            ("[c-a]", &[], &["a", "b", "c", "-"]),
+            // It does not negate.
+            ("[^ab]", &["^", "a", "b"], &["c"]),
+            // `[!…]`: one that is none of them.
+            ("[!ab]", &["c", "é", "!"], &["a", "b", "cd"]),
+            ("[!a-c]", &["d", "-"], &["a", "b"]),
+            ("[!]]", &["a"], &["]"]),
+            ("a[!b]c", &["axc"], &["abc", "a/c"]),
+            // What stands for itself, though another language of globs reads it.
+            ("*{a,b}", &["{a,b}", "x{a,b}"], &["a", "xb"]),
+            ("*(?i)<a:2>$", &["(xi)<a:2>$"], &["aa"]),
+            (r"\*", &[r"\", r"\a"], &["*", "a"]),
+            (r"[\]*]", &[r"\]", r"\x]"], &["]", r"x]"]),
+            ("*a]", &["a]"], &["a"]),
+        ];
+        // What is no glob today. A later heph may accept one: then it gets a row.
+        for pattern in ["a**", "**a", "a/**b", "***", "[", "[a", "[]", "[!]", "a[b"] {
+            assert!(ours(Path::new("/"), pattern).is_err(), "{pattern}");
+        }
+        for (pattern, hits, misses) in GLOBS {
+            let whole = Pattern::new(pattern).expect(pattern);
+            let paths = hits.iter().map(|p| (p, true));
+            for (path, want) in paths.chain(misses.iter().map(|p| (p, false))) {
+                let dir = tempfile::tempdir().expect("tempdir");
+                touch(dir.path(), path);
+                let found = ours(dir.path(), pattern).expect(pattern);
+                let is = found.contains(&dir.path().join(path));
+                assert_eq!(is, want, "{pattern:?} on {path:?}");
+                // How `failure_out` reads one.
+                let is = whole.matches_with(path, crate::driver_managed::GLOB_OPTS);
+                assert_eq!(is, want, "{pattern:?} on {path:?} in a failed run");
+            }
+        }
+        // `**` at the end takes directories, and so no file.
+        let dir = tempfile::tempdir().expect("tempdir");
+        touch(dir.path(), "a/b/c");
+        let found = ours(dir.path(), "a/**").expect("a glob");
+        assert!(found.iter().all(|path| path.is_dir()), "{found:?}");
+    }
+
     /// On a tree with no links, the walk is `glob::glob` exactly: the same
     /// paths in the same order, duplicates included, because that order is
     /// the tar's member order and so the artifact's hashout.

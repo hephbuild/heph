@@ -1,8 +1,11 @@
 //! Pseudo-terminals: the pair, its size and line discipline, an async master,
 //! and the one owner of "the caller's terminal is raw".
 
+use std::ffi::{CStr, CString, OsStr};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt as _;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -37,20 +40,51 @@ pub fn open_pty() -> io::Result<(OwnedFd, OwnedFd)> {
         return Err(io::Error::last_os_error());
     }
     let name = slave_name(master.as_raw_fd())?;
-    // SAFETY: `name` is NUL-terminated and outlives the call.
-    let slave = unsafe {
-        libc::open(
-            name.as_ptr(),
-            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
-        )
-    };
-    if slave < 0 {
+    let slave = open_device(c_str(&name)?)?;
+    set_nonblocking(master.as_raw_fd())?;
+    Ok((master, slave))
+}
+
+/// Open the terminal at `path`, as [`open_pty`] opens the slave. Fails if it is
+/// something else.
+pub fn open_terminal(path: &Path) -> io::Result<OwnedFd> {
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    let terminal = open_device(&path)?;
+    // SAFETY: isatty only inspects the fd.
+    if unsafe { libc::isatty(terminal.as_raw_fd()) } != 1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(terminal)
+}
+
+/// The path of the terminal that `fd` is open on, for [`open_terminal`]. It
+/// names this terminal only for as long as somebody has it open.
+pub fn terminal_path(fd: &impl AsRawFd) -> io::Result<PathBuf> {
+    let mut name = [0 as libc::c_char; libc::PATH_MAX as usize];
+    // SAFETY: the buffer and its length are ours; the call NUL-terminates it.
+    let rc = unsafe { libc::ttyname_r(fd.as_raw_fd(), name.as_mut_ptr(), name.len()) };
+    if rc != 0 {
+        return Err(io::Error::from_raw_os_error(rc));
+    }
+    Ok(OsStr::from_bytes(c_str(&name)?.to_bytes()).into())
+}
+
+fn c_str(name: &[libc::c_char]) -> io::Result<&CStr> {
+    // SAFETY: a `c_char` is a byte, and the slice lives as long as the result.
+    let bytes = unsafe { std::slice::from_raw_parts(name.as_ptr().cast(), name.len()) };
+    CStr::from_bytes_until_nul(bytes).map_err(io::Error::other)
+}
+
+/// Neither inherited by a child nor made the controlling terminal.
+fn open_device(path: &CStr) -> io::Result<OwnedFd> {
+    let flags = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
+    // SAFETY: `path` is NUL-terminated and outlives the call.
+    let fd = unsafe { libc::open(path.as_ptr(), flags) };
+    if fd < 0 {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: `open` handed us ownership of this fd.
-    let slave = unsafe { OwnedFd::from_raw_fd(slave) };
-    set_nonblocking(master.as_raw_fd())?;
-    Ok((master, slave))
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
 /// The path of `master`'s slave, in a buffer of our own: `ptsname(3)` returns a
@@ -391,6 +425,30 @@ mod tests {
         assert_ne!(fl & libc::O_NONBLOCK, 0);
         // SAFETY: a live fd.
         assert_eq!(unsafe { libc::isatty(slave.as_raw_fd()) }, 1);
+    }
+
+    /// A terminal opened by its path is the same one: with its other opening
+    /// closed, the master still has somebody to write to, and sees the end once
+    /// this one is closed too. A file is no terminal.
+    #[tokio::test]
+    async fn a_terminal_opens_by_its_path() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let (master, slave) = open_pty().expect("open_pty");
+        let path = terminal_path(&slave).expect("its path");
+        let again = open_terminal(&path).expect("opened");
+        // SAFETY: a live fd.
+        let flags = unsafe { libc::fcntl(again.as_raw_fd(), libc::F_GETFD) };
+        assert_ne!(flags & libc::FD_CLOEXEC, 0);
+        drop(slave);
+        let mut master = AsyncPty::new(master).expect("a master");
+        master.write_all(b"x").await.expect("somebody reads");
+        drop(again);
+        let mut rest = Vec::new();
+        master.read_to_end(&mut rest).await.expect("the end");
+
+        let file = tempfile::NamedTempFile::new().expect("a file");
+        terminal_path(file.as_file()).expect_err("no terminal");
+        open_terminal(file.path()).expect_err("no terminal");
     }
 
     /// The settings a restore is judged on. PENDIN is the line discipline's

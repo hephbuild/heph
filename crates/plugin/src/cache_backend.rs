@@ -36,6 +36,7 @@ use std::sync::Arc;
 /// added in a patch release reaches neither end as a decode failure.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct BackendDecl {
     /// The URI schemes it serves (`objstore`, `objstores`), without `://`.
     pub schemes: Vec<String>,
@@ -52,10 +53,36 @@ pub struct BackendDecl {
     pub https_hosts: Vec<HttpsHost>,
 }
 
+impl BackendDecl {
+    pub fn new(schemes: Vec<String>, kind_label: impl Into<String>) -> Self {
+        Self {
+            schemes,
+            kind_label: kind_label.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn with_accepts(mut self, accepts: Vec<String>) -> Self {
+        self.accepts = accepts;
+        self
+    }
+
+    pub fn with_env_namespace(mut self, env_namespace: impl Into<String>) -> Self {
+        self.env_namespace = env_namespace.into();
+        self
+    }
+
+    pub fn with_https_hosts(mut self, https_hosts: Vec<HttpsHost>) -> Self {
+        self.https_hosts = https_hosts;
+        self
+    }
+}
+
 /// One configured cache, as the host opens it. A missing field reads as its
 /// default, as [`BackendDecl`]'s do.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct OpenRequest {
     /// The cache's URI, scheme included.
     pub uri: String,
@@ -80,24 +107,54 @@ pub struct OpenRequest {
     pub credentialed: bool,
 }
 
-/// Names only: `env` may hold a secret (`HEPH_OBJSTORE_SECRET_KEY`).
+/// The URI's scheme, and names only: the URI and an endpoint among the
+/// options may have a password in them, and `env` may hold a secret
+/// (`HEPH_OBJSTORE_SECRET_KEY`).
 impl std::fmt::Debug for OpenRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            uri: _,
+            concurrency,
+            options,
+            cache_env_prefix,
+            env,
+            credentialed,
+        } = self;
         f.debug_struct("OpenRequest")
-            .field("uri", &self.uri)
-            .field("concurrency", &self.concurrency)
-            .field("options", &self.options)
-            .field("cache_env_prefix", &self.cache_env_prefix)
-            .field(
-                "env",
-                &self.env.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
-            )
-            .field("credentialed", &self.credentialed)
+            .field("scheme", &self.scheme())
+            .field("concurrency", concurrency)
+            .field("options", &options.keys().collect::<Vec<_>>())
+            .field("cache_env_prefix", cache_env_prefix)
+            .field("env", &env.iter().map(|(k, _)| k).collect::<Vec<_>>())
+            .field("credentialed", credentialed)
             .finish()
     }
 }
 
 impl OpenRequest {
+    pub fn new(uri: impl Into<String>, concurrency: usize) -> Self {
+        Self {
+            uri: uri.into(),
+            concurrency,
+            ..Self::default()
+        }
+    }
+
+    /// The scheme of [`uri`](Self::uri), without `://`: what may be shown of
+    /// it. Empty when it has none, and when what precedes the `://` cannot be
+    /// one: in `user:password@host/?to=a://b` that is a login.
+    pub fn scheme(&self) -> &str {
+        self.uri
+            .split_once("://")
+            .map(|(scheme, _)| scheme)
+            .filter(|scheme| {
+                scheme
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c))
+            })
+            .unwrap_or_default()
+    }
+
     /// The option `key`, when the cache sets it.
     pub fn option(&self, key: &str) -> Option<&str> {
         self.options.get(key).map(String::as_str)
@@ -112,29 +169,43 @@ impl OpenRequest {
         };
         if known.is_empty() {
             anyhow::bail!(
-                "`{key}` is not a setting of the backend that serves {}: it takes none",
-                self.uri
+                "`{key}` is not a setting of the backend that serves `{}://`: it takes none",
+                self.scheme()
             )
         }
         anyhow::bail!(
-            "`{key}` is not a setting of the backend that serves {}: it takes `{}`",
-            self.uri,
+            "`{key}` is not a setting of the backend that serves `{}://`: it takes `{}`",
+            self.scheme(),
             known.join("`, `")
         )
     }
 }
 
 /// An opened cache.
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct Opened {
     pub backend: Arc<dyn CacheBackend>,
     /// The command that renews the credential this cache uses (`cloud login`),
     /// shown when it is refused. Only for a credential with a known way to
     /// renew it; a remedy that is a guess sends the user the wrong way.
     ///
-    /// No backend in this tree sets it: a credentialed cache's remedy is its
-    /// credential's, and an unsigned one has nothing to renew. Kept for
-    /// compatibility with backends built against it.
+    /// Read for a cache without a credential only: a credentialed cache's
+    /// remedy is its credential's. No backend in this tree sets it.
     pub remedy: Option<String>,
+}
+
+impl Opened {
+    pub fn new(backend: Arc<dyn CacheBackend>) -> Self {
+        Self {
+            backend,
+            remedy: None,
+        }
+    }
+
+    pub fn with_remedy(mut self, remedy: impl Into<String>) -> Self {
+        self.remedy = Some(remedy.into());
+        self
+    }
 }
 
 impl std::fmt::Debug for Opened {
@@ -192,6 +263,7 @@ pub trait CacheBackend: Send + Sync {
 
 /// How a backend failure counts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub enum FailureKind {
     /// Anything that is not a refused credential.
     #[default]
@@ -336,7 +408,7 @@ mod tests {
     #[test]
     fn an_option_the_backend_does_not_take_is_refused_by_name() {
         let req = |keys: &[&str]| OpenRequest {
-            uri: "blob://b/p".to_owned(),
+            uri: "blob://user:hunter2@b/p".to_owned(),
             options: keys
                 .iter()
                 .map(|k| ((*k).to_owned(), "v".to_owned()))
@@ -351,24 +423,37 @@ mod tests {
             .take_only_options(&["endpoint"])
             .expect_err("zone refused");
         let msg = err.to_string();
-        assert!(
-            msg.contains("`zone`") && msg.contains("blob://b/p"),
-            "{msg}"
-        );
+        assert!(msg.contains("`zone`") && msg.contains("`blob://`"), "{msg}");
         assert!(msg.contains("takes `endpoint`"), "{msg}");
+        assert!(!msg.contains("hunter2"), "{msg}");
         let err = req(&["region"]).take_only_options(&[]).expect_err("none");
         assert!(err.to_string().contains("it takes none"), "{err}");
+        assert!(!err.to_string().contains("hunter2"), "{err}");
         assert_eq!(req(&["endpoint"]).option("endpoint"), Some("v"));
     }
 
     #[test]
-    fn an_open_request_debug_shows_env_names_only() {
+    fn an_open_request_debug_shows_the_scheme_and_names_only() {
+        let secret = |text: &str| format!("{text}hunter2");
         let req = OpenRequest {
-            env: vec![("HEPH_OBJSTORE_SECRET".to_owned(), "hunter2".to_owned())],
+            uri: secret("blob://user:"),
+            options: [("endpoint".to_owned(), secret("https://u:"))].into(),
+            env: vec![("HEPH_OBJSTORE_SECRET".to_owned(), secret(""))],
             ..OpenRequest::default()
         };
         let shown = format!("{req:?}");
-        assert!(shown.contains("HEPH_OBJSTORE_SECRET"), "{shown}");
+        for name in ["\"blob\"", "endpoint", "HEPH_OBJSTORE_SECRET"] {
+            assert!(shown.contains(name), "{shown}");
+        }
         assert!(!shown.contains("hunter2"), "{shown}");
+        // One without a scheme, all of which could be the password.
+        for uri in [secret(""), secret("user:") + "@host/?to=a://b"] {
+            let req = OpenRequest {
+                uri,
+                ..OpenRequest::default()
+            };
+            assert_eq!(req.scheme(), "");
+            assert!(!format!("{req:?}").contains("hunter2"));
+        }
     }
 }

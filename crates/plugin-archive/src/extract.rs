@@ -183,7 +183,7 @@ impl hplugin::htspec::FromSpecValue for ExecutableArg {
         match v {
             Value::Null() => Ok(Self::default()),
             Value::Bool(b) => Ok(Self::Bool(*b)),
-            Value::String(_) | Value::List(_) => {
+            Value::String(_) | Value::Template(_) | Value::List(_) => {
                 let patterns = normalize(Vec::<String>::from_spec_value(v)?);
                 if patterns.is_empty() {
                     return Ok(Self::Bool(false));
@@ -605,6 +605,20 @@ mod tests {
     use hmodel::htaddr::parse_addr;
     use hplugin::provider::TargetSpec;
     use std::collections::HashMap;
+
+    /// `executable` is matched on by hand: a reference heph split off is
+    /// refused as one, not as a value of the wrong type.
+    #[test]
+    fn executable_refuses_a_reference() {
+        use hplugin::htspec::FromSpecValue as _;
+        let t = hcore::references::Template::of("${read://a:b}").expect("splits");
+        let err = ExecutableArg::from_spec_value(&Value::Template(Box::new(t)))
+            .expect_err("a pattern takes no reference");
+        assert!(
+            format!("{err:#}").contains("does not accept one"),
+            "{err:#}"
+        );
+    }
 
     async fn parse(addr: &str, cfg: &[(&str, Value)]) -> anyhow::Result<TargetDef> {
         let config: HashMap<String, Value> = cfg

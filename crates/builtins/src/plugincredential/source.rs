@@ -297,10 +297,10 @@ fn field_map(v: &Value, what: &str) -> anyhow::Result<FieldMap> {
     m.iter()
         .map(|(field, v)| {
             let r = match v {
-                Value::String(path) => FieldRef::Path(path.clone()),
+                Value::String(_) | Value::Template(_) => FieldRef::Path(string(v, field)?),
                 Value::Map(lit) if lit.len() == 1 => match lit.get(LITERAL_KEY) {
-                    Some(Value::String(literal)) => FieldRef::Literal {
-                        literal: literal.clone(),
+                    Some(v @ (Value::String(_) | Value::Template(_))) => FieldRef::Literal {
+                        literal: string(v, field)?,
                     },
                     _ => anyhow::bail!(
                         "credential `{what}`: `{field}` must be a JSON path or \
@@ -886,7 +886,7 @@ impl serde::Serialize for Sorted<'_> {
 /// field does. A float that is not finite is refused.
 fn component_config(v: &Value, what: &str) -> anyhow::Result<serde_json::Value> {
     Ok(match v {
-        Value::String(_) => serde_json::Value::String(string(v, what)?),
+        Value::String(_) | Value::Template(_) => serde_json::Value::String(string(v, what)?),
         Value::Bool(b) => serde_json::Value::Bool(*b),
         Value::Int(i) => serde_json::Value::from(*i),
         Value::Uint(u) => serde_json::Value::from(*u),
@@ -1250,8 +1250,10 @@ impl SourceDecl {
     /// kind to learn, because an address already is one.
     pub fn parse(v: &Value) -> anyhow::Result<Self> {
         match v {
-            Value::String(addr) => Ok(Self {
-                kind: SourceKind::Target { addr: addr.clone() },
+            Value::String(_) | Value::Template(_) => Ok(Self {
+                kind: SourceKind::Target {
+                    addr: string(v, "sources")?,
+                },
                 when: None,
                 credentials: vec![],
                 present: None,
@@ -1919,7 +1921,10 @@ fn render_workspace(
 fn parse_login(v: &Value) -> anyhow::Result<Vec<Vec<String>>> {
     match v {
         Value::List(items) => {
-            if items.iter().all(|i| matches!(i, Value::String(_))) {
+            if items
+                .iter()
+                .all(|i| matches!(i, Value::String(_) | Value::Template(_)))
+            {
                 let argv = strings(v, "login")?;
                 return Ok(if argv.is_empty() { vec![] } else { vec![argv] });
             }
@@ -1963,10 +1968,10 @@ fn parse_request_timeout(
 /// `method`, `path`, `headers` and `body`.
 fn parse_socket_request(v: &Value) -> anyhow::Result<SocketRequest> {
     let m = match v {
-        Value::String(path) => {
+        Value::String(_) | Value::Template(_) => {
             return Ok(SocketRequest {
                 method: "GET".to_string(),
-                path: path.clone(),
+                path: string(v, "request")?,
                 headers: BTreeMap::new(),
                 body: None,
             });
@@ -2420,7 +2425,8 @@ mod tests {
                 .into_iter()
                 .find(|s| s.name() == "exec")
                 .expect("exec");
-            format!("{:#}", source.yields(&config, &kinds).expect_err("refused"))
+            let yields = hcore::blocking::block_on(source.yields(&config, &kinds));
+            format!("{:#}", yields.expect_err("refused"))
         };
         let unknown = exec("Bearer", None);
         assert!(
@@ -2786,6 +2792,38 @@ mod tests {
     /// The failure the whole mechanism exists to remove, and the one place it
     /// could still have shipped: a driver that opts in wholesale and then
     /// substitutes in only some of its fields.
+    ///
+    /// Whether heph split it already or not, and in the fields matched on by
+    /// hand too.
+    #[test]
+    fn a_reference_in_a_hand_parsed_source_field_is_refused() {
+        let text = "${read://infra:role}";
+        let split = Value::Template(Box::new(
+            hcore::references::Template::of(text).expect("splits"),
+        ));
+        for v in [s(text), split] {
+            let refused = |what: &str, r: anyhow::Result<()>| {
+                let err = format!("{:#}", r.expect_err(what));
+                assert!(err.contains("does not accept one"), "{what}: {err}");
+            };
+            refused("an address", SourceDecl::parse(&v).map(drop));
+            refused(
+                "a path",
+                field_map(&map(&[("f", v.clone())]), "fields").map(drop),
+            );
+            let literal = map(&[(LITERAL_KEY, v.clone())]);
+            refused(
+                "a literal",
+                field_map(&map(&[("f", literal)]), "fields").map(drop),
+            );
+            refused(
+                "a login",
+                parse_login(&Value::List(vec![v.clone()])).map(drop),
+            );
+            refused("a request", parse_socket_request(&v).map(drop));
+        }
+    }
+
     #[test]
     fn a_deferred_reference_in_a_source_field_is_refused_rather_than_passed_through() {
         // An argv element that would reach the subprocess verbatim.

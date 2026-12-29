@@ -2,6 +2,7 @@ pub mod file;
 pub mod path_filter;
 pub mod sniff;
 pub mod tar;
+pub mod tar_check;
 pub mod tar_index;
 pub mod unpack;
 pub mod view;

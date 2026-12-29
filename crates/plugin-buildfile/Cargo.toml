@@ -24,7 +24,7 @@ hbuiltins = { package = "builtins", path = "../builtins" }
 hplugin_query = { package = "plugin-query", path = "../plugin-query" }
 hxstarlark_fmt = { package = "xstarlark-fmt", path = "../xstarlark-fmt" }
 # The check targets' drivers are managed drivers (`checks/drivers.rs`).
-hdriver-support = { package = "driver-support", path = "../driver-support" }
+hdriver-support = { package = "driver-support", path = "../driver-support", features = ["in-tree"] }
 xxhash-rust = { version = "0.8.15", features = ["xxh3", "std"] }
 rustc-hash = "2"
 anyhow = "1.0.104"

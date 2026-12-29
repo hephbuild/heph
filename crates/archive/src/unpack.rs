@@ -3,10 +3,9 @@
 //!
 //! It runs in-process, with the same code on every supported platform: no host
 //! `tar` or `unzip`, whose flags, defaults and symlink handling differ between
-//! GNU, BSD and busybox. One difference is the filesystem's, not the code's:
-//! two entries whose names differ only by case (or Unicode normalization) both
-//! extract on Linux, and on macOS's case-insensitive APFS the second fails,
-//! saying so.
+//! GNU, BSD and busybox. Two entries whose names differ only by case (or
+//! Unicode normalization) would both extract on Linux and be one file on
+//! macOS, so the second is refused on both ([`hcore::case_clash`]).
 //!
 //! The threat model: the archive is untrusted input (it came off the network,
 //! or out of a target nobody audited), and its author wants to write outside
@@ -99,17 +98,15 @@
 //! and `executable` included.
 
 use crate::decode::{DecodedFile, Hashing};
-use crate::portable::{NodeKind, PortableNames, TreeViolation};
+use crate::portable::{NodeKind, TreeViolation, check_name};
 use crate::{DIR_MODE, Format, LimitExceeded, Limits, file_mode};
 use anyhow::{Context as _, bail};
+use hcore::case_clash::CaseNames;
 use hcore::hartifactcontent::StopRead;
+use hcore::hartifactcontent::tar::MAX_LINK_HOPS;
 use std::collections::VecDeque;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-
-/// How many symlinks one resolution may follow before it is refused, as the
-/// kernel's own `ELOOP` limit.
-const MAX_LINK_HOPS: usize = 40;
 
 /// The longest symlink target accepted, in bytes: macOS's limit (Linux takes
 /// up to 4095), so one archive unpacks the same on both.
@@ -342,9 +339,7 @@ fn unpack_impl(
         limits,
         cancelled,
     );
-    if portable_names {
-        tree.names = Some(PortableNames::new());
-    }
+    tree.portable = portable_names;
     tree.no_links = no_links;
     if record {
         tree.record = Some(Vec::new());
@@ -586,37 +581,9 @@ fn set_mode(path: &Path, mode: u32) -> anyhow::Result<()> {
         .with_context(|| format!("chmod {}", path.display()))
 }
 
-/// Why `path` already exists although this entry has not been written: an
-/// earlier entry the filesystem folds to the same name (case, or Unicode
-/// normalization, on macOS), or a plain duplicate. Only runs on that error, so
-/// listing the parent costs nothing on a good archive.
-fn duplicate(path: &Path) -> anyhow::Error {
-    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-        return anyhow::anyhow!("duplicate path: already extracted");
-    };
-    let Ok(entries) = std::fs::read_dir(parent) else {
-        return anyhow::anyhow!("duplicate path: already extracted");
-    };
-    let lower = name.to_string_lossy().to_lowercase();
-    let mut folded = None;
-    for e in entries.flatten() {
-        let n = e.file_name();
-        if n == name {
-            return anyhow::anyhow!("duplicate path: already extracted");
-        }
-        if folded.is_none() && n.to_string_lossy().to_lowercase() == lower {
-            folded = Some(n);
-        }
-    }
-    // The name exists to the filesystem but no entry is spelled that way.
-    let earlier = folded.map_or_else(
-        || "an earlier entry".to_string(),
-        |n| format!("the earlier entry {:?}", n.to_string_lossy()),
-    );
-    anyhow::anyhow!(
-        "collides with {earlier} on this case-insensitive filesystem (names that differ only \
-         by case or Unicode normalization are one file here)"
-    )
+/// The error for an entry whose path an earlier one was written at.
+fn duplicate() -> anyhow::Error {
+    anyhow::anyhow!("duplicate path: already extracted")
 }
 
 /// The extracted tree under construction.
@@ -648,8 +615,11 @@ struct Tree<'a> {
     candidates: Vec<String>,
     candidate_count: u64,
     exec: Exec,
-    /// [`UnpackOptions::portable_names`]'s checker, when set.
-    names: Option<PortableNames>,
+    /// The paths written, of which no two are one file on a Mac. With
+    /// `portable`, every entry's.
+    names: CaseNames<'static>,
+    /// [`UnpackOptions::portable_names`].
+    portable: bool,
     /// [`UnpackOptions::no_links`].
     no_links: bool,
     /// `decode`'s mode ([`unpack_recorded`]): every file written, with its
@@ -740,7 +710,8 @@ impl<'a> Tree<'a> {
                 Executable::Matching(g) if g.is_empty() => Exec::Archive,
                 Executable::Matching(g) => Exec::Matching(Selector::new(g)),
             },
-            names: None,
+            names: CaseNames::default(),
+            portable: false,
             no_links: false,
             record: None,
         }
@@ -750,7 +721,7 @@ impl<'a> Tree<'a> {
     /// (APFS refuses invalid UTF-8) would unpack differently per platform.
     /// Under `portable_names` the refusal is a [`TreeViolation`].
     fn entry_path<'r>(&self, raw: &'r [u8]) -> anyhow::Result<&'r str> {
-        if self.names.is_some() {
+        if self.portable {
             return std::str::from_utf8(raw)
                 .map_err(|_utf8| anyhow::Error::new(TreeViolation::NotUtf8 { raw: raw.to_vec() }));
         }
@@ -840,16 +811,15 @@ impl<'a> Tree<'a> {
     /// [`Self::components`] of an entry's own path, remembering the first
     /// few that `strip_components` removed whole.
     /// Under `portable_names` the path is checked against every path seen
-    /// before; `is_dir` says whether the entry is a directory.
-    fn entry_components(&mut self, raw: &str, is_dir: bool) -> anyhow::Result<Option<Vec<String>>> {
+    /// before.
+    fn entry_components(&mut self, raw: &str) -> anyhow::Result<Option<Vec<String>>> {
         let comps = self.components(raw)?;
         // With no strip, only `.` entries come out empty: nothing to report.
         if comps.is_none() && self.strip > 0 && self.stripped.len() < STRIPPED_SHOWN {
             self.stripped.push(raw.to_string());
         }
-        if let (Some(names), Some(comps)) = (self.names.as_mut(), comps.as_ref()) {
-            let parts: Vec<&str> = comps.iter().map(String::as_str).collect();
-            names.check(&parts, is_dir)?;
+        if let (true, Some(comps)) = (self.portable, comps.as_ref()) {
+            check_name(&mut self.names, comps.join("/").into())?;
         }
         Ok(comps)
     }
@@ -925,9 +895,17 @@ impl<'a> Tree<'a> {
         p
     }
 
-    /// Create every parent directory of `comps`, refusing to pass through a
-    /// symlink or a file.
-    fn parents(&self, comps: &[String]) -> anyhow::Result<()> {
+    /// Create every parent directory of `comps`, which is about to be written,
+    /// refusing to pass through a symlink or a file. So is a path that is one
+    /// already written on a Mac, before the disk is asked.
+    fn parents(&mut self, comps: &[String]) -> anyhow::Result<()> {
+        if !self.portable {
+            let added = self.names.add(comps.join("/").into_bytes());
+            let not_yours = Some("leave one out with `include`");
+            added.map_err(|clash| {
+                anyhow::anyhow!("the archive {}", clash.held_in(["", ""], not_yours))
+            })?;
+        }
         let mut path = self.root.clone();
         for c in comps.iter().take(comps.len().saturating_sub(1)) {
             path.push(c);
@@ -949,7 +927,7 @@ impl<'a> Tree<'a> {
     }
 
     fn dir(&mut self, raw: &str) -> anyhow::Result<()> {
-        let Some(comps) = self.entry_components(raw, true)? else {
+        let Some(comps) = self.entry_components(raw)? else {
             return Ok(());
         };
         // With `include`, and when recording, only what an extracted entry
@@ -962,7 +940,7 @@ impl<'a> Tree<'a> {
         match std::fs::symlink_metadata(&path) {
             // Archivers list a directory again after its children made it.
             Ok(m) if m.is_dir() => {}
-            Ok(_) => return Err(duplicate(&path)),
+            Ok(_) => return Err(duplicate()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 std::fs::create_dir(&path).with_context(|| format!("create {}", path.display()))?;
                 set_mode(&path, DIR_MODE)?;
@@ -974,7 +952,7 @@ impl<'a> Tree<'a> {
     }
 
     fn file(&mut self, raw: &str, data: &mut dyn Read, mode: u32) -> anyhow::Result<()> {
-        let Some(comps) = self.entry_components(raw, false)? else {
+        let Some(comps) = self.entry_components(raw)? else {
             return Ok(());
         };
         // Left out: not written. A tar's bytes are read past and counted by
@@ -991,7 +969,7 @@ impl<'a> Tree<'a> {
             .create_new(true)
             .open(&path)
             .map_err(|e| match e.kind() {
-                std::io::ErrorKind::AlreadyExists => duplicate(&path),
+                std::io::ErrorKind::AlreadyExists => duplicate(),
                 _ => anyhow::Error::new(e).context(format!("create {}", path.display())),
             })?;
         // One byte past the budget tells "exactly at it" from "over it"
@@ -1025,7 +1003,7 @@ impl<'a> Tree<'a> {
     }
 
     fn symlink(&mut self, raw: &str, target: &str) -> anyhow::Result<()> {
-        let Some(comps) = self.entry_components(raw, false)? else {
+        let Some(comps) = self.entry_components(raw)? else {
             return Ok(());
         };
         if !self.included(&comps)? {
@@ -1060,7 +1038,7 @@ impl<'a> Tree<'a> {
         self.parents(&comps)?;
         let path = self.path_of(&comps);
         std::os::unix::fs::symlink(target, &path).map_err(|e| match e.kind() {
-            std::io::ErrorKind::AlreadyExists => duplicate(&path),
+            std::io::ErrorKind::AlreadyExists => duplicate(),
             _ => anyhow::Error::new(e).context(format!("symlink {}", path.display())),
         })?;
         self.links.push(comps);
@@ -1071,7 +1049,7 @@ impl<'a> Tree<'a> {
     /// A hard link names an entry already extracted; it is written as a copy,
     /// so the output holds no inode shared with anything.
     fn hardlink(&mut self, raw: &str, target: &str) -> anyhow::Result<()> {
-        let Some(comps) = self.entry_components(raw, false)? else {
+        let Some(comps) = self.entry_components(raw)? else {
             return Ok(());
         };
         if !self.included(&comps)? {
@@ -1112,7 +1090,7 @@ impl<'a> Tree<'a> {
         self.parents(&comps)?;
         let dest = self.path_of(&comps);
         if std::fs::symlink_metadata(&dest).is_ok() {
-            return Err(duplicate(&dest));
+            return Err(duplicate());
         }
         if (self.cancelled)() {
             bail!("cancelled");
@@ -1214,7 +1192,8 @@ fn stays_inside(root: &Path, link: &[String], must_resolve: bool) -> anyhow::Res
     let target = read(&cur)?;
     let mut pending = split(&target)?;
     cur.pop();
-    let mut hops = 1;
+    // `link` is the first.
+    let mut hops = 1u32;
     while let Some(c) = pending.pop_front() {
         match c.as_str() {
             "" | "." => {}
@@ -1238,7 +1217,10 @@ fn stays_inside(root: &Path, link: &[String], must_resolve: bool) -> anyhow::Res
                 if is_link {
                     hops += 1;
                     if hops > MAX_LINK_HOPS {
-                        bail!("too many levels of symlinks");
+                        bail!(
+                            "loops, or goes through more than {MAX_LINK_HOPS} symlinks, the \
+                             most heph follows"
+                        );
                     }
                     let next = split(&read(&cur)?)?;
                     cur.pop();
@@ -1251,6 +1233,10 @@ fn stays_inside(root: &Path, link: &[String], must_resolve: bool) -> anyhow::Res
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../../../tests/root/pattern_table.rs"]
+mod pattern_table;
 
 #[cfg(test)]
 mod tests {
@@ -2286,6 +2272,23 @@ mod tests {
         }
     }
 
+    /// The promise of `pattern_table`.
+    #[test]
+    fn patterns_keep_their_meaning() {
+        for (pattern, hits, misses) in pattern_table::GLOBS {
+            let picks = Selector::new(globs(&[pattern]));
+            for path in *hits {
+                assert!(picks.matches(path), "{pattern:?} on {path:?}");
+            }
+            for path in *misses {
+                assert!(!picks.matches(path), "{pattern:?} on {path:?}");
+            }
+        }
+        for pattern in pattern_table::NO_GLOBS {
+            assert!(Globs::new(&[(*pattern).to_owned()]).is_err(), "{pattern:?}");
+        }
+    }
+
     /// What a pattern matches is wax's answer, and `archive.extract` keys a
     /// target by the pattern's text alone; this table pins those answers.
     #[test]
@@ -2987,7 +2990,40 @@ mod tests {
     fn a_symlink_loop_is_refused() {
         let bytes = tar_bytes(&[E::Symlink("a", "b"), E::Symlink("b", "a")]);
         let (_dir, r) = run(&bytes, Format::Tar, 0);
-        assert!(err(r).contains("too many levels"));
+        let msg = err(r);
+        assert!(
+            msg.contains(r#"symlink "a""#) && msg.contains("more than 32 symlinks"),
+            "{msg}"
+        );
+    }
+
+    /// A chain of 32 links unpacks, one of 33 is refused, naming its first
+    /// link: the limit an artifact's own check has, so a tree that unpacks
+    /// can also be packed.
+    #[test]
+    fn a_chain_of_32_symlinks_is_the_longest() {
+        let chain = |crossed: usize| {
+            let names: Vec<String> = (1..=crossed).map(|i| format!("l{i}")).collect();
+            let mut entries = vec![E::File("a.txt", b"a", 0o644)];
+            entries.extend(names.iter().enumerate().map(|(i, name)| {
+                E::Symlink(name, names.get(i + 1).map_or("a.txt", String::as_str))
+            }));
+            tar_bytes(&entries)
+        };
+
+        let (dir, r) = run(&chain(32), Format::Tar, 0);
+        assert_eq!(r.unwrap(), 33, "every link and the file");
+        assert_eq!(
+            std::fs::read_link(dir.path().join("out/l32")).unwrap(),
+            PathBuf::from("a.txt")
+        );
+
+        let (_dir, r) = run(&chain(33), Format::Tar, 0);
+        let msg = err(r);
+        assert!(
+            msg.contains(r#"symlink "l1""#) && msg.contains("more than 32 symlinks"),
+            "{msg}"
+        );
     }
 
     #[test]
@@ -3150,32 +3186,51 @@ mod tests {
         assert!(err(r).contains("names a path twice"));
     }
 
-    /// The one platform difference, and it is the filesystem's: names that
-    /// differ only by case are two files on Linux and one on macOS, where the
-    /// second entry fails saying why rather than "duplicate path".
+    /// Two files on Linux and one on macOS: refused on both, in the same
+    /// words, of whatever kind the two are.
     #[test]
-    fn names_differing_only_by_case() {
+    fn names_differing_only_by_case_are_refused_everywhere() {
+        for (first, second, shown) in [
+            (
+                E::File("README", b"upper", 0o644),
+                E::File("readme", b"lower", 0o644),
+                "README and readme",
+            ),
+            (
+                E::File("Lib/x", b"", 0o644),
+                E::Symlink("lib/y", "z"),
+                "Lib and lib",
+            ),
+            (
+                E::Dir("\u{e9}", 0o755),
+                E::File("e\u{301}/x", b"", 0o644),
+                "\\u{e9} and e\\u{301}",
+            ),
+        ] {
+            let (_dir, r) = run(&tar_bytes(&[first, second]), Format::Tar, 0);
+            let msg = err(r);
+            assert!(
+                msg.ends_with(&format!(
+                    "the archive holds {shown}, which are one name after Unicode normalization \
+                     and case folding: on a Mac they are one file, so heph refuses them on every \
+                     system. Rename one, or, if they are not yours to rename, leave one out with \
+                     `include`"
+                )),
+                "{msg}"
+            );
+        }
+        // One that is left out is not in the way.
         let bytes = tar_bytes(&[
             E::File("README", b"upper", 0o644),
             E::File("readme", b"lower", 0o644),
         ]);
-        let (dir, r) = run(&bytes, Format::Tar, 0);
-        #[cfg(target_os = "linux")]
-        {
-            assert_eq!(r.unwrap(), 2);
-            assert_eq!(read(&dir, "README"), "upper");
-            assert_eq!(read(&dir, "readme"), "lower");
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let msg = err(r);
-            assert!(
-                msg.contains("collides with the earlier entry \"README\"")
-                    && msg.contains("case-insensitive filesystem"),
-                "{msg}"
-            );
-            assert_eq!(read(&dir, "README"), "upper", "the first is kept");
-        }
+        let only = UnpackOptions {
+            include: globs(&["readme"]),
+            ..UnpackOptions::default()
+        };
+        let (dir, r) = run_opts("a", &bytes, Format::Tar, only);
+        assert_eq!(r.unwrap(), 1);
+        assert_eq!(listing(&dir), ["readme"]);
     }
 
     #[test]

@@ -9,7 +9,7 @@ workspace = true
 [dependencies]
 hcore = { package = "core", path = "../core" }
 hplugin = { package = "plugin", path = "../plugin" }
-hdriver-support = { package = "driver-support", path = "../driver-support" }
+hdriver-support = { package = "driver-support", path = "../driver-support", features = ["in-tree"] }
 # The hardened unpacker `extract` runs and the reproducible writer `create`
 # runs.
 harchive = { package = "archive", path = "../archive" }
@@ -19,6 +19,7 @@ serde = { version = "1", features = ["derive"] }
 xxhash-rust = { version = "0.8.21", features = ["xxh3", "std"] }
 
 [dev-dependencies]
+hdriver-support = { package = "driver-support", path = "../driver-support", features = ["test-support"] }
 # `.gz` fixtures for format inference.
 flate2 = "1.1.11"
 hmodel = { package = "model", path = "../model" }

@@ -84,7 +84,7 @@ impl ErrorDetail {
     /// some failures: a target can fail before it ever starts a process, and an
     /// internal engine error is neither upstream damage nor a subprocess.
     pub fn from_error(e: &anyhow::Error) -> Self {
-        use hplugin::error::{ProcessFailed, TargetFailure};
+        use hplugin::error::TargetFailure;
         let slot =
             hcore::hmemoizer::downcast_chain_ref::<crate::engine::failure_slot::FailureSlot>(e);
         let mut d = Self {
@@ -126,11 +126,7 @@ impl ErrorDetail {
         // `Exit`'s one `Display` on both paths (std would add a signal's name
         // and `(core dumped)`, which the wire does not carry); only a driver
         // that reports none keeps its own text.
-        let local = hcore::hmemoizer::downcast_chain_ref::<ProcessFailed>(e);
-        let exit = local.and_then(|p| p.exit).or_else(|| {
-            hcore::hmemoizer::downcast_chain_ref::<hplugin::error::RemoteProcessFailed>(e)
-                .map(|r| r.exit)
-        });
+        let (exit, local) = crate::engine::failure_record::exit_of(e);
         d.exit_status = match exit {
             Some(x) => Some(x.to_string()),
             None => local.map(|p| p.status.clone()),
@@ -195,6 +191,10 @@ pub enum ScopeEnd {
     Failed(Box<ErrorDetail>),
 }
 
+/// The error of a step that was stopped before it was done. It says nothing of
+/// how the target went: its `ResultEnd` does.
+pub(crate) const STOPPED: &str = "stopped before its end";
+
 /// Emits the scope's end event when it drops, if `make_end` builds one: held
 /// in the scope's future, so the closure lives inline rather than boxed.
 struct EndGuard<K: Into<Option<BuildEventKind>>, M: FnOnce(ScopeEnd) -> K> {
@@ -226,7 +226,8 @@ impl<K: Into<Option<BuildEventKind>>, M: FnOnce(ScopeEnd) -> K> Drop for EndGuar
 /// it fires even if `fut` is cancelled mid-await. `at_unix_ms` is stamped on both
 /// the start and end events. Call sites stay a single wrapping expression.
 ///
-/// A scope that is dropped ends here as one with no error does. One whose end
+/// A scope that is dropped ends here with [`STOPPED`] as its error, so that
+/// nobody takes a step that was cut short for one that is done. One whose end
 /// says how a target went must not: see [`emit_scope_with`].
 pub async fn emit_scope<T>(
     rs: &RequestState,
@@ -240,7 +241,11 @@ pub async fn emit_scope<T>(
         |end| {
             make_end(match end {
                 ScopeEnd::Failed(e) => Some(*e),
-                ScopeEnd::Ok | ScopeEnd::Dropped => None,
+                ScopeEnd::Dropped => Some(ErrorDetail {
+                    message: STOPPED.to_owned(),
+                    ..ErrorDetail::default()
+                }),
+                ScopeEnd::Ok => None,
             })
         },
         |e| (e, None::<std::future::Ready<()>>),
@@ -392,6 +397,40 @@ mod tests {
             rec.seen.lock().clone(),
             [(true, None), (false, Some("boom".to_string()))],
             "one Start, one End carrying the body's failure"
+        );
+        Ok(())
+    }
+
+    /// A step that is dropped before its end has not succeeded: a hook that
+    /// counts the runs that did would count it otherwise.
+    #[tokio::test]
+    async fn emit_scope_that_is_dropped_ends_as_stopped() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let _rt = crate::engine::test_rt_enter();
+        let mut e = Engine::new(Config {
+            parallelism: None,
+            ..Config::for_tests(dir.path())
+        })?;
+        let rec = Arc::new(Rec::default());
+        e.register_hook(Arc::clone(&rec) as Arc<dyn Hook>)?;
+        let state = Arc::new(e).new_state_with_events(false, None);
+        let start = || BuildEventKind::ResultStart {
+            addr: "//a:b".into(),
+        };
+
+        let forever = std::future::pending::<anyhow::Result<()>>();
+        let scope = emit_scope(&state, start(), end, forever);
+        assert!(futures::FutureExt::now_or_never(scope).is_none());
+        emit_scope(&state, start(), end, async { Ok(()) }).await?;
+
+        assert_eq!(
+            rec.seen.lock().clone(),
+            [
+                (true, None),
+                (false, Some(STOPPED.to_owned())),
+                (true, None),
+                (false, None),
+            ],
         );
         Ok(())
     }

@@ -6,7 +6,7 @@ use crate::driver_managed::{
 use anyhow::Context;
 use hcore::hasync::Cancellable;
 use hplugin::driver::targetdef::Input;
-use hplugin::driver::{RunInput, RunRequest, RunResponse, inputartifact};
+use hplugin::driver::{InputHash, RunInput, RunRequest, RunResponse, inputartifact};
 use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
@@ -23,6 +23,10 @@ use std::sync::Arc;
 ///   while no key holds it, and their hashouts and filters are in it;
 /// - the unhashed ones, by content too: what they link must not change what a
 ///   hashed one lists.
+///
+/// "By content" is by its hash, except of a hashed input whose target has
+/// `cache.key_on = "inputs"`: by what the key holds in its place
+/// ([`InputHash::KeyedOnInputs`]).
 ///
 /// An input is taken for unhashed when an unhashed one is declared under its
 /// id. The inputs an introspect dep under `runtime_deps` expands to are hashed
@@ -50,9 +54,19 @@ fn order_subtree_links(inputs: &mut [RunInput], declared: &[Input]) {
                 let mut filters = i.filters.clone();
                 // Sorted, as in the key.
                 filters.sort_unstable();
-                // An input whose hashout cannot be read fails its own staging.
-                let hashout = i.artifact.content.hashout().unwrap_or_default();
-                (unhashed.contains(i.origin_id.as_str()), hashout, filters)
+                let in_key = match &i.hash {
+                    InputHash::KeyedOnInputs(text) => text.to_string(),
+                    // No key covers the content of an unhashed one. It decides
+                    // the order all the same: another would change `$SRC`, and
+                    // so what targets make, under the keys they have.
+                    // An input whose hashout cannot be read fails its own staging.
+                    InputHash::OfContent | InputHash::Unhashed | InputHash::NotSent => {
+                        i.artifact.content.hashout().unwrap_or_default()
+                    }
+                    #[cfg(not(feature = "in-tree"))]
+                    _ => i.artifact.content.hashout().unwrap_or_default(),
+                };
+                (unhashed.contains(i.origin_id.as_str()), in_key, filters)
             });
         }
     }
@@ -113,6 +127,7 @@ impl ManagedDriverOs {
             .await
             .with_context(|| format!("output-collision check for {}", req.target.addr.format()))?;
 
+        let target = req.target.whole()?;
         let mut inputs: Vec<ManagedRunInput> = Vec::new();
         let mut holds: Vec<crate::stage::StageHold> = Vec::new();
         // The list the last staged input appended to, still open: a
@@ -122,10 +137,11 @@ impl ManagedDriverOs {
             fs::create_dir_all(&unpack_root)
                 .with_context(|| format!("create unpack root {:?}", unpack_root))?;
             if self.stage_dir.is_some() {
-                order_subtree_links(&mut group, &req.target.inputs);
+                order_subtree_links(&mut group, &target.inputs);
             }
             for input in group {
                 let list_path = lists.path_for(&input)?;
+                let mut stage = None;
                 match self.stage_dir.as_deref() {
                     Some(stage_dir) if crate::stage::is_read_only(&input.annotations) => {
                         // Per-file linking serves a consumer that reads the
@@ -159,6 +175,7 @@ impl ManagedDriverOs {
                         // Held until the run's guards drop, so `gc` cannot
                         // clear the entry under its links (N3). On an error
                         // anywhere below, `holds` drops with this frame.
+                        stage = hold.as_ref().map(|hold| hold.path().to_path_buf());
                         holds.extend(hold);
                     }
                     _ => {
@@ -168,8 +185,9 @@ impl ManagedDriverOs {
                 }
                 inputs.push(ManagedRunInput {
                     input,
-                    list_path,
+                    list_path: list_path.map(Into::into),
                     unpack_root: unpack_root.clone(),
+                    stage,
                 });
             }
         }
@@ -180,7 +198,6 @@ impl ManagedDriverOs {
 
         let inputs = write_source_map_blocking(inputs, &ws_dir, &sandbox_pkg_dir, ctoken).await?;
 
-        let target = req.target;
         let hashin = req.hashin;
 
         let invoked = invoke_inner(
@@ -240,12 +257,10 @@ impl ManagedDriverOs {
         } = res;
 
         if shell {
-            return Ok(RunResponse {
-                artifacts: vec![],
-                host_paths,
-                sandbox_cleanup: sandbox_cleanup.take(),
-                sandbox_guards,
-            });
+            return Ok(RunResponse::default()
+                .with_host_paths(host_paths)
+                .with_sandbox_cleanup(sandbox_cleanup.take())
+                .with_sandbox_guards(sandbox_guards));
         }
 
         artifacts.extend(
@@ -260,12 +275,11 @@ impl ManagedDriverOs {
             .await?,
         );
 
-        Ok(RunResponse {
-            artifacts,
-            host_paths,
-            sandbox_cleanup: sandbox_cleanup.take(),
-            sandbox_guards,
-        })
+        Ok(RunResponse::default()
+            .with_artifacts(artifacts)
+            .with_host_paths(host_paths)
+            .with_sandbox_cleanup(sandbox_cleanup.take())
+            .with_sandbox_guards(sandbox_guards))
     }
 }
 
@@ -543,6 +557,7 @@ mod tests {
                 origin_id: "sdk".to_string(),
                 content,
             },
+            hash: Default::default(),
             origin_id: "sdk".to_string(),
             source_addr: hmodel::htaddr::parse_addr("//sdk:go").expect("addr"),
             filters: vec![],
@@ -707,6 +722,50 @@ mod tests {
         for declared in [["h0.", "h2.", "h1."], ["h1.", "h2.", "h0."]] {
             let inputs = declared.map(|id| (id, id != "h0.", &[][..]));
             assert_eq!(linked(&inputs), ["h1.", "h2.", "h0."], "{declared:?}");
+        }
+    }
+
+    /// An input keyed on what its target is built from has the same place
+    /// whatever its content is: that of the text its consumer's key holds.
+    #[test]
+    fn an_input_keyed_on_its_inputs_is_linked_by_what_the_key_holds() {
+        let input = |id: &str, hashout: &str, hash: InputHash| {
+            let mut input = read_only_input();
+            input.artifact.content = crate::stage::tests::content(hashout, &[]);
+            input.origin_id = id.to_string();
+            input.hash = hash;
+            input
+        };
+        let on = |text: &str| InputHash::KeyedOnInputs(text.into());
+        // The contents of two builds: by hash, each has the inputs the other way round.
+        for (a, b) in [("1", "9"), ("9", "1")] {
+            let mut run = vec![
+                input("b", b, on("hashin:b")),
+                input("a", a, on("hashin:a")),
+                input("content", "5", InputHash::OfContent),
+            ];
+            order_subtree_links(&mut run, &[]);
+            let ids: Vec<_> = run.iter().map(|i| i.origin_id.as_str()).collect();
+            assert_eq!(ids, ["content", "a", "b"], "{a} {b}");
+        }
+    }
+
+    /// The unhashed ones are linked by content too, also those whose hash their
+    /// driver isn't told: `$SRC` stays as it is.
+    #[test]
+    fn unhashed_inputs_are_linked_by_content() {
+        let input = |id: &str, hashout: &str| {
+            let mut input = read_only_input();
+            input.artifact.content = crate::stage::tests::content(hashout, &[]);
+            input.origin_id = id.to_string();
+            input.hash = InputHash::Unhashed;
+            input
+        };
+        for (a, b, want) in [("1", "9", ["a", "b"]), ("9", "1", ["b", "a"])] {
+            let mut run = vec![input("a", a), input("b", b)];
+            order_subtree_links(&mut run, &[]);
+            let ids: Vec<_> = run.iter().map(|i| i.origin_id.as_str()).collect();
+            assert_eq!(ids, want, "{a} {b}");
         }
     }
 

@@ -1,7 +1,7 @@
 use super::fake_gcs::FakeGcs;
 use super::*;
 use cache_objstore::SigningSetting;
-use hplugin::cache_backend::{BackendFailure, FailureKind};
+use hplugin::cache_backend::{BackendFailure, CacheBackend, FailureKind};
 use hplugin::credential::Material;
 
 const BUCKET: &str = "bucket";
@@ -378,7 +378,7 @@ async fn endpoint_or_region_on_gs_is_rejected() {
         .insert("endpoint".to_owned(), "https://example.invalid".to_owned());
     let e = open(no_credential(), req).await.expect_err("endpoint");
     let msg = format!("{e:#}");
-    assert!(msg.contains("`endpoint`") && msg.contains(uri), "{msg}");
+    assert!(msg.contains("`endpoint`") && msg.contains("gs://"), "{msg}");
     let mut req = request(uri, "", &[]);
     req.options.insert("region".to_owned(), "auto".to_owned());
     let e = open(no_credential(), req).await.expect_err("region");
@@ -483,4 +483,180 @@ fn the_most_specific_namespace_takes_the_store_alone() {
     let other = store_debug(&request("gs://a/p", "HEPH_CACHE_OTHER_", &vars));
     assert!(other.contains("kind.invalid"));
     assert!(!other.contains("ambient.invalid"));
+}
+
+/// Nothing marked `SECRET` is in `e`, however it is written.
+#[track_caller]
+fn tells_no_secret(e: &anyhow::Error, says: &str) {
+    for text in [format!("{e:#}"), format!("{e:?}")] {
+        assert!(!text.to_ascii_uppercase().contains("SECRET"), "{text}");
+        assert!(text.contains(says), "no `{says}`: {text}");
+    }
+}
+
+/// A cache's URI may hold a password: an error names its scheme and bucket.
+#[test]
+fn no_error_of_an_open_holds_the_uris_user_password_or_query() {
+    const URI: &str = "gs://SECRETu:SECRETp@some-bucket/prefix?key=SECRETq";
+    for (uri, vars, says) in [
+        // Not a URI: none of it is known to be the bucket.
+        (
+            "gs://SECRETu:SECRETp@b:port/p?key=SECRETq",
+            None,
+            "invalid port",
+        ),
+        ("gs://SECRETu:SECRETp@", None, "empty host"),
+        ("//SECRETu:SECRETp@b/p", None, "relative URL"),
+        // No bucket, or not one of this backend's: the client library's own.
+        ("SECRETu:SECRETp@b/p", None, "no bucket"),
+        ("gs:SECRETu:SECRETp@b/p", None, "no bucket"),
+        ("gs:///p?key=SECRETq", None, "no bucket"),
+        ("gcs://SECRETu:SECRETp@b/p?key=SECRETq", None, "gcs://b"),
+        // A password that starts with a slash is read as the path.
+        ("gs://id:/SECRET//p@b/p", None, "the path of gs://id "),
+        (URI, Some(("HEPH_GCS_NOPE", "v")), "HEPH_GCS_NOPE"),
+        (
+            URI,
+            Some(("HEPH_GCS_BEARER_TOKEN", "v")),
+            "HEPH_GCS_BEARER_TOKEN",
+        ),
+    ] {
+        let e = build(&request(uri, "", vars.as_slice()), no_credential());
+        tells_no_secret(&e.err().expect("refused"), says);
+    }
+}
+
+/// The same once the cache is open: the store holds none of it to tell.
+#[tokio::test]
+async fn no_error_of_a_request_holds_the_uris_user_password_or_query() {
+    let fake = FakeGcs::start(BUCKET).await;
+    fake.state().private = true;
+    let uri = format!("gs://SECRETu:SECRETp@{BUCKET}/repo?key=SECRETq");
+    let vars = [("HEPH_GCS_BASE_URL", fake.base_url.as_str())];
+    let backend = build(&request(&uri, "", &vars), no_credential()).expect("open");
+    assert_eq!(backend.prefix().as_ref(), "repo");
+    let store = format!("{:?}", backend.store());
+    assert!(store.contains(BUCKET) && !store.contains("SECRET"));
+    let read = backend.read_small("k").await.expect_err("private");
+    let write = backend.write_small("k", b"v").await.expect_err("private");
+    let list = backend.list_names("k").await.expect_err("private");
+    for e in [read, write, list] {
+        tells_no_secret(&e, "repo/k");
+    }
+}
+
+/// An endpoint may hold a login too. The option is refused by its name; the
+/// environment's reaches the store, whose errors quote each request's URL.
+#[tokio::test]
+async fn no_error_holds_the_login_of_an_endpoint() {
+    let uri = format!("gs://{BUCKET}/repo");
+    let login = "http://SECRETu:SECRETp@h/?key=SECRETq".to_owned();
+    let option = OpenRequest {
+        options: [("endpoint".to_owned(), login)].into(),
+        ..request(&uri, "", &[])
+    };
+    let e = build(&option, no_credential()).err().expect("no option");
+    tells_no_secret(&e, "`endpoint`");
+
+    let fake = FakeGcs::start(BUCKET).await;
+    fake.state().private = true;
+    let login = fake.base_url.replace("http://", "http://SECRETu:SECRETp@");
+    let vars = [("HEPH_GCS_BASE_URL", login.as_str())];
+    let backend = build(&request(&uri, "", &vars), no_credential()).expect("open");
+    let store = format!("{:?}", backend.store());
+    let read = backend.read_small("k").await.expect_err("private");
+    let write = backend.write_small("k", b"v").await.expect_err("private");
+    let list = backend.list_names("k").await.expect_err("private");
+    for e in [read, write, list] {
+        tells_no_secret(&e, "repo/k");
+    }
+    assert!(!store.contains("SECRET"), "the store's debug output");
+
+    let vars = [("HEPH_GCS_BASE_URL", "http://SECRETu:SECRETp@h:port")];
+    let e = build(&request(&uri, "", &vars), no_credential());
+    tells_no_secret(&e.err().expect("refused"), "port");
+}
+
+/// An endpoint's query reaches the store as it always has: ahead of the
+/// object's path, since the client library appends that to the endpoint's
+/// text. A listing has a query of its own, which replaces it. A user part and
+/// a fragment reach nobody.
+#[tokio::test]
+async fn an_endpoints_query_is_sent_as_written() {
+    let fake = FakeGcs::start(BUCKET).await;
+    let login = fake.base_url.replace("//", "//SECRETu:SECRETp@");
+    let endpoint = format!("{login}/?token=SECRETsig&to=");
+    let vars = [("HEPH_GCS_BASE_URL", endpoint.as_str())];
+    // The client library sends no write without a credential.
+    let req = OpenRequest {
+        credentialed: true,
+        ..request(&format!("gs://{BUCKET}/repo"), "", &vars)
+    };
+    let backend = build(&req, material(&[("token", "T")])).expect("open");
+    // The fake knows no object at such a target, and answers each with a 404.
+    assert_eq!(backend.read_small("k").await.expect("a miss"), None);
+    let _missing = backend.write_small("k", b"v").await.expect_err("404");
+    assert!(!backend.exists("k").await.expect("a miss"));
+    let _missing = backend.list_names("k").await.expect_err("404");
+    let state = fake.state();
+    assert_eq!(state.auth, ["Bearer T"; 4], "the user part is no login");
+    assert_eq!(
+        state.targets,
+        [
+            "GET /?token=SECRETsig&to=/bucket/repo%2Fk",
+            "PUT /?token=SECRETsig&to=/bucket/repo%2Fk",
+            "HEAD /?token=SECRETsig&to=/bucket/repo%2Fk",
+            "GET /?list-type=2&prefix=repo%2Fk%2F",
+        ]
+    );
+}
+
+/// The query is sent, and object_store quotes each request's URL, so it is
+/// hidden in the errors of a store that refuses, fails or is not there, and
+/// in the store's debug output. What it stood in stays, and so does the kind.
+#[tokio::test]
+async fn no_error_holds_the_query_of_an_endpoint() {
+    let fake = FakeGcs::start(BUCKET).await;
+    for (answer, says) in [
+        (Some("403 Forbidden"), "403"),
+        (Some("500 Internal Server Error"), "500"),
+        (None, "error sending request"),
+    ] {
+        fake.state().always = answer;
+        let at = match answer {
+            Some(_) => fake.base_url.as_str(),
+            None => "http://127.0.0.1:1",
+        };
+        let endpoint = format!("{at}/?token=SECRETsig&to=");
+        let vars = [("HEPH_GCS_BASE_URL", endpoint.as_str())];
+        let req = OpenRequest {
+            credentialed: true,
+            ..request(&format!("gs://{BUCKET}/repo"), "", &vars)
+        };
+        let once = RetryConfig {
+            max_retries: 0,
+            ..Default::default()
+        };
+        let backend = build_retrying(&req, material(&[("token", "T")]), once).expect("open");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("blob");
+        std::fs::write(&file, b"v").expect("blob");
+        for e in [
+            backend.read_small("k").await.expect_err(says),
+            backend.get_to_file("k", &file).await.expect_err(says),
+            backend.write_small("k", b"v").await.expect_err(says),
+            backend.put_from_file("k", &file).await.expect_err(says),
+            backend.exists("k").await.expect_err(says),
+            backend.list_names("k").await.expect_err(says),
+        ] {
+            tells_no_secret(&e, says);
+            tells_no_secret(&e, at);
+        }
+        let read = backend.read_small("k").await.expect_err(says);
+        let refused = BackendFailure::kind_of(&read) == FailureKind::Auth;
+        assert_eq!(refused, says == "403", "{read:#}");
+        tells_no_secret(&read, "/?…/bucket/repo%2Fk");
+        let store = format!("{:?}", backend.store());
+        assert!(!store.contains("SECRET"), "the store's debug output");
+    }
 }

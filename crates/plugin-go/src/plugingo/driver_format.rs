@@ -385,7 +385,7 @@ impl ManagedDriver for GoFormatDriver {
     ) -> anyhow::Result<ManagedRunResponse> {
         let pkg_dir = &req.sandbox_pkg_dir;
         let def = req.request.target.def_de::<GoFormatDef>();
-        let runner = super::runner::runner_ref(req.request.request_id, def.runner.as_ref());
+        let runner = super::runner::runner_ref(&req.request, def.runner.as_ref());
         let (bin, env) = govet_bin_and_config(&req, &def.deps)?;
         let files = def.deps.staged_paths(&req, "")?;
         if files.is_empty() {
@@ -1000,13 +1000,15 @@ mod tests {
                     // Never read: the lookup goes through the list file.
                     content: Arc::new(hcore::hartifactcontent::FileContent::new("unused")),
                 },
+                hash: Default::default(),
                 origin_id: origin,
                 source_addr: hmodel::htaddr::parse_addr("//dep:x").expect("addr"),
                 filters: vec![],
                 annotations: Default::default(),
             },
-            list_path: Some(list),
+            list_path: Some(list.into()),
             unpack_root: std::path::PathBuf::new(),
+            stage: None,
         }
     }
 

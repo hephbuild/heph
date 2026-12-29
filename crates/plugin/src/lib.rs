@@ -17,6 +17,13 @@
         reason = "restriction/style lints scoped to production code; tests are exempt"
     )
 )]
+#![cfg_attr(
+    not(feature = "in-tree"),
+    allow(
+        unreachable_patterns,
+        reason = "an arm for a variant that an author's build doesn't know, where a crate below has `in-tree`"
+    )
+)]
 
 pub mod cache_backend;
 pub mod config;

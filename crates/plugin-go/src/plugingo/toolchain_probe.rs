@@ -377,10 +377,7 @@ impl ManagedDriver for GoToolchainProbeDriver {
                     ToolchainEventReason::ProbeCacheMiss,
                     host,
                 );
-                let runner = crate::plugingo::runner::runner_ref(
-                    req.request.request_id,
-                    def.runner.as_ref(),
-                );
+                let runner = crate::plugingo::runner::runner_ref(&req.request, def.runner.as_ref());
                 let ProbedGo { goroot, goversion } =
                     toolchain::probe_go_env(&go, &req.sandbox_dir, runner, ctoken)
                         .await
@@ -473,6 +470,7 @@ pub(crate) mod tests {
                     origin_id: TOOLCHAIN_TOOL_ORIGIN.to_string(),
                     content: Arc::new(hcore::hartifactcontent::FileContent::new("unused")),
                 },
+                hash: Default::default(),
                 origin_id: TOOLCHAIN_TOOL_ORIGIN.to_string(),
                 source_addr: hmodel::htaddr::parse_addr(TC).expect("addr"),
                 filters: vec![],
@@ -480,10 +478,11 @@ pub(crate) mod tests {
             },
             list_path,
             unpack_root: root.to_path_buf(),
+            stage: None,
         };
         let mut out = vec![input(
             hplugin::driver::inputartifact::Type::Dep,
-            Some(list.clone()),
+            Some(list.into()),
         )];
         if tree {
             out.push(input(hplugin::driver::inputartifact::Type::Support, None));

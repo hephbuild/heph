@@ -41,6 +41,10 @@ use std::time::Duration;
 /// What a test watches and steers.
 #[derive(Debug, Default)]
 pub struct Control {
+    /// Times the source was asked what its sign-in is.
+    pub decls: AtomicUsize,
+    /// The source fails to say what its sign-in is.
+    pub decl_fails: std::sync::atomic::AtomicBool,
     /// Logins entered.
     pub logins: AtomicUsize,
     /// What each login was asked, in order.
@@ -176,7 +180,7 @@ impl CredentialSource for FakeAccount {
         "account"
     }
 
-    fn yields(
+    async fn yields(
         &self,
         _config: &serde_json::Value,
         _kinds: &[MaterialKindDecl],
@@ -264,7 +268,12 @@ impl CredentialSource for FakeAccount {
 
 #[async_trait::async_trait]
 impl SignIn for FakeAccount {
-    fn decl(&self, config: &serde_json::Value) -> anyhow::Result<SignInDecl> {
+    async fn decl(&self, config: &serde_json::Value) -> anyhow::Result<SignInDecl> {
+        self.control.decls.fetch_add(1, Ordering::SeqCst);
+        anyhow::ensure!(
+            !self.control.decl_fails.load(Ordering::SeqCst),
+            "fake.account: no answer now"
+        );
         Ok(SignInDecl {
             state: vec![text(config, "session")?.to_owned()],
             pass_env: strings(config, "pass_env"),

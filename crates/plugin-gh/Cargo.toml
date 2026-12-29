@@ -28,7 +28,7 @@ serde_path_to_error = "0.1"
 rustc-hash = "2"
 # `heph.gh.release_asset` and the `asset_url` driver it declares.
 async-trait = "0.1.92"
-hdriver-support = { package = "driver-support", path = "../driver-support" }
+hdriver-support = { package = "driver-support", path = "../driver-support", features = ["in-tree"] }
 serde = { version = "1", features = ["derive"] }
 xxhash-rust = { version = "0.8.21", features = ["xxh3", "std"] }
 # Path segments of a release download URL (already in the tree through `url`).

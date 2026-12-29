@@ -1,4 +1,5 @@
 use super::*;
+use hplugin::credential::kit::testing::PresenterNow as CredentialPresenter;
 use hplugin::credential::kit::testing::{self, json, material, present_req, respond};
 use hplugin::credential::{HelperCall, MergePart, Reservations};
 use std::path::PathBuf;
@@ -44,20 +45,18 @@ fn the_declaration_and_a_render_pass_the_host_check() {
             serde_json::json!({}),
             serde_json::json!({"user": "deployer"}),
         ] {
-            let rendered = p
-                .present(&present_req("//auth:c", config, &m))
-                .expect("present");
+            let req = present_req("//auth:c", config, &m);
+            let rendered = hcore::blocking::block_on(p.present(&req)).expect("present");
             hplugin::credential::check_rendered(&component, &decl, &res, &rendered)
                 .expect("in bounds");
-            let merged = p
-                .merge(&MergeRequest {
-                    dir: "/s/.heph/auth/x/kubernetes".into(),
-                    parts: vec![MergePart {
-                        credential: "//auth:c".to_string(),
-                        sections: rendered.sections,
-                    }],
-                })
-                .expect("merge");
+            let merge = MergeRequest {
+                dir: "/s/.heph/auth/x/kubernetes".into(),
+                parts: vec![MergePart {
+                    credential: "//auth:c".to_string(),
+                    sections: rendered.sections,
+                }],
+            };
+            let merged = hcore::blocking::block_on(p.merge(&merge)).expect("merge");
             hplugin::credential::check_merged(&component, &decl, &res, &merged)
                 .expect("merged in bounds");
         }

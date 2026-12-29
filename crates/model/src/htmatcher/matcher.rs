@@ -65,6 +65,7 @@ impl MatchResult {
 /// name. Resolution requires the target's `def` because the output paths and
 /// their `codegen_tree` modes are only known after `Driver::parse`.
 #[derive(Debug, PartialEq, Eq, Clone)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub enum Matcher {
     Addr(Addr),
     Label(String),

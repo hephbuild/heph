@@ -271,8 +271,7 @@ impl ManagedDriver for GoHostToolchainDriver {
             },
             Some(regime),
         );
-        let runner =
-            crate::plugingo::runner::runner_ref(req.request.request_id, def.runner.as_ref());
+        let runner = crate::plugingo::runner::runner_ref(&req.request, def.runner.as_ref());
         let probed = toolchain::probe_go_env(&go, &req.sandbox_dir, runner, ctoken)
             .await
             .with_context(|| {

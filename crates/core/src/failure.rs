@@ -158,6 +158,11 @@ pub struct FailureRecord {
     /// them too, and ends with the presenter's remedy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_unreachable: Option<ClientUnreachableData>,
+    /// The target needs a feature that its plugin and this heph do not have
+    /// between them: which plugin, and which feature. The message says who
+    /// lacks it and what to do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_feature_absent: Option<PluginFeatureAbsentData>,
     /// What the run's refresh-ahead timer did before the run failed (R-D12):
     /// its `credential_refresh` events, oldest first, the last
     /// [`REFRESH_EVENTS_CAP`]. Empty for a run that armed no timer. Never
@@ -236,6 +241,38 @@ impl ClientUnreachableData {
             + endpoint.len()
             + runner.len()
             + reason.len()
+    }
+}
+
+/// A target that needs a feature its plugin's connection does not have
+/// ([`FailureRecord::plugin_feature_absent`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginFeatureAbsentData {
+    /// The plugin's name in the config.
+    pub plugin: String,
+    /// Its version, when its manifest was read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// The feature's name.
+    pub feature: String,
+    /// The reason's code, `plugin_lacks_feature`: an open set.
+    pub reason: String,
+    /// The side whose upgrade helps, `heph` or `plugin`, if one does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgrade: Option<String>,
+}
+
+impl PluginFeatureAbsentData {
+    fn text_len(&self) -> usize {
+        let Self {
+            plugin,
+            version,
+            feature,
+            reason,
+            upgrade,
+        } = self;
+        let optional = [version, upgrade].into_iter().flatten().map(String::len);
+        plugin.len() + feature.len() + reason.len() + optional.sum::<usize>()
     }
 }
 
@@ -339,6 +376,7 @@ impl FailureRecord {
             family_unbound: None,
             credential_walk: None,
             client_unreachable: None,
+            plugin_feature_absent: None,
             credential_refresh: Vec::new(),
         }
     }
@@ -430,6 +468,10 @@ impl FailureRecord {
                 .client_unreachable
                 .as_ref()
                 .map_or(0, ClientUnreachableData::text_len)
+            + self
+                .plugin_feature_absent
+                .as_ref()
+                .map_or(0, PluginFeatureAbsentData::text_len)
             + self
                 .credential_refresh
                 .iter()

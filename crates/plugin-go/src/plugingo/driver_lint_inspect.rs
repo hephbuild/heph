@@ -273,7 +273,7 @@ impl GoLintInspectDriver {
             OsString::from(format!("-heph-run-go={}", def.run_go)),
             OsString::from(format!("-heph-module={}", def.module_path)),
         ];
-        let runner = super::runner::runner_ref(req.request.request_id, def.runner.as_ref());
+        let runner = super::runner::runner_ref(&req.request, def.runner.as_ref());
         let pkg_dir = req.sandbox_pkg_dir.clone();
         let output = run_captured(
             std::path::Path::new(&bin),

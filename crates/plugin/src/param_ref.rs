@@ -21,6 +21,7 @@ pub const PARAM_OPEN: &str = "${param:";
 pub fn mentions(v: &Value) -> bool {
     match v {
         Value::String(s) => s.contains(PARAM_OPEN),
+        Value::Template(t) => t.text().contains(PARAM_OPEN),
         Value::List(items) => items.iter().any(mentions),
         Value::Map(m) => m.iter().any(|(k, v)| k.contains(PARAM_OPEN) || mentions(v)),
         _ => false,

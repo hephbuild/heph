@@ -221,6 +221,18 @@ pub fn reject_deferred_reference(s: &str) -> anyhow::Result<()> {
     )
 }
 
+/// [`reject_deferred_reference`] for a value a hand-written decoder matches
+/// on: a string in which heph found a reference arrives as
+/// [`Value::Template`], and a match on `Value::String` alone would call it a
+/// value of the wrong type.
+pub fn reject_deferred_value(v: &Value) -> anyhow::Result<()> {
+    match v {
+        Value::String(s) => reject_deferred_reference(s),
+        Value::Template(t) => reject_deferred_reference(t.text()),
+        _ => Ok(()),
+    }
+}
+
 impl FromSpecValue for String {
     fn from_spec_value(v: &Value) -> anyhow::Result<Self> {
         let s = parse_string(v)?
@@ -263,9 +275,7 @@ impl FromSpecValue for crate::driver::Resources {
 /// engine enforces it, and it must never reach a def hash.
 impl FromSpecValue for crate::driver::Timeout {
     fn from_spec_value(v: &Value) -> anyhow::Result<Self> {
-        if let Value::String(s) = v {
-            reject_deferred_reference(s)?;
-        }
+        reject_deferred_value(v)?;
         Self::from_value(v)
     }
 
@@ -279,9 +289,7 @@ impl FromSpecValue for crate::driver::Timeout {
 /// engine measures it; it must never reach a def hash.
 impl FromSpecValue for crate::driver::MaxAgeLocal {
     fn from_spec_value(v: &Value) -> anyhow::Result<Self> {
-        if let Value::String(s) = v {
-            reject_deferred_reference(s)?;
-        }
+        reject_deferred_value(v)?;
         Self::from_value(v)
     }
 
@@ -562,7 +570,7 @@ impl FromSpecValue for std::collections::HashMap<String, String> {
 /// literally `${read://a:b}`.
 impl FromSpecValue for std::collections::HashMap<String, crate::driver::Deferred<String>> {
     fn from_spec_value(v: &Value) -> anyhow::Result<Self> {
-        if let Value::String(_) = v {
+        if let Value::String(_) | Value::Template(_) = v {
             anyhow::bail!(
                 "invalid: expected {{string: string}} (NAME: value), got: {}; a variable needs a name, as in {{\"NAME\": {}}}",
                 v.render(),
@@ -728,6 +736,53 @@ mod tests {
 
     /// An env-shaped map takes a reference in a value, never in a key, and no
     /// bare string: a variable needs a name (OPT-06).
+    /// A reference heph split off is refused by every field that takes none,
+    /// with the same words as one that arrives as text: a decoder that
+    /// matches on `Value::String` must not call it a wrong type.
+    #[test]
+    fn string_field_refuses() {
+        use crate::driver::targetdef::DependentsKey;
+        use crate::driver::{Deferred, MaxAgeLocal, Timeout};
+        let text = "${read://infra:role}";
+        let split = || {
+            Value::Template(Box::new(
+                hcore::references::Template::of(text).expect("splits"),
+            ))
+        };
+        fn check<T: FromSpecValue>(v: Value) {
+            let err = T::from_spec_value(&v).err().expect("refused");
+            assert!(
+                format!("{err:#}").contains("this field does not accept one"),
+                "{}: {err:#}",
+                std::any::type_name::<T>()
+            );
+        }
+        for v in [split(), Value::String(text.to_owned())] {
+            check::<String>(v.clone());
+            check::<Option<String>>(v.clone());
+            check::<Vec<String>>(Value::List(vec![v.clone()]));
+            check::<HashMap<String, String>>(Value::Map(HashMap::from([(
+                "k".to_owned(),
+                v.clone(),
+            )])));
+            check::<Timeout>(v.clone());
+            check::<MaxAgeLocal>(v.clone());
+            check::<DependentsKey>(v.clone());
+            // A bare string is no environment.
+            let env = HashMap::<String, Deferred<String>>::from_spec_value(&v).expect_err("bare");
+            assert!(
+                format!("{env:#}").contains("a variable needs a name"),
+                "{env:#}"
+            );
+            assert_eq!(
+                Deferred::<String>::from_spec_value(&v)
+                    .expect("takes one")
+                    .raw(),
+                text
+            );
+        }
+    }
+
     #[test]
     fn a_deferred_env_map_accepts_references_in_values_only() {
         use crate::driver::Deferred;

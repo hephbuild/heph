@@ -25,6 +25,7 @@
     )
 )]
 
+mod cache_uri;
 mod config_yaml;
 mod entry_at;
 mod home_dir;
@@ -33,6 +34,7 @@ mod root;
 mod schema;
 mod unknown;
 
+pub use cache_uri::shown_cache_uri;
 pub use config_yaml::*;
 pub use entry_at::{LinePart, PluginsBlock, plugin_entry_at, plugins_block};
 pub use home_dir::{DEFAULT_HOME_DIR, HEPH_DIR_PREFIX, HomeDir, NonUtf8HomeDir, normalize};

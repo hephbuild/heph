@@ -9821,6 +9821,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         fn value(v: &Value, out: &mut String) {
             match v {
                 Value::String(s) => out.push_str(&format!("{s:?}")),
+                Value::Template(t) => out.push_str(&format!("{:?}", t.text())),
                 Value::Bool(b) => out.push_str(&b.to_string()),
                 Value::Int(i) => out.push_str(&i.to_string()),
                 Value::Uint(u) => out.push_str(&u.to_string()),

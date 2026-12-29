@@ -11,7 +11,7 @@ hcore = { package = "core", path = "../core" }
 hmodel = { package = "model", path = "../model" }
 hplugin = { package = "plugin", path = "../plugin" }
 hproc = { package = "proc", path = "../proc" }
-hdriver-support = { package = "driver-support", path = "../driver-support" }
+hdriver-support = { package = "driver-support", path = "../driver-support", features = ["in-tree"] }
 anyhow = "1.0.104"
 async-trait = "0.1"
 serde = { version = "1.0", features = ["derive"] }

@@ -162,7 +162,7 @@ type RestoreFn = Arc<dyn Fn() + Send + Sync>;
 
 /// Closure that puts the terminal back into cooked mode, registered by
 /// whichever raw-mode session (the TUI) is currently active. The second
-/// Ctrl-C hard-exits via `process::exit`, which runs no destructors — the
+/// Ctrl-C hard-exits via `_exit`, which runs no destructors — the
 /// registered closure is the only thing that still runs on that path, so it
 /// must be self-contained: no crossterm (whose own raw-mode mutex it may
 /// already be holding), no writes when nothing was ever recorded (a
@@ -215,7 +215,7 @@ pub fn clear_terminal_restore() {
 
 /// Invoke the registered restore closure, if any. A no-op when no raw-mode
 /// session is active — safe to call unconditionally right before a hard
-/// `process::exit`.
+/// `_exit`.
 ///
 /// Clones the `Arc` and drops the lock before calling `f()`: `Mutex` is
 /// non-reentrant, so invoking the closure while still holding the guard
@@ -228,6 +228,24 @@ pub fn restore_terminal() {
         .clone();
     if let Some(f) = f {
         f();
+    }
+}
+
+/// The process is about to run its exit handlers: say what it waits for if they
+/// take longer than a second.
+///
+/// Each plugin's library has one, which waits up to 10 seconds for the `Drop`s
+/// its author's code has begun. Only the library knows of them, so the line
+/// names no plugin. A thread of its own says it: the one that ends the process
+/// is inside those handlers. It ends with the process.
+pub fn say_if_exit_waits() {
+    let named = std::thread::Builder::new().name("heph-exit-notice".to_owned());
+    let started = named.spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        tracing::info!("waiting for plugins to finish, up to 10s each; press Ctrl-C to exit now");
+    });
+    if let Err(error) = started {
+        tracing::debug!(%error, "no thread to say what the exit waits for");
     }
 }
 

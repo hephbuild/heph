@@ -52,15 +52,15 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
-/// Which runner an exec goes through, and the request it is resolved in.
+/// Which runner an exec goes through, and the run that asks for it.
 ///
 /// Carries an *address*, never a config: the config lives in the runner
-/// target's output and is read by the host (see [`RunnerHost`]). `request_id`
-/// scopes that resolution to the in-flight request, so the host can reach the
-/// right engine state.
+/// target's output and is read by the host (see [`RunnerHost`]). `run_id` is
+/// the run's own (`hplugin::driver::RunRequest::run_id`): the host resolves
+/// the runner for that run, and only when the run's target declares it.
 #[derive(Debug, Clone, Copy)]
 pub struct RunnerRef<'a> {
-    pub request_id: &'a str,
+    pub run_id: &'a str,
     /// `None` is the builtin `local` runner: spawn directly on this host.
     ///
     /// The ref as the target declared it, `|group` included: a runner is read
@@ -83,7 +83,7 @@ impl RunnerRef<'static> {
     /// value nobody reads.
     pub fn local() -> Self {
         Self {
-            request_id: "",
+            run_id: "",
             addr: None,
             prepared: None,
         }
@@ -92,9 +92,9 @@ impl RunnerRef<'static> {
 
 impl<'a> RunnerRef<'a> {
     /// A runner named by target address.
-    pub fn target(request_id: &'a str, addr: &'a TargetAddr) -> Self {
+    pub fn target(run_id: &'a str, addr: &'a TargetAddr) -> Self {
         Self {
-            request_id,
+            run_id,
             addr: Some(addr),
             prepared: None,
         }
@@ -103,7 +103,7 @@ impl<'a> RunnerRef<'a> {
     /// A runner its caller has already resolved (see [`PreparedRunner`]).
     pub fn prepared(runner: &'a PreparedRunner) -> Self {
         Self {
-            request_id: "",
+            run_id: "",
             addr: Some(&runner.addr),
             prepared: Some(runner),
         }
@@ -170,12 +170,33 @@ impl std::fmt::Debug for PreparedRunner {
 /// `args`/`env`/`cwd` stay in OS-string form end to end: a non-UTF-8 env value
 /// or path is legal on every supported target, and lossy conversion here would
 /// corrupt it invisibly.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` is hand-written, since a credential is presented in `env`: it shows
+/// the variables' names and how many arguments there are, and never a value.
+#[derive(Clone, PartialEq, Eq)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct SpecRewrite {
     pub program: PathBuf,
     pub args: Vec<OsString>,
     pub env: Vec<(OsString, OsString)>,
     pub cwd: PathBuf,
+}
+
+impl std::fmt::Debug for SpecRewrite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            program,
+            args,
+            env,
+            cwd,
+        } = self;
+        f.debug_struct("SpecRewrite")
+            .field("program", program)
+            .field("args_count", &args.len())
+            .field("env_names", &env.iter().map(|(k, _)| k).collect::<Vec<_>>())
+            .field("cwd", cwd)
+            .finish()
+    }
 }
 
 /// How `PATH` is composed when the target may not be the one supplying it.
@@ -199,6 +220,7 @@ pub struct SpecRewrite {
 /// put `/usr/bin` ahead of the environment the target asked to run in, and a
 /// host-installed tool would quietly shadow the runner's.
 #[derive(Debug, Clone, Default)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct PathPolicy {
     /// Entries that lead wherever the target runs — its declared tools.
     pub prefix: Vec<OsString>,
@@ -219,6 +241,23 @@ pub struct PathPolicy {
     /// is the target's own, and lives on paths the runner is responsible for
     /// making visible) and not the suffix.
     pub suffix: Vec<OsString>,
+}
+
+impl PathPolicy {
+    pub fn with_prefix(mut self, prefix: Vec<OsString>) -> Self {
+        self.prefix = prefix;
+        self
+    }
+
+    pub fn with_fallback(mut self, fallback: impl Into<OsString>) -> Self {
+        self.fallback = Some(fallback.into());
+        self
+    }
+
+    pub fn with_suffix(mut self, suffix: Vec<OsString>) -> Self {
+        self.suffix = suffix;
+        self
+    }
 }
 
 /// The `PATH` key, as an `OsStr` comparison target.
@@ -255,6 +294,22 @@ pub fn join_path(fragments: impl IntoIterator<Item = OsString>) -> Option<OsStri
 }
 
 impl SpecRewrite {
+    /// A runner changes the one that it is handed, so that what it doesn't
+    /// know of is kept.
+    pub fn new(
+        program: PathBuf,
+        args: Vec<OsString>,
+        env: Vec<(OsString, OsString)>,
+        cwd: PathBuf,
+    ) -> Self {
+        Self {
+            program,
+            args,
+            env,
+            cwd,
+        }
+    }
+
     /// Split the rewritable half out of a spec, leaving the descriptors and the
     /// process-group flags behind.
     fn split(spec: &proc_exec::Spec) -> Self {
@@ -284,7 +339,7 @@ impl SpecRewrite {
 /// here would close a dependency cycle.
 #[async_trait::async_trait]
 pub trait RunnerHost: Send + Sync {
-    /// Whether this host can resolve `request_id`.
+    /// Whether this host can resolve `run_id`.
     ///
     /// **This exists for the test harness.** A shipped `heph` runs one command
     /// per process and constructs exactly one engine, so the installed list
@@ -302,7 +357,7 @@ pub trait RunnerHost: Send + Sync {
     /// A plugin cdylib never has more than one either: its registry holds a
     /// single forwarder to the host, which claims every request because the
     /// routing happens on the far side.
-    fn owns(&self, request_id: &str) -> bool;
+    fn owns(&self, run_id: &str) -> bool;
 
     /// Whether the engine behind this host is still alive.
     ///
@@ -311,8 +366,8 @@ pub trait RunnerHost: Send + Sync {
     /// that builds dozens would otherwise keep every dead one on the list.
     fn alive(&self) -> bool;
 
-    /// Rewrite `rewrite` for the runner at `addr`, within request `request_id`.
-    /// `tty` is [`registry::RunnerCtx::tty`]: the target runs on a terminal.
+    /// Rewrite `rewrite` for the runner at `addr`, within the run `run_id`,
+    /// whose target must declare that runner. `tty` is [`registry::RunnerCtx::tty`]: the target runs on a terminal.
     ///
     /// `addr` is the ref as declared; a host fails one that carries a
     /// `|group`, since a runner is read whole.
@@ -321,12 +376,30 @@ pub trait RunnerHost: Send + Sync {
     /// async and may be slow on first use for a given runner.
     async fn prepare(
         &self,
-        request_id: &str,
+        run_id: &str,
         addr: &TargetAddr,
         rewrite: SpecRewrite,
         tty: bool,
         ctoken: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<PrepareOutcome>;
+
+    /// What to start instead of `command`, as it is: [`prepare`](Self::prepare), with `PATH` put
+    /// together by `path`. The `PATH` in `command` starts with `path`'s prefix already.
+    ///
+    /// A host that stands for heph's in a plugin has heph do all of it.
+    async fn prepare_command(
+        &self,
+        run_id: &str,
+        addr: &TargetAddr,
+        command: SpecRewrite,
+        path: &PathPolicy,
+        tty: bool,
+        ctoken: &(dyn Cancellable + Send + Sync),
+    ) -> anyhow::Result<SpecRewrite> {
+        let declared = get_env(&command.env, "PATH");
+        let outcome = self.prepare(run_id, addr, command, tty, ctoken).await?;
+        Ok(finish(path, declared, outcome))
+    }
 }
 
 /// What a runner did, beyond the rewrite itself.
@@ -383,13 +456,10 @@ pub fn host_installed() -> bool {
     hosts().lock().map(|l| !l.is_empty()).unwrap_or(false)
 }
 
-/// The host that owns `request_id`, if one is installed here.
-fn host_for(request_id: &str) -> Option<Arc<dyn RunnerHost>> {
+/// The host that owns `run_id`, if one is installed here.
+fn host_for(run_id: &str) -> Option<Arc<dyn RunnerHost>> {
     let list = hosts().lock().ok()?;
-    list.iter()
-        .rev()
-        .find(|h| h.owns(request_id))
-        .map(Arc::clone)
+    list.iter().rev().find(|h| h.owns(run_id)).map(Arc::clone)
 }
 
 /// Run one `prepare` against the host installed in *this* component, on behalf
@@ -407,21 +477,41 @@ fn host_for(request_id: &str) -> Option<Arc<dyn RunnerHost>> {
 /// and each would have to tear down its own. The host owns the pool; a plugin
 /// sends a spec and gets a spec.
 pub async fn prepare_for_plugin(
-    request_id: &str,
+    run_id: &str,
     addr: &TargetAddr,
     rewrite: SpecRewrite,
     tty: bool,
     ctoken: &(dyn Cancellable + Send + Sync),
 ) -> anyhow::Result<PrepareOutcome> {
-    let host = host_for(request_id).ok_or_else(|| {
+    let host = host_of_plugins(run_id, addr)?;
+    host.prepare(run_id, addr, rewrite, tty, ctoken).await
+}
+
+fn host_of_plugins(run_id: &str, addr: &TargetAddr) -> anyhow::Result<Arc<dyn RunnerHost>> {
+    host_for(run_id).ok_or_else(|| {
         anyhow::anyhow!(
-            "exec runner {}: no runner host owns request '{}' on the host side of the plugin \
-             seam",
+            "exec runner {}: no runner host knows a run '{}' on the host side of the plugin seam. \
+             A runner is resolved while the target that declares it runs",
             addr,
-            request_id,
+            run_id,
         )
-    })?;
-    host.prepare(request_id, addr, rewrite, tty, ctoken).await
+    })
+}
+
+/// What a plugin's run starts instead of `command`: [`prepare_for_plugin`], with `PATH` put together
+/// too, so that the plugin adds nothing. `path` is what its driver says of `PATH`; the prefix is in
+/// `command` already.
+pub async fn prepare_command(
+    run_id: &str,
+    addr: &TargetAddr,
+    command: SpecRewrite,
+    path: &PathPolicy,
+    tty: bool,
+    ctoken: &(dyn Cancellable + Send + Sync),
+) -> anyhow::Result<SpecRewrite> {
+    let host = host_of_plugins(run_id, addr)?;
+    host.prepare_command(run_id, addr, command, path, tty, ctoken)
+        .await
 }
 
 /// Resolve the runner and rewrite the spec in place.
@@ -479,47 +569,44 @@ async fn prepare(
         set_path(&mut spec.env, carried);
     }
 
-    let outcome = match runner.prepared {
+    let command = match runner.prepared {
         // Resolved by the caller: its own registry, no host and no request.
         Some(prepared) => {
-            prepared
+            let outcome = prepared
                 .registry
                 .prepare(
+                    None,
                     &addr.r#ref.format(),
                     &prepared.config,
                     SpecRewrite::split(spec),
                     tty,
                     ctoken,
                 )
-                .await?
+                .await?;
+            finish(path, declared, outcome)
         }
         None => {
-            resolve_host(runner.request_id, addr)?
-                .prepare(
-                    runner.request_id,
-                    addr,
-                    SpecRewrite::split(spec),
-                    tty,
-                    ctoken,
-                )
+            let host = resolve_host(runner.run_id, addr)?;
+            let command = SpecRewrite::split(spec);
+            host.prepare_command(runner.run_id, addr, command, path, tty, ctoken)
                 .await?
         }
     };
-    finish_prepare(spec, path, declared, outcome);
+    command.apply(spec);
     Ok(())
 }
 
-/// The installed host that owns `request_id`, or the error that says why
+/// The installed host that owns `run_id`, or the error that says why
 /// none does.
-fn resolve_host(request_id: &str, addr: &TargetAddr) -> anyhow::Result<Arc<dyn RunnerHost>> {
-    host_for(request_id).ok_or_else(|| {
+fn resolve_host(run_id: &str, addr: &TargetAddr) -> anyhow::Result<Arc<dyn RunnerHost>> {
+    host_for(run_id).ok_or_else(|| {
         if host_installed() {
             anyhow::anyhow!(
-                "target requests exec runner {} but no installed runner host owns request '{}'. \
-                 The runner is resolved while the target that named it is executing, so this \
-                 means the request was dropped mid-execution.",
+                "target requests exec runner {} but no installed runner host knows a run '{}'. A \
+                 runner is resolved while the target that declares it runs, by the run's own id \
+                 (`RunRequest::run_id`).",
                 addr,
-                request_id,
+                run_id,
             )
         } else {
             anyhow::anyhow!(
@@ -534,21 +621,18 @@ fn resolve_host(request_id: &str, addr: &TargetAddr) -> anyhow::Result<Arc<dyn R
     })
 }
 
-/// Apply a runner's rewrite to `spec` and compose its `PATH` around it.
-fn finish_prepare(
-    spec: &mut proc_exec::Spec,
-    path: &PathPolicy,
-    declared: Option<OsString>,
-    outcome: PrepareOutcome,
-) {
-    let supplies_environment = outcome.supplies_environment;
-    outcome.rewrite.apply(spec);
+/// A runner's rewrite, with its `PATH` composed around it.
+fn finish(path: &PathPolicy, declared: Option<OsString>, outcome: PrepareOutcome) -> SpecRewrite {
+    let PrepareOutcome {
+        mut rewrite,
+        supplies_environment,
+    } = outcome;
 
     // Whatever the runner put there, minus what was already there — i.e. the
     // runner's own contribution.
-    let provided = get_env(&spec.env, "PATH").filter(|now| Some(now) != declared.as_ref());
+    let provided = get_env(&rewrite.env, "PATH").filter(|now| Some(now) != declared.as_ref());
     compose_path(
-        &mut spec.env,
+        &mut rewrite.env,
         path,
         declared,
         // An agent runner's environment lives in the agent, not here, so there
@@ -558,9 +642,10 @@ fn finish_prepare(
         !supplies_environment,
     );
     if let Some(provided) = provided {
-        append_path(&mut spec.env, std::iter::once(provided));
+        append_path(&mut rewrite.env, std::iter::once(provided));
     }
-    finish_suffix(&mut spec.env, path, supplies_environment);
+    finish_suffix(&mut rewrite.env, path, supplies_environment);
+    rewrite
 }
 
 /// Put [`PathPolicy::suffix`] last, behind the environment the target runs in.
@@ -734,9 +819,16 @@ pub async fn spawn_io_with_path(
 
 /// What [`spawn_io`] actually tried to execute, for the caller's error message.
 #[derive(Debug, Clone)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct SpawnedAs {
     pub program: PathBuf,
     pub cwd: PathBuf,
+}
+
+impl SpawnedAs {
+    pub fn new(program: PathBuf, cwd: PathBuf) -> Self {
+        Self { program, cwd }
+    }
 }
 
 #[cfg(test)]
@@ -1022,6 +1114,66 @@ mod tests {
         let msg = format!("{err:#}");
         assert!(msg.contains("no runner host is installed"), "{msg}");
         assert!(msg.contains("//tools:runner"), "{msg}");
+    }
+
+    /// heph puts a plugin's `PATH` together with no policy of the plugin's, from one that has the
+    /// target's tools already. It comes to what heph's own driver gets with those tools as its prefix.
+    #[test]
+    fn a_plugins_path_is_that_of_hephs_own_driver() {
+        for (tools, own, runners, wanted) in [
+            ("/t", Some("/own"), Some("/r:/t"), Some("/t:/own:/r")),
+            ("/t", None, Some("/r"), Some("/t:/r")),
+            ("/t", None, None, Some("/t")),
+            ("", None, Some("/r"), Some("/r")),
+            ("", None, None, None),
+        ] {
+            let policy = PathPolicy {
+                prefix: vec![os(tools)],
+                ..PathPolicy::default()
+            };
+            let own = own.map(os);
+            let carried = carried_path(&policy, own.as_ref());
+            for supplies_environment in [false, true] {
+                // The runner has its own `PATH`, or leaves the one it was given.
+                let path = runners.map(os).or_else(|| carried.clone());
+                let outcome = || PrepareOutcome {
+                    rewrite: SpecRewrite {
+                        program: PathBuf::from("/bin/tool"),
+                        args: Vec::new(),
+                        env: path.iter().map(|path| (os("PATH"), path.clone())).collect(),
+                        cwd: PathBuf::from("/work"),
+                    },
+                    supplies_environment,
+                };
+                let plugins = finish(&PathPolicy::default(), carried.clone(), outcome());
+                let hephs = finish(&policy, own.clone(), outcome());
+                assert_eq!(get_env(&plugins.env, "PATH"), wanted.map(os));
+                assert_eq!(get_env(&hephs.env, "PATH"), wanted.map(os));
+            }
+        }
+    }
+
+    #[test]
+    fn debug_shows_no_value_of_a_command() {
+        let rewrite = SpecRewrite {
+            program: PathBuf::from("/bin/tool"),
+            args: vec![os("--token=sup3r-secret")],
+            env: vec![(os("TOKEN"), os("sup3r-secret"))],
+            cwd: PathBuf::from("/work"),
+        };
+        let outcome = PrepareOutcome {
+            rewrite: rewrite.clone(),
+            supplies_environment: false,
+        };
+        for shown in [
+            format!("{rewrite:?}"),
+            format!("{outcome:?}"),
+            format!("{outcome:#?}"),
+        ] {
+            assert!(shown.contains("TOKEN"), "{shown}");
+            assert!(shown.contains("/bin/tool"), "{shown}");
+            assert!(!shown.contains("sup3r"), "{shown}");
+        }
     }
 
     /// A prepared runner dispatches through the registry it carries: it

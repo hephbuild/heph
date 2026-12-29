@@ -1717,6 +1717,57 @@ mod tests {
         }
     }
 
+    /// What a member has of the annotations heph reads itself, each a typed field in the plugin
+    /// protocol, when the consumer's reference to the group and the member both have some.
+    #[test]
+    fn typed_fields_through_groups() {
+        use crate::engine::driver::targetdef::{SOURCE_MAP_ANNOTATION, TOOL_HINT_ANNOTATION};
+        use hdriver_support::stage::{READ_ONLY_ANNOTATION, STAGE_PER_FILE_ANNOTATION};
+        const UNPACK_ROOT: &str = "unpack_root";
+        const PER_FILE: (&str, &str) = (STAGE_PER_FILE_ANNOTATION, "true");
+        const READ_ONLY: (&str, &str) = (READ_ONLY_ANNOTATION, "true");
+        const MAPPED: (&str, &str) = (SOURCE_MAP_ANNOTATION, "true");
+        type Annotations = [(&'static str, &'static str)];
+        let rows: [(&Annotations, &Annotations, &Annotations); 9] = [
+            // One staging has both.
+            (&[PER_FILE], &[READ_ONLY], &[PER_FILE, READ_ONLY]),
+            (&[READ_ONLY], &[], &[READ_ONLY]),
+            (&[], &[READ_ONLY], &[READ_ONLY]),
+            // Either puts it in the source map.
+            (&[MAPPED], &[], &[MAPPED]),
+            (&[], &[MAPPED], &[MAPPED]),
+            // The member knows its own tool, and its driver's own annotations.
+            (
+                &[(TOOL_HINT_ANNOTATION, "consumer"), ("own", "consumer")],
+                &[(TOOL_HINT_ANNOTATION, "member"), ("own", "member")],
+                &[(TOOL_HINT_ANNOTATION, "member"), ("own", "member")],
+            ),
+            (
+                &[(UNPACK_ROOT, "consumer")],
+                &[],
+                &[(UNPACK_ROOT, "consumer")],
+            ),
+            (&[], &[(UNPACK_ROOT, "member")], &[(UNPACK_ROOT, "member")]),
+            // Today's answer, and not the one to keep: PR 4 of the plugin protocol merges typed
+            // fields, and there the consumer's root wins. Turn this row round with it.
+            (
+                &[(UNPACK_ROOT, "consumer")],
+                &[(UNPACK_ROOT, "member")],
+                &[(UNPACK_ROOT, "member")],
+            ),
+        ];
+        for (consumer, member, expected) in rows {
+            let routing = ParentOverride::of(&input("//p:G", "x", consumer));
+            let member = input("//p:a", "group:0", member);
+            let expected = input("//p:a", "x", expected).annotations;
+            assert_eq!(routing.apply(&member).annotations, expected);
+            // A group in the group says as much as the member itself.
+            let inner = routing.nested(&member);
+            let plain = input("//p:b", "group:0", &[]);
+            assert_eq!(inner.apply(&plain).annotations, expected);
+        }
+    }
+
     fn strings(items: &[&str]) -> Value {
         Value::List(
             items

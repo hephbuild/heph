@@ -82,6 +82,7 @@ auth login	sign_in.selections	[object]	free	default
 auth login	sign_in.selections[].from	"declared"	free	default
 auth login	sign_in.selections[].from	"env"	free	default
 auth login	sign_in.selections[].from	"only"	free	default
+auth login	sign_in.selections[].from	"other"	free	default
 auth login	sign_in.selections[].from	"prompt"	free	default
 auth login	sign_in.selections[].from	"stored"	free	default
 auth login	sign_in.selections[].from	string	free	default
@@ -123,6 +124,7 @@ auth status	sign_in.selections	[object]	free	default
 auth status	sign_in.selections[].from	"declared"	free	default
 auth status	sign_in.selections[].from	"env"	free	default
 auth status	sign_in.selections[].from	"only"	free	default
+auth status	sign_in.selections[].from	"other"	free	default
 auth status	sign_in.selections[].from	"prompt"	free	default
 auth status	sign_in.selections[].from	"stored"	free	default
 auth status	sign_in.selections[].from	string	free	default

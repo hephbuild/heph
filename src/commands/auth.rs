@@ -447,6 +447,8 @@ pub enum ChoiceFromView {
     Only,
     /// Asked at the terminal.
     Prompt,
+    /// The plugin named an origin this heph has no word for.
+    Other,
 }
 
 impl From<ChoiceFrom> for ChoiceFromView {
@@ -457,6 +459,7 @@ impl From<ChoiceFrom> for ChoiceFromView {
             ChoiceFrom::Stored => Self::Stored,
             ChoiceFrom::Only => Self::Only,
             ChoiceFrom::Prompt => Self::Prompt,
+            ChoiceFrom::Other => Self::Other,
         }
     }
 }
@@ -469,6 +472,7 @@ impl ChoiceFromView {
             Self::Stored => "stored",
             Self::Only => "the only option",
             Self::Prompt => "chosen",
+            Self::Other => "origin unknown",
         }
     }
 }
@@ -1140,7 +1144,8 @@ async fn row_state(
                 .iter()
                 .filter_map(|s| def.sources.get(s.index).map(|src| (s, src)))
                 .find(|(s, src)| {
-                    s.sign_in_repairs && engine.has_sign_in(src) || !source_login(src).is_empty()
+                    // Known: the walk asked before it said so.
+                    s.sign_in_repairs && engine.known_sign_in(src) || !source_login(src).is_empty()
                 });
             match repairable {
                 Some((step, src)) => {
@@ -1494,16 +1499,18 @@ async fn explain_refresh(
             None,
         );
     };
-    let plan = def
+    let present = def
         .sources
         .get(index)
         .with_context(|| format!("{addr} has no source {}", index + 1))
-        .and_then(|source| def.presentation_for(source))
-        .and_then(|present| {
-            engine
-                .predict_refresh(addr, present, &material, acquired_at)
-                .context("rendering the presentation to predict its refresh")
-        });
+        .and_then(|source| def.presentation_for(source));
+    let plan = match present {
+        Ok(present) => engine
+            .predict_refresh(addr, present, &material, acquired_at)
+            .await
+            .context("rendering the presentation to predict its refresh"),
+        Err(e) => Err(e),
+    };
     match plan {
         Ok(plan) => explain_prediction(&plan, &material, from),
         Err(err) => (
@@ -1834,41 +1841,42 @@ async fn explain_steps(
     // names the `.hephconfig` entry to add, as `run` does.
     engine.check_presenter_plugins(addr, def)?;
     let walk = engine.walk_chain(rs, addr, def).await?;
-    walk.iter()
-        .map(|s| {
-            let source = def
-                .sources
-                .get(s.index)
-                .with_context(|| format!("{addr} has no source {}", s.index + 1))?;
-            let kinds = engine
-                .source_kinds(addr, def, source)
-                .with_context(|| format!("{addr}: source {} ({})", s.index + 1, s.label))?;
-            let (yields_fields, yields_at_acquire) = match &kinds.yields {
-                Yield::Fields(f) | Yield::Files(f) => (f.iter().cloned().collect(), false),
-                Yield::Deferred => (Vec::new(), true),
-            };
-            Ok(ExplainStep {
-                index: s.index,
-                source: s.label.clone(),
-                chosen: s.skipped.is_none(),
-                skipped: s.skipped.clone(),
-                hint: s.hint.clone(),
-                yields: kinds.kind,
-                yields_fields,
-                yields_at_acquire,
-                presenters: kinds
-                    .presenters
-                    .into_iter()
-                    .map(|p| ExplainPresenter {
-                        presenter: p.component,
-                        accepts_any: p.accepts.is_none(),
-                        accepts: p.accepts.unwrap_or_default(),
-                    })
-                    .collect(),
-                program: ProgramFrom::of(source),
-            })
-        })
-        .collect()
+    let mut steps = Vec::with_capacity(walk.len());
+    for s in &walk {
+        let source = def
+            .sources
+            .get(s.index)
+            .with_context(|| format!("{addr} has no source {}", s.index + 1))?;
+        let kinds = engine
+            .source_kinds(rs, addr, def, source)
+            .await
+            .with_context(|| format!("{addr}: source {} ({})", s.index + 1, s.label))?;
+        let (yields_fields, yields_at_acquire) = match &kinds.yields {
+            Yield::Fields(f) | Yield::Files(f) => (f.iter().cloned().collect(), false),
+            Yield::Deferred => (Vec::new(), true),
+        };
+        steps.push(ExplainStep {
+            index: s.index,
+            source: s.label.clone(),
+            chosen: s.skipped.is_none(),
+            skipped: s.skipped.clone(),
+            hint: s.hint.clone(),
+            yields: kinds.kind,
+            yields_fields,
+            yields_at_acquire,
+            presenters: kinds
+                .presenters
+                .into_iter()
+                .map(|p| ExplainPresenter {
+                    presenter: p.component,
+                    accepts_any: p.accepts.is_none(),
+                    accepts: p.accepts.unwrap_or_default(),
+                })
+                .collect(),
+            program: ProgramFrom::of(source),
+        });
+    }
+    Ok(steps)
 }
 
 /// [`ExplainView::caches`]: every remote cache that names `addr`, in config
@@ -2315,13 +2323,14 @@ async fn login_body(
         let mut chosen_signed_in = false;
         if let Some(step) = chosen.and_then(|i| walk.get(i))
             && let Some(src) = def.sources.get(step.index)
-            && engine.has_sign_in(src)
+            // Known: the walk that chose it asked.
+            && engine.known_sign_in(src)
         {
             rejudge = Some((step.index, src));
             if flags.force {
                 engine.forget_credential(addr)?;
                 due.push(step.index);
-            } else if flags.rechoose && signs_in_itself(&engine, src)? {
+            } else if flags.rechoose && signs_in_itself(&engine, &rs, src).await? {
                 due.push(step.index);
             } else {
                 let fails = match engine.acquire_credential_usable(&rs, addr, def).await {
@@ -2343,7 +2352,7 @@ async fn login_body(
         if flags.rechoose {
             let mut chooses = false;
             for src in due.iter().filter_map(|&i| def.sources.get(i)) {
-                chooses |= signs_in_itself(&engine, src)?;
+                chooses |= signs_in_itself(&engine, &rs, src).await?;
             }
             if !chooses {
                 say(
@@ -2363,7 +2372,7 @@ async fn login_body(
         {
             // A source that signs in itself: the engine drives its login,
             // under its state's lock, with this process's terminal.
-            if let Some(sign_in) = engine.source_sign_in(src)? {
+            if let Some(sign_in) = engine.source_sign_in(&rs, src).await? {
                 let first = states.insert((
                     src.component().unwrap_or_default().to_owned(),
                     sign_in.state.digest().to_owned(),
@@ -2566,8 +2575,12 @@ fn login_failures(
 }
 
 /// Whether `src` signs in itself (and so may make choices).
-fn signs_in_itself(engine: &Engine, src: &SourceDecl) -> anyhow::Result<bool> {
-    Ok(engine.sign_in_decl(src)?.is_some())
+async fn signs_in_itself(
+    engine: &Engine,
+    rs: &crate::engine::request_state::RequestState,
+    src: &SourceDecl,
+) -> anyhow::Result<bool> {
+    Ok(engine.sign_in_decl(rs, src).await?.is_some())
 }
 
 /// The `heph auth` command a refusal is for: what it can act on differs.
@@ -2865,9 +2878,16 @@ async fn credentials_reached(
                 continue;
             }
         };
+        let mut signs_in = false;
+        for source in &def.sources {
+            if engine.has_sign_in(rs, source).await? {
+                signs_in = true;
+                break;
+            }
+        }
         let index = out.len();
         out.push(reached(ReachedAs::Credential {
-            signs_in: def.sources.iter().any(|s| engine.has_sign_in(s)),
+            signs_in,
             sources: def.sources.len(),
         }));
         // Each source's credentials: an address to walk, or a producer whose
@@ -3243,7 +3263,8 @@ async fn sign_out_of_lines(
         let mut states = Vec::new();
         for src in &def.sources {
             if let Some(sign_in) = engine
-                .source_sign_in(src)
+                .source_sign_in(&rs, src)
+                .await
                 .with_context(|| format!("credential {addr} via {}", src.label()))?
             {
                 states.push((src.label(), sign_in.state));
@@ -3976,6 +3997,24 @@ mod tests {
         } else {
             output::JsonArgs::default()
         }
+    }
+
+    /// A choice by somebody that a plugin has a word for and heph hasn't.
+    #[test]
+    fn a_choice_of_unknown_origin_is_shown() {
+        let chosen = Chosen {
+            value: "ops".to_owned(),
+            from: ChoiceFrom::Other,
+        };
+        let views = selection_views(&[("role".to_owned(), chosen)]);
+        let mut parts = Vec::new();
+        push_selections(&mut parts, &views, "//auth:x");
+        assert_eq!(
+            parts,
+            ["role ops (origin unknown; change with heph auth login --rechoose //auth:x)"]
+        );
+        let json = serde_json::to_value(&views).expect("json");
+        assert_eq!(json[0]["from"], "other");
     }
 
     /// A bare `--rechoose` parses, and says to name the credential.
@@ -7532,7 +7571,11 @@ mod tests {
             let spec = Arc::clone(&engine).get_spec(engine.new_state(), &b).await?;
             let def = parse_for_fetch(&spec)?;
             let src = def.sources.first().expect("one source");
-            let state = engine.source_sign_in(src)?.expect("signs in itself").state;
+            let state = engine
+                .source_sign_in(&engine.new_state(), src)
+                .await?
+                .expect("signs in itself")
+                .state;
             let locks = crate::engine::credential_state::state_lock_dir(Some(
                 root.path().join(".heph").join("user-home").as_os_str(),
             ))?;

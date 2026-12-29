@@ -10,11 +10,28 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+#[derive(Default)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct ConfigRequest {}
+
+impl ConfigRequest {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct ConfigResponse {
     pub name: String,
 }
 
+impl ConfigResponse {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self { name: name.into() }
+    }
+}
+
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct ListRequest {
     pub request_id: String,
     pub package: PkgBuf,
@@ -26,6 +43,23 @@ pub struct ListRequest {
     /// pass [`NoopExecutor`].
     pub executor: Arc<dyn ProviderExecutor>,
 }
+
+impl ListRequest {
+    /// With no states.
+    pub fn new(
+        request_id: impl Into<String>,
+        package: PkgBuf,
+        executor: Arc<dyn ProviderExecutor>,
+    ) -> Self {
+        Self {
+            request_id: request_id.into(),
+            package,
+            states: Vec::new(),
+            executor,
+        }
+    }
+}
+
 /// A target's `doc`, `params`, `attach` and `endpoints`, carried beside its spec
 /// in [`GetResponse::meta`] and never in a [`ParseRequest`](crate::driver::ParseRequest) (I1).
 /// [`TargetMeta::check`] is the one check every provider's meta goes through (I11).
@@ -62,19 +96,50 @@ impl ListResponse {
     }
 }
 
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct ListPackagesRequest {
     pub prefix: PkgBuf,
 }
+
+impl ListPackagesRequest {
+    pub fn new(prefix: PkgBuf) -> Self {
+        Self { prefix }
+    }
+}
+
 #[derive(Clone)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct ListPackageResponse {
     pub pkg: PkgBuf,
 }
 
+impl ListPackageResponse {
+    pub fn new(pkg: PkgBuf) -> Self {
+        Self { pkg }
+    }
+}
+
 #[derive(Clone, Debug)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct State {
     pub package: PkgBuf,
     pub provider: String,
     pub state: HashMap<String, Value>,
+}
+
+impl State {
+    pub fn new(package: PkgBuf, provider: impl Into<String>) -> Self {
+        Self {
+            package,
+            provider: provider.into(),
+            state: HashMap::new(),
+        }
+    }
+
+    pub fn with_state(mut self, state: HashMap<String, Value>) -> Self {
+        self.state = state;
+        self
+    }
 }
 
 /// One frame of a target's source provenance: a call site on the Starlark call
@@ -102,12 +167,26 @@ pub struct ProvenanceFrame {
 /// option for those it does not name (`deps` of `deps = […]`). The inputs of a
 /// plugin's driver have no names, only the option when the driver gives it.
 #[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct Approval {
     pub required: bool,
     pub notice: Vec<String>,
 }
 
+impl Approval {
+    pub fn with_required(mut self, required: bool) -> Self {
+        self.required = required;
+        self
+    }
+
+    pub fn with_notice(mut self, notice: Vec<String>) -> Self {
+        self.notice = notice;
+        self
+    }
+}
+
 #[derive(Default, Clone, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct TargetSpec {
     pub addr: Addr,
     pub driver: String,
@@ -127,6 +206,41 @@ pub struct TargetSpec {
     /// `ParseRequest` it sends.
     #[serde(skip)]
     pub source: Option<SpecSource>,
+}
+
+impl TargetSpec {
+    pub fn new(addr: Addr, driver: impl Into<String>) -> Self {
+        Self {
+            addr,
+            driver: driver.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn with_config(mut self, config: HashMap<String, Value>) -> Self {
+        self.config = config;
+        self
+    }
+
+    pub fn with_labels(mut self, labels: Vec<String>) -> Self {
+        self.labels = labels;
+        self
+    }
+
+    pub fn with_transitive(mut self, transitive: Sandbox) -> Self {
+        self.transitive = transitive;
+        self
+    }
+
+    pub fn with_approval(mut self, approval: Approval) -> Self {
+        self.approval = approval;
+        self
+    }
+
+    pub fn with_source(mut self, source: Option<SpecSource>) -> Self {
+        self.source = source;
+        self
+    }
 }
 
 /// Where a provider declared a target: a workspace-relative source file and
@@ -269,6 +383,11 @@ impl PoolName {
     /// The `sandbox` pool.
     pub fn sandbox() -> Self {
         Self(Self::SANDBOX.to_string())
+    }
+
+    /// See [`Resources::received`](crate::driver::Resources::received).
+    pub(crate) fn received(name: String) -> Self {
+        Self(name)
     }
 
     pub fn as_str(&self) -> &str {
@@ -478,12 +597,31 @@ pub trait ScopedExecutor: Send + Sync {
     ) -> BoxFuture<'a, anyhow::Result<Vec<Addr>>>;
 }
 
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct GetRequest {
     pub request_id: String,
     pub addr: Addr,
     pub states: Vec<State>,
     pub executor: Arc<dyn ProviderExecutor>,
 }
+
+impl GetRequest {
+    /// With no states.
+    pub fn new(
+        request_id: impl Into<String>,
+        addr: Addr,
+        executor: Arc<dyn ProviderExecutor>,
+    ) -> Self {
+        Self {
+            request_id: request_id.into(),
+            addr,
+            states: Vec::new(),
+            executor,
+        }
+    }
+}
+
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct GetResponse {
     pub target_spec: TargetSpec,
     /// The target's `doc`/`params`/`attach`/`debug`, beside the spec so no
@@ -507,14 +645,33 @@ impl GetResponse {
     }
 }
 
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct ProbeRequest {
     pub request_id: String,
     pub package: PkgBuf,
 }
+
+impl ProbeRequest {
+    pub fn new(request_id: impl Into<String>, package: PkgBuf) -> Self {
+        Self {
+            request_id: request_id.into(),
+            package,
+        }
+    }
+}
+
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct ProbeResponse {
     pub states: Vec<State>,
 }
 
+impl ProbeResponse {
+    pub fn new(states: Vec<State>) -> Self {
+        Self { states }
+    }
+}
+
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub enum GetError {
     NotFound,
     Other(anyhow::Error),
@@ -533,6 +690,7 @@ impl std::fmt::Debug for GetError {
 /// call, with its type and docs. Consumed by the BUILD-file LSP for completion and
 /// hover of provider-state args.
 #[derive(Clone, Debug)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct StateField {
     pub name: String,
     pub ty: hcore::htvalue::signature::ParamType,
@@ -540,11 +698,35 @@ pub struct StateField {
     pub required: bool,
 }
 
+impl StateField {
+    pub fn new(
+        name: impl Into<String>,
+        ty: hcore::htvalue::signature::ParamType,
+        doc: impl Into<String>,
+        required: bool,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            ty,
+            doc: doc.into(),
+            required,
+        }
+    }
+}
+
 /// Declarative description of the state a provider accepts. Returned by
 /// [`Provider::state_schema`]; `None` means the provider declares no state schema.
 #[derive(Clone, Debug, Default)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct StateSchema {
     pub fields: Vec<StateField>,
+}
+
+impl StateSchema {
+    pub fn with_fields(mut self, fields: Vec<StateField>) -> Self {
+        self.fields = fields;
+        self
+    }
 }
 
 pub trait Provider: Send + Sync {

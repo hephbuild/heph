@@ -13,10 +13,13 @@
 //! The transfers, their stall bounds and the typing of a refused credential are
 //! the kit's; see `cache_objstore`.
 
+use crate::engine::cache_backend_registry::CORE_SCHEMES;
 use crate::engine::cache_credential::CacheCredentialCell;
 use crate::engine::remote_cache_credential::CellHttpConnector;
 use anyhow::Context;
 use cache_objstore::{ObjStoreBackend, SchemeEnv, retry_config};
+use hconfig::shown_cache_uri;
+use hcore::redact::strip_secrets;
 use object_store::http::HttpBuilder;
 use object_store::path::Path as ObjPath;
 use object_store::{ClientConfigKey, ClientOptions, ObjectStore, RetryConfig, parse_url_opts};
@@ -94,6 +97,7 @@ impl StoreOptions<'_> {
     /// Reject endpoint/region on a store that has no notion of them. Silently
     /// dropping them would leave a cache pointed at the wrong host with nothing
     /// in the output saying so; failing at startup names the field and the URI.
+    /// `uri` is the cache's as an error may quote it.
     fn reject_endpoint(&self, uri: &str) -> anyhow::Result<()> {
         let field = match (self.endpoint, self.region) {
             (Some(_), _) => "endpoint",
@@ -155,8 +159,31 @@ pub(super) fn from_uri_with_env(
     opts_override: &StoreOptions<'_>,
     env: impl IntoIterator<Item = (String, String)>,
 ) -> anyhow::Result<ObjStoreBackend> {
-    let url = Url::parse(uri).with_context(|| format!("parse remote cache uri {uri}"))?;
-    opts_override.reject_endpoint(uri)?;
+    // The URI may hold a password, so no error quotes the whole of it. The
+    // client library quotes in its own errors whatever URL it is given (each
+    // request's too), so it gets one with nothing to hide: it reads no query,
+    // and sends no user part as a login.
+    let mut url = Url::parse(uri)
+        .context("parse the remote cache's uri (not shown: it may hold a password)")?;
+    let shown = shown_cache_uri(uri);
+    strip_secrets(&mut url);
+    opts_override.reject_endpoint(&shown)?;
+    // Without a host, what precedes the first `:` may be a user, not a scheme.
+    anyhow::ensure!(
+        url.has_host() || matches!(url.scheme(), "file" | "memory"),
+        "the remote cache's uri has no host: write it as `<scheme>://<host>/<path>`"
+    );
+    anyhow::ensure!(
+        CORE_SCHEMES.contains(&url.scheme()),
+        "remote cache uri {shown} uses a scheme a plugin serves; add the plugin that provides \
+         it to `plugins:` in `.hephconfig`"
+    );
+    let path = ObjPath::from_url_path(url.path()).map_err(|_quotes_the_path| {
+        anyhow::anyhow!(
+            "the path of remote cache uri {shown} is no object prefix: a part of it is empty, \
+             `.` or `..`, or has a character that an object's name cannot have"
+        )
+    })?;
     // Dispatched on the URI's own scheme, not on `ObjectStoreScheme::parse`,
     // which also classifies a cloud store's host behind `https://`: whether
     // such a host is a plain HTTP cache is for the backend that claims it to
@@ -164,8 +191,6 @@ pub(super) fn from_uri_with_env(
     // backend claims is plain HTTP.
     let (store, path): (Box<dyn ObjectStore>, ObjPath) = match url.scheme() {
         "http" | "https" => {
-            let path = ObjPath::from_url_path(url.path())
-                .with_context(|| format!("recognize remote cache uri path {uri}"))?;
             let HttpPlan {
                 base,
                 client,
@@ -186,17 +211,20 @@ pub(super) fn from_uri_with_env(
             };
             let store = builder
                 .build()
-                .with_context(|| format!("build HTTP store for {uri}"))?;
+                .with_context(|| format!("build HTTP store for {shown}"))?;
             (Box::new(store), path)
         }
         // `file`/`memory`: no network client, no retry semantics — and no
         // credentials, so no `HEPH_*` namespace to carve out either.
-        "file" | "memory" => parse_url_opts(&url, env)
-            .with_context(|| format!("open remote cache store for {uri}"))?,
-        _ => anyhow::bail!(
-            "remote cache uri {uri} uses a scheme a plugin serves; add the plugin that provides \
-             it to `plugins:` in `.hephconfig`"
-        ),
+        scheme => {
+            anyhow::ensure!(
+                !url.has_host(),
+                "remote cache uri {shown} names a host, and a {scheme} cache has none: write \
+                 it as `{scheme}:///<path>`"
+            );
+            parse_url_opts(&url, env)
+                .with_context(|| format!("open remote cache store for {shown}"))?
+        }
     };
     // Read bytes are counted by the host for every backend (`watch_growth`),
     // so this one counts none of its own.
@@ -309,6 +337,120 @@ mod tests {
         assert_eq!(plan.base, "http://example.com");
     }
 
+    /// Nothing marked `SECRET` is in `e`, however it is written.
+    #[track_caller]
+    fn tells_no_secret(e: &anyhow::Error, says: &str) {
+        for text in [format!("{e:#}"), format!("{e:?}")] {
+            assert!(!text.to_ascii_uppercase().contains("SECRET"), "{text}");
+            assert!(text.contains(says), "no `{says}`: {text}");
+        }
+    }
+
+    /// A cache's URI may hold a password: an error says its scheme, host,
+    /// port and path, and nothing else of it.
+    #[test]
+    fn no_error_of_an_open_holds_the_uris_user_password_or_query() {
+        let endpoint = StoreOptions {
+            endpoint: Some("https://SECRETu:SECRETp@e.example"),
+            ..Default::default()
+        };
+        let none = StoreOptions::default();
+        for (uri, opts, says) in [
+            // Not a URI: no part of it is known to be the host.
+            ("https://SECRETu:SECRETp@h:port/p?k=SECRETq", none, "port"),
+            ("https://SECRETu:SECRETp@", none, "empty host"),
+            ("//SECRETu:SECRETp@h/p", none, "relative URL"),
+            ("file://SECRETu:SECRETp@h/p?k=SECRETq", none, "invalid"),
+            // No scheme core serves.
+            ("SECRETu:SECRETp@h/p?k=SECRETq", none, "no host"),
+            ("SECRETu:/SECRETp@h/p?k=SECRETq", none, "no host"),
+            ("st://SECRETu:SECRETp@h/p?k=SECRETq", none, "st://h/p "),
+            // A path that is no object prefix.
+            (
+                "https://SECRETu:SECRETp@h:8443/a//b?k=SECRETq#SECRETf",
+                none,
+                "https://h:8443/a//b ",
+            ),
+            // A password that starts with a slash is read as the path.
+            ("https://id:/SECRET//p@h/p", none, "https://id "),
+            ("memory://id:/SECRET//p@h/p", none, "memory://id "),
+            // The client library's own.
+            (
+                "memory://SECRETu:SECRETp@h/p?k=SECRETq",
+                none,
+                "memory://h/p ",
+            ),
+            ("file://h/a/p?k=SECRETq", none, "file://h/a/p "),
+            (
+                "https://SECRETu:SECRETp@h/p?k=SECRETq",
+                endpoint,
+                "https://h/p ",
+            ),
+            ("file:///a/p?k=SECRETq", endpoint, "file:///a/p "),
+        ] {
+            let e = from_uri_with_env(uri, 10, &opts, env(&[]))
+                .err()
+                .unwrap_or_else(|| panic!("{uri}: opened"));
+            tells_no_secret(&e, says);
+        }
+    }
+
+    /// The same once the cache is open: the store holds none of it to tell,
+    /// and the client library quotes each request's URL in its errors. The
+    /// user part never was a login: the client sends none for it.
+    #[tokio::test]
+    async fn no_error_of_a_request_holds_the_uris_user_password_or_query() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let heads = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&heads);
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let (mut head, mut buf) = (Vec::new(), [0u8; 1024]);
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                seen.lock()
+                    .push(String::from_utf8_lossy(&head).into_owned());
+                let refusal = "HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\
+                               connection: close\r\n\r\n";
+                drop(sock.write_all(refusal.as_bytes()).await);
+            }
+        });
+
+        let uri = format!("http://SECRETu:SECRETp@{addr}/prefix?key=SECRETq#SECRETf");
+        let opts = StoreOptions {
+            allow_http: true,
+            ..Default::default()
+        };
+        let backend = from_uri_with_env(&uri, 10, &opts, env(&[])).expect("open");
+        assert_eq!(backend.prefix().as_ref(), "prefix");
+        let store = format!("{:?}", backend.store());
+        let holds = store.contains("SECRET") || !store.contains("127.0.0.1");
+        let at = format!("http://{addr}/prefix");
+        let read = backend.read_small("k").await.expect_err("403");
+        let write = backend.write_small("k", b"v").await.expect_err("403");
+        let head = backend.exists("k").await.expect_err("403");
+        let list = backend.list_names("k").await.expect_err("403");
+        server.abort();
+        for head in heads.lock().iter() {
+            let head = head.to_ascii_lowercase();
+            assert!(!head.contains("authorization"), "{head}");
+            assert!(!head.contains("secret"), "{head}");
+        }
+        for e in [read, write, head, list] {
+            tells_no_secret(&e, &at);
+        }
+        assert!(!holds, "the store's debug output");
+    }
+
     /// endpoint/region on a scheme with no notion of them — silently pointing
     /// somewhere the config does not say — fail at startup, naming the field.
     #[test]
@@ -362,6 +504,32 @@ mod tests {
             .err()
             .expect("not a core scheme");
         assert!(format!("{err:#}").contains("`plugins:`"), "{err:#}");
+    }
+
+    /// An address that does not open is named without its password or query,
+    /// and one that does not parse isn't named: a `#` in its password would
+    /// leave no way to tell where the password ends.
+    #[test]
+    fn a_refused_address_hides_its_secrets() {
+        for (uri, region, says) in [
+            ("blob://user:s3cr3t@bucket/repo?sig=s3cr3t", None, "/repo"),
+            (
+                "https://user:s3cr3t@h.example/repo",
+                Some("eu-west-3"),
+                "/repo",
+            ),
+            ("https://user:s3cr3t@h.example:bad/repo", None, "not shown"),
+            ("https://user:s3cr3t#x@h.example/repo", None, "not shown"),
+        ] {
+            let opts = StoreOptions {
+                region,
+                ..StoreOptions::default()
+            };
+            let err = from_uri(uri, 10, &opts).err().expect("refused");
+            let text = format!("{err:#}");
+            assert!(!text.contains("s3cr3t"), "{text}");
+            assert!(text.contains(says), "{text}");
+        }
     }
 
     /// A cloud store's own host that object_store does not recognize behind

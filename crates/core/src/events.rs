@@ -13,21 +13,20 @@
 //! The `emit_scope` helper that pairs Start/End events lives in the engine (it
 //! needs the engine's `RequestState`).
 //!
-//! # This is a live wire format
+//! # This is an on-disk format
 //!
-//! Not a "future" one. `StableRemoteHook` serde-JSON-encodes **every** event
-//! across the plugin seam to out-of-process hooks
-//! (`crates/plugin-stabby/src/load_stable.rs`), and a plugin cdylib such as
-//! the CI-report plugin's ships as its own release artifact, pinned by manifest URL
-//! independently of which `heph` binary the user runs. **Host/plugin version
-//! skew is therefore a normal, reachable state**, and a skewed pair still loads
-//! successfully at `dlopen` — the ABI check covers the `StreamItem` envelope,
-//! not this payload.
+//! Every heph process records its session to `~/.heph/sessions/<id>/events.ndjson`
+//! (`crates/tui/src/tui/session/`), and a viewer from a **different heph version**
+//! reads it back: `heph session show|attach` of a run started by an older or newer
+//! binary. Each line is a record envelope `{at_unix_ms, kind?, session?}` whose
+//! `kind` is a [`BuildEventKind`] as serde has it. Session-only
+//! records (log lines, the final exit, truncation) live under the envelope's
+//! `session` key, never as `BuildEventKind` variants: they are not build events,
+//! and a plugin hook must never receive one. The reader skips a line it cannot
+//! decode and carries on, counting it.
 //!
-//! The decode path has **no slack**: a frame that fails to deserialize is
-//! treated as end-of-stream by the plugin SDK's pull loop, which then calls
-//! `on_close()`. A single undecodable event silently truncates that hook's whole
-//! stream while the hook believes the build finished normally.
+//! A loaded plugin's hook gets each event as a message of the plugin protocol
+//! instead (`crates/plugin-abi/src/convert1/event.rs`), which has rules of its own.
 //!
 //! So, when changing anything here:
 //!
@@ -35,32 +34,13 @@
 //!   alongside, each `#[serde(default)]` — a bare `Option<T>` is *not*
 //!   absent-tolerant under `serde_derive`; a missing key is an error without it.
 //!   Unknown fields are already ignored on the way in (no
-//!   `deny_unknown_fields`), so new-host → old-plugin is safe.
+//!   `deny_unknown_fields`), so an older heph reads a newer one's session.
 //! - **New variants are safe** only because of [`BuildEventKind::Unknown`]'s
 //!   `#[serde(other)]`. Do not remove it.
 //! - **Renaming a variant is a break**, not a refactor: the name *is* the `type`
-//!   tag on the wire. An old consumer decodes the renamed variant as `Unknown`
-//!   and silently loses that event — it degrades rather than truncating the
-//!   stream, which is survivable but is still a loss. `RequestConfig` was renamed
+//!   tag in the file. An old reader decodes the renamed variant as `Unknown`
+//!   and silently loses that event. `RequestConfig` was renamed
 //!   from `MaxWorkers` deliberately, pre-1.0, with that cost accepted.
-//!
-//! `scripts/abi-check.sh` watches this file and will flag changes for review.
-//!
-//! # It is also an on-disk format
-//!
-//! Every heph process records its session to `~/.heph/sessions/<id>/events.ndjson`
-//! (`crates/tui/src/tui/session/`), and a viewer from a **different heph version**
-//! reads it back: `heph session show|attach` of a run started by an older or newer
-//! binary. Each line is a record envelope `{at_unix_ms, kind?, session?}` whose
-//! `kind` is a [`BuildEventKind`] encoded byte-for-byte as on the plugin wire, so
-//! the rules above bind the file exactly as they bind the seam. Session-only
-//! records (log lines, the final exit, truncation) live under the envelope's
-//! `session` key, never as `BuildEventKind` variants: they are not build events,
-//! and a plugin hook must never receive one.
-//!
-//! The session reader is the one consumer allowed — required — to skip a line it
-//! cannot decode and carry on, counting it; the stop-on-first-error rule above
-//! is the plugin SDK's and does not apply to a file a later heph appends to.
 //!
 //! # Counting cache hits
 //!
@@ -536,6 +516,8 @@ pub enum BuildEventKind {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         log_not_streamed: bool,
     },
+    /// `None` in `error` means that it succeeded, here and in the `*End` of
+    /// every cache step: a run that was stopped has one.
     ExecuteEnd {
         addr: String,
         error: Option<String>,

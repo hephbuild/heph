@@ -473,8 +473,10 @@ impl Engine {
     }
 
     /// `e`, with whether its source has a sign-in: a fact of the source
-    /// `def` declares, which only the engine can answer (a component source
-    /// is asked through its plugin).
+    /// `def` declares, which only the engine can answer. It is known by now
+    /// (the declaration was checked before anything was acquired), so
+    /// nothing is asked and nothing waits here: a run may hold its result's
+    /// lock and its slots.
     fn with_sign_in(
         &self,
         mut e: Box<CredentialLapsed>,
@@ -482,7 +484,7 @@ impl Engine {
     ) -> Box<CredentialLapsed> {
         e.sign_in = def
             .and_then(|d| d.sources.get(e.source_index))
-            .is_some_and(|src| self.has_sign_in(src));
+            .is_some_and(|src| self.known_sign_in(src));
         e
     }
 }

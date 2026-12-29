@@ -358,14 +358,18 @@ fn matching_close(s: &str, open: usize) -> anyhow::Result<usize> {
                     return Ok(j + 1);
                 }
                 // An innermost reference: the only shape heph's own kinds take,
-                // since an address or a pool name holds no `${`.
-                let body = s.get(start + 2..j).unwrap_or_default();
-                let (kind, arg) = match body.split_once(':') {
-                    Some((k, a)) => (Some(k), a),
-                    None => (None, body),
-                };
-                if claimed.is_none() && !has_child && claims(kind, arg, DEFERRED_KINDS) {
-                    claimed = Some((start, j + 1));
+                // since an address or a pool name holds no `${`. No other body is
+                // looked at: one that holds a thousand forms would be scanned
+                // again for each of them.
+                if claimed.is_none() && !has_child {
+                    let body = s.get(start + 2..j).unwrap_or_default();
+                    let (kind, arg) = match body.split_once(':') {
+                        Some((k, a)) => (Some(k), a),
+                        None => (None, body),
+                    };
+                    if claims(kind, arg, DEFERRED_KINDS) {
+                        claimed = Some((start, j + 1));
+                    }
                 }
                 j += 1;
             }
@@ -447,7 +451,7 @@ pub fn substitute(
     s: &str,
     want: &[&str],
     mut resolve: impl FnMut(&Ref<'_>) -> anyhow::Result<String>,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<Substituted> {
     let pieces = parse(s)?;
     // `claims`, not the kind alone: `${resource:cpus}` or `${read:-x}` beside a
     // real reference is somebody else's text and is reproduced, not resolved.
@@ -455,21 +459,122 @@ pub fn substitute(
         .iter()
         .any(|p| matches!(p, Piece::Ref(r) if claims(r.kind, r.arg, want)))
     {
-        return Ok(s.to_string());
+        return Ok(s.to_string().into());
     }
-    let mut out = String::with_capacity(s.len());
+    let mut text = String::with_capacity(s.len());
+    let mut references = Vec::new();
     for p in &pieces {
         match p {
-            Piece::Text(t) => out.push_str(t),
+            Piece::Text(t) => text.push_str(t),
             // Verbatim: not heph's escape here.
-            Piece::Escape => out.push_str("$$"),
+            Piece::Escape => text.push_str("$$"),
             Piece::Ref(r) if claims(r.kind, r.arg, want) => {
-                out.push_str(&resolve(r)?);
+                let value = resolve(r)?;
+                let start = text.len();
+                text.push_str(&value);
+                references.push(Reference {
+                    written: r.raw.to_string(),
+                    value: start..text.len(),
+                });
             }
-            Piece::Ref(r) => out.push_str(r.raw),
+            Piece::Ref(r) => text.push_str(r.raw),
         }
     }
-    Ok(out)
+    Ok(Substituted { text, references })
+}
+
+/// A text with its references replaced, which still knows where each value is.
+///
+/// The values are ranges of the one text, so a large one is there once. `Debug`
+/// shows the references as written and how long the text is, never a value:
+/// a producer's contents may be a secret.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Substituted {
+    text: String,
+    /// In the order of the text, none inside another.
+    references: Vec<Reference>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Reference {
+    written: String,
+    value: std::ops::Range<usize>,
+}
+
+/// One part of a [`Substituted`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SubstitutedPart<'a> {
+    /// As the author wrote it, never empty.
+    Text(&'a str),
+    /// A reference as it was written, and what it stands for.
+    Reference { written: &'a str, value: &'a str },
+}
+
+impl Substituted {
+    /// The text with every value in it.
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    /// See [`as_str`](Self::as_str).
+    pub fn into_string(self) -> String {
+        self.text
+    }
+
+    /// What the text is made of, in order.
+    pub fn parts(&self) -> impl Iterator<Item = SubstitutedPart<'_>> {
+        // Every range was made at the ends of whole strings, so `get` finds it.
+        let text = |range| self.text.get(range).unwrap_or_default();
+        let starts = std::iter::once(0).chain(self.references.iter().map(|r| r.value.end));
+        let ends = self.references.iter().map(|r| r.value.start);
+        let ends = ends.chain(std::iter::once(self.text.len()));
+        let references = self.references.iter().map(Some);
+        let references = references.chain(std::iter::once(None));
+        starts
+            .zip(ends)
+            .zip(references)
+            .flat_map(move |((start, end), reference)| {
+                let before = text(start..end);
+                let before = (!before.is_empty()).then_some(SubstitutedPart::Text(before));
+                let reference = reference.map(|r| SubstitutedPart::Reference {
+                    written: &r.written,
+                    value: text(r.value.clone()),
+                });
+                before.into_iter().chain(reference)
+            })
+    }
+}
+
+/// A text of which nobody says what it was made of: all of it is plain.
+impl From<String> for Substituted {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            references: Vec::new(),
+        }
+    }
+}
+
+impl PartialEq<str> for Substituted {
+    fn eq(&self, other: &str) -> bool {
+        self.text == other
+    }
+}
+
+impl PartialEq<&str> for Substituted {
+    fn eq(&self, other: &&str) -> bool {
+        self.text == *other
+    }
+}
+
+impl std::fmt::Debug for Substituted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let written: Vec<&str> = self.references.iter().map(|r| &*r.written).collect();
+        f.debug_struct("Substituted")
+            .field("bytes", &self.text.len())
+            .field("references", &written)
+            .finish()
+    }
 }
 
 #[cfg(test)]
@@ -485,6 +590,81 @@ mod tests {
                 Piece::Text(_) | Piece::Escape => None,
             })
             .collect()
+    }
+
+    /// The parts as `(as written, value)`, a text with itself for a value.
+    fn parts(s: &Substituted) -> Vec<(&str, &str)> {
+        s.parts()
+            .map(|p| match p {
+                SubstitutedPart::Text(text) => (text, text),
+                SubstitutedPart::Reference { written, value } => (written, value),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_substituted_text_knows_its_parts() {
+        let sub = |s: &str| {
+            substitute(s, &[READ_KIND, RESOURCE_KIND], |r| {
+                Ok(match r.arg {
+                    "//a:big" => "${read://a:b}é$$".to_string(),
+                    "//a:empty" => String::new(),
+                    arg => arg.to_uppercase(),
+                })
+            })
+            .expect("substitute")
+        };
+        let big = "${read://a:b}é$$";
+        let cases: &[(&str, &[(&str, &str)])] = &[
+            ("", &[]),
+            (
+                "plain $$ ${FOO:-x}",
+                &[("plain $$ ${FOO:-x}", "plain $$ ${FOO:-x}")],
+            ),
+            ("${read://a:big}", &[("${read://a:big}", big)]),
+            ("${read://a:empty}", &[("${read://a:empty}", "")]),
+            (
+                "${read://a:empty}${read://a:big}${resource:cpu}",
+                &[
+                    ("${read://a:empty}", ""),
+                    ("${read://a:big}", big),
+                    ("${resource:cpu}", "CPU"),
+                ],
+            ),
+            (
+                "é $$ ${read:-x}${read://a:big}\n${read://a:big} $",
+                &[
+                    ("é $$ ${read:-x}", "é $$ ${read:-x}"),
+                    ("${read://a:big}", big),
+                    ("\n", "\n"),
+                    ("${read://a:big}", big),
+                    (" $", " $"),
+                ],
+            ),
+        ];
+        for (s, want) in cases {
+            let got = sub(s);
+            assert_eq!(parts(&got), *want, "{s}");
+            let written: String = want.iter().map(|(w, _)| *w).collect();
+            assert_eq!(written, *s);
+            let value: String = want.iter().map(|(_, v)| *v).collect();
+            assert_eq!(got.as_str(), value);
+        }
+        assert_eq!(parts(&"${read://a:b}".to_string().into()).len(), 1);
+    }
+
+    #[test]
+    fn a_substituted_text_shows_no_value() {
+        let got = substitute(
+            "k=${read://a:b}",
+            &[READ_KIND],
+            |_| Ok("MARKER".to_string()),
+        )
+        .expect("substitute");
+        assert_eq!(
+            format!("{got:?}"),
+            r#"Substituted { bytes: 8, references: ["${read://a:b}"] }"#
+        );
     }
 
     #[test]
@@ -667,7 +847,7 @@ mod tests {
             assert!(!has_deferred_ref(shell), "{shell}");
             assert_eq!(sub(shell), shell);
             let mixed = format!("{shell} ${{read://a:b}}");
-            assert_eq!(sub(&mixed), format!("{shell} V"), "{mixed}");
+            assert_eq!(sub(&mixed).as_str(), format!("{shell} V"), "{mixed}");
         }
         // A missing outer `}` is unterminated, not silently closed early.
         for broken in ["${A:-${B}", "${A:-${B:-${C}}", "${A:-${read://a:b}"] {
@@ -720,7 +900,7 @@ mod tests {
             assert!(!has_deferred_ref(other), "{other}");
             let mixed = format!("{other} ${{resource:cpu}}");
             let out = substitute(&mixed, &[RESOURCE_KIND], |_| Ok("3".to_string())).unwrap();
-            assert_eq!(out, format!("{other} 3"), "{mixed}");
+            assert_eq!(out.as_str(), format!("{other} 3"), "{mixed}");
         }
         // Two in one value, and mixed with `read`.
         let s = "${resource:cpu}/${resource:memory} ${read://a:b}";
@@ -830,7 +1010,11 @@ mod tests {
             assert!(!has_deferred_ref(shell), "{shell}");
             assert!(first_deferred_ref(shell).is_none(), "{shell}");
             let mixed = format!("{shell} ${{endpoint:debug}}");
-            assert_eq!(sub(&mixed), format!("{shell} 127.0.0.1:5"), "{mixed}");
+            assert_eq!(
+                sub(&mixed).as_str(),
+                format!("{shell} 127.0.0.1:5"),
+                "{mixed}"
+            );
         }
         // `$${endpoint:debug}` is reproduced for the shell, byte for byte.
         assert_eq!(
@@ -907,7 +1091,7 @@ mod tests {
                 Ok("V".to_string())
             })
             .expect(other);
-            assert_eq!(out, format!("{other} V"), "{mixed}");
+            assert_eq!(out.as_str(), format!("{other} V"), "{mixed}");
         }
         // `runtime_reads` does not collide with `read` either way.
         assert!(!claims(Some("runtime_reads"), "//x:y", DEFERRED_KINDS));

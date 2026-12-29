@@ -342,7 +342,7 @@ async fn run_inner(
     let govet_bin = single_staged_path(req, &def.deps, GOVET_TOOL_GROUP)
         .context("locate staged heph-govet binary (govet_tool dep not staged?)")?;
     let crate::plugingo::toolchain::GoToolchain { go, goroot } = toolchain.await?;
-    let runner = super::runner::runner_ref(req.request.request_id, def.runner.as_ref());
+    let runner = super::runner::runner_ref(&req.request, def.runner.as_ref());
 
     // `go list std` compiles nothing and reads no module, so its cache is a
     // throwaway directory in the sandbox: the shared GOCACHE would buy
@@ -408,7 +408,7 @@ async fn run_inner(
         &govet_env,
         &pkg_dir,
         &mut log,
-        super::runner::runner_ref(req.request.request_id, def.runner.as_ref()),
+        super::runner::runner_ref(&req.request, def.runner.as_ref()),
         ctoken,
     )
     .await
@@ -662,13 +662,15 @@ mod tests {
                     origin_id: origin.clone(),
                     content: Arc::new(hcore::hartifactcontent::FileContent::new("unused")),
                 },
+                hash: Default::default(),
                 origin_id: origin,
                 source_addr: govet(),
                 filters: vec![],
                 annotations: Default::default(),
             },
-            list_path: Some(list),
+            list_path: Some(list.into()),
             unpack_root: std::path::PathBuf::new(),
+            stage: None,
         }];
         inputs.extend(crate::plugingo::toolchain_probe::tests::staged(
             goroot.parent().expect("tools dir"),

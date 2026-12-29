@@ -1247,7 +1247,7 @@ impl crate::engine::Engine {
     /// values are a build's to resolve, and `explain` builds nothing. One
     /// that cannot render without it is an error the caller reports as "not
     /// predicted".
-    pub fn predict_refresh(
+    pub async fn predict_refresh(
         &self,
         addr: &Addr,
         present: &hbuiltins::plugincredential::Presentation,
@@ -1295,11 +1295,13 @@ impl crate::engine::Engine {
                             address: "127.0.0.1:0".to_string(),
                             secret: "listener-secret".to_string(),
                         }),
+                    credential_shims: std::collections::BTreeMap::new(),
                 };
                 let res = self.presenters.reservations();
-                let rendered = presenter.render(res, &req)?;
+                let rendered = presenter.render(res, &req).await?;
                 qualifying_files |= !presenter
                     .qualify(res, &req, &rendered, &dummies, false)
+                    .await
                     .is_empty();
                 let files_dir = presenter.files_dir(&dir);
                 for name in rendered.files.keys() {

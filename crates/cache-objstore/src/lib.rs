@@ -22,6 +22,9 @@
 //!   [`material_error`], a credentialed cache's signer
 //!   ([`MaterialCredential`]) and an unsigned cache's ([`NoCredential`]),
 //!   and the signing settings no cache reads ([`SchemeEnv::split_signing`]).
+//! - What may be said of a cache's URI and endpoint, which can hold a
+//!   password: [`parse_uri`], [`bucket_uri`], [`object_prefix`],
+//!   [`Endpoint`].
 //!
 //! `object_store` is re-exported so a backend builds its store against the same
 //! version; the plugin's own object_store dependency turns on its store's
@@ -30,8 +33,10 @@
 mod auth;
 mod backend;
 mod client;
+mod endpoint;
 mod env;
 mod plugin_support;
+mod uri;
 
 pub use auth::{AuthError, is_auth_chain, mark};
 pub use backend::{InactivityReader, ObjStoreBackend, ReadCounter, StoreErrorClassifier};
@@ -39,9 +44,11 @@ pub use client::{
     INACTIVITY_TIMEOUT, NegotiatingConnector, REQUEST_TIMEOUT, StatusConnector,
     ensure_rustls_provider_installed, retry_config, transfer_opts,
 };
+pub use endpoint::Endpoint;
 pub use env::{SchemeEnv, Signing, SigningSetting};
 pub use object_store;
 pub use plugin_support::{MaterialCredential, NoCredential, env_prefixes, material_error};
+pub use uri::{bucket_uri, object_prefix, parse_uri};
 
 #[cfg(test)]
 mod tests;

@@ -224,7 +224,7 @@ fn every_declared_scheme_opens() {
     let err = open_backend(&request("s3://bucket/prefix", &[]), no_ctx())
         .err()
         .expect("an S3 uri is not this backend's");
-    assert!(format!("{err:#}").contains("s3://bucket/prefix"), "{err:#}");
+    assert!(format!("{err:#}").contains("s3://bucket "), "{err:#}");
 }
 
 // ------------------------------------------------- store configuration
@@ -249,7 +249,7 @@ fn azure_scheme_wires_retry_config_not_object_store_default() {
 
 /// The backend takes no cache option: `endpoint` or `region` on an Azure
 /// cache would point it somewhere the config does not say, so the open
-/// fails, naming the option and the uri.
+/// fails, naming the option and the scheme.
 #[test]
 fn endpoint_or_region_on_an_azure_scheme_is_rejected() {
     let with = |uri: &str, key: &str, value: &str| OpenRequest {
@@ -262,7 +262,10 @@ fn endpoint_or_region_on_an_azure_scheme_is_rejected() {
             .err()
             .expect("endpoint on an Azure cache must not be accepted");
         let msg = format!("{err:#}");
-        assert!(msg.contains("`endpoint`") && msg.contains(&uri), "{msg}");
+        assert!(
+            msg.contains("`endpoint`") && msg.contains(&format!("{scheme}://")),
+            "{msg}"
+        );
 
         let err = open_backend(&with(&uri, "region", "auto"), no_ctx())
             .err()
@@ -851,4 +854,191 @@ fn a_backend_round_trips_through_the_seam() {
         assert_eq!(names, ["big", "blob", "zero"]);
         assert!(b.list_names("nothing/").await.expect("list").is_empty());
     });
+}
+
+// --------------------------------- what an error says of the cache's URI
+
+/// Nothing marked `SECRET` is in `e`, however it is written.
+#[track_caller]
+fn tells_no_secret(e: &anyhow::Error, says: &str) {
+    for text in [format!("{e:#}"), format!("{e:?}")] {
+        assert!(!text.to_ascii_uppercase().contains("SECRET"), "{text}");
+        assert!(text.contains(says), "no `{says}`: {text}");
+    }
+}
+
+/// A cache's URI may hold a password: an error names its scheme, container
+/// and account. The user part is the container before an account's host, and
+/// is shown only there and only without a password.
+#[test]
+fn no_error_of_an_open_holds_the_uris_user_password_or_query() {
+    const URI: &str = "az://SECRETu:SECRETp@acct.blob.core.windows.net/prefix?sig=SECRETq";
+    let account = "az://acct.blob.core.windows.net";
+    for (uri, vars, says) in [
+        // Not a URI: none of it is known to be the container.
+        (
+            "az://SECRETu:SECRETp@b:port/p?sig=SECRETq",
+            None,
+            "invalid port",
+        ),
+        ("az://SECRETu:SECRETp@", None, "empty host"),
+        ("//SECRETu:SECRETp@b/p", None, "relative URL"),
+        // No container, or not one of this backend's.
+        ("SECRETu:SECRETp@b/p", None, "no bucket"),
+        ("az:SECRETu:SECRETp@b/p", None, "no bucket"),
+        ("az:///p?sig=SECRETq", None, "no bucket"),
+        ("gs://SECRETu:SECRETp@b/p?sig=SECRETq", None, "gs://b"),
+        // A password that starts with a slash is read as the path.
+        ("az://id:/SECRET//p@b/p", None, "the path of az://id "),
+        (URI, Some(("HEPH_AZURE_NOPE", "v")), "HEPH_AZURE_NOPE"),
+        (URI, Some(("HEPH_AZURE_SAS_KEY", "v")), "HEPH_AZURE_SAS_KEY"),
+        // The client library's own.
+        (URI, Some(("HEPH_AZURE_USE_EMULATOR", "v")), account),
+        (
+            "az://SECRETu:SECRETp@container/p?sig=SECRETq",
+            None,
+            "az://container",
+        ),
+        ("az://SECRETu@container/p", None, "az://container"),
+        ("adl://SECRETu:SECRETp@a.example/p", None, "adl://a.example"),
+        (
+            "az://ours@a.example/p?sig=SECRETq",
+            None,
+            "az://ours@a.example",
+        ),
+    ] {
+        let e = open_backend(&request(uri, vars.as_slice()), no_ctx());
+        tells_no_secret(&e.err().expect("refused"), says);
+    }
+}
+
+/// The same once the cache is open: the store holds none of it to tell but
+/// the container.
+#[tokio::test]
+async fn no_error_of_a_request_holds_the_uris_user_password_or_query() {
+    let (endpoint, _, _) = canned_http_server("403 Forbidden", AZURE_AUTH_FAILED).await;
+    let backend = open(&OpenRequest {
+        uri: "az://ours:SECRETp@acct.blob.core.windows.net/repo?sig=SECRETq".to_owned(),
+        ..local_azure(&endpoint)
+    });
+    assert_eq!(backend.prefix().as_ref(), "repo");
+    let store = store_debug(&backend);
+    assert!(store.contains("ours") && !store.contains("SECRET"));
+    let read = backend.read_small("k").await.expect_err("403");
+    let write = backend.write_small("k", b"v").await.expect_err("403");
+    let list = backend.list_names("k").await.expect_err("403");
+    for e in [read, write, list] {
+        tells_no_secret(&e, "ours");
+    }
+}
+
+/// An endpoint may hold a login too. The option is refused by its name; the
+/// environment's reaches the store, whose errors quote each request's URL.
+#[tokio::test]
+async fn no_error_holds_the_login_of_an_endpoint() {
+    let refused = |req: &OpenRequest| open_backend(req, no_ctx()).err().expect("refused");
+    let login = "http://SECRETu:SECRETp@h/?sig=SECRETq";
+    let option = OpenRequest {
+        options: [("endpoint".to_owned(), login.to_owned())].into(),
+        ..request("az://container/repo", &[])
+    };
+    tells_no_secret(&refused(&option), "`endpoint`");
+
+    let (at, _, _) = canned_http_server("403 Forbidden", AZURE_AUTH_FAILED).await;
+    let backend = open(&local_azure(
+        &at.replace("http://", "http://SECRETu:SECRETp@"),
+    ));
+    let store = store_debug(&backend);
+    let read = backend.read_small("k").await.expect_err("403");
+    let write = backend.write_small("k", b"v").await.expect_err("403");
+    let list = backend.list_names("k").await.expect_err("403");
+    for e in [read, write, list] {
+        tells_no_secret(&e, &at);
+    }
+    assert!(!store.contains("SECRET"), "the store's debug output");
+
+    tells_no_secret(
+        &refused(&local_azure("http://SECRETu:SECRETp@h:port")),
+        "port",
+    );
+}
+
+/// The first line and the `Authorization` of each request `backend` sends to
+/// read, write, probe and list.
+async fn requests_of(backend: &ObjStoreBackend, heads: &Mutex<Vec<String>>) -> Vec<String> {
+    let _refused = backend.read_small("k").await.expect_err("refused");
+    let _refused = backend.write_small("k", b"v").await.expect_err("refused");
+    let _refused = backend.exists("k").await.expect_err("refused");
+    let _refused = backend.list_names("k").await.expect_err("refused");
+    let told = |head: &String| {
+        head.lines()
+            .filter(|l| l.contains(" HTTP/1.1") || l.to_ascii_lowercase().starts_with("auth"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    heads.lock().unwrap().iter().map(told).collect()
+}
+
+/// An endpoint's query reaches the store as it always has, so a SAS in one
+/// keeps signing what it signed: a read, a write and a probe. A listing has a
+/// query of its own, which replaces it. A user part and a fragment reach
+/// nobody.
+#[tokio::test]
+async fn an_endpoints_query_is_sent_as_written() {
+    let (at, _, heads) = canned_http_server("403 Forbidden", AZURE_AUTH_FAILED).await;
+    let login = at.replace("//", "//SECRETu:SECRETp@");
+    let endpoint = format!("{login}/?sv=2024-11-04&sig=SECRETsig%2B1%3D#SECRETf");
+    let sent = requests_of(&open(&local_azure(&endpoint)), &heads).await;
+    assert_eq!(
+        sent,
+        [
+            "GET /container/repo/k?sv=2024-11-04&sig=SECRETsig%2B1%3D HTTP/1.1",
+            "PUT /container/repo/k?sv=2024-11-04&sig=SECRETsig%2B1%3D HTTP/1.1",
+            "HEAD /container/repo/k?sv=2024-11-04&sig=SECRETsig%2B1%3D HTTP/1.1",
+            "GET /container?restype=container&comp=list&prefix=repo%2Fk%2F HTTP/1.1",
+        ]
+    );
+}
+
+/// The query is sent, and object_store quotes each request's URL, so it is
+/// hidden in the errors of a store that refuses, fails or is not there, and
+/// in the store's debug output. What it stood in stays, and so does the kind.
+#[tokio::test]
+async fn no_error_holds_the_query_of_an_endpoint() {
+    let quoted = "<Error><Message>Signature did not match: SECRETsig+1=</Message></Error>";
+    for (status, says) in [
+        ("403 Forbidden", "403"),
+        ("500 Internal Server Error", "500"),
+        ("gone", "error sending request"),
+    ] {
+        let at = match status {
+            "gone" => "http://127.0.0.1:1".to_owned(),
+            _ => canned_http_server(status, quoted).await.0,
+        };
+        let req = local_azure(&format!("{at}/?sv=2024-11-04&sig=SECRETsig%2B1%3D"));
+        let once = RetryConfig {
+            max_retries: 0,
+            ..Default::default()
+        };
+        let backend = open_retrying(&req, no_ctx(), once).expect("open");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("blob");
+        std::fs::write(&file, b"v").expect("blob");
+        for e in [
+            backend.read_small("k").await.expect_err(status),
+            backend.get_to_file("k", &file).await.expect_err(status),
+            backend.write_small("k", b"v").await.expect_err(status),
+            backend.put_from_file("k", &file).await.expect_err(status),
+            backend.exists("k").await.expect_err(status),
+            backend.list_names("k").await.expect_err(status),
+        ] {
+            tells_no_secret(&e, says);
+            tells_no_secret(&e, &at);
+        }
+        let read = backend.read_small("k").await.expect_err(status);
+        let refused = BackendFailure::kind_of(&read) == FailureKind::Auth;
+        assert_eq!(refused, status.starts_with("403"), "{read:#}");
+        tells_no_secret(&read, "/container/repo/k?…");
+        assert!(!store_debug(&backend).contains("SECRET"), "debug output");
+    }
 }

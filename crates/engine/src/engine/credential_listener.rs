@@ -140,13 +140,17 @@ pub(crate) fn listener_owner<'a>(
 
 /// What the listener needs from the engine. A trait so it can be driven in a
 /// unit test without one.
+///
+/// A presenter that never answers holds its connection, and so one slot,
+/// until the connection or the run ends: either drops the call.
+#[async_trait::async_trait]
 pub(crate) trait ListenerHost: Send + Sync + 'static {
     /// Judge one request, with no material, through the presenter registered
     /// as `component`.
-    fn admit(&self, component: &str, req: &ServeRequest) -> anyhow::Result<Admission>;
+    async fn admit(&self, component: &str, req: &ServeRequest) -> anyhow::Result<Admission>;
     /// Answer one admitted request, through the presenter registered as
     /// `component`.
-    fn serve(&self, component: &str, req: &ServeRequest) -> anyhow::Result<ServeResponse>;
+    async fn serve(&self, component: &str, req: &ServeRequest) -> anyhow::Result<ServeResponse>;
 }
 
 /// What one listener answers for.
@@ -413,7 +417,13 @@ async fn answer_inner(
     };
     // The presenter judges the request before any material is fetched for
     // it: a refused one starts no refresh, and gives its slot back at once.
-    let refused = match host.admit(&entry.component, &request) {
+    let admission = host.admit(&entry.component, &request).await;
+    // The run may have ended while the presenter judged: no refresh starts
+    // for it.
+    if entry.is_closed() {
+        return ended(entry);
+    }
+    let refused = match admission {
         Ok(Admission::Admit) => None,
         Ok(Admission::Refuse(r)) => Some(response(r, &entry.component)),
         Err(e) => Some(Err(e)),
@@ -429,14 +439,20 @@ async fn answer_inner(
     if entry.is_closed() {
         return ended(entry);
     }
-    let served = host.serve(
-        &entry.component,
-        &ServeRequest {
-            material,
-            material_error,
-            ..request
-        },
-    );
+    let served = host
+        .serve(
+            &entry.component,
+            &ServeRequest {
+                material,
+                material_error,
+                ..request
+            },
+        )
+        .await;
+    // Nor is the answer, which holds the material, sent once it ended.
+    if entry.is_closed() {
+        return ended(entry);
+    }
     served
         .and_then(|r| response(r, &entry.component))
         .unwrap_or_else(|e| presenter_failed(entry, &e))

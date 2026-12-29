@@ -23,7 +23,7 @@ use hproc::proc_exec;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::hash::{Hash, Hasher};
-use std::io::{BufRead, Write};
+use std::io::Write;
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -2054,6 +2054,11 @@ impl hdriver_support::driver_managed::ManagedDriver for Driver {
                 resources: spec.resources,
                 // Same: the engine enforces it, and no hash sees it.
                 timeout: spec.timeout,
+                // Same again. To bash `${raed://a:b}` is the substring of
+                // `raed` at the offset `//a:b`, an arithmetic error whenever
+                // `raed` is set, so nobody means it. An `exec` program may mean
+                // anything by it.
+                strict_references: self.wraps_in_shell,
                 ..Default::default()
             },
         })
@@ -2324,15 +2329,15 @@ impl Driver {
                 format!("{}/", pkg)
             }
         };
-        for output in &rreq.target.outputs {
-            let key = if output.group.is_empty() {
+        for output in rreq.target.outputs() {
+            let key = if output.group().is_empty() {
                 "OUT".to_string()
             } else {
-                format!("OUT_{}", env_key_segment(&output.group))
+                format!("OUT_{}", env_key_segment(output.group()))
             };
             let entry = env.entry(key).or_default();
-            for path in &output.paths {
-                match &path.content {
+            for path in output.paths() {
+                match path.content {
                     Content::Glob(_) => {}
                     Content::FilePath(p) | Content::DirPath(p) => {
                         if !entry.is_empty() {
@@ -2342,7 +2347,7 @@ impl Driver {
                         entry.push_str(rel);
 
                         let abs = req.sandbox_ws_dir.join(p);
-                        let dir_to_create = match &path.content {
+                        let dir_to_create = match path.content {
                             Content::FilePath(_) => abs.parent(),
                             Content::DirPath(_) => Some(abs.as_path()),
                             Content::Glob(_) => None,
@@ -2409,18 +2414,10 @@ impl Driver {
             let mut files: Vec<String> = Vec::new();
             for (origin_id, inputs) in by_origin(inputs.iter().copied()) {
                 if let Some(m) = dep_members_of(origin_id).next() {
-                    let list_path = m.require_list_path()?;
-                    // Not the list's path, which says nothing to a user.
-                    let managed_list_f = std::fs::File::open(list_path)
-                        .with_context(|| format!("open the dep list of {}", refs_label(&inputs)))?;
-                    for line in std::io::BufReader::new(managed_list_f).lines() {
-                        let line = line.with_context(|| {
-                            format!("read the dep list of {}", refs_label(&inputs))
-                        })?;
-                        if !line.is_empty() {
-                            files.push(line);
-                        }
-                    }
+                    let listed = m.require_list_path()?.texts();
+                    files.extend(listed.with_context(|| {
+                        format!("read the dep list of {}", refs_label(&inputs))
+                    })?);
                 }
             }
             files.sort_unstable();
@@ -2523,31 +2520,22 @@ impl Driver {
                             candidates.push((root, false));
                         }
                     }
-                    let list_path = m.require_list_path()?;
-                    // Not the list's path, which says nothing to a user.
-                    let list_f = std::fs::File::open(list_path).with_context(|| {
+                    let listed = m.require_list_path()?.texts();
+                    let mut id_files = listed.with_context(|| {
                         format!(
-                            "open the tool list of {} (group={group})",
+                            "read the tool list of {} (group={group})",
                             refs_label(&inputs)
                         )
                     })?;
-                    let mut id_files: Vec<String> = Vec::new();
-                    for line in std::io::BufReader::new(list_f).lines() {
-                        let file_path = line.with_context(|| {
-                            format!("read the tool list of {}", refs_label(&inputs))
-                        })?;
-                        if file_path.is_empty() {
-                            continue;
-                        }
+                    for file_path in &id_files {
                         // Component-wise: `exec_tools/sdk` is not a prefix of
                         // `exec_tools/sdkx/…`. List lines are absolute paths
                         // under the unpack root, in OS and FUSE staging alike.
                         for (root, holds_files) in &mut candidates {
-                            if !*holds_files && std::path::Path::new(&file_path).starts_with(root) {
+                            if !*holds_files && std::path::Path::new(file_path).starts_with(root) {
                                 *holds_files = true;
                             }
                         }
-                        id_files.push(file_path);
                     }
                     if id_files.is_empty() {
                         anyhow::bail!("tool {} produced no files", refs_label(&inputs));
@@ -2870,7 +2858,7 @@ impl Driver {
         // the host's lookup here is a memoizer hit.
         let runner_ref = match &def.runner {
             // Whole, `|group` included: the host refuses one (D3).
-            Some(target) => RunnerRef::target(rreq.request_id, target),
+            Some(target) => RunnerRef::target(rreq.run_id, target),
             None => RunnerRef::local(),
         };
         // Formatted only on the error path. The spawn error stays a typed
@@ -3475,7 +3463,7 @@ mod tests {
     use super::*;
     use enclose::enclose;
     use hcore::hasync::StdCancellationToken;
-    use hdriver_support::driver_managed::ManagedDriver;
+    use hdriver_support::driver_managed::{InputList, ManagedDriver};
     use hmodel::htaddr::{Addr, parse_addr};
     /// A `run` element, which is a `Deferred<String>` now that exec-mode argv can
     /// carry a `${read://…}`. Aliased because the fixtures build a lot of them.
@@ -5660,6 +5648,51 @@ mod tests {
         Ok(())
     }
 
+    /// A config whose references are split has the def hash of the one that
+    /// holds them as text: splitting moves no key.
+    #[tokio::test]
+    async fn a_template_hashes_as_its_text() -> anyhow::Result<()> {
+        use hcore::htvalue::Value;
+        let ctoken = StdCancellationToken::new();
+        let (run, env) = ("echo $$ ${read://a:b} ${VAR}", "x${runtime_read://c:d}");
+        let split = |s: &str| {
+            Value::Template(Box::new(
+                hcore::references::Template::of(s).expect("holds a reference"),
+            ))
+        };
+        let text = |s: &str| Value::String(s.to_owned());
+        let mut defs = Vec::new();
+        for value in [&split as &dyn Fn(&str) -> Value, &text] {
+            for driver in [Driver::new_exec(), Driver::new_bash()] {
+                let mut config = golden_populated_config();
+                config.insert("run".to_owned(), Value::List(vec![value(run)]));
+                config.insert(
+                    "env".to_owned(),
+                    Value::Map(HashMap::from([("V".to_owned(), value(env))])),
+                );
+                let def = driver
+                    .parse(
+                        hplugin::driver::ParseRequest {
+                            request_id: "template".to_string(),
+                            target_spec: Arc::new(hplugin::provider::TargetSpec {
+                                addr: parse_addr("//app:golden")?,
+                                driver: driver.name.clone(),
+                                config,
+                                ..Default::default()
+                            }),
+                        },
+                        &ctoken,
+                    )
+                    .await?
+                    .target_def;
+                defs.push(def.hash.clone());
+            }
+        }
+        let (as_template, as_text) = defs.split_at(2);
+        assert_eq!(as_template, as_text);
+        Ok(())
+    }
+
     /// `Input::origin` is display only: the golden def hashes the same with
     /// every input's origin set to any value, and parse sets it from the
     /// option it read, never from the origin id.
@@ -6902,13 +6935,15 @@ bash apply_transitive: f365ab36edbd818e
                         hashout: hashout.to_string(),
                     }),
                 },
+                hash: Default::default(),
                 origin_id: origin_id.to_string(),
                 source_addr,
                 filters: vec![],
                 annotations: BTreeMap::new(),
             },
-            list_path: Some(list_path.clone()),
+            list_path: Some(list_path.clone().into()),
             unpack_root: list_dir.to_path_buf(),
+            stage: None,
         })
     }
 
@@ -7051,6 +7086,86 @@ bash apply_transitive: f365ab36edbd818e
         Ok(())
     }
 
+    /// What `$LIST_SRC` and `$PATH`'s tools are over a list file and over what
+    /// a plugin on the numbered protocol has. They differ in one case, a
+    /// `read_only_deps` group whose directory heph linked in whole: `$SRC` is
+    /// that directory here (`$SRC_sdk/bin/go` is how targets use it) and would
+    /// be each file there. This driver is part of heph and only ever has a
+    /// file; behind that protocol its targets would change under one key.
+    #[tokio::test]
+    async fn both_ways_of_listing_hold_the_same_files() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let stage = tmp.path().join("stage");
+        std::fs::create_dir_all(stage.join("bin"))?;
+        std::fs::write(stage.join("bin/go"), "")?;
+        std::fs::write(stage.join("VERSION"), "")?;
+        std::os::unix::fs::symlink(&stage, tmp.path().join("sdk"))?;
+        std::fs::write(tmp.path().join("b.txt"), "")?;
+        let at = |rel: &str| tmp.path().join(rel).display().to_string();
+
+        let listed = async |lines: &[String], by_file: bool| -> anyhow::Result<Vec<String>> {
+            let sandbox = tempfile::tempdir()?;
+            let dir = sandbox.path();
+            std::fs::create_dir_all(dir.join("list"))?;
+            let origin_id = "dep|";
+            let mut dep = make_tool_managed_input(origin_id, tmp.path(), dir)?;
+            let list = dep.require_list_path()?.clone();
+            std::fs::write(list.file().context("a list file")?, lines.join("\n"))?;
+            if by_file {
+                dep.list_path = Some(list.by_file()?);
+            }
+            let out = dir.join("seen.txt");
+            let script = format!("cat \"$LIST_SRC\" > {}", out.display());
+            let target_def = EngineTargetDef {
+                raw_def: Arc::new(TargetDef {
+                    run: ["sh", "-c", &script]
+                        .map(|a| D::new(a.to_string()))
+                        .to_vec(),
+                    dep_group_inputs: BTreeMap::from([(
+                        String::new(),
+                        vec![Input {
+                            dep_name: String::new(),
+                            r#ref: hplugin::driver::TargetAddr::default(),
+                            origin: InputOrigin::Unspecified,
+                            mode: InputMode::Standard,
+                            origin_id: origin_id.to_string(),
+                            annotations: BTreeMap::new(),
+                            hashed: true,
+                            runtime: true,
+                        }],
+                    )]),
+                    ..Default::default()
+                }),
+                cache: CacheConfig::on(true),
+                pty: true,
+                ..Default::default()
+            };
+            let request_id = "test".to_string();
+            let req = ManagedRunRequest {
+                sandbox_dir: dir.to_path_buf(),
+                sandbox_ws_dir: dir.to_path_buf(),
+                sandbox_pkg_dir: dir.to_path_buf(),
+                request: RunRequest::new(&request_id, &target_def, dir),
+                inputs: vec![dep],
+            };
+            Driver::new_exec()
+                .with_host_path()
+                .run(req, &StdCancellationToken::new())
+                .await?;
+            let seen = std::fs::read_to_string(&out)?;
+            Ok(seen.lines().map(str::to_string).collect())
+        };
+
+        let files = [at("b.txt"), at("sdk/VERSION"), at("sdk/bin/go")];
+        assert_eq!(listed(&files, false).await?, files);
+        assert_eq!(listed(&files, true).await?, files);
+
+        let folder = [at("b.txt"), at("sdk")];
+        assert_eq!(listed(&folder, false).await?, folder);
+        assert_eq!(listed(&folder, true).await?, files);
+        Ok(())
+    }
+
     /// A Support input sharing its origin_id with a Dep input stays out of
     /// `SRC`/`LIST`: the Dep's list (listed after the Support) is what the
     /// group's env and list file carry, line for line.
@@ -7074,8 +7189,8 @@ bash apply_transitive: f365ab36edbd818e
         support.input.artifact.r#type = hplugin::driver::inputartifact::Type::Support;
         support.list_path = None;
         let dep = make_tool_managed_input_full(origin_id, tmp.path(), tmp.path(), src(), "")?;
-        let dep_list = dep.list_path.clone().expect("dep list");
-        std::fs::write(&dep_list, "pkg/a.txt\n\npkg/b.txt\n")?;
+        let dep_list = dep.list_path.as_ref().and_then(InputList::file);
+        std::fs::write(dep_list.expect("dep list"), "pkg/a.txt\n\npkg/b.txt\n")?;
 
         let out = tmp.path().join("seen.txt");
         let script = format!(
@@ -7222,11 +7337,12 @@ bash apply_transitive: f365ab36edbd818e
             let tmp = tempfile::tempdir()?;
             let tool_path = make_tool_binary(tmp.path(), "mytool", "true")?;
             let managed_input = make_tool_managed_input(PLANTED, &tool_path, tmp.path())?;
-            let list_path = managed_input.list_path.clone().context("a list file")?;
+            let list = managed_input.list_path.as_ref();
+            let list = list.and_then(InputList::file).context("a list file")?;
             if listed {
-                std::fs::write(&list_path, "")?;
+                std::fs::write(list, "")?;
             } else {
-                std::fs::remove_file(&list_path)?;
+                std::fs::remove_file(list)?;
             }
             let target_def = make_tool_target_def_of(
                 vec!["true".to_string()],
@@ -7418,6 +7534,7 @@ bash apply_transitive: f365ab36edbd818e
                         hashout: format!("h_{name}"),
                     }),
                 },
+                hash: Default::default(),
                 origin_id: origin_id.to_string(),
                 source_addr: hmodel::htaddr::Addr::default(),
                 filters: vec![],
@@ -7468,7 +7585,7 @@ bash apply_transitive: f365ab36edbd818e
         let mut req = RunRequest::new(&request_id, &target_def, sandbox.clone());
         req.tree_root_path = tmp.path().to_path_buf();
         req.inputs = artifacts;
-        req.hashin = "h";
+        req.hashin = Some("h");
 
         os.run_inner(req, &ctoken, false).await?;
 
@@ -7541,13 +7658,15 @@ bash apply_transitive: f365ab36edbd818e
                         hashout: "".to_string(),
                     }),
                 },
+                hash: Default::default(),
                 origin_id: origin_id.to_string(),
                 source_addr: hmodel::htaddr::Addr::default(),
                 filters: vec![],
                 annotations: BTreeMap::from([("unpack_root".to_string(), "tools".to_string())]),
             },
-            list_path: Some(list_path.clone()),
+            list_path: Some(list_path.clone().into()),
             unpack_root: list_dir.clone(),
+            stage: None,
         };
         let managed_inputs: Vec<_> = (0..names.len()).map(|_| make_managed()).collect();
 

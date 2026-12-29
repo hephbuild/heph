@@ -1128,7 +1128,7 @@ impl Engine {
                     driver,
                     target,
                     inputs,
-                    hashin: String::new(),
+                    hashin: None,
                     scratch,
                     credentials,
                     deferred,

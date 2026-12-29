@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use crate::cache_uri::shown_cache_uri;
 use crate::options::Options;
 
 /// Default cap on in-flight requests to one remote cache (object_store
@@ -129,7 +130,7 @@ pub struct ConfigYaml {
                        `write` (both default `true`). A profile may set one field of an entry \
                        and inherit the rest."
     )]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "caches_not_quoted")]
     #[schemars(transform = crate::schema::empty_is_null)]
     pub caches: BTreeMap<String, RemoteCacheConfigPatch>,
     /// Anonymous usage telemetry; on unless `enabled: false`.
@@ -394,7 +395,7 @@ impl PoolValue {
 ///
 /// Produced from one or more layered [`RemoteCacheConfigPatch`]es — see
 /// [`ConfigYaml::resolved_caches`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RemoteCacheConfig {
     pub uri: String,
     pub read: bool,
@@ -417,11 +418,110 @@ pub struct RemoteCacheConfig {
     pub credential: Option<String>,
 }
 
+/// The URI and the endpoint without what may be a password
+/// ([`shown_cache_uri`]).
+impl fmt::Debug for RemoteCacheConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            uri,
+            read,
+            write,
+            concurrency,
+            endpoint,
+            region,
+            credential,
+        } = self;
+        f.debug_struct("RemoteCacheConfig")
+            .field("uri", &shown_cache_uri(uri))
+            .field("read", read)
+            .field("write", write)
+            .field("concurrency", concurrency)
+            .field("endpoint", &endpoint.as_deref().map(shown_cache_uri))
+            .field("region", region)
+            .field("credential", credential)
+            .finish()
+    }
+}
+
+/// As [`RemoteCacheConfig`]'s.
+impl fmt::Debug for RemoteCacheConfigPatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            uri,
+            read,
+            write,
+            concurrency,
+            endpoint,
+            region,
+            credential,
+        } = self;
+        f.debug_struct("RemoteCacheConfigPatch")
+            .field("uri", &uri.as_deref().map(shown_cache_uri))
+            .field("read", read)
+            .field("write", write)
+            .field("concurrency", concurrency)
+            .field("endpoint", &endpoint.as_deref().map(shown_cache_uri))
+            .field("region", region)
+            .field("credential", credential)
+            .finish()
+    }
+}
+
+/// Reads [`ConfigYaml::caches`]. The likely slip, a URI where an entry or the
+/// whole map belongs, is refused here: serde's own error quotes the string,
+/// which may hold a password.
+fn caches_not_quoted<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<String, RemoteCacheConfigPatch>, D::Error> {
+    struct Settings<T>(T);
+    struct SettingsVisitor<T>(std::marker::PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de> + Default> Deserialize<'de> for Settings<T> {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            d.deserialize_any(SettingsVisitor(std::marker::PhantomData))
+        }
+    }
+
+    impl<'de, T: Deserialize<'de> + Default> serde::de::Visitor<'de> for SettingsVisitor<T> {
+        type Value = Settings<T>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a mapping, each cache under its name with its `uri`")
+        }
+
+        fn visit_str<E: serde::de::Error>(
+            self,
+            _may_hold_a_password: &str,
+        ) -> Result<Self::Value, E> {
+            Err(E::custom(
+                "invalid type: string (not shown: it may hold a password), expected a mapping: \
+                 write each cache under its name with its `uri`, as in \
+                 `caches: { <name>: { uri: … } }`",
+            ))
+        }
+
+        // `caches:` and `<name>:` with nothing after them set nothing.
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(Settings(T::default()))
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Settings)
+        }
+    }
+
+    let Settings(caches) = Settings::<BTreeMap<String, Settings<_>>>::deserialize(d)?;
+    Ok(caches
+        .into_iter()
+        .map(|(name, Settings(cache))| (name, cache))
+        .collect())
+}
+
 /// Parse/overlay shape for one named cache. Every field is optional so a profile
 /// can patch a single setting (e.g. flip `write`) without restating `uri`.
 /// Layered patches are deep-merged by [`merge`](Self::merge), then finalized into
 /// a [`RemoteCacheConfig`] by [`resolve`](Self::resolve).
-#[derive(Debug, Deserialize, Clone, PartialEq, Eq, Default, JsonSchema)]
+#[derive(Deserialize, Clone, PartialEq, Eq, Default, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 #[schemars(
     description = "One named remote cache. A profile may set a single field and inherit the rest.",
@@ -1410,6 +1510,33 @@ caches:
     fn caches_omitted_is_empty() {
         let cfg: ConfigYaml = serde_yaml::from_str("homeDir: .heph3\n").expect("parse");
         assert!(cfg.caches.is_empty());
+    }
+
+    /// A cache's URI and endpoint may hold a password: neither a config that
+    /// does not parse nor the debug output of one that does quotes it.
+    #[test]
+    fn a_cache_is_never_shown_with_its_uris_secrets() {
+        let uri = "https://SECRETu:SECRETp@h/p?k=SECRETq";
+        // The likely slip: the URI where the entry, or the map, belongs.
+        for yaml in [
+            format!("caches: {{ corp: \"{uri}\" }}\n"),
+            format!("caches: \"{uri}\"\n"),
+        ] {
+            let e = serde_yaml::from_str::<ConfigYaml>(&yaml).expect_err("no cache");
+            let text = format!("{e} {e:?}");
+            assert!(!text.to_ascii_uppercase().contains("SECRET"), "{text}");
+            assert!(text.contains("`uri`"), "{text}");
+        }
+
+        let cfg: ConfigYaml = serde_yaml::from_str(&format!(
+            "caches:\n  corp:\n    uri: {uri}\n    endpoint: {uri}\n"
+        ))
+        .expect("parse");
+        let resolved = cfg.resolved_caches().expect("resolve");
+        for text in [format!("{cfg:?}"), format!("{resolved:?}")] {
+            assert!(!text.to_ascii_uppercase().contains("SECRET"), "{text}");
+            assert!(text.contains("corp") && text.contains("https://h/p"));
+        }
     }
 
     #[test]

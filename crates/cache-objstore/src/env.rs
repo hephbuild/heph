@@ -149,7 +149,8 @@ impl SchemeEnv {
             let Ok(parsed) = key.parse::<K>() else {
                 anyhow::bail!(
                     "unknown remote cache setting `{name}`: `{prefix}` is heph's own \
-                     namespace, and `{key}` is not a setting this store understands"
+                     namespace, and `{key}` is not a setting this store understands; remove it, \
+                     or see the store's documentation for its settings"
                 );
             };
             if signs(&parsed) {

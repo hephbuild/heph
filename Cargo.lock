@@ -222,7 +222,6 @@ name = "archive"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "caseless",
  "core",
  "flate2",
  "lzma-rust2",
@@ -230,7 +229,6 @@ dependencies = [
  "sha2 0.11.1",
  "tar",
  "tempfile",
- "unicode-normalization",
  "wax",
  "xxhash-rust",
  "zip",
@@ -807,6 +805,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "url",
 ]
 
 [[package]]
@@ -1029,6 +1028,7 @@ dependencies = [
  "serde_yaml",
  "tempfile",
  "tracing",
+ "url",
 ]
 
 [[package]]
@@ -1114,10 +1114,12 @@ name = "core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "caseless",
  "enclose",
  "fastrand",
  "futures",
  "libc",
+ "memchr",
  "model",
  "rustc-hash",
  "serde",
@@ -5493,6 +5495,7 @@ name = "plugin-k8s"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "core",
  "plugin",
  "serde_json",
@@ -7590,6 +7593,9 @@ dependencies = [
  "engine",
  "execrunner",
  "heph",
+ "hex",
+ "plugin",
+ "sha2 0.11.1",
  "tokio",
 ]
 

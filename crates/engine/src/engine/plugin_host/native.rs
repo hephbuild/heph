@@ -117,6 +117,7 @@ fn load_library(
         credential_decl,
         sources,
         cache_backends,
+        hold,
         abi,
     } = hplugin_stabby::load_stable::load(
         library,
@@ -147,6 +148,7 @@ fn load_library(
         // Each behind the host wrapper; dispatched by scheme exactly as a
         // builtin's.
         cache_backends,
+        holds: hold.into_iter().map(|h| h as Arc<_>).collect(),
         ..Default::default()
     };
     for (_local, drv) in drivers {

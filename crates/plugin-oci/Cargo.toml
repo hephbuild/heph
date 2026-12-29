@@ -12,7 +12,7 @@ hmodel = { package = "model", path = "../model" }
 hplugin = { package = "plugin", path = "../plugin" }
 hproc = { package = "proc", path = "../proc" }
 hexecrunner = { package = "execrunner", path = "../execrunner" }
-hdriver-support = { package = "driver-support", path = "../driver-support" }
+hdriver-support = { package = "driver-support", path = "../driver-support", features = ["in-tree"] }
 # `sha256_hex_of`, the one streaming file hasher.
 hfetch = { package = "fetch", path = "../fetch" }
 futures = "0.3.34"
@@ -57,6 +57,7 @@ bollard = "0.21"
 rustix = { version = "1.1", features = ["system"] }
 
 [dev-dependencies]
+hdriver-support = { package = "driver-support", path = "../driver-support", features = ["test-support"] }
 # The presenter fixtures (`hplugin::credential::kit::testing`).
 hplugin = { package = "plugin", path = "../plugin", features = ["test-support"] }
 # Bounds the cancellation tests: a regression must fail them, not hang them.

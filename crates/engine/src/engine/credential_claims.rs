@@ -32,7 +32,7 @@ pub(crate) struct PresentationClaims {
 impl PresentationClaims {
     /// Ask every presenter call of `present` what it claims: guarded
     /// `check`, which also refuses a config the presenter cannot present.
-    pub(crate) fn of(
+    pub(crate) async fn of(
         presenters: &PresenterRegistry,
         credential: &str,
         present: &Presentation,
@@ -53,6 +53,7 @@ impl PresentationClaims {
                     env: env.clone(),
                     files: files.clone(),
                 })
+                .await
                 .with_context(|| format!("credential {credential}"))?;
             calls.insert(call.component.to_string(), claims);
         }
@@ -234,6 +235,7 @@ mod tests {
         env_claim: Option<EnvClaim>,
     }
 
+    #[async_trait::async_trait]
     impl CredentialPresenter for Claims {
         fn name(&self) -> &str {
             self.name
@@ -245,10 +247,10 @@ mod tests {
                 ..PresenterDecl::default()
             }
         }
-        fn present(&self, _req: &PresentRequest) -> anyhow::Result<Rendered> {
+        async fn present(&self, _req: &PresentRequest) -> anyhow::Result<Rendered> {
             Ok(Rendered::default())
         }
-        fn check(&self, req: &CheckRequest) -> anyhow::Result<Vec<Claim>> {
+        async fn check(&self, req: &CheckRequest) -> anyhow::Result<Vec<Claim>> {
             let keys = req.config["claims"].as_array().cloned().unwrap_or_default();
             Ok(keys.iter().filter_map(|k| k.as_str()).map(claim).collect())
         }

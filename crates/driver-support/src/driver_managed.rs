@@ -28,20 +28,166 @@ use xxhash_rust::xxh3::Xxh3;
 // Shared types: trait + request/response shapes
 // ---------------------------------------------------------------------
 
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct ManagedRunInput {
     pub input: RunInput,
     /// `None` for Support inputs — they are materialized into the sandbox
     /// but intentionally produce no list file so they stay out of SRC/list
     /// env routing in downstream drivers.
-    pub list_path: Option<PathBuf>,
+    pub list_path: Option<InputList>,
     pub unpack_root: PathBuf,
+    /// heph's stage of the artifact, which it linked the input from: the
+    /// artifact's own content, whatever the sandbox has at its paths. `None`:
+    /// copied or mounted, and always in a plugin.
+    pub stage: Option<PathBuf>,
+}
+
+/// Which paths the inputs of one origin have in the sandbox: a list file, or,
+/// for a plugin over the numbered protocol, the content of each of the
+/// origin's Dep inputs.
+#[derive(Clone)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
+pub enum InputList {
+    /// One absolute materialized path per line.
+    File(PathBuf),
+    /// Where each Dep input of the origin was unpacked, and what it has.
+    Contents(Arc<[(PathBuf, Arc<dyn hartifactcontent::Content>)]>),
+}
+
+impl From<PathBuf> for InputList {
+    fn from(list: PathBuf) -> Self {
+        Self::File(list)
+    }
+}
+
+/// Names the contents by where they lie: they are read by [`InputList::texts`].
+impl std::fmt::Debug for InputList {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::File(list) => f.debug_tuple("File").field(list).finish(),
+            Self::Contents(all) => f
+                .debug_tuple("Contents")
+                .field(&all.iter().map(|(root, _)| root).collect::<Vec<_>>())
+                .finish(),
+        }
+    }
+}
+
+impl InputList {
+    /// The paths as text. They are in no order, and one that two inputs have
+    /// is there twice. Blocking IO.
+    ///
+    /// The error never names the list, which is internal to the sandbox and
+    /// says nothing about the dep (O1). A caller names the producer.
+    pub fn texts(&self) -> anyhow::Result<Vec<String>> {
+        match self {
+            Self::File(list) => {
+                let content = fs::read_to_string(list).context("read the staged file list")?;
+                let lines = content.lines().filter(|l| !l.is_empty());
+                Ok(lines.map(str::to_owned).collect())
+            }
+            Self::Contents(all) => {
+                let mut texts = Vec::new();
+                for (root, content) in all.iter() {
+                    for path in content.entry_paths()? {
+                        let path = root.join(path).into_os_string().into_string();
+                        texts.push(path.map_err(|path| {
+                            anyhow::anyhow!("the staged path {path:?} is not UTF-8")
+                        })?);
+                    }
+                }
+                Ok(texts)
+            }
+        }
+    }
+
+    /// [`Self::texts`] as paths.
+    pub fn paths(&self) -> anyhow::Result<Vec<PathBuf>> {
+        Ok(self.texts()?.into_iter().map(PathBuf::from).collect())
+    }
+
+    /// The list file, if the list is one.
+    pub fn file(&self) -> Option<&Path> {
+        match self {
+            Self::File(list) => Some(list),
+            Self::Contents(_) => None,
+        }
+    }
+
+    /// Whether both are the list of one origin's inputs, so that reading
+    /// either says the same.
+    pub fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::File(a), Self::File(b)) => a == b,
+            (Self::Contents(a), Self::Contents(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
+    /// The same list as a plugin over the numbered protocol has it: each file
+    /// apart where a list file names the directory it lies in, and in another
+    /// order. For the tests that hold a driver to one answer over both.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn by_file(&self) -> anyhow::Result<Self> {
+        let mut files = Vec::new();
+        for path in self.paths()?.into_iter().rev() {
+            if !path.is_dir() {
+                files.push(path);
+                continue;
+            }
+            for entry in walkdir::WalkDir::new(&path).follow_links(true) {
+                let entry = entry.with_context(|| format!("walk {}", path.display()))?;
+                if !entry.file_type().is_dir() {
+                    files.push(entry.into_path());
+                }
+            }
+        }
+        let content: Arc<dyn hartifactcontent::Content> = Arc::new(Paths(files));
+        Ok(Self::Contents(vec![(PathBuf::new(), content)].into()))
+    }
+}
+
+/// A content of which only the paths are known.
+#[cfg(any(test, feature = "test-support"))]
+struct Paths(Vec<PathBuf>);
+
+#[cfg(any(test, feature = "test-support"))]
+impl hartifactcontent::Content for Paths {
+    fn reader(&self) -> anyhow::Result<Box<dyn io::Read>> {
+        anyhow::bail!("only the paths are asked for")
+    }
+
+    fn walk(
+        &self,
+    ) -> anyhow::Result<Box<dyn Iterator<Item = anyhow::Result<hartifactcontent::WalkEntry>> + '_>>
+    {
+        anyhow::bail!("only the paths are asked for")
+    }
+
+    fn entry_paths(&self) -> anyhow::Result<Vec<PathBuf>> {
+        Ok(self.0.clone())
+    }
+
+    fn hashout(&self) -> anyhow::Result<String> {
+        Ok(String::new())
+    }
 }
 
 impl ManagedRunInput {
-    /// List path for a Dep input. Errors when called on a Support input —
+    /// An input without a list, as a Support input is.
+    pub fn new(input: RunInput, unpack_root: PathBuf) -> Self {
+        Self {
+            input,
+            list_path: None,
+            unpack_root,
+            stage: None,
+        }
+    }
+
+    /// The list of a Dep input. Errors when called on a Support input —
     /// a driver iterating its own Dep inputs by `origin_id` should never see one.
-    pub fn require_list_path(&self) -> anyhow::Result<&Path> {
-        self.list_path.as_deref().ok_or_else(|| {
+    pub fn require_list_path(&self) -> anyhow::Result<&InputList> {
+        self.list_path.as_ref().ok_or_else(|| {
             anyhow::anyhow!(
                 "no list file for the input from {} (support inputs have no list file)",
                 self.input.source_addr.format(),
@@ -49,21 +195,22 @@ impl ManagedRunInput {
         })
     }
 
-    /// The paths this Dep input's list file names: one absolute
-    /// materialized path per line, blank lines skipped. Every input of one
-    /// origin shares that file. A path is not always a file: an unfiltered
-    /// read-only input that is not `stage_per_file` is listed by its subtree
-    /// roots, each a symlink to a directory (or, once a later input split it,
-    /// a real directory; see [`crate::stage::STAGE_PER_FILE_ANNOTATION`]).
-    /// Blocking IO: a driver calls it inside its run's blocking job, or reads
-    /// the list there through [`DepList`].
+    /// The absolute materialized paths that this Dep input's list names. Every
+    /// input of one origin shares that list. A path is not always a file: in
+    /// a list file, an unfiltered read-only input that is not `stage_per_file`
+    /// is there by its subtree roots, each a symlink to a directory (or, once
+    /// a later input split it, a real directory; see
+    /// [`crate::stage::STAGE_PER_FILE_ANNOTATION`]). A plugin over the
+    /// numbered protocol gets each file. Blocking IO: a driver calls it inside
+    /// its run's blocking job, or reads the list there through [`DepList`].
     pub fn listed_paths(&self) -> anyhow::Result<Vec<PathBuf>> {
-        read_listed_paths(self.require_list_path()?)
+        self.require_list_path()?
+            .paths()
             .with_context(|| format!("dep {}", self.input.source_addr.format()))
     }
 }
 
-/// The Dep inputs of `origin`, in input order. They share one list file (a
+/// The Dep inputs of `origin`, in input order. They share one list (a
 /// group expands into several inputs of its origin).
 pub fn dep_inputs<'r>(
     inputs: &'r [ManagedRunInput],
@@ -74,12 +221,12 @@ pub fn dep_inputs<'r>(
     })
 }
 
-/// The list file of the Dep input `origin`, owned, so the blocking job that
+/// The list of the Dep input `origin`, owned, so the blocking job that
 /// reads it can take it along: `single_dep_file(&req.inputs, ORIGIN)?` on
 /// the async side, [`DepList::single_file`] inside the job.
 #[derive(Debug, Clone)]
 pub struct DepList {
-    list: PathBuf,
+    list: InputList,
     /// The target that produced the input, named in the errors.
     producer: String,
 }
@@ -91,7 +238,7 @@ pub fn single_dep_file(inputs: &[ManagedRunInput], origin: &str) -> anyhow::Resu
         .next()
         .ok_or_else(|| anyhow::anyhow!("no dep input was staged in the sandbox"))?;
     Ok(DepList {
-        list: input.require_list_path()?.to_path_buf(),
+        list: input.require_list_path()?.clone(),
         producer: input.input.source_addr.format(),
     })
 }
@@ -99,7 +246,9 @@ pub fn single_dep_file(inputs: &[ManagedRunInput], origin: &str) -> anyhow::Resu
 impl DepList {
     /// Every path the list names (see [`ManagedRunInput::listed_paths`]).
     pub fn paths(&self) -> anyhow::Result<Vec<PathBuf>> {
-        read_listed_paths(&self.list).with_context(|| format!("dep {}", self.producer))
+        self.list
+            .paths()
+            .with_context(|| format!("dep {}", self.producer))
     }
 
     /// The one file the list names. None, or several, have no defensible
@@ -127,20 +276,7 @@ impl DepList {
     }
 }
 
-/// The paths the list file at `list` names: one absolute materialized path
-/// per line, blank lines skipped. Blocking IO.
-///
-/// The error never names the file, which is internal to the sandbox and says
-/// nothing about the dep (O1). A caller names the producer.
-pub fn read_listed_paths(list: &Path) -> anyhow::Result<Vec<PathBuf>> {
-    let content = fs::read_to_string(list).context("read the staged file list")?;
-    Ok(content
-        .lines()
-        .filter(|l| !l.is_empty())
-        .map(PathBuf::from)
-        .collect())
-}
-
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct ManagedRunRequest<'a, 'io> {
     pub request: RunRequest<'a, 'io>,
     pub sandbox_dir: PathBuf,
@@ -148,11 +284,43 @@ pub struct ManagedRunRequest<'a, 'io> {
     pub sandbox_pkg_dir: PathBuf,
     pub inputs: Vec<ManagedRunInput>,
 }
+
+impl<'a, 'io> ManagedRunRequest<'a, 'io> {
+    pub fn new(
+        request: RunRequest<'a, 'io>,
+        sandbox_dir: PathBuf,
+        sandbox_ws_dir: PathBuf,
+        sandbox_pkg_dir: PathBuf,
+        inputs: Vec<ManagedRunInput>,
+    ) -> Self {
+        Self {
+            request,
+            sandbox_dir,
+            sandbox_ws_dir,
+            sandbox_pkg_dir,
+            inputs,
+        }
+    }
+}
+
 #[derive(Default)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct ManagedRunResponse {
     pub artifacts: Vec<outputartifact::OutputArtifact>,
     /// As [`RunResponse::host_paths`](hplugin::driver::RunResponse::host_paths).
     pub host_paths: Vec<hplugin::driver::HostPath>,
+}
+
+impl ManagedRunResponse {
+    pub fn with_artifacts(mut self, artifacts: Vec<outputartifact::OutputArtifact>) -> Self {
+        self.artifacts = artifacts;
+        self
+    }
+
+    pub fn with_host_paths(mut self, host_paths: Vec<hplugin::driver::HostPath>) -> Self {
+        self.host_paths = host_paths;
+        self
+    }
 }
 
 /// For a driver that captures its tool's output whole instead of streaming it:
@@ -236,6 +404,13 @@ pub trait ManagedDriver: Send + Sync {
     /// which has the contract. Default false: the whole `run`, staging and
     /// collection included, is timed.
     fn arms_run_clock(&self) -> bool {
+        false
+    }
+    /// Whether a consumer of this driver's targets gets the `transitive` of
+    /// their deps. Forwarded by the bridge's
+    /// [`Driver::forwards_transitive`](hplugin::driver::Driver::forwards_transitive),
+    /// which has the contract.
+    fn forwards_transitive(&self) -> bool {
         false
     }
 }
@@ -387,17 +562,14 @@ async fn run_shell_fallback<'a, 'io>(
         sandbox_pkg_dir,
         inputs,
     } = mreq;
-    let target = request.target;
+    let target = request.target.whole()?;
     let mut synthetic = (*shell_fallback.spec_template).clone();
     synthetic.addr = target.addr.clone();
 
     let parse_resp = shell_fallback
         .driver
         .parse(
-            ParseRequest {
-                request_id: request.request_id.clone(),
-                target_spec: Arc::new(synthetic),
-            },
+            ParseRequest::new(request.request_id.clone(), Arc::new(synthetic)),
             ctoken,
         )
         .await
@@ -433,10 +605,8 @@ fn complete_deferred(
     req: &mut RunRequest<'_, '_>,
     inputs: &[ManagedRunInput],
 ) -> anyhow::Result<()> {
-    let runtime = hplugin::driver::RuntimeValues {
-        allotment: req.allotment.as_ref(),
-        endpoints: &req.endpoints,
-    };
+    let mut runtime = hplugin::driver::RuntimeValues::new(&req.endpoints);
+    runtime.allotment = req.allotment.as_ref();
     let addr = &req.target.addr;
     for (raw, slot) in req.deferred.iter_mut() {
         let DeferredValue::NeedsSandbox { reads, srcs } = slot else {
@@ -526,7 +696,7 @@ fn staged_path(inputs: &[ManagedRunInput], origin_id: &str, arg: &str) -> anyhow
 /// [`crate::output_glob`]). `None` where inputs are real directories (FUSE).
 pub async fn collect_outputs(
     target: &hplugin::driver::targetdef::TargetDef,
-    hashin: &str,
+    hashin: Option<&str>,
     ws_dir: &Path,
     sandbox_dir: &Path,
     stage_dir: Option<&Path>,
@@ -534,7 +704,7 @@ pub async fn collect_outputs(
 ) -> anyhow::Result<Vec<outputartifact::OutputArtifact>> {
     let outputs = target.outputs.clone();
     let support_files = target.support_files.clone();
-    let hashin = hashin.to_string();
+    let hashin = tar_key(hashin).to_owned();
     let (ws_dir, sandbox_dir) = (ws_dir.to_path_buf(), sandbox_dir.to_path_buf());
     let stage_dir = stage_dir.map(Path::to_path_buf);
     crate::stop::run_blocking(ctoken, move |stop| {
@@ -552,6 +722,34 @@ pub async fn collect_outputs(
     // Called once the process exited zero, so whatever fails here failed
     // past it.
     .map_err(hplugin::error::AfterProcess::mark)
+}
+
+/// What the name of a run's collected tar has where the run's key goes. It is
+/// for whoever looks into a sandbox: [`pack_to_artifact_tar`] makes each name
+/// unique, with or without a key.
+pub(crate) fn tar_key(hashin: Option<&str>) -> &str {
+    hashin.unwrap_or("unkeyed")
+}
+
+/// The type and the name of each artifact that [`collect_outputs`] makes for
+/// `target`.
+pub fn collected_names(
+    target: &hplugin::driver::targetdef::TargetDef,
+) -> Vec<(outputartifact::Type, String)> {
+    let groups = target.outputs.iter();
+    let groups = groups.filter(|output| output.paths.iter().any(|path| path.collect));
+    let support = (!target.support_files.is_empty())
+        .then(|| (outputartifact::Type::SupportFile, SUPPORT_TAR.to_owned()));
+    groups
+        .map(|output| (outputartifact::Type::Output, group_tar(&output.group)))
+        .chain(support)
+        .collect()
+}
+
+const SUPPORT_TAR: &str = "support.tar";
+
+fn group_tar(group: &str) -> String {
+    format!("{group}.tar")
 }
 
 /// The synchronous body of [`collect_outputs`], split out so it can be handed to
@@ -578,15 +776,14 @@ fn collect_outputs_inner(
             add_path_to_tar(&mut tar, ws_dir, stage_dir, path, &output.group, stop)?;
         }
         let tarpath = pack_to_artifact_tar(sandbox_dir, hashin, &output.group, tar, stop)?;
-        artifacts.push(outputartifact::OutputArtifact {
-            group: output.group.clone(),
-            name: format!("{}.tar", output.group),
-            r#type: outputartifact::Type::Output,
-            // Owned: this tar exists only to be handed to the local cache, and
-            // the sandbox it lives in is torn down right after that write.
-            content: TarPath(ContentPath::owned(tarpath.0)),
-            hashout: tarpath.1,
-        });
+        // Owned: this tar exists only to be handed to the local cache, and
+        // the sandbox it lives in is torn down right after that write.
+        let content = TarPath(ContentPath::owned(tarpath.0));
+        artifacts.push(
+            outputartifact::OutputArtifact::new(outputartifact::Type::Output, content, tarpath.1)
+                .with_group(output.group.as_str())
+                .with_name(group_tar(&output.group)),
+        );
     }
     if !support_files.is_empty() {
         let mut tar = hartifactcontent::tar::TarPacker::new();
@@ -594,20 +791,22 @@ fn collect_outputs_inner(
             add_path_to_tar(&mut tar, ws_dir, stage_dir, path, "support", stop)?;
         }
         let (tarpath, hashout) = pack_to_artifact_tar(sandbox_dir, hashin, "support", tar, stop)?;
-        artifacts.push(outputartifact::OutputArtifact {
-            group: String::new(),
-            name: "support.tar".to_string(),
-            r#type: outputartifact::Type::SupportFile,
-            content: TarPath(ContentPath::owned(tarpath)),
-            hashout,
-        });
+        let content = TarPath(ContentPath::owned(tarpath));
+        artifacts.push(
+            outputartifact::OutputArtifact::new(
+                outputartifact::Type::SupportFile,
+                content,
+                hashout,
+            )
+            .with_name(SUPPORT_TAR),
+        );
     }
     Ok(artifacts)
 }
 
 /// The name prefix of a write-back tar (`writeback-<hashin>-<group>.tar`).
-/// An `out` tar's name starts with its hex `hashin`, so the two namespaces
-/// never meet, whatever the groups are called.
+/// An `out` tar's name starts with its hex `hashin` or `unkeyed`, so the two
+/// namespaces never meet, whatever the groups are called.
 pub const WRITE_BACK_TAR_PREFIX: &str = "writeback-";
 
 /// The directory, directly under a run's sandbox, every collected tar is
@@ -671,32 +870,30 @@ pub(crate) fn collect_write_back_inner(
         };
         let (tarpath, hashout) =
             pack_to_artifact_tar(sandbox_dir, &prefixed, &output.group, tar, stop)?;
-        artifacts.push(outputartifact::OutputArtifact {
-            group: output.group.clone(),
-            name: format!("{}.tar", output.group),
-            r#type: outputartifact::Type::Output,
-            // Borrowed: a write-back is read over the tree, never moved into
-            // the cache.
-            content: TarPath(ContentPath::borrowed(tarpath)),
-            hashout,
-        });
+        // Borrowed: a write-back is read over the tree, never moved into the
+        // cache.
+        let content = TarPath(ContentPath::borrowed(tarpath));
+        artifacts.push(
+            outputartifact::OutputArtifact::new(outputartifact::Type::Output, content, hashout)
+                .with_group(output.group.as_str())
+                .with_name(format!("{}.tar", output.group)),
+        );
     }
     Ok(artifacts)
 }
 
-/// Build the source_map.json contents from the opted-in inputs. Only inputs
-/// carrying the `source_map=true` annotation contribute; everything else is
-/// skipped so the map (and the file) stays empty by default. Returns an empty
-/// map when no input opts in — callers skip writing the file in that case.
+/// Which target each file below `ws_dir` came from, by its path there. Only
+/// inputs carrying the `source_map=true` annotation contribute; everything else
+/// is skipped so the map stays empty by default.
 ///
 /// A file two sources expose (which only the fs provider's may, see
 /// [`check_shared`]) maps to the first address in sorted order: the key
 /// holds both addresses, not the order of the inputs.
-pub(crate) fn build_source_map(
-    inputs: &[ManagedRunInput],
+pub fn source_map<'a>(
+    inputs: &'a [ManagedRunInput],
     ws_dir: &Path,
-) -> anyhow::Result<BTreeMap<String, String>> {
-    let mut source_map: BTreeMap<String, String> = BTreeMap::new();
+) -> anyhow::Result<BTreeMap<PathBuf, &'a Addr>> {
+    let mut source_map = BTreeMap::new();
     for managed_input in inputs {
         if !wants_source_map(&managed_input.input.annotations) {
             continue;
@@ -710,7 +907,7 @@ pub(crate) fn build_source_map(
         ) {
             continue;
         }
-        let source_addr_str = managed_input.input.source_addr.format();
+        let source_addr = &managed_input.input.source_addr;
         // Compiled once per input, outside the per-path loop below.
         let filters = hartifactcontent::PathFilter::new(&managed_input.input.filters);
         // Enumerate the artifact's own paths directly instead of reading
@@ -722,22 +919,44 @@ pub(crate) fn build_source_map(
         // maps paths without reading the file bytes.
         let content = managed_input.input.artifact.content.as_ref();
         for rel in content.entry_paths().with_context(|| {
-            format!("enumerate content for source_map (source={source_addr_str})")
+            format!(
+                "enumerate content for source_map (source={})",
+                source_addr.format()
+            )
         })? {
-            if !filters.matches(&rel) {
-                continue;
+            if filters.matches(&rel) {
+                hold_first(&mut source_map, rel, source_addr);
             }
-            source_map
-                .entry(rel.to_string_lossy().into_owned())
-                .and_modify(|held| {
-                    if source_addr_str < *held {
-                        held.clone_from(&source_addr_str);
-                    }
-                })
-                .or_insert_with(|| source_addr_str.clone());
         }
     }
     Ok(source_map)
+}
+
+/// Keeps for `path` the address whose text sorts first.
+fn hold_first<'a, P: Ord>(map: &mut BTreeMap<P, &'a Addr>, path: P, addr: &'a Addr) {
+    map.entry(path)
+        .and_modify(|held| {
+            if addr != *held && addr.format() < held.format() {
+                *held = addr;
+            }
+        })
+        .or_insert(addr);
+}
+
+/// Build the source_map.json contents from the opted-in inputs. Returns an empty
+/// map when no input opts in — callers skip writing the file in that case.
+///
+/// Paths that are the same text once what isn't UTF-8 is replaced are one here.
+pub(crate) fn build_source_map(
+    inputs: &[ManagedRunInput],
+    ws_dir: &Path,
+) -> anyhow::Result<BTreeMap<String, String>> {
+    let mut by_text = BTreeMap::new();
+    for (path, addr) in source_map(inputs, ws_dir)? {
+        hold_first(&mut by_text, path.to_string_lossy().into_owned(), addr);
+    }
+    let texts = by_text.into_iter();
+    Ok(texts.map(|(path, addr)| (path, addr.format())).collect())
 }
 
 /// Write `source_map.json` into the sandbox package dir, but only when at
@@ -854,6 +1073,8 @@ impl ListPaths {
                 })?;
                 Ok(Some(self.dir.join(format!("input_{n}.list"))))
             }
+            #[cfg(not(feature = "in-tree"))]
+            other => anyhow::bail!("an input of the type {other:?}, which is not known here"),
         }
     }
 }
@@ -1594,6 +1815,8 @@ pub(crate) fn add_content(
             })
             .with_context(|| format!("matching failure_out glob {pattern:?}"))
         }
+        #[cfg(not(feature = "in-tree"))]
+        _ => anyhow::bail!("an output of a kind that is not known here"),
     }
 }
 
@@ -1931,6 +2154,128 @@ pub(crate) fn pack_to_artifact_tar(
     Ok((tarpath.to_string_lossy().into_owned(), hashout))
 }
 
+/// The hashout of an artifact whose driver computed none: that of the archive
+/// heph keeps for it, as [`pack_to_artifact_tar`] hashes the archives it
+/// makes. It covers the path, the executable bit and the bytes.
+///
+/// An empty hashout is stored as it is, and is then all that a dependent's key
+/// holds of the artifact, whatever its content. So whoever takes an artifact
+/// from a driver that may leave it out has to fill it in with this first.
+pub fn content_hashout(content: &outputartifact::Content) -> anyhow::Result<String> {
+    use outputartifact::Content;
+    let mut hw = HashingWriter {
+        inner: io::sink(),
+        hasher: Xxh3::new(),
+    };
+    let mut tar = hartifactcontent::tar::TarPacker::new();
+    match content {
+        Content::Raw(raw) => {
+            tar.create_raw(raw.data.clone(), raw.path.clone(), raw.x);
+            tar.pack(&mut hw).context("hash an inline artifact")?;
+        }
+        Content::File(file) => {
+            tar.create_file(file.source_path.clone(), file.out_path.clone());
+            tar.pack(&mut hw)
+                .with_context(|| format!("hash the artifact {}", file.source_path))?;
+        }
+        Content::TarPath(archive) | Content::CpioPath(archive) => {
+            return checked_archive_hashout(&archive.path, |_| Ok(()));
+        }
+        Content::View(_) | Content::InProcess(_) => {
+            anyhow::bail!("this artifact names its own hashout: it is part of another one")
+        }
+        #[cfg(not(feature = "in-tree"))]
+        _ => anyhow::bail!("an artifact of a kind that is not known here"),
+    }
+    Ok(format!("{:x}", hw.hasher.digest()))
+}
+
+/// [`content_hashout`] of the archive at `path`, which `check` reads as far as
+/// it wants to: the file is read once for both.
+pub fn checked_archive_hashout(
+    path: &str,
+    check: impl FnOnce(&mut dyn io::Read) -> anyhow::Result<()>,
+) -> anyhow::Result<String> {
+    let file = fs::File::open(path).with_context(|| format!("open the archive {path}"))?;
+    let mut read = io::BufReader::with_capacity(
+        64 * 1024,
+        HashingReader {
+            inner: file,
+            hasher: Xxh3::new(),
+        },
+    );
+    check(&mut read)?;
+    io::copy(&mut read, &mut io::sink()).with_context(|| format!("hash the archive {path}"))?;
+    Ok(format!("{:x}", read.into_inner().hasher.digest()))
+}
+
+struct HashingReader<R> {
+    inner: R,
+    hasher: Xxh3,
+}
+
+impl<R: io::Read> io::Read for HashingReader<R> {
+    fn read(&mut self, to: &mut [u8]) -> io::Result<usize> {
+        let read = self.inner.read(to)?;
+        self.hasher.update(to.get(..read).unwrap_or_default());
+        Ok(read)
+    }
+}
+
+#[cfg(test)]
+mod content_hashout_tests {
+    use super::*;
+    use outputartifact::{Content, ContentFile, ContentPath, ContentRaw};
+
+    fn raw(data: &str, path: &str, x: bool) -> String {
+        content_hashout(&Content::Raw(ContentRaw {
+            data: data.into(),
+            path: path.to_owned(),
+            x,
+        }))
+        .expect("hashes")
+    }
+
+    #[test]
+    fn it_covers_the_path_the_executable_bit_and_the_bytes() {
+        let base = raw("a", "p/f", false);
+        assert_eq!(base, raw("a", "p/f", false));
+        assert_ne!(base, raw("b", "p/f", false));
+        assert_ne!(base, raw("a", "p/g", false));
+        assert_ne!(base, raw("a", "p/f", true));
+    }
+
+    /// The archive counts, however the driver handed over what is in it: a
+    /// file on disk (by its own mode, not by the driver's `x`), its bytes, or
+    /// the archive.
+    #[test]
+    fn one_content_has_one_hashout_in_every_form() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("f");
+        fs::write(&file, "a").expect("write");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let on_disk = content_hashout(&Content::File(ContentFile {
+            source_path: file.to_str().expect("utf-8").to_owned(),
+            out_path: "p/f".to_owned(),
+            x: false,
+            passthrough: false,
+        }));
+        assert_eq!(on_disk.expect("hashes"), raw("a", "p/f", true));
+
+        let archive = dir.path().join("a.tar");
+        let mut tar = hartifactcontent::tar::TarPacker::new();
+        tar.create_raw("a".into(), "p/f", true);
+        tar.pack(fs::File::create(&archive).expect("create"))
+            .expect("pack");
+        let archived = ContentPath::borrowed(archive.to_str().expect("utf-8"));
+        assert_eq!(
+            content_hashout(&Content::TarPath(archived)).expect("hashes"),
+            raw("a", "p/f", true)
+        );
+    }
+}
+
 #[cfg(test)]
 mod echo_failure_log_tests {
     use super::*;
@@ -2038,6 +2383,7 @@ mod source_map_tests {
                     origin_id: origin_id.to_string(),
                     content: Arc::new(TarBytes(tar)),
                 },
+                hash: Default::default(),
                 origin_id: origin_id.to_string(),
                 source_addr: parse_addr(source_addr).expect("parse addr"),
                 filters: vec![],
@@ -2046,8 +2392,9 @@ mod source_map_tests {
                     "true".to_string(),
                 )]),
             },
-            list_path: Some(PathBuf::from("/dev/null")),
+            list_path: Some(PathBuf::from("/dev/null").into()),
             unpack_root: PathBuf::from("/ws"),
+            stage: None,
         }
     }
 
@@ -2541,7 +2888,7 @@ mod source_map_tests {
         let list = dir.join(format!("{origin_id}.list"));
         fs::write(&list, listed).expect("write list");
         let mut input = make_input(origin_id, source_addr, &[]);
-        input.list_path = Some(list);
+        input.list_path = Some(list.into());
         input
     }
 
@@ -2559,6 +2906,35 @@ mod source_map_tests {
         support.list_path = None;
         let err = format!("{:#}", support.listed_paths().unwrap_err());
         assert!(err.contains("support inputs have no list file"), "{err}");
+    }
+
+    /// A list made of contents says what a file would: every member's paths,
+    /// each below where that member was unpacked. A path that a line of text
+    /// cannot hold is refused, and not changed on the way.
+    #[test]
+    fn a_list_of_contents_has_every_members_paths() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let has = |root: &str, paths: &[&[u8]]| -> (PathBuf, Arc<dyn hartifactcontent::Content>) {
+            let paths = paths
+                .iter()
+                .map(|p| std::ffi::OsStr::from_bytes(p).into())
+                .collect();
+            (root.into(), Arc::new(Paths(paths)))
+        };
+        let list = InputList::Contents(
+            vec![has("/ws", &[b"p/a", b"p/b"]), has("/exec_x", &[b"p/a"])].into(),
+        );
+        assert_eq!(
+            list.texts().expect("texts"),
+            ["/ws/p/a", "/ws/p/b", "/exec_x/p/a"]
+        );
+        assert!(list.file().is_none());
+        assert!(list.same(&list.clone()));
+
+        let odd = InputList::Contents(vec![has("/ws", &[b"p/\xff"])].into());
+        assert!(!list.same(&odd));
+        let err = format!("{:#}", odd.paths().unwrap_err());
+        assert!(err.contains("is not UTF-8"), "{err}");
     }
 
     /// D10, the completing pass: a field the host handed on because it names a
@@ -3152,7 +3528,8 @@ mod cancel_tests {
         let (dir, target) = sandbox_with_outputs(&[("a", b"a")]);
         let ct = StdCancellationToken::new();
         ct.cancel();
-        let err = collect_outputs(&target, "h", &dir.path().join("ws"), dir.path(), None, &ct)
+        let ws = dir.path().join("ws");
+        let err = collect_outputs(&target, Some("h"), &ws, dir.path(), None, &ct)
             .await
             .err()
             .expect("cancelled");
@@ -3193,6 +3570,38 @@ mod cancel_tests {
         assert_eq!(files_in(&arts), 0, "the partial tar is removed");
     }
 
+    /// A run without a key is collected as any other: each tar has a name of its
+    /// own, which says that there is no key, and is in neither the namespace of
+    /// the write-backs nor the one of the `failure_out` tars, whatever the group.
+    #[tokio::test]
+    async fn a_run_without_a_key_has_its_outputs_collected() {
+        let (dir, mut target) = sandbox_with_outputs(&[("a", b"a")]);
+        let group = format!("{WRITE_BACK_TAR_PREFIX}x");
+        for output in &mut target.outputs {
+            output.group.clone_from(&group);
+        }
+        let ws = dir.path().join("ws");
+        let ct = StdCancellationToken::new();
+        let mut paths = BTreeSet::new();
+        for _ in 0..2 {
+            let collected = collect_outputs(&target, None, &ws, dir.path(), None, &ct)
+                .await
+                .expect("collect");
+            assert_eq!(collected.len(), 1);
+            let TarPath(p) = &collected[0].content else {
+                panic!("collected outputs are tar paths")
+            };
+            let p = PathBuf::from(&p.path);
+            let name = p.file_name().and_then(|n| n.to_str()).expect("name");
+            assert!(
+                name.starts_with("unkeyed-writeback-x-") && name.ends_with(".tar"),
+                "{name}"
+            );
+            paths.insert(p);
+        }
+        assert_eq!(paths.len(), 2, "one tar took the place of the other");
+    }
+
     /// Each collection packs into a file of its own. The sandbox path is per
     /// addr, so with one fixed name per hashin a dropped run's straggling pack
     /// could truncate the tar a later run of the same target recorded.
@@ -3202,11 +3611,11 @@ mod cancel_tests {
         let ws = dir.path().join("ws");
         let ct = StdCancellationToken::new();
 
-        let first = collect_outputs(&target, "h", &ws, dir.path(), None, &ct)
+        let first = collect_outputs(&target, Some("h"), &ws, dir.path(), None, &ct)
             .await
             .expect("collect");
         fs::write(ws.join("out/a"), b"second, longer").expect("rewrite");
-        let second = collect_outputs(&target, "h", &ws, dir.path(), None, &ct)
+        let second = collect_outputs(&target, Some("h"), &ws, dir.path(), None, &ct)
             .await
             .expect("collect");
 

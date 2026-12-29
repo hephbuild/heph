@@ -356,6 +356,10 @@ fn a_missing_program_fails_the_request() {
 /// The target traps `INT` and exits 42, so the assertion distinguishes "the
 /// signal arrived and the target decided what to do" from "something killed
 /// it" — a killed target reports `Signaled`, not `Exited(42)`.
+///
+/// It loops on the builtin `:`, not on a command. bash drops a `SIGINT` that
+/// arrives just as a command it waits for ends (10 of 20,000), and the loop
+/// then never ends.
 #[test]
 fn a_signal_from_the_client_reaches_the_target() {
     let agent = Agent::start();
@@ -364,7 +368,7 @@ fn a_signal_from_the_client_reaches_the_target() {
     let out = capture();
 
     let req = sh(&format!(
-        "trap 'exit 42' INT; echo $$ > {}; while :; do sleep 0.05; done",
+        "trap 'exit 42' INT; echo $$ > {}; while :; do :; done",
         pidfile.display()
     ));
 
@@ -684,6 +688,8 @@ fn a_session_whose_launch_dies_fails_fast() {
             addr: "//x:runner",
             fingerprint: "fp",
             config: &config,
+            visible_dirs: &[],
+            request_id: None,
             ctoken: &ctoken,
             tty: false,
         };

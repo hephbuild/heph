@@ -90,6 +90,7 @@ fn adc_claim() -> Claim {
 #[derive(Debug)]
 pub struct Gcp;
 
+#[async_trait::async_trait]
 impl CredentialPresenter for Gcp {
     fn name(&self) -> &str {
         "gcp"
@@ -126,7 +127,7 @@ impl CredentialPresenter for Gcp {
     /// The document names the pool provider the token is presented for, so
     /// a presentation without one cannot be rendered. It claims the
     /// application default credential ([`adc_claim`]).
-    fn check(&self, req: &CheckRequest) -> anyhow::Result<Vec<Claim>> {
+    async fn check(&self, req: &CheckRequest) -> anyhow::Result<Vec<Claim>> {
         let cfg: GcpConfig = decode_config(PLUGIN, &req.config)?;
         no_deferred(PLUGIN, &req.config, &[])?;
         if cfg.audience.is_none() {
@@ -138,7 +139,7 @@ impl CredentialPresenter for Gcp {
         Ok(vec![adc_claim()])
     }
 
-    fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered> {
+    async fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered> {
         let cfg: GcpConfig = decode_config(PLUGIN, &req.config)?;
         let call = helper_call(req, "gcp")?;
         let mut doc = serde_json::json!({
@@ -184,7 +185,7 @@ impl CredentialPresenter for Gcp {
     /// `success` is a field rather than an exit status, and `expiration_time`
     /// is a Unix timestamp. A subject token is a JWT, which is what an OIDC
     /// source yields.
-    fn respond(&self, req: &RespondRequest) -> anyhow::Result<Vec<u8>> {
+    async fn respond(&self, req: &RespondRequest) -> anyhow::Result<Vec<u8>> {
         let m = &req.material;
         let token = require(m, GCP_TOKEN, "token")?;
         let mut doc = serde_json::json!({

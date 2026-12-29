@@ -16,7 +16,7 @@ anyhow = "1.0.104"
 async-trait = "0.1.92"
 enclose = "1"
 futures = "0.3.34"
-hplugin = { package = "plugin", path = "../plugin" }
+hplugin = { package = "plugin", path = "../plugin", features = ["in-tree"] }
 # `HttpInfo`, which reqwest leaves on each response: the connection it came on.
 hyper-util = { version = "0.1.21", default-features = false, features = ["client-legacy"] }
 # `http` (the store and the client seam every networked store shares) and no
@@ -33,6 +33,7 @@ rustls = { version = "0.23", features = ["ring"] }
 tokio = { version = "1.54.1", features = ["fs", "io-util", "time"] }
 tokio-util = { version = "0.7.20", features = ["io"] }
 tracing = "0.1"
+url = "2.5.8"
 
 [dev-dependencies]
 bytes = "1"

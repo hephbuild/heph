@@ -57,12 +57,12 @@ use hbuiltins::plugincredential::{
 use hdriver_support::credential::is_credential;
 use hmodel::htaddr::Addr;
 use hplugin::credential::source::{
-    Acquired as SourceAcquired, CommandOutput, CommandRequest, CredentialSource, KindMismatch,
-    ProbeOutcome, SourceContext, Yield, accepted_kinds, check_kind,
+    Acquired as SourceAcquired, CommandOutput, CommandRequest, CredentialSource, EnvLookup,
+    KindMismatch, ProbeOutcome, SourceContext, Yield, accepted_kinds, check_kind,
 };
 use hplugin::credential::{
     ConfigSection, HelperCall, MergePart, MergeRequest, PresentRequest, Reservations,
-    TEMPLATE_PRESENTER, UnknownPresentRef,
+    TEMPLATE_PRESENTER, UnknownPresentRef, guarded_source,
 };
 use hplugin::driver::CredentialMount;
 use std::collections::{BTreeMap, BTreeSet};
@@ -74,6 +74,7 @@ pub use crate::engine::credential_store::{CredentialStore, Material};
 
 #[path = "credential_sign_in.rs"]
 mod sign_in;
+pub(crate) use sign_in::DeclaredSignIns;
 pub use sign_in::{
     CredentialSignInStatus, SignInGenerations, SignInRecheckRaced, SignedInAndStillFails,
     SourceLogin, SourceSignIn,
@@ -164,7 +165,7 @@ impl HeldCredentials {
     /// leaves it scrubbed while this one still holds it.
     pub(crate) fn seed_plugin_logs(&self) {
         for (key, values) in self.spawn_values() {
-            hplugin_stabby::host::seed_log_redaction(key, values);
+            hplugin_runtime::logs::seed_log_redaction(key, values);
         }
     }
 
@@ -414,7 +415,7 @@ fn mount_redact(
 /// any environment digest (D22) moves it; the hand-out records it under the
 /// final key too, and its values leave once both have let them go.
 fn redact_plugin_logs(key: &str, material: &Material) {
-    hplugin_stabby::host::add_log_redaction(key, material.secrets());
+    hplugin_runtime::logs::add_log_redaction(key, material.secrets());
 }
 
 /// A run's own redaction sets, which [`redact_adopted`] adds a refreshed
@@ -447,7 +448,7 @@ pub fn redact_adopted(
     new: &Material,
     run: Option<RunRedaction<'_>>,
 ) {
-    hplugin_stabby::host::rotate_log_redaction(key, held.secrets(), new.secrets());
+    hplugin_runtime::logs::rotate_log_redaction(key, held.secrets(), new.secrets());
     let Some(run) = run else {
         return;
     };
@@ -923,7 +924,7 @@ impl std::error::Error for AuthRequiredError {}
 /// A run refused before its command starts: a credential is presented
 /// through an endpoint on this host (a listener, the helper socket) that the
 /// run's process has to reach, and the run's runner says it cannot
-/// (`ExecRunner::route_to_client`). Nothing ran and nothing is cached.
+/// (`HostRoute::route_to_client`). Nothing ran and nothing is cached.
 #[derive(Debug, Clone)]
 pub struct ClientUnreachable {
     /// The target refused.
@@ -1916,7 +1917,8 @@ impl Engine {
             // I14: what each source yields against what its presentation
             // reads, before anything is acquired. A defect of the
             // credential's declaration, located at its `present`.
-            if let Err(e) = self.check_declared_kinds(&addr, &def) {
+            let checked = self.check_declared_kinds(&addr, &def);
+            if let Err(e) = unless_cancelled(rs.ctoken(), checked).await {
                 let at = rs.decl_field_loc(&addr, Some("present")).await;
                 return Err(e.context(PresentDefect {
                     credential: addr.clone(),
@@ -1933,7 +1935,11 @@ impl Engine {
             });
         }
 
-        check_presentation_collisions(&self.presenters, consumer, &resolved)?;
+        unless_cancelled(
+            rs.ctoken(),
+            check_presentation_collisions(&self.presenters, consumer, &resolved),
+        )
+        .await?;
         Ok(resolved)
     }
 
@@ -1972,7 +1978,7 @@ impl Engine {
         let def = parse_for_fetch(&spec).with_context(|| format!("credential {addr}"))?;
         // A nested or delegated credential, or a sign-in, reaches here without
         // a consumer's `resolve_credentials`: the same check, before any lock.
-        self.check_declared_kinds(addr, &def)?;
+        unless_cancelled(rs.ctoken(), self.check_declared_kinds(addr, &def)).await?;
         self.acquire_declared(rs, addr, &def, chain).await
     }
 
@@ -2256,12 +2262,13 @@ impl Engine {
             // program is not installed declares a `login` too, and running it
             // would fail the same way.
             // A source that signs in itself has no command to show: its
-            // hint is `heph auth login <addr>`, and its skip says why.
+            // hint is `heph auth login <addr>`, and its skip says why. Known:
+            // the probe that said so asked for its sign-in first.
             let repairable: Vec<(&WalkStep, &SourceDecl)> = walk
                 .iter()
                 .filter(|s| s.sign_in_repairs)
                 .filter_map(|s| def.sources.get(s.index).map(|src| (s, src)))
-                .filter(|(_, src)| self.has_sign_in(src))
+                .filter(|(_, src)| self.known_sign_in(src))
                 .collect();
             let login: Vec<Vec<String>> = repairable
                 .iter()
@@ -2494,7 +2501,7 @@ impl Engine {
         // re-keys it and everything derived from it. Read before the store,
         // the choice and the command; signed out fails here. Every other
         // source's key is what it always was.
-        let sign_in = self.source_sign_in(source)?;
+        let sign_in = self.source_sign_in(rs, source).await?;
         let generation = match generation {
             GenerationKey::Read => {
                 self.signed_in_generation(rs, addr, source, sign_in.as_ref())
@@ -2605,7 +2612,11 @@ impl Engine {
     /// whether a delegation's material came from the host environment, or a
     /// producer's run held another identity than its key names;
     /// `derived_from` is what it was derived under, `res`'s unless a
-    /// producer's run held more.
+    /// producer's run held more. `accepted` is what the source's
+    /// presentation reads, asked before the credential's lock was taken
+    /// ([`accepted_by_calls`]): a flight calls this under that lock, and
+    /// waits on no presenter there. Synchronous, so what it stores is
+    /// stored whole or not at all.
     #[expect(
         clippy::too_many_arguments,
         reason = "one yield of one resolution, as its flight ended"
@@ -2619,6 +2630,7 @@ impl Engine {
         acquired_at: SystemTime,
         derived: Derived,
         derived_from: Arc<[String]>,
+        accepted: AcceptedByCalls,
     ) -> anyhow::Result<Acquired> {
         let def = &*res.def;
         let index = res.index;
@@ -2648,7 +2660,7 @@ impl Engine {
         // E2: a target's or a deferred kind's yield is known only now. Checked
         // before anything is stored or presented; a producer's staged files go
         // with the refusal.
-        self.check_acquired_kind(addr, def, index, source, &material, &key)?;
+        self.check_acquired_kind(addr, index, source, &material, &key, accepted)?;
 
         // A declared `ttl` fills in for material whose source reports no expiry —
         // and is also what makes such material cacheable at all.
@@ -2844,6 +2856,10 @@ impl Engine {
     ) -> anyhow::Result<Arc<crate::engine::live_credential::LiveCredential>> {
         let spec = Arc::clone(self).get_spec(rs.clone(), addr).await?;
         let def = parse_for_fetch(&spec).with_context(|| format!("credential {addr}"))?;
+        // A run's hold follows the declaration's check, which asks this.
+        if let Some(source) = def.sources.get(held.source_index) {
+            self.sign_in_decl(rs, source).await?;
+        }
         if held.kept.is_none()
             && def
                 .sources
@@ -3153,7 +3169,8 @@ impl Engine {
     /// A source whose `when` holds has its own `runner` resolved into
     /// `runners` first, on `rs` and outside the probe's bound: a runner's
     /// build is a build, which waits for its pools like any other, not a
-    /// probe that hangs.
+    /// probe that hangs. A cancel of `rs` ends the wait for the probe and
+    /// drops it.
     async fn probe_source(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -3184,7 +3201,7 @@ impl Engine {
         let config = source.config()?;
         // A source that signs in itself and finds no generation is signed
         // out, whatever its state holds (I-S8): `heph auth login` repairs it.
-        let sign_in = self.source_sign_in(source)?;
+        let sign_in = self.source_sign_in(rs, source).await?;
         if let Some(skip) = self.signed_out_skip(rs, sign_in.as_ref()).await? {
             return Ok(Some(skip));
         }
@@ -3196,19 +3213,18 @@ impl Engine {
             runners,
             sign_in: sign_in.as_ref(),
         };
-        let probe = kind.probe(&ctx, &config);
-        Ok(
-            match bounded_probe(addr, source, component, probe, PROBE_BOUND).await? {
-                ProbeOutcome::Applies => None,
-                ProbeOutcome::Skip {
-                    reason,
-                    sign_in_repairs,
-                } => Some(Skip {
-                    reason,
-                    sign_in_repairs,
-                }),
-            },
-        )
+        let probe = guarded_source(component, || kind.probe(&ctx, &config));
+        let probe = bounded_probe(addr, source, component, probe, PROBE_BOUND);
+        Ok(match unless_cancelled(rs.ctoken(), probe).await? {
+            ProbeOutcome::Applies => None,
+            ProbeOutcome::Skip {
+                reason,
+                sign_in_repairs,
+            } => Some(Skip {
+                reason,
+                sign_in_repairs,
+            }),
+        })
     }
 
     /// The registered source component a declared source names, or `None`
@@ -3223,7 +3239,7 @@ impl Engine {
         let kind = self
             .credential_sources
             .get(component)
-            .ok_or_else(|| anyhow::anyhow!("no credential source `{component}` is registered"))?;
+            .ok_or_else(|| self.no_source(component))?;
         Ok(Some((component, kind)))
     }
 
@@ -3235,7 +3251,11 @@ impl Engine {
     /// Then each presenter call of every presentation is checked by its
     /// presenter (G2), and every source makes the same claims of each
     /// presenter that asks for it ([`check_uniform`]).
-    pub fn check_declared_kinds(&self, addr: &Addr, def: &CredentialDef) -> anyhow::Result<()> {
+    pub async fn check_declared_kinds(
+        &self,
+        addr: &Addr,
+        def: &CredentialDef,
+    ) -> anyhow::Result<()> {
         self.check_presenter_plugins(addr, def)?;
         for (index, entry) in def.sources.iter().enumerate() {
             if let Some(when) = &entry.when {
@@ -3248,23 +3268,33 @@ impl Engine {
             let Some((component, kind)) = self.source_component(entry)? else {
                 continue;
             };
-            let yields = kind
-                .yields(&entry.config()?, self.presenters.kinds())
-                .with_context(|| format!("credential {addr}: source `{component}`"))?;
+            let config = entry.config()?;
+            let yields =
+                guarded_source(component, || kind.yields(&config, self.presenters.kinds()))
+                    .await
+                    .with_context(|| format!("credential {addr}: source `{component}`"))?;
             // A sign-in its declaration gets wrong fails here, before any
             // run, not at the first acquire or login.
-            self.sign_in_decl(entry)
+            self.ask_sign_in(entry)
+                .await
                 .with_context(|| format!("credential {addr}: source `{component}`"))?;
-            self.check_source_kind(addr, def, index, entry, &yields)?;
+            self.check_source_kind(addr, def, index, entry, &yields)
+                .await?;
         }
 
         let credential = addr.format();
-        let claims_of = |p: &Presentation| PresentationClaims::of(&self.presenters, &credential, p);
-        let own = def.present.as_ref().map(claims_of).transpose()?;
+        let claims_of = async |p: Option<&Presentation>| match p {
+            Some(p) => PresentationClaims::of(&self.presenters, &credential, p)
+                .await
+                .map(Some),
+            None => Ok(None),
+        };
+        let own = claims_of(def.present.as_ref()).await?;
         let all = || def.sources.iter();
-        let overrides = all()
-            .map(|s| s.present.as_ref().map(claims_of).transpose())
-            .collect::<anyhow::Result<Vec<_>>>()?;
+        let mut overrides = Vec::with_capacity(def.sources.len());
+        for source in all() {
+            overrides.push(claims_of(source.present.as_ref()).await?);
+        }
         let mut sources = Vec::with_capacity(overrides.len());
         for (source, over) in all().zip(&overrides) {
             // A source with neither is refused by `presentation_for` below.
@@ -3292,10 +3322,7 @@ impl Engine {
                 if self.presenter(call.component).is_ok() {
                     continue;
                 }
-                let plugin = call
-                    .component
-                    .split_once('.')
-                    .map_or(call.component, |(plugin, _)| plugin);
+                let plugin = crate::engine::engine::plugin_of(call.component);
                 if !self.plugins.contains_key(plugin) {
                     return Err(PresenterPluginMissing {
                         credential: addr.format(),
@@ -3319,9 +3346,12 @@ impl Engine {
     /// registry's bare [`UnknownPresenter`]: the user is told which
     /// `.hephconfig` entry to add.
     ///
+    /// A cancel of `rs` ends the wait on the source and on its presenters.
+    ///
     /// [`UnknownPresenter`]: crate::engine::credential_presenter::UnknownPresenter
-    pub fn source_kinds(
+    pub async fn source_kinds(
         &self,
+        rs: &RequestState,
         addr: &Addr,
         def: &CredentialDef,
         source: &SourceDecl,
@@ -3329,23 +3359,24 @@ impl Engine {
         self.check_presenter_plugins(addr, def)?;
         let kinds = self.presenters.kinds();
         let yields = match self.source_component(source)? {
-            Some((_, kind)) => kind.yields(&source.config()?, kinds)?,
+            Some((component, kind)) => {
+                let config = source.config()?;
+                let asked = guarded_source(component, || kind.yields(&config, kinds));
+                unless_cancelled(rs.ctoken(), asked).await?
+            }
             None => Yield::Deferred,
         };
         let kind = yields.kind(kinds).map(str::to_string);
-        let presenters = def
-            .presentation_for(source)?
-            .calls()?
-            .into_iter()
-            .map(|call| {
-                let needs = self.presenter(call.component)?.requires(&call.config)?;
-                let required = needs.iter().any(|f| f.required);
-                Ok(PresenterKinds {
-                    component: call.component.to_string(),
-                    accepts: required.then(|| accepted_kinds(&needs, kinds)),
-                })
-            })
-            .collect::<anyhow::Result<_>>()?;
+        let mut presenters = Vec::new();
+        let accepted = accepted_by_calls(&self.presenters, def, source);
+        for (component, needs) in unless_cancelled(rs.ctoken(), accepted).await? {
+            let needs = needs?;
+            let required = needs.iter().any(|f| f.required);
+            presenters.push(PresenterKinds {
+                component,
+                accepts: required.then(|| accepted_kinds(&needs, kinds)),
+            });
+        }
         Ok(SourceKinds {
             yields,
             kind,
@@ -3357,7 +3388,7 @@ impl Engine {
     /// the fields each presenter call of `source`'s presentation reads.
     /// Fails with a typed [`KindMismatch`] naming the source; holds no
     /// material.
-    fn check_source_kind(
+    async fn check_source_kind(
         &self,
         addr: &Addr,
         def: &CredentialDef,
@@ -3368,9 +3399,23 @@ impl Engine {
         if matches!(yields, Yield::Deferred) {
             return Ok(());
         }
-        let present = def.presentation_for(source)?;
-        for call in present.calls()? {
-            let needs = self.presenter(call.component)?.requires(&call.config)?;
+        let accepted = accepted_by_calls(&self.presenters, def, source).await;
+        self.check_accepted(addr, index, source, yields, accepted)
+    }
+
+    /// [`check_source_kind`](Self::check_source_kind) once each presenter
+    /// call was asked what it reads: `yields` against `accepted`, in call
+    /// order.
+    fn check_accepted(
+        &self,
+        addr: &Addr,
+        index: usize,
+        source: &SourceDecl,
+        yields: &Yield,
+        accepted: AcceptedByCalls,
+    ) -> anyhow::Result<()> {
+        for (component, needs) in accepted? {
+            let needs = needs?;
             if let Err(missing) = check_kind(yields, &needs) {
                 let kinds = self.presenters.kinds();
                 return Err(KindMismatch {
@@ -3379,7 +3424,7 @@ impl Engine {
                     label: source.label(),
                     yields: yields.clone(),
                     yields_kind: yields.kind(kinds).map(str::to_string),
-                    presenter: call.component.to_string(),
+                    presenter: component,
                     missing,
                     accepted: accepted_kinds(&needs, kinds),
                 }
@@ -3395,13 +3440,13 @@ impl Engine {
     fn check_acquired_kind(
         &self,
         addr: &Addr,
-        def: &CredentialDef,
         index: usize,
         source: &SourceDecl,
         material: &Material,
         key: &str,
+        accepted: AcceptedByCalls,
     ) -> anyhow::Result<()> {
-        let refused = self.check_source_kind(addr, def, index, source, &Yield::of(material));
+        let refused = self.check_accepted(addr, index, source, &Yield::of(material), accepted);
         if refused.is_err() {
             let staged = self.credential_store().staged_files_dir(key);
             if staged.exists()
@@ -3620,6 +3665,11 @@ impl Engine {
             } => {
                 // The delegated credential's own flight is the single flight;
                 // this one only stores under its own key.
+                let accepted = unless_cancelled(
+                    crs.ctoken(),
+                    accepted_by_calls(&self.presenters, &res.def, source),
+                )
+                .await;
                 let acquired_at = self.wall_clock.now();
                 let got = self
                     .acquire_credential(crs, target, chain)
@@ -3648,6 +3698,7 @@ impl Engine {
                     acquired_at,
                     derived,
                     Arc::clone(&res.derived_from),
+                    accepted,
                 )
             }
             SourceRun::Component { .. } => {
@@ -4638,20 +4689,29 @@ impl Engine {
                 rewritable: false,
                 snapshot_by: None,
             };
+            // The engine for the synchronous half only: what waits on a
+            // presenter waits on the flight's own registry.
+            let to_render = fe.with(|e| {
+                e.prepare_presentation(cred_addr, present, acquired, &dir, &n.deferred, slot)
+            })?;
+            let rendered = match to_render {
+                Ok(p) => {
+                    unless_cancelled(run.token, p.render(&fe.presenters, &mut presented)).await
+                }
+                Err(e) => Err(e),
+            };
             source_mounts.push(
-                fe.with(|e| {
-                    e.present_material(cred_addr, present, acquired, &dir, &n.deferred, slot)
-                })?
-                .with_context(|| format!("present {cred_addr} to a credential command"))?,
+                rendered.with_context(|| format!("present {cred_addr} to a credential command"))?,
             );
         }
-        let mounts = fe
-            .with(|e| {
-                finish_presented(&e.presenters, source_mounts, || {
-                    presented.add_under(&store_root)
-                })
-            })?
-            .context("present the per-consumer documents to a credential command")?;
+        let mounts = unless_cancelled(
+            run.token,
+            finish_presented(&fe.presenters, source_mounts, || {
+                presented.add_under(&store_root)
+            }),
+        )
+        .await
+        .context("present the per-consumer documents to a credential command")?;
         for mount in mounts {
             for (k, v) in mount.env {
                 // The source's `env` and a credential it names both setting
@@ -4756,8 +4816,22 @@ impl Engine {
             }
             .into());
         }
+        // The wait's own error of a stop is a bare text: said by type here,
+        // where it is known, since a source passes on what it is given.
+        let cancelled = || {
+            let e = anyhow::Error::new(hplugin::error::CancelledError);
+            e.context(format!("run {program}"))
+        };
+        if out.is_err() && deadline.is_cancelled() {
+            return Err(cancelled());
+        }
         let out = out.with_context(|| format!("run {program}"))?;
         if let Some(exit) = CommandExit::of(out.status) {
+            // The user's Ctrl-C reaches the command as it reaches heph, and
+            // may have ended it first.
+            if run.sign_in && sign_in::ended_by_ctrl_c(exit) {
+                return Err(cancelled());
+            }
             // stderr, never stdout: stdout is the credential. A command that
             // printed its material and then failed may have said it on
             // stderr too, so the tail is scrubbed of it, and of the source's
@@ -4955,7 +5029,15 @@ impl Engine {
                 rewritable: true,
                 snapshot_by,
             };
-            match self.present_material(&rc.addr, present, acquired, &dir, &values, slot) {
+            let to_render =
+                self.prepare_presentation(&rc.addr, present, acquired, &dir, &values, slot);
+            let rendered = match to_render {
+                Ok(p) => {
+                    unless_cancelled(rs.ctoken(), p.render(&self.presenters, &mut teardown)).await
+                }
+                Err(e) => Err(e),
+            };
+            match rendered {
                 Ok(p) => presented.push(p),
                 Err(e) if hcore::hmemoizer::find::<UnknownPresentRef>(&e).is_some() => {
                     let at = rs.decl_field_loc(&rc.addr, Some("present")).await;
@@ -4989,9 +5071,12 @@ impl Engine {
                     .map(|p| (p.mount.addr.format(), p.qualifying.take()))
                     .collect()
             });
-        let finished =
-            finish_presented_keeping(&self.presenters, presented, || Ok(root.clone()))
-                .with_context(|| format!("present the per-consumer documents to {consumer}"))?;
+        let finished = unless_cancelled(
+            rs.ctoken(),
+            finish_presented_keeping(&self.presenters, presented, || Ok(root.clone())),
+        )
+        .await
+        .with_context(|| format!("present the per-consumer documents to {consumer}"))?;
         // Once per credential, at first present.
         crate::engine::credential_refresh::warn_env_snapshots(
             rs,
@@ -5057,29 +5142,23 @@ impl Engine {
         Ok((finished.mounts, teardown))
     }
 
-    /// Turn material plus a presentation into a mount, writing any files.
-    ///
-    /// Each of the presentation's presenter calls (`Presentation::calls`, in
-    /// order) renders through its registered presenter, is checked against
-    /// that presenter's declaration and is written by the host
-    /// ([`RegisteredPresenter::present`]). Sections for a per-consumer
-    /// document (a cloud CLI's profile, netrc machines) are kept on the result for
-    /// [`finish_presented`] to merge with the consumer's other credentials.
-    ///
-    /// [`RegisteredPresenter::present`]: crate::engine::credential_presenter::RegisteredPresenter::present
-    pub(crate) fn present_material(
+    /// The half of a presentation that needs the engine: open what the
+    /// rendering names (the run's helper socket, a presenter's listener, the
+    /// live hold both answer from), all owned by `slot.teardown`.
+    /// Synchronous, writes no file and calls no presenter:
+    /// [`ToRender::render`] does, holding no engine.
+    fn prepare_presentation<'a>(
         self: &Arc<Self>,
-        addr: &Addr,
-        present: &Presentation,
-        acquired: &Acquired,
-        dir: &Path,
-        deferred: &BTreeMap<String, String>,
+        addr: &'a Addr,
+        present: &'a Presentation,
+        acquired: &'a Acquired,
+        dir: &'a Path,
+        deferred: &'a BTreeMap<String, String>,
         slot: HelperSlot<'_>,
-    ) -> anyhow::Result<Presented> {
+    ) -> anyhow::Result<ToRender<'a>> {
         let qualify = slot.rewritable;
         let material = &acquired.material;
         let calls = present.calls()?;
-        let credential = addr.format();
         // R-I2: the expiry first. Material with none renders no dummy and
         // keeps nothing.
         let dummies = (qualify && material.expiry().is_some())
@@ -5092,12 +5171,6 @@ impl Engine {
             .snapshot_by
             .zip(material.expiry())
             .is_some_and(|(by, expiry)| expiry < by);
-        let mut snapshot_env: BTreeSet<String> = BTreeSet::new();
-        let mut kept: Vec<RenderCall> = Vec::new();
-        let mut first_bytes: Vec<(PathBuf, Vec<u8>)> = Vec::new();
-        // Files earlier presenters of this presentation wrote, for a kept
-        // call's `earlier`.
-        let mut presented_files: BTreeMap<String, PathBuf> = BTreeMap::new();
 
         // Registered on the consumer's helper socket before anything that
         // might name it, because every helper document's argv points at it.
@@ -5173,7 +5246,6 @@ impl Engine {
             }
             _ => None,
         };
-        let mut hands_the_helper = false;
         // A presenter that serves a listener gets one for this credential,
         // opened before it renders, since its rendering names the address.
         // Like the socket, it answers from the run's live hold, for the
@@ -5221,6 +5293,98 @@ impl Engine {
                 }
                 _ => None,
             };
+        Ok(ToRender {
+            addr,
+            material,
+            present,
+            dir,
+            deferred,
+            dummies,
+            env_snapshot,
+            helper,
+            helper_token,
+            listener,
+        })
+    }
+}
+
+/// `work`, or a cancel once `token` is one.
+///
+/// The token is asked first at every poll, so a presentation whose presenter
+/// answers after its run was stopped is dropped there and writes nothing.
+async fn unless_cancelled<T>(
+    token: &hcore::hasync::StdCancellationToken,
+    work: impl Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    tokio::select! {
+        biased;
+        () = hcore::hasync::Cancellable::cancelled(token) => {
+            Err(hplugin::error::CancelledError.into())
+        }
+        out = work => out,
+    }
+}
+
+/// A presentation ready to render ([`Engine::prepare_presentation`]): it
+/// holds no engine, so a flight renders it without keeping one alive.
+///
+/// Its files go under `dir`, which the teardown it is rendered with already
+/// owns: dropped at any await, what it wrote goes with that teardown.
+struct ToRender<'a> {
+    addr: &'a Addr,
+    material: &'a Material,
+    present: &'a Presentation,
+    dir: &'a Path,
+    deferred: &'a BTreeMap<String, String>,
+    /// Set when the presentation is checked for what moves with its
+    /// material (R-I2).
+    dummies: Option<[Material; 2]>,
+    env_snapshot: bool,
+    helper: Option<HelperCall>,
+    /// The helper socket's token for this credential, and the component
+    /// that answers it.
+    helper_token: Option<(String, &'a str)>,
+    /// The component a listener was opened for, and what it is handed of it.
+    listener: Option<(&'a str, hplugin::credential::ListenerHandle)>,
+}
+
+impl ToRender<'_> {
+    /// Turn material plus a presentation into a mount, writing any files.
+    ///
+    /// Each of the presentation's presenter calls (`Presentation::calls`, in
+    /// order) renders through its registered presenter, is checked against
+    /// that presenter's declaration and is written by the host. Sections for
+    /// a per-consumer document (a cloud CLI's profile, netrc machines) are
+    /// kept on the result for [`finish_presented`] to merge with the
+    /// consumer's other credentials.
+    ///
+    /// Each write follows a wait on a presenter, so a caller whose run can
+    /// be stopped meanwhile awaits this through [`unless_cancelled`].
+    async fn render(
+        self,
+        presenters: &PresenterRegistry,
+        teardown: &mut CredentialTeardown,
+    ) -> anyhow::Result<Presented> {
+        let Self {
+            addr,
+            material,
+            present,
+            dir,
+            deferred,
+            dummies,
+            env_snapshot,
+            helper,
+            helper_token,
+            listener,
+        } = self;
+        let credential = addr.format();
+        let mut snapshot_env: BTreeSet<String> = BTreeSet::new();
+        let mut kept: Vec<RenderCall> = Vec::new();
+        let mut first_bytes: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+        // Files earlier presenters of this presentation wrote, for a kept
+        // call's `earlier`.
+        let mut presented_files: BTreeMap<String, PathBuf> = BTreeMap::new();
+        let mut hands_the_helper = false;
 
         // Material files first; each presenter's own files join them, so a
         // later call (an `env` template, a web-identity token file) may name one.
@@ -5231,7 +5395,7 @@ impl Engine {
         let mut env_owner: BTreeMap<String, &str> = BTreeMap::new();
         let mut own_netrc = None;
         let mut sections = Vec::new();
-        for call in calls {
+        for call in present.calls()? {
             let component = call.component;
             let req = PresentRequest {
                 credential: credential.clone(),
@@ -5246,16 +5410,19 @@ impl Engine {
                     .as_ref()
                     .filter(|(owner, _)| *owner == component)
                     .map(|(_, handle)| handle.clone()),
+                credential_shims: BTreeMap::new(),
             };
-            let presenter = self.presenter(component)?;
-            let res = self.presenters.reservations();
-            let rendered = presenter.render(res, &req)?;
+            let presenter = presenters.get(component)?;
+            let res = presenters.reservations();
+            let rendered = presenter.render(res, &req).await?;
             hands_the_helper = hands_the_helper
                 || helper_token
                     .as_ref()
                     .is_some_and(|(token, _)| hands_helper(&rendered, token));
             if let Some(dummies) = &dummies {
-                let mut q = presenter.qualify(res, &req, &rendered, dummies, env_snapshot);
+                let mut q = presenter
+                    .qualify(res, &req, &rendered, dummies, env_snapshot)
+                    .await;
                 snapshot_env.append(&mut q.env);
                 if !q.is_empty() {
                     let files_dir = presenter.files_dir(dir);
@@ -5321,7 +5488,7 @@ impl Engine {
             }
         }
         if hands_the_helper && let (Some((_, component)), Some(call)) = (&helper_token, &helper) {
-            slot.teardown.helper_uses.push(HelperUse {
+            teardown.helper_uses.push(HelperUse {
                 credential: addr.clone(),
                 component: (*component).to_string(),
                 command: call.command.clone(),
@@ -5366,7 +5533,9 @@ impl Engine {
             snapshot_env,
         })
     }
+}
 
+impl Engine {
     /// Drop every credential this process has acquired. `heph auth logout`.
     pub fn forget_credentials(&self) {
         self.credential_cache.clear();
@@ -5700,8 +5869,15 @@ impl EngineHelperHost {
             .upgrade()
             .ok_or_else(|| anyhow::anyhow!("the engine shut down"))
     }
+
+    /// The presenter on its own: the engine is let go before anything waits
+    /// on it.
+    fn presenter(&self, component: &str) -> anyhow::Result<Arc<RegisteredPresenter>> {
+        Ok(Arc::clone(self.engine()?.presenter(component)?))
+    }
 }
 
+#[async_trait::async_trait]
 impl crate::engine::credential_socket::HelperHost for EngineHelperHost {
     fn reads_request(&self, component: &str) -> anyhow::Result<bool> {
         Ok(self
@@ -5711,30 +5887,31 @@ impl crate::engine::credential_socket::HelperHost for EngineHelperHost {
             .reads_request)
     }
 
-    fn respond(
+    async fn respond(
         &self,
         component: &str,
         req: &hplugin::credential::RespondRequest,
     ) -> anyhow::Result<Vec<u8>> {
-        self.engine()?.presenter(component)?.respond(req)
+        self.presenter(component)?.respond(req).await
     }
 }
 
+#[async_trait::async_trait]
 impl crate::engine::credential_listener::ListenerHost for EngineHelperHost {
-    fn admit(
+    async fn admit(
         &self,
         component: &str,
         req: &hplugin::credential::ServeRequest,
     ) -> anyhow::Result<hplugin::credential::Admission> {
-        self.engine()?.presenter(component)?.admit(req)
+        self.presenter(component)?.admit(req).await
     }
 
-    fn serve(
+    async fn serve(
         &self,
         component: &str,
         req: &hplugin::credential::ServeRequest,
     ) -> anyhow::Result<hplugin::credential::ServeResponse> {
-        self.engine()?.presenter(component)?.serve(req)
+        self.presenter(component)?.serve(req).await
     }
 }
 
@@ -5757,15 +5934,16 @@ pub const AUTH_HELPER_SUBCOMMAND: &str = "__auth-helper";
 /// (`credential_listener`) is held the same way, and closed with the socket.
 ///
 /// When the run's files are rewritten before expiry, it also owns the run's
-/// [`RunFiles`]: teardown takes their mutex and marks them closed, then
-/// removes the directories, so a rewrite lands wholly before the removal or
-/// not at all (R-I1, R-I4).
+/// [`RunFiles`]: teardown marks them closed, waits for a write in progress,
+/// then removes the directories, so a rewrite lands wholly before the
+/// removal or not at all (R-I1, R-I4).
 ///
 /// The engine [`close`](Self::close)s it at the end of a run, in this order:
 /// the refresh-ahead task stops (its `stopped` event is the run's last),
-/// the socket closes, the live holds close, and then the files are closed
-/// and removed on the blocking pool. A rewrite may hold the files' mutex
-/// while a presenter renders, so no runtime worker ever waits on it.
+/// the socket closes, the live holds close, the files are closed, which
+/// drops the presenter call a rewrite is in, and then they are removed on
+/// the blocking pool, once a rewrite already writing has finished. No
+/// runtime worker waits for that one.
 /// Dropped without `close` (the run's future was abandoned), it does the
 /// same with the removal detached: it still happens, after the drop.
 pub struct CredentialTeardown {
@@ -5820,16 +5998,17 @@ impl FilesRemoval {
         self.dirs.is_empty() && self.files.is_none()
     }
 
-    /// Blocking: may wait on the files' mutex for a rewrite in progress.
+    /// Blocking: may wait on the files' mutex for a rewrite that is writing,
+    /// never for one whose presenter is asked.
     fn finish(mut self) {
         self.run();
     }
 
     fn run(&mut self) {
-        // The files' mutex first: a rewrite holding it finishes, and one that
-        // comes after sees `closed` and writes nothing (R-I4). Released before
-        // the removal: nothing writes once `closed` is set, and the rewrite
-        // never creates a directory, so none comes back.
+        // The files' mutex first: a rewrite writing under it finishes, and
+        // one that takes it after sees `closed` and writes nothing (R-I4).
+        // Released before the removal: nothing writes from here on, and the
+        // rewrite never creates a directory, so none comes back.
         if let Some(files) = self.files.take() {
             files.close_blocking();
         }
@@ -5917,7 +6096,8 @@ impl CredentialTeardown {
     }
 
     /// Every step of teardown but the removal, which is returned: the
-    /// timer, the socket, the live holds. None of them waits on anything.
+    /// timer, the socket, the live holds, the files' presenter calls. None
+    /// of them waits on anything.
     fn stop(&mut self) -> FilesRemoval {
         // The timer first: its `stopped` event is the run's last, and it
         // starts no rewrite after (R-I1). A refresh in flight is the cell's;
@@ -5935,6 +6115,12 @@ impl CredentialTeardown {
         // plugin logs only (R-I16).
         for live in &self.live {
             live.close();
+        }
+        // Then the files, before their removal is queued: this drops the
+        // presenter call a rewrite is in, and with it gives back the slot of
+        // the blocking pool the removal may need.
+        if let Some(files) = &self.files {
+            files.close();
         }
         FilesRemoval {
             dirs: std::mem::take(&mut self.dirs),
@@ -6191,8 +6377,12 @@ pub struct CredentialFiles {
     /// The sections it contributed to the merged documents a rewrite
     /// re-merges, by presenter component.
     pub sections: Vec<(String, Vec<ConfigSection>)>,
-    /// What re-rendering it needs: `None` when it does not qualify.
-    pub(crate) inputs: Option<RenderInputs>,
+    /// What re-rendering it needs: `None` when it does not qualify. Shared,
+    /// so a rewrite reads it after letting the files' mutex go.
+    pub(crate) inputs: Option<Arc<RenderInputs>>,
+    /// The number of the rewrite its kept sections and files are from: 0
+    /// for its first presentation. A lower one lands nothing.
+    landed: u64,
 }
 
 /// Names only: a section's entries hold material (a netrc password).
@@ -6324,46 +6514,72 @@ pub enum FilesWritten {
     },
 }
 
+/// How long the presenters of one rewrite of a credential's files have to
+/// answer, all together. Past it the rewrite fails ([`RenderFailed`]) and
+/// the old files stay.
+const RENDER_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How often a rewrite merges its documents again because another
+/// credential's rewrite changed what they are merged from. Each time takes
+/// another rewrite that landed meanwhile, so nothing real comes near it: it
+/// is what ends two that keep changing under each other.
+const MERGE_ROUNDS: usize = 16;
+
 /// A run's presented files that are rewritten before their material expires,
 /// with what re-rendering them needs (R-D9).
 ///
 /// One per run, shared by every qualifying credential of it, so that two
 /// credentials of one consumer refreshing together cannot lose each other's
-/// netrc or cloud-config section: the update, the merge and the write all
-/// happen under one `parking_lot` mutex, inside one blocking closure with no
-/// `.await` in it (R-I4). The run's [`CredentialTeardown`] takes the same
-/// mutex on the blocking pool to set `closed`, then removes the directories.
+/// netrc or cloud-config section: what a document was merged from is
+/// compared with what every contributor keeps, and the document written,
+/// under one hold of `state`'s mutex (R-I4). The presenters are asked before
+/// that, with no lock held, so a slow one holds up neither another
+/// credential's rewrite nor the run's teardown.
+///
+/// Lock order: `LiveCredential::adopting`, then `state`, which is a leaf.
+/// Under it there is only comparing sections and file IO: never a presenter,
+/// never an `.await`, and no other lock.
 #[derive(Default)]
 pub struct RunFiles {
-    /// Set by teardown, only while `state`'s mutex is held: a write under
-    /// the mutex that sees it unset lands before teardown goes on, and one
-    /// that sees it set writes nothing. Kept outside the mutex so
-    /// [`is_closed`](Self::is_closed) never waits on a rewrite in progress:
-    /// the refresh timer asks it on a runtime worker.
-    closed: std::sync::atomic::AtomicBool,
+    /// Cancelled when the run ends, without the mutex: it drops the
+    /// presenter call a rewrite is in, and no rewrite starts another. A
+    /// rewrite asks it again under the mutex before it writes, and teardown
+    /// takes the mutex once after cancelling it, so a write that began goes
+    /// first and none begins later (R-I4).
+    closed: hcore::hasync::StdCancellationToken,
+    /// The last number given to a rewrite ([`rerender`](Self::rerender)).
+    rewrites: std::sync::atomic::AtomicU64,
+    /// The documents rewrites re-merge, as first presented.
+    merged: Vec<MergedDoc>,
+    /// The registry's reservations as the run was presented: a re-render is
+    /// held to the same checks as the first render.
+    res: Reservations,
     state: parking_lot::Mutex<RunFilesState>,
 }
 
 #[derive(Default)]
 struct RunFilesState {
     credentials: Vec<CredentialFiles>,
-    merged: Vec<MergedDoc>,
     /// Every rewritable file's bytes as they are on disk: a rewrite writes
     /// only a file whose bytes it changes (R-I2), and a file whose write
     /// failed keeps its old bytes here, so the next rewrite tries it again.
     on_disk: BTreeMap<PathBuf, Vec<u8>>,
+    /// Indices into [`RunFiles::merged`] of the documents a failed write may have left
+    /// behind the sections kept in `credentials`: the next rewrite of a
+    /// contributor merges them again, whatever its own sections did.
+    unwritten: BTreeSet<usize>,
     /// Files a rename was refused for: never rewritten again.
     pinned: std::collections::BTreeSet<PathBuf>,
     /// The run's exec runner keeps the files the target started with
     /// (R-E3, [`Engine::runner_pins_files`]). The files are still
     /// rewritten, and each write says so.
     runner_pins: bool,
-    /// The registry's reservations as the run was presented: a re-render is
-    /// held to the same checks as the first render.
-    res: Reservations,
     /// Called between a file's write and its rename.
     #[cfg(test)]
     before_rename: Option<BeforeRename>,
+    /// What stands for [`RENDER_BOUND`].
+    #[cfg(test)]
+    render_bound: Option<std::time::Duration>,
 }
 
 #[cfg(test)]
@@ -6383,18 +6599,24 @@ impl std::fmt::Debug for RunFiles {
 }
 
 impl RunFiles {
-    /// Whether teardown has closed the files: nothing is written after.
-    /// Never waits: a rewrite may hold the mutex while a presenter renders.
+    /// Whether teardown has closed the files: no write begins after, though
+    /// one already under the mutex still ends. Never waits, so the refresh
+    /// timer may ask it on a runtime worker.
     pub fn is_closed(&self) -> bool {
-        self.closed.load(std::sync::atomic::Ordering::Acquire)
+        hcore::hasync::Cancellable::is_cancelled(&self.closed)
     }
 
-    /// Blocking: wait for a rewrite in progress to land, then close the
-    /// files, so no later write touches them (R-I4).
+    /// Let no rewrite begin to write, and drop the presenter call one is in.
+    /// Never waits.
+    fn close(&self) {
+        self.closed.cancel();
+    }
+
+    /// Blocking: [`close`](Self::close), then wait for a write in progress
+    /// (file IO only, no presenter) to land. Nothing is written after (R-I4).
     fn close_blocking(&self) {
-        let _state = self.state.lock();
-        self.closed
-            .store(true, std::sync::atomic::Ordering::Release);
+        self.close();
+        drop(self.state.lock());
     }
 
     /// Keep a credential's part, and return its index for later writes.
@@ -6432,8 +6654,8 @@ impl RunFiles {
         F: FnOnce(&mut [CredentialFiles]) -> anyhow::Result<Vec<(PathBuf, Vec<u8>)>>,
     {
         let mut state = self.state.lock();
-        // Under the mutex: teardown stores `closed` only while holding it.
-        if self.closed.load(std::sync::atomic::Ordering::Acquire) {
+        // Under the mutex, which teardown takes once after closing.
+        if self.is_closed() {
             return Ok(FilesWritten::Closed);
         }
         let files = update(&mut state.credentials)?;
@@ -6471,7 +6693,7 @@ impl RunFiles {
             }
         }
         if inputs.calls.iter().any(|c| c.sections) {
-            for doc in state
+            for doc in self
                 .merged
                 .iter()
                 .filter(|d| d.contributors.contains(&index))
@@ -6487,58 +6709,100 @@ impl RunFiles {
     }
 
     /// [`rerender_blocking`](Self::rerender_blocking) on the blocking pool.
-    /// Like [`write`](Self::write), dropping the future does not stop a
-    /// rewrite already started.
+    ///
+    /// Dropping the future does not stop a rewrite already started: the run
+    /// holds the new material by then, and its files must not fall behind
+    /// it. Rewrites are numbered here, in the order they are asked for, so
+    /// one that was left behind cannot undo a newer one.
     pub async fn rerender(
         self: &Arc<Self>,
         index: usize,
         material: Material,
     ) -> anyhow::Result<FilesWritten> {
+        let number = self.number();
         let this = Arc::clone(self);
-        hcore::blocking::run(move || this.rerender_blocking(index, &material)).await
+        hcore::blocking::run(move || this.rerender_as(number, index, &material)).await
     }
 
     /// Re-render credential `index` with `material` and rewrite whatever of
-    /// it changed, all under the run's file mutex (R-D9, R-I4): its
-    /// qualifying files, and every merged document its qualifying sections
-    /// are part of, re-merged from the sections every contributor keeps.
+    /// it changed (R-D9, R-I4): its qualifying files, and every merged
+    /// document its qualifying sections are part of, re-merged from the
+    /// sections every contributor keeps.
     ///
     /// Everything is rendered before anything is written, so a presenter
     /// that fails (or no longer renders a file) writes nothing and the old
     /// files stay ([`RenderFailed`], R-D3). A file whose bytes did not
     /// change is not touched (R-I2). Changed environment values and shims
     /// are ignored: a running process's environment is fixed (R-E1).
+    ///
+    /// A presenter is waited on in place, on this blocking thread, but never
+    /// under the mutex. So what a document was merged from may be outdated
+    /// by the time it is written: under the mutex the sections of every
+    /// contributor are compared with those merged, and a document that
+    /// differs is merged again, [`MERGE_ROUNDS`] times at most. All its
+    /// presenters together have [`RENDER_BOUND`] to answer. A run that ends
+    /// meanwhile drops the call it is in and starts no other
+    /// ([`FilesWritten::Closed`]); a newer rewrite of the same credential
+    /// that got there first leaves this one nothing to write.
     pub fn rerender_blocking(
         &self,
         index: usize,
         material: &Material,
     ) -> anyhow::Result<FilesWritten> {
-        let mut state = self.state.lock();
-        // Under the mutex: teardown stores `closed` only while holding it.
-        if self.closed.load(std::sync::atomic::Ordering::Acquire) {
-            return Ok(FilesWritten::Closed);
-        }
-        let state = &mut *state;
-        let cred = state
-            .credentials
-            .get(index)
-            .ok_or_else(|| anyhow::anyhow!("no rewritable credential at {index}"))?;
-        let Some(inputs) = &cred.inputs else {
-            anyhow::bail!("credential {} keeps nothing to re-render", cred.credential);
+        self.rerender_as(self.number(), index, material)
+    }
+
+    /// The next rewrite's number, from 1.
+    fn number(&self) -> u64 {
+        self.rewrites
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1
+    }
+
+    fn rerender_as(
+        &self,
+        number: u64,
+        index: usize,
+        material: &Material,
+    ) -> anyhow::Result<FilesWritten> {
+        let (credential, inputs, bound) = {
+            let state = self.state.lock();
+            if let Some(over) = self.over(&state, number, index) {
+                return Ok(over);
+            }
+            let cred = state
+                .credentials
+                .get(index)
+                .ok_or_else(|| anyhow::anyhow!("no rewritable credential at {index}"))?;
+            let Some(inputs) = &cred.inputs else {
+                anyhow::bail!("credential {} keeps nothing to re-render", cred.credential);
+            };
+            #[cfg(test)]
+            let bound = state.render_bound.unwrap_or(RENDER_BOUND);
+            #[cfg(not(test))]
+            let bound = RENDER_BOUND;
+            (cred.credential.clone(), Arc::clone(inputs), bound)
         };
+        let deadline = std::time::Instant::now() + bound;
         let failed = |presenter: &RegisteredPresenter, file: Option<&str>| RenderFailed {
-            credential: cred.credential.clone(),
+            credential: credential.clone(),
             presenter: presenter.component().to_string(),
             file: file.map(str::to_string),
         };
+        let silent = |presenter: &RegisteredPresenter| {
+            anyhow::anyhow!(
+                "presenter `{}` did not answer within {bound:?}",
+                presenter.component()
+            )
+        };
 
-        let mut writes: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+        let mut own: Vec<(PathBuf, Vec<u8>)> = Vec::new();
         let mut sections: Vec<(String, Vec<ConfigSection>)> = Vec::new();
         for call in &inputs.calls {
             let mut files = material.files.clone();
             files.extend(call.earlier.iter().map(|(n, p)| (n.clone(), p.clone())));
             let req = PresentRequest {
-                credential: cred.credential.clone(),
+                credential: credential.clone(),
                 package: inputs.package.clone(),
                 material: material.clone(),
                 config: call.config.clone(),
@@ -6547,92 +6811,172 @@ impl RunFiles {
                 files,
                 helper: inputs.helper.clone(),
                 listener: call.listener.clone(),
+                credential_shims: BTreeMap::new(),
             };
-            let mut rendered = call
-                .presenter
-                .render(&state.res, &req)
+            let Some(answer) = self.ask(deadline, call.presenter.render(&self.res, &req)) else {
+                return Ok(FilesWritten::Closed);
+            };
+            let mut rendered = answer
+                .unwrap_or_else(|| Err(silent(&call.presenter)))
                 .map_err(|e| e.context(failed(&call.presenter, None)))?;
             for (name, path) in &call.files {
                 let body = rendered
                     .files
                     .remove(name)
                     .ok_or_else(|| anyhow::Error::new(failed(&call.presenter, Some(name))))?;
-                if state.on_disk.get(path) != Some(&body) {
-                    writes.push((path.clone(), body));
-                }
+                own.push((path.clone(), body));
             }
             if call.sections {
                 sections.push((call.presenter.component().to_string(), rendered.sections));
             }
         }
 
-        // Re-merge each document whose sections from this credential moved,
-        // from every contributor's kept sections and this one's new ones.
-        sections.retain(|(component, new)| {
-            cred.sections
+        // Each document merged so far, with what it was merged from.
+        let mut merged: BTreeMap<usize, Remerged> = BTreeMap::new();
+        let mut rounds = 0;
+        loop {
+            let to_merge = {
+                let mut state = self.state.lock();
+                if let Some(over) = self.over(&state, number, index) {
+                    return Ok(over);
+                }
+                let wanted = self.documents(&state, index, &sections);
+                if wanted
+                    .iter()
+                    .all(|(d, req)| merged.get(d).is_some_and(|m| m.from == *req))
+                {
+                    // The mutex is held from the comparison to the last
+                    // rename: nothing merged is outdated when it lands.
+                    let documents = wanted.iter().map(|(d, _)| *d).collect();
+                    let mut writes = own;
+                    for (d, _) in &wanted {
+                        writes.extend(merged.remove(d).into_iter().flat_map(|m| m.files));
+                    }
+                    return state.land(number, index, sections, documents, writes);
+                }
+                wanted
+            };
+            // The first merge, then `MERGE_ROUNDS` more. No presenter's
+            // failure: like a failed write, the files of the material held
+            // are written again after the floor.
+            anyhow::ensure!(
+                rounds <= MERGE_ROUNDS,
+                "rewrite credential {credential}: the documents it shares with this run's \
+                 other credentials changed again each of the {rounds} times they were merged"
+            );
+            rounds += 1;
+            for (d, from) in to_merge {
+                if merged.get(&d).is_some_and(|m| m.from == from) {
+                    continue;
+                }
+                let Some(doc) = self.merged.get(d) else {
+                    continue;
+                };
+                let Some(answer) = self.ask(deadline, doc.presenter.merge_render(&self.res, &from))
+                else {
+                    return Ok(FilesWritten::Closed);
+                };
+                let mut out = answer
+                    .unwrap_or_else(|| Err(silent(&doc.presenter)))
+                    .map_err(|e| e.context(failed(&doc.presenter, None)))?;
+                let mut files = Vec::with_capacity(doc.files.len());
+                for (name, path) in &doc.files {
+                    let body = out
+                        .files
+                        .remove(name)
+                        .ok_or_else(|| anyhow::Error::new(failed(&doc.presenter, Some(name))))?;
+                    files.push((path.clone(), body));
+                }
+                merged.insert(d, Remerged { from, files });
+            }
+        }
+    }
+
+    /// Wait for a presenter's `answer`, holding no lock: `None` once the
+    /// run has ended, before or during the call, and `Some(None)` when it
+    /// was still pending at `deadline`. Both drop the call.
+    fn ask<T>(
+        &self,
+        deadline: std::time::Instant,
+        answer: impl Future<Output = anyhow::Result<T>>,
+    ) -> Option<Option<anyhow::Result<T>>> {
+        let answer = hcore::blocking::block_on_until(
+            async {
+                tokio::select! {
+                    biased;
+                    () = hcore::hasync::Cancellable::cancelled(&self.closed) => None,
+                    out = answer => Some(out),
+                }
+            },
+            deadline,
+        );
+        (!self.is_closed()).then_some(answer.flatten())
+    }
+
+    /// Why rewrite `number` of credential `index` writes nothing, when it
+    /// is over: the run has ended, or newer material got there first.
+    /// `state` is [`Self::state`], locked: the answer holds until it is let
+    /// go.
+    fn over(&self, state: &RunFilesState, number: u64, index: usize) -> Option<FilesWritten> {
+        if self.is_closed() {
+            return Some(FilesWritten::Closed);
+        }
+        let landed = state.credentials.get(index)?.landed;
+        (landed > number).then(|| state.written(Vec::new(), Vec::new()))
+    }
+
+    /// The merged documents to write with credential `index`'s new
+    /// `sections`, and what each is merged from: its sections and every
+    /// other contributor's kept ones. A document it is in is to be written
+    /// when its sections of it moved, or when its last write failed.
+    fn documents(
+        &self,
+        state: &RunFilesState,
+        index: usize,
+        sections: &[(String, Vec<ConfigSection>)],
+    ) -> Vec<(usize, MergeRequest)> {
+        let of = |sections: &[(String, Vec<ConfigSection>)], component: &str| {
+            sections
                 .iter()
                 .find(|(c, _)| c == component)
-                .is_none_or(|(_, old)| old != new)
-        });
-        for doc in &state.merged {
-            let component = doc.presenter.component();
-            let Some((_, new)) = sections.iter().find(|(c, _)| c == component) else {
-                continue;
-            };
+                .map(|(_, s)| s.clone())
+        };
+        let mut out = Vec::new();
+        for (d, doc) in self.merged.iter().enumerate() {
             if !doc.contributors.contains(&index) {
+                continue;
+            }
+            let component = doc.presenter.component();
+            let kept = |i: usize| {
+                let c = state.credentials.get(i)?;
+                Some((c, of(&c.sections, component)))
+            };
+            let new = of(sections, component);
+            let moved = new.is_some() && new != kept(index).and_then(|(_, s)| s);
+            if !moved && !state.unwritten.contains(&d) {
                 continue;
             }
             let parts = doc
                 .contributors
                 .iter()
                 .filter_map(|&i| {
-                    let c = state.credentials.get(i)?;
-                    let sections = if i == index {
-                        new.clone()
-                    } else {
-                        c.sections
-                            .iter()
-                            .find(|(s, _)| s == component)
-                            .map(|(_, s)| s.clone())
-                            .unwrap_or_default()
-                    };
+                    let (c, kept) = kept(i)?;
+                    let new = new.clone().filter(|_| i == index);
                     Some(MergePart {
                         credential: c.credential.clone(),
-                        sections,
+                        sections: new.or(kept).unwrap_or_default(),
                     })
                 })
                 .collect();
-            let mut merged = doc
-                .presenter
-                .merge_render(
-                    &state.res,
-                    &MergeRequest {
-                        dir: doc.dir.clone(),
-                        parts,
-                    },
-                )
-                .map_err(|e| e.context(failed(&doc.presenter, None)))?;
-            for (name, path) in &doc.files {
-                let body = merged
-                    .files
-                    .remove(name)
-                    .ok_or_else(|| anyhow::Error::new(failed(&doc.presenter, Some(name))))?;
-                if state.on_disk.get(path) != Some(&body) {
-                    writes.push((path.clone(), body));
-                }
-            }
+            out.push((
+                d,
+                MergeRequest {
+                    dir: doc.dir.clone(),
+                    parts,
+                },
+            ));
         }
-
-        // Rendered whole: keep the new sections, then write.
-        if let Some(cred) = state.credentials.get_mut(index) {
-            for (component, new) in sections {
-                match cred.sections.iter_mut().find(|(c, _)| *c == component) {
-                    Some((_, kept)) => *kept = new,
-                    None => cred.sections.push((component, new)),
-                }
-            }
-        }
-        state.replace_all(writes)
+        out
     }
 
     /// Keep what rewriting a run's qualifying files needs (R-I2, R-D9), from
@@ -6667,8 +7011,8 @@ impl RunFiles {
         if merged.is_empty() && credentials.iter().all(|c| c.qualifying.is_none()) {
             return None;
         }
+        let mut documents = Vec::with_capacity(merged.len());
         let mut state = RunFilesState {
-            res,
             runner_pins,
             ..RunFilesState::default()
         };
@@ -6686,7 +7030,7 @@ impl RunFiles {
             });
             let inputs = c.qualifying.take().map(|q| {
                 state.on_disk.extend(q.written);
-                q.inputs
+                Arc::new(q.inputs)
             });
             if let Some(slot) = index.get_mut(i) {
                 *slot = Some(state.credentials.len());
@@ -6695,6 +7039,7 @@ impl RunFiles {
                 credential: std::mem::take(&mut c.credential),
                 sections,
                 inputs,
+                landed: 0,
             });
         }
         let dir = merge_dir.unwrap_or_default();
@@ -6710,7 +7055,7 @@ impl RunFiles {
                     (name, path)
                 })
                 .collect();
-            state.merged.push(MergedDoc {
+            documents.push(MergedDoc {
                 presenter: m.presenter,
                 dir: doc_dir,
                 contributors: m
@@ -6722,8 +7067,10 @@ impl RunFiles {
             });
         }
         Some(Self {
-            closed: std::sync::atomic::AtomicBool::new(false),
+            merged: documents,
+            res,
             state: parking_lot::Mutex::new(state),
+            ..Self::default()
         })
     }
 
@@ -6735,6 +7082,12 @@ impl RunFiles {
         hook: impl Fn(&Path) -> std::io::Result<()> + Send + Sync + 'static,
     ) {
         self.state.lock().before_rename = Some(Arc::new(hook));
+    }
+
+    /// Give every later rewrite `bound` in place of [`RENDER_BOUND`].
+    #[cfg(test)]
+    pub(crate) fn set_render_bound(&self, bound: std::time::Duration) {
+        self.state.lock().render_bound = Some(bound);
     }
 
     /// Every file a rewrite may replace.
@@ -6762,7 +7115,57 @@ impl RunFiles {
     }
 }
 
+/// One merged document a rewrite merged again, not written yet.
+struct Remerged {
+    /// What it was merged from.
+    from: MergeRequest,
+    files: Vec<(PathBuf, Vec<u8>)>,
+}
+
 impl RunFilesState {
+    /// Keep what rewrite `number` of credential `index` rendered, then write
+    /// what of it differs from the files on disk. What it rendered is kept
+    /// even when a write fails: the next rewrite tries those files again,
+    /// and an older one still lands nothing.
+    fn land(
+        &mut self,
+        number: u64,
+        index: usize,
+        sections: Vec<(String, Vec<ConfigSection>)>,
+        documents: Vec<usize>,
+        mut writes: Vec<(PathBuf, Vec<u8>)>,
+    ) -> anyhow::Result<FilesWritten> {
+        if let Some(cred) = self.credentials.get_mut(index) {
+            cred.landed = number;
+            for (component, new) in sections {
+                match cred.sections.iter_mut().find(|(c, _)| *c == component) {
+                    Some((_, kept)) => *kept = new,
+                    None => cred.sections.push((component, new)),
+                }
+            }
+        }
+        writes.retain(|(path, body)| self.on_disk.get(path) != Some(body));
+        self.unwritten.extend(&documents);
+        let written = self.replace_all(writes)?;
+        for d in &documents {
+            self.unwritten.remove(d);
+        }
+        Ok(written)
+    }
+
+    /// A [`FilesWritten::Written`] of this run.
+    fn written(
+        &self,
+        replaced: Vec<PathBuf>,
+        snapshot_only: Vec<(PathBuf, SnapshotReason)>,
+    ) -> FilesWritten {
+        FilesWritten::Written {
+            replaced,
+            snapshot_only,
+            runner_pins: self.runner_pins,
+        }
+    }
+
     /// Replace each of `files` in path order (R-E2), skipping a pinned
     /// one, and record the bytes of each written. A file a rename refused
     /// with `EBUSY` is reported once and pinned.
@@ -6797,11 +7200,7 @@ impl RunFilesState {
                 }
             }
         }
-        Ok(FilesWritten::Written {
-            replaced,
-            snapshot_only,
-            runner_pins: self.runner_pins,
-        })
+        Ok(self.written(replaced, snapshot_only))
     }
 }
 
@@ -6897,17 +7296,22 @@ fn presenter_role(component: &str) -> String {
 ///
 /// `dir` is asked for once, and only when some presenter has something to
 /// merge.
-fn finish_presented(
+///
+/// Each merge is written right after the wait for it, so a caller whose run
+/// can be stopped meanwhile awaits this through [`unless_cancelled`].
+async fn finish_presented(
     presenters: &PresenterRegistry,
     presented: Vec<Presented>,
     dir: impl FnOnce() -> anyhow::Result<PathBuf>,
 ) -> anyhow::Result<Vec<CredentialMount>> {
-    Ok(finish_presented_keeping(presenters, presented, dir)?.mounts)
+    Ok(finish_presented_keeping(presenters, presented, dir)
+        .await?
+        .mounts)
 }
 
 /// [`finish_presented`], also returning each credential's sections and each
 /// merge's presenter, contributors and bytes: what [`RunFiles::keep`] needs.
-fn finish_presented_keeping(
+async fn finish_presented_keeping(
     presenters: &PresenterRegistry,
     presented: Vec<Presented>,
     dir: impl FnOnce() -> anyhow::Result<PathBuf>,
@@ -6948,13 +7352,15 @@ fn finish_presented_keeping(
         let presenter = presenters.get(component)?;
         // Under the presenter's own subdirectory, when it declares one: a
         // tool whose variable names a directory reads that directory alone.
-        let out = presenter.merge_and_write(
-            presenters.reservations(),
-            &MergeRequest {
-                dir: presenter.files_dir(&dir),
-                parts,
-            },
-        )?;
+        let out = presenter
+            .merge_and_write(
+                presenters.reservations(),
+                &MergeRequest {
+                    dir: presenter.files_dir(&dir),
+                    parts,
+                },
+            )
+            .await?;
         merged_env.push(out.env);
         merged.push(MergedOut {
             component: component.to_string(),
@@ -7288,7 +7694,7 @@ impl Engine {
         // (I-S7). Signed out is an `AuthRequiredError`: the caller's for the
         // source it asked about, `Unknown` for a credential that one names
         // (the loop above).
-        let sign_in = self.source_sign_in(source)?;
+        let sign_in = self.source_sign_in(rs, source).await?;
         let generation = self
             .signed_in_generation(rs, addr, source, sign_in.as_ref())
             .await?;
@@ -7569,8 +7975,8 @@ impl SourceContext for EngineSourceCtx<'_> {
         &self.engine.cfg.root
     }
 
-    fn env(&self, name: &str) -> Option<String> {
-        host_env(name)
+    fn env_lookup(&self) -> Arc<dyn EnvLookup> {
+        Arc::new(host_env)
     }
 
     fn kinds(&self) -> &[hplugin::credential::source::MaterialKindDecl] {
@@ -7881,6 +8287,9 @@ struct FlightEngine {
     /// Every registered material kind (G3), for the source's
     /// [`SourceContext::kinds`]: copied, as the engine is held weakly.
     kinds: Arc<[hplugin::credential::source::MaterialKindDecl]>,
+    /// The engine's presenters: what the flight awaits of a presenter, it
+    /// awaits through these, never holding the engine.
+    presenters: Arc<PresenterRegistry>,
     /// The engine's wall clock: material ages on it, not on the system's,
     /// so a test that advances it lapses what a flight reads.
     wall_clock: Arc<crate::engine::wall_clock::WallClock>,
@@ -7895,6 +8304,7 @@ impl FlightEngine {
             home: engine.home.to_path_buf(),
             root: engine.cfg.root.clone(),
             kinds: engine.presenters.kinds().into(),
+            presenters: Arc::clone(&engine.presenters),
             wall_clock: Arc::clone(&engine.wall_clock),
         }
     }
@@ -8051,6 +8461,17 @@ impl CommandFlight {
             anyhow::bail!("credential {addr}: a command flight for a source that runs no command");
         };
 
+        // Before the lock, so no presenter is waited on under it. An error
+        // among them is `finish_acquired`'s to return. Its last waiter leaving
+        // ends the wait, as it ends the one for the lock.
+        let accepted = tokio::select! {
+            biased;
+            () = hcore::hasync::Cancellable::cancelled(&self.seed.token) => {
+                return Err(FlightCancelled.into());
+            }
+            a = accepted_by_calls(&self.fe.presenters, &self.res.def, source) => a,
+        };
+
         // Cross-process lock, so two concurrent `heph` invocations do not both
         // drive an interactive vendor CLI for the same credential.
         self.seed.phase.set(Phase::AwaitingOtherProcess);
@@ -8203,6 +8624,7 @@ impl CommandFlight {
                 acquired_at,
                 Derived::Own,
                 Arc::clone(&self.res.derived_from),
+                accepted,
             )
         })??;
         self.publish(&acquired);
@@ -8260,8 +8682,8 @@ impl SourceContext for FlightSourceCtx<'_> {
         &self.flight.fe.root
     }
 
-    fn env(&self, name: &str) -> Option<String> {
-        host_env(name)
+    fn env_lookup(&self) -> Arc<dyn EnvLookup> {
+        Arc::new(host_env)
     }
 
     fn kinds(&self) -> &[hplugin::credential::source::MaterialKindDecl] {
@@ -8607,6 +9029,8 @@ impl Engine {
     ) -> anyhow::Result<Acquired> {
         let source = res.source(addr)?;
         let key = res.key.as_str();
+        // Before the lock, so no presenter is waited on under it.
+        let accepted = accepted_by_calls(&self.presenters, &res.def, source).await;
         // Another process may hold it through a run of P, whose dependencies
         // no graph here has.
         let _guard = self
@@ -8669,6 +9093,7 @@ impl Engine {
             acquired_at,
             derived,
             settled(derived_from),
+            accepted,
         )
     }
 }
@@ -9083,6 +9508,39 @@ fn every_presentation(rc: &ResolvedCredential) -> impl Iterator<Item = &Presenta
         .chain(rc.def.present.as_ref())
 }
 
+/// What each presenter call of one source's presentation reads, in call
+/// order and up to the first that fails: a check of them meets that failure
+/// where it would have asked. The outer error is a presentation with no calls
+/// to ask.
+type AcceptedByCalls = anyhow::Result<
+    Vec<(
+        String,
+        anyhow::Result<Vec<hplugin::credential::AcceptedField>>,
+    )>,
+>;
+
+/// Ask every presenter call of the presentation `source` uses what it reads
+/// (`requires`, which depends on nothing but the call's config).
+async fn accepted_by_calls(
+    presenters: &PresenterRegistry,
+    def: &CredentialDef,
+    source: &SourceDecl,
+) -> AcceptedByCalls {
+    let mut out = Vec::new();
+    for call in def.presentation_for(source)?.calls()? {
+        let needs = match presenters.get(call.component) {
+            Ok(p) => p.requires(&call.config).await,
+            Err(e) => Err(e.into()),
+        };
+        let failed = needs.is_err();
+        out.push((call.component.to_string(), needs));
+        if failed {
+            break;
+        }
+    }
+    Ok(out)
+}
+
 /// Two credentials on one target presenting the same thing: one environment
 /// variable, or what the claim rules refuse ([`check_consumer`]: one claim
 /// of one presenter, or an identity in the environment beside a presentation
@@ -9091,7 +9549,7 @@ fn every_presentation(rc: &ResolvedCredential) -> impl Iterator<Item = &Presenta
 /// Rejected rather than resolved: silently winning either way leaves one of the
 /// two identities inoperative with nothing to see, and "which credential am I
 /// actually using?" is the question this whole feature exists to answer.
-fn check_presentation_collisions(
+async fn check_presentation_collisions(
     presenters: &PresenterRegistry,
     consumer: &Addr,
     resolved: &[ResolvedCredential],
@@ -9116,16 +9574,15 @@ fn check_presentation_collisions(
 
     // What presenters' per-consumer documents cannot share, as each
     // presenter claims it.
-    let creds = resolved
-        .iter()
-        .map(|rc| {
-            let addr = rc.addr.format();
-            let claims = every_presentation(rc)
-                .map(|p| PresentationClaims::of(presenters, &addr, p))
-                .collect::<anyhow::Result<Vec<_>>>()?;
-            Ok((addr, claims))
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
+    let mut creds = Vec::with_capacity(resolved.len());
+    for rc in resolved {
+        let addr = rc.addr.format();
+        let mut claims = Vec::new();
+        for present in every_presentation(rc) {
+            claims.push(PresentationClaims::of(presenters, &addr, present).await?);
+        }
+        creds.push((addr, claims));
+    }
     check_consumer(presenters, &consumer.format(), &creds)
 }
 
@@ -9202,7 +9659,7 @@ mod tests {
         fn name(&self) -> &str {
             "exec"
         }
-        fn yields(
+        async fn yields(
             &self,
             _config: &serde_json::Value,
             _kinds: &[hplugin::credential::source::MaterialKindDecl],
@@ -9285,7 +9742,7 @@ mod tests {
         fn name(&self) -> &str {
             "exec"
         }
-        fn yields(
+        async fn yields(
             &self,
             _config: &serde_json::Value,
             _kinds: &[hplugin::credential::source::MaterialKindDecl],
@@ -9600,11 +10057,11 @@ mod tests {
             Default::default(),
         );
         let ps = builtin_presenters();
-        check_presentation_collisions(&ps, &consumer, &[mk("a", "TOKEN"), mk("b", "OTHER")])
-            .expect("two variables");
-        let err =
-            check_presentation_collisions(&ps, &consumer, &[mk("a", "TOKEN"), mk("b", "TOKEN")])
-                .expect_err("must fail");
+        let check = |creds: &[ResolvedCredential]| {
+            hcore::blocking::block_on(check_presentation_collisions(&ps, &consumer, creds))
+        };
+        check(&[mk("a", "TOKEN"), mk("b", "OTHER")]).expect("two variables");
+        let err = check(&[mk("a", "TOKEN"), mk("b", "TOKEN")]).expect_err("must fail");
         assert!(format!("{err:#}").contains("shadow"), "{err:#}");
     }
 
@@ -9645,7 +10102,7 @@ mod tests {
         presented: Vec<Presented>,
         dir: impl FnOnce() -> anyhow::Result<PathBuf>,
     ) -> anyhow::Result<Vec<CredentialMount>> {
-        finish_presented(&builtin_presenters(), presented, dir)
+        hcore::blocking::block_on(finish_presented(&builtin_presenters(), presented, dir))
     }
 
     /// The consumer's one merged document: written private, and every mount
@@ -9829,8 +10286,9 @@ mod tests {
             rc
         };
         let ps = builtin_presenters();
-        let check =
-            |creds: &[ResolvedCredential]| check_presentation_collisions(&ps, &consumer, creds);
+        let check = |creds: &[ResolvedCredential]| {
+            hcore::blocking::block_on(check_presentation_collisions(&ps, &consumer, creds))
+        };
         check(&[netrc("a", &["a.x"]), netrc("b", &["b.x"])]).expect("two machines");
         let err = check(&[netrc("a", &["a.x"]), netrc("b", &["A.X"])]).expect_err("one machine");
         assert!(
@@ -10105,6 +10563,18 @@ mod files_tests;
 #[cfg(test)]
 #[path = "credential_rewrite_tests.rs"]
 mod rewrite_tests;
+
+#[cfg(test)]
+#[path = "credential_gate_tests.rs"]
+mod gate_tests;
+
+#[cfg(test)]
+#[path = "credential_render_tests.rs"]
+mod credential_render;
+
+#[cfg(test)]
+#[path = "credential_source_gate_tests.rs"]
+mod source_gate_tests;
 
 #[cfg(test)]
 #[path = "credential_redaction_tests.rs"]

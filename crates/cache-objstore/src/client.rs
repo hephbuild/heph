@@ -59,8 +59,9 @@ pub struct NegotiatingConnector {
 }
 
 impl NegotiatingConnector {
-    /// The connector of the cache at `cache`, the URI its connections are
-    /// logged under.
+    /// The connector of the cache at `cache`, the name its connections are
+    /// logged under: a [`bucket_uri`](crate::bucket_uri), never the whole URI,
+    /// which may hold a password.
     pub fn new(cache: impl Into<String>) -> Self {
         Self {
             cache: cache.into(),
@@ -285,7 +286,9 @@ pub fn retry_config() -> RetryConfig {
 /// `object_store::parse_url_opts`'s internal `builder_opts!` macro does: each
 /// `(key, value)` that parses as the builder's own `ConfigKey` is applied via
 /// `with_config`, everything else (most of the process environment) is
-/// silently skipped. A macro rather than a generic fn because object_store's
+/// silently skipped. `$url` is what the builder reads of the cache's URI (a
+/// [`bucket_uri`](crate::bucket_uri)) and never the whole: the builder's errors
+/// quote it. A macro rather than a generic fn because object_store's
 /// builders (`HttpBuilder` and each cloud store's) share no common
 /// trait for `with_config`/`ConfigKey` — `parse_url_opts` hits the same wall
 /// and works around it the same way.

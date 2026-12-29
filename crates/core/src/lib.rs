@@ -18,6 +18,7 @@
 pub mod approval_notice;
 pub mod blocking;
 pub mod capacity;
+pub mod case_clash;
 pub mod debug_hash;
 pub mod defer;
 pub mod diagnostic;
@@ -34,6 +35,7 @@ pub mod paths;
 pub mod pending;
 pub mod process;
 pub mod redact;
+pub mod references;
 pub mod session_record;
 pub mod shutdown;
 pub mod suggest;

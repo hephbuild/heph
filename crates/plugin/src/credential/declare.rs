@@ -486,12 +486,9 @@ pub fn pure_fn_positional(
     named.sort_by_key(|p| p.name);
     PluginFnDef {
         name: name.to_string(),
-        signature: FnSignature {
-            positional,
-            named,
-            variadic: None,
-            returns,
-        },
+        signature: FnSignature::returning(returns)
+            .with_positional(positional)
+            .with_named(named),
         doc: doc.into(),
         func: Arc::new(PureFn {
             plugin: plugin.to_string(),
@@ -542,6 +539,7 @@ pub mod testing {
     pub fn canonical(v: &Value) -> serde_json::Value {
         match v {
             Value::String(s) => serde_json::Value::String(s.clone()),
+            Value::Template(t) => serde_json::Value::String(t.text().to_owned()),
             Value::Bool(b) => serde_json::Value::Bool(*b),
             Value::Float(f) => serde_json::json!(f),
             Value::Int(i) => serde_json::json!(i),
@@ -557,6 +555,8 @@ pub mod testing {
                         .collect(),
                 )
             }
+            #[cfg(not(feature = "in-tree"))]
+            other => serde_json::Value::String(format!("{other:?}")),
         }
     }
 

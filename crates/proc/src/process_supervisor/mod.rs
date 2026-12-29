@@ -33,10 +33,12 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, OnceLock};
 
+mod child_id;
 mod client;
 mod protocol;
 mod server;
 
+pub use child_id::ChildId;
 pub use client::{ProcessTracker, SupervisorSink, TrackGuard};
 pub use server::run_supervisor_main;
 
@@ -120,9 +122,9 @@ pub fn init_with_exe(exe: std::path::PathBuf) -> anyhow::Result<()> {
 
 /// Start the supervisor process now if it is not running yet. Call before
 /// creating anything that must not outlive heph: `proc_exec` calls it before
-/// every child spawn, and the plugin loader before handing a cdylib the
-/// supervisor sink (a cdylib's children report only *after* they exist, so its
-/// supervisor must already be up).
+/// every child spawn, and the plugin loader before opening a cdylib (whose
+/// children report only *after* they exist, so the supervisor must already be
+/// up).
 ///
 /// A failure is not sticky: it is returned to every caller for a short backoff
 /// window, then the next call tries again (see `client::Sidecar`).

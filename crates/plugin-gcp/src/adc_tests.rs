@@ -1,5 +1,6 @@
 use super::*;
 use hplugin::credential::Reservations;
+use hplugin::credential::kit::testing::PresenterNow as CredentialPresenter;
 use hplugin::credential::kit::testing::{self, material, present_req};
 
 /// The presenter declares no helper setting, and decodes none.

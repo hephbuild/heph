@@ -746,7 +746,7 @@ impl CredentialSource for SsoAccountSource {
         NAME
     }
 
-    fn yields(
+    async fn yields(
         &self,
         config: &serde_json::Value,
         _kinds: &[MaterialKindDecl],
@@ -842,7 +842,7 @@ impl CredentialSource for SsoAccountSource {
 
 #[async_trait::async_trait]
 impl SignIn for SsoAccountSource {
-    fn decl(&self, config: &serde_json::Value) -> anyhow::Result<SignInDecl> {
+    async fn decl(&self, config: &serde_json::Value) -> anyhow::Result<SignInDecl> {
         Ok(SsoAccount::from_config(config)?.decl())
     }
 

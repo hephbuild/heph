@@ -1194,11 +1194,7 @@ fn tree_collisions_refused() {
         ),
         (
             "dotted I",
-            tar_of(&[("\u{130}", f, 0o644), ("i", f, 0o644)]),
-        ),
-        (
-            "dotless i",
-            tar_of(&[("\u{131}", f, 0o644), ("I", f, 0o644)]),
+            tar_of(&[("\u{130}", f, 0o644), ("i\u{307}", f, 0o644)]),
         ),
     ];
     let tmp = hcore::fsutil::tempdir().unwrap();

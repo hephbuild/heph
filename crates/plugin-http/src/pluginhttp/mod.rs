@@ -405,9 +405,8 @@ impl ManagedDriver for Driver {
                 None => err,
             }
         })?;
-        if let Some(got) =
-            unverified_warning(&checked, req.request.target.cache.enabled, def.unpinned)
-        {
+        let cached = req.request.target.whole()?.cache.enabled;
+        if let Some(got) = unverified_warning(&checked, cached, def.unpinned) {
             let url = hfetch::redact_url(&url);
             tracing::warn!(
                 url = &*url,
@@ -1929,7 +1928,7 @@ mod tests {
         let mut request = hplugin::driver::RunRequest::new(&id, def, dir.path());
         request.deferred = [(
             REF.to_string(),
-            hplugin::driver::DeferredValue::Ready(resolved.to_string()),
+            hplugin::driver::DeferredValue::ready(resolved),
         )]
         .into();
         if !def.inputs.is_empty() {

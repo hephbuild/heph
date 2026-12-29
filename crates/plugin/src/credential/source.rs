@@ -17,6 +17,7 @@ use super::{AcceptedField, Material};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// A material kind: the contract between what a source yields and what a
@@ -27,6 +28,7 @@ use std::time::Duration;
 /// the union ([`Reservations`](super::Reservations) refuses a name declared
 /// twice). The SDK names none but [`FILES_KIND`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct MaterialKindDecl {
     /// The name declarations and messages use.
     pub name: String,
@@ -142,6 +144,7 @@ impl MaterialKindDecl {
 
 /// What a source yields, known when its declaration is parsed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub enum Yield {
     /// These material fields, by name.
     Fields(BTreeSet<String>),
@@ -203,11 +206,13 @@ pub fn missing_fields<'a>(
 
 /// A probe's answer: does this source apply here?
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub enum ProbeOutcome {
     Applies,
     /// It does not, and why. `sign_in_repairs` says whether the source's
     /// sign-in would make it apply (an expired session, a missing file its
     /// tool writes), so the hint can offer `heph auth login`.
+    #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
     Skip {
         reason: String,
         sign_in_repairs: bool,
@@ -221,14 +226,24 @@ impl ProbeOutcome {
             sign_in_repairs: false,
         }
     }
+
+    /// A skip that the source's sign-in would repair.
+    pub fn skip_until_sign_in(reason: impl Into<String>) -> Self {
+        Self::Skip {
+            reason: reason.into(),
+            sign_in_repairs: true,
+        }
+    }
 }
 
 /// An acquire's answer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub enum Acquired {
     Material(Material),
     /// The source needs a sign-in first: these argvs, in order. A source
     /// that signs in itself ([`SignIn`]) returns none, and says why.
+    #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
     NeedsLogin {
         argv: Vec<Vec<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -236,8 +251,16 @@ pub enum Acquired {
     },
 }
 
-/// One command a source asks the host to run.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl Acquired {
+    pub fn needs_login(argv: Vec<Vec<String>>, reason: Option<String>) -> Self {
+        Self::NeedsLogin { argv, reason }
+    }
+}
+
+/// One command a source asks the host to run. Its `Debug` prints the names of
+/// `env` and the values' lengths: a nested credential's secret may be there.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct CommandRequest {
     pub argv: Vec<String>,
     /// Set over the host's acquire allowlist.
@@ -248,12 +271,59 @@ pub struct CommandRequest {
     pub timeout: Duration,
 }
 
+impl CommandRequest {
+    pub fn new(argv: Vec<String>, timeout: Duration) -> Self {
+        Self {
+            argv,
+            env: Vec::new(),
+            runner: None,
+            timeout,
+        }
+    }
+
+    pub fn with_env(mut self, env: Vec<(String, String)>) -> Self {
+        self.env = env;
+        self
+    }
+
+    pub fn with_runner(mut self, runner: impl Into<String>) -> Self {
+        self.runner = Some(runner.into());
+        self
+    }
+}
+
+impl std::fmt::Debug for CommandRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            argv,
+            env,
+            runner,
+            timeout,
+        } = self;
+        f.debug_struct("CommandRequest")
+            .field("argv", argv)
+            .field("env", &super::redacted_pairs(env))
+            .field("runner", runner)
+            .field("timeout", timeout)
+            .finish()
+    }
+}
+
 /// What a command printed. The host has already failed a non-zero exit, so a
 /// source only ever sees a success.
 #[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct CommandOutput {
     /// The credential, usually: never logged.
     pub stdout: Vec<u8>,
+}
+
+impl CommandOutput {
+    pub fn new(stdout: impl Into<Vec<u8>>) -> Self {
+        Self {
+            stdout: stdout.into(),
+        }
+    }
 }
 
 impl std::fmt::Debug for CommandOutput {
@@ -264,13 +334,29 @@ impl std::fmt::Debug for CommandOutput {
     }
 }
 
+/// Reads the host's environment variables. It holds what it needs for that, so
+/// it can answer on another thread than the one that waits for the source.
+pub trait EnvLookup: Send + Sync {
+    fn get(&self, name: &str) -> Option<String>;
+}
+
+impl<F: Fn(&str) -> Option<String> + Send + Sync> EnvLookup for F {
+    fn get(&self, name: &str) -> Option<String> {
+        self(name)
+    }
+}
+
 /// What the host hands a source (D25).
 #[async_trait::async_trait]
 pub trait SourceContext: Send + Sync {
     /// The workspace root, which relative paths are from.
     fn root(&self) -> &Path;
+    /// What answers [`env`](Self::env), for a caller that keeps it.
+    fn env_lookup(&self) -> Arc<dyn EnvLookup>;
     /// A host environment variable.
-    fn env(&self, name: &str) -> Option<String>;
+    fn env(&self, name: &str) -> Option<String> {
+        self.env_lookup().get(name)
+    }
     /// Every registered material kind (G3), which a source that declares a
     /// kind by name looks it up among.
     fn kinds(&self) -> &[MaterialKindDecl];
@@ -326,7 +412,10 @@ pub trait CredentialSource: Send + Sync {
     /// every registered material kind (G3), handed typed rather than in
     /// `config`, so a kind a source declares by name is looked up among them
     /// and none of it reaches the source's resolution key.
-    fn yields(
+    ///
+    /// Asked at every parse of the declaration, with no deadline: answer from
+    /// `config` and `kinds` alone. A run that is cancelled drops the call.
+    async fn yields(
         &self,
         config: &serde_json::Value,
         kinds: &[MaterialKindDecl],
@@ -356,8 +445,13 @@ pub trait CredentialSource: Send + Sync {
     /// not sign in itself. What the host decides by: a source loaded from a
     /// cdylib answers it across the seam, where [`sign_in`](Self::sign_in)
     /// alone cannot tell.
-    fn sign_in_decl(&self, config: &serde_json::Value) -> anyhow::Result<Option<SignInDecl>> {
-        self.sign_in().map(|s| s.decl(config)).transpose()
+    ///
+    /// Asked as [`SignIn::decl`] is.
+    async fn sign_in_decl(&self, config: &serde_json::Value) -> anyhow::Result<Option<SignInDecl>> {
+        match self.sign_in() {
+            Some(sign_in) => sign_in.decl(config).await.map(Some),
+            None => Ok(None),
+        }
     }
 }
 
@@ -456,6 +550,31 @@ mod tests {
 
     fn set(names: &[&str]) -> BTreeSet<String> {
         names.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    /// Neither a command's environment nor acquired material prints a value.
+    #[test]
+    fn no_debug_prints_a_secret() {
+        const SECRET: &str = "marker-0123456789";
+        let command = CommandRequest {
+            argv: vec!["cloud".into(), "token".into()],
+            env: vec![("A_VAR".into(), SECRET.into())],
+            runner: None,
+            timeout: Duration::from_secs(1),
+        };
+        let printed = format!("{command:?}");
+        assert!(!printed.contains(SECRET), "{printed}");
+        assert!(
+            printed.contains(r#""A_VAR": <redacted, 17 bytes>"#),
+            "{printed}"
+        );
+        let acquired = Acquired::Material(Material {
+            fields: BTreeMap::from([("token".into(), SECRET.into())]),
+            ..Material::default()
+        });
+        let printed = format!("{acquired:?}");
+        assert!(!printed.contains(SECRET), "{printed}");
+        assert!(printed.contains("token"), "{printed}");
     }
 
     #[test]

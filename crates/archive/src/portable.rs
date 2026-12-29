@@ -12,16 +12,13 @@
 //! - **No `\`, NUL or control character in a name**: a plugin path refuses
 //!   them, so a file named so could never be addressed, and the store's file
 //!   list is line-based.
-//! - **No two names that are one file on a case-insensitive filesystem**: two
-//!   paths equal after Unicode NFC normalization and full case folding are
-//!   refused, whether they collide in the leaf or in a parent
-//!   (`Lib/a` and `lib/b`). The fold also meets the Turkish dotted and
-//!   dotless `i` (`İ`, `ı`) with `i`, which no default folding does, so the
-//!   rule refuses a superset of what any filesystem folds. Without it, a tree
-//!   published from Linux fails only on macOS's APFS.
+//! - **No two names that are one file on a case-insensitive filesystem**, in
+//!   the leaf or in a parent: the rule every target's output is held to
+//!   ([`hcore::case_clash`]). Without it, a tree published from Linux fails
+//!   only on macOS's APFS.
 
-use std::collections::HashMap;
-use std::collections::hash_map::Entry;
+use hcore::case_clash::{CaseClash, CaseNames};
+use std::borrow::Cow;
 
 /// The longest path component accepted, in bytes: what both Linux and macOS
 /// accept.
@@ -76,9 +73,8 @@ pub enum TreeViolation {
     /// A `.`, `..` or empty component, in a listing (an archive's are
     /// handled by the unpacker's own rules).
     BadComponent { path: String },
-    /// Two paths that are one after normalization and case folding: the
-    /// first met, then the second. Either may be a parent of an entry.
-    Collision { first: String, second: String },
+    /// Two paths that are one after normalization and case folding.
+    Collision(CaseClash),
 }
 
 impl std::fmt::Display for TreeViolation {
@@ -115,106 +111,38 @@ impl std::fmt::Display for TreeViolation {
                 "holds the path {}, which has an empty, `.` or `..` component",
                 path.escape_default()
             ),
-            Self::Collision { first, second } => write!(
-                f,
-                "holds {} and {}, which are one name after Unicode normalization and case \
-                 folding (one file on a case-insensitive filesystem); rename one",
-                first.escape_default(),
-                second.escape_default()
-            ),
+            Self::Collision(clash) => clash.fmt(f),
         }
     }
 }
 
 impl std::error::Error for TreeViolation {}
 
-/// The collision and name checks, fed one path at a time. Each path's
-/// parents are registered as directories, so a parent colliding with
-/// another is caught as well as a leaf.
-#[derive(Debug, Default)]
-pub struct PortableNames {
-    /// Each path seen (parents included), folded, to its spelling and
-    /// whether it is a directory.
-    seen: HashMap<String, (String, bool)>,
-}
-
-impl PortableNames {
-    pub fn new() -> Self {
-        Self::default()
+/// Check `path` (no component empty, `.` or `..`) against the name rules, and
+/// against the paths in `names`, which it joins. The same path again is no
+/// collision: an archive lists a directory again after its children made it,
+/// and a duplicate file is the unpacker's to refuse.
+pub(crate) fn check_name<'a>(
+    names: &mut CaseNames<'a>,
+    path: Cow<'a, str>,
+) -> Result<(), TreeViolation> {
+    if path.len() > MAX_PATH {
+        let path = path.into_owned();
+        return Err(TreeViolation::PathTooLong { path });
     }
-
-    /// Check the path made of `comps` (each non-empty, none `.` or `..`),
-    /// which is a directory when `is_dir`, against the name rules and every
-    /// path seen before. The same path seen again with the same spelling is
-    /// not a collision: an archive lists a directory again after its
-    /// children made it, and a duplicate file is the unpacker's to refuse.
-    pub fn check(&mut self, comps: &[&str], is_dir: bool) -> Result<(), TreeViolation> {
-        let path = comps.join("/");
-        if path.len() > MAX_PATH {
-            return Err(TreeViolation::PathTooLong { path });
-        }
-        for c in comps {
-            if c.len() > MAX_COMPONENT {
-                return Err(TreeViolation::ComponentTooLong { path });
-            }
-            if let Some(ch) = c.chars().find(|ch| *ch == '\\' || ch.is_control()) {
-                return Err(TreeViolation::BadCharacter { path, ch });
-            }
-        }
-        let mut folded = String::with_capacity(path.len());
-        let mut spelled = String::with_capacity(path.len());
-        let last = comps.len().saturating_sub(1);
-        for (i, c) in comps.iter().enumerate() {
-            if i > 0 {
-                folded.push('/');
-                spelled.push('/');
-            }
-            fold_into(c, &mut folded);
-            spelled.push_str(c);
-            let dir = i < last || is_dir;
-            match self.seen.entry(folded.clone()) {
-                Entry::Occupied(e) => {
-                    let (first, _) = e.get();
-                    if *first != spelled {
-                        return Err(TreeViolation::Collision {
-                            first: first.clone(),
-                            second: spelled,
-                        });
-                    }
-                }
-                Entry::Vacant(e) => {
-                    e.insert((spelled.clone(), dir));
-                }
-            }
-        }
-        Ok(())
+    if path.split('/').any(|c| c.len() > MAX_COMPONENT) {
+        let path = path.into_owned();
+        return Err(TreeViolation::ComponentTooLong { path });
     }
-}
-
-/// Append `name` folded to `out`: NFD, full case folding, the Turkish `i`s
-/// met with `i`, then NFC. An ASCII name folds to its lowercase.
-fn fold_into(name: &str, out: &mut String) {
-    use unicode_normalization::UnicodeNormalization as _;
-    if name.is_ascii() {
-        out.extend(name.chars().map(|c| c.to_ascii_lowercase()));
-        return;
+    if let Some(ch) = path.chars().find(|ch| *ch == '\\' || ch.is_control()) {
+        let path = path.into_owned();
+        return Err(TreeViolation::BadCharacter { path, ch });
     }
-    let cased = caseless::default_case_fold_str(&name.nfd().collect::<String>());
-    // Full case folding takes `İ` to `i` + U+0307 and leaves `ı` alone;
-    // both are met with `i` here, after the decomposition puts every
-    // combining dot right behind its base.
-    let mut merged = String::with_capacity(cased.len());
-    let mut after_i = false;
-    for c in cased.nfd() {
-        if c == '\u{0307}' && after_i {
-            after_i = false;
-            continue;
-        }
-        let c = if c == '\u{0131}' { 'i' } else { c };
-        after_i = c == 'i';
-        merged.push(c);
-    }
-    out.extend(merged.nfc());
+    let path: Cow<'a, [u8]> = match path {
+        Cow::Borrowed(path) => path.as_bytes().into(),
+        Cow::Owned(path) => path.into_bytes().into(),
+    };
+    names.add(path).map_err(TreeViolation::Collision)
 }
 
 /// Check a listed tree: every `(relpath, kind)`, `/`-separated and relative,
@@ -223,7 +151,7 @@ fn fold_into(name: &str, out: &mut String) {
 pub fn check_tree<'a>(
     nodes: impl IntoIterator<Item = (&'a str, NodeKind)>,
 ) -> Result<(), TreeViolation> {
-    let mut names = PortableNames::new();
+    let mut names = CaseNames::default();
     for (path, kind) in nodes {
         match kind {
             NodeKind::File | NodeKind::Dir => {}
@@ -234,16 +162,12 @@ pub fn check_tree<'a>(
                 });
             }
         }
-        let comps: Vec<&str> = path.split('/').collect();
-        if comps
-            .iter()
-            .any(|c| c.is_empty() || *c == "." || *c == "..")
-        {
+        if path.split('/').any(|c| matches!(c, "" | "." | "..")) {
             return Err(TreeViolation::BadComponent {
                 path: path.to_string(),
             });
         }
-        names.check(&comps, kind == NodeKind::Dir)?;
+        check_name(&mut names, path.into())?;
     }
     Ok(())
 }
@@ -272,10 +196,7 @@ mod tests {
             ("\u{212a}", "k"),
             ("\u{df}", "ss"),
             ("\u{3c2}", "\u{3c3}"),
-            ("\u{130}", "i"),
-            ("\u{130}", "I"),
-            ("\u{131}", "i"),
-            ("\u{131}", "I"),
+            ("\u{130}", "i\u{307}"),
         ] {
             let err = tree(&[(a, File), (b, File)]).expect_err(&format!("{a:?} vs {b:?}"));
             assert!(
@@ -285,19 +206,15 @@ mod tests {
         }
         // A file `lib` and a directory `LIB`.
         let err = tree(&[("lib", File), ("LIB", Dir)]).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "holds lib and LIB, which are one name after Unicode normalization and case \
-             folding (one file on a case-insensitive filesystem); rename one"
-        );
+        assert!(err.to_string().starts_with("holds lib and LIB, which are"));
         // The parent only.
         let err = tree(&[("Lib/a", File), ("lib/b", File)]).unwrap_err();
         assert_eq!(
             err,
-            TreeViolation::Collision {
+            TreeViolation::Collision(CaseClash {
                 first: "Lib".into(),
                 second: "lib".into()
-            }
+            })
         );
     }
 
@@ -314,13 +231,14 @@ mod tests {
             ("e", File),
             ("\u{e9}", File),
             ("\u{3c3}x", File),
+            // The two `i`s of Turkish, beside the other one.
+            ("i", File),
+            ("\u{130}", File),
+            ("\u{131}", File),
         ])
         .unwrap();
         // One directory listed twice, with its child between.
-        let mut names = PortableNames::new();
-        names.check(&["d"], true).unwrap();
-        names.check(&["d", "f"], false).unwrap();
-        names.check(&["d"], true).unwrap();
+        tree(&[("d", Dir), ("d/f", File), ("d", Dir)]).unwrap();
     }
 
     #[test]

@@ -5,6 +5,15 @@
 //! `ManagedDriver` don't link `fuser`/libfuse. The FUSE backend and the
 //! `ManagedDriverBridge` that routes between OS and FUSE live in
 //! `heph-driver-bridge`, which the engine wires via `Engine::new_managed_driver`.
+
+#![cfg_attr(
+    not(feature = "in-tree"),
+    allow(
+        unreachable_patterns,
+        reason = "an arm for a variant that an author's build doesn't know, where a crate below has `in-tree`"
+    )
+)]
+
 pub mod credential;
 pub mod driver_managed;
 pub mod driver_managed_os;

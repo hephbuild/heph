@@ -14,7 +14,8 @@ use enclose::enclose;
 use hcore::debug_hash::DebugHasher;
 use hcore::hmemoizer::{downcast_chain_ref, unwrap_arc_err};
 use hmodel::htaddr::Addr;
-use hplugin::eresult::{ArtifactMeta, MetaKind};
+use hplugin::driver::InputHash;
+use hplugin::eresult::{ArtifactMeta, EResult, MetaKind};
 use std::hash::Hasher;
 use std::ops::Range;
 use std::sync::Arc;
@@ -502,6 +503,46 @@ pub(crate) fn check_staged_groups_within_key(
     Ok(())
 }
 
+/// What a run is told in place of the content hash of each artifact of `res`
+/// staged from `r`, a dep keyed on its `hashin`: the text of its group's entry
+/// among `entries`, and that of the support entry for its support files. No
+/// key holds the content of either.
+pub(crate) fn staged_key_texts(
+    r: &TargetAddr,
+    entries: &[ArtifactMeta],
+    groups: &[String],
+    res: &EResult,
+) -> anyhow::Result<StagedKeyTexts> {
+    let text = |kind: MetaKind, group: &str| {
+        let entry = entries.iter().find(|m| m.kind == kind && m.group == group);
+        let entry = entry.with_context(|| {
+            format!("dep {r}: its group {group:?} ({kind:?}) has no entry for a key")
+        })?;
+        Ok::<_, anyhow::Error>(InputHash::KeyedOnInputs(entry.hashout.as_str().into()))
+    };
+    let outputs = match groups {
+        [group] if !res.artifacts.is_empty() => {
+            vec![text(MetaKind::Output, group)?; res.artifacts.len()]
+        }
+        _ => res
+            .output_groups(|group| groups.iter().any(|g| g == group))
+            .with_context(|| format!("dep {r}"))?
+            .into_iter()
+            .map(|group| text(MetaKind::Output, group))
+            .collect::<anyhow::Result<_>>()?,
+    };
+    let support = text(MetaKind::Support, "")?;
+    Ok(StagedKeyTexts { outputs, support })
+}
+
+/// See [`staged_key_texts`].
+pub(crate) struct StagedKeyTexts {
+    /// Of `EResult::artifacts`, one for each.
+    pub outputs: Vec<InputHash>,
+    /// Of every support file.
+    pub support: InputHash,
+}
+
 /// Buffers [`write_record`] reuses from one record to the next.
 #[derive(Default)]
 struct RecordScratch<'a> {
@@ -641,7 +682,7 @@ mod tests {
     use hplugin::eresult::ArtifactMeta;
     use std::collections::BTreeMap;
 
-    fn test_engine() -> (Engine, tempfile::TempDir) {
+    pub(super) fn test_engine() -> (Engine, tempfile::TempDir) {
         let dir = tempfile::tempdir().expect("tempdir");
         let _rt = crate::engine::test_rt_enter();
         let engine = Engine::new(Config {

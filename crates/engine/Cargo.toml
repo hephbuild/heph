@@ -31,8 +31,8 @@ hbuiltins = { package = "builtins", path = "../builtins" }
 hplugin-exec = { package = "plugin-exec", path = "../plugin-exec" }
 hplugin-query = { package = "plugin-query", path = "../plugin-query" }
 hplugin-stabby = { package = "plugin-stabby", path = "../plugin-stabby", features = ["host"] }
-# What a host and a plugin's parts are, and the traits a plugin's assets are
-# read through.
+# What the host does for a plugin over any interface: the secrets cut from its
+# log lines, and the traits its assets are read through.
 hplugin-runtime = { package = "plugin-runtime", path = "../plugin-runtime" }
 hplugin-abi = { package = "plugin-abi", path = "../plugin-abi", features = ["convert"] }
 # The content-addressed store manifest plugins' assets are fetched into and

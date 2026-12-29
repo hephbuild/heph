@@ -1,4 +1,5 @@
 use super::*;
+use hplugin::credential::kit::testing::PresenterNow as CredentialPresenter;
 use hplugin::credential::kit::testing::{self, material, present_req, respond, text};
 use hplugin::credential::{Reservations, check_declaration, check_merged, check_rendered};
 
