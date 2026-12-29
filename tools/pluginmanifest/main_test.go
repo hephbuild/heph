@@ -48,7 +48,7 @@ func hostExt() string {
 // the compressed bytes' checksum), one without is plain; urls are relative;
 // the probe loads this machine's plain library with the options given. The
 // Rust half (`tests/root/pluginmanifest_contract.rs`) parses the output with
-// heph's strict parser.
+// heph's parser.
 func TestPluginmanifestContract(t *testing.T) {
 	dir := t.TempDir()
 	mine := fmt.Sprintf("heph-x-plugin_%s_%s.%s", runtime.GOOS, runtime.GOARCH, hostExt())

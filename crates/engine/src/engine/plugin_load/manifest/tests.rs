@@ -96,41 +96,54 @@ fn manifest_version_read_first() {
     }
 }
 
-/// A wrong type, an unknown field and a missing one are serde's to word; the
-/// message says where.
+/// A key this heph does not know changes nothing, at any level.
 #[test]
-fn manifest_strict() {
-    let own = json!({"host": starlark(), "path": "src/f.star", "args": 1});
+fn unknown_keys_are_ignored() {
+    let own = json!({"host": {"name": "a.b", "requires": 1}, "path": "src/f.star"});
+    let plain = with(base(), "/entries/drivers", own);
+    let parsed = parse(&plain).unwrap();
+    for at in [
+        "/dependencies",
+        "/host/config",
+        "/assets/src/0/path",
+        "/entries/drivers/args",
+        "/entries/drivers/host/config",
+    ] {
+        for value in [json!(null), json!("a"), json!({"b": [1]})] {
+            let read = parse(&with(plain.clone(), at, value.clone()));
+            assert_eq!(read.as_ref(), Ok(&parsed), "{at}: {value}");
+        }
+    }
+    // So a misspelled optional key counts as left out.
+    let mut misspelled = without(plain, "host");
+    misspelled["hosts"] = starlark();
+    assert_eq!(
+        err(&misspelled),
+        pre(
+            "entries.functions is a plain path, but the manifest has no host; add a top-level \
+             host, or give the entry its own"
+        )
+    );
+}
+
+/// A wrong type and a missing field are serde's to word; the message says
+/// where.
+#[test]
+fn known_keys_are_checked() {
     for (manifest, want) in [
         (
             with(base(), "/manifest", json!("1")),
             "manifest: invalid type",
         ),
-        (
-            with(base(), "/dependencies", json!({})),
-            "dependencies: unknown field",
-        ),
         (without(base(), "version"), "missing field `version`"),
         (with(base(), "/host", json!("a.b")), "host: invalid type"),
-        (
-            with(base(), "/host/config", json!(1)),
-            "host.config: unknown field",
-        ),
         (
             with(base(), "/host", json!({"name": "a.b"})),
             "host: missing field `requires`",
         ),
         (
-            with(base(), "/assets/src/0/path", json!("a")),
-            "assets.src[0].path: unknown field",
-        ),
-        (
             with(base(), "/assets/src/0/checksum", json!(1)),
             "assets.src[0].checksum: invalid type",
-        ),
-        (
-            with(base(), "/entries/functions", own),
-            "entries.functions: args: unknown field",
         ),
         (
             with(base(), "/entries/functions", json!(true)),

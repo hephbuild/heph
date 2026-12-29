@@ -7,17 +7,20 @@
 //! from its bytes alone; it fetches nothing and knows no host but
 //! `core.native`, and that only for the one-library rule (D25).
 //!
-//! The format version is read before anything else, so a newer format is never
-//! reported as an unknown field. serde then reads the rest into the types
-//! below; what they cannot say, [`check_assets`] and [`check_entries`] check.
-//! What only the platform decides (the variant, its encoding, its url) is
-//! checked at load, for the variants it selects ([`Manifest::select_startup`],
+//! The format version is read before anything else, so a newer format is
+//! reported as that, not by what this heph cannot read in it. serde then
+//! reads the rest into the types below; what they cannot say,
+//! [`check_assets`] and [`check_entries`] check. What only the platform
+//! decides (the variant, its encoding, its url) is checked at load, for the
+//! variants it selects ([`Manifest::select_startup`],
 //! [`Manifest::select_asset`]).
 //!
-//! An `entries` key this heph does not know is skipped, not refused: a later
-//! heph may add a component kind, and the rest of the plugin still works on
-//! this one. Its value is not looked at, since a later kind may take any
-//! form. [`Manifest::skipped_entries`] names what was skipped.
+//! A key this heph does not know is ignored at every level, whatever its
+//! value: a later heph may add one, and the plugin still works on this one. So
+//! a misspelled optional key (`encodng`) counts as left out. A key it does
+//! know is refused when it is missing or its value is wrong. In `entries`,
+//! where an unknown key is a component kind of a later heph,
+//! [`Manifest::skipped_entries`] names what was ignored.
 //!
 //! A url, as written or resolved, reaches no hash: nothing here is keyed by
 //! one, and a parsed [`Manifest`] holds no base, so resolving against another
@@ -125,7 +128,6 @@ impl fmt::Display for EntryKind {
 /// A host an entry runs on: its name and what the plugin needs from it, in
 /// the host's own format, compared as a JSON value (`1` is not `1.0`).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct HostRef {
     pub name: String,
     pub requires: Json,
@@ -303,7 +305,6 @@ pub struct Variant {
 
 /// A [`Variant`] as written.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawVariant {
     url: Option<String>,
     local: Option<String>,
@@ -476,7 +477,6 @@ struct Format {
 
 /// A format 1 manifest as written.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawManifest {
     #[serde(rename = "manifest")]
     _format: u64,
@@ -490,10 +490,7 @@ struct RawManifest {
 
 /// An entry that is not a plain path.
 #[derive(Deserialize)]
-#[serde(
-    deny_unknown_fields,
-    expecting = "a plugin path, or an object with host and path"
-)]
+#[serde(expecting = "a plugin path, or an object with host and path")]
 struct OwnHostEntry {
     host: HostRef,
     path: String,
