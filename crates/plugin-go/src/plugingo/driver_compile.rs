@@ -351,8 +351,8 @@ impl ManagedDriver for GoCompileDriver {
         // compiler gets them in the order they are declared in.
         let (mut inputs, deps) = dep_inputs(&spec.deps, &pkg, &[""], |group, _| match group {
             "embed_src" => DepShape::staged(&[
-                hdriver_support::stage::READ_ONLY_ANNOTATION,
-                hdriver_support::stage::STAGE_PER_FILE_ANNOTATION,
+                hplugin::driver::input_facts::READ_ONLY_ANNOTATION,
+                hplugin::driver::input_facts::STAGE_PER_FILE_ANNOTATION,
             ]),
             _ => DepShape::staged(&[]),
         })?;
@@ -381,6 +381,12 @@ impl ManagedDriver for GoCompileDriver {
             &pkg,
         )?;
         inputs.extend(runner_input);
+        crate::plugingo::toolchain_probe::check_own_probe(
+            spec.toolchain_probe.as_ref(),
+            &spec.go_version,
+            runner.as_ref(),
+            &pkg,
+        )?;
 
         let def = GoCompileDef {
             runner,
@@ -1420,13 +1426,13 @@ mod driver_tests {
             .expect("embed_src input present");
         assert_eq!(
             es.annotations
-                .get(hdriver_support::stage::READ_ONLY_ANNOTATION)
+                .get(hplugin::driver::input_facts::READ_ONLY_ANNOTATION)
                 .map(String::as_str),
             Some("true")
         );
         assert_eq!(
             es.annotations
-                .get(hdriver_support::stage::STAGE_PER_FILE_ANNOTATION)
+                .get(hplugin::driver::input_facts::STAGE_PER_FILE_ANNOTATION)
                 .map(String::as_str),
             Some("true")
         );
@@ -1502,25 +1508,22 @@ mod driver_tests {
         assert_eq!(hashes.len(), 3, "each toolchain keys its own archive");
     }
 
-    /// D35: whether a probe is read keys the archive; the reference's text,
-    /// which names the runner, does not.
+    fn parse_with(more: Vec<(String, Value)>) -> impl Future<Output = anyhow::Result<TargetDef>> {
+        let mut s = spec_with_gotool(V);
+        s.config.extend(more);
+        parse_for_test(s)
+    }
+
     #[tokio::test]
     async fn compile_hashes_whether_it_reads_a_probe_not_the_reference() {
-        let hash = |probe: Option<&str>| {
-            let mut s = spec_with_gotool(V);
-            if let Some(p) = probe {
-                s.config.insert(
-                    "toolchain_probe".to_string(),
-                    hcore::htvalue::Value::String(p.to_string()),
-                );
-            }
-            async move { parse_def(s).await.hash }
-        };
-        let none = hash(None).await;
-        let a = hash(Some("${runtime_read://@heph/go/probe:a}")).await;
-        let b = hash(Some("${runtime_read://@heph/go/probe:b}")).await;
-        assert_eq!(a, b);
-        assert_ne!(none, a);
+        use crate::plugingo::toolchain_probe::tests::assert_hashes_whether_it_reads_a_probe;
+        assert_hashes_whether_it_reads_a_probe("go_version", parse_with).await;
+    }
+
+    #[tokio::test]
+    async fn compile_refuses_the_probe_of_another_toolchain_or_runner() {
+        use crate::plugingo::toolchain_probe::tests::assert_refuses_another_probe;
+        assert_refuses_another_probe("go_version", parse_with).await;
     }
 
     fn spec_with_buildmode(buildmode: BuildMode) -> TargetSpec {

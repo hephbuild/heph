@@ -15,7 +15,7 @@ use hplugin::driver::targetdef::path::CodegenMode;
 use hplugin::driver::targetdef::{CacheConfig, TargetDef};
 use hplugin::driver::{
     ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, Deferred,
-    ParseRequest, ParseResponse, TargetAddr,
+    ParseRequest, ParseResponse, RunRequest, TargetAddr,
 };
 use hplugin::htspec::Spec;
 use std::collections::HashMap;
@@ -347,6 +347,12 @@ impl ManagedDriver for GoGolistDriver {
             self.default_runner.as_deref(),
             &pkg,
         )?;
+        crate::plugingo::toolchain_probe::check_own_probe(
+            spec.toolchain_probe.as_ref(),
+            &spec.go_version,
+            runner.as_ref(),
+            &pkg,
+        )?;
 
         // The shared `GOCACHE`, as a scratch reference. The engine resolves and
         // locks the slot before this driver runs and hands the directory back on
@@ -548,14 +554,7 @@ impl ManagedDriver for GoGolistDriver {
         std::fs::write(req.sandbox_pkg_dir.join("package.bin"), &package_bin)
             .context("write package.bin")?;
 
-        let source_map_path = req.sandbox_pkg_dir.join("source_map.json");
-        let source_map: HashMap<String, String> = if source_map_path.exists() {
-            let raw = std::fs::read_to_string(&source_map_path)
-                .with_context(|| format!("read {source_map_path:?}"))?;
-            serde_json::from_str(&raw).with_context(|| "parse source_map.json")?
-        } else {
-            HashMap::new()
-        };
+        let source_map = source_map(&req.request, &req.sandbox_pkg_dir)?;
 
         let pkg_str = req.request.target.addr.package.as_str();
         let download_addr = match &def.thirdparty_download_addr {
@@ -604,6 +603,38 @@ impl ManagedDriver for GoGolistDriver {
 
         Ok(ManagedRunResponse::default())
     }
+}
+
+/// Which target each staged source came from, by the file's workspace-relative
+/// path. The plugin protocol hands it over; for a driver within heph it is only
+/// in the package's `source_map.json`. The addresses are the same text in both: they
+/// end up in `package_addrs.bin`.
+fn source_map(
+    run: &RunRequest<'_, '_>,
+    sandbox_pkg_dir: &std::path::Path,
+) -> anyhow::Result<HashMap<String, String>> {
+    if let Some(from) = plugin_sdk::source_map(run)? {
+        let mut map: HashMap<String, String> = HashMap::with_capacity(from.len());
+        for (path, addr) in from {
+            // `go list` too replaces what is not UTF-8. Of two paths that are
+            // one then, the address that sorts first holds, as in the file.
+            let addr = addr.format();
+            map.entry(path.to_string_lossy().into_owned())
+                .and_modify(|held| {
+                    if addr < *held {
+                        held.clone_from(&addr);
+                    }
+                })
+                .or_insert(addr);
+        }
+        return Ok(map);
+    }
+    let path = sandbox_pkg_dir.join("source_map.json");
+    if !path.exists() {
+        return Ok(HashMap::new());
+    }
+    let raw = std::fs::read_to_string(&path).with_context(|| format!("read {path:?}"))?;
+    serde_json::from_str(&raw).with_context(|| format!("parse {path:?}"))
 }
 
 /// Fail the target when `go list -e` could not resolve a package, rather than cache
@@ -1018,6 +1049,66 @@ mod tests {
         }
     }
 
+    /// What the two interfaces hand over is the same map, to the letter: the
+    /// addresses reach `package_addrs.bin`, which is an output.
+    #[test]
+    fn a_source_map_is_the_same_over_both_interfaces() {
+        use hmodel::htaddr::parse_addr;
+        use hplugin::driver::SourceMap;
+        use plugin_abi::convert1::run::source_map::source_map_entry_to_pb;
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::path::Path;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let def = TargetDef::default();
+        let id = String::new();
+        let mut run = RunRequest::new(&id, &def, dir.path());
+        assert!(source_map(&run, dir.path()).expect("no map").is_empty());
+
+        let entries: [(&[u8], &str); 5] = [
+            (b"lib/gen.go", "//lib:gen"),
+            (b"lib/x.go", "//tools:gen@os=linux,arch=\"a b\""),
+            (b"lib/y.go", "//@heph/fs:glob@p=\"lib/*.go\""),
+            // One name once what is not UTF-8 is replaced.
+            (b"lib/\xfe.go", "//lib:b"),
+            (b"lib/\xff.go", "//lib:a"),
+        ];
+        let mut records = Vec::new();
+        for (path, addr) in entries {
+            let addr = parse_addr(addr).expect("addr");
+            let entry = source_map_entry_to_pb(Path::new(OsStr::from_bytes(path)), &addr);
+            plugin_abi::records::write(&mut records, &entry.expect("entry")).expect("write");
+        }
+        let file = dir.path().join("records");
+        std::fs::write(&file, records).expect("write");
+        run.source_map = SourceMap::Sent(Some(file));
+
+        let want: HashMap<String, String> = [
+            ("lib/gen.go", "//lib:gen"),
+            ("lib/x.go", "//tools:gen@os=linux,arch=\"a b\""),
+            ("lib/y.go", "//@heph/fs:glob@p=\"lib/*.go\""),
+            ("lib/\u{fffd}.go", "//lib:a"),
+        ]
+        .into_iter()
+        .map(|(path, addr)| (path.to_owned(), parse_addr(addr).expect("addr").format()))
+        .collect();
+        assert_eq!(source_map(&run, dir.path()).expect("records"), want);
+
+        run.source_map = SourceMap::InPackage;
+        let json = serde_json::to_string(&want).expect("json");
+        std::fs::write(dir.path().join("source_map.json"), json).expect("write");
+        assert_eq!(source_map(&run, dir.path()).expect("json"), want);
+
+        // Over the plugin protocol, nothing of the sandbox stands in for what heph sends.
+        run.source_map = SourceMap::Sent(None);
+        assert!(
+            source_map(&run, dir.path())
+                .expect("no input asked")
+                .is_empty()
+        );
+    }
+
     fn make_parse_request(
         pkg: &str,
         import_path: &str,
@@ -1253,27 +1344,26 @@ mod tests {
         assert_eq!(hashes.len(), 3, "each toolchain keys its own listing");
     }
 
-    /// D35: whether a probe is read keys the listing; the reference's text,
-    /// which names the runner, does not.
+    async fn parse_with(
+        more: Vec<(String, hcore::htvalue::Value)>,
+    ) -> anyhow::Result<hplugin::driver::targetdef::TargetDef> {
+        let mut req = make_parse_request("mylib", "example.com/mylib", vec![]);
+        std::sync::Arc::make_mut(&mut req.target_spec)
+            .config
+            .extend(more);
+        Ok(driver().parse(req, &noop_ctoken()).await?.target_def)
+    }
+
     #[tokio::test]
     async fn golist_hashes_whether_it_reads_a_probe_not_the_reference() {
-        use hcore::htvalue::Value;
-        let ct = noop_ctoken();
-        let ct = &ct;
-        let parse = |probe: Option<&str>| {
-            let mut req = make_parse_request("mylib", "example.com/mylib", vec![]);
-            if let Some(p) = probe {
-                std::sync::Arc::make_mut(&mut req.target_spec)
-                    .config
-                    .insert("toolchain_probe".to_string(), Value::String(p.to_string()));
-            }
-            async move { driver().parse(req, ct).await.expect("parse").target_def }
-        };
-        let none = parse(None).await;
-        let a = parse(Some("${runtime_read://@heph/go/probe:a}")).await;
-        let b = parse(Some("${runtime_read://@heph/go/probe:b}")).await;
-        assert_eq!(a.hash, b.hash);
-        assert_ne!(none.hash, a.hash);
+        use crate::plugingo::toolchain_probe::tests::assert_hashes_whether_it_reads_a_probe;
+        assert_hashes_whether_it_reads_a_probe("go_version", parse_with).await;
+    }
+
+    #[tokio::test]
+    async fn golist_refuses_the_probe_of_another_toolchain_or_runner() {
+        use crate::plugingo::toolchain_probe::tests::assert_refuses_another_probe;
+        assert_refuses_another_probe("go_version", parse_with).await;
     }
 
     #[tokio::test]
@@ -1295,7 +1385,7 @@ mod tests {
             .expect("srcfiles input present");
         assert!(
             !src.annotations
-                .contains_key(hdriver_support::stage::READ_ONLY_ANNOTATION),
+                .contains_key(hplugin::driver::input_facts::READ_ONLY_ANNOTATION),
             "source deps must not be read-only staged"
         );
     }

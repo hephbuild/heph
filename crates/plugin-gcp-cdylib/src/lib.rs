@@ -1,48 +1,48 @@
-//! The gcp plugin as a loadable cdylib behind the stable ABI.
+//! The gcp plugin as a loadable library.
 //!
-//! Exports a single stabby `create` entry that hands back the plugin's
-//! credential presenters (`gcp`, executable-sourced external-account
-//! credentials; `gcp.adc`, an access token handed to Application Default
-//! Credentials through the host's listener) and its `gs://` remote cache backend
-//! (`gcs`) as ABI-stable handles, and its BUILD functions
+//! It has two credential presenters (`gcp`, executable-sourced
+//! external-account credentials; `gcp.adc`, an access token handed to
+//! Application Default Credentials through the host's listener), a `gs://`
+//! remote cache backend (`gcp.gcs`) and BUILD functions
 //! (`heph.gcp.access_token`, `heph.gcp.token_env`,
-//! `heph.gcp.workload_identity`). No provider, no
-//! driver, no hook. The host registers them exactly as a builtin's, under the
-//! same declaration and render checks.
+//! `heph.gcp.workload_identity`). No provider, no driver, no hook. The host
+//! registers them exactly as a builtin's, under the same declaration and
+//! render checks.
 //!
-//! None of them reads [`CreateConfig`] but the plugin's name, or the
-//! environment at create: the presenter and the functions are pure, and the
-//! backend reads the environment the host hands each cache's open. So this
-//! create cannot fail on the host.
+//! None of them reads anything of the configuration but the plugin's name, or
+//! the environment at create: the presenters and the functions are pure, and
+//! the backend reads the environment the host hands each cache's open. So
+//! this create cannot fail on the host.
 
-use plugin_sdk::stabby::abi::{DynFunctionRegistry, PluginComponents};
-use plugin_sdk::stabby::{
-    CreateConfig, create_entry, make_plugin_functions, named_cache_backends, named_presenters,
-};
+use plugin_sdk::{CreateCx, Plugin, PluginDef};
 
-/// Stable ABI create entry. `#[stabby::export]` emits the type-report symbols the
-/// host's `get_stabbied` checks for ABI compatibility. The plugin's function
-/// calls no other plugin's, so the engine's function registry goes unused.
-#[stabby::export]
-pub extern "C" fn heph_plugin_create(
-    cfg: stabby::vec::Vec<u8>,
-    _functions: DynFunctionRegistry,
-) -> PluginComponents {
-    create_entry(&cfg, build)
+plugin_sdk::export!(PluginDef::new(build));
+
+/// All that the plugin has, under the name it is configured as.
+fn build(cx: CreateCx) -> anyhow::Result<Plugin> {
+    let functions = hplugin_gcp::functions::functions(&cx.name).into_iter();
+    let plugin = functions.fold(Plugin::new(), Plugin::function);
+    let presenters = hplugin_gcp::presenters().into_iter();
+    let plugin = presenters.fold(plugin, Plugin::presenter);
+    let backends = hplugin_gcp::cache_backends().into_iter();
+    Ok(backends.fold(plugin, Plugin::cache_backend))
 }
 
-// The log sink carries the presenter's diagnostics; the rest of the host
-// entries cost nothing to a plugin that uses none of them.
-plugin_sdk::export_host_entries!();
-
-fn build(cfg: CreateConfig) -> anyhow::Result<PluginComponents> {
-    let (functions, function_handle) =
-        make_plugin_functions(&cfg.name, hplugin_gcp::functions::functions(&cfg.name))?;
-    Ok(PluginComponents {
-        presenters: named_presenters(hplugin_gcp::presenters()),
-        functions,
-        function_handle: function_handle.into(),
-        cache_backends: named_cache_backends(hplugin_gcp::cache_backends()),
-        ..PluginComponents::empty()
-    })
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn the_new_interface_has_every_component() {
+        let names = plugin_testkit::names("gcp", super::build).expect("load");
+        assert_eq!(
+            names,
+            [
+                "function access_token",
+                "function token_env",
+                "function workload_identity",
+                "presenter gcp",
+                "presenter adc",
+                "backend gcs",
+            ]
+        );
+    }
 }

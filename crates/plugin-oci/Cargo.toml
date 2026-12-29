@@ -60,6 +60,8 @@ rustix = { version = "1.1", features = ["system"] }
 hdriver-support = { package = "driver-support", path = "../driver-support", features = ["test-support"] }
 # The presenter fixtures (`hplugin::credential::kit::testing`).
 hplugin = { package = "plugin", path = "../plugin", features = ["test-support"] }
+# The plugin as heph has it, over the plugin interface.
+plugin-testkit = { path = "../plugin-testkit" }
 # Bounds the cancellation tests: a regression must fail them, not hang them.
 tokio = { version = "1.54.1", features = ["time"] }
 # Decodes what `gzip.rs` writes, with a decoder that is not the encoder.

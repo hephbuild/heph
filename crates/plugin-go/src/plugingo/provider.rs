@@ -51,6 +51,7 @@ use hplugin::provider::{
 };
 use hwalk::{CachedWalker, EntryKind, Ignore};
 use parking_lot::RwLock;
+use plugin_sdk::WalkIgnore;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -112,8 +113,12 @@ pub struct Config {
     /// built.
     pub dlv: Option<String>,
     /// Directories pruned during package discovery: engine skip dirs/globs plus
-    /// this provider's own `skip` option. See [`hwalk::Ignore`].
+    /// this provider's own `skip` option. See [`hwalk::Ignore`]. What an
+    /// importer needs of a package in one ([`IMPORTED_TARGET_NAMES`]) resolves
+    /// all the same. Set by [`Config::with_skip`].
     pub skip: Arc<Ignore>,
+    /// This provider's own `skip` option alone: nothing resolves in these.
+    pub own_skip: Arc<Ignore>,
     /// Reject target names this provider doesn't own *before* the `_golist`
     /// resolve (see [`is_known_go_target_name`]). On by default: it avoids a
     /// wasted `go list` for foreign names (e.g. a buildfile codegen target
@@ -140,10 +145,28 @@ impl Default for Config {
             cctool: cc_toolchain::default_addr(),
             runner: None,
             dlv: None,
-            skip: Arc::new(Ignore::default()),
+            skip: Arc::new(Ignore::nothing()),
+            own_skip: Arc::new(Ignore::nothing()),
             foreign_name_guard: true,
             walker: Arc::new(CachedWalker::disabled()),
         }
+    }
+}
+
+impl Config {
+    /// Skips what no walk of the workspace enters (`walks`, from heph) and what
+    /// the provider's own `skip` option names (`own`). Nothing resolves in a
+    /// directory that heph names by its prefix either: those are heph's.
+    pub fn with_skip(mut self, walks: &WalkIgnore, own: &[String]) -> anyhow::Result<Self> {
+        let prefixes = &walks.dir_prefixes;
+        self.own_skip = Arc::new(Ignore::with_dir_prefixes(&[], prefixes, own)?);
+        self.skip = if walks.dirs.is_empty() && walks.globs.is_empty() {
+            Arc::clone(&self.own_skip)
+        } else {
+            let globs = [walks.globs.as_slice(), own].concat();
+            Arc::new(Ignore::with_dir_prefixes(&walks.dirs, prefixes, &globs)?)
+        };
+        Ok(self)
     }
 }
 
@@ -174,27 +197,23 @@ pub(crate) struct ProviderInner {
     runner: Option<String>,
     /// See [`Config::dlv`].
     dlv: Option<String>,
-    /// Directories pruned during `collect_go_packages` (engine home + user globs).
+    /// See [`Config::skip`].
     skip: Arc<Ignore>,
+    /// See [`Config::own_skip`].
+    own_skip: Arc<Ignore>,
     /// Shared cross-run fs-walk cache backing the package walk. See [`Config::walker`].
     walker: Arc<CachedWalker>,
     /// See [`Config::foreign_name_guard`].
     foreign_name_guard: bool,
-    /// Cache: golist addr → parsed GoPackage. Memoizes the artifact parse only;
-    /// the underlying `executor.result(golist_addr)` is always called outside
-    /// the `once` closure so every caller (owner + waiter) registers the
-    /// `parent → golist_addr` edge in the engine's `DepDag`. Caching the
-    /// executor call here would let a waiter skip dep registration and hide a
-    /// target-dep cycle as a memoizer deadlock.
-    pkg_cache: Memoizer<Addr, Result<Arc<GoPackage>, Arc<anyhow::Error>>>,
-    /// Cache: golist addr → driver-resolved per-file addresses. Same constraint
-    /// as `pkg_cache` — caches the parse, not the executor call.
-    pkg_addrs_cache: Memoizer<Addr, Result<Arc<PackageAddrs>, Arc<anyhow::Error>>>,
+    /// Where [`Memos`] work. `None`: on the runtime of the call that makes them.
+    runtime: Option<tokio::runtime::Handle>,
+    /// See [`ProviderInner::memos`].
+    memos: OnceLock<Memos>,
     /// Cache: what `collect_direct_libs` / `collect_transitive_libs` returned,
     /// for the next `get` that asks for the same imports in the same variant.
     ///
     /// Holds finished answers only, never work in progress: each `get` makes
-    /// its own executor calls, for the reason given on `pkg_cache`. Two `get`s
+    /// its own executor calls, for the reason given on [`Memos::pkg`]. Two `get`s
     /// that need the same answer at once both work it out (the engine runs
     /// each `_golist` once), and never wait for each other. A failure is not
     /// kept either: a cycle one caller met says nothing about the next one.
@@ -204,14 +223,28 @@ pub(crate) struct ProviderInner {
     /// it lists each package, so `fmt` is listed once for the 200 targets that
     /// reach it. Same rules as `libs_cache`.
     listed_packages: RwLock<HashMap<ClosureScope, Arc<Packages>>>,
-    /// Cache: what each module's golangci config makes its analyze targets
-    /// stage, one read per request and file version (see `lint_staging`).
-    lint_staging_cache: lint_staging::StagingCache,
     /// Cache: parsed `go.mod` per `module_root`. `resolve_libs` is invoked
     /// per `LibsKey` (≥ K×N for K target variants × N root pkgs in module), so
     /// the same `go.mod` is otherwise read+parsed hundreds of times per build.
     /// Race-tolerant; parse is sync, idempotent, µs-scale — no Memoizer needed.
     go_mod_cache: RwLock<HashMap<PathBuf, Arc<GoModData>>>,
+}
+
+/// The caches whose work runs as tasks of a tokio runtime.
+struct Memos {
+    /// Cache: golist addr → parsed GoPackage. Memoizes the artifact parse only;
+    /// the underlying `executor.result(golist_addr)` is always called outside
+    /// the `once` closure so every caller (owner + waiter) registers the
+    /// `parent → golist_addr` edge in the engine's `DepDag`. Caching the
+    /// executor call here would let a waiter skip dep registration and hide a
+    /// target-dep cycle as a memoizer deadlock.
+    pkg: Memoizer<Addr, Result<Arc<GoPackage>, Arc<anyhow::Error>>>,
+    /// Cache: golist addr → driver-resolved per-file addresses. Same constraint
+    /// as `pkg` — caches the parse, not the executor call.
+    pkg_addrs: Memoizer<Addr, Result<Arc<PackageAddrs>, Arc<anyhow::Error>>>,
+    /// Cache: what each module's golangci config makes its analyze targets
+    /// stage, one read per request and file version (see `lint_staging`).
+    lint_staging: lint_staging::StagingCache,
 }
 
 #[derive(Debug)]
@@ -529,13 +562,13 @@ impl Provider {
         Self::with_config(workspace_root, Config::default(), runtime)
     }
 
+    /// The provider of a plugin, whose tasks run in the runtime of the first
+    /// call ([`with_config`](Self::with_config) without one).
     pub fn from_options(
         workspace_root: PathBuf,
-        skip_dirs: &[PathBuf],
-        skip_globs: &[String],
+        walks: &WalkIgnore,
         opts: &hplugin::config::Options,
         walker: Arc<CachedWalker>,
-        runtime: tokio::runtime::Handle,
     ) -> anyhow::Result<Self> {
         // `gotool` selects the Go toolchain and is REQUIRED — there is no
         // implicit default. Set it to:
@@ -603,34 +636,29 @@ impl Provider {
         // Optional: the target producing the `dlv` the debug families run.
         // Unset, they still resolve; running one says how to set it.
         let dlv = delve::read_dlv_option(opts)?;
-        // Engine-wide `fs.skip` globs are merged ahead of this provider's own
-        // `skip` option so both prune the same workspace-relative paths.
-        let mut globs = skip_globs.to_vec();
-        let user_skip: Vec<String> =
+        let own_skip: Vec<String> =
             hplugin::config::decode_opt(opts, "go provider", "skip")?.unwrap_or_default();
-        globs.extend(user_skip);
-        let skip = Arc::new(Ignore::new(skip_dirs, &globs)?);
-        Self::with_config(
-            workspace_root,
-            Config {
-                go_version,
-                sdk_checksums,
-                govet,
-                cctool,
-                runner,
-                dlv,
-                skip,
-                walker,
-                ..Default::default()
-            },
-            runtime,
-        )
+        let config = Config {
+            go_version,
+            sdk_checksums,
+            govet,
+            cctool,
+            runner,
+            dlv,
+            walker,
+            ..Default::default()
+        }
+        .with_skip(walks, &own_skip)?;
+        Self::with_config(workspace_root, config, None)
     }
 
+    /// `runtime` is where the provider's own tasks run. `None` is for a plugin
+    /// that is built before it has a runtime and is then called in one: it
+    /// takes the first call's.
     pub fn with_config(
         workspace_root: PathBuf,
         config: Config,
-        runtime: tokio::runtime::Handle,
+        runtime: impl Into<Option<tokio::runtime::Handle>>,
     ) -> anyhow::Result<Self> {
         let dlv = config
             .dlv
@@ -648,13 +676,13 @@ impl Provider {
                 runner: config.runner,
                 dlv,
                 skip: config.skip,
+                own_skip: config.own_skip,
                 walker: config.walker,
                 foreign_name_guard: config.foreign_name_guard,
-                pkg_cache: Memoizer::with_tag_task("pkg_cache", runtime.clone()),
-                pkg_addrs_cache: Memoizer::with_tag_task("pkg_addrs_cache", runtime.clone()),
+                runtime: runtime.into(),
+                memos: OnceLock::new(),
                 libs_cache: RwLock::new(HashMap::new()),
                 listed_packages: RwLock::new(HashMap::new()),
-                lint_staging_cache: lint_staging::StagingCache::new(runtime),
                 go_mod_cache: RwLock::new(HashMap::new()),
             }),
         })
@@ -1217,8 +1245,9 @@ pub(crate) const RUNNER_AWARE_DRIVERS: &[&str] = &[
 
 impl ProviderInner {
     fn config(&self, _req: ConfigRequest) -> anyhow::Result<ConfigResponse> {
+        // Empty local name: the provider is reachable as the plugin itself.
         Ok(ConfigResponse {
-            name: "go".to_string(),
+            name: String::new(),
         })
     }
 
@@ -1467,16 +1496,20 @@ impl ProviderInner {
                 self.workspace_root.join(prefix)
             };
 
-            if !search_dir.exists() {
+            // The walk prunes what is below `search_dir`, never that itself. It
+            // does so through the infallible `prune_dir`: a skip set that cannot
+            // compile fails here instead of pruning nothing.
+            if !search_dir.exists()
+                || self
+                    .skip
+                    .try_prunes_package(&self.workspace_root, Path::new(prefix))?
+            {
                 return Ok(Box::new(std::iter::empty())
                     as Box<
                         dyn Iterator<Item = anyhow::Result<ListPackageResponse>> + Send,
                     >);
             }
 
-            // The walk prunes through the infallible `prune_dir`; a skip set
-            // that cannot compile must fail here, not prune nothing.
-            self.skip.ensure_compiled()?;
             let packages = hcore::blocking::run(
                 enclose!((self.pkgs => pkgs, self.skip => skip, self.walker => walker) move || {
                     let mut packages = Vec::new();
@@ -1703,6 +1736,18 @@ const SPECIAL_TARGET_NAMES: &[&str] = &["_golist", "_go_mod", "download"];
 const GOLIST_TARGET_NAMES: &[&str] = &[
     "build_lib",
     "build",
+    "_lint-analyze",
+    crate::plugingo::driver_lint_facts::LINT_FACTS_TARGET,
+];
+
+/// The targets of a first-party package that another package's targets depend
+/// on when it imports it: its listing and lib, its lint facts (from
+/// `_lint-analyze` in a module that lints, see
+/// [`ProviderInner::lint_facts_addr`]), and its module's files.
+const IMPORTED_TARGET_NAMES: &[&str] = &[
+    "_golist",
+    "_go_mod",
+    "build_lib",
     "_lint-analyze",
     crate::plugingo::driver_lint_facts::LINT_FACTS_TARGET,
 ];
@@ -2327,6 +2372,7 @@ fn labelled_src_lane(
     Ok(addrs)
 }
 
+#[cfg(test)]
 pub(crate) use toolchain::toolchain_tool_addr;
 
 /// The probe a consumer reads its launcher GOROOT from (D29): for its
@@ -2338,13 +2384,6 @@ pub(crate) fn toolchain_probe_addr(
     runner: Option<&str>,
     pkg: &PkgBuf,
 ) -> anyhow::Result<Option<Addr>> {
-    if matches!(
-        toolchain::classify(gotool),
-        toolchain::Toolchain::Hermetic(_)
-    ) {
-        return Ok(None);
-    }
-    let tool = toolchain_tool_addr(gotool)?;
     let runner = match runner {
         None | Some("" | toolchain_probe::PROBE_LOCAL_RUNNER) => None,
         Some(raw) => Some(
@@ -2353,7 +2392,7 @@ pub(crate) fn toolchain_probe_addr(
                 .r#ref,
         ),
     };
-    Ok(Some(toolchain_probe::probe_addr(&tool, runner.as_ref())))
+    toolchain_probe::own_probe_addr(gotool, runner.as_ref())
 }
 
 /// The drivers that stage the toolchain as the tool `go` and read a launcher's
@@ -2610,12 +2649,15 @@ impl ProviderInner {
             None => return Err(GetError::NotFound),
         };
 
-        // A first-party package inside a skipped subtree does not resolve —
-        // mirroring what the package walk (`collect_go_packages`) prunes.
-        if matches!(&*kind, GoPackageKind::FirstParty { .. })
+        // A first-party package inside a subtree that the plugin's own `skip`
+        // names does not resolve — mirroring what the package walk
+        // (`collect_go_packages`) prunes.
+        let pkg_path = Path::new(addr.package.as_str());
+        let first_party = matches!(&*kind, GoPackageKind::FirstParty { .. });
+        if first_party
             && self
-                .skip
-                .try_prunes_package(&self.workspace_root, Path::new(addr.package.as_str()))
+                .own_skip
+                .try_prunes_package(&self.workspace_root, pkg_path)
                 .map_err(GetError::Other)?
         {
             return Err(GetError::NotFound);
@@ -2631,6 +2673,24 @@ impl ProviderInner {
         // including the specials handled just below (`_golist`/`_go_mod`/`download`)
         // — are in `is_known_go_target_name`, so this never rejects a real target.
         if self.foreign_name_guard && !is_known_go_target_name(&addr.name) {
+            return Err(GetError::NotFound);
+        }
+
+        // Where only the workspace's `fs.skip` reaches, a package outside may
+        // still import this one. Not found rather than an error, which would
+        // make `heph tool gc` keep the entries of a folder skipped since.
+        if first_party
+            && !IMPORTED_TARGET_NAMES.contains(&addr.name.as_str())
+            && self
+                .skip
+                .try_prunes_package(&self.workspace_root, pkg_path)
+                .map_err(GetError::Other)?
+        {
+            tracing::debug!(
+                addr = %addr.format(),
+                "go package in a folder that `fs.skip` names: only what an import of it needs \
+                 resolves: not found",
+            );
             return Err(GetError::NotFound);
         }
 
@@ -3893,6 +3953,19 @@ impl ProviderInner {
         }
     }
 
+    /// The caches that need a runtime, made by the first call that uses one.
+    fn memos(&self) -> &Memos {
+        self.memos.get_or_init(|| {
+            let runtime = self.runtime.clone();
+            let runtime = runtime.unwrap_or_else(tokio::runtime::Handle::current);
+            Memos {
+                pkg: Memoizer::with_tag_task("pkg_cache", runtime.clone()),
+                pkg_addrs: Memoizer::with_tag_task("pkg_addrs_cache", runtime.clone()),
+                lint_staging: lint_staging::StagingCache::new(runtime),
+            }
+        })
+    }
+
     /// Read and parse the single package from a `_golist` target's output artifact.
     async fn read_golist_package(
         &self,
@@ -3900,7 +3973,7 @@ impl ProviderInner {
         golist_addr: &Addr,
     ) -> anyhow::Result<Arc<GoPackage>> {
         read_golist_cached(
-            &self.pkg_cache,
+            &self.memos().pkg,
             executor,
             golist_addr,
             "package.bin",
@@ -3935,7 +4008,7 @@ impl ProviderInner {
         golist_addr: &Addr,
     ) -> anyhow::Result<Arc<PackageAddrs>> {
         read_golist_cached(
-            &self.pkg_addrs_cache,
+            &self.memos().pkg_addrs,
             executor,
             golist_addr,
             "package_addrs.bin",
@@ -4454,7 +4527,8 @@ impl ProviderInner {
             .args
             .get("f")
             .with_context(|| format!("config addr {} names no file", config_addr.format()))?;
-        self.lint_staging_cache
+        self.memos()
+            .lint_staging
             .get(
                 request_id,
                 &self.workspace_root,
@@ -5876,11 +5950,9 @@ mod tests {
             }
             Provider::from_options(
                 tmp.path().to_path_buf(),
-                &[],
-                &[],
+                &WalkIgnore::default(),
                 &opts,
                 Arc::new(CachedWalker::disabled()),
-                test_runtime(),
             )
         };
         let p = load("//tools:dlv").expect("a target address loads");
@@ -5971,6 +6043,171 @@ mod tests {
                 !pkgs.contains(&pruned.to_string()),
                 "built-in prune rule dropped: {pruned}"
             );
+        }
+    }
+
+    /// A provider of `with_dep` and of a module `nested` in it. heph's walks
+    /// leave out `lib`, by its path, and `workspace`; the plugin's own `skip`
+    /// is `own`.
+    fn provider_skipping(root: &Path, workspace: &[&str], own: &[&str]) -> Provider {
+        std::fs::create_dir_all(root.join("nested/deep")).unwrap();
+        std::fs::write(root.join("nested/go.mod"), "module example.com/nested\n").unwrap();
+        enable_golangci(root);
+        let globs = |of: &[&str]| of.iter().map(|g| (*g).to_owned()).collect::<Vec<_>>();
+        let mut opts = opts_with(&[("govet", GOVET_SOURCE_ADDR)]);
+        opts.insert("skip".to_owned(), globs(own).into());
+        let mut walks = WalkIgnore::default();
+        walks.dirs = vec![root.join("lib")];
+        walks.globs = globs(workspace);
+        Provider::from_options(
+            root.to_path_buf(),
+            &walks,
+            &opts,
+            Arc::new(CachedWalker::disabled()),
+        )
+        .expect("provider")
+    }
+
+    /// Whether each target resolves: `true` is what an importer needs.
+    const IN_SKIPPED: &[(&str, &str, bool)] = &[
+        ("cmd", "_golist", true),
+        ("cmd", "build_lib", true),
+        ("cmd", "_lint-analyze", true),
+        ("lib", "_golist", true),
+        ("lib", "build_lib", true),
+        ("nested", "_go_mod", true),
+        ("cmd", "build", false),
+        ("cmd", "lint-check", false),
+        ("cmd", "format", false),
+        ("cmd", "format-check", false),
+        ("lib", "lint-check", false),
+    ];
+
+    async fn resolves(p: &Provider, package: &str, name: &str) -> bool {
+        let bare = VARIANT_FREE_TARGET_NAMES.contains(&name)
+            || VARIANT_AGGREGATE_TARGET_NAMES.contains(&name)
+            || name == "_go_mod";
+        let addr = if bare {
+            make_bare_addr(package, name)
+        } else {
+            make_addr(package, name)
+        };
+        match provider_get(p, addr).await {
+            Ok(_) => true,
+            Err(GetError::NotFound) => false,
+            Err(GetError::Other(err)) => panic!("//{package}:{name}: {err:#}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn fs_skip_leaves_what_an_importer_needs() {
+        require_go!();
+        let sandbox = copy_fixture("with_dep");
+        let skipping = provider_skipping(sandbox.path(), &["cmd/**", "nested"], &[]);
+        let all = Provider::with_config(
+            sandbox.path().to_path_buf(),
+            Config {
+                govet: GOVET_SOURCE_ADDR.to_owned(),
+                ..Default::default()
+            },
+            test_runtime(),
+        )
+        .expect("provider");
+        for &(package, name, imported) in IN_SKIPPED {
+            assert!(
+                resolves(&all, package, name).await,
+                "//{package}:{name} without a skip"
+            );
+            assert_eq!(
+                resolves(&skipping, package, name).await,
+                imported,
+                "//{package}:{name}"
+            );
+        }
+        // Where the module does not lint, an importer reads these facts.
+        std::fs::remove_file(sandbox.path().join(".golangci.yml")).unwrap();
+        assert!(resolves(&skipping, "lib", "_lint-facts").await);
+    }
+
+    /// Whether or not heph skips the folder as well.
+    #[tokio::test]
+    async fn the_own_skip_leaves_nothing() {
+        require_go!();
+        for workspace in [&[][..], &["cmd/**", "nested"]] {
+            let sandbox = copy_fixture("with_dep");
+            let own = ["cmd/**", "nested", "lib"];
+            let p = provider_skipping(sandbox.path(), workspace, &own);
+            for &(package, name, _) in IN_SKIPPED {
+                assert!(
+                    !resolves(&p, package, name).await,
+                    "//{package}:{name}, {workspace:?}"
+                );
+            }
+        }
+    }
+
+    /// heph says what its own directories are called, and the plugin knows no
+    /// other name for them.
+    #[tokio::test]
+    async fn the_directories_hephs_prefixes_name_are_skipped_and_no_others() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        std::fs::write(root.join("go.mod"), "module example.com/x\n").expect("write");
+        for dir in ["heph-out3/in", "a/heph-out", "a/kept", ".heph3"] {
+            std::fs::create_dir_all(root.join(dir)).expect("mkdir");
+        }
+        for with_dirs in [false, true] {
+            let mut walks = WalkIgnore::default();
+            walks.dir_prefixes = vec!["heph-out".to_owned()];
+            if with_dirs {
+                walks.dirs = vec![root.join("elsewhere")];
+            }
+            let walker = Arc::new(CachedWalker::disabled());
+            let p = Provider::from_options(root.to_path_buf(), &walks, &opts_with(&[]), walker)
+                .expect("provider");
+            for (prefix, want) in [
+                ("", &["", "a", "a/kept"][..]),
+                ("heph-out3", &[]),
+                ("heph-out3/in", &[]),
+                (".heph3", &[".heph3"]),
+            ] {
+                let req = ListPackagesRequest {
+                    prefix: PkgBuf::from(prefix),
+                };
+                let token = StdCancellationToken::new();
+                let listed = p.list_packages(req, &token).await.expect("list");
+                let mut listed: Vec<_> = listed
+                    .map(|p| p.expect("a package").pkg.to_string())
+                    .collect();
+                listed.sort_unstable();
+                assert_eq!(listed, want, "{prefix:?}, {with_dirs}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_skipped_folder_lists_no_packages_from_within() {
+        let sandbox = copy_fixture("with_dep");
+        let skips: [(&[&str], &[&str]); 2] =
+            [(&["cmd/**", "nested"], &[]), (&[], &["cmd", "nested/**"])];
+        for (workspace, own) in skips {
+            let p = provider_skipping(sandbox.path(), workspace, own);
+            for (prefix, found) in [
+                ("", &[""][..]),
+                ("cmd", &[]),
+                ("lib", &[]),
+                ("nested", &[]),
+                ("nested/deep", &[]),
+                ("no/such", &[]),
+            ] {
+                let req = ListPackagesRequest {
+                    prefix: PkgBuf::from(prefix),
+                };
+                let token = StdCancellationToken::new();
+                let listed = p.list_packages(req, &token).await.expect("list");
+                let listed: Vec<String> = listed.map(|r| r.unwrap().pkg.to_string()).collect();
+                assert_eq!(listed, found, "`{prefix}`, {workspace:?}, {own:?}");
+            }
         }
     }
 
@@ -6400,6 +6637,24 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             "every read_golist_package must call executor.result so all \
              callers register the parent → golist edge in DepDag"
         );
+    }
+
+    /// The plugin interface builds a plugin where there is no runtime, and
+    /// calls it in one.
+    #[test]
+    fn a_provider_built_outside_a_runtime_takes_the_calls() {
+        require_go!();
+        let sandbox = copy_fixture("simple_lib");
+        let root = sandbox.path().to_path_buf();
+        let p = Provider::with_config(root.clone(), Config::default(), None).expect("a provider");
+        let executor: Arc<dyn ProviderExecutor> = Arc::new(GoListTestExecutor {
+            workspace_root: root,
+            source_map: HashMap::new(),
+            states: vec![host_variant_state()],
+        });
+        let golist = make_addr("", "_golist");
+        let listed = test_runtime().block_on(p.inner.read_golist_package(executor, &golist));
+        listed.expect("the package");
     }
 
     // Regression: a target name the go provider doesn't own (e.g. a buildfile
@@ -8230,7 +8485,8 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         };
         let reads = || {
             p.inner
-                .lint_staging_cache
+                .memos()
+                .lint_staging
                 .reads
                 .load(std::sync::atomic::Ordering::Relaxed)
         };
@@ -9348,11 +9604,9 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
     fn cctool_from(opts: &hplugin::config::Options) -> String {
         let p = Provider::from_options(
             PathBuf::from("/nonexistent"),
-            &[],
-            &[],
+            &WalkIgnore::default(),
             opts,
             Arc::new(CachedWalker::disabled()),
-            test_runtime(),
         )
         .expect("provider from options");
         p.inner.cctool.clone()
@@ -9381,11 +9635,9 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         let opts = opts_with(&[("cctoolz", "//toolchain:gcc")]);
         let msg = match Provider::from_options(
             PathBuf::from("/nonexistent"),
-            &[],
-            &[],
+            &WalkIgnore::default(),
             &opts,
             Arc::new(CachedWalker::disabled()),
-            test_runtime(),
         ) {
             Ok(_) => String::new(),
             Err(e) => format!("{e:#}"),

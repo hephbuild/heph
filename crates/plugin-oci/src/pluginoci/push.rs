@@ -512,10 +512,10 @@ mod tests {
         assert!(Driver::new().schema().accepts_deferred);
     }
 
-    /// A literal `ref` hashes as the `String` it replaced, so retyping the field
-    /// moves no def hash.
+    /// Written out by hand: the version, the `ref` as its one part of text
+    /// (their number, the tag, the length, the bytes) and `insecure`.
     #[test]
-    fn a_literal_ref_hashes_as_the_string_it_was() {
+    fn the_hashed_bytes_of_a_literal_ref() {
         let def = |dest: Deferred<String>| OciPushDef {
             dest,
             insecure: false,
@@ -528,7 +528,7 @@ mod tests {
         };
         let mut h = Xxh3Default::new();
         OCI_PUSH_FORMAT_VERSION.hash(&mut h);
-        "reg.io/app:1".to_string().hash(&mut h);
+        h.write(b"\x01\0\0\0\0\0\0\0\x00\x0c\0\0\0\0\0\0\0reg.io/app:1");
         false.hash(&mut h);
         assert_eq!(hash(&def(Deferred::new("reg.io/app:1"))), h.finish());
     }

@@ -3,6 +3,7 @@ use super::*;
 use cache_objstore::object_store::RetryConfig;
 use cache_objstore::{REQUEST_TIMEOUT, SigningSetting, is_auth_chain};
 use hplugin::cache_backend::{BackendFailure, CacheBackend, FailureKind};
+use plugin_testkit::same;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Mutex;
@@ -925,11 +926,15 @@ fn aws_material_maps_onto_the_signing_credential() {
 /// field and never a value, and no request reaches the store.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cache_kind_must_fit_its_scheme() {
-    for scheme in S3_SCHEMES {
+    let factories: [Arc<dyn CacheBackendFactory>; 2] = [Arc::new(S3Backend), linked()];
+    for (factory, scheme) in factories
+        .iter()
+        .flat_map(|factory| S3_SCHEMES.iter().map(move |scheme| (factory, scheme)))
+    {
         let fake = FakeS3::start().await;
         let ctx: Arc<dyn BackendContext> =
             Arc::new(FixedCtx(Some(material(&[("token", "bearer-secret")]))));
-        let opened = S3Backend
+        let opened = factory
             .open(ctx, fake_request(&fake, scheme, &[]))
             .await
             .expect("open builds no request");
@@ -975,17 +980,21 @@ async fn a_refused_material_request_keeps_its_kind() {
             })
         }
     }
-    for (kind, auth) in [
-        (FailureKind::Auth, true),
-        (FailureKind::Other, false),
-        (FailureKind::Skip, false),
-    ] {
+    let factories: [Arc<dyn CacheBackendFactory>; 2] = [Arc::new(S3Backend), linked()];
+    for (factory, (kind, auth)) in factories.iter().flat_map(|factory| {
+        let kinds = [
+            (FailureKind::Auth, true),
+            (FailureKind::Other, false),
+            (FailureKind::Skip, false),
+        ];
+        kinds.map(|kind| (factory, kind))
+    }) {
         let req = OpenRequest {
             options: opts(Some("http://127.0.0.1:9"), Some("us-east-1")),
             credentialed: true,
             ..request(&[])
         };
-        let opened = S3Backend
+        let opened = factory
             .open(Arc::new(Refusing(kind)), req)
             .await
             .expect("open");
@@ -1142,18 +1151,29 @@ async fn the_backend_round_trips_against_a_loopback_s3() {
     }
 }
 
-/// The same round trip across the stable ABI: the backend served by the SDK as
-/// the cdylib serves it, on the cdylib's runtime, and driven by the host's
-/// wrapper, its material asked back across the seam.
+/// The backend as heph has it over the plugin interface.
+fn linked() -> Arc<dyn CacheBackendFactory> {
+    let mut backends = crate::linked_tests::linked().cache_backends;
+    backends.pop().expect("the plugin's one backend")
+}
+
+/// The same round trip over the plugin interface: the backend served by the SDK
+/// as the cdylib serves it, and driven as heph drives a loaded one, its material
+/// asked back.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_backend_round_trips_across_the_seam() {
-    let loaded = hplugin_stabby::backend::PluginBackend::new(
-        crate::PLUGIN,
-        S3_BACKEND.to_owned(),
-        plugin_sdk::stabby::make_dyn_backend(Arc::new(S3Backend)),
-    )
-    .expect("load");
-    assert_eq!(loaded.declaration(), S3Backend.declaration());
+    let loaded = linked();
+    // It stays with the plugin: heph reads nothing of it.
+    let expected = BackendDecl {
+        env_namespace: String::new(),
+        ..S3Backend.declaration()
+    };
+    assert_eq!(loaded.declaration(), expected);
+    round_trips_loaded(&*loaded).await;
+}
+
+async fn round_trips_loaded(loaded: &dyn CacheBackendFactory) {
+    assert_eq!(loaded.name(), S3_BACKEND);
     let fake = FakeS3::start().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let opened = loaded
@@ -1478,6 +1498,40 @@ async fn requests_of(backend: &ObjStoreBackend, heads: &Mutex<Vec<String>>) -> V
             .join(" ")
     };
     heads.lock().unwrap().iter().map(told).collect()
+}
+
+/// Nor does one that heph is told over the plugin interface: of an open
+/// that fails, and of each request to a store that refuses it.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_error_over_the_new_interface_holds_a_secret() {
+    let backend = linked();
+    let ctx = || aws_material("SECRETkey");
+    let nowhere = OpenRequest {
+        uri: "s3://SECRETu:SECRETp@b:port/p?sig=SECRETq".to_owned(),
+        ..request(&[])
+    };
+    let e = backend.open(ctx(), nowhere).await.expect_err("refused");
+    tells_no_secret(&e, "invalid port");
+
+    let quoted = "<Error><Code>AccessDenied</Code><Message>SECRETsig</Message></Error>";
+    for (status, answer) in [
+        ("403 Forbidden", (FailureKind::Auth, "403")),
+        ("400 Bad Request", (FailureKind::Other, "400")),
+    ] {
+        let (at, served) = counting_http_server(status, quoted).await;
+        let endpoint = format!("{at}/?token=SECRETsig&to=");
+        let vars = [
+            ("HEPH_S3_ENDPOINT", &*endpoint),
+            ("HEPH_S3_ALLOW_HTTP", "true"),
+        ];
+        let req = OpenRequest {
+            credentialed: true,
+            ..request(&vars)
+        };
+        same::failures(&S3Backend, &*backend, ctx(), &req, answer).await;
+        let asked = served.load(Ordering::Relaxed);
+        assert_eq!(asked, 2 * 6, "one for each request, here and there");
+    }
 }
 
 /// An endpoint's query reaches the store as it always has: ahead of the

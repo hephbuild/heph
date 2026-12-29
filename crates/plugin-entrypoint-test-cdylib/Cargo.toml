@@ -17,16 +17,20 @@ workspace = true
 [dependencies]
 hplugin = { package = "plugin", path = "../plugin" }
 hcore = { package = "core", path = "../core" }
-hdriver-support = { package = "driver-support", path = "../driver-support" }
-plugin-sdk = { path = "../plugin-sdk", features = ["stabby"] }
+hdriver-support = { package = "driver-support", path = "../driver-support", features = ["in-tree"] }
+plugin-sdk = { path = "../plugin-sdk" }
 # The `assets` driver runs a tool from its asset through the cdylib's own
 # `execrunner`, as a shipped cdylib spawns.
 hexecrunner = { package = "execrunner", path = "../execrunner" }
 hproc = { package = "proc", path = "../proc" }
-stabby = "72.1.16"
 anyhow = "1.0.104"
 async-trait = "0.1"
 tracing = "0.1"
 # `stream`: its writers are `AsyncWrite`s, and its gate waits on a thread whose
 # answer comes back through a oneshot — a cdylib has no reactor for a timer.
 tokio = { version = "1.54", features = ["sync", "io-util"] }
+
+[dev-dependencies]
+plugin-testkit = { path = "../plugin-testkit" }
+tempfile = "3"
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread"] }

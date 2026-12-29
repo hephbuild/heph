@@ -321,4 +321,6 @@ pub fn bearer_token(material: &Material) -> anyhow::Result<&str> {
 }
 
 #[cfg(test)]
+mod linked_tests;
+#[cfg(test)]
 mod tests;

@@ -1,7 +1,9 @@
 use super::*;
 use hplugin::credential::kit::testing::PresenterNow as CredentialPresenter;
 use hplugin::credential::kit::testing::{self, json, material, present_req, respond};
-use hplugin::credential::{Reservations, check_declaration, check_merged, check_presented};
+use hplugin::credential::{
+    Reservations, check_declaration, check_merged, check_presented, credential_shim,
+};
 
 /// The settings the declaration types for a BUILD file are exactly the ones
 /// the presenter decodes, each with the type it decodes.
@@ -226,6 +228,24 @@ fn docker_presents_its_registries_and_its_own_shim() {
     // The executable Docker resolves the entry's helper name to.
     assert_eq!(r.shims, [format!("docker-credential-{helper}")]);
     assert_eq!(r.shims, [credential_shim(DOCKER_SHIM, "//auth:reg")]);
+}
+
+/// heph says what the shim is called, and the config names that one: Docker
+/// finds no helper under any other name.
+#[test]
+fn the_helper_is_the_shim_that_heph_named() {
+    let config = serde_json::json!({"registries": ["ghcr.io"]});
+    let mut req = present_req("//auth:reg", config, &material(&[("token", "t")], None));
+    let mut present = |made: &str| {
+        req.credential_shims = BTreeMap::from([(DOCKER_SHIM.to_string(), made.to_string())]);
+        Docker.present(&req)
+    };
+    let r = present("docker-credential-other").expect("present");
+    assert_eq!(r.shims, ["docker-credential-other"]);
+    assert_eq!(section_entry(&r.sections[0], "helper").unwrap(), "other");
+
+    let why = present("other").expect_err("Docker can't call it");
+    assert!(format!("{why:#}").contains("`other`"), "{why:#}");
 }
 
 fn merge(parts: &[(&str, &[&str])]) -> anyhow::Result<Merged> {

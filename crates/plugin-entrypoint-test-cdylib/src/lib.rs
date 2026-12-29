@@ -7,15 +7,13 @@
 //! `allotment.txt` — every granted pool as `<pool>=<rendered amount>`, in
 //! name order and space-separated, or `told-nothing`. It is
 //! what lets `allotment_crosses_the_plugin_seam` see the field across a real
-//! `dlopen`, which a `convert.rs` round-trip cannot.
+//! `dlopen`, which the tests of plugin-abi's `convert1` cannot.
 //!
 //! The third, `stream`, writes its log through the writers of a run handed
 //! `log_capture` in gated phases, for `run_log.rs`'s `log_capture_streams_live`.
 //!
 //! The fourth, `hostpaths`, declares the host path its target names, for
 //! `plugin_dylib.rs`'s `cdylib_host_paths_reach_the_manifest`.
-//! [`OLD_ABI_ENV`] makes the whole cdylib report ABI 0.21.3, a plugin from
-//! before the 0.22 minimum.
 //!
 //! The fifth, `fault`, panics in the call [`FAULT_ENV`] names, for
 //! `plugin_dylib.rs`'s seam-panic rows; the same knob makes the create
@@ -26,9 +24,8 @@
 //! It also exports a third-party credential presenter, `vault` ([`Vault`]),
 //! which [`VAULT_ENV`] makes declare a name the host reserves.
 //!
-//! The sixth, `assets`, reads the plugin's own files through `ctx.asset`
-//! (ABI 0.28.0), for `plugin_dylib.rs`'s `native_plugin_reads_an_asset`;
-//! [`ABI_0_27_ENV`] makes the cdylib report ABI 0.27.1, from before it.
+//! The sixth, `assets`, reads the plugin's own files, for `plugin_dylib.rs`'s
+//! `native_plugin_reads_an_asset`.
 //!
 //! It also exports an exec runner, `gated` ([`Gated`]), whose shutdown
 //! [`SHUTDOWN_GATE_ENV`] holds up, for `tui_pty.rs`'s rows on what heph shows
@@ -38,10 +35,10 @@
 //! underneath), and its `run` spawns `/bin/sh -c SCRIPT sh <args>` through the
 //! SDK's foreground spawn with everything the run's `RunOptions` carry. It is
 //! the cdylib twin of `ForegroundTool` in `crates/e2e/tests/entrypoint.rs`,
-//! which covers the same rows in-process across the stable-ABI seam; this one
-//! adds what only a `dlopen` has — the symbol and layout checks, the cdylib's
-//! own SDK statics, `tracing`, supervisor sink and runtime — and, through the
-//! shipped binary, a terminal.
+//! which covers the same rows in-process over the plugin interface; this one
+//! adds what only a `dlopen` has — the entry's symbol, the cdylib's own SDK
+//! statics, `tracing`, supervisor sink and runtime — and, through the shipped
+//! binary, a terminal.
 //!
 //! The script reads its instructions from the caller's environment:
 //! - writes what it saw (cwd, `HEPH_TEST_CALLER`, `HEPH_ROOT`, whether fds 0–2
@@ -70,10 +67,7 @@ use hplugin::provider::{
     ProbeRequest, ProbeResponse, Provider,
 };
 use plugin_sdk::foreground::{ForegroundCommand, PathPolicy, RunnerRef, spawn_foreground};
-use plugin_sdk::stabby::abi::{DynFunctionRegistry, NamedRunner, PluginComponents};
-use plugin_sdk::stabby::{
-    create_entry, make_dyn_plugin_provider, make_dyn_runner, named_managed_driver, named_presenters,
-};
+use plugin_sdk::{CreateCx, Plugin, PluginDef};
 use std::ffi::OsString;
 use std::future::Future;
 use std::pin::Pin;
@@ -390,26 +384,6 @@ async fn wait_for_gate(gate: std::path::PathBuf) -> anyhow::Result<()> {
     rx.await.context("stream: the gate thread ended")?
 }
 
-/// Set in heph's environment, this cdylib reports ABI `0.21.3` instead of its
-/// own: a plugin from before create errors, which the 0.22 minimum refuses.
-/// A test fixture's knob, read from the process environment it shares with
-/// the host; a real plugin assumes nothing there.
-const OLD_ABI_ENV: &str = "HEPH_TEST_PLUGIN_ABI_0_21";
-
-/// The last ABI before create errors (0.22.0).
-const OLD_ABI: &std::ffi::CStr = c"0.21.3";
-
-fn old_abi() -> bool {
-    std::env::var_os(OLD_ABI_ENV).is_some()
-}
-
-/// Set in heph's environment, the cdylib reports ABI 0.27.1: a plugin from
-/// before `ctx.asset` (0.28.0), which the host refuses.
-const ABI_0_27_ENV: &str = "HEPH_TEST_PLUGIN_ABI_0_27";
-
-/// The last ABI lane before `ctx.asset`.
-const ABI_0_27: &std::ffi::CStr = c"0.27.1";
-
 /// Set in heph's environment to `config`, `parse`, `apply_transitive` or
 /// `run`, the `fault` driver panics in that call, with the payload
 /// `fault: <call> exploded`: `plugin_dylib.rs`'s seam-panic rows. Set to
@@ -420,8 +394,10 @@ const ABI_0_27: &std::ffi::CStr = c"0.27.1";
 /// `create_log`, the create logs `fault: create logged` at `warn` (target
 /// `plugin_entrypoint_test_cdylib`) and succeeds, which only reaches stderr
 /// if the host installed its log sink and filter before calling create.
-/// Unset, `fault` is a driver whose target builds nothing. Read like
-/// [`OLD_ABI_ENV`].
+/// Unset, `fault` is a driver whose target builds nothing.
+///
+/// A test fixture's knob, read from the process environment it shares with
+/// the host; a real plugin assumes nothing there.
 const FAULT_ENV: &str = "HEPH_TEST_PLUGIN_FAULT";
 
 /// Panic when [`FAULT_ENV`] names `call`.
@@ -542,7 +518,7 @@ impl ManagedDriver for Fault {
 
 /// Set in heph's environment to `reserved`, the [`Vault`] presenter also
 /// declares `PATH`, which the host reserves: its load is refused at
-/// registration, naming the presenter (D20). Read like [`OLD_ABI_ENV`].
+/// registration, naming the presenter (D20). Read like [`FAULT_ENV`].
 const VAULT_ENV: &str = "HEPH_TEST_PLUGIN_VAULT";
 
 /// A third-party credential presenter, `entrypoint_test.vault` (O2): it
@@ -770,7 +746,7 @@ const TEMPLATE: &str = "greeting.txt";
 /// `protoc=<what protoc printed>` into `assets.txt`, running `protoc` from its
 /// asset through `execrunner`.
 struct Assets {
-    ctx: plugin_sdk::stabby::PluginCtx,
+    assets: plugin_sdk::Assets,
 }
 
 #[async_trait::async_trait]
@@ -791,8 +767,8 @@ impl ManagedDriver for Assets {
         ctoken: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<ParseResponse> {
         let addr = &req.target_spec.addr;
-        let templates = self.ctx.asset_cancellable("templates", ctoken).await?;
-        let protoc = self.ctx.asset_cancellable("protoc", ctoken).await?;
+        let templates = self.assets.asset_cancellable("templates", ctoken).await?;
+        let protoc = self.assets.asset_cancellable("protoc", ctoken).await?;
         let mut hash = b"entrypoint-test-assets\0".to_vec();
         hash.extend_from_slice(templates.digest_of(TEMPLATE)?.as_bytes());
         let tool = protoc.digest("protoc")?;
@@ -835,9 +811,9 @@ impl ManagedDriver for Assets {
         req: ManagedRunRequest<'a, 'io>,
         ctoken: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<ManagedRunResponse> {
-        let templates = self.ctx.asset_cancellable("templates", ctoken).await?;
+        let templates = self.assets.asset_cancellable("templates", ctoken).await?;
         let template = templates.read(TEMPLATE)?;
-        let protoc = self.ctx.asset_cancellable("protoc", ctoken).await?;
+        let protoc = self.assets.asset_cancellable("protoc", ctoken).await?;
         let spec = hproc::proc_exec::Spec {
             program: protoc.root().to_path_buf(),
             args: vec![],
@@ -876,7 +852,7 @@ impl ManagedDriver for Assets {
 }
 
 /// Set in heph's environment to a path, the `gated` runner's shutdown returns
-/// only once that file exists. Read like [`OLD_ABI_ENV`].
+/// only once that file exists. Read like [`FAULT_ENV`].
 const SHUTDOWN_GATE_ENV: &str = "HEPH_TEST_PLUGIN_SHUTDOWN_GATE";
 
 /// How long [`Gated`]'s shutdown waits for its file: well past the 10 seconds
@@ -913,93 +889,50 @@ impl hexecrunner::registry::ExecRunner for Gated {
     }
 }
 
-/// Stable ABI create entry. The create config also records the host's
-/// capabilities for the SDK, which refuses an entrypoint on a host without
-/// them. A driver that fails to export (a `fault` whose `config()` panics)
-/// fails the create, and with it the plugin's load.
-#[stabby::export]
-pub extern "C" fn heph_plugin_create(
-    cfg: stabby::vec::Vec<u8>,
-    functions: DynFunctionRegistry,
-) -> PluginComponents {
-    let ctx = plugin_sdk::stabby::PluginCtx::new(functions);
-    create_entry(&cfg, |cfg| {
-        fault_at("create_panic");
-        match std::env::var(FAULT_ENV).as_deref() {
-            Ok("create_error") => anyhow::bail!("fault: create failed"),
-            Ok("create_log") => tracing::warn!("fault: create logged"),
-            _ => {}
-        }
-        let drivers = [
-            named_managed_driver(&cfg.name, Tool)?,
-            named_managed_driver(&cfg.name, Allot)?,
-            named_managed_driver(&cfg.name, Stream)?,
-            named_managed_driver(&cfg.name, HostPaths)?,
-            named_managed_driver(&cfg.name, Fault)?,
-            named_managed_driver(&cfg.name, Assets { ctx })?,
-        ]
-        .into_iter()
-        .collect();
-        let provider = if provider_fault() {
-            let p: Arc<dyn Provider> = Arc::new(FaultProvider);
-            stabby::option::Option::Some(make_dyn_plugin_provider(&cfg.name, p))
-        } else {
-            stabby::option::Option::None()
-        };
-        let presenters: Vec<Arc<dyn hplugin::credential::CredentialPresenter>> =
-            vec![Arc::new(Vault)];
-        let mut runners = stabby::vec::Vec::new();
-        runners.push(NamedRunner {
-            name: "gated".into(),
-            runner: make_dyn_runner(Arc::new(Gated)),
-        });
-        Ok(PluginComponents {
-            provider,
-            drivers,
-            runners,
-            presenters: named_presenters(presenters),
-            ..PluginComponents::empty()
-        })
-    })
-}
+plugin_sdk::export!(PluginDef::new(build));
 
-// The host entries `plugin_sdk::export_host_entries!` exports, written out:
-// `heph_plugin_abi_semver` reports [`OLD_ABI`] under [`OLD_ABI_ENV`], which
-// the macro's fixed version cannot. The supervisor entry tracks the tool's
-// pid with the host's sidecar through this cdylib's own copy of `proc`.
-
-/// ABI version entry, read by the host before anything else.
-#[unsafe(no_mangle)]
-pub extern "C" fn heph_plugin_abi_semver() -> *const std::ffi::c_char {
-    if old_abi() {
-        return OLD_ABI.as_ptr();
+fn build(cx: CreateCx) -> anyhow::Result<Plugin> {
+    fault_at("create_panic");
+    match std::env::var(FAULT_ENV).as_deref() {
+        Ok("create_error") => anyhow::bail!("fault: create failed"),
+        Ok("create_log") => tracing::warn!("fault: create logged"),
+        _ => {}
     }
-    if std::env::var_os(ABI_0_27_ENV).is_some() {
-        return ABI_0_27.as_ptr();
+    let mut plugin = Plugin::new()
+        .runner(Arc::new(Gated))
+        .presenter(Arc::new(Vault));
+    let drivers: [Box<dyn ManagedDriver>; 6] = [
+        Box::new(Tool),
+        Box::new(Allot),
+        Box::new(Stream),
+        Box::new(HostPaths),
+        Box::new(Fault),
+        Box::new(Assets { assets: cx.assets }),
+    ];
+    for driver in drivers {
+        plugin = plugin.driver(driver.into());
     }
-    plugin_sdk::stabby::abi_semver()
+    if provider_fault() {
+        plugin = plugin.provider(Arc::new(FaultProvider));
+    }
+    Ok(plugin)
 }
 
-/// Stable ABI log-sink entry: this cdylib's own `tracing` forwards to the host.
-#[stabby::export]
-pub extern "C" fn heph_plugin_set_log_sink(sink: plugin_sdk::stabby::abi::DynLogSink) {
-    plugin_sdk::stabby::install_log_sink(sink);
-}
-
-/// Stable ABI log-filter entry.
-#[stabby::export]
-pub extern "C" fn heph_plugin_set_log_filter(filter: stabby::vec::Vec<u8>) {
-    plugin_sdk::stabby::install_log_filter(&filter);
-}
-
-/// Stable ABI supervisor entry.
-#[stabby::export]
-pub extern "C" fn heph_plugin_set_supervisor(sup: plugin_sdk::stabby::abi::DynSupervisor) {
-    plugin_sdk::stabby::install_supervisor(sup);
-}
-
-/// Stable ABI exec-runner entry, for parity with the shipped cdylibs.
-#[stabby::export]
-pub extern "C" fn heph_plugin_set_runner_host(host: plugin_sdk::stabby::abi::DynRunnerHost) {
-    plugin_sdk::stabby::install_runner_host(host);
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn every_component_is_there() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let it = plugin_testkit::loaded("it", home.path(), home.path(), super::build);
+        let it = it.expect("load");
+        assert!(it.off.is_empty(), "{it:?}");
+        let drivers: Vec<_> = it.drivers.iter().map(|(name, _)| &**name).collect();
+        let all = ["tool", "allot", "stream", "hostpaths", "fault", "assets"];
+        assert_eq!(drivers, all);
+        let runners: Vec<_> = it.runners.iter().map(|it| it.name()).collect();
+        assert_eq!(runners, ["gated"]);
+        let presenters: Vec<_> = it.presenters.iter().map(|it| it.name()).collect();
+        assert_eq!(presenters, ["vault"]);
+        assert!(it.provider.is_none(), "only for the tests that name it");
+    }
 }

@@ -112,42 +112,18 @@ pub enum ImageSource {
 #[derive(Debug)]
 pub struct Driver {
     docker_bin: String,
-    /// heph's resolved home, mounted into the container: sandboxes and the agent
-    /// socket live under it. Handed in by the host (`CreateConfig.home` for the
-    /// cdylib, `PluginInit.home` in-process) — never derived from a sandbox
-    /// path, where a package named `sandbox` would be mistaken for the home's.
-    ///
-    /// `Err` holds why the host's home is unusable; the driver is still
-    /// registered, and fails its runs with that reason (see [`home_from_host`]).
-    home: Result<std::path::PathBuf, String>,
 }
 
-/// The home a cdylib host passed in `CreateConfig.home`, checked: the proto
-/// default is `""` (a host that predates the field, or a broken one), and a
-/// relative path would be resolved against whatever this process's cwd is.
-pub fn home_from_host(home: &str) -> Result<std::path::PathBuf, String> {
-    if home.is_empty() {
-        return Err("the host passed no heph home (CreateConfig.home is empty)".to_string());
+impl Default for Driver {
+    fn default() -> Self {
+        Self::new()
     }
-    let path = std::path::PathBuf::from(home);
-    if !path.is_absolute() {
-        return Err(format!(
-            "the host passed a relative heph home ({home:?}); it must be absolute"
-        ));
-    }
-    Ok(path)
 }
 
 impl Driver {
-    pub fn new(home: impl Into<std::path::PathBuf>) -> Self {
-        Self::from_host_home(Ok(home.into()))
-    }
-
-    /// A driver over a home that may be unusable; see [`Self::home`].
-    pub fn from_host_home(home: Result<std::path::PathBuf, String>) -> Self {
+    pub fn new() -> Self {
         Self {
             docker_bin: "docker".to_string(),
-            home,
         }
     }
 
@@ -289,14 +265,6 @@ impl ManagedDriver for Driver {
         mut req: ManagedRunRequest<'a, 'io>,
         ctoken: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<ManagedRunResponse> {
-        // First, before asking docker anything: without the home there is no
-        // runner to describe.
-        let heph_home = self.home.as_ref().map_err(|why| {
-            anyhow::anyhow!(
-                "oci_runner cannot mount heph's home into the container: {why}. \
-                 The heph binary and the OCI plugin are likely mismatched versions."
-            )
-        })?;
         let def = req.request.target.def_de::<OciRunnerDef>().clone();
         let image = match &def.image {
             ImageSource::Ref(r) => r.clone(),
@@ -358,21 +326,17 @@ impl ManagedDriver for Driver {
         // and that is exactly what stopped a container check from working on a
         // macOS host, where the binary is Darwin and the image is Linux.
         // `docker exec` needs nothing of heph inside the image.
-        let tree_root = req.request.tree_root_path.to_string_lossy().into_owned();
-        // Sandboxes and the agent socket both live under heph's home, and the
-        // container needs to see both at their own paths.
-        let heph_home = heph_home.to_string_lossy().into_owned();
-
+        //
         // Named `oci`, not `session`: this plugin implements the runner. See
         // `pluginoci::exec_runner` for why a held `docker run` was the wrong
         // shape — it needed heph's own binary runnable inside the image, which
         // on a macOS host it is not, and a session launch argv cannot carry a
         // per-exec cwd.
         //
-        // Mounts are declared here rather than in the runner because they are a
-        // property of *this workspace*: every absolute path the driver computed
-        // is a host path, so the workspace root and heph's home must appear
-        // inside at the same paths.
+        // Mounts are not declared here, because they are a property of *this
+        // machine*, and these bytes are in the key of every target that runs
+        // there. heph tells the runner the workspace root and its home at run
+        // (`RunnerCtx::visible_dirs`), and it mounts them.
         let doc = serde_json::json!({
             "version": 1,
             "fingerprint": format!("oci:{digest}"),
@@ -382,7 +346,6 @@ impl ManagedDriver for Driver {
                 // be the one the fingerprint describes, even if the tag moves
                 // mid-build.
                 "image": digest,
-                "mounts": [tree_root, heph_home],
                 "run_args": def.run_args.clone(),
                 "docker": self.docker_bin.clone(),
             },
@@ -461,7 +424,7 @@ mod tests {
                 ..Default::default()
             }),
         };
-        Ok(Driver::new("/w/.heph")
+        Ok(Driver::new()
             .parse(req, &StdCancellationToken::new())
             .await?
             .target_def)
@@ -673,23 +636,53 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn an_absolute_host_home_is_accepted() {
+    /// The bytes of a `runner.json`, which are in the key of every target that
+    /// runs there: they name neither the workspace's root nor heph's home, so
+    /// two checkouts, on two machines, share those keys.
+    #[tokio::test]
+    async fn runner_json_golden() -> anyhow::Result<()> {
+        use crate::pluginoci::testfake::{Sandbox, run_request};
+
+        let sbx = Sandbox::new("svc");
+        let docker = sbx.fake("docker", "echo sha256:feedface");
+        let root = "/w/checkout";
+        let def = parse(
+            "//svc:runner",
+            &[
+                ("image", s("app:dev")),
+                ("run_args", Value::List(vec![s("--network=host")])),
+            ],
+        )
+        .await?;
+        let request_id = "test".to_string();
+        let mut req = run_request(&request_id, "hashin", &def, &sbx, &[]);
+        req.request.tree_root_path = root.into();
+        Driver::new()
+            .with_docker_bin(&docker)
+            .run(req, &StdCancellationToken::new())
+            .await?;
+
+        let text = std::fs::read_to_string(sbx.pkg.join(OUT_FILE))?.replace(&docker, "<docker>");
         assert_eq!(
-            home_from_host("/w/.heph").expect("home"),
-            std::path::Path::new("/w/.heph")
+            text,
+            r#"{
+  "config": {
+    "docker": "<docker>",
+    "image": "sha256:feedface",
+    "run_args": [
+      "--network=host"
+    ]
+  },
+  "fingerprint": "oci:sha256:feedface",
+  "runner": "oci",
+  "version": 1
+}"#
         );
-    }
-
-    #[test]
-    fn an_empty_host_home_is_refused_with_the_reason() {
-        let err = home_from_host("").expect_err("empty");
-        assert!(err.contains("CreateConfig.home is empty"), "{err}");
-    }
-
-    #[test]
-    fn a_relative_host_home_is_refused() {
-        let err = home_from_host(".heph").expect_err("relative");
-        assert!(err.contains("must be absolute"), "{err}");
+        // Sandboxes are in heph's home, which the driver could only learn there.
+        let sandbox = sbx.dir.path().to_string_lossy();
+        for place in [root, &*sandbox] {
+            assert!(!text.contains(place), "{place} is in {text}");
+        }
+        Ok(())
     }
 }

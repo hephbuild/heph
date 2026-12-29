@@ -21,7 +21,7 @@ use hplugin::credential::kit::{
 use hplugin::credential::{
     AcceptedField, CheckRequest, Claim, ConfigSection, CredentialPresenter, HelperField,
     HelperFieldType, MergeRequest, Merged, PresentRequest, PresenterDecl, Rendered, RespondRequest,
-    UnmatchedRequest, credential_shim, helper_dict_ty,
+    UnmatchedRequest, helper_dict_ty,
 };
 use hplugin::function::{FnArgs, PluginFnDef};
 use std::collections::BTreeMap;
@@ -85,14 +85,14 @@ fn docker(plugin: &str, args: &FnArgs) -> anyhow::Result<Value> {
     )])))
 }
 
-/// The helper name a credential's `credHelpers` entries take, per credential
-/// ([`credential_shim`]): `heph-<id>`.
-const DOCKER_HELPER: &str = "heph";
-
 /// The executable Docker resolves `credHelpers: {…: "heph-<id>"}` to, per
-/// credential ([`credential_shim`]): `docker-credential-heph-<id>`. The host
-/// writes it as a shim that execs that credential's helper argv.
+/// credential ([`PresentRequest::credential_shim`]):
+/// `docker-credential-heph-<id>`. The host writes it as a shim that execs that
+/// credential's helper argv.
 pub const DOCKER_SHIM: &str = "docker-credential-heph";
+/// What Docker puts before the name of a `credHelpers` entry, for the
+/// executable that it runs.
+const HELPER_PREFIX: &str = "docker-credential-";
 
 /// The config file, merged across one consumer's `oci.docker` credentials
 /// into its `docker` subdirectory.
@@ -263,7 +263,12 @@ impl CredentialPresenter for Docker {
     /// config itself is the merge's.
     async fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered> {
         let cfg: DockerConfig = decode_config(COMPONENT, &req.config)?;
-        let helper = credential_shim(DOCKER_HELPER, &req.credential);
+        // heph's name for the shim, and the helper's from it: Docker finds the
+        // one by the other.
+        let shim = req.credential_shim(DOCKER_SHIM);
+        let Some(helper) = shim.strip_prefix(HELPER_PREFIX) else {
+            anyhow::bail!("Docker finds no credential helper called `{shim}`");
+        };
         let sections = cfg
             .registries
             .iter()
@@ -271,7 +276,7 @@ impl CredentialPresenter for Docker {
                 claims: vec![registry_claim(r)],
                 entries: vec![
                     (REGISTRY_ENTRY.to_string(), r.clone()),
-                    (HELPER_ENTRY.to_string(), helper.clone()),
+                    (HELPER_ENTRY.to_string(), helper.to_string()),
                 ],
             })
             .collect();
@@ -280,7 +285,7 @@ impl CredentialPresenter for Docker {
             // Docker resolves a helper by executable name, so the shim has to
             // exist under that exact name somewhere on PATH: this
             // credential's own, which its sections name.
-            shims: vec![credential_shim(DOCKER_SHIM, &req.credential)],
+            shims: vec![shim],
             ..Rendered::default()
         })
     }

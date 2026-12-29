@@ -412,6 +412,12 @@ impl ManagedDriver for GoDownloadDriver {
             &pkg,
         )?;
         inputs.extend(runner_input);
+        crate::plugingo::toolchain_probe::check_own_probe(
+            spec.toolchain_probe.as_ref(),
+            &spec.go_version,
+            runner.as_ref(),
+            &pkg,
+        )?;
 
         // The shared module cache: unhashed, because a warm and a cold cache hand
         // back the same bytes. See the exemption on `DOWNLOAD_ONLY_PASS_ENV`.
@@ -632,28 +638,22 @@ mod tests {
         assert_eq!(hashes.len(), 3, "each toolchain keys its own download");
     }
 
-    /// D35: whether a probe is read keys the download; the reference's text,
-    /// which names the runner, does not.
+    async fn parse_with(more: Vec<(String, Value)>) -> anyhow::Result<TargetDef> {
+        let mut s = spec("gopkg.in/yaml.v2", "v2.4.0");
+        s.config.extend(more);
+        parse_def(&GoDownloadDriver::new(), s).await
+    }
+
     #[tokio::test]
     async fn download_hashes_whether_it_reads_a_probe_not_the_reference() {
-        let hash = |probe: Option<&str>| {
-            let mut s = spec("gopkg.in/yaml.v2", "v2.4.0");
-            if let Some(p) = probe {
-                s.config
-                    .insert("toolchain_probe".to_string(), Value::String(p.to_string()));
-            }
-            async move {
-                parse_def(&GoDownloadDriver::new(), s)
-                    .await
-                    .expect("parse")
-                    .hash
-            }
-        };
-        let none = hash(None).await;
-        let a = hash(Some("${runtime_read://@heph/go/probe:a}")).await;
-        let b = hash(Some("${runtime_read://@heph/go/probe:b}")).await;
-        assert_eq!(a, b);
-        assert_ne!(none, a);
+        use crate::plugingo::toolchain_probe::tests::assert_hashes_whether_it_reads_a_probe;
+        assert_hashes_whether_it_reads_a_probe("go_version", parse_with).await;
+    }
+
+    #[tokio::test]
+    async fn download_refuses_the_probe_of_another_toolchain_or_runner() {
+        use crate::plugingo::toolchain_probe::tests::assert_refuses_another_probe;
+        assert_refuses_another_probe("go_version", parse_with).await;
     }
 
     /// The module cache is a scratch: a warm cache must not change the key.

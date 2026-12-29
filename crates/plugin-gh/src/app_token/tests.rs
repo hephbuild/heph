@@ -4,6 +4,7 @@ use super::fake::{APP_ID, FakeGitHub, Settings};
 use super::*;
 use hplugin::credential::declare::testing::{call, canonical};
 use hplugin::credential::source::{CommandOutput, CommandRequest, EnvLookup};
+use plugin_testkit::same;
 use serde_json::json;
 use std::path::Path;
 use std::sync::Arc;
@@ -48,7 +49,15 @@ fn config(gh: &FakeGitHub, extra: serde_json::Value) -> serde_json::Value {
 }
 
 async fn acquire_with(pem: String, cfg: &serde_json::Value) -> anyhow::Result<Material> {
-    match AppTokenSource.acquire(&Ctx(Some(pem)), cfg).await? {
+    acquire_from(&AppTokenSource, pem, cfg).await
+}
+
+async fn acquire_from(
+    source: &dyn CredentialSource,
+    pem: String,
+    cfg: &serde_json::Value,
+) -> anyhow::Result<Material> {
+    match source.acquire(&Ctx(Some(pem)), cfg).await? {
         Acquired::Material(m) => Ok(m),
         Acquired::NeedsLogin { .. } => anyhow::bail!("an app never signs in"),
     }
@@ -321,6 +330,64 @@ async fn the_probe_skips_where_the_variable_is_unset() {
     );
     assert_eq!(probe(Some("anything")).await, ProbeOutcome::Applies);
     assert_eq!(gh.lines(), Vec::<String>::new());
+}
+
+/// Over the plugin interface the source is the one it is in the plugin: what it
+/// yields, when it applies, what it mints, and every refusal, none of which
+/// holds a secret in any rendering.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_loaded_plugins_source_is_the_plugins() {
+    let gh = FakeGitHub::start();
+    let loaded = crate::linked_tests::linked();
+    let [there] = &loaded.sources[..] else {
+        panic!("{loaded:?}");
+    };
+    assert_eq!(there.name(), NAME);
+    assert!(there.sign_in().is_none(), "an app never signs in");
+
+    let cfg = config(&gh, json!({"repositories": ["private-tool"]}));
+    for cfg in [&cfg, &config(&gh, json!({"owner": "a/b"}))] {
+        same::result(
+            AppTokenSource.yields(cfg, &[]).await,
+            there.yields(cfg, &[]).await,
+        );
+    }
+    for key in [None, Some("anything".to_owned())] {
+        let ctx = Ctx(key);
+        same::result(
+            AppTokenSource.probe(&ctx, &cfg).await,
+            there.probe(&ctx, &cfg).await,
+        );
+    }
+
+    let here = acquire_with(gh.pem(), &cfg).await.expect("mint");
+    let minted = acquire_from(&**there, gh.pem(), &cfg).await.expect("mint");
+    assert_eq!(minted.fields[TOKEN], gh.tokens()[1]);
+    // What keeps it out of heph's store, and tells one key from another.
+    assert!(minted.env_digest.is_some());
+    assert_eq!(minted.env_digest, here.env_digest);
+    let expires = minted.expires_at.expect("an expiry");
+    assert!(expires.abs_diff(unix_now() + 3600) < 60, "{expires}");
+    assert_eq!(gh.leak_in(&format!("{minted:?}")), None);
+
+    let short = gh.pem().replace("-----END", "");
+    for (pem, extra) in [
+        (short, json!({})),
+        ("hunter2".to_owned(), json!({})),
+        (gh.pem(), json!({"app_id": "999"})),
+        (gh.pem(), json!({"owner": "globex"})),
+        (gh.pem(), json!({"repositories": ["nope"]})),
+        (gh.pem(), json!({"permissions": {"contents": "admin"}})),
+    ] {
+        let here = refusal(&gh, pem.clone(), extra.clone()).await;
+        let refused = acquire_from(&**there, pem, &config(&gh, extra)).await;
+        let refused = refused.expect_err(&here);
+        let text = format!("{refused:#}\n{refused:?}");
+        assert_eq!(gh.leak_in(&text), None, "{text}");
+        assert!(!text.contains("hunter2"), "{text}");
+        let first = here.lines().next().expect("a message");
+        assert!(text.contains(first), "{text}\nis not\n{first}");
+    }
 }
 
 /// The git helper answers with the token and its expiry, so git asks again
