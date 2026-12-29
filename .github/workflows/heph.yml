@@ -1172,42 +1172,27 @@ jobs:
           name: heph-govet
           path: dist
 
-      # This runner's heph (linux/amd64), outside dist/ so it is never taken
-      # for a release asset here. The manifests read what each plugin requires
-      # and its component kinds from the built library through it.
-      - name: Download heph (linux/amd64)
-        uses: actions/download-artifact@v8
-        with:
-          name: heph_linux_amd64
-          path: probe
-
       - name: List artifacts
-        run: ls -lahR dist probe
+        run: ls -lahR dist
 
       # One `manifest: 1` per plugin in $CDYLIB_PLUGINS, via
-      # tools/pluginmanifest: a `core.native`
-      # host whose `requires` is what the library says, `entries` from the
-      # kinds its `create` returns (`heph tool probe-native` on this runner's
-      # library), and one `lib` variant per platform. Each variant's url is
-      # relative: the libraries are published beside the manifest, in the same
-      # release. A `<manifest>.sha256` sidecar (published too) holds the
-      # manifest's own checksum, which a `.hephconfig` `url:` entry must pin as
-      # `checksum:`.
-      #
-      # The go plugin's `create` refuses to run without `gotool`; the probe
-      # passes "host", which changes nothing it reports.
+      # tools/pluginmanifest: a `core.native` host whose `requires` has the
+      # protocol numbers of this commit's ledger, `entries` from the kinds in
+      # the crate's heph-plugin.json (a test of each crate holds both to what
+      # the plugin says and creates), and one `lib` variant per platform. Each
+      # variant's url is relative: the libraries are published beside the
+      # manifest, in the same release. A `<manifest>.sha256` sidecar (published
+      # too) holds the manifest's own checksum, which a `.hephconfig` `url:`
+      # entry must pin as `checksum:`.
       - name: Generate plugin manifests
         run: |
           set -euo pipefail
           VERSION="${{needs.gen.outputs.version}}"
-          HEPH="$GITHUB_WORKSPACE/probe/heph_linux_amd64"
-          chmod +x "$HEPH"
           for p in $CDYLIB_PLUGINS; do
-            opts=()
-            if [ "$p" = go ]; then opts=(-options '{"gotool":"host"}'); fi
-            ( cd tools/pluginmanifest && go run . -heph "$HEPH" -name "$p" -version "$VERSION" \
+            ( cd tools/pluginmanifest && go run . -crate "../../crates/plugin-$p-cdylib" \
+                -name "$p" -version "$VERSION" \
                 -prefix "heph-$p-plugin" -from-dir "$GITHUB_WORKSPACE/dist" \
-                -out "$GITHUB_WORKSPACE/dist/heph-$p-plugin.json" "${opts[@]}" )
+                -out "$GITHUB_WORKSPACE/dist/heph-$p-plugin.json" )
             cat "dist/heph-$p-plugin.json"
             echo "manifest checksum: $(cat "dist/heph-$p-plugin.json.sha256")"
           done

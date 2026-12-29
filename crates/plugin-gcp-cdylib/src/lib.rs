@@ -31,6 +31,12 @@ fn build(cx: CreateCx) -> anyhow::Result<Plugin> {
 #[cfg(test)]
 mod tests {
     #[tokio::test]
+    async fn its_release_manifest_is_true() {
+        plugin_testkit::release_manifest::<super::HephPlugin>(env!("CARGO_MANIFEST_DIR"), &[])
+            .expect("true");
+    }
+
+    #[tokio::test]
     async fn the_new_interface_has_every_component() {
         let names = plugin_testkit::names("gcp", super::build).expect("load");
         assert_eq!(

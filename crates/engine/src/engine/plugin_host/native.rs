@@ -76,7 +76,7 @@ impl PluginHost for NativeHost {
     }
 }
 
-/// What a built plugin library reports, for release tooling: what its
+/// What a built plugin library reports, for its author: what its
 /// manifest's `core.native` `requires` is, and the component kinds it creates
 /// (its manifest's `entries`), in kind order.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -90,7 +90,7 @@ impl crate::engine::Engine {
     /// Loads `library` the way `core.native` does, with `options` as a
     /// `.hephconfig` entry's, and reports what it requires and its component kinds.
     /// The library's `create` runs; nothing is registered. `heph tool
-    /// probe-native` (hidden) prints this for `tools/pluginmanifest`.
+    /// probe-native` (hidden) prints this for a plugin's author.
     ///
     /// The options exist for a library whose `create` refuses to run without
     /// one (the go plugin's required `gotool`). A library whose kinds depend

@@ -275,7 +275,7 @@ pub fn manifest_source(manifest: &Manifest) -> String {
 }
 
 /// The kinds `parts` holds, in kind order.
-pub(crate) fn returned_kinds(parts: &PluginParts) -> BTreeSet<ComponentKind> {
+pub fn returned_kinds(parts: &PluginParts) -> BTreeSet<ComponentKind> {
     [
         (ComponentKind::Providers, parts.provider.is_some()),
         (ComponentKind::Drivers, !parts.drivers.is_empty()),

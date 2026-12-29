@@ -608,6 +608,9 @@ have:
 `requires` and the keys of `entries` have to be what the library says of itself.
 `heph tool probe-native target/debug/libhello.dylib` prints both:
 `{"requires":{"protocol":[1,1]},"kinds":["providers","drivers","functions"]}`.
+It loads the library, so a plugin that is not created without some option needs
+`--options '{"name": "value"}'`. It refuses a library from before the protocol,
+and `HEPH_PROTOCOL_*` changes nothing of what it prints.
 
 ```console
 $ heph tool plugin check .
@@ -1127,15 +1130,24 @@ Warnings (a plain `http` url) go to stderr.
 ### Native plugin releases
 
 A cdylib's release manifest is written by `tools/pluginmanifest`, never by
-hand. It reads what the manifest promises from the built library: the hidden
-`heph tool probe-native <library>` loads the library through `core.native` and
-prints `{"requires": {"protocol": [1, 1]}, "kinds": [...]}`, which become the
-host's `requires` and the `entries` (each naming `lib`), so neither can drift
-from the library. It refuses a library from before the protocol.
-`HEPH_PROTOCOL_*` changes nothing of what it prints.
-Its `--options` (the tool's `-options`) passes an `options:` map for a library
-whose create needs one. The tool (`go run .` inside `tools/pluginmanifest`;
-its header comment has full examples) has two modes:
+hand. It runs neither heph nor the plugin: it reads what the library is built
+from. The plugin's crate has a `heph-plugin.json` beside its `Cargo.toml`:
+
+| Key | What it says |
+|---|---|
+| `kinds` | The component kinds that the plugin creates. They become the `entries`, each naming `lib`. |
+| `min_protocol` | The lowest protocol number that the plugin works with. Left out, it is 1. |
+| `needs` | The names of what the crate has in `PluginDef::needs`. |
+
+The highest protocol number is the last one in
+`crates/plugin-abi/protocol.ledger`. A test in each crate,
+`plugin_testkit::release_manifest`, runs the tool and compares the manifest with
+what the plugin says of itself and what it creates, so neither can drift from
+the library; `tests/root/ci_gate.rs` fails for a released plugin without that
+test.
+
+The tool (`go run .` inside `tools/pluginmanifest`; its header comment has full
+examples) takes the crate as `-crate` and has two modes:
 
 - `-from-dir <dir> -prefix <prefix>` writes a release manifest: each
   `<prefix>_<os>_<arch>.{so,dylib}` in the directory is a `lib` variant with a

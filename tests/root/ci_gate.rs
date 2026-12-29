@@ -1859,34 +1859,43 @@ fn heph_govet_race_skipped_tests_run_in_the_parity_step() {
     );
 }
 
-/// A plugin manifest's `requires` and `entries` are read from the built
-/// library, by a heph that can load it on the runner that writes the
-/// manifests: the `manifests` job runs on linux/amd64, downloads that
-/// platform's heph, and hands it to `tools/pluginmanifest` as `-heph`, for
-/// every plugin in `CDYLIB_PLUGINS`.
+/// `manifests` writes a manifest for every plugin in `CDYLIB_PLUGINS`, from
+/// what the plugin's crate declares.
 #[test]
-fn plugin_manifests_are_probed_from_the_built_library() {
+fn a_manifest_is_written_for_every_plugin() {
     let wf = parsed();
     let manifests = job(&wf, "manifests").expect("a `manifests` job");
-    assert_eq!(
-        field(manifests, "runs-on"),
-        "ubuntu-latest",
-        "the probe loads the linux/amd64 library, so the job must run there"
-    );
-    let downloads_heph = steps(manifests).into_iter().any(|s| {
-        field(s, "uses").starts_with("actions/download-artifact")
-            && s.get("with")
-                .map(|w| field(w, "name") == "heph_linux_amd64")
-                .unwrap_or(false)
-    });
-    assert!(downloads_heph, "`manifests` downloads heph_linux_amd64");
-    let run = field(
-        step_running(manifests, "go run . -heph").expect("a step running pluginmanifest -heph"),
-        "run",
-    );
+    let step = step_running(manifests, "cd tools/pluginmanifest");
+    let run = field(step.expect("a step running pluginmanifest"), "run");
+    for part in [
+        "for p in $CDYLIB_PLUGINS; do",
+        "-crate \"../../crates/plugin-$p-cdylib\"",
+        "-name \"$p\"",
+    ] {
+        assert!(run.contains(part), "no `{part}` in:\n{run}");
+    }
+}
+
+/// Nothing at release compares a manifest with its library: a test of the
+/// plugin's crate does, so every released plugin has to have that test. One
+/// without would ship components that no heph sees, or that every heph refuses.
+#[test]
+fn every_plugin_crate_tests_what_it_declares() {
+    let wf = parsed();
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("crates");
+    let without: Vec<&str> = cdylib_plugins(&wf)
+        .into_iter()
+        .filter(|p| {
+            let lib = crates.join(format!("plugin-{p}-cdylib/src/lib.rs"));
+            let lib = std::fs::read_to_string(lib).expect("read the plugin's lib.rs");
+            let mut lines = lib.lines().map(str::trim);
+            !lines.any(|line| line.starts_with("plugin_testkit::release_manifest::<"))
+        })
+        .collect();
     assert!(
-        run.contains("for p in $CDYLIB_PLUGINS; do") && run.contains("-name \"$p\""),
-        "a manifest is generated for every plugin in CDYLIB_PLUGINS:\n{run}"
+        without.is_empty(),
+        "no test of {without:?} calls `plugin_testkit::release_manifest`, so nothing holds its \
+         heph-plugin.json true"
     );
 }
 

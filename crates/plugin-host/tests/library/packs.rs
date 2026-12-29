@@ -195,46 +195,33 @@ fn a_library_that_the_system_cannot_load_is_not_checked() {
     assert!(warning.contains("not checked against the library: "));
 }
 
-/// A release, from the built library to a plugin that heph has loaded: the probe reads the library
-/// under the name it is published with, the generator writes the manifest from what the probe says,
-/// and heph loads the library with it. Only the program between the first two is not the real one.
+/// A release, from the built library to a plugin that heph has loaded: the generator writes the
+/// manifest from what the plugin's crate declares, and heph loads the library with it.
 /// Needs `go`, which the devenv shell has.
 #[tokio::test(flavor = "multi_thread")]
-async fn what_the_probe_says_is_released_and_loaded() {
-    use std::os::unix::fs::PermissionsExt as _;
-
+async fn what_a_crate_declares_is_released_and_loaded() {
     let dir = hcore::fsutil::tempdir().expect("a directory");
-    let [dist, root, heph] = ["dist", "root", "heph"].map(|name| dir.path().join(name));
-    for dir in [&dist, &root] {
+    let [dist, root, of] = ["dist", "root", "crate"].map(|name| dir.path().join(name));
+    for dir in [&dist, &root, &of] {
         std::fs::create_dir(dir).expect("a directory");
     }
     let Platform { os, arch } = Platform::host();
     let suffix = std::env::consts::DLL_SUFFIX;
     let file = format!("heph-it-plugin_{os}_{arch}{suffix}");
-    let released = dist.join(&file);
-    std::fs::copy(library(), &released).expect("a library of its own");
-
-    let mut engine = Engine::new(Config::for_tests(&root)).expect("an engine");
-    let probe = engine.probe_native_library(&released, Default::default());
-    let probe = serde_json::to_string(&probe.expect("a plugin")).expect("JSON");
-    // Answers for this library alone.
-    let answers =
-        format!("#!/bin/sh\ntest \"$*\" = \"tool probe-native $LIBRARY\" && echo '{probe}'\n");
-    std::fs::write(&heph, answers).expect("a program");
-    let runs = std::fs::Permissions::from_mode(0o755);
-    std::fs::set_permissions(&heph, runs).expect("a program");
+    std::fs::copy(library(), dist.join(&file)).expect("a library of its own");
+    let kinds = r#"{"kinds": ["providers", "functions"]}"#;
+    std::fs::write(of.join("heph-plugin.json"), kinds).expect("a declaration");
 
     let manifest = dist.join("heph-it-plugin.json");
     let mut generator = Command::new("go");
     generator.args(["run", ".", "-name", "it", "-version", "1.0.0"]);
     generator
-        .args(["-prefix", "heph-it-plugin", "-heph"])
-        .arg(&heph);
+        .args(["-prefix", "heph-it-plugin", "-crate"])
+        .arg(&of);
     generator.arg("-from-dir").arg(&dist);
     generator.arg("-out").arg(&manifest);
-    generator.env("LIBRARY", &released);
-    let of = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/pluginmanifest");
-    let ran = generator.current_dir(of).output().expect("running go");
+    let tool = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/pluginmanifest");
+    let ran = generator.current_dir(tool).output().expect("running go");
     let said = String::from_utf8_lossy(&ran.stderr);
     assert!(ran.status.success(), "{said}");
 
@@ -245,6 +232,7 @@ async fn what_the_probe_says_is_released_and_loaded() {
     assert!(warnings.is_empty(), "{warnings:?}");
     assert_eq!(read.host.expect("a host").requires, own());
 
+    let mut engine = Engine::new(Config::for_tests(&root)).expect("an engine");
     let load = PluginLoad::new(&dir.path().join("store"), Platform::host());
     let entry = PluginSpec {
         identifier: PluginIdentifier::Path(manifest.display().to_string()),

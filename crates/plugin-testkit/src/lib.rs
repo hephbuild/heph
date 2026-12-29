@@ -21,10 +21,12 @@
 pub mod same;
 
 mod over;
+mod release;
 
 pub use over::over;
 pub use plugin_host::load::{Load, Loaded};
 pub use plugin_sdk::{CreateCx, Plugin};
+pub use release::release_manifest;
 
 use anyhow::Context as _;
 use hengine::engine::PluginParts;

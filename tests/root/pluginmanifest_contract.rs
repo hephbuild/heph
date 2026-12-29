@@ -4,14 +4,15 @@
 //! The release manifests are written by a Go program and read by heph's strict
 //! parser, which refuses an unknown field or a missing checksum, and skips an
 //! unknown kind. Nothing else connects the two: a field renamed on one side
-//! ships a release no heph loads, a kind one that provides nothing. So this runs the generator, with `heph tool
-//! probe-native` stubbed, and parses its output the way `register_plugins`
-//! does. It also runs the generator's own Go tests, which no other CI job runs.
-//! A real library goes the whole way in `crates/plugin-host/tests/library/packs.rs`.
+//! ships a release no heph loads, a kind one that provides nothing. So this runs the generator
+//! and parses its output the way `register_plugins` does. It also runs the
+//! generator's own Go tests, which no other CI job runs. A real library goes
+//! the whole way in `crates/plugin-host/tests/library/packs.rs`, and that each
+//! released plugin is what its crate declares is a test of that crate
+//! (`plugin_testkit::release_manifest`).
 //!
 //! Needs `go` on `PATH` (the devenv shell provides it, locally and in CI).
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -32,22 +33,8 @@ fn go(args: &[&str]) -> std::process::Output {
         .expect("running go (the devenv shell provides it)")
 }
 
-/// A stand-in for `heph` that answers `tool probe-native` the way the real one
-/// does for a library that requires `requires`.
-fn fake_heph(dir: &Path, requires: serde_json::Value) -> PathBuf {
-    let bin = dir.join("heph");
-    let probe = NativeProbe {
-        requires,
-        kinds: vec!["providers", "drivers", "functions"],
-    };
-    let probe = serde_json::to_string(&probe).expect("JSON");
-    std::fs::write(&bin, format!("#!/bin/sh\necho '{probe}'\n")).expect("write fake heph");
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-    bin
-}
-
-/// The JSON that `tools/pluginmanifest` and `heph-bench` read, by its bytes: a
-/// release's tool may be of another commit than the heph it runs.
+/// The JSON that plugin authors and `heph-bench` read, by its bytes: a bench's
+/// heph may be of another commit than the bench.
 #[test]
 fn what_probe_native_prints() {
     let probe = NativeProbe {
@@ -88,8 +75,7 @@ fn a_release_from_before_the_protocol_is_not_installed() {
 
 #[test]
 fn pluginmanifest_contract() {
-    let requires = serde_json::json!({"protocol": [1, 14], "needs": ["runtime_read"]});
-    writes_what_heph_reads(&requires);
+    writes_what_heph_reads();
 
     // The generator's own tests, which no other CI job runs.
     let test = go(&["test", "./..."]);
@@ -101,7 +87,7 @@ fn pluginmanifest_contract() {
     );
 }
 
-fn writes_what_heph_reads(requires: &serde_json::Value) {
+fn writes_what_heph_reads() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let dist = tmp.path().join("dist");
     std::fs::create_dir(&dist).expect("mkdir dist");
@@ -129,13 +115,20 @@ fn writes_what_heph_reads(requires: &serde_json::Value) {
         }
     }
 
-    let heph = fake_heph(tmp.path(), requires.clone());
+    // The plugin's crate, and a protocol with a second number.
+    let declared = r#"{"kinds": ["providers", "drivers", "functions"], "needs": ["runtime_read"]}"#;
+    std::fs::write(tmp.path().join("heph-plugin.json"), declared).expect("write declaration");
+    let ledger = tmp.path().join("protocol.ledger");
+    let lines = "1 0000000000000000 one\n2 0000000000000000 two\n";
+    std::fs::write(&ledger, lines).expect("write ledger");
     let out = dist.join("heph-x-plugin.json");
     let run = go(&[
         "run",
         ".",
-        "-heph",
-        heph.to_str().expect("utf-8 path"),
+        "-crate",
+        tmp.path().to_str().expect("utf-8 path"),
+        "-ledger",
+        ledger.to_str().expect("utf-8 path"),
         "-name",
         "x",
         "-version",
@@ -166,8 +159,8 @@ fn writes_what_heph_reads(requires: &serde_json::Value) {
 
     let host = manifest.host.as_ref().expect("a default host");
     assert_eq!(host.name, "core.native");
-    // `requires` is what the probe reports, verbatim.
-    assert_eq!(host.requires, *requires);
+    let requires = serde_json::json!({"protocol": [1, 2], "needs": ["runtime_read"]});
+    assert_eq!(host.requires, requires);
     let kinds: Vec<EntryKind> = manifest.entries.iter().map(|e| e.kind).collect();
     assert_eq!(
         kinds,

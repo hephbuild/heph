@@ -621,7 +621,7 @@ const NO_CONFIG_COMMANDS: &[&[&str]] = &[
 /// Commands that never self-upgrade, inside a workspace or out of one. They
 /// answer for *this* binary, so handing over to a workspace's pin would answer
 /// for another: `tool probe-native` loads a library into this binary and reports
-/// what it requires, which `tools/pluginmanifest` writes into its manifest.
+/// what it requires, which its author writes into its manifest.
 const NEVER_SELF_UPGRADE_COMMANDS: &[&[&str]] = &[&["tool", "probe-native"]];
 
 /// Whether the soft pre-parse names a command in `NEVER_SELF_UPGRADE_COMMANDS`.
@@ -889,8 +889,8 @@ mod tests {
 
     #[test]
     fn probe_native_never_self_upgrades() {
-        // Release tooling runs it outside any workspace (no `.hephconfig`),
-        // and inside one it must still answer for this binary, not the pin.
+        // `heph-bench` runs it outside any workspace (no `.hephconfig`), and
+        // inside one it must still answer for this binary, not the pin.
         assert!(never_self_upgrades(&soft(&[
             "heph",
             "tool",

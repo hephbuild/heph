@@ -1,7 +1,7 @@
 //! `heph tool probe-native <library>` (hidden): what a built plugin library
 //! reports, as JSON `{"requires": {"protocol": [1, 1]}, "kinds": [...]}`, for
-//! `tools/pluginmanifest`, which writes the release manifest from it. The
-//! library is loaded through `core.native`'s own loader, outside any workspace,
+//! the author of a native plugin, who writes both in its manifest, and for
+//! `heph-bench`. The library is loaded through `core.native`'s own loader, outside any workspace,
 //! so what heph would not load is an error here, a library from before heph's
 //! plugin protocol among it. `HEPH_PROTOCOL_*` changes nothing.
 

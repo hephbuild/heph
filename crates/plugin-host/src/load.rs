@@ -180,23 +180,43 @@ impl Object for Nobody {}
 pub fn required(path: &Path) -> anyhow::Result<Requires> {
     process_supervisor::ensure_started().context("starting the process supervisor for a plugin")?;
     let library = plugin_link_native::load(path)?;
+    let connect = |hello: &[u8], root, error| library.connect(hello, root, error);
+    required_over(&path.display().to_string(), library.link(), connect)
+}
+
+/// For tests: [`required`] of the plugin `P`, which is linked into this process.
+#[cfg(feature = "test-support")]
+pub fn linked_required<P: plugin_abi::link::Plugin>() -> anyhow::Result<Requires> {
+    process_supervisor::ensure_started().context("starting the process supervisor for a plugin")?;
+    plugin_abi::link::set_one_copy();
+    let entry = plugin_abi::capi::Entry::of::<P>();
+    let connect = |hello: &[u8], root, error| entry.connect(hello, root, error);
+    required_over("the plugin", entry.link(), connect)
+}
+
+/// What the plugin that `connect` reaches over `link` requires. `of` is what errors call it.
+fn required_over(
+    of: &str,
+    link: Link,
+    connect: impl FnOnce(&[u8], Arc<dyn Object>, ErrorEncoder) -> Result<Connected, ConnectError>,
+) -> anyhow::Result<Requires> {
     let full = heph_hello(concat!("heph ", env!("CARGO_PKG_VERSION")))?;
     let offer = Offer {
         full: &full,
         features: features::ALL,
         switches: &Switches::default(),
-        over: HephProtocol::over(library.link()),
+        over: HephProtocol::over(link),
     };
     let ours = offer.hello().encode();
     let error = session::encode_error::<HephProtocol>;
-    let said = match library.connect(&ours, Arc::new(Nobody), error) {
+    let said = match connect(&ours, Arc::new(Nobody), error) {
         Ok(connected) => Hello::decode(&connected.hello),
         // A plugin that wants another heph says who it is all the same.
         Err(ConnectError::Refused { hello }) => Hello::decode(&hello),
-        Err(ConnectError::Broken(why)) => anyhow::bail!("{}: {why}", path.display()),
+        Err(ConnectError::Broken(why)) => anyhow::bail!("{of}: {why}"),
     };
     let hello = said.and_then(|hello| hello.check().map(|()| hello));
-    let hello = hello.with_context(|| format!("what {} says of itself", path.display()))?;
+    let hello = hello.with_context(|| format!("what {of} says of itself"))?;
     Ok(Requires::of(&hello))
 }
 
