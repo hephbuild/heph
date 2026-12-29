@@ -79,6 +79,40 @@ fn a_failure_quotes_no_secret_in_a_header_or_a_url() {
     assert_eq!(rs.data.scrub_event_text(&format!("{why:#}")), blanked);
 }
 
+/// The secret of a run's own listener is a value that only the request knows. It leaves in the same forms
+/// as one that the process knows, from an event, a record and what is scrubbed for its target alone, and
+/// so does one that replaces another.
+#[test]
+fn a_secret_that_only_the_request_knows_leaves_in_every_form() {
+    const FIRST: &str = "secret/of/a/listen";
+    const SECOND: &str = "secret/of/a/second";
+    let (_dir, rs) = request();
+    let addr = parse_addr("//p:a").expect("addr");
+    let quotes = |secret: &str, url: &str, header: &str| {
+        let why = anyhow::anyhow!("{secret}: GET /?t={url} with Basic {header}, refused");
+        let (record, _) = gap_record(&rs, None, &why);
+        let blanked = "[redacted]: GET /?t=[redacted] with Basic bWU6[redacted], refused";
+        let text = all_of(&record);
+        assert!(text.contains(blanked), "{text}");
+        let why = format!("{why:#}");
+        assert_eq!(rs.data.scrub_event_text(&why), blanked);
+        assert_eq!(rs.scrub_for(&[&addr]).apply(&why), blanked);
+        assert!(!hplugin_runtime::logs::log_redaction_holds(secret));
+    };
+    rs.add_scrub(&addr, [FIRST.to_owned()]);
+    quotes(
+        FIRST,
+        "secret%2Fof%2Fa%2Flisten",
+        "bWU6c2VjcmV0L29mL2EvbGlzdGVu",
+    );
+    rs.rotate_scrub(&addr, "event-secrets-request", [FIRST], [SECOND]);
+    quotes(
+        SECOND,
+        "secret%2fof%2fa%2fsecond",
+        "bWU6c2VjcmV0L29mL2Evc2Vjb25k",
+    );
+}
+
 /// A secret of the request can begin like a longer one of the process. Blanked one after the other, the
 /// rest of the longer one would stay.
 #[test]

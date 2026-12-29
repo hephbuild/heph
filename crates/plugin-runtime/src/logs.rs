@@ -353,14 +353,14 @@ impl LiveRedactions {
         changed
     }
 
-    /// The scrubber of errors and events: that of log lines, and [`base64_forms`] of each value too.
-    /// A text is searched once for each form, so the many log lines go without these. It is the same
-    /// one until the next change.
+    /// The scrubber of errors and events: each value and its [`encoded_forms`]. A text is searched
+    /// once for each form, so the many log lines go without base64. It is the same one until the next
+    /// change.
     fn all_needles(&self) -> Option<Arc<Needles>> {
         let build = || {
-            let encoded: Vec<String> = self.order.iter().flat_map(|v| base64_forms(v)).collect();
+            let encoded: Vec<String> = self.order.iter().flat_map(|v| encoded_forms(v)).collect();
             let encoded = encoded.iter().map(String::as_str);
-            Needles::rebuilt(self.needles.as_deref(), encoded, &[""; 0])
+            Needles::new(self.order.iter().map(|v| &**v).chain(encoded))
         };
         self.all.get_or_init(build).clone()
     }
@@ -371,6 +371,18 @@ impl LiveRedactions {
             .into_iter()
             .all(|v| v.len() < REDACT_MIN_LEN || self.known.contains(v))
     }
+}
+
+/// Every form that an error or an event is scrubbed of for `secret`, beside `secret` itself: escaped,
+/// as a part of a URL and in base64. None for one too short to be scrubbed ([`REDACT_MIN_LEN`]). The
+/// one place that says which, for the live redaction set and for what a request alone knows.
+pub fn encoded_forms(secret: &str) -> Vec<String> {
+    if secret.len() < REDACT_MIN_LEN {
+        return Vec::new();
+    }
+    let mut forms = escaped_forms(secret);
+    forms.extend(base64_forms(secret));
+    forms
 }
 
 /// `secret` as a log line may hold it between quotes, where that is not
