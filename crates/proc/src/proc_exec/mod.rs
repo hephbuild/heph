@@ -1,9 +1,10 @@
 //! Off-tokio subprocess pipeline.
 //!
 //! On macOS, every step of the subprocess lifecycle (spawn, stdin pump,
-//! stdout/stderr drain, wait, kill) runs on `std::process` + `std::thread` +
-//! `std::sync::mpsc`. The only point that touches the tokio runtime is the
-//! final boundary, where the calling task synchronously parks via
+//! stdout/stderr drain, wait, kill) runs on `posix_spawn` (`posix_macos`; a few
+//! children still on `std::process`) + `std::thread` + `std::sync::mpsc`. The
+//! only point that touches the tokio runtime is the final boundary, where the
+//! calling task synchronously parks via
 //! `block_in_place(|| std_rx.recv_timeout(..))` on a kernel condvar.
 //!
 //! **The macOS waker hazard.** Tokio's cross-thread wake path on macOS is
