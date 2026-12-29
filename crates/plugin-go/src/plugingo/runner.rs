@@ -22,8 +22,8 @@
 //!   workspace-wide default without a second knob.
 
 use hmodel::htpkg::PkgBuf;
-use hplugin::driver::TargetAddr;
 use hplugin::driver::targetdef::{Input, InputMode, InputOrigin};
+use hplugin::driver::{RunRequest, TargetAddr};
 use std::collections::BTreeMap;
 
 /// The `origin_id` a Go driver's runner input carries. Distinct from any dep
@@ -97,14 +97,14 @@ pub fn read_runner_option(options: &hplugin::config::Options) -> anyhow::Result<
     Ok(hplugin::config::decode_opt::<String>(options, "go", "runner")?.filter(|r| !r.is_empty()))
 }
 
-/// The runner to spawn this driver's tool under.
+/// The runner to spawn this driver's tool under, in the run `req`.
 pub(crate) fn runner_ref<'a>(
-    request_id: &'a str,
+    req: &RunRequest<'a, '_>,
     runner: Option<&'a TargetAddr>,
 ) -> hexecrunner::RunnerRef<'a> {
     match runner {
         // Whole, `|group` included: the host refuses one (D3).
-        Some(t) => hexecrunner::RunnerRef::target(request_id, t),
+        Some(t) => hexecrunner::RunnerRef::target(req.run_id, t),
         None => hexecrunner::RunnerRef::local(),
     }
 }

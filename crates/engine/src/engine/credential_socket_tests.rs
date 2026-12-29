@@ -43,12 +43,13 @@ enum Failure {
     Busy,
 }
 
+#[async_trait::async_trait]
 impl HelperHost for FakeHost {
     fn reads_request(&self, component: &str) -> anyhow::Result<bool> {
         Ok(component == "reads")
     }
 
-    fn respond(&self, _component: &str, req: &RespondRequest) -> anyhow::Result<Vec<u8>> {
+    async fn respond(&self, _component: &str, req: &RespondRequest) -> anyhow::Result<Vec<u8>> {
         self.responded.fetch_add(1, Ordering::SeqCst);
         // This fake presenter's protocol has one write word, answered with
         // nothing, as a read-only helper answers a write.
@@ -763,4 +764,91 @@ async fn a_helper_whose_socket_closes_mid_request_fails_loudly() {
         "{err:#}"
     );
     assert_eq!(host.responded.load(Ordering::SeqCst), 0);
+}
+
+/// Answers with the token once let through.
+struct GatedHost {
+    entered: tokio::sync::Semaphore,
+    open: tokio::sync::Semaphore,
+    ended: Arc<AtomicUsize>,
+}
+
+impl GatedHost {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            entered: tokio::sync::Semaphore::new(0),
+            open: tokio::sync::Semaphore::new(0),
+            ended: Arc::default(),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl HelperHost for GatedHost {
+    fn reads_request(&self, _: &str) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    async fn respond(&self, _: &str, req: &RespondRequest) -> anyhow::Result<Vec<u8>> {
+        struct End(Arc<AtomicUsize>);
+        impl Drop for End {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let _end = End(Arc::clone(&self.ended));
+        self.entered.add_permits(1);
+        self.open.acquire().await.expect("the gate lives").forget();
+        Ok(format!("{:?}", req.material.fields.values()).into_bytes())
+    }
+}
+
+/// A run that ends while the presenter answers is sent no material: one
+/// whose hold closed gets the reason in its place, and a socket that is gone
+/// drops the call with the connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_that_ends_while_the_presenter_answers_sends_no_material() {
+    let root = short_root();
+    let host = GatedHost::new();
+    let socket =
+        HelperSocket::bind(root.path(), Arc::clone(&host) as Arc<dyn HelperHost>).expect("bind");
+    let entry = entry("p", Arc::default(), material("s3cret", None));
+    let live = Arc::clone(&entry.live);
+    let token = socket.add(entry);
+    let path = socket.path().to_path_buf();
+
+    let asking = || {
+        let (path, token) = (path.clone(), token.clone());
+        tokio::spawn(async move { ask_off_thread(&path, &token, "p").await })
+    };
+    let first = asking();
+    host.entered.acquire().await.expect("entered").forget();
+    let second = asking();
+    host.entered.acquire().await.expect("entered").forget();
+
+    live.close();
+    host.open.add_permits(1);
+    let closed = tokio::time::timeout(Duration::from_secs(5), first)
+        .await
+        .expect("the one let through is answered")
+        .expect("join")
+        .expect_err("the run ended");
+    let msg = format!("{closed:#}");
+    assert!(
+        msg.contains("the run it was presented to has ended"),
+        "{msg}"
+    );
+    assert!(!msg.contains("s3cret"), "{msg}");
+
+    drop(socket);
+    let err = tokio::time::timeout(Duration::from_secs(5), second)
+        .await
+        .expect("the helper returns once its socket closes")
+        .expect("join")
+        .expect_err("nothing to answer with");
+    assert!(
+        format!("{err:#}").contains("closed without answering"),
+        "{err:#}"
+    );
+    assert_eq!(host.ended.load(Ordering::SeqCst), 2, "both calls ended");
 }

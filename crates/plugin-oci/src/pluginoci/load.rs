@@ -577,6 +577,17 @@ impl ManagedDriver for Driver {
         _ctoken: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<ManagedRunResponse> {
         let def = req.request.target.def_de::<OciLoadDef>().clone();
+        // `parse` settled the repository and, if the BUILD file gave one, the
+        // tag. A derived tag can only be filled in here: `hashin` is the engine's
+        // answer, computed after `parse` has run.
+        let Some(tag) = def.tag.as_deref().or(req.request.hashin) else {
+            anyhow::bail!(
+                "{} has no tag to load the image as: a tag is derived from the run's cache key, \
+                 and this run has none. Set one: `tag = \"{}:<tag>\"`",
+                req.request.target.addr.format(),
+                def.repo
+            );
+        };
         let path = dep_single_file(&req, IMAGE_ORIGIN)?;
         let layout =
             Layout::read(&path).with_context(|| format!("read the image to load from {path:?}"))?;
@@ -585,10 +596,6 @@ impl ManagedDriver for Driver {
         // handing the daemon a manifest list it may or may not understand.
         let (manifest, manifest_digest) = super::select_platform(&layout, &def.platform)?;
 
-        // `parse` settled the repository and, if the BUILD file gave one, the
-        // tag. A derived tag can only be filled in here: `hashin` is the engine's
-        // answer, computed after `parse` has run.
-        let tag = def.tag.as_deref().unwrap_or(req.request.hashin);
         let image = format!("{}:{}", def.repo, tag);
 
         let docker = connect_daemon()?;
@@ -644,6 +651,7 @@ impl ManagedDriver for Driver {
 
 #[cfg(test)]
 mod tests {
+    use super::super::testfake::{Sandbox, run_request};
     use super::*;
     use hcore::hasync::StdCancellationToken;
     use hcore::htvalue::Value;
@@ -856,6 +864,29 @@ mod tests {
             "the repo follows the image, not the load"
         );
         assert!(def.tag.is_none());
+    }
+
+    /// A run without a cache key has nothing to derive a tag from. It says so
+    /// before it reads the image or looks for a daemon, and says what to set.
+    #[tokio::test]
+    async fn a_run_without_a_key_needs_a_tag() {
+        let failed = async |tag: Option<&str>| {
+            let mut config = cfg(&[("image", Value::String(":img".to_string()))]);
+            config.extend(tag.map(|t| ("tag".to_string(), Value::String(t.to_string()))));
+            let def = parse("//app:load", config).await.target_def;
+            let sandbox = Sandbox::new("app");
+            let id = "r".to_string();
+            let mut req = run_request(&id, "hashin", &def, &sandbox, &[]);
+            req.request.hashin = None;
+            let ran = Driver::new().run(req, &StdCancellationToken::new()).await;
+            format!("{:#}", ran.err().expect("it has no image"))
+        };
+        let says = "//app:load has no tag to load the image as: a tag is derived from the run's \
+                    cache key, and this run has none. Set one: `tag = \"app_img:<tag>\"`";
+        assert_eq!(failed(None).await, says);
+        // Its own tag needs no key, so what stops it is the missing image.
+        let err = failed(Some("app:v1")).await;
+        assert!(!err.contains("cache key"), "{err}");
     }
 
     /// A `tag` with no tag in it names the *repository* and leaves the tag

@@ -255,6 +255,7 @@ fn ini_entry(key: &str, value: String) -> anyhow::Result<(String, String)> {
     Ok((key.to_string(), value))
 }
 
+#[async_trait::async_trait]
 impl CredentialPresenter for Aws {
     fn name(&self) -> &str {
         "aws"
@@ -310,7 +311,7 @@ impl CredentialPresenter for Aws {
 
     /// The declaration's own rules, and the AWS config sections it claims:
     /// its `profile` (or `[default]`), plus `[default]` with `default`.
-    fn check(&self, req: &CheckRequest) -> anyhow::Result<Vec<Claim>> {
+    async fn check(&self, req: &CheckRequest) -> anyhow::Result<Vec<Claim>> {
         let cfg: AwsConfig = decode_config(PLUGIN, &req.config)?;
         // `role` is the one field rendered as a template; a deferred value
         // anywhere else would reach the presenter unresolved.
@@ -352,7 +353,7 @@ impl CredentialPresenter for Aws {
 
     /// A web identity (`role`) reads no key pair: the SDK reads the token file
     /// the presentation's templates write, and only `role`'s own references.
-    fn requires(&self, config: &serde_json::Value) -> anyhow::Result<Vec<AcceptedField>> {
+    async fn requires(&self, config: &serde_json::Value) -> anyhow::Result<Vec<AcceptedField>> {
         let cfg: AwsConfig = decode_config(PLUGIN, config)?;
         match &cfg.role {
             Some(role) => template_requires([role.as_str()]),
@@ -362,7 +363,7 @@ impl CredentialPresenter for Aws {
 
     /// A section, not a file: the consumer's other AWS credentials go in the
     /// same document, which [`merge`](Self::merge) writes.
-    fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered> {
+    async fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered> {
         let cfg: AwsConfig = decode_config(PLUGIN, &req.config)?;
         let entries = match &cfg.role {
             None => {
@@ -432,7 +433,7 @@ impl CredentialPresenter for Aws {
     ///   that selects no profile fails rather than reach an ambient identity.
     ///
     /// Two sections claiming one profile are refused, naming both credentials.
-    fn merge(&self, req: &MergeRequest) -> anyhow::Result<Merged> {
+    async fn merge(&self, req: &MergeRequest) -> anyhow::Result<Merged> {
         let mut by_name: BTreeMap<&str, (&str, &ConfigSection)> = BTreeMap::new();
         for part in &req.parts {
             for s in &part.sections {
@@ -519,7 +520,7 @@ impl CredentialPresenter for Aws {
     ///
     /// `Version` must be `1` — the SDKs reject anything else outright — and
     /// `Expiration` is RFC 3339, which is what the SDK re-invokes against.
-    fn respond(&self, req: &RespondRequest) -> anyhow::Result<Vec<u8>> {
+    async fn respond(&self, req: &RespondRequest) -> anyhow::Result<Vec<u8>> {
         let m = &req.material;
         let mut doc = serde_json::json!({
             "Version": 1,

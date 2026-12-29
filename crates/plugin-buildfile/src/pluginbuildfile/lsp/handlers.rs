@@ -1393,6 +1393,7 @@ fn default_repr(v: &hcore::htvalue::Value) -> String {
         Value::Uint(u) => u.to_string(),
         Value::Float(f) => f.to_string(),
         Value::String(s) => format!("{s:?}"),
+        Value::Template(t) => format!("{:?}", t.text()),
         Value::List(xs) if xs.is_empty() => "[]".to_string(),
         Value::List(_) => "[...]".to_string(),
         Value::Map(m) if m.is_empty() => "{}".to_string(),

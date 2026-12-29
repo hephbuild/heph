@@ -16,7 +16,7 @@ hplugin = { package = "plugin", path = "../plugin" }
 # `AttachGlob`, to keep only the test files an attach entry accepts.
 hattach = { package = "attach", path = "../attach" }
 hbuiltins = { package = "builtins", path = "../builtins" }
-hdriver-support = { package = "driver-support", path = "../driver-support" }
+hdriver-support = { package = "driver-support", path = "../driver-support", features = ["in-tree"] }
 hplugin-exec = { package = "plugin-exec", path = "../plugin-exec" }
 hplugin-query = { package = "plugin-query", path = "../plugin-query" }
 anyhow = "1.0.104"
@@ -49,6 +49,7 @@ tar = "0.4"
 tracing = "0.1"
 
 [dev-dependencies]
+hdriver-support = { package = "driver-support", path = "../driver-support", features = ["test-support"] }
 tempfile = "3"
 # `toolchain_events_name_the_reason` records the typed fields of the toolchain
 # events through a `Layer`.

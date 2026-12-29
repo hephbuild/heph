@@ -41,7 +41,7 @@ use async_trait::async_trait;
 use hcore::hasync::Cancellable;
 use hcore::htvalue::Value;
 use hdriver_support::driver_managed::{
-    ManagedDriver, ManagedRunInput, ManagedRunRequest, ManagedRunResponse,
+    InputList, ManagedDriver, ManagedRunInput, ManagedRunRequest, ManagedRunResponse,
 };
 use hmodel::htaddr::Addr;
 use hmodel::htpkg::PkgBuf;
@@ -608,7 +608,7 @@ pub(crate) fn classify_staged(
 pub(crate) struct ToolchainInput {
     /// The toolchain target, formatted, for errors and events.
     pub(crate) toolchain: String,
-    list: std::path::PathBuf,
+    list: InputList,
     unpack_root: std::path::PathBuf,
     has_support: bool,
 }
@@ -635,7 +635,7 @@ impl ToolchainInput {
         };
         Ok(Self {
             toolchain: dep.input.source_addr.format(),
-            list: dep.require_list_path()?.to_path_buf(),
+            list: dep.require_list_path()?.clone(),
             unpack_root: dep.unpack_root.clone(),
             has_support,
         })
@@ -643,7 +643,9 @@ impl ToolchainInput {
 
     /// Read the list and classify (blocking IO).
     pub(crate) fn classify(&self) -> anyhow::Result<Staged> {
-        let lines = hdriver_support::driver_managed::read_listed_paths(&self.list)
+        let lines = self
+            .list
+            .paths()
             .with_context(|| format!("read the files Go toolchain {} staged", self.toolchain))?;
         classify_staged(&self.toolchain, &self.unpack_root, lines, self.has_support)
     }

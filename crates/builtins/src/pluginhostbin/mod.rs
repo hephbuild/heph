@@ -317,7 +317,7 @@ mod tests {
     ) -> RunRequest<'a, 'static> {
         let mut req = RunRequest::new(request_id, target, sandbox_dir);
         req.tree_root_path = sandbox_dir.to_path_buf();
-        req.hashin = hashin;
+        req.hashin = Some(hashin);
         req
     }
 

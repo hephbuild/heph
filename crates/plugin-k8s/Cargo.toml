@@ -8,10 +8,11 @@ workspace = true
 
 [dependencies]
 # The presenter seam and the presenters' shared kit (`hplugin::credential`).
-hplugin = { package = "plugin", path = "../plugin" }
+hplugin = { package = "plugin", path = "../plugin", features = ["in-tree"] }
 # `Value` and the signature types of the BUILD functions.
 hcore = { package = "core", path = "../core" }
 anyhow = "1.0.104"
+async-trait = "0.1.92"
 serde_json = "1"
 
 [dev-dependencies]

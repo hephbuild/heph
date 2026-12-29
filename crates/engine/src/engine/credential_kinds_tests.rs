@@ -55,7 +55,7 @@ fn check(engine: &Engine, sources: Vec<Value>, present: Value) -> anyhow::Result
         ..Default::default()
     };
     let def = parse_declaration(&spec).expect("the declaration parses");
-    engine.check_declared_kinds(&spec.addr, &def)
+    hcore::blocking::block_on(engine.check_declared_kinds(&spec.addr, &def))
 }
 
 /// T-K, every row the parse-time check answers through the template.

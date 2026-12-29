@@ -91,7 +91,7 @@ pub struct HostedSource {
     /// The plugin's in-process asset reads (`ctx.asset`): its start-up assets
     /// from `tree`, a lazy one fetched once per engine. Holds the engine's
     /// state weakly, so a plugin keeping it past the engine keeps nothing.
-    pub assets: Arc<dyn hplugin_stabby::host::HostAssets>,
+    pub assets: Arc<dyn hplugin_host::assets::HostAssets>,
 }
 
 /// One entry a host runs: the kind and the plugin path serving it.
@@ -293,6 +293,8 @@ fn merge(into: &mut PluginParts, from: PluginParts) {
         sources,
         cache_backends,
         hosts,
+        holds,
+        left_out,
     } = from;
     if provider.is_some() {
         into.provider = provider;
@@ -311,6 +313,8 @@ fn merge(into: &mut PluginParts, from: PluginParts) {
     into.sources.extend(sources);
     into.cache_backends.extend(cache_backends);
     into.hosts.extend(hosts);
+    into.holds.extend(holds);
+    into.left_out.extend(left_out);
 }
 
 impl Engine {
@@ -374,8 +378,8 @@ impl Engine {
 
     /// Loads every manifest plugin: all checks before any download, then
     /// fetch and instantiate in parallel, then insert in `pending`'s order
-    /// (`.hephconfig` order, I15). Nothing of a plugin that fails is
-    /// registered; an error stops the load.
+    /// (`.hephconfig` order, I15). If one fails in the parallel part, none
+    /// is registered, and the error has every one that did.
     pub fn load_manifest_plugins(
         &mut self,
         pending: Vec<PendingPlugin>,
@@ -466,10 +470,20 @@ impl Engine {
                     instantiate_hosts(&hosts, &init, &p.manifest, &tree, &p.options, assets)?;
                 Ok((parts, tree))
             })
-            .collect::<anyhow::Result<Vec<_>>>()?;
+            .collect::<Vec<_>>();
+        let mut failed = Vec::new();
+        let loaded: Vec<_> = (loaded.into_iter())
+            .filter_map(|plugin| plugin.map_err(|why| failed.push(why)).ok())
+            .collect();
+        match failed.len() {
+            0 => {}
+            1 => return Err(failed.remove(0)),
+            _ => return Err(hcore::hmemoizer::MultiError(failed).into()),
+        }
 
         for ((p, (parts, tree)), shared) in pending.into_iter().zip(loaded).zip(shared) {
-            self.insert_plugin(&p.manifest.name, manifest_source(&p.manifest), parts)?;
+            let by = super::plugin_claims::Claimant::loaded(&p.manifest.name);
+            self.insert_plugin(by, manifest_source(&p.manifest), parts)?;
             self.plugin_trees.insert(p.manifest.name.clone(), tree);
             self.plugin_files.insert(p.manifest.name, shared);
         }
@@ -498,7 +512,7 @@ fn instantiate_hosts(
     m: &Manifest,
     tree: &Arc<PluginAssets>,
     options: &Options,
-    assets: Arc<dyn hplugin_stabby::host::HostAssets>,
+    assets: Arc<dyn hplugin_host::assets::HostAssets>,
 ) -> anyhow::Result<PluginParts> {
     let mut merged = PluginParts::default();
     for group in m.hosts() {
@@ -524,11 +538,15 @@ fn instantiate_hosts(
             manifest: m.src.clone(),
             assets: Arc::clone(&assets),
         };
-        let parts = host.instantiate(init, source).with_context(|| {
-            format!(
+        let parts = host.instantiate(init, source).map_err(|why| {
+            // It names the plugin and its file itself.
+            if why.is::<hplugin_abi::agree::Refused>() {
+                return why;
+            }
+            why.context(format!(
                 "instantiating plugin {:?} (host {name}, manifest {})",
                 m.name, m.src
-            )
+            ))
         })?;
         if !parts.hosts.is_empty() {
             anyhow::bail!(
@@ -539,7 +557,10 @@ fn instantiate_hosts(
             );
         }
         let returned = returned_kinds(&parts);
-        if returned.is_empty() && !parts.credential_decl.is_empty() {
+        let left_out: BTreeSet<ComponentKind> =
+            parts.left_out.iter().map(|(kind, _)| *kind).collect();
+        // Beside a component that is left out, a declaration is not alone.
+        if returned.is_empty() && left_out.is_empty() && !parts.credential_decl.is_empty() {
             anyhow::bail!(
                 "plugin {:?} (host {name}, manifest {}) returned only a credential declaration; \
                  a declaration rides with a component its entries list, and the plugin returned \
@@ -557,7 +578,8 @@ fn instantiate_hosts(
                 m.src
             );
         }
-        if let Some(missing) = listed.difference(&returned).next() {
+        let mut missing = listed.difference(&returned);
+        if let Some(missing) = missing.find(|kind| !left_out.contains(kind)) {
             anyhow::bail!(
                 "plugin {:?} (manifest {}): entries.{missing} runs on {name}, which returned none",
                 m.name,

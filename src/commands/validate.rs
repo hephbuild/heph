@@ -1346,6 +1346,7 @@ pub(crate) mod tests {
                 driver: "nosuch".to_owned(),
                 nearest: Vec::new(),
                 of_plugin: Vec::new(),
+                left_out: None,
             }),
             Boundary::GetDef,
             "//c:t",
@@ -1787,6 +1788,37 @@ pub(crate) mod tests {
     }
 
     const FIX: &str = "rename the target, or remove it to get the check back";
+
+    /// An unknown reference in a `bash` target fails `heph validate`, and the
+    /// same text in an `exec` target does not.
+    #[tokio::test]
+    async fn validate_reports_an_unknown_reference() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join("p")).expect("mkdir");
+        for (path, content) in [
+            (
+                ".hephconfig",
+                "plugins:\n  - builtin: buildfile\n  - builtin: exec\n  - builtin: bash\n\
+                 telemetry:\n  enabled: false\n",
+            ),
+            (
+                "p/BUILD",
+                "target(name = \"typo\", driver = \"bash\", run = \"echo ${raed://p:v}\")\n\
+                 target(name = \"text\", driver = \"exec\", run = [\"echo\", \"${raed://p:v}\"])\n",
+            ),
+        ] {
+            std::fs::write(dir.path().join(path), content).expect("write");
+        }
+        let found = super::validate_workspace_at(dir.path())
+            .await
+            .expect("validate's checks ran");
+        let text = found.text.expect("a problem");
+        assert!(
+            text.contains("//p:typo: `run` has `${raed://p:v}`, which is no reference that"),
+            "{text}"
+        );
+        assert!(!text.contains("//p:text"), "{text}");
+    }
 
     /// The wiring, end to end in-process: the engine `heph validate` builds
     /// hands validate the same record the buildfile provider writes to, and

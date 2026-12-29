@@ -9,7 +9,7 @@ use futures::FutureExt as _;
 use hbuiltins::plugincredential::{Presentation, SourceKind};
 use hdriver_support::redact::Needles;
 use hplugin::driver::Deferred;
-use hplugin_stabby::host::log_redaction_holds;
+use hplugin_host::logs::log_redaction_holds;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;

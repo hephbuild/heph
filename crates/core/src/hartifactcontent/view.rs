@@ -233,38 +233,12 @@ fn pack_view(
     mapping: &PathMapping,
     w: std::io::PipeWriter,
 ) -> anyhow::Result<()> {
-    let mut builder = tar::Builder::new(w);
-    for entry in source.walk().context("walk view source for packing")? {
-        let entry = entry.context("read view source entry while packing")?;
-        let Some(mut entry) = mapping.rewrite(entry)? else {
-            continue;
-        };
-        let dst = entry.path;
-        match &mut entry.kind {
-            WalkEntryKind::File { data, x, size } => {
-                let mut header = tar::Header::new_gnu();
-                header.set_size(*size);
-                header.set_mode(if *x { 0o755 } else { 0o644 });
-                header.set_entry_type(tar::EntryType::Regular);
-                header.set_cksum();
-                // `append_data` reads exactly `size` bytes off `data` — the
-                // streaming step. Nothing is held beyond its internal buffer.
-                builder
-                    .append_data(&mut header, &dst, &mut *data)
-                    .with_context(|| format!("pack view entry {}", dst.display()))?;
-            }
-            WalkEntryKind::Symlink { target } => {
-                let mut header = tar::Header::new_gnu();
-                header.set_size(0);
-                header.set_entry_type(tar::EntryType::Symlink);
-                header.set_cksum();
-                builder
-                    .append_link(&mut header, &dst, &*target)
-                    .with_context(|| format!("pack view symlink {}", dst.display()))?;
-            }
-        }
-    }
-    builder.finish().context("finish view tar")?;
+    let entries = source.walk().context("walk view source for packing")?;
+    let entries = entries.filter_map(|entry| {
+        let entry = entry.context("read view source entry while packing");
+        entry.and_then(|entry| mapping.rewrite(entry)).transpose()
+    });
+    super::tar::pack_entries(entries, w)?;
     Ok(())
 }
 

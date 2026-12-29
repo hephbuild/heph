@@ -10,7 +10,7 @@ workspace = true
 hcore = { package = "core", path = "../core" }
 hmodel = { package = "model", path = "../model" }
 hplugin = { package = "plugin", path = "../plugin" }
-hdriver-support = { package = "driver-support", path = "../driver-support" }
+hdriver-support = { package = "driver-support", path = "../driver-support", features = ["in-tree"] }
 anyhow = "1.0.104"
 serde = { version = "1", features = ["derive"] }
 async-trait = "0.1.92"

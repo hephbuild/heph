@@ -6,6 +6,12 @@ edition = "2024"
 [lints]
 workspace = true
 
+[features]
+# `InputList::by_file`, for the unit tests of the drivers that read a list.
+test-support = []
+# See `plugin`'s.
+in-tree = ["hexecrunner/in-tree", "hplugin/in-tree"]
+
 [dependencies]
 hcore = { package = "core", path = "../core" }
 hmodel = { package = "model", path = "../model" }
@@ -40,4 +46,6 @@ memchr = "2.8"
 libc = "0.2"
 
 [dev-dependencies]
+hexecrunner = { package = "execrunner", path = "../execrunner", features = ["in-tree"] }
+hplugin = { package = "plugin", path = "../plugin", features = ["in-tree"] }
 tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "macros", "time"] }

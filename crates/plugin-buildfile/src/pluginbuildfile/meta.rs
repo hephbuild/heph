@@ -396,6 +396,7 @@ pub(crate) fn check_deferrable_refs(
 fn param_ref_in(v: &htvalue::Value) -> Option<&str> {
     match v {
         htvalue::Value::String(s) => s.contains(PARAM_REF).then_some(s.as_str()),
+        htvalue::Value::Template(t) => t.text().contains(PARAM_REF).then_some(t.text()),
         htvalue::Value::List(l) => l.iter().find_map(param_ref_in),
         htvalue::Value::Map(m) => m.iter().find_map(|(k, v)| {
             if k.contains(PARAM_REF) {

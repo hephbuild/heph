@@ -1511,6 +1511,13 @@ mod tests {
         };
         assert_eq!(dests(staged(&[&b, &a])), ["app/a", "app/b"]);
         assert_eq!(dests(staged(&[&a, &b])), ["app/a", "app/b"]);
+        // Nor is it when a plugin on the numbered protocol lists them.
+        let mut by_file = staged(&[&a, &b]);
+        for m in &mut by_file.inputs {
+            let list = m.require_list_path().expect("a list").by_file();
+            m.list_path = Some(list.expect("by file"));
+        }
+        assert_eq!(dests(by_file), ["app/a", "app/b"]);
 
         let mut twice = staged(&[&a, &b, &a]);
         for m in &mut twice.inputs {

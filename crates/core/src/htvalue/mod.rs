@@ -1,3 +1,4 @@
+use crate::references::Template;
 use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -5,6 +6,7 @@ use std::collections::HashMap;
 pub mod signature;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub enum Value {
     String(String),
     Bool(bool),
@@ -14,6 +16,20 @@ pub enum Value {
     Null(),
     Map(HashMap<String, Value>),
     List(Vec<Value>),
+    /// An option string in which heph found a reference, split. heph's walk
+    /// puts it in place of the [`Value::String`] before a driver parses its
+    /// config, and nothing else makes one.
+    ///
+    /// Every encoding of it is that of its text: it hashes, prints and
+    /// serializes as the string it stands for. It is a shape of its own only
+    /// for the option decoder, which refuses it in a field that takes no
+    /// reference. It reads back from its encoding as a string.
+    #[serde(rename(serialize = "String"), skip_deserializing)]
+    Template(#[serde(serialize_with = "template_as_text")] Box<Template>),
+}
+
+fn template_as_text<S: serde::Serializer>(t: &Template, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(t.text())
 }
 
 /// The most chars [`Value::render`] writes before it cuts the rest to `…`.
@@ -55,10 +71,12 @@ impl Value {
             (V::Int(x), V::Int(y)) => x == y,
             (V::Uint(x), V::Uint(y)) => x == y,
             (V::Null(), V::Null()) => true,
+            (V::Template(x), V::Template(y)) => x == y,
             // Listed rather than `_`, so a new variant fails to compile until
             // it gets its own arm above.
             (
-                V::Float(_)
+                V::Template(_)
+                | V::Float(_)
                 | V::Map(_)
                 | V::List(_)
                 | V::String(_)
@@ -91,6 +109,7 @@ fn push_capped(out: &mut String, s: &str) -> Result<(), Capped> {
 fn write_value(v: &Value, out: &mut String) -> Result<(), Capped> {
     match v {
         Value::String(s) => push_capped(out, &quote_str(s)),
+        Value::Template(t) => push_capped(out, &quote_str(t.text())),
         Value::Bool(true) => push_capped(out, "true"),
         Value::Bool(false) => push_capped(out, "false"),
         Value::Int(i) => push_capped(out, &i.to_string()),
@@ -169,10 +188,14 @@ fn render_float(f: f64) -> String {
     }
 }
 
+/// A [`Value::Template`] is its text here, and in the parsers below: whether
+/// a field takes a reference is for the option decoder to say
+/// (`hplugin::htspec`), which sees the reference in the text.
 pub fn parse_string(v: &Value) -> anyhow::Result<Option<String>> {
     match v {
         Value::Null() => Ok(None),
         Value::String(s) => Ok(Some(s.clone())),
+        Value::Template(t) => Ok(Some(t.text().to_owned())),
         v => Err(anyhow::anyhow!(
             "invalid: expected string, got: {}",
             v.render()
@@ -194,6 +217,7 @@ pub fn parse_strings(v: &Value) -> anyhow::Result<Vec<String>> {
                 }
             }),
         Value::String(s) => Ok(vec![s.clone()]),
+        Value::Template(t) => Ok(vec![t.text().to_owned()]),
         v => Err(anyhow::anyhow!(
             "invalid: expected string or [string], got: {}",
             v.render()
@@ -216,10 +240,12 @@ pub fn parse_map_string_strings(v: &Value) -> anyhow::Result<HashMap<String, Vec
             .map(|(k, v)| parse_strings(v).map(|ss| (k.clone(), ss)))
             .collect(),
         // A list with a bad element reports the whole value, not the element.
-        Value::Null() | Value::String(_) | Value::List(_) => match parse_strings(v) {
-            Ok(ss) => Ok(HashMap::from([(String::new(), ss)])),
-            Err(_) => Err(map_mismatch(v)),
-        },
+        Value::Null() | Value::String(_) | Value::Template(_) | Value::List(_) => {
+            match parse_strings(v) {
+                Ok(ss) => Ok(HashMap::from([(String::new(), ss)])),
+                Err(_) => Err(map_mismatch(v)),
+            }
+        }
         v => Err(map_mismatch(v)),
     }
 }
@@ -252,6 +278,7 @@ pub fn parse_map_string_string(v: &Value) -> anyhow::Result<HashMap<String, Stri
     match v {
         Value::Null() => Ok(HashMap::new()),
         Value::String(s) => Ok(HashMap::from([(String::new(), s.clone())])),
+        Value::Template(t) => Ok(HashMap::from([(String::new(), t.text().to_owned())])),
         Value::Map(m) => m
             .iter()
             .filter_map(|(k, v)| match parse_string(v) {
@@ -385,6 +412,76 @@ mod tests {
 
     fn s(v: &str) -> Value {
         Value::String(v.to_string())
+    }
+
+    const REF: &str = "a\"b ${read://a:b} $$";
+
+    fn template() -> Value {
+        Value::Template(Box::new(Template::of(REF).expect("holds a reference")))
+    }
+
+    /// The arm is boxed: every config of every target would grow otherwise.
+    #[test]
+    fn value_size_is_unchanged() {
+        #[expect(dead_code, reason = "only its size is asked for")]
+        enum Before {
+            String(String),
+            Bool(bool),
+            Float(f64),
+            Int(i64),
+            Uint(u64),
+            Null(),
+            Map(HashMap<String, Value>),
+            List(Vec<Value>),
+        }
+        assert_eq!(size_of::<Value>(), size_of::<Before>());
+    }
+
+    /// What encodes a value encodes a template as the string it stands for:
+    /// its JSON, which reads back as a string, and what `render` prints.
+    #[test]
+    fn a_template_encodes_as_its_text() {
+        for wrap in [
+            |v| v,
+            |v| Value::List(vec![v]),
+            |v| Value::Map(HashMap::from([("k".to_owned(), v)])),
+        ] as [fn(Value) -> Value; 3]
+        {
+            let (t, text) = (wrap(template()), wrap(s(REF)));
+            assert_eq!(t.render(), text.render());
+            let json = serde_json::to_string(&t).expect("encode");
+            assert_eq!(json, serde_json::to_string(&text).expect("encode"));
+            let back: Value = serde_json::from_str(&json).expect("decode");
+            assert!(back.same(&text), "{back:?}");
+        }
+        assert!(template().same(&template()));
+        assert!(!template().same(&s(REF)));
+    }
+
+    /// Every parser reads a template as it reads its text.
+    #[test]
+    fn a_template_parses_as_its_text() {
+        let (t, text) = (template(), s(REF));
+        assert_eq!(parse_string(&t).unwrap(), parse_string(&text).unwrap());
+        assert_eq!(parse_strings(&t).unwrap(), parse_strings(&text).unwrap());
+        assert_eq!(
+            parse_strings(&Value::List(vec![t.clone()])).unwrap(),
+            strs(&[REF])
+        );
+        assert_eq!(
+            parse_map_string_strings(&t).unwrap(),
+            parse_map_string_strings(&text).unwrap()
+        );
+        assert_eq!(
+            parse_map_string_string(&t).unwrap(),
+            parse_map_string_string(&text).unwrap()
+        );
+        let nested = |v| map(vec![("k", map(vec![("g", v)]))]);
+        assert_eq!(
+            parse_map_string_map_string_strings(&nested(t.clone())).unwrap(),
+            parse_map_string_map_string_strings(&nested(text.clone())).unwrap()
+        );
+        assert_eq!(err(parse_bool(&t)), err(parse_bool(&text)));
     }
 
     #[test]

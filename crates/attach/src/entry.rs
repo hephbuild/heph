@@ -11,6 +11,7 @@ use std::sync::Arc;
 /// An entry as declared, before any check: what a BUILD file's string or
 /// `heph.core.attach(...)` call, or a plugin's response, says.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct AttachDecl {
     pub files: Vec<String>,
     pub line: Option<u32>,
@@ -28,6 +29,26 @@ impl AttachDecl {
             ..Self::default()
         }
     }
+
+    pub fn with_files(mut self, files: Vec<String>) -> Self {
+        self.files = files;
+        self
+    }
+
+    pub fn with_line(mut self, line: u32) -> Self {
+        self.line = Some(line);
+        self
+    }
+
+    pub fn with_pattern(mut self, pattern: impl Into<String>) -> Self {
+        self.pattern = Some(pattern.into());
+        self
+    }
+
+    pub fn with_bind(mut self, bind: BTreeMap<String, String>) -> Self {
+        self.bind = bind;
+        self
+    }
 }
 
 /// A checked entry.
@@ -44,6 +65,7 @@ pub struct AttachEntry {
 
 /// Where an entry places its rows.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub enum EntryKind {
     /// One `file` row per matching file.
     File,

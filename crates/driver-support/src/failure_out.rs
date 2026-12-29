@@ -54,7 +54,8 @@ use std::path::{Component, Path, PathBuf};
 
 /// The name prefix of a `failure_out` tar (`failureout-<hashin>-out-….tar`)
 /// under the sandbox's `heph-collect-artifacts/`. An `out` tar's name starts
-/// with its hex `hashin`, and a write-back's with `writeback-`, so none meet.
+/// with its hex `hashin` or `unkeyed`, and a write-back's with `writeback-`, so
+/// none meet.
 pub const FAILURE_OUT_TAR_PREFIX: &str = "failureout-";
 
 /// Whether a failed run keeps its `failure_out`: [`kept_failure_exit`], or a
@@ -106,6 +107,8 @@ impl FailureOutMatch {
                         m.globs.push(g);
                     }
                 }
+                #[cfg(not(feature = "in-tree"))]
+                _ => {}
             }
         }
         m
@@ -157,7 +160,8 @@ pub fn writes_back_on_failure(mode: &CodegenMode) -> bool {
     matches!(
         mode,
         CodegenMode::InPlace {
-            write_on_failure: true
+            write_on_failure: true,
+            ..
         }
     )
 }
@@ -216,7 +220,7 @@ pub fn write_back_on_failure_exit(
 pub async fn keep_failure_write_back(
     err: anyhow::Error,
     target: &TargetDef,
-    hashin: &str,
+    hashin: Option<&str>,
     shell: bool,
     ctoken: &(dyn Cancellable + Send + Sync),
     ws_dir: &Path,
@@ -230,7 +234,7 @@ pub async fn keep_failure_write_back(
     }
     let outputs = target.outputs.clone();
     let excluded = FailureOutMatch::new(&target.failure_outputs);
-    let hashin = hashin.to_owned();
+    let hashin = crate::driver_managed::tar_key(hashin).to_owned();
     let (ws_dir, tar_parent) = (ws_dir.to_path_buf(), tar_parent.to_path_buf());
     let stage_dir = stage_dir.map(Path::to_path_buf);
     let collected = crate::stop::run_blocking(ctoken, move |stop| {
@@ -282,7 +286,7 @@ pub async fn keep_failure_write_back(
 pub async fn keep_failure_outputs(
     err: anyhow::Error,
     outputs: &[FailureOutput],
-    hashin: &str,
+    hashin: Option<&str>,
     shell: bool,
     ctoken: &(dyn Cancellable + Send + Sync),
     ws_dir: &Path,
@@ -294,7 +298,7 @@ pub async fn keep_failure_outputs(
     }
     let timed_out = ctoken.timed_out();
     let outputs = outputs.to_vec();
-    let hashin = hashin.to_owned();
+    let hashin = crate::driver_managed::tar_key(hashin).to_owned();
     let mut roots = Vec::with_capacity(follow_roots.len() + 1);
     roots.push(ws_dir.to_path_buf());
     roots.extend_from_slice(follow_roots);
@@ -329,6 +333,8 @@ pub async fn keep_failure_outputs(
 fn plain_content(content: &Content) -> Option<&Content> {
     let raw = match content {
         Content::FilePath(p) | Content::DirPath(p) | Content::Glob(p) => p,
+        #[cfg(not(feature = "in-tree"))]
+        _ => return None,
     };
     if is_plain_relative(Path::new(raw)) {
         Some(content)
@@ -1080,7 +1086,7 @@ mod tests {
                 let err = keep_failure_outputs(
                     anyhow::Error::new(hplugin::error::CancelledError),
                     &outputs,
-                    "abc",
+                    Some("abc"),
                     false,
                     &token,
                     &ws,

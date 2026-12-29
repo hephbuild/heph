@@ -26,7 +26,7 @@ use async_trait::async_trait;
 use hcore::hasync::Cancellable;
 use hcore::htvalue::Value;
 use hdriver_support::driver_managed::{
-    ManagedDriver, ManagedRunInput, ManagedRunRequest, ManagedRunResponse,
+    InputList, ManagedDriver, ManagedRunInput, ManagedRunRequest, ManagedRunResponse,
 };
 use hdriver_support::run_log::Streams;
 use hmodel::htaddr::Addr;
@@ -443,24 +443,24 @@ impl ManagedDriver for GoLinkDriver {
     }
 }
 
-/// Each origin's list file: the first input of an origin that has one. One
+/// Each origin's list: that of the first input of an origin that has one. One
 /// pass over the inputs, so each lookup after it is constant time (D2).
-fn list_paths_by_origin(inputs: &[ManagedRunInput]) -> HashMap<&str, &Path> {
-    let mut out: HashMap<&str, &Path> = HashMap::with_capacity(inputs.len());
+fn lists_by_origin(inputs: &[ManagedRunInput]) -> HashMap<&str, &InputList> {
+    let mut out: HashMap<&str, &InputList> = HashMap::with_capacity(inputs.len());
     for m in inputs {
-        if let Some(list) = m.list_path.as_deref() {
+        if let Some(list) = m.list_path.as_ref() {
             out.entry(m.input.origin_id.as_str()).or_insert(list);
         }
     }
     out
 }
 
-/// The list file staging each lib's archive, in `libs` order. Pure, and
-/// linear in the number of libs.
+/// The list with each lib's archive, in `libs` order. Pure, and linear in the
+/// number of libs.
 fn pair_archives<'d, 'l>(
     libs: &'d [LinkLib],
-    lists: &HashMap<&str, &'l Path>,
-) -> anyhow::Result<Vec<(&'d str, &'l Path)>> {
+    lists: &HashMap<&str, &'l InputList>,
+) -> anyhow::Result<Vec<(&'d str, &'l InputList)>> {
     libs.iter()
         .map(|lib| {
             let origin = dep_origin(&import_path_to_dep_group(&lib.import_path));
@@ -476,13 +476,21 @@ fn pair_archives<'d, 'l>(
 }
 
 /// The one archive a dep's list names.
-fn listed_archive(list: &Path, producer: &str, ws: &Path) -> anyhow::Result<std::path::PathBuf> {
+fn listed_archive(
+    list: &InputList,
+    producer: &str,
+    ws: &Path,
+) -> anyhow::Result<std::path::PathBuf> {
     one_listed(list, producer, ws, "archive", |_| true)
 }
 
 /// The importcfg: one `packagefile <import>=<archive>` per lib, in `libs`
 /// order (sorted by import path). `ws` is the sandbox's workspace dir.
-fn importcfg(libs: &[LinkLib], lists: &HashMap<&str, &Path>, ws: &Path) -> anyhow::Result<String> {
+fn importcfg(
+    libs: &[LinkLib],
+    lists: &HashMap<&str, &InputList>,
+    ws: &Path,
+) -> anyhow::Result<String> {
     use std::fmt::Write as _;
     let pairs = pair_archives(libs, lists)?;
     let mut out = String::new();
@@ -567,7 +575,7 @@ impl GoLinkDriver {
         let def = req.request.target.def_de::<GoLinkDef>();
 
         use crate::plugingo::toolchain::Toolchain;
-        let runner = super::runner::runner_ref(req.request.request_id, def.runner.as_ref());
+        let runner = super::runner::runner_ref(&req.request, def.runner.as_ref());
         // The linker is found under GOROOT; `go` itself is never run here.
         let crate::plugingo::toolchain::GoToolchain { goroot, .. } =
             crate::plugingo::toolchain::resolve_consumer_toolchain(
@@ -607,7 +615,7 @@ impl GoLinkDriver {
             env.insert("PATH".to_string(), v);
         }
 
-        let lists = list_paths_by_origin(&req.inputs);
+        let lists = lists_by_origin(&req.inputs);
         let cfg = importcfg(&def.libs, &lists, &req.sandbox_ws_dir)?;
         let importcfg_path = work.join("importcfg");
         std::fs::write(&importcfg_path, cfg).context("write importcfg")?;
@@ -956,13 +964,15 @@ mod tests {
                     // Never read: the lookup goes through the list file.
                     content: Arc::new(hcore::hartifactcontent::FileContent::new("unused")),
                 },
+                hash: Default::default(),
                 origin_id: origin.to_string(),
                 source_addr: hmodel::htaddr::parse_addr("//dep:x").expect("addr"),
                 filters: vec![],
                 annotations: Default::default(),
             },
-            list_path: Some(list),
+            list_path: Some(list.into()),
             unpack_root: std::path::PathBuf::new(),
+            stage: None,
         }
     }
 
@@ -1070,10 +1080,9 @@ mod tests {
             let id = "t".to_string();
             let mut request = hplugin::driver::RunRequest::new(&id, def, self.dir.path());
             for (raw, v) in deferred {
-                request.deferred.insert(
-                    raw.to_string(),
-                    hplugin::driver::DeferredValue::Ready(v.to_string()),
-                );
+                request
+                    .deferred
+                    .insert(raw.to_string(), hplugin::driver::DeferredValue::ready(*v));
             }
             let req = ManagedRunRequest {
                 request,
@@ -1285,7 +1294,7 @@ mod tests {
                 let list = inputs
                     .iter()
                     .find(|m| m.input.origin_id == dep_origin(&group))
-                    .and_then(|m| m.list_path.clone())
+                    .and_then(|m| m.list_path.as_ref()?.file())
                     .expect("the group's list");
                 let lines = order.map(|a| sb.ws().join(a).display().to_string());
                 std::fs::write(list, lines.join("\n")).expect("write list");
@@ -1346,8 +1355,9 @@ mod tests {
             .iter()
             .map(|l| dep_origin(&import_path_to_dep_group(&l.import_path)))
             .collect();
-        let path = Path::new("/l");
-        let lists: HashMap<&str, &Path> = origins.iter().map(|o| (o.as_str(), path)).collect();
+        let list = InputList::File("/l".into());
+        let lists: HashMap<&str, &InputList> =
+            origins.iter().map(|o| (o.as_str(), &list)).collect();
         let start = std::time::Instant::now();
         let pairs = pair_archives(&libs, &lists).expect("pair");
         let took = start.elapsed();

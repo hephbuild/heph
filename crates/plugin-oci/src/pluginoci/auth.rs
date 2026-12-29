@@ -29,8 +29,7 @@
 
 use anyhow::Context as _;
 use hcore::hasync::Cancellable;
-use hplugin::driver::CredentialMount;
-use hplugin::driver::targetdef::TargetDef;
+use hplugin::driver::{CredentialMount, RunDef};
 use oci_client::secrets::RegistryAuth;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -78,7 +77,7 @@ impl<'a> RegistryCredentials<'a> {
     /// declared identity into none, and the 401 that follows would point at
     /// the registry rather than at the lost mount.
     pub(crate) fn for_run(
-        target: &TargetDef,
+        target: RunDef<'_>,
         ambient: bool,
         mounts: &'a [CredentialMount],
         cwd: &'a Path,
@@ -450,6 +449,7 @@ pub(crate) mod tests {
     use super::*;
     use hcore::hasync::StdCancellationToken;
     use hmodel::htaddr::parse_addr;
+    use hplugin::driver::targetdef::TargetDef;
 
     /// A presented credential the way the host writes one for
     /// `heph.oci.docker(registries)`: a `DOCKER_CONFIG` naming `heph`, and a
@@ -520,9 +520,15 @@ pub(crate) mod tests {
     async fn resolve(mounts: &[CredentialMount], registry: &str) -> anyhow::Result<RegistryAuth> {
         let cwd = tempfile::tempdir().expect("tempdir");
         let ctoken = StdCancellationToken::new();
-        RegistryCredentials::for_run(&def(mounts.len()), false, mounts, cwd.path(), &ctoken)?
-            .resolve(registry)
-            .await
+        RegistryCredentials::for_run(
+            (&def(mounts.len())).into(),
+            false,
+            mounts,
+            cwd.path(),
+            &ctoken,
+        )?
+        .resolve(registry)
+        .await
     }
 
     /// The whole round trip: the shim is called with `get`, is told the
@@ -608,10 +614,11 @@ pub(crate) mod tests {
     fn declared_credentials_without_mounts_are_refused() {
         let cwd = tempfile::tempdir().expect("tempdir");
         let ctoken = StdCancellationToken::new();
-        let err = match RegistryCredentials::for_run(&def(1), false, &[], cwd.path(), &ctoken) {
-            Ok(_) => panic!("must refuse"),
-            Err(e) => format!("{e:#}"),
-        };
+        let err =
+            match RegistryCredentials::for_run((&def(1)).into(), false, &[], cwd.path(), &ctoken) {
+                Ok(_) => panic!("must refuse"),
+                Err(e) => format!("{e:#}"),
+            };
         assert!(err.contains("//img:app"), "{err}");
         assert!(err.contains("host presented 0"), "{err}");
     }
@@ -920,7 +927,7 @@ pub(crate) mod tests {
         let blobs = tempfile::tempdir().expect("tempdir");
         let ctoken = StdCancellationToken::new();
         let creds = RegistryCredentials::for_run(
-            &def(1),
+            (&def(1)).into(),
             false,
             std::slice::from_ref(mount),
             cwd.path(),
@@ -977,11 +984,11 @@ pub(crate) mod tests {
         let cwd = tempfile::tempdir().expect("tempdir");
         let ctoken = StdCancellationToken::new();
         assert!(matches!(
-            RegistryCredentials::for_run(&def(0), false, &[], cwd.path(), &ctoken),
+            RegistryCredentials::for_run((&def(0)).into(), false, &[], cwd.path(), &ctoken),
             Ok(RegistryCredentials::None)
         ));
         assert!(matches!(
-            RegistryCredentials::for_run(&def(0), true, &[], cwd.path(), &ctoken),
+            RegistryCredentials::for_run((&def(0)).into(), true, &[], cwd.path(), &ctoken),
             Ok(RegistryCredentials::Ambient)
         ));
     }
@@ -994,8 +1001,8 @@ pub(crate) mod tests {
         let cwd = tempfile::tempdir().expect("tempdir");
         let blobs = tempfile::tempdir().expect("tempdir");
         let ctoken = StdCancellationToken::new();
-        let creds =
-            RegistryCredentials::for_run(&def(0), false, &[], cwd.path(), &ctoken).expect("none");
+        let creds = RegistryCredentials::for_run((&def(0)).into(), false, &[], cwd.path(), &ctoken)
+            .expect("none");
         let err = super::super::registry::pull_layout(
             &format!("{}/acme/app:1", stub.host()),
             &super::super::pull::PlatformSelect::Only(vec!["linux/amd64".to_string()]),
@@ -1017,7 +1024,7 @@ pub(crate) mod tests {
         let mount = CredentialMount::default();
         assert!(
             RegistryCredentials::for_run(
-                &def(1),
+                (&def(1)).into(),
                 true,
                 std::slice::from_ref(&mount),
                 cwd.path(),

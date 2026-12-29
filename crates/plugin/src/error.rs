@@ -30,6 +30,8 @@ pub struct DriverNotFound {
     /// The registered drivers of the plugin `driver` names (`archive` →
     /// `archive.create`, `archive.extract`), sorted.
     pub of_plugin: Vec<String>,
+    /// Why the plugin of that name is loaded without its drivers, if it is.
+    pub left_out: Option<String>,
 }
 
 /// The most of a plugin's drivers an unknown-driver error lists.
@@ -57,7 +59,19 @@ impl DriverNotFound {
             driver: driver.to_owned(),
             nearest,
             of_plugin,
+            left_out: None,
         }
+    }
+
+    /// The same, where its plugin is loaded without its drivers: then that is
+    /// why, and another driver's name is no help.
+    #[must_use]
+    pub fn left_out(mut self, why: Option<&str>) -> Self {
+        if let Some(why) = why {
+            self.nearest.clear();
+            self.left_out = Some(why.to_owned());
+        }
+        self
     }
 
     /// The error, with a [`Diagnostic`](crate::diagnostic::Diagnostic)
@@ -76,10 +90,11 @@ impl DriverNotFound {
     }
 
     fn headline(&self) -> String {
-        format!(
-            "driver not found: {}",
-            hcore::diagnostic::escape_control(&self.driver)
-        )
+        let driver = hcore::diagnostic::escape_control(&self.driver);
+        match &self.left_out {
+            Some(why) => format!("driver not found: {driver}: {why}"),
+            None => format!("driver not found: {driver}"),
+        }
     }
 
     /// "plugin `archive` has drivers: archive.create, archive.extract".
@@ -447,11 +462,17 @@ impl std::error::Error for ShellNeedsSingleTarget {}
 /// pass through that member, the rest not known: a plugin's `get` whose cycle
 /// crossed the seam naming no path, for one.
 #[derive(Debug, Clone)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct CycleError {
     pub path: Vec<Addr>,
 }
 
 impl CycleError {
+    /// The cycle along `path`, empty where nobody knows it.
+    pub const fn new(path: Vec<Addr>) -> Self {
+        Self { path }
+    }
+
     /// A cycle known only to pass through `addr`.
     pub fn through(addr: Addr) -> Self {
         Self { path: vec![addr] }
@@ -706,8 +727,15 @@ impl MissingDep {
 /// `FileEvalFailed` on a chain is the innermost: the file that is actually
 /// broken.
 #[derive(Debug, Clone)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct FileEvalFailed {
     pub file: std::sync::Arc<str>,
+}
+
+impl FileEvalFailed {
+    pub fn new(file: impl Into<std::sync::Arc<str>>) -> Self {
+        Self { file: file.into() }
+    }
 }
 
 impl fmt::Display for FileEvalFailed {
@@ -732,10 +760,10 @@ impl std::error::Error for FileEvalFailed {}
 /// existed, and a failure that is not a child's exit — and then the message
 /// says `status`.
 ///
-/// `#[non_exhaustive]`: built with [`ProcessFailed::new`] outside this crate,
-/// so a later field is not a source break.
+/// `#[non_exhaustive]` in a plugin author's build: built with
+/// [`ProcessFailed::new`] there, so a later field is not a source break.
 #[derive(Debug, Clone)]
-#[non_exhaustive]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct ProcessFailed {
     pub status: String,
     pub exit: Option<Exit>,
@@ -827,10 +855,10 @@ impl std::error::Error for RunHints {}
 /// [`FailureArtifacts`] context they were on the plugin's side. The status
 /// stays readable through [`process_exit`].
 ///
-/// `#[non_exhaustive]`: built with [`RemoteProcessFailed::new`] outside this
-/// crate, so a later field is not a source break.
+/// `#[non_exhaustive]` in a plugin author's build: built with
+/// [`RemoteProcessFailed::new`] there, so a later field is not a source break.
 #[derive(Debug, Clone)]
-#[non_exhaustive]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct RemoteProcessFailed {
     pub message: String,
     pub exit: Exit,
@@ -1260,16 +1288,51 @@ impl fmt::Display for FramesElided {
 
 impl std::error::Error for FramesElided {}
 
+/// How the target's own process ended, said beside the error by whoever ran it.
+/// `None`: this failure is another one, whatever exits its chain holds. They
+/// are those of other programs that the driver ran.
+///
+/// Decides over every [`ProcessFailed`] below it. Data, not a cause: its
+/// `Display` is empty, like [`FailureArtifacts`]'s. Attach it with
+/// [`with_run_exit`]; [`process_exit`] goes by it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunExit(pub Option<Exit>);
+
+impl fmt::Display for RunExit {
+    fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        Ok(())
+    }
+}
+
+impl std::error::Error for RunExit {}
+
+/// `err` as the failure of a run whose process ended with `exit`, or that
+/// failed for another reason. See [`RunExit`].
+pub fn with_run_exit(err: anyhow::Error, exit: Option<Exit>) -> anyhow::Error {
+    err.context(RunExit(exit))
+}
+
 /// The structured exit status anywhere in `err`'s chain: a [`ProcessFailed`]
 /// from an in-process driver, or a [`RemoteProcessFailed`] from a cdylib.
 /// `None` when no process exit is behind the failure, or the driver that
 /// produced it predates [`ProcessFailed::exit`]. A surfaced
-/// [`TargetFailure`] answers from its record's exit.
+/// [`TargetFailure`] answers from its record's exit. Where a [`RunExit`] is
+/// there, nothing below it is asked.
 pub fn process_exit(err: &anyhow::Error) -> Option<Exit> {
     // Through the walker: a failure a memoizer shared, or one under a stage
     // frame, has its process behind a `SharedAnyhow` that `chain()` stops at.
+    let mut said_none: Option<&anyhow::Error> = None;
     hcore::hmemoizer::walk(err, &mut |f| {
-        let exit = if let Some(pf) = f.downcast_ref::<ProcessFailed>() {
+        // The failure beside it in an aggregate still answers for itself.
+        if said_none.is_some_and(|level| std::ptr::eq(level, f.level())) {
+            return std::ops::ControlFlow::Continue(());
+        }
+        let exit = if let Some(RunExit(said)) = f.downcast_ref::<RunExit>() {
+            if said.is_none() {
+                said_none = Some(f.level());
+            }
+            *said
+        } else if let Some(pf) = f.downcast_ref::<ProcessFailed>() {
             pf.exit
         } else if let Some(r) = f.downcast_ref::<RemoteProcessFailed>() {
             Some(r.exit)
@@ -2246,6 +2309,31 @@ mod tests {
             "the remote failure renders as its message, nothing added"
         );
         assert_eq!(process_exit(&anyhow::anyhow!("boom")), None);
+    }
+
+    /// What the run says of its process decides, not an exit in the chain.
+    #[test]
+    fn a_runs_own_exit_decides() {
+        let helper = || {
+            let failed = ProcessFailed::new("exit status: 3", Some(Exit::Code(3)));
+            anyhow::Error::new(failed).context("asking git")
+        };
+        let other = with_run_exit(helper(), None).context("driver run");
+        assert_eq!(process_exit(&other), None);
+        assert_eq!(
+            hcore::hmemoizer::chain_message(&other),
+            "driver run: asking git: process exited with status 3"
+        );
+        let own = with_run_exit(helper(), Some(Exit::Code(4))).context("driver run");
+        assert_eq!(process_exit(&own), Some(Exit::Code(4)));
+        let bare = with_run_exit(anyhow::anyhow!("boom"), Some(Exit::Signal(9)));
+        assert_eq!(process_exit(&bare), Some(Exit::Signal(9)));
+
+        // Under a memoizer's wrapper, and beside a failure that has an exit.
+        let nested = hcore::hmemoizer::nest(with_run_exit(helper(), None)).context("a stage");
+        assert_eq!(process_exit(&nested), None);
+        let both = hcore::hmemoizer::MultiError(vec![nested, helper()]);
+        assert_eq!(process_exit(&both.into()), Some(Exit::Code(3)));
     }
 
     #[test]

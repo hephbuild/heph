@@ -20,9 +20,14 @@ pub(super) struct State {
     pub parts: usize,
     /// Each request's `Authorization` header, empty when absent.
     pub auth: Vec<String>,
+    /// Each request's method and target, as it was sent.
+    pub targets: Vec<String>,
     /// A private bucket: a request with no `Authorization` header is
     /// answered 401, as GCS answers an anonymous one.
     pub private: bool,
+    /// The status every request is answered with, when set. The body quotes
+    /// the request's target.
+    pub always: Option<&'static str>,
 }
 
 /// A running fake: its base URL, to set as the store's `base_url`.
@@ -59,6 +64,7 @@ impl FakeGcs {
 /// One parsed request.
 struct Request {
     method: String,
+    target: String,
     path: String,
     query: BTreeMap<String, String>,
     auth: String,
@@ -106,6 +112,7 @@ async fn read_request(sock: &mut TcpStream) -> Option<Request> {
     let url = url::Url::parse(&format!("http://fake{target}")).ok()?;
     Some(Request {
         method,
+        target: target.to_owned(),
         path: url.path().to_owned(),
         query: url.query_pairs().into_owned().collect(),
         auth,
@@ -157,6 +164,10 @@ fn object_headers(size: usize) -> Vec<(&'static str, String)> {
 fn respond(req: &Request, bucket: &str, state: &Mutex<State>) -> Response {
     let mut st = state.lock().expect("fake gcs state");
     st.auth.push(req.auth.clone());
+    st.targets.push(format!("{} {}", req.method, req.target));
+    if let Some(status) = st.always {
+        return (status, Vec::new(), req.target.clone().into_bytes());
+    }
     if st.private && req.auth.is_empty() {
         let body = "<Error><Code>AccessDenied</Code><Message>Anonymous caller does not have \
                     storage.objects.get access.</Message></Error>";

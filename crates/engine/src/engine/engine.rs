@@ -6,6 +6,7 @@ use crate::engine::hook::Hook as SDKHook;
 use crate::engine::local_cache::LocalCache;
 use crate::engine::local_cache_mem::LocalCacheMem;
 use crate::engine::local_cache_sqlite::LocalCacheSQLite;
+use crate::engine::plugin_claims::Claimant;
 use crate::engine::provider::Provider as SDKProvider;
 use crate::engine::request_state::RequestState;
 use crate::engine::result_lock::ResultLock;
@@ -149,6 +150,20 @@ pub struct PluginParts {
     /// `<plugin>.<local>`. Only a builtin may return them: a plugin loaded
     /// from a manifest that does is refused.
     pub hosts: Vec<crate::engine::plugin_host::HostDef>,
+    /// What has to live for as long as the engine may use the plugin, opaque
+    /// to it. Dropped once the engine has ended, after its runners' shutdowns:
+    /// a native library's ends the processes the library started.
+    pub holds: Vec<Arc<dyn std::any::Any + Send + Sync>>,
+    /// The kinds of which this heph and the plugin cannot share components,
+    /// each once, and why: whoever names such a component is told.
+    pub left_out: Vec<(crate::engine::plugin_host::ComponentKind, String)>,
+}
+
+/// The plugin of a component named `<plugin>[.<local>]`.
+pub(crate) fn plugin_of(component: &str) -> &str {
+    component
+        .split_once('.')
+        .map_or(component, |(plugin, _)| plugin)
 }
 
 impl PluginParts {
@@ -386,11 +401,18 @@ pub struct Engine {
 
     /// Credential presenters, by component (`<plugin>.<local>`), each with the
     /// declaration it gave at registration, already checked.
-    pub(crate) presenters: crate::engine::credential_presenter::PresenterRegistry,
+    /// Shared with each command flight, which holds the engine weakly.
+    pub(crate) presenters: Arc<crate::engine::credential_presenter::PresenterRegistry>,
 
     /// Credential source kinds, by component (`<plugin>.<local>`).
     pub(crate) credential_sources:
         HashMap<String, Arc<dyn hplugin::credential::source::CredentialSource>>,
+    /// Plugin → why it is loaded without its drivers, and its sources
+    /// ([`PluginParts::left_out`]).
+    drivers_left_out: HashMap<String, String>,
+    sources_left_out: HashMap<String, String>,
+    /// What each of them answered when asked for its sign-in.
+    pub(crate) declared_sign_ins: crate::engine::credential::DeclaredSignIns,
     /// The locks on per-user sign-in states, made on first use: one
     /// instance, so the in-process backend excludes as the file one does.
     pub(crate) sign_in_locks: std::sync::OnceLock<crate::engine::credential_state::StateLocks>,
@@ -409,6 +431,8 @@ pub struct Engine {
     /// remote upload holding a child state — lives on to the exit-time drain.
     /// Removed when the data drops.
     pub(crate) request_ctokens: Mutex<HashMap<String, hcore::hasync::StdCancellationToken>>,
+    /// The runs going on, by run id: what the runner host answers from.
+    pub(crate) live_runs: crate::engine::execrunner_host::LiveRuns,
     /// Every exec runner this host knows, by name: `local`, `wrap`, `session`.
     ///
     /// Builtins only. A plugin that wants agent mode does not implement a
@@ -421,6 +445,9 @@ pub struct Engine {
     /// Held behind an `Arc` so `install_exec_runner_host` can hand the resolver
     /// a clone.
     pub(crate) exec_runners: Arc<hexecrunner::registry::RunnerRegistry>,
+    /// What [`Engine::close`] and `Drop` do, once between them. Shared with
+    /// each [`EngineEnding`](crate::engine::EngineEnding).
+    pub(crate) end: Arc<crate::engine::engine_end::EngineEnd>,
     /// The workspace's heph home, as resolved into the [`Config`].
     pub home: crate::engine::HomeDir,
     /// The runtime every request's memoizers spawn their computations on.
@@ -725,7 +752,9 @@ impl EngineFuse {
     }
 }
 
-/// Release anything the exec runners hold open.
+/// Release anything the exec runners hold open, within the limit of
+/// [`Engine::close`], unless that was called already. Who keeps the engine's
+/// [`ending`](Engine::ending) waits for it instead.
 ///
 /// Not left to the runners' own `Drop`: the registry is also reachable from
 /// `hexecrunner`'s process-global installed host, and Rust never runs
@@ -735,10 +764,7 @@ impl EngineFuse {
 /// reading heph's output to EOF.
 impl Drop for Engine {
     fn drop(&mut self) {
-        // Before the runners' sessions go: a detached credential flight's
-        // command may be running in one.
-        self.credential_flights.cancel();
-        self.exec_runners.shutdown_all();
+        self.end_on_drop();
     }
 }
 
@@ -1257,15 +1283,23 @@ impl Engine {
             hooks: vec![],
             presenters: Default::default(),
             credential_sources: HashMap::new(),
+            drivers_left_out: HashMap::new(),
+            sources_left_out: HashMap::new(),
+            declared_sign_ins: Default::default(),
             sign_in_locks: std::sync::OnceLock::new(),
             sign_in_generation_reads: std::sync::atomic::AtomicUsize::new(0),
             requests: Arc::new(Mutex::new(HashMap::new())),
             request_ctokens: Mutex::new(HashMap::new()),
+            live_runs: Default::default(),
+            end: Default::default(),
             exec_runners: Arc::new({
                 let mut registry = hexecrunner::registry::RunnerRegistry::with_builtins();
                 registry
                     .register(Arc::new(hexecrunner::session::SessionRunner::new()))
                     .context("register the builtin session exec runner")?;
+                // Each target's sandbox is below the home, and what its links
+                // lead to is in there or in the workspace.
+                registry.set_visible_dirs(vec![cfg.root.clone(), home.to_path_buf()]);
                 registry
             }),
             pools: {
@@ -1409,7 +1443,7 @@ impl Engine {
             use crate::engine::plugin_files::{Driver, PLUGIN_FILES_PLUGIN, Provider};
             let files = Arc::clone(&engine.plugin_files);
             engine.insert_checked_plugin(
-                PLUGIN_FILES_PLUGIN,
+                Claimant::builtin(PLUGIN_FILES_PLUGIN),
                 "the engine's plugin files".to_owned(),
                 PluginParts::default()
                     .with_provider(Box::new(Provider::new(Arc::clone(&files))))
@@ -1567,6 +1601,11 @@ impl Engine {
             self.drivers_by_name.keys().map(String::as_str),
             of_plugin.iter().map(String::as_str),
         )
+        .left_out(
+            self.drivers_left_out
+                .get(plugin_of(driver))
+                .map(String::as_str),
+        )
         .into_error()
     }
 
@@ -1704,7 +1743,7 @@ impl Engine {
         self.check_plugin_name(name, &source)?;
         let parts = build(&self.plugin_init_payload(name))
             .with_context(|| format!("constructing plugin {name:?}"))?;
-        self.insert_plugin(name, source, parts)
+        self.insert_plugin(Claimant::builtin(name), source, parts)
     }
 
     /// The one place a plugin's parts join the engine. `name` has passed
@@ -1713,22 +1752,23 @@ impl Engine {
     /// part behind.
     pub(crate) fn insert_plugin(
         &mut self,
-        name: &str,
+        by: Claimant<'_>,
         source: String,
         parts: PluginParts,
     ) -> anyhow::Result<()> {
-        self.check_plugin_name(name, &source)?;
-        self.insert_checked_plugin(name, source, parts)
+        self.check_plugin_name(by.plugin, &source)?;
+        self.insert_checked_plugin(by, source, parts)
     }
 
     /// [`Self::insert_plugin`] past the name check: for the engine's own
     /// component under a reserved name.
     fn insert_checked_plugin(
         &mut self,
-        name: &str,
+        by: Claimant<'_>,
         source: String,
         parts: PluginParts,
     ) -> anyhow::Result<()> {
+        let name = by.plugin;
         if self.function_slot.is_sealed() {
             anyhow::bail!(
                 "{source} registered after the engine sealed its function registry; every \
@@ -1746,6 +1786,8 @@ impl Engine {
             sources,
             cache_backends,
             hosts,
+            holds,
+            left_out,
         } = parts;
         if !cache_backends.is_empty() && self.remote_caches.is_finished() {
             anyhow::bail!(
@@ -1756,13 +1798,13 @@ impl Engine {
         let cache_backends = self
             .remote_caches
             .cache_backends
-            .prepare(name, cache_backends, |local| {
+            .prepare(by, cache_backends, |local| {
                 resolve_component_name(name, local, "cache backend")
             })
             .with_context(|| format!("registering the cache backends of {source}"))?;
         let presenters = self
             .presenters
-            .prepare(name, presenters, credential_decl, |local| {
+            .prepare(by, presenters, credential_decl, |local| {
                 resolve_component_name(name, local, "credential presenter")
             })
             .with_context(|| format!("registering the credential presenters of {source}"))?;
@@ -1938,15 +1980,65 @@ impl Engine {
             self.drivers_by_name.insert(driver.name.clone(), driver);
         }
         self.hooks.extend(hooks);
+        self.end.hold(holds);
         for (full, def) in host_names.into_iter().zip(hosts) {
             self.hosts.insert(full, def.host)?;
         }
-        self.presenters.insert(presenters);
+        Arc::make_mut(&mut self.presenters).insert(presenters);
         self.remote_caches.kinds = self.presenters.kinds().to_vec();
         self.remote_caches.cache_backends.insert(cache_backends);
         self.credential_sources.extend(credential_sources);
         self.plugins.insert(name.to_string(), info);
+        for (kind, why) in left_out {
+            self.leave_out(name, kind, &why)?;
+        }
         Ok(())
+    }
+
+    /// Keeps why `plugin` is loaded without its components of `kind`, where
+    /// one of them is looked up.
+    fn leave_out(
+        &mut self,
+        plugin: &str,
+        kind: crate::engine::plugin_host::ComponentKind,
+        why: &str,
+    ) -> anyhow::Result<()> {
+        use crate::engine::plugin_host::ComponentKind;
+        let of = kind.key().replace('_', " ");
+        let why = format!("plugin `{plugin}` is loaded without its {of}: {why}");
+        let handed_out = || anyhow::anyhow!("{why}, and it is registered too late to say so");
+        match kind {
+            ComponentKind::Drivers => {
+                self.drivers_left_out.insert(plugin.to_owned(), why);
+            }
+            ComponentKind::Sources => {
+                self.sources_left_out.insert(plugin.to_owned(), why);
+            }
+            ComponentKind::Functions => {
+                let functions = Arc::get_mut(&mut self.functions).ok_or_else(handed_out)?;
+                functions.leave_out(plugin, why);
+            }
+            ComponentKind::Runners => {
+                let runners = Arc::get_mut(&mut self.exec_runners).ok_or_else(handed_out)?;
+                runners.leave_out(why);
+            }
+            ComponentKind::Presenters => {
+                Arc::make_mut(&mut self.presenters).leave_out(plugin, why);
+            }
+            ComponentKind::CacheBackends => self.remote_caches.cache_backends.leave_out(why),
+            // Nobody names a hook, and no plugin is loaded without its provider.
+            ComponentKind::Hooks | ComponentKind::Providers => {}
+        }
+        Ok(())
+    }
+
+    /// The error for a credential naming the source `component`, which no
+    /// plugin registered.
+    pub(crate) fn no_source(&self, component: &str) -> anyhow::Error {
+        match self.sources_left_out.get(plugin_of(component)) {
+            Some(why) => anyhow::anyhow!("no credential source `{component}`: {why}"),
+            None => anyhow::anyhow!("no credential source `{component}` is registered"),
+        }
     }
 
     /// Every registered plugin with the full names of its components, sorted
@@ -1971,7 +2063,7 @@ impl Engine {
             .name;
         let source = format!("register_provider of provider {name:?}");
         self.insert_plugin(
-            &name,
+            Claimant::builtin(&name),
             source,
             PluginParts::default().with_provider(provider),
         )
@@ -2007,7 +2099,7 @@ impl Engine {
             drivers: vec![driver],
             ..Default::default()
         };
-        self.insert_plugin(&name, source, parts)
+        self.insert_plugin(Claimant::builtin(&name), source, parts)
     }
 
     /// Hand `hexecrunner` the resolver for this engine.
@@ -2138,7 +2230,8 @@ impl Engine {
         };
         let parts = factory(&self.plugin_init_payload(name), options)
             .with_context(|| format!("constructing builtin plugin {name:?}"))?;
-        self.insert_plugin(name, format!("builtin plugin {name:?}"), parts)
+        let source = format!("builtin plugin {name:?}");
+        self.insert_plugin(Claimant::builtin(name), source, parts)
     }
 }
 
@@ -2592,7 +2685,7 @@ mod tests {
             // A cdylib named after a builtin: both sources are named.
             let err = e
                 .insert_plugin(
-                    "fs",
+                    Claimant::loaded("fs"),
                     "cdylib plugin /p/libfs.so (manifest /p/heph-fs-plugin.json)".to_string(),
                     PluginParts::default().with_driver(Box::new(NamedDriver(""))),
                 )
@@ -2905,6 +2998,7 @@ mod tests {
                 Rendered,
             };
             struct Fixture(&'static str, Vec<HelperField>);
+            #[async_trait::async_trait]
             impl CredentialPresenter for Fixture {
                 fn name(&self) -> &str {
                     self.0
@@ -2915,7 +3009,7 @@ mod tests {
                         ..PresenterDecl::default()
                     }
                 }
-                fn present(&self, _: &PresentRequest) -> anyhow::Result<Rendered> {
+                async fn present(&self, _: &PresentRequest) -> anyhow::Result<Rendered> {
                     Ok(Rendered::default())
                 }
             }

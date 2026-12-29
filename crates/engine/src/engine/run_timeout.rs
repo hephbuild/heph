@@ -40,8 +40,9 @@
 //! process exits, so staging the inputs, preparing the runner and collecting
 //! the outputs are not timed, any more than the queue for admission,
 //! dependency resolution, or the engine's sandbox lease and credentials before
-//! `run`. A driver that does not arm it (a cdylib's, whose run the clock does
-//! not cross the seam into) is timed from the call to its `run` to its return.
+//! `run`. A driver that does not arm it (such as every one of a stabby cdylib,
+//! which the clock does not cross) is timed from the call to its `run` to its
+//! return.
 //! `--shell` never gets one: it is a person at a prompt.
 //!
 //! Nothing here reaches a hash. A limit does not change what a run that

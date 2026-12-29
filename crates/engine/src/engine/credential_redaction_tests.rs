@@ -5,7 +5,7 @@
 use super::*;
 use crate::engine::run_log::RunLogs;
 use hdriver_support::redact::{KEPT_MATERIALS, Needles};
-use hplugin_stabby::host::log_redaction_holds;
+use hplugin_host::logs::log_redaction_holds;
 
 fn token(value: &str) -> Material {
     Material {

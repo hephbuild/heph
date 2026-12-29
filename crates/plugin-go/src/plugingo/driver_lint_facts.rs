@@ -400,7 +400,7 @@ async fn run_inner(
         &HashMap::new(),
         &pkg_dir,
         &mut log,
-        super::runner::runner_ref(req.request.request_id, def.runner.as_ref()),
+        super::runner::runner_ref(&req.request, def.runner.as_ref()),
         ctoken,
     )
     .await
@@ -698,13 +698,15 @@ mod tests {
                     // Never read: the lookup goes through the list file.
                     content: Arc::new(hcore::hartifactcontent::FileContent::new("unused")),
                 },
+                hash: Default::default(),
                 origin_id: origin.to_string(),
                 source_addr: hmodel::htaddr::parse_addr("//dep:x").expect("addr"),
                 filters: vec![],
                 annotations: Default::default(),
             },
-            list_path: Some(list),
+            list_path: Some(list.into()),
             unpack_root: std::path::PathBuf::new(),
+            stage: None,
         }
     }
 

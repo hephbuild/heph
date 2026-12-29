@@ -2,14 +2,14 @@
 //! material in front of a tool, and the rules the host holds every presenter
 //! to.
 //!
-//! A presenter is **pure and synchronous**: [`CredentialPresenter::present`]
+//! A presenter is **pure**: [`CredentialPresenter::present`]
 //! returns rendered values (environment variables, file bytes, helper shim
 //! names, config sections) and never writes anything. The host writes the
 //! files at `0600` into the presentation directory, writes the helper shims
 //! into a directory it owns, and checks every name the presenter produced
 //! against the presenter's static [`PresenterDecl`] (D20). Every call into a
-//! presenter runs behind [`guarded`], so a panic fails the presentation and
-//! not the process (D25).
+//! presenter runs behind [`guarded_async`] ([`guarded`] for its declaration),
+//! so a panic at any poll fails the presentation and not the process (D25).
 //!
 //! Every type that crosses the seam is plain data (`serde` both ways), so the
 //! same calls can later be encoded across a cdylib boundary unchanged.
@@ -20,7 +20,10 @@ pub mod sign_in;
 pub mod source;
 
 use anyhow::Context as _;
+use hcore::diagnostic::escape_control;
+use hcore::htvalue::Value;
 use hcore::htvalue::signature::{ParamType, StructField};
+use hcore::suggest::{did_you_mean_text, suggest};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -47,12 +50,13 @@ pub const SKEW_MARGIN: Duration = Duration::from_secs(60);
 /// and material that leaves it unset serializes byte for byte as it did
 /// before the field existed.
 ///
-/// [`ExpiryNote`] and [`NoJwtExp`] are closed enums: a variant a newer heph
+/// [`ExpiryNote`] and [`NoJwtExp`] are closed on disk: a variant a newer heph
 /// added does not decode in an older one. The cost was accepted, as each
 /// reader fails safe: the store drops an entry it cannot decode, a miss that
 /// acquires again, and a presenter plugin's decode fails loudly with an error
 /// naming the request.
 #[derive(Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct Material {
     /// Named string values, reachable from a presentation as `${<name>}`.
     pub fields: BTreeMap<String, String>,
@@ -96,6 +100,7 @@ pub struct Material {
 /// none and nothing filled one in).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub enum ExpiryNote {
     /// A declared `ttl` (the source's or the credential's) filled it in.
     Ttl,
@@ -110,6 +115,7 @@ pub enum ExpiryNote {
 /// Why a JWT gave no expiry (R-D11). Carries no byte of the token.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub enum NoJwtExp {
     /// The named field is absent, or not a string.
     NotAString,
@@ -163,6 +169,31 @@ impl std::fmt::Debug for Material {
 }
 
 impl Material {
+    pub fn with_fields(mut self, fields: BTreeMap<String, String>) -> Self {
+        self.fields = fields;
+        self
+    }
+
+    pub fn with_files(mut self, files: BTreeMap<String, PathBuf>) -> Self {
+        self.files = files;
+        self
+    }
+
+    pub fn with_expires_at(mut self, expires_at: u64) -> Self {
+        self.expires_at = Some(expires_at);
+        self
+    }
+
+    pub fn with_env_digest(mut self, env_digest: impl Into<String>) -> Self {
+        self.env_digest = Some(env_digest.into());
+        self
+    }
+
+    pub fn with_expiry_note(mut self, expiry_note: ExpiryNote) -> Self {
+        self.expiry_note = Some(expiry_note);
+        self
+    }
+
     /// Whether this material may still be handed to a target at `now`.
     ///
     /// Material with no expiry is always usable — that is what "no expiry" means
@@ -213,6 +244,7 @@ impl Material {
 
 /// An environment variable name a presenter may produce.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub enum EnvName {
     /// Exactly this name, compared byte for byte.
     Exact(String),
@@ -241,6 +273,7 @@ impl EnvName {
 /// One material field a presenter reads, with every spelling it accepts, in
 /// the order it tries them (the first present wins).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct AcceptedField {
     pub name: String,
     pub spellings: Vec<String>,
@@ -256,6 +289,15 @@ pub struct AcceptedField {
 }
 
 impl AcceptedField {
+    pub fn new(name: impl Into<String>, spellings: Vec<String>, required: bool) -> Self {
+        Self {
+            name: name.into(),
+            spellings,
+            required,
+            hint: None,
+        }
+    }
+
     /// The same field, with `hint` for a source that does not yield it.
     #[must_use]
     pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
@@ -268,6 +310,7 @@ impl AcceptedField {
 /// every render (D20). Anything it renders that is not declared here is
 /// refused.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct PresenterDecl {
     /// Environment variables.
     pub env: Vec<EnvName>,
@@ -283,6 +326,12 @@ pub struct PresenterDecl {
     pub config_keys: Vec<String>,
     /// Files its merge writes into the consumer's presentation directory.
     pub merged_files: Vec<String>,
+    /// It merges, though it has neither [`config_keys`](Self::config_keys)
+    /// nor [`merged_files`](Self::merged_files), either of which says so by
+    /// itself: its merge only sets environment. Unset in a declaration that
+    /// has one of the two. Absent from the JSON when unset.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub merges: bool,
     /// Helper shims the host writes for it, by executable name.
     pub shims: Vec<String>,
     /// Helper shims named once per credential: each `<name>` here is
@@ -357,6 +406,7 @@ pub struct PresenterDecl {
 /// One setting a helper naming a presenter takes
 /// ([`PresenterDecl::helper_fields`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct HelperField {
     pub name: String,
     pub ty: HelperFieldType,
@@ -376,6 +426,7 @@ impl HelperField {
 /// `{"one_of": [...]}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub enum HelperFieldType {
     String,
     Bool,
@@ -433,14 +484,15 @@ fn any_helper() -> ParamType {
 /// the settings `fields` declares, in order.
 pub fn helper_dict_ty(component: &str, fields: &[HelperField]) -> ParamType {
     ParamType::Struct(
-        std::iter::once(StructField {
-            name: HELPER_PRESENTER_KEY.to_string(),
-            ty: ParamType::literal(component),
-        })
-        .chain(fields.iter().map(|f| StructField {
-            name: f.name.clone(),
-            ty: f.ty.param_type(),
-        }))
+        std::iter::once(StructField::new(
+            HELPER_PRESENTER_KEY,
+            ParamType::literal(component),
+        ))
+        .chain(
+            fields
+                .iter()
+                .map(|f| StructField::new(f.name.as_str(), f.ty.param_type())),
+        )
         .collect(),
     )
 }
@@ -465,6 +517,60 @@ pub fn helper_union<'a>(
     ParamType::union(names.chain(dicts).chain([any_helper()]).collect())
 }
 
+/// Hold `config`, a helper dict without its [`HELPER_PRESENTER_KEY`], to the
+/// settings `presenter` declares: it refuses exactly what [`helper_union`]
+/// does. For the plugin's side of the seam: a target naming the credential
+/// driver itself is not typed by the host, and its config arrives unchecked.
+///
+/// No setting is required by its declaration, so a missing one passes both.
+/// The error names the setting and the types, and never quotes a value.
+pub fn check_helper_config(
+    presenter: &str,
+    fields: &[HelperField],
+    config: &Value,
+) -> anyhow::Result<()> {
+    let config = match config {
+        Value::Map(config) => config,
+        // No config at all.
+        Value::Null() => return Ok(()),
+        _ => anyhow::bail!("the settings of the presenter `{presenter}` are not a dict"),
+    };
+    // The first by name, so the message does not depend on hash order.
+    let settings: BTreeMap<_, _> = config.iter().collect();
+    for (name, value) in settings {
+        let shown = escape_control(name);
+        let Some(field) = fields.iter().find(|f| f.name == *name) else {
+            let near = suggest(name, fields.iter().map(|f| f.name.as_str()));
+            let near = did_you_mean_text(&near).map_or(String::new(), |near| format!(" ({near})"));
+            let declared = fields
+                .iter()
+                .map(|f| format!("`{}: {}`", f.name, f.ty.param_type().render()));
+            let declared = match fields.is_empty() {
+                true => "none".to_owned(),
+                false => declared.collect::<Vec<_>>().join(", "),
+            };
+            anyhow::bail!(
+                "`helper.{shown}` is not a setting of the presenter `{presenter}`{near}: it takes \
+                 {declared}"
+            );
+        };
+        let ty = field.ty.param_type();
+        if !ty.matches(value) {
+            let got = match (&field.ty, value) {
+                // `describe_mismatch` would quote it.
+                (HelperFieldType::OneOf(_), Value::String(_)) => "another string".to_owned(),
+                _ => ty.describe_mismatch(value),
+            };
+            anyhow::bail!(
+                "`helper.{shown}` has the wrong type for the presenter `{presenter}`: expected \
+                 {}, got {got}",
+                ty.render()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// What a presenter's HTTP listener forwards to it ([`PresenterDecl::listener`]).
 ///
 /// The host binds `127.0.0.1` on a port the kernel picks, once per credential
@@ -479,6 +585,7 @@ pub fn helper_union<'a>(
 /// prove it was handed the presentation compares the
 /// [`ListenerHandle::secret`] it rendered with what a request carries there.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct ListenerDecl {
     /// Request headers handed to `serve`, by name, compared with ASCII case
     /// folded. Every other header is dropped.
@@ -499,6 +606,23 @@ pub struct ListenerDecl {
     pub unreachable_hint: String,
 }
 
+impl ListenerDecl {
+    pub fn with_headers(mut self, headers: Vec<String>) -> Self {
+        self.headers = headers;
+        self
+    }
+
+    pub fn with_body(mut self, body: bool) -> Self {
+        self.body = body;
+        self
+    }
+
+    pub fn with_unreachable_hint(mut self, unreachable_hint: impl Into<String>) -> Self {
+        self.unreachable_hint = unreachable_hint.into();
+        self
+    }
+}
+
 /// The most bytes of a request body a listener reads ([`ListenerDecl::body`]).
 pub const LISTENER_BODY_MAX_BYTES: usize = 64 * 1024;
 
@@ -509,6 +633,7 @@ pub const LISTENER_BODY_MAX_BYTES: usize = 64 * 1024;
 /// [`Material`]'s prints names only; so does that of a [`PresentRequest`]
 /// carrying it.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct ListenerHandle {
     /// `127.0.0.1:<port>`.
     pub address: String,
@@ -518,6 +643,15 @@ pub struct ListenerHandle {
     /// does not carry it, which no other local process can then answer. The
     /// host scrubs it from the run's log.
     pub secret: String,
+}
+
+impl ListenerHandle {
+    pub fn new(address: impl Into<String>, secret: impl Into<String>) -> Self {
+        Self {
+            address: address.into(),
+            secret: secret.into(),
+        }
+    }
 }
 
 impl std::fmt::Debug for ListenerHandle {
@@ -538,11 +672,32 @@ impl std::fmt::Debug for Redacted {
     }
 }
 
+/// Named values in a `Debug`: every name, and of each value its length.
+struct RedactedValues<I>(I);
+
+impl<'a, V, I> std::fmt::Debug for RedactedValues<I>
+where
+    V: AsRef<[u8]> + 'a,
+    I: Iterator<Item = (&'a String, &'a V)> + Clone,
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_map()
+            .entries(self.0.clone().map(|(k, v)| (k, Redacted(v.as_ref().len()))))
+            .finish()
+    }
+}
+
+/// [`RedactedValues`] of a list of pairs.
+fn redacted_pairs(pairs: &[(String, String)]) -> impl std::fmt::Debug + '_ {
+    RedactedValues(pairs.iter().map(|(k, v)| (k, v)))
+}
+
 /// What a plugin declares about credentials as a whole, beside any presenter
 /// it has: a plugin with no presenter may declare these. The host reads it
 /// once, at registration, and refuses a clash with any registered plugin's,
 /// whichever registered first.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct PluginCredentialDecl {
     /// The CI systems the plugin recognizes, each named by a source's `when =
     /// "ci:<plugin>.<name>"` (or `ci:<plugin>`, for an empty name), the way
@@ -559,6 +714,16 @@ pub struct PluginCredentialDecl {
 }
 
 impl PluginCredentialDecl {
+    pub fn with_ci_detectors(mut self, ci_detectors: Vec<CiDetector>) -> Self {
+        self.ci_detectors = ci_detectors;
+        self
+    }
+
+    pub fn with_id_token_providers(mut self, id_token_providers: Vec<IdTokenProvider>) -> Self {
+        self.id_token_providers = id_token_providers;
+        self
+    }
+
     /// Whether it declares nothing.
     pub fn is_empty(&self) -> bool {
         self.ci_detectors.is_empty() && self.id_token_providers.is_empty()
@@ -568,6 +733,7 @@ impl PluginCredentialDecl {
 /// A CI system a plugin recognizes by one environment variable the system
 /// sets on every job.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct CiDetector {
     /// As a plugin declares it, the local name: `when =
     /// "ci:<plugin>.<name>"` (`ci:<plugin>` when empty). As the host's
@@ -621,6 +787,7 @@ impl CiDetector {
 /// plugin wrote (with the `available` rules a bare `oidc()` once read) still
 /// loads.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct IdTokenProvider {
     /// The local name.
     pub name: String,
@@ -642,6 +809,7 @@ impl IdTokenProvider {
 /// host compares keys and nothing else; the presenter says what a clash
 /// means.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct Claim {
     /// What is compared, byte for byte.
     pub key: String,
@@ -652,8 +820,19 @@ pub struct Claim {
     pub clash: String,
 }
 
+impl Claim {
+    pub fn new(key: impl Into<String>, label: impl Into<String>, clash: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            label: label.into(),
+            clash: clash.into(),
+        }
+    }
+}
+
 /// See [`PresenterDecl::env_claim`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct EnvClaim {
     /// The variables, byte for byte.
     pub names: Vec<String>,
@@ -664,9 +843,25 @@ pub struct EnvClaim {
     pub why: String,
 }
 
+impl EnvClaim {
+    pub fn new(names: Vec<String>, why: impl Into<String>) -> Self {
+        Self {
+            names,
+            claim: None,
+            why: why.into(),
+        }
+    }
+
+    pub fn with_claim(mut self, claim: Claim) -> Self {
+        self.claim = Some(claim);
+        self
+    }
+}
+
 /// One presenter call's slice of a declaration, for the parse-time
 /// [`check`](CredentialPresenter::check).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct CheckRequest {
     /// The credential's address, for messages.
     pub credential: String,
@@ -678,8 +873,21 @@ pub struct CheckRequest {
     pub files: BTreeMap<String, String>,
 }
 
+impl CheckRequest {
+    /// Of a presentation without `env` and `files`.
+    pub fn new(credential: impl Into<String>, config: serde_json::Value) -> Self {
+        Self {
+            credential: credential.into(),
+            config,
+            env: BTreeMap::new(),
+            files: BTreeMap::new(),
+        }
+    }
+}
+
 /// The argv a helper document names to call back into heph.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct HelperCall {
     /// The heph binary.
     pub command: PathBuf,
@@ -687,13 +895,24 @@ pub struct HelperCall {
     pub args: Vec<String>,
 }
 
-/// One presentation of one credential's material.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl HelperCall {
+    pub fn new(command: impl Into<PathBuf>, args: Vec<String>) -> Self {
+        Self {
+            command: command.into(),
+            args,
+        }
+    }
+}
+
+/// One presentation of one credential's material. Its `Debug` prints the names
+/// of the deferred values, which may be secrets, and their lengths.
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct PresentRequest {
     /// The credential's address, for messages.
     pub credential: String,
-    /// The declaring package, which a relative deferred reference is
-    /// normalized against.
+    /// The declaring package. A deferred reference in a presenter's config has
+    /// to name its target in full: a relative one (`${read::x}`) fails the run.
     pub package: String,
     pub material: Material,
     /// This presenter's slice of the declaration.
@@ -715,18 +934,106 @@ pub struct PresentRequest {
     /// hand the tool an address nothing answers.
     #[serde(default)]
     pub listener: Option<ListenerHandle>,
+    /// What heph named the executables of [`PresenterDecl::credential_shims`]
+    /// for this credential, by the declared name. Empty where nobody has said
+    /// it: [`credential_shim`](Self::credential_shim) knows the name either way.
+    #[serde(skip)]
+    pub credential_shims: BTreeMap<String, String>,
+}
+
+impl PresentRequest {
+    /// Without deferred values, files, a helper and a listener.
+    pub fn new(
+        credential: impl Into<String>,
+        package: impl Into<String>,
+        material: Material,
+        config: serde_json::Value,
+        dir: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            credential: credential.into(),
+            package: package.into(),
+            material,
+            config,
+            deferred: BTreeMap::new(),
+            dir: dir.into(),
+            files: BTreeMap::new(),
+            helper: None,
+            listener: None,
+            credential_shims: BTreeMap::new(),
+        }
+    }
+
+    /// What the executable that is declared as `name` in
+    /// [`PresenterDecl::credential_shims`] is called for this credential.
+    pub fn credential_shim(&self, name: &str) -> String {
+        match self.credential_shims.get(name) {
+            Some(made) => made.clone(),
+            None => credential_shim(name, &self.credential),
+        }
+    }
+}
+
+impl std::fmt::Debug for PresentRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            credential,
+            package,
+            material,
+            config,
+            deferred,
+            dir,
+            files,
+            helper,
+            listener,
+            credential_shims,
+        } = self;
+        f.debug_struct("PresentRequest")
+            .field("credential", credential)
+            .field("package", package)
+            .field("material", material)
+            .field("config", config)
+            .field("deferred", &RedactedValues(deferred.iter()))
+            .field("dir", dir)
+            .field("files", files)
+            .field("helper", helper)
+            .field("listener", listener)
+            .field("credential_shims", credential_shims)
+            .finish()
+    }
 }
 
 /// A section of a per-consumer document: the names it claims (a profile, a
-/// machine) and its `key = value` entries.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// machine) and its `key = value` entries. Its `Debug` prints the keys and
+/// the values' lengths: a value is rendered from the material.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct ConfigSection {
     pub claims: Vec<String>,
     pub entries: Vec<(String, String)>,
 }
 
-/// What a presenter rendered for one credential. The host writes it.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+impl ConfigSection {
+    pub fn new(claims: Vec<String>, entries: Vec<(String, String)>) -> Self {
+        Self { claims, entries }
+    }
+}
+
+impl std::fmt::Debug for ConfigSection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { claims, entries } = self;
+        f.debug_struct("ConfigSection")
+            .field("claims", claims)
+            .field("entries", &redacted_pairs(entries))
+            .finish()
+    }
+}
+
+/// What a presenter rendered for one credential. The host writes it. Its
+/// `Debug` prints the names of the variables and files, and of each value its
+/// length.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct Rendered {
     pub env: BTreeMap<String, String>,
     /// File name → bytes, written at `0600` under the presentation directory
@@ -742,31 +1049,118 @@ pub struct Rendered {
     pub netrc_file: Option<String>,
 }
 
+impl Rendered {
+    pub fn with_env(mut self, env: BTreeMap<String, String>) -> Self {
+        self.env = env;
+        self
+    }
+
+    pub fn with_files(mut self, files: BTreeMap<String, Vec<u8>>) -> Self {
+        self.files = files;
+        self
+    }
+
+    pub fn with_shims(mut self, shims: Vec<String>) -> Self {
+        self.shims = shims;
+        self
+    }
+
+    pub fn with_sections(mut self, sections: Vec<ConfigSection>) -> Self {
+        self.sections = sections;
+        self
+    }
+}
+
+impl std::fmt::Debug for Rendered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            env,
+            files,
+            shims,
+            sections,
+            netrc_file,
+        } = self;
+        f.debug_struct("Rendered")
+            .field("env", &RedactedValues(env.iter()))
+            .field("files", &RedactedValues(files.iter()))
+            .field("shims", shims)
+            .field("sections", sections)
+            .field("netrc_file", netrc_file)
+            .finish()
+    }
+}
+
 /// One credential's part of a merge.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct MergePart {
     pub credential: String,
     pub sections: Vec<ConfigSection>,
 }
 
+impl MergePart {
+    pub fn new(credential: impl Into<String>, sections: Vec<ConfigSection>) -> Self {
+        Self {
+            credential: credential.into(),
+            sections,
+        }
+    }
+}
+
 /// Every part one presenter rendered for one consumer.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct MergeRequest {
     /// The consumer's presentation directory, where merged files land.
     pub dir: PathBuf,
     pub parts: Vec<MergePart>,
 }
 
+impl MergeRequest {
+    pub fn new(dir: impl Into<PathBuf>, parts: Vec<MergePart>) -> Self {
+        Self {
+            dir: dir.into(),
+            parts,
+        }
+    }
+}
+
 /// A merge's result: files in the consumer's directory, and environment set
-/// on every credential that contributed a part.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// on every credential that contributed a part. Its `Debug` is as
+/// [`Rendered`]'s.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct Merged {
     pub files: BTreeMap<String, Vec<u8>>,
     pub env: BTreeMap<String, String>,
 }
 
-/// A helper request from a calling tool.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl Merged {
+    pub fn with_files(mut self, files: BTreeMap<String, Vec<u8>>) -> Self {
+        self.files = files;
+        self
+    }
+
+    pub fn with_env(mut self, env: BTreeMap<String, String>) -> Self {
+        self.env = env;
+        self
+    }
+}
+
+impl std::fmt::Debug for Merged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { files, env } = self;
+        f.debug_struct("Merged")
+            .field("files", &RedactedValues(files.iter()))
+            .field("env", &RedactedValues(env.iter()))
+            .finish()
+    }
+}
+
+/// A helper request from a calling tool. Its `Debug` prints the length of
+/// `stdin`: a tool that stores a credential writes it there.
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct RespondRequest {
     /// What the tool appended: `get`, `store`, `erase`.
     pub operation: Option<String>,
@@ -778,11 +1172,40 @@ pub struct RespondRequest {
     pub config: Option<serde_json::Value>,
 }
 
+impl RespondRequest {
+    pub fn new(stdin: impl Into<String>, material: Material) -> Self {
+        Self {
+            operation: None,
+            stdin: stdin.into(),
+            material,
+            config: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for RespondRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            operation,
+            stdin,
+            material,
+            config,
+        } = self;
+        f.debug_struct("RespondRequest")
+            .field("operation", operation)
+            .field("stdin", &Redacted(stdin.len()))
+            .field("material", material)
+            .field("config", config)
+            .finish()
+    }
+}
+
 /// One HTTP request the host's listener received for a presentation
-/// ([`PresenterDecl::listener`]). Its `Debug` prints the body's and the
-/// secret's lengths, not their bytes: a body may carry the secret (a token
-/// request's `refresh_token`).
+/// ([`PresenterDecl::listener`]). Its `Debug` prints the lengths of the query,
+/// the body and the secret, not their bytes, and of the headers the names: a
+/// query or a body may carry the secret (a token request's `refresh_token`).
 #[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct ServeRequest {
     /// The request method, as sent (`GET`).
     pub method: String,
@@ -818,12 +1241,28 @@ pub struct ServeRequest {
     pub config: serde_json::Value,
 }
 
+impl ServeRequest {
+    pub fn new(method: impl Into<String>, path: impl Into<String>) -> Self {
+        Self {
+            method: method.into(),
+            path: path.into(),
+            query: None,
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+            secret: String::new(),
+            material: None,
+            material_error: None,
+            config: serde_json::Value::Null,
+        }
+    }
+}
+
 impl std::fmt::Debug for ServeRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ServeRequest")
             .field("method", &self.method)
             .field("path", &self.path)
-            .field("query", &self.query)
+            .field("query", &self.query.as_ref().map(|q| Redacted(q.len())))
             .field("headers", &self.headers.keys().collect::<Vec<_>>())
             .field("body", &Redacted(self.body.len()))
             .field("secret", &Redacted(self.secret.len()))
@@ -834,8 +1273,10 @@ impl std::fmt::Debug for ServeRequest {
     }
 }
 
-/// The listener's answer to one [`ServeRequest`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// The listener's answer to one [`ServeRequest`]. Its `Debug` prints the
+/// headers' names, and the lengths of their values and of the body.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct ServeResponse {
     /// The HTTP status code.
     pub status: u16,
@@ -847,10 +1288,47 @@ pub struct ServeResponse {
     pub body: Vec<u8>,
 }
 
+impl ServeResponse {
+    /// An answer without headers and body.
+    pub fn new(status: u16) -> Self {
+        Self {
+            status,
+            headers: Vec::new(),
+            body: Vec::new(),
+        }
+    }
+
+    pub fn with_headers(mut self, headers: Vec<(String, String)>) -> Self {
+        self.headers = headers;
+        self
+    }
+
+    pub fn with_body(mut self, body: impl Into<Vec<u8>>) -> Self {
+        self.body = body.into();
+        self
+    }
+}
+
+impl std::fmt::Debug for ServeResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            status,
+            headers,
+            body,
+        } = self;
+        f.debug_struct("ServeResponse")
+            .field("status", status)
+            .field("headers", &redacted_pairs(headers))
+            .field("body", &Redacted(body.len()))
+            .finish()
+    }
+}
+
 /// A presenter's judgement of one listener request, before the host fetches
 /// any material for it ([`CredentialPresenter::admit`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub enum Admission {
     /// The request may have the material: the host fetches it (refreshing
     /// it when it has lapsed) and hands the request to
@@ -862,34 +1340,49 @@ pub enum Admission {
 }
 
 /// A presenter: one wire format, rendered from material.
+///
+/// Every call but [`name`](Self::name) and [`declaration`](Self::declaration)
+/// is a future, which the host may drop at any await: the run it renders for
+/// was cancelled or ended, or the connection it answers closed. A call holds
+/// nothing that needs more than its own drop to be given back. The host sets
+/// no deadline for a run's first presentation: a presenter that never answers
+/// holds it until the run is stopped. The rewrite of a run's files with newer
+/// material has one, and fails past it.
+#[async_trait::async_trait]
 pub trait CredentialPresenter: Send + Sync {
     /// The local name; the component is `<plugin>.<local>`.
     fn name(&self) -> &str;
     /// What it may produce. Called once, at registration.
     fn declaration(&self) -> PresenterDecl;
     /// Render one credential's presentation. Pure: writes nothing.
-    fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered>;
+    async fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered>;
     /// The material fields one presentation with `config` reads, for the
     /// parse-time kind check (I14). The declaration's by default; a templated
     /// presenter answers from its templates.
-    fn requires(&self, _config: &serde_json::Value) -> anyhow::Result<Vec<AcceptedField>> {
+    async fn requires(&self, _config: &serde_json::Value) -> anyhow::Result<Vec<AcceptedField>> {
         Ok(self.declaration().accepts)
     }
     /// Check one presentation's slice of a declaration, at parse, before
     /// anything is acquired: refuse a config this presenter cannot render,
     /// and return the [`Claim`]s it makes on the consumer. None by default.
-    fn check(&self, _req: &CheckRequest) -> anyhow::Result<Vec<Claim>> {
+    ///
+    /// A plugin served by `plugin_sdk` is asked this, and
+    /// [`requires`](Self::requires), only once the config's names and types are
+    /// those of its [`helper_fields`](PresenterDecl::helper_fields): what is
+    /// left to refuse here is a setting that is missing, and what a type does
+    /// not say.
+    async fn check(&self, _req: &CheckRequest) -> anyhow::Result<Vec<Claim>> {
         Ok(Vec::new())
     }
     /// Merge every credential's [`Rendered::sections`] for one consumer.
-    fn merge(&self, req: &MergeRequest) -> anyhow::Result<Merged> {
+    async fn merge(&self, req: &MergeRequest) -> anyhow::Result<Merged> {
         if req.parts.is_empty() {
             return Ok(Merged::default());
         }
         anyhow::bail!("presenter `{}` merges nothing", self.name())
     }
     /// Answer a helper request: the bytes the calling tool reads on stdout.
-    fn respond(&self, _req: &RespondRequest) -> anyhow::Result<Vec<u8>> {
+    async fn respond(&self, _req: &RespondRequest) -> anyhow::Result<Vec<u8>> {
         anyhow::bail!("presenter `{}` answers no helper request", self.name())
     }
     /// Judge one request to the presentation's HTTP listener
@@ -910,7 +1403,7 @@ pub trait CredentialPresenter: Send + Sync {
     /// whose protocol carries nothing to check returns
     /// [`Admission::Admit`] itself, and so says in its code that any local
     /// process may make the run refresh.
-    fn admit(&self, _req: &ServeRequest) -> anyhow::Result<Admission> {
+    async fn admit(&self, _req: &ServeRequest) -> anyhow::Result<Admission> {
         anyhow::bail!(
             "presenter `{}` admits no listener request: it does not implement `admit`",
             self.name()
@@ -926,7 +1419,7 @@ pub trait CredentialPresenter: Send + Sync {
     /// what an answer means, so the rule is the presenter's to keep: answer
     /// what the protocol needs to hand over the material, and refuse
     /// everything else (404).
-    fn serve(&self, _req: &ServeRequest) -> anyhow::Result<ServeResponse> {
+    async fn serve(&self, _req: &ServeRequest) -> anyhow::Result<ServeResponse> {
         anyhow::bail!("presenter `{}` serves no listener", self.name())
     }
 }
@@ -976,8 +1469,160 @@ impl std::error::Error for UnmatchedRequest {}
 /// declaration.
 pub const TEMPLATE_PRESENTER: &str = "auth.template";
 
+/// What every variable that is heph's begins with. No loaded plugin's presenter
+/// may claim one, also one that no heph uses yet.
+pub const HEPH_ENV_PREFIX: &str = "HEPH_";
+
+impl PresenterDecl {
+    pub fn with_env(mut self, env: Vec<EnvName>) -> Self {
+        self.env = env;
+        self
+    }
+
+    pub fn with_files(mut self, files: Vec<String>) -> Self {
+        self.files = files;
+        self
+    }
+
+    pub fn with_subdir(mut self, subdir: impl Into<String>) -> Self {
+        self.subdir = Some(subdir.into());
+        self
+    }
+
+    pub fn with_config_keys(mut self, config_keys: Vec<String>) -> Self {
+        self.config_keys = config_keys;
+        self
+    }
+
+    pub fn with_merged_files(mut self, merged_files: Vec<String>) -> Self {
+        self.merged_files = merged_files;
+        self
+    }
+
+    pub fn with_merges(mut self, merges: bool) -> Self {
+        self.merges = merges;
+        self
+    }
+
+    pub fn with_shims(mut self, shims: Vec<String>) -> Self {
+        self.shims = shims;
+        self
+    }
+
+    pub fn with_credential_shims(mut self, credential_shims: Vec<String>) -> Self {
+        self.credential_shims = credential_shims;
+        self
+    }
+
+    pub fn with_accepts(mut self, accepts: Vec<AcceptedField>) -> Self {
+        self.accepts = accepts;
+        self
+    }
+
+    pub fn with_responds(mut self, responds: bool) -> Self {
+        self.responds = responds;
+        self
+    }
+
+    pub fn with_reads_request(mut self, reads_request: bool) -> Self {
+        self.reads_request = reads_request;
+        self
+    }
+
+    pub fn with_kinds(mut self, kinds: Vec<source::MaterialKindDecl>) -> Self {
+        self.kinds = kinds;
+        self
+    }
+
+    pub fn with_content_selectors(mut self, content_selectors: Vec<String>) -> Self {
+        self.content_selectors = content_selectors;
+        self
+    }
+
+    pub fn with_env_prefixes(mut self, env_prefixes: Vec<String>) -> Self {
+        self.env_prefixes = env_prefixes;
+        self
+    }
+
+    pub fn with_owned_names(mut self, owned_names: Vec<String>) -> Self {
+        self.owned_names = owned_names;
+        self
+    }
+
+    pub fn with_uniform_claims(mut self, uniform_claims: bool) -> Self {
+        self.uniform_claims = uniform_claims;
+        self
+    }
+
+    pub fn with_env_claim(mut self, env_claim: EnvClaim) -> Self {
+        self.env_claim = Some(env_claim);
+        self
+    }
+
+    pub fn with_helper_fields(mut self, helper_fields: Vec<HelperField>) -> Self {
+        self.helper_fields = helper_fields;
+        self
+    }
+
+    pub fn with_listener(mut self, listener: ListenerDecl) -> Self {
+        self.listener = Some(listener);
+        self
+    }
+
+    /// The first variable it claims that is heph's ([`HEPH_ENV_PREFIX`]), or
+    /// `X*` for a prefix `X` that covers one.
+    pub fn heph_variable(&self) -> Option<String> {
+        let mut env = self.env.iter().map(EnvName::as_str);
+        let covers = |prefix: &&String| {
+            prefix.starts_with(HEPH_ENV_PREFIX)
+                || (!prefix.is_empty() && HEPH_ENV_PREFIX.starts_with(prefix.as_str()))
+        };
+        env.find(|name| name.starts_with(HEPH_ENV_PREFIX))
+            .map(str::to_owned)
+            .or_else(|| {
+                let prefix = self.env_prefixes.iter().find(covers)?;
+                Some(format!("{prefix}*"))
+            })
+    }
+
+    /// The first name of a file, a directory or an executable it claims that is
+    /// one of [`HEPH_FILE_NAMES`], in any case.
+    pub fn heph_file(&self) -> Option<&str> {
+        let mut names = self.owned_names.iter().chain(self.rendered_names());
+        let heph = |name: &&String| HEPH_FILE_NAMES.iter().any(|h| h.eq_ignore_ascii_case(name));
+        names.find(heph).map(String::as_str)
+    }
+
+    /// The first kind of material it defines that is one of [`HEPH_KINDS`].
+    pub fn heph_kind(&self) -> Option<&str> {
+        let mut names = self.kinds.iter().map(|kind| kind.name.as_str());
+        names.find(|name| HEPH_KINDS.contains(name))
+    }
+
+    /// The names it writes under in a presentation directory.
+    fn rendered_names(&self) -> impl Iterator<Item = &String> {
+        self.files
+            .iter()
+            .chain(&self.merged_files)
+            .chain(&self.shims)
+            .chain(&self.credential_shims)
+            .chain(&self.subdir)
+    }
+}
+
+/// Names in a presentation directory that heph's own presenters claimed when
+/// plugins were first built for good. No loaded plugin's presenter may claim
+/// one. Not to be added to: a plugin that is built already may claim any other
+/// name, and a later one of heph's presenters gives way to it.
+pub const HEPH_FILE_NAMES: &[&str] = &["netrc"];
+
+/// The kinds of material that heph's own presenters defined then. The same goes
+/// for them.
+pub const HEPH_KINDS: &[&str] = &["basic", "bearer", source::FILES_KIND, "id_token"];
+
 /// Names the host uses in a presentation directory itself: the shim
-/// directory. `pin.json`, the helper pin an older heph wrote there, stays
+/// directory. Not to be added to: a plugin that is built already may claim any
+/// other name. `pin.json`, the helper pin an older heph wrote there, stays
 /// reserved: releasing it would accept presentations an older heph refused.
 /// Every other reserved name is a presenter's own
 /// ([`PresenterDecl::owned_names`]).
@@ -995,7 +1640,9 @@ pub const HELPER_STDIN_MAX: usize = 64 * 1024;
 const FILE_NAME_MAX: usize = 255;
 
 /// Environment variables no presenter may set: the run's own, and every name
-/// that changes how a shell or the dynamic loader behaves.
+/// that changes how a shell or the dynamic loader behaves. Not to be added to:
+/// a plugin that is built already may claim any other name. A later variable of
+/// heph's own is named `HEPH_*`.
 const RESERVED_ENV: &[&str] = &[
     "PATH",
     "HOME",
@@ -1033,14 +1680,20 @@ pub fn is_reserved_env_name(name: &str) -> bool {
 /// reservation binds a presenter registered before the one that declared it
 /// as much as one registered after: the outcome does not depend on the order
 /// plugins load in.
+///
+/// heph's own presenters ([`add_own`](Self::add_own)) and those of loaded
+/// plugins may claim the same variables, names and kinds, since a later heph may
+/// take one that a plugin has already. The plugin's claim then holds: its
+/// presenter is not checked against heph's own claims, heph's own presenter is
+/// refused where it renders the name, and the kind is as the plugin defines it.
+/// Those that heph had from the start no plugin may claim ([`HEPH_FILE_NAMES`],
+/// [`HEPH_KINDS`]), which the host checks before it adds a plugin's.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Reservations {
-    /// Uppercased → as declared.
-    selectors: BTreeMap<String, String>,
-    /// Prefix → owner.
-    prefixes: BTreeMap<String, String>,
-    /// Lowercased → (as declared, owner).
-    names: BTreeMap<String, (String, String)>,
+    loaded: Claims,
+    own: Claims,
+    /// The components that are heph's own.
+    own_components: BTreeSet<String>,
     /// Every kind, sorted by name.
     kinds: Vec<source::MaterialKindDecl>,
     /// Kind name → the component that declared it.
@@ -1049,6 +1702,17 @@ pub struct Reservations {
     ci_detectors: Vec<CiDetector>,
     /// CI detector name → the plugin that declared it.
     ci_detector_owners: BTreeMap<String, String>,
+}
+
+/// The variables and names that presenters reserved.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Claims {
+    /// Uppercased → as declared.
+    selectors: BTreeMap<String, String>,
+    /// Prefix → owner.
+    prefixes: BTreeMap<String, String>,
+    /// Lowercased → (as declared, owner).
+    names: BTreeMap<String, (String, String)>,
 }
 
 impl Reservations {
@@ -1063,10 +1727,38 @@ impl Reservations {
         Ok(out)
     }
 
-    /// Add `component`'s reservations. A prefix overlapping another
-    /// component's, a name another component owns (in any case) and a kind
-    /// another component defines are refused.
+    /// Add the reservations of `component`, a loaded plugin's. A prefix
+    /// overlapping another component's, a name another component owns (in any
+    /// case) and a kind another component defines are refused.
     pub fn add(&mut self, component: &str, decl: &PresenterDecl) -> anyhow::Result<()> {
+        self.loaded.add(component, decl)?;
+        self.add_kinds(component, decl)
+    }
+
+    /// [`add`](Self::add), of a `component` that is heph's own.
+    pub fn add_own(&mut self, component: &str, decl: &PresenterDecl) -> anyhow::Result<()> {
+        self.own.add(component, decl)?;
+        self.own_components.insert(component.to_string());
+        self.add_kinds(component, decl)
+    }
+
+    /// What `component` may not clash with to be registered.
+    fn beside(&self, component: &str) -> &Claims {
+        match self.own_components.contains(component) {
+            true => &self.own,
+            false => &self.loaded,
+        }
+    }
+
+    /// What `component` may not clash with where it renders.
+    fn rendering(&self, component: &str) -> impl Iterator<Item = &Claims> + Clone {
+        let own = self.own_components.contains(component);
+        [&self.loaded].into_iter().chain(own.then_some(&self.own))
+    }
+}
+
+impl Claims {
+    fn add(&mut self, component: &str, decl: &PresenterDecl) -> anyhow::Result<()> {
         for sel in &decl.content_selectors {
             if sel.is_empty() {
                 anyhow::bail!("presenter `{component}` declares an empty content selector");
@@ -1117,6 +1809,36 @@ impl Reservations {
             self.names
                 .insert(folded, (name.clone(), component.to_string()));
         }
+        Ok(())
+    }
+
+    /// The content selector `name` is, as declared, compared with ASCII case
+    /// folded.
+    fn selector(&self, name: &str) -> Option<&str> {
+        self.selectors
+            .get(&name.to_ascii_uppercase())
+            .map(String::as_str)
+    }
+
+    /// The reserved prefix `name` is under, and its owner.
+    fn prefix_owner(&self, name: &str) -> Option<(&str, &str)> {
+        self.prefixes
+            .iter()
+            .find(|(p, _)| name.starts_with(p.as_str()))
+            .map(|(p, o)| (p.as_str(), o.as_str()))
+    }
+
+    /// The reserved name `name` equals with ASCII case folded, as declared,
+    /// and its owner.
+    fn name_owner(&self, name: &str) -> Option<(&str, &str)> {
+        self.names
+            .get(&name.to_ascii_lowercase())
+            .map(|(n, o)| (n.as_str(), o.as_str()))
+    }
+}
+
+impl Reservations {
+    fn add_kinds(&mut self, component: &str, decl: &PresenterDecl) -> anyhow::Result<()> {
         for kind in &decl.kinds {
             if kind.name.is_empty() {
                 anyhow::bail!("presenter `{component}` declares a material kind with no name");
@@ -1131,12 +1853,17 @@ impl Reservations {
                     source::FILES_KIND
                 );
             }
+            let own = |component: &str| self.own_components.contains(component);
             if let Some(owner) = self.kind_owners.get(&kind.name) {
-                anyhow::bail!(
-                    "presenter `{component}` declares the material kind `{}`, which `{owner}` \
-                     already declares",
-                    kind.name
-                );
+                match (own(owner), own(component)) {
+                    (true, false) => self.kinds.retain(|k| k.name != kind.name),
+                    (false, true) => continue,
+                    _ => anyhow::bail!(
+                        "presenter `{component}` declares the material kind `{}`, which \
+                         `{owner}` already declares",
+                        kind.name
+                    ),
+                }
             }
             self.kind_owners
                 .insert(kind.name.clone(), component.to_string());
@@ -1182,6 +1909,23 @@ impl Reservations {
         Ok(())
     }
 
+    /// Every name that heph's own presenters claim, after what it is.
+    pub fn own_claims(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        let Claims {
+            selectors,
+            prefixes,
+            names,
+        } = &self.own;
+        let kinds = self.kind_owners.iter();
+        let kinds = kinds.filter(|(_, owner)| self.own_components.contains(*owner));
+        let selectors = selectors.values().map(|name| ("content selector", name));
+        let prefixes = prefixes.keys().map(|name| ("prefix of variables", name));
+        let names = names.keys().map(|name| ("file name", name));
+        let all = selectors.chain(prefixes).chain(names);
+        all.chain(kinds.map(|(name, _)| ("material kind", name)))
+            .map(|(what, name)| (what, name.as_str()))
+    }
+
     /// Every registered material kind, sorted by name.
     pub fn kinds(&self) -> &[source::MaterialKindDecl] {
         &self.kinds
@@ -1192,42 +1936,21 @@ impl Reservations {
     pub fn ci_detectors(&self) -> &[CiDetector] {
         &self.ci_detectors
     }
-
-    /// The content selector `name` is, as declared, compared with ASCII case
-    /// folded.
-    fn selector(&self, name: &str) -> Option<&str> {
-        self.selectors
-            .get(&name.to_ascii_uppercase())
-            .map(String::as_str)
-    }
-
-    /// The reserved prefix `name` is under, and its owner.
-    fn prefix_owner(&self, name: &str) -> Option<(&str, &str)> {
-        self.prefixes
-            .iter()
-            .find(|(p, _)| name.starts_with(p.as_str()))
-            .map(|(p, o)| (p.as_str(), o.as_str()))
-    }
-
-    /// The reserved name `name` equals with ASCII case folded, as declared,
-    /// and its owner.
-    fn name_owner(&self, name: &str) -> Option<(&str, &str)> {
-        self.names
-            .get(&name.to_ascii_lowercase())
-            .map(|(n, o)| (n.as_str(), o.as_str()))
-    }
 }
 
-fn check_env_name(component: &str, name: &str, res: &Reservations) -> anyhow::Result<()> {
+fn check_env_name<'c>(
+    component: &str,
+    name: &str,
+    claims: impl IntoIterator<Item = &'c Claims>,
+) -> anyhow::Result<()> {
     if is_reserved_env_name(name) {
         anyhow::bail!(
             "presenter `{component}` sets `{name}`, which the host reserves: a presentation \
              carries material and handles, never the run's own environment"
         );
     }
-    if let Some((prefix, owner)) = res.prefix_owner(name)
-        && owner != component
-    {
+    let mut owners = claims.into_iter().filter_map(|c| c.prefix_owner(name));
+    if let Some((prefix, owner)) = owners.find(|(_, owner)| *owner != component) {
         anyhow::bail!(
             "presenter `{component}` sets `{name}`: `{prefix}*` is reserved to `{owner}`"
         );
@@ -1274,7 +1997,7 @@ pub fn validate_file_name(name: &str) -> anyhow::Result<()> {
 fn check_case_collisions<'a>(
     component: &str,
     names: impl IntoIterator<Item = &'a str>,
-    res: &Reservations,
+    claims: impl IntoIterator<Item = &'a Claims> + Clone,
     owner: Option<&str>,
 ) -> anyhow::Result<()> {
     let mut seen: BTreeMap<String, &str> = BTreeMap::new();
@@ -1289,9 +2012,11 @@ fn check_case_collisions<'a>(
                  in the presentation directory"
             );
         }
-        if let Some((theirs, by)) = res.name_owner(name)
-            && owner != Some(by)
-        {
+        let mut owners = claims
+            .clone()
+            .into_iter()
+            .filter_map(|c| c.name_owner(name));
+        if let Some((theirs, by)) = owners.find(|(_, by)| owner != Some(*by)) {
             anyhow::bail!(
                 "presenter `{component}` names the file `{name}`, which `{by}` reserves as \
                  `{theirs}` in the presentation directory"
@@ -1354,36 +2079,30 @@ pub fn check_declaration(
             }
         }
     }
+    let claims = res.beside(component);
     for name in &decl.env {
         if let EnvName::Indexed(prefix) = name
-            && res.prefix_owner(prefix).map(|(_, o)| o) != Some(component)
+            && claims.prefix_owner(prefix).map(|(_, o)| o) != Some(component)
         {
             anyhow::bail!(
                 "presenter `{component}` declares the indexed family `{prefix}<n>`, which is \
                  under no environment prefix it reserves"
             );
         }
-        check_env_name(component, name.as_str(), res)?;
-        if let Some(sel) = res.selector(name.as_str()) {
+        check_env_name(component, name.as_str(), [claims])?;
+        if let Some(sel) = claims.selector(name.as_str()) {
             anyhow::bail!(
                 "presenter `{component}` declares `{sel}`, which selects content rather than \
                  carrying material: it is an ordinary hashed input on the consumer"
             );
         }
     }
-    for name in decl
-        .files
-        .iter()
-        .chain(&decl.merged_files)
-        .chain(&decl.shims)
-        .chain(&decl.credential_shims)
-        .chain(&decl.subdir)
-    {
+    for name in decl.rendered_names() {
         validate_file_name(name)
             .with_context(|| format!("presenter `{component}` declares the name {name:?}"))?;
     }
     if let Some(sub) = &decl.subdir
-        && res.name_owner(sub).map(|(_, o)| o) != Some(component)
+        && claims.name_owner(sub).map(|(_, o)| o) != Some(component)
     {
         anyhow::bail!(
             "presenter `{component}` declares the subdirectory `{sub}`, which is not a name it \
@@ -1396,7 +2115,7 @@ pub fn check_declaration(
             .iter()
             .chain(&decl.merged_files)
             .map(String::as_str),
-        res,
+        [claims],
         Some(component),
     )?;
     check_case_collisions(
@@ -1405,7 +2124,7 @@ pub fn check_declaration(
             .iter()
             .chain(&decl.credential_shims)
             .map(String::as_str),
-        res,
+        [claims],
         None,
     )?;
     check_helper_fields(component, &decl.helper_fields)
@@ -1489,7 +2208,7 @@ fn check_rendered_as(
         );
     }
     for name in rendered.env.keys() {
-        check_env_name(component, name, res)?;
+        check_env_name(component, name, res.rendering(component))?;
         if !decl.templated && !decl.env.iter().any(|d| d.matches(name)) {
             anyhow::bail!(
                 "presenter `{component}` rendered the environment variable `{name}`, which it \
@@ -1509,7 +2228,7 @@ fn check_rendered_as(
     check_case_collisions(
         component,
         rendered.files.keys().map(String::as_str),
-        res,
+        res.rendering(component),
         Some(component),
     )?;
     for shim in &rendered.shims {
@@ -1547,7 +2266,7 @@ pub fn check_merged(
     merged: &Merged,
 ) -> anyhow::Result<()> {
     for name in merged.env.keys() {
-        check_env_name(component, name, res)?;
+        check_env_name(component, name, res.rendering(component))?;
         if !decl.env.iter().any(|d| d.matches(name)) {
             anyhow::bail!(
                 "presenter `{component}` merged the environment variable `{name}`, which it does \
@@ -1574,6 +2293,41 @@ pub fn guarded<T>(component: &str, f: impl FnOnce() -> anyhow::Result<T>) -> any
         Ok(r) => r,
         Err(_) => anyhow::bail!("presenter `{component}` panicked"),
     }
+}
+
+/// [`guarded`], for a call that is a future: a panic while `call` makes the
+/// future, or at any of its polls, fails the presentation and not the task
+/// that awaits it.
+pub async fn guarded_async<T, Fut>(component: &str, call: impl FnOnce() -> Fut) -> anyhow::Result<T>
+where
+    Fut: Future<Output = anyhow::Result<T>>,
+{
+    caught(call)
+        .await
+        .unwrap_or_else(|| Err(anyhow::anyhow!("presenter `{component}` panicked")))
+}
+
+/// [`guarded_async`], for a call into a credential source.
+pub async fn guarded_source<T, Fut>(
+    component: &str,
+    call: impl FnOnce() -> Fut,
+) -> anyhow::Result<T>
+where
+    Fut: Future<Output = anyhow::Result<T>>,
+{
+    caught(call)
+        .await
+        .unwrap_or_else(|| Err(anyhow::anyhow!("credential source `{component}` panicked")))
+}
+
+/// What `call` answers, or `None` if it panicked.
+async fn caught<Fut: Future>(call: impl FnOnce() -> Fut) -> Option<Fut::Output> {
+    use futures::FutureExt as _;
+    // `call` runs inside the guarded block, at its first poll.
+    std::panic::AssertUnwindSafe(async move { call().await })
+        .catch_unwind()
+        .await
+        .ok()
 }
 
 /// Read a helper request body, bounded to [`HELPER_STDIN_MAX`] bytes and
@@ -1606,6 +2360,7 @@ pub fn declared_names(decl: &PresenterDecl) -> BTreeSet<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     #[test]
     fn usable_at_does_not_panic_on_a_huge_expiry() {
@@ -2108,6 +2863,7 @@ mod tests {
 
     struct Panics;
 
+    #[async_trait::async_trait]
     impl CredentialPresenter for Panics {
         fn name(&self) -> &str {
             "panics"
@@ -2115,14 +2871,13 @@ mod tests {
         fn declaration(&self) -> PresenterDecl {
             PresenterDecl::default()
         }
-        #[expect(clippy::panic_in_result_fn, reason = "the test is of the guard")]
-        fn present(&self, _req: &PresentRequest) -> anyhow::Result<Rendered> {
+        async fn present(&self, _req: &PresentRequest) -> anyhow::Result<Rendered> {
             panic!("boom")
         }
     }
 
-    #[test]
-    fn a_presenter_panic_is_guarded() {
+    #[tokio::test]
+    async fn a_presenter_panic_is_guarded() {
         let req = PresentRequest {
             credential: "//auth:c".to_string(),
             package: "auth".to_string(),
@@ -2133,11 +2888,35 @@ mod tests {
             files: BTreeMap::new(),
             helper: None,
             listener: None,
+            credential_shims: BTreeMap::new(),
         };
-        let e = err_text(guarded("t.panics", || Panics.present(&req)));
+        let e = err_text(guarded_async("t.panics", || Panics.present(&req)).await);
         assert!(e.contains("`t.panics` panicked"), "{e}");
         // The process went on: the same guard still returns values.
         assert_eq!(guarded("t.ok", || Ok(1)).expect("ok"), 1);
+    }
+
+    /// While the future is made, at its first poll, and at a later one after
+    /// it was pending: each is the call's error, naming the presenter.
+    #[tokio::test]
+    async fn a_presenter_panic_is_guarded_at_every_poll() {
+        async fn after(polls: usize) -> anyhow::Result<u8> {
+            for _ in 0..polls {
+                tokio::task::yield_now().await;
+            }
+            panic!("boom")
+        }
+        fn making() -> std::future::Ready<anyhow::Result<u8>> {
+            panic!("boom")
+        }
+        let made = err_text(guarded_async("t.panics", making).await);
+        assert!(made.contains("`t.panics` panicked"), "{made}");
+        for polls in [0, 1, 2] {
+            let e = err_text(guarded_async("t.panics", || after(polls)).await);
+            assert!(e.contains("`t.panics` panicked"), "after {polls}: {e}");
+        }
+        let ok = guarded_async("t.ok", || async { Ok(1) }).await;
+        assert_eq!(ok.expect("ok"), 1);
     }
 
     #[test]
@@ -2163,6 +2942,26 @@ mod tests {
         };
         let text = format!("{m:?}");
         assert!(text.contains("token") && !text.contains("s3cr3t"), "{text}");
+    }
+
+    /// A declaration without `merges` is encoded as it was before the field,
+    /// and one from before it reads as not saying so.
+    #[test]
+    fn merges_is_encoded_only_when_set() {
+        let plain = serde_json::to_value(PresenterDecl::default()).expect("serialize");
+        assert!(plain.get("merges").is_none(), "{plain}");
+        let decl = PresenterDecl {
+            merges: true,
+            ..PresenterDecl::default()
+        };
+        let mut json = serde_json::to_value(&decl).expect("serialize");
+        assert_eq!(json["merges"], true);
+        let back: PresenterDecl = serde_json::from_value(json.clone()).expect("deserialize");
+        assert_eq!(back, decl);
+        json.as_object_mut().expect("object").remove("merges");
+        assert_eq!(json, plain);
+        let old: PresenterDecl = serde_json::from_value(json).expect("deserialize");
+        assert_eq!(old, PresenterDecl::default());
     }
 
     /// `helper_fields` crosses as JSON, an absent one reading as none (a
@@ -2281,6 +3080,85 @@ mod tests {
         assert!(helper_ty().matches(&m(&[("presenter", s("p.a")), ("x", s("y"))])));
     }
 
+    /// It refuses what the type of an argument does, and says what is wrong
+    /// without the value.
+    #[test]
+    fn a_helper_config_is_held_to_the_declared_settings_without_quoting_a_value() {
+        let text = |s: &str| Value::String(s.to_owned());
+        let list = |items: &[&str]| Value::List(items.iter().map(|s| text(s)).collect());
+        let template = hcore::references::Template::of("${read://made:up}").expect("a template");
+        let template = || Value::Template(Box::new(template.clone()));
+        let fields = [
+            HelperField::new("hosts", HelperFieldType::Strings),
+            HelperField::new("mode", HelperFieldType::OneOf(vec!["a".into(), "b".into()])),
+            HelperField::new("user", HelperFieldType::String),
+        ];
+        let takes = "it takes `hosts: list[string]`, `mode: \"a\" | \"b\"`, `user: string`";
+        let no_setting = "is not a setting of the presenter `x`";
+        let wrong = "has the wrong type for the presenter `x`: expected";
+        for (name, value, why) in [
+            ("user", text("made-up"), None),
+            ("user", template(), None),
+            ("mode", text("b"), None),
+            ("hosts", list(&[]), None),
+            (
+                "usr",
+                text("made-up"),
+                Some(format!(
+                    "`helper.usr` {no_setting} (did you mean `user`?): {takes}"
+                )),
+            ),
+            (
+                "\u{1b}[2J",
+                text("made-up"),
+                Some(format!("`helper.\\x1b[2J` {no_setting}: {takes}")),
+            ),
+            (
+                "user",
+                list(&["made-up"]),
+                Some(format!("`helper.user` {wrong} string, got list")),
+            ),
+            (
+                "user",
+                Value::Null(),
+                Some(format!("`helper.user` {wrong} string, got null")),
+            ),
+            (
+                "mode",
+                text("made-up"),
+                Some(format!(
+                    "`helper.mode` {wrong} \"a\" | \"b\", got another string"
+                )),
+            ),
+            (
+                "mode",
+                template(),
+                Some(format!("`helper.mode` {wrong} \"a\" | \"b\", got string")),
+            ),
+            (
+                "hosts",
+                Value::List(vec![text("made-up"), Value::Int(4711)]),
+                Some(format!(
+                    "`helper.hosts` {wrong} list[string], got list (`[1]`: int)"
+                )),
+            ),
+        ] {
+            let mut config = HashMap::from([(name.to_owned(), value)]);
+            let checked = check_helper_config("x", &fields, &Value::Map(config.clone()));
+            assert_eq!(checked.map_err(|e| e.to_string()).err(), why);
+            config.insert(HELPER_PRESENTER_KEY.to_owned(), text("x"));
+            let ty = helper_union([("x", &fields[..])]);
+            assert_eq!(ty.matches(&Value::Map(config)), why.is_none(), "{name}");
+        }
+        let one = Value::Map(HashMap::from([("user".to_owned(), text("made-up"))]));
+        assert_eq!(
+            check_helper_config("x", &[], &one)
+                .expect_err("none")
+                .to_string(),
+            format!("`helper.user` {no_setting}: it takes none")
+        );
+    }
+
     /// FQ12: `expiry_note` keeps the disk format. Unset, material serializes
     /// to exactly the bytes it did before the field existed; an entry
     /// written then loads with it unset; set, it round-trips.
@@ -2371,6 +3249,7 @@ mod tests {
             files: BTreeMap::new(),
             helper: None,
             listener: Some(handle.clone()),
+            credential_shims: BTreeMap::new(),
         };
         for printed in [
             format!("{handle:?}"),
@@ -2385,6 +3264,111 @@ mod tests {
             );
         }
         assert!(format!("{serve:?}").contains("/token"));
+    }
+
+    /// Every type that carries a secret prints the names around it and not
+    /// the secret, on its own and inside the types that hold it.
+    #[test]
+    fn no_debug_prints_a_secret() {
+        const SECRET: &str = "marker-0123456789";
+        const HIDDEN: &str = "<redacted, 17 bytes>";
+        let named = |name: &str| BTreeMap::from([(name.to_string(), SECRET.to_string())]);
+        let bytes = |name: &str| BTreeMap::from([(name.to_string(), SECRET.as_bytes().to_vec())]);
+        let material = || Material {
+            fields: named("token"),
+            ..Material::default()
+        };
+        let section = || ConfigSection {
+            claims: vec!["a-claim".to_string()],
+            entries: vec![("a-key".to_string(), SECRET.to_string())],
+        };
+        let response = || ServeResponse {
+            status: 200,
+            headers: vec![("x-header".to_string(), SECRET.to_string())],
+            body: SECRET.as_bytes().to_vec(),
+        };
+        let present = PresentRequest {
+            credential: "//a:b".to_string(),
+            package: "a".to_string(),
+            material: material(),
+            config: serde_json::Value::Null,
+            deferred: named("//a:deferred"),
+            dir: PathBuf::from("/d"),
+            files: BTreeMap::new(),
+            helper: None,
+            listener: None,
+            credential_shims: BTreeMap::new(),
+        };
+        let rendered = Rendered {
+            env: named("A_VAR"),
+            files: bytes("a-file"),
+            shims: Vec::new(),
+            sections: vec![section()],
+            netrc_file: None,
+        };
+        let merge = MergeRequest {
+            dir: PathBuf::from("/d"),
+            parts: vec![MergePart {
+                credential: "//a:b".to_string(),
+                sections: vec![section()],
+            }],
+        };
+        let merged = Merged {
+            files: bytes("a-file"),
+            env: named("A_VAR"),
+        };
+        let respond = RespondRequest {
+            operation: Some("store".to_string()),
+            stdin: SECRET.to_string(),
+            material: material(),
+            config: None,
+        };
+        let serve = ServeRequest {
+            method: "GET".to_string(),
+            path: "/token".to_string(),
+            query: Some(SECRET.to_string()),
+            headers: named("x-header"),
+            body: SECRET.as_bytes().to_vec(),
+            secret: SECRET.to_string(),
+            material: Some(material()),
+            material_error: None,
+            config: serde_json::Value::Null,
+        };
+        for (printed, names) in [
+            (format!("{:?}", section()), &["a-claim", "a-key"][..]),
+            (format!("{present:?}"), &["token", "//a:deferred"]),
+            (
+                format!(
+                    "{:?}",
+                    kit::RenderCtx {
+                        material: &present.material,
+                        helper: None,
+                        deferred: &present.deferred,
+                        pkg: &hmodel::htpkg::PkgBuf::from("a"),
+                    }
+                ),
+                &["token", "//a:deferred"],
+            ),
+            (format!("{rendered:?}"), &["A_VAR", "a-file", "a-key"]),
+            (format!("{:?}", merge.parts), &["//a:b", "a-key"]),
+            (format!("{merge:?}"), &["//a:b", "a-key"]),
+            (format!("{merged:?}"), &["A_VAR", "a-file"]),
+            (format!("{respond:?}"), &["store", "token"]),
+            (format!("{serve:?}"), &["/token", "x-header", "token"]),
+            (format!("{:?}", response()), &["200", "x-header"]),
+            (
+                format!("{:?}", Admission::Refuse(response())),
+                &["Refuse", "x-header"],
+            ),
+        ] {
+            assert!(!printed.contains(SECRET), "{printed}");
+            // `Vec<u8>`'s own form of it.
+            assert!(!printed.contains("109, 97, 114"), "{printed}");
+            assert!(printed.contains(HIDDEN), "{printed}");
+            for name in names {
+                assert!(printed.contains(name), "{name}: {printed}");
+            }
+        }
     }
 
     /// A presenter that does not say what its listener admits admits
@@ -2404,7 +3388,7 @@ mod tests {
             material_error: None,
             config: serde_json::Value::Null,
         };
-        let e = err_text(Panics.admit(&req));
+        let e = err_text(hcore::blocking::block_on(Panics.admit(&req)));
         assert!(
             e.contains("presenter `panics` admits no listener request"),
             "{e}"

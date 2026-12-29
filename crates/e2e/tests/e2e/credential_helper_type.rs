@@ -25,6 +25,7 @@ struct Fixture {
     fields: Vec<HelperField>,
 }
 
+#[async_trait::async_trait]
 impl CredentialPresenter for Fixture {
     fn name(&self) -> &str {
         self.name
@@ -37,7 +38,7 @@ impl CredentialPresenter for Fixture {
         }
     }
 
-    fn present(&self, _req: &PresentRequest) -> anyhow::Result<Rendered> {
+    async fn present(&self, _req: &PresentRequest) -> anyhow::Result<Rendered> {
         Ok(Rendered::default())
     }
 }

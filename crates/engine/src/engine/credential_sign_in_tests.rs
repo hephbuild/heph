@@ -10,12 +10,18 @@ use hcore::htvalue::Value;
 
 /// An engine with the builtins and the fixture's `fake` plugin.
 fn engine_with_fake() -> (Engine, tempfile::TempDir) {
+    engine_with(Arc::default())
+}
+
+fn engine_with(
+    control: Arc<crate::engine::sign_in_fixture::Control>,
+) -> (Engine, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("tempdir");
     let _rt = crate::engine::test_rt_enter();
     let mut engine = Engine::new(crate::engine::Config::for_tests(dir.path())).expect("engine");
     engine
         .register_plugin("fake", |_| {
-            Ok(crate::engine::sign_in_fixture::plugin(Arc::default()))
+            Ok(crate::engine::sign_in_fixture::plugin(control))
         })
         .expect("register fake");
     (engine, dir)
@@ -57,9 +63,11 @@ fn declaration(sources: Vec<Value>) -> (hplugin::provider::TargetSpec, Credentia
 /// §1: the predicate every "does this source sign in" site asks covers a
 /// component that signs in itself, as well as a source with `login` argvs,
 /// and nothing else.
-#[test]
-fn has_sign_in_covers_component_sources() {
+#[tokio::test]
+async fn has_sign_in_covers_component_sources() {
     let (engine, _dir) = engine_with_fake();
+    let engine = Arc::new(engine);
+    let rs = engine.new_state();
     let login_exec = crate::engine::credential::keys_golden::call(
         "exec",
         vec![list(&["sh"])],
@@ -74,17 +82,33 @@ fn has_sign_in_covers_component_sources() {
         &[("fields", map(&[("token", s("token"))]))],
     );
     let (_, def) = declaration(vec![account(&[]), login_exec, plain_exec]);
-    let got: Vec<bool> = def.sources.iter().map(|s| engine.has_sign_in(s)).collect();
+    let mut got = Vec::new();
+    for source in &def.sources {
+        got.push(
+            engine
+                .has_sign_in(&rs, source)
+                .await
+                .expect("not cancelled"),
+        );
+    }
     assert_eq!(got, [true, true, false]);
+    let known: Vec<bool> = def
+        .sources
+        .iter()
+        .map(|s| engine.known_sign_in(s))
+        .collect();
+    assert_eq!(known, got, "once asked, the known answer is the same");
     let decl = engine
-        .sign_in_decl(def.sources.first().expect("source"))
+        .sign_in_decl(&rs, def.sources.first().expect("source"))
+        .await
         .expect("decl")
         .expect("a sign-in");
     assert_eq!(decl.state, ["s1"]);
     // The state is the user's, under the configured home, never the
     // workspace's.
     let sign_in = engine
-        .source_sign_in(def.sources.first().expect("source"))
+        .source_sign_in(&rs, def.sources.first().expect("source"))
+        .await
         .expect("sign-in")
         .expect("a sign-in");
     assert_eq!(sign_in.plugin, "fake");
@@ -98,10 +122,95 @@ fn has_sign_in_covers_component_sources() {
     );
 }
 
+/// Whether a source signs in is asked once per component and config, at the
+/// parse-time check, and every later reader has that answer: a live hold
+/// too, which reads it with no engine left. An error is no answer.
+#[tokio::test]
+async fn an_ability_is_read_once() {
+    use crate::engine::live_credential::{LiveCredential, LiveRun};
+    let control = Arc::new(crate::engine::sign_in_fixture::Control::default());
+    let (engine, _dir) = engine_with(Arc::clone(&control));
+    let engine = Arc::new(engine);
+    let asked = || control.decls.load(Ordering::SeqCst);
+    let (spec, def) = declaration(vec![account(&[])]);
+    let source = def.sources.first().expect("source");
+
+    control.decl_fails.store(true, Ordering::SeqCst);
+    engine
+        .check_declared_kinds(&spec.addr, &def)
+        .await
+        .expect_err("the source's error is the declaration's");
+    assert_eq!(asked(), 1);
+    let rs = engine.new_state();
+    let has_sign_in = async || engine.has_sign_in(&rs, source).await;
+    assert!(
+        !has_sign_in().await.expect("not a cancel"),
+        "an error signs nothing in"
+    );
+    assert_eq!(asked(), 2, "an error is not remembered");
+
+    control.decl_fails.store(false, Ordering::SeqCst);
+    for _ in 0..2 {
+        engine
+            .check_declared_kinds(&spec.addr, &def)
+            .await
+            .expect("accepted");
+        assert!(has_sign_in().await.expect("not a cancel"));
+        engine
+            .source_sign_in(&rs, source)
+            .await
+            .expect("sign-in")
+            .expect("a sign-in");
+    }
+    assert_eq!(asked(), 3, "asked once");
+
+    // The answer depends on the config: another one is another question.
+    let (other_spec, other) = declaration(vec![account(&[("account", s("222"))])]);
+    engine
+        .check_declared_kinds(&other_spec.addr, &other)
+        .await
+        .expect("accepted");
+    let scopes = async |def: &CredentialDef| {
+        let source = def.sources.first().expect("source");
+        let decl = engine.sign_in_decl(&rs, source).await.expect("decl");
+        decl.expect("a sign-in").scopes
+    };
+    assert_eq!(
+        (scopes(&def).await, scopes(&other).await),
+        (vec!["111".into()], vec!["222".into()])
+    );
+    assert_eq!(asked(), 4);
+
+    let live = LiveCredential::new(
+        &engine,
+        &spec.addr,
+        &def,
+        Acquired {
+            memory_only: false,
+            material: Default::default(),
+            source: source.label(),
+            source_index: 0,
+            acquired_at: std::time::SystemTime::now(),
+            key: "k".to_string(),
+            flight_key: "k".to_string(),
+            from_disk: false,
+            env_derived: false,
+            kept: None,
+            derived_from: Vec::new().into(),
+        },
+        &Chain::root(),
+        crate::engine::credential_refresh::Clock::new(engine.wall_clock.clone()),
+        LiveRun::detached(),
+    );
+    drop((rs, engine));
+    assert!(live.source_signs_in());
+    assert_eq!(asked(), 4);
+}
+
 /// §1: a dotted kind no plugin registers is refused by the parse-time
 /// check, naming the component, before any run.
-#[test]
-fn unregistered_component_refused_at_kind_check() {
+#[tokio::test]
+async fn unregistered_component_refused_at_kind_check() {
     let (engine, _dir) = engine_with_fake();
     let (spec, def) = declaration(vec![component(
         "fake.acount",
@@ -109,6 +218,7 @@ fn unregistered_component_refused_at_kind_check() {
     )]);
     let err = engine
         .check_declared_kinds(&spec.addr, &def)
+        .await
         .expect_err("a typo is refused");
     assert!(
         format!("{err:#}").contains("no credential source `fake.acount` is registered"),
@@ -117,18 +227,20 @@ fn unregistered_component_refused_at_kind_check() {
     let (spec, def) = declaration(vec![account(&[])]);
     engine
         .check_declared_kinds(&spec.addr, &def)
+        .await
         .expect("the registered component is accepted");
 }
 
 /// O6: a `pass_env` entry that is not a variable name is the declaration's
 /// error, at parse.
-#[test]
-fn bad_pass_env_refused_at_kind_check() {
+#[tokio::test]
+async fn bad_pass_env_refused_at_kind_check() {
     let (engine, _dir) = engine_with_fake();
     for bad in ["A-B", "1A", "", "A=B"] {
         let (spec, def) = declaration(vec![account(&[("pass_env", list(&[bad]))])]);
         let err = engine
             .check_declared_kinds(&spec.addr, &def)
+            .await
             .expect_err("refused");
         assert!(
             format!("{err:#}").contains("is not a variable name"),
@@ -139,13 +251,14 @@ fn bad_pass_env_refused_at_kind_check() {
 
 /// I3: a declared scope that is not a choice scope is the declaration's
 /// error, at parse.
-#[test]
-fn bad_scope_refused_at_kind_check() {
+#[tokio::test]
+async fn bad_scope_refused_at_kind_check() {
     let (engine, _dir) = engine_with_fake();
     for bad in ["A", "a-b", "", "a_b"] {
         let (spec, def) = declaration(vec![account(&[("account", s(bad))])]);
         let err = engine
             .check_declared_kinds(&spec.addr, &def)
+            .await
             .expect_err("refused");
         assert!(
             format!("{err:#}").contains("declares a scope the host cannot key"),

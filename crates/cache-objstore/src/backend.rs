@@ -8,6 +8,7 @@
 
 use crate::auth::mark;
 use crate::client::{INACTIVITY_TIMEOUT, last_status};
+use crate::endpoint::{Endpoint, Hidden};
 use anyhow::Context;
 use async_trait::async_trait;
 use enclose::enclose;
@@ -48,6 +49,8 @@ pub struct ObjStoreBackend {
     classify: StoreErrorClassifier,
     /// See [`ObjStoreBackend::with_read_counter`].
     read_counter: Option<ReadCounter>,
+    /// See [`ObjStoreBackend::hiding`].
+    hidden: Hidden,
 }
 
 impl ObjStoreBackend {
@@ -66,7 +69,18 @@ impl ObjStoreBackend {
             prefix,
             classify: std::convert::identity,
             read_counter: None,
+            hidden: Hidden::default(),
         }
+    }
+
+    /// Keep the query of each of `endpoints`, which the store sends, out of
+    /// every error and of [`store`](Self::store).
+    #[must_use]
+    pub fn hiding(mut self, endpoints: impl IntoIterator<Item = Endpoint>) -> Self {
+        for endpoint in endpoints {
+            self.hidden.extend(endpoint.into_hidden());
+        }
+        self
     }
 
     /// Run every store error through `classify` before it is typed for the
@@ -84,9 +98,16 @@ impl ObjStoreBackend {
         self
     }
 
-    /// The store, behind its request bound.
-    pub fn store(&self) -> &Arc<dyn ObjectStore> {
-        &self.store
+    /// The store, behind its request bound, to print and nothing else: what
+    /// it prints of an endpoint is hidden as in an error.
+    pub fn store(&self) -> impl std::fmt::Debug + '_ {
+        std::fmt::from_fn(|f| f.write_str(&self.hidden.text(format!("{:?}", self.store))))
+    }
+
+    /// A failed operation's error as the host may have it: a refused
+    /// credential typed ([`mark`]), and nothing in it that is hidden.
+    fn told(&self, e: anyhow::Error) -> anyhow::Error {
+        self.hidden.error(mark(e))
     }
 
     /// The path prefix every key is joined under.
@@ -296,7 +317,8 @@ impl ObjStoreBackend {
         &self,
         key: &str,
     ) -> anyhow::Result<Option<Pin<Box<dyn AsyncRead + Send>>>> {
-        Ok(self.open_sized(key).await.map_err(mark)?.map(|(r, _)| r))
+        let opened = self.open_sized(key).await.map_err(|e| self.told(e))?;
+        Ok(opened.map(|(r, _)| r))
     }
 
     async fn get_to_file_inner(&self, key: &str, dest: &Path) -> anyhow::Result<Option<u64>> {
@@ -442,16 +464,19 @@ fn typed_refusal(
     }
 }
 
-/// Every method's failure goes through [`mark`], so a refused credential
-/// reaches the host typed whichever call met it.
+/// Every method's failure goes through [`ObjStoreBackend::told`], so a refused
+/// credential reaches the host typed, and no endpoint's query reaches it,
+/// whichever call failed.
 #[async_trait]
 impl CacheBackend for ObjStoreBackend {
     async fn get_to_file(&self, key: &str, dest: &Path) -> anyhow::Result<Option<u64>> {
-        self.get_to_file_inner(key, dest).await.map_err(mark)
+        let got = self.get_to_file_inner(key, dest).await;
+        got.map_err(|e| self.told(e))
     }
 
     async fn put_from_file(&self, key: &str, src: &Path) -> anyhow::Result<()> {
-        self.put_from_file_inner(key, src).await.map_err(mark)
+        let put = self.put_from_file_inner(key, src).await;
+        put.map_err(|e| self.told(e))
     }
 
     async fn read_small(&self, key: &str) -> anyhow::Result<Option<Vec<u8>>> {
@@ -467,18 +492,20 @@ impl CacheBackend for ObjStoreBackend {
                 .with_context(|| format!("read remote object {}", self.object_path(key)))?;
             Ok(Some(buf))
         };
-        read.await.map_err(mark)
+        read.await.map_err(|e| self.told(e))
     }
 
     async fn write_small(&self, key: &str, bytes: &[u8]) -> anyhow::Result<()> {
-        self.write_small_inner(key, bytes).await.map_err(mark)
+        let wrote = self.write_small_inner(key, bytes).await;
+        wrote.map_err(|e| self.told(e))
     }
 
     async fn exists(&self, key: &str) -> anyhow::Result<bool> {
-        self.exists_inner(key).await.map_err(mark)
+        self.exists_inner(key).await.map_err(|e| self.told(e))
     }
 
     async fn list_names(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
-        self.list_names_inner(prefix).await.map_err(mark)
+        let names = self.list_names_inner(prefix).await;
+        names.map_err(|e| self.told(e))
     }
 }

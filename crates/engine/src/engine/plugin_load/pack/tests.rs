@@ -48,11 +48,13 @@ fn plugin_pack_refuses_tree_rules() {
     );
     assert!(!root.join("dist").exists(), "nothing written");
 
-    // `ı` folds to `i` under the tree rules but not on APFS, so both files
-    // exist on every platform this runs on.
     let (_dir, root) = dev(r#"{"src": [{"local": "src"}]}"#);
-    std::fs::write(root.join("src/i.star"), "").expect("write");
-    std::fs::write(root.join("src/\u{131}.star"), "").expect("write");
+    std::fs::write(root.join("src/a.star"), "").expect("write");
+    if root.join("src/A.star").exists() {
+        eprintln!("skipping: this disk cannot hold two names that are one file on a Mac");
+        return;
+    }
+    std::fs::write(root.join("src/A.star"), "").expect("write");
     let err = pack(&root.join("plugin.json"), &opts(&root))
         .expect_err("a case collision is refused")
         .to_string();

@@ -21,12 +21,13 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 /// HTTP response.
 struct Fixture;
 
+#[async_trait::async_trait]
 impl ListenerHost for Fixture {
-    fn admit(&self, _: &str, _: &ServeRequest) -> anyhow::Result<Admission> {
+    async fn admit(&self, _: &str, _: &ServeRequest) -> anyhow::Result<Admission> {
         Ok(Admission::Admit)
     }
 
-    fn serve(&self, component: &str, req: &ServeRequest) -> anyhow::Result<ServeResponse> {
+    async fn serve(&self, component: &str, req: &ServeRequest) -> anyhow::Result<ServeResponse> {
         match req.path.as_str() {
             "/fail" => anyhow::bail!("the fixture refuses"),
             "/big" => Ok(ServeResponse {
@@ -364,8 +365,9 @@ struct GateFixture {
     serves: AtomicUsize,
 }
 
+#[async_trait::async_trait]
 impl ListenerHost for GateFixture {
-    fn admit(&self, _: &str, req: &ServeRequest) -> anyhow::Result<Admission> {
+    async fn admit(&self, _: &str, req: &ServeRequest) -> anyhow::Result<Admission> {
         self.admits.fetch_add(1, Ordering::SeqCst);
         if req.material.is_some() || req.material_error.is_some() {
             anyhow::bail!("admit was handed material");
@@ -383,9 +385,9 @@ impl ListenerHost for GateFixture {
         }))
     }
 
-    fn serve(&self, component: &str, req: &ServeRequest) -> anyhow::Result<ServeResponse> {
+    async fn serve(&self, component: &str, req: &ServeRequest) -> anyhow::Result<ServeResponse> {
         self.serves.fetch_add(1, Ordering::SeqCst);
-        Fixture.serve(component, req)
+        Fixture.serve(component, req).await
     }
 }
 
@@ -609,12 +611,13 @@ struct BodyFixture {
     calls: AtomicUsize,
 }
 
+#[async_trait::async_trait]
 impl ListenerHost for BodyFixture {
-    fn admit(&self, _: &str, _: &ServeRequest) -> anyhow::Result<Admission> {
+    async fn admit(&self, _: &str, _: &ServeRequest) -> anyhow::Result<Admission> {
         Ok(Admission::Admit)
     }
 
-    fn serve(&self, _: &str, req: &ServeRequest) -> anyhow::Result<ServeResponse> {
+    async fn serve(&self, _: &str, req: &ServeRequest) -> anyhow::Result<ServeResponse> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(ServeResponse {
             status: 200,
@@ -1093,4 +1096,106 @@ fn a_second_listener_on_one_presentation_is_refused() {
         (a, first.as_str(), second.as_str()),
         (&addr, "a.one", "b.two")
     );
+}
+
+/// Waits at its gate in `admit` or in `serve`, and serves the token.
+struct WaitingFixture {
+    in_admit: bool,
+    entered: tokio::sync::Semaphore,
+    open: tokio::sync::Semaphore,
+    ended: AtomicUsize,
+}
+
+impl WaitingFixture {
+    async fn pass(&self) {
+        struct End<'a>(&'a AtomicUsize);
+        impl Drop for End<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let _end = End(&self.ended);
+        self.entered.add_permits(1);
+        self.open.acquire().await.expect("the gate lives").forget();
+    }
+}
+
+#[async_trait::async_trait]
+impl ListenerHost for WaitingFixture {
+    async fn admit(&self, _: &str, _: &ServeRequest) -> anyhow::Result<Admission> {
+        if self.in_admit {
+            self.pass().await;
+        }
+        Ok(Admission::Admit)
+    }
+
+    async fn serve(&self, _: &str, req: &ServeRequest) -> anyhow::Result<ServeResponse> {
+        if !self.in_admit {
+            self.pass().await;
+        }
+        Ok(ServeResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: format!("{:?}", req.material.as_ref().map(|m| m.fields.values())).into_bytes(),
+        })
+    }
+}
+
+/// The run ends while the presenter judges or answers: no refresh starts
+/// after, no material is sent, and a connection still waiting is dropped
+/// with its call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_that_ends_while_the_presenter_waits_sends_no_material() {
+    for in_admit in [true, false] {
+        let fixture = Arc::new(WaitingFixture {
+            in_admit,
+            entered: tokio::sync::Semaphore::new(0),
+            open: tokio::sync::Semaphore::new(0),
+            ended: AtomicUsize::new(0),
+        });
+        let (calls, done) = (Arc::default(), Arc::default());
+        // Lapsed when the presenter still judges, so a fetch would show.
+        let held = if in_admit {
+            lapsed()
+        } else {
+            token("s3cret", None)
+        };
+        let listener = CredentialListener::bind(
+            new_listener(live_with(held, minting(Duration::ZERO, &calls, &done))),
+            Arc::clone(&fixture) as Arc<dyn ListenerHost>,
+        )
+        .expect("bind");
+        let address = listener.address();
+        let asking = || tokio::spawn(raw_owned(address.clone(), get("/token", &address)));
+
+        let first = asking();
+        fixture.entered.acquire().await.expect("entered").forget();
+        let second = asking();
+        fixture.entered.acquire().await.expect("entered").forget();
+
+        // Teardown has begun; the abort has not landed yet.
+        listener.entry.closed.store(true, Ordering::Release);
+        fixture.open.add_permits(1);
+        let mut waiting = vec![first, second];
+        let (answered, _, rest) = tokio::time::timeout(
+            Duration::from_secs(5),
+            futures::future::select_all(waiting.drain(..)),
+        )
+        .await
+        .expect("the one let through is answered");
+        let answered = answered.expect("join");
+        assert_eq!(status(&answered), 503, "{answered}");
+        assert!(!answered.contains("s3cret"), "{answered}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "no refresh starts");
+
+        drop(listener);
+        for r in rest {
+            let left = tokio::time::timeout(Duration::from_secs(5), r)
+                .await
+                .expect("the connection closes with the run")
+                .expect("join");
+            assert!(!left.contains("s3cret"), "{left}");
+        }
+        assert_eq!(fixture.ended.load(Ordering::SeqCst), 2, "both calls ended");
+    }
 }

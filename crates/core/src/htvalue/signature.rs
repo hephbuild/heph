@@ -13,6 +13,7 @@ use std::collections::HashMap;
 /// A parameter / return type, mirroring the kinds of [`Value`]. Container kinds
 /// carry their (homogeneous) element type.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub enum ParamType {
     String,
     Bool,
@@ -49,6 +50,7 @@ pub enum ParamType {
     /// `fallback` does, so a signature read outside a registry (a unit test,
     /// a plugin checking its own call) is checked as loosely as `fallback`
     /// says, never more strictly than the resolved type.
+    #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
     Named {
         name: String,
         fallback: Box<ParamType>,
@@ -63,9 +65,19 @@ pub enum ParamType {
 
 /// One named field of a [`ParamType::Struct`].
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct StructField {
     pub name: String,
     pub ty: ParamType,
+}
+
+impl StructField {
+    pub fn new(name: impl Into<String>, ty: ParamType) -> StructField {
+        StructField {
+            name: name.into(),
+            ty,
+        }
+    }
 }
 
 impl ParamType {
@@ -255,7 +267,7 @@ impl ParamType {
         }
         match (self, v) {
             (ParamType::Any, _) => true,
-            (ParamType::String, Value::String(_)) => true,
+            (ParamType::String, Value::String(_) | Value::Template(_)) => true,
             (ParamType::Literal(l), Value::String(s)) => l == s,
             (ParamType::Bool, Value::Bool(_)) => true,
             (ParamType::Int, Value::Int(_)) => true,
@@ -395,7 +407,7 @@ impl ParamType {
 /// The value-kind name of `v`, for error messages.
 fn value_kind(v: &Value) -> &'static str {
     match v {
-        Value::String(_) => "string",
+        Value::String(_) | Value::Template(_) => "string",
         Value::Bool(_) => "bool",
         Value::Int(_) => "int",
         Value::Uint(_) => "uint",
@@ -439,6 +451,7 @@ fn join_path(outer: String, inner: &str) -> String {
 
 /// One declared parameter. `default == None` means required.
 #[derive(Clone, Debug)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct Param {
     pub name: &'static str,
     pub ty: ParamType,
@@ -472,6 +485,7 @@ impl Param {
 /// and passed through as an individual positional (Go `path.Join`-style
 /// `f(a, b, c)`). With no variadic, surplus positionals are an arity error.
 #[derive(Clone, Debug)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct FnSignature {
     pub positional: Vec<Param>,
     pub named: Vec<Param>,
@@ -480,6 +494,31 @@ pub struct FnSignature {
 }
 
 impl FnSignature {
+    /// A function that takes nothing and returns `returns`.
+    pub fn returning(returns: ParamType) -> FnSignature {
+        FnSignature {
+            positional: Vec::new(),
+            named: Vec::new(),
+            variadic: None,
+            returns,
+        }
+    }
+
+    pub fn with_positional(mut self, positional: Vec<Param>) -> Self {
+        self.positional = positional;
+        self
+    }
+
+    pub fn with_named(mut self, named: Vec<Param>) -> Self {
+        self.named = named;
+        self
+    }
+
+    pub fn with_variadic(mut self, variadic: Param) -> Self {
+        self.variadic = Some(variadic);
+        self
+    }
+
     /// Render as `name(p1: type, opt?: type, *rest: type, k1: type) -> ret` for
     /// `inspect functions`. Optional params (those with a default) are marked
     /// with a trailing `?` on the name — the TypeScript / LSP convention — so

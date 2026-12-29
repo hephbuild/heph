@@ -27,6 +27,7 @@ impl FromSpecValue for Rename {
         // Hand-parsed, so the shared decoder's refusal of a deferred value does
         // not run here, and a `rename` decides which path a file gets: each
         // string is checked by itself.
+        crate::htspec::reject_deferred_value(v)?;
         match v {
             // What an argument left out of a function call arrives as.
             Value::Null() => Ok(Rename::None),
@@ -38,6 +39,7 @@ impl FromSpecValue for Rename {
             Value::Map(m) => {
                 let mut out = std::collections::BTreeMap::new();
                 for (k, val) in m {
+                    crate::htspec::reject_deferred_value(val)?;
                     let Value::String(dst) = val else {
                         anyhow::bail!("`rename` dict values must be strings; key '{k}' is not");
                     };
@@ -73,8 +75,11 @@ mod tests {
     #[test]
     fn a_deferred_reference_is_refused_in_either_form() {
         let reference = Value::String("${read://a:b}".into());
-        let dict = Value::Map([("src".to_string(), reference.clone())].into());
-        for form in [reference, dict] {
+        let split = Value::Template(Box::new(
+            hcore::references::Template::of("${read://a:b}").expect("splits"),
+        ));
+        let dict = |v: &Value| Value::Map([("src".to_string(), v.clone())].into());
+        for form in [dict(&reference), dict(&split), reference, split] {
             let err = parse(form).expect_err("refused");
             assert!(format!("{err:#}").contains("deferred value"), "{err:#}");
         }

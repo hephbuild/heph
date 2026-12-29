@@ -6,6 +6,10 @@ edition = "2024"
 [lints]
 workspace = true
 
+[features]
+# See `plugin`'s.
+in-tree = []
+
 [dependencies]
 anyhow = "1.0.104"
 hashbrown = { version = "0.17", default-features = false }

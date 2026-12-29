@@ -132,6 +132,7 @@ pub(crate) fn parts(kinds: &[ComponentKind], drops: Option<&Arc<AtomicUsize>>) -
 /// A presenter that renders nothing.
 struct NullPresenter;
 
+#[async_trait::async_trait]
 impl hplugin::credential::CredentialPresenter for NullPresenter {
     fn name(&self) -> &str {
         "p"
@@ -139,7 +140,7 @@ impl hplugin::credential::CredentialPresenter for NullPresenter {
     fn declaration(&self) -> hplugin::credential::PresenterDecl {
         hplugin::credential::PresenterDecl::default()
     }
-    fn present(
+    async fn present(
         &self,
         _: &hplugin::credential::PresentRequest,
     ) -> anyhow::Result<hplugin::credential::Rendered> {
@@ -155,7 +156,7 @@ impl hplugin::credential::source::CredentialSource for NullSource {
     fn name(&self) -> &str {
         "s"
     }
-    fn yields(
+    async fn yields(
         &self,
         _: &serde_json::Value,
         _: &[hplugin::credential::source::MaterialKindDecl],
@@ -678,6 +679,32 @@ fn host_returning_hosts_refused() {
     assert!(f.engine.hosts.get("x.inner").is_none());
 }
 
+/// A plugin from a manifest is a loaded one, whatever host runs it, and what
+/// it may not claim a builtin may.
+#[test]
+fn a_manifest_plugin_may_not_claim_a_name_of_hephs() {
+    let backend = || {
+        let kind = crate::engine::cache_backend_registry::tests::DeclOnly {
+            name: "b",
+            schemes: vec!["heph-new".to_owned()],
+            accepts: Vec::new(),
+        };
+        PluginParts::default().with_cache_backends(vec![Arc::new(kind)])
+    };
+    let of_heph: Returns = Box::new(move |_: &HostedSource| Ok(backend()));
+    let host = FakeHost::new("a.s", &[ComponentKind::CacheBackends], of_heph);
+    let mut f = fixture(vec![("a", "s", host)]);
+    let entries = json!({"cache_backends": "lib"});
+    let (err, _) = f.load_err(vec![manifest("x", Some("a.s"), entries)]);
+    let refused = "plugin \"x\" cannot be loaded: its cache backend `x.b` claims the scheme \
+                   `heph-new://`";
+    assert!(err.contains(refused), "{err}");
+    assert!(!f.registered("x"));
+    f.engine
+        .register_plugin("own", |_| Ok(backend()))
+        .expect("heph's own");
+}
+
 #[test]
 fn instantiate_error_context() {
     let fails: Returns = Box::new(|_: &HostedSource| anyhow::bail!("module src/f.star is broken"));
@@ -837,6 +864,39 @@ fn hosts_share_one_plugin() {
         &a.tree,
         f.engine.plugin_tree("x").expect("tree kept")
     ));
+}
+
+/// What each of a plugin's hosts holds is kept until the engine ends.
+#[test]
+fn every_hosts_hold_is_kept_to_the_engines_end() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let holding = |name, kind| {
+        let drops = Arc::clone(&drops);
+        FakeHost::new(
+            name,
+            &[kind],
+            Box::new(move |_| {
+                let mut parts = parts(&[kind], None);
+                parts
+                    .holds
+                    .push(Arc::new(DropCount(Some(Arc::clone(&drops)))));
+                Ok(parts)
+            }),
+        )
+    };
+    let mut f = fixture(vec![
+        ("a", "s", holding("a.s", Drivers)),
+        ("b", "t", holding("b.t", Functions)),
+    ]);
+    let m = manifest(
+        "x",
+        Some("a.s"),
+        json!({"drivers": "lib", "functions": {"host": host("b.t"), "path": "lib"}}),
+    );
+    f.load(vec![m], &CountingFetch::default()).expect("load");
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    f.engine.ending().close_blocking();
+    assert_eq!(drops.load(Ordering::SeqCst), 2);
 }
 
 /// `a.x` succeeds (its parts count their drop), `b.y` fails: `a.x`'s parts

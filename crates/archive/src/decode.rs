@@ -470,8 +470,7 @@ mod tests {
             ("\u{212a}", "k"),
             ("\u{df}", "ss"),
             ("\u{3c2}", "\u{3c3}"),
-            ("\u{130}", "i"),
-            ("\u{131}", "I"),
+            ("\u{130}", "i\u{307}"),
         ] {
             let tar = tar_of(&[(a, b"1", 0o644), (b, b"2", 0o644)]);
             let err = run(&tar, Encoding::Tar, DecodeOptions::default()).unwrap_err();

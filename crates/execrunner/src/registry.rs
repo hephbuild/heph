@@ -24,9 +24,11 @@ use hcore::hasync::Cancellable;
 use serde::Deserialize as _;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// What a runner is told about the exec it is rewriting.
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct RunnerCtx<'a> {
     /// Canonical address of the runner target, for diagnostics.
     pub addr: &'a str,
@@ -34,6 +36,16 @@ pub struct RunnerCtx<'a> {
     pub fingerprint: &'a str,
     /// The runner-specific half of `runner.json`, unvalidated.
     pub config: &'a serde_json::Value,
+    /// Directories that the target has to see under the same paths, and write
+    /// to: its sandbox is in one of them. A runner whose environment has files
+    /// of its own (a container) hands them on, and keeps one environment for
+    /// each set. Sorted, each once; they are paths of this machine, so they
+    /// reach no key. Empty where heph does not say: a plugin over today's
+    /// interface is not told.
+    pub visible_dirs: &'a [PathBuf],
+    /// The engine's request that the command runs for, to name in a log line.
+    /// `None` where there is none, and for a question about a route.
+    pub request_id: Option<&'a str>,
     /// Cancellation for anything slow (an agent runner starting a session).
     pub ctoken: &'a (dyn Cancellable + Send + Sync),
     /// The target's stdin, stdout and stderr are one terminal it may treat as
@@ -47,6 +59,26 @@ pub struct RunnerCtx<'a> {
     /// hand a terminal through itself (`docker exec -t`), or the tool on the
     /// far side sees a pipe and no resize ever reaches it.
     pub tty: bool,
+}
+
+impl<'a> RunnerCtx<'a> {
+    /// Without a terminal, a request or directories to see.
+    pub fn new(
+        addr: &'a str,
+        fingerprint: &'a str,
+        config: &'a serde_json::Value,
+        ctoken: &'a (dyn Cancellable + Send + Sync),
+    ) -> Self {
+        Self {
+            addr,
+            fingerprint,
+            config,
+            visible_dirs: &[],
+            request_id: None,
+            ctoken,
+            tty: false,
+        }
+    }
 }
 
 /// A named way of running a process somewhere other than plainly here.
@@ -95,6 +127,47 @@ pub trait ExecRunner: Send + Sync {
         true
     }
 
+    /// What says how a target reaches this host, for a runner that knows:
+    /// `Some(self)` and an `impl` of [`HostRoute`]. The answer is the same for
+    /// as long as the runner is there.
+    ///
+    /// The default fails closed: a runner that has not said how a target
+    /// reaches this host is taken to be unable to, and heph refuses a run whose
+    /// credentials need it.
+    fn host_route(&self) -> Option<&dyn HostRoute> {
+        None
+    }
+
+    /// Release anything held open — a session, a container.
+    ///
+    /// Called once, when the engine ends, on a thread of its own beside every
+    /// other runner's. The engine waits 10 seconds for all of them together,
+    /// then goes on without the ones that have not returned.
+    ///
+    /// Synchronous, because `Engine`'s `Drop` calls it too. It cannot be
+    /// left to the runner's own `Drop`: the registry is reachable from a
+    /// process-global (the installed host), and Rust never runs destructors for
+    /// statics. A runner relying on `Drop` therefore leaks its processes on
+    /// every exit — and a leaked agent that inherited a descriptor can hang
+    /// whatever is reading it.
+    ///
+    /// Best-effort and idempotent: it runs during teardown, where there is
+    /// nowhere to report an error to.
+    fn shutdown(&self) {}
+
+    /// Whether [`shutdown`](Self::shutdown) waits for nothing, so that it can
+    /// run on the thread that ends the engine, without one of its own.
+    ///
+    /// For heph's own runners, whose shutdown is a few system calls: an engine
+    /// that has nothing else to end starts no thread. Never true of a plugin's.
+    fn shutdown_is_prompt(&self) -> bool {
+        false
+    }
+}
+
+/// How the targets of a runner reach this host ([`ExecRunner::host_route`]).
+#[async_trait::async_trait]
+pub trait HostRoute: Send + Sync {
     /// How a process inside a target run through this runner, as `ctx`
     /// configures it, reaches `endpoint` on this host (see [`crate::client`]).
     ///
@@ -106,34 +179,35 @@ pub trait ExecRunner: Send + Sync {
     /// actually runs — the container runner asks its daemon — so the answer
     /// may cost a query; it is never cached by the engine and never reaches
     /// `runner.json`, a fingerprint or any key.
-    ///
-    /// The default fails closed: a runner that has not said how a target
-    /// reaches this host is taken to be unable to. The builtins (`local`,
-    /// `wrap`, `session`) run the target as a process on this host and answer
-    /// [`ClientRoute::Direct`].
-    async fn route_to_client(
-        &self,
-        _ctx: &RunnerCtx<'_>,
-        _endpoint: &ClientEndpoint,
-    ) -> ClientRoute {
-        ClientRoute::unreachable(format!(
-            "the exec runner `{}` does not say how a process it runs reaches this host",
-            self.name()
-        ))
-    }
+    async fn route_to_client(&self, ctx: &RunnerCtx<'_>, endpoint: &ClientEndpoint) -> ClientRoute;
+}
 
-    /// Release anything held open — a session, a container.
-    ///
-    /// Synchronous, because the only caller is `Engine`'s `Drop`. It cannot be
-    /// left to the runner's own `Drop`: the registry is reachable from a
-    /// process-global (the installed host), and Rust never runs destructors for
-    /// statics. A runner relying on `Drop` therefore leaks its processes on
-    /// every exit — and a leaked agent that inherited a descriptor can hang
-    /// whatever is reading it.
-    ///
-    /// Best-effort and idempotent: it runs during teardown, where there is
-    /// nowhere to report an error to.
-    fn shutdown(&self) {}
+impl dyn ExecRunner + '_ {
+    /// [`HostRoute::route_to_client`], and no route from a runner that has none.
+    pub async fn route_to_client(
+        &self,
+        ctx: &RunnerCtx<'_>,
+        endpoint: &ClientEndpoint,
+    ) -> ClientRoute {
+        match self.host_route() {
+            Some(route) => route.route_to_client(ctx, endpoint).await,
+            None => ClientRoute::unreachable(format!(
+                "the exec runner `{}` does not say how a process it runs reaches this host",
+                self.name()
+            )),
+        }
+    }
+}
+
+/// The route of the builtins (`local`, `wrap`, `session`), whose targets are
+/// processes on this host.
+pub(crate) struct OnThisHost;
+
+#[async_trait::async_trait]
+impl HostRoute for OnThisHost {
+    async fn route_to_client(&self, _: &RunnerCtx<'_>, _: &ClientEndpoint) -> ClientRoute {
+        ClientRoute::Direct
+    }
 }
 
 /// Every runner this host knows, by name.
@@ -145,9 +219,28 @@ pub trait ExecRunner: Send + Sync {
 #[derive(Default)]
 pub struct RunnerRegistry {
     by_name: BTreeMap<String, Arc<dyn ExecRunner>>,
+    /// [`RunnerCtx::visible_dirs`] of every call.
+    visible_dirs: Vec<PathBuf>,
+    /// Of each plugin that is loaded without its runners, why.
+    left_out: Vec<String>,
 }
 
 impl RunnerRegistry {
+    /// A plugin is loaded without its runners, for the reason `why`. All
+    /// plugins' runners share one space of names, so whoever names a runner
+    /// that is not there is told of each such plugin.
+    pub fn leave_out(&mut self, why: String) {
+        self.left_out.push(why);
+    }
+
+    /// Says which directories every target has to see
+    /// ([`RunnerCtx::visible_dirs`]), in any order.
+    pub fn set_visible_dirs(&mut self, mut dirs: Vec<PathBuf>) {
+        dirs.sort_unstable();
+        dirs.dedup();
+        self.visible_dirs = dirs;
+    }
+
     /// A registry with the builtins (`local`, `wrap`) already in it.
     pub fn with_builtins() -> Self {
         let mut r = Self::default();
@@ -178,11 +271,9 @@ impl RunnerRegistry {
         self.by_name.get(name)
     }
 
-    /// Tear down every runner. See [`ExecRunner::shutdown`].
-    pub fn shutdown_all(&self) {
-        for runner in self.by_name.values() {
-            runner.shutdown();
-        }
+    /// Every registered runner, in no particular order.
+    pub fn runners(&self) -> impl Iterator<Item = &Arc<dyn ExecRunner>> {
+        self.by_name.values()
     }
 
     /// Registered names, sorted. Surfaced in the unknown-runner diagnostic and
@@ -199,6 +290,14 @@ impl RunnerRegistry {
     /// mid-build failure on an arbitrary target.
     pub fn validate(&self, addr: &str, cfg: &RunnerConfig) -> anyhow::Result<()> {
         if self.get(&cfg.runner).is_none() {
+            if !self.left_out.is_empty() {
+                anyhow::bail!(
+                    "runner {addr}: no exec runner named '{}' is registered. Known runners: {}. {}",
+                    cfg.runner,
+                    self.names().join(", "),
+                    self.left_out.join(". ")
+                );
+            }
             anyhow::bail!(
                 "runner {addr}: no exec runner named '{}' is registered. Known runners: {}. \
                  A runner shipped by a plugin is only available once that plugin is loaded — \
@@ -231,15 +330,19 @@ impl RunnerRegistry {
             addr,
             fingerprint: &cfg.fingerprint,
             config: &cfg.config,
+            visible_dirs: &self.visible_dirs,
+            request_id: None,
             ctoken,
             tty: false,
         };
         runner.route_to_client(&ctx, endpoint).await
     }
 
-    /// Dispatch a rewrite to the named runner.
+    /// Dispatch a rewrite to the named runner, for the engine's request
+    /// `request_id`.
     pub async fn prepare(
         &self,
+        request_id: Option<&str>,
         addr: &str,
         cfg: &RunnerConfig,
         rewrite: SpecRewrite,
@@ -254,6 +357,8 @@ impl RunnerRegistry {
             addr,
             fingerprint: &cfg.fingerprint,
             config: &cfg.config,
+            visible_dirs: &self.visible_dirs,
+            request_id,
             ctoken,
             tty,
         };
@@ -277,18 +382,17 @@ impl ExecRunner for LocalRunner {
         "local"
     }
 
+    fn shutdown_is_prompt(&self) -> bool {
+        true
+    }
+
     /// The target reads the presented files where heph renames them.
     fn pins_presented_files(&self) -> bool {
         false
     }
 
-    /// The target is a process on this host.
-    async fn route_to_client(
-        &self,
-        _ctx: &RunnerCtx<'_>,
-        _endpoint: &ClientEndpoint,
-    ) -> ClientRoute {
-        ClientRoute::Direct
+    fn host_route(&self) -> Option<&dyn HostRoute> {
+        Some(&OnThisHost)
     }
 
     async fn prepare(
@@ -309,6 +413,10 @@ impl ExecRunner for WrapRunner {
         "wrap"
     }
 
+    fn shutdown_is_prompt(&self) -> bool {
+        true
+    }
+
     /// The prefix runs here, on the paths the driver computed: the target
     /// reads the presented files where heph renames them.
     fn pins_presented_files(&self) -> bool {
@@ -319,12 +427,8 @@ impl ExecRunner for WrapRunner {
     /// A prefix that moves the target somewhere else (`docker run …`) is
     /// opaque here: such a runner belongs in a runner of its own, which can
     /// answer for where it runs.
-    async fn route_to_client(
-        &self,
-        _ctx: &RunnerCtx<'_>,
-        _endpoint: &ClientEndpoint,
-    ) -> ClientRoute {
-        ClientRoute::Direct
+    fn host_route(&self) -> Option<&dyn HostRoute> {
+        Some(&OnThisHost)
     }
 
     async fn prepare(
@@ -444,7 +548,7 @@ mod tests {
     async fn run(c: &RunnerConfig, r: SpecRewrite) -> anyhow::Result<SpecRewrite> {
         let reg = RunnerRegistry::with_builtins();
         let ctoken = StdCancellationToken::new();
-        reg.prepare("//x:r", c, r, false, &ctoken)
+        reg.prepare(None, "//x:r", c, r, false, &ctoken)
             .await
             .map(|outcome| outcome.rewrite)
     }
@@ -669,11 +773,14 @@ mod tests {
             addr: "//r:r",
             fingerprint: "fp",
             config: &config,
+            visible_dirs: &[],
+            request_id: None,
             ctoken: &ctoken,
             tty: false,
         };
         let reg = RunnerRegistry::with_builtins();
-        let session: Arc<dyn ExecRunner> = Arc::new(crate::session::SessionRunner::new());
+        let session: Arc<dyn ExecRunner> =
+            Arc::new(crate::session::SessionRunner::new("/ws".into()));
         for runner in reg.by_name.values().chain([&session]) {
             for endpoint in &endpoints {
                 assert_eq!(
@@ -684,8 +791,9 @@ mod tests {
                 );
             }
         }
+        let silent: &dyn ExecRunner = &Silent;
         for endpoint in &endpoints {
-            match Silent.route_to_client(&ctx, endpoint).await {
+            match silent.route_to_client(&ctx, endpoint).await {
                 ClientRoute::Unreachable { reason } => {
                     assert!(reason.contains("`silent`"), "{reason}");
                 }
@@ -735,8 +843,8 @@ mod tests {
             }
         }
         let mut reg = RunnerRegistry::with_builtins();
-        reg.register(Arc::new(crate::session::SessionRunner::default()))
-            .expect("register session");
+        let session = crate::session::SessionRunner::new("/ws".into());
+        reg.register(Arc::new(session)).expect("register session");
         reg.register(Arc::new(Silent)).expect("register silent");
         let pins: Vec<(&str, bool)> = reg
             .names()

@@ -11,6 +11,7 @@ use crate::engine::Engine;
 use crate::engine::driver::TargetAddr;
 use crate::engine::driver::targetdef::{Input, InputOrigin, TargetDef};
 use crate::engine::expand::{HashinRunner, RunnerGroupSelection, keyed_on_hashin};
+use crate::engine::meta::keyed_entries;
 use crate::engine::request_state::{AddrKey, RequestState};
 use crate::engine::result::ResultOptions;
 use anyhow::Context as _;
@@ -45,6 +46,74 @@ pub struct EngineRunnerHost {
     parsed: Mutex<HashMap<String, RunnerConfig>>,
 }
 
+/// The runs going on in an engine, by [`RunRequest::run_id`]: what a run may
+/// ask the engine for is read from its own def.
+///
+/// [`RunRequest::run_id`]: crate::engine::driver::RunRequest::run_id
+pub(crate) type LiveRuns = parking_lot::Mutex<HashMap<String, Arc<LiveRun>>>;
+
+/// One call of a driver's `run`.
+pub(crate) struct LiveRun {
+    /// The run's own state: its parent is `target`, so a runner resolved on it
+    /// is an edge from the target that waits for it.
+    rs: Arc<RequestState>,
+    /// The def the run was given: after `apply_transitive`, with its groups
+    /// not expanded.
+    target: Arc<TargetDef>,
+    driver: Arc<crate::engine::engine::Driver>,
+}
+
+/// Holds a run in [`LiveRuns`], until the driver's `run` returned or was
+/// dropped.
+pub(crate) struct RunRegistration {
+    engine: Arc<Engine>,
+    id: String,
+}
+
+impl RunRegistration {
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+impl Drop for RunRegistration {
+    fn drop(&mut self) {
+        self.engine.live_runs.lock().remove(&self.id);
+    }
+}
+
+impl LiveRun {
+    /// Refuse a runner that is not a hashed runner input of the run's target.
+    ///
+    /// The runner's output reaches the target's key through that input alone.
+    /// Under any other runner the run would make an output that no key
+    /// describes; and if that runner were built from the target, each would
+    /// wait for the other, with no edge to show the cycle.
+    fn refuse_undeclared(&self, asked: &TargetAddr) -> anyhow::Result<()> {
+        let inputs = self.target.inputs.iter();
+        let runners: Vec<&Input> = inputs.filter(|i| i.origin == InputOrigin::Runner).collect();
+        if runners.iter().any(|i| i.hashed && i.r#ref == *asked) {
+            return Ok(());
+        }
+        let has = if runners.is_empty() {
+            "it declares no runner".to_string()
+        } else {
+            let runners = runners.iter().map(|i| {
+                let unhashed = if i.hashed { "" } else { " (not hashed)" };
+                format!("{}{unhashed}", i.r#ref)
+            });
+            format!("it declares {}", runners.collect::<Vec<_>>().join(", "))
+        };
+        anyhow::bail!(
+            "{}: driver {:?} asked to run in the runner {asked}, which the target's cache key \
+             does not cover: {has}. A driver declares the runner of each run as a hashed input \
+             with the origin `Runner`",
+            self.target.addr,
+            self.driver.name,
+        )
+    }
+}
+
 impl EngineRunnerHost {
     pub fn new(engine: Weak<Engine>, registry: Arc<RunnerRegistry>) -> Self {
         Self {
@@ -54,36 +123,20 @@ impl EngineRunnerHost {
         }
     }
 
-    /// The live request this exec belongs to.
-    ///
-    /// `Engine::requests` holds only *root* request states — `with_parent`
-    /// children share the same data and are never registered — so what comes
-    /// back is root-scoped. That is fine here and worth being explicit about:
-    /// the dep edge this resolution registers is `root → runner`, not
-    /// `consumer → runner`. The consumer's edge already exists, because the
-    /// runner is one of its hashed inputs; that Input is also what makes a
-    /// self-referential runner a `CycleError` rather than a deadlock. This
-    /// lookup is a read of an already-resolved result, not the thing that makes
-    /// cycles safe.
-    fn request(&self, request_id: &str) -> anyhow::Result<(Arc<Engine>, Arc<RequestState>)> {
+    /// The live run this exec belongs to.
+    fn live_run(&self, run_id: &str) -> anyhow::Result<(Arc<Engine>, Arc<LiveRun>)> {
         let engine = self
             .engine
             .upgrade()
             .ok_or_else(|| anyhow::anyhow!("exec runner: engine is gone"))?;
-        let rs = {
-            let requests = engine.requests.lock().map_err(|_poisoned| {
-                anyhow::anyhow!("exec runner: request registry lock poisoned")
-            })?;
-            requests.get(request_id).and_then(Weak::upgrade)
-        };
-        let rs = rs.ok_or_else(|| {
+        let run = engine.live_runs.lock().get(run_id).cloned();
+        let run = run.ok_or_else(|| {
             anyhow::anyhow!(
-                "exec runner: request '{request_id}' is no longer live. The runner is resolved \
-                 while the target that named it is executing, so this means the request was \
-                 dropped mid-execution."
+                "exec runner: no run '{run_id}' is going on. A runner is resolved while the \
+                 target that declares it runs, by the run's own id (`RunRequest::run_id`)."
             )
         })?;
-        Ok((engine, rs))
+        Ok((engine, run))
     }
 
     /// Read `runner.json` out of a resolved runner target's artifacts.
@@ -139,7 +192,11 @@ impl EngineRunnerHost {
         })
     }
 
-    /// Resolve the runner target and return its parsed config.
+    /// Resolve the runner target for a run that declares it, and return its
+    /// parsed config: the `runner.json` that the run's key covers.
+    ///
+    /// The resolution is a read of an input that was built before the run
+    /// started, on the run's own state.
     ///
     /// The `Arc<EResult>` is dropped before this returns, and that is
     /// load-bearing rather than tidy: a resolved result carries a riding
@@ -148,13 +205,28 @@ impl EngineRunnerHost {
     /// in-flight target at once, and any attempt to re-execute it would block
     /// on the write lock — a hang whose only symptom is an ENOENT on a lock
     /// file, with nothing pointing at locks.
-    async fn resolve(&self, request_id: &str, addr: &TargetAddr) -> anyhow::Result<RunnerConfig> {
-        let (engine, rs) = self.request(request_id)?;
+    async fn resolve(
+        &self,
+        run_id: &str,
+        addr: &TargetAddr,
+    ) -> anyhow::Result<(RunnerConfig, Arc<LiveRun>)> {
+        let (engine, run) = self.live_run(run_id)?;
+        run.refuse_undeclared(addr)?;
         // A spawn's runner failure is reported as text, as it always was:
         // only `prepare_runner`'s callers read its causes.
-        resolve_config(&engine, rs, addr, &self.registry, Some(&self.parsed))
-            .await
-            .map_err(|e| anyhow::anyhow!("{e:#}"))
+        let cfg = resolve_config(
+            &engine,
+            Arc::clone(&run.rs),
+            addr,
+            &self.registry,
+            Some(DeclaredBy {
+                consumer: &run.target.addr,
+                parsed: &self.parsed,
+            }),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:#}"))?;
+        Ok((cfg, run))
     }
 }
 
@@ -203,19 +275,69 @@ async fn refuse_hashin_runner(
     }
 }
 
+/// Refuse to run `consumer` in what `res` holds of its runner input `runner`,
+/// unless the consumer's key was made from it (D7, for the one input that no
+/// run stages). The two come from one result, unless the runner's cache entry
+/// went between the key and the run, and the runner built something else.
+async fn check_within_key(
+    engine: &Arc<Engine>,
+    rs: &Arc<RequestState>,
+    consumer: &Addr,
+    runner: &TargetAddr,
+    res: &EResult,
+) -> anyhow::Result<()> {
+    let expanded = Arc::clone(engine)
+        .expanded_inputs_for(Arc::clone(rs), consumer)
+        .await
+        .with_context(|| format!("{consumer}: read its inputs"))?;
+    let mut keyed = std::collections::HashSet::new();
+    for (idx, (input, def)) in expanded.with_defs().enumerate() {
+        // A runner that is a group is an input of its members, each via it.
+        let declared = expanded.via(idx).map_or(&input.r#ref.r#ref, |v| &v.group);
+        if input.origin != InputOrigin::Runner || *declared != runner.r#ref {
+            continue;
+        }
+        let key = Arc::clone(engine)
+            .dep_key(Arc::clone(rs), &def.target_def)
+            .await?;
+        let entries = keyed_entries(&input.r#ref, &key.entries)?;
+        keyed.extend(entries.map(|m| m.hashout.clone()));
+    }
+    for artifact in &res.artifacts {
+        let hashout = artifact
+            .hashout()
+            .with_context(|| format!("hashout of the runner {runner}"))?;
+        if !keyed.contains(&hashout) {
+            anyhow::bail!(
+                "{consumer}: the runner {runner} is not the one that the target's cache key was \
+                 made from ({hashout} is not in it). Its cache entry was removed or replaced \
+                 during this build; run it again",
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The run that [`resolve_config`] resolves one of the runner inputs for.
+struct DeclaredBy<'a> {
+    consumer: &'a Addr,
+    /// See [`EngineRunnerHost::parsed`].
+    parsed: &'a Mutex<HashMap<String, RunnerConfig>>,
+}
+
 /// Resolve the runner target at `addr` on `rs` and return its parsed,
 /// validated config.
 ///
 /// The resolution is `result_for` on `rs`, so it is an edge from `rs`'s
-/// parent in that request's graph. `parsed`, when given, caches the parse by
-/// hashout (see [`EngineRunnerHost::parsed`]); the resolution itself is never
-/// cached.
+/// parent in that request's graph. For a run (`run`), the config is held to
+/// the run's key, and its parse is cached by hashout; the resolution itself is
+/// never cached.
 async fn resolve_config(
     engine: &Arc<Engine>,
     rs: Arc<RequestState>,
     addr: &TargetAddr,
     registry: &RunnerRegistry,
-    parsed: Option<&Mutex<HashMap<String, RunnerConfig>>>,
+    run: Option<DeclaredBy<'_>>,
 ) -> anyhow::Result<RunnerConfig> {
     let formatted = addr.r#ref.format();
 
@@ -229,6 +351,10 @@ async fn resolve_config(
         // its `CycleError`.
         .with_context(|| format!("runner {formatted}: resolve"))?;
     refuse_hashin_runner(engine, &rs, &addr.r#ref).await?;
+    if let Some(run) = &run {
+        check_within_key(engine, &rs, run.consumer, addr, &res).await?;
+    }
+    let parsed = run.map(|r| r.parsed);
 
     let hashout = res
         .artifacts_meta
@@ -261,6 +387,32 @@ async fn resolve_config(
 }
 
 impl Engine {
+    /// Register a run of `target` by `driver`, under an id of its own, for as
+    /// long as what comes back is held.
+    ///
+    /// The id is process-unique, as request ids are: a process can hold
+    /// several engines, and [`RunnerHost::owns`] picks one by it.
+    pub(crate) fn begin_run(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        target: &Arc<TargetDef>,
+        driver: &Arc<crate::engine::engine::Driver>,
+    ) -> RunRegistration {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let id = format!("{}/run-{n}", rs.request_id());
+        let run = Arc::new(LiveRun {
+            rs: Arc::clone(rs),
+            target: Arc::clone(target),
+            driver: Arc::clone(driver),
+        });
+        self.live_runs.lock().insert(id.clone(), run);
+        RunRegistration {
+            engine: Arc::clone(self),
+            id,
+        }
+    }
+
     /// Resolve the runner target at `addr` on `rs` and hold its parsed config,
     /// to spawn under with [`hexecrunner::RunnerRef::prepared`].
     ///
@@ -420,7 +572,7 @@ impl Engine {
 
     /// How a process inside a target run through the runner target at
     /// `addr` reaches `endpoint` on this host
-    /// ([`ExecRunner::route_to_client`]).
+    /// ([`HostRoute::route_to_client`]).
     ///
     /// Nothing here is cached and nothing reaches a hash: the runner target
     /// is one of the consumer's hashed inputs, built before it ran, so this
@@ -431,7 +583,7 @@ impl Engine {
     /// here is unreachable: the answer fails closed, and the spawn would fail
     /// on the same resolution.
     ///
-    /// [`ExecRunner::route_to_client`]: hexecrunner::registry::ExecRunner::route_to_client
+    /// [`HostRoute::route_to_client`]: hexecrunner::registry::HostRoute::route_to_client
     pub(crate) async fn runner_route_to_client(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -454,11 +606,10 @@ impl Engine {
 
 #[async_trait::async_trait]
 impl RunnerHost for EngineRunnerHost {
-    fn owns(&self, request_id: &str) -> bool {
+    fn owns(&self, run_id: &str) -> bool {
         self.engine
             .upgrade()
-            .and_then(|e| e.requests.lock().ok().map(|r| r.contains_key(request_id)))
-            .unwrap_or(false)
+            .is_some_and(|e| e.live_runs.lock().contains_key(run_id))
     }
 
     fn alive(&self) -> bool {
@@ -467,7 +618,7 @@ impl RunnerHost for EngineRunnerHost {
 
     async fn prepare(
         &self,
-        request_id: &str,
+        run_id: &str,
         addr: &TargetAddr,
         rewrite: SpecRewrite,
         tty: bool,
@@ -484,9 +635,10 @@ impl RunnerHost for EngineRunnerHost {
             }
             .into());
         }
-        let cfg = self.resolve(request_id, addr).await?;
+        let (cfg, run) = self.resolve(run_id, addr).await?;
+        let request_id = Some(run.rs.request_id().as_str());
         self.registry
-            .prepare(&addr.r#ref.format(), &cfg, rewrite, tty, ctoken)
+            .prepare(request_id, &addr.r#ref.format(), &cfg, rewrite, tty, ctoken)
             .await
     }
 }
@@ -560,6 +712,73 @@ mod tests {
             assert_eq!(is_cancelled(&e), stopped, "{e:#}");
             let blamed = hcore::hmemoizer::find::<UpstreamFailed>(&e).is_some();
             assert_eq!(blamed, !stopped, "{e:#}");
+        }
+        Ok(())
+    }
+
+    /// A run is held to the `runner.json` its key was made from: another
+    /// output, as a runner rebuilt between the key and the run can have, is
+    /// refused, for a runner named directly and through a group.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_runner_that_is_not_the_keys_is_refused() -> anyhow::Result<()> {
+        use hbuiltins::pluginstatictarget::{Provider, Target};
+        use hcore::htvalue::Value;
+
+        let runner = |name: &str| Target {
+            addr: format!("//t:{name}"),
+            driver: "bash".to_string(),
+            run: Some(format!("echo {name} > $OUT")),
+            out: HashMap::from([(String::new(), vec![RUNNER_JSON.to_string()])]),
+            ..Default::default()
+        };
+        let group = Target {
+            addr: "//t:g".to_string(),
+            driver: "group".to_string(),
+            raw_config: HashMap::from([(
+                "deps".to_string(),
+                Value::List(vec![Value::String("//t:r".to_string())]),
+            )]),
+            ..Default::default()
+        };
+        let consumer = |name: &str, runner: &str| Target {
+            addr: format!("//t:{name}"),
+            driver: "bash".to_string(),
+            run: Some("true".to_string()),
+            raw_config: HashMap::from([("runner".to_string(), Value::String(runner.to_string()))]),
+            ..Default::default()
+        };
+        let provider = Provider::new(vec![
+            runner("r"),
+            runner("rebuilt"),
+            group,
+            consumer("direct", "//t:r"),
+            consumer("grouped", "//t:g"),
+        ])?;
+        let root = hcore::fsutil::tempdir()?;
+        let mut engine = Engine::new(crate::engine::Config::for_tests(root.path()))?;
+        engine.register_managed_driver(|_| {
+            Box::new(hplugin_exec::pluginexec::Driver::new_bash().with_host_path())
+        })?;
+        engine.register_provider(move |_| Box::new(provider))?;
+        let engine = Arc::new(engine);
+        let at = |addr: &str| anyhow::Ok(TargetAddr::from(hmodel::htaddr::parse_addr(addr)?));
+
+        for (consumer, runner) in [("//t:direct", "//t:r"), ("//t:grouped", "//t:g")] {
+            let (consumer, runner) = (at(consumer)?.r#ref, at(runner)?);
+            let rs = engine.new_state().with_parent(consumer.clone());
+            for (built, kept) in [(&runner, true), (&at("//t:rebuilt")?, false)] {
+                let res = Arc::clone(&engine)
+                    .result_for(Arc::clone(&rs), built, &ResultOptions::default())
+                    .await?;
+                let held = check_within_key(&engine, &rs, &consumer, &runner, &res).await;
+                match held {
+                    Ok(()) => assert!(kept, "{consumer} ran under {built}"),
+                    Err(e) => {
+                        assert!(!kept, "{consumer} under {built}: {e:#}");
+                        assert!(format!("{e:#}").contains("is not the one"), "{e:#}");
+                    }
+                }
+            }
         }
         Ok(())
     }

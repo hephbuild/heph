@@ -9,7 +9,7 @@ workspace = true
 [dependencies]
 hcore = { package = "core", path = "../core" }
 hmodel = { package = "model", path = "../model" }
-hplugin = { package = "plugin", path = "../plugin" }
+hplugin = { package = "plugin", path = "../plugin", features = ["in-tree"] }
 hbuiltins = { package = "builtins", path = "../builtins" }
 anyhow = "1.0.104"
 futures = "0.3.34"

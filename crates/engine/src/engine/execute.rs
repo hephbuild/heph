@@ -13,6 +13,8 @@ use enclose::enclose;
 use hcore::hartifactcontent::PathFilter;
 use hmodel::htaddr::Addr;
 use hplugin::diagnostic::{Boundary, StageContext, with_stage};
+use hplugin::driver::InputHash;
+use hplugin::driver::targetdef::DependentsKey;
 use std::sync::Arc;
 
 /// Awaits every artifact whose bytes are not readable yet
@@ -353,7 +355,7 @@ impl Engine {
                             driver,
                             target: Arc::clone(&def.target),
                             inputs: deps_result,
-                            hashin: hashin.to_owned(),
+                            hashin: Some(hashin.to_owned()),
                             scratch: scratch_mounts,
                             credentials,
                             deferred,
@@ -391,6 +393,8 @@ impl Engine {
                     }
                     None => (run, None),
                 };
+                // Here, so that it fails the target as its own run does.
+                let run = crate::engine::output_case::fail_on_clash(addr, run).await;
 
                 let res = match run {
                     Ok(res) => res,
@@ -950,10 +954,12 @@ impl Engine {
             (rs, self => engine, sandbox_dir)
             move |stdin, stdout, stderr, winsize| {
                 Box::pin(async move {
+                    let registered = engine.begin_run(&rs, &target, &driver);
                     let mut req = RunRequest::new(rs.request_id(), &target, sandbox_dir);
+                    req.run_id = registered.id();
                     req.tree_root_path = engine.cfg.root.clone();
                     req.inputs = inputs;
-                    req.hashin = &hashin;
+                    req.hashin = hashin.as_deref();
                     // A captured build run's writers are its live log, teed
                     // into whatever sinks the wrapper handed in. Never on a
                     // run in the caller's terminal: nothing is copied there.
@@ -1133,7 +1139,6 @@ impl Engine {
                 if input.hashed {
                     // The record's entries, from the result the key read:
                     // memoized by now.
-                    use hplugin::driver::targetdef::DependentsKey;
                     let key = engine.clone().dep_key(rc.clone(), &input.target).await?;
                     let hashouts = |arts: &[Arc<dyn hcore::hartifactcontent::Content>]| {
                         arts.iter()
@@ -1170,12 +1175,26 @@ impl Engine {
                     })
                     .await?;
                 }
-                let dep_inputs = res.artifacts.iter().map(|art| RunInput {
+                // Two contents of a dep that is unhashed, or keyed on its
+                // `hashin`, give `consumer` one key, so its run is told
+                // neither's hash.
+                let (hashes, support_hash) = if !input.hashed {
+                    (vec![InputHash::Unhashed; res.artifacts.len()], InputHash::Unhashed)
+                } else if input.target.dependents_key() == DependentsKey::Hashin {
+                    let key = engine.clone().dep_key(rc.clone(), &input.target).await?;
+                    let texts = crate::engine::meta::staged_key_texts(&input.r#ref, &key.entries, &input.output_names, &res)
+                        .with_context(|| format!("staging the inputs of {consumer}"))?;
+                    (texts.outputs, texts.support)
+                } else {
+                    (vec![InputHash::OfContent; res.artifacts.len()], InputHash::OfContent)
+                };
+                let dep_inputs = res.artifacts.iter().zip(hashes).map(|(art, hash)| RunInput {
                     artifact: InputArtifact {
                         r#type: Type::Dep,
                         origin_id: input.origin_id.clone(),
                         content: Arc::clone(art),
                     },
+                    hash,
                     origin_id: input.origin_id.clone(),
                     source_addr: input.target.addr.clone(),
                     filters: input.r#ref.filters.clone(),
@@ -1192,6 +1211,7 @@ impl Engine {
                         origin_id: input.origin_id.clone(),
                         content: Arc::clone(art),
                     },
+                    hash: support_hash.clone(),
                     origin_id: input.origin_id.clone(),
                     source_addr: input.target.addr.clone(),
                     filters: vec![],
@@ -1599,7 +1619,7 @@ impl Engine {
     /// reason and the presenter's remedy.
     ///
     /// Where the process runs is known only to whatever runs it, so the
-    /// run's runner is asked, at run time (`ExecRunner::route_to_client`):
+    /// run's runner is asked, at run time (`HostRoute::route_to_client`):
     /// a container's answer depends on its daemon. A run with no runner
     /// input runs here and reaches every endpoint. Nothing is resolved and
     /// nothing asked for a run with no endpoint, and nothing here reaches a
@@ -1662,7 +1682,8 @@ pub(crate) struct SandboxRun {
     pub driver: Arc<crate::engine::engine::Driver>,
     pub target: Arc<crate::engine::driver::targetdef::TargetDef>,
     pub inputs: Vec<RunInput>,
-    pub hashin: String,
+    /// `None` for an invocation, which is never hashed.
+    pub hashin: Option<String>,
     pub scratch: Vec<crate::engine::driver::ScratchMount>,
     /// Acquired before the run took any pool; presented by `run_in_sandbox`.
     pub credentials: crate::engine::credential::HeldCredentials,
@@ -2254,7 +2275,7 @@ mod tests {
                 driver,
                 target,
                 inputs: Vec::new(),
-                hashin: String::new(),
+                hashin: None,
                 scratch: Vec::new(),
                 credentials: crate::engine::credential::HeldCredentials::empty(),
                 deferred: std::collections::BTreeMap::new(),

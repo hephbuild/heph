@@ -73,6 +73,7 @@ pub trait PluginFn: Send + Sync {
 /// `target(...)` call itself. An empty `driver` falls back to the declaring
 /// package's provider default, same as `target()`.
 #[derive(Debug, PartialEq)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct DeclaredTarget {
     pub name: String,
     pub driver: String,
@@ -120,12 +121,82 @@ impl Default for DeclaredTarget {
     }
 }
 
+impl DeclaredTarget {
+    /// Of the package's default driver, until [`with_driver`](Self::with_driver).
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn with_driver(mut self, driver: impl Into<String>) -> Self {
+        self.driver = driver.into();
+        self
+    }
+
+    pub fn with_labels(mut self, labels: Vec<String>) -> Self {
+        self.labels = labels;
+        self
+    }
+
+    pub fn with_transitive(mut self, transitive: Value) -> Self {
+        self.transitive = transitive;
+        self
+    }
+
+    pub fn with_approval(mut self, approval: Approval) -> Self {
+        self.approval = approval;
+        self
+    }
+
+    pub fn with_config(mut self, config: HashMap<String, Value>) -> Self {
+        self.config = config;
+        self
+    }
+
+    pub fn with_doc(mut self, doc: Option<String>) -> Self {
+        self.doc = doc;
+        self
+    }
+
+    pub fn with_params(mut self, params: Vec<(String, Option<String>)>) -> Self {
+        self.params = params;
+        self
+    }
+
+    pub fn with_attach(mut self, attach: Vec<crate::provider::AttachDecl>) -> Self {
+        self.attach = attach;
+        self
+    }
+
+    pub fn with_endpoints(mut self, endpoints: Vec<crate::provider::EndpointDecl>) -> Self {
+        self.endpoints = endpoints;
+        self
+    }
+}
+
 /// Package-level provider state a plugin function declares, mirroring the
 /// `provider_state(provider=…, **args)` builtin.
 #[derive(Debug, Default, PartialEq)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct DeclaredState {
     pub provider: String,
     pub args: HashMap<String, Value>,
+}
+
+impl DeclaredState {
+    pub fn new(provider: impl Into<String>) -> Self {
+        Self {
+            provider: provider.into(),
+            args: HashMap::new(),
+        }
+    }
+
+    pub fn with_args(mut self, args: HashMap<String, Value>) -> Self {
+        self.args = args;
+        self
+    }
 }
 
 /// What a [`PluginFn`] returns: the [`Value`] substituted at the call site, plus
@@ -288,6 +359,7 @@ impl From<Value> for FnOutcome {
 /// enforces `signature` against every call (see
 /// [`hcore::htvalue::signature::FnSignature`]); `doc` is surfaced by the
 /// BUILD-file LSP on hover over `heph.<plugin>.<name>`.
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct PluginFnDef {
     pub name: String,
     pub signature: FnSignature,
@@ -295,6 +367,22 @@ pub struct PluginFnDef {
     /// functions (the hover then shows just the rendered signature).
     pub doc: String,
     pub func: Arc<dyn PluginFn>,
+}
+
+impl PluginFnDef {
+    pub fn new(name: impl Into<String>, signature: FnSignature, func: Arc<dyn PluginFn>) -> Self {
+        Self {
+            name: name.into(),
+            signature,
+            doc: String::new(),
+            func,
+        }
+    }
+
+    pub fn with_doc(mut self, doc: impl Into<String>) -> Self {
+        self.doc = doc.into();
+        self
+    }
 }
 
 /// The keyword parameters of a function whose arguments a `#[derive(Spec)]`
@@ -358,6 +446,7 @@ pub struct RegisteredFn {
 /// that resolves targets through the engine would also need the buildfile provider's
 /// cross-request `pkg_cache` reworked (it caches BUILD eval per provider lifetime,
 /// not per request), so engine-calling functions are out of scope for now.
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct FnCallContext<'a> {
     /// Package the calling BUILD file lives in (e.g. `"foo/bar"`, empty at root).
     pub pkg: &'a str,
@@ -365,11 +454,30 @@ pub struct FnCallContext<'a> {
     pub root: &'a Path,
 }
 
+impl<'a> FnCallContext<'a> {
+    pub fn new(pkg: &'a str, root: &'a Path) -> Self {
+        Self { pkg, root }
+    }
+}
+
 /// Positional + named arguments passed from the Starlark call site.
 #[derive(Default)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct FnArgs {
     pub positional: Vec<Value>,
     pub named: HashMap<String, Value>,
+}
+
+impl FnArgs {
+    pub fn with_positional(mut self, positional: Vec<Value>) -> Self {
+        self.positional = positional;
+        self
+    }
+
+    pub fn with_named(mut self, named: HashMap<String, Value>) -> Self {
+        self.named = named;
+        self
+    }
 }
 
 /// Calls a function of any plugin by `(plugin, fn)` — how one plugin's function
@@ -436,9 +544,22 @@ pub struct FunctionRegistry {
     /// type, by `(plugin, function)`: what [`define_type`](Self::define_type)
     /// resolves again. Every other signature is held as declared.
     declared: BTreeMap<(String, String), FnSignature>,
+    /// Plugin → why it is loaded without its functions.
+    left_out: BTreeMap<String, String>,
 }
 
 impl FunctionRegistry {
+    /// `plugin` is loaded without its functions, for the reason `why`: what
+    /// whoever names one is told.
+    pub fn leave_out(&mut self, plugin: &str, why: String) {
+        self.left_out.insert(plugin.to_owned(), why);
+    }
+
+    /// Why `plugin` is loaded without its functions, if it is.
+    pub fn why_left_out(&self, plugin: &str) -> Option<&str> {
+        self.left_out.get(plugin).map(String::as_str)
+    }
+
     /// Insert all of `plugin`'s functions under its name. All or nothing: a
     /// function name used twice within `defs`, or a plugin that already has
     /// functions here, is refused and inserts nothing. A signature naming a
@@ -600,6 +721,9 @@ impl FunctionRegistry {
     /// an agent recovers from.
     pub fn resolve(&self, plugin: &str, name: &str) -> anyhow::Result<&RegisteredFn> {
         let Some(fns) = self.map.get(plugin) else {
+            if let Some(why) = self.why_left_out(plugin) {
+                anyhow::bail!("no function {name:?}: {why}");
+            }
             let known: Vec<&str> = self.map.keys().map(String::as_str).collect();
             anyhow::bail!(
                 "no plugin named {plugin:?} has functions; plugins with functions: {}",

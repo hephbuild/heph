@@ -48,7 +48,7 @@ type StderrTerminal = Terminal<StderrBackend>;
 /// Whether heph has the terminal on its alternate screen. Stored with
 /// `Release` on each switch, read with `Acquire` by the hard abort's restore
 /// closure ([`record_raw_mode_restore`]), which runs on whatever thread calls
-/// `process::exit` and has no other way to know the screen is up.
+/// `_exit` and has no other way to know the screen is up.
 static ALT_SCREEN_UP: AtomicBool = AtomicBool::new(false);
 
 /// CSI ?1049l: back to the main screen, cursor restored to where `?1049h`
@@ -1391,7 +1391,7 @@ impl<R> RunEnd<R> {
 /// Capture stderr's pre-raw-mode `termios` and register a restore closure
 /// with `hcore::shutdown` before raw mode mutates it. The closure is the
 /// only thing that still runs if the run ends via `bootstrap`'s hard abort
-/// on the second Ctrl-C (`std::process::exit`, which skips destructors) — it
+/// on the second Ctrl-C (`_exit`, which skips destructors) — it
 /// restores cooked mode and re-shows the cursor with direct syscalls only,
 /// never crossterm: the abort path must not risk contending crossterm's own
 /// raw-mode mutex, which a concurrently-aborting thread could already hold.
@@ -1412,7 +1412,7 @@ fn record_raw_mode_restore() {
     // SAFETY: `tcgetattr` returned success above, so `termios` is initialized.
     let termios = unsafe { termios.assume_init() };
     hcore::shutdown::set_terminal_restore(move || {
-        // Nothing else reaches the terminal from here to `process::exit`:
+        // Nothing else reaches the terminal from here to `_exit`:
         // the render loop keeps drawing on its own thread until then, and a
         // frame flushed after the bytes below hides the cursor again (and
         // can draw the dashboard over the main screen). Every frame goes
@@ -1422,7 +1422,7 @@ fn record_raw_mode_restore() {
         // handler: allocating here is fine.)
         let _held: &'static mut io::StderrLock<'static> = Box::leak(Box::new(io::stderr().lock()));
         // The dashboard's mouse capture and alternate screen first:
-        // `process::exit` runs no destructor, so [`FullScreen`]'s drop never
+        // `_exit` runs no destructor, so [`FullScreen`]'s drop never
         // will. A capture left on would turn every click in the user's
         // shell into escape codes; leaving the screen puts the main screen
         // and its scrollback back before the notice below.
@@ -1454,7 +1454,7 @@ fn record_raw_mode_restore() {
         let notice = b"\r\n\x1b[?25hheph: aborted (second Ctrl-C)\r\n";
         // SAFETY: `notice` is a valid pointer for exactly its own length;
         // the return value is intentionally ignored — this runs right
-        // before `process::exit`, so there is nothing left to do with a
+        // before `_exit`, so there is nothing left to do with a
         // short write.
         unsafe {
             libc::write(fd, notice.as_ptr().cast(), notice.len());

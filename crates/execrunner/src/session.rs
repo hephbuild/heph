@@ -48,13 +48,13 @@
 
 use crate::SpecRewrite;
 use crate::agent::{AGENT_SUBCOMMAND, CLIENT_SUBCOMMAND, SOCK_ENV};
-use crate::registry::{ExecRunner, RunnerCtx};
+use crate::registry::{ExecRunner, HostRoute, OnThisHost, RunnerCtx};
 use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// How long to wait for a freshly-launched agent to answer.
@@ -138,6 +138,8 @@ type SessionSlot = Arc<tokio::sync::Mutex<Option<Arc<Session>>>>;
 /// Kept separately from `slots` because teardown runs from `Drop`, which cannot
 /// await the per-key async lock a slot sits behind. A plain list of pgids is
 /// all the killpg needs and it can be taken synchronously.
+///
+/// Listed only while the agent is not reaped, so the number is always its own.
 #[derive(Debug, Clone)]
 struct Live {
     pgid: i32,
@@ -241,7 +243,7 @@ impl SessionRunner {
         // exit, and it is not fixable by ordering: by the time the runtime is
         // shutting down, `Engine::drop` has already run.
         //
-        // `Child::try_wait` is non-blocking and needs no thread at all, which
+        // `has_exited` is non-blocking and needs no thread at all, which
         // removes the dependency entirely.
         let mut cmd = launch_command(cfg, &program, &args, &socket);
         cmd
@@ -307,7 +309,6 @@ impl SessionRunner {
             std::thread::spawn(move || stream.drain_into(&tail));
         }
 
-        let child = Arc::new(Mutex::new(child));
         if let Ok(mut live) = self.live.lock() {
             live.push(Live {
                 pgid,
@@ -315,25 +316,41 @@ impl SessionRunner {
             });
         }
 
-        await_socket(&socket, &child, &tail, ctx)
-            .await
-            .inspect_err(|_failed| {
-                // Reap the half-started environment rather than leaving it
-                // behind for the rest of the process's life.
-                if pgid > 0 {
-                    // SAFETY: a pgid this process created via `setsid`.
-                    unsafe { libc::killpg(pgid, libc::SIGKILL) };
-                }
-                if let Ok(mut c) = child.lock() {
-                    _ = c.wait();
-                }
-            })?;
+        if let Err(failed) = await_socket(&socket, pgid, &tail, ctx).await {
+            self.end_failed_launch(child, &socket);
+            return Err(failed);
+        }
 
+        // `child` is dropped without a wait, which reaps nothing: the agent's
+        // number stays its own, exited or not, for as long as heph runs. That
+        // is what lets `shutdown` and `Session`'s drop signal it.
         Ok(Session {
             socket,
             _keepalive: keepalive,
             pgid,
         })
+    }
+
+    /// Reap a half-started environment rather than leaving it behind for the
+    /// rest of the process's life.
+    ///
+    /// The wait comes last: it frees the number, and the system may give it to
+    /// anybody. So the group is killed before it, and the number is taken off
+    /// `live` before it, whose lock a `shutdown` that is signalling it holds.
+    fn end_failed_launch(&self, mut child: std::process::Child, socket: &Path) {
+        let pgid = child.id() as i32;
+        // An error means that it is no child of ours to signal any more.
+        if has_exited(pgid).is_ok() {
+            // SAFETY: a pgid this process created via `setsid`, whose leader
+            // is not reaped.
+            unsafe { libc::killpg(pgid, libc::SIGKILL) };
+        }
+        self.live
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|l| l.pgid != pgid);
+        _ = std::fs::remove_file(socket);
+        _ = child.wait();
     }
 }
 
@@ -533,6 +550,15 @@ fn ensure_private_dir(dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Whether the child `pid` has exited, without reaping it: its number, and that
+/// of the group it leads, stay its own until it is waited for.
+fn has_exited(pid: i32) -> rustix::io::Result<bool> {
+    use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+    let pid = Pid::from_raw(pid).ok_or(rustix::io::Errno::CHILD)?;
+    let how = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+    rustix::io::retry_on_intr(|| waitid(WaitId::Pid(pid), how)).map(|status| status.is_some())
+}
+
 /// Wait for the agent to start answering.
 ///
 /// Polls rather than watching the directory, because the interesting failure is
@@ -542,7 +568,7 @@ fn ensure_private_dir(dir: &Path) -> anyhow::Result<()> {
 /// minutes.
 async fn await_socket(
     socket: &Path,
-    child: &Arc<Mutex<std::process::Child>>,
+    agent: i32,
     tail: &Arc<Mutex<String>>,
     ctx: &RunnerCtx<'_>,
 ) -> anyhow::Result<()> {
@@ -565,12 +591,10 @@ async fn await_socket(
         // handshake window. The launch command's own output is already on
         // heph's stderr — it inherits it — so the message points there rather
         // than trying to recover it.
-        let exited = child
-            .lock()
-            .ok()
-            .and_then(|mut c| c.try_wait().ok().flatten())
-            .is_some();
-        if exited {
+        //
+        // Seen without reaping it: its number is on `live` for a `shutdown` to
+        // signal, and `end_failed_launch` has yet to kill its group.
+        if has_exited(agent).unwrap_or(true) {
             anyhow::bail!(
                 "runner {}: the session agent exited before it started listening.\n  launch: \
                  {:?}\n  output: {}\nA container runner most often fails here because the \
@@ -601,6 +625,11 @@ impl ExecRunner for SessionRunner {
         "session"
     }
 
+    /// A signal and an unlink per agent; it waits for none of them to exit.
+    fn shutdown_is_prompt(&self) -> bool {
+        true
+    }
+
     /// The environment is the agent's `environ`, which this process cannot see.
     /// The agent composes the final `PATH` from what the client forwards; a
     /// fallback reinstated here would arrive ahead of it.
@@ -616,12 +645,8 @@ impl ExecRunner for SessionRunner {
     }
 
     /// The agent is a process on this host, and runs the target as one.
-    async fn route_to_client(
-        &self,
-        _ctx: &RunnerCtx<'_>,
-        _endpoint: &crate::client::ClientEndpoint,
-    ) -> crate::client::ClientRoute {
-        crate::client::ClientRoute::Direct
+    fn host_route(&self) -> Option<&dyn HostRoute> {
+        Some(&OnThisHost)
     }
 
     /// Kill every agent this runner started.
@@ -839,6 +864,82 @@ mod tests {
         build_launch_argv(&cfg, Path::new("/heph"), Path::new("/s.sock")).expect("absolute");
     }
 
+    /// A token that is cancelled once `0` exists.
+    #[derive(Clone)]
+    struct CancelledBy(PathBuf);
+
+    impl hcore::hasync::Cancellable for CancelledBy {
+        fn is_cancelled(&self) -> bool {
+            self.0.exists()
+        }
+        fn timed_out(&self) -> bool {
+            false
+        }
+        fn cancelled(
+            &self,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+            Box::pin(std::future::pending())
+        }
+        fn clone_arc(&self) -> Arc<dyn hcore::hasync::Cancellable + Send + Sync> {
+            Arc::new(self.clone())
+        }
+    }
+
+    /// A launch that failed was waited for, so its number may be a stranger's
+    /// by the time heph shuts down: `shutdown` no longer has it to signal.
+    #[tokio::test]
+    async fn a_failed_launch_leaves_no_number_to_signal() {
+        for (how, then) in [("exits", "exit 3"), ("is cancelled", "exec /bin/cat")] {
+            let dir = tempfile::Builder::new()
+                .prefix("hs")
+                .tempdir_in("/tmp")
+                .expect("tempdir");
+            let pid_file = dir.path().join("pid");
+            let script = format!("echo $$ > pid.new; /bin/mv pid.new pid; {then}");
+            let cfg = SessionConfig {
+                launch: vec!["/bin/sh".to_string(), "-c".to_string(), script],
+                cwd: Some(dir.path().to_string_lossy().into_owned()),
+                ..SessionConfig::default()
+            };
+            let never = dir.path().join("never");
+            let ctoken = CancelledBy(if then == "exit 3" {
+                never
+            } else {
+                pid_file.clone()
+            });
+            let runner = SessionRunner::with_socket_root(dir.path().to_path_buf());
+            let ctx = RunnerCtx {
+                addr: "//:env",
+                fingerprint: "f",
+                config: &serde_json::Value::Null,
+                visible_dirs: &[],
+                request_id: None,
+                ctoken: &ctoken,
+                tty: false,
+            };
+            assert!(runner.launch(&ctx, &cfg).await.is_err(), "{how}");
+
+            let pid: i32 = std::fs::read_to_string(&pid_file)
+                .expect("the launch wrote its pid")
+                .trim()
+                .parse()
+                .expect("a pid");
+            assert_eq!(
+                has_exited(pid),
+                Err(rustix::io::Errno::CHILD),
+                "a launch that {how} is reaped, so its number is free"
+            );
+            let live: Vec<i32> = runner
+                .live
+                .lock()
+                .expect("lock")
+                .iter()
+                .map(|l| l.pgid)
+                .collect();
+            assert_eq!(live, [] as [i32; 0], "a launch that {how} is still listed");
+        }
+    }
+
     /// An agent lives as long as heph does: a pipe it was given by accident
     /// would never end (`hproc::descriptors`).
     #[cfg(target_os = "macos")]
@@ -854,11 +955,14 @@ mod tests {
             launch_env: BTreeMap::from([("UP".to_string(), up.display().to_string())]),
             ..SessionConfig::default()
         };
-        let runner = SessionRunner::with_socket_root(root.path().to_path_buf());
+        let runner =
+            SessionRunner::with_socket_root(root.path().to_path_buf(), root.path().to_path_buf());
         let ctx = RunnerCtx {
             addr: "//r:r",
             fingerprint: "fp",
             config: &serde_json::Value::Null,
+            visible_dirs: &[],
+            request_id: None,
             ctoken: &hcore::hasync::StdCancellationToken::new(),
             tty: false,
         };

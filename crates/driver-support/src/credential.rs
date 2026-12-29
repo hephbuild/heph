@@ -50,11 +50,10 @@ pub fn is_credential(annotations: &std::collections::BTreeMap<String, String>) -
 /// How many credentials `target` declared: its inputs the engine treats as
 /// credential references (both flags false *and* the annotation, the engine's
 /// own predicate).
-pub fn declared(target: &hplugin::driver::targetdef::TargetDef) -> usize {
+pub fn declared(target: hplugin::driver::RunDef<'_>) -> usize {
     target
-        .inputs
-        .iter()
-        .filter(|i| !i.hashed && !i.runtime && is_credential(&i.annotations))
+        .inputs()
+        .filter(|i| !i.hashed && !i.runtime && is_credential(i.annotations))
         .count()
 }
 
@@ -67,7 +66,7 @@ pub fn declared(target: &hplugin::driver::targetdef::TargetDef) -> usize {
 /// would otherwise turn a declared identity into none, and the 401 that
 /// follows would point at the server rather than at the lost mount.
 pub fn check_presented(
-    target: &hplugin::driver::targetdef::TargetDef,
+    target: hplugin::driver::RunDef<'_>,
     mounts: &[hplugin::driver::CredentialMount],
 ) -> anyhow::Result<bool> {
     let declared = declared(target);
@@ -120,16 +119,18 @@ pub fn inputs(
                  drop the duplicate"
             );
         }
-        out.push(Input {
+        let input = Input::standard(
             r#ref,
-            mode: InputMode::Standard,
-            origin_id: format!("{CREDENTIAL_ORIGIN_PREFIX}|{i}"),
-            annotations: BTreeMap::from([(CREDENTIAL_ANNOTATION.to_string(), "true".to_string())]),
-            hashed: false,
-            runtime: false,
-            origin: InputOrigin::Credentials,
-            dep_name: String::new(),
-        });
+            InputMode::Standard,
+            format!("{CREDENTIAL_ORIGIN_PREFIX}|{i}"),
+            BTreeMap::from([(CREDENTIAL_ANNOTATION.to_string(), "true".to_string())]),
+        );
+        out.push(
+            input
+                .with_hashed(false)
+                .with_runtime(false)
+                .with_origin(InputOrigin::Credentials),
+        );
     }
     Ok(out)
 }
@@ -187,12 +188,13 @@ mod tests {
     /// that arrived without its mount is refused, never run anonymously.
     #[test]
     fn check_presented_refuses_a_lost_mount() {
-        assert_eq!(declared(&def(2)), 2);
-        assert!(!check_presented(&def(0), &[]).expect("anonymous"));
-        assert!(check_presented(&def(1), &[mount()]).expect("declared"));
+        let [none, one, two] = [def(0), def(1), def(2)];
+        assert_eq!(declared((&two).into()), 2);
+        assert!(!check_presented((&none).into(), &[]).expect("anonymous"));
+        assert!(check_presented((&one).into(), &[mount()]).expect("declared"));
         let err = format!(
             "{:#}",
-            check_presented(&def(1), &[]).expect_err("lost mount")
+            check_presented((&one).into(), &[]).expect_err("lost mount")
         );
         assert!(err.contains("declares 1 credential(s)"), "{err}");
     }

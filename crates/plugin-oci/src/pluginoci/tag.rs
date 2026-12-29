@@ -616,7 +616,7 @@ mod tests {
             .map(|(raw, v)| {
                 (
                     (*raw).to_string(),
-                    hplugin::driver::DeferredValue::Ready((*v).to_string()),
+                    hplugin::driver::DeferredValue::ready(*v),
                 )
             })
             .collect();

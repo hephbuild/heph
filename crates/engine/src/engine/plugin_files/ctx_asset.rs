@@ -18,7 +18,7 @@ use std::sync::{Arc, Weak};
 use anyhow::Context as _;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use hplugin_stabby::host::{HostAssetFile, HostAssetTree, HostAssets};
+use hplugin_host::assets::{HostAssetFile, HostAssetTree, HostAssets};
 use hplugin_store::{FILE_TOKEN, FileSource, HeldAsset, HttpSource, NodeKind, Source, check_tree};
 
 use super::{LoadedPlugin, PluginFiles};
@@ -131,6 +131,7 @@ fn stored_tree(held: &HeldAsset, name: &str) -> HostAssetTree {
     if held.is_archive() {
         return HostAssetTree {
             root: held.dir().to_path_buf(),
+            is_file: false,
             files: held
                 .files()
                 .iter()
@@ -141,12 +142,14 @@ fn stored_tree(held: &HeldAsset, name: &str) -> HostAssetTree {
     match held.file(FILE_TOKEN) {
         Some(f) => HostAssetTree {
             root: held.path_of(f),
+            is_file: true,
             files: vec![file(name.to_owned(), f)],
         },
         // A file entry always records its token; an entry without one
         // answers as an empty tree rather than a path that is not there.
         None => HostAssetTree {
             root: held.dir().to_path_buf(),
+            is_file: false,
             files: Vec::new(),
         },
     }
@@ -177,6 +180,7 @@ fn walk_local(plugin: &str, name: &str, root: &Path) -> anyhow::Result<HostAsset
     if meta.is_file() {
         return Ok(HostAssetTree {
             root: root.to_path_buf(),
+            is_file: true,
             files: vec![HostAssetFile {
                 relpath: name.to_owned(),
                 sha256: String::new(),
@@ -234,6 +238,7 @@ fn walk_local(plugin: &str, name: &str, root: &Path) -> anyhow::Result<HostAsset
     files.sort_unstable_by(|a, b| a.relpath.as_bytes().cmp(b.relpath.as_bytes()));
     Ok(HostAssetTree {
         root: root.to_path_buf(),
+        is_file: false,
         files,
     })
 }
@@ -277,9 +282,11 @@ mod tests {
             .collect();
         assert_eq!(got, [("B2", false), ("a", true), ("b/c/x", false)]);
         assert!(tree.files.iter().all(|f| f.sha256.is_empty()));
+        assert!(!tree.is_file);
 
         let file = walk_local("p", "one", &root.join("a")).expect("file");
         assert_eq!(file.root, root.join("a"));
+        assert!(file.is_file);
         assert_eq!(file.files.len(), 1);
         assert_eq!(file.files[0].relpath, "one");
 

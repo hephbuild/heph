@@ -116,6 +116,10 @@ impl Driver for ManagedDriverBridge {
         self.os.driver.arms_run_clock()
     }
 
+    fn forwards_transitive(&self) -> bool {
+        self.os.driver.forwards_transitive()
+    }
+
     fn streams_log(&self) -> bool {
         self.os.driver.streams_log()
     }

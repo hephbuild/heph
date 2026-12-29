@@ -9,6 +9,8 @@ workspace = true
 [features]
 # `events::test_support`: the cache event stream every consumer's tests fold.
 test-support = []
+# See `plugin`'s.
+in-tree = []
 
 [dependencies]
 anyhow = "1.0.104"
@@ -41,6 +43,10 @@ serde_json = "1"
 # NFC form names are compared in.
 strsim = "0.11.1"
 unicode-normalization = "0.1.26"
+# `case_clash`: full case folding (CaseFolding.txt's C+F mappings).
+caseless = "0.2"
+# `case_clash`: the last `/` of every path of every glob.
+memchr = "2.8"
 # `redact::redact_url`: reqwest's own `Url` (already in the tree), so a crate
 # that quotes a URL needs no HTTP client to redact it.
 url = "2.5.8"

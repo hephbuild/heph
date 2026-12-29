@@ -75,7 +75,7 @@ impl Driver {
     }
 }
 
-#[derive(Clone, serde::Serialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct NixDef {
     nixpkgs: String,
     /// sorted at parse time so hash is order-independent
@@ -565,7 +565,7 @@ impl ManagedDriver for Driver {
         mut req: ManagedRunRequest<'a, 'io>,
         ctoken: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<ManagedRunResponse> {
-        let def = req.request.target.def::<NixDef>();
+        let def = req.request.target.def_de::<NixDef>();
         let addr_str = req.request.target.addr.format();
         // Under `log_capture` the request's writers are the run's log. An older
         // host gets no log from this driver, as before.
@@ -576,19 +576,17 @@ impl ManagedDriver for Driver {
 
         // Resolve nix binary from the staged tool input list.
         let nix_bin = {
-            use std::io::BufRead as _;
             let managed = req
                 .inputs
                 .iter()
                 .find(|m| m.input.origin_id == "nix")
                 .ok_or_else(|| anyhow::anyhow!("nix driver: `nix` tool input not found"))?;
-            let list_path = managed.require_list_path()?;
-            // Never the list's path: it is internal to the sandbox (O1).
-            let f = std::fs::File::open(list_path).context("open the nix tool list")?;
-            std::io::BufReader::new(f)
-                .lines()
-                .find(|l| l.as_ref().is_ok_and(|s| !s.is_empty()))
-                .ok_or_else(|| anyhow::anyhow!("nix driver: nix tool list is empty"))??
+            let listed = managed.require_list_path()?.texts();
+            listed
+                .context("read the nix tool list")?
+                .into_iter()
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("nix driver: nix tool list is empty"))?
         };
 
         // gcroot symlink path. `nix build --out-link <p>` registers <p> as an
@@ -1062,6 +1060,9 @@ mod fake {
         pub(super) dir: tempfile::TempDir,
         pub(super) nix: PathBuf,
         pub(super) store: PathBuf,
+        /// The run gets its inputs' lists as a plugin on the numbered
+        /// protocol has them.
+        pub(super) by_file: bool,
     }
 
     impl Fake {
@@ -1096,7 +1097,12 @@ mod fake {
             .expect("write nix");
             use std::os::unix::fs::PermissionsExt as _;
             std::fs::set_permissions(&nix, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-            let fake = Self { dir, nix, store };
+            let fake = Self {
+                dir,
+                nix,
+                store,
+                by_file: false,
+            };
             fake.set_meta(&format!("{{\"url\":\"{LOCKED}\"}}"));
             fake
         }
@@ -1190,6 +1196,10 @@ mod fake {
         std::fs::create_dir_all(&pkg).expect("mkdir pkg");
         let list = sandbox.join("nix.list");
         std::fs::write(&list, format!("{}\n", fake.nix.display())).expect("write list");
+        let mut list = hdriver_support::driver_managed::InputList::from(list);
+        if fake.by_file {
+            list = list.by_file().expect("by file");
+        }
         let (mut out, mut err) = (Vec::<u8>::new(), Vec::<u8>::new());
         let mut request = RunRequest::new(&id, def, &sandbox);
         request.log_capture = log_capture;
@@ -1217,6 +1227,7 @@ mod fake {
                             hashout: "test".to_string(),
                         }),
                     },
+                    hash: Default::default(),
                     origin_id: "nix".to_string(),
                     source_addr: parse_addr("//@heph/bin:nix").expect("addr"),
                     filters: vec![],
@@ -1224,6 +1235,7 @@ mod fake {
                 },
                 list_path: Some(list),
                 unpack_root: sandbox.join("ws"),
+                stage: None,
             }],
         };
         let res = Driver::new(fake.home()).run(req, ctoken).await;
@@ -1241,6 +1253,18 @@ mod fake {
 mod log_tests {
     use super::fake::{Fake, NOTE, STORE_TOKEN, run};
     use hplugin::error::ProcessFailed;
+
+    /// The driver finds nix also where a plugin on the numbered protocol lists
+    /// its inputs.
+    #[tokio::test]
+    async fn nix_is_found_in_both_ways_of_listing() {
+        for by_file in [false, true] {
+            let mut fake = Fake::new();
+            fake.by_file = by_file;
+            run(&fake, true).await.0.expect("run");
+            assert!(fake.sandbox().join("ws/pkg/bin/rg").exists());
+        }
+    }
 
     /// Under `log_capture` the flake lock's and the build's progress reach the
     /// log; the flake metadata and the store path (stdout) never do, and the
@@ -1605,6 +1629,17 @@ mod locked_tests {
         // Master's hash of the locked config: its key has to move, since nix
         // now evaluates it with other flags.
         assert_ne!(parse(&[]).await?.hash, b"61032951f537321a");
+        Ok(())
+    }
+
+    /// Over the plugin interface a run gets its def as JSON.
+    #[tokio::test]
+    async fn the_def_reads_the_same_from_json() -> anyhow::Result<()> {
+        use hplugin::driver::targetdef::RawDefBytes;
+        let mut def = parse(&[unlocked()]).await?;
+        let sent = serde_json::to_vec(&*def.raw_def)?;
+        def.raw_def = std::sync::Arc::new(RawDefBytes::from_json_slice(&sent)?);
+        assert_eq!(serde_json::to_vec(def.def_de::<NixDef>())?, sent);
         Ok(())
     }
 

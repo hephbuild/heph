@@ -379,8 +379,8 @@ pub(crate) fn is_os_arch(platform: &oci_client::manifest::Platform, os: &str, ar
     platform.os.to_string() == os && platform.architecture.to_string() == arch
 }
 
-/// All paths a Dep input materialized into the sandbox, read from its `.list`
-/// file (one absolute path per line — see `driver_managed.rs::ListPaths`).
+/// All paths a Dep input materialized into the sandbox, read from its list
+/// ([`ManagedRunInput::listed_paths`]).
 ///
 /// The list covers the whole origin. A dep that produces several artifacts (a
 /// `glob()` or a `group`, one per file) reaches the driver as several inputs
@@ -389,23 +389,9 @@ pub(crate) fn is_os_arch(platform: &oci_client::manifest::Platform, os: &str, ar
 /// artifact.
 fn dep_files(req: &ManagedRunRequest<'_, '_>, origin_id: &str) -> anyhow::Result<Vec<PathBuf>> {
     match find_dep_input(req, origin_id) {
-        Some(m) => read_dep_list(m),
+        Some(m) => m.listed_paths(),
         None => Ok(Vec::new()),
     }
-}
-
-/// The paths a Dep input's `.list` file names: one absolute materialized path
-/// per line (see `driver_managed.rs::ListPaths`), blank lines skipped.
-fn read_dep_list(m: &ManagedRunInput) -> anyhow::Result<Vec<PathBuf>> {
-    let list_path = m.require_list_path()?;
-    // Never the list's path: it is internal to the sandbox (O1).
-    let content = std::fs::read_to_string(list_path)
-        .with_context(|| format!("read the dep list of {}", m.input.source_addr.format()))?;
-    Ok(content
-        .lines()
-        .filter(|l| !l.is_empty())
-        .map(PathBuf::from)
-        .collect())
 }
 
 /// Absolute path of the OCI layout a dep materialized — a layout *directory*,
@@ -506,7 +492,7 @@ pub(crate) fn dep_single_file(
 ) -> anyhow::Result<PathBuf> {
     let m = dep_input(req, origin_id)?;
     let producer = &m.input.source_addr;
-    let mut paths = read_dep_list(m)?.into_iter();
+    let mut paths = m.listed_paths()?.into_iter();
     let first = paths
         .next()
         .with_context(|| format!("dep {} produced no files", producer.format()))?;
@@ -672,19 +658,21 @@ pub(crate) mod testfake {
                             hashout: "test".to_string(),
                         }),
                     },
+                    hash: Default::default(),
                     origin_id: (*origin_id).to_string(),
                     source_addr: hmodel::htaddr::parse_addr("//test:dep").expect("addr"),
                     filters: vec![],
                     annotations: std::collections::BTreeMap::new(),
                 },
-                list_path: Some(list_path),
+                list_path: Some(list_path.into()),
                 unpack_root: sandbox.ws.clone(),
+                stage: None,
             });
         }
 
         let mut request = RunRequest::new(request_id, def, sandbox.dir.path());
         request.tree_root_path = sandbox.ws.clone();
-        request.hashin = hashin;
+        request.hashin = Some(hashin);
         ManagedRunRequest {
             request,
             sandbox_dir: sandbox.dir.path().to_path_buf(),

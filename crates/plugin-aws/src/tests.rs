@@ -1,4 +1,5 @@
 use super::*;
+use hplugin::credential::kit::testing::PresenterNow as CredentialPresenter;
 use hplugin::credential::kit::testing::{self, json, material, present_req, respond};
 use hplugin::credential::{MergePart, Reservations, check_merged};
 use std::path::PathBuf;
@@ -222,9 +223,8 @@ fn the_declaration_and_a_render_pass_the_host_check() {
         let res = Reservations::of([(PLUGIN, &decl)]).expect("reservations");
         hplugin::credential::check_declaration(PLUGIN, &decl, &res).expect("declaration");
         assert!(decl.responds);
-        let rendered = p
-            .present(&present_req("//auth:c", cfg.clone(), &m))
-            .expect("present");
+        let req = present_req("//auth:c", cfg.clone(), &m);
+        let rendered = hcore::blocking::block_on(p.present(&req)).expect("present");
         hplugin::credential::check_rendered(PLUGIN, &decl, &res, &rendered).expect("in bounds");
     }
 }

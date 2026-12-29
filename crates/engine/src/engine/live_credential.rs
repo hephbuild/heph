@@ -127,6 +127,11 @@ pub(crate) struct Refresher {
     /// The first fetch's material was memory-only
     /// ([`Acquired::memory_only`]): a refresh reads no fresher store entry.
     pub(crate) memory_only: bool,
+    /// The source has a sign-in: a `login`, or one it drives itself. Read
+    /// when the first holder is made, from what the source answered when its
+    /// declaration was checked, so a refresh that failed asks no plugin and
+    /// needs no engine to say so.
+    signs_in: bool,
     /// Replaces the engine's re-run, after the path check, in a command
     /// flight of the holder's cell ([`fake_flight`]).
     ///
@@ -162,6 +167,10 @@ impl Refresher {
     ) -> Self {
         Self {
             engine: Arc::downgrade(engine),
+            signs_in: def
+                .sources
+                .get(source_index)
+                .is_some_and(|source| engine.known_sign_in(source)),
             def,
             source_index,
             kept,
@@ -191,6 +200,10 @@ impl Refresher {
         Self {
             engine: Weak::new(),
             memory_only: !def.persist,
+            signs_in: def
+                .sources
+                .get(source_index)
+                .is_some_and(|source| !source.login().is_empty()),
             def,
             source_index,
             kept: None,
@@ -884,15 +897,7 @@ impl LiveCredential {
     /// drives itself): a failure of its command is what a lapsed sign-in
     /// looks like, and `heph auth login` may repair it.
     pub fn source_signs_in(&self) -> bool {
-        let Some(source) = self.refresher.source() else {
-            return false;
-        };
-        !source.login().is_empty()
-            || self
-                .refresher
-                .engine
-                .upgrade()
-                .is_some_and(|engine| engine.has_sign_in(source))
+        self.refresher.signs_in
     }
 
     /// The stamp of the store entry a refresh reads and writes: what re-arms
@@ -957,7 +962,7 @@ impl LiveCredential {
                 redact_adopted(&rs, &self.key, &old, &new.material, run);
             }
             // No request: no run sets to reach, only the plugin logs.
-            None => hplugin_stabby::host::rotate_log_redaction(
+            None => hplugin_host::logs::rotate_log_redaction(
                 &self.key,
                 old.secrets(),
                 new.material.secrets(),

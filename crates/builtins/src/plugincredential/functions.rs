@@ -402,6 +402,9 @@ impl Oidc {
             let owner = reference.split_once('.').map_or(reference, |(p, _)| p);
             let why = if registry.has_plugin(owner) {
                 format!("plugin `{owner}` declares no identity-token provider `{reference}`")
+            } else if let Some(why) = registry.why_left_out(owner) {
+                // Its function mints the tokens.
+                why.to_owned()
             } else {
                 format!(
                     "`{reference}` would be the `{owner}` plugin's, and this workspace configures \
@@ -934,7 +937,7 @@ mod tests {
     /// and can never stand for one.
     #[test]
     fn the_builtin_oidc_providers_are_referenced_from_the_auth_plugin() {
-        let (reg, _slot) = registry(true);
+        let (reg, _slot) = registry(true, None);
         assert_eq!(reg.id_token_provider(GENERIC_REF), Some(("auth", OIDC_FN)));
         assert_eq!(reg.id_token_provider("generic"), None);
         assert_eq!(
@@ -943,9 +946,17 @@ mod tests {
         );
     }
 
-    fn registry(with_idp: bool) -> (Arc<hplugin::function::FunctionRegistry>, Arc<FunctionSlot>) {
+    /// `left_out` is why the plugin `idp` is loaded without its functions, if
+    /// it is.
+    fn registry(
+        with_idp: bool,
+        left_out: Option<&str>,
+    ) -> (Arc<hplugin::function::FunctionRegistry>, Arc<FunctionSlot>) {
         let slot = FunctionSlot::new();
         let mut reg = hplugin::function::FunctionRegistry::default();
+        if let Some(why) = left_out {
+            reg.leave_out(IDP_PLUGIN, why.to_owned());
+        }
         reg.insert_with("auth", definitions(Arc::clone(&slot)), &auth_providers())
             .expect("auth");
         if with_idp {
@@ -984,7 +995,16 @@ mod tests {
         positional: Vec<Value>,
         named: &[(&str, Value)],
     ) -> anyhow::Result<Value> {
-        let (reg, _slot) = registry(with_idp);
+        let (reg, _slot) = registry(with_idp, None);
+        call_of(&reg, name, positional, named)
+    }
+
+    fn call_of(
+        reg: &hplugin::function::FunctionRegistry,
+        name: &str,
+        positional: Vec<Value>,
+        named: &[(&str, Value)],
+    ) -> anyhow::Result<Value> {
         let f = reg
             .get("auth", name)
             .ok_or_else(|| anyhow::anyhow!("no such function {name}"))?
@@ -1322,6 +1342,27 @@ mod tests {
             );
         }
         call_in(false, "oidc", vec![s(GENERIC_REF)], &[]).expect("auth.generic needs no plugin");
+    }
+
+    /// A plugin that is loaded without its functions, which mint the tokens,
+    /// is configured: the error is why it has none, and not that its entry is
+    /// missing or that it declares no such provider.
+    #[test]
+    fn oidc_of_a_plugin_without_its_functions_says_why() {
+        let (reg, _slot) = registry(false, Some("the reason"));
+        let refused = call_of(&reg, "oidc", vec![s(IDP_REF)], &[]).expect_err("refused");
+        assert_eq!(
+            format!("{refused:#}"),
+            "heph.auth.oidc(\"idp.fixture_ci\"): the reason. The providers are auth.generic; \
+             `heph tool plugin list` lists the configured plugins"
+        );
+        // And nobody else's provider is missing for that reason.
+        let other = call_of(&reg, "oidc", vec![s("other.ci")], &[]).expect_err("refused");
+        let other = format!("{other:#}");
+        assert!(
+            other.contains("configures no plugin `other`") && !other.contains("the reason"),
+            "{other}"
+        );
     }
 
     /// A bare `oidc(...)` names no provider and is refused at BUILD

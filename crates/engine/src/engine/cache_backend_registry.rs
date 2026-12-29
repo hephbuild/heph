@@ -11,6 +11,7 @@
 //! the URI the backend writes it as. The engine knows no such host itself:
 //! with the plugin absent, the URI is a plain HTTP cache.
 
+use crate::engine::plugin_claims::{Claimant, Origin, ReservedClaim};
 use crate::engine::remote_cache::BACKEND_OPTION_KEYS;
 use crate::engine::{RemoteCacheDef, RemoteCacheSet, UnsignedWriteCache};
 use anyhow::Context;
@@ -21,13 +22,16 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 /// The schemes core serves itself, with no plugin: a local directory, an
-/// in-memory store and plain HTTP(S).
+/// in-memory store and plain HTTP(S). Not to be added to: a plugin that is built
+/// already may serve any other scheme. A later one of heph's begins with `heph`,
+/// or is a builtin plugin's, which gives way to a loaded plugin's.
 pub(crate) const CORE_SCHEMES: [&str; 4] = ["file", "memory", "http", "https"];
 
 /// One registered backend component.
 pub(crate) struct RegisteredBackend {
     /// The plugin it came from.
     pub(crate) plugin: String,
+    pub(crate) origin: Origin,
     /// `<plugin>` or `<plugin>.<local>`.
     pub(crate) component: String,
     pub(crate) factory: Arc<dyn CacheBackendFactory>,
@@ -50,6 +54,9 @@ pub(crate) struct CacheBackendRegistry {
     by_scheme: HashMap<String, Arc<RegisteredBackend>>,
     /// The backends that claim an `https://` host, for [`Self::claim_https`].
     claiming: Vec<Arc<RegisteredBackend>>,
+    /// Of each plugin that is loaded without its backends, why. Which schemes
+    /// they would have nobody knows.
+    left_out: Vec<String>,
 }
 
 /// Where the docs map each cache scheme to the plugin that serves it; the
@@ -63,7 +70,8 @@ const WHO_SERVES_A_SCHEME: &str = "\"Who serves a cache's scheme\" in docs/CREDE
 /// parse.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CloudHostUri {
-    /// The cache URI as written.
+    /// The cache URI as an error may quote it
+    /// ([`shown_cache_uri`](hconfig::shown_cache_uri)).
     pub uri: String,
     /// The backend component that claims the host (`<plugin>.<local>`).
     pub component: String,
@@ -151,10 +159,9 @@ fn check_https_hosts<'a>(
             );
         }
         for rule in &claimed.rewrites {
-            if !https_host::valid_host_pattern(&rule.host) {
+            if let Err(broken) = https_host::check_host_pattern(&rule.host) {
                 anyhow::bail!(
-                    "cache backend `{component}` rewrites the host pattern {:?}, which is \
-                     malformed",
+                    "cache backend `{component}` rewrites the host pattern {:?}, which {broken}",
                     rule.host
                 );
             }
@@ -225,6 +232,9 @@ pub struct MissingCacheBackend {
     pub cache: String,
     /// The cache URI's scheme, without `://`.
     pub scheme: String,
+    /// Of each plugin that is loaded without its backends, why: one of them
+    /// may be the one that serves it.
+    pub left_out: Vec<String>,
 }
 
 impl std::fmt::Display for MissingCacheBackend {
@@ -240,9 +250,13 @@ impl MissingCacheBackend {
     pub fn headline(&self) -> String {
         format!(
             "remote cache `{cache}` uses the scheme `{scheme}://`, which no configured plugin \
-             provides",
+             provides{left_out}",
             cache = self.cache,
             scheme = self.scheme,
+            left_out = match &*self.left_out {
+                [] => String::new(),
+                whys => format!(" ({})", whys.join("; ")),
+            },
         )
     }
 
@@ -290,23 +304,40 @@ pub enum MissingBackend {
 }
 
 /// A scheme is `[a-z][a-z0-9+.-]*`, lower case, without `://`.
-fn valid_scheme(s: &str) -> bool {
+pub(super) fn valid_scheme(s: &str) -> bool {
     let mut chars = s.chars();
     chars.next().is_some_and(|c| c.is_ascii_lowercase())
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "+.-".contains(c))
 }
 
 impl CacheBackendRegistry {
+    /// A plugin is loaded without its backends, for the reason `why`.
+    pub(crate) fn leave_out(&mut self, why: String) {
+        self.left_out.push(why);
+    }
+
+    /// The refusal of `cache`, whose `scheme` no backend here serves.
+    pub(super) fn missing(&self, cache: &str, scheme: String) -> MissingCacheBackend {
+        MissingCacheBackend {
+            cache: cache.to_owned(),
+            scheme,
+            left_out: self.left_out.clone(),
+        }
+    }
+
     /// Name and check one plugin's backends without registering any: each
     /// becomes `<plugin>.<local>` via `resolve`, its declaration is read once,
-    /// and a scheme core serves, one malformed, or one already taken (in this
-    /// plugin or by another) is refused.
-    pub(crate) fn prepare(
+    /// and a scheme core serves, one malformed, one that is heph's
+    /// ([`ReservedClaim`]), or one already taken (in this plugin or by another
+    /// of the same [`Origin`]) is refused.
+    pub(crate) fn prepare<'a>(
         &self,
-        plugin: &str,
+        by: impl Into<Claimant<'a>>,
         backends: Vec<Arc<dyn CacheBackendFactory>>,
         resolve: impl Fn(&str) -> anyhow::Result<String>,
     ) -> anyhow::Result<Vec<RegisteredBackend>> {
+        let by = by.into();
+        let Claimant { plugin, origin } = by;
         let mut out: Vec<RegisteredBackend> = Vec::with_capacity(backends.len());
         for factory in backends {
             let component = resolve(factory.name())?;
@@ -317,6 +348,7 @@ impl CacheBackendRegistry {
             if decl.schemes.is_empty() {
                 anyhow::bail!("cache backend `{component}` declares no scheme");
             }
+            ReservedClaim::check_schemes(by, &component, &decl.schemes)?;
             for scheme in &decl.schemes {
                 if !valid_scheme(scheme) {
                     anyhow::bail!(
@@ -334,7 +366,11 @@ impl CacheBackendRegistry {
                     .iter()
                     .find(|b| b.decl.schemes.contains(scheme))
                     .map(|b| b.plugin.as_str())
-                    .or_else(|| self.by_scheme.get(scheme).map(|b| b.plugin.as_str()));
+                    .or_else(|| {
+                        let registered = self.by_scheme.get(scheme);
+                        let registered = registered.filter(|b| b.origin == origin);
+                        registered.map(|b| b.plugin.as_str())
+                    });
                 if let Some(registered) = taken {
                     return Err(anyhow::Error::new(DuplicateBackendScheme {
                         scheme: scheme.clone(),
@@ -344,13 +380,12 @@ impl CacheBackendRegistry {
                     .with_context(|| format!("registering the cache backend `{component}`"));
                 }
             }
-            check_https_hosts(
-                &component,
-                &decl,
-                out.iter().chain(self.claiming.iter().map(Arc::as_ref)),
-            )?;
+            let claiming = self.claiming.iter().map(Arc::as_ref);
+            let claiming = claiming.filter(|b| b.origin == origin);
+            check_https_hosts(&component, &decl, out.iter().chain(claiming))?;
             out.push(RegisteredBackend {
                 plugin: plugin.to_owned(),
+                origin,
                 component,
                 factory,
                 decl,
@@ -359,11 +394,16 @@ impl CacheBackendRegistry {
         Ok(out)
     }
 
-    /// Register what [`prepare`](Self::prepare) returned.
+    /// Register what [`prepare`](Self::prepare) returned. A scheme that a
+    /// builtin and a loaded plugin both serve is the loaded plugin's.
     pub(crate) fn insert(&mut self, prepared: Vec<RegisteredBackend>) {
         for b in prepared {
             let b = Arc::new(b);
             for scheme in &b.decl.schemes {
+                let has = self.by_scheme.get(scheme).map(|b| b.origin);
+                if b.origin == Origin::Builtin && has == Some(Origin::Loaded) {
+                    continue;
+                }
                 self.by_scheme.insert(scheme.clone(), Arc::clone(&b));
             }
             if !b.decl.https_hosts.is_empty() {
@@ -379,7 +419,7 @@ impl CacheBackendRegistry {
 
     /// The refusal of the `https://` cache `uri` when a registered backend
     /// claims its host: the backend whose claimed suffix is longest says
-    /// what the URI is written as. `None` for a host no backend claims, a
+    /// what the URI is written as, of two with one suffix the loaded plugin's. `None` for a host no backend claims, a
     /// plain HTTP cache — whatever store answers there, when its plugin is
     /// not configured.
     pub(crate) fn claim_https(&self, uri: &str, url: &url::Url) -> Option<CloudHostUri> {
@@ -391,10 +431,10 @@ impl CacheBackendRegistry {
             .claiming
             .iter()
             .filter_map(|b| Some((b, b.decl.https_suffix(&host)?.suffix.len())))
-            .max_by_key(|(_, len)| *len)?;
+            .max_by_key(|(b, len)| (*len, b.origin == Origin::Loaded))?;
         let claim = backend.decl.claim_https(&host, url.path())?;
         Some(CloudHostUri {
-            uri: uri.to_owned(),
+            uri: hconfig::shown_cache_uri(uri).into_owned(),
             component: backend.component.clone(),
             scheme: claim.scheme,
             rewrite: claim.rewrite,
@@ -483,10 +523,7 @@ impl RemoteCacheSlot {
         self.defs.iter().find_map(|def| {
             let scheme = def.plugin_scheme()?;
             match self.cache_backends.get(&scheme) {
-                None => Some(anyhow::Error::new(MissingCacheBackend {
-                    cache: def.name.clone(),
-                    scheme,
-                })),
+                None => Some(self.cache_backends.missing(&def.name, scheme).into()),
                 Some(registered) => {
                     UnsignedWriteCache::of(def, &registered.decl.accepts).map(anyhow::Error::new)
                 }
@@ -649,11 +686,75 @@ pub(crate) mod tests {
         }
     }
 
+    /// Every scheme that begins with `heph` is heph's, so a later heph can
+    /// serve any of them.
+    #[test]
+    fn a_loaded_plugin_may_not_claim_a_scheme_of_hephs() {
+        let reg = CacheBackendRegistry::default();
+        for scheme in ["heph", "heph-store", "hephaestus"] {
+            let backends = || vec![decl("store", &["blob", scheme])];
+            let err = reg
+                .prepare("x", backends(), named("x"))
+                .expect_err("reserved");
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "plugin \"x\" cannot be loaded: its cache backend `x.store` claims the scheme \
+                     `{scheme}://`, and every scheme that begins with `heph` is heph's own. Use a \
+                     release of \"x\" that claims another name, or remove the plugin from \
+                     `plugins:` in `.hephconfig`"
+                )
+            );
+            reg.prepare(Claimant::builtin("x"), backends(), named("x"))
+                .expect("heph's own");
+        }
+        reg.prepare("x", vec![decl("store", &["hep", "xheph"])], named("x"))
+            .expect("not heph's");
+    }
+
+    /// A builtin may serve a new scheme that is not reserved: where a loaded
+    /// plugin serves it too, that plugin has it, in either order. The same
+    /// goes for the hosts of its store.
+    #[test]
+    fn a_loaded_plugins_scheme_holds_against_a_builtins() {
+        let hosts = |scheme: &str| {
+            let to = format!("{scheme}://{{first}}/{{rest}}");
+            let rewrites = vec![rewrite("{acct}.store.example", &to, &[])];
+            claims(scheme, "store.example", rewrites)
+        };
+        let own = Claimant::builtin("own");
+        let plugins = [
+            (own, vec![decl("a", &["blob", "own"]), hosts("ownhost")]),
+            (
+                Claimant::loaded("x"),
+                vec![decl("a", &["blob"]), hosts("xhost")],
+            ),
+        ];
+        for order in [[0, 1], [1, 0]] {
+            let mut reg = CacheBackendRegistry::default();
+            for i in order {
+                let (by, backends) = &plugins[i];
+                let prepared = reg
+                    .prepare(*by, backends.clone(), named(by.plugin))
+                    .expect("both register");
+                reg.insert(prepared);
+            }
+            let serves = |scheme| reg.get(scheme).expect("served").plugin.as_str();
+            assert_eq!(serves("blob"), "x", "{order:?}");
+            assert_eq!(serves("own"), "own", "{order:?}");
+            let uri = "https://a.store.example/b/c";
+            let url = url::Url::parse(uri).expect("a url");
+            let claimed = reg.claim_https(uri, &url).expect("claimed");
+            assert_eq!(claimed.component, "x.store", "{order:?}");
+        }
+    }
+
     #[test]
     fn a_missing_backend_names_the_scheme_and_the_plugins_entry() {
         let e = MissingCacheBackend {
             cache: "ci".into(),
             scheme: "blob".into(),
+            left_out: Vec::new(),
         };
         let msg = e.to_string();
         assert!(msg.contains("`blob://`"), "{msg}");
@@ -712,6 +813,7 @@ pub(crate) mod tests {
             Some(&MissingCacheBackend {
                 cache: "ci".into(),
                 scheme: "blob".into(),
+                left_out: Vec::new(),
             }),
             "{err:#}"
         );
@@ -911,6 +1013,16 @@ pub(crate) mod tests {
             format!("{err:#}").contains("`blob://<bucket>/<path>`"),
             "{err:#}"
         );
+
+        // A login in the URI is in neither the error nor what it is typed as.
+        let uri = "https://SECRETu:SECRETp@acct.store.example/container/repo?k=SECRETq";
+        let err = build(&reg, uri).err().expect("still claimed");
+        for text in [format!("{err:#}"), format!("{err:?}")] {
+            assert!(!text.to_ascii_uppercase().contains("SECRET"), "{text}");
+            assert!(text.contains("https://acct.store.example/container/repo is"));
+        }
+        let typed = err.downcast_ref::<CloudHostUri>().expect("typed");
+        assert_eq!(typed.uri, "https://acct.store.example/container/repo");
     }
 
     /// A host no backend claims, a lookalike off the label boundary, or a
@@ -1076,6 +1188,43 @@ pub(crate) mod tests {
             assert!(
                 reg.prepare("alpha", vec![factory], named("alpha")).is_err(),
                 "{what} accepted"
+            );
+        }
+    }
+
+    /// A malformed host pattern's refusal quotes it and says which rule it
+    /// breaks.
+    #[test]
+    fn a_malformed_host_pattern_is_refused_with_its_rule() {
+        let reg = CacheBackendRegistry::default();
+        for (host, why) in [
+            ("{acct.store.example", "does not close a `{`"),
+            ("***.store.example", "holds more than two `*` in a row"),
+            ("St.store.example", "holds 'S': outside a capture"),
+            ("{}.store.example", "holds a capture with no name, `{}`"),
+            (
+                "{Acct}.store.example",
+                "names a capture \"Acct\": a capture's",
+            ),
+            (
+                "{path}.store.example",
+                "names a capture `path`, which a template",
+            ),
+            ("{a}.{a}.store.example", "names two captures `a`"),
+        ] {
+            let claim = claims(
+                "blob",
+                "store.example",
+                vec![rewrite(host, "blob://b", &[])],
+            );
+            let err = reg
+                .prepare("alpha", vec![claim], named("alpha"))
+                .err()
+                .unwrap_or_else(|| panic!("{host} accepted"));
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains(&format!("the host pattern {host:?}, which {why}")),
+                "{msg}"
             );
         }
     }

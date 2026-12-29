@@ -8,7 +8,7 @@ workspace = true
 
 [dependencies]
 # The cache backend seam (`hplugin::cache_backend`) and the material it reads.
-hplugin = { package = "plugin", path = "../plugin" }
+hplugin = { package = "plugin", path = "../plugin", features = ["in-tree"] }
 # `heph.azure.workload`'s signature and value.
 hcore = { package = "core", path = "../core" }
 # The object-store backend kit, and object_store's Azure store, which this
@@ -26,6 +26,6 @@ serde_json = "1"
 # The seam, driven in-process: the guest wrapper a cdylib exports and the host
 # wrapper that loads it.
 plugin-sdk = { path = "../plugin-sdk", features = ["stabby"] }
-hplugin-stabby = { package = "plugin-stabby", path = "../plugin-stabby" }
+hplugin-stabby = { package = "plugin-stabby", path = "../plugin-stabby", features = ["host"] }
 tempfile = "3.27"
 tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "macros", "net", "io-util"] }

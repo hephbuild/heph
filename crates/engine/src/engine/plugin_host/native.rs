@@ -105,7 +105,7 @@ fn load_library(
     init: &PluginInit,
     library: &Path,
     options: crate::engine::config_yaml::Options,
-    assets: Option<Arc<dyn hplugin_stabby::host::HostAssets>>,
+    assets: Option<Arc<dyn hplugin_host::assets::HostAssets>>,
 ) -> anyhow::Result<(PluginParts, String)> {
     let hplugin_stabby::load_stable::LoadedComponents {
         provider,
@@ -117,6 +117,7 @@ fn load_library(
         credential_decl,
         sources,
         cache_backends,
+        hold,
         abi,
     } = hplugin_stabby::load_stable::load(
         library,
@@ -147,6 +148,7 @@ fn load_library(
         // Each behind the host wrapper; dispatched by scheme exactly as a
         // builtin's.
         cache_backends,
+        holds: hold.into_iter().map(|h| h as Arc<_>).collect(),
         ..Default::default()
     };
     for (_local, drv) in drivers {

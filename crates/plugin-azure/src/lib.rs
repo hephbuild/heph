@@ -22,11 +22,11 @@
 //! token is asked of the host, which keeps and refreshes it. A cache naming
 //! none sends its requests unsigned.
 
-use anyhow::Context as _;
 use async_trait::async_trait;
 use cache_objstore::{
-    MaterialCredential, NoCredential, ObjStoreBackend, SchemeEnv, Signing, StatusConnector,
-    build_with_opts, ensure_rustls_provider_installed, env_prefixes, retry_config,
+    Endpoint, MaterialCredential, NoCredential, ObjStoreBackend, SchemeEnv, Signing,
+    StatusConnector, bucket_uri, build_with_opts, ensure_rustls_provider_installed, env_prefixes,
+    object_prefix, parse_uri, retry_config,
 };
 use hplugin::cache_backend::{
     BackendContext, BackendDecl, CacheBackendFactory, HostRewrite, HttpsHost, OpenRequest, Opened,
@@ -34,7 +34,7 @@ use hplugin::cache_backend::{
 use hplugin::credential::Material;
 #[cfg(test)]
 use object_store::ObjectStore;
-use object_store::ObjectStoreScheme;
+use object_store::RetryConfig;
 use object_store::azure::{AzureConfigKey, AzureCredential, MicrosoftAzureBuilder};
 #[cfg(test)]
 use object_store::path::Path as ObjPath;
@@ -174,14 +174,25 @@ pub fn open_backend(
     req: &OpenRequest,
     ctx: Arc<dyn BackendContext>,
 ) -> anyhow::Result<ObjStoreBackend> {
-    let uri = req.uri.as_str();
+    open_retrying(req, ctx, retry_config())
+}
+
+/// [`open_backend`], its requests retried as `retry` says.
+fn open_retrying(
+    req: &OpenRequest,
+    ctx: Arc<dyn BackendContext>,
+    retry: RetryConfig,
+) -> anyhow::Result<ObjStoreBackend> {
     req.take_only_options(&[])?;
-    let url = Url::parse(uri).with_context(|| format!("parse remote cache uri {uri}"))?;
-    let (scheme, path) = ObjectStoreScheme::parse(&url)
-        .with_context(|| format!("recognize remote cache uri scheme {uri}"))?;
-    if scheme != ObjectStoreScheme::MicrosoftAzure {
-        anyhow::bail!("{uri} is not an Azure Blob Storage uri");
-    }
+    let url = parse_uri(&req.uri)?;
+    let container = shown_uri(&url);
+    // The host routes only these schemes here: it has rewritten an `https://`
+    // host of [`HTTPS_HOSTS`] onto `az://`.
+    anyhow::ensure!(
+        SCHEMES.contains(&url.scheme()) && url.host_str().is_some(),
+        "{container} is not an Azure Blob Storage uri"
+    );
+    let path = object_prefix(&url)?;
     // The cache's own namespace first, then every Azure cache's: the most
     // specific one that says anything takes the store.
     let prefixes = env_prefixes(req, AZURE_ENV_PREFIX);
@@ -196,9 +207,19 @@ pub fn open_backend(
             .opts(url.scheme());
     // A cdylib has its own statics, so its own TLS provider.
     ensure_rustls_provider_installed();
-    let builder = build_with_opts!(MicrosoftAzureBuilder, uri, opts)
-        .with_retry(retry_config())
+    let store_uri = store_uri(&url);
+    let builder = build_with_opts!(MicrosoftAzureBuilder, store_uri, opts)
+        .with_retry(retry)
         .with_http_connector(<StatusConnector>::default());
+    // The store's errors quote it.
+    let endpoint = builder
+        .get_config_value(&AzureConfigKey::Endpoint)
+        .map(|value| Endpoint::parse(&value))
+        .transpose()?;
+    let builder = match &endpoint {
+        Some(endpoint) => builder.with_endpoint(endpoint.url().to_owned()),
+        None => builder,
+    };
     // Either way the store is handed its credential provider, so its build
     // resolves none of its own (a CLI login, a managed identity).
     let builder = if req.credentialed {
@@ -216,14 +237,41 @@ pub fn open_backend(
             .with_skip_signature(true)
             .with_credentials(Arc::new(NoCredential::new(STORE)))
     };
-    let store = builder
-        .build()
-        .with_context(|| format!("build Azure store for {uri}"))?;
-    Ok(ObjStoreBackend::new(
-        Box::new(store),
-        path,
-        req.concurrency.max(1),
-    ))
+    let store = builder.build().map_err(|e| {
+        let building = format!("build Azure store for {container}");
+        if container == store_uri {
+            anyhow::Error::new(e).context(building)
+        } else {
+            // It may quote the user part, which `container` leaves out.
+            anyhow::anyhow!(
+                "{building}: the reason is not shown, since the uri has a user part that may be \
+                 a login; write az://<container>/… or \
+                 az://<container>@<account>.blob.core.windows.net/…, without a password"
+            )
+        }
+    })?;
+    Ok(ObjStoreBackend::new(Box::new(store), path, req.concurrency.max(1)).hiding(endpoint))
+}
+
+/// All that object_store's builder reads of a cache's URI: the scheme, the
+/// host, and the user part, which is the container before an account's host.
+fn store_uri(url: &Url) -> String {
+    match (url.username(), url.host_str()) {
+        ("", _) | (_, None) => bucket_uri(url),
+        (user, Some(host)) => format!("{}://{user}@{host}", url.scheme()),
+    }
+}
+
+/// What an error says of a cache's URI: [`store_uri`], without the user part
+/// where that may be a login rather than a container: beside a password, or
+/// before a host that is a container itself (it has no dot).
+fn shown_uri(url: &Url) -> String {
+    let account = url.host_str().is_some_and(|host| host.contains('.'));
+    if account && url.password().is_none() {
+        store_uri(url)
+    } else {
+        bucket_uri(url)
+    }
 }
 
 /// Whether an Azure setting chooses who signs: a key, a SAS, a token, a

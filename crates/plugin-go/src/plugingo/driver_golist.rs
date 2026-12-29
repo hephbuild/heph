@@ -427,7 +427,7 @@ impl ManagedDriver for GoGolistDriver {
     ) -> anyhow::Result<ManagedRunResponse> {
         let def = req.request.target.def_de::<GoGolistDef>();
 
-        let runner = super::runner::runner_ref(req.request.request_id, def.runner.as_ref());
+        let runner = super::runner::runner_ref(&req.request, def.runner.as_ref());
         let crate::plugingo::toolchain::GoToolchain { go: go_bin, goroot } =
             crate::plugingo::toolchain::resolve_consumer_toolchain(
                 &req,

@@ -1222,6 +1222,26 @@ mod tests {
     use std::path::Path;
     use std::sync::Arc;
 
+    /// How a user reads that plugins do not load: one that says all itself in
+    /// one sentence, and of several, each on a line with its causes.
+    #[test]
+    fn plugins_that_do_not_load_are_printed_as_they_say() {
+        let refused = || anyhow::anyhow!("plugin \"a\" needs a newer heph. Upgrade heph.");
+        assert_eq!(
+            render_anyhow_to_string(&refused(), false).as_deref(),
+            Some("error: plugin \"a\" needs a newer heph. Upgrade heph.\n")
+        );
+        let fails = anyhow::anyhow!("no such option").context("starting the plugin \"b\"");
+        let both = crate::engine::error::MultiError(vec![refused(), fails]).into();
+        let printed = render_anyhow_to_string(&both, false).expect("printed");
+        assert_eq!(
+            printed.trim_end(),
+            "error: 2 errors:\n  \
+             [0] plugin \"a\" needs a newer heph. Upgrade heph.\n  \
+             [1] starting the plugin \"b\": no such option"
+        );
+    }
+
     /// [`render_anyhow_in`] before any workspace is known.
     fn render_anyhow_to_string(e: &anyhow::Error, color: bool) -> Option<String> {
         render_anyhow_in(e, color, &WorkspaceRel::default())

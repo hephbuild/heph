@@ -855,6 +855,27 @@ mod tests {
         );
     }
 
+    /// The listed args are all a target needs to declare for its address to
+    /// take them: no doc, param, attach entry or endpoint beside them.
+    #[test]
+    fn listed_args_alone_are_accepted() {
+        let meta = TargetMeta::check(&MetaDecl {
+            listed_args: vec!["v".to_owned()],
+            ..MetaDecl::default()
+        })
+        .expect("valid")
+        .meta;
+        apply(spec("//p:t@v=x", &[]), meta.as_ref(), schema).expect("a listed arg");
+
+        let err = apply(spec("//p:t@x=1", &[]), meta.as_ref(), schema)
+            .err()
+            .expect("any other arg");
+        assert_eq!(
+            err.to_string(),
+            "//p:t@x=1: `x` is not an arg of this target; it takes only its provider's args `v`"
+        );
+    }
+
     /// Params with no reference in the config: checked, not walked, and the
     /// schema is never built.
     #[test]

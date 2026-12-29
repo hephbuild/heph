@@ -21,6 +21,7 @@ use std::collections::BTreeMap;
 /// a plain HTTP cache. A suffix with no rewrite claims no host.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct HttpsHost {
     /// The host suffix, lower case, matched on a label boundary:
     /// `example.com` covers `example.com` and `a.example.com`, never
@@ -33,6 +34,15 @@ pub struct HttpsHost {
     /// (no path to take a bucket from), the URI is still refused, naming
     /// only the backend's first scheme.
     pub rewrites: Vec<HostRewrite>,
+}
+
+impl HttpsHost {
+    pub fn new(suffix: impl Into<String>, rewrites: Vec<HostRewrite>) -> Self {
+        Self {
+            suffix: suffix.into(),
+            rewrites,
+        }
+    }
 }
 
 /// One way of writing a claimed host's URI on the backend's scheme.
@@ -55,9 +65,11 @@ pub struct HttpsHost {
 ///
 /// A template that uses `{first}` renders nothing when the path is empty:
 /// a `uri` then gives no rewrite, an option is left out. Trailing `/` are
-/// trimmed from the rendered `uri`.
+/// trimmed from the rendered `uri`, and one with nothing left after its
+/// `://` gives no rewrite either.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct HostRewrite {
     /// The pattern the whole host must match.
     pub host: String,
@@ -67,8 +79,24 @@ pub struct HostRewrite {
     pub options: BTreeMap<String, String>,
 }
 
+impl HostRewrite {
+    pub fn new(host: impl Into<String>, uri: impl Into<String>) -> Self {
+        Self {
+            host: host.into(),
+            uri: uri.into(),
+            options: BTreeMap::new(),
+        }
+    }
+
+    pub fn with_options(mut self, options: BTreeMap<String, String>) -> Self {
+        self.options = options;
+        self
+    }
+}
+
 /// What a backend says of an `https://` URI on a host it claims.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct HostClaim {
     /// The suffix that claimed the host.
     pub suffix: String,
@@ -79,6 +107,18 @@ pub struct HostClaim {
     pub rewrite: Option<String>,
     /// The options the rewrite needs.
     pub options: BTreeMap<String, String>,
+}
+
+impl HostClaim {
+    /// A claim that names no rewrite.
+    pub fn new(suffix: impl Into<String>, scheme: impl Into<String>) -> Self {
+        Self {
+            suffix: suffix.into(),
+            scheme: scheme.into(),
+            rewrite: None,
+            options: BTreeMap::new(),
+        }
+    }
 }
 
 /// `host` without the trailing dot of a fully qualified name:
@@ -148,6 +188,11 @@ impl BackendDecl {
         };
         claim.rewrite = vars
             .render(&rule.uri)
+            // Nothing after `://` names no store: no rewrite to offer.
+            .filter(|uri| {
+                uri.split_once("://")
+                    .is_none_or(|(_, rest)| !rest.trim_end_matches('/').is_empty())
+            })
             .map(|uri| uri.trim_end_matches('/').to_owned());
         claim.options = rule
             .options
@@ -163,9 +208,9 @@ impl HostRewrite {
     /// value) that could never render: it names a placeholder that is
     /// neither one of the four nor captured by its own [`host`](Self::host)
     /// pattern, or leaves a `{` open. `None` when every one renders. A
-    /// malformed pattern is [`valid_host_pattern`]'s to refuse.
+    /// malformed pattern is [`check_host_pattern`]'s to refuse.
     pub fn unrenderable(&self) -> Option<&str> {
-        let pieces = pieces(&self.host)?;
+        let pieces = pieces(&self.host).ok()?;
         let captures: Vec<(&str, &str)> = pieces
             .iter()
             .filter_map(|p| match p {
@@ -240,54 +285,117 @@ enum Piece<'a> {
     Capture(&'a str),
 }
 
-/// `pattern` split into its pieces; `None` when a `{` is not closed or a
-/// run of `*` is longer than two.
-fn pieces(pattern: &str) -> Option<Vec<Piece<'_>>> {
+/// The rule a [`HostRewrite::host`] pattern breaks. Displayed, it completes
+/// "the pattern …, which".
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum HostPatternError {
+    /// A `{` with no `}` after it.
+    OpenCapture,
+    /// More than two `*` in a row.
+    LongStarRun,
+    /// A literal character that no lower-case host holds.
+    Character(char),
+    /// A capture with no name: `{}`.
+    UnnamedCapture,
+    /// A capture whose name is not of `[a-z_]+`.
+    CaptureName(String),
+    /// A capture named as one of the four placeholders of a template.
+    PlaceholderName(String),
+    /// Two captures of one name.
+    RepeatedCapture(String),
+}
+
+impl std::fmt::Display for HostPatternError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OpenCapture => f.write_str("does not close a `{`"),
+            Self::LongStarRun => f.write_str("holds more than two `*` in a row"),
+            Self::Character(c) => write!(
+                f,
+                "holds {c:?}: outside a capture, a pattern holds only `a-z`, `0-9`, `.`, `_`, \
+                 `-` and `*`, since hosts are matched in lower case"
+            ),
+            Self::UnnamedCapture => f.write_str("holds a capture with no name, `{}`"),
+            Self::CaptureName(name) => write!(
+                f,
+                "names a capture {name:?}: a capture's name holds only `a-z` and `_`"
+            ),
+            Self::PlaceholderName(name) => write!(
+                f,
+                "names a capture `{name}`, which a template reads as its own placeholder"
+            ),
+            Self::RepeatedCapture(name) => write!(f, "names two captures `{name}`"),
+        }
+    }
+}
+
+impl std::error::Error for HostPatternError {}
+
+/// `pattern` split into its pieces, unless a `{` is not closed or a run of
+/// `*` is longer than two.
+fn pieces(pattern: &str) -> Result<Vec<Piece<'_>>, HostPatternError> {
     let mut out = Vec::new();
     let mut rest = pattern;
     while !rest.is_empty() {
-        let next = rest.find(['*', '{']).unwrap_or(rest.len());
-        if next > 0 {
-            out.push(Piece::Literal(rest.get(..next)?));
-            rest = rest.get(next..)?;
-            continue;
-        }
-        if let Some(after) = rest.strip_prefix("**") {
+        rest = if let Some(after) = rest.strip_prefix("**") {
             if after.starts_with('*') {
-                return None;
+                return Err(HostPatternError::LongStarRun);
             }
             out.push(Piece::Any);
-            rest = after;
+            after
         } else if let Some(after) = rest.strip_prefix('*') {
             out.push(Piece::Label);
-            rest = after;
+            after
+        } else if let Some(after) = rest.strip_prefix('{') {
+            let (name, after) = after.split_once('}').ok_or(HostPatternError::OpenCapture)?;
+            out.push(Piece::Capture(name));
+            after
         } else {
-            let close = rest.find('}')?;
-            out.push(Piece::Capture(rest.get(1..close)?));
-            rest = rest.get(close + 1..)?;
-        }
+            let (literal, after) = rest.split_at(rest.find(['*', '{']).unwrap_or(rest.len()));
+            out.push(Piece::Literal(literal));
+            after
+        };
     }
-    Some(out)
+    Ok(out)
 }
 
-/// Whether `pattern` is well formed: every `{` closed, no run of more than
-/// two `*`, every capture named with `[a-z_]+` and not a placeholder's name.
-pub fn valid_host_pattern(pattern: &str) -> bool {
-    pieces(pattern).is_some_and(|ps| {
-        ps.iter().all(|p| match p {
+/// Refuse a `pattern` that is not well formed: every `{` closed, no run of more than
+/// two `*`, every literal of `[a-z0-9._-]` (what a lower-case host holds),
+/// every capture named with `[a-z_]+`, once, and not a placeholder's name.
+pub fn check_host_pattern(pattern: &str) -> Result<(), HostPatternError> {
+    let mut named = std::collections::BTreeSet::new();
+    for piece in pieces(pattern)? {
+        match piece {
+            Piece::Capture("") => return Err(HostPatternError::UnnamedCapture),
             Piece::Capture(name) => {
-                !name.is_empty()
-                    && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
-                    && !["host", "path", "first", "rest"].contains(name)
+                if !name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
+                    return Err(HostPatternError::CaptureName(name.to_owned()));
+                }
+                if ["host", "path", "first", "rest"].contains(&name) {
+                    return Err(HostPatternError::PlaceholderName(name.to_owned()));
+                }
+                if !named.insert(name) {
+                    return Err(HostPatternError::RepeatedCapture(name.to_owned()));
+                }
             }
-            Piece::Literal(_) | Piece::Label | Piece::Any => true,
-        })
-    })
+            Piece::Literal(literal) => {
+                let held = |c: char| {
+                    c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-')
+                };
+                if let Some(c) = literal.chars().find(|c| !held(*c)) {
+                    return Err(HostPatternError::Character(c));
+                }
+            }
+            Piece::Label | Piece::Any => {}
+        }
+    }
+    Ok(())
 }
 
 /// The captures of `pattern` over the whole of `host`, when it matches.
 fn match_host<'a>(pattern: &'a str, host: &'a str) -> Option<Vec<(&'a str, &'a str)>> {
-    let pieces = pieces(pattern)?;
+    let pieces = pieces(pattern).ok()?;
     let mut captures = Vec::new();
     match_from(&pieces, host, &mut captures).then_some(captures)
 }
@@ -475,14 +583,20 @@ mod tests {
 
     #[test]
     fn patterns_are_checked() {
-        assert!(valid_host_pattern("{bucket}.s-*.example"));
-        assert!(valid_host_pattern("*"));
-        assert!(valid_host_pattern("**"));
-        assert!(!valid_host_pattern("***.example"));
-        assert!(!valid_host_pattern("{bucket.example"));
-        assert!(!valid_host_pattern("{}.example"));
-        assert!(!valid_host_pattern("{Bucket}.example"));
-        assert!(!valid_host_pattern("{host}.example"));
+        use HostPatternError as E;
+        for good in ["{bucket}.s-*.example", "*", "**"] {
+            assert_eq!(check_host_pattern(good), Ok(()), "{good:?}");
+        }
+        for (bad, why) in [
+            ("***.example", E::LongStarRun),
+            ("{bucket.example", E::OpenCapture),
+            ("{}.example", E::UnnamedCapture),
+            ("{Bucket}.example", E::CaptureName("Bucket".to_owned())),
+            ("{a{b}.example", E::CaptureName("a{b".to_owned())),
+            ("{host}.example", E::PlaceholderName("host".to_owned())),
+        ] {
+            assert_eq!(check_host_pattern(bad), Err(why), "{bad:?}");
+        }
         // A capture is never empty; `*` may be.
         assert_eq!(match_host("{a}x", "x"), None);
         assert_eq!(match_host("*x", "x"), Some(vec![]));
@@ -491,6 +605,58 @@ mod tests {
             Some(vec![("b", "1-2"), ("c", "3")])
         );
         assert_eq!(match_host("a", "ab"), None);
+    }
+
+    /// A template would silently take one of the two runs.
+    #[test]
+    fn a_capture_name_used_twice_is_refused() {
+        let twice = Err(HostPatternError::RepeatedCapture("a".to_owned()));
+        for bad in ["{a}.x.{a}", "{a}{a}", "{a}.{b}.{a}.example"] {
+            assert_eq!(check_host_pattern(bad), twice, "{bad:?}");
+        }
+        assert_eq!(check_host_pattern("{a}.{b}.example"), Ok(()));
+        // A name another one starts with is another name.
+        assert_eq!(check_host_pattern("{a}.{ab}.example"), Ok(()));
+    }
+
+    /// Hosts are matched in lower case: any other literal matches none. The
+    /// refusal says which character it is.
+    #[test]
+    fn a_literal_no_host_holds_is_refused() {
+        assert_eq!(check_host_pattern("st-1_x.example"), Ok(()));
+        for (bad, c) in [
+            ("St.example", 'S'),
+            ("{a}.Example", 'E'),
+            ("st .example", ' '),
+            ("st/x", '/'),
+            ("st:443", ':'),
+            ("st}.example", '}'),
+            ("st\u{e9}.example", '\u{e9}'),
+            ("st\n.example", '\n'),
+        ] {
+            assert_eq!(
+                check_host_pattern(bad),
+                Err(HostPatternError::Character(c)),
+                "{bad:?}"
+            );
+        }
+    }
+
+    /// The host is still claimed: only the rewrite the user would be told
+    /// to write is missing, since it would name nothing.
+    #[test]
+    fn a_uri_that_renders_to_nothing_is_no_rewrite() {
+        let d = decl(vec![HttpsHost {
+            suffix: "st.example".into(),
+            rewrites: vec![rewrite("*.st.example", "blob://{path}", &[])],
+        }]);
+        for path in ["", "/", "///"] {
+            let claim = d.claim_https("eu.st.example", path).expect("claimed");
+            assert_eq!(claim.rewrite, None, "{path:?}");
+            assert_eq!(claim.suffix, "st.example");
+        }
+        let claim = d.claim_https("eu.st.example", "/b/").expect("claimed");
+        assert_eq!(claim.rewrite.as_deref(), Some("blob://b"));
     }
 
     /// `*` stays within one label; `**` and a capture cross dots.

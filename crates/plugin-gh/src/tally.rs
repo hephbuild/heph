@@ -2193,6 +2193,62 @@ mod tests {
         );
     }
 
+    /// Protocol number 1 names the log and not the run that wrote it. The report then shows the log
+    /// that is there, a newer run's too; with the id it shows none rather than another run's.
+    #[test]
+    fn a_log_without_the_id_of_its_run_is_shown_as_it_is() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("log.txt");
+        let fill = |id: &str, text: &str| {
+            std::fs::write(&log, text).expect("the log");
+            let manifest =
+                format!(r#"{{"version":1,"addr":"//a:t","failed_at":1,"fill_id":"{id}"}}"#);
+            std::fs::write(dir.path().join("manifest.json"), manifest).expect("the manifest");
+        };
+        let tail = |fill_id: Option<&str>| {
+            let mut record = hcore::events::FailureRecord::new(
+                hplugin::diagnostic::Diagnostic::new(hplugin::diagnostic::Stage::Run, "boom"),
+            );
+            record.log = Some(LogRef {
+                path: Some(log.display().to_string()),
+                fill_id: fill_id.map(str::to_owned),
+                ..LogRef::default()
+            });
+            let mut t = Tally::default();
+            t.apply(&ev(
+                10,
+                BuildEventKind::ResultEnd {
+                    failure: Some(Box::new(record)),
+                    duplicate: false,
+                    upstream_file: None,
+                    path: Vec::new(),
+                    left_behind: None,
+                    cancelled: false,
+                    timed_out: None,
+                    addr: hcore::events::test_support::addr("//a:t"),
+                    error: Some("boom".into()),
+                    upstream_of: None,
+                    exit_status: None,
+                    exit_code: None,
+                    log_tail: None,
+                },
+            ));
+            let root = t.roots().first().expect("root recorded");
+            root.tail(1024).map(Cow::into_owned)
+        };
+
+        fill("mine", "mine\n");
+        assert_eq!(tail(None).as_deref(), Some("mine"));
+        assert_eq!(tail(Some("mine")).as_deref(), Some("mine"));
+
+        fill("newer", "newer\n");
+        assert_eq!(tail(None).as_deref(), Some("newer"));
+        assert_eq!(tail(Some("mine")), None);
+
+        std::fs::remove_file(&log).expect("a cleared slot");
+        assert_eq!(tail(None), None);
+    }
+
     #[test]
     fn package_derivation() {
         assert_eq!(package_of("//services/api:test"), "//services/api");

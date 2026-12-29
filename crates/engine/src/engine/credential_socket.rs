@@ -84,11 +84,14 @@ const FAILED: u8 = b'E';
 
 /// What the socket needs from the engine. A trait so the socket can be driven
 /// in a unit test without one.
+#[async_trait::async_trait]
 pub(crate) trait HelperHost: Send + Sync + 'static {
     /// Whether the presenter reads a request body.
     fn reads_request(&self, component: &str) -> anyhow::Result<bool>;
     /// Render the answer, through the presenter registered as `component`.
-    fn respond(&self, component: &str, req: &RespondRequest) -> anyhow::Result<Vec<u8>>;
+    /// One that never answers holds its connection until the run ends, which
+    /// drops this.
+    async fn respond(&self, component: &str, req: &RespondRequest) -> anyhow::Result<Vec<u8>>;
 }
 
 /// One credential this socket answers for.
@@ -351,15 +354,26 @@ async fn answer(
         ask.answer(&material);
     }
     let material = material?;
-    host.respond(
-        &entry.component,
-        &RespondRequest {
-            operation: hello.operation,
-            stdin,
-            material,
-            config: Some(entry.config.clone()),
-        },
-    )
+    let out = host
+        .respond(
+            &entry.component,
+            &RespondRequest {
+                operation: hello.operation,
+                stdin,
+                material,
+                config: Some(entry.config.clone()),
+            },
+        )
+        .await;
+    // The run may have ended while the presenter answered: teardown closes
+    // the live hold, and no answer made from it is sent after.
+    if entry.live.is_closed() {
+        anyhow::bail!(
+            "credential {}: the run it was presented to has ended",
+            entry.addr
+        );
+    }
+    out
 }
 
 /// One byte over the presenter's bound, so the host's check sees an

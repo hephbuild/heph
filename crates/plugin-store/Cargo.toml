@@ -19,7 +19,7 @@ hfetch = { package = "fetch", path = "../fetch" }
 # `FRWLock`: the per-key flock the build, the holds and the removals share.
 hlock = { package = "lock", path = "../lock" }
 # `CancelledError`, the engine's typed cancellation.
-hplugin = { package = "plugin", path = "../plugin" }
+hplugin = { package = "plugin", path = "../plugin", features = ["in-tree"] }
 hex = "0.4"
 sha2 = "0.11"
 tracing = "0.1"

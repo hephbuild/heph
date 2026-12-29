@@ -4,11 +4,12 @@
 )]
 
 use super::*;
-use hplugin::credential::source::{ChoiceUnavailable, CommandOutput, HostRefusal};
+use hplugin::credential::source::{ChoiceUnavailable, CommandOutput, EnvLookup, HostRefusal};
 use parking_lot::Mutex;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 
 const ACCOUNT: &str = "123456789012";
 const URL: &str = "https://acme.awsapps.com/start";
@@ -160,8 +161,8 @@ impl SourceContext for Fake {
     fn root(&self) -> &Path {
         Path::new("/ws")
     }
-    fn env(&self, _name: &str) -> Option<String> {
-        None
+    fn env_lookup(&self) -> Arc<dyn EnvLookup> {
+        Arc::new(|_: &str| None)
     }
     fn kinds(&self) -> &[MaterialKindDecl] {
         &[]
@@ -1033,9 +1034,9 @@ async fn sso_account_acquire_with_revoked_stored_role_names_rechoose() -> anyhow
     Ok(())
 }
 
-#[test]
-fn sso_account_yields_kind_aws_fields() -> anyhow::Result<()> {
-    let y = source().yields(&config(json!({})), &[])?;
+#[tokio::test]
+async fn sso_account_yields_kind_aws_fields() -> anyhow::Result<()> {
+    let y = source().yields(&config(json!({})), &[]).await?;
     assert_eq!(
         y,
         Yield::Fields(
@@ -1047,6 +1048,7 @@ fn sso_account_yields_kind_aws_fields() -> anyhow::Result<()> {
     );
     source()
         .yields(&json!({}), &[])
+        .await
         .expect_err("an empty config is refused");
     Ok(())
 }

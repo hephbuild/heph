@@ -49,7 +49,7 @@ use futures::future::Either;
 use hcore::hasync::Cancellable;
 use hexecrunner::SpecRewrite;
 use hexecrunner::client::{ClientEndpoint, ClientRoute};
-use hexecrunner::registry::{ExecRunner, RunnerCtx};
+use hexecrunner::registry::{ExecRunner, HostRoute, RunnerCtx};
 use hplugin::error::CancelledError;
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -670,31 +670,8 @@ impl ExecRunner for OciRunner {
         false
     }
 
-    /// A loopback listener only when the container shares this host's
-    /// network: its `run_args` give it the host's (`--network=host`) and its
-    /// daemon runs on this host, not in a VM (Docker Desktop, OrbStack,
-    /// Colima), whose host network is the VM's. Never the helper socket:
-    /// neither it nor heph's binary is mounted into the container. The
-    /// daemon is asked only for a host-network config, once per `docker`
-    /// binary, under the run's cancellation and a deadline (see
-    /// [`route_for`], [`DOCKER_INFO_DEADLINE`]).
-    async fn route_to_client(&self, ctx: &RunnerCtx<'_>, endpoint: &ClientEndpoint) -> ClientRoute {
-        let cfg = match OciConfig::deserialize(ctx.config) {
-            Ok(cfg) => cfg,
-            Err(e) => {
-                return ClientRoute::unreachable(format!(
-                    "its oci runner config could not be read: {e}"
-                ));
-            }
-        };
-        let this_host = this_host_name();
-        route_for(
-            endpoint,
-            &cfg.run_args,
-            &this_host,
-            self.daemon(&cfg.docker, ctx.ctoken),
-        )
-        .await
+    fn host_route(&self) -> Option<&dyn HostRoute> {
+        Some(self)
     }
 
     async fn prepare(
@@ -737,6 +714,36 @@ impl ExecRunner for OciRunner {
         for (_key, c) in live.drain() {
             remove(&c.docker, &c.id);
         }
+    }
+}
+
+#[async_trait::async_trait]
+impl HostRoute for OciRunner {
+    /// A loopback listener only when the container shares this host's
+    /// network: its `run_args` give it the host's (`--network=host`) and its
+    /// daemon runs on this host, not in a VM (Docker Desktop, OrbStack,
+    /// Colima), whose host network is the VM's. Never the helper socket:
+    /// neither it nor heph's binary is mounted into the container. The
+    /// daemon is asked only for a host-network config, once per `docker`
+    /// binary, under the run's cancellation and a deadline (see
+    /// [`route_for`], [`DOCKER_INFO_DEADLINE`]).
+    async fn route_to_client(&self, ctx: &RunnerCtx<'_>, endpoint: &ClientEndpoint) -> ClientRoute {
+        let cfg = match OciConfig::deserialize(ctx.config) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                return ClientRoute::unreachable(format!(
+                    "its oci runner config could not be read: {e}"
+                ));
+            }
+        };
+        let this_host = this_host_name();
+        route_for(
+            endpoint,
+            &cfg.run_args,
+            &this_host,
+            self.daemon(&cfg.docker, ctx.ctoken),
+        )
+        .await
     }
 }
 
@@ -1136,6 +1143,8 @@ mod tests {
                 addr: "//tools:oci",
                 fingerprint: "f",
                 config: &config,
+                visible_dirs: &[],
+                request_id: None,
                 ctoken: ctoken.as_ref(),
                 tty: false,
             };
@@ -1275,6 +1284,8 @@ mod tests {
                 addr: "//tools:oci",
                 fingerprint: "f",
                 config: &config,
+                visible_dirs: &[],
+                request_id: None,
                 ctoken: ctoken.as_ref(),
                 tty: false,
             };

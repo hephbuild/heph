@@ -74,7 +74,7 @@
 
 use crate::engine::Engine;
 use crate::engine::cache_backend_registry::{
-    CORE_SCHEMES, CacheBackendRegistry, MissingBackend, MissingCacheBackend,
+    CORE_SCHEMES, CacheBackendRegistry, MissingBackend, valid_scheme,
 };
 use crate::engine::cache_codec::{
     self, DigestWriter, Generation, LocalName, local_entry_name_of_remote, logical_entry_name,
@@ -94,6 +94,7 @@ use borsh::{BorshDeserialize, BorshSerialize};
 use chrono::Utc;
 use futures::future::join_all;
 use futures::stream::{self, StreamExt, TryStreamExt};
+use hconfig::shown_cache_uri;
 use hcore::hasync::Cancellable;
 use hmodel::htaddr::Addr;
 use hplugin::cache_backend::{BackendFailure, CacheBackend, FailureKind};
@@ -140,6 +141,10 @@ static UPLOAD_SLOTS: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(MAX_C
 /// forever (see [`Engine::spawn_remote_upload`]); abandoning one costs nothing
 /// but a remote cache miss next time, since the revision is already local.
 const UPLOAD_DEADLINE: Duration = Duration::from_secs(30 * 60);
+
+/// The error of a push that ended without every writable cache having the
+/// revision. heph's log says why, for each of them.
+const NOT_STORED: &str = "not stored in every remote cache";
 
 /// Age past which a file under `remote-tmp` cannot belong to a live transfer,
 /// used by [`sweep_abandoned_temps`].
@@ -368,7 +373,7 @@ fn sweep_clock(dir: &Path) -> Option<std::time::SystemTime> {
 /// `HEPH_CACHE_<NAME>_*` namespace, which is why `name` is load-bearing beyond
 /// diagnostics.
 /// Plain data so it can live in [`crate::engine::Config`] (Clone/Debug/PartialEq).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RemoteCacheDef {
     pub name: String,
     pub uri: String,
@@ -428,13 +433,42 @@ impl RemoteCacheDef {
     }
 
     /// The URI's scheme when a plugin must serve it: not one of core's
-    /// ([`CORE_SCHEMES`]). `None` for a URI with no scheme, which the object
-    /// store refuses with its own message.
+    /// ([`CORE_SCHEMES`]). `None` for a URI with no scheme, which core's own
+    /// backend refuses with its own message. So is text that cannot be a
+    /// scheme: in `user:password@host/?to=a://b` it is a login, and the error
+    /// for a missing backend names the scheme.
     pub(crate) fn plugin_scheme(&self) -> Option<String> {
         self.uri
             .split_once("://")
             .map(|(s, _)| s.to_ascii_lowercase())
-            .filter(|s| !CORE_SCHEMES.contains(&s.as_str()))
+            .filter(|s| valid_scheme(s) && !CORE_SCHEMES.contains(&s.as_str()))
+    }
+}
+
+/// The URI and the endpoint without what may be a password
+/// ([`shown_cache_uri`]).
+impl std::fmt::Debug for RemoteCacheDef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            name,
+            uri,
+            read,
+            write,
+            concurrency,
+            endpoint,
+            region,
+            credential,
+        } = self;
+        f.debug_struct("RemoteCacheDef")
+            .field("name", name)
+            .field("uri", &shown_cache_uri(uri))
+            .field("read", read)
+            .field("write", write)
+            .field("concurrency", concurrency)
+            .field("endpoint", &endpoint.as_deref().map(shown_cache_uri))
+            .field("region", region)
+            .field("credential", credential)
+            .finish()
     }
 }
 
@@ -1175,6 +1209,8 @@ const METADATA_TIMEOUT: Duration = Duration::from_secs(60);
 #[derive(Debug, Clone)]
 pub struct CacheLatency {
     pub name: String,
+    /// As it may be printed ([`shown_cache_uri`]): no user part, query or
+    /// fragment.
     pub uri: String,
     pub readable: bool,
     pub writable: bool,
@@ -1442,7 +1478,7 @@ impl RemoteCacheSet {
     /// Build the set from definitions. Backend construction is synchronous (no
     /// network), so a bad URI fails here, at engine startup, with context.
     /// Only core's own schemes: no plugin backend is registered here, so any
-    /// other scheme is [`MissingCacheBackend`]; nor any material kind, so a
+    /// other scheme is [`CacheBackendRegistry::missing`]; nor any material kind, so a
     /// cache that names a credential is never enabled.
     pub fn new(defs: &[RemoteCacheDef], home: PathBuf) -> anyhow::Result<Arc<Self>> {
         Self::build(
@@ -1464,7 +1500,7 @@ impl RemoteCacheSet {
     ///    on the in-engine object store; no plugin may claim one;
     /// 2. a registered plugin backend that declares the scheme, opened on the
     ///    cache's first operation;
-    /// 3. otherwise [`MissingCacheBackend`]: fatal, or the cache left out with
+    /// 3. otherwise [`CacheBackendRegistry::missing`]: fatal, or the cache left out with
     ///    a warning, as `missing` says.
     ///
     /// A plugin cache that writes unsigned ([`UnsignedWriteCache`]) is refused
@@ -1550,10 +1586,7 @@ impl RemoteCacheSet {
                 // Core serves only its own schemes: every other one is a
                 // plugin's to provide (D23).
                 Some((scheme, None)) => {
-                    let err = MissingCacheBackend {
-                        cache: def.name.clone(),
-                        scheme,
-                    };
+                    let err = cache_backends.missing(&def.name, scheme);
                     match missing {
                         MissingBackend::Fail => return Err(err.into()),
                         MissingBackend::Skip => {
@@ -1846,7 +1879,7 @@ impl RemoteCacheSet {
             };
             CacheLatency {
                 name: c.def.name.clone(),
-                uri: c.def.uri.clone(),
+                uri: shown_cache_uri(&c.def.uri).into_owned(),
                 readable: c.def.read,
                 writable: self.writes_to(c),
                 latency,
@@ -1982,21 +2015,22 @@ impl RemoteCacheSet {
     /// artifact's remote name and the temp file holding its bytes as the local cache
     /// stores them. Within a cache all blobs upload concurrently and the manifest is
     /// written *last*; across caches the work runs in parallel. Best-effort: a
-    /// failing cache logs a warning and does not fail the build.
+    /// failing cache logs a warning and does not fail the build. Whether every one
+    /// of them now has it.
     pub(crate) async fn put_revision(
         &self,
         addr: &Addr,
         hashin: &str,
         manifest_bytes: &[u8],
         blobs: &[(String, PathBuf)],
-    ) {
-        // Skip caches the breaker has already tripped — no point hitting (or
-        // re-logging) a cache that's down.
-        let writers = self
-            .caches
-            .iter()
-            .filter(|c| self.writes_to(c) && !c.broken());
+    ) -> bool {
+        let writers = self.caches.iter().filter(|c| self.writes_to(c));
         let per_cache = writers.map(|cache| async move {
+            // Skip caches the breaker has already tripped — no point hitting (or
+            // re-logging) a cache that's down.
+            if cache.broken() {
+                return false;
+            }
             // Collected eagerly rather than left as a lazy `Map`: feeding a
             // closure-returning-async-block straight into `stream::iter` makes
             // rustc demand a higher-ranked `FnOnce` impl it can't prove.
@@ -2030,22 +2064,23 @@ impl RemoteCacheSet {
                 .await;
             if let Err(e) = uploaded {
                 cache.note_err("blob upload", &e);
-                return;
+                return false;
             }
             // Manifest last: its presence implies every blob is already stored.
             let manifest_key = Self::key(addr, hashin, REMOTE_MANIFEST);
-            match cache
+            let written = cache
                 .meta_op(
                     &format!("write remote manifest {manifest_key}"),
                     cache.backend.write_small(&manifest_key, manifest_bytes),
                 )
-                .await
-            {
+                .await;
+            match &written {
                 Ok(()) => cache.note_ok(),
-                Err(e) => cache.note_err("manifest upload", &e),
+                Err(e) => cache.note_err("manifest upload", e),
             }
+            written.is_ok()
         });
-        join_all(per_cache).await;
+        join_all(per_cache).await.into_iter().all(|stored| stored)
     }
 
     /// Locate `(addr, hashin)` on the first readable cache (latency order) that
@@ -2693,7 +2728,7 @@ impl Engine {
                     Ok(permit) => permit,
                     Err(e) => {
                         warn!(error = ?e, %addr, "remote cache upload slot unavailable");
-                        return;
+                        return false;
                     }
                 };
                 // The upload reads the revision's manifest and blobs, so it
@@ -2708,28 +2743,31 @@ impl Engine {
                     Ok(read) => read,
                     Err(e) => {
                         warn!(error = ?e, %addr, "remote cache upload could not lock the revision");
-                        return;
+                        return false;
                     }
                 };
-                engine.upload_to_remote(&addr, &hashin).await;
+                let stored = engine.upload_to_remote(&addr, &hashin).await;
                 drop(read);
+                stored
             };
-            tokio::select! {
+            let error = tokio::select! {
                 biased;
-                () = ctoken.cancelled() => {}
-                r = tokio::time::timeout(UPLOAD_DEADLINE, push) => {
-                    if r.is_err() {
+                () = ctoken.cancelled() => Some(crate::engine::event::STOPPED),
+                r = tokio::time::timeout(UPLOAD_DEADLINE, push) => match r {
+                    Ok(stored) => (!stored).then_some(NOT_STORED),
+                    Err(_) => {
                         warn!(
                             %addr,
                             "remote cache upload abandoned after {UPLOAD_DEADLINE:?}; \
                              the revision stays in the local cache",
                         );
+                        Some(crate::engine::event::STOPPED)
                     }
                 }
-            }
+            };
             rs.emit(crate::engine::event::BuildEventKind::RemoteCacheWriteEnd {
                 addr: addr.format(),
-                error: None,
+                error: error.map(str::to_owned),
             });
 
             // Release the request before `_dec` gives its slot back. This task
@@ -2785,16 +2823,21 @@ impl Engine {
     /// Push a just-cached revision to the writable remote caches. Reads the
     /// local manifest + blobs, copies each blob as stored into a temp file, and
     /// streams them up. Best-effort — never fails the build.
-    pub(crate) async fn upload_to_remote(self: &Arc<Self>, addr: &Addr, hashin: &str) {
+    /// Whether every writable cache now has the revision.
+    pub(crate) async fn upload_to_remote(self: &Arc<Self>, addr: &Addr, hashin: &str) -> bool {
         if self.remote_caches.is_empty() || !self.remote_caches.has_writable() {
-            return;
+            return false;
         }
-        if let Err(e) = self.upload_to_remote_inner(addr, hashin).await {
-            warn!(error = ?e, %addr, "remote cache upload failed");
+        match self.upload_to_remote_inner(addr, hashin).await {
+            Ok(stored) => stored,
+            Err(e) => {
+                warn!(error = ?e, %addr, "remote cache upload failed");
+                false
+            }
         }
     }
 
-    async fn upload_to_remote_inner(&self, addr: &Addr, hashin: &str) -> anyhow::Result<()> {
+    async fn upload_to_remote_inner(&self, addr: &Addr, hashin: &str) -> anyhow::Result<bool> {
         // Off the worker, not the synchronous `read_manifest`: this task is spawned
         // the moment `cache_locally` returns, so the manifest key it reads is the
         // one just *queued* to the sqlite writer, and `reader` parks on that
@@ -2807,7 +2850,7 @@ impl Engine {
                 .await?
         };
         let Some(manifest) = manifest else {
-            return Ok(());
+            return Ok(false);
         };
         // A revision whose outputs name host paths is valid only on a host that
         // has them, so it never leaves this one (I6). The run already fails a
@@ -2820,7 +2863,7 @@ impl Engine {
                 host_paths = manifest.host_paths.len(),
                 "not uploading a cache entry that declares host paths",
             );
-            return Ok(());
+            return Ok(false);
         }
 
         let tmp_dir = self.remote_tmp_dir().await?;
@@ -2908,7 +2951,8 @@ impl Engine {
             .iter()
             .map(|(_, name, temp)| (name.clone(), temp.path().to_path_buf()))
             .collect();
-        self.remote_caches
+        let stored = self
+            .remote_caches
             .put_revision(addr, hashin, &manifest_bytes, &temps)
             .await;
 
@@ -2916,7 +2960,7 @@ impl Engine {
         // here — and equally on each `?` above, and if this whole push is
         // abandoned at `UPLOAD_DEADLINE` mid-`put_revision`.
         drop(prepared);
-        Ok(())
+        Ok(stored)
     }
 
     /// Locate a revision on the remote and, if every blob a caller could ask for
@@ -3404,6 +3448,7 @@ pub(crate) mod stub;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::cache_backend_registry::MissingCacheBackend;
     use crate::engine::local_cache::MANIFEST_CURRENT;
     use async_trait::async_trait;
     use hconfig::DEFAULT_CACHE_CONCURRENCY;
@@ -3420,6 +3465,57 @@ mod tests {
             endpoint: None,
             region: None,
             credential: None,
+        }
+    }
+
+    /// A cache that cannot be built is told by its name, with none of the
+    /// login or the query its URI may hold: one core opens itself, and one
+    /// whose text before `://` is no scheme but a login.
+    #[test]
+    fn a_refused_cache_is_named_without_its_uris_secrets() {
+        for (uri, says) in [
+            ("https://SECRETu:SECRETp@h:8443/a//b?k=SECRETq", "h:8443"),
+            ("SECRETu:SECRETp@h/p?next=a://b", "no host"),
+            ("st://SECRETu:SECRETp@h/p?k=SECRETq", "`st://`"),
+        ] {
+            let e = RemoteCacheSet::new(&[def("corp", uri, true, true)], PathBuf::new())
+                .err()
+                .expect("refused");
+            for text in [format!("{e:#}"), format!("{e:?}")] {
+                assert!(!text.to_ascii_uppercase().contains("SECRET"), "{text}");
+                assert!(text.contains("`corp`") && text.contains(says), "{text}");
+            }
+        }
+    }
+
+    /// What `heph tool cache measure-latency` prints of a cache, and its
+    /// debug output. A URI with nothing to hide is told as it was written.
+    #[tokio::test]
+    async fn a_cache_is_shown_without_its_uris_secrets() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = dir.path().join("store@1");
+        std::fs::create_dir(&store).expect("store");
+        let at = format!("file://{}", store.display());
+        for (uri, shown) in [
+            (format!("{at}?k=SECRETq#SECRETf"), at.as_str()),
+            (at.clone(), at.as_str()),
+            ("memory:///repo-a/".to_owned(), "memory:///repo-a/"),
+        ] {
+            let set =
+                RemoteCacheSet::new(&[def("corp", &uri, true, true)], dir.path().to_path_buf())
+                    .expect("set");
+            let rows = set.measure_latency().await;
+            assert_eq!(rows.first().expect("a row").uri, shown);
+        }
+
+        let def = RemoteCacheDef {
+            endpoint: Some("https://SECRETu:SECRETp@e.example".to_owned()),
+            ..def("corp", "https://SECRETu:SECRETp@h/p?k=SECRETq", true, true)
+        };
+        let text = format!("{def:?}");
+        assert!(!text.to_ascii_uppercase().contains("SECRET"), "{text}");
+        for says in ["corp", "https://h/p", "https://e.example"] {
+            assert!(text.contains(says), "{text}");
         }
     }
 
@@ -4027,6 +4123,7 @@ mod tests {
         let cell = CacheCredentialCell::lapsed_for_tests("x", &credential);
         let registered = Arc::new(RegisteredBackend {
             plugin: "signs".into(),
+            origin: crate::engine::plugin_claims::Origin::Loaded,
             component: "signs".into(),
             factory: Arc::new(SignsWithContextFactory),
             decl: hplugin::cache_backend::BackendDecl::default(),
@@ -5191,12 +5288,13 @@ mod tests {
         let backend = Arc::new(FirstBlobFailsBackend::default());
         let set = set_with(backend.clone(), dir.path().to_path_buf());
 
-        tokio::time::timeout(
+        let stored = tokio::time::timeout(
             Duration::from_secs(30),
             set.put_revision(&addr, "h", b"manifest", &blobs),
         )
         .await
         .expect("a failed blob must end the upload, not wait for the others");
+        assert!(!stored, "the cache has not got the revision");
 
         let opened = backend.opened.lock().expect("opened").clone();
         assert!(
@@ -5208,6 +5306,105 @@ mod tests {
             !opened.iter().any(|k| k.ends_with(REMOTE_MANIFEST)),
             "the manifest must not be written after a failed blob"
         );
+    }
+
+    /// The end of a push says whether it stored the revision: not when a cache
+    /// refused a blob, nor when the build was stopped first.
+    #[tokio::test]
+    async fn the_end_of_an_upload_says_whether_it_stored_the_revision() {
+        use crate::engine::driver::outputartifact;
+        use crate::engine::event::{BuildEvent, BuildEventKind, STOPPED};
+
+        #[derive(Default)]
+        struct Ends(std::sync::Mutex<Vec<Option<String>>>);
+        impl crate::engine::hook::Hook for Ends {
+            fn name(&self) -> String {
+                "ends".into()
+            }
+            fn on_event(&self, ev: &BuildEvent) {
+                if let BuildEventKind::RemoteCacheWriteEnd { error, .. } = &ev.kind {
+                    self.0.lock().expect("ends").push(error.clone());
+                }
+            }
+            fn on_close(&self) {}
+        }
+
+        // Whether the cache refuses, and whether the build is stopped.
+        let cases = [
+            (false, false, None),
+            (true, false, Some(NOT_STORED.to_owned())),
+            (false, true, Some(STOPPED.to_owned())),
+        ];
+        for (refuses, stopped, want) in cases {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let home = dir.path().join("remote");
+            let set = if refuses {
+                set_with(Arc::new(RefusesWrites), home)
+            } else {
+                let backend = WriteProbeBackend {
+                    in_flight: AtomicUsize::new(0),
+                    peak: AtomicUsize::new(0),
+                };
+                set_with(Arc::new(backend), home)
+            };
+            let mut engine = engine_with_set(dir.path(), set);
+            let ends = Arc::new(Ends::default());
+            Arc::get_mut(&mut engine)
+                .expect("engine must not be shared yet")
+                .register_hook(Arc::clone(&ends) as Arc<dyn crate::engine::hook::Hook>)
+                .expect("a hook");
+            let output = outputartifact::OutputArtifact {
+                group: "out".to_owned(),
+                name: "a".to_owned(),
+                r#type: outputartifact::Type::Output,
+                content: outputartifact::Content::Raw(outputartifact::ContentRaw {
+                    data: b"a".to_vec(),
+                    path: "a.txt".to_owned(),
+                    x: false,
+                }),
+                hashout: "hashout-a".to_owned(),
+            };
+            engine
+                .cache_locally(&never(), &addr(), "h", vec![output], false)
+                .await
+                .expect("cache_locally");
+            let rs = engine.new_state();
+            if stopped {
+                rs.ctoken().cancel();
+            }
+            engine.spawn_remote_upload(&rs, addr(), "h".to_owned());
+            let bg = rs.bg_pending();
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while bg.load(Ordering::Acquire) > 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the push ends");
+            assert_eq!(*ends.0.lock().expect("ends"), [want]);
+        }
+    }
+
+    /// Refuses every write.
+    struct RefusesWrites;
+
+    #[async_trait]
+    impl stub::StreamStub for RefusesWrites {
+        async fn open_read(
+            &self,
+            _key: &str,
+        ) -> anyhow::Result<Option<Pin<Box<dyn AsyncRead + Send>>>> {
+            Ok(None)
+        }
+        async fn open_write(&self, _key: &str) -> anyhow::Result<Pin<Box<dyn AsyncWrite + Send>>> {
+            anyhow::bail!("injected write failure")
+        }
+        async fn exists(&self, _key: &str) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+        async fn list_names(&self, _prefix: &str) -> anyhow::Result<Vec<String>> {
+            Ok(Vec::new())
+        }
     }
 
     /// Serves a manifest and its blobs, but holds the first blob's open until
@@ -7244,6 +7441,7 @@ mod tests {
             Some(&MissingCacheBackend {
                 cache: "ci".into(),
                 scheme: "blob".into(),
+                left_out: Vec::new(),
             }),
             "{err:#}"
         );

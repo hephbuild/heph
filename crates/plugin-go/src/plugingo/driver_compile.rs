@@ -13,7 +13,9 @@
 //! byte-compatible.
 
 use crate::plugingo::addr_util::{LIB_ARCHIVE_GROUP, LIB_EXPORT_GROUP, LibUse, lib_dep_ref};
-use crate::plugingo::deps::{DepGroups, DepShape, dep_inputs, read_golist, staged_list};
+use crate::plugingo::deps::{
+    DepGroups, DepShape, dep_inputs, listed_producers, read_golist, staged_list,
+};
 use crate::plugingo::embed;
 use crate::plugingo::factors::BuildMode;
 use crate::plugingo::listed;
@@ -35,7 +37,6 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::hash::{Hash, Hasher};
-use std::io::BufRead;
 use std::sync::Arc;
 
 pub struct GoCompileDriver {
@@ -672,7 +673,7 @@ impl GoCompileDriver {
         let ws_root = req.sandbox_ws_dir.to_string_lossy().into_owned();
 
         use crate::plugingo::toolchain::Toolchain;
-        let runner = super::runner::runner_ref(req.request.request_id, def.runner.as_ref());
+        let runner = super::runner::runner_ref(&req.request, def.runner.as_ref());
         let crate::plugingo::toolchain::GoToolchain { go: go_bin, goroot } = toolchain.await?;
 
         let gocache = crate::plugingo::toolchain::scratch_dir(req, "GOCACHE")?;
@@ -889,27 +890,24 @@ impl GoCompileDriver {
         req: &ManagedRunRequest<'_, '_>,
         origin_id: &str,
     ) -> anyhow::Result<Vec<String>> {
-        let mut rel: Vec<String> = Vec::new();
         // A `go_embed_src` dep can be a query that matched no targets (e.g. a
         // package with only checked-in `go_src` embeds). The engine elides
         // such inputs, so a missing origin here means "no files", not an
         // error — an actually-unresolved embed pattern surfaces downstream
         // in `compute_embed_cfg_json`'s zero-match check.
-        let Some(list_path) = staged_list(&req.inputs, origin_id) else {
-            return Ok(rel);
+        let Some(list) = staged_list(&req.inputs, origin_id) else {
+            return Ok(Vec::new());
         };
-        let f = std::fs::File::open(list_path)
-            .with_context(|| format!("open embed_src list {list_path:?}"))?;
-        for line in std::io::BufReader::new(f).lines() {
-            let line = line.context("read embed_src list line")?;
-            if line.is_empty() {
-                continue;
-            }
-            let abs = std::path::Path::new(&line);
+        let listed = list.texts().with_context(|| {
+            let producers = listed_producers(&req.inputs, origin_id);
+            format!("read the embed files of {producers}")
+        })?;
+        let rel = listed.iter().map(|path| {
+            let abs = std::path::Path::new(path);
             let r = abs.strip_prefix(&req.sandbox_pkg_dir).unwrap_or(abs);
-            rel.push(r.to_string_lossy().replace('\\', "/"));
-        }
-        Ok(rel)
+            r.to_string_lossy().replace('\\', "/")
+        });
+        Ok(rel.collect())
     }
 
     #[expect(

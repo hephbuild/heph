@@ -192,8 +192,7 @@ impl ManagedDriver for Driver {
         let src_addr = req
             .request
             .target
-            .inputs
-            .iter()
+            .inputs()
             .find(|i| i.origin_id == SRC_ORIGIN)
             .map(|i| i.r#ref.r#ref.format())
             .with_context(|| format!("{addr}: no `src` input"))?;
