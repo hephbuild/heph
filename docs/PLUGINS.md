@@ -576,10 +576,12 @@ declares `//web:web`, `//web:web_install` and `//web:web_test`.
   file**, found by parsing it, not evaluating it: the function set is known
   before any BUILD file is evaluated, so completion, `heph inspect functions`
   and the "did you mean" check see it.
-- A public name is bound by exactly one top-level `def`. A public name bound
-  twice, an alias (`app = _app`), or a name brought in by `load()` is refused
-  at load, naming the line. Make helpers private (`_name`) or move them to
-  another module.
+- **A name that starts with an underscore is skipped**: make helpers private
+  (`_name`) or move them to another module. Nothing but a plain top-level `def`
+  is exported: not an alias (`app = _app`), a name brought in by `load()`, or a
+  `def` under an `if`.
+- Of two `def`s of one name the last counts, as in any Starlark file. A name
+  that is assigned a value over its `def` (`app = 3`) fails when it is called.
 - **Signature** comes from the annotations: `str`, `int`, `float`, `bool`,
   `None`, `list`, `list[T]`, `dict`, `dict[str, T]` and unions of them map to
   their types; `heph.types.*`, callables and unannotated parameters accept any
@@ -602,9 +604,10 @@ each other.
 
 - **At a plugin's top level**, every call that needs a package fails with
   "call this inside a def": `target()`, `provider_state()`, `glob()`, `file()`,
-  any `heph.core.*`, any plugin function, and the plugin's own defs. Pure
-  builtins (`len`, `dict`, …) and `heph.plugin.file` are allowed. A plugin's
-  top level defines; so a frozen plugin module depends only on its files.
+  any `heph.core.*` and any plugin function, also when one of the plugin's own
+  defs makes the call. Pure builtins (`len`, `dict`, …), `heph.plugin.file` and
+  a def that only computes a value are allowed. So a frozen plugin module
+  depends only on its files.
 - **`heph.core.num_cpu` and `heph.core.resource`** do not exist in a plugin,
   not even inside a def: they return host numbers, and a paved road writing
   one into a command would give every machine different keys.

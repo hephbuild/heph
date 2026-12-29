@@ -62,8 +62,7 @@ fn workspace(files: &[(&str, &str)]) -> tempfile::TempDir {
 }
 
 /// Every host builtin, and a declaring plugin function, fails at a
-/// plugin's top level; a call of the plugin's own def is refused at parse
-/// (I9).
+/// plugin's top level (I9).
 #[test]
 fn plugin_top_level_declares_nothing() {
     let mut reg = FunctionRegistry::default();
@@ -115,21 +114,96 @@ fn plugin_top_level_declares_nothing() {
             "{err}"
         );
     }
-    let own = ScriptedPlugin::parse(
-        "node",
-        "0.3.1",
-        ENTRY,
-        &MemFiles::new(&[(ENTRY, "def _f():\n    pass\nX = _f()\n")]),
-    )
-    .expect_err("an own def called at top level");
-    assert!(
-        format!("{own:#}").contains("call this inside a def"),
-        "{own:#}"
-    );
     // A pure builtin and `heph.plugin.file` stay allowed.
     plugin("X = len([1]) + 1\nY = heph.plugin.file(\"bin/x\")\ndef app():\n    pass\n")
         .evaluated(&reg, &DriverKwargs::default(), &never())
         .expect("pure calls at top level");
+}
+
+/// The top level may call the plugin's own defs. One that declares a target
+/// fails there as the builtin itself does, wherever the call is written and
+/// whichever module the def is in; one that computes a value works (I9).
+#[test]
+fn own_def_at_the_top_level() {
+    let reg = FunctionRegistry::default();
+    let of = |entry: &str| {
+        let lib = "def make():\n    x = 1\n    target(name = \"a\", driver = \"exec\")\n";
+        plugin_named("node", &[(ENTRY, entry), ("src/lib.star", lib)])
+    };
+    let own = "def _f():\n    target(name = \"a\", driver = \"exec\")\n";
+    for (entry, at) in [
+        (format!("{own}X = _f()\n"), "functions.star:2"),
+        (
+            format!("{own}def app(x = _f()):\n    pass\n"),
+            "functions.star:2",
+        ),
+        (format!("{own}if True:\n    _f()\n"), "functions.star:2"),
+        (
+            format!("{own}_g = _f\nX = [_g() for _ in [1]]\n"),
+            "functions.star:2",
+        ),
+        (
+            "load(\"./lib.star\", \"make\")\nmake()\n".to_owned(),
+            "lib.star:3",
+        ),
+    ] {
+        assert_eq!(
+            evaluation_error(&of(&entry), &reg),
+            format!(
+                "plugin \"node\" 0.3.1 failed to evaluate at @node/src/{at}: target() at the top \
+                 level of plugin \"node\", which has no package; call this inside a def (this is \
+                 the plugin, not your BUILD file)"
+            ),
+            "{entry}"
+        );
+    }
+
+    let p = of(
+        "def _tag(v):\n    return \"node:\" + v\nTAGS = [_tag(v) for v in [\"20\", \"22\"]]\n\
+                def app():\n    return TAGS[1]\n",
+    );
+    let ws = workspace(&[("web/BUILD", "X = heph.node.app()\n")]);
+    let web = registry_loader(ws.path().to_path_buf(), registry_of(&[&p]))
+        .load_pkg("web")
+        .expect("a value computed at the top level");
+    let x = web.module.get("X").expect("X");
+    assert_eq!(x.value().unpack_str(), Some("node:22"));
+}
+
+/// An export runs what its name holds once the file ran: the last of two
+/// defs, which is the one listed, or a function assigned or loaded over the
+/// def. A name that holds no function by then fails its call, naming the
+/// plugin's file.
+#[test]
+fn export_bound_again() {
+    let first = "def app():\n    return \"first\"\n";
+    let run = |entry: String| {
+        let lib = ("src/lib.star", "def x():\n    return \"x\"\n");
+        let p = plugin_named("node", &[(ENTRY, &entry), lib]);
+        let ws = workspace(&[("web/BUILD", "X = heph.node.app()\n")]);
+        let web = registry_loader(ws.path().to_path_buf(), registry_of(&[&p])).load_pkg("web")?;
+        let x = web.module.get("X").expect("X");
+        Ok::<_, anyhow::Error>((p.exports()[0].line, x.value().to_str()))
+    };
+    let twice = run(format!("{first}def app():\n    return \"last\"\n")).expect("twice");
+    assert_eq!(twice, (3, "last".to_owned()));
+    let assigned =
+        run(format!("def _b():\n    return \"b\"\n{first}app = _b\n")).expect("assigned");
+    assert_eq!(assigned, (3, "b".to_owned()));
+    let loaded = run(format!("{first}load(\"./lib.star\", app = \"x\")\n")).expect("loaded");
+    assert_eq!(loaded, (1, "x".to_owned()));
+
+    let err = format!(
+        "{:#}",
+        run(format!("{first}app = 3\n")).expect_err("a number")
+    );
+    assert!(
+        err.contains(
+            "heph.node.app: \"app\" is a value of type int once @node/src/functions.star ran, \
+             not a function (this is the plugin, not your BUILD file)"
+        ),
+        "{err}"
+    );
 }
 
 /// `heph.core.num_cpu` and `heph.core.resource` are undefined in a plugin,

@@ -3845,7 +3845,6 @@ impl Lsp {
 #[test]
 fn a_plugins_error_is_shown_in_its_file() {
     let (mut lsp, _builds) = Lsp::with_rebuilt_node_plugin();
-    let load = "load(\"//src/lib/util.star\", _label = \"label\")\n";
     for (rel, text, line, column, starts, popup) in [
         (
             NODE_FUNCTIONS,
@@ -3865,19 +3864,12 @@ fn a_plugins_error_is_shown_in_its_file() {
         ),
         (
             NODE_FUNCTIONS,
-            format!("{load}\ndef app():\n    pass\napp = 1\n"),
-            4,
-            0,
-            "public name \"app\" is bound twice (first at line 3)",
-            true,
-        ),
-        (
-            NODE_FUNCTIONS,
-            format!("{load}_x = _label(\"é\")\n"),
+            "def app():\n    \"é\"; target(name = \"t\")\n_x = app()\n".to_owned(),
             1,
-            5,
-            "\"_label\" is a def of plugin \"node\"; call this inside a def",
-            true,
+            9,
+            "target() at the top level of plugin \"node\", which has no package; call this inside \
+             a def",
+            false,
         ),
         (
             NODE_LIB,

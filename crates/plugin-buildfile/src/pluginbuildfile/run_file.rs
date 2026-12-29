@@ -3,7 +3,7 @@ use crate::pluginbuildfile::matrix;
 use crate::pluginbuildfile::meta;
 use crate::pluginbuildfile::provider::{PackageList, Provider};
 use crate::pluginbuildfile::scripted::evaluate::{CancelCheck, PluginEvalFailed};
-use crate::pluginbuildfile::scripted::{ScriptedFn, ScriptedPlugin};
+use crate::pluginbuildfile::scripted::{ScriptedFn, ScriptedPlugin, module_name};
 use crate::pluginbuildfile::source_index;
 use anyhow::Context;
 use enclose::enclose;
@@ -26,6 +26,7 @@ use starlark::syntax::AstModule;
 use starlark::values::dict::DictRef;
 use starlark::values::float::UnpackFloat;
 use starlark::values::list::{AllocList, ListRef, UnpackList};
+use starlark::values::typing::StarlarkCallable;
 use starlark::values::{UnpackValue, Value, ValueOfUnchecked};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -430,6 +431,17 @@ impl<'v> starlark::values::StarlarkValue<'v> for ScriptedCall {
         // evaluation (what `owned_value` does, without tying the value to the
         // evaluator's heap borrow rather than to `'v`).
         let def = unsafe { def.owned_frozen_value(eval.frozen_heap()) }.to_value();
+        // The parse found a def of this name; the file may assign over it.
+        if <StarlarkCallable>::unpack_value_opt(def).is_none() {
+            return Err(starlark::Error::new_other(anyhow::anyhow!(
+                "{}: \"{}\" is a value of type {} once {} ran, not a function (this is the \
+                 plugin, not your BUILD file)",
+                self.display,
+                self.name,
+                def.get_type(),
+                module_name(self.plugin.name(), &self.plugin.entry)
+            )));
+        }
         let positional: Vec<Value<'v>> = args.positions(eval.heap())?.collect();
         let named = args.names_map()?;
         let named: Vec<(&str, Value<'v>)> = named.iter().map(|(k, v)| (k.as_str(), *v)).collect();
@@ -518,29 +530,11 @@ fn globals_with(
         .build()
 }
 
-/// The global names every BUILD file and plugin module sees before its own
-/// bindings: Starlark's builtins, `typing`, the static builtins (`target`,
-/// `glob`, …) and `heph`. A Starlark plugin's exported function may not take
-/// one of them, since its def would shadow the builtin in the module.
-pub(crate) fn builtin_global_names() -> &'static HashSet<String> {
-    static NAMES: OnceLock<HashSet<String>> = OnceLock::new();
-    NAMES.get_or_init(|| {
-        let globals =
-            GlobalsBuilder::extended_by(&[starlark::environment::LibraryExtension::Typing])
-                .with(starlark_module)
-                .build();
-        globals
-            .names()
-            .map(|n| n.as_str().to_owned())
-            .chain(std::iter::once("heph".to_owned()))
-            .collect()
-    })
-}
-
 /// Whether a top-level name of a loaded module is exported: everything but a
 /// `_`-prefixed name. The one rule shared by evaluation's directory-load merge
 /// ([`merge_pkg_results`]) and the lint check's merge of the same files'
-/// interfaces, so the two cannot disagree on what a `load("//dir")` sees.
+/// interfaces, so the two cannot disagree on what a `load("//dir")` sees; and
+/// by a Starlark plugin's functions.
 pub(crate) fn is_exported(name: &str) -> bool {
     !name.starts_with('_')
 }

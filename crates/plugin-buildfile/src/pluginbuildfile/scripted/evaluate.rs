@@ -5,6 +5,7 @@
 use super::ScriptedPlugin;
 use crate::pluginbuildfile::run_file::{Extra, plugin_globals};
 use crate::pluginbuildfile::types::DriverKwargs;
+use anyhow::Context;
 use hplugin::function::FunctionRegistry;
 use hplugin::load_error::PluginFileError;
 use starlark::codemap::FileSpanRef;
@@ -292,8 +293,9 @@ impl Run<'_> {
     }
 }
 
-/// The loader of module `path`: a `load()` string as written maps to the
-/// plugin path recorded for it at parse, nothing else.
+/// The loader of module `path`: a `load()` resolves as it did at parse
+/// ([`super::resolve_plugin_load`], from the two strings alone), to a module
+/// parsed then.
 struct ModuleLoader<'a> {
     run: &'a Run<'a>,
     path: &'a str,
@@ -301,20 +303,10 @@ struct ModuleLoader<'a> {
 
 impl FileLoader for ModuleLoader<'_> {
     fn load(&self, spec: &str) -> starlark::Result<FrozenModule> {
-        let target = self
-            .run
-            .plugin
-            .modules
-            .get(self.path)
-            .and_then(|m| m.loads.iter().find(|(s, _)| s == spec))
-            .map(|(_, p)| p.as_str())
-            .ok_or_else(|| {
-                starlark::Error::new_other(anyhow::anyhow!(
-                    "load({spec:?}) of plugin \"{}\" was not resolved at parse",
-                    self.run.plugin.name
-                ))
-            })?;
-        self.run.module(target)
+        let target = super::resolve_plugin_load(self.path, spec)
+            .with_context(|| format!("load({spec:?})"))
+            .map_err(starlark::Error::new_other)?;
+        self.run.module(&target)
     }
 }
 

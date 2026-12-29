@@ -205,7 +205,7 @@ plugin or its manifest:
 
 | The error | Where it is shown |
 |---|---|
-| has a place in a Starlark plugin's module: the syntax, a `load()` with no target or in a cycle, a refused signature, a top level that fails | that file, that place |
+| has a place in a Starlark plugin's module: the syntax, a `load()` with no target or in a cycle, a top level that fails | that file, that place |
 | has none: a bad manifest, a missing asset, a plugin that is not Starlark | the plugin's `path:`/`url:`/`builtin:` in the root's config file; its line 1 when the entry is not found (a flow-style list) |
 | is no plugin's: the config file itself | line 1 of the config file |
 

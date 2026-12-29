@@ -49,89 +49,44 @@ fn export_names(files: &[(&str, &str)]) -> anyhow::Result<Vec<String>> {
 #[test]
 fn exports_from_parse() {
     const ENTRY: &str = "src/functions.star";
-    let x = ("src/x.star", "def app():\n    pass\n");
-    /// Ok(exports) or Err(substrings of the message).
-    type Want = Result<&'static [&'static str], &'static [&'static str]>;
-    type Files = Vec<(&'static str, &'static str)>;
-    let cases: &[(&str, Files, Want)] = &[
-        (
-            "public def",
-            vec![(ENTRY, "def app():\n    pass\n")],
-            Ok(&["app"]),
-        ),
-        (
-            "private def",
-            vec![(ENTRY, "def _impl():\n    pass\n")],
-            Ok(&[]),
-        ),
-        (
-            "alias",
-            vec![(ENTRY, "def _impl():\n    pass\n\napp = _impl\n")],
-            Err(&[
-                "@node/src/functions.star:4",
-                "\"app\" is an alias of \"_impl\"",
-            ]),
-        ),
+    let cases: &[(&str, &str, &[&str])] = &[
+        ("public def", "def app():\n    pass\n", &["app"]),
+        ("private def", "def _impl():\n    pass\n", &[]),
+        ("alias", "def _impl():\n    pass\n\napp = _impl\n", &[]),
         (
             "def twice",
-            vec![(ENTRY, "def app():\n    pass\n\ndef app():\n    pass\n")],
-            Err(&[
-                "@node/src/functions.star:4",
-                "bound twice (first at line 1)",
-            ]),
+            "def app():\n    pass\n\ndef app():\n    pass\n",
+            &["app"],
         ),
         (
             "def then assigned",
-            vec![(ENTRY, "def app():\n    pass\n\napp = 1\n")],
-            Err(&["@node/src/functions.star:4", "bound twice"]),
+            "def app():\n    pass\n\napp = 1\n",
+            &["app"],
         ),
-        (
-            "re-export",
-            vec![(ENTRY, "load(\"./x.star\", \"app\")\n"), x],
-            Err(&["@node/src/functions.star:1", "\"app\" is loaded"]),
-        ),
+        ("loaded", "load(\"./x.star\", \"app\")\n", &[]),
         (
             "def inside if",
-            vec![(ENTRY, "if True:\n    def app():\n        pass\n")],
-            Ok(&[]),
+            "if True:\n    def app():\n        pass\n",
+            &[],
         ),
         (
             "aliased annotation, computed default, heph.types",
-            vec![(
-                ENTRY,
-                "T = str\n\ndef app(a: T, b = glob([\"x\"]), c: heph.types.Deps = None):\n    \
-                 pass\n",
-            )],
-            Ok(&["app"]),
+            "T = str\n\ndef app(a: T, b = glob([\"x\"]), c: heph.types.Deps = None):\n    pass\n",
+            &["app"],
         ),
-        (
-            "builtin name",
-            vec![(ENTRY, "def glob():\n    pass\n")],
-            Err(&[
-                "@node/src/functions.star:1",
-                "\"glob\" takes the name of a builtin",
-            ]),
-        ),
-        (
-            // The lexer refuses it first, pointing at it.
-            "non-ASCII name",
-            vec![(ENTRY, "def appé():\n    pass\n")],
-            Err(&["@node/src/functions.star:1:8", "def appé()"]),
-        ),
+        ("builtin name", "def list():\n    pass\n", &["list"]),
     ];
-    for (case, files, want) in cases {
-        let got = export_names(files);
-        match (want, got) {
-            (Ok(want), Ok(got)) => assert_eq!(&got, want, "{case}"),
-            (Err(want), Err(e)) => {
-                let msg = format!("{e:#}");
-                for w in *want {
-                    assert!(msg.contains(w), "{case}: {msg:?} lacks {w:?}");
-                }
-            }
-            (want, got) => panic!("{case}: want {want:?}, got {got:?}"),
-        }
+    for (case, text, want) in cases {
+        let files = [(ENTRY, *text), ("src/x.star", "def app():\n    pass\n")];
+        let got = export_names(&files).unwrap_or_else(|e| panic!("{case}: {e:#}"));
+        assert_eq!(&got, want, "{case}");
     }
+    // The lexer takes no such name.
+    let err = format!(
+        "{:#}",
+        export_names(&[(ENTRY, "def appé():\n    pass\n")]).unwrap_err()
+    );
+    assert!(err.contains("@node/src/functions.star:1:8"), "{err}");
 }
 
 /// An unannotated or `heph.types.*` parameter maps to `Any`, which the ABI
@@ -287,40 +242,6 @@ fn load_into_lazy_asset_names_it() {
     );
 }
 
-/// A call of the plugin's own def at a module's top level, its own or a
-/// loaded one, is refused statically, naming the line; one inside a def, a
-/// lambda body or a builtin call is not.
-#[test]
-fn own_def_call_at_top_level_refused() {
-    for (text, line) in [
-        ("def _f():\n    pass\n\n_X = _f()\n", 4),
-        ("load(\"./a.star\", \"_a\")\n_X = [_a() for _ in []]\n", 2),
-        ("def _f():\n    pass\n\ndef app(x = _f()):\n    pass\n", 4),
-        ("def _f():\n    pass\n\nif True:\n    _f()\n", 5),
-    ] {
-        let err = format!(
-            "{:#}",
-            parse(&[
-                ("src/functions.star", text),
-                ("src/a.star", "def _a():\n    pass\n")
-            ])
-            .unwrap_err()
-        );
-        assert!(
-            err.contains(&format!("@node/src/functions.star:{line}"))
-                && err.contains("call this inside a def"),
-            "{text:?}: {err}"
-        );
-    }
-    for text in [
-        "def _f():\n    pass\n\ndef app():\n    _f()\n",
-        "def _f():\n    pass\n\n_L = lambda: _f()\n",
-        "_N = len([1, 2])\n",
-    ] {
-        parse(&[("src/functions.star", text)]).unwrap_or_else(|e| panic!("{text:?}: {e:#}"));
-    }
-}
-
 #[test]
 fn requires_is_an_api_level() {
     check_requires("node", &serde_json::json!(1)).unwrap();
@@ -334,10 +255,10 @@ fn requires_is_an_api_level() {
          release of \"node\" made for level 1"
     );
     for (v, got) in [
-        (serde_json::json!("1"), "the string \"1\""),
-        (serde_json::json!(0), "the number 0"),
-        (serde_json::json!(1.5), "the number 1.5"),
-        (serde_json::json!({"level": 1}), "an object"),
+        (serde_json::json!("1"), "\"1\""),
+        (serde_json::json!(0), "0"),
+        (serde_json::json!(1.5), "1.5"),
+        (serde_json::json!({"level": 1}), "{\"level\":1}"),
     ] {
         assert_eq!(
             format!("{:#}", check_requires("node", &v).unwrap_err()),
