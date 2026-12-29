@@ -9,12 +9,14 @@
 //! child waits for something in turn. Accepted sockets have the same gap.
 //!
 //! No care taken where the pipe is opened closes it: a plugin's library has its
-//! own copy of this crate and of std. So the *child* does, on its way to `exec`:
-//! [`pass_only_stdio`] marks every other descriptor it was given close-on-exec,
-//! whoever opened it. Every command heph starts goes through it but for a few,
-//! each listed with its reason in `tests/root/descriptors_gate.rs`, which fails
-//! on a new one. A third-party library or a plugin that starts a process itself
-//! is not covered.
+//! own copy of this crate and of std. So the *child* does, on its way to `exec`,
+//! with every other descriptor it was given, whoever opened it. There are two
+//! ways. In a `posix_spawn` the kernel does it: `proc_exec`, which starts the
+//! targets. [`pass_only_stdio`] is for a command std starts, a few per run: it
+//! needs a `fork`, which costs the more the more memory heph holds. Every
+//! command heph starts goes through one of them but for a few, each listed with
+//! its reason in `tests/root/descriptors_gate.rs`, which fails on a new one. A
+//! third-party library or a plugin that starts a process itself is not covered.
 //!
 //! Linux opens each of these close-on-exec in the one syscall: std its pipes
 //! (`pipe2`) and sockets, the session agent the descriptors it receives
@@ -38,15 +40,20 @@ pub fn record_inherited() {
 /// `pre_exec` that lowers the open-file limit.
 ///
 /// On macOS this is a `pre_exec`, so the spawn is a `fork` where std would have
-/// used `posix_spawn` (~0.7ms more, whatever the heap's size); it settles
-/// [`crate::fork_safety`] for that. The descriptors are marked rather than
-/// closed: std reports a failed `exec` through one of them.
+/// used `posix_spawn`; it settles [`crate::fork_safety`] for that. In a large
+/// build a `fork` costs heph tens of milliseconds, most of them after it, in
+/// page faults: start what runs once per target through [`crate::proc_exec`].
+/// The descriptors are marked rather than closed: std reports a failed `exec`
+/// through one of them.
 pub fn pass_only_stdio(cmd: &mut Command) {
     #[cfg(target_os = "macos")]
     imp::pass_only_stdio(cmd);
     #[cfg(not(target_os = "macos"))]
     let _: &mut Command = cmd;
 }
+
+#[cfg(target_os = "macos")]
+pub(crate) use imp::{inherited, outlives_exec};
 
 /// Have the child `cmd` starts get 0–2 only, on both systems: for one that
 /// outlives heph. What heph's caller passed is a pipe that caller may be reading
@@ -100,9 +107,7 @@ mod imp {
             let mut buf = buffer();
             let mut found = Vec::new();
             each_open(&mut buf, |fd| {
-                // SAFETY: only reads the flags of a descriptor number.
-                let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-                if flags >= 0 && flags & libc::FD_CLOEXEC == 0 {
+                if outlives_exec(fd) {
                     found.push(fd);
                 }
             });
@@ -110,8 +115,20 @@ mod imp {
         });
     }
 
+    /// Whether `fd` is open, and not close-on-exec.
+    pub(crate) fn outlives_exec(fd: RawFd) -> bool {
+        // SAFETY: only reads the flags of a descriptor number.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        flags >= 0 && flags & libc::FD_CLOEXEC == 0
+    }
+
     pub(super) fn pass_only_stdio(cmd: &mut Command) {
-        pass_only(cmd, INHERITED.get().map_or(&[][..], Vec::as_slice));
+        pass_only(cmd, inherited());
+    }
+
+    /// What [`record_inherited`] recorded.
+    pub(crate) fn inherited() -> &'static [RawFd] {
+        INHERITED.get().map_or(&[], Vec::as_slice)
     }
 
     /// 0–2 and `keep`.

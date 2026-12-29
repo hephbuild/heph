@@ -27,6 +27,11 @@ const UNMARKED: &[(&str, usize, &str)] = &[
         "`fusermount3`: Linux only, where nothing is opened without close-on-exec",
     ),
     (
+        "crates/proc/src/proc_exec/posix_macos.rs",
+        1,
+        "the targets, on macOS: `POSIX_SPAWN_CLOEXEC_DEFAULT` is the kernel's version of it",
+    ),
+    (
         "crates/proc/src/process_supervisor/mod.rs",
         1,
         "the supervisor: `POSIX_SPAWN_CLOEXEC_DEFAULT` is the kernel's version of it",
@@ -198,7 +203,9 @@ fn commands(code: &str) -> usize {
                 && !before.ends_with(|c: char| c.is_alphanumeric() || c == '_')
         })
         .count();
-    built + code.matches("libc::posix_spawn(").count() + code.matches("libc::fork(").count()
+    let calls = ["libc::posix_spawn(", "libc::posix_spawnp(", "libc::fork("];
+    let called: usize = calls.iter().map(|call| code.matches(call).count()).sum();
+    built + called
 }
 
 fn marked(code: &str) -> usize {
