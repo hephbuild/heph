@@ -358,12 +358,14 @@ impl ProviderExecutor for Relays {
 /// it hears. The rest of the text, an address and a path, is there.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plugin_does_not_hear_a_secret_in_anothers_error() {
-    const SECRET: &str = "asks-secret-0123456789";
+    const SECRET: &str = "asks-secret-01234567890";
+    // As a header has it behind `me:`, up to its last whole group of characters.
+    const ENCODED: &str = "YXNrcy1zZWNyZXQtMDEyMzQ1Njc4OT";
     logs::add_log_redaction("asks", [SECRET]);
     let (asks, token) = (provider(), StdCancellationToken::new());
     let heph = Arc::new(Relays {
         other: provider(),
-        says: format!("no access to /etc/x of //p:t with {SECRET}!"),
+        says: format!("Basic bWU6{ENCODED}A= has no access to /etc/x of //p:t with {SECRET}!"),
     });
     for question in ["result", "query", "states_under", "states_at"] {
         let request = GetRequest {
@@ -373,7 +375,9 @@ async fn a_plugin_does_not_hear_a_secret_in_anothers_error() {
         let heard = asks.get(request, &token).await.expect(question);
         let heard = says(&heard).expect("what it heard").to_owned();
         assert!(!heard.contains(SECRET), "{question}: {heard}");
-        let rest = "reading the target: no access to /etc/x of //p:t with [redacted]!";
+        assert!(!heard.contains(ENCODED), "{question}: {heard}");
+        let rest = "has no access to /etc/x of //p:t with [redacted]!";
+        assert!(heard.contains("Basic bWU6[redacted]"), "{heard}");
         assert!(heard.ends_with(rest), "{question}: {heard}");
     }
 }

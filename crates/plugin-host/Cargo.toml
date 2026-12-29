@@ -22,6 +22,8 @@ async-trait = "0.1.92"
 futures = "0.3.34"
 # A secret as JSON writes it, which a plugin's log line may hold (`logs`).
 serde_json = "1.0"
+# And as a header has it, which an error may quote.
+base64 = "0.22"
 # Re-emit a loaded plugin's forwarded tracing events on the host subscriber.
 tracing = "0.1"
 # Builds a callsite per plugin target at runtime (`logs`): tracing-core's

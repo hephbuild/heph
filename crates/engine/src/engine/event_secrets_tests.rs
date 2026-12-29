@@ -62,6 +62,23 @@ fn a_skipped_listing_quotes_no_secret_of_the_process() {
     );
 }
 
+/// An HTTP client quotes the request that was refused: its header has the secret in base64, behind a
+/// user, and its URL has it percent-encoded.
+#[test]
+fn a_failure_quotes_no_secret_in_a_header_or_a_url() {
+    const SECRET: &str = "secret/of/a/header";
+    let (_dir, rs) = request();
+    add_log_redaction("event-secrets-header", [SECRET]);
+    // `me:` and the secret, whose last byte is a whole character group.
+    let header = "Basic bWU6c2VjcmV0L29mL2EvaGVhZGVy";
+    let why = anyhow::anyhow!("GET /?t=secret%2fof%2fa%2fheader with {header}, refused");
+    let (record, _) = gap_record(&rs, None, &why);
+    let text = all_of(&record);
+    let blanked = "GET /?t=[redacted] with Basic bWU6[redacted], refused";
+    assert!(text.contains(blanked), "{text}");
+    assert_eq!(rs.data.scrub_event_text(&format!("{why:#}")), blanked);
+}
+
 /// A secret of the request can begin like a longer one of the process. Blanked one after the other, the
 /// rest of the longer one would stay.
 #[test]
