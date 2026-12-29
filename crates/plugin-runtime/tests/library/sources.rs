@@ -445,9 +445,13 @@ async fn a_call_that_is_dropped_ends_what_it_asked_for() {
 #[tokio::test]
 async fn a_question_that_is_dropped_ends_alone() {
     let (source, heph) = (source(), Heph::new(Answers::Never));
-    let told = json!({"asks": [["gives_up_on", "tool"], ["env", "OTHER"]], "do": "waits"});
+    let dir = tempfile::tempdir().expect("a directory");
+    let enough = dir.path().join("enough");
+    let gives_up_on = json!(["gives_up_on", "tool", null, null, enough]);
+    let told = json!({"asks": [gives_up_on, ["env", "OTHER"]], "do": "waits"});
     let gives_up = async {
         heph.is_asked().await;
+        std::fs::write(&enough, "").expect("a file");
         while heph.open() != 0 {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }

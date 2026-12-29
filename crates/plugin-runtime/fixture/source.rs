@@ -139,11 +139,21 @@ async fn ask(asked: Asked<'_>, question: &Json) -> anyhow::Result<String> {
             tracing::debug!(?output, "its command has ended");
             String::from_utf8(output.stdout).context("its output")?
         }
-        // Lets go of its command after a moment, and goes on.
+        // Lets go of its command once its file is there, or after a moment without one, and goes on.
         "gives_up_on" => {
-            let runs = ctx.run_command(command(question)?);
-            let given_up = tokio::time::timeout(Duration::from_millis(20), runs).await;
-            format!("{}", given_up.is_err())
+            let enough = async {
+                let Ok(file) = arg(question, 4) else {
+                    return tokio::time::sleep(Duration::from_millis(20)).await;
+                };
+                while !Path::new(file).exists() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            let gave_up = tokio::select! {
+                _ = ctx.run_command(command(question)?) => false,
+                () = enough => true,
+            };
+            gave_up.to_string()
         }
         "state_read" => format!("{:?}", ctx.state_read(arg(question, 1)?).await?),
         "state_write" => {
