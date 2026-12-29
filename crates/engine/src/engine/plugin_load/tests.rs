@@ -900,7 +900,7 @@ mod downloads {
     use hfetch::progress::DownloadUi;
     use hplugin_store::{Checksum, Encoding, HeldAsset, Store, Variant};
 
-    use super::super::assets::ProgressSource;
+    use super::super::assets::{ProgressSource, read_url_manifest};
     use super::server::{Resp, Server, serve};
     use super::sum;
 
@@ -987,6 +987,30 @@ mod downloads {
         assert!(
             text.ends_with("\r\x1b[K"),
             "the line must be wiped: {text:?}"
+        );
+    }
+
+    /// The line names a `url:` manifest's file, and not the url's query, which
+    /// may hold a token.
+    #[test]
+    fn a_manifests_line_shows_no_query() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::new(dir.path());
+        let path = "/demo.json?token=s3cret";
+        let srv = serve(vec![(path, vec![Resp::Body(LIB.to_vec())])]);
+        let screen = Screen::default();
+        let ui = DownloadUi::new(Some(Box::new(screen.clone())));
+        read_url_manifest(&store, &ui, &srv.url(path), &sum(LIB)).expect("loads");
+        drop(ui);
+
+        let text = screen.text();
+        assert!(
+            text.contains("downloading plugin manifest demo.json"),
+            "{text:?}"
+        );
+        assert!(
+            !text.contains("token") && !text.contains("s3cret"),
+            "{text:?}"
         );
     }
 
