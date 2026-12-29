@@ -347,7 +347,8 @@ message RemoteCacheWriteStart {
 
 message RemoteCacheWriteEnd {
   Addr addr = 1;
-  // False also if it was stopped before its end.
+  // False if a cache did not take the outputs, also if it was stopped before its end. True also if
+  // heph had nothing to send, as for outputs that name paths of this machine.
   bool succeeded = 2;
 }
 

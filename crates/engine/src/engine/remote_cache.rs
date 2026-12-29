@@ -147,6 +147,18 @@ const UPLOAD_DEADLINE: Duration = Duration::from_secs(30 * 60);
 /// revision. heph's log says why, for each of them.
 const NOT_STORED: &str = "not stored in every remote cache";
 
+/// What became of a revision that was to be pushed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Upload {
+    /// Every writable cache has it.
+    Stored,
+    /// There was nothing to push: no writable cache, no revision, or one that
+    /// stays on this host.
+    Skipped,
+    /// A writable cache has not got it.
+    NotStored,
+}
+
 /// Age past which a file under `remote-tmp` cannot belong to a live transfer,
 /// used by [`sweep_abandoned_temps`].
 ///
@@ -2740,7 +2752,7 @@ impl Engine {
                     Ok(permit) => permit,
                     Err(e) => {
                         warn!(error = ?e, %addr, "remote cache upload slot unavailable");
-                        return false;
+                        return Upload::NotStored;
                     }
                 };
                 // The upload reads the revision's manifest and blobs, so it
@@ -2755,18 +2767,19 @@ impl Engine {
                     Ok(read) => read,
                     Err(e) => {
                         warn!(error = ?e, %addr, "remote cache upload could not lock the revision");
-                        return false;
+                        return Upload::NotStored;
                     }
                 };
-                let stored = engine.upload_to_remote(&addr, &hashin).await;
+                let upload = engine.upload_to_remote(&addr, &hashin).await;
                 drop(read);
-                stored
+                upload
             };
             let error = tokio::select! {
                 biased;
                 () = ctoken.cancelled() => Some(crate::engine::event::STOPPED),
                 r = tokio::time::timeout(UPLOAD_DEADLINE, push) => match r {
-                    Ok(stored) => (!stored).then_some(NOT_STORED),
+                    Ok(Upload::Stored | Upload::Skipped) => None,
+                    Ok(Upload::NotStored) => Some(NOT_STORED),
                     Err(_) => {
                         warn!(
                             %addr,
@@ -2835,21 +2848,20 @@ impl Engine {
     /// Push a just-cached revision to the writable remote caches. Reads the
     /// local manifest + blobs, copies each blob as stored into a temp file, and
     /// streams them up. Best-effort — never fails the build.
-    /// Whether every writable cache now has the revision.
-    pub(crate) async fn upload_to_remote(self: &Arc<Self>, addr: &Addr, hashin: &str) -> bool {
+    pub(crate) async fn upload_to_remote(self: &Arc<Self>, addr: &Addr, hashin: &str) -> Upload {
         if self.remote_caches.is_empty() || !self.remote_caches.has_writable() {
-            return false;
+            return Upload::Skipped;
         }
         match self.upload_to_remote_inner(addr, hashin).await {
-            Ok(stored) => stored,
+            Ok(upload) => upload,
             Err(e) => {
                 warn!(error = ?e, %addr, "remote cache upload failed");
-                false
+                Upload::NotStored
             }
         }
     }
 
-    async fn upload_to_remote_inner(&self, addr: &Addr, hashin: &str) -> anyhow::Result<bool> {
+    async fn upload_to_remote_inner(&self, addr: &Addr, hashin: &str) -> anyhow::Result<Upload> {
         // Off the worker, not the synchronous `read_manifest`: this task is spawned
         // the moment `cache_locally` returns, so the manifest key it reads is the
         // one just *queued* to the sqlite writer, and `reader` parks on that
@@ -2862,7 +2874,7 @@ impl Engine {
                 .await?
         };
         let Some(manifest) = manifest else {
-            return Ok(false);
+            return Ok(Upload::Skipped);
         };
         // A revision whose outputs name host paths is valid only on a host that
         // has them, so it never leaves this one (I6). The run already fails a
@@ -2875,7 +2887,7 @@ impl Engine {
                 host_paths = manifest.host_paths.len(),
                 "not uploading a cache entry that declares host paths",
             );
-            return Ok(false);
+            return Ok(Upload::Skipped);
         }
 
         let tmp_dir = self.remote_tmp_dir().await?;
@@ -2972,7 +2984,11 @@ impl Engine {
         // here — and equally on each `?` above, and if this whole push is
         // abandoned at `UPLOAD_DEADLINE` mid-`put_revision`.
         drop(prepared);
-        Ok(stored)
+        Ok(if stored {
+            Upload::Stored
+        } else {
+            Upload::NotStored
+        })
     }
 
     /// Locate a revision on the remote and, if every blob a caller could ask for
@@ -5326,7 +5342,8 @@ mod tests {
     }
 
     /// The end of a push says whether it stored the revision: not when a cache
-    /// refused a blob, nor when the build was stopped first.
+    /// refused a blob, nor when the build was stopped first. A revision that
+    /// stays on this host, or is gone, is no failure.
     #[tokio::test]
     async fn the_end_of_an_upload_says_whether_it_stored_the_revision() {
         use crate::engine::driver::outputartifact;
@@ -5346,16 +5363,27 @@ mod tests {
             fn on_close(&self) {}
         }
 
-        // Whether the cache refuses, and whether the build is stopped.
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Case {
+            Taken,
+            Refused,
+            Stopped,
+            /// By a cache that would refuse it, so only a skip has no error.
+            HostPaths,
+            /// The same, of a revision nothing stored.
+            NoManifest,
+        }
         let cases = [
-            (false, false, None),
-            (true, false, Some(NOT_STORED.to_owned())),
-            (false, true, Some(STOPPED.to_owned())),
+            (Case::Taken, None),
+            (Case::Refused, Some(NOT_STORED)),
+            (Case::Stopped, Some(STOPPED)),
+            (Case::HostPaths, None),
+            (Case::NoManifest, None),
         ];
-        for (refuses, stopped, want) in cases {
+        for (case, want) in cases {
             let dir = tempfile::tempdir().expect("tempdir");
             let home = dir.path().join("remote");
-            let set = if refuses {
+            let set = if !matches!(case, Case::Taken | Case::Stopped) {
                 set_with(Arc::new(RefusesWrites), home)
             } else {
                 let backend = WriteProbeBackend {
@@ -5381,12 +5409,20 @@ mod tests {
                 }),
                 hashout: "hashout-a".to_owned(),
             };
-            engine
-                .cache_locally(&never(), &addr(), "h", vec![output], false)
-                .await
-                .expect("cache_locally");
+            let host_paths = match case {
+                Case::HostPaths => {
+                    vec![hplugin::driver::HostPath::new("/nix/store/x").expect("a host path")]
+                }
+                _ => Vec::new(),
+            };
+            if case != Case::NoManifest {
+                engine
+                    .cache_locally_with_host_paths(&addr(), "h", vec![output], &host_paths, false)
+                    .await
+                    .expect("cache locally");
+            }
             let rs = engine.new_state();
-            if stopped {
+            if case == Case::Stopped {
                 rs.ctoken().cancel();
             }
             engine.spawn_remote_upload(&rs, addr(), "h".to_owned());
@@ -5398,7 +5434,11 @@ mod tests {
             })
             .await
             .expect("the push ends");
-            assert_eq!(*ends.0.lock().expect("ends"), [want]);
+            assert_eq!(
+                *ends.0.lock().expect("ends"),
+                [want.map(str::to_owned)],
+                "{case:?}"
+            );
         }
     }
 
