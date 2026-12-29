@@ -22,7 +22,11 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::path::PathBuf;
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout};
 
-/// `sys/spawn.h`; the `libc` crate has neither.
+/// `sys/syslimits.h`: `posix_spawn` takes no descriptor from this number on,
+/// even where the process may open that many.
+const OPEN_MAX: c_int = 10240;
+
+/// `sys/spawn.h`; the `libc` crate has neither, nor `OPEN_MAX`.
 const POSIX_SPAWN_SETSID: c_int = 0x0400;
 unsafe extern "C" {
     fn posix_spawn_file_actions_addinherit_np(
@@ -55,7 +59,8 @@ impl From<Child> for Started {
 /// do what `spec` asks for, and a `fork` has to:
 /// - a controlling terminal, which only the child itself can take;
 /// - a path relative to the child's directory, the program's or one in `PATH`:
-///   which directory a `posix_spawn` starts from is not documented.
+///   as std notes, a `posix_spawn` that also changes directory can start such a
+///   program and still return `ENOENT`, which leaves a child nobody tracks.
 pub(super) fn candidates(spec: &Spec) -> Option<Vec<PathBuf>> {
     if spec.ctty {
         return None;
@@ -74,9 +79,33 @@ pub(super) fn candidates(spec: &Spec) -> Option<Vec<PathBuf>> {
         .collect()
 }
 
-/// Start `spec` as the first of its [`candidates`] that can be. As with
+/// Start `spec` as the first of its [`candidates`] that can be, or by a `fork`
+/// when the child is to get a descriptor `posix_spawn` refuses.
+pub(super) fn start(mut spec: Spec, candidates: &[PathBuf]) -> io::Result<Started> {
+    let stdin = open(&mut spec.stdin, 0)?;
+    let stdout = open(&mut spec.stdout, 1)?;
+    let stderr = open(&mut spec.stderr, 2)?;
+    // Only now are the numbers known.
+    let refused = [&spec.stdin, &spec.stdout, &spec.stderr]
+        .iter()
+        .any(|stdio| matches!(stdio, StdioSpec::Fd(fd) if fd.as_raw_fd() >= OPEN_MAX))
+        || descriptors::inherited().iter().any(|&fd| fd >= OPEN_MAX);
+    let pid = if refused {
+        super::build_command(spec)?.0.spawn()?.id() as libc::pid_t
+    } else {
+        posix_spawn(spec, candidates)?
+    };
+    Ok(Started {
+        pid,
+        stdin: stdin.map(ChildStdin::from),
+        stdout: stdout.map(ChildStdout::from),
+        stderr: stderr.map(ChildStderr::from),
+    })
+}
+
+/// [`start`], once each stdio is an `Fd` above 2 or `Inherit`. As with
 /// `std::process::Command`, `SIGPIPE` is as it is by default.
-pub(super) fn start(spec: Spec, candidates: &[PathBuf]) -> io::Result<Started> {
+fn posix_spawn(spec: Spec, candidates: &[PathBuf]) -> io::Result<libc::pid_t> {
     let looked_up = !spec.program.is_absolute();
     let argv = std::iter::once(spec.program.as_os_str()).chain(spec.args.iter().map(|a| &**a));
     let argv: Vec<CString> = argv.map(c_string).collect::<io::Result<_>>()?;
@@ -91,11 +120,17 @@ pub(super) fn start(spec: Spec, candidates: &[PathBuf]) -> io::Result<Started> {
     let cwd = c_string(spec.cwd.as_os_str())?;
 
     let mut actions = SpawnFileActions::new().map_err(io::Error::other)?;
-    // The child's ends, open until it has them.
-    let mut theirs = Vec::with_capacity(3);
-    let stdin = stdio(&mut actions, spec.stdin, 0, &mut theirs)?;
-    let stdout = stdio(&mut actions, spec.stdout, 1, &mut theirs)?;
-    let stderr = stdio(&mut actions, spec.stderr, 2, &mut theirs)?;
+    for (stdio, target) in [(&spec.stdin, 0), (&spec.stdout, 1), (&spec.stderr, 2)] {
+        let StdioSpec::Fd(end) = stdio else {
+            inherit(&mut actions, target)?;
+            continue;
+        };
+        // SAFETY: `actions` is initialised, and `spec` keeps `end` open until
+        // the child has it.
+        check(unsafe {
+            libc::posix_spawn_file_actions_adddup2(&mut actions.0, end.as_raw_fd(), target)
+        })?;
+    }
     for &fd in descriptors::inherited() {
         inherit(&mut actions, fd)?;
     }
@@ -144,31 +179,27 @@ pub(super) fn start(spec: Spec, candidates: &[PathBuf]) -> io::Result<Started> {
             )
         };
         match rc {
-            0 => {
-                return Ok(Started {
-                    pid,
-                    stdin: stdin.map(ChildStdin::from),
-                    stdout: stdout.map(ChildStdout::from),
-                    stderr: stderr.map(ChildStderr::from),
-                });
+            0 => return Ok(pid),
+            // As `execvp`: look on, and remember one that is there but may not
+            // be run.
+            libc::EACCES if looked_up => {
+                if candidate.metadata().is_ok() {
+                    failed = rc;
+                }
             }
-            // As `execvp`: look on, and remember one that may not be run.
-            libc::EACCES if looked_up => failed = rc,
             libc::ENOENT | libc::ENOTDIR | libc::ELOOP | libc::ENAMETOOLONG if looked_up => {}
             _ => return Err(io::Error::from_raw_os_error(rc)),
         }
     }
+    // Or was it the child's directory each time?
+    spec.cwd.join(".").metadata()?;
     Err(io::Error::from_raw_os_error(failed))
 }
 
-/// Have the child's descriptor `target` be `spec`. Returns heph's end of a pipe.
-fn stdio(
-    actions: &mut SpawnFileActions,
-    spec: StdioSpec,
-    target: c_int,
-    theirs: &mut Vec<OwnedFd>,
-) -> io::Result<Option<OwnedFd>> {
-    let (end, ours) = match spec {
+/// Open what the child gets as its descriptor `target`: `stdio` is an `Fd` above
+/// 2 then, or `Inherit` still. Returns heph's end of a pipe.
+fn open(stdio: &mut StdioSpec, target: c_int) -> io::Result<Option<OwnedFd>> {
+    let (end, ours) = match std::mem::replace(stdio, StdioSpec::Inherit) {
         StdioSpec::Null => {
             let null = std::fs::File::options()
                 .read(target == 0)
@@ -176,7 +207,7 @@ fn stdio(
                 .open("/dev/null")?;
             (null.into(), None)
         }
-        StdioSpec::Inherit => return inherit(actions, target).map(|()| None),
+        StdioSpec::Inherit => return Ok(None),
         StdioSpec::Fd(fd) => (fd, None),
         StdioSpec::Piped => {
             let (read, write) = io::pipe()?;
@@ -189,16 +220,11 @@ fn stdio(
     };
     // The child's 0–2 are set one by one, so an `end` that is one of them could
     // be overwritten before its turn. A clone is above them.
-    let end = if end.as_raw_fd() > 2 {
+    *stdio = StdioSpec::Fd(if end.as_raw_fd() > 2 {
         end
     } else {
         end.try_clone()?
-    };
-    // SAFETY: `actions` is initialised, and `end` stays open until the spawn.
-    check(unsafe {
-        libc::posix_spawn_file_actions_adddup2(&mut actions.0, end.as_raw_fd(), target)
-    })?;
-    theirs.push(end);
+    });
     Ok(ours)
 }
 
@@ -235,6 +261,7 @@ mod tests {
     use super::*;
     use std::cell::Cell;
     use std::io::{Read as _, Write as _};
+    use std::os::fd::FromRawFd as _;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -363,7 +390,18 @@ mod tests {
 
         let (missing, looping, long) = (at("missing"), at("loop"), at(&"x".repeat(300)));
         std::os::unix::fs::symlink("loop", &looping).expect("symlink");
-        for bad in [&missing, &locked, &at("tool"), &looping, &long] {
+        let unsearchable = at("unsearchable");
+        std::fs::create_dir(&unsearchable).expect("mkdir");
+        // Readable, or the `TempDir` could not be removed.
+        std::fs::set_permissions(&unsearchable, PermissionsExt::from_mode(0o600)).expect("chmod");
+        for bad in [
+            &missing,
+            &locked,
+            &at("tool"),
+            &looping,
+            &long,
+            &unsearchable,
+        ] {
             let path = |dirs: &[&Path]| both_ways(&format!("PATH={dirs:?}"), || on_path(dirs));
             let errno = if *bad == locked {
                 libc::EACCES
@@ -375,13 +413,59 @@ mod tests {
             assert_eq!(path(&[bad, &dir]), ran);
         }
 
-        let no_cwd = || Spec {
-            cwd: missing.clone(),
-            ..spec("/bin/sh", &["-c", "true"])
-        };
-        assert_eq!(both_ways("no such cwd", no_cwd), fails(libc::ENOENT));
+        for (cwd, errno) in [
+            (&missing, libc::ENOENT),
+            (&at("tool"), libc::ENOTDIR),
+            (&looping, libc::ELOOP),
+            (&long, libc::ENAMETOOLONG),
+            (&unsearchable, libc::EACCES),
+        ] {
+            for program in ["/bin/sh", "sh"] {
+                let in_cwd = || Spec {
+                    cwd: cwd.clone(),
+                    ..spec(program, &["-c", "true"])
+                };
+                let case = format!("{program} in {cwd:?}");
+                assert_eq!(both_ways(&case, in_cwd), fails(errno));
+            }
+        }
         let nul = || spec("/bin/sh", &["nul\0byte"]);
         assert_eq!(both_ways("a nul byte", nul), Err(None));
+    }
+
+    /// A clone of `file` numbered as in a heph that holds very many descriptors.
+    /// Raises this process's soft limit for it, which no other test depends on,
+    /// and leaves it raised.
+    fn numbered_high(file: &std::fs::File, command: c_int) -> OwnedFd {
+        #[expect(clippy::multiple_unsafe_ops_per_block, reason = "one descriptor")]
+        // SAFETY: `limit` is valid for both calls, and the clone is nobody
+        // else's, so it is this function's to give away.
+        unsafe {
+            let mut limit: libc::rlimit = std::mem::zeroed();
+            assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
+            limit.rlim_cur = limit.rlim_cur.max(10_500);
+            let raised = libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+            assert_eq!(raised, 0, "{}", io::Error::last_os_error());
+            let fd = libc::fcntl(file.as_raw_fd(), command, 10_240);
+            assert!(fd >= 10_240, "{}", io::Error::last_os_error());
+            OwnedFd::from_raw_fd(fd)
+        }
+    }
+
+    /// Apple's `posix_spawn` takes no descriptor from 10,240 on, whatever the
+    /// limit is, and heph holds one for each cached artifact in use.
+    #[test]
+    fn a_child_is_given_a_descriptor_with_a_high_number() {
+        let log = tempfile::tempfile().expect("tempfile");
+        let run = || Spec {
+            stdin: StdioSpec::Piped,
+            stderr: StdioSpec::Fd(numbered_high(&log, libc::F_DUPFD_CLOEXEC)),
+            ..spec("sh", &["-c", "cat; echo log >&2; ls /dev/fd | wc -l"])
+        };
+        let (text, status) = both_ways("a high stderr", run).expect("started");
+        assert!(text.starts_with("input"), "{text}");
+        assert_eq!(status, 0);
+        assert_eq!(log.metadata().expect("metadata").len(), 8, "log, twice");
     }
 
     const CLOSED: &str = "HEPH_PROC_CLOSED_STDIO";
@@ -412,6 +496,15 @@ mod tests {
             // Not both ways: std loses a pipe whose child's end is 0 already.
             let child = start(piped(), &["/bin/sh".into()]).expect("started");
             assert!(seen(child, "input").0.starts_with("inputout\n"));
+
+            // What heph's caller passed, as `heph run //t 20000>log`.
+            let null = std::fs::File::open("/dev/null").expect("open");
+            let passed = numbered_high(&null, libc::F_DUPFD);
+            descriptors::record_inherited();
+            let look = format!("test -e /dev/fd/{} && echo passed", passed.as_raw_fd());
+            let look = ["-c", &look];
+            let run = both_ways("a high one inherited", || spec("/bin/sh", &look));
+            assert_eq!(run, Ok(("passed\n".to_string(), 0)));
             return;
         }
         let name = "proc_exec::posix_macos::tests::a_child_is_started_with_stdio_closed";

@@ -1,4 +1,5 @@
-//! macOS subprocess pipeline: `std::process` + `std::thread` + `std::sync::mpsc`.
+//! macOS subprocess pipeline: `posix_spawn` ([`posix_macos`]; `std::process` for
+//! what that cannot start) + `std::thread` + `std::sync::mpsc`.
 //!
 //! No tokio types touch the spawn/drain/wait path. The only point where tokio
 //! is involved is `block_in_place` at the async boundary, so the calling task

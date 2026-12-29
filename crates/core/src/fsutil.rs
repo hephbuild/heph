@@ -65,10 +65,11 @@ pub fn close_ensure_ro_fd(file: fs::File, path: &Path) -> anyhow::Result<()> {
 
     let ro = fs::File::open(path).with_context(|| format!("reopen {:?} read-only", path))?;
     // Blocking, with no timeout and no cancellation. The wait is bounded by a
-    // racing child's fork→execve — microseconds — because every heph child is
-    // spawned with `Command` (fork+exec) and a grandchild spawned by the exec'd
-    // program never inherits the fd. Keep it that way: a caller that hands this
-    // an fd some long-lived child holds open turns it into a silent hang.
+    // racing child's fork→execve — microseconds — because no heph child keeps
+    // the fd past its exec (it is close-on-exec, and on macOS a `posix_spawn`
+    // passes on only what it is told to), so no grandchild gets it either. Keep
+    // it that way: a caller that hands this an fd some long-lived child holds
+    // open turns it into a silent hang.
     ro.lock_shared()
         .with_context(|| format!("flock(shared) read-only fd {:?}", path))?;
     drop(ro);
