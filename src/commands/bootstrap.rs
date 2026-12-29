@@ -23,15 +23,19 @@ use crate::{
 /// gives clear headroom without ever hitting the cliff.
 ///
 /// The heavy synchronous work — cache writes, zstd, starlark evaluation, the Go
-/// package walks — does *not* draw on this pool: it runs on `hcore::blocking`'s own
-/// dedicated threads, which is what keeps these `n` workers free to poll the
-/// reactor and the timer wheel.
+/// package walks — runs on this pool too, through `hcore::blocking`, which bounds
+/// it. That keeps these `n` workers free to poll the reactor and the timer wheel.
 pub fn build_runtime() -> std::io::Result<Runtime> {
     let n = available_parallelism().map(|p| p.get()).unwrap_or(8);
     let mut builder = Builder::new_multi_thread();
     builder
         .worker_threads(n)
         .max_blocking_threads(8 * n + 64)
+        // An idle thread keeps what was freed on it: mimalloc has a heap for each. Jobs come often
+        // enough that with tokio's 10 s hardly a thread ends during a build. From scratch, 2,000 Go
+        // packages peak at 1.7 GB with 10 s, 1.6 with 250 ms, 1.2 with 50 ms and 1.0 with this, in the
+        // same time. Warm builds, queries and one-file edits are no slower either. (On macOS, 12 cores.)
+        .thread_keep_alive(std::time::Duration::from_millis(10))
         .enable_all();
     if runtime_load::poll_delay_wanted() {
         runtime_load::record_poll_delay(&mut builder);
@@ -1432,6 +1436,31 @@ pub fn end_at_a_signal(code: u8) {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// An idle thread keeps the memory that was freed on it, so the threads of
+    /// a burst must not stay for the rest of a build. tokio's default is 10 s.
+    #[test]
+    fn the_threads_of_a_burst_are_gone_soon_after_it() {
+        use std::{cell::RefCell, sync::Barrier, sync::mpsc};
+        thread_local! {
+            static UNTIL_IT_ENDS: RefCell<Option<mpsc::Sender<()>>> = const { RefCell::new(None) };
+        }
+        const BURST: usize = 8;
+        let runtime = build_runtime().expect("runtime");
+        let (alive, threads) = mpsc::channel();
+        // No thread can run two of the jobs.
+        let all_there = Arc::new(Barrier::new(BURST));
+        for _ in 0..BURST {
+            let (alive, all_there) = (alive.clone(), all_there.clone());
+            runtime.spawn_blocking(move || {
+                UNTIL_IT_ENDS.set(Some(alive));
+                all_there.wait();
+            });
+        }
+        drop(alive);
+        let end = threads.recv_timeout(std::time::Duration::from_secs(6));
+        assert_eq!(end, Err(mpsc::RecvTimeoutError::Disconnected));
+    }
 
     /// A cancel signal the relay observes while the tool runs is recorded
     /// before it is forwarded, so before the tool can die of it and be reaped:
