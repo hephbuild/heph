@@ -327,13 +327,15 @@ async fn protocol_an_archive_with_two_names_of_one_file_is_refused() {
     assert_eq!(made, "x a/D/x;x a/D/y;");
 }
 
-/// Nor may a plugin's target write what is one file on a Mac with one of its inputs: it is not run.
+/// Nor may a plugin's target on a Mac write what is one file there with one of its inputs: it is not run.
+/// On Linux it writes a second file.
 #[tokio::test(flavor = "multi_thread")]
-async fn protocol_an_output_that_is_an_input_on_a_mac_is_refused() {
+async fn protocol_an_output_that_is_an_input_is_refused_on_a_mac() {
     let dir = hcore::fsutil::tempdir().expect("a directory");
     let ran = dir.path().join("ran");
     let file = ran.to_str().expect("a path");
-    for (at, refused) in [("a/readme", true), ("a/README.txt", false)] {
+    let on_a_mac = hcore::case_clash::refused_here();
+    for (at, refused) in [("a/readme", on_a_mac), ("a/README.txt", false)] {
         std::fs::write(&ran, "").expect("a file");
         let dep = [("says", "x"), ("at", "a/README"), ("file", file)];
         let user = [

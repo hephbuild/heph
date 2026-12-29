@@ -266,7 +266,7 @@ struct PreparedGroup {
 /// [`detect_output_collisions`]: hdriver_support::driver_managed::detect_output_collisions
 async fn prepare_groups_blocking(
     groups: BTreeMap<PathBuf, Vec<RunInput>>,
-    outputs: DeclaredOutputs,
+    outputs: Option<DeclaredOutputs>,
     lists: ListPaths,
     addr: &hmodel::htaddr::Addr,
     ctoken: &(dyn Cancellable + Send + Sync),
@@ -283,7 +283,7 @@ async fn prepare_groups_blocking(
             });
         }
         let staged = claim_outputs(&prepared, stop)
-            .and_then(|claims| claims.check_outputs(&outputs))
+            .and_then(|claims| claims.check_outputs(outputs.as_ref()))
             .with_context(|| format!("output-collision check for {}", addr.format()))?;
         Ok((prepared, staged))
     })
@@ -482,8 +482,7 @@ mod tests {
         addr: &hmodel::htaddr::Addr,
         ctoken: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<Vec<PreparedGroup>> {
-        let none = DeclaredOutputs::new(&TargetDef::default(), Path::new("/ws"));
-        let prepared = super::prepare_groups_blocking(groups, none, lists, addr, ctoken);
+        let prepared = super::prepare_groups_blocking(groups, None, lists, addr, ctoken);
         prepared.await.map(|(groups, _)| groups)
     }
 
@@ -658,9 +657,10 @@ mod tests {
         );
     }
 
-    /// A layer's file and an output that are one file on a Mac, too.
+    /// A layer's file and an output that are one file on a Mac are refused
+    /// there, too. Linux has two files.
     #[tokio::test]
-    async fn prepare_rejects_an_output_that_is_an_input_on_a_mac() {
+    async fn an_output_that_is_an_input_on_a_mac_is_rejected_there() {
         let dir = tempfile::tempdir().expect("tempdir");
         let (unpack_root, list_dir) = fuse_dirs(dir.path());
         let input = tar_input("a", ThreadRecordingTar::new(&["pkg/README.md"]));
@@ -681,6 +681,11 @@ mod tests {
         let ct = hcore::hasync::StdCancellationToken::new();
         let addr = hmodel::htaddr::parse_addr("//app:t").expect("addr");
         let prepared = super::prepare_groups_blocking(groups, outputs, lists, &addr, &ct).await;
+        if !hcore::case_clash::refused_here() {
+            let (_, staged) = prepared.expect("two files on Linux");
+            assert!(staged.is_none(), "nothing is checked after the run");
+            return;
+        }
         let err = format!("{:#}", prepared.err().expect("a clash"));
         let want = "output-collision check for //app:t: the target holds pkg/README.md of \
                     //pkg:_a, an input, and pkg/readme.md of its outputs";
@@ -688,9 +693,10 @@ mod tests {
     }
 
     /// Two layers whose files are one on a Mac, or whose directories are, are
-    /// refused as the copied and linked sandboxes refuse them.
+    /// refused there as the copied and linked sandboxes refuse them. Linux has
+    /// both.
     #[tokio::test]
-    async fn prepare_rejects_a_case_clash_between_layered_inputs() {
+    async fn a_case_clash_between_layered_inputs_is_rejected_on_a_mac() {
         let dir = tempfile::tempdir().expect("tempdir");
         let (unpack_root, list_dir) = fuse_dirs(dir.path());
         let addr = hmodel::htaddr::parse_addr("//app:t").expect("addr");
@@ -715,10 +721,12 @@ mod tests {
                 ],
             )]);
             let lists = ListPaths::new(list_dir.clone(), groups.values().flatten());
-            let Err(err) = prepare_groups_blocking(groups, lists, &addr, &ct).await else {
-                panic!("a case clash must fail the preparation");
-            };
-            let err = format!("{err:#}");
+            let prepared = prepare_groups_blocking(groups, lists, &addr, &ct).await;
+            if !hcore::case_clash::refused_here() {
+                assert_eq!(prepared.expect("two files on Linux").len(), 1);
+                continue;
+            }
+            let err = format!("{:#}", prepared.err().expect("a case clash"));
             assert!(err.contains(want), "{err}");
         }
     }

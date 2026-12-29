@@ -391,6 +391,9 @@ pub(crate) async fn prepare(
     let declared = tools.len();
     let mut lists = Vec::with_capacity(declared + transitive_tools.len());
     for (i, tool) in tools.into_iter().chain(transitive_tools).enumerate() {
+        let refused = refuse_case_clash(&tool).await;
+        refused
+            .with_context(|| format!("credential {credential}: staging its tool {}", tool.addr))?;
         let mut list = ListFile::new(lists_dir.join(i.to_string()));
         let staged = [
             (&tool.result.artifacts, true),
@@ -444,6 +447,8 @@ pub(crate) async fn prepare(
     // dep. Each dep is linked from the shared stage, unfiltered as the
     // largest non-colliding subtrees (never copied), as a target's deps are.
     for (dep, filters) in deps {
+        let refused = refuse_case_clash(&dep).await;
+        refused.with_context(|| format!("credential {credential}: staging {}", dep.addr))?;
         for a in &dep.result.artifacts {
             let hold = stage_and_link(
                 a,
@@ -469,13 +474,38 @@ pub(crate) async fn prepare(
     Ok(sb)
 }
 
+/// On a Mac, refuse a target two of whose artifacts bring one file: a run on a
+/// Mac never makes such a pair, but one on Linux may, for a remote cache, and
+/// staging would put the second in the first's place.
+async fn refuse_case_clash(tool: &ToolResult) -> anyhow::Result<()> {
+    let result = &tool.result;
+    let contents = result.artifacts.iter().chain(&result.support_artifacts);
+    let contents: Vec<_> = contents.cloned().collect();
+    // One alone has been checked when it was made, or downloaded.
+    if !hcore::case_clash::refused_here() || contents.len() < 2 {
+        return Ok(());
+    }
+    // It reads the cache.
+    let paths = hcore::blocking::run(move || {
+        let listed = contents.iter().map(|content| content.entry_paths());
+        listed.collect::<anyhow::Result<Vec<_>>>()
+    });
+    let paths = paths.await.context("listing its files")?;
+    let paths = paths.iter().flatten().map(|path| path.as_os_str());
+    if let Some(clash) = hcore::case_clash::find(paths.map(OsStr::as_bytes)) {
+        let clash = clash.held_in(["", ""], "keep one of them out of its outputs");
+        anyhow::bail!("what {} makes {clash}", tool.addr);
+    }
+    Ok(())
+}
+
 /// Symlink every file the tools' lists name into `bin/` by basename, the first
 /// in tools order winning a clash. A tool whose `required` is set must
 /// provide at least one file.
 fn link_bin(bin: &Path, lists: &[(String, PathBuf, bool)]) -> anyhow::Result<()> {
     let mut linked = HashMap::<OsString, &str>::new();
-    // `Cli` and `cli` are two names, of which a Mac holds one.
-    let mut names = hcore::case_clash::CaseNames::default();
+    // `Cli` and `cli` are two tools on Linux; of the two names a Mac holds one.
+    let mut names = hcore::case_clash::refused_here().then(hcore::case_clash::CaseNames::default);
     for (addr, list, required) in lists {
         // No list: the tool had no artifact that is not a support file.
         let bytes = match std::fs::read(list) {
@@ -494,7 +524,8 @@ fn link_bin(bin: &Path, lists: &[(String, PathBuf, bool)]) -> anyhow::Result<()>
             if linked.contains_key(name) {
                 continue;
             }
-            if let Err(clash) = names.add(name.as_bytes().to_vec()) {
+            let added = names.as_mut().map(|n| n.add(name.as_bytes().to_vec()));
+            if let Some(Err(clash)) = added {
                 let first = linked
                     .iter()
                     .find(|(name, _)| name.to_string_lossy() == clash.first)
@@ -1499,15 +1530,15 @@ mod tests {
     }
 
     /// `bin/` is one folder for all tools, so two names that are one file on a
-    /// Mac are refused on every system.
+    /// Mac are refused there. Linux links both.
     #[tokio::test]
-    async fn two_tools_with_one_name_on_a_mac_are_refused() {
+    async fn two_tools_with_one_name_on_a_mac_are_refused_there() {
         let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let tools = vec![
             tool("//a:cli", vec![content("aaaa", &["a/Cli"])], vec![]),
             tool("//b:cli", vec![content("bbbb", &["b/cli"])], vec![]),
         ];
-        let err = prepare(
+        let prepared = prepare(
             tmp.path(),
             pid_hold(tmp.path()),
             "//auth:cli",
@@ -1515,11 +1546,55 @@ mod tests {
             Transitive::default(),
             &StdCancellationToken::new(),
         )
-        .await
-        .expect_err("a clash");
-        let err = format!("{err:#}");
+        .await;
+        if !hcore::case_clash::refused_here() {
+            let sandbox = prepared.expect("two tools on Linux");
+            for (name, from) in [("Cli", "a/Cli"), ("cli", "b/cli")] {
+                let script = std::fs::read_to_string(sandbox.bin.join(name)).expect("a tool");
+                assert!(script.contains(from), "{name}: {script}");
+            }
+            return;
+        }
+        let err = format!("{:#}", prepared.expect_err("a clash"));
         let want = "holds Cli of //a:cli and cli of //b:cli, which are one name";
         assert!(err.contains(want), "{err}");
+    }
+
+    /// Two artifacts of one tool, which Linux made and a remote cache serves:
+    /// each is fine by itself, and a Mac would run one file as the other.
+    #[tokio::test]
+    async fn a_tool_with_one_name_in_two_artifacts_is_refused_on_a_mac() {
+        let halves = || {
+            let support = vec![content("bbbb", &["t/2621a"])];
+            tool("//a:cli", vec![content("aaaa", &["t/2621A"])], support)
+        };
+        // As a tool, and as what one hands down.
+        for as_dep in [false, true] {
+            let tmp = hcore::fsutil::tempdir().expect("tempdir");
+            let mut transitive = Transitive::default();
+            let mut tools = vec![halves()];
+            if as_dep {
+                tools = vec![tool("//b:cli", vec![content("cccc", &["b/cli"])], vec![])];
+                let both = vec![content("aaaa", &["t/A"]), content("bbbb", &["t/a"])];
+                transitive.deps = vec![(tool("//a:cli", both, vec![]), vec![])];
+            }
+            let prepared = prepare(
+                tmp.path(),
+                pid_hold(tmp.path()),
+                "//auth:cli",
+                tools,
+                transitive,
+                &StdCancellationToken::new(),
+            )
+            .await;
+            if !hcore::case_clash::refused_here() {
+                prepared.expect("two files on Linux");
+                continue;
+            }
+            let err = format!("{:#}", prepared.expect_err("a clash"));
+            assert!(err.contains("staging"), "{err}");
+            assert!(err.contains("what //a:cli makes holds t/"), "{err}");
+        }
     }
 
     /// A hand-built tool layout for the T-T table: `root` is one tool's output,

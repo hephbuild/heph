@@ -2498,8 +2498,9 @@ impl Driver {
             // (engine/link.rs) when its declaration counts them, else at run
             // over its artifacts (`Engine::inputs_result_exec`).
             let mut linked: HashMap<OsString, String> = HashMap::new();
-            // `Fmt` and `fmt` are two names, of which a Mac holds one.
-            let mut names = CaseNames::default();
+            // `Fmt` and `fmt` are two tools on Linux; of the two names a Mac
+            // holds one.
+            let mut names = hcore::case_clash::refused_here().then(CaseNames::default);
             for (group, inputs) in &def.tool_group_inputs {
                 let tool_key = tool_key(group);
                 // `$TOOL_<G>_ROOT`: each tool's package directory in the tree
@@ -2607,7 +2608,8 @@ impl Driver {
                     if linked.contains_key(&filename) {
                         continue;
                     }
-                    if let Err(clash) = names.add(filename.as_bytes().to_vec()) {
+                    let added = names.as_mut().map(|n| n.add(filename.as_bytes().to_vec()));
+                    if let Some(Err(clash)) = added {
                         let first = linked
                             .iter()
                             .find(|(name, _)| name.to_string_lossy() == clash.first)

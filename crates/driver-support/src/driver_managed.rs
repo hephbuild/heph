@@ -702,8 +702,8 @@ fn staged_path(inputs: &[ManagedRunInput], origin_id: &str, arg: &str) -> anyhow
 /// paths follow those links, and no other directory link (see
 /// [`crate::output_glob`]). `None` where inputs are real directories (FUSE).
 ///
-/// `staged` is what [`OutputClaims::check_outputs`] returned: a file whose name
-/// clashes with an input's is refused.
+/// `staged` is what [`OutputClaims::check_outputs`] returned: with it, as on a
+/// Mac, a file whose name clashes with an input's is refused.
 pub async fn collect_outputs(
     target: &hplugin::driver::targetdef::TargetDef,
     hashin: Option<&str>,
@@ -1302,7 +1302,7 @@ fn list_len(path: &Path) -> anyhow::Result<u64> {
 /// zstd-compressed blob the scan decodes the frames that hold tar headers and
 /// skips those holding only file data.
 ///
-/// Two paths that differ and are one file on a Mac are rejected as well
+/// On a Mac two paths that differ and are one file there are rejected as well
 /// ([`OutputClaims::refuse_case_clashes`]), directories included.
 ///
 /// Runs on the execution (cache-miss) path before any input is materialized, so
@@ -1337,7 +1337,7 @@ pub fn detect_output_collisions_with_stop<'a>(
 }
 
 /// The names that a target's declaration gives its outputs and support files,
-/// for [`OutputClaims::check_outputs`].
+/// for [`OutputClaims::check_outputs`] on a Mac.
 #[derive(Debug)]
 pub struct DeclaredOutputs {
     /// Where they are written, and the inputs without an `unpack_root` too.
@@ -1350,7 +1350,13 @@ pub struct DeclaredOutputs {
 }
 
 impl DeclaredOutputs {
-    pub fn new(target: &hplugin::driver::targetdef::TargetDef, ws_dir: &Path) -> Self {
+    /// `None` on Linux, where an output may differ from an input only in case:
+    /// they are two files.
+    pub fn new(target: &hplugin::driver::targetdef::TargetDef, ws_dir: &Path) -> Option<Self> {
+        hcore::case_clash::refused_here().then(|| Self::of(target, ws_dir))
+    }
+
+    fn of(target: &hplugin::driver::targetdef::TargetDef, ws_dir: &Path) -> Self {
         let mut more = false;
         let paths = target.outputs.iter().flat_map(|output| &output.paths);
         let names = paths.chain(&target.support_files).map(|path| {
@@ -1382,8 +1388,8 @@ fn literal_dir(glob: &str) -> &str {
     literal.rsplit_once('/').map_or("", |(dir, _)| dir)
 }
 
-/// Whose each path is that a run's inputs have in its workspace directory. No
-/// two of them clash ([`OutputClaims::refuse_case_clashes`]).
+/// Whose each path is that a run's inputs have in its workspace directory, on a
+/// Mac. No two of them clash ([`OutputClaims::refuse_case_clashes`]).
 #[derive(Debug)]
 pub struct StagedNames {
     ws_dir: PathBuf,
@@ -1719,12 +1725,22 @@ impl<'a> OutputClaims<'a> {
         Ok(())
     }
 
-    /// Refuse two claimed paths under one unpack root that are one file on a
-    /// Mac ([`hcore::case_clash`]), or whose directories are: there the second
-    /// input would replace, or join, what the first brought. Asked once, after
-    /// the last claim. Which pair is named does not depend on the order of the
-    /// inputs.
+    /// On a Mac, refuse two claimed paths under one unpack root that are one
+    /// file there ([`hcore::case_clash`]), or whose directories are: the second
+    /// input would replace, or join, what the first brought. Two artifacts of
+    /// one target too, which a remote cache can have from Linux. Asked once,
+    /// after the last claim. On Linux they are two files, and nothing is looked
+    /// at.
     pub fn refuse_case_clashes(&self) -> anyhow::Result<()> {
+        if !hcore::case_clash::refused_here() {
+            return Ok(());
+        }
+        self.refuse_case_clashes_on_a_mac()
+    }
+
+    /// [`refuse_case_clashes`](Self::refuse_case_clashes) where it applies.
+    /// Which pair is named does not depend on the order of the inputs.
+    fn refuse_case_clashes_on_a_mac(&self) -> anyhow::Result<()> {
         let mut roots: BTreeMap<&OsStr, Vec<(&[u8], &Addr)>> = BTreeMap::new();
         for (path, claimant) in &self.owners {
             if let Some(name) = name_below(claimant.unpack_root, path) {
@@ -1744,7 +1760,10 @@ impl<'a> OutputClaims<'a> {
             let second = owner(&clash.second).context("the second path has no owner")?;
             anyhow::bail!(
                 "the sandbox {}",
-                clash.held_in([&first, &second], "do not take both as inputs of one target")
+                clash.held_in(
+                    [&first, &second],
+                    "do not take both as inputs of one target"
+                )
             );
         }
         Ok(())
@@ -1754,7 +1773,14 @@ impl<'a> OutputClaims<'a> {
     /// but is spelled differently, before the target runs. The names that only
     /// the run makes are for [`collect_outputs`] to check, against what this
     /// returns. Called after [`refuse_case_clashes`](Self::refuse_case_clashes).
-    pub fn check_outputs(self, outputs: &DeclaredOutputs) -> anyhow::Result<Option<StagedNames>> {
+    /// Without `outputs`, as on Linux, there is nothing to check.
+    pub fn check_outputs(
+        self,
+        outputs: Option<&DeclaredOutputs>,
+    ) -> anyhow::Result<Option<StagedNames>> {
+        let Some(outputs) = outputs else {
+            return Ok(None);
+        };
         let ws_dir = outputs.ws_dir.as_path();
         let paths = self
             .owners
@@ -1888,12 +1914,12 @@ pub async fn unpack_blocking(
 /// Stops between inputs once `ctoken` is cancelled or this future is dropped.
 pub async fn detect_output_collisions_blocking(
     groups: BTreeMap<PathBuf, Vec<RunInput>>,
-    outputs: DeclaredOutputs,
+    outputs: Option<DeclaredOutputs>,
     ctoken: &(dyn Cancellable + Send + Sync),
 ) -> anyhow::Result<(BTreeMap<PathBuf, Vec<RunInput>>, Option<StagedNames>)> {
     crate::stop::run_blocking(ctoken, move |stop| {
         let claims = detect_output_collisions_with_stop(&groups, stop)?;
-        let staged = claims.check_outputs(&outputs)?;
+        let staged = claims.check_outputs(outputs.as_ref())?;
         anyhow::Ok((groups, staged))
     })
     .await
@@ -3094,10 +3120,52 @@ mod source_map_tests {
 
     /// Two deps, `//one:h` and `//two:h`, with a file each at these paths.
     fn case_check(one: &str, two: &str) -> anyhow::Result<()> {
-        detect_output_collisions(&group(vec![
+        case_check_of(vec![
             make_input("dep|a|0", "//one:h", &[(one, "1")]),
             make_input("dep|b|0", "//two:h", &[(two, "2")]),
-        ]))
+        ])
+    }
+
+    /// A Mac's answer, on either system. What this system stages is checked too:
+    /// a Mac says the same, and Linux takes all.
+    fn case_check_of(inputs: Vec<ManagedRunInput>) -> anyhow::Result<()> {
+        let groups = group(inputs);
+        let mut claims = OutputClaims::default();
+        for (unpack_root, inputs) in &groups {
+            for input in inputs {
+                claims.claim_input(unpack_root, input)?;
+            }
+        }
+        let on_a_mac = claims.refuse_case_clashes_on_a_mac();
+        assert_this_system(&detect_output_collisions(&groups), &on_a_mac);
+        on_a_mac
+    }
+
+    fn assert_this_system(here: &anyhow::Result<()>, on_a_mac: &anyhow::Result<()>) {
+        let says = |r: &anyhow::Result<()>| r.as_ref().err().map(|e| format!("{e:#}"));
+        let refused = hcore::case_clash::refused_here();
+        assert_eq!(says(here), says(on_a_mac).filter(|_| refused));
+    }
+
+    /// Linux may write an output beside an input that differs only in case, so
+    /// no name is collected for that check there.
+    #[test]
+    fn declared_outputs_are_for_a_mac() {
+        let collected = DeclaredOutputs::new(&TargetDef::default(), Path::new("/ws"));
+        assert_eq!(collected.is_some(), cfg!(target_os = "macos"));
+    }
+
+    /// Linux makes such a target, and a Mac gets it from a remote cache, where
+    /// each of its artifacts passes by itself.
+    #[test]
+    fn two_artifacts_of_one_target_with_one_name_are_refused_on_a_mac() {
+        let err = case_check_of(vec![
+            make_input("dep|a|0", "//one:h", &[("t/2621A", "1")]),
+            make_input("support|a|0", "//one:h", &[("t/2621a", "2")]),
+        ])
+        .expect_err("a clash");
+        let want = "the sandbox holds t/2621A of //one:h and t/2621a of //one:h, which are";
+        assert!(format!("{err:#}").contains(want), "{err:#}");
     }
 
     #[test]
@@ -3108,8 +3176,9 @@ mod source_map_tests {
                 "include/a.h",
                 "the sandbox holds include/A.h of //one:h and include/a.h of //two:h, which are \
                  one name after Unicode normalization and case folding: on a Mac they are one \
-                 file, so heph refuses them on every system. Rename one, or, if they are not \
-                 yours to rename, do not take both as inputs of one target",
+                 file, so heph refuses them there. On Linux they are two files, and this works. To \
+                 build it on a Mac too, rename one, or, if they are not yours to rename, do not \
+                 take both as inputs of one target",
             ),
             // One folder on a Mac, two on Linux.
             (
@@ -3172,7 +3241,7 @@ mod source_map_tests {
     }
 
     /// The inputs `Docs/README.md` of `//one:h` and `lib/x` of `//two:h`, and
-    /// what a target with these outputs is told before it runs.
+    /// what a target with these outputs is told on a Mac before it runs.
     fn against_inputs(outputs: &[path::Content]) -> anyhow::Result<Option<StagedNames>> {
         let ws = Path::new("/sandbox/ws");
         let inputs = group(vec![
@@ -3189,7 +3258,7 @@ mod source_map_tests {
             ..TargetDef::default()
         };
         detect_output_collisions_with_stop(&BTreeMap::from([(ws.into(), inputs)]), &|| false)?
-            .check_outputs(&DeclaredOutputs::new(&target, ws))
+            .check_outputs(Some(&DeclaredOutputs::of(&target, ws)))
     }
 
     #[test]
@@ -3202,8 +3271,9 @@ mod source_map_tests {
                 file("Docs/readme.md"),
                 "the target holds Docs/README.md of //one:h, an input, and Docs/readme.md of its \
                  outputs, which are one name after Unicode normalization and case folding: on a \
-                 Mac they are one file, so heph refuses them on every system. Rename one, or, if \
-                 they are not yours to rename, do not take that input",
+                 Mac they are one file, so heph refuses them there. On Linux they are two files, \
+                 and this works. To build it on a Mac too, rename one, or, if they are not yours \
+                 to rename, do not take that input",
             ),
             (
                 file("docs/b.md"),
@@ -3297,7 +3367,7 @@ mod source_map_tests {
                 claims.claim(&claimant, paths).expect("claimed");
                 claim.push(started.elapsed());
                 let started = std::time::Instant::now();
-                claims.refuse_case_clashes().expect("no clash");
+                claims.refuse_case_clashes_on_a_mac().expect("no clash");
                 check.push(started.elapsed());
             }
             claim.sort_unstable();
@@ -3452,8 +3522,7 @@ mod source_map_tests {
         input.input.artifact.content = content;
 
         let ct = StdCancellationToken::new();
-        let none = DeclaredOutputs::new(&TargetDef::default(), Path::new("/ws"));
-        let (groups, _) = detect_output_collisions_blocking(group(vec![input]), none, &ct)
+        let (groups, _) = detect_output_collisions_blocking(group(vec![input]), None, &ct)
             .await
             .expect("no collision");
 

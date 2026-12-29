@@ -389,10 +389,11 @@ and a dep moving files between groups does
   `filters_ignored_by_content`.
 
 Two deps whose names differ only by case (`A.txt`, `a.txt`) or by Unicode
-normalization (NFC vs NFD) are one file on a Mac, so heph refuses to stage
-them together, on every system: `create` never packs one entry on a Mac and
-two on Linux. Nor may the archive it writes differ only so from a dep
-(`out = "a.tar"` beside `A.tar`): on a Mac it would replace the dep.
+normalization (NFC vs NFD) are two files on Linux, where `create` packs both.
+On a Mac they are one, so heph refuses to stage them together there: `create`
+never packs one entry on a Mac and two on Linux. Nor may the archive that it
+writes on a Mac differ only so from a dep (`out = "a.tar"` beside `A.tar`): it
+would replace the dep.
 
 ## Troubleshooting
 

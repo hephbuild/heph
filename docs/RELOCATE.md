@@ -139,9 +139,10 @@ for any two deps, whatever their order. It is refused if:
   as links to different places.
 - one dep brings a file or a link at a path (`lib -> real`), and another brings
   something below it (`lib/x`), even if the link leads to a directory.
-- two paths differ only by case or Unicode normalization (`Lib/x` and `lib/y`
-  too). Two `tools` whose file names differ only so are refused as well, since
-  all tools are linked into one folder.
+- on a Mac, two paths differ only by case or Unicode normalization (`Lib/x` and
+  `lib/y` too). Two `tools` whose file names differ only so are refused there as
+  well, since all tools are linked into one folder. Linux takes them all: they
+  are two files.
 
 The error names both deps and both paths. Taking one dep twice is no clash.
 
