@@ -77,7 +77,7 @@ async fn run_batch(
 ) -> anyhow::Result<(
     heph::engine::BatchResult,
     Vec<heph::engine::event::BuildEvent>,
-    usize,
+    Vec<Arc<heph::engine::error::TargetFailure>>,
 )> {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let rs = engine.new_state_with_events(false, Some(tx));
@@ -93,13 +93,72 @@ async fn run_batch(
     )
     .await
     .context("the batch hung")??;
-    let failures = rs.failures().len();
+    let failures = rs.failures();
     common::drain(rs).await;
     let mut events = Vec::new();
     while let Ok(e) = rx.try_recv() {
         events.push(e);
     }
     Ok((res, events, failures))
+}
+
+/// [`assert_reported_once`], for a culprit only the cache's credential needed:
+/// its report says so.
+fn assert_stopped_by(
+    engine: &Arc<Engine>,
+    events: &[heph::engine::event::BuildEvent],
+    failures: &[Arc<heph::engine::error::TargetFailure>],
+    culprit: &str,
+    says: &str,
+) -> anyhow::Result<()> {
+    assert_reported_once(engine, events, failures, culprit, says)?;
+    let hints: Vec<&str> = failures
+        .iter()
+        .flat_map(|f| &f.record.diagnostic.hints)
+        .map(|h| h.text.as_str())
+        .collect();
+    assert!(
+        hints
+            .iter()
+            .any(|h| h.contains(CACHE) && h.contains(CREDENTIAL)),
+        "a hint says what needed it: {hints:?}"
+    );
+    Ok(())
+}
+
+/// The one failure of a run a target behind the cache's credential broke:
+/// `culprit`, with `says` in its log, in the report and in its failure slot.
+/// The cache is as it was, and nothing about it is announced.
+fn assert_reported_once(
+    engine: &Arc<Engine>,
+    events: &[heph::engine::event::BuildEvent],
+    failures: &[Arc<heph::engine::error::TargetFailure>],
+    culprit: &str,
+    says: &str,
+) -> anyhow::Result<()> {
+    let [failure] = failures else {
+        anyhow::bail!("one failure for the report, not {}", failures.len());
+    };
+    assert_eq!(failure.addr.format(), culprit);
+    let log = failure.log.as_ref().context("the culprit's log")?;
+    let path = log.path().context("a log on disk")?;
+    assert!(std::fs::read_to_string(path)?.contains(says));
+    assert!(
+        engine.failure_slots().read(&failure.addr).is_some(),
+        "`heph inspect failure` finds it"
+    );
+    assert_eq!(state(engine), Some(CacheCredentialState::NotBootstrapped));
+    assert!(disabled_events(events).is_empty(), "no warning");
+    let announced = events
+        .iter()
+        .filter(|e| {
+            e.fetch.is_none()
+                && matches!(&e.kind, BuildEventKind::ResultEnd { addr, error: Some(_), .. }
+                    if addr.format() == culprit)
+        })
+        .count();
+    assert_eq!(announced, 1, "the culprit fails once, as the run's own");
+    Ok(())
 }
 
 /// Run `addr` in `rs`, under [`BOUND`]; the caller drains `rs`.
@@ -197,55 +256,220 @@ async fn a_fetch_completes_under_j1() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// D30, D32, I12: the fetch's tool fails to build. The cache is turned off
-/// with the login remedy, and that is all: the batch succeeds, the request
-/// records no failure for its report, and the tool's build is on the run's
-/// event stream under the fetch's typed scope.
+/// I12: the fetch's tool fails to build. That is a failed target, not a
+/// failed sign-in: both targets that needed the cache fail as its dependents,
+/// and the report has the tool, once, with its log.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_failed_fetch_tool_build_does_not_fail_the_run() -> anyhow::Result<()> {
+async fn a_failed_fetch_tool_build_fails_the_run() -> anyhow::Result<()> {
     let server = KvServer::requiring_bearer(401)?;
     let ws = Workspace::with_remote_caches(vec![server.cache(true)]);
     let tool = write_tool_credential(&ws, "", "echo 'no compiler' >&2; exit 1; ");
     write_targets(&ws, &["t0", "t1"]);
 
     let (batch, events, failures) = run_batch(&ws.engine).await?;
-    assert_eq!(batch.ok.len(), 2, "both targets build locally");
-    assert!(batch.errors.is_empty(), "{:?}", batch.errors);
-    assert_eq!(failures, 0, "nothing for the failure report");
-    assert_eq!(lines(&tool.ran), 0, "the command never ran");
-    match state(&ws.engine) {
-        Some(CacheCredentialState::Disabled { phase, remedy, .. }) => {
-            assert_eq!(phase.as_str(), "acquire");
-            assert_eq!(remedy, ["heph", "auth", "login", CREDENTIAL]);
-        }
-        other => panic!("the cache is disabled: {other:?}"),
-    }
-    assert_eq!(disabled_events(&events).len(), 1);
-
-    let tool_ends: Vec<_> = events
-        .iter()
-        .filter_map(|e| match &e.kind {
-            BuildEventKind::ResultEnd { addr, error, .. } if addr.format() == "//tools:cli" => {
-                Some((
-                    error.is_some(),
-                    e.fetch.as_ref().map(|f| f.credential.clone()),
-                ))
-            }
-            _ => None,
-        })
-        .collect();
     assert_eq!(
-        tool_ends,
-        [(true, Some(CREDENTIAL.to_owned()))],
-        "the tool's failed end, scoped to the fetch"
+        (batch.ok.len(), batch.errors.len()),
+        (0, 2),
+        "both targets needed the cache"
     );
-    let unscoped_app = events.iter().any(|e| {
-        matches!(&e.kind, BuildEventKind::ResultEnd { addr, .. } if addr.format().starts_with("//pkg:"))
-            && e.fetch.is_none()
-    });
-    assert!(unscoped_app, "the targets' own events carry no fetch scope");
+    assert_eq!(lines(&tool.ran), 0, "the command never ran");
+    assert_stopped_by(&ws.engine, &events, &failures, "//tools:cli", "no compiler")?;
     assert!(server.seen().is_empty(), "{:?}", server.seen());
     Ok(())
+}
+
+/// I12: the target that fails is two levels below the tool. The report names
+/// it, not the tool or the credential.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failure_below_the_fetch_tool_fails_the_run() -> anyhow::Result<()> {
+    let server = KvServer::requiring_bearer(401)?;
+    let ws = Workspace::with_remote_caches(vec![server.cache(true)]);
+    let tool = write_tool_credential(&ws, "", "");
+    ws.write_build_file(
+        "tools",
+        &format!(
+            r#"target(name = "base", driver = "bash", out = "base",
+       run = "echo 'no network' >&2; exit 1")
+target(name = "lib", driver = "bash", out = "lib", deps = ":base", run = "cp $SRC $OUT")
+target(name = "cli", driver = "bash", out = "{CLI}", deps = ":lib", run = "cp $SRC $OUT")
+"#
+        ),
+    );
+    write_targets(&ws, &["t"]);
+
+    let (batch, events, failures) = run_batch(&ws.engine).await?;
+    assert_eq!((batch.ok.len(), batch.errors.len()), (0, 1));
+    assert_eq!(lines(&tool.ran), 0, "the command never ran");
+    assert_stopped_by(&ws.engine, &events, &failures, "//tools:base", "no network")?;
+
+    // What the user reads: what failed, why it was built, a way around it (the
+    // YAML is whole), and the log.
+    let shown = heph::commands::errors::render_failures_to_string(&failures, false);
+    let (head, _paths) = shown.split_once("  full log: ").context("a log row")?;
+    assert_eq!(
+        head,
+        "\
+✗ //tools:base · exit status 1
+  built for //auth:cache, the credential of the remote cache `shared`
+  to build without that cache, put `caches: {shared: {read: false, write: false}}` in nocache.hephconfig and run with HEPH_PROFILES=nocache
+  reached by: //pkg:t → //auth:cache → //tools:cli → //tools:lib → //tools:base
+  took down: //tools:lib, //tools:cli, //pkg:t
+    ╭─[log · 1 line]
+  1 │ no network
+    ╰────
+"
+    );
+    Ok(())
+}
+
+/// D10: every target is a local hit, so none needs the cache, and a tool that
+/// no longer builds fails nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_hits_do_not_fail_for_a_broken_fetch_tool() -> anyhow::Result<()> {
+    let server = KvServer::requiring_bearer(401)?;
+    let ws = Workspace::new();
+    let tool = write_tool_credential(&ws, "", "exit 1; ");
+    write_targets(&ws, &["t0", "t1"]);
+    run_together(&ws.engine, &["//pkg:t0", "//pkg:t1"]).await?;
+
+    let engine = ws.reopen_with_remote_caches(vec![server.cache(true)])?;
+    let (batch, events, failures) = run_batch(&engine).await?;
+    assert_eq!((batch.ok.len(), batch.errors.len()), (2, 0));
+    assert!(failures.is_empty());
+    assert!(
+        events.iter().all(|e| e.fetch.is_none()),
+        "nothing ran for a fetch"
+    );
+    assert_eq!(lines(&tool.ran), 0);
+    assert_eq!(state(&engine), Some(CacheCredentialState::NotBootstrapped));
+    Ok(())
+}
+
+/// I12: a source is chosen before its tools build, so a tool that fails does
+/// not fall back to the next source: a sign-in that works would hide it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_fetch_tool_does_not_fall_back_to_the_next_source() -> anyhow::Result<()> {
+    let server = KvServer::requiring_bearer(401)?;
+    let ws = Workspace::with_remote_caches(vec![server.cache(true)]);
+    write_tool_credential(&ws, "", "echo 'no compiler' >&2; exit 1; ");
+    let second = ws.dir.path().join("second-ran");
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"target(name = "cache", driver = "auth.credential",
+       sources = [heph.auth.exec(["{CLI}"], fields = {{"token": "token"}}, tools = ["//tools:cli"]),
+                  heph.auth.exec(["sh", "-c", "echo x >> {second}; printf '{{\"token\":\"{TOKEN}\"}}'"],
+                                 fields = {{"token": "token"}})],
+       present = {{"env": {{"T": "${{token}}"}}}})
+"#,
+            second = second.display()
+        ),
+    );
+    write_targets(&ws, &["t"]);
+
+    let (batch, events, failures) = run_batch(&ws.engine).await?;
+    assert_eq!((batch.ok.len(), batch.errors.len()), (0, 1));
+    assert_eq!(lines(&second), 0, "the second source never ran");
+    assert_stopped_by(&ws.engine, &events, &failures, "//tools:cli", "no compiler")
+}
+
+/// A cache turned off for reads and writes both needs no credential, so its
+/// broken tool stops nothing while another cache is in use: the way out the
+/// report names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cache_turned_off_fetches_no_credential() -> anyhow::Result<()> {
+    let (off, on) = (KvServer::requiring_bearer(401)?, KvServer::open()?);
+    let ws = Workspace::with_remote_caches(vec![
+        RemoteCacheDef {
+            read: false,
+            write: false,
+            ..off.cache(true)
+        },
+        RemoteCacheDef {
+            name: "other".to_owned(),
+            ..on.cache(false)
+        },
+    ]);
+    write_tool_credential(&ws, "", "exit 1; ");
+    write_targets(&ws, &["t"]);
+
+    let (batch, events, failures) = run_batch(&ws.engine).await?;
+    assert_eq!((batch.ok.len(), batch.errors.len()), (1, 0));
+    assert!(failures.is_empty());
+    assert!(
+        events.iter().all(|e| e.fetch.is_none()),
+        "nothing ran for a fetch"
+    );
+    assert!(on.objects() > 0, "the other cache is in use");
+    assert!(off.seen().is_empty(), "{:?}", off.seen());
+    Ok(())
+}
+
+/// I12: the target that produces the credential (`sources = [<target>]`)
+/// fails: a failed target too, reported under its own address, with no log
+/// (its output is material).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_producer_of_the_credential_fails_the_run() -> anyhow::Result<()> {
+    let server = KvServer::requiring_bearer(401)?;
+    let ws = Workspace::with_remote_caches(vec![server.cache(true)]);
+    ws.write_build_file(
+        "auth",
+        r#"target(name = "mint", driver = "bash", cache = False, out = {"credential": "c.json"},
+       run = "exit 7")
+target(name = "cache", driver = "auth.credential", sources = [":mint"],
+       present = {"env": {"T": "${token}"}})
+"#,
+    );
+    write_targets(&ws, &["t0", "t1"]);
+
+    let (batch, events, failures) = run_batch(&ws.engine).await?;
+    assert_eq!((batch.ok.len(), batch.errors.len()), (0, 2));
+    let failed: Vec<String> = failures.iter().map(|f| f.addr.format()).collect();
+    assert_eq!(failed, ["//auth:mint"]);
+    assert!(disabled_events(&events).is_empty(), "no warning");
+    assert_eq!(
+        state(&ws.engine),
+        Some(CacheCredentialState::NotBootstrapped)
+    );
+    Ok(())
+}
+
+/// A tool the user asked for as well, whose build a fetch started: it fails
+/// once, for the fetch and for the request, and is reported once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_requested_tool_that_failed_under_a_fetch_is_reported_once() -> anyhow::Result<()> {
+    let server = KvServer::requiring_bearer(401)?;
+    let ws = Workspace::with_remote_caches(vec![server.cache(true)]);
+    let started = ws.dir.path().join("tool-started");
+    write_tool_credential(
+        &ws,
+        "",
+        &format!(
+            "echo x >> {}; sleep 1; echo 'no compiler' >&2; exit 1; ",
+            started.display()
+        ),
+    );
+    write_targets(&ws, &["t"]);
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let rs = ws.engine.new_state_with_events(false, Some(tx));
+    let tool = async {
+        while lines(&started) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        run_in(&ws.engine, &rs, "//tools:cli").await
+    };
+    let (needed, asked) = tokio::join!(run_in(&ws.engine, &rs, "//pkg:t"), tool);
+    needed.expect_err("//pkg:t needed the cache");
+    asked.expect_err("the tool failed");
+    let failures = rs.failures();
+    common::drain(rs).await;
+    let mut events = Vec::new();
+    while let Ok(e) = rx.try_recv() {
+        events.push(e);
+    }
+    assert_eq!(lines(&started), 1, "one build");
+    assert_reported_once(&ws.engine, &events, &failures, "//tools:cli", "no compiler")
 }
 
 /// Whether process `pid` is alive.

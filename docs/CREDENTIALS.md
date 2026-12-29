@@ -2499,8 +2499,29 @@ the credential, or would fail without it. The caches without a credential are
 probed and ordered as usual; the credentialed ones are read after them, in
 config order, once enabled. Until then the cache is neither read nor written.
 
-**A failure disables the cache, never the build.** When the credential cannot
-be acquired, or its material does not fit the cache's scheme, the cache is
+**A target that fails to build stops the build.** The credential's tools, the
+target that produces it, and whatever those need, are targets like any other.
+When one fails, every target that needed the cache fails with it, and the
+report shows the broken target, its log, and which cache and credential needed
+it. No cache is turned off for that, and no sign-in is suggested. To build
+without the cache meanwhile, add a profile that turns it off, as
+`nocache.hephconfig`, and run with `HEPH_PROFILES=nocache`:
+
+```yaml
+caches:
+  shared:
+    read: false
+    write: false
+```
+
+A target that hits in the local cache needs no remote cache, so it does not
+fail. An upload fails nothing: its target has run, so heph logs one error and
+keeps the result in the local cache. A source whose `runner` target fails is
+skipped, as one that does not apply is, and the next source is tried.
+
+**A credential that fails disables the cache, never the build.** When its
+command fails, it has no session, or its material does not fit the cache's
+scheme, the cache is
 skipped for the rest of the run and every target builds without it. The
 warning is logged once per run, however many targets missed, and names the
 command that signs in again:
