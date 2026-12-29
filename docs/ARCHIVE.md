@@ -298,7 +298,8 @@ from the same archive, and bumps `EXTRACT_FORMAT_VERSION`
 Two entries whose names differ only by case or Unicode normalization
 (`README` and `readme`, `Lib/x` and `lib/y`) are one file on a Mac, so
 `archive.extract` refuses them on every system, naming both. `include` can
-leave one of them out: only what is extracted counts.
+leave one of them out: only what is extracted counts. An output directory
+whose name differs only so from the archive's is refused as well.
 
 ## `archive.create`
 
@@ -346,8 +347,7 @@ a tar whose header and data disagree. A zip member switches to zip64 from
 ### Reproducible by construction
 
 The same deps give the same bytes on every machine, at every time, for every
-user (one exception on macOS: names differing only by case or Unicode
-normalization, see [Cache keys](#cache-keys)). Everything the bytes depend on is the deps' content or is in the def
+user. Everything the bytes depend on is the deps' content or is in the def
 hash (the format, `out`, the layout options and how many deps there are):
 
 - entries are sorted by name, so neither the deps' order nor directory order
@@ -378,19 +378,19 @@ changed archive, a changed dep file or a renamed one moves it. A dep picked
 by `|group` contributes that group (and its support files) under the group's
 name, so a change to another group of the dep does not rerun the target,
 and a dep moving files between groups does
-([CACHE_KEYS.md](CACHE_KEYS.md)). Two caveats, both in the engine, not here:
+([CACHE_KEYS.md](CACHE_KEYS.md)). One caveat, in the engine, not here:
 
 - **Filters over-hash.** `[filters]` are part of the key, but the content is
   read at artifact granularity: an edit to a file of the selected group that
   the filter leaves out still reruns the target, needlessly but never
   wrongly. `heph inspect hashin --inputs` reports such an input with
   `filters_ignored_by_content`.
-- **Case and Unicode normalization on macOS.** Two deps staging names that
-  differ only by case (`A.txt`, `a.txt`) or by Unicode normalization (NFC
-  vs NFD) collapse into one file in the sandbox on macOS's default
-  filesystem, so `create` packs one entry there and two on Linux. "The same
-  bytes on every machine" holds except in that case; the sandbox fix is in
-  the engine and tracked separately.
+
+Two deps whose names differ only by case (`A.txt`, `a.txt`) or by Unicode
+normalization (NFC vs NFD) are one file on a Mac, so heph refuses to stage
+them together, on every system: `create` never packs one entry on a Mac and
+two on Linux. Nor may the archive it writes differ only so from a dep
+(`out = "a.tar"` beside `A.tar`): on a Mac it would replace the dep.
 
 ## Troubleshooting
 

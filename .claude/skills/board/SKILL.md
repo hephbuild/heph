@@ -48,8 +48,8 @@ git diff --name-only <base-sha>..<head-sha>
 
 | Files | Agent |
 |---|---|
-| `proto/**`, `gen/proto/**` | `compatibility` |
-| `crates/plugin-abi/**`, `crates/plugin-stabby/**`, `crates/plugin-sdk/**` | `compatibility` |
+| `proto/**`, `tools/protogen/**` | `compatibility` |
+| `crates/plugin-abi/**`, `crates/plugin-link-*/**`, `crates/plugin-host/**`, `crates/plugin-sdk/**` | `compatibility` |
 | `crates/engine/src/engine/{local_cache*,remote_cache*,meta,scratch*}.rs` | `compatibility`, `hermeticity` |
 | `crates/builtins/**`, Starlark rule or builtin signatures in `crates/plugin-buildfile/**` | `compatibility` |
 | `src/commands/**` (a command, flag, exit code, or `--json` shape) | `compatibility` |

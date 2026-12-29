@@ -31,12 +31,14 @@ Where the code lives:
 | The `buildfile.starlark` host | `crates/plugin-buildfile/src/pluginbuildfile/scripted.rs` (+ `scripted/`) |
 | `pack` | `crates/engine/src/engine/plugin_load/pack.rs` |
 | The CLI | `src/commands/tool/plugin/` |
-| The SDK side (`plugin_file`, `PluginTree`) | `crates/plugin-sdk/src/files.rs`, `crates/plugin-sdk/src/ctx.rs` |
+| The SDK side: `plugin_file` and `PluginTree`; `CreateCx`; its `assets` | `crates/plugin-sdk/src/files.rs`; `serve/config.rs` and `serve/assets.rs` beside it |
 | A cdylib's release manifest | `tools/pluginmanifest` |
 
 How a function is written, called and kept pure is in
-[PLUGIN_FUNCTIONS.md](PLUGIN_FUNCTIONS.md); this doc is about what a plugin
-is, how it is published and installed, and the files it ships.
+[PLUGIN_FUNCTIONS.md](PLUGIN_FUNCTIONS.md). How heph and a native plugin talk,
+and how to add to that, is in [PLUGIN_PROTOCOL.md](PLUGIN_PROTOCOL.md). This doc
+is about what a plugin is, how it is published and installed, and the files it
+ships.
 
 ## The manifest
 
@@ -70,7 +72,7 @@ one zip per platform from its upstream release.
   "manifest": 1,
   "name": "go",
   "version": "0.42.0",
-  "host": { "name": "core.native", "requires": "0.28.0" },
+  "host": { "name": "core.native", "requires": { "protocol": [1, 1] } },
   "entries": { "providers": "lib", "drivers": "lib", "functions": "lib" },
   "assets": {
     "lib": [
@@ -130,13 +132,35 @@ know is refused, with a hint to upgrade heph: a later heph may add one.
 
 | Host | Owner | `requires` | Kinds it runs |
 | --- | --- | --- | --- |
-| `core.native` | The engine | The plugin's ABI version, a string such as `"0.28.0"`, checked with the same rule as the library's own ABI symbol, which still has the final say at `dlopen` | Every kind |
+| `core.native` | The engine | An object, `{"protocol": [1, 1], "needs": ["runtime_read"]}`: see [below](#what-a-library-requires) | Every kind |
 | `buildfile.starlark` | The builtin `buildfile` plugin | An integer API level, today `1`. A level-N host runs every plugin of level N or lower unchanged | `functions` |
 
 Every entry a plugin runs on `core.native` names the same file: one library
 is one plugin. The library's other assets are data it reaches as
 `//@heph/plugin` targets or through `ctx.asset` (see
 [Files a plugin ships](#files-a-plugin-ships)).
+
+### What a library requires
+
+On `core.native`, `requires` says what the library says of itself when heph
+connects to it:
+
+- `protocol`: the lowest and the highest protocol number it speaks.
+- `needs`: the features of heph's it cannot do without. Left out if there are
+  none.
+
+A plugin that this heph cannot satisfy is refused before any of its assets is
+downloaded, and the message names the side to upgrade. heph goes on with the
+other entries and then fails once, with every plugin that it could not load, in
+the order of `plugins:`. A plugin on a host whose own plugin is not loaded says
+so by the host's name (`host_refused`). Once the library is
+there it has the last word, and a manifest that says something else of it is
+refused with what differs: repack the plugin. A key that heph does not know
+inside this object is skipped, as one in `entries` is, so a later heph can add
+one without shutting an earlier one out. These two keys stay as they are.
+
+A version string there, like `"0.28.0"`, is from before heph's plugin protocol:
+see [Migrating from the old manifest](#migrating-from-the-old-manifest).
 
 ### One plugin on several hosts
 
@@ -148,7 +172,7 @@ Starlark functions that declare targets on it:
   "manifest": 1,
   "name": "proto",
   "version": "1.2.0",
-  "host": { "name": "core.native", "requires": "0.28.0" },
+  "host": { "name": "core.native", "requires": { "protocol": [1, 1] } },
   "entries": {
     "drivers": "lib",
     "functions": { "host": { "name": "buildfile.starlark", "requires": 1 }, "path": "star/functions.star" }
@@ -306,7 +330,7 @@ plugins:
 
 | Key | Meaning |
 | --- | --- |
-| `url:` | A published manifest. Needs `checksum:`, the sha256 of the manifest's bytes: `plugins entry <url> has no checksum; run heph tool plugin add <url>, or copy the checksum from the release's .sha256 file`. The checksum pins the manifest, and through it every asset's checksum, the hosts and the entries. |
+| `url:` | A published manifest. Needs `checksum:`, the sha256 of the manifest's bytes: `plugins entry <url> has no checksum; run heph tool plugin add <url>, or copy the checksum from the release's .sha256 file, or remove the entry`. The checksum pins the manifest, and through it every asset's checksum, the hosts and the entries. |
 | `checksum:` | `sha256:<hex>`; only on a `url:` entry. |
 | `path:` | A manifest on disk, read on every run. `~/` is expanded and a relative path is joined to the workspace root, not the cwd. The only kind of entry whose manifest may have `local` assets. |
 | `options:` | The plugin's options, handed to every host the plugin uses. |
@@ -470,8 +494,8 @@ let text = tree.read("go/main.go.tmpl")?;  // checked against the recorded diges
 let key = tree.digest_of("go")?;           // one digest over every file under go/
 ```
 
-`PluginCtx::new(functions)` in `heph_plugin_create` gives `ctx`. `ctx.asset`
-returns a `PluginTree`:
+`ctx` is the `assets` of the `CreateCx` that `build` gets, for a component to
+keep. `ctx.asset` returns a `PluginTree`:
 
 | Method | Does |
 | --- | --- |
@@ -506,6 +530,306 @@ docs say the same):
 `plugin_file(path)` builds the address from the plugin's name, recorded at
 create; an in-process (builtin) plugin uses `plugin_file_in(plugin, path)`.
 Both check only the path grammar.
+
+## Authoring a native plugin
+
+A native plugin is a Rust library that depends on `plugin-sdk` and on no other
+crate of heph's. The SDK has the traits, everything that their signatures name,
+and the crates that an author needs beside them (`anyhow`, `async_trait`,
+`serde_json`, `BoxFuture`).
+
+### From an empty directory to a built target
+
+You need [heph](../README.md#install), a stable Rust,
+[devenv](https://devenv.sh), and a C compiler (on macOS the Command Line Tools).
+
+**1. Get the SDK.** It isn't on crates.io, and a part of it is generated code
+that is not in git. So a `git = "…"` dependency doesn't build: the SDK has to be
+a path into a checkout of heph in which `gen` has run.
+
+```sh
+git clone https://github.com/hephbuild/heph
+(cd heph && devenv shell -- gen)     # again after each `git pull`
+```
+
+**2. Make the crate**, beside the checkout and outside it, from a copy of the
+smallest plugin. It has a driver, a provider and a function:
+
+```sh
+mkdir -p hello/example/app && cd hello
+cp -R ../heph/crates/plugin-smallest/src .
+```
+
+`Cargo.toml`, in place of that crate's own, which only works inside heph's
+workspace:
+
+```toml
+[package]
+name = "hello"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+plugin-sdk = { path = "../heph/crates/plugin-sdk" }
+tracing = "0.1"
+```
+
+```sh
+cargo build     # in your own shell, not in heph's devenv shell
+```
+
+This writes `target/debug/libhello.dylib` on macOS and `target/debug/libhello.so`
+on Linux.
+
+**3. Write the development manifest**, `plugin.json`. It uses the library where
+cargo writes it. A variant for another platform may name a file that you don't
+have:
+
+```json
+{
+  "manifest": 1,
+  "name": "hello",
+  "version": "0.1.0",
+  "host": { "name": "core.native", "requires": { "protocol": [1, 1] } },
+  "entries": { "providers": "lib", "drivers": "lib", "functions": "lib" },
+  "assets": {
+    "lib": [
+      { "os": "darwin", "arch": "arm64", "local": "target/debug/libhello.dylib" },
+      { "os": "linux", "arch": "amd64", "local": "target/debug/libhello.so" },
+      { "os": "linux", "arch": "arm64", "local": "target/debug/libhello.so" }
+    ]
+  }
+}
+```
+
+`requires` and the keys of `entries` have to be what the library says of itself.
+`heph tool probe-native target/debug/libhello.dylib` prints both:
+`{"requires":{"protocol":[1,1]},"kinds":["providers","drivers","functions"]}`.
+
+```console
+$ heph tool plugin check .
+plugin hello 0.1.0 (/home/me/hello/plugin.json)
+  status  ok, protocol 1
+  asset  lib  start-up  darwin/arm64, linux/amd64, linux/arm64
+loads, and every module evaluates
+```
+
+**4. Use it in a workspace.** `example/.hephconfig`:
+
+```yaml
+plugins:
+  - builtin: buildfile
+  - path: ../plugin.json
+```
+
+`example/app/BUILD`:
+
+```python
+target(
+    name = "hi",
+    driver = "hello.greet",
+    doc = heph.hello.greeting(),
+)
+```
+
+```console
+$ cd example
+$ heph run //app:hi --cat-out
+hello
+```
+
+`heph run //smallest:hello --cat-out` prints the same, from the target that the
+plugin's provider declares.
+
+**5. Change it.** Set `GREETING` in `src/lib.rs` to `"good morning\n"`, run
+`cargo build` in `hello`, and `heph run //app:hi --cat-out` in `example` again: it
+prints `good morning`. Each run of heph loads the library anew, so there is
+nothing to install or restart.
+
+This driver's targets run each time, because a `TargetDef` isn't cached unless it
+says so, with `def.cache = CacheConfig::on(true)` (of
+`plugin_sdk::driver::targetdef`). From then on a target runs again only when its
+key moves, and your code is in no key: put all that the output depends on in
+`def.hash`, the plugin's `options:` among it, with a version that you raise when
+the code writes something else. While you try things out, `heph run --force` runs
+it anyway.
+
+To publish it, point the manifest at release builds and run
+`heph tool plugin pack .` (see [`pack`](#pack)). It needs the library of every
+variant that the manifest names, so collect them first, or leave a platform out.
+
+### When it goes wrong
+
+**An error** that `run` returns fails the target with its text, and heph exits 1.
+heph shows the text as you wrote it, so put no secret in it:
+
+```
+✗ //app:hi
+  no greeting
+```
+
+**A panic** in a method that heph calls does the same. heph and its other targets
+go on:
+
+```
+✗ //app:hi
+  plugin `hello` panicked in driver `hello.greet` during run(//app:hi): lost it (HEPH_LOG=info,plugin_sdk::seam_panic=debug logs where it panicked)
+```
+
+With that `HEPH_LOG`, a line above it has `location=src/lib.rs:89:9`. No setting
+prints a backtrace: use a debugger for that. Don't build with `panic = "abort"`:
+a panic then ends heph.
+
+**Logs.** Use `tracing`. The lines go to heph's own log, on stderr:
+`tracing::info!("wrote it")` prints ` INFO wrote it plugin=hello`. `info` and
+above is shown; `HEPH_LOG=info,hello=debug` adds your `debug!` lines. The name in
+both is the crate's (with `_` for `-`), not the plugin's. Don't use `println!`: it
+writes into heph's stdout, where `--cat-out` and `--json` write too.
+
+**A debugger.** The library runs inside heph's process, so start heph under it, in
+the workspace (`example`). A breakpoint in a library that isn't loaded yet is
+`pending` until heph loads it. Name the file with your crate's directory, because
+many crates have a `src/lib.rs`:
+
+```console
+$ rust-lldb -- heph run --no-tui --force //app:hi
+(lldb) breakpoint set --file hello/src/lib.rs --line 87
+(lldb) run
+Process 72971 stopped
+* thread #42, name = 'heph-plugin-worker', stop reason = breakpoint 1.1
+```
+
+**Tests.** Test your own functions with `cargo test`, as in any crate. For the
+plugin as a whole, use `heph tool plugin check .` and `heph run` in a small
+workspace such as `example`: they load the library as your users' heph does.
+heph's crate `plugin-testkit` is for the plugins in heph's own tree. It makes
+heph's types exhaustive, so code compiles under it that
+[a later heph breaks](#what-can-change-in-a-later-heph-without-breaking-your-plugin).
+
+### What is in the library
+
+This is `src/lib.rs` of `crates/plugin-smallest` without its imports and
+its provider, `Hello`:
+
+```rust
+plugin_sdk::export!(PluginDef::new(build));
+
+pub fn build(cx: CreateCx) -> anyhow::Result<Plugin> {
+    let driver = format!("{}.greet", cx.name);
+    Ok(Plugin::new()
+        .driver(Arc::new(Greet))
+        .provider(Arc::new(Hello { driver }))
+        .function(PluginFnDef::new(
+            "greeting",
+            FnSignature::returning(ParamType::String),
+            Arc::new(Greeting),
+        )))
+}
+
+const GREETING: &str = "hello\n";
+
+struct Greeting;
+
+#[async_trait]
+impl PluginFn for Greeting {
+    async fn call(&self, _: &FnCallContext<'_>, _: FnArgs) -> anyhow::Result<FnOutcome> {
+        Ok(Value::String(GREETING.to_owned()).into())
+    }
+}
+
+/// Writes the greeting to the file `greeting` of the target's package.
+struct Greet;
+
+#[async_trait]
+impl ManagedDriver for Greet {
+    fn config(&self, _: ConfigRequest) -> anyhow::Result<ConfigResponse> {
+        Ok(ConfigResponse::new("greet"))
+    }
+
+    fn schema(&self) -> DriverSchema {
+        DriverSchema::default()
+    }
+
+    async fn parse(
+        &self,
+        request: ParseRequest,
+        _: &(dyn Cancellable + Send + Sync),
+    ) -> anyhow::Result<ParseResponse> {
+        let addr = request.target_spec.addr.clone();
+        let file = Path::new(Content::FilePath(format!("{}/greeting", addr.package)));
+        let mut def = TargetDef::new(addr);
+        // The output group with no name.
+        def.outputs = vec![Output::new("", vec![file])];
+        def.hash = GREETING.into();
+        // What the target's `resources` declares. It is in no hash.
+        def.resources = Resources::from_config(&request.target_spec.config)?;
+        Ok(ParseResponse::new(def))
+    }
+
+    async fn apply_transitive(
+        &self,
+        request: ApplyTransitiveRequest,
+        _: &(dyn Cancellable + Send + Sync),
+    ) -> anyhow::Result<ApplyTransitiveResponse> {
+        Ok(ApplyTransitiveResponse::new(request.target_def))
+    }
+
+    async fn run<'a, 'io>(
+        &self,
+        request: ManagedRunRequest<'a, 'io>,
+        _: &(dyn Cancellable + Send + Sync),
+    ) -> anyhow::Result<ManagedRunResponse> {
+        std::fs::create_dir_all(&request.sandbox_pkg_dir)?;
+        std::fs::write(request.sandbox_pkg_dir.join("greeting"), GREETING)?;
+        Ok(ManagedRunResponse::default())
+    }
+}
+```
+
+`Plugin::driver(driver)` and `Plugin::provider(provider)` add a component under
+the name that its own `config` says. That is the only place that names it: `greet`
+is `<plugin>.greet` to a BUILD file, and an empty name is `<plugin>` itself, which
+is what a provider usually has. A `config` that fails refuses the plugin.
+
+#### Hooks
+
+You can't write a hook yet. `Hook::on_event` takes a `BuildEvent`, which
+`plugin_sdk` doesn't name; only a plugin in heph's own tree gets at it. A later
+SDK can add the name without breaking a plugin.
+
+For when it does: a hook gets the events that `proto/protocol/event.proto` has a
+form for, and no others. Three kinds that a builtin hook sees have none in
+protocol number 1. What a plugin's hook sees in their place:
+
+| Not sent | What the hook sees |
+| --- | --- |
+| `RemoteCacheSkipped`: one target's lookup left out a remote cache, because of the credential that the cache needs | The target's `CacheOutcome`, without the reason. A cache that is off for the whole run is told, once, by `RemoteCacheDisabled` |
+| `CredentialRefresh`: heph renewed a credential while a target ran, or failed to | Nothing of the renewal. If the run fails, its `TargetEnd` as for any other failure |
+| `InvocationStart`: an entrypoint's program is about to start | Nothing that says so, `ExecuteStart` neither. What heph builds for it first is told as in any build |
+
+### What can change in a later heph without breaking your plugin
+
+A later `plugin_sdk` can add a field to a struct, a variant to an enum, a method
+to a trait, and a name. Your code goes on compiling, because the compiler holds
+you to three things now:
+
+- Make a struct with its constructor, and set the rest with `with_…` or by
+  assigning to the field: `TargetDef::new(addr).with_labels(labels)`. A literal
+  (`TargetDef { … }`, also with `..Default::default()`) doesn't compile.
+- Take a struct apart with a `..`.
+- Give a `match` on an enum of heph's a `_` arm.
+- A variant that has fields is like a struct: make it with its function
+  (`CodegenMode::in_place(true)`), and match it with a `..`.
+
+`crates/plugin-smallest/src/grows.rs` does each of these once.
+
+A new trait method comes with a body, so your `impl` needs no change.
+
+A few types stay as they are for ever, and can be matched in full: `Exit` and
+`Disposition`, for example.
 
 ## Authoring a Starlark plugin
 
@@ -660,6 +984,9 @@ Current limits:
 
 ### The development loop
 
+For a native plugin, see
+[From an empty directory to a built target](#from-an-empty-directory-to-a-built-target).
+
 1. Write `plugin.json` with `local` assets and point `.hephconfig` at it with
    `path:`. Nothing to package, no checksum; edits show on the next run.
 2. Try it from an `example/` workspace with `heph query`, `heph validate` and
@@ -673,10 +1000,10 @@ Current limits:
 
 | Command | Does |
 | --- | --- |
-| `heph tool plugin list` | Every registered plugin: where it came from, its version, each component under the name a BUILD file uses and the host that runs it, each host with its `requires` and the kinds it runs, each `entries` key this heph skips, and each asset as start-up or lazy, fetched or not. A `local` plugin shows `local (live)`. Never fetches. |
+| `heph tool plugin list` | Every registered plugin: where it came from, its version, each component under the name a BUILD file uses and the host that runs it, each host with its `requires` and the kinds it runs, each `entries` key this heph skips, and each asset as start-up or lazy, fetched or not. A `local` plugin shows `local (live)`. A native plugin has a `status` line with the protocol number it shares with this heph: `ok`, or `partial` when a feature is off between the two, with one `off` line per feature: why, what comes of it, and which side to upgrade. A plugin that this heph refuses has a `refused` line, and one that does not load for another reason (its manifest cannot be fetched or read, an option is wrong) a `failed` line that says why; the others are still listed, and the command exits 0. A plugin whose manifest was not read is listed under where that is. It fetches what loading the plugins needs, and never a lazy asset. |
 | `heph tool plugin pack <dir>` | Publishes a development manifest (see below). |
-| `heph tool plugin add <manifest-url>` | Fetches the manifest, never an asset; checks it against this heph (each host and its `requires`, the entries, a variant of every start-up asset for this platform); prints its name, version, each host with what it provides and each `entries` key this heph skips; says that installing a plugin trusts its author with code execution; and writes the `url:` entry with the manifest's checksum into `.hephconfig`. A manifest it refuses writes nothing. |
-| `heph tool plugin check <dir\|manifest\|url>` | Everything `pack` checks, except that an `entries` key this heph does not know is listed as skipped, not refused; and lists the platforms each asset covers. It fetches the start-up assets of a url manifest and nothing else (a `local` plugin needs no fetch), then evaluates every module of a Starlark plugin and reports the first error with its `@<name>/<relpath>:<line>`. |
+| `heph tool plugin add <manifest-url>` | Fetches the manifest, never an asset; checks it against this heph (each host and its `requires`, the entries, a variant of every start-up asset for this platform); prints its name, version, each host with what it provides and each `entries` key this heph skips; says that installing a plugin trusts its author with code execution; and writes the `url:` entry with the manifest's checksum into `.hephconfig`, in the place of a release of that plugin that this heph refuses, or of its entry that has no checksum. It names the other entries that have none. A manifest it refuses writes nothing. |
+| `heph tool plugin check <name\|dir\|manifest\|url>` | Says what the plugin's connection to this heph is like: its status, and each feature that is off, as `list` does. A plugin that this heph refuses exits 1. Also everything `pack` checks, except that an `entries` key this heph does not know is listed as skipped, not refused; and lists the platforms each asset covers. It fetches the start-up assets of a url manifest and nothing else (a `local` plugin needs no fetch), then evaluates every module of a Starlark plugin and reports the first error with its `@<name>/<relpath>:<line>`. |
 | `heph tool resolve-plugins` | Loads every configured plugin, fetching its start-up assets; `--force` re-fetches them. |
 | `heph tool gc` | Among the rest, removes unused store entries (see [The plugin store](#the-plugin-store)). |
 
@@ -688,17 +1015,29 @@ sha256:…`. It appends the entry at the end of the `plugins:` list, keeping
 the rest of the file as written, and writes only if the file parses back with
 exactly that entry added; otherwise it prints the entry to paste. A plugin of
 that name already loaded is refused: remove its entry first to pin another
-version. It has no `--json`: `heph tool plugin list --json` shows the plugin
+version. A `url:` entry whose plugin this heph refuses is replaced: it gets the
+new url and checksum, and its `options:` and every comment stay (`replaced in
+<config file>: …`). A profile overrides an entry by repeating its url, so the
+entry is replaced in `.hephconfig` and in the file of each profile in
+`HEPH_PROFILES`; `add` names any other profile that still has the old one. A
+`path:` entry is never replaced. It has no `--json`: `heph tool plugin list --json` shows the plugin
 once added.
 
-`check` takes a plugin directory, its manifest, or a published manifest's
-url (fetched, at most 1 MiB). A manifest that does not parse, or that `pack`
+`check` takes a plugin of `plugins:` by its name, a plugin directory, its
+manifest, or a published manifest's url (fetched, at most 1 MiB). A bare name is
+the configured plugin first, checked with its `options:`, and then a path:
+write `./node` for the directory. A manifest that does not parse, or that `pack`
 would refuse, is an error. Otherwise it loads the plugin into an empty
-workspace and evaluates every module; text output lists each asset as
-`asset <name> start-up|lazy <platforms>` and ends with `loads, and every
+workspace and evaluates every module. Text output has a `status` line for a
+native plugin, with an `off` line for each feature that is off and a `not
+implemented` line for each that a component does without; lists each asset as
+`asset <name> start-up|lazy <platforms>`; and ends with `loads, and every
 module evaluates`. `--json` prints one record `{name, version, manifest,
 checksum, skipped_entries, assets: [{name, startup, platforms}], warnings,
-error}`: `skipped_entries` holds the `entries` keys this heph does not know,
+error, status, refused, hosts}`: `status` is `ok`, `partial`, `refused` or
+`failed` (it did not load, for the reason in `error`); `refused` and `hosts` are
+those of `heph tool plugin list --json`;
+`skipped_entries` holds the `entries` keys this heph does not know,
 `checksum` is set for a url only, a platform is `linux/amd64` or `all`, and
 `error` (`{at, module, message}`, `null` on success) is also the command's
 failure, so it exits non-zero after printing it.
@@ -738,8 +1077,25 @@ manifest):
 | --- | --- |
 | `<plugin>-<asset>.<ext>` | A platform-less asset |
 | `<plugin>-<asset>_<os>_<arch>.<ext>` | One platform's variant |
-| `<plugin>-plugin.json` | The published manifest: all-`url`, relative urls, encodings and checksums filled in, `manifest: 1`. `entries` are copied as written |
+| `<plugin>-plugin.json` | The published manifest: all-`url`, relative urls, encodings and checksums filled in, `manifest: 1`. `entries` are copied as written, but for a native host's `requires` (below) |
 | `<plugin>-plugin.json.sha256` | The manifest's checksum, `sha256:<hex>`, the value `.hephconfig` pins |
+
+A native plugin's development manifest can leave out the `requires` of
+`core.native`: `pack` opens this platform's library, which runs code of it, and
+writes [what the library requires](#what-a-library-requires) into the published
+manifest.
+
+- A `requires` that is written has to be the library's, or `pack` refuses it
+  and says what the library requires.
+- A library from before the protocol is refused, whatever is written: rebuild
+  it.
+- Where the library cannot be opened (no variant for this platform, or
+  something it is linked with is missing), a `requires` that is written is
+  published with a warning that it was not checked. Without one, or with one
+  that heph does not read, `pack` fails and names the platforms to pack on.
+
+Only `pack` fills it in. `check`, and a `path:` entry on the development
+manifest, still need it written: `heph tool probe-native <library>` prints it.
 
 The extension follows the encoding: `zstd` → `.zst`, `tar+zstd` →
 `.tar.zst`, `tar` → `.tar`. The `<plugin>-` prefix lets one GitHub release hold
@@ -773,8 +1129,10 @@ Warnings (a plain `http` url) go to stderr.
 A cdylib's release manifest is written by `tools/pluginmanifest`, never by
 hand. It reads what the manifest promises from the built library: the hidden
 `heph tool probe-native <library>` loads the library through `core.native` and
-prints `{"abi": "x.y.z", "kinds": [...]}`, which become the host's `requires`
-and the `entries` (each naming `lib`), so neither can drift from the library.
+prints `{"requires": {"protocol": [1, 1]}, "kinds": [...]}`, which become the
+host's `requires` and the `entries` (each naming `lib`), so neither can drift
+from the library. It refuses a library from before the protocol.
+`HEPH_PROTOCOL_*` changes nothing of what it prints.
 Its `--options` (the tool's `-options`) passes an `options:` map for a library
 whose create needs one. The tool (`go run .` inside `tools/pluginmanifest`;
 its header comment has full examples) has two modes:
@@ -816,20 +1174,38 @@ disk.
 - **A `local` native plugin's code is in no key**, as before; hence the
   remote-cache rule above.
 
+## Coming from an older heph
+
+heph refuses every plugin built before its plugin protocol. A command that
+loads the plugins fails and names each of them:
+
+```
+plugin "go" 0.9.0 (manifest <src>) was built before heph's plugin protocol. Replace its entry in .hephconfig: heph tool plugin add <url of a release made for this heph>
+```
+
+Run that command once per plugin, with the url of the new release's
+`<plugin>-plugin.json`. It changes the entry's url and checksum in each file
+the message names and nothing else, so `options:` stay. The order does not
+matter: `add` works while other plugins are still refused.
+
+- `heph tool plugin list` works too, and shows which plugins are left.
+- A profile (`ci.hephconfig`) with an entry of its own for the plugin has to
+  be in `HEPH_PROFILES` to be changed. `add` says so if it finds one that is
+  not: run the same command again with `HEPH_PROFILES=ci`.
+- A plugin with a `path:` entry is built here: rebuild or repack it.
+- `heph tool gc` and `heph tool resolve-plugins` fail with the same message
+  until every plugin is replaced, and remove nothing.
+
 ## Migrating from the old manifest
 
-The manifest format is new and breaking. A manifest without a `manifest`
-field is refused:
+The manifest format is new and breaking. A manifest released in the old one
+(no `manifest` field, and `artifacts`) is from before the protocol, as is one
+whose `core.native` `requires` is a version string. For a plugin's author:
 
-```
-plugin manifest <src> has no format version: it was published for an older heph; use a release of the plugin made for this one
-```
-
-- Use a release of each plugin published for this heph, and reinstall it with
-  `heph tool plugin add <manifest-url>`, which writes the new checksum. A
-  `url:` entry without `checksum:` is refused.
-- A cdylib must be rebuilt against this heph's plugin ABI (0.28.0) and its
-  manifest regenerated with `tools/pluginmanifest`.
+- A `url:` entry without `checksum:` is refused.
+- A cdylib must be rebuilt with an SDK that has the
+  [plugin protocol](PLUGIN_PROTOCOL.md) and its manifest regenerated with
+  `tools/pluginmanifest`.
 - The old `compressed` alternates are gone: each variant has one `encoding`.
 - `heph tool plugins` is now `heph tool plugin list`.
 - `HEPH_VERIFY_PLUGINS` does nothing.

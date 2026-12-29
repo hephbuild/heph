@@ -485,9 +485,9 @@ discredit every other number on the page.
 
 ## 7. Event-stream changes
 
-Each must earn its place for the TUI and telemetry too, not only for this hook — the host
-serde-JSON-encodes **every event per registered hook** at the emit chokepoint
-(`crates/plugin-stabby/src/load_stable.rs:826`), so every added field is paid ~160k times.
+Each must earn its place for the TUI and telemetry too, not only for this hook — heph encodes
+**every event for each hook of a loaded plugin** (`crates/plugin-host/src/hook.rs`), so every
+added field is paid ~160k times.
 
 ### 7.1 `ResultEnd` carries structured failure detail — **the blocking change**
 
@@ -539,43 +539,19 @@ FileFailed { file: String, entry: String, error: String, path: Vec<String> }
 
 ### Why retyping `error` was rejected
 
-`BuildEvent` is **already a live cross-process, cross-artifact boundary**, not the hypothetical one
-the module doc implies. `StableRemoteHook` serde-JSON-encodes every event to out-of-process hooks
-(`crates/plugin-stabby/src/load_stable.rs:826`), and `plugin-gh-cdylib` ships as its own release
-artifact pinned by manifest URL independently of the `heph` binary — so host/plugin version skew is
-a normal reachable state.
+`BuildEvent` is read by code that was built apart from this heph, in two places:
 
-A skewed pair still loads at `dlopen` (stabby's structural check covers only the
-`StreamItem { item: SVec<u8> }` envelope, which doesn't change). The break happens later, and the
-failure mode is the worst available:
+- **Session files** hold events as JSON, and an older or a newer heph reads them. Sibling fields with
+  `#[serde(default)]` are absent for the one and ignored by the other. `#[serde(default)]` is
+  load-bearing, not decoration: a field with a `deserialize_with`, or one that is no `Option`, is an
+  error where its key is missing.
+- **Hooks of loaded plugins** get events over the plugin protocol (`proto/protocol/event.proto`).
+  `plugin-gh-cdylib` is a release of its own, pinned by the url of its manifest, so heph and the
+  plugin differing in age is normal. A merged field never changes its type there. A new field or a
+  new kind of event is an addition with a feature of its own, and `drop` leaves it out for an older
+  plugin ([PLUGIN_PROTOCOL.md](PLUGIN_PROTOCOL.md)).
 
-```rust
-// crates/plugin-sdk/src/serve.rs
-Body::StreamItem(si) => serde_json::from_slice(&si.item).ok(),   // decode failure -> None
-...
-match decode_event_frame(&bytes) {
-    Some(ev) => hook.on_event(&ev),
-    None => break,                                                // ends the WHOLE stream
-}
-}
-hook.on_close();                                                  // hook thinks the build ended fine
-```
-
-**One undecodable frame silently truncates that hook's entire event stream**, and `on_close` then
-fires as if the build had finished normally. No error surfaces anywhere. Worse, it is conditional
-on a *failure* occurring — a green build with a skewed pair looks perfectly healthy, so it passes
-every smoke test and breaks in the field on exactly the red builds this feature exists to diagnose.
-
-The sibling shape is additive in both directions:
-
-| | Result |
-|---|---|
-| old host → new plugin | keys absent; `#[serde(default)]` fills `None`; decodes fine, no richer detail |
-| new host → old plugin | serde ignores unknown fields (no `deny_unknown_fields` on the enum); decodes fine, zero regression |
-| matched | full detail |
-
-`#[serde(default)]` is load-bearing, not decoration: a bare `Option<T>` field is **not**
-absent-tolerant under `serde_derive` — a missing key is an error without it.
+Sibling fields fit both. A retyped `error` fits neither.
 
 ### Two constraints on the shape
 
@@ -586,18 +562,7 @@ absent-tolerant under `serde_derive` — a missing key is an error without it.
   part of `LogTail` down into `hcore` and re-export it from `crates/plugin`.
 - **The doc previously claimed telemetry reads this field.** It doesn't —
   `collector.rs::observe_event` only counts variant occurrences, it never inspects `.error`. The
-  real exposure is the out-of-process hook seam above.
-
-### Two follow-ups this surfaced (not part of the reporting work)
-
-1. **`crates/core/src/events.rs` is in no ABI watch set.** `scripts/abi-check.sh` guards
-   `crates/plugin-stabby/src/abi.rs` as a hard path and `proto/plugin/v1` as a warn-only glob;
-   `events.rs` crosses the same dlopen'd seam and produces **zero** CI signal. Nothing forces a
-   change here to be reviewed as a wire change, so this class of break will recur.
-2. **Adding a `BuildEventKind` variant has the same failure characteristic.** The enum is
-   `#[serde(tag = "type")]`; an old plugin meeting an unknown tag fails to decode and truncates its
-   stream by the same path. A `#[serde(other)] Unknown` catch-all variant would make unknown kinds
-   skippable rather than fatal. Pre-existing fragility, worth its own fix.
+  real exposure is the two readers above.
 
 ### 7.2 `MissReason` on cache-miss events + one-shot `CacheConfig`
 
@@ -988,15 +953,11 @@ seam. Do not put summary-content assertions there.
 - **Where the `LogTail` plain data lives** — a serde mirror in `hcore::events`, or move
   `LogTail`'s data part down into `hcore` and re-export it from `crates/plugin`? Either satisfies
   the layering; §7.1 does not pick one.
-- **Whether the two follow-ups in §7.1 are taken now or tracked** — adding `events.rs` to
-  `abi-check.sh`, and the `#[serde(other)] Unknown` catch-all variant. Both are pre-existing
-  fragility this work surfaced rather than caused.
 
 ### Settled
 
 - **`ResultEnd` gains sibling `#[serde(default)]` fields; `error` keeps its type.** Ruled by
-  `compatibility` (§7.1) — retyping it would silently truncate a skewed plugin's whole event
-  stream, and only on builds that fail.
+  `compatibility` (§7.1) — session files and loaded plugins of another age read it.
 - `built` → **`executed`**, in both the GHA output and the TUI (the `BuildState::built` field, the
   fallback render at `progress.rs:1092`, and the stale doc comment at `progress.rs:2050` that
   advertises a header the code no longer produces).

@@ -1299,7 +1299,7 @@ protocol is the presenter's. The host knows only that it is HTTP/1.1.
   the helper's token in an env value, a file or a section entry; a helper
   registered but never handed over needs no route). Before the command
   starts, heph asks the target's runner, for each such endpoint, whether a
-  process inside it can reach it (`ExecRunner::route_to_client`,
+  process inside it can reach it (`HostRoute::route_to_client`,
   [docs/EXEC_RUNNERS.md](EXEC_RUNNERS.md#the-builtin-runners)). A target
   with no runner runs here and reaches them. When the runner says it has no
   route, the run is **refused** before anything runs, and nothing is cached:
@@ -3375,45 +3375,21 @@ forced under each and compare — which is a short CI script rather than a flag.
   that name it, never run on its own, and the error points at `heph auth
   explain //auth:c`.
 
-## ABI
+## In a loaded plugin
 
-`ABI_SEMVER` 0.8.0 → 0.9.0. `RunRequest`/`ManagedRunRequest` gained
-`repeated CredentialMount credentials` — additive and cold-path, so an old plugin
-still loads. It should nonetheless be rebuilt: an old driver drops the mounts and
-runs its target with no identity, which either fails much later with a message
-from someone else's SDK or succeeds against whatever ambient identity the host
-had. Nothing is silently wrong in the *cache* — a credential contributes nothing
-to any hash in either direction — what is lost is the identity itself.
+Presenters and sources of a plugin library cross the plugin protocol
+([PLUGIN_PROTOCOL.md](PLUGIN_PROTOCOL.md)); `proto/protocol/credential.proto` has
+their messages and the rules for the secrets in them.
 
-`ABI_SEMVER` 0.24.0 → 0.25.0, a break: presenters and source kinds cross the
-seam. `PluginComponents` gained `presenters` and `sources`, so
-`MIN_PLUGIN_ABI` rose with it and every cdylib must be rebuilt. A call is a
-frozen `invoke(method, bytes)`: the request is the `hplugin::credential` type
-as JSON and the reply an envelope of the JSON answer or a `plugin.v1.Error`
-(`plugin_stabby::credential_wire`), so a later method is a new id, not a layout
-change. In this plugin interface a call that is asynchronous inside heph is
-still answered in place when it goes to a presenter, or asks a source what it
-yields or how it signs in: the plugin returns the answer from the call itself,
-so a cancel is seen only once it has returned. A presenter's declaration is
-read once, at load.
-A source's probe and acquire get a context the host answers (the workspace
-root, an environment lookup, a program lookup, a command run through the
-host's exec runner), so a cdylib source neither spawns a process nor reads the
-process environment. `crates/plugin-stabby/ABI_VERSIONING.md` has the entry.
-
-Within 0.25.0, a presenter gained `check` (method 6: its parse-time config
-check and the claims it makes), and its declaration the kinds it defines, the
-content selectors, env prefixes and names it reserves, `uniform_claims` and
-`env_claim`; all are JSON with defaults, so a presenter that declares none
-reads as declaring nothing and checking nothing.
-
-Within 0.26.0 (never released apart; the conditions are in
-`ABI_VERSIONING.md`), a source may sign in itself: source ids 4
-(`SOURCE_SIGN_IN`, at parse) and 5 (`SOURCE_LOGIN`), and context ids 6–12
-(the state directory, read, write, remove, the stored choice, the terminal
-and a choice). A plugin answers id 4 `None` unless its source signs in, and
-an error there is the declaration's: the host never reads one as "no
-sign-in".
+- A driver gets a target's credentials in `RunRequest.credentials`, already
+  presented.
+- A presenter says once, when it is loaded, which kinds it defines and which
+  content selectors, env prefixes and names it reserves.
+- A source asks heph for what it needs: an environment variable, a program, a
+  command run through heph's exec runner, and the files of its own state. So it
+  neither starts a process nor reads the process's environment itself.
+- A source that signs in by itself has the ability `credential_source.sign_in`.
+  `heph auth login` says of any other that it cannot.
 
 `example/credential/` is a worked package: a two-source chain, a credential whose
 source is a target, and a build step that leaks its own token so the redaction is

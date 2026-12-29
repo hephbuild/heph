@@ -33,7 +33,7 @@ A test belongs there only if an in-process test *cannot* cover it — not merely
 
 Qualifying seams:
 
-- **Dynamic loading** — `dlopen` of a real cdylib, ABI negotiation across the plugin seam, manifest/checksum resolution. In-process tests construct the plugin directly through generics and never cross the seam.
+- **Dynamic loading** — `dlopen` of a real cdylib by the shipped binary, from its manifest. The plugin protocol itself does not qualify: `plugin-testkit` runs a plugin over it in process, without a library.
 - **The terminal** — the interactive TUI engages only when stderr is a tty, so a linked test always takes the CI line backend and passes vacuously. Assert on vt100-parsed cells, never on raw escape bytes. Terminal restore on exit is the highest-value assertion: a TUI that leaves the alternate screen behind wrecks the user's shell while every non-PTY test stays green.
 - **The process** — exit codes, signal handling, and whether the shipped binary launches at all (dyld/glibc resolution, weak-linked libfuse, the macOS libiconv rewrite). These only fail at `execve`.
 

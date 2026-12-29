@@ -81,12 +81,15 @@ role = "${read://…}"      Input{hashed:true,           role = "arn:aws:iam::�
 
 WHAT EACH HASH SEES
                           def hash                     hashin
-                          the reference, verbatim      the producer's hashout
+                          that a `read` stands there   the producer's hashout
                           never the resolved value     via the ordinary dep path
 ```
 
 The def hash covers the **unresolved** reference, which is what keeps
-`heph query` and `heph inspect def` from triggering a build. The producer's
+`heph query` and `heph inspect def` from triggering a build. Of a `read` or a
+`src` it holds the kind alone, not the address: a producer that is renamed and
+writes the same bytes moves no key. A `runtime_read` keeps its address there,
+since what it reads is in no key ([`CACHE_KEYS.md`](CACHE_KEYS.md)). The producer's
 content still reaches `hashin`, because `hashin` is the def hash plus the hashouts
 of hashed inputs. **No new hashing rule is introduced at any point** — the correct
 behaviour is a structural consequence of where the work happens rather than a rule
@@ -458,15 +461,16 @@ Where it is refused at parse, with a message that names it:
 - every field that takes no reference at all: `out`, `deps`, `runner`, names, and
   a dependency's `transitive`.
 
-A target whose config carries a `${runtime_read:}` folds a constant marker,
-`runtime_read/1`, into its def hash. A heph that predates the form passes the
-reference through as literal text and — since the edge adds nothing to `hashin` —
-would otherwise compute the same key, and could put an artifact stamped with the
-literal text into a shared cache. Targets without the form keep their keys.
+A target's key says which kinds of reference its options hold
+([CACHE_KEYS.md](CACHE_KEYS.md#the-bytes)). A heph that does not know a kind
+passes the reference through as literal text. Without that part it could compute
+the same key, and put an artifact stamped with the literal text into a shared
+cache.
 
-`${read:}` and `${runtime_read:}` of one producer on one target are two edges: the
-hashed one keeps the producer's content in the key, whatever order they are
-written in.
+Every reference that names a target is an input of its own, one for each place it
+is written in, also when two name the same producer. `${read:}` and
+`${runtime_read:}` of one producer are therefore two inputs, and the hashed one
+keeps the producer's content in the key. The producer is built and read once.
 
 ## Freshness, and the bootstrap cycle
 
@@ -588,24 +592,22 @@ discoverability rather than capability; `inspect deps` "via" lines and
 live, and is the cheapest to add because none of them sits in a `Hash` impl
 shared with a hot path.
 
-## ABI
+## In a loaded plugin
 
-`ABI_SEMVER` 0.9.0 → 0.10.0. `RunRequest`/`ManagedRunRequest` gained
-`map<string, string> deferred`; `Schema` gained `bool accepts_deferred`. Both
-additive and cold-path.
+A plugin's driver says of each option whether it takes a reference
+(`SchemaField.deferred`), and gets the values with the run
+(`RunRequest.templates`). A driver's `String` decoder rejects nothing, so it would
+read `"${read://infra:role-arn}"` as a literal and run the target with the
+reference text as the value. Where no option of a driver says `deferred`, heph
+refuses the reference at parse instead — loudly, naming the driver.
 
-The bump exists for the schema field. An old plugin's `String` decoder rejects
-nothing, so it would read `"${read://infra:role-arn}"` as a literal and run the
-target with the reference text as the value. `accepts_deferred` decodes as `false`
-for anything that has not said otherwise, so the host refuses the reference at
-parse instead — loudly, naming the driver.
-
-The reservation also closes the reverse direction: if a driver ever changes a field
+That also closes the reverse direction: if a driver ever changes a field
 back from `Deferred<String>` to `String`, a BUILD file containing a reference fails
-loudly rather than silently using the literal. And `Deferred<T>`'s `Hash` delegates
-to the raw text, so retyping an existing field leaves its def hash byte-identical —
-without that, every target of that driver invalidates on upgrade and a mixed fleet
-double-populates the shared remote.
+loudly rather than silently using the literal. `Deferred<T>`'s `Hash` covers the
+option by its parts, and of a `${read:}` or a `${src:}` only the word: which content
+fills which place is in the key's record of that input, so renaming a producer
+rebuilds nothing. A `String` hashes otherwise, so retyping an existing field moves
+the def hash of every target of that driver.
 
 `example/deferred/` is a worked package: two producers, one `exec` consumer, and
 the two `heph inspect hashin` runs that show the key deriving from what the value

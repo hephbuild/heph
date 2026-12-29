@@ -7,7 +7,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 This project uses [devenv](https://devenv.sh) for reproducible development environments. All development should happen inside the devenv shell.
 
 ```bash
-devenv shell        # enter the dev shell (provides Rust toolchain, buf, protoc plugins)
+devenv shell        # enter the dev shell (provides Rust toolchain, Go, buf)
 ```
 
 ### Build cache
@@ -16,7 +16,7 @@ Every `rustc` invocation goes through [kache](https://github.com/kunobi-ninja/ka
 (`RUSTC_WRAPPER`, set in `devenv.nix` — so it applies in CI too, which runs inside
 this shell). It replaced sccache, which by design cannot cache "crates that invoke
 the system linker" — `bin`, `dylib`, `cdylib`, `proc-macro` — i.e. the `heph`
-binary, the three plugin cdylibs, every proc-macro and every test harness.
+binary, the plugin cdylibs, every proc-macro and every test harness.
 
 - **Local** is a local-disk store only, at `~/.cache/kache` (Linux) or
   `~/Library/Caches/kache` (macOS), shared by every worktree. On a
@@ -138,14 +138,14 @@ tst                                  # run all tests (excludes bin-e2e)
 e2e                                  # binary end-to-end suite (see below)
 lint                                 # lint
 fix                                  # format & apply lint fixes
-gen                                  # regenerate protobuf bindings and the plugin protocol's code
+gen                                  # generate the plugin protocol's code (`tools/protogen`)
 ```
 
-The `gen` script is a devenv-provided alias, assume its present. It must be run at the beginning of all sessions, or after any `.proto` file changes before building. It regenerates the checkout it is run from (the cargo workspace around the current directory), not `$DEVENV_ROOT`, so in a worktree run it from inside the worktree; no `DEVENV_ROOT=` override is needed. It also runs `tools/protogen`, which writes the plugin protocol's code into two ignored `generated/` directories of `crates/plugin-abi`: run it after a change to `proto/protocol` or `tools/protogen` too (a build with `plugin-protocol` says so if you forget). A file that comes out the same is left alone, so running it again costs no rebuild.
+The `gen` script is a devenv-provided alias, assume its present. It must be run at the beginning of all sessions, and after a change to `proto/protocol` or `tools/protogen` (a build says so if you forget). It writes two ignored `generated/` directories of `crates/plugin-abi`, never committed. It regenerates the checkout it is run from (the cargo workspace around the current directory), not `$DEVENV_ROOT`, so in a worktree run it from inside the worktree; no `DEVENV_ROOT=` override is needed. A file that comes out the same is left alone, so running it again costs no rebuild.
 
-`tst` runs every pass with `--no-fail-fast` and exits non-zero if any failed, so one red test binary no longer hides the rest; extra args pass through to every pass. Each pass is `cargo nextest run` followed by `cargo test --doc`, because nextest does not run doctests. Locally `tst` is still the whole workspace (minus `bin-e2e`). Its body spelled out as `cargo test --workspace` or `cargo nextest run --workspace` is the same suite, and the gate holds it to the same `HEPH_FULL_SUITE=1` opt-in.
+`tst` is one `cargo nextest run`, then one `cargo test --doc`, because nextest does not run doctests. Both have `--no-fail-fast`, and it exits non-zero if either failed, so one red test binary does not hide the rest; extra args pass through to both. Locally `tst` is still the whole workspace (minus `bin-e2e`). Its body spelled out as `cargo test --workspace` or `cargo nextest run --workspace` is the same suite, and the gate holds it to the same `HEPH_FULL_SUITE=1` opt-in.
 
-- `TST_SCOPE` replaces the first pass's crate selection and nothing else, e.g. `TST_SCOPE='-p engine -p e2e' tst`. CI uses it to split the suite by platform (see "What CI runs where" below).
+- `TST_SCOPE` replaces the whole crate selection (`--workspace --exclude bin-e2e`), e.g. `TST_SCOPE='-p engine -p e2e' tst`. CI uses it to split the suite by platform (see "What CI runs where" below).
 - Only a test-name filter and `-- --exact|--skip|--ignored|--include-ignored|--nocapture` make sense as args. nextest rejects `-- --test-threads=N`; pass `-j N` before the filter instead.
 
 `crates/e2e` and the root package link their integration tests into **one binary each**, so a file is a module, not a `--test` target: `cargo test -p e2e --test e2e clean::`, `cargo test --test root ci_gate::`. A few files stay separate binaries because they touch process-global state (`set_var`, re-exec, the child watcher); `tests/root/test_layout.rs` lists them and fails on a file that is neither declared in its `main.rs` nor on that list.
@@ -188,6 +188,7 @@ It builds `--release`, so it is slow and disk-hungry on a cold tree. Don't run i
 - **bin-e2e** runs on all three, and gates only promotion to mainline. Artifacts reach the pre-release as each build finishes.
 
 - **`C layer`** runs the plugin interface's C layer under Miri and the sanitizers (`tools/c-layer/run.sh`, also by hand), only in a run that touches `tools/c-layer/paths.txt` or can't tell. `C layer` is a small job that reports the real ones, `C layer checks / …`, and is green when they were skipped on purpose. Never make another job depend on `c_layer_run`: its skip would skip that job.
+- **`Protocol frozen`** fails a PR that changes a merged part of the plugin protocol (`scripts/protocol-frozen.sh`, also by hand; what it holds is in `tools/protogen/src/frozen.rs`). It compares with `origin/master`, not with the PR's base. Like `C layer`, a small job reports the real one, `Protocol frozen checks`, which runs only when those files changed or the gate can't tell.
 
 macOS runners are scarce, so only `Build`, `Test`, `Binary E2E darwin/arm64` and, when it runs, `C layer checks` take one (`tests/root/ci_gate.rs` holds that list). `Lint darwin/arm64` runs on Linux: clippy never links, so `HEPH_LINT_TARGET=aarch64-apple-darwin lint` checks the macOS code from there, with zig as the build scripts' C compiler. That is the only cross lint; on a Mac, plain `lint` does the same check natively.
 
@@ -225,9 +226,10 @@ of that target's single output, resolved by the host at run.
 Two things to know going in. The host does **all** of it — the walk over
 `TargetSpec.config`, the edge it appends after `parse`, the substitution — because
 the two obligations a driver could have had both fail silently; a driver's whole
-diff is `String` → `Deferred<String>`. And the def hash covers the *unresolved*
-reference while `hashin` covers the producer's content, so `heph query` never
-builds and the consumer's key derives from what the value was derived from.
+diff is `String` → `Deferred<String>`. And the def hash covers only the *kind* of
+a `read` or `src` reference, never its address, while `hashin` covers the
+producer's content, so `heph query` never builds and renaming a producer moves
+no key. Only a `runtime_read` keeps its address there: what it reads is in no key.
 A reference is refused in anything that shapes the graph or identity, and a
 **runner spec is never deferrable**.
 
@@ -305,8 +307,8 @@ log kept, nothing cached; `ResultEnd.timed_out` is the typed signal), and like
 files). The clock covers only the target's process: a driver that arms the
 run's `RunClock` (`exec`/`bash`) starts it after the spawn and stops it at the
 exit, so staging inputs, runner preparation and collecting outputs are not
-timed. A driver that does not arm it, every cdylib's included, is timed over
-its whole `run`.
+timed. A loaded plugin's driver can arm it too. A driver that does not is timed
+over its whole `run`.
 
 ### The `template` driver
 
@@ -328,6 +330,13 @@ staged into the build sandbox unkeyed. `heph inspect hashin --inputs` says why.
 A dep with `cache.key_on = "inputs"` is keyed without having run here, so any
 new path that runs a target or hands out its files must call `Engine::realize`
 first, and never while holding that target's gateway.
+
+### Recorded keys
+
+`docs/CACHE_KEYS.md`, "A recorded key never changes". A red pin of a def hash, a
+key or a hashout (`key_golden_k4`, `recorded_hashes/`, the constants beside the
+drivers' tests) means the change is wrong: undo what moved it. Record a value
+again only when what the target builds changed.
 
 ### Cache locks and cleanup
 
@@ -401,6 +410,18 @@ plugin-derived identity is a `//@heph/plugin` asset target's hashout, which
 binds the file's out path to the store-key preimage taken from the manifest
 (checksum, encoding, executable, unpack versions), never to the url or the
 downloaded bytes. A mirrored release must not miss; a re-published asset must.
+
+### The plugin protocol
+
+heph and a loaded plugin exchange protobuf messages (`proto/protocol`) over a
+small C interface (`crates/plugin-abi/include/heph_plugin.h`). A plugin that was
+built once keeps loading, forever.
+
+Read `docs/PLUGIN_PROTOCOL.md` before touching either. The one thing to know
+going in: **what is on `origin/master` never changes, you only add**. An
+addition takes the next protocol number and a named feature that says what a
+side without it does. There is no version to bump and no routine break: a line
+in `crates/plugin-abi/protocol.exceptions` is the owner's decision alone.
 
 ### Failure outputs
 
@@ -652,7 +673,7 @@ Mechanical triggers — if the change touches it, consult. Not a judgment call.
 | Agent | Trigger | Consult at |
 |---|---|---|
 | `hermeticity` | New/changed `Driver` or `Provider`; anything feeding the input hash, def hash, or cache key; sandbox input/output declaration | **Design** and **review** |
-| `compatibility` | `proto/`; `crates/plugin-abi` or `ABI_SEMVER`; cache serialization / on-disk or remote-cache format; Starlark builtins or rule signatures; CLI command/flag/exit-code/`--json` shape | **Design** (before the format is fixed) and **review** |
+| `compatibility` | `proto/`; `crates/plugin-abi`, `heph_plugin.h` or a protocol number; cache serialization / on-disk or remote-cache format; Starlark builtins or rule signatures; CLI command/flag/exit-code/`--json` shape | **Design** (before the format is fixed) and **review** |
 | `perf-measurement` | Change lands on a hot path (result/spec resolution, hashing, cache read, provider walk); a perf claim needs proof; something feels slower | **After** implementation, before commit |
 
 ### Rules

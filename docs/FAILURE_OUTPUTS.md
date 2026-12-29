@@ -277,15 +277,10 @@ left out when absent. A record written before `cause` existed has none. A
 cause from a newer heph that this one does not know reads as `unknown`. Both
 get the reason as written, with the detail under it.
 
-A cdylib driver's after-exit failure crosses the plugin ABI typed (0.22.0):
-`RunFailure` carries why its `failure_out` was not kept and why its
-write-back wrote nothing in fields of their own, and never among its
-error's frames. The host puts them back over the rebuilt error as the
-contexts a builtin driver's run carries, so a cdylib driver's after-exit
-failure gets the same lines of its own, and is not said again under the
-streamed line. A write-back fact of a kind this heph does not know, from a
-newer plugin, gets the generic row with its `cause` `unknown`, as a newer
-heph's cause does.
+For a loaded plugin's driver, heph itself collects `failure_out` and writes the
+fixes back, by the exit status that the plugin answers with (`RunFailure.exit`
+in `proto/protocol/run.proto`). So its failure gets the same lines as a builtin
+driver's.
 
 Neither fact is ever one of a diagnostic's causes, wherever it sits on the
 chain: a box's `- ` cause rows and `--json`'s `causes` leave it out, since
@@ -550,7 +545,8 @@ keys and `--jq` filters it, as on every command (`docs/JSON_OUTPUT.md`):
   rest counted, `+N more` in the box). An error that crossed the plugin
   seam keeps at most 64 of its frames: past that, its outermost and
   innermost frames, with `… N frames elided` between them, in the message
-  or as one of its causes (`crates/plugin-stabby/ABI_VERSIONING.md`, 0.22.0).
+  or as one of its causes (`ERROR_FRAMES_MAX` in
+  `crates/plugin-abi/protocol.limits`).
 - `credential_refresh` is what rewriting the target's presented credential
   files before they expire did while it ran, oldest first: its
   `credential_refresh` events, each as `run --json` carries it (see
@@ -570,6 +566,13 @@ keys and `--jq` filters it, as on every command (`docs/JSON_OUTPUT.md`):
   `inspect failure --json` carry it as `client_unreachable`
   (`docs/JSON_OUTPUT.md`); the text form does not print it apart, since the
   message says the same, then the presenter's remedy.
+- `plugin_feature_absent` is set for a target that needs a feature its plugin
+  and this heph do not have between them: `{plugin, version, feature, reason,
+  upgrade}`, `version` left out when no manifest gave one, `reason` a code
+  (`plugin_lacks_feature`), and `upgrade` the side whose upgrade helps, `heph` or
+  `plugin`, left out when neither does. `run --json` and `inspect
+  failure --json` carry it under the same name; the text form does not print
+  it apart, since the message says the same and what to do.
 
 **A target in a source file that did not evaluate** has no slot of its own:
 `heph inspect failure //d:t` answers with the file's slot instead. Then
@@ -727,10 +730,9 @@ This changes what existing targets do.
   gets a new def hash once and runs again on the first build after upgrading.
   plugin-go's def hashes do not move, `go_format` and the lint-fix driver
   included. Nothing else moves.
-- **Every plugin cdylib must be rebuilt.** Failure outputs moved the plugin
-  ABI to 0.21.0, and error reporting since to 0.22.0 (a failure's diagnostic
-  and after-exit facts cross it typed). The host refuses a plugin built
-  against an older ABI. See `crates/plugin-stabby/ABI_VERSIONING.md`.
+- **A plugin library built before the plugin protocol must be rebuilt.** heph
+  refuses it. One built with the protocol keeps loading
+  ([PLUGIN_PROTOCOL.md](PLUGIN_PROTOCOL.md)).
 - **An older heph removes a newer slot.** A heph from before this change reads
   a slot with `out/` or `fixes.txt` but no `log.txt` as litter and deletes it.
   Going back to an older heph can lose a failure kept by a newer one.

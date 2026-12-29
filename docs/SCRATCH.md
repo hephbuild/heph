@@ -81,7 +81,7 @@ A reference becomes an `Input` with `hashed: false, runtime: false`:
 
 `runtime: false` inputs are filtered out of `LinkedTargetDef`. That is what makes
 the reference a pure edge, and also why the resolved mount cannot travel back to
-the driver on that input — see *Crossing the plugin ABI*.
+the driver on that input — see *Crossing the plugin protocol*.
 
 ## Author surface
 
@@ -126,7 +126,7 @@ result(addr)
   → acquire_credentials      material in memory; a producer source builds here
   → acquire_scratch          locks taken, lineage resolved, remote pulled if cold
   → worker permit            <- after the lock, deliberately
-  → driver.run               mounts and env injected, past the ABI seam
+  → driver.run               mounts and env injected, past the plugin seam
   → guards dropped           the lock is held for the whole run
 ```
 
@@ -137,7 +137,7 @@ reason: a credential's producer source is a build, which may declare the same
 slot (see `docs/CREDENTIALS.md`). Before the permit, so a target queued on a contended slot holds no worker —
 which also makes the wait provably bounded.
 
-### Crossing the plugin ABI
+### Crossing the plugin protocol
 
 `RunRequest.scratch: Vec<ScratchMount>` — a dedicated field, not an input.
 
