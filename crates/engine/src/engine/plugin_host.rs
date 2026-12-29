@@ -476,7 +476,7 @@ impl Engine {
         // Once every plugin is in: a failed load turns nothing off. Said once,
         // and only when a configured write is lost.
         if let Some(why) = blocked_writes
-            && self.remote_caches.block_writes(why.clone())
+            && self.remote_caches.turn_uploads_off(why.clone())
         {
             tracing::warn!("{why}");
         }

@@ -1433,9 +1433,10 @@ pub struct RemoteCacheSet {
     /// Readable cache indices, fastest-first. Computed once (probe or load from
     /// disk) on first read.
     read_order: OnceCell<Vec<usize>>,
-    /// Set when a loaded plugin turned every write off for this engine (D30):
-    /// why, as the one line that says so. Reads are unaffected.
-    writes_blocked: OnceLock<String>,
+    /// Set when heph stopped uploading to the remote caches because a plugin
+    /// from a local file provides drivers or runners, whose code no cache key
+    /// covers. Holds the warning text. Downloads go on.
+    uploads_off: OnceLock<String>,
 }
 
 impl RemoteCacheSet {
@@ -1610,7 +1611,7 @@ impl RemoteCacheSet {
             home,
             config_hash,
             read_order: OnceCell::new(),
-            writes_blocked: OnceLock::new(),
+            uploads_off: OnceLock::new(),
         }))
     }
 
@@ -1635,7 +1636,7 @@ impl RemoteCacheSet {
             home,
             config_hash: String::new(),
             read_order: OnceCell::new(),
-            writes_blocked: OnceLock::new(),
+            uploads_off: OnceLock::new(),
         })
     }
 
@@ -1662,7 +1663,7 @@ impl RemoteCacheSet {
             home,
             config_hash: String::new(),
             read_order: OnceCell::new(),
-            writes_blocked: OnceLock::new(),
+            uploads_off: OnceLock::new(),
         })
     }
 
@@ -1780,23 +1781,24 @@ impl RemoteCacheSet {
     }
 
     /// Whether this engine writes to `cache`: its definition allows it and no
-    /// plugin has turned writes off.
+    /// plugin has turned uploads off.
     fn writes_to(&self, cache: &ConfiguredCache) -> bool {
-        cache.def.write && self.writes_blocked.get().is_none()
+        cache.def.write && self.uploads_off.get().is_none()
     }
 
-    /// Turns every write off for the rest of this engine's life, saying `why`.
-    /// Returns whether a write was configured to be turned off; the first
-    /// reason stands.
-    pub(crate) fn block_writes(&self, why: String) -> bool {
+    /// Stops uploads for the rest of this engine's life; `why` is the warning
+    /// text. Returns whether any cache was configured to be uploaded to; the
+    /// first reason stands.
+    pub(crate) fn turn_uploads_off(&self, why: String) -> bool {
         let had_writes = self.has_writable();
-        let _first = self.writes_blocked.set(why);
+        let _first = self.uploads_off.set(why);
         had_writes
     }
 
-    /// Why writes are off, if a plugin turned them off (D30).
-    pub fn writes_blocked(&self) -> Option<&str> {
-        self.writes_blocked.get().map(String::as_str)
+    /// The warning text, if a plugin's local drivers or runners turned uploads
+    /// off.
+    pub fn uploads_off(&self) -> Option<&str> {
+        self.uploads_off.get().map(String::as_str)
     }
 
     /// Whether any cache is readable — the gate for the download/read path.
@@ -3847,7 +3849,7 @@ mod tests {
             home,
             config_hash: String::new(),
             read_order: OnceCell::new(),
-            writes_blocked: OnceLock::new(),
+            uploads_off: OnceLock::new(),
         })
     }
 
@@ -4667,7 +4669,7 @@ mod tests {
             home: dir.path().to_path_buf(),
             config_hash: String::new(),
             read_order: OnceCell::new(),
-            writes_blocked: OnceLock::new(),
+            uploads_off: OnceLock::new(),
         });
 
         // More blob pulls than there are bulk slots, so the bulk half is
@@ -4790,7 +4792,7 @@ mod tests {
             home: dir.path().to_path_buf(),
             config_hash: String::new(),
             read_order: OnceCell::new(),
-            writes_blocked: OnceLock::new(),
+            uploads_off: OnceLock::new(),
         });
 
         let reads: Vec<_> = (0..CONCURRENCY)
@@ -5032,7 +5034,7 @@ mod tests {
             home,
             config_hash: String::new(),
             read_order: OnceCell::new(),
-            writes_blocked: OnceLock::new(),
+            uploads_off: OnceLock::new(),
         })
     }
 
@@ -5978,7 +5980,7 @@ mod tests {
             home: dir.path().to_path_buf(),
             config_hash: String::new(),
             read_order: OnceCell::new(),
-            writes_blocked: OnceLock::new(),
+            uploads_off: OnceLock::new(),
         };
 
         let blobs: Vec<(String, PathBuf)> = (0..BLOBS)

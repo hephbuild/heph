@@ -225,7 +225,7 @@ mod remote_writes {
             assert!(!u.trim().is_empty());
             assert_eq!(
                 e.remote_caches()
-                    .writes_blocked()
+                    .uploads_off()
                     .map(|w| w.contains("\"devdrv\"")),
                 Some(true)
             );
@@ -246,7 +246,7 @@ mod remote_writes {
         let pushed = objects(&ws.remote);
         let mine = local_driver_plugin(&ws.plugins, "mine", true);
         let e = engine(&ws.root, &ws.remote, &ws.store, std::slice::from_ref(&mine));
-        assert_eq!(e.remote_caches().writes_blocked(), None);
+        assert_eq!(e.remote_caches().uploads_off(), None);
         run_drain(&e, "//pkg:u").await;
         drop(e);
         assert!(objects(&ws.remote) > pushed, "//pkg:u was pushed");
@@ -263,11 +263,7 @@ mod remote_writes {
         .expect("write BUILD");
         let theirs = local_driver_plugin(&ws.plugins, "theirs", false);
         let e = engine(&ws.root, &ws.remote, &ws.store, &[mine, theirs]);
-        let why = e
-            .remote_caches()
-            .writes_blocked()
-            .expect("blocked")
-            .to_owned();
+        let why = e.remote_caches().uploads_off().expect("blocked").to_owned();
         assert!(
             why.contains("\"theirs\"") && !why.contains("\"mine\""),
             "{why}"
