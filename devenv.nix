@@ -284,6 +284,7 @@ let
     "plugin-abi"
     "plugin-link-native"
     "plugin-sdk"
+    "plugin-smallest"
     "plugin-stabby"
     "plugin-host"
     "plugin-go-cdylib"

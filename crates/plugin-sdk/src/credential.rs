@@ -17,8 +17,8 @@
 //! which runs the command through its exec runner. A source here spawns
 //! nothing and reads no environment of its own.
 
-use crate::seam_panic;
 use crate::old_serve::cdylib_runtime_handle;
+use crate::seam_panic;
 use anyhow::Context as _;
 use hplugin::credential::sign_in::state_bytes;
 use hplugin::credential::source::{

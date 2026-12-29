@@ -367,9 +367,11 @@ pub fn load(
         // discard instead of forwarding every event. Same older-SDK tolerance; a
         // plugin without it, or a host that set no filter, forwards everything.
         let set_filter = optional_entry::<SetLogFilterFn>(&lib, SET_LOG_FILTER_SYMBOL, path);
-        if let (Some(set_filter), Some(bytes)) =
+        if let (Some(set_filter), Some(filter)) =
             (set_filter, hplugin_host::logs::plugin_log_filter())
         {
+            // The new interface's message has the old one's fields and numbers.
+            let bytes = buffa::Message::encode_to_vec(&filter);
             set_filter(stabby::vec::Vec::from(bytes.as_slice()));
         }
         // Hand the plugin the host's supervisor client. The plugin's own copy of

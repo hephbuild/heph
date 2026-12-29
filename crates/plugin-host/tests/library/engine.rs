@@ -181,7 +181,7 @@ pub(super) fn built_in(
             sources,
             cache_backends,
             off,
-            connection,
+            connection: _,
             hold,
         } = load(&library(), &given, Handle::current()).expect("a plugin");
         let drivers = drivers.into_iter();
@@ -202,10 +202,6 @@ pub(super) fn built_in(
                 hosts: Vec::new(),
                 holds: vec![Arc::new(hold)],
                 left_out: left_out.collect(),
-                connections: connection
-                    .map(|connection| ("core.native".to_owned(), connection))
-                    .into_iter()
-                    .collect(),
             })
         };
         engine.register_plugin(name, parts).expect("a plugin");

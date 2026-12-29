@@ -104,6 +104,8 @@ pub(crate) fn validate(
         pty: _,
         // No effect, accepted: only a target's consumers read it.
         transparent: _,
+        // Used: the config's references were checked by it.
+        strict_references: _,
         // Not a declaration: the driver's digest.
         hash: _,
     } = def;

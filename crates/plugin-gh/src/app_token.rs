@@ -650,7 +650,7 @@ impl CredentialSource for AppTokenSource {
         NAME
     }
 
-    fn yields(
+    async fn yields(
         &self,
         config: &serde_json::Value,
         _kinds: &[MaterialKindDecl],

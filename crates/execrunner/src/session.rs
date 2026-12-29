@@ -955,8 +955,7 @@ mod tests {
             launch_env: BTreeMap::from([("UP".to_string(), up.display().to_string())]),
             ..SessionConfig::default()
         };
-        let runner =
-            SessionRunner::with_socket_root(root.path().to_path_buf(), root.path().to_path_buf());
+        let runner = SessionRunner::with_socket_root(root.path().to_path_buf());
         let ctx = RunnerCtx {
             addr: "//r:r",
             fingerprint: "fp",

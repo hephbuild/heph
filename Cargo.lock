@@ -1853,11 +1853,9 @@ dependencies = [
  "plugin-go",
  "plugin-k8s",
  "plugin-oci",
- "plugin-reflector",
  "plugin-sdk",
  "plugin-stabby",
  "plugin-store",
- "proc",
  "serde_json",
  "serde_yaml",
  "sha2 0.11.1",
@@ -1947,8 +1945,6 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "borsh",
- "buffa",
- "buffa-descriptor",
  "builtins",
  "cache-objstore",
  "chrono",
@@ -1971,7 +1967,6 @@ dependencies = [
  "hyper-util",
  "indexmap",
  "libc",
- "libloading",
  "lock",
  "model",
  "object_store",
@@ -1983,11 +1978,9 @@ dependencies = [
  "plugin-exec",
  "plugin-host",
  "plugin-query",
- "plugin-sdk",
  "plugin-stabby",
  "plugin-store",
  "proc",
- "protogen",
  "quick_cache",
  "r2d2",
  "r2d2_sqlite",
@@ -2005,7 +1998,6 @@ dependencies = [
  "similar",
  "smallvec",
  "sqlite",
- "stabby",
  "stacker",
  "strsim 0.11.1",
  "tar",
@@ -2804,6 +2796,7 @@ dependencies = [
  "serde_yaml",
  "shlex",
  "signal-hook-registry",
+ "syn 3.0.10",
  "tar",
  "telemetry",
  "tempfile",
@@ -5535,10 +5528,12 @@ dependencies = [
  "plugin-abi",
  "plugin-buildfile",
  "plugin-exec",
+ "plugin-host",
  "plugin-link-native",
  "plugin-sdk",
  "proc",
  "sandboxfuse",
+ "semver",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -5702,7 +5697,6 @@ dependencies = [
  "plugin-abi",
  "plugin-host",
  "plugin-reflector-cdylib",
- "plugin-stabby",
  "proc",
  "rustix",
  "serde_json",
@@ -5729,7 +5723,6 @@ dependencies = [
  "plugin-sdk",
  "serde_json",
  "serde_yaml",
- "stabby",
 ]
 
 [[package]]
@@ -5763,6 +5756,13 @@ dependencies = [
  "tracing-core",
  "tracing-log",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "plugin-smallest"
+version = "0.1.0"
+dependencies = [
+ "plugin-sdk",
 ]
 
 [[package]]
@@ -5817,7 +5817,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "buffa",
  "core",
  "execrunner",
  "futures",
@@ -5825,11 +5824,8 @@ dependencies = [
  "model",
  "object 0.41.0",
  "plugin",
- "plugin-abi",
  "plugin-devenv",
  "plugin-go",
- "plugin-sdk",
- "plugin-stabby",
  "serde_json",
  "tempfile",
  "testkit",

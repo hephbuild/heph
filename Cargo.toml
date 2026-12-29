@@ -279,6 +279,8 @@ fuse-sandbox = ["hsandboxfuse/fuse-sandbox"]
 mach2 = "0.7"
 
 [dev-dependencies]
+# Reads the C layer's sources (`tests/root/c_layer_gate.rs`).
+syn = { version = "3", features = ["full"] }
 tempfile = "3"
 # Splits sources into tokens for `tests/root/descriptors_gate.rs`.
 proc-macro2 = "1"

@@ -82,7 +82,7 @@ fn writes_a_runner(
         option.and_then(|v| v.as_str().map(ToOwned::to_owned))
     };
     if let Some(docker) = text("docker") {
-        let driver = hplugin_oci::pluginoci::runner::Driver::new();
+        let driver = hplugin_oci::pluginoci::runner::Driver::new(state_dir);
         return Ok(Some(Box::new(driver.with_docker_bin(docker))));
     }
     let Some(devenv) = text("devenv") else {

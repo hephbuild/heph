@@ -3204,6 +3204,7 @@ mod input_clash_tests {
             source_addr: parse_addr(addr).expect("addr"),
             filters: vec![],
             annotations: BTreeMap::new(),
+            hash: Default::default(),
         }
     }
 

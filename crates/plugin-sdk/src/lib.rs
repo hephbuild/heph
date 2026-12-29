@@ -257,33 +257,33 @@ mod create;
 mod ctx;
 mod guest;
 mod logsink;
-mod runnerhost;
-mod supervisor;
 #[path = "credential.rs"]
 mod old_credential;
 #[path = "serve.rs"]
 mod old_serve;
+mod runnerhost;
+mod supervisor;
 
 pub mod stabby {
     /// The shared stable-ABI contract (types crossing the cdylib boundary).
     pub use hplugin_stabby::abi;
 
     pub use crate::backend::{make_dyn_backend, named_cache_backends};
-    pub use crate::old_credential::{
-        encode_credential_decl, make_dyn_presenter, make_dyn_source, named_presenters,
-        named_sources,
-    };
     /// The plugin instance's handle on its host: `ctx.asset(name)` reads the
     /// plugin's own files in process.
     pub use crate::ctx::PluginCtx;
     pub use crate::guest::GuestExecutor;
     pub use crate::logsink::{install_log_filter, install_log_sink};
-    pub use crate::runnerhost::{install_runner_host, make_dyn_runner};
+    pub use crate::old_credential::{
+        encode_credential_decl, make_dyn_presenter, make_dyn_source, named_presenters,
+        named_sources,
+    };
     pub use crate::old_serve::{
         cdylib_runtime_handle, guest_functions, make_dyn_hook, make_dyn_managed_driver,
         make_dyn_plugin_managed_driver, make_dyn_plugin_provider, make_dyn_provider,
         make_plugin_functions, named_boxed_managed_driver, named_managed_driver,
     };
+    pub use crate::runnerhost::{install_runner_host, make_dyn_runner};
     pub use crate::supervisor::{install_supervisor, supervisor_sink};
 
     /// The cdylib create-entry config, and its decoder from the bytes the host
