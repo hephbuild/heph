@@ -3439,7 +3439,7 @@ impl RequestState {
             // than three.
             //
             // Lock order is `tracked` then `dep_dag`, and only ever that way:
-            // this is the sole place either is taken together, and `add_dep`
+            // only this function takes both together, and `add_dep`
             // touches nothing but the `DepDag` it is called on. Holding `tracked`
             // across the `dep_dag` wait does not cost a sibling anything real —
             // a sibling is resolving a *different* input, so its own check would
@@ -4973,6 +4973,17 @@ mod tests {
         Ok(())
     }
 
+    /// What a target only looks at is no dep of it, so an edge the other way closes no cycle.
+    #[test]
+    fn a_looks_edge_closes_no_cycle_with_a_dep_the_other_way() -> anyhow::Result<()> {
+        let (_dir, engine) = test_engine()?;
+        let root = engine.new_state();
+        let [a, b] = ["a", "b"].map(addr);
+        root.with_parent(a.clone()).speculative().track_dep(&b)?;
+        root.with_parent(b).track_dep(&a)?;
+        Ok(())
+    }
+
     #[test]
     fn test_dep_dag_rejected_edge_is_not_recorded() {
         // The membership index must only ever learn about edges `add_dep`
@@ -5241,6 +5252,130 @@ mod tests {
         assert_eq!(closing_attempts.load(Ordering::SeqCst), 64);
         assert_eq!(ok_count.load(Ordering::SeqCst), 0);
         assert_eq!(err_count.load(Ordering::SeqCst), 64);
+    }
+
+    /// Resolves each of `targets` (an address and its deps) under a state of
+    /// its own, spread over `threads` threads that start together, and returns
+    /// every edge's verdict.
+    fn track_at_once<'a>(
+        root: &Arc<RequestState>,
+        targets: &'a [(Addr, Vec<Addr>)],
+        threads: usize,
+    ) -> Vec<(&'a Addr, &'a Addr, Result<(), CycleError>)> {
+        let start = std::sync::Barrier::new(threads);
+        std::thread::scope(|s| {
+            let running: Vec<_> = (0..threads)
+                .map(|t| {
+                    let start = &start;
+                    s.spawn(move || {
+                        let mine: Vec<_> = targets
+                            .iter()
+                            .skip(t)
+                            .step_by(threads)
+                            .map(|(from, deps)| (from, deps, root.with_parent(from.clone())))
+                            .collect();
+                        let mut verdicts = Vec::new();
+                        start.wait();
+                        for (from, deps, state) in mine {
+                            verdicts.extend(deps.iter().map(|to| (from, to, state.track_dep(to))));
+                        }
+                        verdicts
+                    })
+                })
+                .collect();
+            running
+                .into_iter()
+                .flat_map(|t| t.join().unwrap())
+                .collect()
+        })
+    }
+
+    /// Every edge of a cycle offered at the same moment, each by another
+    /// thread: whichever comes last is refused, with the whole cycle, and no
+    /// other is. None refused is a build that hangs.
+    #[test]
+    fn a_cycle_whose_edges_arrive_at_once_loses_exactly_one() -> anyhow::Result<()> {
+        let (_dir, engine) = test_engine()?;
+        for (len, rounds) in [(2, 1000), (3, 500), (8, 300), (100, 50)] {
+            let names: Vec<Addr> = (0..len).map(|i| addr(&format!("n{i}"))).collect();
+            let targets: Vec<_> = (0..len)
+                .map(|i| (names[i].clone(), vec![names[(i + 1) % len].clone()]))
+                .collect();
+            for round in 0..rounds {
+                let root = engine.new_state();
+                let refused: Vec<_> = track_at_once(&root, &targets, len.min(8))
+                    .into_iter()
+                    .filter_map(|(_, _, verdict)| verdict.err())
+                    .collect();
+                assert_eq!(refused.len(), 1, "length {len}, round {round}");
+                assert_eq!(refused[0].path.len(), len + 1, "length {len}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Random edges from many threads: the graph never holds a cycle, every
+    /// accepted edge is in it, and every refused one would close a cycle in
+    /// it (edges are only ever added, so one that did when it was refused
+    /// still does).
+    #[test]
+    fn racing_edges_get_the_verdict_their_graph_gives() -> anyhow::Result<()> {
+        let (_dir, engine) = test_engine()?;
+        let names: Vec<Addr> = (0..60).map(|i| addr(&format!("n{i}"))).collect();
+        let mut rng = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut refusals = 0;
+        for _ in 0..100 {
+            let mut pick = || {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                names[(rng % 60) as usize].clone()
+            };
+            let targets: Vec<_> = (0..60)
+                .map(|_| (pick(), (0..4).map(|_| pick()).collect()))
+                .collect();
+            let root = engine.new_state();
+            let verdicts = track_at_once(&root, &targets, 8);
+            let dag = root.data.dep_dag.lock();
+            assert_topological(&dag);
+            for (from, to, verdict) in verdicts {
+                let (f, t) = (idx(&dag, from) as u32, idx(&dag, to) as u32);
+                match verdict {
+                    Ok(()) => assert!(dag.edges.contains(&edge_key(f, t)), "{from} → {to}"),
+                    Err(_) => {
+                        refusals += 1;
+                        assert!(reaches(&dag, t, f), "{from} → {to} closes no cycle");
+                    }
+                }
+            }
+        }
+        assert!(refusals > 100, "{refusals} refusals");
+        Ok(())
+    }
+
+    /// A target with no known dependency gets one while it runs: the cycle
+    /// that closes is found, through that edge and through a later one.
+    #[test]
+    fn a_dependency_found_during_a_run_closes_a_cycle_through_a_former_leaf() -> anyhow::Result<()>
+    {
+        let (_dir, engine) = test_engine()?;
+        let root = engine.new_state();
+        let [top, mid, leaf] = ["top", "mid", "leaf"].map(addr);
+        let from_top = root.with_parent(top.clone());
+        let from_mid = from_top.with_parent(mid.clone());
+        let from_leaf = from_mid.with_parent(leaf.clone());
+        from_top.track_dep(&mid)?;
+        from_mid.track_dep(&leaf)?;
+
+        let err = from_leaf.track_dep(&top).expect_err("leaf → top closes it");
+        assert_eq!(err.path, [top.clone(), mid, leaf, top]);
+
+        let late = addr("late");
+        from_leaf.track_dep(&late)?;
+        let from_late = from_leaf.with_parent(late);
+        assert!(from_late.track_dep(&addr("top")).is_err());
+        assert!(from_late.track_dep(&addr("other")).is_ok());
+        Ok(())
     }
 
     #[tokio::test]
