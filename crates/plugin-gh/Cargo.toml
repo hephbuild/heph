@@ -55,6 +55,8 @@ hplugin = { package = "plugin", path = "../plugin", features = ["test-support"] 
 tempfile = "3"
 hcore = { package = "core", path = "../core", features = ["test-support"] }
 hmodel = { package = "model", path = "../model" }
-tokio = { version = "1", features = ["rt", "macros"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }
+# The plugin as heph has it once it is loaded.
+plugin-testkit = { path = "../plugin-testkit" }
 # What a mint logs, down to the HTTP client's TRACE.
 tracing-subscriber = "0.3"

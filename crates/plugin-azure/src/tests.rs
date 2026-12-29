@@ -1,7 +1,9 @@
 use super::*;
+use crate::linked_tests::linked_backend;
 use cache_objstore::object_store::memory::InMemory;
 use hplugin::cache_backend::{BackendFailure, CacheBackend, FailureKind};
 use hplugin::credential::source::MaterialKindDecl;
+use plugin_testkit::same::{self, no_secret as tells_no_secret};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -722,7 +724,7 @@ async fn a_refused_material_is_an_auth_failure() {
 /// The host's material failure keeps its kind through the store: a refusal
 /// stays an auth failure, a skip stays a skip (D33), and anything else becomes
 /// neither.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn the_hosts_material_failure_keeps_its_kind() {
     struct Failing(FailureKind);
     #[async_trait]
@@ -739,13 +741,19 @@ async fn the_hosts_material_failure_keeps_its_kind() {
         }
     }
     let (endpoint, served, _) = canned_http_server("200 OK", "").await;
-    for kind in [FailureKind::Auth, FailureKind::Other, FailureKind::Skip] {
+    let here: Arc<dyn CacheBackendFactory> = Arc::new(Azure::default());
+    let there = linked_backend(Arc::clone(&here));
+    let kinds = [FailureKind::Auth, FailureKind::Other, FailureKind::Skip];
+    let each = [here, there].into_iter();
+    for (factory, kind) in each.flat_map(|f| kinds.map(|kind| (Arc::clone(&f), kind))) {
         let req = OpenRequest {
             credentialed: true,
             ..local_azure(&endpoint)
         };
-        let e = open_backend(&req, Arc::new(Failing(kind)))
+        let opened = factory.open(Arc::new(Failing(kind)), req).await;
+        let e = opened
             .expect("open")
+            .backend
             .read_small("k")
             .await
             .expect_err("no material");
@@ -788,19 +796,34 @@ async fn material_of_another_kind_is_refused_naming_its_fields() {
 const MULTI_PART: usize = 25 * 1024 * 1024;
 
 /// The support for `a_dlopened_backend_round_trips`, in-process: this
-/// plugin's backend, through the guest wrapper its cdylib exports and the
-/// host wrapper that loads it, over an in-memory store in place of Azure.
-/// Read, write, exists, list; a 0-byte and a multi-part object.
+/// plugin's backend as heph has it over the plugin interface, over an
+/// in-memory store in place of Azure. Read, write, exists, list; a 0-byte and
+/// a multi-part object.
 #[test]
 fn a_backend_round_trips_through_the_seam() {
-    let factory = Azure {
-        source: StoreSource::Fixed(Arc::new(InMemory::new())),
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    let host = {
+        let _entered = runtime.enter();
+        linked_backend(in_memory())
     };
-    let handle = plugin_sdk::stabby::make_dyn_backend(Arc::new(factory));
-    let host =
-        hplugin_stabby::backend::PluginBackend::new(PLUGIN, String::new(), handle).expect("load");
-    assert_eq!(host.declaration(), declaration());
+    // It stays with the plugin: heph reads nothing of it.
+    let expected = BackendDecl {
+        env_namespace: String::new(),
+        ..declaration()
+    };
+    assert_eq!(host.declaration(), expected);
+    round_trips(&*host);
+}
 
+/// The backend over a store in memory.
+fn in_memory() -> Arc<dyn CacheBackendFactory> {
+    Arc::new(Azure {
+        source: StoreSource::Fixed(Arc::new(InMemory::new())),
+    })
+}
+
+fn round_trips(host: &dyn CacheBackendFactory) {
+    assert_eq!(host.name(), "");
     let dir = tempfile::tempdir().expect("tempdir");
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -858,12 +881,28 @@ fn a_backend_round_trips_through_the_seam() {
 
 // --------------------------------- what an error says of the cache's URI
 
-/// Nothing marked `SECRET` is in `e`, however it is written.
-#[track_caller]
-fn tells_no_secret(e: &anyhow::Error, says: &str) {
-    for text in [format!("{e:#}"), format!("{e:?}")] {
-        assert!(!text.to_ascii_uppercase().contains("SECRET"), "{text}");
-        assert!(text.contains(says), "no `{says}`: {text}");
+/// What heph is told over the plugin interface holds no secret either: of
+/// an open that fails, and of each request to a store that answers with one.
+/// Each error keeps its class.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_error_over_the_new_interface_holds_a_secret() {
+    let there = linked_backend(Arc::new(Azure::default()));
+    let nowhere = request("az://SECRETu:SECRETp@b:port/p?sig=SECRETq", &[]);
+    let e = there.open(FakeCtx::token("SECRETt"), nowhere).await;
+    tells_no_secret(&e.expect_err("refused"), "invalid port");
+
+    let quoted = "<Error><Message>Signature did not match: SECRETsig+1=</Message></Error>";
+    for (status, answer) in [
+        ("403 Forbidden", (FailureKind::Auth, "403")),
+        ("400 Bad Request", (FailureKind::Other, "400")),
+    ] {
+        let (at, _, _) = canned_http_server(status, quoted).await;
+        let req = OpenRequest {
+            credentialed: true,
+            ..local_azure(&format!("{at}/?sv=2024-11-04&sig=SECRETsig%2B1%3D"))
+        };
+        let ctx = FakeCtx::token("SECRETt");
+        same::failures(&Azure::default(), &*there, ctx, &req, answer).await;
     }
 }
 

@@ -17,5 +17,8 @@ serde_json = "1"
 
 [dev-dependencies]
 hplugin = { package = "plugin", path = "../plugin", features = ["test-support"] }
+# The plugin as heph has it, over the plugin interface.
+plugin-testkit = { path = "../plugin-testkit" }
 # Parses the kubeconfig the presenter merges for `exec_credential`, as kubectl would.
 serde_yaml = "0.9"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros"] }

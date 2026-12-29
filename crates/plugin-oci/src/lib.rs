@@ -37,6 +37,8 @@
     )
 )]
 
+#[cfg(test)]
+mod linked_tests;
 pub mod pluginoci;
 
 // The `htspec` derive macros expand to `crate::htvalue` / `crate::htspec`.

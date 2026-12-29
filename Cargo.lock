@@ -1853,10 +1853,10 @@ dependencies = [
  "plugin-go",
  "plugin-k8s",
  "plugin-oci",
+ "plugin-test-fixture",
  "plugin-sdk",
  "plugin-stabby",
  "plugin-store",
- "plugin-test-fixture",
  "proc",
  "serde_json",
  "serde_yaml",
@@ -1981,8 +1981,8 @@ dependencies = [
  "plugin-abi",
  "plugin-buildfile",
  "plugin-exec",
- "plugin-query",
  "plugin-runtime",
+ "plugin-query",
  "plugin-sdk",
  "plugin-stabby",
  "plugin-store",
@@ -2791,10 +2791,10 @@ dependencies = [
  "plugin-archive",
  "plugin-buildfile",
  "plugin-exec",
+ "plugin-runtime",
  "plugin-http",
  "plugin-nix",
  "plugin-query",
- "plugin-runtime",
  "pprof",
  "proc",
  "proc-macro2",
@@ -5300,8 +5300,8 @@ dependencies = [
  "once_cell",
  "plugin",
  "plugin-buildfile",
- "plugin-query",
  "plugin-runtime",
+ "plugin-query",
  "proc",
  "rustc-hash",
  "serde",
@@ -5365,13 +5365,6 @@ dependencies = [
  "stabby",
  "tokio",
  "tracing",
-]
-
-[[package]]
-name = "plugin-example"
-version = "0.1.0"
-dependencies = [
- "plugin-sdk",
 ]
 
 [[package]]
@@ -5525,6 +5518,49 @@ dependencies = [
 ]
 
 [[package]]
+name = "plugin-runtime"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.22.1",
+ "buffa",
+ "builtins",
+ "config",
+ "core",
+ "driver-bridge",
+ "driver-support",
+ "engine",
+ "execrunner",
+ "futures",
+ "hex",
+ "libc",
+ "libloading",
+ "log",
+ "model",
+ "plugin",
+ "plugin-abi",
+ "plugin-buildfile",
+ "plugin-exec",
+ "plugin-runtime",
+ "plugin-link-native",
+ "plugin-sdk",
+ "plugin-store",
+ "proc",
+ "sandboxfuse",
+ "semver",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-core",
+ "tracing-subscriber",
+ "walk",
+]
+
+[[package]]
 name = "plugin-http"
 version = "0.1.0"
 dependencies = [
@@ -5659,46 +5695,51 @@ dependencies = [
 ]
 
 [[package]]
-name = "plugin-runtime"
+name = "plugin-test-fixture"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "base64 0.22.1",
- "buffa",
- "builtins",
- "config",
+ "attach",
  "core",
- "driver-bridge",
  "driver-support",
  "engine",
  "execrunner",
  "futures",
- "hex",
- "libc",
  "libloading",
  "log",
  "model",
  "plugin",
  "plugin-abi",
- "plugin-buildfile",
- "plugin-exec",
- "plugin-link-native",
  "plugin-runtime",
- "plugin-sdk",
- "plugin-store",
+ "plugin-test-fixture-cdylib",
  "proc",
- "sandboxfuse",
- "semver",
- "serde",
+ "rustix",
  "serde_json",
  "serde_yaml",
- "tempfile",
+ "similar",
  "tokio",
  "tracing",
- "tracing-core",
  "tracing-subscriber",
- "walk",
+]
+
+[[package]]
+name = "plugin-test-fixture-cdylib"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "core",
+ "driver-support",
+ "futures",
+ "plugin",
+ "plugin-abi",
+ "plugin-devenv",
+ "plugin-oci",
+ "plugin-test-fixture",
+ "plugin-sdk",
+ "serde_json",
+ "serde_yaml",
 ]
 
 [[package]]
@@ -5732,6 +5773,13 @@ dependencies = [
  "tracing-core",
  "tracing-log",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "plugin-example"
+version = "0.1.0"
+dependencies = [
+ "plugin-sdk",
 ]
 
 [[package]]
@@ -5779,54 +5827,6 @@ dependencies = [
  "tracing",
  "zip",
  "zstd",
-]
-
-[[package]]
-name = "plugin-test-fixture"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "attach",
- "core",
- "driver-support",
- "engine",
- "execrunner",
- "futures",
- "libloading",
- "log",
- "model",
- "plugin",
- "plugin-abi",
- "plugin-runtime",
- "plugin-test-fixture-cdylib",
- "proc",
- "rustix",
- "serde_json",
- "serde_yaml",
- "similar",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "plugin-test-fixture-cdylib"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "core",
- "driver-support",
- "futures",
- "plugin",
- "plugin-abi",
- "plugin-devenv",
- "plugin-oci",
- "plugin-sdk",
- "plugin-test-fixture",
- "serde_json",
- "serde_yaml",
 ]
 
 [[package]]

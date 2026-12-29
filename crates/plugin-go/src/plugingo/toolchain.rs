@@ -423,11 +423,11 @@ pub(crate) fn toolchain_tool_input(
                 TOOLCHAIN_TOOL_HINT.to_string(),
             ),
             (
-                hdriver_support::stage::READ_ONLY_ANNOTATION.to_string(),
+                hplugin::driver::input_facts::READ_ONLY_ANNOTATION.to_string(),
                 "true".to_string(),
             ),
             (
-                hdriver_support::stage::STAGE_PER_FILE_ANNOTATION.to_string(),
+                hplugin::driver::input_facts::STAGE_PER_FILE_ANNOTATION.to_string(),
                 "true".to_string(),
             ),
         ]),
@@ -1315,8 +1315,8 @@ pub(crate) mod tests {
         assert_eq!(tool.r#ref.r#ref.format(), toolchain);
         assert!(tool.hashed && tool.runtime);
         for key in [
-            hdriver_support::stage::READ_ONLY_ANNOTATION,
-            hdriver_support::stage::STAGE_PER_FILE_ANNOTATION,
+            hplugin::driver::input_facts::READ_ONLY_ANNOTATION,
+            hplugin::driver::input_facts::STAGE_PER_FILE_ANNOTATION,
         ] {
             assert_eq!(
                 tool.annotations.get(key).map(String::as_str),

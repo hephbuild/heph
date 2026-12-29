@@ -44,13 +44,9 @@ pub mod runner;
 pub mod tag;
 
 /// Every driver the oci plugin exports, each under the local name its
-/// `config()` reports. `home` is the host's heph home, or why it is not
-/// usable ([`runner::home_from_host`]). The cdylib exports exactly this list,
-/// and in-process tests that stand the plugin up take it from here rather
-/// than from a copy.
-pub fn managed_drivers(
-    home: Result<PathBuf, String>,
-) -> Vec<Box<dyn hdriver_support::driver_managed::ManagedDriver>> {
+/// `config()` reports. The cdylib exports exactly this list, and in-process
+/// tests that stand the plugin up take it from here rather than from a copy.
+pub fn managed_drivers() -> Vec<Box<dyn hdriver_support::driver_managed::ManagedDriver>> {
     vec![
         // Assembles target outputs into an image. No daemon, no execution.
         Box::new(image::Driver::new()),
@@ -74,7 +70,7 @@ pub fn managed_drivers(
         // `runner.json` naming the builtin `session` runner: the container is
         // held open for the build and targets run in it over the agent
         // protocol, so this plugin needs no runner implementation of its own.
-        Box::new(runner::Driver::from_host_home(home)),
+        Box::new(runner::Driver::new()),
     ]
 }
 

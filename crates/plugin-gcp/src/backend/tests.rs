@@ -1,8 +1,10 @@
 use super::fake_gcs::FakeGcs;
 use super::*;
+use crate::linked_tests::linked_backend;
 use cache_objstore::SigningSetting;
 use hplugin::cache_backend::{BackendFailure, CacheBackend, FailureKind};
 use hplugin::credential::Material;
+use plugin_testkit::same::{self, no_secret as tells_no_secret};
 
 const BUCKET: &str = "bucket";
 
@@ -100,9 +102,22 @@ fn the_declaration_serves_gs_with_bearer_material() {
 /// The plugin half of `a_dlopened_backend_round_trips`: every operation
 /// against a GCS XML API, a 0-byte object and one big enough to go up in
 /// parts included, located by the handed `HEPH_GCS_*` namespace and signed
-/// with exactly the cache credential's bearer token, on every request.
-#[tokio::test]
-async fn a_backend_round_trips() {
+/// with exactly the cache credential's bearer token, on every request. The
+/// backend is as heph has it over the plugin interface.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backend_round_trips_through_the_seam() {
+    let host = linked_backend();
+    // It stays with the plugin: heph reads nothing of it.
+    let expected = BackendDecl {
+        env_namespace: String::new(),
+        ..GcsBackend.declaration()
+    };
+    assert_eq!(host.declaration(), expected);
+    round_trips(&*host).await;
+}
+
+async fn round_trips(factory: &dyn CacheBackendFactory) {
+    assert_eq!(factory.name(), COMPONENT);
     let fake = FakeGcs::start(BUCKET).await;
     fake.state().private = true;
     let mut req = request(
@@ -114,7 +129,8 @@ async fn a_backend_round_trips() {
         ],
     );
     req.credentialed = true;
-    let opened = open(material(&[("token", "cell-token")]), req)
+    let opened = factory
+        .open(material(&[("token", "cell-token")]), req)
         .await
         .expect("open");
     assert_eq!(opened.remedy, None, "the host owns a credential's remedy");
@@ -333,8 +349,9 @@ async fn a_cache_kind_must_fit_its_scheme() {
 }
 
 /// A host that cannot produce the material says whether it was refused; the
-/// backend keeps that verdict rather than calling every failure a refusal.
-#[tokio::test]
+/// backend keeps that verdict rather than calling every failure a refusal, and
+/// so does what heph has of it over the plugin interface.
+#[tokio::test(flavor = "multi_thread")]
 async fn the_hosts_material_failure_keeps_its_kind() {
     struct Failing(FailureKind);
     #[async_trait]
@@ -351,14 +368,18 @@ async fn the_hosts_material_failure_keeps_its_kind() {
         }
     }
     let fake = FakeGcs::start(BUCKET).await;
-    for kind in [FailureKind::Auth, FailureKind::Other, FailureKind::Skip] {
+    let kinds = [FailureKind::Auth, FailureKind::Other, FailureKind::Skip];
+    let here: Arc<dyn CacheBackendFactory> = Arc::new(GcsBackend);
+    let each = [here, linked_backend()].into_iter();
+    for (factory, kind) in each.flat_map(|f| kinds.map(|kind| (Arc::clone(&f), kind))) {
         let mut req = request(
             "gs://bucket/repo",
             "",
             &[("HEPH_GCS_BASE_URL", &fake.base_url)],
         );
         req.credentialed = true;
-        let backend = open(Arc::new(Failing(kind)), req)
+        let backend = factory
+            .open(Arc::new(Failing(kind)), req)
             .await
             .expect("open")
             .backend;
@@ -485,12 +506,33 @@ fn the_most_specific_namespace_takes_the_store_alone() {
     assert!(!other.contains("ambient.invalid"));
 }
 
-/// Nothing marked `SECRET` is in `e`, however it is written.
-#[track_caller]
-fn tells_no_secret(e: &anyhow::Error, says: &str) {
-    for text in [format!("{e:#}"), format!("{e:?}")] {
-        assert!(!text.to_ascii_uppercase().contains("SECRET"), "{text}");
-        assert!(text.contains(says), "no `{says}`: {text}");
+/// What heph is told over the plugin interface holds no secret either: of
+/// an open that fails, and of each request to a store that answers with one.
+/// Each error keeps its class.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_error_over_the_new_interface_holds_a_secret() {
+    let there = linked_backend();
+    let signer = || material(&[("token", "SECRETt")]);
+    let nowhere = request("gs://SECRETu:SECRETp@b:port/p?key=SECRETq", "", &[]);
+    let e = there.open(signer(), nowhere).await;
+    tells_no_secret(&e.expect_err("refused"), "invalid port");
+
+    let fake = FakeGcs::start(BUCKET).await;
+    let endpoint = format!("{}/?token=SECRETsig&to=", fake.base_url);
+    let req = OpenRequest {
+        credentialed: true,
+        ..request(
+            "gs://bucket/repo",
+            "",
+            &[("HEPH_GCS_BASE_URL", endpoint.as_str())],
+        )
+    };
+    for (status, answer) in [
+        ("403 Forbidden", (FailureKind::Auth, "403")),
+        ("400 Bad Request", (FailureKind::Other, "400")),
+    ] {
+        fake.state().always = Some(status);
+        same::failures(&GcsBackend, &*there, signer(), &req, answer).await;
     }
 }
 

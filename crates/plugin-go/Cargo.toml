@@ -19,6 +19,8 @@ hbuiltins = { package = "builtins", path = "../builtins" }
 hdriver-support = { package = "driver-support", path = "../driver-support", features = ["in-tree"] }
 hplugin-exec = { package = "plugin-exec", path = "../plugin-exec" }
 hplugin-query = { package = "plugin-query", path = "../plugin-query" }
+# What the plugin interface hands a run besides its request (`source_map`).
+plugin-sdk = { path = "../plugin-sdk" }
 anyhow = "1.0.104"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0"
@@ -50,6 +52,8 @@ tracing = "0.1"
 
 [dev-dependencies]
 hdriver-support = { package = "driver-support", path = "../driver-support", features = ["test-support"] }
+# Writes the records `source_map` reads.
+plugin-abi = { path = "../plugin-abi" }
 tempfile = "3"
 # `toolchain_events_name_the_reason` records the typed fields of the toolchain
 # events through a `Layer`.

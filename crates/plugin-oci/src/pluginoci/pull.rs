@@ -133,16 +133,6 @@ pub(crate) enum PlatformSelect {
     All,
 }
 
-impl PlatformSelect {
-    /// Stable label for hashing and for the `oci_pull: pulled` log line.
-    fn label(&self) -> String {
-        match self {
-            PlatformSelect::Only(ps) => ps.join(","),
-            PlatformSelect::All => "all".to_string(),
-        }
-    }
-}
-
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct OciPullDef {
     src: String,
@@ -169,7 +159,13 @@ impl Hash for OciPullDef {
         self.src.hash(state);
         self.out.hash(state);
         self.layout.hash(state);
-        self.platform.label().hash(state);
+        match &self.platform {
+            PlatformSelect::Only(platforms) => {
+                "only".hash(state);
+                platforms.hash(state);
+            }
+            PlatformSelect::All => "all".hash(state),
+        }
         self.insecure.hash(state);
     }
 }
@@ -659,15 +655,12 @@ mod tests {
         )
         .await;
         let def = resp.target_def.def::<OciPullDef>();
-        assert_eq!(
-            def.platform,
-            PlatformSelect::Only(vec![super::super::default_platform()])
-        );
+        let platform = super::super::default_platform();
         assert!(
-            def.platform.label().starts_with("linux/"),
-            "container images are linux images even on a mac host: {}",
-            def.platform.label()
+            platform.starts_with("linux/"),
+            "container images are linux images even on a mac host: {platform}"
         );
+        assert_eq!(def.platform, PlatformSelect::Only(vec![platform]));
     }
 
     /// `layout = True` produces the OCI layout *directory* that `docker_build`'s
@@ -725,6 +718,33 @@ mod tests {
         )
         .await;
         assert_ne!(one.target_def.hash, all.target_def.hash);
+    }
+
+    /// The list of platforms is hashed as a list: no one name may stand for two
+    /// others, or for the whole index.
+    #[test]
+    fn the_platforms_do_not_run_together_in_the_def_hash() {
+        let only = |ps: &[&str]| PlatformSelect::Only(ps.iter().map(|p| p.to_string()).collect());
+        let selects = [
+            only(&["linux/amd64", "linux/arm64"]),
+            only(&["linux/amd64,linux/arm64"]),
+            only(&["all"]),
+            PlatformSelect::All,
+        ];
+        let mut seen = std::collections::BTreeSet::new();
+        for platform in selects {
+            let def = OciPullDef {
+                src: PINNED.to_string(),
+                out: "o.tar".to_string(),
+                layout: false,
+                platform: platform.clone(),
+                insecure: false,
+                ambient_credentials: false,
+            };
+            let mut h = Xxh3Default::new();
+            def.hash(&mut h);
+            assert!(seen.insert(h.finish()), "{platform:?}");
+        }
     }
 
     /// Asking for every instance *and* naming one is a contradiction; honouring

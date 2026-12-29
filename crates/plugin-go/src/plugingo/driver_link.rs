@@ -267,8 +267,8 @@ impl Hash for GoLinkDef {
         {
             import_path.hash(state);
         }
-        // In order, as the raw text: a `${read://…}` producer's content reaches
-        // the key through its input, so the reference itself is what is hashed.
+        // In order. Of a `${read://…}`, that it is one: its producer's content
+        // and the place it fills reach the key through its input.
         flags.hash(state);
         // Nor is anything the def does not hold:
         // - the GOCACHE directory: sandbox-local, and `go tool link` reads no
@@ -382,6 +382,12 @@ impl ManagedDriver for GoLinkDriver {
             &pkg,
         )?;
         inputs.extend(runner_input);
+        crate::plugingo::toolchain_probe::check_own_probe(
+            spec.toolchain_probe.as_ref(),
+            &spec.go_version,
+            runner.as_ref(),
+            &pkg,
+        )?;
 
         let mut goexperiment = spec.goexperiment;
         goexperiment.sort_unstable();
@@ -1515,21 +1521,21 @@ mod tests {
         assert_eq!(hashes.len(), 3, "each toolchain keys its own binary");
     }
 
-    /// D35: whether a probe is read keys the link; the reference's text, which
-    /// names the runner, does not.
+    fn parse_with(more: Vec<(String, Value)>) -> impl Future<Output = anyhow::Result<TargetDef>> {
+        let mut sp = spec(1, &[]);
+        sp.config.extend(more);
+        try_parse(sp)
+    }
+
     #[tokio::test]
     async fn link_hashes_whether_it_reads_a_probe_not_the_reference() {
-        let hash = |probe: Option<&str>| {
-            let mut sp = spec(1, &[]);
-            if let Some(p) = probe {
-                sp.config.insert("toolchain_probe".to_string(), s(p));
-            }
-            async move { parse(sp).await.hash }
-        };
-        let none = hash(None).await;
-        let a = hash(Some("${runtime_read://@heph/go/probe:a}")).await;
-        let b = hash(Some("${runtime_read://@heph/go/probe:b}")).await;
-        assert_eq!(a, b);
-        assert_ne!(none, a);
+        use crate::plugingo::toolchain_probe::tests::assert_hashes_whether_it_reads_a_probe;
+        assert_hashes_whether_it_reads_a_probe("go_version", parse_with).await;
+    }
+
+    #[tokio::test]
+    async fn link_refuses_the_probe_of_another_toolchain_or_runner() {
+        use crate::plugingo::toolchain_probe::tests::assert_refuses_another_probe;
+        assert_refuses_another_probe("go_version", parse_with).await;
     }
 }

@@ -6,18 +6,21 @@ edition = "2024"
 [lints]
 workspace = true
 
-# Loadable plugin artifact: the go provider + drivers behind the stable ABI,
-# loaded in-process by the host via `hplugin_stabby::load_stable::load`.
+# Loadable plugin artifact: the go provider + drivers, loaded in-process by the
+# host.
 [lib]
 crate-type = ["cdylib"]
 
 [dependencies]
 hplugin-go = { package = "plugin-go", path = "../plugin-go" }
-# Opt into the stabby cdylib transport — the SDK is transport-agnostic by default.
-plugin-sdk = { path = "../plugin-sdk", features = ["stabby"] }
-hplugin = { package = "plugin", path = "../plugin" }
+plugin-sdk = { path = "../plugin-sdk" }
+hplugin = { package = "plugin", path = "../plugin", features = ["in-tree"] }
 hwalk = { package = "walk", path = "../walk" }
-hdriver-support = { package = "driver-support", path = "../driver-support" }
-stabby = "72.1.16"
 anyhow = "1.0.104"
 tracing = "0.1"
+
+[dev-dependencies]
+hcore = { package = "core", path = "../core" }
+plugin-testkit = { path = "../plugin-testkit" }
+tempfile = "3"
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros"] }

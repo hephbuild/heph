@@ -11,8 +11,12 @@ workspace = true
 
 [dependencies]
 hplugin-gh = { package = "plugin-gh", path = "../plugin-gh" }
-hplugin = { package = "plugin", path = "../plugin" }
-plugin-sdk = { path = "../plugin-sdk", features = ["stabby"] }
-stabby = "72.1.16"
+hplugin = { package = "plugin", path = "../plugin", features = ["in-tree"] }
+plugin-sdk = { path = "../plugin-sdk" }
 anyhow = "1.0.104"
-tracing = "0.1"
+
+[dev-dependencies]
+plugin-testkit = { path = "../plugin-testkit" }
+serde_yaml = "0.9"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

@@ -545,4 +545,6 @@ impl CredentialPresenter for Aws {
 }
 
 #[cfg(test)]
+mod linked_tests;
+#[cfg(test)]
 mod tests;

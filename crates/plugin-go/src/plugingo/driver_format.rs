@@ -233,8 +233,8 @@ fn parse_inputs(
     dep_inputs(&spec.deps, pkg, &[], |group, _| {
         if group == GOVET_TOOL_GROUP {
             DepShape::staged(&[
-                hdriver_support::stage::READ_ONLY_ANNOTATION,
-                hdriver_support::stage::STAGE_PER_FILE_ANNOTATION,
+                hplugin::driver::input_facts::READ_ONLY_ANNOTATION,
+                hplugin::driver::input_facts::STAGE_PER_FILE_ANNOTATION,
             ])
         } else {
             DepShape::staged(&[])

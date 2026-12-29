@@ -204,4 +204,6 @@ impl CredentialPresenter for Gcp {
 }
 
 #[cfg(test)]
+mod linked_tests;
+#[cfg(test)]
 mod tests;

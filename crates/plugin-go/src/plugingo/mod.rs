@@ -53,6 +53,7 @@ pub use driver_testmain::GoTestmainDriver;
 // For `plugingo-e2e`, which swaps in one finding a counting `go`
 // (`with_host_path`).
 pub use host_toolchain::GoHostToolchainDriver;
+pub use plugin_sdk::WalkIgnore;
 pub use provider::{Config, Provider};
 // `DEFAULT_GO_VERSION` / `HOST` / `checksum_key` are re-exported for the
 // `plugingo-e2e` harness: it must pin the same toolchain this provider does and
@@ -66,6 +67,9 @@ pub use toolchain::{DEFAULT_GO_VERSION, GoToolchainDriver, HOST, checksum_key};
 // staged toolchain beside the managed drivers' GOROOT arithmetic (I7). A copy
 // of the prelude there would test the copy.
 pub use addr_util::go_run_prelude;
+// A `package.bin`, for the test in `crates/e2e` that runs `go.testmain` on a
+// machine without Go.
+pub use pkg_analysis::{GoPackage, encode_go_package};
 pub use toolchain::go_probe_env_shell;
 
 pub mod runner;

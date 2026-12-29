@@ -483,11 +483,10 @@ mod tests {
         }
     }
 
-    /// A tag that held only literals hashes as the plain string it was
-    /// before `tags` was deferrable, so no def moves on upgrade; a read moves
-    /// it by its text.
+    /// A def hash holds a tag as its parts, and of a read not which target it
+    /// names: the key binds the content to its place.
     #[tokio::test]
-    async fn literal_tags_keep_their_def_hash() {
+    async fn a_read_in_a_tag_is_hashed_without_its_address() {
         let hash = |tags: &'static [&'static str]| async move {
             parse(&[("ref", s("reg.io/app:1")), ("tags", list(tags))])
                 .await
@@ -495,25 +494,12 @@ mod tests {
                 .target_def
                 .hash
         };
-        let legacy = {
-            let def = OciTagDef {
-                reference: Deferred::new("reg.io/app:1"),
-                tags: Vec::new(),
-                insecure: false,
-                ambient_credentials: false,
-            };
-            let mut h = DebugHasher::new(Xxh3Default::new(), || "oci_tag_//app:tag".to_string());
-            OCI_TAG_FORMAT_VERSION.hash(&mut h);
-            def.reference.hash(&mut h);
-            vec!["1.2".to_string(), "latest".to_string()].hash(&mut h);
-            def.insecure.hash(&mut h);
-            format!("{:x}", h.finish()).into_bytes()
-        };
-        assert_eq!(hash(&["1.2", "latest"]).await, legacy);
-        assert_ne!(
-            hash(&["${read://app:version}"]).await,
-            hash(&["${read://app:other}"]).await
-        );
+        let read = hash(&["v${read://app:version}"]).await;
+        assert_eq!(read, hash(&["v${read://app:other}"]).await);
+        for other in ["vread", "${read://app:version}", "v"] {
+            let other: &'static [&'static str] = Vec::leak(vec![other]);
+            assert_ne!(read, hash(other).await, "{other:?}");
+        }
     }
 
     /// The order and set of tags are what the target does, so they move the
