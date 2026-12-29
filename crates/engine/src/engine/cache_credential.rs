@@ -664,10 +664,7 @@ impl CacheCredentialCell {
                 message,
                 remembered: true,
             } => {
-                // The cache client has no request: what the process knows.
-                let mut known = Scrub::default();
-                known.extend_live(hplugin_host::logs::live_needles().as_deref());
-                let line = reason_line(&message, &known);
+                let (line, _) = crate::engine::remote_cache::scrubbed_line(&message);
                 self.disable_enabled(
                     CacheDisablePhase::Refresh,
                     format!("could not be refreshed ({line})"),
