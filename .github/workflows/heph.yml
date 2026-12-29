@@ -166,7 +166,7 @@ jobs:
       run: ${{ steps.decide.outputs.run }}
       reason: ${{ steps.decide.outputs.reason }}
       c_layer: ${{ steps.changed.outputs.c_layer }}
-      protocol: ${{ steps.protocol.outputs.changed }}
+      protocol: ${{ steps.changed.outputs.protocol }}
       macos_runner_build: ${{ steps.macos.outputs.build }}
       macos_runner_test: ${{ steps.macos.outputs.test }}
     steps:
@@ -284,9 +284,6 @@ jobs:
         if: steps.decide.outputs.run == 'true'
         uses: actions/checkout@v7
         with:
-          fetch-depth: 0
-          filter: blob:none
-          sparse-checkout: scripts
           persist-credentials: false
 
       # Which of the checks below have something to check. Their jobs always run,
@@ -302,8 +299,9 @@ jobs:
         with:
           token: ""
           base: master
-          # Files, or directories with `/**`: `tests/root/c_layer_gate.rs` reads
-          # them, and fails if a file that the checkers compile is not here.
+          # Files, or directories with `/**`. `tests/root/c_layer_gate.rs` fails if
+          # a file that the C layer's checkers compile is not here, and
+          # `scripts/protocol-frozen.test.sh` if one that it holds is not.
           filters: |
             c_layer:
               - .github/workflows/heph.yml
@@ -332,14 +330,21 @@ jobs:
               - tools/c-layer/**
               - tools/protogen/Cargo.toml
               - tools/protogen/src/**
-
-      # Compares with `origin/master` whatever the PR's base, as above.
-      - name: Did the plugin protocol change
-        id: protocol
-        if: github.event_name == 'pull_request' && steps.decide.outputs.run == 'true'
-        continue-on-error: true
-        timeout-minutes: 1
-        run: scripts/protocol-frozen.sh --changed >> "$GITHUB_OUTPUT"
+            protocol:
+              - buf.yaml
+              - crates/**/transcripts/**
+              - crates/bin-e2e/fixtures/**
+              - crates/plugin-abi/*
+              - crates/plugin-abi/include/**
+              - crates/plugin-abi/protocol/**
+              - crates/plugin-abi/src/ledger.rs
+              - crates/plugin-abi/src/revs/**
+              - crates/plugin-test-fixture/tests/conformance/recorded/**
+              - crates/plugin-runtime/tests/old_sources/number_*
+              - proto/protocol/**
+              - scripts/protocol-frozen.sh
+              - scripts/protocol-frozen.test.sh
+              - tools/protogen/**
 
   gen:
     name: Codegen
@@ -1338,22 +1343,24 @@ jobs:
         run: tools/c-layer/run.sh miri rust-tsan
 
   # Fails a PR that changes what is merged of the plugin protocol:
-  # `scripts/protocol-frozen.sh`, which says what that is. PRs only, since master
-  # cannot differ from itself, and only those that touch it or where the gate
-  # could not tell. Only `protocol_frozen` may depend on it, as on `c_layer_run`.
-  protocol_frozen_run:
-    name: Protocol frozen checks
+  # `scripts/protocol-frozen.sh`, which says what that is. On master itself only
+  # the script's tests can fail. It compiles for less than a minute, so without
+  # the shared cache.
+  protocol_frozen:
+    name: Protocol frozen
     needs: gate
-    if: github.event_name == 'pull_request' && needs.gate.outputs.run == 'true' && needs.gate.outputs.protocol != 'false'
+    if: needs.gate.outputs.run == 'true'
     permissions:
       contents: read
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    # This job has no remote store.
-    env:
-      KACHE_DISABLED: 1
     steps:
+      - name: Nothing to check
+        if: needs.gate.outputs.protocol == 'false'
+        run: echo "Nothing that this job checks has changed."
+
       - name: Checkout
+        if: needs.gate.outputs.protocol != 'false'
         uses: actions/checkout@v7
         with:
           # All of it: the merge base with master says what is merged, and the
@@ -1362,47 +1369,25 @@ jobs:
           persist-credentials: false
 
       - name: Setup Nix + devenv
+        if: needs.gate.outputs.protocol != 'false'
         uses: ./.github/actions/setup-nix
 
       # Cargo does not load the workspace without what it writes.
       - name: Gen
+        if: needs.gate.outputs.protocol != 'false'
         shell: devenv shell bash -- -e {0}
         run: gen
 
       # Never with `github.base_ref`: the top of a stack answers for every layer.
       - name: Compare with master
+        if: needs.gate.outputs.protocol != 'false'
         shell: devenv shell bash -- -e {0}
         run: scripts/protocol-frozen.sh
 
       - name: Tests of the comparison
+        if: needs.gate.outputs.protocol != 'false'
         shell: devenv shell bash -- -e {0}
         run: scripts/protocol-frozen.test.sh
-
-  # The required check, for the reason `c_layer` is one. Red also when the gate
-  # failed or the run was cancelled, since branch protection takes a skipped
-  # check for a passed one. Skipped only on a layer that the gate does not build,
-  # where `stack-status.yml` posts the top's result.
-  protocol_frozen:
-    name: Protocol frozen
-    needs: [gate, protocol_frozen_run]
-    if: always() && github.event_name == 'pull_request' && needs.gate.outputs.run != 'false'
-    permissions: {}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Report
-        env:
-          RESULT: ${{ needs.protocol_frozen_run.result }}
-          CHANGED: ${{ needs.gate.outputs.protocol }}
-        run: |
-          case "$RESULT/$CHANGED" in
-            success/*) echo "What is merged of the plugin protocol is as it was." ;;
-            skipped/false) echo "Skipped: this PR changes nothing of the plugin protocol." ;;
-            *)
-              echo "::error title=Plugin protocol::'Protocol frozen checks' concluded '$RESULT', and the gate's answer to whether the protocol changed is '$CHANGED'."
-              exit 1
-              ;;
-          esac
 
   # The gate check-builds every workspace member's libs *and* test targets,
   # three times (default features, --all-features, --no-default-features),
@@ -2336,11 +2321,11 @@ jobs:
   # `make_latest`) and deploys the site, and the one job that waits for every
   # check: the complete pre-release (`manifests`, hence every build), lint on
   # all three platforms, both test tiers, every go_e2e shard and their count,
-  # bin-e2e on all three platforms, and the C layer's checks. `tests/root/ci_gate.rs`
+  # bin-e2e on all three platforms, and the plugin interface's checks. `tests/root/ci_gate.rs`
   # holds it to that, and holds every other job to never promoting.
   release:
     name: Release
-    needs: [gen, manifests, lint, test, go_e2e, go_e2e_count, bin_e2e, c_layer, c_layer_miri]
+    needs: [gen, manifests, lint, test, go_e2e, go_e2e_count, bin_e2e, c_layer, c_layer_miri, protocol_frozen]
     if: github.ref == 'refs/heads/master'
     # Build/test run concurrently for every master commit (see top-level
     # concurrency), but only the latest landed commit should ever mark a

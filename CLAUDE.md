@@ -188,7 +188,7 @@ It builds `--release`, so it is slow and disk-hungry on a cold tree. Don't run i
 - **bin-e2e** runs on all three, and gates only promotion to mainline. Artifacts reach the pre-release as each build finishes.
 
 - **`C layer <os>/<arch>`** and **`C layer Miri`** run the plugin interface's C layer under the sanitizers and Miri (`tools/c-layer/run.sh`, also by hand). They run every time, and pass at once when the run changed nothing they check: the `filters` of the `gate` job in `heph.yml` list those paths, and compare with `master`, not with the PR's base.
-- **`Protocol frozen`** fails a PR that changes a merged part of the plugin protocol (`scripts/protocol-frozen.sh`, also by hand; what it holds is in `tools/protogen/src/frozen.rs`). It compares with `origin/master`, not with the PR's base.
+- **`Protocol frozen`** fails a PR that changes a merged part of the plugin protocol (`scripts/protocol-frozen.sh`, also by hand; what it holds is in `tools/protogen/src/frozen.rs`). It compares with `origin/master`, not with the PR's base. Like the `C layer` jobs it runs every time, and passes at once when nothing it holds has changed.
 
 macOS runners are scarce, so only `Build`, `Test`, `Binary E2E darwin/arm64` and, with something to check, `C layer darwin/arm64` take one (`tests/root/ci_gate.rs` holds that list). `Lint darwin/arm64` runs on Linux: clippy never links, so `HEPH_LINT_TARGET=aarch64-apple-darwin lint` checks the macOS code from there, with zig as the build scripts' C compiler. That is the only cross lint; on a Mac, plain `lint` does the same check natively.
 

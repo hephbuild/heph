@@ -70,10 +70,22 @@ fails() {
       *) printf 'FAIL: %s: does not say `%s`\n%s\n' "$name" "$words" "$out"; exit 1 ;;
     esac
   done
-  if [ "$(scripts/protocol-frozen.sh --changed)" != changed=true ]; then
-    echo "FAIL: $name: --changed says that there is nothing to check"
-    exit 1
-  fi
+  ci_runs || { echo "FAIL: $name: the filter \`protocol\` in heph.yml takes no file that changed"; exit 1; }
+}
+
+# The filter by which CI decides whether to run the script. git's `:(glob)` reads its patterns as
+# the action does (`filters` in tests/root/ci_gate.rs).
+filter=()
+while IFS= read -r path; do filter+=(":(glob)$path"); done < <(
+  sed -n '/^ *protocol:$/,/^ *[^ -]/s/^ *- //p' .github/workflows/heph.yml
+)
+[ "${#filter[@]}" -gt 0 ] || { echo "heph.yml has no filter \`protocol\`"; exit 1; }
+
+# Whether the filter takes a file that changed since master.
+ci_runs() {
+  local code=0
+  git diff --quiet "$(git merge-base origin/master HEAD)" -- "${filter[@]}" || code=$?
+  [ "$code" = 1 ]
 }
 
 # The next number: a field that a plugin may send with a hint, under a feature of heph's.
@@ -132,10 +144,9 @@ merge
 
 # Every number there is, is merged.
 branch same && passes "nothing changed"
-[ "$(scripts/protocol-frozen.sh --changed)" = changed=false ] || { echo "FAIL: --changed without a change"; exit 1; }
 mkdir -p $abi/src/link crates/bin-e2e/tests
 touch $abi/src/link/mod.rs crates/bin-e2e/tests/cli.rs && commit
-[ "$(scripts/protocol-frozen.sh --changed)" = changed=false ] || { echo "FAIL: --changed for code that nothing holds"; exit 1; }
+if ci_runs; then echo "FAIL: the filter in heph.yml takes code that nothing holds"; exit 1; fi
 
 branch definition
 swap $records '  bytes source = 2;' '  string source = 2;' && commit
@@ -363,7 +374,6 @@ fails_to_compare() {
     1*"$2"*) ;;
     *) printf 'FAIL: %s: exit %s\n%s\n' "$1" "$status" "$out"; exit 1 ;;
   esac
-  if scripts/protocol-frozen.sh --changed >/dev/null 2>&1; then echo "FAIL: $1: --changed passes"; exit 1; fi
 }
 fails_to_compare "a shallow clone" "this clone is shallow"
 cd "$tmp/repo"
