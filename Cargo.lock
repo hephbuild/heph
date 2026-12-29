@@ -5551,6 +5551,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "plugin-link-native"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "core",
+ "futures",
+ "libloading",
+ "plugin",
+ "plugin-abi",
+ "tempfile",
+]
+
+[[package]]
 name = "plugin-nix"
 version = "0.1.0"
 dependencies = [
@@ -5634,16 +5647,40 @@ name = "plugin-runtime"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
+ "buffa",
+ "builtins",
  "config",
+ "core",
+ "driver-bridge",
  "driver-support",
+ "engine",
  "execrunner",
  "futures",
+ "hex",
+ "libc",
+ "libloading",
+ "log",
  "model",
  "plugin",
+ "plugin-abi",
+ "plugin-buildfile",
+ "plugin-exec",
+ "plugin-link-native",
+ "plugin-runtime",
+ "plugin-sdk",
  "plugin-store",
+ "proc",
+ "sandboxfuse",
+ "semver",
+ "serde",
  "serde_json",
+ "serde_yaml",
  "tempfile",
  "tokio",
+ "tracing",
+ "tracing-core",
+ "tracing-subscriber",
  "walk",
 ]
 
