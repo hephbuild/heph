@@ -20,14 +20,12 @@ A function implements `PluginFn` (`hplugin::function`, re-exported by the SDK as
 
 - **Builtin**: return it in `PluginParts.functions` from `register_plugin` /
   `register_plugin_factory`.
-- **cdylib**: build `PluginComponents.functions` and `.function_handle` with
-  `plugin_sdk::stabby::make_plugin_functions(&cfg.name, defs)` in
-  `heph_plugin_create`, whose whole body is
-  `plugin_sdk::stabby::create_entry(&cfg, build)`: an error `build` returns, or
-  a panic in it, fails the plugin's load with that error, exit 1 (never return
-  an empty bundle instead). Each function's metadata crosses once, at load;
-  metadata the host cannot decode, or a function without a signature, fails
-  the plugin's load. Every call runs on the plugin's own runtime, so a function may use tokio.
+- **cdylib**: add it with `Plugin::new().function(def)` in the `build` function
+  that the library exports, `plugin_sdk::export!(PluginDef::new(build))`. An
+  error `build` returns, or a panic in it, fails the plugin's load with that
+  error, exit 1 (never return an empty `Plugin` instead). Each function's
+  metadata crosses once, at load; metadata heph does not take fails the
+  plugin's load. Every call runs on the plugin's own runtime, so a function may use tokio.
   The library is published as the `lib` asset of a manifest whose `functions`
   entry runs on `core.native`; `tools/pluginmanifest` writes it
   ([PLUGINS.md](PLUGINS.md#native-plugin-releases)).
@@ -37,6 +35,12 @@ A function implements `PluginFn` (`hplugin::function`, re-exported by the SDK as
   runs the def in the calling BUILD file's evaluator, so what it declares lands
   in the caller's package directly, with no `FnOutcome`. See
   [Authoring a Starlark plugin](PLUGINS.md#authoring-a-starlark-plugin).
+
+A whole number in a BUILD file reaches a function, a driver option or a
+`provider_state` exactly, from -2⁶³ to 2⁶⁴-1. A larger one is refused with its
+line and field: write it as text. In Rust it is a `Value::Int` if it fits
+`i64`, else a `Value::Uint`, so handle both; the type `int` accepts both. A
+number written as a float (`3.0`, `1e3`) stays a float.
 
 The engine enforces the signature on every call (arity, types, defaults, the
 return value). A native or builtin function returns an `FnOutcome`: the value substituted at the
@@ -103,8 +107,7 @@ A plugin reaches another plugin's function through the engine's registry, by
 `(plugin, fn)`, with a `FunctionCaller`:
 
 - a builtin gets one in `PluginInit.functions` (a `FunctionSlot`);
-- a cdylib gets the registry handle as the second argument of
-  `heph_plugin_create` and wraps it with `plugin_sdk::stabby::guest_functions`.
+- a cdylib gets one in the `CreateCx` that its `build` function is given.
 
 Both are per engine — never stash one in a process-global, or a second engine in
 the same process calls into the first one's functions. Both error when called
@@ -145,13 +148,25 @@ p/BUILD:2:57-70: heph.fss.glob: no plugin named "fss" (did you mean "fs"?); plug
 p/BUILD:1:8-19: heph.fs.glb: plugin "fs" has no function "glb"; available: base, dir, glob, join, parent. Did you mean "glob"?
 ```
 
-A cdylib built against another heph ABI is refused before any of its functions
-is registered. Its manifest's `host.requires` is checked first, before anything
-is downloaded ("requires plugin ABI <its version>; this heph provides <this
-heph's>. Upgrade heph", or "…built for an older plugin ABI; use a release made
-for this heph"); the library's own ABI symbol has the final say at `dlopen`:
-"plugin <path> was built against a different heph ABI (plugin <its version>;
-host <this heph's>, which loads …); rebuild it against this heph, or reinstall
-plugins from the same release as this heph". A Starlark plugin that needs a
-newer `buildfile.starlark` API level is refused the same way, before download.
-How plugins are loaded is in [PLUGINS.md](PLUGINS.md).
+A native plugin that this heph cannot work with is refused before any of its
+functions is registered. Its manifest's `host.requires` is checked first,
+before anything is downloaded, and the message names the side to upgrade:
+
+```
+plugin "go" 1.4.0 (manifest https://x/m.json) needs protocol 15 or newer; this heph speaks up to 14. Upgrade heph, or use an older release of "go".
+plugin "go" 1.4.0 (manifest https://x/m.json) needs "runtime_read", which this heph does not have. Upgrade heph, or use an older release of "go".
+plugin "go" 0.42.0 (manifest https://x/m.json) speaks up to protocol 3; this heph needs 4 or newer. Install a newer release of "go".
+```
+
+The library itself has the final say once it is there. One that says something
+else than its manifest is refused: "its manifest says protocol 1 to 12, its
+library says 1 to 9. Use another release of "go", or report this to its author.
+If you build it yourself, repack it."
+
+A plugin from before the protocol has a version string in its manifest. It is
+refused with "plugin … was built before heph's plugin protocol." and what to do:
+see [PLUGINS.md](PLUGINS.md).
+
+A Starlark plugin that needs a newer `buildfile.starlark` API level is refused
+the same way, before download. How plugins are loaded is in
+[PLUGINS.md](PLUGINS.md).

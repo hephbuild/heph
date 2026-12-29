@@ -8,7 +8,7 @@ workspace = true
 
 [dependencies]
 hcore = { package = "core", path = "../core" }
-hplugin = { package = "plugin", path = "../plugin" }
+hplugin = { package = "plugin", path = "../plugin", features = ["in-tree"] }
 hproc = { package = "proc", path = "../proc" }
 anyhow = "1.0.104"
 serde = { version = "1", features = ["derive"] }

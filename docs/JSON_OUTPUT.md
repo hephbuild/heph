@@ -276,6 +276,7 @@ Each record is output contract 2 (`heph version --json` reports
 | `boundary` | yes | on a failed culprit: the engine boundary its failure crossed innermost (`get_spec`, `get_def`, `link`, `meta`, `execute`, `run`, or one of a run's own steps: `resolve_scratch`, `acquire_scratch`, `resolve_deferred`, `resolve_credentials`, `credentials`, `admit`); null when it crossed none (a source file that did not evaluate, say) and elsewhere. A name, not a closed set: a newer heph may add one, and a reader treats one it does not know as opaque. `credentials` is a failure to acquire or present a credential the target holds |
 | `credential_walk` | yes | on a failed culprit that needed a credential none of whose sources applies here: `{addr, sources, more}`, that credential's address and its chain's walk as `heph auth explain --json` reports it, without the material-kind fields `explain` adds. `sources` is `[{index, source, chosen, skipped, hint}]` in chain order: `index` from 0, `source` as `heph auth status` names it (`env(TOKEN)`, a workspace path relative), `chosen` false on each (none applies), `skipped` why the source does not apply, `hint` what to do about it. At most 16 sources; `more` counts those left out, past 16 or shed to keep the record within its cap (`truncated` is then true), 0 when none were. The texts are facts a probe states (a variable's name, a path, a program), never a value, and their wording is not contract. Null on every other failure (a source that applied and then failed, a sign-in a human must run) and elsewhere. `error` then names the credential once and holds no walk |
 | `client_unreachable` | yes | on a failed culprit refused before its command started because its exec runner has no route to an endpoint on this host a credential is presented through (`docs/CREDENTIALS.md`, "Runners"): `{credential, component, kind, endpoint, runner, reason}`. `credential` is the credential's address, `component` the presenter serving it (`<plugin>.<local>`), `runner` the runner target's address. `kind` is `loopback` (`endpoint` is `127.0.0.1:<port>`), `helper_socket` (`endpoint` is the socket's path) or `unknown` (a kind this heph does not know). `endpoint` and `reason` are on one line and scrubbed as `error` is; `reason` is what the runner said, and its wording is not contract. Never material. Null on every other failure and elsewhere. Added within contract 2: an additive field |
+| `plugin_feature_absent` | yes | on a failed culprit that needs a feature its plugin and this heph do not have between them, or that its plugin does not implement: `{plugin, version, feature, reason, upgrade}`. `plugin` is its name in the config, `version` its own (null when no manifest gave one), `feature` the feature's name, an open set. `reason` is why, a code: `plugin_lacks_feature`, `heph_lacks_feature`, `host_lacks_feature`, `not_implemented`; an open set. `upgrade` is the side whose upgrade helps, `heph` or `plugin`, null when neither does. `error` says who lacks it and what to do. Null on every other failure and elsewhere. A plugin refused while heph loads is not a failed target: the run ends before its first record, with a message on stderr and exit code 1. Added within contract 2: an additive field |
 | `error_is_end` | yes | on a failed culprit: its `error` says how its process ended and nothing else (`exit status 1`; `exit_code` and `timed_out` hold that end, typed), so the text box leaves it out under a header that says it; false elsewhere. Known from where the error was made, never read from its words |
 | `error_without_end` | yes | on a failed culprit whose `error` says how its process ended beside other words (what a wrapper said: a remedy, a refused write-back): those words without the end, on one line, as the text box shows them under its header; null elsewhere. Its wording is not contract |
 | `credential_refresh` | yes | what refreshing its presented credential files ahead of expiry did while it ran, in order: each of the session's `credential_refresh` events for this target, without `consumer`: `{credential, files, via, from, acquired_at, old_expires_at, new_expires_at, attempt, next_attempt_at, outcome}`. `from`, on `refreshed`: `source` (a run of the credential's source) or `store` (another process refreshed first); not `auth explain`'s `refresh.from`, which says where the material a prediction was made from is held. `outcome.kind` is `armed`, `refreshed`, `still_current`, `failed` (with `reason.kind`, and `remedy`: the command that signs in again as argv, left out when signing in would not help), `busy`, `cannot_refresh` (with `reason`), `short_lifetime`, `snapshot_only` (with `reason`: `file_pinned`, `env`, or `runner_pinned`: the files were rewritten but the target's exec runner keeps the ones it started with, so `stopped` does not count it as `refreshed`) or `stopped` (with `attempts`, `refreshed`, `failed`); an attempt repeating the outcome before it is not repeated, and `stopped` counts every attempt. Times are Unix seconds. A newer heph may add a kind or a reason (read an unknown one as `unknown`). Never material. Empty when no presented file was rewritable, and when nothing ran (a cache hit arms nothing). In the session's `events.ndjson` (`docs/SESSIONS.md`) each is a `kind` whose `type` is `CredentialRefresh`, with `consumer`; a reader built before it decodes it as `Unknown`. Added within contract 2: an additive field |
@@ -398,6 +399,10 @@ does not evaluate still leaves that package a gap.
 - A run refused for want of a route to the client is added, as a field any
   contract may add: `client_unreachable` on `run` and on `heph inspect
   failure --json`.
+- A target that needs a feature its plugin and this heph do not have between
+  them is added the same way, on both: `plugin_feature_absent`. In a slot's
+  record it is a field that an older heph skips: the rest of the failure
+  reads as before.
 - `location` gains `stale`, on both: the file changed since it was
   evaluated, so `line` and `col` may no longer point at the place.
 - `failure` gains `not_kept` and `fixes_not_written`, and so does `heph
@@ -614,6 +619,7 @@ has the example).
 | `boundary` | the engine boundary the failure crossed innermost, as `run --json`'s `boundary`; null when it crossed none, and on a slot with no `diagnostic.json` this heph reads (see `stage`) |
 | `credential_walk` | `{addr, sources, more}` when no source of a credential it needed applies here, as `run --json`'s `credential_walk` (at most 16 sources, `more` the rest); null otherwise, and on a slot with no `diagnostic.json` this heph reads |
 | `client_unreachable` | `{credential, component, kind, endpoint, runner, reason}` when the run was refused before its command started because its runner has no route to an endpoint on this host a credential is presented through, as `run --json`'s `client_unreachable`; null otherwise, and on a slot with no `diagnostic.json` this heph reads |
+| `plugin_feature_absent` | `{plugin, version, feature, reason, upgrade}` when the target needs a feature its plugin and this heph do not have between them, as `run --json`'s `plugin_feature_absent`; null otherwise, and on a slot with no `diagnostic.json` this heph reads |
 | `credential_refresh` | what refreshing its presented credential files ahead of expiry did during the failed run, as `run --json`'s `credential_refresh`: its last 32 events, counted within the record's cap, the oldest shed first (`truncated` is then true). Empty when nothing was refreshed ahead, and on a slot with no `diagnostic.json` this heph reads |
 | `hashin` | the input hash of the run that failed; null for a failure before the run |
 | `failed_at` | when it failed, ms since the Unix epoch; null for a failure before the run |
@@ -730,7 +736,7 @@ removed.
 
 | Field | Meaning |
 |---|---|
-| `name`, `source` | the plugin's name, and where it came from (`builtin plugin "fs"`, or a manifest plugin's name, version and manifest). `source`'s wording is not contract |
+| `name`, `source` | the plugin's name, and where it came from (`builtin plugin "fs"`, or a manifest plugin's name, version and manifest). `source`'s wording is not contract. A manifest that cannot be read names no plugin: `name` is then the same as `manifest`, and `status` is `failed` |
 | `provider` | its provider; null when it has none |
 | `drivers`, `runners` | its drivers and exec runners |
 | `functions` | its functions, as a source file calls them: `heph.<plugin>.<fn>` |
@@ -739,11 +745,16 @@ removed.
 | `presenters`, `sources` | its credential presenters and credential sources (see `docs/CREDENTIALS.md`) |
 | `hosts` | the hosts it provides, for other plugins to run on (`["buildfile.starlark"]` for `buildfile`). Those it runs on itself are in `runs_on` |
 | `version` | a manifest plugin's own version; null for a builtin |
-| `runs_on` | each host its entries run on, sorted by name, `{name, requires, kinds}`: the host's `<plugin>.<local>` name, what the plugin requires of it in the host's own format (any JSON value), and the `entries` kinds it runs. Empty for a builtin |
+| `status` | `ok`; `partial` when at least one feature is off between the plugin and this heph (`runs_on[].features.off`); `refused` when it is not loaded, as `refused` says; `failed` when it is not loaded for any other reason, as `error` says. An open set: accept one you do not know |
+| `error` | why it did not load, `{at, module, message}`, when `status` is `failed` (its manifest cannot be fetched or read, an option is wrong); null otherwise. The same object as `error` of `heph tool plugin check`: `at` the failing statement of the plugin's own source (`@<name>/<relpath>:<line>`) and `module` that source (`@<name>/<relpath>`), each null for an error that is about none, and `message` the whole of it, on one line here, whose wording is not contract. Such a row has no components, hosts or assets, and the command still exits 0 |
+| `runs_on` | each host its entries run on, sorted by name, `{name, requires, kinds, protocol, features}`: the host's `<plugin>.<local>` name, what the plugin requires of it in the host's own format (any JSON value), and the `entries` kinds it runs. Empty for a builtin. The last two are null where the plugin and heph have no protocol number to agree on, as a Starlark plugin |
+| `runs_on[].protocol` | the plugin protocol, `{picked, plugin, heph}`: the number in use, and the lowest and the highest that each side speaks (`[1, 9]`) |
+| `runs_on[].features` | `{on, off, not_implemented}`. `on`: the names in use. `off`: each `{name, side, reason, upgrade, differs_at, effect}`: `side` provides it (`heph`, `plugin`), `reason` is a code (`predates`, `differs`, `not_built`, `host`, `switch`, `unknown`; accept one you do not know), `upgrade` the side whose upgrade turns it on or null, `differs_at` the first number the two define differently (null unless `reason` is `differs`), `effect` what comes of it (null for a feature this heph does not know; its wording is not contract). `not_implemented`: each `{name, components, effect}` that is in use and that these components do without; it does not count for `status` |
 | `skipped_entries` | the `entries` keys of its manifest this heph does not know, sorted: a kind of component a later heph added, which this one does not load. Empty for a builtin |
 | `manifest` | where `.hephconfig` pins its manifest: a url without userinfo or query, or a path relative to the workspace root; null for a builtin |
 | `assets` | each asset by name, `{name, startup, fetched, url, platform}`: named by `entries` and fetched at load, or lazy; whether it is in the plugin store (null for a `local` asset); the resolved url without userinfo or query (null for a `local` asset); the selected variant's platform, `linux/amd64` (null for a platform-less one). Empty for a builtin |
 | `local` | whether its assets are `local`: used in place, and live |
+| `refused` | why this heph does not load the plugin, `{reason, feature, upgrade, message}`; null for a loaded one. `reason` is a code (`built_before_protocol`, `plugin_too_new`, …; accept one you do not know), `feature` the feature it is about or null, `upgrade` the side whose upgrade helps (`heph`, `plugin`, or null), `message` what to do, whose wording is not contract. Such a row has no components, hosts or assets, and the command still exits 0 |
 
 `cache_backends` (with its `https_hosts`), `presenters` and `sources` were
 added in contract 2; a plugin with none has an empty list. The command works while a configured
@@ -772,12 +783,36 @@ missing ref's error. Every `missing` is null on a run that exits 0.
 
 ### `heph inspect hashin`
 
-`{addr, hashin}`. With `--inputs` the record gains `key_format` (`k3`) and
-`inputs`, the record of what each hashed input contributes to the key, in
-input order; without it neither key is written. The text output gains one
+`{addr, hashin}`. With `--inputs` the record gains all that the key holds
+([CACHE_KEYS.md](CACHE_KEYS.md#what-the-key-holds)), so two runs with different
+keys print different documents. Without it none of these is written:
+
+| Field | Meaning |
+|---|---|
+| `key_format` | the key's format, which the `hashin` begins with (`k4`) |
+| `driver` | the driver's name |
+| `def_hash` | the driver's hash of the target's definition, in hex. It covers the options that decide the output, whichever those are for the driver. `heph inspect def` prints what the driver read |
+| `references` | each kind of `${…}` that heph resolves in the target's options, once, `{kind, text}`: `kind` is `read`, `runtime_read`, `src`, `resource` or `endpoint`. `text` is the whole reference, such as `${resource:cpu}`, for a `resource` or an `endpoint`, and null for the others: the key holds no address there, and what a `read` or a `src` brings is among the `inputs` |
+| `outputs` | each output group the target declares, `{group, paths}`, sorted by group |
+| `support_files` | the support files it declares, a list of paths |
+| `inputs` | the record of what each hashed input contributes to the key, in input order |
+
+A path, in `outputs` and in `support_files`, is `{kind, path, collect}`: `kind`
+is `file`, `dir` or `glob`, `path` is from the workspace's root, and `collect`
+is whether heph collects it from the sandbox after the run. Paths are sorted by
+kind, then path. These are the paths the target declares; `heph inspect outputs`
+lists the files a run made.
+
+The text output has, after the key, the lines `driver …` and `def_hash …`, one
+`reference …` per reference, `output|<group>` per group with an indented line
+per path (`file p/k.txt`, and `not_collected` behind one that is not), and
+`support_files` with its paths when there are any. Then comes one
 line per input (`//p:a (via //p:G|lib) id=dep|one selection=all`, and
-`address_keyed` after the id when the key holds the address) and one indented
-line per entry under it.
+`address_keyed` after the id when the key holds the address, then `not_staged`,
+`staging=…`, `unpack_root=…`, `role=…` and `annotations={…}` where they are not
+`copied`, `dep` or empty) and one indented line per entry under it.
+
+An input's record:
 
 | Field | Meaning |
 |---|---|
@@ -786,14 +821,21 @@ line per entry under it.
 | `via` | the outermost group it was selected through, `{group, name, reason}`: `name` is its dep name there (or the selection an unnamed group passed through); `reason` is `selected`, or `transitive_all_names` for an input inherited from the `transitive` of a member of a group with named deps, whatever name was selected. Null for the target's own input |
 | `origin_id` | the driver's own id for where the run reads the input, which the key holds as it is. Compare it, never parse it: its form is the driver's and can change. Inputs that share one are keyed in no order |
 | `address_keyed` | true when the key holds `addr` whole: the run is told which target produced the input, so renaming that target reruns |
+| `staged` | whether the input's files are in the sandbox. False for one that is only in the key, such as a `hash_deps` |
+| `staging` | how they get there: `copied`, `read_only` (links to shared files) or `read_only_per_file`. An input that says nothing is `copied` |
+| `unpack_root` | the directory of the sandbox the input is unpacked in, or null |
+| `role` | what the input is to heph: `dep` (a tool and a `${read://…}` too), `runner`, `src` or `driver`. The schema also has `scratch`, `credential` and `runtime_read`, whose inputs are in no key |
+| `annotations` | what else the driver notes on the input, by name. heph reads none of them |
 | `selection` | the output group the reference selects, or `all` |
+| `selected_group` | the same, but null for all of them, which tells them from a group named `all`. The text output adds `selected_group=all` for such a group and otherwise leaves this out |
 | `filters`, `filters_ignored_by_content` | the reference's filters, sorted, which the key binds; the key still reads the whole selected artifacts, so an edit elsewhere in them reruns |
 | `keyed_on` | what the dep's entries are made of: `output`, its real output hashes, or `inputs`, its own input hash, for a dep with `cache.key_on = "inputs"`. With `inputs` each `hashout` under `keyed` stands in for the real one, and a change of the dep's output alone reruns nothing. Absent, in the output of an older heph, means `output`. The text output says `keyed_on=inputs` on the dep's line, and nothing for `output` |
 | `keyed` | each entry the key reads, `{group, kind, hashout, reason}`, sorted by group and kind: `kind` is `output` or `support`; `reason` is `selected_group`, `all_groups`, or `support_always_keyed` (a dep's support files are keyed whatever the selection) |
 | `skipped` | each output group of the dep the key does not read, `{group, reason: "not_selected"}` |
 
 No field carries a timestamp: two runs over the same inputs print the same
-document, so a `diff` of two says which dep, group and kind moved.
+document, so a `diff` of two says which part moved: the definition, an output, or
+which dep, group and kind.
 
 ### Commands without JSON
 

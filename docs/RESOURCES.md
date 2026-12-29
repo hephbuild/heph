@@ -86,7 +86,7 @@ A driver whose targets cost other than one CPU **advertises** it: when the
 target declares no `cpu`, the driver writes its own amount into the def's
 `resources` as an ordinary entry (`Resources::advertise`). A declared `cpu`
 always wins. There is no separate default field: the advertised `cpu` shows
-in `heph inspect def` as the driver's declaration, crosses the plugin ABI in
+in `heph inspect def` as the driver's declaration, crosses the plugin protocol in
 `TargetDef.resources` like any other entry, and, like every declaration, is
 never hashed. Undeclared `memory` and custom pools cost 0.
 
@@ -514,7 +514,7 @@ or `chmod -R u+w .heph/stage` first.
 ## Compatibility
 
 The repository keeps no release notes file; these are the notices for this
-change (plugin ABI 0.17.3 → 0.17.4, patch, lane `^0.17.0`):
+change:
 
 - **`resources` is ordinary driver config, not a reserved keyword.** A custom
   cdylib driver that already reads a config key of that name keeps it, and the
@@ -525,20 +525,20 @@ change (plugin ABI 0.17.3 → 0.17.4, patch, lane `^0.17.0`):
   CPUs. A workspace whose targets declare nothing runs half as many at once
   as before by default; `-j 200%` (or `resources: {cpu: 200%}`) restores
   the old concurrency.
-- **The wire.** `TargetDef.resources` (12) and `ManagedRunRequest.allotment`
-  (15) are both `map<string, string>`, new in 0.17.4: the def carries each
+- **The plugin protocol.** `TargetDef.resources` (`def.proto`) carries each
   declared amount as written (`"0.5"`, `"2G"`), which the host parses in the
-  pool's unit at link; the allotment carries every granted pool (`cpu`
-  always) rendered by its unit, which is what `${resource:<pool>}` becomes.
-  A cdylib driver's advertised cost (`cpu: "0.1"`) is an ordinary entry of
-  `TargetDef.resources`; there is no other resources field.
+  pool's unit at link; `RunRequest.allotment` (`run.proto`) carries every
+  granted pool (`cpu` always) rendered by its unit, which is what
+  `${resource:<pool>}` becomes. A cdylib driver's advertised cost
+  (`cpu: "0.1"`) is an ordinary entry of `TargetDef.resources`; there is no
+  other resources field.
 - **Source break for third-party SDK code.** `TargetDef` gains a field and is
   not `#[non_exhaustive]`, so a `TargetDef { … }` literal without
   `..Default::default()` stops compiling at rebuild. `RunRequest` is
   `#[non_exhaustive]` (built with `RunRequest::new`), so its new `allotment`
   field breaks nothing; but `RunRequest::resolve` now returns
   `Cow<'_, str>` instead of `&str`, so a caller that bound the result as
-  `&str` needs a `&*` or `.as_ref()`. The wire is unchanged for old plugins.
+  `&str` needs a `&*` or `.as_ref()`.
 - **`RequestConfig.max_workers`** is now the `cpu` capacity in CPUs, rounded
   up — no longer the worker-slot count. A reader comparing it across versions
   sees it halve by default, and differ under `-j 50%` or a fractional
@@ -546,12 +546,6 @@ change (plugin ABI 0.17.3 → 0.17.4, patch, lane `^0.17.0`):
 - **Non-string dict keys in BUILD config are an error.** `env = {1: "x"}` or
   any config dict with a non-string key used to drop the entry silently; it
   now fails naming the key.
-- **Old plugin, new host.** A 0.17.3 cdylib sends no `resources` (its targets
-  cost 1 CPU) and ignores the allotment.
-- **New plugin, old host.** A 0.17.3 host ignores a new plugin's `resources`:
-  every declaration, BUILD-written or generated, costs one worker there, and a
-  custom-pool exclusion is lost silently. A plugin on an old host is sent an
-  empty allotment, so a `${resource:…}` reference fails its run.
 - **`.hephconfig`.** `resources:` is refused loudly by an older heph
   (`ConfigYaml` denies unknown fields).
 - **`sandbox` is now the engine's pool.** A pool of your own named `sandbox`
@@ -564,7 +558,7 @@ change (plugin ABI 0.17.3 → 0.17.4, patch, lane `^0.17.0`):
 - **Admission is no longer strict FIFO.** Targets of different shapes can
   start out of arrival order ([Admission](#admission)); nothing a hermetic
   target may depend on changes, and nothing about the order reaches a hash,
-  the plugin ABI, a proto or an on-disk format. A request for a whole pool
+  the plugin protocol or an on-disk format. A request for a whole pool
   waits longer than it did.
 - **`ExecuteStart.admitted` and `AdmissionWaitStart.yielding_to`** are new
   optional event fields, absent from an older host's frames and omitted when

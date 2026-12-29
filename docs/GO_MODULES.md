@@ -95,6 +95,27 @@ A private module is fetched twice on a cold build: `go list` fetches it into you
 module cache, and `go.download` fetches it again into heph's. Warm builds fetch
 nothing.
 
+## Folders that heph skips
+
+The Go plugin looks for no packages in a folder that `fs.skip` in `.hephconfig`
+names. `//...` finds nothing there, a module there that does not build breaks
+nothing, and its `build`, `test`, `lint` and `format` targets are not found, by
+exact address either.
+
+An import of a package there from outside goes on working, in a build and in
+lint, as far as heph can read the package:
+
+| `fs.skip` entry | Generated package | Checked-in package |
+|---|---|---|
+| `gen` | can be imported | can be imported |
+| `gen/**` | can be imported | cannot: the pattern hides the files too, and the compile fails with `could not import` |
+
+The plugin's own `skip` option is stricter: nothing resolves in the folders it
+names, not even for an import.
+
+A Go plugin or a heph from before this ignored `fs.skip` here. If you used a
+`build` or `test` target in a skipped folder, take the folder off `fs.skip`.
+
 ## Your own toolchain target
 
 The Go toolchain is a **tool**, whichever `gotool` you pick. Every Go consumer

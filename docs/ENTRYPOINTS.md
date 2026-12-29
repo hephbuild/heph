@@ -401,8 +401,8 @@ itself received the signal. Three cases differ:
   what heph is still finishing (uploads); the status stays what the tool's end
   made it. The tool has exited once heph has reaped it, before heph removes its
   sandbox. That holds for every driver that waits through heph's foreground
-  wait, a cdylib plugin's included (it reports the reap over the plugin seam,
-  since ABI 0.22.0). A driver that waits some other way is marked exited
+  wait, a cdylib plugin's included (it reports the reap over the plugin
+  seam). A driver that waits some other way is marked exited
   only when its run returns, so a signal in between still reads as
   cancelling the tool.
 - In the PTY mode (the default on a terminal), Ctrl-C and Ctrl-\ are bytes the
