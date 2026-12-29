@@ -308,8 +308,8 @@ fn entries(walk: impl Iterator<Item = anyhow::Result<WalkEntry>>) -> anyhow::Res
     shown.collect()
 }
 
-/// A hook that writes to its file, a line each: the target of an event, `closed`, `drained`, and
-/// `gone` when it is dropped.
+/// A hook that writes to its file, a line each: the target of a hit in the local cache, any other event
+/// as JSON, `closed`, `drained`, and `gone` when it is dropped.
 struct Tells(Last);
 
 impl Tells {
@@ -324,6 +324,7 @@ impl Hook for Tells {
     }
 
     fn on_event(&self, event: &BuildEvent) {
+        let all = || serde_json::json!(event).to_string();
         let addr = match &event.kind {
             BuildEventKind::LocalCacheHit { addr } => addr,
             // One that was stopped, and what for.
@@ -336,9 +337,9 @@ impl Hook for Tells {
             } => {
                 let addr = addr.format();
                 let of = upstream_of.as_deref().unwrap_or("itself");
-                return self.tell(&format!("stopped {addr} for {of}"));
+                return self.tell(&format!("stopped {addr} for {of}: {}", all()));
             }
-            _ => return,
+            _ => return self.tell(&all()),
         };
         self.tell(addr);
         match addr.as_str() {
