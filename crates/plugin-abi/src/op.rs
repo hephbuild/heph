@@ -824,6 +824,11 @@ pub trait Arrived<'r, S: Session>: Sized {
     /// have it.
     fn number(&self) -> u32;
 
+    /// Whether it is an `O`.
+    fn is<O: Op<S>>(&self) -> bool {
+        self.op() == O::id(self.number())
+    }
+
     fn call<O: Op<S>>(
         self,
         serve: impl for<'a> FnOnce(RequestIn<'a, O, S>, Self::Cx) -> anyhow::Result<ReplyOut<O, S>>,

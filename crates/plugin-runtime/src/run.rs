@@ -29,6 +29,7 @@ use plugin_abi::convert::run::{
     Ended, Failed, Run, StagedEntries, StagedInput, run_reply_from_pb, run_to_pb,
 };
 use plugin_abi::convert::runner::{PrepareExec, prepare_exec_from_pb, prepare_exec_reply_to_pb};
+use plugin_abi::op::Arrived as _;
 use plugin_abi::protocol::ops::{driver, run};
 use plugin_abi::protocol::pb;
 use plugin_abi::records::{self, InputEntry};
@@ -88,7 +89,15 @@ pub(crate) async fn run(
     let mut refs = Refs::default();
     let served = ours.clone();
     let line = caller.open.line();
-    let position = refs.push(line.serve(move |arrived| run::route(&served, arrived)));
+    let position = refs.push(line.serve(move |arrived| {
+        let event = arrived.is::<run::op::Event>();
+        let answer = run::route(&served, arrived);
+        if event && answer.is_refused() {
+            // It did not decode, so `Ours::event` has not heard of it.
+            let _known = served.unknown_event.set(());
+        }
+        answer
+    }));
     let addr = &request.target.addr;
     let sent = run_to_pb(Run {
         request_id: Some(request.run_id.to_owned()),

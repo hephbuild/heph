@@ -67,6 +67,8 @@ mod source_ends;
 mod sources;
 #[path = "library/supervisor.rs"]
 mod supervisor;
+#[path = "library/unknown_event.rs"]
+mod unknown_event;
 // What `#[derive(Spec)]` writes in `fixture/enters.rs` names both at the root of the crate.
 use hcore::htvalue;
 use hplugin::htspec;

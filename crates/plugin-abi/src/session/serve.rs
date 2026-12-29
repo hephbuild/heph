@@ -67,6 +67,12 @@ impl Answer {
     fn no_such_op() -> Self {
         Self(Refusal::NoSuchOp.into())
     }
+
+    /// Whether the op is over, and failed. So it is for one whose request does not decode, of which the
+    /// object hears nothing.
+    pub fn is_refused(&self) -> bool {
+        matches!(self.0, Started::Ready(Err(_)))
+    }
 }
 
 /// Which function of the link an op came through. That is a property of the op.
