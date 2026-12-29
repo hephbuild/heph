@@ -633,6 +633,13 @@ impl Tally {
             BuildEventKind::SelectionIncomplete { .. } => {}
             // The job summary does not count skipped families yet.
             BuildEventKind::FamiliesSkipped { .. } => {}
+            // heph's own displays only: no plugin is sent them.
+            BuildEventKind::PluginAssetDownloadStart { .. }
+            | BuildEventKind::PluginAssetDownloadProgress { .. }
+            | BuildEventKind::PluginAssetDownloadRetry { .. }
+            | BuildEventKind::PluginAssetDownloadEnd { .. }
+            | BuildEventKind::PluginAssetWaitStart { .. }
+            | BuildEventKind::PluginAssetWaitEnd { .. } => {}
             // A credentialed cache's turn-off and skips reach the user in the
             // run's own summary; the job summary does not render them yet.
             BuildEventKind::RemoteCacheDisabled { .. }

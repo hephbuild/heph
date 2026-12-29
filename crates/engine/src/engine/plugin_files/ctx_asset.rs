@@ -19,12 +19,12 @@ use anyhow::Context as _;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use hplugin_runtime::assets::{HostAssetFile, HostAssetTree, HostAssets};
-use hplugin_store::{FILE_TOKEN, FileSource, HeldAsset, HttpSource, NodeKind, Source, check_tree};
+use hplugin_store::{FILE_TOKEN, HeldAsset, NodeKind, check_tree};
 
+use super::fetches::Lazy;
 use super::{LoadedPlugin, PluginFiles};
 use crate::engine::plugin_host::{PluginAssets, TreeHold};
 use crate::engine::plugin_load::stored_variant;
-use crate::engine::plugin_manifest::ResolvedSource;
 
 /// One plugin's `ctx.asset` answers.
 pub(crate) struct PluginAssetReader {
@@ -81,24 +81,20 @@ impl PluginAssetReader {
             return local_tree(plugin, name, path).await;
         }
         // Selected as the asset's file targets select it (`PluginFiles::plan`).
-        let (variant, source) = {
+        let (variant, lazy) = {
             let selected = loaded
                 .manifest
                 .select_asset(&name, &loaded.platform, &loaded.base)
                 .map_err(|err| anyhow::anyhow!("{err}"))?;
-            let source: Arc<dyn Source> = match &selected.source {
-                ResolvedSource::Local { path } => {
-                    let path = path.clone();
-                    return local_tree(plugin, name, path).await;
-                }
-                ResolvedSource::Url(url) => Arc::new(HttpSource::new(url.as_str())),
-                ResolvedSource::File { path } => Arc::new(FileSource::new(path)),
+            let lazy = match Lazy::new(&plugin, &name, &selected.source) {
+                Ok(lazy) => lazy,
+                Err(path) => return local_tree(plugin, name, path).await,
             };
             let variant = stored_variant(selected.variant)
                 .context("internal: a stored variant with no known encoding")?;
-            (variant, source)
+            (variant, lazy)
         };
-        let fetch = files.upgrade().ok_or_else(gone)?.fetch(variant, source)?;
+        let fetch = files.upgrade().ok_or_else(gone)?.fetch(variant, lazy)?;
         let held = fetch
             .await
             .with_context(|| format!("fetching plugin {plugin} asset {name}"))?;

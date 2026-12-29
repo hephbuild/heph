@@ -1114,6 +1114,7 @@ impl Engine {
                 .context("constructing plugin \"fs\"")?,
         );
 
+        let requests = crate::engine::request_state::RequestRegistry::default();
         let mut engine = Engine {
             cfg: cfg.clone(),
             home: home.clone(),
@@ -1147,7 +1148,7 @@ impl Engine {
             declared_sign_ins: Default::default(),
             sign_in_locks: std::sync::OnceLock::new(),
             sign_in_generation_reads: std::sync::atomic::AtomicUsize::new(0),
-            requests: Arc::new(Mutex::new(HashMap::new())),
+            requests: Arc::clone(&requests),
             request_ctokens: Mutex::new(HashMap::new()),
             live_runs: Default::default(),
             end: Default::default(),
@@ -1197,7 +1198,9 @@ impl Engine {
             plugins: HashMap::new(),
             hosts: crate::engine::plugin_host::HostRegistry::with_core(),
             plugin_trees: HashMap::new(),
-            plugin_files: Arc::default(),
+            plugin_files: Arc::new(crate::engine::plugin_files::PluginFiles::new(Arc::clone(
+                &requests,
+            ))),
             leaves_out: Default::default(),
             refused_plugins: Vec::new(),
             failed_plugins: Vec::new(),

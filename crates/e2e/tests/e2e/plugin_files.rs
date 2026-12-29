@@ -30,6 +30,8 @@ use crate::common::{artifact_string, buildfile_provider, drain};
 
 use server::{Resp, Server};
 
+mod downloads;
+
 const P: &str = "//@heph/plugin/p:file@path=";
 const LIB: &[u8] = b"lib";
 const TOOL: &[u8] = b"#!/bin/sh\necho from-tool\n";

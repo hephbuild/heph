@@ -29,7 +29,8 @@ kinds! {
     GcTargetSwept GcFailureLogsSwept GcReplacedBlobsSwept GcCacheDb CodegenExcluded FileFailed
     CodegenImported InvocationStart RemoteCacheDisabled RemoteCacheSkips
     RemoteCacheCredentialWaitStart RemoteCacheCredentialWaitEnd RemoteCacheSkipped
-    CredentialRefresh Unknown
+    PluginAssetDownloadStart PluginAssetDownloadProgress PluginAssetDownloadRetry
+    PluginAssetDownloadEnd PluginAssetWaitStart PluginAssetWaitEnd CredentialRefresh Unknown
 }
 
 /// What a target left behind, all of it.
@@ -165,6 +166,13 @@ fn events() -> Vec<Json> {
         {"type": "RemoteCacheSkipped", "addr": "//p:t", "cache": "c", "credential": "//p:c",
          "reason": "r", "cause": "abandoned", "needed_by": "//p:u"},
         refresh,
+        // heph's own displays only: a hook hears none of the six.
+        {"type": "PluginAssetDownloadStart", "id": 7, "plugin": "p", "asset": "a"},
+        {"type": "PluginAssetDownloadProgress", "id": 7, "bytes": 1, "total_bytes": 2},
+        {"type": "PluginAssetDownloadRetry", "id": 7, "attempt": 1, "wait_ms": 1, "reason": "r"},
+        {"type": "PluginAssetDownloadEnd", "id": 7, "outcome": "failed", "bytes": 1, "error": "e"},
+        {"type": "PluginAssetWaitStart", "addr": "//p:t", "id": 7},
+        {"type": "PluginAssetWaitEnd", "addr": "//p:t", "id": 7},
         {"type": "Unknown"},
     ]
 }

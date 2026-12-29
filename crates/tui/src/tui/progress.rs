@@ -858,6 +858,13 @@ impl BuildState {
                     e.1 += ev.at_unix_ms.saturating_sub(w.since_ms);
                 }
             }
+            // Recorded with the rest, and not drawn yet.
+            BuildEventKind::PluginAssetDownloadStart { .. }
+            | BuildEventKind::PluginAssetDownloadProgress { .. }
+            | BuildEventKind::PluginAssetDownloadRetry { .. }
+            | BuildEventKind::PluginAssetDownloadEnd { .. }
+            | BuildEventKind::PluginAssetWaitStart { .. }
+            | BuildEventKind::PluginAssetWaitEnd { .. } => {}
             // Read/Write markers are not aggregated into counters. The local
             // cache-write span is folded into the op timeline above, so the
             // counter match ignores it here.

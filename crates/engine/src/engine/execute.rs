@@ -25,10 +25,13 @@ use std::sync::Arc;
 /// carries `what` as its context. Cheap when nothing is pending: one call per
 /// artifact.
 ///
+/// `target` is the one that waits, as the events of a download name it.
+///
 /// Takes the futures, collected by [`pending_of`] before the first await, so
 /// no borrow of the artifacts is held across it.
 pub(crate) async fn await_pending(
     rs: &RequestState,
+    target: &Addr,
     pending: Vec<futures::future::BoxFuture<'static, anyhow::Result<()>>>,
     what: impl Fn() -> String,
 ) -> anyhow::Result<()> {
@@ -39,7 +42,9 @@ pub(crate) async fn await_pending(
             () = rs.ctoken().cancelled() => {
                 return Err(anyhow::Error::new(hplugin::error::CancelledError));
             }
-            done = pending => done.with_context(&what)?,
+            done = crate::engine::plugin_files::waiting(rs, target, pending) => {
+                done.with_context(&what)?;
+            }
         }
     }
     Ok(())
@@ -1241,7 +1246,8 @@ impl Engine {
         // cached, and a cancelled request stops waiting at once.
         hcore::hmemoizer::set_phase("execute:pending_inputs");
         let pending = pending_of(staged.iter().map(|i| &i.artifact.content));
-        await_pending(&rc, pending, || format!("staging the inputs of {consumer}")).await?;
+        let what = || format!("staging the inputs of {consumer}");
+        await_pending(&rc, consumer, pending, what).await?;
         Ok(staged)
     }
 

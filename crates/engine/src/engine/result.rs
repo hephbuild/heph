@@ -4537,7 +4537,10 @@ impl Engine {
                 .await?;
             use crate::engine::execute::{await_pending, pending_of};
             let pending = pending_of(res.artifacts.iter().chain(&res.support_artifacts));
-            await_pending(&rs, pending, || format!("reading the outputs of {addr}"))
+            // A dep's reader waits for its files, not the dep.
+            let reader = rs.parent().unwrap_or(addr);
+            let what = || format!("reading the outputs of {addr}");
+            await_pending(&rs, reader, pending, what)
                 .await
                 .map_err(|e| match rs.parent() {
                     None => surface_top(true, &rs, classify_failure(&rs, addr, e)),

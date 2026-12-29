@@ -411,6 +411,17 @@ store:
   file's digest, then `.ready`. Once `.ready` exists the bytes are trusted, as
   `<home>/cache` is, and never re-hashed at use. At most 8 downloads run at
   once.
+- **Retried.** A download that fails before its first byte, in a way that can
+  pass (a 5xx or 429, no connection, a timeout), is tried again after 1s, 2s
+  and 4s, at start-up and on demand alike (`hplugin_store::download`).
+- **Told.** The download of a lazy asset has build events
+  (`crates/core/src/events.rs`): `PluginAssetDownloadStart`, `…Progress` (at
+  most 4 a second), `…Retry` and `…End`, all with the download's `id`, and
+  `PluginAssetWaitStart` / `…End` for each target that waits for it. None
+  holds a url, and an asset already in the store has none. They are recorded
+  in the session. Hooks are not sent them. A download that a plugin asked for
+  through `ctx.asset` names no waiting target, and every request then running
+  hears of it.
 - **Held while used.** An engine holds each start-up asset for the plugin's
   life and each lazy one from its first fetch until it ends, so no clean
   removes an asset from under a running heph or LSP.
