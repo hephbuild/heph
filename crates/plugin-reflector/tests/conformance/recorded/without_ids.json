@@ -1,0 +1,20 @@
+{
+  "got": [
+    {"of":"get","ok":{"addr":"//p:t","approval":{"notice":[],"required":false},"config":{},"driver":"d","labels":[],"source":null,"transitive":{"deps":[],"env":{},"tools":[]}}},
+    {"of":"probe","ok":[]},
+    {"of":"list","ok":["//p:t"]},
+    {"of":"parse","ok":{"addr":"//p:t","cache":{"dependents_key":"Hashout","enabled":false,"history":0,"max_age_local":null,"remote_enabled":false},"demand":{},"entrypoint":null,"failure_outputs":[],"hash":"hash","inputs":[],"labels":[],"outputs":[],"pty":false,"raw_def":null,"resources":{},"strict_references":false,"support_files":[],"timeout":null,"transparent":false}},
+    {"of":"apply_transitive","ok":{"addr":"//p:t","cache":{"dependents_key":"Hashout","enabled":false,"history":0,"max_age_local":null,"remote_enabled":false},"demand":{},"entrypoint":null,"failure_outputs":[],"hash":"hash","inputs":[],"labels":[],"outputs":[],"pty":false,"raw_def":null,"resources":{},"strict_references":false,"support_files":[],"timeout":null,"transparent":false}},
+    {"of":"//p:t wrote","ok":[]},
+    {"err":{"frames":["RunRequest.hashin is missing, and only an entrypoint's run has none"]},"of":"//p:t"}
+  ],
+  "sent": [
+    {"at":"create","req":{"home":null,"name":"reflector","options":{},"root":"<dir>/root"}},
+    {"at":"provider.get","req":{"addr":"//p:t","has_request_id":false,"states":[]}},
+    {"at":"provider.probe","req":{"has_request_id":false,"package":"p"}},
+    {"at":"provider.list","req":{"has_request_id":false,"package":"p","states":[]}},
+    {"at":"driver.parse d","req":{"has_request_id":false,"spec":{"addr":"//p:t","approval":{"notice":[],"required":false},"config":{},"driver":"d","labels":[],"source":null,"transitive":{"deps":[],"env":{},"tools":[]}}}},
+    {"at":"driver.apply_transitive d","req":{"def":{"addr":"//p:t","cache":{"dependents_key":"Hashout","enabled":false,"history":0,"max_age_local":null,"remote_enabled":false},"demand":{},"entrypoint":null,"failure_outputs":[],"hash":"hash","inputs":[],"labels":[],"outputs":[],"pty":false,"raw_def":null,"resources":{},"strict_references":false,"support_files":[],"timeout":null,"transparent":false},"has_request_id":false,"sandbox":{"deps":[],"env":{},"tools":[]}}},
+    {"at":"gone","req":null}
+  ]
+}

@@ -9,9 +9,9 @@
 //! symbols are only ever called behind the runtime `support_check` gate (which
 //! requires macFUSE present), so a null is never dereferenced.
 //!
-//! Emitted here so this crate's own test binary links cleanly; every other
-//! binary-producing workspace crate (the `heph` bin, e2e, testkit) emits the
-//! same flag for its final link.
+//! Emitted here for this crate's own test binary. Any other crate needs no
+//! `build.rs` for it: the linker wrapper `ld64.heph` (`devenv.nix`) adds the
+//! flag to every link that has `-lfuse`.
 //!
 //! Linux FUSE is pure-Rust with no libfuse link, so nothing is emitted there.
 fn main() {

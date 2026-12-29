@@ -1,0 +1,10 @@
+{
+  "got": [
+    {"of":"//p:t","ok":{"meta":{"attach":[{"bind":{"q":"{symbol}"},"files":["*.x"],"line":null,"pattern":"(x)"},{"bind":{},"files":["f"],"line":3,"pattern":null}],"doc":"Title\nBody.","endpoints":[{"name":"e","port":80,"program":"//p:g","protocol":"http"}],"listed_args":["a"],"params":[["p","dflt"],["q",null]]},"spec":{"addr":"//p:t@a=1","approval":{"notice":["n"],"required":true},"config":{"absent":null,"empty":"","float":{"float":1.0},"int":{"int":-1},"list":[[],{"map":{}}],"long":{"chars":5000000,"sum":"b3855c347a265425"},"text":"é","uint":{"uint":1},"yes":true},"driver":"d","labels":["l","m"],"source":{"call":[1,2,3,4],"evaluated":null,"file":"p/BUILD"},"transitive":{"deps":[{"group":"g","hash":true,"id":"j","mode":"None","ref":{"filters":["f","g"],"output":"o","ref":"//p:dep"},"runtime":true}],"env":{"A":{"append":false,"append_prefix":"","hash":true,"value":{"Literal":""}},"B":{"append":false,"append_prefix":"","hash":false,"value":"Pass"}},"tools":[{"group":"g","hash":true,"id":"i","ref":{"filters":["f"],"output":"o","ref":"//p:tool"}}]}}}}
+  ],
+  "sent": [
+    {"at":"create","req":{"home":null,"name":"reflector","options":{},"root":"<dir>/root"}},
+    {"at":"provider.get","req":{"addr":"//p:t","has_request_id":true,"states":[]}},
+    {"at":"gone","req":null}
+  ]
+}
