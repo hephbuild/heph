@@ -65,8 +65,7 @@ fn shipped_binary_launches_outside_a_workspace() {
     // that matched nothing, yields an artifact which builds, launches and
     // prints a version — just the dev sentinel. An in-process test cannot see
     // it, because it never runs the patch/strip pipeline at all. A shipped
-    // binary reporting `v0.0.0-dev` silently never self-upgrades, and makes the
-    // go plugin resolve a govet target address no release publishes.
+    // binary reporting `v0.0.0-dev` silently never self-upgrades.
     assert!(
         !trimmed.contains(hcore_dev_version()),
         "shipped binary reports the unstamped dev version — the version slot \

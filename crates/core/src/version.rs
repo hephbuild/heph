@@ -172,9 +172,8 @@ pub fn flavour() -> String {
 /// [`current`] with the release flavour folded into semver build metadata
 /// when this binary was stamped with one — what `heph version` and
 /// diagnostic banners should show a human. [`current`] itself stays plain:
-/// other consumers (self-upgrade's version-pin compare, the default govet
-/// target address, telemetry) need the bare tag, not a value that varies by
-/// flavour.
+/// other consumers (self-upgrade's version-pin compare, telemetry) need the
+/// bare tag, not a value that varies by flavour.
 ///
 /// CI's stamped version already carries build metadata (a commit hash, e.g.
 /// `v1.2.3+gcf0045d9`) — semver allows only one `+`, so the flavour joins the

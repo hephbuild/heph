@@ -82,6 +82,6 @@ which reads as a pass.
 
 ```
 run <id> (<sha>): <conclusion>
-- Test darwin/arm64: FLAKE — dns error fetching heph-govet → rerun started
+- Test darwin/arm64: FLAKE — dns error fetching the Go SDK → rerun started
 - Lint linux/amd64: REAL — Diff in crates/engine/src/engine/query.rs:212 (rustfmt)
 ```

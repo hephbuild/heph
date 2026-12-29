@@ -88,6 +88,7 @@ mod fs_glob;
 mod gh_release_asset;
 mod glob_metachar_package;
 mod go_format_glob;
+mod go_govet;
 mod group;
 mod group_by_pattern;
 mod group_scoped_keys;

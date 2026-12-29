@@ -25,10 +25,10 @@ generator refuses a module whose license is not GPL-3.0-compatible.
 
 ### Source
 
-Each release publishes `heph-govet_<os>_<arch>` with `heph-govet_LICENSE`,
-`heph-govet_THIRD_PARTY_NOTICES` and `heph-govet_SOURCE` beside it. The last
-names the commit of <https://github.com/hephbuild/heph> the binaries were built
-from. `tools/heph-govet` at that commit is the corresponding source: its
-`go.mod` and `go.sum` pin the exact source of every module it links. The
-repository is public, so the source stays available for as long as the
-release is.
+heph-govet ships in the package of heph's go plugin, and wherever the binary
+goes, these are in the same directory: `LICENSE`, `THIRD_PARTY_NOTICES` and
+`source.tar.gz`. [`package.sh`](package.sh) makes it.
+
+`source.tar.gz` is this directory as it was when the binary was built, which is
+the corresponding source: its `go.mod` and `go.sum` pin the exact source of every
+module it links. The same files are in <https://github.com/hephbuild/heph>.

@@ -187,6 +187,8 @@ let
   # library: a `local` asset is only accepted from a `path:` entry. What an
   # older install left goes last: its files, which were named `heph-<p>-plugin*`,
   # and the checksum of a released manifest.
+  # The go plugin's `heph-govet` is built with it, so the two always match: the
+  # first time takes minutes, then Go's build cache has it.
   installPlugin = p: ''
     set -e
     cargo build --release -p plugin-${p}-cdylib
@@ -209,6 +211,7 @@ let
     mkdir -p "$dest"
     cp "$lib" "$dest/$name.new"
     mv -f "$dest/$name.new" "$dest/$name"
+    ${lib.optionalString (p == "go") ''"$root/tools/heph-govet/package.sh" "$dest"''}
     cp "$root/crates/plugin-${p}-cdylib/plugin.json" "$dest/$manifest.new"
     mv -f "$dest/$manifest.new" "$dest/$manifest"
     if [ -e "$dest/heph-${p}-plugin.json" ]; then

@@ -576,45 +576,38 @@ async fn http_fetch_param_form_keeps_the_def_hash() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A workspace with the go provider and `http_fetch`, nothing else: what
-/// answers plugin-go's `heph-govet` download target.
-fn govet_workspace() -> anyhow::Result<htestkit::Workspace> {
-    htestkit::WorkspaceBuilder::new()?
-        .with_plugin("go", |init| {
-            let go =
-                hplugin_go::plugingo::Provider::new(init.root.to_path_buf(), init.runtime.clone())?;
-            Ok(heph::engine::PluginParts::default().with_provider(Box::new(go)))
+/// A download that varies by platform, as a BUILD file declares it.
+const DOWNLOAD: &str = r#"
+target(name = "tool", driver = "http_fetch", out = "tool", executable = True,
+    url = "https://example.com/v1/tool_${param:goos}_${param:goarch}", sha256 = "",
+    params = {"goos": heph.core.param(), "goarch": heph.core.param()})
+"#;
+
+/// An `http_fetch` url takes the platform through `${param:…}`: the driver
+/// reads no address. An extra arg is refused, and the bare address is a family
+/// naming both params.
+#[tokio::test]
+async fn a_download_takes_its_platform_as_params() -> anyhow::Result<()> {
+    let ws = htestkit::WorkspaceBuilder::new()?
+        .with_provider(|init| {
+            Box::new(heph::pluginbuildfile::Provider::new(
+                init.root.to_path_buf(),
+                init.runtime.clone(),
+                Arc::clone(&init.functions),
+            ))
         })
         .with_managed_driver(Box::new(heph::pluginhttp::Driver))
-        .build()
-}
-
-/// The heph-govet download for linux/amd64 in a release, as the go provider
-/// addresses it for a linux/amd64 host.
-const GOVET: &str = "//@heph/go/govet/v0.1.234:heph-govet@goarch=amd64,goos=linux";
-
-/// Its def hash, recorded with the key format `k4`.
-const GOVET_DEF_HASH: &str = "e174824afd97bde9";
-
-/// plugin-go's heph-govet download declares `goos` and `goarch` as params,
-/// and its url takes them through `${param:…}`: the driver no longer reads the
-/// address. The def hash is the recorded one, an extra arg is refused, and the bare
-/// address is a family naming both.
-#[tokio::test]
-async fn govet_download_takes_its_platform_as_params() -> anyhow::Result<()> {
-    let ws = govet_workspace()?;
+        .build()?;
+    ws.write_build_file("p", DOWNLOAD);
     let e = &ws.engine;
-    let addr = parse_addr(GOVET)?;
+    let tool = "//p:tool@goarch=amd64,goos=linux";
 
-    assert_eq!(def_hash(e, &addr).await?, GOVET_DEF_HASH);
     assert_eq!(
-        config_of(e, &addr, "url").await?,
-        Some(s(
-            "https://github.com/hephbuild/heph-artifacts-v1/releases/download/v0.1.234/heph-govet_linux_amd64"
-        ))
+        config_of(e, &parse_addr(tool)?, "url").await?,
+        Some(s("https://example.com/v1/tool_linux_amd64"))
     );
 
-    let err = def_hash_of(e, &format!("{GOVET},x=1"))
+    let err = def_hash_of(e, &format!("{tool},x=1"))
         .await
         .expect_err("undeclared");
     assert!(
@@ -622,9 +615,7 @@ async fn govet_download_takes_its_platform_as_params() -> anyhow::Result<()> {
         "{err:#}"
     );
 
-    let err = def_hash_of(e, "//@heph/go/govet/v0.1.234:heph-govet")
-        .await
-        .expect_err("family");
+    let err = def_hash_of(e, "//p:tool").await.expect_err("family");
     let f = heph::engine::refusal::<FamilyUnbound>(&err)
         .unwrap_or_else(|| panic!("not FamilyUnbound: {err:#}"));
     assert_eq!(

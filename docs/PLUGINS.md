@@ -1389,13 +1389,18 @@ One GitHub release has them all. A library is there as `pack` names it,
 `plugin-go-lib_linux_amd64.zst`, and a manifest is `plugin-go.json`, with its
 checksum in `plugin-go.json.sha256`.
 
+The go plugin has a tool of its own as well, `heph-govet`, in the lazy asset
+`govet` ([GO_LINT.md](GO_LINT.md)). CI builds it for every platform, as
+`local` directories beside the manifest, and `pack` makes the archives.
+
 Two ways to install them under `~/.heph/plugins/<name>/`, for a `path:` entry on
 `plugin-<name>.json` there:
 
 - `install-<name>-plugin`, in the devenv shell, builds the library from your
-  checkout and puts the crate's `plugin.json` beside it.
-- `scripts/install-release-plugins.py` downloads each released manifest and this
-  platform's library, so its relative url is found on disk.
+  checkout and puts the crate's `plugin.json` beside it. For `go` it builds
+  `heph-govet` too.
+- `scripts/install-release-plugins.py` downloads each released manifest and its
+  assets for this platform, so their relative urls are found on disk.
 
 A new major version of the SDK may change its source surface: an author who
 chooses to upgrade may have to edit code. No plugin that is already built is

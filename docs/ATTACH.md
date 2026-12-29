@@ -120,9 +120,7 @@ target(name = "test_run", driver = "bash", entrypoint = True, labels = ["dev"],
   rendered `{goos}` from the address itself; that form is gone, and a
   `{goos}` left in a url is fetched as written. Moving such a target onto
   the param keeps its def hash, since the url substitutes to the same
-  string. plugin-go's `heph-govet` download is declared this way. Its
-  `goos`/`goarch` are params, which the provider binds in every address it
-  makes.
+  string.
 - A value is 1 to 65,536 bytes, with no `"`, no control or format character,
   no `${`, and no leading `-`. The same rule holds for an address argument, a
   default, a `--param` value and a value a match binds.

@@ -27,6 +27,23 @@
         "arch": "arm64",
         "local": "plugin-go_linux_arm64.so"
       }
+    ],
+    "govet": [
+      {
+        "os": "darwin",
+        "arch": "arm64",
+        "local": "govet_darwin_arm64"
+      },
+      {
+        "os": "linux",
+        "arch": "amd64",
+        "local": "govet_linux_amd64"
+      },
+      {
+        "os": "linux",
+        "arch": "arm64",
+        "local": "govet_linux_arm64"
+      }
     ]
   }
 }

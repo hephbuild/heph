@@ -37,13 +37,9 @@ plugins:
         "1.27.0/darwin/amd64": "d3314e25496e4381d71a5c51d2907e7af655d199f6780b549f015bd85fef4986"
         "1.27.0/darwin/arm64": "90493b3bbd5e10f91d12153198bf1994fd756399b4fec93b49b0c6e2acdeeb3e"
       # The `heph-govet` binary the `lint` / `format` targets exec, as an addr.
-      # Defaults to `//@heph/go/govet/<tag>:heph-govet` — an `http_fetch` target
-      # that downloads the binary published in the plugin's own heph release, so
-      # a released plugin needs no configuration at all. A plugin built from
-      # source (what `install-go-plugin` installs here) reports v0.0.0-dev, which
-      # no release publishes: point it at a build target in *this* workspace, or
-      # at a released tag's download target.
-      #govet: "//@heph/go/govet/v0.1.234:heph-govet"
+      # Defaults to the plugin's own, which `install-go-plugin` builds and a
+      # release has. Only a workspace that builds another one sets it.
+      #govet: "//tools/heph-govet:build"
   # Exec runners: a target can say *where* its command runs. See the
   # `execrunner` package for a worked example, and docs/EXEC_RUNNERS.md for the
   # contract. Neither plugin is compiled into the CLI; `gen-example` installs

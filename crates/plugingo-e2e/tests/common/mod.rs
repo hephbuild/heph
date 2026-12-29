@@ -383,10 +383,8 @@ pub fn make_workspace_host(dir: TempDir) -> anyhow::Result<Workspace> {
     make_workspace(dir)
 }
 
-/// [`make_workspace`], linting with heph-govet built from **this tree** rather
-/// than the pinned [`GOVET_RELEASE`]. A test of what the lint driver and the
-/// tool do together uses this: against the release it tests the driver against
-/// a binary that no longer matches it.
+/// [`make_workspace`], which has no heph-govet, linting with the one built from
+/// **this tree**.
 ///
 /// It declares the `host` variant only (see [`Variants::Host`]), and its std
 /// comes from the cache lint tests share (see [`shared_std`]). A test that
@@ -429,7 +427,7 @@ pub fn make_workspace_hermetic(dir: TempDir) -> anyhow::Result<Workspace> {
 pub fn make_workspace_hermetic_over(dir: TempDir) -> anyhow::Result<Workspace> {
     let tools = Tools {
         seam: plugin_testkit::over,
-        ..Tools::RELEASE_GOVET
+        ..Tools::NO_GOVET
     };
     make_workspace_ordered_runner(dir, false, true, &[], HERMETIC_GO, None, tools)
 }
@@ -441,34 +439,20 @@ pub fn make_workspace_hermetic_tree_govet(dir: TempDir) -> anyhow::Result<Worksp
     make_workspace_ordered_runner(dir, false, true, &[], HERMETIC_GO, None, Tools::TREE_GOVET)
 }
 
-/// A published heph release, the `govet` option of a workspace that never lints:
-/// a dev build has no release of its own to point the default at. Nothing in the
-/// suite downloads it, since every lint test uses the tree's heph-govet
-/// ([`make_workspace_tree_govet`]). This release is built with go1.26, whose
-/// `go/types` cannot read the export data of the shell's Go.
-pub const GOVET_RELEASE: &str = "v1.0.0-alpha-build.177.721+g21169b25";
-
-/// The `govet` provider option pointing at [`GOVET_RELEASE`]'s download target.
-pub fn govet_addr() -> String {
-    format!("//@heph/go/govet/{GOVET_RELEASE}:heph-govet")
-}
-
 /// Which heph-govet a workspace lints with.
 #[derive(Debug, Clone, Copy)]
 enum Govet {
-    /// [`GOVET_RELEASE`], downloaded through `http_fetch` if anything lints. For
-    /// workspaces that don't: it is frozen, so a lint driver tested against it is
-    /// not tested against the tool it ships with.
-    Release,
+    /// None: [`govet_addr`]'s target fails. For a workspace that never lints.
+    None,
     /// `tools/heph-govet` built from this tree (see [`tree_govet_bin`]).
     Tree,
 }
 
-/// Static target that stages the tree-built heph-govet. It carries the host
-/// `goos`/`goarch` args because the provider adds them to a `govet` addr that has
-/// none (the release download templates its URL over them), and an addr with args
-/// is used as is.
-fn tree_govet_addr() -> String {
+/// The `govet` option: a static target that stages the tree-built heph-govet.
+/// A plugin that no manifest names has no file of its own to default to. It
+/// carries the host `goos`/`goarch` args because the provider adds them to a
+/// `govet` addr that has none, and an addr with args is used as is.
+pub fn govet_addr() -> String {
     format!(
         "//@heph/bin:heph-govet@goarch={},goos={}",
         hcore::htplatform::arch(),
@@ -575,15 +559,7 @@ fn build_tree_govet() -> anyhow::Result<String> {
 /// Host toolchain (`gotool = "host"`), with every Go tool defaulting to the
 /// exec runner at `runner`. See [`make_workspace_ordered_runner`].
 pub fn make_workspace_host_under_runner(dir: TempDir, runner: &str) -> anyhow::Result<Workspace> {
-    make_workspace_ordered_runner(
-        dir,
-        true,
-        true,
-        &[],
-        HOST_GO,
-        Some(runner),
-        Tools::RELEASE_GOVET,
-    )
+    make_workspace_ordered_runner(dir, true, true, &[], HOST_GO, Some(runner), Tools::NO_GOVET)
 }
 
 /// [`make_workspace_host_under_runner`], linting with the tree's heph-govet
@@ -648,7 +624,7 @@ fn make_workspace_ordered(
         fs_skip,
         gotool,
         None,
-        Tools::RELEASE_GOVET,
+        Tools::NO_GOVET,
     )
 }
 
@@ -699,8 +675,8 @@ struct Tools {
 
 impl Tools {
     /// For a workspace that does not lint.
-    const RELEASE_GOVET: Self = Self {
-        govet: Govet::Release,
+    const NO_GOVET: Self = Self {
+        govet: Govet::None,
         dlv: false,
         variants: Variants::All,
         shared_std: false,
@@ -769,7 +745,7 @@ fn dlv_bin_path() -> anyhow::Result<String> {
 pub fn make_workspace_with_dlv(dir: TempDir) -> anyhow::Result<Workspace> {
     let tools = Tools {
         dlv: true,
-        ..Tools::RELEASE_GOVET
+        ..Tools::NO_GOVET
     };
     workspace_builder(dir, false, true, &[], HOST_GO, None, tools)?
         .build()
@@ -782,7 +758,7 @@ pub fn make_workspace_with_parallelism(
     dir: TempDir,
     parallelism: usize,
 ) -> anyhow::Result<Workspace> {
-    workspace_builder(dir, false, true, &[], HOST_GO, None, Tools::RELEASE_GOVET)?
+    workspace_builder(dir, false, true, &[], HOST_GO, None, Tools::NO_GOVET)?
         .with_parallelism(parallelism)
         .build()
         .context("build plugingo workspace")
@@ -814,12 +790,8 @@ fn workspace_builder(
     // Built here, not by a target: the sandbox has no HOME, so no GOCACHE, and a
     // cold `go build` there would recompile x/tools for every test.
     let tree_govet = match govet {
-        Govet::Release => None,
+        Govet::None => None,
         Govet::Tree => Some(tree_govet_bin()?),
-    };
-    let govet_opt = match govet {
-        Govet::Release => govet_addr(),
-        Govet::Tree => tree_govet_addr(),
     };
     let runner = runner.map(str::to_string);
     let provider_runner = runner.clone();
@@ -851,7 +823,7 @@ fn workspace_builder(
                 foreign_name_guard,
                 sdk_checksums: sdk_checksums_for(&gotool),
                 go_version: gotool,
-                govet: govet_opt,
+                govet: govet_addr(),
                 // The bash half of the runner: the std install and the
                 // thirdparty download invoke `go` too, and a build whose
                 // compile drivers moved into the environment while these
@@ -936,21 +908,22 @@ fn workspace_builder(
                     ..Default::default()
                 });
             }
-            if let Some(bin) = tree_govet {
-                targets.push(pluginstatictarget::Target {
-                    addr: tree_govet_addr(),
-                    driver: "bash".to_string(),
-                    run: Some(format!("cp -p \"{bin}\" heph-govet")),
-                    out: std::collections::HashMap::from([(
-                        String::new(),
-                        vec!["heph-govet".to_string()],
-                    )]),
-                    codegen: None,
-                    deps: Default::default(),
-                    labels: vec![],
-                    ..Default::default()
-                });
-            }
+            targets.push(pluginstatictarget::Target {
+                addr: govet_addr(),
+                driver: "bash".to_string(),
+                run: Some(match tree_govet {
+                    Some(bin) => format!("cp -p \"{bin}\" heph-govet"),
+                    None => "echo 'this workspace has no heph-govet' >&2; exit 1".to_string(),
+                }),
+                out: std::collections::HashMap::from([(
+                    String::new(),
+                    vec!["heph-govet".to_string()],
+                )]),
+                codegen: None,
+                deps: Default::default(),
+                labels: vec![],
+                ..Default::default()
+            });
             Box::new(pluginstatictarget::Provider::new(targets).expect("static provider"))
         });
 

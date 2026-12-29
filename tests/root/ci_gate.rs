@@ -1709,9 +1709,9 @@ fn cdylib_plugins_match_devenv() {
 }
 
 /// Every asset family of a release has an upload step: the CLI in both flavours,
-/// heph-bench, all files of the packed plugins
-/// (`every_plugin_is_packed_for_the_release`), and heph-govet — which the go
-/// plugin downloads from `releases/download/<version>/heph-govet_<os>_<arch>`.
+/// heph-bench, and all files of the packed plugins
+/// (`every_plugin_is_packed_for_the_release`), the go plugin's heph-govet among
+/// them.
 #[test]
 fn every_release_asset_has_an_uploader() {
     let wf = parsed();
@@ -1728,7 +1728,6 @@ fn every_release_asset_has_an_uploader() {
         "\"heph_debug_${OS}_${ARCH}\"",
         "\"heph-bench_${OS}_${ARCH}\"",
         "dist/plugins/*",
-        "dist/heph-govet_*",
     ]
     .into_iter()
     .filter(|f| !all.contains(f))
@@ -1803,6 +1802,12 @@ fn pack_plugins(fails: &str) -> (tempfile::TempDir, bool, String) {
             let lib = lib["local"].as_str().expect("a local library");
             std::fs::write(root.join("libs").join(lib), "").expect("a library");
         }
+        // Downloaded beside the manifest, without the mode it was built with.
+        for tool in manifest["assets"]["govet"].as_array().into_iter().flatten() {
+            let tool = dir.join(tool["local"].as_str().expect("a local directory"));
+            std::fs::create_dir(&tool).expect("heph-govet's folder");
+            std::fs::write(tool.join("heph-govet"), "").expect("heph-govet");
+        }
     }
     let heph = root.join("heph_linux_amd64");
     std::fs::write(
@@ -1858,6 +1863,13 @@ fn every_plugin_is_packed_for_the_release() {
             let lib = lib["local"].as_str().expect("a local library");
             assert!(beside.lines().any(|l| l == lib), "no {lib} in:\n{beside}");
         }
+        for tool in manifest["assets"]["govet"].as_array().into_iter().flatten() {
+            use std::os::unix::fs::PermissionsExt;
+            let tool = tool["local"].as_str().expect("a local directory");
+            let tool = tmp.path().join(&plugin.dir).join(tool).join("heph-govet");
+            let mode = std::fs::metadata(&tool).expect("stat").permissions().mode();
+            assert_eq!(mode & 0o111, 0o111, "{} can run", tool.display());
+        }
     }
     let written: BTreeSet<String> = std::fs::read_dir(&packed)
         .expect("dist/plugins")
@@ -1882,65 +1894,144 @@ fn a_plugin_that_cannot_be_packed_fails_the_release() {
     assert_eq!(log.matches("::error").count(), 1, "{log}");
 }
 
-/// Linking golangci-lint makes heph-govet GPL-3.0-only: its license, the
-/// notices of the modules it links, a deterministic tarball of the source it
-/// was built from and the note pointing at it are staged in `dist/` before the
-/// artifact upload, under names the `dist/heph-govet_*` globs that upload and
-/// publish the binaries also match. The tarball is the always-reachable source:
-/// a pull request's merge commit may not stay on GitHub.
+/// The go plugin's asset `govet` has a directory for each platform, which the
+/// `govet` job packages and `manifests` downloads beside the plugin's manifest.
+/// The build of the plugins doesn't wait for it.
 #[test]
-fn heph_govet_ships_its_license_and_notices() {
+fn heph_govet_reaches_the_go_plugins_package() {
     let wf = parsed();
-    let govet = job(&wf, "govet").expect("a `govet` job");
-    let steps = steps(govet);
-    let stage = steps
+    let manifest = std::fs::read_to_string("crates/plugin-go-cdylib/plugin.json");
+    let manifest: Value = serde_yaml::from_str(&manifest.expect("read")).expect("a manifest");
+    let variants = manifest["assets"]["govet"].as_sequence();
+    let listed: BTreeSet<String> = variants
+        .expect("the asset `govet`")
         .iter()
-        .position(|s| field(s, "run").contains("dist/heph-govet_LICENSE"))
-        .expect("a step stages heph-govet's license");
-    let upload = steps
+        .map(|v| {
+            let (os, arch) = (field(v, "os"), field(v, "arch"));
+            assert_eq!(field(v, "local"), format!("govet_{os}_{arch}"));
+            format!("tools/heph-govet/package.sh dist {os} {arch}")
+        })
+        .collect();
+
+    let govet = steps(job(&wf, "govet").expect("a `govet` job"));
+    let packaged: BTreeSet<String> = govet
         .iter()
-        .position(|s| field(s, "uses").starts_with("actions/upload-artifact@"))
-        .expect("the govet job uploads its artifact");
-    assert!(stage < upload, "the license is staged after the upload");
-    let run = field(steps[stage], "run");
-    for staged in [
-        "cp tools/heph-govet/LICENSE dist/heph-govet_LICENSE",
-        "cp tools/heph-govet/THIRD_PARTY_NOTICES dist/heph-govet_THIRD_PARTY_NOTICES",
-        "> dist/heph-govet_SOURCE",
-        "> dist/heph-govet_source.tar.gz",
-    ] {
-        assert!(run.contains(staged), "the staging step lacks `{staged}`");
+        .map(|s| field(s, "run"))
+        .filter(|run| run.contains("package.sh"))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(packaged, listed);
+    let artifact = |id: &str, action: &str| -> String {
+        steps(job(&wf, id).expect("the job"))
+            .into_iter()
+            .filter(|s| field(s, "uses").starts_with(action))
+            .filter_map(|s| s.get("with"))
+            .find(|w| field(w, "name") == "heph-govet")
+            .map(|w| field(w, "path").to_owned())
+            .unwrap_or_else(|| panic!("no {action} of heph-govet in {id}"))
+    };
+    assert_eq!(artifact("govet", "actions/upload-artifact@"), "dist");
+    assert_eq!(
+        artifact("manifests", "actions/download-artifact@"),
+        "crates/plugin-go-cdylib"
+    );
+    let waits = |id: &str| -> bool {
+        let needs = job(&wf, id).and_then(|j| j.get("needs")?.as_sequence());
+        needs.is_some_and(|needs| needs.iter().any(|n| n.as_str() == Some("govet")))
+    };
+    assert!(waits("manifests"));
+    assert!(!waits("build"));
+}
+
+/// Linking golangci-lint makes heph-govet GPL-3.0-only: its license, the notices
+/// of the modules it links and its source are in the directory with the binary.
+/// All of them key every lint target, so `package.sh` gives the same bytes at
+/// another commit of the same tree. `go` is a stand-in here.
+#[test]
+fn heph_govet_ships_its_license_notices_and_source() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let tool = root.join("repo/tools/heph-govet");
+    std::fs::create_dir_all(&tool).expect("mkdir");
+    let ours = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/heph-govet");
+    for file in ["package.sh", "LICENSE", "THIRD_PARTY_NOTICES", "main.go"] {
+        std::fs::copy(ours.join(file), tool.join(file)).expect("copy");
     }
-    // The same tree gives the same bytes: git's archive of the tree with a
-    // fixed mtime (git writes root ownership and tree order itself), and a
-    // gzip with no name or timestamp.
-    let archive = run
-        .lines()
-        .find(|l| l.contains("git archive"))
-        .expect("the source tarball is a `git archive`");
-    assert!(
-        archive.contains("--mtime=") && archive.contains("HEAD:tools/heph-govet"),
-        "the source archive is of tools/heph-govet's tree with a fixed mtime: {archive}"
+    let bin = root.join("bin");
+    std::fs::create_dir(&bin).expect("mkdir");
+    let go = "#!/bin/sh\nwhile [ \"$1\" != -o ]; do shift; done\n\
+              echo \"$GOOS $GOARCH $CGO_ENABLED\" > \"$2\"; chmod +x \"$2\"\n";
+    std::fs::write(bin.join("go"), go).expect("the stand-in for go");
+    std::fs::set_permissions(bin.join("go"), std::fs::Permissions::from_mode(0o755))
+        .expect("chmod");
+    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
+        &std::env::var_os("PATH").expect("PATH"),
+    )))
+    .expect("PATH");
+    let run = |program: &str, args: &[&str]| {
+        let out = std::process::Command::new(program)
+            .args(args)
+            .current_dir(root.join("repo"))
+            .env("PATH", &path)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .expect("run");
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{program} {args:?}: {log}");
+    };
+    let commit = |message: &str| {
+        let who = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+        let what = ["commit", "-q", "--allow-empty", "-m", message];
+        run("git", &[&who[..], &what[..]].concat());
+    };
+    run("git", &["init", "-q"]);
+    run("git", &["add", "."]);
+    commit("one");
+    let package = |out: &str| -> BTreeMap<String, Vec<u8>> {
+        // Through bash: CI's test jobs unpack the tree from an artifact, which has no execute bits.
+        let script = "tools/heph-govet/package.sh";
+        run("bash", &[script, out, "linux", "arm64"]);
+        let dir = root.join("repo").join(out).join("govet_linux_arm64");
+        std::fs::read_dir(dir)
+            .expect("the directory")
+            .map(|e| e.expect("a file"))
+            .map(|e| {
+                let name = e.file_name().into_string().expect("utf-8");
+                (name, std::fs::read(e.path()).expect("read"))
+            })
+            .collect()
+    };
+    let first = package("a");
+    assert_eq!(
+        first.keys().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "LICENSE",
+            "THIRD_PARTY_NOTICES",
+            "heph-govet",
+            "source.tar.gz"
+        ]
     );
-    assert!(
-        run.contains("gzip -9n"),
-        "the source tarball's gzip must not stamp a name or a time"
+    assert_eq!(first["heph-govet"], b"linux arm64 0\n");
+    let source = std::process::Command::new("tar")
+        .args(["-tzf", "repo/a/govet_linux_arm64/source.tar.gz"])
+        .current_dir(root)
+        .output()
+        .expect("tar");
+    let source = String::from_utf8(source.stdout).expect("utf-8");
+    assert_eq!(
+        source.lines().collect::<Vec<_>>(),
+        [
+            "heph-govet/",
+            "heph-govet/LICENSE",
+            "heph-govet/THIRD_PARTY_NOTICES",
+            "heph-govet/main.go",
+            "heph-govet/package.sh"
+        ]
     );
-    let source = run
-        .split_once("> dist/heph-govet_source.tar.gz")
-        .map_or("", |(_, rest)| rest);
-    assert!(
-        source.contains("heph-govet_source.tar.gz") && source.contains("> dist/heph-govet_SOURCE"),
-        "heph-govet_SOURCE must point at the source tarball"
-    );
-    let path = steps[upload]
-        .get("with")
-        .map(|w| field(w, "path"))
-        .unwrap_or("");
-    assert!(
-        path.lines().any(|l| l.trim() == "dist/heph-govet_*"),
-        "the govet artifact no longer uploads `dist/heph-govet_*`: {path}"
-    );
+    commit("two");
+    assert!(first == package("b"), "the bytes moved with the commit");
 }
 
 /// A heph-govet test that calls `skipUnderRace` never runs in the race step,

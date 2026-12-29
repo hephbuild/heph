@@ -483,7 +483,7 @@ func TestRuleguardFailOnIsForced(t *testing.T) {
 	}
 }
 
-// D15: heph-govet built as CI builds it (govet-build.sh, -trimpath) carries
+// D15: heph-govet built as CI builds it (package.sh, -trimpath) carries
 // no path of the build host: not its module directory, not its GOROOT, which
 // is why the toolchain comes from -heph-goroot.
 func TestTrimpathBuildHasNoHostPath(t *testing.T) {

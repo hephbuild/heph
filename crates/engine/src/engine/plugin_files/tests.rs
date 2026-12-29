@@ -250,6 +250,11 @@ fn plugin_path_near_miss_in_local_tree() {
         format!("{err:#}").contains("src is a file asset"),
         "{err:#}"
     );
+    let unbuilt = root.join("unbuilt");
+    let said = local(&unbuilt, "src/x").expect_err("nobody built the asset");
+    let said = said.to_string();
+    assert!(said.contains(&unbuilt.display().to_string()), "{said}");
+    assert!(said.contains("so build it there"), "{said}");
 }
 
 /// A symlink on a `local` tree's path is refused, as is one beside it: the

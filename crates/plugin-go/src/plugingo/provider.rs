@@ -70,10 +70,10 @@ pub struct Config {
     /// entry to enforce verification. Empty for `gotool = "host"`.
     pub sdk_checksums: HashMap<String, String>,
     /// Addr of the `heph-govet` binary the lint/format targets exec. Defaults to
-    /// [`govet::default_addr`] — the `http_fetch` target that downloads the
-    /// binary published in this plugin's own heph release. Point it at a build
-    /// target (e.g. `//tools/heph-govet:build`, inside heph's own repo) to use a
-    /// from-source binary instead. Set via the optional `govet` provider option.
+    /// [`govet::default_addr`], the one in this plugin's own package. Point it at
+    /// a build target (e.g. `//tools/heph-govet:build`, inside heph's own repo) to
+    /// use a from-source binary instead. Set via the optional `govet` provider
+    /// option.
     ///
     /// The addr is taken verbatim if it carries args; otherwise the host's go
     /// factors (`goos`/`goarch`) are added, since the tool always runs natively
@@ -185,8 +185,7 @@ pub(crate) struct ProviderInner {
     /// Go release the hermetic toolchain is pinned to (see [`Config::go_version`]).
     go_version: String,
     /// Expected SDK tarball checksums by [`toolchain::checksum_key`] (see
-    /// [`Config::sdk_checksums`]). Also carries the optional `heph-govet` binary
-    /// checksums, under [`govet::checksum_key`]'s `govet/…` namespace.
+    /// [`Config::sdk_checksums`]).
     sdk_checksums: HashMap<String, String>,
     /// Addr of the `heph-govet` binary lint/format exec (see [`Config::govet`]).
     govet: String,
@@ -615,11 +614,8 @@ impl Provider {
         let sdk_checksums: HashMap<String, String> =
             hplugin::config::decode_opt(opts, "go provider", "checksums")?.unwrap_or_default();
         // Optional: the addr of the `heph-govet` binary lint/format exec. Unset →
-        // the `http_fetch` target that downloads the binary published in this
-        // plugin's own release (see `govet::default_addr`). Point it at a build
-        // target (`//tools/heph-govet:build`) to run one built from source.
-        let govet: String = hplugin::config::decode_opt(opts, "go provider", "govet")?
-            .unwrap_or_else(govet::default_addr);
+        // the plugin's own (see [`govet`]).
+        let govet = govet::read_option(opts)?;
         // Optional: `cctool` is the C-toolchain counterpart to `gotool` — the
         // tool whose outputs hold the `cc` a race build stages where race needs cgo
         // (linux only; see `factors::cgo_required`). Unset → the host `cc` via
@@ -843,7 +839,7 @@ impl ProviderTrait for Provider {
 ///   ([`VariantRef::to_args`]).
 /// - `os`, `arch`: the toolchain download ([`toolchain`]).
 /// - `go`, `goos`, `goarch`, `mod`, `var`: the shared build cache
-///   ([`gocache`]). heph-govet's `goos`/`goarch` are params of its own.
+///   ([`gocache`]).
 /// - `tool`, `runner`: the toolchain probe ([`toolchain_probe`]).
 const ADDRESS_ARGS: &[&str] = &[
     "v",
@@ -1802,12 +1798,12 @@ fn is_lint_unit_name(name: &str) -> bool {
 /// (`heph-govet`), built as an ordinary `build` (package main) target like any
 /// other first-party binary. It exists only in heph's repo — which is why the
 /// `govet` option points at it from *there* (`govet = "//tools/heph-govet:build"`)
-/// while every other workspace uses the default download target (see [`govet`]).
+/// while every other workspace uses the plugin's own (see [`govet`]).
 /// Referenced by the tests that exercise the from-source flavor.
 #[cfg(test)]
 const GOVET_TOOL_PKG: &str = "tools/heph-govet";
 /// The `govet` option heph's own repo (and this crate's tests) uses: build the
-/// tool from source rather than download a release that a dev build has none of.
+/// tool from source rather than use the plugin's own.
 #[cfg(test)]
 const GOVET_SOURCE_ADDR: &str = "//tools/heph-govet:build";
 
@@ -2565,40 +2561,6 @@ impl ProviderInner {
                     target_spec: gocache::build_modcache_spec(addr.clone()),
                 });
             }
-        }
-
-        // `heph-govet`, the analysis/format binary the lint and format targets
-        // exec: `//@heph/go/govet/<tag>:heph-govet` is an `http_fetch` over the
-        // asset published in heph release `<tag>` (its URL takes the
-        // `goos`/`goarch` params the address binds). This is what the `govet`
-        // option defaults to; pointing it at a build target instead never
-        // reaches here.
-        if addr.name == govet::GOVET_NAME
-            && let Some(tag) = govet::tag_from_pkg(addr.package.as_str())
-        {
-            // A dev build's default tag names a release that was never published.
-            // Diagnosed here — where something actually asks for the tool — so that
-            // merely listing a lint target's spec still works on a dev build: a
-            // `query` / `//...` walk asks every target for its spec, and that must
-            // not require owning a heph-govet.
-            if govet::is_dev_tag(tag) {
-                return Err(GetError::Other(anyhow::anyhow!(
-                    "go provider: this is a dev build of heph ({tag}), and no release publishes \
-                     a heph-govet binary for it — set the `govet` option to a source build \
-                     (\"//tools/heph-govet:build\") or to a released tag's download target \
-                     (\"//@heph/go/govet/<tag>:heph-govet\")"
-                )));
-            }
-            // The govet tool is host-native (never cross-compiled), so its asset
-            // is keyed by the host platform — read the host factors directly, not a
-            // build variant.
-            let (goos, goarch) = (current_goos(), current_goarch());
-            let sha256 = govet::expected_sha256(&self.sdk_checksums, tag, &goos, &goarch);
-            let spec = govet::build_spec(addr.clone(), tag, &sha256);
-            return Ok(GetResponse {
-                target_spec: spec,
-                meta: govet::meta().map_err(GetError::Other)?,
-            });
         }
 
         // Standard library install: `@heph/go/std:install` builds all of std from
@@ -4021,22 +3983,6 @@ impl ProviderInner {
         self.make_addr_with_name(&addr.package, "build_lib", vref)
     }
 
-    /// Addr of the `heph-govet` binary the lint and format targets exec: the
-    /// `govet` option (default: the release-download target, see [`govet`]).
-    ///
-    /// The tool runs natively on the build host — it analyzes code for any
-    /// GOOS/GOARCH but is never itself cross-compiled — so an addr given without
-    /// args is keyed by the *host's* factors, not the analyzed target's. That
-    /// makes both flavors work unqualified: `//tools/heph-govet:build` builds for
-    /// the host, and the download target's URL template renders the host's asset.
-    /// An addr that carries its own args is taken verbatim.
-    ///
-    /// *Naming* the tool is not *resolving* it: a dev build's default addr points
-    /// at a release that was never published, but that is diagnosed when the govet
-    /// target itself is looked up (see the `GOVET_NAME` arm of `handle_get`) — not
-    /// here. A lint/format spec must still resolve on a dev build, or a bulk
-    /// `query` / `//...` walk (which asks every target for its spec) would die on
-    /// a machine that has no business owning a heph-govet.
     /// Put this provider's `runner` on a generated target.
     ///
     /// Applies to **every** target this plugin generates that can accept one,
@@ -4084,22 +4030,19 @@ impl ProviderInner {
         }
     }
 
+    /// Addr of the `heph-govet` binary the lint and format targets exec: the
+    /// `govet` option (default: the plugin's own, see [`govet`]).
+    ///
+    /// The tool runs natively on the build host (it analyzes code for any
+    /// GOOS/GOARCH but is never itself cross-compiled), so an addr given without
+    /// args is keyed by the *host's* factors, not the analyzed target's:
+    /// `//tools/heph-govet:build` builds for the host. An addr that carries its
+    /// own args is taken verbatim, as the default does: a plugin file's `path`.
     fn govet_tool_addr(&self) -> anyhow::Result<Addr> {
-        let addr = hmodel::htaddr::parse_addr(&self.govet).with_context(|| {
-            format!(
-                "go provider: `govet` must be a target addr (got {:?}) — omit it to download the \
-                 released heph-govet, or point it at a build target like \
-                 \"//tools/heph-govet:build\"",
-                self.govet
-            )
-        })?;
-
+        let addr = govet::parse(&self.govet)?;
         if !addr.args.is_empty() {
             return Ok(addr);
         }
-        // The govet tool is a host-native binary, not variant-parameterized: its
-        // `http_fetch` URL templates over plain `goos`/`goarch` args (like the Go
-        // toolchain download), so it keeps that vocabulary rather than `v`/`vp`.
         let host_args = BTreeMap::from([
             ("goos".to_string(), current_goos()),
             ("goarch".to_string(), current_goarch()),
@@ -5803,8 +5746,7 @@ mod tests {
         .unwrap();
     }
 
-    /// A provider whose `govet` option is `addr` (the option is an addr: a build
-    /// target for a from-source tool, or a download target).
+    /// A provider whose `govet` option is `addr`.
     fn provider_with_govet(root: PathBuf, addr: &str) -> Provider {
         Provider::with_config(
             root,
@@ -5831,17 +5773,12 @@ mod tests {
     }
 
     #[test]
-    fn test_govet_tool_addr_defaults_to_the_release_download_target() {
+    fn test_govet_tool_addr_defaults_to_the_plugins_own() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let p = provider_with_govet(
-            tmp.path().to_path_buf(),
-            "//@heph/go/govet/v0.1.234:heph-govet",
-        );
+        let p = Provider::new(tmp.path().to_path_buf(), test_runtime()).expect("provider");
         let addr = p.inner.govet_tool_addr().expect("resolve govet addr");
-        assert_eq!(addr.package.as_str(), "@heph/go/govet/v0.1.234");
-        assert_eq!(addr.name, govet::GOVET_NAME);
-        // The download target renders its URL from these.
-        assert_eq!(addr.args.get("goos"), Some(&current_goos()));
+        // No platform: the asset's variant is heph's to select.
+        assert_eq!(addr.format(), govet::default_addr());
     }
 
     /// Explicit args win over the host default — e.g. pinning a linux tool binary.
@@ -5850,52 +5787,11 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let p = provider_with_govet(
             tmp.path().to_path_buf(),
-            "//@heph/go/govet/v0.1.234:heph-govet@goos=linux,goarch=amd64",
+            "//tools/heph-govet:build@goos=linux,goarch=amd64",
         );
         let addr = p.inner.govet_tool_addr().expect("resolve govet addr");
         assert_eq!(addr.args.get("goos"), Some(&"linux".to_string()));
         assert_eq!(addr.args.get("goarch"), Some(&"amd64".to_string()));
-    }
-
-    /// A dev build's default addr points at a release tag no CI run ever published.
-    /// *Resolving* it fails with the fix in the message — but only then: naming it
-    /// (what every lint/format spec does) must stay fine, or a `query` / `//...`
-    /// spec walk would die on any dev build. See the sibling test below.
-    #[tokio::test]
-    async fn test_get_govet_dev_default_target_is_a_config_error() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let p = Provider::new(tmp.path().to_path_buf(), test_runtime()).expect("provider");
-        let dev = govet::govet_addr(hcore::version::current());
-        let err = match provider_get(&p, dev).await {
-            Err(GetError::Other(e)) => e,
-            Err(other) => panic!("expected a config error, got {other:?}"),
-            Ok(_) => panic!("a dev build has no released heph-govet to resolve"),
-        };
-        let msg = format!("{err:#}");
-        assert!(msg.contains("dev build"), "got: {msg}");
-        assert!(msg.contains("//tools/heph-govet:build"), "got: {msg}");
-    }
-
-    /// The lint/format specs of a dev build still resolve: they only *name* the
-    /// govet addr. A bulk spec walk (`heph query`, `//...`) asks every target for
-    /// its spec, and a dev build has no business owning a heph-govet to do that.
-    #[tokio::test]
-    async fn test_lint_and_format_specs_resolve_on_a_dev_build() {
-        require_go!();
-        let sandbox = copy_fixture("with_dep");
-        enable_golangci(sandbox.path());
-        // Default `govet` — i.e. the dev build's (nonexistent) release target.
-        let p = Provider::new(sandbox.path().to_path_buf(), test_runtime()).expect("provider");
-        // `_lint-analyze` is the per-variant unit; the gate/fixer and the
-        // formatters are bare.
-        provider_get(&p, make_addr("cmd", "_lint-analyze"))
-            .await
-            .unwrap_or_else(|e| panic!("_lint-analyze spec must resolve on a dev build: {e:?}"));
-        for name in ["lint-check", "lint", "format-check", "format"] {
-            provider_get(&p, make_bare_addr("cmd", name))
-                .await
-                .unwrap_or_else(|e| panic!("{name} spec must resolve on a dev build: {e:?}"));
-        }
     }
 
     #[test]
@@ -5906,34 +5802,6 @@ mod tests {
         assert!(
             format!("{err:#}").contains("must be a target addr"),
             "got: {err:#}"
-        );
-    }
-
-    /// The synthesized download target: `//@heph/go/govet/<tag>:heph-govet` is an
-    /// `http_fetch` over the release asset. It resolves without a `go list` (it is
-    /// answered before package decoding, like the toolchain), and its URL takes
-    /// the `goos`/`goarch` params it declares, which the host substitutes.
-    #[tokio::test]
-    async fn test_get_govet_download_target_is_an_http_fetch() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let p = Provider::new(tmp.path().to_path_buf(), test_runtime()).expect("provider");
-        let resp = provider_get(&p, govet::govet_addr("v0.1.234"))
-            .await
-            .expect("govet target resolves");
-        assert_eq!(resp.target_spec.driver, "http_fetch");
-        assert!(matches!(
-            resp.target_spec.config.get("url"),
-            Some(Value::String(u))
-                if u.ends_with("/v0.1.234/heph-govet_${param:goos}_${param:goarch}")
-        ));
-        let meta = resp.meta.expect("declares params");
-        assert_eq!(
-            meta.params.keys().map(|n| n.as_str()).collect::<Vec<_>>(),
-            [govet::GOARCH_PARAM, govet::GOOS_PARAM]
-        );
-        assert_eq!(
-            resp.target_spec.config.get("executable"),
-            Some(&Value::Bool(true))
         );
     }
 
@@ -5973,34 +5841,6 @@ mod tests {
         .expect("refused")
         .to_string();
         assert!(err.contains("`dlv`"), "{err}");
-    }
-
-    /// An explicit `checksums` entry pins the binary of a tag this build knows
-    /// nothing about (the plugin's own release checksums are baked in at compile
-    /// time, so they need no config).
-    #[tokio::test]
-    async fn test_get_govet_download_target_uses_configured_checksum() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let (goos, goarch) = (current_goos(), current_goarch());
-        let p = Provider::with_config(
-            tmp.path().to_path_buf(),
-            Config {
-                sdk_checksums: HashMap::from([(
-                    govet::checksum_key("v0.1.234", &goos, &goarch),
-                    "cafebabe".to_string(),
-                )]),
-                ..Default::default()
-            },
-            test_runtime(),
-        )
-        .expect("provider");
-        let resp = provider_get(&p, govet::govet_addr("v0.1.234"))
-            .await
-            .expect("govet target resolves");
-        assert!(matches!(
-            resp.target_spec.config.get("sha256"),
-            Some(Value::String(s)) if s == "cafebabe"
-        ));
     }
 
     #[test]
@@ -7803,19 +7643,16 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         assert!(out.contains_key("facts") && out.contains_key("report"));
     }
 
-    /// With `govet` left at its default (the release download target — what every
-    /// consuming workspace gets), the analyze and format targets stage the
-    /// *downloaded* heph-govet, not a from-source build: a workspace consuming the
-    /// plugin has no `tools/heph-govet` package to build.
+    /// With `govet` left at its default (what every consuming workspace gets), the
+    /// analyze and format targets stage the plugin's own heph-govet, not a
+    /// from-source build: a workspace consuming the plugin has no
+    /// `tools/heph-govet` package to build.
     #[tokio::test]
-    async fn test_lint_and_format_stage_downloaded_govet_by_default() {
+    async fn test_lint_and_format_stage_the_plugins_govet_by_default() {
         require_go!();
         let sandbox = copy_fixture("with_dep");
         enable_golangci(sandbox.path());
-        let p = provider_with_govet(
-            sandbox.path().to_path_buf(),
-            "//@heph/go/govet/v0.1.234:heph-govet",
-        );
+        let p = Provider::new(sandbox.path().to_path_buf(), test_runtime()).expect("provider");
 
         for name in ["_lint-analyze", "format-check", "format"] {
             // Formatting is variant-free; lint is not.
@@ -7836,10 +7673,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
                 },
                 other => panic!("{name}: govet_tool must be a list, got {other:?}"),
             };
-            assert!(
-                govet_dep.starts_with("//@heph/go/govet/v0.1.234:heph-govet"),
-                "{name} must stage the downloaded heph-govet: got {govet_dep}"
-            );
+            assert_eq!(govet_dep, govet::default_addr(), "{name}");
         }
     }
 

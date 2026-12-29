@@ -13,8 +13,10 @@ build. A released `manifest: 1` names its assets by urls *relative to the
 manifest* (`plugin-go-lib_darwin_arm64.zst`), each with a checksum.
 Installed for a `path:` entry, those resolve beside the installed manifest on
 disk, so the variant this host selects is downloaded there too, verified against
-its checksum. heph checks it again and copies it into its plugin store on first
-load (`heph tool resolve-plugins` forces that); the file is never used in place.
+its checksum. So is every other asset, such as the go plugin's `heph-govet`
+(`plugin-go-govet_darwin_arm64.tar.zst`), which a `url:` entry would only
+download once something lints. heph checks each again and copies it into its
+plugin store when it first needs it; the files are never used in place.
 
 Which plugins get installed is not a list kept here — it is whatever the release
 actually published (`plugin-<name>.json` assets), so a new plugin needs no

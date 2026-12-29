@@ -397,17 +397,11 @@ jobs:
   # `heph-govet` — the go/analysis unitchecker + formatter binary the go plugin's
   # lint/format targets exec. It is heph's own tool, not the user's: a workspace
   # consuming the plugin has no `tools/heph-govet` to build it from, so it ships
-  # as a release asset (`heph-govet_<os>_<arch>`) and the plugin downloads the one
-  # published in its own release.
+  # in the plugin's own package, as the asset `govet`, which `manifests` packs.
   #
   # Pure Go, so one runner cross-compiles every supported platform in ~a minute.
-  # Its per-platform SHA-256s are job outputs: the Rust `build` job bakes them
-  # into the plugin (`HEPH_GOVET_SHA256_*`), which then verifies the asset it
-  # downloads — no checksum for a user to configure, and a tampered asset fails
-  # the build closed. That baking is the only reason `build` needs this job; it
-  # needs no codegen and no devenv of its own (just the Go sources), so it runs
-  # concurrently with `gen` and adds no critical path. `gate` is the sole
-  # exception, and it is seconds.
+  # It needs no codegen and no devenv of its own (just the Go sources), and only
+  # `manifests` waits for it.
   govet:
     name: Build heph-govet
     runs-on: ubuntu-latest
@@ -415,11 +409,6 @@ jobs:
     timeout-minutes: 25
     needs: gate
     if: needs.gate.outputs.run == 'true'
-    outputs:
-      sha256_linux_amd64: ${{ steps.build.outputs.sha256_linux_amd64 }}
-      sha256_linux_arm64: ${{ steps.build.outputs.sha256_linux_arm64 }}
-      sha256_darwin_amd64: ${{ steps.build.outputs.sha256_darwin_amd64 }}
-      sha256_darwin_arm64: ${{ steps.build.outputs.sha256_darwin_arm64 }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -441,7 +430,7 @@ jobs:
           path: |
             ~/.cache/go-build
             ~/go/pkg/mod
-          key: govet-go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/heph-govet/go.sum') }}-${{ hashFiles('tools/heph-govet/**', '.github/workflows/govet-*.sh', '.github/workflows/content-mtimes.sh') }}
+          key: govet-go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/heph-govet/go.sum') }}-${{ hashFiles('tools/heph-govet/**', '.github/workflows/content-mtimes.sh') }}
           restore-keys: |
             govet-go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/heph-govet/go.sum') }}-
             govet-go-${{ runner.os }}-${{ runner.arch }}-
@@ -450,15 +439,9 @@ jobs:
       - name: Set mtimes from content
         run: .github/workflows/content-mtimes.sh tools/heph-govet
 
-      # Every platform heph supports. The binary runs natively on whichever host
-      # lints, so a supported host with no published asset could not lint at all.
+      # The tests and the cross-compiles are independent, so they run as parallel
+      # steps (`background: true` + `wait-all`), each with its own log.
       #
-      # The four cross-compiles are independent, so they run as parallel steps
-      # (`background: true` + `wait-all`) rather than a sequential loop: same
-      # runner, four concurrent `go build`s, four separate logs. Each writes its
-      # own `<name>.sha256` sidecar instead of appending to `$GITHUB_OUTPUT` —
-      # concurrent appends to that file would interleave, and the collector step
-      # below turns the sidecars into job outputs once they have all landed.
       # Under `-race`, unlike the cross-builds below: the suppressor these tests
       # cover is shared by every analyzer and written from all of them at once
       # (unitchecker runs analyzers concurrently). That raced, and an
@@ -510,111 +493,29 @@ jobs:
         run: go test -race ./...
         background: true
 
-      - name: Build linux/amd64
-        working-directory: tools/heph-govet
-        env:
-          # Reproducible-ish and lean: no VCS stamping, no debug info. The binary
-          # carries no version — the release tag it is published under is its
-          # identity, and the plugin pins that tag.
-          CGO_ENABLED: "0"
-          GOFLAGS: "-trimpath -buildvcs=false"
-          GOOS: linux
-          GOARCH: amd64
-        run: "$GITHUB_WORKSPACE/.github/workflows/govet-build.sh"
+      # Every platform heph supports, as `crates/plugin-go-cdylib/plugin.json`
+      # lists them: the binary runs natively on whichever host lints.
+      - name: Package linux/amd64
+        run: tools/heph-govet/package.sh dist linux amd64
         background: true
 
-      - name: Build linux/arm64
-        working-directory: tools/heph-govet
-        env:
-          CGO_ENABLED: "0"
-          GOFLAGS: "-trimpath -buildvcs=false"
-          GOOS: linux
-          GOARCH: arm64
-        run: "$GITHUB_WORKSPACE/.github/workflows/govet-build.sh"
+      - name: Package linux/arm64
+        run: tools/heph-govet/package.sh dist linux arm64
         background: true
 
-      - name: Build darwin/amd64
-        working-directory: tools/heph-govet
-        env:
-          CGO_ENABLED: "0"
-          GOFLAGS: "-trimpath -buildvcs=false"
-          GOOS: darwin
-          GOARCH: amd64
-        run: "$GITHUB_WORKSPACE/.github/workflows/govet-build.sh"
+      - name: Package darwin/arm64
+        run: tools/heph-govet/package.sh dist darwin arm64
         background: true
 
-      - name: Build darwin/arm64
-        working-directory: tools/heph-govet
-        env:
-          CGO_ENABLED: "0"
-          GOFLAGS: "-trimpath -buildvcs=false"
-          GOOS: darwin
-          GOARCH: arm64
-        run: "$GITHUB_WORKSPACE/.github/workflows/govet-build.sh"
-        background: true
-
-      # Barrier: every build (and the test run) must land before the checksums are
-      # collected and the artifacts uploaded.
+      # Barrier: every build (and the test run) must land before the upload.
       - wait-all:
 
-      - name: Collect checksums
-        id: build
-        run: |
-          for f in dist/*.sha256; do
-            name=$(basename "$f" .sha256)          # heph-govet_<goos>_<goarch>
-            sha=$(cat "$f")
-            echo "$name $sha"
-            echo "sha256_${name#heph-govet_}=$sha" >> $GITHUB_OUTPUT
-          done
-
-      # heph-govet links golangci-lint and is GPL-3.0-only
-      # (tools/heph-govet/README.md): its license, the notices of every module
-      # it links, the source it was built from and a note naming it travel
-      # with the binaries as `heph-govet_LICENSE`,
-      # `heph-govet_THIRD_PARTY_NOTICES`, `heph-govet_source.tar.gz` and
-      # `heph-govet_SOURCE`. The `dist/heph-govet_*` globs below and in
-      # `manifests` publish them.
-      # The tarball is the source that is always reachable: a pull request
-      # builds its merge commit (`GITHUB_SHA`), which GitHub may drop, so the
-      # commit link is a convenience, not the source offer. It is the checked
-      # out tree of tools/heph-govet (a standalone module) with a fixed mtime,
-      # root owner, git's tree order and no gzip timestamp, so the same tree
-      # gives the same bytes.
-      - name: Stage license and notices
-        env:
-          PR_HEAD: ${{ github.event.pull_request.head.sha }}
-        run: |
-          set -euo pipefail
-          cp tools/heph-govet/LICENSE dist/heph-govet_LICENSE
-          cp tools/heph-govet/THIRD_PARTY_NOTICES dist/heph-govet_THIRD_PARTY_NOTICES
-          git archive --format=tar --prefix=heph-govet/ --mtime='1970-01-01 00:00:00 +0000' HEAD:tools/heph-govet \
-            | gzip -9n > dist/heph-govet_source.tar.gz
-          {
-            echo "heph-govet is licensed under GPL-3.0-only (heph-govet_LICENSE)."
-            echo "The complete source these binaries were built from is"
-            echo "heph-govet_source.tar.gz, published beside them (tools/heph-govet"
-            echo "at $GITHUB_SHA)."
-            echo "Build: cd heph-govet && CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags='-s -w' ."
-            echo "Browse it at https://github.com/$GITHUB_REPOSITORY/tree/$GITHUB_SHA/tools/heph-govet"
-            if [ -n "$PR_HEAD" ]; then
-              echo "(the merge of pull request head $PR_HEAD, $GITHUB_REF;"
-              echo "that commit may not stay reachable, the tarball does)"
-            fi
-          } > dist/heph-govet_SOURCE
-
-      # The `manifests` job downloads this artifact and publishes the binaries
-      # as `heph-govet_<os>_<arch>` release assets — the URL the go plugin
-      # fetches them from (`crates/plugin-go/src/plugingo/govet.rs`). The
-      # `.sha256` sidecars are internal to this job and are not published.
       - name: Upload artifacts
         uses: actions/upload-artifact@v7
         with:
           name: heph-govet
-          # Only the binaries become release assets; the `.sha256` sidecars are
-          # internal to this job.
-          path: |
-            dist/heph-govet_*
-            !dist/*.sha256
+          path: dist
+          if-no-files-found: error
 
   # Artifacts publish as they land. This job creates the run's pre-release in
   # `hephbuild/heph-artifacts-v1` up front; each `build` leg uploads its own
@@ -627,7 +528,7 @@ jobs:
   # Until `manifests` runs, the pre-release is partial, and a failed build
   # leaves it partial for good (accepted exemption E5). It is still marked
   # pre-release and its body says so. Nothing reads pre-releases: self-upgrade,
-  # `scripts/install-release-plugins.py` and the go plugin's heph-govet fetch
+  # `scripts/install-release-plugins.py` and a `url:` plugin's assets
   # all address one exact version, and fail closed on a missing asset; the
   # website reads `releases/latest`, which never returns a pre-release.
   #
@@ -677,7 +578,7 @@ jobs:
     # `kache-pr/v3` objects expired) took 18-19 min on linux and over 30 on
     # darwin, and that has to fit with room to spare.
     timeout-minutes: 90
-    needs: [gate, gen, govet, prerelease_create]
+    needs: [gate, gen, prerelease_create]
     # heph-bench's only consumer on a PR is `perfbench`, which runs only with
     # the `ci/perf-test` label, so an unlabelled PR skips one of the build's
     # six release-LTO leaves. Every push to master builds and publishes it:
@@ -730,15 +631,6 @@ jobs:
         shell: devenv shell bash -- -e {0}
         env:
           BIN_NAME: "heph_${{ matrix.os }}_${{ matrix.arch }}"
-          # Checksums of the heph-govet assets this same run publishes. Baked into
-          # the go plugin so it verifies the binary it downloads at build time
-          # (see crates/plugin-go/src/plugingo/govet.rs). All platforms are baked
-          # into every build: the plugin picks the one matching the host it later
-          # runs on.
-          HEPH_GOVET_SHA256_LINUX_AMD64: "${{needs.govet.outputs.sha256_linux_amd64}}"
-          HEPH_GOVET_SHA256_LINUX_ARM64: "${{needs.govet.outputs.sha256_linux_arm64}}"
-          HEPH_GOVET_SHA256_DARWIN_AMD64: "${{needs.govet.outputs.sha256_darwin_amd64}}"
-          HEPH_GOVET_SHA256_DARWIN_ARM64: "${{needs.govet.outputs.sha256_darwin_arm64}}"
         run: |
           # The extension of this platform's plugin libraries.
           if [ "${{ matrix.os }}" = "darwin" ]; then ext=dylib; else ext=so; fi
@@ -842,9 +734,7 @@ jobs:
           # Every shipped artifact gets the version, not just `heph`: they all
           # link `hcore`, so they all carry the slot, and an unstamped one
           # reports `v0.0.0-dev` — which self-upgrade reads as "this is a dev
-          # build, never upgrade". The go plugin additionally derives its
-          # default govet target address from the version, so a dev-stamped
-          # cdylib would resolve the wrong address at runtime.
+          # build, never upgrade".
           for artifact in $stamped
           do
             bash scripts/patch-slot.sh "$artifact" "version=$VERSION"
@@ -1089,7 +979,7 @@ jobs:
           retention-days: 7
 
   # The rest of the pre-release: the plugins (a manifest needs the library of
-  # every platform) and `heph-govet`, then the release body flips from
+  # every platform, and the go plugin its `heph-govet`), then the release body flips from
   # "partial" to "complete". Runs only when every build succeeded.
   manifests:
     name: Plugin manifests
@@ -1113,16 +1003,18 @@ jobs:
           path: libs
           merge-multiple: true
 
+      # `govet_<os>_<arch>`, the go plugin's asset, beside the manifest that names it.
       - name: Download heph-govet
         uses: actions/download-artifact@v8
         with:
           name: heph-govet
-          path: dist
+          path: crates/plugin-go-cdylib
 
       # Every plugin with a `plugin.json`, all into `dist/plugins`: the name of
       # each file starts with `plugin-<p>`. A library goes beside the manifest
       # that names it; a missing one fails its plugin. Each plugin has its own
-      # log, because four are packed at once.
+      # log, because four are packed at once. An artifact loses the modes of its
+      # files, and a program that is packed without its own cannot run.
       - name: Pack the plugins
         env:
           HEPH_DISABLE_TELEMETRY: "1"
@@ -1130,7 +1022,7 @@ jobs:
           VERSION: ${{ needs.gen.outputs.version }}
         run: |
           set -euo pipefail
-          chmod +x "$RUNNER_TEMP/heph_linux_amd64"
+          chmod +x "$RUNNER_TEMP/heph_linux_amd64" crates/plugin-go-cdylib/govet_*/heph-govet
           for lib in libs/*; do
             p="${lib#libs/}"
             mv "$lib" "crates/${p%_*_*}-cdylib/"
@@ -1159,7 +1051,7 @@ jobs:
           done
 
       # `dist/plugins` has all of every plugin, or the step before has failed.
-      - name: Publish the plugins and heph-govet
+      - name: Publish the plugins
         if: needs.prerelease_create.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ secrets.HEPH_ARTIFACTS_PAT }}
@@ -1167,7 +1059,7 @@ jobs:
           REPO: hephbuild/heph-artifacts-v1
         run: |
           set -euo pipefail
-          gh release upload "$VERSION" -R "$REPO" --clobber dist/plugins/* dist/heph-govet_*
+          gh release upload "$VERSION" -R "$REPO" --clobber dist/plugins/*
           gh release edit "$VERSION" -R "$REPO" \
             --notes "$(printf 'Artifacts automatically published from source-repo (rust).\n\nStatus: complete.')"
 
