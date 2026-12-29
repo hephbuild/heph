@@ -13,6 +13,9 @@
 //! protobuf-encoded [`pb`] bytes; the hot `ProviderExecutor` callbacks cross as
 //! native stabby vtable calls (see `plugin-stabby`).
 
+// The generated code names this crate from outside, so that a test can compile it too.
+extern crate self as plugin_abi;
+
 /// The buffa-generated wire message types (`heph.plugin.v1`). Every singular
 /// field has explicit presence (edition 2024): `Option<T>` for scalars, strings,
 /// bytes and enums, `MessageField<T>` for messages.
@@ -648,10 +651,30 @@ pub fn wire_error(kind: pb::error::Kind, message: String) -> pb::Error {
 pub fn error_body(message: String) -> pb::frame::Body {
     pb::frame::Body::from(wire_error(pb::error::Kind::Other, message))
 }
-
-#[cfg(feature = "convert")]
+pub mod ability;
+#[cfg(doctest)]
+mod ability_refusals;
+pub mod agree;
+pub mod capi;
+pub mod chain;
+pub mod codec;
 pub mod convert;
+pub mod convert1;
+pub mod feature;
+pub mod ledger;
+pub mod limits;
+pub mod link;
+pub mod op;
+pub mod positions;
+pub mod protocol;
+pub mod records;
+pub mod reshape;
+#[cfg(doctest)]
+mod reshape_refusals;
+pub mod secret;
+pub mod session;
 pub mod states_prefix;
+pub mod vectors;
 
 #[cfg(test)]
 mod tests {

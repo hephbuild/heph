@@ -269,6 +269,8 @@ mod tests {
             addr: "//tools:runner",
             fingerprint: "f",
             config: &config,
+            visible_dirs: &[],
+            request_id: None,
             ctoken: &ctoken,
             tty: false,
         };
@@ -339,6 +341,8 @@ mod tests {
             addr: "//tools:runner",
             fingerprint: "f",
             config: &config,
+            visible_dirs: &[],
+            request_id: None,
             ctoken: &ctoken,
             tty: false,
         };
@@ -373,6 +377,8 @@ mod tests {
             addr: "//tools:runner",
             fingerprint: "f",
             config: &config,
+            visible_dirs: &[],
+            request_id: None,
             ctoken: &ctoken,
             tty: false,
         };
@@ -476,6 +482,8 @@ mod tests {
             addr: "//tools:runner",
             fingerprint: "f",
             config: &config,
+            visible_dirs: &[],
+            request_id: None,
             ctoken: &ctoken,
             tty: false,
         };
@@ -508,6 +516,8 @@ mod tests {
             addr: "//tools:runner",
             fingerprint: "f",
             config: &config,
+            visible_dirs: &[],
+            request_id: None,
             ctoken: &ctoken,
             tty: false,
         };

@@ -7,26 +7,48 @@ edition = "2024"
 workspace = true
 
 [dependencies]
+# The old interface, until it goes.
 hproto-gen = { package = "proto-gen", path = "../../gen/proto" }
-# The generated code's runtime, already linked through `hproto-gen`; named here
-# for `decode`'s options.
+libc = "0.2"
+# The generated code's runtime.
 buffa = { workspace = true }
 anyhow = "1.0.104"
-# convert feature: conversions between pb wire types and the in-process
-# hplugin/hmodel/hcore types. Optional so the bare wire crate stays light.
-hplugin = { package = "plugin", path = "../plugin", optional = true }
-hmodel = { package = "model", path = "../model", optional = true }
-hcore = { package = "core", path = "../core", optional = true }
-serde_json = { version = "1.0", optional = true }
-serde_yaml = { version = "0.9", optional = true }
+# Conversions between the protocol's messages and the in-process
+# hplugin/hmodel/hcore types.
+hplugin = { package = "plugin", path = "../plugin" }
+hmodel = { package = "model", path = "../model" }
+hcore = { package = "core", path = "../core" }
+hexecrunner = { package = "execrunner", path = "../execrunner" }
+serde = "1"
+serde_json = "1.0"
+serde_yaml = "0.9"
 # A decoder that drops something (a malformed scratch mount) says so.
-tracing = { version = "0.1", optional = true }
-# The decoder checks a PTY slave's fd is open before it takes ownership of it.
-libc = { version = "0.2", optional = true }
+tracing = "0.1"
+# The agreed value is a SHA-256, and the vectors files are written in hex.
+sha2 = "0.11"
+hex = "0.4"
+thiserror = "2.0.21"
+# A sign-in's times are RFC 3339 texts in heph's types and seconds in the
+# protocol. Already linked through `hplugin`, which only writes such a text.
+chrono = "0.4"
 
 [features]
-convert = ["dep:hplugin", "dep:hmodel", "dep:hcore", "dep:serde_json", "dep:serde_yaml", "dep:tracing", "dep:libc"]
+convert = []
+plugin-protocol = []
+# heph's own build: every field and variant has to be named (`convert1`).
+in-tree = ["hcore/in-tree", "hexecrunner/in-tree", "hmodel/in-tree", "hplugin/in-tree"]
+# `session::watch`: which ops crossed, and answers that are held back.
+test-support = []
 
 [dev-dependencies]
+hexecrunner = { package = "execrunner", path = "../execrunner", features = ["in-tree"] }
+hplugin = { package = "plugin", path = "../plugin", features = ["in-tree"] }
+async-trait = "0.1"
+hattach = { package = "attach", path = "../attach" }
+# The events' tests take their address from `core`'s.
+hcore = { package = "core", path = "../core", features = ["test-support"] }
+# The protocol's schema, to write messages from. It depends on no crate of heph.
+protogen = { path = "../../tools/protogen" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0"
+tempfile = "3"

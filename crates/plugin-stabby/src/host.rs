@@ -7,6 +7,7 @@ use crate::abi::{
     StableExecutor, StableFunctionRegistry, StableLogSink, StableRead, StableRunnerHost,
     StableSupervisor, StatesOutcome,
 };
+use crate::library::Library;
 use crate::seam::{encode_svec, panic_text};
 use crate::vtable::dynify;
 use anyhow::Context;
@@ -106,13 +107,9 @@ impl StableArtifactContent for HostArtifactContent {
 /// subscriber that funnels every event here; this re-emits it on the *host's*
 /// `tracing`, so plugin logs land in the host's output like any other span.
 /// `level` is the `tracing::Level` as `1=ERROR .. 5=TRACE`; `target` carries the
-/// plugin's module path, which the event keeps on the host (see `hostlog`).
+/// plugin's module path, which the event keeps on the host (see
+/// [`hplugin_runtime::logs`]).
 pub struct HostLogSink;
-
-pub use crate::hostlog::{
-    add_log_redaction, log_redaction_holds, rotate_log_redaction, seed_log_redaction,
-    set_plugin_log_filter,
-};
 
 impl HostLogSink {
     /// Wrap as an ABI-stable [`DynLogSink`] to pass over the seam.
@@ -132,19 +129,20 @@ impl StableLogSink for HostLogSink {
         };
         // Under the plugin's own target, so `HEPH_LOG=<crate>=debug` reaches a
         // crate linked into the plugin exactly as it would one linked into heph.
-        crate::hostlog::emit(level, target.as_str(), message.as_str());
+        hplugin_runtime::logs::emit(level, target.as_str(), message.as_str());
     }
 }
 
 /// Host-side process-supervisor handle handed to a loaded plugin. Forwards onto
 /// the host's tracker — the one that owns the socket to the sidecar — so children
-/// a plugin spawns are reaped like any host-spawned child. See [`StableSupervisor`].
-pub struct HostSupervisor;
+/// a plugin spawns are reaped like any host-spawned child, and remembers them as
+/// its library's, to end with it. See [`StableSupervisor`].
+pub(crate) struct HostSupervisor(Arc<Library>);
 
 impl HostSupervisor {
     /// Wrap as an ABI-stable [`DynSupervisor`] to pass over the seam.
-    pub fn wrap() -> DynSupervisor {
-        dynify(stabby::boxed::Box::new(HostSupervisor))
+    pub(crate) fn wrap(library: Arc<Library>) -> DynSupervisor {
+        dynify(stabby::boxed::Box::new(HostSupervisor(library)))
     }
 }
 
@@ -164,11 +162,11 @@ fn sup_result(r: anyhow::Result<()>) -> SVec<u8> {
 
 impl StableSupervisor for HostSupervisor {
     extern "C" fn track(&self, pgid: i32) -> SVec<u8> {
-        sup_result(hproc::process_supervisor::tracker().track(pgid))
+        sup_result(self.0.track(pgid))
     }
 
     extern "C" fn untrack(&self, pgid: i32) -> SVec<u8> {
-        sup_result(hproc::process_supervisor::tracker().untrack(pgid))
+        sup_result(self.0.untrack(pgid))
     }
 
     extern "C" fn register_fuse_root(&self, root: SString) -> SVec<u8> {
@@ -601,7 +599,7 @@ impl StableFunctionRegistry for HostFunctionRegistry {
 /// [`DynRunnerHost`].
 ///
 /// It carries no state of its own: the registry it answers from is the one the
-/// engine installed in *this* component, reached by request id. The plugin's
+/// engine installed in *this* component, reached by run id. The plugin's
 /// copy is empty, which is the whole reason this handle exists.
 pub struct HostRunnerHost {
     seam: SeamSpawn,
@@ -881,6 +879,45 @@ mod tests {
     use super::{HostArtifactContent, HostLogSink, HostSupervisor};
     use crate::abi::{DynRead, StableArtifactContent, StableRead, StableReadDyn};
     use stabby::vec::Vec as SVec;
+
+    /// A line that a plugin forwards over this interface is scrubbed of the
+    /// one table the engine fills (`hplugin_runtime::logs`): a table of this
+    /// interface's own would stay empty and print the credential.
+    #[test]
+    fn a_plugins_line_is_scrubbed_of_the_table_the_engine_fills() {
+        use crate::abi::StableLogSink as _;
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Out(Arc<Mutex<Vec<u8>>>);
+        impl Write for Out {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        hplugin_runtime::logs::add_log_redaction("seamtest", ["tok-seam-0123456789"]);
+        let out = Out::default();
+        let writer = out.clone();
+        let sub = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        hcore::blocking::with_default(&tracing::Dispatch::new(sub), || {
+            HostLogSink.log(3, "seamtest".into(), "sent tok-seam-0123456789 on".into());
+        });
+        let shown = String::from_utf8(out.0.lock().expect("lock").clone()).expect("utf-8");
+        assert!(shown.contains("sent [redacted] on"), "{shown}");
+        assert!(!shown.contains("tok-seam"), "{shown}");
+    }
 
     /// The plugin→host direction of the declaration capability, at the wire.
     ///
@@ -1328,7 +1365,7 @@ mod tests {
                         // Reader side: repeated lookups of an already-registered
                         // vtable, which is what a freed root corrupts.
                         for _ in 0..256 {
-                            let _sup = HostSupervisor::wrap();
+                            let _sup = HostSupervisor::wrap(Default::default());
                             let _sink = HostLogSink::wrap();
                         }
                     } else {

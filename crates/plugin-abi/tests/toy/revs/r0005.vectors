@@ -1,0 +1,33 @@
+heph-vectors 1
+
+up Def
+in 0a0168
+out 0a0168
+
+up Def
+in 0a01681800
+out 0a016832020801
+
+up Def
+in 0a01681801
+out 0a016832020802
+
+down Def
+in -
+out -
+
+down Def
+in 0a01683200
+refuse malformed
+
+down Def
+in 0a016832020801
+out 0a01681800
+
+down Def
+in 0a016832020802
+out 0a01681801
+
+down Def
+in 0a016832020800
+refuse malformed

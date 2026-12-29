@@ -1,0 +1,61 @@
+heph-vectors 1
+
+inbound 21
+in 0a0161
+call 22 0a0161
+got 0800
+out 0800
+
+inbound 21
+in 0a0161
+call 22 0a0161
+got 0801
+out 0801
+
+inbound 21
+in 0a0161
+call 22 0a0161
+got 0802
+refuse malformed
+
+outbound 22
+in -
+call 21 -
+got 0801
+out 0801
+
+outbound 22
+in 0a0161
+call 21 0a0161
+got 0801
+out 0801
+
+outbound 22
+in 0a01610a0162
+refuse malformed
+
+inbound 17
+in 0a01611203776879
+call 23 0a01611203776879
+got 0a0161
+out 0a0161
+
+inbound 17
+in 0a01611203776879
+call 23 0a01611203776879
+got 0a01610a0162
+refuse malformed
+
+outbound 23
+in 0a0161
+call 17 0a0161
+got -
+out -
+
+outbound 23
+in 0a01610a0162
+refuse malformed
+
+inbound 28
+in 0807
+out 0807
