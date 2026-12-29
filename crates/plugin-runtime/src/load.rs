@@ -25,7 +25,7 @@ use hproc::process_supervisor;
 use pb::LogLevel;
 use pb::component::Kind;
 use plugin_abi::agree::{Connection, Hello, OffReason, Offer, PluginId, Refused, Switches};
-use plugin_abi::convert1::diag::errors::failed_call;
+use plugin_abi::convert::diag::errors::failed_call;
 use plugin_abi::feature::{Feature, Side};
 use plugin_abi::link::{ConnectError, Connected, ErrorEncoder, Link, Object};
 use plugin_abi::op::ReplyIn;

@@ -9,7 +9,7 @@ use hdriver_support::stop::{run_blocking, run_blocking_until_dropped};
 use hplugin::driver::outputartifact::{Content, OutputArtifact, Type};
 use hplugin::driver::targetdef::TargetDef;
 use hplugin::error::is_cancelled;
-use plugin_abi::convert1::run::artifact::one_name;
+use plugin_abi::convert::run::artifact::one_name;
 use std::fs::{self, File};
 
 /// `artifacts`, each with a hash. An archive without one is read once, for the hash and the check.

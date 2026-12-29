@@ -6,7 +6,7 @@ use hplugin::driver::{
     ContinueSender, PtyStdio, RunOptions, RunStdio, SignalSender, StopReceiver, ToolExited,
     continue_channel, signal_channel, stop_channel,
 };
-use plugin_abi::convert1::run::attached::{
+use plugin_abi::convert::run::attached::{
     Caller, Event, NextInput, Options, Stdio, event_to_pb, next_input_from_pb,
 };
 use plugin_abi::protocol::ops::run;

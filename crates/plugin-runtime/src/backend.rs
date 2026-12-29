@@ -12,13 +12,13 @@ use hplugin::cache_backend::{
 };
 use hplugin::diagnostic::Stage;
 use hplugin::function::component_name;
-use plugin_abi::convert1::backend::{
+use plugin_abi::convert::backend::{
     From, backend_decl_from_pb, exists_reply_from_pb, exists_to_pb, get_to_file_reply_from_pb,
     get_to_file_to_pb, list_names_reply_from_pb, list_names_to_pb, material_reply_to_pb,
     open_reply_from_pb, open_to_pb, put_from_file_reply_from_pb, put_from_file_to_pb,
     read_small_reply_from_pb, read_small_to_pb, write_small_reply_from_pb, write_small_to_pb,
 };
-use plugin_abi::convert1::credential::material_to_pb;
+use plugin_abi::convert::credential::material_to_pb;
 use plugin_abi::limits::REMEDY_SHOWN_BYTES;
 use plugin_abi::protocol::ops::{backend, backend_cx, backend_instance};
 use plugin_abi::protocol::pb;

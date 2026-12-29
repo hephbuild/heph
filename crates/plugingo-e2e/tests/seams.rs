@@ -37,13 +37,13 @@ fn stabby(init: &PluginInit, parts: PluginParts) -> anyhow::Result<PluginParts> 
     let plugin = init.name.as_str();
     // What heph hands a cdylib's create entry: the SDK learns from it what this
     // heph knows.
-    let config = hplugin_abi::convert::CreateConfig::new(
+    let config = hplugin_abi::convert_stabby::CreateConfig::new(
         &init.root,
         &*init.home,
         plugin,
         Default::default(),
     );
-    let config = hplugin_abi::convert::create_config_to_pb(&config).encode_to_vec();
+    let config = hplugin_abi::convert_stabby::create_config_to_pb(&config).encode_to_vec();
     guest::create_config_from_bytes(&config)?;
 
     // Whatever else the plugin has one day has to cross too, or be left out

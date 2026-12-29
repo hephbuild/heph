@@ -5,7 +5,7 @@
 //!
 //! - [`pb`] re-exports the buffa-generated message types (source of truth,
 //!   generated from `proto/plugin/v1/*.proto` via `buf`).
-//! - [`convert`] holds the conversions between the [`pb`] wire types and the
+//! - [`convert_stabby`] holds the conversions between the [`pb`] wire types and the
 //!   in-process `hplugin`/`hmodel`/`hcore` types, and the presence rules every
 //!   decoder follows (see its module docs).
 //!
@@ -433,7 +433,7 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// config, a request id, a create config's root) fails the decode with
 /// `missing field Message.field`, and the old "zero means unknown" sentinels
 /// (an empty listed driver, an empty declared driver, an empty hashout, an
-/// unspecified log level) are spelled as absence. See `convert`'s module docs.
+/// unspecified log level) are spelled as absence. See `convert_stabby`'s module docs.
 ///
 /// A present-but-empty `ListedFacts.driver` is the one message a 0.16 peer
 /// could validly send that this host now rejects (it used to mean "unknown",
@@ -638,7 +638,7 @@ pub fn frame(body: pb::frame::Body) -> pb::Frame {
 
 /// A wire `pb::Error` of `kind` whose chain is one frame, `message`: a
 /// panic's payload, or a text the sender wrote itself. An `anyhow::Error`
-/// crosses as its frames instead (`convert::error_to_pb`).
+/// crosses as its frames instead (`convert_stabby::error_to_pb`).
 pub fn wire_error(kind: pb::error::Kind, message: String) -> pb::Error {
     pb::Error {
         kind: Some(kind.into()),
@@ -659,7 +659,7 @@ pub mod capi;
 pub mod chain;
 pub mod codec;
 pub mod convert;
-pub mod convert1;
+pub mod convert_stabby;
 pub mod feature;
 pub mod ledger;
 pub mod limits;

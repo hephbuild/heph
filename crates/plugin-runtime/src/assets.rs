@@ -9,7 +9,7 @@ mod protocol {
     use futures::FutureExt as _;
     use futures::future::{Either, select};
     use hplugin::error::CancelledError;
-    use plugin_abi::convert1::asset::{Asset, Entry, Facts, asset_request_from_pb, asset_to_pb};
+    use plugin_abi::convert::asset::{Asset, Entry, Facts, asset_request_from_pb, asset_to_pb};
     use plugin_abi::protocol::pb;
     use plugin_abi::session::Cx;
     use std::panic::AssertUnwindSafe;

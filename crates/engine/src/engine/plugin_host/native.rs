@@ -128,7 +128,7 @@ fn load_library(
         abi,
     } = hplugin_stabby::load_stable::load(
         library,
-        &hplugin_abi::convert::CreateConfig::new(
+        &hplugin_abi::convert_stabby::CreateConfig::new(
             init.root.clone(),
             init.home.to_path_buf(),
             init.name.clone(),

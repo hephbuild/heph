@@ -35,7 +35,7 @@ chrono = "0.4"
 [features]
 convert = []
 plugin-protocol = []
-# heph's own build: every field and variant has to be named (`convert1`).
+# heph's own build: every field and variant has to be named (`src/convert`).
 in-tree = ["hcore/in-tree", "hexecrunner/in-tree", "hmodel/in-tree", "hplugin/in-tree"]
 # `session::watch`: which ops crossed, and answers that are held back.
 test-support = []

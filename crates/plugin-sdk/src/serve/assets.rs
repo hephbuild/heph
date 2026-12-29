@@ -6,7 +6,7 @@ use anyhow::Context as _;
 use futures::future::{Either, select};
 use hcore::hasync::Cancellable;
 use hplugin::error::CancelledError;
-use plugin_abi::convert1::asset::{asset_from_pb, asset_request_to_pb};
+use plugin_abi::convert::asset::{asset_from_pb, asset_request_to_pb};
 use plugin_abi::protocol::ops::heph::op;
 use plugin_abi::protocol::pb;
 use plugin_abi::session::Pending;

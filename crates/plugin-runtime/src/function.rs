@@ -8,8 +8,8 @@ use hcore::htvalue::signature::FnSignature;
 use hplugin::diagnostic::Stage;
 use hplugin::function::{FnArgs, FnCallContext, FnOutcome, FunctionSlot, PluginFn, PluginFnDef};
 use hplugin::function_calls::call_between;
-use plugin_abi::convert1::addr::package_from_pb;
-use plugin_abi::convert1::function::{
+use plugin_abi::convert::addr::package_from_pb;
+use plugin_abi::convert::function::{
     Call, CallOther, call_other_from_pb, call_to_pb, function_decl_from_pb, outcome_from_pb,
     outcome_of_other_to_pb,
 };

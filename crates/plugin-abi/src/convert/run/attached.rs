@@ -1,7 +1,7 @@
 //! What a run takes from whoever started it, and what crosses while it is
 //! under way (`attached.proto`), except for its runner.
 
-use crate::convert1::{each, from_msg, missing, required, required_enum};
+use crate::convert::{each, from_msg, missing, required, required_enum};
 use crate::limits::STDIN_MAX_BYTES;
 use crate::protocol::pb;
 use anyhow::bail;
@@ -226,7 +226,7 @@ pub(super) fn options_from_pb(o: pb::RunOptions) -> anyhow::Result<Options> {
 }
 
 /// As `check_absolute`, for a path that need not be UTF-8.
-pub(in crate::convert1) fn check_absolute_bytes(
+pub(in crate::convert) fn check_absolute_bytes(
     path: &[u8],
     field: &'static str,
 ) -> anyhow::Result<()> {
@@ -251,7 +251,7 @@ pub fn env_var_to_pb((key, value): (OsString, OsString)) -> anyhow::Result<pb::E
 /// The error doesn't show the key: what is behind a `=` in it may be a value.
 /// One with a `=` crosses: an environment can hold `=C:`, and what to do about
 /// it is up to whoever starts a process with it.
-pub(in crate::convert1) fn check_key(key: &[u8]) -> anyhow::Result<()> {
+pub(in crate::convert) fn check_key(key: &[u8]) -> anyhow::Result<()> {
     if key.is_empty() {
         bail!("EnvVar.key is empty");
     }

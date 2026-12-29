@@ -55,7 +55,7 @@ fn reply<T: Serialize>(out: anyhow::Result<T>) -> SVec<u8> {
     });
     match encoded {
         Ok(json) => credential_wire::reply(OK, &json),
-        Err(e) => credential_wire::reply(ERR, &plugin_abi::convert::error_bytes(&e)),
+        Err(e) => credential_wire::reply(ERR, &plugin_abi::convert_stabby::error_bytes(&e)),
     }
 }
 
@@ -210,7 +210,7 @@ fn host_answer<T: DeserializeOwned>(bytes: &[u8], what: &str) -> anyhow::Result<
     match credential_wire::decode(bytes) {
         Some(Reply::Ok(json)) => serde_json::from_slice(json)
             .map_err(|e| anyhow::anyhow!("decoding the host's answer to {what}: {e}")),
-        Some(Reply::Err(err)) => Err(plugin_abi::convert::error_from_bytes(
+        Some(Reply::Err(err)) => Err(plugin_abi::convert_stabby::error_from_bytes(
             err,
             hplugin::diagnostic::Stage::Run,
             None,
@@ -426,7 +426,7 @@ impl StableCredentialSource for GuestSource {
 pub(crate) fn source_reply(out: anyhow::Result<Vec<u8>>) -> SVec<u8> {
     match out {
         Ok(json) => credential_wire::reply(OK, &json),
-        Err(e) => credential_wire::reply(ERR, &plugin_abi::convert::error_bytes(&e)),
+        Err(e) => credential_wire::reply(ERR, &plugin_abi::convert_stabby::error_bytes(&e)),
     }
 }
 
@@ -845,7 +845,7 @@ mod tests {
         match credential_wire::decode(reply) {
             Some(Reply::Err(err)) => format!(
                 "{:#}",
-                plugin_abi::convert::error_from_bytes(
+                plugin_abi::convert_stabby::error_from_bytes(
                     err,
                     hplugin::diagnostic::Stage::Run,
                     None,

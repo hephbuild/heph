@@ -125,7 +125,7 @@ async fn an_end_that_is_no_time_fails_no_login() {
     let told = json!({"ends": "tomorrow"});
     let report = sign_in.login(&heph, &told, LoginRequest::default()).await;
     assert_eq!(report.expect("a report").session_expires, None);
-    let logged = lines("plugin_abi::convert1::credential::source");
+    let logged = lines("plugin_abi::convert::credential::source");
     let warned = logged
         .iter()
         .any(|(_, _, line)| line.contains("\"tomorrow\""));

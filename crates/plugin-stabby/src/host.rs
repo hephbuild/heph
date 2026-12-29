@@ -19,7 +19,7 @@ use hplugin::provider::ProviderExecutor;
 use hplugin_runtime::assets::{HostAssetTree, HostAssets};
 use plugin_abi::pb::frame::Body;
 use plugin_abi::states_prefix::{self, StatesPrefix};
-use plugin_abi::{convert, error_body, pb};
+use plugin_abi::{convert_stabby, error_body, pb};
 use stabby::future::DynFutureUnsync as DynFuture;
 use stabby::string::String as SString;
 use stabby::vec::Vec as SVec;
@@ -149,14 +149,14 @@ impl HostSupervisor {
 /// Encode a supervisor call's outcome for the seam: empty on success, else
 /// the error as an encoded wire `Error`, which is never empty, so never read
 /// as success. It is a host callback's error, sent as the executor
-/// callbacks' are ([`callback_error_bytes`](convert::callback_error_bytes)):
+/// callbacks' are ([`callback_error_bytes`](convert_stabby::callback_error_bytes)):
 /// the plugin's spawn fails with it, so it comes back to the host as the
 /// plugin's error, and a host diagnostic in it must not come back as the
 /// plugin's own.
 fn sup_result(r: anyhow::Result<()>) -> SVec<u8> {
     match r {
         Ok(()) => SVec::new(),
-        Err(e) => SVec::from(convert::callback_error_bytes(&e).as_slice()),
+        Err(e) => SVec::from(convert_stabby::callback_error_bytes(&e).as_slice()),
     }
 }
 
@@ -198,12 +198,12 @@ struct RegisteredCall {
 
 impl RegisteredCall {
     fn decode(bytes: &[u8]) -> anyhow::Result<Self> {
-        use convert::required;
+        use convert_stabby::required;
         let req = plugin_abi::decode::<pb::CallRegisteredRequest>(bytes)
             .context("decoding CallRegisteredRequest")?;
         let plugin = required(req.plugin, "CallRegisteredRequest.plugin")?;
         let name = required(req.name, "CallRegisteredRequest.name")?;
-        let args = convert::fn_args_from_pb(req.positional, req.named)
+        let args = convert_stabby::fn_args_from_pb(req.positional, req.named)
             .with_context(|| format!("the arguments of `heph.{plugin}.{name}`"))?;
         Ok(Self {
             pkg: required(req.pkg, "CallRegisteredRequest.pkg")?,
@@ -485,7 +485,7 @@ fn asset_tree_to_stable(name: &str, got: anyhow::Result<HostAssetTree>) -> crate
         root: SString::new(),
         files: SVec::new(),
         // Typed when it is a cancel or a diagnostic.
-        error: encode_svec(&convert::error_to_pb(&e)),
+        error: encode_svec(&convert_stabby::error_to_pb(&e)),
     })
 }
 
@@ -494,7 +494,7 @@ impl StableFunctionRegistry for HostFunctionRegistry {
         let req = match RegisteredCall::decode(&req[..]) {
             Ok(r) => r,
             Err(e) => {
-                let body = frame_bytes(Body::from(convert::error_to_pb(
+                let body = frame_bytes(Body::from(convert_stabby::error_to_pb(
                     &e.context("call_registered decode"),
                 )));
                 return dynify(stabby::boxed::Box::new(async move { body }));
@@ -507,13 +507,17 @@ impl StableFunctionRegistry for HostFunctionRegistry {
             let registry = match slot.get() {
                 Ok(r) => r,
                 Err(e) => {
-                    return frame_bytes(Body::from(convert::error_to_pb(&e.context(calling()))));
+                    return frame_bytes(Body::from(convert_stabby::error_to_pb(
+                        &e.context(calling()),
+                    )));
                 }
             };
             let rf = match registry.resolve(&req.plugin, &req.name) {
                 Ok(rf) => rf.clone(),
                 Err(e) => {
-                    return frame_bytes(Body::from(convert::error_to_pb(&e.context(calling()))));
+                    return frame_bytes(Body::from(convert_stabby::error_to_pb(
+                        &e.context(calling()),
+                    )));
                 }
             };
             // Released before the call: a function holding the registry across
@@ -545,7 +549,7 @@ impl StableFunctionRegistry for HostFunctionRegistry {
                     );
                     // Only the refusal path errors here, and there the old side
                     // is the plugin that called in.
-                    convert::call_function_response(o, accepts).with_context(|| {
+                    convert_stabby::call_function_response(o, accepts).with_context(|| {
                         format!(
                             "host function `{}.{}`: the calling plugin does not carry \
                              declarations (built against plugin ABI older than 0.15.0) \
@@ -565,7 +569,7 @@ impl StableFunctionRegistry for HostFunctionRegistry {
                 Ok(resp) => frame_bytes(Body::from(resp)),
                 // The wire `Error`, typed when it is a cancel, a cycle or a
                 // diagnostic.
-                Err(e) => frame_bytes(Body::from(convert::error_to_pb(&e))),
+                Err(e) => frame_bytes(Body::from(convert_stabby::error_to_pb(&e))),
             }
         };
         dynify(stabby::boxed::Box::new(self.seam.run(
@@ -649,7 +653,7 @@ impl StableRunnerHost for HostRunnerHost {
 
 /// The reply to a plugin's `prepare`: the outcome, or the host's error sent
 /// as an executor callback's is
-/// ([`callback_error_bytes`](convert::callback_error_bytes)). The plugin's
+/// ([`callback_error_bytes`](convert_stabby::callback_error_bytes)). The plugin's
 /// run fails with it, so it comes back to the host as the plugin's error: a
 /// cancel or a cycle crosses typed, but a host diagnostic crosses as its
 /// frame, so the host does not read it back as the plugin's own diagnostic
@@ -659,7 +663,7 @@ fn prepare_reply(
 ) -> hexecrunner::wire::PrepareReply {
     match r {
         Ok(outcome) => hexecrunner::wire::PrepareReply::ok(outcome),
-        Err(e) => hexecrunner::wire::PrepareReply::Err(convert::callback_error_bytes(&e)),
+        Err(e) => hexecrunner::wire::PrepareReply::Err(convert_stabby::callback_error_bytes(&e)),
     }
 }
 
@@ -714,9 +718,9 @@ fn text_error_bytes(text: String) -> Vec<u8> {
 }
 
 /// An executor callback's error as its outcome carries it: the encoded wire
-/// `Error` ([`callback_error_bytes`](convert::callback_error_bytes)).
+/// `Error` ([`callback_error_bytes`](convert_stabby::callback_error_bytes)).
 fn callback_error(e: &anyhow::Error) -> SVec<u8> {
-    SVec::from(convert::callback_error_bytes(e).as_slice())
+    SVec::from(convert_stabby::callback_error_bytes(e).as_slice())
 }
 
 /// A failed `result` outcome carrying `error`.
@@ -810,7 +814,7 @@ impl StableExecutor for HostExecutor {
         let fut = async move {
             let matcher = match plugin_abi::decode::<plugin_abi::pb::Matcher>(&matcher_pb[..])
                 .map_err(anyhow::Error::from)
-                .and_then(plugin_abi::convert::matcher_from_pb)
+                .and_then(plugin_abi::convert_stabby::matcher_from_pb)
             {
                 Ok(m) => m,
                 Err(e) => return query_failed(callback_error(&e.context("matcher decode"))),
@@ -859,7 +863,7 @@ impl StableExecutor for HostExecutor {
                     error: SVec::new(),
                     states: states
                         .iter()
-                        .map(|s| encode_svec(&convert::state_to_pb(s)))
+                        .map(|s| encode_svec(&convert_stabby::state_to_pb(s)))
                         .collect(),
                 },
                 Err(e) => states_failed(callback_error(&e)),
@@ -1539,7 +1543,9 @@ mod tests {
                 .path
                 .iter()
                 .cloned()
-                .map(|a| plugin_abi::convert::addr_from_pb(a).expect("a cycle's addr decodes"))
+                .map(|a| {
+                    plugin_abi::convert_stabby::addr_from_pb(a).expect("a cycle's addr decodes")
+                })
                 .collect(),
             other => panic!("{what}: expected a cycle, got {other:?}"),
         }
@@ -1548,7 +1554,12 @@ mod tests {
     /// The guest's side of an outcome's `error`: the typed error rebuilt as
     /// itself and the host's frames around it, one context each.
     fn rebuilt(error: &[u8]) -> anyhow::Error {
-        plugin_abi::convert::error_from_bytes(error, hplugin::diagnostic::Stage::Spec, None, None)
+        plugin_abi::convert_stabby::error_from_bytes(
+            error,
+            hplugin::diagnostic::Stage::Spec,
+            None,
+            None,
+        )
     }
 
     /// A callback's error crosses as `fail` typed, the frames above it and
@@ -1583,7 +1594,7 @@ mod tests {
         assert_eq!(chain_texts(&back), chain_texts(&sent), "{what} {fail:?}");
         match fail {
             Fail::Untyped => {
-                assert!(!plugin_abi::convert::is_cycle(&back), "{what}");
+                assert!(!plugin_abi::convert_stabby::is_cycle(&back), "{what}");
                 assert!(!hplugin::error::is_cancelled(&back), "{what}");
             }
             Fail::Cycle => {
@@ -1666,7 +1677,7 @@ mod tests {
         let matcher = || {
             use buffa::Message;
             SVec::from(
-                plugin_abi::convert::matcher_to_pb(&Matcher::Package(PkgBuf::from("dep")))
+                plugin_abi::convert_stabby::matcher_to_pb(&Matcher::Package(PkgBuf::from("dep")))
                     .encode_to_vec()
                     .as_slice(),
             )
@@ -1698,7 +1709,7 @@ mod tests {
             .iter()
             .map(|b| plugin_abi::decode(&b[..]).expect("a state decodes"))
             .collect();
-        assert_eq!(back, [plugin_abi::convert::state_to_pb(&state())]);
+        assert_eq!(back, [plugin_abi::convert_stabby::state_to_pb(&state())]);
 
         // Err: each outcome, each typed error.
         for fail in [Fail::Untyped, Fail::Cycle, Fail::Cancelled] {

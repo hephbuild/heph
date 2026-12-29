@@ -1,30 +1,30 @@
 //! What no scenario records, and why it can't be recorded. Each entry must still
-//! be missing. `convert1` is plugin-abi's.
+//! be missing. `convert` is plugin-abi's.
 
 /// A place, what it lacks, and why.
 type Missing = (&'static str, &'static str, &'static str);
 
-const NO_DEMAND: &str = "`convert1/def.rs` leaves it behind: the engine works it out from \
+const NO_DEMAND: &str = "`convert/def.rs` leaves it behind: the engine works it out from \
     `resources`";
-const NO_PTY: &str = "`convert1/def.rs` leaves it behind: nothing in heph reads a def's `pty`, and \
+const NO_PTY: &str = "`convert/def.rs` leaves it behind: nothing in heph reads a def's `pty`, and \
     a run is given its terminal by the entrypoint";
 const NO_LINK: &str = "the protocol has no link and no `append`: nothing in heph sets or reads one";
-const NO_SOURCE: &str = "left out on purpose (`convert1/spec.rs`), so that no def can depend on \
+const NO_SOURCE: &str = "left out on purpose (`convert/spec.rs`), so that no def can depend on \
     where its target is declared";
-const SOURCE_LOSES: &str = "stays behind: `convert1/spec.rs` sends the file and the span alone";
+const SOURCE_LOSES: &str = "stays behind: `convert/spec.rs` sends the file and the span alone";
 const NO_ENDPOINTS: &str = "left out on purpose, since heph has put the ports into the values by \
     then";
 const NO_WINSIZE: &str = "the protocol has none: heph gives it to a `--shell` alone, and that of a \
     loaded driver's target runs in a driver within heph";
-const NEVER_SENT: &str = "heph never gives a run this, and refuses to send it (`convert1/run.rs`, \
+const NEVER_SENT: &str = "heph never gives a run this, and refuses to send it (`convert/run.rs`, \
     and plugin-runtime `run.rs`)";
-const AS_NONE: &str = "a path that is empty is none, and crosses as none (`convert1/run.rs`)";
+const AS_NONE: &str = "a path that is empty is none, and crosses as none (`convert/run.rs`)";
 const FOREGROUND: &str = "the plugin's `Foreground` is one of plugin-sdk's own (`next/attached.rs`), \
     with an `on_exit` always and never a handover or an offer of a terminal: heph acts on those";
 
-const IN_PROCESS: &str = "refused by `convert1/run/artifact.rs`: an object of one process";
-const NO_CPIO: &str = "refused by `convert1/run/artifact.rs`: nothing in heph makes a cpio archive";
-const OF_THE_FILE: &str = "left behind by `convert1/run/artifact.rs`: heph packs the file itself, \
+const IN_PROCESS: &str = "refused by `convert/run/artifact.rs`: an object of one process";
+const NO_CPIO: &str = "refused by `convert/run/artifact.rs`: nothing in heph makes a cpio archive";
+const OF_THE_FILE: &str = "left behind by `convert/run/artifact.rs`: heph packs the file itself, \
     and reads the executable bit from its mode";
 
 const META: &str = "heph's own check, attach `lib.rs` `TargetMeta::check`: an empty doc is none, \
@@ -32,17 +32,17 @@ const META: &str = "heph's own check, attach `lib.rs` `TargetMeta::check`: an em
 const NO_SHELL: &str = "the protocol has no op for it: a loaded driver's shell is the fallback of \
     driver-support `driver_managed.rs`";
 const NEW_WORD: &str = "for an origin that only the other side has a word for: nothing sends it \
-    here, and `convert1/credential/source.rs` and plugin-runtime `library/logins.rs` test it";
+    here, and `convert/credential/source.rs` and plugin-runtime `library/logins.rs` test it";
 const KNOWN_KINDS: &str = "for an artifact whose producer did not say what it is: heph does, of \
     each that it sends";
-const NO_NAMESPACE: &str = "`convert1/backend.rs` leaves it behind: heph hands a backend the whole \
+const NO_NAMESPACE: &str = "`convert/backend.rs` leaves it behind: heph hands a backend the whole \
     environment, and reads nothing of it";
 const SECONDS: &str = "the end of a session crosses as seconds, so it is there or it is not";
 const TEMPLATED: &str = "the protocol has no such field: only a presenter within heph can be";
 
 const OF_HEPH: &str = "where a material came from is heph's own to know once a source has said it, \
     and `Material` has no field for it";
-const NO_MATERIAL_YET: &str = "refused by `convert1/credential/present.rs`: heph asks `admit` \
+const NO_MATERIAL_YET: &str = "refused by `convert/credential/present.rs`: heph asks `admit` \
     before it obtains a material";
 const HEPH_SAYS: &str = "heph always has one, and refuses to ask without it";
 const NO_HOME: &str = "a plugin is not told heph's home: `CreateConfig` has a directory of the \
@@ -52,7 +52,7 @@ const IDS: &str = "heph names a request, or has none to name";
 const WHOLE_OUTPUT: &str = "a runner input stands for the runner's whole output, so heph refuses \
     the rest of an address before it asks: `prepare_exec` records that at the plugin";
 
-const DIAGNOSTIC_LOSES: &str = "`convert1/diag.rs` leaves it behind, since heph knows the target it \
+const DIAGNOSTIC_LOSES: &str = "`convert/diag.rs` leaves it behind, since heph knows the target it \
     asked about";
 const NO_FILE: &str = "core `diagnostic.rs`: `SourceLoc::check_file` refuses an empty file";
 const NAMES_PLUGIN: &str = "heph puts there the name it loaded the plugin under, whatever was sent; \
@@ -221,7 +221,7 @@ const FIELDS: &[Missing] = &[
     (
         "runner.route_to_client",
         ".tty true",
-        "a question about a route has none: `convert1/runner.rs` leaves it behind",
+        "a question about a route has none: `convert/runner.rs` leaves it behind",
     ),
     ("provider.get result", "MetaKind::opaque", KNOWN_KINDS),
     (

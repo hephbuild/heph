@@ -16,9 +16,9 @@ use hplugin::driver::{
     DeferredValue, InputHash, RunClock, RunClockState, RunDef, RunInput, RunRequest, RunResponse,
     SourceMap, inputartifact,
 };
-use plugin_abi::convert1::run::attached::{Event, NextInput, next_input_from_pb};
-use plugin_abi::convert1::run::source_map::source_map_entry_from_pb;
-use plugin_abi::convert1::run::{
+use plugin_abi::convert::run::attached::{Event, NextInput, next_input_from_pb};
+use plugin_abi::convert::run::source_map::source_map_entry_from_pb;
+use plugin_abi::convert::run::{
     Run, StagedEntries, StagedInput, run_failure_to_pb, run_output_to_pb,
 };
 use plugin_abi::op::Op;
@@ -561,7 +561,7 @@ mod tests {
     #[test]
     fn a_source_map_with_a_path_twice_is_refused() {
         use hplugin::driver::targetdef::TargetDef;
-        use plugin_abi::convert1::run::source_map::source_map_entry_to_pb;
+        use plugin_abi::convert::run::source_map::source_map_entry_to_pb;
 
         let addr = |of: &str| hmodel::htaddr::parse_addr(of).expect("an address");
         let def = TargetDef {

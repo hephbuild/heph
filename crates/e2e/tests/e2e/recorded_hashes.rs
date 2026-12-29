@@ -94,8 +94,9 @@ fn loaded(plugin: &str, driver: Box<dyn ManagedDriver>) -> anyhow::Result<Box<dy
     use buffa::Message as _;
     // What heph hands a cdylib's create entry: the SDK learns from it that this
     // heph knows entrypoints.
-    let config = hplugin_abi::convert::CreateConfig::new("/", "/", plugin, Default::default());
-    let config = hplugin_abi::convert::create_config_to_pb(&config).encode_to_vec();
+    let config =
+        hplugin_abi::convert_stabby::CreateConfig::new("/", "/", plugin, Default::default());
+    let config = hplugin_abi::convert_stabby::create_config_to_pb(&config).encode_to_vec();
     hplugin_sdk::stabby::create_config_from_bytes(&config)?;
     let named = hplugin_sdk::stabby::named_boxed_managed_driver(plugin, driver)?;
     let name = named.name.to_string();

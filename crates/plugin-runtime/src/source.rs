@@ -13,7 +13,7 @@ use hplugin::credential::source::{
 };
 use hplugin::diagnostic::Stage;
 use hplugin::error::CancelledError;
-use plugin_abi::convert1::credential::source as convert;
+use plugin_abi::convert::credential::source as convert;
 use plugin_abi::feature::Absent;
 use plugin_abi::op::{Op, ReplyIn};
 use plugin_abi::protocol::features::CREDENTIAL_SOURCE_SIGN_IN;

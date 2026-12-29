@@ -35,9 +35,9 @@ use hplugin::provider::{
     ListPackagesRequest, ListRequest, ListResponse, ProbeRequest, ProbeResponse, Provider,
     StateSchema,
 };
-use plugin_abi::convert::{required, required_msg};
+use plugin_abi::convert_stabby::{required, required_msg};
 use plugin_abi::pb::frame::Body;
-use plugin_abi::{convert, pb};
+use plugin_abi::{convert_stabby, pb};
 use stabby::vec::Vec as SVec;
 use std::sync::Arc;
 
@@ -272,7 +272,7 @@ pub fn decode_functions(
                 );
             }
             let signature = required_msg(def.signature, "FunctionDef.signature")
-                .and_then(convert::fn_signature_from_pb)
+                .and_then(convert_stabby::fn_signature_from_pb)
                 .with_context(|| format!("the signature of function {plugin}.{name}"))?;
             Ok(PluginFnDef {
                 signature,
@@ -316,7 +316,7 @@ pub fn decode_functions(
 /// fails saying so.
 pub fn load(
     path: &std::path::Path,
-    cfg: &convert::CreateConfig,
+    cfg: &convert_stabby::CreateConfig,
     runtime: tokio::runtime::Handle,
     functions: Arc<FunctionSlot>,
     assets: Option<Arc<dyn hplugin_runtime::assets::HostAssets>>,
@@ -328,7 +328,7 @@ pub fn load(
     let name = cfg.name.as_str();
     // The create config crosses as protobuf bytes so its fields are additive;
     // the options ride it as structured values (no nested encode).
-    let cfg = encode_svec(&convert::create_config_to_pb(cfg));
+    let cfg = encode_svec(&convert_stabby::create_config_to_pb(cfg));
 
     // The host starts its supervisor lazily, before its own first child. A
     // library runs code from the moment it is opened, and what that starts is
@@ -428,7 +428,7 @@ pub fn load(
     // A create that failed (an error, or a panic the SDK caught) says so in
     // `meta` (since 0.22.0, which every plugin loaded here is): the load
     // fails with it, and the components it handed back are dropped.
-    if let Some(err) = convert::create_error_from_meta(&meta, name)
+    if let Some(err) = convert_stabby::create_error_from_meta(&meta, name)
         .with_context(|| format!("loading plugin {name:?}"))?
     {
         return Err(err.context(format!("plugin {name:?} failed to create")));
@@ -565,7 +565,7 @@ impl<T, D: FnMut(&[u8]) -> anyhow::Result<T>> Iterator for ItemStreamIter<D> {
             Some(Body::StreamEnd(se)) => {
                 self.done = true;
                 se.error.into_option().map(|e| {
-                    Err(convert::error_from_pb_of(
+                    Err(convert_stabby::error_from_pb_of(
                         e,
                         Stage::Spec,
                         Some(self.plugin.as_str()),
@@ -574,7 +574,7 @@ impl<T, D: FnMut(&[u8]) -> anyhow::Result<T>> Iterator for ItemStreamIter<D> {
             }
             Some(Body::Error(e)) => {
                 self.done = true;
-                Some(Err(convert::error_from_pb_of(
+                Some(Err(convert_stabby::error_from_pb_of(
                     *e,
                     Stage::Spec,
                     Some(self.plugin.as_str()),
@@ -613,8 +613,8 @@ fn decode_list_item(
 ) -> anyhow::Result<ListResponse> {
     use anyhow::Context as _;
     let lr = plugin_abi::decode::<pb::ListResponse>(b).context("decoding a listed target")?;
-    let addr = convert::addr_field(lr.addr, "ListResponse.addr")?;
-    let facts = convert::listed_facts_from_pb(lr.facts.into_option(), intern)
+    let addr = convert_stabby::addr_field(lr.addr, "ListResponse.addr")?;
+    let facts = convert_stabby::listed_facts_from_pb(lr.facts.into_option(), intern)
         .with_context(|| format!("the listed facts of {}", addr.format()))?;
     Ok(ListResponse::with_facts(addr, facts))
 }
@@ -688,7 +688,7 @@ fn drain_run(
                     artifacts: r
                         .artifacts
                         .into_iter()
-                        .map(convert::output_artifact_from_pb)
+                        .map(convert_stabby::output_artifact_from_pb)
                         .collect::<anyhow::Result<_>>()?,
                     host_paths,
                 });
@@ -700,7 +700,7 @@ fn drain_run(
             // plugin attached. The plugin shares this process, so their paths
             // are ours.
             Some(pb::run_out_frame::Msg::Failure(f)) => {
-                return Err(convert::run_failure_from_pb_of(*f, plugin));
+                return Err(convert_stabby::run_failure_from_pb_of(*f, plugin));
             }
             // A dropped receiver means the caller stopped reading; keep draining
             // so the run still reaches its result. A plain thread, never a
@@ -807,7 +807,7 @@ impl Provider for StableRemoteProvider {
             let pb_req = pb::ListRequest {
                 request_id: Some(req.request_id),
                 package: Some(req.package.as_str().to_string()),
-                states: req.states.iter().map(convert::state_to_pb).collect(),
+                states: req.states.iter().map(convert_stabby::state_to_pb).collect(),
                 ..Default::default()
             };
             // Server-streaming **with** the executor, so the plugin's `list` can
@@ -874,8 +874,8 @@ impl Provider for StableRemoteProvider {
         Box::pin(async move {
             let pb_req = pb::GetRequest {
                 request_id: Some(req.request_id.clone()),
-                addr: convert::addr_to_pb(&req.addr).into(),
-                states: req.states.iter().map(convert::state_to_pb).collect(),
+                addr: convert_stabby::addr_to_pb(&req.addr).into(),
+                states: req.states.iter().map(convert_stabby::state_to_pb).collect(),
                 ..Default::default()
             };
             let exec: DynExecutor = wrap_executor(&req.executor);
@@ -889,13 +889,13 @@ impl Provider for StableRemoteProvider {
                 Body::GetResp(gr) => Ok(GetResponse {
                     // Checked here, with BUILD evaluation's own check (I11):
                     // an invalid meta fails the `get`, naming the target.
-                    meta: convert::target_meta_from_pb(gr.meta.into_option(), &req.addr)
+                    meta: convert_stabby::target_meta_from_pb(gr.meta.into_option(), &req.addr)
                         .map_err(GetError::Other)?,
                     target_spec: required_msg(gr.target_spec, "GetResponse.target_spec")
-                        .and_then(convert::target_spec_from_pb)
+                        .and_then(convert_stabby::target_spec_from_pb)
                         .map_err(GetError::Other)?,
                 }),
-                Body::GetErr(ge) => Err(convert::get_error_from_pb(
+                Body::GetErr(ge) => Err(convert_stabby::get_error_from_pb(
                     *ge,
                     &req.addr,
                     Some(self.name.as_str()),
@@ -926,9 +926,9 @@ impl Provider for StableRemoteProvider {
             let bytes = await_with_cancel(ct, cancel, fut).await;
             match decode_unary(&bytes)? {
                 Body::ProbeResp(pr) => Ok(ProbeResponse {
-                    states: convert::states_from_pb(pr.states)?,
+                    states: convert_stabby::states_from_pb(pr.states)?,
                 }),
-                Body::Error(e) => Err(convert::error_from_pb_of(
+                Body::Error(e) => Err(convert_stabby::error_from_pb_of(
                     *e,
                     Stage::Spec,
                     Some(self.name.as_str()),
@@ -963,7 +963,7 @@ struct StableRemoteFn {
 #[async_trait]
 impl PluginFn for StableRemoteFn {
     async fn call(&self, ctx: &FnCallContext<'_>, args: FnArgs) -> anyhow::Result<FnOutcome> {
-        let (positional, named) = convert::fn_args_to_pb(&args);
+        let (positional, named) = convert_stabby::fn_args_to_pb(&args);
         let pb_req = pb::CallFunctionRequest {
             name: Some(self.name.clone()),
             pkg: Some(ctx.pkg.to_string()),
@@ -983,8 +983,8 @@ impl PluginFn for StableRemoteFn {
             )
             .await;
         match decode_unary(&bytes)? {
-            Body::CallFunctionResp(r) => convert::fn_outcome_from_pb(*r),
-            Body::Error(e) => Err(convert::error_from_pb_of(
+            Body::CallFunctionResp(r) => convert_stabby::fn_outcome_from_pb(*r),
+            Body::Error(e) => Err(convert_stabby::error_from_pb_of(
                 *e,
                 Stage::Eval,
                 Some(self.plugin.as_str()),
@@ -1055,7 +1055,7 @@ fn decode_state_schema(bytes: &[u8]) -> anyhow::Result<Option<StateSchema>> {
     if bytes.is_empty() {
         return Ok(None);
     }
-    convert::state_schema_from_pb(plugin_abi::decode::<pb::Schema>(bytes)?).map(Some)
+    convert_stabby::state_schema_from_pb(plugin_abi::decode::<pb::Schema>(bytes)?).map(Some)
 }
 
 /// A provider's `AddressArgs` meta answer: a `StringSet`, or empty bytes for
@@ -1074,7 +1074,7 @@ fn decode_address_args(bytes: &[u8]) -> anyhow::Result<Vec<String>> {
 /// spec's bytes cannot rebuild when a declaration moves, and one cannot carry
 /// the location into its run. Field 7 travels only provider to host.
 fn parse_request_to_pb(req: ParseRequest, driver: &str) -> pb::ParseRequest {
-    let spec = convert::target_spec_to_pb_without_source(req.target_spec.as_ref());
+    let spec = convert_stabby::target_spec_to_pb_without_source(req.target_spec.as_ref());
     pb::ParseRequest {
         request_id: Some(req.request_id),
         target_spec: spec.into(),
@@ -1085,7 +1085,7 @@ fn parse_request_to_pb(req: ParseRequest, driver: &str) -> pb::ParseRequest {
 
 /// A driver's `Schema` meta answer.
 fn decode_driver_schema(bytes: &[u8]) -> anyhow::Result<DriverSchema> {
-    convert::driver_schema_from_pb(plugin_abi::decode::<pb::Schema>(bytes)?)
+    convert_stabby::driver_schema_from_pb(plugin_abi::decode::<pb::Schema>(bytes)?)
 }
 
 #[async_trait]
@@ -1114,12 +1114,12 @@ impl ManagedDriver for StableRemoteManagedDriver {
         let bytes = await_with_cancel(ct, cancel, fut).await;
         match decode_unary(&bytes)? {
             Body::ParseResp(pr) => Ok(ParseResponse {
-                target_def: convert::target_def_from_pb(required_msg(
+                target_def: convert_stabby::target_def_from_pb(required_msg(
                     pr.target_def,
                     "ParseResponse.target_def",
                 )?)?,
             }),
-            Body::Error(e) => Err(convert::error_from_pb_of(
+            Body::Error(e) => Err(convert_stabby::error_from_pb_of(
                 *e,
                 Stage::Parse,
                 self.plugin.as_deref(),
@@ -1136,8 +1136,8 @@ impl ManagedDriver for StableRemoteManagedDriver {
         let request_id = req.request_id.clone();
         let pb_req = pb::ApplyTransitiveRequest {
             request_id: Some(req.request_id),
-            target_def: convert::target_def_to_pb(&req.target_def)?.into(),
-            sandbox: convert::sandbox_to_pb(&req.sandbox).into(),
+            target_def: convert_stabby::target_def_to_pb(&req.target_def)?.into(),
+            sandbox: convert_stabby::sandbox_to_pb(&req.sandbox).into(),
             driver: Some(self.name.clone()),
             ..Default::default()
         };
@@ -1149,12 +1149,12 @@ impl ManagedDriver for StableRemoteManagedDriver {
         let bytes = await_with_cancel(ct, cancel, fut).await;
         match decode_unary(&bytes)? {
             Body::ApplyTransitiveResp(r) => Ok(ApplyTransitiveResponse {
-                target_def: convert::target_def_from_pb(required_msg(
+                target_def: convert_stabby::target_def_from_pb(required_msg(
                     r.target_def,
                     "ApplyTransitiveResponse.target_def",
                 )?)?,
             }),
-            Body::Error(e) => Err(convert::error_from_pb_of(
+            Body::Error(e) => Err(convert_stabby::error_from_pb_of(
                 *e,
                 Stage::Link,
                 self.plugin.as_deref(),
@@ -1209,12 +1209,12 @@ impl StableRemoteManagedDriver {
         // id: a plugin sends it back to ask for a runner, whatever SDK it was
         // built with, and keys nothing else on it.
         let cancel_key = mint_cancel_key();
-        let deferred = convert::deferred_to_pb(&req.request.deferred)?;
+        let deferred = convert_stabby::deferred_to_pb(&req.request.deferred)?;
         // N9 is enforced here, at the seam: options for a def that declared no
         // entrypoint are refused rather than sent (the engine is the sender and
         // never should; a plugin that predates them would run a build with them).
         let options =
-            convert::run_options_to_pb(req.request.target.whole()?, &req.request.options)?;
+            convert_stabby::run_options_to_pb(req.request.target.whole()?, &req.request.options)?;
         // The relay's receiving end, for a run in the caller's terminal: its
         // signals become `RunInFrame.signal` on the request stream.
         // A run on a PTY also has its stops and continues, and the slave's
@@ -1244,7 +1244,7 @@ impl StableRemoteManagedDriver {
         let pmrr = pb::ManagedRunRequest {
             options: options.into(),
             request_id: Some(req.request.run_id.to_string()),
-            target: convert::target_def_to_pb(req.request.target.whole()?)?.into(),
+            target: convert_stabby::target_def_to_pb(req.request.target.whole()?)?.into(),
             tree_root_path: Some(req.request.tree_root_path.to_string_lossy().into_owned()),
             // This interface has always said `""` for none, and a plugin refuses
             // a request without the field.
@@ -1259,20 +1259,20 @@ impl StableRemoteManagedDriver {
                 .request
                 .scratch
                 .iter()
-                .map(convert::scratch_mount_to_pb)
+                .map(convert_stabby::scratch_mount_to_pb)
                 .collect(),
             credentials: req
                 .request
                 .credentials
                 .iter()
-                .map(convert::credential_mount_to_pb)
+                .map(convert_stabby::credential_mount_to_pb)
                 .collect(),
             deferred,
             allotment: req
                 .request
                 .allotment
                 .as_ref()
-                .map(convert::allotment_to_pb)
+                .map(convert_stabby::allotment_to_pb)
                 .unwrap_or_default(),
             // `req.request.endpoints` is deliberately not sent (EP5, ED15):
             // the host's managed layer completed every `${endpoint:…}` before
@@ -1638,7 +1638,7 @@ fn managed_input_to_pb(mi: &ManagedRunInput) -> anyhow::Result<pb::ManagedRunInp
     Ok(pb::ManagedRunInput {
         r#type: Some(ty.into()),
         origin_id: Some(mi.input.origin_id.clone()),
-        source_addr: convert::addr_to_pb(&mi.input.source_addr).into(),
+        source_addr: convert_stabby::addr_to_pb(&mi.input.source_addr).into(),
         filters: mi.input.filters.clone(),
         annotations: mi
             .input
@@ -1662,7 +1662,7 @@ fn managed_input_to_pb(mi: &ManagedRunInput) -> anyhow::Result<pb::ManagedRunInp
             .content
             .hashout()
             .ok()
-            .and_then(|h| convert::absent_if_empty(&h)),
+            .and_then(|h| convert_stabby::absent_if_empty(&h)),
         ..Default::default()
     })
 }
@@ -1866,7 +1866,7 @@ mod tests {
     #[test]
     fn an_undecodable_schema_is_an_error_not_a_default() {
         let string = || {
-            convert::param_type_to_pb(&hcore::htvalue::signature::ParamType::String)
+            convert_stabby::param_type_to_pb(&hcore::htvalue::signature::ParamType::String)
                 .expect("encode")
                 .into()
         };
@@ -1940,7 +1940,7 @@ mod tests {
     }
 
     fn signature() -> pb::FnSignature {
-        convert::fn_signature_to_pb(&hcore::htvalue::signature::FnSignature {
+        convert_stabby::fn_signature_to_pb(&hcore::htvalue::signature::FnSignature {
             positional: vec![],
             named: vec![],
             variadic: None,
@@ -2062,7 +2062,7 @@ mod tests {
             );
             let spec = Arc::new(spec);
             // The provider-to-host form keeps it: that direction is D3's.
-            assert!(convert::target_spec_to_pb(&spec).source.is_set());
+            assert!(convert_stabby::target_spec_to_pb(&spec).source.is_set());
             parse_request_to_pb(
                 ParseRequest {
                     request_id: "r".to_string(),
@@ -2226,7 +2226,7 @@ mod tests {
         let missing = std::path::Path::new("/nonexistent/plugin");
         let err = load(
             missing,
-            &convert::CreateConfig::new("/", "/", "p", Default::default()),
+            &convert_stabby::CreateConfig::new("/", "/", "p", Default::default()),
             runtime.handle().clone(),
             FunctionSlot::new(),
             None,

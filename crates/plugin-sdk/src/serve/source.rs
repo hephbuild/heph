@@ -10,7 +10,7 @@ use hplugin::credential::source::{
     LoginContext, MaterialKindDecl, SourceContext,
 };
 use plugin_abi::ability::With;
-use plugin_abi::convert1::credential::source as convert;
+use plugin_abi::convert::credential::source as convert;
 use plugin_abi::protocol::ops::source::{self, ability};
 use plugin_abi::protocol::ops::source_cx;
 use plugin_abi::protocol::pb;

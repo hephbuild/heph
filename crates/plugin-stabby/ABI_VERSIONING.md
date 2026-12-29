@@ -65,7 +65,7 @@ vtable**:
   fields), **provided the new field's absence reads as the safe default**. Every
   field has explicit presence, so an older peer's message simply lacks it: a
   field the receiver decodes as *required* (`missing field …` on `None`, see
-  `plugin-abi`'s `convert` docs) fails every call from an older peer, and is a
+  `plugin-abi`'s `convert_stabby` docs) fails every call from an older peer, and is a
   break, not an addition.
 
 **None of these need a break** and none touch `abi.rs`. This additive lane is the
@@ -544,7 +544,7 @@ skipped in silence.
     whichever carrier (an `Error` in a frame, or one encoded alone in a
     callback outcome, a supervisor's or a runner's reply, a `CreateMeta`):
     every decode ends in one rebuild
-    (`convert::rebuild_chain`), which holds each list (`frames`, `causes`)
+    (`convert_stabby::rebuild_chain`), which holds each list (`frames`, `causes`)
     to `CHAIN_FRAMES_CAP` (64). A longer list keeps its 32 outermost and 32
     innermost frames, with a typed `hplugin::error::FramesElided { count }`
     frame between them (`… N frames elided`). The texts come to at most
@@ -554,7 +554,7 @@ skipped in silence.
     anything is allocated, and encoded bytes that do not decode are an error
     that says so, never a success. An error with no frame and no typed arm is
     never a success,
-    nor an empty text: it rebuilds as `convert::UNSPECIFIED_ERROR`
+    nor an empty text: it rebuilds as `convert_stabby::UNSPECIFIED_ERROR`
     ("unspecified error: the plugin seam carried no text"). A sender needs
     nothing of this; it is how a host or an SDK of this version reads what
     the other side sent.

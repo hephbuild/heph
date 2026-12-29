@@ -5,7 +5,7 @@ use super::assets::Assets;
 use anyhow::Context as _;
 use hplugin::config::Options;
 use hplugin::function::FunctionCaller;
-use plugin_abi::convert1::value::options_from_pb;
+use plugin_abi::convert::value::options_from_pb;
 use plugin_abi::feature::{Features, Side};
 use plugin_abi::protocol::{features, pb};
 use std::path::PathBuf;

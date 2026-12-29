@@ -6,7 +6,7 @@ use super::drops::Held;
 use super::runtime::{self, Component};
 use hexecrunner::registry::{ExecRunner, RunnerCtx};
 use plugin_abi::ability::With;
-use plugin_abi::convert1::runner as convert;
+use plugin_abi::convert::runner as convert;
 use plugin_abi::protocol::ops::runner::{self, ability};
 use plugin_abi::protocol::pb;
 use plugin_abi::session::Cx;

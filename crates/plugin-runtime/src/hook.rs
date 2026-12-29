@@ -8,7 +8,7 @@ use futures::future::{BoxFuture, Shared};
 use hcore::events::BuildEvent;
 use hplugin::diagnostic::Stage;
 use hplugin::hook::Hook;
-use plugin_abi::convert1::event::event_to_pb;
+use plugin_abi::convert::event::event_to_pb;
 use plugin_abi::limits::EVENTS_MAX;
 use plugin_abi::protocol::ops::hook;
 use plugin_abi::protocol::pb;

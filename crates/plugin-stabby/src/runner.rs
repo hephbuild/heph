@@ -144,7 +144,7 @@ impl ExecRunner for PluginRunner {
             // The plugin's wire error, decoded as any is: its typed error as
             // itself and its own chain rebuilt frame for frame, so a failure
             // reads the same whether the runner is builtin or exported.
-            RunnerReply::Err(error) => Err(plugin_abi::convert::error_from_bytes(
+            RunnerReply::Err(error) => Err(plugin_abi::convert_stabby::error_from_bytes(
                 &error,
                 hplugin::diagnostic::Stage::Run,
                 None,
@@ -407,12 +407,14 @@ mod tests {
                 .map(|f| f.error().to_string())
                 .collect()
         };
-        let err = prepare(RunnerReply::Err(plugin_abi::convert::error_bytes(&sent)))
-            .expect_err("the runner failed");
+        let err = prepare(RunnerReply::Err(plugin_abi::convert_stabby::error_bytes(
+            &sent,
+        )))
+        .expect_err("the runner failed");
         assert_eq!(texts(&err), ["outer", "a: b", "", "io: refused"]);
 
         let cancelled = anyhow::Error::new(hplugin::error::CancelledError).context("pulling x");
-        let err = prepare(RunnerReply::Err(plugin_abi::convert::error_bytes(
+        let err = prepare(RunnerReply::Err(plugin_abi::convert_stabby::error_bytes(
             &cancelled,
         )))
         .expect_err("the runner was cancelled");
@@ -430,7 +432,10 @@ mod tests {
     #[test]
     fn an_error_reply_with_no_frame_is_an_unspecified_error() {
         let err = prepare(RunnerReply::Err(vec![])).expect_err("an Err is a failure");
-        assert_eq!(err.to_string(), plugin_abi::convert::UNSPECIFIED_ERROR);
+        assert_eq!(
+            err.to_string(),
+            plugin_abi::convert_stabby::UNSPECIFIED_ERROR
+        );
 
         prepare(RunnerReply::Err(vec![0xff])).expect_err("garbage is a failure");
     }

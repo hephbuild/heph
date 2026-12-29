@@ -1,7 +1,7 @@
 //! What a [`session`](crate::session) has to know of heph's own protocol.
 
 use super::{features, ops, pb};
-use crate::convert1::diag::errors::write_from_heph;
+use crate::convert::diag::errors::write_from_heph;
 use crate::feature::Feature;
 use crate::link::{PortFns, Shares};
 use crate::op::Op as _;

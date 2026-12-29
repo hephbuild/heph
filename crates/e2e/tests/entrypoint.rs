@@ -1129,9 +1129,13 @@ impl heph::engine::driver_managed::ManagedDriver for TransitiveTamper {
 /// test here, and every caller records the same thing — this host's bits.
 fn create_seam_plugin(root: &Path, name: &str) -> anyhow::Result<()> {
     use buffa::Message as _;
-    let cfg =
-        hplugin_abi::convert::CreateConfig::new(root, root.join(".heph"), name, Default::default());
-    let bytes = hplugin_abi::convert::create_config_to_pb(&cfg).encode_to_vec();
+    let cfg = hplugin_abi::convert_stabby::CreateConfig::new(
+        root,
+        root.join(".heph"),
+        name,
+        Default::default(),
+    );
+    let bytes = hplugin_abi::convert_stabby::create_config_to_pb(&cfg).encode_to_vec();
     let decoded = hplugin_sdk::stabby::create_config_from_bytes(&bytes)?;
     anyhow::ensure!(
         hplugin_sdk::stabby::host_capabilities().entrypoints,

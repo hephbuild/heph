@@ -3,7 +3,7 @@
 
 use super::super::testing::{refused, sent};
 use super::*;
-use crate::convert1::diag::errors::failed_call;
+use crate::convert::diag::errors::failed_call;
 use crate::protocol::features;
 use hplugin::diagnostic::{Diagnostic, Stage, find_diagnostic};
 use hplugin::error::{CancelledError, is_cancelled};

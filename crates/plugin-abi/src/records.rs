@@ -3,7 +3,7 @@
 //! as a protobuf varint. There is no header and no count.
 
 use crate::codec;
-use crate::convert1::known;
+use crate::convert::known;
 use crate::feature::Features;
 use crate::limits::MESSAGE_MAX_BYTES;
 use crate::protocol::{features, pb};

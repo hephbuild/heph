@@ -1,10 +1,10 @@
-//! heph's typed errors, in the arms of number 1's `Error`: see [`ErrorMessage`].
+//! heph's typed errors, in the arms of the protocol's `Error`: see [`ErrorMessage`].
 
 use super::{diagnostic_from_pb, diagnostic_to_pb, diagnostic_words};
 use crate::agree::{Lacking, Reason, TargetLacks};
 use crate::chain::{ChainFrames, Rebuild, rebuild_chain};
-use crate::convert1::addr::{addr_from_pb, addr_to_pb, check_addr};
-use crate::convert1::unless_empty;
+use crate::convert::addr::{addr_from_pb, addr_to_pb, check_addr};
+use crate::convert::unless_empty;
 use crate::feature::{self, Features, Side, Why};
 use crate::limits::{ERROR_CYCLE_MAX, ERROR_TEXT_MAX_BYTES};
 use crate::protocol::{features, pb};

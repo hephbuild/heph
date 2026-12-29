@@ -19,13 +19,13 @@ use hplugin::provider::{
     ConfigRequest, GetError, GetRequest, GetResponse, ListPackageResponse, ListPackagesRequest,
     ListRequest, ListResponse, ProbeRequest, Provider, ProviderExecutor, State,
 };
-use plugin_abi::convert1::addr::{
+use plugin_abi::convert::addr::{
     addr_from_pb, addr_to_pb, matcher_to_pb, package_from_pb, package_to_pb,
 };
-use plugin_abi::convert1::spec::{
+use plugin_abi::convert::spec::{
     listed_facts_to_pb, state_from_pb, state_to_pb, target_meta_to_pb, target_spec_to_pb,
 };
-use plugin_abi::convert1::value::state_schema_to_pb;
+use plugin_abi::convert::value::state_schema_to_pb;
 use plugin_abi::limits::PAGE_MAX;
 use plugin_abi::protocol::ops::{executor, package_pages, provider, target_pages};
 use plugin_abi::protocol::pb;

@@ -9,7 +9,7 @@ use hexecrunner::registry::{ExecRunner, HostRoute, RunnerCtx};
 use hmodel::htaddr::Addr;
 use hplugin::diagnostic::Stage;
 use hplugin::error::CancelledError;
-use plugin_abi::convert1::runner as convert;
+use plugin_abi::convert::runner as convert;
 use plugin_abi::protocol::ops::runner;
 use plugin_abi::protocol::pb;
 use std::future::Future;

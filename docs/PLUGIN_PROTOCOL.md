@@ -11,7 +11,7 @@ How heph and a loaded plugin talk, and how to add to it without breaking a plugi
 | C layer | sends bytes and object references to an object, and gets bytes back. Knows nothing about builds. Frozen | `crates/plugin-abi/include/`: `heph_plugin.h`, and `heph_plugin.rules.md` with who may call what from where |
 | Handshake | each side says which protocol numbers and features it has. Frozen | `proto/protocol/hello.proto`, `crates/plugin-abi/src/agree` |
 | Messages and ops | protobuf. A `service` is an object, an `rpc` is an op | `proto/protocol/*.proto`; the annotations in `options.proto`, the features in `features.proto` |
-| heph's own types | each message to and from the types that heph and the SDK use | `crates/plugin-abi/src/convert1` |
+| heph's own types | each message to and from the types that heph and the SDK use | `crates/plugin-abi/src/convert` |
 | Both ends | heph's side and the plugin's side | `crates/plugin-runtime`, `crates/plugin-sdk/src/serve` |
 
 `gen` writes the Rust code for the messages, with `tools/protogen`. It is in no commit.
@@ -59,7 +59,7 @@ bool low_priority = 15 [(heph.feature) = "target.low_priority"];
 - `drop`: the field is left out, and the other side does what it always did. `old_meaning` says why that is right.
 - `refuse`: the one target or call that uses it fails, and says which side to upgrade. Take it when a run would come out differently without the field, or when the field is in the cache key. `protogen` refuses `drop` there.
 
-In step 6 `convert1` does not compile until you say how the field crosses. A field of a message that is new itself needs no feature.
+In step 6 `src/convert` does not compile until you say how the field crosses. A field of a message that is new itself needs no feature.
 
 **A plugin built last year** never sends it and never gets it. A new plugin on an old heph: the SDK leaves it out, or that target fails.
 

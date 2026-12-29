@@ -7,7 +7,7 @@
 //! capability is "no" — the same answer an older host gives by never sending
 //! the bits.
 
-use plugin_abi::convert::{self, CreateConfig, HostCapabilities};
+use plugin_abi::convert_stabby::{self, CreateConfig, HostCapabilities};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// [`HostCapabilities::entrypoints`] as the host reported it.
@@ -24,7 +24,7 @@ static HOST_STATES_AT: AtomicBool = AtomicBool::new(false);
 /// [`hplugin::config::decode_opt`], exactly as in-process plugins do. The wire
 /// form stays inside the SDK.
 pub fn create_config_from_bytes(bytes: &[u8]) -> anyhow::Result<CreateConfig> {
-    let cfg = convert::create_config_from_bytes(bytes)?;
+    let cfg = convert_stabby::create_config_from_bytes(bytes)?;
     record(cfg.host_capabilities);
     // Normative since 0.28.0: `plugin_file` builds addresses from it.
     crate::files::record_plugin_name(&cfg.name);
@@ -145,7 +145,7 @@ mod tests {
         ] {
             let cfg = CreateConfig::new("/ws", "/ws/.heph", "p", Default::default())
                 .with_host_capabilities(caps);
-            let bytes = convert::create_config_to_pb(&cfg).encode_to_vec();
+            let bytes = convert_stabby::create_config_to_pb(&cfg).encode_to_vec();
             create_config_from_bytes(&bytes).expect("decode");
             assert_eq!(host_capabilities(), caps);
         }

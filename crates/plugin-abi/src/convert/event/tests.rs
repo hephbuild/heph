@@ -1,7 +1,7 @@
 //! "Today" is what crosses to a hook now: the event as JSON, and back.
 
 use super::*;
-use crate::convert1::testing::sent;
+use crate::convert::testing::sent;
 use buffa::EnumValue;
 use hcore::events::test_support::addr as typed_addr;
 use hcore::events::{
@@ -18,7 +18,7 @@ fn event(kind: Event) -> BuildEvent {
     }
 }
 
-/// What a hook gets of `e` over protocol number 1.
+/// What a hook gets of `e` over the plugin protocol.
 fn told(e: &BuildEvent) -> Option<BuildEvent> {
     let mut got = events_request_from_pb(sent(&events_request_to_pb([e])));
     assert!(got.len() < 2, "{got:?}");
@@ -825,7 +825,7 @@ fn failure_names_its_log_and_not_the_run_that_wrote_it() {
     assert_eq!(log.path.as_deref(), Some("/1"));
 }
 
-/// What number 1 costs a hook that reads the log, as the GitHub comment does:
+/// What crossing costs a hook that reads the log, as the GitHub comment does:
 /// it gets the log that is there, a newer run's too, and none that is gone.
 #[test]
 fn a_hook_reads_the_log_that_is_there() {

@@ -1,8 +1,8 @@
 //! Which target a file of the sandbox came from: a record of
 //! `RunRequest.source_map_file` (`records.proto`).
 
-use crate::convert1::addr::{addr_from_pb, addr_to_pb};
-use crate::convert1::{check_inside, required, required_msg};
+use crate::convert::addr::{addr_from_pb, addr_to_pb};
+use crate::convert::{check_inside, required, required_msg};
 use crate::protocol::pb;
 use anyhow::Context as _;
 use hmodel::htaddr::Addr;

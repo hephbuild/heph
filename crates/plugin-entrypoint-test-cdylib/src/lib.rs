@@ -7,7 +7,7 @@
 //! `allotment.txt` — every granted pool as `<pool>=<rendered amount>`, in
 //! name order and space-separated, or `told-nothing`. It is
 //! what lets `allotment_crosses_the_plugin_seam` see the field across a real
-//! `dlopen`, which a `convert.rs` round-trip cannot.
+//! `dlopen`, which a `convert_stabby.rs` round-trip cannot.
 //!
 //! The third, `stream`, writes its log through the writers of a run handed
 //! `log_capture` in gated phases, for `run_log.rs`'s `log_capture_streams_live`.

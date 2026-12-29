@@ -49,7 +49,7 @@ pub(crate) fn failure_reply(err: &anyhow::Error) -> SVec<u8> {
         FailureKind::Skip => KIND_SKIP,
         FailureKind::Other => KIND_OTHER,
     };
-    backend_wire::err(kind, &plugin_abi::convert::error_bytes(err))
+    backend_wire::err(kind, &plugin_abi::convert_stabby::error_bytes(err))
 }
 
 /// `out` as a seam reply: its JSON, or its failure.
@@ -172,7 +172,7 @@ fn host_answer<T: DeserializeOwned>(bytes: &[u8], what: &str) -> anyhow::Result<
         Some(Reply::Ok(json)) => serde_json::from_slice(json)
             .map_err(|e| anyhow::anyhow!("decoding the host's answer to {what}: {e}")),
         Some(Reply::Err { kind, error }) => {
-            let err = plugin_abi::convert::error_from_bytes(
+            let err = plugin_abi::convert_stabby::error_from_bytes(
                 error,
                 hplugin::diagnostic::Stage::Run,
                 None,
@@ -873,7 +873,7 @@ mod tests {
         match backend_wire::decode(reply) {
             Some(Reply::Err { error, .. }) => format!(
                 "{:#}",
-                plugin_abi::convert::error_from_bytes(
+                plugin_abi::convert_stabby::error_from_bytes(
                     error,
                     hplugin::diagnostic::Stage::Run,
                     None,

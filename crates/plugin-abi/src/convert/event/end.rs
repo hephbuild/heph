@@ -9,9 +9,9 @@
 //! it field by field.
 
 use super::{Event, addr, fields, msg, read_addr, text, texts, typed, word};
-use crate::convert1::diag::errors::{exit_from_pb, exit_to_pb};
-use crate::convert1::diag::{diagnostic_from_pb, diagnostic_to_pb};
-use crate::convert1::unless_empty;
+use crate::convert::diag::errors::{exit_from_pb, exit_to_pb};
+use crate::convert::diag::{diagnostic_from_pb, diagnostic_to_pb};
+use crate::convert::unless_empty;
 use crate::protocol::pb;
 use buffa::MessageField;
 use hcore::events::{ExitData, FailedIn, FailureRecord, LeftBehindData, LogRef, TimedOutData};
@@ -432,7 +432,7 @@ fn failure_from_pb(f: pb::Failure, culprit: &Addr) -> FailureRecord {
         exit,
         timed_out: timed_out.into_option().and_then(timed_out_from_pb),
         left_behind,
-        // Without a `fill_id`: number 1 has no place for it, so a reader shows
+        // Without a `fill_id`: the message has no place for it, so a reader shows
         // the log that is there, be it a newer run's.
         log: log_file.map(|path| LogRef {
             path: Some(path),

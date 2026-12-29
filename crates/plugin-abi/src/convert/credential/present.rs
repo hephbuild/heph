@@ -487,7 +487,7 @@ fn check_resolved(config: &Value, resolved: &[ResolvedTemplate]) -> anyhow::Resu
     Ok(())
 }
 
-pub(in crate::convert1) fn resolved_template_to_pb(t: ResolvedTemplate) -> pb::ResolvedTemplate {
+pub(in crate::convert) fn resolved_template_to_pb(t: ResolvedTemplate) -> pb::ResolvedTemplate {
     use pb::resolved_part::Part;
     let ResolvedTemplate { text, parts } = t;
     let part = |p| match p {
@@ -513,7 +513,7 @@ pub(in crate::convert1) fn resolved_template_to_pb(t: ResolvedTemplate) -> pb::R
 
 /// The parts are taken as they came: that they are those of the template is
 /// for whoever has both.
-pub(in crate::convert1) fn resolved_template_from_pb(
+pub(in crate::convert) fn resolved_template_from_pb(
     t: pb::ResolvedTemplate,
 ) -> anyhow::Result<ResolvedTemplate> {
     use pb::resolved_part::Part;

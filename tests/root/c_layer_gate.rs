@@ -23,9 +23,9 @@ const NOT_LISTED: [&str; 17] = [
     "src/ability",
     "src/chain.rs",
     // The old interface's.
-    "src/convert.rs",
+    "src/convert_stabby.rs",
     "src/states_prefix.rs",
-    "src/convert1/",
+    "src/convert/",
     "src/feature.rs",
     "src/ledger.rs",
     "src/limits",

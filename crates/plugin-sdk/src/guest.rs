@@ -60,7 +60,7 @@ impl GuestExecutor {
             let pb = plugin_abi::decode::<plugin_abi::pb::State>(&b[..])
                 .with_context(|| format!("decoding pb::State from host {callback} callback"))?;
             out.push(
-                plugin_abi::convert::state_from_pb(pb).with_context(|| {
+                plugin_abi::convert_stabby::state_from_pb(pb).with_context(|| {
                     format!("decoding a state from the host {callback} callback")
                 })?,
             );
@@ -76,7 +76,7 @@ mod states_at;
 
 /// [`callback_error`] for a callback whose outcome failed with `error`, the
 /// host's error as it crossed: an encoded wire `Error`, decoded as any wire
-/// error is ([`error_from_bytes`](plugin_abi::convert::error_from_bytes)):
+/// error is ([`error_from_bytes`](plugin_abi::convert_stabby::error_from_bytes)):
 /// its typed error as itself, its chain rebuilt frame for frame around it,
 /// under the same caps. A cycle is the host's path, under the same bounds
 /// as a wire path; when that path is empty or not kept it is one through
@@ -88,7 +88,7 @@ fn callback_failed(
     through: Option<&Addr>,
     error: &[u8],
 ) -> anyhow::Error {
-    let host = plugin_abi::convert::error_from_bytes(
+    let host = plugin_abi::convert_stabby::error_from_bytes(
         error,
         hplugin::diagnostic::Stage::Spec,
         None,
@@ -142,7 +142,7 @@ impl ProviderExecutor for GuestExecutor {
         extra_skip: &'a [String],
     ) -> BoxFuture<'a, Result<Vec<Addr>>> {
         Box::pin(async move {
-            let matcher_pb = encode_svec(&plugin_abi::convert::matcher_to_pb(m));
+            let matcher_pb = encode_svec(&plugin_abi::convert_stabby::matcher_to_pb(m));
             let skip: stabby::vec::Vec<stabby::string::String> =
                 extra_skip.iter().map(|s| s.clone().into()).collect();
             let QueryOutcome { ok, error, addrs } = self.exec.query(matcher_pb, skip).await;

@@ -11,7 +11,7 @@ use super::{
     config_from_pb, config_to_pb, material_from_pb, material_kind_from_pb, material_kind_to_pb,
     material_to_pb, path_to_pb,
 };
-use crate::convert1::diag::errors::{exit_from_pb, exit_to_pb};
+use crate::convert::diag::errors::{exit_from_pb, exit_to_pb};
 use crate::protocol::pb;
 use anyhow::{Context as _, bail};
 use buffa::{MessageField, ProtoBox};

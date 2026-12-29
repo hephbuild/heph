@@ -8,10 +8,10 @@ use hplugin::credential::{
     CredentialPresenter, HelperField, PluginCredentialDecl, check_helper_config,
 };
 use plugin_abi::ability::With;
-use plugin_abi::convert1::credential::{
+use plugin_abi::convert::credential::{
     config_value, credential_decl_to_pb, present as convert, presenter_decl_to_pb,
 };
-use plugin_abi::convert1::value::Templates;
+use plugin_abi::convert::value::Templates;
 use plugin_abi::protocol::ops::presenter::{self, ability};
 use plugin_abi::protocol::pb;
 use plugin_abi::session::Cx;

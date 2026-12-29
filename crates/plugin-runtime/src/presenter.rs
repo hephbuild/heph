@@ -9,7 +9,7 @@ use hplugin::credential::{
     ServeResponse,
 };
 use hplugin::diagnostic::Stage;
-use plugin_abi::convert1::credential::{
+use plugin_abi::convert::credential::{
     credential_decl_from_pb, present as convert, presenter_decl_from_pb,
 };
 use plugin_abi::feature::Absent;

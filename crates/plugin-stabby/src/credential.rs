@@ -58,7 +58,7 @@ fn answer<T: DeserializeOwned>(
     match credential_wire::decode(reply) {
         Some(Reply::Ok(json)) => serde_json::from_slice(json)
             .with_context(|| format!("decoding {what}'s answer from plugin `{plugin}`")),
-        Some(Reply::Err(err)) => Err(plugin_abi::convert::error_from_bytes(
+        Some(Reply::Err(err)) => Err(plugin_abi::convert_stabby::error_from_bytes(
             err,
             stage,
             Some(plugin),
@@ -495,7 +495,9 @@ async fn serve(lent: Lent<'_>, call: CtxCall) -> Option<anyhow::Error> {
     let answer = match out {
         Ok(json) => credential_wire::reply(OK, &json),
         Err(e) if e.chain().any(|c| c.is::<HostRefusal>()) => return Some(e),
-        Err(e) => credential_wire::reply(ERR, &plugin_abi::convert::callback_error_bytes(&e)),
+        Err(e) => {
+            credential_wire::reply(ERR, &plugin_abi::convert_stabby::callback_error_bytes(&e))
+        }
     };
     if reply.send(answer).is_err() {
         tracing::debug!("a credential source stopped waiting for its context call");
@@ -508,7 +510,9 @@ fn host_reply<T: Serialize>(out: anyhow::Result<T>) -> SVec<u8> {
     let encoded = out.and_then(|v| serde_json::to_vec(&v).context("encoding a context answer"));
     match encoded {
         Ok(json) => credential_wire::reply(OK, &json),
-        Err(e) => credential_wire::reply(ERR, &plugin_abi::convert::callback_error_bytes(&e)),
+        Err(e) => {
+            credential_wire::reply(ERR, &plugin_abi::convert_stabby::callback_error_bytes(&e))
+        }
     }
 }
 

@@ -292,7 +292,7 @@ pub mod stabby {
     pub use crate::capabilities::{
         create_config_from_bytes, host_capabilities, require_entrypoint_support,
     };
-    pub use plugin_abi::convert::{CreateConfig, HostCapabilities};
+    pub use plugin_abi::convert_stabby::{CreateConfig, HostCapabilities};
 
     /// The body of a cdylib's `heph_plugin_create`: decode the config, build
     /// the components, and report a create error or panic to the host, which

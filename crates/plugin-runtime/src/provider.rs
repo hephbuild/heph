@@ -15,13 +15,13 @@ use hplugin::provider::{
     ListPackagesRequest, ListRequest, ListResponse, ProbeRequest, ProbeResponse, Provider,
     ProviderExecutor, State, StateSchema,
 };
-use plugin_abi::convert1::addr::{
+use plugin_abi::convert::addr::{
     addr_from_pb, addr_to_pb, check_addr, check_package, matcher_from_pb, package_from_pb,
 };
-use plugin_abi::convert1::spec::{
+use plugin_abi::convert::spec::{
     listed_facts_from_pb, state_from_pb, state_to_pb, target_meta_from_pb, target_spec_from_pb,
 };
-use plugin_abi::convert1::value::state_schema_from_pb;
+use plugin_abi::convert::value::state_schema_from_pb;
 use plugin_abi::limits::PAGE_MAX;
 use plugin_abi::op::Encoded;
 use plugin_abi::protocol::ops::{executor, package_pages, provider, target_pages};

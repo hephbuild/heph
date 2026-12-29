@@ -6,7 +6,7 @@ use super::runtime::{self, Component};
 use anyhow::ensure;
 use hcore::events::BuildEvent;
 use hplugin::hook::Hook;
-use plugin_abi::convert1::event::events_request_from_pb;
+use plugin_abi::convert::event::events_request_from_pb;
 use plugin_abi::limits::EVENTS_MAX;
 use plugin_abi::protocol::ops::hook;
 use plugin_abi::protocol::pb;

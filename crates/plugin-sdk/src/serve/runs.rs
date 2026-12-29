@@ -10,7 +10,7 @@ use hcore::hasync::Cancellable;
 use hexecrunner::{PathPolicy, PrepareOutcome, RunnerHost, SpecRewrite};
 use hplugin::driver::TargetAddr;
 use hplugin::driver::targetdef::{InputOrigin, TargetDef};
-use plugin_abi::convert1::runner as convert;
+use plugin_abi::convert::runner as convert;
 use plugin_abi::link;
 use plugin_abi::protocol::ops::run;
 use plugin_abi::session::cancel::Reason;

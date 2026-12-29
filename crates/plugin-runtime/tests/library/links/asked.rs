@@ -7,7 +7,7 @@ use hmodel::htaddr::parse_addr;
 use hplugin::driver::sandbox::{Dep, Env, EnvValue, Sandbox, Tool};
 use hplugin::driver::{ApplyTransitiveRequest, ParseRequest, TargetAddr};
 use hplugin::provider::TargetSpec;
-use plugin_abi::convert1::def::target_def_to_pb;
+use plugin_abi::convert::def::target_def_to_pb;
 use plugin_abi::protocol::pb;
 use std::sync::Arc;
 

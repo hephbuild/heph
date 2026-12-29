@@ -13,9 +13,9 @@ use hplugin::driver::{
     ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, DriverSchema,
     ParseRequest, ParseResponse,
 };
-use plugin_abi::convert1::def::{target_def_from_pb, target_def_to_pb};
-use plugin_abi::convert1::spec::{sandbox_to_pb, target_spec_to_pb_without_source};
-use plugin_abi::convert1::value::driver_schema_from_pb;
+use plugin_abi::convert::def::{target_def_from_pb, target_def_to_pb};
+use plugin_abi::convert::spec::{sandbox_to_pb, target_spec_to_pb_without_source};
+use plugin_abi::convert::value::driver_schema_from_pb;
 use plugin_abi::protocol::ops::driver;
 use plugin_abi::protocol::pb;
 

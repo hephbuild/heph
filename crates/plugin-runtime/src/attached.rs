@@ -7,8 +7,8 @@ use hplugin::driver::{
     ContinueReceiver, RunOptions, RunStdio, SignalReceiver, StopSender, ToolExited,
 };
 use hproc::pty::terminal_path;
-use plugin_abi::convert1::run::attached::{Event, NextInput, Options};
-use plugin_abi::convert1::runner::drop_unnameable;
+use plugin_abi::convert::run::attached::{Event, NextInput, Options};
+use plugin_abi::convert::runner::drop_unnameable;
 use std::os::fd::OwnedFd;
 use tokio::sync::{mpsc, oneshot};
 

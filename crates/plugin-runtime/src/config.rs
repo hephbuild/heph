@@ -5,7 +5,7 @@ use anyhow::{Context as _, ensure};
 use hplugin::config::Options;
 use hplugin::function::{FunctionSlot, NAME_RULE, is_valid_name_segment};
 use plugin_abi::agree::Switches;
-use plugin_abi::convert1::value::options_to_pb;
+use plugin_abi::convert::value::options_to_pb;
 use plugin_abi::protocol::pb;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

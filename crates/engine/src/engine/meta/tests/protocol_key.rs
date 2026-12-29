@@ -35,8 +35,8 @@ use hplugin::provider::{
     Approval, GetError, GetRequest, NoopExecutor, ProbeRequest, Provider as _, SpecSource, State,
     TargetMeta, TargetSpec,
 };
-use hplugin_abi::convert;
-use hplugin_abi::convert1::{def, function, input, run, spec, value};
+use hplugin_abi::convert::{def, function, input, run, spec, value};
+use hplugin_abi::convert_stabby;
 use hplugin_abi::feature::Features;
 use hplugin_abi::protocol::{features, pb};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -1402,8 +1402,8 @@ fn a_def_that_crosses_keeps_its_keys() {
         for input in &mut unnamed.inputs {
             input.dep_name.clear();
         }
-        let today = convert::target_def_to_pb(&unnamed).expect("today's goes out");
-        let today = convert::target_def_from_pb(today).expect("today's comes back");
+        let today = convert_stabby::target_def_to_pb(&unnamed).expect("today's goes out");
+        let today = convert_stabby::target_def_from_pb(today).expect("today's comes back");
         assert_eq!(keys.of_def("exec", &today), key, "{:?}", notes());
         distinct.insert(key);
     }
@@ -1440,8 +1440,8 @@ fn a_spec_that_crosses_keeps_its_def_hash() {
         let sent = spec::target_spec_to_pb_without_source(&spec).expect("goes out");
         let sent = pb::TargetSpec::decode_from_slice(&sent.encode_to_vec()).expect("decodes");
         let new = spec::target_spec_from_pb_without_source(sent).expect("comes back");
-        let today = convert::target_spec_to_pb_without_source(&spec);
-        let today = convert::target_spec_from_pb(today).expect("today's comes back");
+        let today = convert_stabby::target_spec_to_pb_without_source(&spec);
+        let today = convert_stabby::target_spec_from_pb(today).expect("today's comes back");
         let key = |spec: &TargetSpec| {
             let def = exec(spec).expect("parses");
             let own = keys.of_def("exec", &def);
@@ -1452,7 +1452,7 @@ fn a_spec_that_crosses_keeps_its_def_hash() {
     }
 }
 
-/// `convert1` has copies of the names of heph's annotations. Each is the one
+/// `convert` has copies of the names of heph's annotations. Each is the one
 /// that heph reads: the converter turns it into a field.
 #[test]
 fn the_converter_knows_hephs_annotations_by_their_names() {

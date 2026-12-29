@@ -2,7 +2,7 @@
 //! (`artifact.proto`).
 
 use super::{check_absolute, path_from_pb};
-use crate::convert1::{check_inside, missing, not_empty, required, required_enum, unless_empty};
+use crate::convert::{check_inside, missing, not_empty, required, required_enum, unless_empty};
 use crate::feature::Features;
 use crate::limits::ARTIFACT_NAME_MAX_BYTES;
 use crate::protocol::{features::ARTIFACT_LOCAL_PATH, pb};

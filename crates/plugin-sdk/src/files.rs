@@ -158,9 +158,9 @@ impl PluginTree {
     /// The tree over heph's new interface, where heph says whether it is a file.
     pub(crate) fn from_asset(
         name: &str,
-        asset: plugin_abi::convert1::asset::Asset,
+        asset: plugin_abi::convert::asset::Asset,
     ) -> anyhow::Result<Self> {
-        use plugin_abi::convert1::asset::{Asset, Entry, Facts};
+        use plugin_abi::convert::asset::{Asset, Entry, Facts};
         let file = |relpath, Facts { sha256, executable }| TreeFile {
             relpath,
             recorded: sha256.map(|sha256| (sha256, executable)),

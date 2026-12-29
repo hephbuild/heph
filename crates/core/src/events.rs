@@ -26,7 +26,7 @@
 //! decode and carries on, counting it.
 //!
 //! A loaded plugin's hook gets each event as a message of the plugin protocol
-//! instead (`crates/plugin-abi/src/convert1/event.rs`), which has rules of its own.
+//! instead (`crates/plugin-abi/src/convert/event.rs`), which has rules of its own.
 //!
 //! So, when changing anything here:
 //!

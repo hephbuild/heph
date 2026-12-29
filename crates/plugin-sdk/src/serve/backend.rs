@@ -6,13 +6,13 @@ use super::runtime::{self, Component};
 use crate::callback_error::callback_error;
 use hplugin::cache_backend::{BackendContext, CacheBackend, CacheBackendFactory};
 use hplugin::credential::Material;
-use plugin_abi::convert1::backend::{
+use plugin_abi::convert::backend::{
     backend_decl_to_pb, exists_from_pb, exists_reply_to_pb, get_to_file_from_pb,
     get_to_file_reply_to_pb, list_names_from_pb, list_names_reply_to_pb, material_reply_from_pb,
     open_from_pb, open_reply_to_pb, put_from_file_from_pb, put_from_file_reply_to_pb,
     read_small_from_pb, read_small_reply_to_pb, write_small_from_pb, write_small_reply_to_pb,
 };
-use plugin_abi::convert1::credential::material_from_pb;
+use plugin_abi::convert::credential::material_from_pb;
 use plugin_abi::feature::Features;
 use plugin_abi::protocol::ops::{backend, backend_cx, backend_instance};
 use plugin_abi::protocol::pb;

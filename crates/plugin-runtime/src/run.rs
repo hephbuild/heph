@@ -22,13 +22,13 @@ use hplugin::driver::targetdef::{TargetDef, wants_source_map};
 use hplugin::driver::{DeferredValue, RunClock, RunRequest, TargetAddr};
 use hplugin::error::{CancelledError, with_failure_artifacts, with_run_exit};
 use plugin_abi::chain::{ChainFrames, chain_frames};
-use plugin_abi::convert1::credential::present::ResolvedTemplate;
-use plugin_abi::convert1::run::attached::{Event, NextInput, event_from_pb, next_input_to_pb};
-use plugin_abi::convert1::run::source_map::source_map_entry_to_pb;
-use plugin_abi::convert1::run::{
+use plugin_abi::convert::credential::present::ResolvedTemplate;
+use plugin_abi::convert::run::attached::{Event, NextInput, event_from_pb, next_input_to_pb};
+use plugin_abi::convert::run::source_map::source_map_entry_to_pb;
+use plugin_abi::convert::run::{
     Ended, Failed, Run, StagedEntries, StagedInput, run_reply_from_pb, run_to_pb,
 };
-use plugin_abi::convert1::runner::{PrepareExec, prepare_exec_from_pb, prepare_exec_reply_to_pb};
+use plugin_abi::convert::runner::{PrepareExec, prepare_exec_from_pb, prepare_exec_reply_to_pb};
 use plugin_abi::protocol::ops::{driver, run};
 use plugin_abi::protocol::pb;
 use plugin_abi::records::{self, InputEntry};

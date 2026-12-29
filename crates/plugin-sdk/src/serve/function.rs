@@ -7,8 +7,8 @@ use super::runtime::{self, Component};
 use crate::callback_error::callback_error;
 use anyhow::Context as _;
 use hplugin::function::{FnArgs, FnCallContext, FnOutcome, FunctionCaller, PluginFn, PluginFnDef};
-use plugin_abi::convert1::addr::package_from_pb;
-use plugin_abi::convert1::function::{
+use plugin_abi::convert::addr::package_from_pb;
+use plugin_abi::convert::function::{
     Call, CallOther, call_from_pb, call_other_to_pb, outcome_of_other_from_pb, outcome_to_pb,
     plugin_fn_to_pb,
 };

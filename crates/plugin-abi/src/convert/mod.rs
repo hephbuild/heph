@@ -1,6 +1,8 @@
-//! heph's own Rust types to and from the messages of protocol number 1
-//! ([`crate::protocol::pb`]). Both sides of a connection use these; none of
-//! them needs a session.
+//! heph's own Rust types to and from the messages of the plugin protocol
+//! ([`crate::protocol::pb`]), as its newest number has them. What lies between
+//! two numbers is in `src/revs`, and a message of an older one has been through
+//! it before it gets here. Both sides of a connection use these; none of them
+//! needs a session.
 //!
 //! What each message means, and what its absent fields mean, is said once, in
 //! `proto/protocol/*.proto`. The functions here hold to it:

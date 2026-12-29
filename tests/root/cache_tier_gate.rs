@@ -30,11 +30,11 @@ const ALLOWED: &[(&str, &str)] = &[
         "touches the target's progress; counts nothing",
     ),
     (
-        "crates/plugin-abi/src/convert1/event.rs",
+        "crates/plugin-abi/src/convert/event.rs",
         "passes each event on to a hook as it is; counts nothing",
     ),
     (
-        "crates/plugin-abi/src/convert1/event/tests.rs",
+        "crates/plugin-abi/src/convert/event/tests.rs",
         "the tests of that, in a file of their own",
     ),
     (

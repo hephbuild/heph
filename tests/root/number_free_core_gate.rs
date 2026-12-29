@@ -22,22 +22,21 @@ use std::path::Path;
 const WHOLE: [&str; 2] = ["crates/plugin-runtime", "crates/plugin-sdk"];
 
 /// The names by which `plugin-abi` shows a number, or what an older one had.
-const WORDS: [&str; 14] = [
-    "number", "since", "until", "digests", "ledger", "Ledger", "NEWEST", "Newest", "Past", "Wire",
-    "reshape", "reshapes", "revs", "vectors",
+const WORDS: [&str; 15] = [
+    "convert", "number", "since", "until", "digests", "ledger", "Ledger", "NEWEST", "Newest",
+    "Past", "Wire", "reshape", "reshapes", "revs", "vectors",
 ];
 
 /// What may be named all the same: below which path, what, and why.
 const ALLOWED: [(&str, &str, &str); 2] = [
     (
         "crates/plugin-runtime/src",
-        "convert1",
-        "the one way between the messages and heph's own types. It follows the newest number, and is \
-         renamed `convert` when the old interface goes",
+        "convert",
+        "the one way between the messages and heph's own types. It follows the newest number",
     ),
     (
         "crates/plugin-sdk/src",
-        "convert1",
+        "convert",
         "the same, on the plugin's side",
     ),
 ];
@@ -51,7 +50,7 @@ const HANDED_ON: [(&str, &str, &str); 3] = [
     ),
     (
         "crates/plugin-sdk/src/lib.rs",
-        "pub use plugin_abi::convert::{CreateConfig, HostCapabilities};",
+        "pub use plugin_abi::convert_stabby::{CreateConfig, HostCapabilities};",
         "the old interface",
     ),
     (
@@ -78,6 +77,7 @@ fn numbered(word: &str, name: &str, digits: Option<usize>) -> bool {
 fn named(code: &str) -> Vec<&str> {
     let mut found = Vec::new();
     let mut rest = code;
+    let mut last = "";
     while let Some(start) = rest.find(is_ident) {
         let before = rest.get(..start).and_then(|s| s.chars().next_back());
         let tail = rest.get(start..).unwrap_or_default();
@@ -86,13 +86,15 @@ fn named(code: &str) -> Vec<&str> {
         // The two ends of a hello's range, and not `Iterator::max`.
         let end_of_range =
             matches!(word, "min" | "max") && before == Some('.') && !after.starts_with(['(', ':']);
-        if WORDS.contains(&word)
+        // `std` has a `convert` too.
+        if (WORDS.contains(&word) && (last, word) != ("std", "convert"))
             || end_of_range
             || numbered(word, "convert", None)
             || numbered(word, "r", Some(4))
         {
             found.push(word);
         }
+        last = word;
         rest = after;
     }
     found
@@ -221,13 +223,14 @@ fn a_made_up_line_is_found() {
         assert_eq!(found(host, line), expected, "{line}");
     }
     // What the host may name, the engine may not.
-    let converter = "use plugin_abi::convert1::def::target_def_from_pb;";
+    let converter = "use plugin_abi::convert::def::target_def_from_pb;";
     assert_eq!(found(host, converter), [""; 0]);
     let engine = "crates/engine/src/made_up.rs";
     assert_eq!(
         found(engine, converter),
-        [format!("{engine}:1: names `convert1`")]
+        [format!("{engine}:1: names `convert`")]
     );
+    assert_eq!(found(engine, "use std::convert::Infallible;"), [""; 0]);
     // An author could name whatever the SDK hands on.
     let sdk = "crates/plugin-sdk/src/serve/mod.rs";
     assert_eq!(

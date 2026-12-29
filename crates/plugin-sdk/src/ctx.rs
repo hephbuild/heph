@@ -151,7 +151,7 @@ impl PluginCtx {
 /// stays a [`hplugin::error::CancelledError`]).
 fn tree_from_stable(name: &str, tree: AssetTree) -> anyhow::Result<PluginTree> {
     if !tree.error.is_empty() {
-        return Err(plugin_abi::convert::error_from_bytes(
+        return Err(plugin_abi::convert_stabby::error_from_bytes(
             &tree.error,
             hplugin::diagnostic::Stage::Run,
             None,
