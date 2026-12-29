@@ -3,7 +3,7 @@
 //! announced lock wait, never a sleep.
 
 use super::*;
-use crate::engine::driver::targetdef::{CacheConfig, Output};
+use crate::engine::driver::targetdef::{CacheConfig, Output, path};
 use crate::engine::driver::{
     ApplyTransitiveResponse, ConfigRequest, ConfigResponse, Driver, DriverSchema, ParseResponse,
     RunRequest, RunResponse,
@@ -91,6 +91,18 @@ struct Saying {
     /// Every run stops here, holding the target's gateway.
     gate: Option<Arc<Gate>>,
     uncached: bool,
+    in_place: bool,
+}
+
+impl Saying {
+    /// The declared paths of `group`: its one file when it is `in_place`.
+    fn paths(&self, group: &str) -> Vec<path::Path> {
+        let file = path::Path {
+            codegen_tree: path::CodegenMode::in_place(true),
+            ..path::Path::new(path::Content::FilePath(group.into()))
+        };
+        self.in_place.then_some(file).into_iter().collect()
+    }
 }
 
 #[async_trait::async_trait]
@@ -117,7 +129,7 @@ impl Driver for Saying {
                     .iter()
                     .map(|g| Output {
                         group: (*g).to_string(),
-                        paths: vec![],
+                        paths: self.paths(g),
                     })
                     .collect(),
                 cache: if self.uncached {
@@ -187,6 +199,8 @@ struct Setup<'a> {
     cache_gate: Option<&'a GateKeeper>,
     /// The target is not cacheable.
     uncached: bool,
+    /// The target's outputs are written over the tree.
+    in_place: bool,
 }
 
 /// An engine on `home` whose [`TARGET`] is built by [`Saying`]. No memory
@@ -225,6 +239,7 @@ fn engine(
         runs: Arc::clone(runs),
         gate: setup.gate.map(|g| Arc::clone(&g.0)),
         uncached: setup.uncached,
+        in_place: setup.in_place,
     };
     engine.register_driver(move |_| Box::new(driver))?;
     let provider = pluginstatictarget::Provider::new(vec![pluginstatictarget::Target {
@@ -267,7 +282,13 @@ impl Build {
     /// Until the request says it waits for the target's gateway. It has probed
     /// the cache by then, and found no bytes to serve.
     async fn waits_for_the_gateway(&mut self) {
-        within("no wait for the gateway was announced", async {
+        self.waits_for_a_lock().await;
+    }
+
+    /// Until the request says it waits for a lock of the target's: its gateway
+    /// or, past that, its execute lock.
+    async fn waits_for_a_lock(&mut self) {
+        within("no wait for a lock was announced", async {
             loop {
                 let ev = self.events.recv().await.expect("the request ended").kind;
                 let waits = matches!(&ev, BuildEventKind::ResultLockWaitStart { addr, .. } if addr == TARGET);
@@ -713,5 +734,154 @@ async fn an_upload_overtaken_by_a_rebuild_stores_one_build() -> anyhow::Result<(
     hashouts.sort();
     assert_eq!(hashouts, ["one-a", "one-b"]);
     assert_eq!(runs.load(Ordering::SeqCst), 2, "the revision was pulled");
+    Ok(())
+}
+
+/// Two engines on one home, as two processes have it, and the workspace's
+/// `pkg/in.txt`.
+fn two_engines(home: &std::path::Path) -> anyhow::Result<[Arc<Engine>; 2]> {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let one = engine(home, "one", &runs, Setup::default())?;
+    let two = engine(home, "two", &runs, Setup::default())?;
+    std::fs::create_dir_all(one.cfg.root.join("pkg"))?;
+    std::fs::write(one.cfg.root.join("pkg/in.txt"), "in")?;
+    Ok([one, two])
+}
+
+fn read_leaf(engine: &Arc<Engine>, addr: &Addr) -> JoinHandle<anyhow::Result<Arc<EResult>>> {
+    let rs = engine.new_state();
+    tokio::spawn(enclose!((engine, addr) async move {
+        engine.result_addr(rs, &addr, OutputMatcher::All, &ResultOptions::default()).await
+    }))
+}
+
+/// A source file and a glob share nothing between processes: read while
+/// another process holds their execute lock (an older heph takes it), by two
+/// at once, leaving no lock file. The per-address directory is not theirs
+/// either: another worktree's live sandbox may be there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn source_leaves_take_no_lock_file_and_touch_no_sandbox() -> anyhow::Result<()> {
+    let home = hcore::fsutil::tempdir()?;
+    let engines = two_engines(home.path())?;
+    for leaf in [
+        hbuiltins::pluginfs::file_addr("pkg/in.txt"),
+        hbuiltins::pluginfs::glob_addr("pkg/*.txt", &[]),
+    ] {
+        let mut live = engines[0].home.join("sandbox");
+        for c in leaf.package.components() {
+            live.push(c);
+        }
+        live.push(format!("__target_{}_{}", leaf.name, leaf.hash_str()));
+        std::fs::create_dir_all(&live)?;
+
+        let other = engine(home.path(), "older", &Default::default(), Setup::default())?;
+        let held = other
+            .result_lock()
+            .lock_execute(&leaf, &StdCancellationToken::new())
+            .await?;
+        let reads = engines.each_ref().map(|e| read_leaf(e, &leaf));
+        for read in reads {
+            let res = within("a leaf waited for another process", read).await??;
+            assert_eq!(res.artifacts.len(), 1);
+        }
+        drop(held);
+
+        // Any removal a run queued has been taken once this one has.
+        let (ran, done) = tokio::sync::oneshot::channel();
+        crate::engine::sandbox_cleaner::enqueue(
+            crate::engine::sandbox_cleaner::Lane::Reclaim,
+            "test".to_string(),
+            Box::new(move || {
+                ran.send(())
+                    .map_err(|()| std::io::Error::other("the test ended"))
+            }),
+            Default::default(),
+        );
+        within("the reclaim lane", done).await?;
+        assert!(live.is_dir(), "a leaf removed another run's sandbox");
+    }
+    let locks = std::fs::read_dir(engines[0].home.join("lock"))?
+        .map(|e| Ok(e?.file_name().to_string_lossy().into_owned()))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    assert!(
+        !locks.iter().any(|l| l.ends_with(".execute.lock")),
+        "{locks:?}"
+    );
+    Ok(())
+}
+
+/// A leaf that fails fills the slot every process shares without a wait: the
+/// lock file's holder may be a long build in another worktree.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_leaf_fills_its_slot_while_another_process_runs() -> anyhow::Result<()> {
+    let home = hcore::fsutil::tempdir()?;
+    let [one, two] = two_engines(home.path())?;
+    let leaf = hbuiltins::pluginfs::file_addr("pkg/none.txt");
+    let held = two
+        .result_lock()
+        .lock_execute(&leaf, &StdCancellationToken::new())
+        .await?;
+    let read = read_leaf(&one, &leaf);
+    assert!(within("the failed leaf", read).await?.is_err());
+    assert!(one.failure_slots.read(&leaf).is_some());
+    drop(held);
+    Ok(())
+}
+
+/// A target that stores what it makes, or writes it over the tree, still runs
+/// once at a time over every process. Only the execute lock is held here: a
+/// whole build of the target would hold its gateway too, and order these alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cached_or_in_place_target_waits_for_the_lock_file() -> anyhow::Result<()> {
+    let in_place = Setup {
+        uncached: true,
+        in_place: true,
+        ..Default::default()
+    };
+    for setup in [Setup::default(), in_place] {
+        let home = hcore::fsutil::tempdir()?;
+        let runs = Arc::new(AtomicUsize::new(0));
+        let one = engine(home.path(), "one", &runs, setup)?;
+        let two = engine(home.path(), "two", &runs, Setup::default())?;
+        let held = two
+            .result_lock()
+            .lock_execute(&target(), &StdCancellationToken::new())
+            .await?;
+        let mut building = Build::start(&one, false);
+        building.waits_for_a_lock().await;
+        assert_eq!(runs.load(Ordering::SeqCst), 0, "ran beside another process");
+        drop(held);
+        assert_eq!(files(&*building.end().await.0?)?, said("one"));
+    }
+    Ok(())
+}
+
+/// Two builds at once of an uncached target that writes over the tree: the
+/// second waits for the first, and says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_uncached_in_place_target_waits_for_another_process() -> anyhow::Result<()> {
+    let home = hcore::fsutil::tempdir()?;
+    let runs = Arc::new(AtomicUsize::new(0));
+    let running = GateKeeper::new();
+    let writes = |gate| Setup {
+        gate,
+        uncached: true,
+        in_place: true,
+        ..Default::default()
+    };
+    let one = engine(home.path(), "one", &runs, writes(Some(&running)))?;
+    let two = engine(home.path(), "two", &runs, writes(None))?;
+    let first = Build::start(&one, false);
+    running.reached().await;
+    let mut second = Build::start(&two, false);
+    second.waits_for_a_lock().await;
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "ran beside another process");
+    running.open();
+    assert_eq!(files(&*first.end().await.0?)?, said("one"));
+    assert_eq!(files(&*second.end().await.0?)?, said("two"));
+    // Each group's file is in the tree as the second, the last to run, left it.
+    for (path, text) in said("two") {
+        assert_eq!(std::fs::read_to_string(two.cfg.root.join(path))?, text);
+    }
     Ok(())
 }

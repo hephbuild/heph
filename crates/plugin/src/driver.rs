@@ -3853,6 +3853,9 @@ pub struct RunRequest<'a, 'io> {
     pub stdin: Option<&'io mut (dyn tokio::io::AsyncRead + Send + Sync + Unpin)>,
     pub stdout: Option<&'io mut (dyn tokio::io::AsyncWrite + Send + Sync + Unpin)>,
     pub stderr: Option<&'io mut (dyn tokio::io::AsyncWrite + Send + Sync + Unpin)>,
+    /// The run's own directory. Only a managed driver's is a sandbox heph
+    /// makes and removes. A plain [`Driver`] must not write to it: for a target
+    /// it does not cache, it is a path nothing can be created at.
     pub sandbox_dir: std::path::PathBuf,
     /// Scratch caches to mount for this run, already locked and created by the
     /// host. Empty for the overwhelming majority of targets.
@@ -5162,6 +5165,12 @@ impl<T> std::fmt::Debug for Deferred<T> {
     }
 }
 
+/// Parses targets into defs, and runs them, without a sandbox of heph's.
+///
+/// Two heph processes may run one target at the same moment when it is not
+/// cached. A driver whose runs write anything shared outside their outputs (a
+/// file in the home, a daemon's state) must not rely on heph to keep the two
+/// apart: it takes a lock of its own, or writes so that either order is right.
 #[async_trait]
 pub trait Driver: Send + Sync {
     fn config(&self, req: ConfigRequest) -> anyhow::Result<ConfigResponse>;
