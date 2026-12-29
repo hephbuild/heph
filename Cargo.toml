@@ -61,6 +61,7 @@ members = [
     "crates/plugin-entrypoint-test-cdylib",
     "crates/plugin-test-fixture",
     "crates/plugin-test-fixture-cdylib",
+    "crates/plugin-wasm-cdylib",
     "crates/telemetry",
     "crates/tui",
     "crates/lock",

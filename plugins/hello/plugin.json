@@ -1,0 +1,11 @@
+{
+  "manifest": 1,
+  "name": "hello_wasm",
+  "version": "0.0.0-dev",
+  "description": "Proof of concept, may change or go: greets by name",
+  "host": { "name": "wasm.module", "requires": 1 },
+  "entries": { "functions": "hello.wat" },
+  "assets": {
+    "hello.wat": [{ "local": "hello.wat" }]
+  }
+}

@@ -81,6 +81,7 @@ concurrency:
 #           credential presenters and the `s3://`/`gs://`/`az://`
 #           remote-cache backends
 #   devenv  the devenv exec runner (`devenv_runner`)
+#   wasm    a proof of concept: a host for plugins that are WebAssembly modules
 # The bin_e2e entrypoint fixture is a cdylib too, but never a release asset,
 # so it is not listed. `devenv.nix` keeps the same list, in the same order
 # (`plugins`), for the local install and e2e scripts; a new plugin goes in
@@ -92,6 +93,8 @@ concurrency:
 # this writes, the manifest as `heph-<p>-plugin.json`. To ship another, add its
 # folder and its name here (`ci_gate`'s `packed_plugins_lists_every_folder`).
 #   jq      `jq_value`: a filter's output as a target; written in Starlark
+#   hello_wasm
+#           a proof of concept: a WebAssembly module, for the host of `wasm`
 env:
   KACHE_MAX_SIZE: "10GiB"
   CARGO_INCREMENTAL: "0"
@@ -107,8 +110,10 @@ env:
     k8s
     azure
     devenv
+    wasm
   PACKED_PLUGINS: >-
     jq
+    hello_wasm
 
 jobs:
   # Which pull requests get a build.
@@ -987,8 +992,9 @@ jobs:
       #
       # GitHub runs at most ten background steps at once, so the block stays at
       # ten or fewer: the four cloud plugins (aws, gcp, k8s, azure) share one
-      # artifact, `heph-cloud-plugins_<os>_<arch>`, rather than one each. Every
-      # other artifact is named after the file it holds. Nothing downloads a
+      # artifact, `heph-cloud-plugins_<os>_<arch>`, rather than one each, and
+      # devenv and wasm share `heph-other-plugins_<os>_<arch>`. Every other
+      # artifact is named after the file it holds. Nothing downloads a
       # plugin by name: every consumer takes a pattern with `merge-multiple`
       # (`heph-*-plugin*_*` in `manifests`, `heph*_<os>_<arch>*` in `bin_e2e`
       # and perf.yml), so each plugin file lands flat beside the others.
@@ -1061,14 +1067,17 @@ jobs:
                 ${{steps.build.outputs.plugin_azure_name}}
                 ${{steps.build.outputs.plugin_azure_name}}.zst
 
-          - name: Upload devenv plugin artifact
+          # One artifact for these two, as for the cloud plugins.
+          - name: Upload devenv and wasm plugin artifacts
             uses: actions/upload-artifact@v7
             with:
-              name: ${{steps.build.outputs.plugin_devenv_name}}
+              name: heph-other-plugins_${{ matrix.os }}_${{ matrix.arch }}
               if-no-files-found: error
               path: |
                 ${{steps.build.outputs.plugin_devenv_name}}
                 ${{steps.build.outputs.plugin_devenv_name}}.zst
+                ${{steps.build.outputs.plugin_wasm_name}}
+                ${{steps.build.outputs.plugin_wasm_name}}.zst
 
           # bin_e2e's fixture; `test-*`, so the Pre-release never sees it.
           - name: Upload entrypoint test plugin artifact
@@ -1194,8 +1203,8 @@ jobs:
       # Every plugin cdylib (`heph-<name>-plugin_<os>_<arch>.{so,dylib}`) and
       # its `.zst`, by pattern rather than a list, so a new platform cannot be
       # silently absent from its manifest. `plugin*` so the shared
-      # `heph-cloud-plugins_<os>_<arch>` artifact (aws, gcp, k8s, azure; see
-      # the build job's upload block) matches too.
+      # `heph-cloud-plugins_<os>_<arch>` and `heph-other-plugins_<os>_<arch>`
+      # artifacts (see the build job's upload block) match too.
       - name: Download plugin artifacts
         uses: actions/download-artifact@v8
         with:

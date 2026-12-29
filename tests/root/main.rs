@@ -82,3 +82,4 @@ mod tool_plugin_hosts_cli;
 mod tst_script;
 mod vendor_word_gate;
 mod version_json;
+mod wasm_docs_gate;

@@ -58,7 +58,7 @@ func TestPluginmanifestContract(t *testing.T) {
 	writeFile(t, filepath.Join(dir, plain), "plain")
 	writeFile(t, filepath.Join(dir, "unrelated.so"), "x")
 
-	crate, ledger := source(t, `{"kinds":["providers","drivers","functions"]}`, second)
+	crate, ledger := source(t, `{"description":"Does x","kinds":["providers","drivers","functions"]}`, second)
 	b, err := generate(config{
 		crate: crate, ledger: ledger, name: "x", version: "1.2.3",
 		fromDir: dir, prefix: "heph-x-plugin",
@@ -71,7 +71,7 @@ func TestPluginmanifestContract(t *testing.T) {
 	if err := json.Unmarshal(b, &m); err != nil {
 		t.Fatal(err)
 	}
-	if m.Manifest != 1 || m.Name != "x" || m.Version != "1.2.3" {
+	if m.Manifest != 1 || m.Name != "x" || m.Version != "1.2.3" || m.Description != "Does x" {
 		t.Errorf("header: %+v", m)
 	}
 	if m.Host.Name != "core.native" || m.Host.Requires.Protocol != [2]uint32{1, 2} {
@@ -109,6 +109,9 @@ func TestLocalInstall(t *testing.T) {
 	b, err := local(t, drives, first)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "description") {
+		t.Errorf("a description that nobody wrote: %s", b)
 	}
 	var m manifest
 	if err := json.Unmarshal(b, &m); err != nil {

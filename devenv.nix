@@ -152,6 +152,8 @@ let
     "azure"
     # The devenv exec runner.
     "devenv"
+    # A proof of concept: a host for plugins that are WebAssembly modules.
+    "wasm"
   ];
 
   # What `e2e` stages: every plugin above, plus one test-only cdylib that the
@@ -268,6 +270,7 @@ let
     "plugin-entrypoint-test-cdylib"
     "plugin-test-fixture"
     "plugin-test-fixture-cdylib"
+    "plugin-wasm-cdylib"
     "telemetry"
     "tui"
     "lock"

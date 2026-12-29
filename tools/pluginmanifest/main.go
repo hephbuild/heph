@@ -9,7 +9,8 @@
 //   - `requires.protocol` is the lowest and the highest number that the library
 //     speaks: 1 (or the crate's `min_protocol`), and the last one in the
 //     protocol's ledger;
-//   - `requires.needs` is the crate's `needs`, left out if there are none.
+//   - `requires.needs` is the crate's `needs`, left out if there are none;
+//   - `description` is the crate's, left out if it has none.
 //
 // Every plugin crate has a test (`plugin_testkit::release_manifest`) that runs
 // this tool and holds the manifest to what the plugin itself says and creates.
@@ -86,16 +87,19 @@ type variant struct {
 }
 
 type manifest struct {
-	Manifest int                  `json:"manifest"`
-	Name     string               `json:"name"`
-	Version  string               `json:"version"`
-	Host     host                 `json:"host"`
-	Entries  map[string]string    `json:"entries"`
-	Assets   map[string][]variant `json:"assets"`
+	Manifest    int                  `json:"manifest"`
+	Name        string               `json:"name"`
+	Version     string               `json:"version"`
+	Description string               `json:"description,omitempty"`
+	Host        host                 `json:"host"`
+	Entries     map[string]string    `json:"entries"`
+	Assets      map[string][]variant `json:"assets"`
 }
 
 // declaration is a crate's heph-plugin.json.
 type declaration struct {
+	// Description is one line that says what the plugin is.
+	Description string `json:"description"`
 	// Kinds are the component kinds that the plugin creates, as a manifest's
 	// `entries` name them.
 	Kinds []string `json:"kinds"`
@@ -236,9 +240,10 @@ func generate(c config) ([]byte, error) {
 	}
 
 	m := manifest{
-		Manifest: 1,
-		Name:     c.name,
-		Version:  c.version,
+		Manifest:    1,
+		Name:        c.name,
+		Version:     c.version,
+		Description: d.Description,
 		Host: host{Name: "core.native", Requires: requires{
 			Needs:    d.Needs,
 			Protocol: [2]uint32{d.MinProtocol, last},

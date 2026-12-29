@@ -44,7 +44,7 @@ import urllib.request
 REPO = "hephbuild/heph-artifacts-v1"
 API = f"https://api.github.com/repos/{REPO}/releases/tags/"
 # `heph-<name>-plugin.json` — the `.sha256` sidecar is fetched by name, not matched.
-MANIFEST_RE = re.compile(r"^heph-([a-z0-9][a-z0-9-]*)-plugin\.json$")
+MANIFEST_RE = re.compile(r"^heph-([a-z0-9_][a-z0-9_-]*)-plugin\.json$")
 
 
 def die(msg: str, *hints: str) -> typing.NoReturn:

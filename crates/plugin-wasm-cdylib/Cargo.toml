@@ -1,0 +1,50 @@
+[package]
+name = "plugin-wasm-cdylib"
+version = "0.1.0"
+edition = "2024"
+description = "Proof of concept, may change or go: runs plugins that are WebAssembly modules"
+publish = false
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+anyhow = "1.0.104"
+# The only crate of heph's: the plugin has nothing that another author's could not have.
+plugin-sdk = { path = "../plugin-sdk" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0"
+# `validate`: without it wasmi trusts the module, which is undefined behaviour for a bad one.
+# `auto-dispatch`: without it a debug build overflows the stack.
+# `wat`: a module may be text. `deterministic`: NaNs are the same on every platform.
+wasmi = { version = "2.0.6", default-features = false, features = [
+    "auto-dispatch",
+    "deterministic",
+    "std",
+    "validate",
+    "wat",
+] }
+
+[dev-dependencies]
+# The rest of the way from two manifests to a BUILD file.
+engine = { path = "../engine", features = ["test-support"] }
+hcore = { package = "core", path = "../core" }
+hmodel = { package = "model", path = "../model" }
+plugin-buildfile = { path = "../plugin-buildfile" }
+# Loads the library as heph does.
+plugin-runtime = { path = "../plugin-runtime", features = ["test-support"] }
+plugin-testkit = { path = "../plugin-testkit" }
+tempfile = "3"
+tokio = { version = "1.54", features = ["macros", "rt-multi-thread"] }
+# Makes a binary module of a text one.
+wat = "1"
+
+# The plugin's library for `tests/wasm.rs`. Cargo builds it with the tests of the whole crate, and not
+# with `--test wasm` or a test's name.
+[[example]]
+name = "wasm_plugin"
+path = "example/library.rs"
+crate-type = ["cdylib"]
