@@ -47,8 +47,15 @@ impl RunnerHost for HostForwarder {
     /// Every request. A cdylib has exactly one upstream — the host that loaded
     /// it — so there is nothing to route between here; the routing by request
     /// id happens on the far side, against the engines that side knows about.
-    fn owns(&self, _request_id: &str) -> bool {
-        true
+    ///
+    /// Except the runs of the new interface, if the library is loaded over both.
+    fn owns(&self, request_id: &str) -> bool {
+        return !crate::serve::runs::has(request_id);
+        #[cfg(not(feature = "plugin-protocol"))]
+        {
+            let _any = request_id;
+            true
+        }
     }
 
     /// The handle lives as long as the cdylib, which is the process. There is
@@ -187,6 +194,8 @@ async fn run_guest_prepare(
         addr: &req.addr,
         fingerprint: &req.fingerprint,
         config: &config,
+        visible_dirs: &[],
+        request_id: None,
         ctoken: &ctoken,
         tty: req.tty,
     };
@@ -206,6 +215,8 @@ async fn run_guest_route(
         addr: &req.addr,
         fingerprint: &req.fingerprint,
         config: &config,
+        visible_dirs: &[],
+        request_id: None,
         ctoken: &ctoken,
         tty: false,
     };
@@ -300,6 +311,8 @@ mod tests {
                 addr: "//r:r",
                 fingerprint: "f",
                 config: &config,
+                visible_dirs: &[],
+                request_id: None,
                 ctoken: &ctoken,
                 tty: false,
             };

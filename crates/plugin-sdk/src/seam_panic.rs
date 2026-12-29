@@ -67,10 +67,20 @@ impl SeamLabel {
     /// (HEPH_LOG=info,plugin_sdk::seam_panic=debug logs where it panicked)",
     /// on one line.
     pub(crate) fn panicked(&self, method: &str, key: &str, msg: &str) -> String {
-        format!(
-            "{} (HEPH_LOG={LOCATION_FILTER} logs where it panicked)",
-            self.failed("panicked", method, key, msg)
-        )
+        located(self.failed("panicked", method, key, msg))
+    }
+
+    /// As [`panicked`](Self::panicked), for a component of `kind` that
+    /// panicked as it was asked for its name, so that no label can have it.
+    pub(crate) fn panicked_unnamed(plugin: &str, kind: &str, msg: &str) -> String {
+        located(format!(
+            "plugin `{plugin}` panicked in a {kind} during name: {msg}"
+        ))
+    }
+
+    /// The error of `method`, whose answer the plugin cannot send for `why`.
+    pub(crate) fn unsent(&self, method: &str, why: &anyhow::Error) -> String {
+        self.failed("failed", method, "", &format!("{why:#}"))
     }
 
     /// The error a call the plugin's runtime dropped before it answered
@@ -96,6 +106,11 @@ impl SeamLabel {
             ),
         }
     }
+}
+
+/// A panic's error, and how to see where it was.
+fn located(panicked: String) -> String {
+    format!("{panicked} (HEPH_LOG={LOCATION_FILTER} logs where it panicked)")
 }
 
 thread_local! {
@@ -139,7 +154,7 @@ fn install_hook() {
                     .unwrap_or_default();
                 tracing::debug!(
                     %location,
-                    panic = %hplugin_stabby::seam::panic_text(info.payload()),
+                    panic = %panic_text(info.payload()),
                     "plugin code panicked at the seam; the call returns it as its error"
                 );
             } else {
@@ -149,11 +164,25 @@ fn install_hook() {
     });
 }
 
+/// What a panic said, as well as that can be known.
+///
+/// The host's half of the stabby interface has a copy
+/// (`plugin_stabby::seam::panic_text`), which goes away with it.
+pub(crate) fn panic_text(panic: &(dyn std::any::Any + Send)) -> &str {
+    if let Some(text) = panic.downcast_ref::<&'static str>() {
+        text
+    } else if let Some(text) = panic.downcast_ref::<String>() {
+        text
+    } else {
+        "<non-string panic payload>"
+    }
+}
+
 /// `f`, with a panic caught and returned as its text.
 pub(crate) fn catch<T>(f: impl FnOnce() -> T) -> Result<T, String> {
     let _restore = enter();
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
-        .map_err(|p| hplugin_stabby::seam::panic_text(p.as_ref()).to_owned())
+        .map_err(|p| panic_text(p.as_ref()).to_owned())
 }
 
 /// `fut`, each poll inside a guarded call. The caller still catches the

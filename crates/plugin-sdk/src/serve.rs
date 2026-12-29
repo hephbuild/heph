@@ -6,6 +6,7 @@
 //! the host executor natively ([`DynExecutor`]) so the plugin's hot callbacks are
 //! direct calls — no mux, no channels, no task spawn (see ai-docs/PERFORMANCE.md).
 
+use crate::backend_runtime::backend_runtime;
 use crate::guest::GuestExecutor;
 use crate::seam_panic::{self, SeamLabel};
 use anyhow::{Context, Result};
@@ -16,8 +17,8 @@ use hcore::hasync::StdCancellationToken;
 use hdriver_support::driver_managed::{ManagedDriver, ManagedRunInput, ManagedRunRequest};
 use hmodel::htpkg::PkgBuf;
 use hplugin::driver::{
-    ApplyTransitiveRequest, ConfigRequest as DriverConfigRequest, ParseRequest, RunInput,
-    RunRequest, inputartifact,
+    ApplyTransitiveRequest, ConfigRequest as DriverConfigRequest, InputHash, ParseRequest,
+    RunInput, RunRequest, inputartifact,
 };
 use hplugin::function::{FnArgs, FnCallContext, FnOutcome, FunctionCaller, PluginFn, PluginFnDef};
 use hplugin::hook::Hook;
@@ -67,62 +68,6 @@ fn cdylib_runtime() -> &'static tokio::runtime::Runtime {
             .build()
             .expect("build cdylib plugin runtime")
     })
-}
-
-/// Worker threads of the [`backend_runtime`]. A backend's work is network IO
-/// on object_store/reqwest, which a worker per core (the [`cdylib_runtime`]
-/// sizing) only padded with idle threads. Measured on an object-store remote hit of
-/// 400 blobs (darwin/arm64, interleaved): 4 workers keep the wall time of
-/// the per-core runtime and save ~2.5% CPU; 2 workers save ~4% CPU but add
-/// ~1.3% wall.
-pub(crate) const BACKEND_WORKERS: usize = 4;
-
-/// Blocking threads of the [`backend_runtime`]: the `tokio::fs` calls that
-/// bracket a transfer (create, buffered write, open) and the resolver's
-/// `getaddrinfo`. Each is short and the host bounds the transfers in flight,
-/// so a small pool queues them briefly instead of growing a thread per call.
-/// Raising it to 64 measured no different.
-pub(crate) const BACKEND_BLOCKING_THREADS: usize = 8;
-
-/// How many backend runtimes this cdylib has built: at most one, however
-/// many caches it opens. Read by a test.
-static BACKEND_RUNTIMES_BUILT: AtomicU64 = AtomicU64::new(0);
-
-/// The runtime every cache backend this cdylib opens runs on, built at the
-/// first `open` and shared by every instance after it. Separate from
-/// [`cdylib_runtime`] so a backend-only plugin (a cloud object store) never pays
-/// for that one's per-core workers and wide blocking pool, and a plugin with
-/// both keeps its drivers' sizing. Each cdylib links its own tokio, so the
-/// three backend plugins cannot share one runtime between them.
-///
-/// A runtime that cannot be built (no thread to spawn) is the call's error,
-/// and a later call tries again.
-fn backend_runtime() -> anyhow::Result<&'static tokio::runtime::Runtime> {
-    use std::sync::{Mutex, OnceLock, PoisonError};
-    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-    // `OnceLock` has no fallible init: two first calls must not build two.
-    static BUILDING: Mutex<()> = Mutex::new(());
-    if let Some(rt) = RT.get() {
-        return Ok(rt);
-    }
-    let _building = BUILDING.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(rt) = RT.get() {
-        return Ok(rt);
-    }
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(BACKEND_WORKERS)
-        .max_blocking_threads(BACKEND_BLOCKING_THREADS)
-        .thread_name("heph-plugin-backend")
-        .enable_all()
-        .build()
-        .context("build the cache backends' runtime")?;
-    BACKEND_RUNTIMES_BUILT.fetch_add(1, Ordering::Relaxed);
-    Ok(RT.get_or_init(|| rt))
-}
-
-#[cfg(test)]
-pub(crate) fn backend_runtimes_built() -> u64 {
-    BACKEND_RUNTIMES_BUILT.load(Ordering::Relaxed)
 }
 
 /// The cdylib runtime's handle, for the plugin's own construction code: what
@@ -246,8 +191,8 @@ where
         &label,
         "call",
         String::new(),
-        async move { crate::credential::source_reply(body.await) },
-        |m| crate::credential::source_reply(Err(anyhow::anyhow!(m))),
+        async move { crate::old_credential::source_reply(body.await) },
+        |m| crate::old_credential::source_reply(Err(anyhow::anyhow!(m))),
     )
     .await
 }
@@ -1937,11 +1882,12 @@ impl tokio::io::AsyncWrite for FrameSink {
 
 /// The decoded parts of a `ManagedRunRequest`. The target, `hashin` and every
 /// path are required: a defaulted `""` sandbox dir would run the target in the
-/// plugin's cwd, and a defaulted `hashin` would key it as nothing. `shell` is
+/// plugin's cwd, and a missing `hashin` is no word for none. `shell` is
 /// off unless said. `driver` is informational (each driver has its own handle).
 struct RunStart {
     shell: bool,
     target: hplugin::driver::targetdef::TargetDef,
+    /// `""`: the run has none.
     hashin: String,
     tree_root_path: PathBuf,
     sandbox_dir: PathBuf,
@@ -2008,7 +1954,7 @@ impl RunStart {
             deferred: req
                 .deferred
                 .into_iter()
-                .map(|(k, v)| (k, hplugin::driver::DeferredValue::Ready(v)))
+                .map(|(k, v)| (k, hplugin::driver::DeferredValue::ready(v)))
                 .collect(),
         })
     }
@@ -2034,7 +1980,7 @@ async fn run_once(
     let mut rr = RunRequest::new(&request_id, &start.target, start.sandbox_dir.clone());
     rr.tree_root_path = start.tree_root_path;
     rr.inputs = run_inputs;
-    rr.hashin = start.hashin.as_str();
+    rr.hashin = Some(start.hashin.as_str()).filter(|it| !it.is_empty());
     // A run in the caller's terminal has no output to carry: the process
     // writes to the fds it inherited.
     // `log_capture` says the writers are the log, so it holds only where there
@@ -2125,8 +2071,7 @@ fn managed_inputs_from_pb(inputs: Vec<pb::ManagedRunInput>) -> Result<Vec<Manage
 
 /// A managed run input, decoded. `type`, `source_addr` and `unpack_root` are
 /// required; an absent `list_path` is a Support input (which has none) and an
-/// absent `hashout` is one the host could not read — the in-process content
-/// reports that as `""`, as it always has. `list_hashouts` are those of every
+/// absent `hashout` is one the host could not read. `list_hashouts` are those of every
 /// input of its list file, its own included (`None`: its own only).
 fn managed_input_sharing(
     mi: pb::ManagedRunInput,
@@ -2143,6 +2088,11 @@ fn managed_input_sharing(
     let list_path = absent_not_empty(mi.list_path, "ManagedRunInput.list_path")?.map(PathBuf::from);
     let origin_id = mi.origin_id.unwrap_or_default();
     let hashout = absent_not_empty(mi.hashout, "ManagedRunInput.hashout")?.unwrap_or_default();
+    let hash = if hashout.is_empty() {
+        InputHash::NotSent
+    } else {
+        InputHash::OfContent
+    };
     let list_hashouts = list_hashouts.unwrap_or_else(|| {
         if hashout.is_empty() {
             Arc::from([])
@@ -2165,6 +2115,7 @@ fn managed_input_sharing(
                 list_hashouts,
             }),
         },
+        hash,
         origin_id,
         source_addr: convert::addr_field(mi.source_addr, "ManagedRunInput.source_addr")?,
         filters: mi.filters,
@@ -2172,8 +2123,9 @@ fn managed_input_sharing(
     };
     Ok(ManagedRunInput {
         input,
-        list_path,
+        list_path: list_path.map(Into::into),
         unpack_root,
+        stage: None,
     })
 }
 
@@ -2438,7 +2390,7 @@ impl Content for DiskInputContent {
     }
 
     fn hashout(&self) -> Result<String> {
-        // Empty when the host could not read it, or predates the field.
+        anyhow::ensure!(!self.hashout.is_empty(), "heph sent no hash of the content");
         Ok(self.hashout.clone())
     }
 }
@@ -2560,12 +2512,13 @@ mod tests {
             ..Default::default()
         };
         let support = managed_input_from_pb(base(pb::InputArtifactType::Support)).expect("support");
-        assert_eq!(support.list_path, None);
+        assert!(support.list_path.is_none());
 
         let mut dep = base(pb::InputArtifactType::Dep);
         dep.list_path = Some("/u/list".into());
         let dep = managed_input_from_pb(dep).expect("dep");
-        assert_eq!(dep.list_path, Some(PathBuf::from("/u/list")));
+        let list = dep.require_list_path().expect("a list");
+        assert_eq!(list.file(), Some(Path::new("/u/list")));
 
         let mut empty = base(pb::InputArtifactType::Support);
         empty.list_path = Some(String::new());
@@ -2739,13 +2692,16 @@ mod tests {
         };
         let input = managed_input_from_pb(wire(Some("abc123"))).expect("decode");
         assert_eq!(
-            input.input.artifact.content.hashout().expect("hashout"),
-            "abc123"
+            input.input.hashout().expect("hashout").as_deref(),
+            Some("abc123")
         );
-        // Absent is "the host could not read one", which the content reports
-        // as `""`; a present empty one is no longer a way to say that.
-        let none = managed_input_from_pb(wire(None)).expect("decode");
-        assert_eq!(none.input.artifact.content.hashout().expect("hashout"), "");
+        // Absent is "the host could not read one", which no text stands for;
+        // a present empty one is no longer a way to say that.
+        let none = managed_input_from_pb(wire(None)).expect("decode").input;
+        assert_eq!(none.hash, InputHash::NotSent);
+        assert_eq!(none.hashout().expect("known to be absent"), None);
+        let why = none.artifact.content.hashout().expect_err("none was sent");
+        assert_eq!(why.to_string(), "heph sent no hash of the content");
         assert!(managed_input_from_pb(wire(Some(""))).is_err());
         // A Dep input with no `source_addr` is malformed, not `//:`.
         let mut no_addr = wire(None);
@@ -3724,7 +3680,7 @@ mod tests {
             _c: &(dyn Cancellable + Send + Sync),
         ) -> Result<hdriver_support::driver_managed::ManagedRunResponse> {
             let err = diag_err("run");
-            if r.request.hashin == "exit" {
+            if r.request.hashin == Some("exit") {
                 let exit = hcore::process::Exit::Code(3);
                 return Err(err.context(hplugin::error::ProcessFailed::new(
                     "exit status: 3".to_string(),
@@ -3766,7 +3722,7 @@ mod tests {
         let id = "r".to_string();
         for (hashin, exit) in [("h", None), ("exit", Some(hcore::process::Exit::Code(3)))] {
             let mut rr = RunRequest::new(&id, &target, "/sb");
-            rr.hashin = hashin;
+            rr.hashin = Some(hashin);
             let req = hdriver_support::driver_managed::ManagedRunRequest {
                 request: rr,
                 sandbox_dir: "/sb".into(),
@@ -5534,7 +5490,7 @@ mod tests {
         // Queued before the run exists: it waits in the stream for the driver.
         tx.send(Signal::from_raw(15)).expect("queue");
         let mut rr = RunRequest::new(&id, &target, "/sb");
-        rr.hashin = "h";
+        rr.hashin = Some("h");
         rr.options = RunOptions::default()
             .with_cwd("/caller")
             .with_args(vec!["a b".into()])
@@ -5570,7 +5526,7 @@ mod tests {
         // A failure with no exit carries its artifacts across just the same.
         let (_tx, rx) = hplugin::driver::signal_channel();
         let mut rr = RunRequest::new(&id, &target, "/sb");
-        rr.hashin = "h";
+        rr.hashin = Some("h");
         rr.options = RunOptions::default()
             .with_cwd("/caller")
             .with_args(vec!["no exit".into()])
@@ -5587,7 +5543,7 @@ mod tests {
         // refused at the seam, before the plugin sees anything.
         let plain = convert::target_def_from_pb(wire_target()).expect("def");
         let mut rr = RunRequest::new(&id, &plain, "/sb");
-        rr.hashin = "h";
+        rr.hashin = Some("h");
         rr.options = RunOptions::default().with_cwd("/caller");
         let err = match futures::executor::block_on(host.run(mreq(rr), &ct)) {
             Ok(_) => panic!("options for a plain def are refused"),
@@ -5705,7 +5661,7 @@ mod tests {
             hook_seen.fired.notify_one();
         }));
         let mut rr = RunRequest::new(&id, &target, "/sb");
-        rr.hashin = "h";
+        rr.hashin = Some("h");
         rr.options = RunOptions::default()
             .with_cwd("/caller")
             .with_stdio(RunStdio::Inherit(fg));
@@ -6346,7 +6302,7 @@ mod tests {
             req: hdriver_support::driver_managed::ManagedRunRequest<'a, 'io>,
             ct: &(dyn Cancellable + Send + Sync),
         ) -> Result<hdriver_support::driver_managed::ManagedRunResponse> {
-            let which = req.request.hashin.to_string();
+            let which = req.request.hashin.expect("a key").to_owned();
             drop(self.entered.send(which.clone()));
             if which == "b" {
                 tokio::select! {
@@ -6392,7 +6348,7 @@ mod tests {
         which: &'a str,
     ) -> hdriver_support::driver_managed::ManagedRunRequest<'a, 'a> {
         let mut rr = RunRequest::new(id, target, "/sb");
-        rr.hashin = which;
+        rr.hashin = Some(which);
         hdriver_support::driver_managed::ManagedRunRequest {
             request: rr,
             sandbox_dir: "/sb".into(),

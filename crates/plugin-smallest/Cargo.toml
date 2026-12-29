@@ -1,0 +1,18 @@
+[package]
+name = "plugin-smallest"
+version = "0.1.0"
+edition = "2024"
+# Never shipped. It shows that a plugin needs one dependency: `plugin-testkit`'s tests load it and hold
+# the list below to that. This file works in heph's workspace only: the one for a plugin of your own is
+# in `docs/PLUGINS.md`, "Authoring a native plugin".
+publish = false
+
+[lib]
+# `lib` for those tests, which link it.
+crate-type = ["cdylib", "lib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+plugin-sdk = { path = "../plugin-sdk" }

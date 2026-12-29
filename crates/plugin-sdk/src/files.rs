@@ -47,6 +47,10 @@ pub(crate) fn record_plugin_name(name: &str) {
 /// The plugin's name as the host loaded it, recorded at create; `None`
 /// before create.
 pub fn plugin_name() -> Option<String> {
+    // One library can be several plugins, and there each call says for which.
+    if let Some(name) = crate::serve::plugin_name() {
+        return Some(name);
+    }
     let held = PLUGIN_NAME
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -132,7 +136,7 @@ impl PluginTree {
     ) -> anyhow::Result<Self> {
         let meta = std::fs::symlink_metadata(&root)
             .with_context(|| format!("asset {name}: stat {}", root.display()))?;
-        let mut files = files
+        let files = files
             .into_iter()
             .map(|(relpath, sha256, executable)| {
                 let recorded = if sha256.is_empty() {
@@ -148,6 +152,38 @@ impl PluginTree {
                 Ok(TreeFile { relpath, recorded })
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
+        Self::of_kind(name, root, meta.is_file(), files)
+    }
+
+    /// The tree over heph's new interface, where heph says whether it is a file.
+    pub(crate) fn from_asset(
+        name: &str,
+        asset: plugin_abi::convert1::asset::Asset,
+    ) -> anyhow::Result<Self> {
+        use plugin_abi::convert1::asset::{Asset, Entry, Facts};
+        let file = |relpath, Facts { sha256, executable }| TreeFile {
+            relpath,
+            recorded: sha256.map(|sha256| (sha256, executable)),
+        };
+        let (root, is_file, files) = match asset {
+            Asset::File { path, facts } => (path, true, vec![file(name.to_owned(), facts)]),
+            Asset::Directory { root, files } => {
+                let files = files.into_iter();
+                let files = files.map(|Entry { path, facts }| file(path, facts));
+                (root, false, files.collect())
+            }
+        };
+        std::fs::symlink_metadata(&root)
+            .with_context(|| format!("asset {name}: stat {}", root.display()))?;
+        Self::of_kind(name.to_owned(), root, is_file, files)
+    }
+
+    fn of_kind(
+        name: String,
+        root: PathBuf,
+        is_file: bool,
+        mut files: Vec<TreeFile>,
+    ) -> anyhow::Result<Self> {
         files.sort_unstable_by(|a, b| a.relpath.as_bytes().cmp(b.relpath.as_bytes()));
         if let Some(twice) = files
             .iter()
@@ -156,7 +192,6 @@ impl PluginTree {
         {
             anyhow::bail!("asset {name}: file {twice:?} is listed twice");
         }
-        let is_file = meta.is_file();
         if is_file && !matches!(files.as_slice(), [only] if only.relpath == name) {
             anyhow::bail!("asset {name}: a file asset must list exactly one file, named {name:?}");
         }
@@ -532,7 +567,6 @@ mod tests {
     /// outside the plugin-path grammar is refused at the call.
     #[test]
     fn heph_plugin_file_address() {
-        #[cfg(feature = "stabby")]
         let _global = crate::capabilities::host_capabilities_test_lock();
         let want =
             hmodel::htaddr::parse_addr(r#"//@heph/plugin/node:file@path="src/scripts/build.sh""#)
