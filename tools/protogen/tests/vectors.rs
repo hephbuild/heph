@@ -9,7 +9,7 @@ use protogen::{LEDGER, digest, frozen, generate, seal};
 use std::path::Path;
 
 const DEF: &str = "heph-vectors 1\n\nup Def\nin -\nout -\n\ndown Def\nin -\nout -\n";
-const RECORD: &str = "give it examples in `crates/plugin-abi/src/protocol/converters.rs`, record them with \
+const RECORD: &str = "give it examples in `crates/plugin-abi/src/protocol/converters_tests.rs`, record them with \
      `HEPH_VECTORS_UPDATE=1 cargo test -p plugin-abi --lib converters`, then run `cargo run -p protogen -- seal`";
 
 fn write(path: &Path, text: &str) {

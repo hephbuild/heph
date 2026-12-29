@@ -1,3 +1,5 @@
+//! Which typed error is still one on the other side, which becomes text, and how much of it is kept.
+
 use super::super::tests::full;
 use super::*;
 use crate::agree::Switch;

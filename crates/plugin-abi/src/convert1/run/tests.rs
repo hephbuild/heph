@@ -1,3 +1,6 @@
+//! A run, what crosses during it, and what it made or how it failed come back as they were sent, and
+//! what breaks a rule is refused.
+
 use super::super::credential::present::ResolvedPart;
 use super::super::testing::{refused, sent};
 use super::artifact::*;

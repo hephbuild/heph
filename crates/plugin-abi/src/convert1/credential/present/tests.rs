@@ -1,3 +1,5 @@
+//! Each call of a presenter, there and back, and the answers that are refused.
+
 use super::super::super::testing::{refused, sent};
 use super::super::tests::{SECRET, hides, material, same_material, strings};
 use super::*;

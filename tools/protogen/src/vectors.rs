@@ -1,7 +1,7 @@
 //! What is recorded of each converter, `revs/rNNNN.vectors`: which files there have to be, and the
 //! hash of each, which the digest of its number covers. This tool can't run a converter; that a file
 //! has what its converter gives is for the test that writes it, `plugin-abi`'s
-//! `protocol::converters`.
+//! `protocol::converters_tests`.
 
 use crate::{Problems, Protocol, reshape};
 use anyhow::Context;
@@ -13,7 +13,7 @@ use std::path::Path;
 /// Where the plugin protocol's converters are, below the checkout.
 pub const REVS: &str = "crates/plugin-abi/src/revs";
 
-const RECORD: &str = "give it examples in `crates/plugin-abi/src/protocol/converters.rs`, record them with \
+const RECORD: &str = "give it examples in `crates/plugin-abi/src/protocol/converters_tests.rs`, record them with \
      `HEPH_VECTORS_UPDATE=1 cargo test -p plugin-abi --lib converters`, then run `cargo run -p protogen -- seal`";
 
 /// The vectors files of a protocol.

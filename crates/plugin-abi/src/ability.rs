@@ -12,7 +12,7 @@
 //! ```
 //!
 //! The list and the `impl`s are held to each other by the compiler, in both directions, so neither
-//! can be forgotten (`ability_refusals.rs` has each mistake). heph is told only what is listed, and
+//! can be forgotten (`ability_refusals_tests.rs` has each mistake). heph is told only what is listed, and
 //! never calls the rest.
 
 use crate::feature::{Feature, Features};

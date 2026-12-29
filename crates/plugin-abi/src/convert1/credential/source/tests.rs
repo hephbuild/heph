@@ -1,3 +1,5 @@
+//! Each call of a source and each question it asks heph, there and back, and what is refused.
+
 use super::super::super::testing::{refused, sent};
 use super::super::tests::{SECRET, hides, material, same_material, strings};
 use super::*;

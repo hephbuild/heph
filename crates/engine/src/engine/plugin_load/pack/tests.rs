@@ -1,3 +1,5 @@
+//! What packing a plugin keeps of its manifest, and what it refuses to publish.
+
 use super::*;
 
 const FUNCTIONS: &str = "def app(name):\n    pass\n";

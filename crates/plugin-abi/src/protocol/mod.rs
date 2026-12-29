@@ -13,7 +13,7 @@
 //! and [`PluginProtocol`], by which a session knows all of this.
 
 #[cfg(test)]
-mod converters;
+mod converters_tests;
 mod hello;
 mod requires;
 mod schema;

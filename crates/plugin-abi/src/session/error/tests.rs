@@ -1,3 +1,5 @@
+//! Where in a chain a typed error is found, and how the texts around it are cut and escaped.
+
 use super::*;
 use anyhow::{Context, anyhow};
 

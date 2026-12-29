@@ -112,7 +112,7 @@ What the converter does is recorded beside it, in `r0004.vectors`: messages, and
 
 1. Write `r0004.rs`. The first converter also declares the module, in `src/protocol/mod.rs`: `#[path = "../revs/mod.rs"] mod revs;`, on two lines.
 2. In the same file, write its examples: `#[cfg(test)] pub fn examples(to: &mut Recording)`. For a changed message, `to.message(older, newer)`; for an op, `to.inbound`, `to.outbound` or `to.removed` (`src/vectors/record.rs`; `crates/plugin-abi/tests/toy/vectors.rs` has one of each). Give each old value, the field left out, and each thing that the converter refuses. What no example shows can still change unnoticed. An example has only features of the numbers before.
-3. List it in `CONVERTERS` of `src/protocol/converters.rs`: `(4, revs::r0004::examples)`.
+3. List it in `CONVERTERS` of `src/protocol/converters_tests.rs`: `(4, revs::r0004::examples)`.
 4. `cargo run -p protogen -- seal`, then `gen`. `seal` says `left:` for the vectors, which are not there yet.
 5. `HEPH_VECTORS_UPDATE=1 cargo test -p plugin-abi --lib converters` writes `r0004.vectors`. Read it: this is what stays forever.
 6. `cargo run -p protogen -- seal` once more, for the hash. Commit the vectors with the rest.
@@ -125,7 +125,7 @@ If you change the converter or its examples before the merge, repeat 5 and 6.
 |---|---|
 | change or remove anything merged: a field's type, name or number, an op, a feature, its fallback, a digest | `protogen seal` and `check`; `scripts/protocol-frozen.sh` compares with `origin/master` |
 | revert a merged number | the same. Stop using what it added, or reshape it back with the next number |
-| change what a merged converter does | the test `protocol::converters`; if its vectors are edited too, `protogen check` and `scripts/protocol-frozen.sh` |
+| change what a merged converter does | the test `protocol::converters_tests`; if its vectors are edited too, `protogen check` and `scripts/protocol-frozen.sh` |
 | add a converter without vectors, or vectors without a converter | `protogen check` |
 | add without a feature, or two features with one number | `protogen check` |
 | change `hello.proto`, or anything in the C layer but the end of a table | `scripts/protocol-frozen.sh`, `tests/root/hello_gate.rs`, `tools/c-layer/run.sh` |

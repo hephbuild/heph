@@ -1,3 +1,6 @@
+//! What a cache backend says and is asked comes back as it was sent, and what breaks a rule of the
+//! schema is refused.
+
 use super::super::testing::{refused, sent};
 use super::*;
 use crate::convert1::diag::errors::failed_call;

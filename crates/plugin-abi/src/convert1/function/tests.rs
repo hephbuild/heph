@@ -1,3 +1,5 @@
+//! A function, a call and its outcome come back as they were sent, and what breaks a rule is refused.
+
 use super::super::testing::{refused, sent};
 use super::*;
 use hcore::htvalue::signature::ParamType;

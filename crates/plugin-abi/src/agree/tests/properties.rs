@@ -5,7 +5,6 @@
 //! own that never merged. Each side is asked with its own table, as it is in
 //! life. The generator is seeded, so a failure names a case that comes back.
 
-use super::tests::{feature, names};
 use super::*;
 use crate::link::Link;
 use std::ffi::OsString;
@@ -39,8 +38,8 @@ impl Rng {
     }
 }
 
-/// Few names, so that two branches often take the same one.
-const POOL: [&str; 12] = [
+/// Names of features, made up. They are few on purpose, so that two builds often take the same one.
+const FEATURE_NAMES: [&str; 12] = [
     "a", "a.a", "a.b", "a_b", "a1", "ab", "b", "b.a", "c", "d", "e", "f",
 ];
 /// Names no table has.
@@ -61,7 +60,7 @@ impl Tree {
     fn grow(&mut self, rng: &mut Rng) {
         let mut features: Vec<Feature> = Vec::new();
         for _ in 0..rng.below(4) {
-            let name = POOL[rng.below(POOL.len())];
+            let name = FEATURE_NAMES[rng.below(FEATURE_NAMES.len())];
             let mut taken = self.0.iter().flat_map(|n| &n.features).chain(&features);
             if taken.any(|f| f.name == name) {
                 continue;
@@ -120,7 +119,7 @@ impl Tree {
             }
         };
         odd(&mut hello.provides, &STRANGERS, 3);
-        odd(&mut hello.provides, &POOL, 2);
+        odd(&mut hello.provides, &FEATURE_NAMES, 2);
         // What a real build needs is a feature of the other side it knows.
         let known = self.table().into_iter().filter(|f| f.side != side);
         let known: Vec<&str> = known.map(|f| f.name).collect();

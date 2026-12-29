@@ -1,5 +1,5 @@
 // The toy protocol for a doctest, which includes this file (so no `//!` here): see
-// `src/ability_refusals.rs`.
+// `src/ability_refusals_tests.rs`.
 
 #[allow(warnings)]
 #[path = "."]

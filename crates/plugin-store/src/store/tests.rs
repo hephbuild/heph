@@ -1,3 +1,6 @@
+//! What the store builds of an asset and what it refuses, builds at the same time, and what is
+//! removed when.
+
 use super::*;
 use crate::files::FILES_HEADER;
 use crate::key::unpack_version;

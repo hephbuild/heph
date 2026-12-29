@@ -653,7 +653,7 @@ pub fn error_body(message: String) -> pb::frame::Body {
 }
 pub mod ability;
 #[cfg(doctest)]
-mod ability_refusals;
+mod ability_refusals_tests;
 pub mod agree;
 pub mod capi;
 pub mod chain;
@@ -670,7 +670,7 @@ pub mod protocol;
 pub mod records;
 pub mod reshape;
 #[cfg(doctest)]
-mod reshape_refusals;
+mod reshape_refusals_tests;
 pub mod secret;
 pub mod session;
 pub mod states_prefix;

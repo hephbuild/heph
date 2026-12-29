@@ -1,3 +1,6 @@
+//! What a runner says and is asked comes back as it was sent, its fingerprint to the byte, and what
+//! breaks a rule is refused.
+
 use super::super::testing::{refused, sent};
 use super::*;
 use hexecrunner::config::RunnerConfig;

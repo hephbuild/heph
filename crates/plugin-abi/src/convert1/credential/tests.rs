@@ -1,3 +1,6 @@
+//! Declarations, material and configs of credentials come back as they were sent, and what lacks
+//! something is refused.
+
 use super::super::testing::{refused, sent};
 use super::*;
 use hplugin::credential::{ExpiryNote, helper_ty};
