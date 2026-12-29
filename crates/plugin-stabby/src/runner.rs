@@ -19,7 +19,7 @@ use crate::abi::{DynRunner, StableRunnerDyn};
 use crate::seam::panic_text;
 use hexecrunner::SpecRewrite;
 use hexecrunner::client::{ClientEndpoint, ClientRoute};
-use hexecrunner::registry::{ExecRunner, RunnerCtx};
+use hexecrunner::registry::{ExecRunner, HostRoute, RunnerCtx};
 use hexecrunner::wire::{RouteRequest, RunnerReply, RunnerRequest, decode_route};
 use stabby::vec::Vec as SVec;
 
@@ -57,23 +57,11 @@ impl PluginRunner {
 }
 
 #[async_trait::async_trait]
-impl ExecRunner for PluginRunner {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    fn supplies_environment(&self) -> bool {
-        self.supplies_environment
-    }
-
-    fn pins_presented_files(&self) -> bool {
-        self.pins_presented_files
-    }
-
+impl HostRoute for PluginRunner {
     /// Asked across the seam on every call: the answer is per run, from
     /// where the plugin's runner puts the target. An answer that cannot be
     /// read is no route. The run's cancel stops the question as it stops
-    /// [`prepare`](Self::prepare): by dropping the plugin's future, and the
+    /// [`ExecRunner::prepare`]: by dropping the plugin's future, and the
     /// answer is then no route, which the engine reads as the stop.
     async fn route_to_client(&self, ctx: &RunnerCtx<'_>, endpoint: &ClientEndpoint) -> ClientRoute {
         let req = RouteRequest {
@@ -102,6 +90,25 @@ impl ExecRunner for PluginRunner {
                 self.name
             ))
         })
+    }
+}
+
+#[async_trait::async_trait]
+impl ExecRunner for PluginRunner {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn supplies_environment(&self) -> bool {
+        self.supplies_environment
+    }
+
+    fn pins_presented_files(&self) -> bool {
+        self.pins_presented_files
+    }
+
+    fn host_route(&self) -> Option<&dyn HostRoute> {
+        Some(self)
     }
 
     async fn prepare(
@@ -170,7 +177,7 @@ mod tests {
     use crate::vtable::dynify;
     use hexecrunner::SpecRewrite;
     use hexecrunner::client::{ClientEndpoint, ClientRoute};
-    use hexecrunner::registry::{ExecRunner, RunnerCtx};
+    use hexecrunner::registry::{ExecRunner, HostRoute, RunnerCtx};
     use hexecrunner::wire::{RouteRequest, RunnerReply, encode_route};
     use stabby::future::DynFutureUnsync as DynFuture;
     use stabby::vec::Vec as SVec;

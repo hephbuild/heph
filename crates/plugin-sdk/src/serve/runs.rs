@@ -40,6 +40,11 @@ pub(super) fn install() {
     ONCE.call_once(|| hexecrunner::install_host(Arc::new(Runs)));
 }
 
+/// Whether the run is one that heph asked for over this interface. A library can be loaded over both.
+pub(crate) fn has(run_id: &str) -> bool {
+    live().contains_key(run_id)
+}
+
 /// A run that can ask, until this is dropped.
 pub(super) struct CanAsk(String);
 

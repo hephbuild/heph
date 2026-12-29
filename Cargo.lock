@@ -2799,6 +2799,7 @@ dependencies = [
  "sha2 0.10.9",
  "shlex",
  "signal-hook-registry",
+ "syn 3.0.10",
  "tar",
  "telemetry",
  "tempfile",

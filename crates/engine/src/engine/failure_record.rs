@@ -784,6 +784,8 @@ fn scrubbed(mut rec: FailureRecord, clean: &impl Fn(&str) -> String) -> FailureR
         // Addresses, file names, typed outcomes and times (R-D12): the
         // timer's events carry no material.
         credential_refresh: _,
+        // Nothing sets it yet.
+        plugin_feature_absent: _,
         left_behind,
         diagnostic,
         causes,

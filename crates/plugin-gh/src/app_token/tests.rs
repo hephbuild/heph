@@ -3,9 +3,10 @@
 use super::fake::{APP_ID, FakeGitHub, Settings};
 use super::*;
 use hplugin::credential::declare::testing::{call, canonical};
-use hplugin::credential::source::{CommandOutput, CommandRequest};
+use hplugin::credential::source::{CommandOutput, CommandRequest, EnvLookup};
 use serde_json::json;
 use std::path::Path;
+use std::sync::Arc;
 
 const VAR: &str = "GH_APP_PRIVATE_KEY";
 
@@ -17,8 +18,9 @@ impl SourceContext for Ctx {
     fn root(&self) -> &Path {
         Path::new("/ws")
     }
-    fn env(&self, name: &str) -> Option<String> {
-        self.0.clone().filter(|_| name == VAR)
+    fn env_lookup(&self) -> Arc<dyn EnvLookup> {
+        let key = self.0.clone();
+        Arc::new(move |name: &str| key.clone().filter(|_| name == VAR))
     }
     fn kinds(&self) -> &[MaterialKindDecl] {
         &[]
@@ -367,8 +369,8 @@ fn declare(extra: &[(&str, Value)]) -> anyhow::Result<serde_json::Value> {
 
 /// What the function declares, and that the source reads it back: scope
 /// sorted, so its order in the BUILD file is not another declaration.
-#[test]
-fn the_function_declares_the_component_source() {
+#[tokio::test]
+async fn the_function_declares_the_component_source() {
     let mut got = declare(&[]).expect("call");
     let hint = got["hint"].take();
     assert_says(hint.as_str().expect("a hint"), &[VAR, "when"]);
@@ -403,7 +405,8 @@ fn the_function_declares_the_component_source() {
             },
         })
     );
-    let yields = AppTokenSource.yields(&got["config"], &[]).expect("yields");
+    let yields = AppTokenSource.yields(&got["config"], &[]).await;
+    let yields = yields.expect("yields");
     assert_eq!(yields, Yield::Fields(BTreeSet::from(["token".to_string()])));
 }
 
@@ -459,8 +462,8 @@ fn the_function_refuses_a_bad_argument() {
 }
 
 /// A hand-written dict takes the function's checks.
-#[test]
-fn a_hand_written_config_is_checked() {
+#[tokio::test]
+async fn a_hand_written_config_is_checked() {
     let gh = FakeGitHub::start();
     for (extra, want) in [
         (json!({"owner": "a/b"}), "`owner`"),
@@ -477,6 +480,7 @@ fn a_hand_written_config_is_checked() {
     ] {
         let err = AppTokenSource
             .yields(&config(&gh, extra), &[])
+            .await
             .expect_err(want);
         assert_says(&format!("{err:#}"), &["`app_token`", want]);
     }

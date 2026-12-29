@@ -50,12 +50,7 @@ impl RunnerHost for HostForwarder {
     ///
     /// Except the runs of the new interface, if the library is loaded over both.
     fn owns(&self, request_id: &str) -> bool {
-        return !crate::serve::runs::has(request_id);
-        #[cfg(not(feature = "plugin-protocol"))]
-        {
-            let _any = request_id;
-            true
-        }
+        !crate::serve::runs::has(request_id)
     }
 
     /// The handle lives as long as the cdylib, which is the process. There is
@@ -228,7 +223,7 @@ mod tests {
     use super::{RunnerImpl, make_dyn_runner};
     use hexecrunner::SpecRewrite;
     use hexecrunner::client::{ClientEndpoint, ClientRoute};
-    use hexecrunner::registry::RunnerCtx;
+    use hexecrunner::registry::{HostRoute, RunnerCtx};
     use hplugin_stabby::runner::PluginRunner;
     use std::sync::Arc;
 
@@ -282,6 +277,13 @@ mod tests {
         ) -> anyhow::Result<SpecRewrite> {
             Ok(rewrite)
         }
+        fn host_route(&self) -> Option<&dyn HostRoute> {
+            Some(self)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl HostRoute for ByConfig {
         async fn route_to_client(
             &self,
             ctx: &RunnerCtx<'_>,
@@ -316,9 +318,8 @@ mod tests {
                 ctoken: &ctoken,
                 tty: false,
             };
-            futures::executor::block_on(hexecrunner::registry::ExecRunner::route_to_client(
-                &host, &ctx, e,
-            ))
+            let host: &dyn hexecrunner::registry::ExecRunner = &host;
+            futures::executor::block_on(host.route_to_client(&ctx, e))
         };
         let host = serde_json::json!({"host": true});
         assert_eq!(

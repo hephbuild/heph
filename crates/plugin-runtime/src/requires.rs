@@ -1,8 +1,8 @@
 //! Whether this heph has what the manifest of a native plugin asks for, before its library is there.
 
-use plugin_abi::protocol::PluginProtocol;
 use plugin_abi::agree::{NoConnection, Offer, Switches};
 use plugin_abi::link::Link;
+use plugin_abi::protocol::PluginProtocol;
 use plugin_abi::protocol::{Requires, features, heph_hello};
 use plugin_abi::session::Protocol as _;
 

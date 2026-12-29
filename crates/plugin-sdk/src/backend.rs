@@ -318,7 +318,8 @@ impl StableCacheBackend for GuestBackend {
             };
             reply(opened.await)
         };
-        let call = crate::old_serve::spawn_backend_call(body, self.factory.name().to_owned(), "open");
+        let call =
+            crate::old_serve::spawn_backend_call(body, self.factory.name().to_owned(), "open");
         let fut = async move {
             // Moved whole: a field capture would leave its drop outside.
             let mut reserved = reserved;
