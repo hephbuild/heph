@@ -379,22 +379,27 @@ where
     f()
 }
 
-/// Send `signal` to a child by id. Always issues both `killpg` and `kill`:
+/// Send `signal` to a child by id:
 ///   - `killpg` reaches the whole tree if the child is a session leader
 ///     (i.e. it called `setsid` in `pre_exec` — e.g. pluginexec shell mode).
-///   - `kill` covers drivers that did not `setsid` (plugingo, pluginnix).
+///   - `kill` covers drivers that did not `setsid` (plugingo, pluginnix), where
+///     there is no such group. Where there is, the child has had the signal
+///     with it, and to many programs a second `SIGINT` says to quit without
+///     cleaning up. A second `SIGKILL` does no harm, and gets a child that
+///     made a group and then left it.
 ///
 /// PIDs are unique system-wide, so `killpg(pid)` is a safe no-op when `pid`
 /// is not a group leader. `ESRCH` from either call is ignored.
 fn signal_child(pid: i32, signal: libc::c_int) {
     #[expect(
         clippy::multiple_unsafe_ops_per_block,
-        reason = "killpg + kill are paired best-effort delivery to the same pid"
+        reason = "best-effort delivery to one pid, by its group or by itself"
     )]
     // SAFETY: signal via killpg/kill on a pid we spawned and own.
     unsafe {
-        libc::killpg(pid, signal);
-        libc::kill(pid, signal);
+        if libc::killpg(pid, signal) != 0 || signal == libc::SIGKILL {
+            libc::kill(pid, signal);
+        }
     }
 }
 
@@ -535,6 +540,70 @@ mod tests {
     /// when the test drops its end. So a test can see the socket crossed into
     /// the supervisor on the fd its argv names.
     const FAKE_SIDECAR: &str = "#!/bin/sh\neval \"echo FD=$3 >&$3; exec cat <&$3 >&$3\"\n";
+
+    /// The child is this test again. It counts with a kqueue, which macOS has
+    /// and Linux doesn't: a handler sees two signals that arrive together as
+    /// one, or, rarely, as two.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_child_is_interrupted_once() {
+        use std::os::unix::process::CommandExt as _;
+        use std::process::{Command, Stdio};
+        const COUNTS: &str = "HEPH_PROC_COUNTS_INTERRUPTS";
+        if std::env::var_os(COUNTS).is_some() {
+            let mut interrupts = libc::kevent {
+                ident: libc::SIGINT.unsigned_abs() as libc::uintptr_t,
+                filter: libc::EVFILT_SIGNAL,
+                flags: libc::EV_ADD,
+                fflags: 0,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            };
+            let now = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: ignoring a signal runs no code of ours.
+            unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
+            // SAFETY: a new descriptor, which the end of this process closes.
+            let queue = unsafe { libc::kqueue() };
+            let none = std::ptr::null_mut();
+            // SAFETY: `interrupts` is the one event it reads.
+            let added = unsafe { libc::kevent(queue, &interrupts, 1, none, 0, &now) };
+            assert_eq!(added, 0, "{}", std::io::Error::last_os_error());
+            println!("\nready");
+            std::io::stdin().lines().for_each(drop);
+            // SAFETY: `interrupts` has room for the one event it writes.
+            let events = unsafe { libc::kevent(queue, none, 0, &mut interrupts, 1, &now) };
+            let times = interrupts.data;
+            println!("\n{events} event, {times} times");
+            return;
+        }
+        for leads_a_group in [true, false] {
+            let mut child = Command::new(std::env::current_exe().expect("current_exe"));
+            let name = "process_supervisor::tests::a_child_is_interrupted_once";
+            child
+                .args(["--exact", name, "--nocapture"])
+                .env(COUNTS, "1");
+            if leads_a_group {
+                child.process_group(0);
+            }
+            let child = child.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn();
+            let mut child = child.expect("spawn");
+            let out = BufReader::new(child.stdout.take().expect("piped"));
+            let mut lines = out.lines().map(|line| line.expect("a line"));
+            assert!(lines.any(|line| line == "ready"));
+            interrupt_child(i32::try_from(child.id()).expect("pid"));
+            drop(child.stdin.take());
+            let count = lines.find(|line| line.contains(" event, "));
+            assert_eq!(
+                count.as_deref(),
+                Some("1 event, 1 times"),
+                "{leads_a_group}"
+            );
+            child.wait().expect("wait");
+        }
+    }
 
     fn write_fake_sidecar(path: &Path) {
         std::fs::write(path, FAKE_SIDECAR).expect("write fake sidecar");
