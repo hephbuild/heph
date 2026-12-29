@@ -169,7 +169,7 @@ jobs:
     outputs:
       run: ${{ steps.decide.outputs.run }}
       reason: ${{ steps.decide.outputs.reason }}
-      c_layer: ${{ steps.c_layer.outputs.c_layer }}
+      c_layer: ${{ steps.changed.outputs.c_layer }}
       macos_runner_build: ${{ steps.macos.outputs.build }}
       macos_runner_test: ${{ steps.macos.outputs.test }}
     steps:
@@ -283,29 +283,55 @@ jobs:
           pick build BUILD
           pick test TEST
 
-      # Whether `c_layer_run` has to run: only `c_layer=false` skips it. So these
-      # two steps may fail or hang without harm, and must not take the gate with
-      # them: a gate that fails or times out skips every required check.
-      - name: Fetch the commits, without their files
+      - name: Checkout
         if: steps.decide.outputs.run == 'true'
-        continue-on-error: true
-        timeout-minutes: 1
         uses: actions/checkout@v7
         with:
-          fetch-depth: 0
-          filter: blob:none
-          sparse-checkout: tools/c-layer
           persist-credentials: false
 
-      - name: Did the C layer change
-        id: c_layer
+      # Which of the checks below have something to check. Their jobs always run,
+      # and each of their steps asks the answer here.
+      #
+      # A PR is compared with master, and a push to master with what was there
+      # before it. With a token the action would take the PR's own base, which
+      # hides the layers of a stack below. It fetches the base itself.
+      - name: What changed
+        id: changed
         if: steps.decide.outputs.run == 'true'
-        continue-on-error: true
-        timeout-minutes: 1
-        env:
-          # Not the PR's own base, which would hide the layers of a stack below it.
-          BASE: ${{ github.event_name == 'pull_request' && 'origin/master' || github.event.before }}
-        run: tools/c-layer/changed.sh "$BASE" >> "$GITHUB_OUTPUT"
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          token: ""
+          base: master
+          # Files, or directories with `/**`: `tests/root/c_layer_gate.rs` reads
+          # them, and fails if a file that the checkers compile is not here.
+          filters: |
+            c_layer:
+              - .github/workflows/heph.yml
+              - Cargo.lock
+              - Cargo.toml
+              - crates/plugin-abi/Cargo.toml
+              - crates/plugin-abi/build.rs
+              - crates/plugin-abi/include/**
+              - crates/plugin-abi/src/agree/**
+              - crates/plugin-abi/src/capi/**
+              - crates/plugin-abi/src/codec.rs
+              - crates/plugin-abi/src/lib.rs
+              - crates/plugin-abi/src/link/**
+              - crates/plugin-abi/src/op.rs
+              - crates/plugin-abi/src/protocol/**
+              - crates/plugin-abi/src/session/**
+              - crates/plugin-abi/tests/number1.rs
+              - crates/plugin-abi/tests/number1/**
+              - crates/plugin-abi/tests/session.rs
+              - crates/plugin-abi/tests/session/**
+              - crates/plugin-abi/tests/toy.rs
+              - crates/plugin-abi/tests/toy/**
+              - crates/plugin-link-native/**
+              - devenv.lock
+              - proto/protocol/**
+              - tools/c-layer/**
+              - tools/protogen/Cargo.toml
+              - tools/protogen/src/**
 
   gen:
     name: Codegen
@@ -333,12 +359,9 @@ jobs:
           echo "version=$VERSION" >> $GITHUB_OUTPUT
           echo "::notice title=Build Version::$VERSION"
 
-      # Also compiles and runs `tools/protogen`. Without kache: this job has no
-      # remote store, and a daemon would only outlive the step.
+      # Also compiles and runs `tools/protogen`.
       - name: Gen
         shell: devenv shell bash -- -e {0}
-        env:
-          KACHE_DISABLED: 1
         run: gen
 
       # The tree every other job compiles, so with the ignored files that `gen`
@@ -1234,48 +1257,92 @@ jobs:
           gh release edit "$VERSION" -R "$REPO" \
             --notes "$(printf 'Artifacts automatically published from source-repo (rust).\n\nStatus: complete.')"
 
-  # The plugin interface's C layer under Miri and the sanitizers, when this run
-  # touched it or the gate could not tell.
-  #
-  # Only `c_layer` may depend on it. A job whose `if:` has no status function
-  # gets an implicit `success()`, which looks at every ancestor and not only at
-  # its `needs`: this job's skip, the usual case, would skip that job and all
-  # that hangs off it. `release` depends on `c_layer`, so it has a condition of
-  # its own.
-  c_layer_run:
-    name: C layer checks
+  # The plugin interface's C programs under the sanitizers (`tools/c-layer/run.sh`),
+  # natively on every platform: the same source meets three C libraries and two
+  # memory models. No devenv shell, so this takes seconds on a macOS runner, which
+  # are scarce; with nothing to check it takes none.
+  c_layer:
+    name: C layer ${{ matrix.os }}/${{ matrix.arch }}
     needs: gate
-    if: needs.gate.outputs.run == 'true' && needs.gate.outputs.c_layer != 'false'
+    if: needs.gate.outputs.run == 'true'
     permissions:
       contents: read
-    uses: ./.github/workflows/c-layer.yml
-
-  # The required check. `c_layer_run` can't be it: its matrix never reports its
-  # names when it is skipped, and `tools/stack-status` posts a skip as a failure
-  # on the layers below the top. So this one succeeds when the checks passed, or
-  # were skipped because the gate said `false`; a failure, a cancelled run and a
-  # skip nobody decided are all red.
-  c_layer:
-    name: C layer
-    needs: [gate, c_layer_run]
-    if: always() && needs.gate.outputs.run == 'true'
-    permissions: {}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
+    runs-on: ${{ needs.gate.outputs.c_layer == 'false' && 'ubuntu-latest' || matrix.runs-on }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: darwin
+            arch: arm64
+            runs-on: macos-latest
+          - os: linux
+            arch: amd64
+            runs-on: ubuntu-latest
+          - os: linux
+            arch: arm64
+            runs-on: ubuntu-24.04-arm
     steps:
-      - name: Report
-        env:
-          RESULT: ${{ needs.c_layer_run.result }}
-          TOUCHED: ${{ needs.gate.outputs.c_layer }}
-        run: |
-          case "$RESULT/$TOUCHED" in
-            success/*) echo "The C layer's checks passed." ;;
-            skipped/false) echo "Skipped: this run changed nothing they check." ;;
-            *)
-              echo "::error title=C layer::The checks concluded '$RESULT', and the gate's answer to whether the C layer changed is '$TOUCHED'."
-              exit 1
-              ;;
-          esac
+      - name: Nothing to check
+        if: needs.gate.outputs.c_layer == 'false'
+        run: echo "Nothing that this job checks has changed."
+
+      - name: Checkout
+        if: needs.gate.outputs.c_layer != 'false'
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # Only Linux takes its clang from nix (`tools/c-layer/clang.nix`). Fetches
+      # retry, as in `setup-nix`.
+      - name: Install Nix
+        if: needs.gate.outputs.c_layer != 'false' && runner.os == 'Linux'
+        uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            fallback = true
+            connect-timeout = 20
+            download-attempts = 5
+            stalled-download-timeout = 90
+
+      - name: C programs under the sanitizers
+        if: needs.gate.outputs.c_layer != 'false'
+        run: tools/c-layer/run.sh c-asan c-tsan
+
+  # The C layer's Rust tests under Miri and the thread checker, on one platform:
+  # Miri interprets the code, so the host hardly matters to it.
+  c_layer_miri:
+    name: C layer Miri
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Nothing to check
+        if: needs.gate.outputs.c_layer == 'false'
+        run: echo "Nothing that this job checks has changed."
+
+      - name: Checkout
+        if: needs.gate.outputs.c_layer != 'false'
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Nix + devenv
+        if: needs.gate.outputs.c_layer != 'false'
+        uses: ./.github/actions/setup-nix
+
+      - name: Gen
+        if: needs.gate.outputs.c_layer != 'false'
+        shell: devenv shell bash -- -e {0}
+        run: gen
+
+      - name: Rust tests under Miri and the thread checker
+        if: needs.gate.outputs.c_layer != 'false'
+        shell: devenv shell bash -- -e {0}
+        run: tools/c-layer/run.sh miri rust-tsan
 
   abi:
     name: ABI guard
@@ -2228,21 +2295,12 @@ jobs:
   # `make_latest`) and deploys the site, and the one job that waits for every
   # check: the complete pre-release (`manifests`, hence every build), lint on
   # all three platforms, both test tiers, every go_e2e shard and their count,
-  # bin-e2e on all three platforms, and the C layer's check. `tests/root/ci_gate.rs`
+  # bin-e2e on all three platforms, and the C layer's checks. `tests/root/ci_gate.rs`
   # holds it to that, and holds every other job to never promoting.
-  #
-  # The condition spells out what the implicit `success()` would do, for the jobs
-  # in `needs` only. The implicit one also sees `c_layer_run`, which most pushes
-  # skip, and would then skip the release without a word. A failure further up
-  # still stops it: the job in between is then skipped, and so in this list.
   release:
     name: Release
-    needs: [gen, manifests, lint, test, go_e2e, go_e2e_count, bin_e2e, c_layer]
-    if: >-
-      !cancelled() && github.ref == 'refs/heads/master' &&
-      !contains(needs.*.result, 'failure') &&
-      !contains(needs.*.result, 'cancelled') &&
-      !contains(needs.*.result, 'skipped')
+    needs: [gen, manifests, lint, test, go_e2e, go_e2e_count, bin_e2e, c_layer, c_layer_miri]
+    if: github.ref == 'refs/heads/master'
     # Build/test run concurrently for every master commit (see top-level
     # concurrency), but only the latest landed commit should ever mark a
     # release as production. Shared group + cancel-in-progress means an older

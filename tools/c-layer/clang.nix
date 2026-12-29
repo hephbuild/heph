@@ -1,4 +1,4 @@
-# The clang that runs the C programs of the `C layer` job on Linux, with the
+# The clang that runs the C programs of the `C layer` jobs on Linux, with the
 # sanitizers' runtimes, and the LLVM tools that turn their addresses into lines.
 # macOS uses Apple's instead (see `run.sh`).
 #

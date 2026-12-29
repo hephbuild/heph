@@ -502,7 +502,7 @@ fn perf_asks_the_api_for_the_push_run_only() {
 // cannot find what it looks for fails with its own message.
 
 use serde_yaml::{Mapping, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn parsed() -> Value {
     serde_yaml::from_str(&workflow()).expect("heph.yml parses as YAML")
@@ -528,7 +528,7 @@ pub(super) fn job_ids(wf: &Value) -> Vec<String> {
 }
 
 /// A job's direct `needs:`, in either YAML form.
-pub(super) fn needs_of(job: &Value) -> Vec<String> {
+fn needs_of(job: &Value) -> Vec<String> {
     match job.get("needs") {
         Some(Value::String(one)) => vec![one.clone()],
         Some(Value::Sequence(many)) => many
@@ -541,7 +541,7 @@ pub(super) fn needs_of(job: &Value) -> Vec<String> {
 }
 
 /// Every job `id` waits for, directly or through another job.
-pub(super) fn needs_closure(wf: &Value, id: &str) -> BTreeSet<String> {
+fn needs_closure(wf: &Value, id: &str) -> BTreeSet<String> {
     let mut seen = BTreeSet::new();
     let mut stack: Vec<String> = job(wf, id).map(needs_of).unwrap_or_default();
     while let Some(dep) = stack.pop() {
@@ -1338,8 +1338,8 @@ fn test_steps_record_no_backtrace_in_errors() {
 /// Jobs whose result says something about the code rather than about the
 /// artifacts. Publishing must never wait on one of them.
 const CHECK_JOBS: [&str; 10] = [
-    "c_layer_run",
     "c_layer",
+    "c_layer_miri",
     "lint",
     "test",
     "go_e2e_build",
@@ -1349,6 +1349,81 @@ const CHECK_JOBS: [&str; 10] = [
     "bin_e2e",
     "abi",
 ];
+
+/// The step of the gate that finds what changed.
+fn filter_step(wf: &Value) -> &Value {
+    let all = steps(job(wf, "gate").expect("gate"));
+    let step = all.into_iter().find(|s| field(s, "id") == "changed");
+    step.expect("the gate's step `changed`")
+}
+
+/// The gate's filters: the paths under each name. The action matches them with
+/// picomatch, for which a directory's name takes nothing that is in it. Of the
+/// wildcards only `*` and `**` may be used: git's `:(glob)`, with which the
+/// tests read them, takes the same with those.
+pub(super) fn filters(wf: &Value) -> BTreeMap<String, Vec<String>> {
+    let with = filter_step(wf).get("with").expect("its inputs");
+    let filters: BTreeMap<String, Vec<String>> =
+        serde_yaml::from_str(field(with, "filters")).expect("the filters are YAML");
+    for path in filters.values().flatten() {
+        assert!(!path.contains(['!', '?', '[', '{', '(']), "{path}");
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
+        assert!(
+            path.contains('*') || file.is_file(),
+            "{path} is no file; a directory takes `/**`"
+        );
+    }
+    filters
+}
+
+/// The jobs that pass at once when nothing they check changed, and the gate's
+/// filter that says so.
+const FILTERED_JOBS: [(&str, &str); 2] = [("c_layer", "c_layer"), ("c_layer_miri", "c_layer")];
+
+/// A required check that is skipped, or whose steps are, is green: a wrong name
+/// or condition here would turn a check off without a word.
+#[test]
+fn a_filtered_job_skips_its_steps_only_when_the_gate_says_so() {
+    let wf = parsed();
+    let with = filter_step(&wf).get("with").expect("its inputs");
+    assert_eq!(
+        (
+            with.get("token").and_then(Value::as_str),
+            field(with, "base")
+        ),
+        (Some(""), "master"),
+        "with a token the action compares with the PR's base, not with master"
+    );
+    let filters = filters(&wf);
+    let used: BTreeSet<&str> = FILTERED_JOBS.iter().map(|(_, filter)| *filter).collect();
+    assert!(filters.keys().eq(&used), "a filter that no job asks for");
+    let outputs = job(&wf, "gate").and_then(|gate| gate.get("outputs"));
+    for (id, filter) in FILTERED_JOBS {
+        assert_eq!(
+            field(outputs.expect("the gate's outputs"), filter),
+            format!("${{{{ steps.changed.outputs.{filter} }}}}")
+        );
+        let j = job(&wf, id).expect("the job");
+        assert_eq!(field(j, "if"), "needs.gate.outputs.run == 'true'", "{id}");
+        assert_eq!(needs_of(j), ["gate"], "{id} is skipped with what it needs");
+        let [nothing, all @ ..] = &steps(j)[..] else {
+            panic!("{id} has steps")
+        };
+        let answer = format!("needs.gate.outputs.{filter}");
+        assert_eq!(field(nothing, "if"), format!("{answer} == 'false'"));
+        for step in all {
+            let linux = field(step, "uses").starts_with("cachix/install-nix-action@");
+            let linux = if linux {
+                " && runner.os == 'Linux'"
+            } else {
+                ""
+            };
+            assert_eq!(field(step, "if"), format!("{answer} != 'false'{linux}"));
+            assert!(step.get("continue-on-error").is_none(), "{id}");
+        }
+        assert!(j.get("continue-on-error").is_none(), "{id}");
+    }
+}
 
 /// The step publishes to, or authenticates against, the artifacts repo.
 fn touches_the_release(step: &Value) -> bool {
@@ -1446,6 +1521,7 @@ fn only_release_promotes_to_mainline() {
         "go_e2e_count",
         "bin_e2e",
         "c_layer",
+        "c_layer_miri",
     ] {
         assert!(
             needs.iter().any(|n| n == required),
@@ -1837,8 +1913,8 @@ fn publishing_is_skipped_not_failed_without_the_secret() {
 /// there. `perfbench` is excluded: it runs only on master pushes or with
 /// `ci/perf-test`.
 ///
-/// `c_layer_run` is a fourth, in the runs that touch the plugin interface's C
-/// layer and in no other: Apple's C library and sanitizers exist nowhere else.
+/// `c_layer` is a fourth, in the runs that touch the plugin interface's C layer
+/// and in no other: Apple's C library and sanitizers exist nowhere else.
 #[test]
 fn a_run_uses_three_macos_jobs() {
     let wf = parsed();
@@ -1846,25 +1922,8 @@ fn a_run_uses_three_macos_jobs() {
     // not by `os: darwin`: a leg can check darwin from Linux.
     let is_mac = |v: &Value| field(v, "runs-on").contains("macos");
     let mut mac_jobs = Vec::new();
-    // Each job under the name `heph.yml` has for it: a job that calls another
-    // workflow stands for all the jobs in there.
-    let mut jobs: Vec<(String, Value)> = Vec::new();
     for id in job_ids(&wf).into_iter().filter(|id| id != "perfbench") {
         let Some(j) = job(&wf, &id) else { continue };
-        let Some(called) = field(j, "uses").strip_prefix("./") else {
-            jobs.push((id, j.clone()));
-            continue;
-        };
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(called);
-        let text = std::fs::read_to_string(&path).expect("reading the called workflow");
-        let called: Value = serde_yaml::from_str(&text).expect("the called workflow parses");
-        jobs.extend(
-            job_ids(&called)
-                .iter()
-                .filter_map(|inner| Some((id.clone(), job(&called, inner)?.clone()))),
-        );
-    }
-    for (id, j) in &jobs {
         let entries = j
             .get("strategy")
             .and_then(|s| s.get("matrix"))
@@ -1881,7 +1940,7 @@ fn a_run_uses_three_macos_jobs() {
     mac_jobs.sort();
     assert_eq!(
         mac_jobs,
-        ["bin_e2e", "build", "c_layer_run", "test"],
+        ["bin_e2e", "build", "c_layer", "test"],
         "the jobs that take a macOS runner; run a new one on Linux if it can"
     );
 }
@@ -1926,7 +1985,7 @@ fn every_job_that_builds_has_what_gen_writes() {
         }
     }
     runs_gen.sort_unstable();
-    assert_eq!(runs_gen, ["gen", "rust"]);
+    assert_eq!(runs_gen, ["c_layer_miri", "gen"]);
     for id in ["build", "lint", "test", "bin_e2e"] {
         assert!(takes.iter().any(|t| t == id), "`{id}` was looked at");
     }
