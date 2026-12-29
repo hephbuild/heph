@@ -1,6 +1,7 @@
 //! What the command prints for each kind of plugin, as text and as JSON.
 
 use super::*;
+use crate::engine::FeatureOff;
 use crate::engine::plugin_listing::describe;
 use crate::engine::plugin_manifest::{
     ManifestBase, ManifestOrigin, Platform, parse_manifest_bytes,
@@ -21,6 +22,7 @@ fn auth() -> PluginInfo {
         presenters: vec!["auth.netrc".to_string(), "auth.template".to_string()],
         sources: vec!["auth.env".to_string()],
         hosts: vec![],
+        connections: vec![],
     }
 }
 
@@ -37,6 +39,7 @@ fn go() -> PluginInfo {
         presenters: vec![],
         sources: vec![],
         hosts: vec![],
+        connections: vec![],
     }
 }
 
@@ -71,6 +74,7 @@ fn cloud() -> PluginInfo {
         presenters: vec!["cloud.config".to_string()],
         sources: vec!["cloud.account".to_string()],
         hosts: vec![],
+        connections: vec![],
     }
 }
 
@@ -78,7 +82,7 @@ fn cloud() -> PluginInfo {
 fn cloud_manifest() -> (crate::engine::plugin_manifest::Manifest, ManifestBase) {
     let m = json!({
         "manifest": 1, "name": "cloud", "version": "2.0.0",
-        "host": {"name": "core.native", "requires": "0.28.0"},
+        "host": {"name": "core.native", "requires": {"protocol": [1, 1]}},
         "entries": {"cache_backends": "lib", "presenters": "lib", "sources": "lib"},
         "assets": {
             "lib": [{"os": "linux", "arch": "amd64", "url": "cloud-lib_linux_amd64.zst",
@@ -111,7 +115,7 @@ const SUM: &str = "sha256:000000000000000000000000000000000000000000000000000000
 fn go_manifest() -> (crate::engine::plugin_manifest::Manifest, ManifestBase) {
     let m = json!({
         "manifest": 1, "name": "go", "version": "0.42.0",
-        "host": {"name": "core.native", "requires": "0.28.0"},
+        "host": {"name": "core.native", "requires": {"protocol": [1, 1]}},
         "entries": {
             "providers": "lib", "drivers": "lib", "hooks": "lib",
             "functions": {"host": {"name": "buildfile.starlark", "requires": 1},
@@ -166,6 +170,7 @@ fn node() -> PluginInfo {
         presenters: vec![],
         sources: vec![],
         hosts: vec![],
+        connections: vec![],
     }
 }
 
@@ -229,9 +234,11 @@ fn plugin_list_json() {
             "hosts": [],
             "version": "0.42.0",
             "runs_on": [
-                {"name": "buildfile.starlark", "requires": 1, "kinds": ["functions"]},
-                {"name": "core.native", "requires": "0.28.0",
-                 "kinds": ["drivers", "hooks", "providers"]},
+                {"name": "buildfile.starlark", "requires": 1, "kinds": ["functions"],
+                 "protocol": null, "features": null},
+                {"name": "core.native", "requires": {"protocol": [1, 1]},
+                 "kinds": ["drivers", "hooks", "providers"],
+                 "protocol": null, "features": null},
             ],
             "skipped_entries": [],
             "manifest": "https://h/rel/go-plugin.json",
@@ -244,6 +251,9 @@ fn plugin_list_json() {
                  "url": "https://h/rel/go-src.tar.zst", "platform": null},
             ],
             "local": false,
+            "status": "ok",
+            "refused": null,
+            "error": null,
         })
     );
     assert_eq!(doc[2]["local"], json!(true));
@@ -276,7 +286,7 @@ fn plugin_list_json() {
             "  code       lib  go-lib_linux_amd64.zst  linux/amd64 (this machine)  downloaded",
             "  code       src  go-src.tar.zst  not downloaded yet",
             "  runs on    buildfile.starlark  requires 1",
-            "  runs on    core.native  requires \"0.28.0\"",
+            "  runs on    core.native  requires {\"protocol\":[1,1]}",
             "  provider   go  (on core.native)",
             "  driver     go  (on core.native)",
             "  driver     go.test  (on core.native)",
@@ -409,6 +419,63 @@ fn a_version_is_shown_escaped() {
     assert_eq!(text[0], "node  1\\u{1b}[2J\\n  status");
 }
 
+/// A refused plugin has its name, its version if the manifest has one, and where
+/// that is, each once. The name is the publisher's, and shown escaped.
+#[test]
+fn a_refused_plugin_is_named_once() {
+    let src = "https://h/rel/go-plugin.json";
+    for (manifest, first) in [
+        (
+            r#"{"name": "go", "version": "0.9.0", "artifacts": []}"#,
+            "go  0.9.0",
+        ),
+        (r#"{"name": "go", "artifacts": []}"#, "go"),
+        (
+            r#"{"name": "G\u001b[31m", "artifacts": []}"#,
+            "G\\u{1b}[31m",
+        ),
+    ] {
+        let error = parse_manifest_bytes(manifest.as_bytes(), src, ManifestOrigin::Url)
+            .expect_err("from before the protocol");
+        let plugin = RefusedPlugin::of_manifest(&error, &ManifestBase::Url(src.to_owned()))
+            .expect("refused");
+        assert_eq!(
+            render_text(&[PluginRow::refused(&plugin, src.to_owned())]),
+            [
+                first,
+                &format!("  manifest   {src}"),
+                &format!("  refused    {}", plugin.message()),
+            ]
+        );
+    }
+}
+
+/// A plugin that failed is named as far as it is known: one whose manifest was
+/// not read by where that is, once.
+#[test]
+fn a_failed_plugin_is_named_once() {
+    let failed = |name, version: Option<&str>, manifest: Option<&str>| {
+        let error = ErrorRow::new(&anyhow::anyhow!("why"), "why".to_owned());
+        render_text(&[PluginRow {
+            version: version.map(str::to_owned),
+            manifest: manifest.map(str::to_owned),
+            error: Some(error),
+            ..PluginRow::empty(name, "")
+        }])
+    };
+    let (path, why) = ("missing/plugin.json", "  failed     why");
+    let manifest = "  manifest   missing/plugin.json";
+    assert_eq!(
+        failed("go", Some("1.0.0"), Some(path)),
+        ["go  1.0.0", manifest, why]
+    );
+    assert_eq!(
+        failed(path, None, Some(path)),
+        ["missing/plugin.json  (manifest not read)", why]
+    );
+    assert_eq!(failed("nope", None, None), ["nope  (builtin)", why]);
+}
+
 /// A host that a plugin provides is a component of it, by full name. The host
 /// that it runs on is not: a plugin can have both.
 #[test]
@@ -436,7 +503,7 @@ fn a_provided_host_is_told_from_the_one_it_runs_on() {
     assert_eq!(
         hosts(&rows[1]),
         [
-            "  runs on    core.native  requires \"0.28.0\"",
+            "  runs on    core.native  requires {\"protocol\":[1,1]}",
             "  host       cloud.wasm",
         ]
     );
@@ -460,7 +527,7 @@ fn credential_and_cache_kinds_are_listed_on_their_host() {
             "cloud  2.0.0",
             "  manifest   https://h/rel/cloud-plugin.json",
             "  code       cloud-lib_linux_amd64.zst  linux/amd64 (this machine)  downloaded",
-            "  runs on    core.native  requires \"0.28.0\"",
+            "  runs on    core.native  requires {\"protocol\":[1,1]}",
             "  backend    cloud.store  (objstore://, objs://)",
             "               https  {bucket}.api.**, api-*.store.example  (under store.example)",
             "               https  **  (under compat.example)",
@@ -471,8 +538,9 @@ fn credential_and_cache_kinds_are_listed_on_their_host() {
     let doc = json_of(vec![row]);
     assert_eq!(
         doc[0]["runs_on"],
-        json!([{"name": "core.native", "requires": "0.28.0",
-                "kinds": ["cache_backends", "presenters", "sources"]}])
+        json!([{"name": "core.native", "requires": {"protocol": [1, 1]},
+                "kinds": ["cache_backends", "presenters", "sources"],
+                "protocol": null, "features": null}])
     );
 }
 
@@ -483,7 +551,7 @@ fn skipped_kinds_are_listed() {
     let src = "https://h/rel/go-plugin.json";
     let m = json!({
         "manifest": 1, "name": "go", "version": "0.42.0",
-        "host": {"name": "core.native", "requires": "0.28.0"},
+        "host": {"name": "core.native", "requires": {"protocol": [1, 1]}},
         "entries": {"widgets": "ui/w", "drivers": "lib", "a\u{1b}[2J": 3},
         "assets": {
             "lib": [{"url": "go-lib", "checksum": SUM}],
@@ -520,6 +588,98 @@ fn skipped_kinds_are_listed() {
     assert_eq!(
         json_of(vec![row])[0]["skipped_entries"],
         json!(["a\u{1b}[2J", "widgets"])
+    );
+}
+
+/// A plugin without a feature is `partial`, and its lines say which, why, what
+/// comes of it and who has to upgrade. One with all of them has the number
+/// alone.
+#[test]
+fn partial_row() {
+    use hplugin_abi::agree::{OffReason, Side, Spoken};
+
+    let (info, _) = infos();
+    let off = |name: &str, reason, effect| FeatureOff {
+        name: name.to_owned(),
+        side: Side::Plugin,
+        reason,
+        effect,
+    };
+    let with = |off: Vec<FeatureOff>, picked| {
+        let connection = PluginConnection {
+            spoken: Spoken {
+                picked,
+                heph: (1, 13),
+                plugin: (1, 9),
+            },
+            on: vec!["driver".to_owned()],
+            off,
+            not_implemented: vec![],
+        };
+        PluginInfo {
+            connections: vec![("core.native".to_owned(), connection)],
+            ..go()
+        }
+    };
+    let limited = with(
+        vec![
+            off(
+                "driver.preflight",
+                OffReason::Predates(Side::Plugin),
+                Some("inputs are fetched first"),
+            ),
+            off("later", OffReason::Predates(Side::Heph), None),
+        ],
+        9,
+    );
+    let good = with(vec![], 13);
+    let (good, limited) = (
+        PluginRow::new(&good, Some(&info)),
+        PluginRow::new(&limited, Some(&info)),
+    );
+    let lines = |row: &PluginRow<'_>| {
+        let text = render_text(std::slice::from_ref(row));
+        let of = |l: &String| l.starts_with("  status ") || l.starts_with("  off ");
+        text.into_iter().filter(of).collect::<Vec<_>>()
+    };
+    assert_eq!(lines(&good), ["  status     ok, protocol 13"]);
+    let version = &info.version;
+    assert_eq!(
+        lines(&limited),
+        [
+            "  status     partial, protocol 9 (heph: 13)".to_owned(),
+            format!(
+                "  off        driver.preflight  go {version} predates it: inputs are fetched \
+                 first; install a newer release of the plugin"
+            ),
+            "  off        later             this heph predates it; upgrade heph".to_owned(),
+        ]
+    );
+    let doc = json_of(vec![good, limited]);
+    assert_eq!(
+        (&doc[0]["status"], &doc[1]["status"]),
+        (&json!("ok"), &json!("partial"))
+    );
+    assert_eq!(doc[0]["runs_on"][1]["features"]["off"], json!([]));
+    // The other one is a host that agrees on nothing with a plugin.
+    assert_eq!(doc[1]["runs_on"][0]["protocol"], Value::Null);
+    let host = &doc[1]["runs_on"][1];
+    assert_eq!(
+        host["protocol"],
+        json!({"picked": 9, "plugin": [1, 9], "heph": [1, 13]})
+    );
+    assert_eq!(
+        host["features"],
+        json!({
+            "on": ["driver"],
+            "off": [
+                {"name": "driver.preflight", "side": "plugin", "reason": "predates",
+                 "upgrade": "plugin", "differs_at": null, "effect": "inputs are fetched first"},
+                {"name": "later", "side": "plugin", "reason": "predates",
+                 "upgrade": "heph", "differs_at": null, "effect": null},
+            ],
+            "not_implemented": [],
+        })
     );
 }
 
@@ -570,6 +730,9 @@ fn list_json_keeps_keys() {
         "manifest",
         "assets",
         "local",
+        "status",
+        "refused",
+        "error",
     ];
     for (row, old) in doc
         .as_array()

@@ -244,40 +244,9 @@ pub(crate) fn read_gitignore(root: &std::path::Path) -> anyhow::Result<Vec<u8>> 
 ///
 /// `std::fs::write` truncates and then fills, so a concurrent `heph.fs.glob`
 /// reading the section in between saw an empty file, and a crash in between
-/// left the committed file truncated. This writes a sibling temp file and
-/// renames it over the old one: a reader sees the old bytes or the new ones.
-/// The file keeps its permissions, and a symlinked `.gitignore` keeps its
-/// link: the rename replaces the file it points to.
+/// left the committed file truncated.
 pub(crate) fn write_gitignore(root: &std::path::Path, content: &[u8]) -> anyhow::Result<()> {
-    use anyhow::Context as _;
-    use std::io::Write as _;
-
-    let link = root.join(".gitignore");
-    let path = match std::fs::canonicalize(&link) {
-        Ok(p) => p,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => link,
-        Err(e) => return Err(e).with_context(|| format!("resolving {}", link.display())),
-    };
-    let dir = path.parent().unwrap_or(root);
-    let mut tmp = tempfile::Builder::new()
-        .prefix(".gitignore.")
-        .suffix(".heph-tmp")
-        .tempfile_in(dir)
-        .with_context(|| format!("creating a temp file next to {}", path.display()))?;
-    match std::fs::metadata(&path) {
-        Ok(meta) => tmp
-            .as_file()
-            .set_permissions(meta.permissions())
-            .with_context(|| format!("copying the permissions of {}", path.display()))?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-    }
-    tmp.write_all(content)
-        .and_then(|()| tmp.as_file().sync_all())
-        .with_context(|| format!("writing a temp file for {}", path.display()))?;
-    tmp.persist(&path)
-        .with_context(|| format!("replacing {}", path.display()))?;
-    Ok(())
+    super::replace_file(&root.join(".gitignore"), content)
 }
 
 /// The empty-index hint (spec: Upgrade, Discovery), from a count the caller
