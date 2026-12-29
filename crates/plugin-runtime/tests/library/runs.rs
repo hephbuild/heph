@@ -934,6 +934,12 @@ async fn line(terminal: &mut AsyncPty) -> String {
     String::from_utf8_lossy(&line).trim_end().to_owned()
 }
 
+async fn in_time<T>(end: &str, what: &str, comes: impl Future<Output = T>) -> T {
+    let came = tokio::time::timeout(LONG, comes).await;
+    assert!(came.is_ok(), "{end}: {what} does not come");
+    came.expect("in time")
+}
+
 /// A program on a terminal of heph's has its size and hears of each change, stops and goes on with heph.
 /// However its run ends, the program is gone after it, and heph sees the end of the terminal.
 #[tokio::test(flavor = "multi_thread")]
@@ -971,21 +977,23 @@ async fn a_run_on_a_terminal_lets_go_of_it() {
         ));
         let send = |signal| signals.send(Signal::from_raw(signal)).expect("a run");
         let talks = async {
-            let first = line(&mut terminal).await;
+            let first = in_time(end, "its first line", line(&mut terminal)).await;
             let (pid, size) = first.split_once(' ').expect("two words");
             assert_eq!(size, "24 80");
             set_winsize(&terminal, (50, 132)).expect("a size");
-            assert_eq!(line(&mut terminal).await, "50 132");
+            let changed = in_time(end, "its new size", line(&mut terminal)).await;
+            assert_eq!(changed, "50 132");
             if end == "exits" {
                 send(libc::SIGSTOP);
-                stops.recv().await.expect("a stop");
+                let stop = in_time(end, "its stop", stops.recv()).await;
+                stop.expect("a stop");
                 continues.send(()).expect("a run");
             }
             pid.parse::<libc::pid_t>().expect("a process")
         };
         let pid = tokio::select! {
             ended = &mut run => panic!("{end}: over already: {:?}", ended.map(drop)),
-            pid = tokio::time::timeout(LONG, talks) => pid.expect("in time"),
+            pid = talks => pid,
         };
         match end {
             "exits" | "panics" => send(libc::SIGTERM),

@@ -233,8 +233,12 @@ async fn attached(
 
 /// Says its process and the size of its terminal, each size that this changes to, and that it was told
 /// to end.
+///
+/// It passes its time busy, as a `sleep` now and then would keep it from stopping. dash starts one with
+/// `vfork`, and Linux stops nobody who waits in that. If the SIGSTOP for the group comes then, it stops the
+/// child before its `exec`, and the shell waits for that, so nobody hears of a stop and nothing goes on.
 const ON_TERMINAL: &str = "trap 'stty size' WINCH; trap 'echo told; exit 3' TERM; \
-    echo \"$$ $(stty size)\"; while :; do sleep 0.01; done";
+    echo \"$$ $(stty size)\"; while :; do :; done";
 
 /// Runs `command` on a terminal. One that `panics` does so beside the program, at its first signal.
 async fn on_terminal(
