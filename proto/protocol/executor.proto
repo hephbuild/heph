@@ -1,0 +1,153 @@
+edition = "2024";
+
+// What a provider asks of heph while it lists or gets targets, and how a plugin reads an artifact.
+package heph.protocol;
+
+import "protocol/artifact.proto";
+import "protocol/common.proto";
+import "protocol/options.proto";
+
+// heph, on behalf of the one call that it gave this object to. What the provider asks here becomes a
+// part of that call: a dependency it takes counts as one of the target it was asked for.
+service Executor {
+  option (heph.object) = {
+    name: "executor"
+    exported_by: HEPH
+  };
+
+  // Records a dependency without using it. A provider that answers from what it kept of an earlier
+  // `executor.result` has to call this in its place: it is how heph finds a cycle, which is
+  // otherwise a call that never ends.
+  rpc NoteDep(NoteDepRequest) returns (NoteDepReply) {
+    option (heph.op) = {
+      id: 45
+      kind: CALL
+    };
+  }
+  // Builds a target, or takes it from the cache, and hands out what it produced. Records the
+  // dependency as `executor.note_dep` does.
+  rpc Result(ResultRequest) returns (ResultReply) {
+    option (heph.op) = {
+      id: 46
+      kind: START
+    };
+  }
+  // The targets that match. Each becomes a dependency. Fails on the executor of a `provider.list`.
+  rpc Query(QueryRequest) returns (QueryReply) {
+    option (heph.op) = {
+      id: 47
+      kind: START
+    };
+  }
+  // The states declared by a package and all below it. Records no dependency.
+  rpc StatesUnder(StatesUnderRequest) returns (StatesUnderReply) {
+    option (heph.op) = {
+      id: 48
+      kind: START
+    };
+  }
+  // The states declared by one package, without a look at those below or above it. Records no
+  // dependency.
+  rpc StatesAt(StatesAtRequest) returns (StatesAtReply) {
+    option (heph.op) = {
+      id: 49
+      kind: START
+    };
+  }
+}
+
+// An artifact that a plugin holds. Its bytes stay where they are until the plugin releases it.
+service Artifact {
+  option (heph.object) = {
+    name: "artifact"
+    exported_by: HEPH
+  };
+
+  // Starts to read it from the beginning. Any number of readers can be open.
+  rpc Open(ArtifactOpenRequest) returns (ArtifactOpenReply) {
+    option (heph.op) = {
+      id: 50
+      kind: START
+    };
+  }
+}
+
+// One reading of an artifact.
+service Reader {
+  option (heph.object) = {
+    name: "reader"
+    exported_by: HEPH
+  };
+
+  // The next bytes, as many as heph likes. None: the end. One call at a time.
+  rpc Read(ReadRequest) returns (Raw) {
+    option (heph.op) = {
+      id: 51
+      kind: START
+    };
+  }
+}
+
+message NoteDepRequest {
+  option (heph.view) = true;
+
+  Addr addr = 1;
+}
+
+message NoteDepReply {
+  option (heph.view) = true;
+}
+
+message ResultRequest {
+  option (heph.view) = true;
+
+  Addr addr = 1;
+}
+
+message ResultReply {
+  option (heph.view) = true;
+
+  // The target's outputs, those of all its groups.
+  repeated ArtifactInfo artifacts = 1;
+  // Its support files: what has to lie beside the outputs for them to work, and is not one of them.
+  repeated ArtifactInfo support_artifacts = 2;
+}
+
+message QueryRequest {
+  Matcher matcher = 1;
+  // Providers not to ask, by name. A provider that would be asked for the very target it is working
+  // on names itself.
+  repeated string extra_skip = 2;
+}
+
+message QueryReply {
+  repeated Addr addrs = 1;
+}
+
+message StatesUnderRequest {
+  // Absent or empty: every package.
+  string package = 1;
+}
+
+message StatesUnderReply {
+  // Those of every provider: `State.provider` says whose.
+  repeated State states = 1;
+}
+
+message StatesAtRequest {
+  // Empty: the root package. Absent: the call fails.
+  string package = 1;
+}
+
+message StatesAtReply {
+  // As in `StatesUnderReply`. Empty also where there is no such package.
+  repeated State states = 1;
+}
+
+message ArtifactOpenRequest {}
+
+message ArtifactOpenReply {
+  uint32 reader = 1 [(heph.ref) = "reader"];
+}
+
+message ReadRequest {}

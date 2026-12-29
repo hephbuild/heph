@@ -1,0 +1,91 @@
+edition = "2024";
+
+// Drivers: what turns a target's options into a def, and runs it.
+package heph.protocol;
+
+import "protocol/common.proto";
+import "protocol/def.proto";
+import "protocol/options.proto";
+import "protocol/run.proto";
+import "protocol/spec.proto";
+
+service Driver {
+  option (heph.object) = {
+    name: "driver"
+    exported_by: PLUGIN
+    kind: "driver"
+    component: true
+  };
+
+  // Reads a target's options. It depends on nothing but the request, and the same request gives the same
+  // def in every process: heph calls it to answer a query too, without running anything, and may not
+  // call it at all, before a run either, when it knows the def already.
+  rpc Parse(ParseRequest) returns (ParseReply) {
+    option (heph.op) = {
+      id: 9
+      kind: START
+      feature: "driver"
+    };
+  }
+  // Adds to a def what the target's dependencies pass on. Only called when they pass on something. It is
+  // held to the same as `parse`.
+  rpc ApplyTransitive(ApplyTransitiveRequest) returns (ApplyTransitiveReply) {
+    option (heph.op) = {
+      id: 10
+      kind: START
+      feature: "driver"
+    };
+  }
+  // Runs the target. heph stops a run by cancelling this call: the plugin then ends the processes it
+  // started and answers. heph does not wait for that forever.
+  rpc Run(RunRequest) returns (RunReply) {
+    option (heph.op) = {
+      id: 11
+      kind: START
+      feature: "driver"
+    };
+  }
+}
+
+// What a plugin says about a driver when it is loaded.
+message DriverDecl {
+  // The options it takes. No fields: it takes none. The driver refuses an option it does not know.
+  Schema schema = 1;
+  // It sends its output while the run is under way, and not all at the end. Only decides what heph says
+  // about a run it has heard nothing from. Absent: no.
+  bool streams_log = 2;
+  // It sends `clock_started` and `clock_stopped`, and a target's timeout covers only what is between
+  // them. A run that never sends the first is then never timed out. Absent: no, and the timeout covers
+  // the whole of `driver.run`.
+  bool arms_run_clock = 3;
+  // Whoever depends on one of its targets also gets what that target's dependencies pass on, as if it
+  // depended on them itself. For a driver that hands on its inputs and makes nothing of them. Absent: no.
+  bool forwards_transitive = 4;
+}
+
+message ParseRequest {
+  // Names the engine's request that this call serves. Opaque. Absent: the call serves none.
+  string request_id = 1;
+  // `source` is never there: the driver's side refuses it.
+  TargetSpec target_spec = 2;
+}
+
+message ParseReply {
+  // Its `addr` is the one of `ParseRequest.target_spec`, or heph refuses it.
+  TargetDef target_def = 1;
+}
+
+message ApplyTransitiveRequest {
+  // As in `ParseRequest`. Absent: the call serves none.
+  string request_id = 1;
+  TargetDef target_def = 2;
+  // What all dependencies pass on, put together by heph.
+  Transitive transitive = 3;
+}
+
+message ApplyTransitiveReply {
+  // The def with it. `def_hash` has to change with whatever was added that can change the output and is
+  // not a hashed input: the environment variables that say `Env.hashed`. `addr` is the one of the request's
+  // def, or heph refuses it.
+  TargetDef target_def = 1;
+}

@@ -1,0 +1,201 @@
+edition = "2024";
+
+// What a provider says about one target: the spec a driver turns into a def, and beside it what
+// heph alone uses.
+package heph.protocol;
+
+import "protocol/common.proto";
+import "protocol/options.proto";
+import "protocol/value.proto";
+
+// A target as its provider declares it.
+message TargetSpec {
+  // From `provider.get`: the address that was asked for.
+  Addr addr = 1;
+  // The driver that runs it, by the name a BUILD file uses. Never empty.
+  string driver = 2;
+  // The driver's options. A provider writes a reference of heph's (`${read://infra:role}`) as text;
+  // heph finds it there and sends the driver a `Value.template`.
+  map<string, Value> config = 3;
+  // Their order and doubles mean nothing.
+  repeated string labels = 4;
+  // What every target that depends on this one gets beside its outputs. Absent: nothing.
+  Transitive transitive = 5;
+  // Absent: it runs without asking.
+  Approval approval = 6;
+  // Where it was declared, for messages. Absent: the provider does not know. heph never sends it to
+  // a driver, whose side refuses a spec that has it: a def must not change when a declaration moves
+  // down a line.
+  SpecSource source = 7;
+}
+
+// The call that declared a target (a `target(…)` in a BUILD file). Only shown: heph drops one that
+// breaks a rule below and keeps the spec.
+message SpecSource {
+  // Relative to the workspace root, with no `..`.
+  string file = 1;
+  // Lines and columns count from 1, columns in characters. The end is behind the last character.
+  uint32 start_line = 2;
+  uint32 start_col = 3;
+  uint32 end_line = 4;
+  uint32 end_col = 5;
+}
+
+// Whether the user has to agree before the target runs.
+message Approval {
+  // False is the same as no `Approval`.
+  bool required = 1;
+  // The inputs whose contents the user is shown first, by the name the target gives them (`plan` of
+  // `deps = {"plan": …}`), or by their option for those without a name (`deps` of `deps = […]`).
+  repeated string notice = 2;
+}
+
+// What a target passes on to its dependents. A reference of heph's in any string or key of it fails
+// the target: a dependent has no edge to what it names.
+message Transitive {
+  // Two entries with one `ref` and one `group` (absent is empty) become one: the first, with its `id`,
+  // and with `hashed` if either has it.
+  repeated Tool tools = 1;
+  // As `tools`, and `staged` as `hashed`.
+  repeated Dep deps = 2;
+  // By the variable's name. Where several dependencies set one variable, the last one wins.
+  map<string, Env> env = 3;
+}
+
+// A target whose outputs the dependent can run.
+message Tool {
+  TargetAddr ref = 1;
+  // The name the dependent finds it under. Absent or empty: none.
+  string group = 2;
+  // Whether its content is in the dependent's cache key.
+  bool hashed = 3;
+  // Tells it from the other tools of this `Transitive`. No driver of heph's reads it, and it is no
+  // part of an `Input.origin_id`. Absent or empty: none.
+  string id = 4;
+}
+
+// A target whose outputs the dependent can read.
+message Dep {
+  TargetAddr ref = 1;
+  // As `Tool.group`.
+  string group = 2;
+  // Whether the dependent's run finds its files in the sandbox. Absent: no.
+  bool staged = 3;
+  // Whether its content is in the dependent's cache key.
+  bool hashed = 4;
+  // As `Tool.id`, among the deps.
+  string id = 5;
+}
+
+// An environment variable of the dependent's run.
+message Env {
+  // The value that the variable has in the environment heph was started in. Not set there: not set
+  // for the run.
+  message Pass {}
+
+  oneof value {
+    string literal = 1;
+    Pass pass = 2;
+  }
+  // Whether the value is in the dependent's cache key.
+  bool hashed = 3;
+}
+
+// What a provider says about a target that is not for its driver. heph checks it as it checks a
+// BUILD file, and a target that breaks a rule fails its `provider.get`.
+message TargetMeta {
+  // Absent: none.
+  TargetDoc doc = 1;
+  // Their order means nothing; a name is there once, and there are at most 8 params.
+  repeated MetaParam params = 2;
+  // At most 32 entries.
+  repeated AttachEntry attach = 3;
+  // Their order means nothing; a name is there once, and there are at most 8 endpoints.
+  repeated EndpointDecl endpoints = 4;
+  // The address args that the provider lists the target with. heph takes them in an address of this
+  // target besides `ProviderDecl.address_args` and the params. No param has one of these names.
+  repeated string listed_args = 5;
+}
+
+// What a target is for, for `heph inspect` and the editor.
+message TargetDoc {
+  // The first line that is not empty is the title, the rest the body. heph takes out the
+  // indentation, and cuts a title over 120 characters and a text over 16 KiB, with a warning. Without
+  // any text it is as if there were no doc.
+  string text = 1;
+}
+
+// A value that whoever names the target can give in its address (`//p:t@name=value`) and that heph
+// puts where the config has `${param:name}`.
+message MetaParam {
+  // The param's name, `[a-z][a-z0-9_]{0,31}`.
+  string name = 1;
+  // What it is without one, at most 64 KiB. As any value of a param, it is not empty, does not start
+  // with `-`, and has no `"`, no `${` and no control or format character. Absent: the param is
+  // required, and then a query that selects several targets leaves this one out.
+  string default = 2;
+}
+
+// Files that a target belongs to, and the places in them, where an editor offers to run it.
+message AttachEntry {
+  // Paths or patterns, relative to the directory of the target's package. At least one. In a pattern
+  // `?`, `*`, `**`, `[ab]`, `[a-z]` and `[!ab]` are what they are in `Path.glob`, and `a/**` also matches
+  // `a` and every file below it. `{a,b/*.go}` is one of the alternatives. Each of `{}<>(),:$` has a
+  // meaning here, in a path too, so one that stands for itself is a class: `[{]`, `[(]`. There is no
+  // backslash, and so no way to write a `[` or `]` that stands for itself: `?` matches one.
+  //
+  // heph accepts more, as Rust's `wax` reads it, such as `<a:1,3>` and `(?i)`. What it accepts, every
+  // later heph accepts, with the same meaning.
+  repeated string files = 1;
+  // The line, from 1; then `files` is a single path, there is no `pattern` and `bind` is empty.
+  // Absent: no fixed line.
+  uint32 line = 2;
+  // A regular expression, tried on each line by itself, with at most one group, the symbol, and at most
+  // 64 KiB long. The line comes without its line break, and the first match in it counts. Without a
+  // group there is no `{symbol}` for `bind`. Absent: none.
+  //
+  // These parts are all that an author needs to know:
+  // - a character for itself: `main`. `A` is not `a`. One of `\.+*?()|[]{}^$` needs a `\` in front:
+  //   `\(`. `\t` is a tab;
+  // - `.`: any character;
+  // - `[a-z_]`: one of these characters. `[^"]`: any other. In a class, one of `\[]^-&~` that stands for
+  //   itself needs a `\` in front: `[a\-]`;
+  // - `\d`: a digit. `\w`: a letter, a digit or `_`. `\s`: white space. They know every script: `\w` is
+  //   `é` too. `\D`, `\W`, `\S`: any other character. The six can be in a class: `[\w.]`;
+  // - `^` and `$`: the start and the end of the line. `\b`: the edge of a word: `\bfn`;
+  // - `a*`, `a+`, `a?`, `a{2}`, `a{2,}`, `a{n,m}`: how often, as often as possible. With a `?` behind it,
+  //   as seldom as possible: `a+?`;
+  // - `a|b`: the first of the two that fits. `(?:a|b)c`: parts put together, which is no group;
+  // - `(\w+)`: the group.
+  //
+  // heph accepts more, as Rust's `regex` reads it, such as `\p{L}` and `(?i)`. What it accepts, every
+  // later heph accepts, with the same meaning; only a character that is new in Unicode may join `\w` and
+  // its like. It fails the target for a pattern that it cannot read, such as one with `(?=a)` or `\1`,
+  // which a later heph may read.
+  string pattern = 3;
+  // The value that a match gives each param, by the param's name. Empty: the target runs as it is. A
+  // value is text in which these stand for something:
+  // - `{file}`: the file's path, relative to the directory of the target's package;
+  // - `{symbol}`: the symbol of one match. The target is offered at each match;
+  // - `{symbols}`: those of all matches in the file, each once, with `|` between them. The target is
+  //   offered once for the file. One entry has only one of the two;
+  // - `{symbol|re}`, `{symbols|re}`: the same, with each symbol escaped for a regular expression;
+  // - `{{` and `}}`: a brace.
+  // heph fails the target for any other `{…}`.
+  map<string, string> bind = 4;
+}
+
+// An address that the target listens on while it runs, which its options name with
+// `${endpoint:name}`. Only on a target that runs in its caller's place (`TargetDef.entrypoint`), and
+// no two of one target ask for the same port.
+message EndpointDecl {
+  // The endpoint's name, `[a-z][a-z0-9_]{0,31}`.
+  string name = 1;
+  // What is spoken there, `[a-z0-9-]{1,32}`. For clients: heph gives it no meaning.
+  string protocol = 2;
+  // The port it asks for, 1 to 65535. Signed and wide, so that heph's message can name a wrong one.
+  int64 port = 3;
+  // The dependency whose only output is the program that a debugger needs, as an address written in
+  // full (`//p:t`). Absent: none.
+  string program_addr = 4;
+}

@@ -1,0 +1,4 @@
+min 1
+provides artifact.local_path
+provides plugin.assets
+provides run.attached

@@ -1,0 +1,54 @@
+edition = "2024";
+
+// Records files: lists too long for a message, which heph writes to disk and a plugin reads during a
+// run. A file is its records one after the other, each a message below behind its length in bytes,
+// written as a protobuf varint. There is no header and no count, and an empty file has no records. A
+// file that ends inside a record, or holds a record that breaks a rule, is an error for whoever reads
+// it. A run that never reads it does not fail for it.
+//
+// The records are in no order: it is in no key, and can differ between two runs with one key. A driver
+// whose output they can reach sorts them by their `path`, relative to where the files lie.
+package heph.protocol;
+
+import "protocol/common.proto";
+import "protocol/options.proto";
+
+// One file of an input, or one link or directory that stands for several, as it lies in the sandbox.
+// `RunInput.entries` lists all of an input's, in the message or in a file. No `path` is there twice in a
+// list.
+message InputEntry {
+  option (heph.file) = true;
+
+  // Where it lies: absolute, below `RunRequest.sandbox_dir`, without `.` or `..`. A file name need
+  // not be UTF-8.
+  bytes path = 1;
+  // Where the same bytes lie outside of what the run may change: heph's own copy of the input, which it
+  // linked to `path` or to directories below it. Equal to `path` where heph made no link. Absolute,
+  // without `.` or `..`. It differs between machines, so it belongs in no output.
+  bytes source = 2;
+  EntryKind kind = 3;
+}
+
+enum EntryKind {
+  ENTRY_KIND_UNSPECIFIED = 0;
+  // A regular file, or heph's link to one.
+  ENTRY_KIND_FILE = 1;
+  // A symbolic link that is part of the input itself. What it leads to may not exist. `path` itself may be
+  // a directory, with files of other inputs in it: `source` is the link.
+  ENTRY_KIND_SYMLINK = 2;
+  // A directory, or heph's link to one, of which everything belongs to this input. Its files have no
+  // records of their own. Whether a directory is one TREE or a record for each file depends on what else
+  // is in the sandbox, so a driver that lists files in its output looks into it.
+  ENTRY_KIND_TREE = 3;
+}
+
+// Which target a file of the sandbox came from: `RunRequest.source_map_file`. No `path` is there
+// twice in a file.
+message SourceMapEntry {
+  option (heph.file) = true;
+
+  // Relative to `RunRequest.sandbox_ws_dir`.
+  bytes path = 1;
+  // The target that produced it. Its cache key covers this address, so an output may hold it.
+  Addr addr = 2;
+}

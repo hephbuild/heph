@@ -38,3 +38,7 @@ ai-docs
 
 # CodeGraph
 .codegraph/
+
+# The plugin protocol's code and its toy's, which `gen` writes
+/crates/plugin-abi/src/protocol/generated/
+/crates/plugin-abi/tests/toy/generated/
