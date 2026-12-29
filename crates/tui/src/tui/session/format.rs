@@ -414,8 +414,8 @@ pub struct SessionSnapshot {
     /// oldest first.
     #[serde(default)]
     pub running: Vec<RunningTarget>,
-    /// Targets blocked on a result lock, on admission or on a remote cache's
-    /// credential, sorted.
+    /// Targets blocked on a result lock, on admission, on a remote cache's
+    /// credential or on the download of a plugin's asset, sorted.
     #[serde(default)]
     pub waiting: Vec<String>,
     /// Failed targets, in failure order.
@@ -427,6 +427,9 @@ pub struct SessionSnapshot {
     pub admission_waits: Vec<AdmissionWaitEntry>,
     #[serde(default)]
     pub credential_waits: Vec<CredentialWaitEntry>,
+    /// Without an entry in `totals`: `waiting` counts its targets.
+    #[serde(default)]
+    pub download_waits: Vec<DownloadWaitEntry>,
     /// Each list's full length, and whether the list above was cut to
     /// [`STATUS_LIST_CAP`].
     #[serde(default)]
@@ -509,6 +512,7 @@ impl Default for SessionSnapshot {
             lock_waits: Vec::new(),
             admission_waits: Vec::new(),
             credential_waits: Vec::new(),
+            download_waits: Vec::new(),
             totals: ListTotals::default(),
             truncated: false,
             end: None,
@@ -640,6 +644,16 @@ pub struct CredentialWaitEntry {
     pub since_unix_ms: u64,
 }
 
+/// A target waiting for the download of a plugin's asset.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadWaitEntry {
+    pub addr: String,
+    pub plugin: String,
+    /// As the plugin's manifest names it.
+    pub asset: String,
+    pub since_unix_ms: u64,
+}
+
 /// How the session ended.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, output_derive::Shape)]
 pub struct SessionEnd {
@@ -712,15 +726,16 @@ mod tests {
         assert!(!m.has_capability(CAPABILITY_INFLIGHT));
     }
 
-    /// A `status.json` from a writer without `credential_waits` still reads,
-    /// with none; `credential_waits` came without a version bump.
+    /// A `status.json` from a writer without `credential_waits` or
+    /// `download_waits` still reads, with none; both came without a version
+    /// bump.
     #[test]
-    fn snapshot_without_credential_waits_decodes() {
+    fn snapshot_without_the_newer_waits_decodes() {
         let json = br#"{"version":1,"waiting":["//a:b"],
             "totals":{"waiting":{"total":1,"truncated":false}}}"#;
         let s = SessionSnapshot::decode(json).expect("decodes");
         assert_eq!(s.waiting, ["//a:b"]);
-        assert!(s.credential_waits.is_empty());
+        assert!(s.credential_waits.is_empty() && s.download_waits.is_empty());
         assert_eq!(s.totals.credential_waits, ListTotal::default());
     }
 

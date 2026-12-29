@@ -61,8 +61,8 @@ pub enum SessionCommands {
     /// STATE is computed by this viewer:
     ///
     /// - `running`: live, with a target working.
-    /// - `waiting`: live, every open target in a lock, admission or
-    ///   cache-credential wait.
+    /// - `waiting`: live, every open target in a lock, admission,
+    ///   cache-credential or plugin-download wait.
     /// - `quiet`: live, no event for longer than `--stall-notice` (60s when
     ///   it is off); not a verdict, a long compile is quiet too.
     /// - `ok` / `failed`: ended, by its exit code.
@@ -408,6 +408,13 @@ pub(crate) enum BlockedOn {
     Admission { addr: String, pool: String },
     /// A remote cache's credential, before the target's lookup there.
     Credential { addr: String, credential: String },
+    /// The download of a plugin's asset.
+    Download {
+        addr: String,
+        plugin: String,
+        /// As the plugin's manifest names it.
+        asset: String,
+    },
 }
 
 /// Every wait in `status`, lock waits first, then admission, each holder pid mapped to the
@@ -441,6 +448,11 @@ pub(crate) fn blocked_on(
                     credential: w.credential.clone(),
                 }),
         )
+        .chain(status.download_waits.iter().map(|w| BlockedOn::Download {
+            addr: w.addr.clone(),
+            plugin: w.plugin.clone(),
+            asset: w.asset.clone(),
+        }))
         .collect()
 }
 

@@ -10,6 +10,7 @@ use ratatui::style::{Color, Modifier, Style};
 
 use super::bucket::Bucket;
 use super::detail::{Detail, Details, Phase, Shape};
+use super::downloads::Downloads;
 use super::intern::{Id, Interner};
 use crate::tui::progress::{Boundary, CountScope, Op, event_op_boundary, failure_reason};
 use crate::tui::text::Redact;
@@ -244,6 +245,7 @@ const WAIT_ADMISSION: u8 = 1;
 const WAIT_LOCK: u8 = 1 << 1;
 const WAIT_SCRATCH: u8 = 1 << 2;
 const WAIT_CREDENTIAL: u8 = 1 << 3;
+const WAIT_DOWNLOAD: u8 = 1 << 4;
 
 /// No root named.
 const NO_ROOT: Id = Id::MAX;
@@ -484,9 +486,16 @@ pub struct Model {
     /// stamps, the run's driver and resources, how it was admitted and
     /// what each cache tier said.
     details: Details,
+    /// The plugin assets being downloaded, and who waits for them.
+    downloads: Downloads,
 }
 
 impl Model {
+    /// The plugin assets being downloaded now.
+    pub fn downloads(&self) -> &Downloads {
+        &self.downloads
+    }
+
     /// Fold one event. `redact` takes heph's home out of a failure's text.
     pub fn apply(&mut self, ev: &BuildEvent, redact: &Redact) {
         let at = ev.at_unix_ms;
@@ -496,6 +505,13 @@ impl Model {
                 self.details.op_started(id, op, at);
             }
             self.fold_op(id, op, boundary, at);
+        }
+        // A target can wait for several downloads: it waits until the last.
+        for addr in self.downloads.apply(&ev.kind, at) {
+            let waits = self.downloads.is_waiting(&addr);
+            let id = self.touch(&addr);
+            self.details.download_wait(id, waits, at);
+            self.wait(&addr, WAIT_DOWNLOAD, waits);
         }
         let routed = Details::addr_of(&ev.kind);
         if let Some(addr) = &routed {

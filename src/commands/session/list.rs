@@ -47,8 +47,8 @@ pub struct ListRow {
     /// first `status.json`.
     progress: Option<Progress>,
     /// The NOW column for a live session: the lock, pool or (with nothing
-    /// else running) cache credential it waits on, else its oldest running
-    /// target. `null` once it ended, or with nothing on.
+    /// else running) cache credential or plugin asset it waits on, else its
+    /// oldest running target. `null` once it ended, or with nothing on.
     /// Human text, not a stable field: an agent reads `blocked_on` and
     /// `progress`.
     now: Option<String>,
@@ -328,8 +328,8 @@ fn row(e: &SessionEntry, every: &[&SessionEntry], opts: ViewOpts) -> [String; 7]
 }
 
 /// What a live session is on: the lock it waits for and who holds it, else the
-/// pool, else (while every running target waits) the cache credential, else its
-/// oldest running target.
+/// pool, else (while every running target waits) the cache credential or the
+/// plugin asset, else its oldest running target.
 fn now_cell(
     s: &crate::tui::session::SessionSnapshot,
     e: &SessionEntry,
@@ -360,6 +360,16 @@ fn now_cell(
             "{} waits for cache credential {}",
             escape(&w.addr),
             escape(&w.credential)
+        );
+    }
+    if super::every_running_waits(s)
+        && let Some(w) = s.download_waits.first()
+    {
+        return format!(
+            "{} waits for {} {}",
+            escape(&w.addr),
+            escape(&w.plugin),
+            escape(&w.asset)
         );
     }
     match s.running.first() {

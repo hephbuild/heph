@@ -159,8 +159,8 @@ pub struct ShowView<'a> {
     counts: &'a SnapshotCounts,
     /// Targets with an operation open, oldest first.
     running: &'a [RunningTarget],
-    /// Targets blocked on a result lock, on admission or on a remote cache's
-    /// credential, sorted.
+    /// Targets blocked on a result lock, on admission, on a remote cache's
+    /// credential or on the download of a plugin's asset, sorted.
     waiting: &'a [String],
     /// Failed targets, in failure order.
     failed: &'a [String],
@@ -179,7 +179,7 @@ pub struct ShowView<'a> {
 }
 
 impl<'a> ShowView<'a> {
-    /// Every field of `snapshot` but its `version`.
+    /// Every field of `snapshot` but its `version` and its `download_waits`.
     fn new(
         id: String,
         state: SessionState,
@@ -202,6 +202,8 @@ impl<'a> ShowView<'a> {
             lock_waits,
             admission_waits,
             credential_waits,
+            // `blocked_on` has them.
+            download_waits: _,
             totals,
             truncated,
             end,
@@ -512,6 +514,16 @@ fn stuck_on<'a>(
         ));
     }
     more(&mut block, snapshot.credential_waits.len());
+    for w in snapshot.download_waits.iter().take(MAX_ROWS) {
+        block.push_str(&format!(
+            "  {}   waiting {} for the download of {} {}\n",
+            escape(&w.addr),
+            ago(now_ms, w.since_unix_ms),
+            escape(&w.plugin),
+            escape(&w.asset)
+        ));
+    }
+    more(&mut block, snapshot.download_waits.len());
     let long: Vec<_> = snapshot
         .running
         .iter()
@@ -719,15 +731,16 @@ mod tests {
             &snapshot,
         );
         output::check_keys(&view)?;
-        // Every snapshot key but `version` is in the view: what `flatten`
-        // printed before, field for field.
+        // Every snapshot key is in the view but `version`, and `download_waits`,
+        // which `blocked_on` tells.
         let serde_json::Value::Object(keys) = serde_json::to_value(&snapshot)? else {
             anyhow::bail!("a snapshot serializes as an object");
         };
         let fields = <ShowView<'_> as output::Record>::FIELDS;
         let missing: Vec<&String> = keys
             .keys()
-            .filter(|k| *k != "version" && !fields.iter().any(|f| f.name == k.as_str()))
+            .filter(|k| !["version", "download_waits"].contains(&k.as_str()))
+            .filter(|k| !fields.iter().any(|f| f.name == k.as_str()))
             .collect();
         anyhow::ensure!(missing.is_empty(), "snapshot keys missing: {missing:?}");
         Ok(())

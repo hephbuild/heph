@@ -421,7 +421,9 @@ store:
   holds a url, and an asset already in the store has none. They are recorded
   in the session. Hooks are not sent them. A download that a plugin asked for
   through `ctx.asset` names no waiting target, and every request then running
-  hears of it.
+  hears of it. The TUI shows a download on each target that waits for it, or
+  on the status line if none does; the CI output has a line when it starts and
+  when it is retried; the in-flight report counts it.
 - **Held while used.** An engine holds each start-up asset for the plugin's
   life and each lazy one from its first fetch until it ends, so no clean
   removes an asset from under a running heph or LSP.

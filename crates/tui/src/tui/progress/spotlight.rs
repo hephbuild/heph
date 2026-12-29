@@ -5,10 +5,13 @@
 //!
 //! 1. a pending approval (the view's, not the fold's: it is not an event);
 //! 2. the newest root failure — the first one, until a newer one replaces it;
-//! 3. the longest-running target, past [`LONG_RUNNING_THRESHOLD_MS`];
+//! 3. a plugin asset's download that no target waits for, past a second (no
+//!    row shows it), else the longest-running target, past
+//!    [`LONG_RUNNING_THRESHOLD_MS`];
 //! 4. only while nothing runs, the longest wait: result lock or scratch lock,
-//!    or a cache credential's past [`LONG_RUNNING_THRESHOLD_MS`] (it is
-//!    announced at once, where a lock's is only once it is long).
+//!    a plugin asset's download past a second, or a cache credential's past
+//!    [`LONG_RUNNING_THRESHOLD_MS`] (these two are announced at once, where a
+//!    lock's is only once it is long).
 //!
 //! An admission (pool) wait never takes the spotlight: it is the build
 //! working through its own pools, which the cpu segment already shows, not
@@ -111,6 +114,10 @@ enum SpotKey {
     Credential(String),
     /// By cache: scratch waits are grouped.
     Scratch(String),
+    /// By target: its wait for a plugin asset's download.
+    Asset(String),
+    /// By id: a download no target waits for.
+    Download(u64),
     Run(String),
 }
 
@@ -120,6 +127,8 @@ enum SpotRef<'a> {
     Lock(&'a str),
     Credential(&'a str),
     Scratch(&'a str),
+    Asset(&'a str),
+    Download(u64),
     Run(&'a str),
 }
 
@@ -127,8 +136,8 @@ impl SpotRef<'_> {
     /// The rule: lower is higher priority.
     fn rule(self) -> u8 {
         match self {
-            Self::Run(_) => 3,
-            Self::Lock(_) | Self::Credential(_) | Self::Scratch(_) => 4,
+            Self::Run(_) | Self::Download(_) => 3,
+            Self::Lock(_) | Self::Credential(_) | Self::Scratch(_) | Self::Asset(_) => 4,
         }
     }
 
@@ -137,6 +146,8 @@ impl SpotRef<'_> {
             Self::Lock(a) => SpotKey::Lock(a.to_owned()),
             Self::Credential(c) => SpotKey::Credential(c.to_owned()),
             Self::Scratch(c) => SpotKey::Scratch(c.to_owned()),
+            Self::Asset(a) => SpotKey::Asset(a.to_owned()),
+            Self::Download(id) => SpotKey::Download(id),
             Self::Run(a) => SpotKey::Run(a.to_owned()),
         }
     }
@@ -148,6 +159,8 @@ impl SpotKey {
             Self::Lock(a) => SpotRef::Lock(a),
             Self::Credential(c) => SpotRef::Credential(c),
             Self::Scratch(c) => SpotRef::Scratch(c),
+            Self::Asset(a) => SpotRef::Asset(a),
+            Self::Download(id) => SpotRef::Download(*id),
             Self::Run(a) => SpotRef::Run(a),
         }
     }
@@ -288,6 +301,9 @@ impl crate::tui::dashboard::Waits for BuildState {
                 waited_ms: now_ms.saturating_sub(*since),
             });
         }
+        if let Some(words) = self.dash.downloads().wait_words(addr, now_ms) {
+            return Some(words);
+        }
         let w = self.scratch_waits.get(addr)?;
         let detail = match w.holder_pid {
             Some(pid) => format!("held by {}", self.holder(pid)),
@@ -319,6 +335,9 @@ impl BuildState {
     /// oldest lock or scratch wait. Ties on start break on address.
     fn spot_raw(&self, now_ms: u64) -> Option<SpotRef<'_>> {
         let i = &self.spot;
+        if let Some(id) = self.dash.downloads().spot_alone(now_ms) {
+            return Some(SpotRef::Download(id));
+        }
         if let Some((start, addr)) = front(&i.running) {
             return (now_ms.saturating_sub(*start) > LONG_RUNNING_THRESHOLD_MS)
                 .then_some(SpotRef::Run(addr));
@@ -334,7 +353,9 @@ impl BuildState {
                 let (credential, _) = self.credential_waits.get(a)?;
                 Some((*t, a.as_str(), SpotRef::Credential(credential)))
             });
-        let (_, _, key) = [lock, scratch, credential]
+        let asset = self.dash.downloads().spot_wait(now_ms);
+        let asset = asset.map(|(t, a)| (t, a, SpotRef::Asset(a)));
+        let (_, _, key) = [lock, scratch, credential, asset]
             .into_iter()
             .flatten()
             .min_by(|x, y| (x.0, x.1).cmp(&(y.0, y.1)))?;
@@ -352,6 +373,8 @@ impl BuildState {
                 .get(c)
                 .is_some_and(|s| !s.is_empty()),
             SpotRef::Scratch(c) => self.spot.by_cache.get(c).is_some_and(|s| !s.is_empty()),
+            SpotRef::Asset(a) => self.dash.downloads().is_waiting(a),
+            SpotRef::Download(id) => self.dash.downloads().get(id).is_some(),
             SpotRef::Run(a) => self.dash.open_since(a).is_some(),
         }
     }
@@ -447,6 +470,24 @@ impl BuildState {
                     style: wait_style(),
                     name: clean_inline(cache).into_owned(),
                     detail: format!("{} queued{holder} {waited}", waits.len()),
+                })
+            }
+            SpotRef::Asset(addr) => {
+                let words = self.dash.downloads().wait_words(addr, now_ms)?;
+                Some(Spot {
+                    icon: "⧗",
+                    style: wait_style(),
+                    name: clean_inline(addr).into_owned(),
+                    detail: format!("{} {}", words.phase, words.detail),
+                })
+            }
+            SpotRef::Download(id) => {
+                let d = self.dash.downloads().get(id)?;
+                Some(Spot {
+                    icon: "⧗",
+                    style: wait_style(),
+                    name: d.name(),
+                    detail: format!("downloading{}", d.progress()),
                 })
             }
             SpotRef::Run(addr) => {
