@@ -7,8 +7,8 @@
 //! heph's own key functions. So a new mark is tested as it is added, or this
 //! fails and says what it has no message for.
 
-use super::tests::test_engine;
-use super::*;
+use super::super::*;
+use super::test_engine;
 use buffa::Message as _;
 use buffa_descriptor::reflect::{
     DynamicMessage, MapKey, MapValue, ReflectMessage as _, ReflectMessageMut as _, Value as Wire,

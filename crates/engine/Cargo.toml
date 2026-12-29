@@ -147,7 +147,7 @@ tempfile = "3.27"
 engine = { path = ".", features = ["test-support"] }
 hplugin-buildfile = { package = "plugin-buildfile", path = "../plugin-buildfile" }
 # The plugin protocol's schema and `protocol.marks`, and messages of it changed
-# field by field (`meta/protocol_key.rs`). protogen depends on no crate of heph.
+# field by field (`meta/tests/protocol_key.rs`). protogen depends on no crate of heph.
 protogen = { path = "../../tools/protogen" }
 buffa = { workspace = true }
 buffa-descriptor = { version = "=0.9.2", features = ["reflect"] }

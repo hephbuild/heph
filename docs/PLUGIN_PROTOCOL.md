@@ -140,7 +140,7 @@ To see what a plugin does with an older heph, start heph with `HEPH_PROTOCOL_MAX
 
 **Never in a key:** the protocol's number, a digest, the hello, which features are on, how old the plugin is. Rebuilding a plugin moves no key, unless its driver computes another `def_hash`.
 
-**In the key:** what `protocol.marks` calls `keyed`, such as `TargetDef.def_hash`, `Input.origin_id` and `Input.mode`. `crates/engine/src/engine/meta.rs` computes it, and `meta/protocol_key.rs` changes each field in turn and fails where a mark is wrong. Its table `IN_NO_KEY` has the few that are marked `keyed` because they decide what is stored or served, and that move no key.
+**In the key:** what `protocol.marks` calls `keyed`, such as `TargetDef.def_hash`, `Input.origin_id` and `Input.mode`. `crates/engine/src/engine/meta.rs` computes it, and `meta/tests/protocol_key.rs` changes each field in turn and fails where a mark is wrong. Its table `IN_NO_KEY` has the few that are marked `keyed` because they decide what is stored or served, and that move no key.
 
 | Mark | Says |
 |---|---|
