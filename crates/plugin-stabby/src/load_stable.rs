@@ -317,7 +317,7 @@ pub fn load(
     cfg: &convert::CreateConfig,
     runtime: tokio::runtime::Handle,
     functions: Arc<FunctionSlot>,
-    assets: Option<Arc<dyn crate::host::HostAssets>>,
+    assets: Option<Arc<dyn hplugin_host::assets::HostAssets>>,
 ) -> anyhow::Result<LoadedComponents> {
     use crate::abi::PluginComponents;
     use anyhow::Context;

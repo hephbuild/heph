@@ -1,5 +1,6 @@
 //! The host seam, through fake hosts a test builtin registers (I14, I23).
 
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 

@@ -15,6 +15,7 @@ use hmodel::htaddr::Addr;
 use hmodel::htpkg::PkgBuf;
 use hplugin::function::{FnArgs, FnCallContext, FunctionSlot};
 use hplugin::provider::ProviderExecutor;
+use hplugin_host::assets::{HostAssetTree, HostAssets};
 use plugin_abi::pb::frame::Body;
 use plugin_abi::states_prefix::{self, StatesPrefix};
 use plugin_abi::{convert, error_body, pb};
@@ -348,40 +349,6 @@ pub struct HostFunctionRegistry {
     /// The `asset` calls in flight by cancel key, and the cancels that came
     /// before their call.
     cancels: std::sync::Mutex<std::collections::HashMap<u64, AssetCancel>>,
-}
-
-/// One asset of the calling plugin as the host resolved it, before it
-/// crosses the seam as an [`AssetTree`](crate::abi::AssetTree).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HostAssetTree {
-    /// A directory for an archive or a `local` tree; the file itself for a
-    /// file asset.
-    pub root: std::path::PathBuf,
-    /// Every regular file, sorted by relpath bytes; a file asset's one file
-    /// is named by the asset's name.
-    pub files: Vec<HostAssetFile>,
-}
-
-/// One regular file of a [`HostAssetTree`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HostAssetFile {
-    pub relpath: String,
-    /// 64 lowercase hex for a stored asset; empty for a `local` one, whose
-    /// digests the plugin computes itself.
-    pub sha256: String,
-    pub executable: bool,
-}
-
-/// The host's side of a native plugin's `ctx.asset`: one per plugin
-/// instance, answering for that plugin's assets only.
-pub trait HostAssets: Send + Sync {
-    /// The plugin's asset `name`, usable for as long as the engine lives.
-    /// Dropping the future stops waiting: a shared fetch it joined goes on
-    /// while another caller waits on it.
-    fn asset(
-        &self,
-        name: &str,
-    ) -> futures::future::BoxFuture<'static, anyhow::Result<HostAssetTree>>;
 }
 
 /// An `asset` call's cancel state, by cancel key.

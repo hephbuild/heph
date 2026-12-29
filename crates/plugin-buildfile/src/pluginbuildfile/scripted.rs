@@ -13,6 +13,7 @@ use hcore::htvalue::signature::{FnSignature, Param, ParamType};
 use hplugin::function::{
     FnArgs, FnCallContext, FnOutcome, FunctionRegistry, PluginFn, PluginFnDef, RegisteredFn,
 };
+pub use hplugin_host::host::FileError;
 use starlark::codemap::Span;
 use starlark::syntax::AstModule;
 use starlark::syntax::ast::{
@@ -30,18 +31,6 @@ pub const HOST_LOCAL: &str = "starlark";
 /// The plugin surface this host provides. Monotone: a level-N host runs every
 /// plugin of level ≤ N unchanged; a break gets a new host name instead.
 pub const API_LEVEL: u64 = 1;
-
-/// Why the host could not read a plugin path.
-#[derive(Debug)]
-pub enum FileError {
-    /// The path's asset is not in the start-up tree: lazy, or not in the
-    /// manifest at all (the tree cannot tell the two apart).
-    NotStartup { asset: String },
-    /// The asset has no file at that path, byte for byte.
-    Missing,
-    /// Anything else (a tree rule, IO), already worded.
-    Other(anyhow::Error),
-}
 
 /// A plugin's files, by plugin path (`<asset>[/<relpath>]`, lexically
 /// normalized). Implemented over the engine's held tree.

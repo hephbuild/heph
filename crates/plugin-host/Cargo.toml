@@ -1,0 +1,26 @@
+[package]
+name = "plugin-host"
+version = "0.1.0"
+edition = "2024"
+
+[lints]
+workspace = true
+
+[dependencies]
+# What a plugin is given to make its parts (`parts::PluginInit`).
+hconfig = { package = "config", path = "../config" }
+hwalk = { package = "walk", path = "../walk" }
+# What keeps a plugin's assets for its host, and the rules of its tree (`host`).
+hplugin-store = { package = "plugin-store", path = "../plugin-store" }
+hdriver-support = { package = "driver-support", path = "../driver-support" }
+hplugin = { package = "plugin", path = "../plugin" }
+anyhow = "1.0.104"
+futures = "0.3.34"
+serde_json = "1.0"
+# What a plugin's runner is to heph.
+hexecrunner = { package = "execrunner", path = "../execrunner" }
+hmodel = { package = "model", path = "../model" }
+tokio = { version = "1.54", features = ["rt"] }
+
+[dev-dependencies]
+tempfile = "3"

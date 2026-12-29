@@ -14,159 +14,23 @@
 //! 4. the merged parts go through one `insert_plugin`, in `.hephconfig`
 //!    order (I15), and the engine keeps the tree for the plugin's life (I5).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use anyhow::Context;
 
 use super::config_yaml::Options;
 use super::engine::{Engine, PluginInit, PluginParts};
-use super::plugin_manifest::{
-    Manifest, ManifestBase, Platform, PluginPath, ResolvedSource, Selected,
-};
+use super::plugin_manifest::{Manifest, ManifestBase, Platform, ResolvedSource, Selected};
 
-/// A component kind a host can produce: the `entries` keys, in kind order.
-pub use super::plugin_manifest::EntryKind as ComponentKind;
+pub use hplugin_host::host::{
+    HostDef, HostedEntry, HostedSource, PluginAssets, PluginHost, RequiresShapeError, TreeHold,
+};
+pub use hplugin_host::parts::ComponentKind;
 
 /// The engine's own host: `dlopen`s a plugin's library. `core` is a reserved
 /// plugin name, so no plugin can register a host under this name.
 pub const CORE_NATIVE: &str = super::plugin_manifest::CORE_NATIVE;
-
-/// Runs a manifest plugin's entries. Registered by a builtin plugin through
-/// [`PluginParts::hosts`] as `<plugin>.<local>`, or the engine's
-/// `core.native`.
-pub trait PluginHost: Send + Sync {
-    /// Accepts or refuses a manifest's `host.requires` for `plugin`, before
-    /// any asset is fetched. The message is the tail of the engine's
-    /// `plugin "x" 1.4.0 (manifest <src>) …`: start it with `requires`.
-    fn check_requires(&self, plugin: &str, requires: &serde_json::Value) -> anyhow::Result<()>;
-
-    /// The kinds this host can produce; each entry it runs is one of them.
-    fn components(&self) -> &[ComponentKind];
-
-    /// What `requires` this host takes, for the list of registered hosts in
-    /// an unknown-host message: `requires an ABI version`, `API level 1`.
-    fn requires_summary(&self) -> String;
-
-    /// Builds one plugin's parts from the entries it runs on this host. Called
-    /// once per plugin on each host the plugin uses; every asset an entry
-    /// names is already fetched into `source.tree`.
-    fn instantiate(&self, init: &PluginInit, source: HostedSource) -> anyhow::Result<PluginParts>;
-}
-
-/// A `requires` a host cannot read at all (a wrong JSON type, a malformed
-/// value), as opposed to one it reads and does not satisfy. The engine words
-/// it as a manifest error, `plugin "x" (manifest <src>): <message>`, with no
-/// version: the plugin's version is not what is wrong.
-#[derive(Debug)]
-pub struct RequiresShapeError(pub String);
-
-impl std::fmt::Display for RequiresShapeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for RequiresShapeError {}
-
-/// A host a plugin registers: reachable as `<plugin>.<local>`.
-pub struct HostDef {
-    pub local: String,
-    pub host: Arc<dyn PluginHost>,
-}
-
-/// What a host is given to instantiate one plugin.
-pub struct HostedSource {
-    /// Informational: messages only, never hashed.
-    pub version: String,
-    /// The plugin's whole tree, shared by every host of the plugin.
-    pub tree: Arc<PluginAssets>,
-    /// Only the entries this host runs, in kind order.
-    pub entries: Vec<HostedEntry>,
-    /// The `.hephconfig` entry's `options`.
-    pub options: Options,
-    /// The manifest as messages name it.
-    pub manifest: String,
-    /// The plugin's in-process asset reads (`ctx.asset`): its start-up assets
-    /// from `tree`, a lazy one fetched once per engine. Holds the engine's
-    /// state weakly, so a plugin keeping it past the engine keeps nothing.
-    pub assets: Arc<dyn hplugin_stabby::host::HostAssets>,
-}
-
-/// One entry a host runs: the kind and the plugin path serving it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HostedEntry {
-    pub kind: ComponentKind,
-    pub path: PluginPath,
-}
-
-/// What keeps one asset of a plugin's tree usable: a hold on its store entry,
-/// so no gc removes it (I5), or, for a `local` asset, its path alone.
-#[derive(Debug)]
-pub enum TreeHold {
-    Stored(hplugin_store::HeldAsset),
-    Local(PathBuf),
-}
-
-impl TreeHold {
-    /// Where a file of the asset is on disk: `relpath` `None` for a file
-    /// asset. A stored asset answers from its recorded file list, byte for
-    /// byte, never from the filesystem (I13); a `local` one joins the path.
-    pub fn path_of(&self, relpath: Option<&str>) -> Option<PathBuf> {
-        match self {
-            Self::Stored(held) => {
-                let relpath = match (held.is_archive(), relpath) {
-                    (false, None) => hplugin_store::FILE_TOKEN,
-                    (true, Some(rel)) => rel,
-                    _ => return None,
-                };
-                held.file(relpath).map(|f| held.path_of(f))
-            }
-            Self::Local(path) => Some(match relpath {
-                None => path.clone(),
-                Some(rel) => path.join(rel),
-            }),
-        }
-    }
-
-    /// The asset's root: the store entry's directory, or the `local` path.
-    pub fn root(&self) -> &Path {
-        match self {
-            Self::Stored(held) => held.dir(),
-            Self::Local(path) => path,
-        }
-    }
-}
-
-/// A plugin's tree: each fetched asset's name to its [`TreeHold`], with no
-/// merge step (I17). The engine keeps it beside the plugin's `PluginInfo`,
-/// so every asset stays held for the plugin's life.
-#[derive(Debug, Default)]
-pub struct PluginAssets {
-    assets: BTreeMap<String, TreeHold>,
-}
-
-impl PluginAssets {
-    pub fn new(assets: BTreeMap<String, TreeHold>) -> Self {
-        Self { assets }
-    }
-
-    pub fn get(&self, asset: &str) -> Option<&TreeHold> {
-        self.assets.get(asset)
-    }
-
-    /// The fetched asset names, sorted.
-    pub fn names(&self) -> impl Iterator<Item = &str> {
-        self.assets.keys().map(String::as_str)
-    }
-
-    /// Where `path` is on disk, if its asset is fetched and, for a stored
-    /// asset, records it.
-    pub fn path_of(&self, path: &PluginPath) -> Option<PathBuf> {
-        self.get(path.asset())?.path_of(path.relpath())
-    }
-}
 
 /// The registered hosts by full name: `core.native` first, then each in
 /// registration order (the order the unknown-host message lists them in).
@@ -498,7 +362,7 @@ fn instantiate_hosts(
     m: &Manifest,
     tree: &Arc<PluginAssets>,
     options: &Options,
-    assets: Arc<dyn hplugin_stabby::host::HostAssets>,
+    assets: Arc<dyn hplugin_host::assets::HostAssets>,
 ) -> anyhow::Result<PluginParts> {
     let mut merged = PluginParts::default();
     for group in m.hosts() {
