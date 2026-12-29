@@ -1,9 +1,11 @@
-//! `heph tool plugin check <dir|manifest|url>`: everything `pack` checks
+//! `heph tool plugin check <name|dir|manifest|url>`: everything `pack` checks
 //! (except that a kind of component this heph does not know is listed as
 //! skipped, not refused, as a load skips it), the platforms each asset covers, then the plugin loaded into a
-//! throwaway engine and every module of a Starlark plugin evaluated.
+//! throwaway engine, what its connection is like, and every module of a
+//! Starlark plugin evaluated.
 
 use std::io::Write as _;
+use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Context as _;
@@ -13,13 +15,19 @@ use crate::engine::config_yaml::{self, Options, PluginIdentifier, PluginSpec};
 use crate::engine::plugin_manifest::{
     self, Manifest, ManifestBase, ManifestOrigin, Platform, redact_url, skipped_entry_text,
 };
-use crate::engine::{ConfigYamlExt as _, Engine, PluginLoad, plugin_pack, plugin_remote};
-use crate::pluginbuildfile::scripted::PluginEvalFailed;
+use crate::engine::{
+    self, ConfigYamlExt as _, Engine, FoundOrRefused, FoundPlugin, PluginConnection, PluginLoad,
+    RefusedPlugin, plugin_pack, plugin_remote,
+};
+
+use super::connection::{self, ErrorRow, FAILED, RefusedRow};
+use super::list::HostRow;
 
 #[derive(clap::Args, Clone)]
 pub struct Args {
-    /// The plugin's directory, its manifest, or a published manifest's url
-    #[arg(value_name = "DIR|MANIFEST|URL")]
+    /// A plugin of `plugins:` by name, a plugin's directory, its manifest, or
+    /// a published manifest's url
+    #[arg(value_name = "NAME|DIR|MANIFEST|URL")]
     pub target: String,
     #[command(flatten)]
     pub out: output::JsonArgs<CheckReport>,
@@ -31,11 +39,13 @@ pub struct Args {
 pub struct CheckReport {
     /// The plugin's name.
     name: String,
-    /// The plugin's version.
+    /// The plugin's version; empty when a manifest from before heph's plugin
+    /// protocol has none.
     version: String,
     /// The manifest checked: its path, or its url without userinfo or query.
     manifest: String,
-    /// A url manifest's checksum, `sha256:<hex>`; `null` for a path.
+    /// A url manifest's checksum, `sha256:<hex>`; `null` for a path, and for a
+    /// manifest from before heph's plugin protocol.
     checksum: Option<String>,
     /// The manifest's `entries` keys this heph does not know, sorted: it
     /// skips those components, and `pack` refuses them.
@@ -46,7 +56,20 @@ pub struct CheckReport {
     warnings: Vec<String>,
     /// The first failure loading or evaluating the plugin, `{at, module,
     /// message}`; `null` when it loads and every module evaluates.
-    error: Option<CheckError>,
+    error: Option<ErrorRow>,
+    /// `ok`; `partial` when a feature is off between it and this heph, as its
+    /// host's `features` says; `refused` as `refused` says, and `failed` as
+    /// `error` says, when it does not load. An open set.
+    status: &'static str,
+    /// Why this heph refuses it, `{reason, feature, upgrade, message}`; `null`
+    /// for a plugin that loads, or that fails for another reason.
+    refused: Option<RefusedRow>,
+    /// Each host its entries run on, sorted by name, `{name, requires,
+    /// provides, protocol, features}`; empty when it does not load.
+    hosts: Vec<HostRow>,
+    /// For the text, which words them itself.
+    #[serde(skip)]
+    connections: Vec<PluginConnection>,
 }
 
 /// One asset and the platforms it covers.
@@ -60,18 +83,6 @@ pub struct CheckAsset {
     platforms: Vec<String>,
 }
 
-/// Why the plugin did not load or evaluate.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, output::Shape)]
-pub struct CheckError {
-    /// The failing statement, `@<name>/<relpath>:<line>`, when the error has
-    /// one.
-    at: Option<String>,
-    /// The module that failed, `@<name>/<relpath>`, for an evaluation error.
-    module: Option<String>,
-    /// The whole message.
-    message: String,
-}
-
 /// What `check` found: the report, and the failure it carries as an error.
 #[derive(Debug)]
 pub struct Checked {
@@ -79,32 +90,85 @@ pub struct Checked {
     pub failure: Option<anyhow::Error>,
 }
 
-/// The manifest `target` names, with the base its relative urls resolve
-/// against and the `.hephconfig` entry that loads it.
-async fn read(target: &str) -> anyhow::Result<(Manifest, ManifestBase, PluginSpec)> {
+/// The plugin `target` names, with its manifest read.
+async fn read(target: &str, load: &PluginLoad) -> anyhow::Result<FoundOrRefused> {
+    let spec = |identifier, checksum| PluginSpec {
+        identifier,
+        options: Options::new(),
+        checksum,
+        remote_cache_writes: false,
+    };
     if target.starts_with("https://") || target.starts_with("http://") {
-        let fetched = plugin_remote::fetch_manifest(target).await?;
-        let spec = PluginSpec {
-            identifier: PluginIdentifier::Url(target.to_owned()),
-            options: Options::new(),
-            checksum: Some(fetched.checksum),
-            remote_cache_writes: false,
+        let base = ManifestBase::Url(target.to_owned());
+        return match plugin_remote::fetch_manifest(target).await {
+            Ok(fetched) => Ok(Ok(FoundPlugin {
+                manifest: fetched.manifest,
+                base,
+                spec: spec(
+                    PluginIdentifier::Url(target.to_owned()),
+                    Some(fetched.checksum),
+                ),
+            })),
+            Err(e) => refused_or(e, &base),
         };
-        return Ok((fetched.manifest, ManifestBase::Url(target.to_owned()), spec));
     }
-    let path = plugin_pack::find_manifest(std::path::Path::new(target))?;
+    if engine::validate_plugin_name(target).is_ok()
+        && let Some(plugin) = configured(target, load)?
+    {
+        return Ok(plugin);
+    }
+    let path = plugin_pack::find_manifest(Path::new(target))?;
     let path =
         std::path::absolute(&path).with_context(|| format!("resolving {}", path.display()))?;
     let src = path.display().to_string();
     let bytes = std::fs::read(&path).with_context(|| format!("reading plugin manifest {src}"))?;
-    let m = plugin_manifest::parse_manifest_bytes(&bytes, &src, ManifestOrigin::Path)?;
-    let spec = PluginSpec {
-        identifier: PluginIdentifier::Path(src),
-        options: Options::new(),
-        checksum: None,
-        remote_cache_writes: false,
+    let base = ManifestBase::Path(path);
+    match plugin_manifest::parse_manifest_bytes(&bytes, &src, ManifestOrigin::Path) {
+        Ok(manifest) => Ok(Ok(FoundPlugin {
+            manifest,
+            base,
+            spec: spec(PluginIdentifier::Path(src), None),
+        })),
+        Err(e) => refused_or(e.into(), &base),
+    }
+}
+
+/// The plugin called `name` in this workspace's `plugins:`. `None` when there
+/// is none and `name` is a path; an error when it is neither.
+fn configured(name: &str, load: &PluginLoad) -> anyhow::Result<Option<FoundOrRefused>> {
+    let is_path = Path::new(name).exists();
+    // Outside a workspace, only a path can be checked.
+    let found = match engine::get_root() {
+        Ok(root) => config_yaml::load_from_root(&root)
+            .and_then(|config| load.configured(&config.plugins, &root, name)),
+        Err(_) => Ok(None),
     };
-    Ok((m, ManifestBase::Path(path), spec))
+    match found {
+        Ok(Some(plugin)) => Ok(Some(plugin)),
+        Ok(None) if is_path => Ok(None),
+        Ok(None) => anyhow::bail!(
+            "no plugin with a manifest is called {name:?} in `plugins:`, and there is no file or \
+             directory {name:?} here. `heph tool plugin list` has the plugins of this workspace"
+        ),
+        Err(why) if is_path => {
+            tracing::warn!(
+                error = %format_args!("{why:#}"),
+                "checking the path {name:?}: cannot tell whether `plugins:` has a plugin of that name"
+            );
+            Ok(None)
+        }
+        Err(why) => Err(why.context(format!("looking for the plugin {name:?} in `plugins:`"))),
+    }
+}
+
+/// `error` as the refusal of the plugin whose manifest is at `base`, if it is
+/// from before the plugin protocol.
+fn refused_or(error: anyhow::Error, base: &ManifestBase) -> anyhow::Result<FoundOrRefused> {
+    let refused = (error.downcast_ref()).and_then(|e| RefusedPlugin::of_manifest(e, base));
+    match refused {
+        Some(refused) => Ok(Err(Box::new(refused))),
+        None => Err(error),
+    }
 }
 
 /// The platforms each asset covers.
@@ -132,45 +196,103 @@ fn assets(m: &Manifest) -> Vec<CheckAsset> {
 /// report, and in [`Checked::failure`]. Start-up assets are fetched into
 /// `load`'s store, and no other asset.
 pub async fn check(target: &str, load: &PluginLoad) -> anyhow::Result<Checked> {
-    let (m, base, spec) = read(target).await?;
+    let FoundPlugin {
+        manifest: m,
+        base,
+        spec,
+    } = match read(target, load).await? {
+        Ok(found) => found,
+        Err(refused) => {
+            let mut checked = Checked {
+                report: CheckReport {
+                    name: refused.name.clone(),
+                    version: refused.version.clone().unwrap_or_default(),
+                    manifest: refused.manifest(),
+                    checksum: None,
+                    skipped_entries: Vec::new(),
+                    assets: Vec::new(),
+                    warnings: Vec::new(),
+                    error: None,
+                    status: FAILED,
+                    refused: None,
+                    hosts: Vec::new(),
+                    connections: Vec::new(),
+                },
+                failure: None,
+            };
+            checked.refused(*refused);
+            return Ok(checked);
+        }
+    };
     let warnings = m
         .check_publishable(Some(&base))?
         .into_iter()
         .map(|w| w.to_string())
         .collect();
-    let checksum = spec.checksum.clone();
-    let mut report = CheckReport {
+    let report = CheckReport {
         name: m.name.clone(),
         version: m.version.clone(),
         manifest: match &base {
             ManifestBase::Url(url) => redact_url(url),
             ManifestBase::Path(_) => m.src.clone(),
         },
-        checksum,
+        checksum: spec.checksum.clone(),
         skipped_entries: m.skipped_entries.clone(),
         assets: assets(&m),
         warnings,
         error: None,
+        status: FAILED,
+        refused: None,
+        hosts: Vec::new(),
+        connections: Vec::new(),
     };
-    let failure = match load_and_evaluate(spec, load).await {
-        Ok(()) => None,
-        Err(e) => {
-            // Under a memoizer's nesting, which `chain()` does not see into.
-            let typed = hcore::hmemoizer::downcast_chain_ref::<PluginEvalFailed>(&e);
-            report.error = Some(CheckError {
-                at: typed.and_then(|t| t.at().map(str::to_owned)),
-                module: typed.and_then(|t| t.module().map(str::to_owned)),
-                message: format!("{e:#}"),
-            });
-            Some(e)
-        }
+    let mut checked = Checked {
+        report,
+        failure: None,
     };
-    Ok(Checked { report, failure })
+    if let Err(e) = load_and_evaluate(spec, load, &mut checked).await {
+        checked.failed(e);
+    }
+    Ok(checked)
+}
+
+impl Checked {
+    fn failed(&mut self, e: anyhow::Error) {
+        self.report.error = Some(ErrorRow::new(&e, format!("{e:#}")));
+        self.failure = Some(e);
+    }
+
+    fn refused(&mut self, plugin: RefusedPlugin) {
+        self.report.status = connection::REFUSED;
+        self.report.refused = Some(RefusedRow::from(&plugin));
+        self.failed(plugin.into_error());
+    }
+
+    /// The plugin is loaded into `engine`.
+    fn loaded(&mut self, engine: &Engine) {
+        let report = &mut self.report;
+        let Some(plugin) = (engine.plugins().into_iter()).find(|p| p.name == report.name) else {
+            return;
+        };
+        report.status = connection::status(plugin);
+        let hosts = engine.manifest_plugin_info(&plugin.name);
+        report.hosts = (hosts.iter().flat_map(|m| &m.hosts))
+            .map(|h| HostRow::new(h, connection::on_host(plugin, &h.name)))
+            .collect();
+        report.connections = (plugin.connections.iter())
+            .map(|(_, c)| c.clone())
+            .collect();
+    }
 }
 
 /// Loads `spec` into an engine over an empty workspace, beside the builtins
 /// and the `buildfile` plugin, then evaluates every Starlark plugin module.
-async fn load_and_evaluate(spec: PluginSpec, load: &PluginLoad) -> anyhow::Result<()> {
+/// `checked` gets what the plugin is loaded as.
+async fn load_and_evaluate(
+    spec: PluginSpec,
+    load: &PluginLoad,
+    checked: &mut Checked,
+) -> anyhow::Result<()> {
     let dir = hcore::fsutil::tempdir().context("creating the check's workspace")?;
     let root = dir.path().to_path_buf();
     let config = config_yaml::ConfigYaml::default().resolve(&root)?;
@@ -184,7 +306,13 @@ async fn load_and_evaluate(spec: PluginSpec, load: &PluginLoad) -> anyhow::Resul
         checksum: None,
         remote_cache_writes: false,
     };
+    engine.leave_out_refused_plugins();
     engine.register_plugins_with(&[buildfile, spec], load)?;
+    if let Some(refused) = engine.refused_plugins().first() {
+        checked.refused(refused.clone());
+        return Ok(());
+    }
+    checked.loaded(&engine);
     // The check reads and writes no remote cache, and its workspace
     // configures none: tolerate a missing backend as every command that
     // uses no cache does (D23).
@@ -209,11 +337,33 @@ async fn load_and_evaluate(spec: PluginSpec, load: &PluginLoad) -> anyhow::Resul
     }
 }
 
-/// The text `check` prints: the plugin, each kind this heph skips, each
+/// The text `check` prints: the plugin, its status with each feature that is
+/// off or that a component does without, each kind this heph skips, each
 /// asset with its platforms, warnings, and whether every module evaluated.
 pub fn render_text(c: &Checked) -> Vec<String> {
     let r = &c.report;
-    let mut lines = vec![format!("plugin {} {} ({})", r.name, r.version, r.manifest)];
+    let label = format!("{} {}", r.name, r.version);
+    let label = label.trim_end();
+    let mut lines = vec![format!("plugin {label} ({})", r.manifest)];
+    if r.refused.is_some() {
+        // Why is the command's error.
+        lines.push(format!("  status  {}", r.status));
+    }
+    for c in &r.connections {
+        let protocol = connection::protocol_text(c);
+        lines.push(format!("  status  {}, {protocol}", connection::state(c)));
+        for line in connection::off_text(c, label) {
+            lines.push(format!("  off  {line}"));
+        }
+        for n in &c.not_implemented {
+            lines.push(format!(
+                "  not implemented  {}  {}: {}",
+                n.feature.name,
+                n.components.join(", "),
+                n.feature.effect
+            ));
+        }
+    }
     for key in &r.skipped_entries {
         lines.push(format!("  skipped  {}", skipped_entry_text(key)));
     }

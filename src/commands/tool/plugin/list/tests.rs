@@ -1,4 +1,5 @@
 use super::*;
+use crate::engine::FeatureOff;
 use crate::engine::plugin_listing::describe;
 use crate::engine::plugin_manifest::{
     ManifestBase, ManifestOrigin, Platform, parse_manifest_bytes,
@@ -19,6 +20,7 @@ fn auth() -> PluginInfo {
         presenters: vec!["auth.netrc".to_string(), "auth.template".to_string()],
         sources: vec!["auth.env".to_string()],
         hosts: vec![],
+        connections: vec![],
     }
 }
 
@@ -35,6 +37,7 @@ fn go() -> PluginInfo {
         presenters: vec![],
         sources: vec![],
         hosts: vec![],
+        connections: vec![],
     }
 }
 
@@ -69,6 +72,7 @@ fn cloud() -> PluginInfo {
         presenters: vec!["cloud.config".to_string()],
         sources: vec!["cloud.account".to_string()],
         hosts: vec![],
+        connections: vec![],
     }
 }
 
@@ -76,7 +80,7 @@ fn cloud() -> PluginInfo {
 fn cloud_manifest() -> (crate::engine::plugin_manifest::Manifest, ManifestBase) {
     let m = json!({
         "manifest": 1, "name": "cloud", "version": "2.0.0",
-        "host": {"name": "core.native", "requires": "0.28.0"},
+        "host": {"name": "core.native", "requires": {"protocol": [1, 1]}},
         "entries": {"cache_backends": "lib", "presenters": "lib", "sources": "lib"},
         "assets": {
             "lib": [{"os": "linux", "arch": "amd64", "url": "cloud-lib_linux_amd64.zst",
@@ -109,7 +113,7 @@ const SUM: &str = "sha256:000000000000000000000000000000000000000000000000000000
 fn go_manifest() -> (crate::engine::plugin_manifest::Manifest, ManifestBase) {
     let m = json!({
         "manifest": 1, "name": "go", "version": "0.42.0",
-        "host": {"name": "core.native", "requires": "0.28.0"},
+        "host": {"name": "core.native", "requires": {"protocol": [1, 1]}},
         "entries": {
             "providers": "lib", "drivers": "lib", "hooks": "lib",
             "functions": {"host": {"name": "buildfile.starlark", "requires": 1},
@@ -164,6 +168,7 @@ fn node() -> PluginInfo {
         presenters: vec![],
         sources: vec![],
         hosts: vec![],
+        connections: vec![],
     }
 }
 
@@ -226,9 +231,11 @@ fn plugin_list_json() {
             "sources": [],
             "version": "0.42.0",
             "hosts": [
-                {"name": "buildfile.starlark", "requires": 1, "provides": ["functions"]},
-                {"name": "core.native", "requires": "0.28.0",
-                 "provides": ["drivers", "hooks", "providers"]},
+                {"name": "buildfile.starlark", "requires": 1, "provides": ["functions"],
+                 "protocol": null, "features": null},
+                {"name": "core.native", "requires": {"protocol": [1, 1]},
+                 "provides": ["drivers", "hooks", "providers"],
+                 "protocol": null, "features": null},
             ],
             "skipped_entries": [],
             "manifest": "https://h/rel/go-plugin.json",
@@ -241,6 +248,9 @@ fn plugin_list_json() {
                  "url": "https://h/rel/go-src.tar.zst", "platform": null},
             ],
             "local": false,
+            "status": "ok",
+            "refused": null,
+            "error": null,
         })
     );
     assert_eq!(doc[2]["local"], json!(true));
@@ -277,7 +287,7 @@ fn plugin_list_json() {
             "  function   heph.go.mod  (on buildfile.starlark)",
             "  hooks      1  (on core.native)",
             "  host       buildfile.starlark  requires 1  provides functions",
-            "  host       core.native  requires \"0.28.0\"  provides drivers, hooks, providers",
+            "  host       core.native  requires {\"protocol\":[1,1]}  provides drivers, hooks, providers",
             "  asset      lib  start-up, fetched  linux/amd64  https://h/rel/go-lib_linux_amd64.zst",
             "  asset      protoc  lazy, not fetched  https://cdn.example/protoc.tar.zst",
             "  asset      src  start-up, not fetched  https://h/rel/go-src.tar.zst",
@@ -331,7 +341,7 @@ fn credential_and_cache_kinds_are_listed_on_their_host() {
             "               https  **  (under compat.example)",
             "  presenter  cloud.config  (on core.native)",
             "  source     cloud.account  (on core.native)",
-            "  host       core.native  requires \"0.28.0\"  provides cache_backends, presenters, \
+            "  host       core.native  requires {\"protocol\":[1,1]}  provides cache_backends, presenters, \
              sources",
             "  asset      lib  start-up, fetched  linux/amd64  \
              https://h/rel/cloud-lib_linux_amd64.zst",
@@ -340,8 +350,9 @@ fn credential_and_cache_kinds_are_listed_on_their_host() {
     let doc = json_of(vec![row]);
     assert_eq!(
         doc[0]["hosts"],
-        json!([{"name": "core.native", "requires": "0.28.0",
-                "provides": ["cache_backends", "presenters", "sources"]}])
+        json!([{"name": "core.native", "requires": {"protocol": [1, 1]},
+                "provides": ["cache_backends", "presenters", "sources"],
+                "protocol": null, "features": null}])
     );
 }
 
@@ -352,7 +363,7 @@ fn skipped_kinds_are_listed() {
     let src = "https://h/rel/go-plugin.json";
     let m = json!({
         "manifest": 1, "name": "go", "version": "0.42.0",
-        "host": {"name": "core.native", "requires": "0.28.0"},
+        "host": {"name": "core.native", "requires": {"protocol": [1, 1]}},
         "entries": {"widgets": "ui/w", "drivers": "lib", "a\u{1b}[2J": 3},
         "assets": {
             "lib": [{"url": "go-lib", "checksum": SUM}],
@@ -379,7 +390,7 @@ fn skipped_kinds_are_listed() {
     assert_eq!(
         text[5..],
         [
-            "  host       core.native  requires \"0.28.0\"  provides drivers",
+            "  host       core.native  requires {\"protocol\":[1,1]}  provides drivers",
             "  skipped    \"a\\u{1b}[2J\"  a kind of component this heph does not know; upgrade \
              heph to use it",
             "  skipped    \"widgets\"  a kind of component this heph does not know; upgrade heph \
@@ -391,6 +402,98 @@ fn skipped_kinds_are_listed() {
     assert_eq!(
         json_of(vec![row])[0]["skipped_entries"],
         json!(["a\u{1b}[2J", "widgets"])
+    );
+}
+
+/// A plugin without a feature is `partial`, and its lines say which, why, what
+/// comes of it and who has to upgrade. One with all of them has the number
+/// alone.
+#[test]
+fn partial_row() {
+    use hplugin_abi::agree::{OffReason, Side, Spoken};
+
+    let (info, _) = infos();
+    let off = |name: &str, reason, effect| FeatureOff {
+        name: name.to_owned(),
+        side: Side::Plugin,
+        reason,
+        effect,
+    };
+    let with = |off: Vec<FeatureOff>, picked| {
+        let connection = PluginConnection {
+            spoken: Spoken {
+                picked,
+                heph: (1, 13),
+                plugin: (1, 9),
+            },
+            on: vec!["driver".to_owned()],
+            off,
+            not_implemented: vec![],
+        };
+        PluginInfo {
+            connections: vec![("core.native".to_owned(), connection)],
+            ..go()
+        }
+    };
+    let limited = with(
+        vec![
+            off(
+                "driver.preflight",
+                OffReason::Predates(Side::Plugin),
+                Some("inputs are fetched first"),
+            ),
+            off("later", OffReason::Predates(Side::Heph), None),
+        ],
+        9,
+    );
+    let good = with(vec![], 13);
+    let (good, limited) = (
+        PluginRow::new(&good, Some(&info)),
+        PluginRow::new(&limited, Some(&info)),
+    );
+    let lines = |row: &PluginRow<'_>| {
+        let text = render_text(std::slice::from_ref(row));
+        let of = |l: &String| l.starts_with("  status ") || l.starts_with("  off ");
+        text.into_iter().filter(of).collect::<Vec<_>>()
+    };
+    assert_eq!(lines(&good), ["  status     ok, protocol 13"]);
+    let version = &info.version;
+    assert_eq!(
+        lines(&limited),
+        [
+            "  status     partial, protocol 9 (heph: 13)".to_owned(),
+            format!(
+                "  off        driver.preflight  go {version} predates it: inputs are fetched \
+                 first; install a newer release of the plugin"
+            ),
+            "  off        later             this heph predates it; upgrade heph".to_owned(),
+        ]
+    );
+    let doc = json_of(vec![good, limited]);
+    assert_eq!(
+        (&doc[0]["status"], &doc[1]["status"]),
+        (&json!("ok"), &json!("partial"))
+    );
+    assert_eq!(doc[0]["hosts"][1]["features"]["off"], json!([]));
+    // The other one is a host that agrees on nothing with a plugin.
+    assert_eq!(doc[1]["hosts"][0]["protocol"], Value::Null);
+    let host = &doc[1]["hosts"][1];
+    assert_eq!(
+        host["protocol"],
+        json!({"picked": 9, "plugin": [1, 9], "heph": [1, 13]})
+    );
+    assert_eq!(
+        host["features"],
+        json!({
+            "on": ["driver"],
+            "off": [
+                {"name": "driver.preflight", "side": "plugin", "reason": "predates",
+                 "upgrade": "plugin", "differs_at": null, "effect": "inputs are fetched first"},
+                {"name": "later", "side": "plugin", "reason": "predates",
+                 "upgrade": "heph", "differs_at": null, "effect": null},
+            ],
+            "not_implemented": [],
+        })
     );
 }
 
@@ -441,6 +544,9 @@ fn list_json_keeps_keys() {
         "manifest",
         "assets",
         "local",
+        "status",
+        "refused",
+        "error",
     ];
     for (row, old) in doc
         .as_array()

@@ -3,6 +3,7 @@
 
 pub mod add;
 pub mod check;
+pub mod connection;
 pub mod list;
 pub mod pack;
 
@@ -58,16 +59,26 @@ pub enum PluginCommands {
     /// `url:` entry with the manifest's checksum to `plugins:`. A plugin
     /// already loaded, or a manifest it refuses, writes nothing.
     ///
+    /// Where `plugins:` pins a release of the plugin that this heph refuses,
+    /// that entry gets the new url and checksum instead, and keeps its
+    /// `options:`, in `.hephconfig` and in the file of each profile in use.
+    ///
     /// Example: `heph tool plugin add https://example.com/v1/node-plugin.json`
     Add(add::Args),
     /// Check a plugin's manifest, then load it and evaluate every module
     ///
     /// Runs everything `pack` checks (the known `os`, `arch` and `encoding`
-    /// lists included) on a plugin directory, its manifest or a published
-    /// manifest's url, and lists the platforms each asset covers. Then loads
+    /// lists included) on a plugin, and lists the platforms each asset covers.
+    /// A bare name is a plugin of `plugins:`, checked with its `options:`, or
+    /// else a path (`./node` is always the path); a plugin's directory, its
+    /// manifest and a published manifest's url work too. Then loads
     /// the plugin into an empty workspace, fetching a `url` manifest's
     /// start-up assets and no other, and evaluates every module of a
     /// Starlark plugin; the first error names its `@<name>/<relpath>:<line>`.
+    ///
+    /// Says what the plugin's connection to this heph is like: `ok`, or
+    /// `partial` with each feature that is off, why, what comes of it and what
+    /// to do. A plugin that this heph refuses is an error, and exits 1.
     ///
     /// Example: `heph tool plugin check plugins/node --json`
     Check(check::Args),

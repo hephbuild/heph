@@ -493,10 +493,17 @@ mod tests {
             "CacheBackendRow" => Derived(tool::plugin::list::CacheBackendRow::__OUTPUT_SHAPE),
             "HttpsHostRow" => Derived(tool::plugin::list::HttpsHostRow::__OUTPUT_SHAPE),
             "HostRow" => Derived(tool::plugin::list::HostRow::__OUTPUT_SHAPE),
+            "RefusedRow" => Derived(tool::plugin::connection::RefusedRow::__OUTPUT_SHAPE),
+            "ProtocolRow" => Derived(tool::plugin::connection::ProtocolRow::__OUTPUT_SHAPE),
+            "FeaturesRow" => Derived(tool::plugin::connection::FeaturesRow::__OUTPUT_SHAPE),
+            "FeatureOffRow" => Derived(tool::plugin::connection::FeatureOffRow::__OUTPUT_SHAPE),
+            "NotImplementedRow" => {
+                Derived(tool::plugin::connection::NotImplementedRow::__OUTPUT_SHAPE)
+            }
             "AssetRow" => Derived(tool::plugin::list::AssetRow::__OUTPUT_SHAPE),
             "PackFileRow" => Derived(tool::plugin::pack::PackFileRow::__OUTPUT_SHAPE),
             "CheckAsset" => Derived(tool::plugin::check::CheckAsset::__OUTPUT_SHAPE),
-            "CheckError" => Derived(tool::plugin::check::CheckError::__OUTPUT_SHAPE),
+            "ErrorRow" => Derived(tool::plugin::connection::ErrorRow::__OUTPUT_SHAPE),
             // `impl Serialize for StatusItem`: an unresolved package has no
             // path, addr or output, but a package and an error.
             "StatusItem" => Hand(&[
@@ -545,6 +552,9 @@ mod tests {
             "ClientUnreachable" => {
                 Derived(crate::commands::run_json::ClientUnreachable::__OUTPUT_SHAPE)
             }
+            "PluginFeatureAbsent" => {
+                Derived(crate::commands::run_json::PluginFeatureAbsent::__OUTPUT_SHAPE)
+            }
             "ClientEndpointKind" => {
                 Derived(crate::commands::run_json::ClientEndpointKind::__OUTPUT_SHAPE)
             }
@@ -578,8 +588,17 @@ mod tests {
             "ExplainRow" => Derived(crate::engine::file_view::ExplainRow::__OUTPUT_SHAPE),
             "ExplainCode" => Derived(crate::engine::file_view::ExplainCode::__OUTPUT_SHAPE),
             "PatternRow" => Derived(crate::engine::file_view::PatternRow::__OUTPUT_SHAPE),
+            "KeyReference" => Derived(crate::engine::key_record::KeyReference::__OUTPUT_SHAPE),
+            "KeyReferenceKind" => {
+                Derived(crate::engine::key_record::KeyReferenceKind::__OUTPUT_SHAPE)
+            }
+            "KeyOutput" => Derived(crate::engine::key_record::KeyOutput::__OUTPUT_SHAPE),
+            "KeyPath" => Derived(crate::engine::key_record::KeyPath::__OUTPUT_SHAPE),
+            "KeyPathKind" => Derived(crate::engine::key_record::KeyPathKind::__OUTPUT_SHAPE),
             "KeyRecord" => Derived(crate::engine::key_record::KeyRecord::__OUTPUT_SHAPE),
             "KeyMode" => Derived(crate::engine::key_record::KeyMode::__OUTPUT_SHAPE),
+            "KeyStaging" => Derived(crate::engine::key_record::KeyStaging::__OUTPUT_SHAPE),
+            "KeyRole" => Derived(crate::engine::key_record::KeyRole::__OUTPUT_SHAPE),
             "KeyedOn" => Derived(crate::engine::key_record::KeyedOn::__OUTPUT_SHAPE),
             "KeyVia" => Derived(crate::engine::key_record::KeyVia::__OUTPUT_SHAPE),
             "ViaReason" => Derived(crate::engine::key_record::ViaReason::__OUTPUT_SHAPE),
@@ -1024,6 +1043,12 @@ mod tests {
                 ("client_unreachable.endpoint", "string"),
                 ("client_unreachable.runner", "string"),
                 ("client_unreachable.reason", "string"),
+                ("plugin_feature_absent", "object?"),
+                ("plugin_feature_absent.plugin", "string"),
+                ("plugin_feature_absent.version", "string?"),
+                ("plugin_feature_absent.feature", "string"),
+                ("plugin_feature_absent.reason", "string"),
+                ("plugin_feature_absent.upgrade", "string?"),
                 ("family_unbound", "object?"),
                 ("family_unbound.missing", "[string]"),
                 ("family_unbound.attach", "[string]"),
@@ -1049,6 +1074,8 @@ mod tests {
                 ("client_unreachable", "object?"),
                 ("client_unreachable.kind", "\"helper_socket\""),
                 ("client_unreachable.reason", "string"),
+                ("plugin_feature_absent", "object?"),
+                ("plugin_feature_absent.feature", "string"),
             ] {
                 assert!(
                     kinds(lines, "inspect failure", field)

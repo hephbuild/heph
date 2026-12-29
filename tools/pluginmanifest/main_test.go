@@ -10,17 +10,16 @@ import (
 	"testing"
 )
 
-// fakeHeph writes a `heph` that answers `tool probe-native` with abi and kinds,
-// and records its arguments to <dir>/args.
-func fakeHeph(t *testing.T, abi string, kinds []string) (bin, argsFile string) {
+// drives is the probe's answer for a library with a driver.
+const drives = `{"requires":{"protocol":[1,1]},"kinds":["drivers"]}`
+
+// fakeHeph writes a `heph` that answers `tool probe-native` with answer, and
+// records its arguments to <dir>/args.
+func fakeHeph(t *testing.T, answer string) (bin, argsFile string) {
 	t.Helper()
 	dir := t.TempDir()
 	argsFile = filepath.Join(dir, "args")
-	ks, err := json.Marshal(kinds)
-	if err != nil {
-		t.Fatal(err)
-	}
-	script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$@\" > %q\necho '{\"abi\":\"%s\",\"kinds\":%s}'\n", argsFile, abi, ks)
+	script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$@\" > %q\necho '%s'\n", argsFile, answer)
 	bin = filepath.Join(dir, "heph")
 	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
@@ -42,8 +41,8 @@ func hostExt() string {
 	return "so"
 }
 
-// pluginmanifest_contract, the Go half: `requires` is the ABI the probe
-// reads from the library, `entries` are its kinds, each naming `lib`; a
+// pluginmanifest_contract, the Go half: `requires` is what the probe says of
+// the library, `entries` are its kinds, each naming `lib`; a
 // library with a `.zst` beside it is published as that (`encoding: zstd`,
 // the compressed bytes' checksum), one without is plain; urls are relative;
 // the probe loads this machine's plain library with the options given. The
@@ -61,7 +60,7 @@ func TestPluginmanifestContract(t *testing.T) {
 	writeFile(t, filepath.Join(dir, other), "other")
 	writeFile(t, filepath.Join(dir, "unrelated.so"), "x")
 
-	heph, argsFile := fakeHeph(t, "0.24.1", []string{"providers", "drivers", "functions"})
+	heph, argsFile := fakeHeph(t, `{"requires":{"protocol":[1,2]},"kinds":["providers","drivers","functions"]}`)
 	b, err := generate(config{
 		heph: heph, options: `{"gotool":"host"}`, name: "x", version: "1.2.3",
 		fromDir: dir, prefix: "heph-x-plugin",
@@ -77,7 +76,7 @@ func TestPluginmanifestContract(t *testing.T) {
 	if m.Manifest != 1 || m.Name != "x" || m.Version != "1.2.3" {
 		t.Errorf("header: %+v", m)
 	}
-	if m.Host != (host{Name: "core.native", Requires: "0.24.1"}) {
+	if m.Host.Name != "core.native" || fmt.Sprint(m.Host.Requires) != "map[protocol:[1 2]]" {
 		t.Errorf("host: %+v", m.Host)
 	}
 	want := map[string]string{"providers": "lib", "drivers": "lib", "functions": "lib"}
@@ -122,7 +121,7 @@ func TestPluginmanifestContract(t *testing.T) {
 func TestLocalInstall(t *testing.T) {
 	dir := t.TempDir()
 	writeFile(t, filepath.Join(dir, "heph-x-plugin.so"), "lib")
-	heph, argsFile := fakeHeph(t, "0.24.0", []string{"drivers"})
+	heph, argsFile := fakeHeph(t, drives)
 	b, err := generate(config{heph: heph, name: "x", local: "heph-x-plugin.so", out: filepath.Join(dir, "m.json")})
 	if err != nil {
 		t.Fatal(err)
@@ -141,24 +140,66 @@ func TestLocalInstall(t *testing.T) {
 	}
 }
 
-// What would publish a wrong or empty manifest is refused: no library for
-// this machine to probe, a probe that fails, a library with no components.
+// The object that a library requires is written as the probe says it, with a key
+// that this tool does not know. An answer that heph would refuse is an error
+// that quotes it.
+func TestRequiresObject(t *testing.T) {
+	const protocol, needs = "requires.protocol is not", "requires.needs is not"
+	for _, c := range []struct{ probe, want, refused string }{
+		{probe: `{"requires":{"protocol":[1,14],"needs":["runtime_read"],"later":{"a":1}},"kinds":["drivers"]}`,
+			want: `{"later":{"a":1},"needs":["runtime_read"],"protocol":[1,14]}`},
+		{probe: `{"requires":{"protocol":[2,2],"needs":["a.b_1"]},"kinds":["drivers"]}`,
+			want: `{"needs":["a.b_1"],"protocol":[2,2]}`},
+		{probe: `{"abi":"0.28.1","kinds":["drivers"]}`, refused: protocol},
+		{probe: `{"requires":"0.28.1","kinds":["drivers"]}`, refused: "reading the probe"},
+		{probe: `{"kinds":["drivers"]}`, refused: protocol},
+		{probe: `{"requires":{"protocol":1},"kinds":["drivers"]}`, refused: protocol},
+		{probe: `{"requires":{"protocol":[1]},"kinds":["drivers"]}`, refused: protocol},
+		{probe: `{"requires":{"protocol":[1,2,3]},"kinds":["drivers"]}`, refused: protocol},
+		{probe: `{"requires":{"protocol":[0,1]},"kinds":["drivers"]}`, refused: protocol},
+		{probe: `{"requires":{"protocol":[2,1]},"kinds":["drivers"]}`, refused: protocol},
+		{probe: `{"requires":{"protocol":[1,1.5]},"kinds":["drivers"]}`, refused: protocol},
+		{probe: `{"requires":{"protocol":[1,4294967296]},"kinds":["drivers"]}`, refused: protocol},
+		{probe: `{"requires":{"protocol":[1,"2"]},"kinds":["drivers"]}`, refused: protocol},
+		{probe: `{"requires":{"protocol":[1,1],"needs":null},"kinds":["drivers"]}`, refused: needs},
+		{probe: `{"requires":{"protocol":[1,1],"needs":["Runtime read"]},"kinds":["drivers"]}`, refused: needs},
+		{probe: `{"requires":{"protocol":[1,1],"needs":[1]},"kinds":["drivers"]}`, refused: needs},
+		{probe: `{"requires":{"protocol":[1,1]},"kinds":[]}`, refused: "creates no components"},
+		{probe: `{"requires":{"protocol":[1,1]}}`, refused: "creates no components"},
+	} {
+		heph, _ := fakeHeph(t, c.probe)
+		b, err := generate(config{heph: heph, name: "x", local: "x.so", out: filepath.Join(t.TempDir(), "m.json")})
+		if c.refused != "" {
+			if err == nil || !strings.Contains(err.Error(), c.refused) || !strings.Contains(err.Error(), c.probe) {
+				t.Errorf("%s: %v", c.probe, err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		var m manifest
+		if err := json.Unmarshal(b, &m); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := json.Marshal(m.Host.Requires); string(got) != c.want {
+			t.Errorf("requires: %s, want %s", got, c.want)
+		}
+	}
+}
+
+// What would publish a wrong manifest is refused: no library for this machine
+// to probe, a probe that fails.
 func TestRefusals(t *testing.T) {
 	dir := t.TempDir()
 	writeFile(t, filepath.Join(dir, "heph-x-plugin_plan9_mips.so"), "x")
-	heph, _ := fakeHeph(t, "0.24.0", []string{"drivers"})
+	heph, _ := fakeHeph(t, drives)
 	if _, err := generate(config{heph: heph, name: "x", fromDir: dir, prefix: "heph-x-plugin"}); err == nil ||
 		!strings.Contains(err.Error(), "the probe loads this machine's") {
 		t.Errorf("no host library: %v", err)
 	}
 
 	writeFile(t, filepath.Join(dir, "heph-x-plugin_"+runtime.GOOS+"_"+runtime.GOARCH+"."+hostExt()), "x")
-	empty, _ := fakeHeph(t, "0.24.0", []string{})
-	if _, err := generate(config{heph: empty, name: "x", fromDir: dir, prefix: "heph-x-plugin"}); err == nil ||
-		!strings.Contains(err.Error(), "creates no components") {
-		t.Errorf("no kinds: %v", err)
-	}
-
 	failing := filepath.Join(t.TempDir(), "heph")
 	writeFile(t, failing, "#!/bin/sh\necho boom >&2\nexit 3\n")
 	if err := os.Chmod(failing, 0o755); err != nil {

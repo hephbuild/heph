@@ -172,8 +172,8 @@ pub enum ToolCommands {
     ///
     /// Example: `heph tool plugin list --json`
     Plugin(plugin::PluginArgs),
-    /// Print a built plugin library's ABI version and component kinds as
-    /// JSON (release tooling: `tools/pluginmanifest`).
+    /// Print what a built plugin library requires of heph and its component
+    /// kinds, as JSON (release tooling: `tools/pluginmanifest`).
     #[command(name = "probe-native", hide = true)]
     ProbeNative(probe_native::Args),
     /// Inspect anonymous usage telemetry
@@ -182,6 +182,43 @@ pub enum ToolCommands {
     ///
     /// Example: `heph tool telemetry status`
     Telemetry(telemetry::TelemetryArgs),
+}
+
+/// Replaces the user's file `link` with `content`, or creates it: a reader
+/// sees the old bytes or the new ones, and a crash leaves one of the two. It
+/// writes a sibling temp file and renames it over the old one. The file keeps
+/// its permissions, and a symlink stays: the file it points to is replaced.
+pub(crate) fn replace_file(link: &std::path::Path, content: &[u8]) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let path = match std::fs::canonicalize(link) {
+        Ok(p) => p,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => link.to_owned(),
+        Err(e) => return Err(e).with_context(|| format!("resolving {}", link.display())),
+    };
+    let dir = path.parent().context("a file is in a directory")?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".heph-tmp.")
+        // A new file's, less the umask.
+        .permissions(std::fs::Permissions::from_mode(0o666))
+        .tempfile_in(dir)
+        .with_context(|| format!("creating a temp file next to {}", path.display()))?;
+    match std::fs::metadata(&path) {
+        Ok(meta) => tmp
+            .as_file()
+            .set_permissions(meta.permissions())
+            .with_context(|| format!("copying the permissions of {}", path.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+    tmp.write_all(content)
+        .and_then(|()| tmp.as_file().sync_all())
+        .with_context(|| format!("writing a temp file for {}", path.display()))?;
+    tmp.persist(&path)
+        .with_context(|| format!("replacing {}", path.display()))?;
+    Ok(())
 }
 
 impl ToolArgs {

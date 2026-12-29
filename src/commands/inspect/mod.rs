@@ -67,6 +67,10 @@ pub enum InspectCommands {
     /// inputs — the key heph uses to decide a cache hit. Does not run the
     /// target.
     ///
+    /// To see why a key moved, `diff` the output of `--inputs` from both
+    /// sides. If only `def_hash` differs, `diff` that of
+    /// `heph inspect def //cmd/server:bin`.
+    ///
     /// Example: `heph inspect hashin //cmd/server:bin`
     Hashin(hashin::Args),
     /// Print a target's output hashes

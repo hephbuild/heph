@@ -70,7 +70,7 @@ fn block_on_draining<F: Future>(
     let out = runtime.block_on(fut);
     // On this runtime, not after it: a cdylib hook's delivery task was
     // spawned here, and dropping the runtime would cancel it. Not after the
-    // ends: one over the new plugin interface is told to finish only here.
+    // ends: one of a loaded plugin is told to finish only here.
     runtime.block_on(async {
         tokio::join!(ends.wait(END_NOTICE_AFTER), hooks.drain(HOOK_DRAIN_BUDGET))
     });
@@ -102,7 +102,7 @@ const HOOK_DRAIN_BUDGET: std::time::Duration = std::time::Duration::from_secs(30
 ///
 /// Held here rather than reached through the engine: the engine has dropped by
 /// the time the command's future resolves. Holding a hook past its engine is
-/// safe because a plugin's library is never unloaded (`load_stable` leaks it).
+/// safe because a plugin's library is never unloaded.
 pub(crate) struct HookDrain(std::sync::Mutex<Vec<Arc<dyn engine::hook::Hook>>>);
 
 impl HookDrain {
@@ -265,7 +265,7 @@ pub fn telemetry_enabled_from_config() -> bool {
     let Ok(root) = engine::get_root() else {
         return true;
     };
-    config_yaml::load_from_root(&root)
+    config_yaml::load_from_root_lenient(&root)
         .map(|f| f.telemetry_enabled())
         .unwrap_or(true)
 }
@@ -561,8 +561,7 @@ pub fn new_engine(
 
 /// [`new_engine`] for a command that must work while a remote cache's
 /// backend plugin is missing: one that uses no cache (`heph auth`, `heph
-/// query`, the graph `inspect`s, `heph log`, `heph tool plugin list` and
-/// `add`, the LSP).
+/// query`, the graph `inspect`s, `heph log`, the LSP).
 /// Such a cache is left out with a warning instead of refusing to start
 /// (D23). Every other cache is kept, so signing in still fetches tools
 /// through them (D13).
@@ -587,7 +586,55 @@ pub fn new_lenient_engine_at(
         session,
         pluginbuildfile::ShadowedChecks::default(),
         engine::MissingBackend::Skip,
+        RefusedPlugins::Fail,
     )
+}
+
+/// [`new_engine`] without the plugins that this heph refuses, which
+/// `Engine::refused_plugins` then has: for `heph tool plugin add`, which a user
+/// gets out of it with. A cache whose backend may have been in such a plugin is
+/// left out too.
+pub fn new_engine_without_refused(
+    global: &super::GlobalOptions,
+    session: &Arc<SessionSlot>,
+    missing: engine::MissingBackend,
+) -> anyhow::Result<(Arc<engine::Engine>, ShutdownTrigger)> {
+    new_engine_at(
+        &workspace_root()?,
+        global,
+        BadEnv::Refuse,
+        Some(session),
+        pluginbuildfile::ShadowedChecks::default(),
+        missing,
+        RefusedPlugins::LeaveOut,
+    )
+}
+
+/// [`new_engine_without_refused`], and without the plugins that do not load for
+/// any other reason, which `Engine::failed_plugins` then has: for `heph tool
+/// plugin list`, which says so of each and runs nothing.
+pub fn new_listing_engine(
+    global: &super::GlobalOptions,
+    session: &Arc<SessionSlot>,
+) -> anyhow::Result<(Arc<engine::Engine>, ShutdownTrigger)> {
+    new_engine_at(
+        &workspace_root()?,
+        global,
+        BadEnv::Refuse,
+        Some(session),
+        pluginbuildfile::ShadowedChecks::default(),
+        engine::MissingBackend::Skip,
+        RefusedPlugins::LeaveOutWithFailed,
+    )
+}
+
+/// What a plugin that this heph refuses does to engine construction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefusedPlugins {
+    Fail,
+    LeaveOut,
+    /// Left out, and so is one that fails for any other reason.
+    LeaveOutWithFailed,
 }
 
 /// [`new_engine`] for `heph validate`: also returns the record the buildfile
@@ -624,6 +671,7 @@ pub fn new_validate_engine_at(
         session,
         shadowed.clone(),
         engine::MissingBackend::Fail,
+        RefusedPlugins::Fail,
     )?;
     Ok((engine, trigger, shadowed))
 }
@@ -638,7 +686,7 @@ pub fn workspace_plugins() -> anyhow::Result<(std::path::PathBuf, Vec<config_yam
 }
 
 /// The workspace root resolved from the cwd.
-fn workspace_root() -> anyhow::Result<std::path::PathBuf> {
+pub fn workspace_root() -> anyhow::Result<std::path::PathBuf> {
     match engine::get_root() {
         Ok(r) => Ok(r),
         Err(inner) => anyhow::bail!("Error: {}", inner),
@@ -724,9 +772,21 @@ fn engine_config(
     bad_env: BadEnv,
     vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
 ) -> anyhow::Result<(config_yaml::ConfigYaml, engine::Config)> {
+    let file = config_yaml::load_from_root(root)?;
+    let config = engine_config_of(&file, root, global, bad_env, vars)?;
+    Ok((file, config))
+}
+
+/// [`engine_config`] of a config that is already read.
+fn engine_config_of(
+    file: &config_yaml::ConfigYaml,
+    root: &std::path::Path,
+    global: &super::GlobalOptions,
+    bad_env: BadEnv,
+    vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> anyhow::Result<engine::Config> {
     // The config file is the all-optional, profile-layered YAML; `resolve`
     // applies every default in one place and yields the engine's runtime config.
-    let file = config_yaml::load_from_root(root)?;
     let mut config = file.resolve(root)?;
 
     // The kill switch for listed facts: every candidate a fact would have
@@ -747,7 +807,7 @@ fn engine_config(
     // like the kill switch above, so the engine never looks at the environment.
     // Parsed against the config's units, which is why they wait until now.
     apply_run_overrides(&mut config.resources, vars, global, bad_env)?;
-    Ok((file, config))
+    Ok(config)
 }
 
 /// Whether building an engine over `file` warns "no plugins configured": an
@@ -773,6 +833,7 @@ fn new_engine_with(
         session,
         shadowed,
         missing,
+        RefusedPlugins::Fail,
     )
 }
 
@@ -796,6 +857,7 @@ pub fn new_rebuildable_engine(
         Some(session),
         pluginbuildfile::ShadowedChecks::default(),
         engine::MissingBackend::Skip,
+        RefusedPlugins::Fail,
     )
 }
 
@@ -819,8 +881,10 @@ fn new_engine_at(
     session: Option<&Arc<SessionSlot>>,
     shadowed: pluginbuildfile::ShadowedChecks,
     missing: engine::MissingBackend,
+    refused: RefusedPlugins,
 ) -> anyhow::Result<(Arc<engine::Engine>, ShutdownTrigger)> {
-    let engine = build_unwired_engine_at(root, global, bad_env, session, shadowed, missing)?;
+    let engine =
+        build_unwired_engine_at(root, global, bad_env, session, shadowed, missing, refused)?;
 
     // Waited for when the command ends, whichever command it is.
     HOOKS.add(engine.hooks());
@@ -839,8 +903,16 @@ fn build_unwired_engine_at(
     session: Option<&Arc<SessionSlot>>,
     shadowed: pluginbuildfile::ShadowedChecks,
     missing: engine::MissingBackend,
+    refused: RefusedPlugins,
 ) -> anyhow::Result<Arc<engine::Engine>> {
-    let (file, config) = engine_config(root, global, bad_env, std::env::vars_os())?;
+    let file = match refused {
+        RefusedPlugins::Fail => config_yaml::load_from_root(root)?,
+        // An entry with no checksum is left out by the load of the plugins.
+        RefusedPlugins::LeaveOut | RefusedPlugins::LeaveOutWithFailed => {
+            config_yaml::load_from_root_lenient(root)?
+        }
+    };
+    let config = engine_config_of(&file, root, global, bad_env, std::env::vars_os())?;
 
     // Point `SIGQUIT` dumps at the resolved home as soon as it is known — before
     // the engine is built and plugins are downloaded and loaded, which is where
@@ -890,9 +962,20 @@ fn build_unwired_engine_at(
             "no plugins configured: `.hephconfig` lists no `plugins:`, so no BUILD file is read and no target can be found; add e.g. `plugins: [{{builtin: buildfile}}]` (`heph tool config-schema` lists every key)"
         );
     }
+    match refused {
+        RefusedPlugins::Fail => {}
+        RefusedPlugins::LeaveOut => e.leave_out_refused_plugins(),
+        RefusedPlugins::LeaveOutWithFailed => e.leave_out_failed_plugins(),
+    }
     e.register_plugins(&file.plugins)?;
     // Every plugin is registered: a remote cache's backend is now known, or
-    // it is missing (D23), fatal or left out as the command chose.
+    // it is missing, fatal or left out as the command chose. It may have
+    // been in a plugin that was left out.
+    let missing = if e.refused_plugins().is_empty() {
+        missing
+    } else {
+        engine::MissingBackend::Skip
+    };
     e.finish_remote_caches(missing)?;
     // Telemetry reports the remote-cache backend kinds (a plugin backend's
     // declared label, never the URIs), known now that every plugin is in.
@@ -1967,6 +2050,7 @@ mod tests {
                     None,
                     pluginbuildfile::ShadowedChecks::default(),
                     engine::MissingBackend::Fail,
+                    RefusedPlugins::Fail,
                 )
                 .expect("production engine");
                 test_host::sees_hello(&e)

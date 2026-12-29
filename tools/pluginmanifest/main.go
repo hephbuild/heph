@@ -2,10 +2,11 @@
 // neither the CI workflow nor the devenv install scripts hand-roll JSON.
 //
 // What the manifest promises is read from the built library, never written by
-// hand: `<heph> tool probe-native <library>` reports the plugin ABI the
-// library exports (the `core.native` host's `requires`) and the component
+// hand: `<heph> tool probe-native <library>` reports what the library requires
+// of heph (the `core.native` host's `requires`, an object) and the component
 // kinds its `create` returns (the `entries`, each naming the `lib` asset). So
-// neither can drift from the library.
+// neither can drift from the library. An answer that heph would refuse in a
+// manifest is an error, and nothing is written.
 //
 // Two modes:
 //
@@ -35,11 +36,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strings"
@@ -52,8 +56,9 @@ const libAsset = "lib"
 const zstdSuffix = ".zst"
 
 type host struct {
-	Name     string `json:"name"`
-	Requires string `json:"requires"`
+	Name string `json:"name"`
+	// Requires is what the probe says, verbatim.
+	Requires map[string]any `json:"requires"`
 }
 
 // variant is one `lib` variant: a url (with its checksum and encoding) or,
@@ -78,8 +83,43 @@ type manifest struct {
 
 // probe is what `heph tool probe-native` prints.
 type probe struct {
-	ABI   string   `json:"abi"`
-	Kinds []string `json:"kinds"`
+	Requires map[string]any `json:"requires"`
+	Kinds    []string       `json:"kinds"`
+}
+
+// featureName is how heph spells what a plugin needs of it.
+var featureName = regexp.MustCompile(`^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*$`)
+
+// check says what heph would refuse in a manifest with p's answer (heph reads
+// it in crates/plugin-abi/src/protocol/requires.rs).
+func (p probe) check() error {
+	protocol, _ := p.Requires["protocol"].([]any)
+	last := 1.0
+	for _, n := range protocol {
+		n, ok := n.(float64)
+		if !ok || n != math.Trunc(n) || n < last || n > math.MaxUint32 {
+			protocol = nil
+			break
+		}
+		last = n
+	}
+	if len(protocol) != 2 {
+		return errors.New("requires.protocol is not the lowest and the highest number it speaks")
+	}
+	if needs, there := p.Requires["needs"]; there {
+		names, ok := needs.([]any)
+		for _, name := range names {
+			name, isString := name.(string)
+			ok = ok && isString && featureName.MatchString(name)
+		}
+		if !ok {
+			return errors.New("requires.needs is not a list of features")
+		}
+	}
+	if len(p.Kinds) == 0 {
+		return errors.New("it creates no components")
+	}
+	return nil
 }
 
 type config struct {
@@ -154,9 +194,6 @@ func generate(c config) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(p.Kinds) == 0 {
-		return nil, fmt.Errorf("%s creates no components", probed)
-	}
 	entries := make(map[string]string, len(p.Kinds))
 	for _, k := range p.Kinds {
 		entries[k] = libAsset
@@ -166,7 +203,7 @@ func generate(c config) ([]byte, error) {
 		Manifest: 1,
 		Name:     c.name,
 		Version:  c.version,
-		Host:     host{Name: "core.native", Requires: p.ABI},
+		Host:     host{Name: "core.native", Requires: p.Requires},
 		Entries:  entries,
 		Assets:   map[string][]variant{libAsset: lib},
 	}
@@ -177,7 +214,7 @@ func generate(c config) ([]byte, error) {
 	return append(b, '\n'), nil
 }
 
-// runProbe asks heph what the library at lib exports.
+// runProbe asks heph what the library at lib requires and creates.
 func runProbe(heph, options, lib string) (probe, error) {
 	args := []string{"tool", "probe-native"}
 	if options != "" {
@@ -191,12 +228,13 @@ func runProbe(heph, options, lib string) (probe, error) {
 	if err != nil {
 		return probe{}, fmt.Errorf("%s %s: %w\n%s", heph, strings.Join(args, " "), err, stderr.String())
 	}
+	out = bytes.TrimSpace(out)
 	var p probe
 	if err := json.Unmarshal(out, &p); err != nil {
-		return probe{}, fmt.Errorf("reading the probe of %s: %w (got %q)", lib, err, out)
+		return probe{}, fmt.Errorf("reading the probe of %s: %w (got %s)", lib, err, out)
 	}
-	if p.ABI == "" {
-		return probe{}, fmt.Errorf("the probe of %s reports no ABI (got %q)", lib, out)
+	if err := p.check(); err != nil {
+		return probe{}, fmt.Errorf("no manifest for %s: %w (got %s)", lib, err, out)
 	}
 	return p, nil
 }
