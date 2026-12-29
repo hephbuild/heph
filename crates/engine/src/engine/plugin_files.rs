@@ -301,7 +301,7 @@ impl PluginFiles {
             .map_err(|err| anyhow::anyhow!("{err}"))?;
         let out_path = out_path(plugin, &parsed);
         let source: Arc<dyn Source> = match &selected.source {
-            ResolvedSource::Local { path: root, .. } => {
+            ResolvedSource::Local { path: root } => {
                 return Ok(Plan::Local(LocalFile {
                     plugin: plugin.to_owned(),
                     path: parsed,
@@ -309,8 +309,8 @@ impl PluginFiles {
                     out_path,
                 }));
             }
-            ResolvedSource::Url(url) => Arc::new(HttpSource::new(url.fetch_url())),
-            ResolvedSource::File { path, .. } => Arc::new(FileSource::new(path)),
+            ResolvedSource::Url(url) => Arc::new(HttpSource::new(url.as_str())),
+            ResolvedSource::File { path } => Arc::new(FileSource::new(path)),
         };
         let variant = stored_variant(selected.variant)
             .context("internal: a stored variant with no known encoding")?;

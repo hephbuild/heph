@@ -34,10 +34,7 @@ pub use path::{AssetKind, PathKindError, PluginPath, PluginPathError, is_asset_n
 use serde::Deserialize;
 use serde::de::{DeserializeOwned, Deserializer, Error as _};
 use serde_json::Value as Json;
-pub use url::{
-    AssetUrl, LocalPathError, ManifestBase, ResolvedSource, UrlError, UrlForm, check_url,
-    classify_url, redact_url, resolve_url,
-};
+pub use url::{ManifestBase, ResolvedSource, check_url, resolve_url};
 
 /// The manifest format this heph reads.
 pub const FORMAT_VERSION: u64 = 1;
@@ -513,7 +510,7 @@ pub struct Selected<'m> {
 }
 
 impl Selected<'_> {
-    /// `asset <name> (<as written> → <resolved>)`, for messages.
+    /// `asset <name> (<url or path>)`, for messages.
     pub fn label(&self) -> String {
         self.source.label(self.name)
     }
@@ -645,8 +642,12 @@ fn check_assets(assets: &BTreeMap<String, Asset>, origin: ManifestOrigin) -> Res
                 continue;
             };
             any_local = true;
-            url::check_local_path(path)
-                .map_err(|e| format!("asset {name} local {} {e}", quoted(path)))?;
+            if !url::is_local_path(path) {
+                return Err(format!(
+                    "asset {name} local {} is not a path inside the manifest's directory",
+                    quoted(path)
+                ));
+            }
         }
     }
     if any_local && origin == ManifestOrigin::Url {
@@ -856,7 +857,8 @@ impl Manifest {
                         quoted(encoding)
                     ))
                 })?;
-                let source = resolve_url(url, base).map_err(|e| self.err(e.message(name, url)))?;
+                let source = resolve_url(url, base)
+                    .map_err(|e| self.err(format!("asset {name} url {e}")))?;
                 (Some(known), source)
             }
             VariantSource::Local { path } => {
@@ -864,7 +866,6 @@ impl Manifest {
                     return Err(self.err(LOCAL_IN_URL_MANIFEST));
                 };
                 let source = ResolvedSource::Local {
-                    written: path.clone(),
                     path: url::resolve_local(path, manifest),
                 };
                 (None, source)
@@ -910,19 +911,21 @@ impl Manifest {
                 continue;
             };
             known("encoding", encoding, &Encoding::ALL.map(|e| e.as_str()))?;
-            match base {
-                Some(base) => resolve_url(url, base).map(|_| ()),
-                None => check_url(url).map(|_| ()),
+            let bad_url = |e| self.err(format!("asset {name} url {e}"));
+            let absolute = check_url(url).map_err(bad_url)?;
+            if let Some(base) = base {
+                resolve_url(url, base).map_err(bad_url)?;
             }
-            .map_err(|e| self.err(e.message(name, url)))?;
-            if let Ok(UrlForm::Absolute { scheme: "http" }) = classify_url(url) {
+            if let Some(url) = absolute
+                && url.scheme() == "http"
+            {
                 warnings.push(PublishWarning {
                     asset: name.clone(),
                     message: format!(
                         "warning: {}",
                         self.err(format!(
                             "asset {name} url {} uses plain http; publish it over https",
-                            quoted(&redact_url(url))
+                            quoted(&hcore::redact::redact_url(url.as_str()))
                         ))
                     ),
                 });

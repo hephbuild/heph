@@ -87,12 +87,12 @@ impl PluginAssetReader {
                 .select_asset(&name, &loaded.platform, &loaded.base)
                 .map_err(|err| anyhow::anyhow!("{err}"))?;
             let source: Arc<dyn Source> = match &selected.source {
-                ResolvedSource::Local { path, .. } => {
+                ResolvedSource::Local { path } => {
                     let path = path.clone();
                     return local_tree(plugin, name, path).await;
                 }
-                ResolvedSource::Url(url) => Arc::new(HttpSource::new(url.fetch_url())),
-                ResolvedSource::File { path, .. } => Arc::new(FileSource::new(path)),
+                ResolvedSource::Url(url) => Arc::new(HttpSource::new(url.as_str())),
+                ResolvedSource::File { path } => Arc::new(FileSource::new(path)),
             };
             let variant = stored_variant(selected.variant)
                 .context("internal: a stored variant with no known encoding")?;

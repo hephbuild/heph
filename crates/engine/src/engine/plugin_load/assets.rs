@@ -128,10 +128,9 @@ pub(super) fn read_url_manifest(
     checksum: &str,
 ) -> anyhow::Result<Vec<u8>> {
     let variant = url_manifest_variant(url, checksum)?;
-    let file = url.rsplit('/').next().unwrap_or(url);
     let source = ProgressSource {
         url,
-        label: format!("plugin manifest {file}"),
+        label: manifest_label(url),
         downloads,
         backoff: DOWNLOAD_BACKOFF,
     };
@@ -141,6 +140,13 @@ pub(super) fn read_url_manifest(
         .map(|f| held.path_of(f))
         .with_context(|| format!("stored manifest {} has no file", held.key()))?;
     std::fs::read(&path).with_context(|| format!("read stored manifest {}", path.display()))
+}
+
+/// What the progress line calls a `url:` manifest: its file name.
+pub(super) fn manifest_label(url: &str) -> String {
+    let shown = hfetch::redact_url(url);
+    let file = shown.rsplit('/').next().unwrap_or(&shown);
+    format!("plugin manifest {file}")
 }
 
 /// How a `url:` manifest is stored: an `identity` file keyed by its
@@ -208,14 +214,14 @@ fn fetch_selected(
     s: &Selected<'_>,
 ) -> anyhow::Result<TreeHold> {
     let source: Box<dyn Source + '_> = match &s.source {
-        ResolvedSource::Local { path, .. } => return Ok(TreeHold::Local(path.clone())),
+        ResolvedSource::Local { path } => return Ok(TreeHold::Local(path.clone())),
         ResolvedSource::Url(url) => Box::new(ProgressSource {
-            url: url.fetch_url(),
+            url: url.as_str(),
             label: format!("plugin {} {}", m.name, s.name),
             downloads,
             backoff: DOWNLOAD_BACKOFF,
         }),
-        ResolvedSource::File { path, .. } => Box::new(hplugin_store::FileSource::new(path)),
+        ResolvedSource::File { path } => Box::new(hplugin_store::FileSource::new(path)),
     };
     let VariantSource::Url {
         checksum,

@@ -30,6 +30,21 @@ fn resolve_path_expands_tilde_and_anchors_relatives() {
     assert_eq!(resolve_path("~bob/x", base), base.join("~bob/x"));
 }
 
+/// The progress line names the manifest's file, without the url's secrets.
+#[test]
+fn manifest_label_hides_secrets() {
+    for (url, want) in [
+        ("https://h/r/p.json", "p.json"),
+        ("https://u:s3cret@h/r/p.json?sig=s3cret/s3cret", "p.json"),
+        ("https://u:s3cret?w@h/p.json", "<redacted>"),
+    ] {
+        assert_eq!(
+            assets::manifest_label(url),
+            format!("plugin manifest {want}")
+        );
+    }
+}
+
 /// The old URL-keyed dylib cache goes, whole; a missing one is no error.
 #[test]
 fn legacy_plugin_cache_removed() {

@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 use serde_json::json;
 
@@ -381,19 +381,33 @@ fn local_assets() {
         )
     );
     let base = ManifestBase::Path(PathBuf::from("/repo/dev/p.json"));
-    for (written, want) in [(".", "/repo/dev"), ("./a/b", "/repo/dev/a/b")] {
+    for (written, want) in [
+        (".", "/repo/dev"),
+        ("a", "/repo/dev/a"),
+        ("./a/./b/", "/repo/dev/a/b"),
+        ("..a/b..", "/repo/dev/..a/b.."),
+        ("%2e%2e/a", "/repo/dev/%2e%2e/a"),
+    ] {
         let m = parse_with(&local(written), ManifestOrigin::Path).unwrap();
         let s = m.select_startup(&Platform::host(), &base).unwrap();
-        assert_eq!(
-            s[0].label(),
-            format!("asset src ({written} \u{2192} {want})")
-        );
+        assert_eq!(s[0].label(), format!("asset src ({want})"));
     }
-    // A local path stays inside the manifest's directory (I19).
-    for bad in ["../..", "a/../../b", "/abs", ""] {
+    // A local path stays inside the manifest's directory (I19), at parse and
+    // if one is resolved unparsed.
+    for bad in ["", "..", "../b", "a/..", "a/../../b", "./../b", "/", "/abs"] {
+        assert_eq!(
+            parse_with(&local(bad), ManifestOrigin::Path)
+                .unwrap_err()
+                .to_string(),
+            pre(&format!(
+                "asset src local \"{bad}\" is not a path inside the manifest's directory"
+            ))
+        );
+        let resolved = url::resolve_local(bad, Path::new("/repo/dev/p.json"));
         assert!(
-            parse_with(&local(bad), ManifestOrigin::Path).is_err(),
-            "{bad:?}"
+            resolved.starts_with("/repo/dev")
+                && !resolved.components().any(|c| c == Component::ParentDir),
+            "{bad:?}: {resolved:?}"
         );
     }
     let mut v = local(".");
@@ -404,6 +418,209 @@ fn local_assets() {
             .to_string(),
         pre("a manifest's assets are all url or all local")
     );
+}
+
+/// The url or path the asset at `url` is fetched from.
+fn resolve(url: &str, base: &ManifestBase) -> Result<String, String> {
+    resolve_url(url, base).map(|source| match source {
+        ResolvedSource::Url(url) => url.into(),
+        ResolvedSource::File { path } | ResolvedSource::Local { path } => {
+            path.display().to_string()
+        }
+    })
+}
+
+#[test]
+fn relative_url_in_a_url_manifest() {
+    let pinned = "https://h/rel/v1/p.json";
+    for (base, url, want) in [
+        (pinned, "a.tar", "https://h/rel/v1/a.tar"),
+        (pinned, "./a.tar", "https://h/rel/v1/a.tar"),
+        (pinned, "x/y/a.tar", "https://h/rel/v1/x/y/a.tar"),
+        (pinned, "x/../a.tar", "https://h/rel/v1/a.tar"),
+        (pinned, "../v0/a.tar", "https://h/rel/v0/a.tar"),
+        (pinned, "%2e%2e/a.tar", "https://h/rel/a.tar"),
+        // The root is as far up as `..` goes.
+        (pinned, "../../../a.tar", "https://h/a.tar"),
+        (pinned, "/a.tar", "https://h/a.tar"),
+        (pinned, "//cdn/a.tar", "https://cdn/a.tar"),
+        (pinned, "a%20b.tar", "https://h/rel/v1/a%20b.tar"),
+        (pinned, "a b.tar", "https://h/rel/v1/a%20b.tar"),
+        (pinned, "./@s/a:b.tar", "https://h/rel/v1/@s/a:b.tar"),
+        (pinned, "a.tar?sig=x", "https://h/rel/v1/a.tar?sig=x"),
+        // The base's query and fragment are its own.
+        ("https://h/d/p.json?t=/x/y", "a.tar", "https://h/d/a.tar"),
+        ("https://h/d/p.json#x/y", "a.tar", "https://h/d/a.tar"),
+        // Its credentials go to its own host alone.
+        ("https://u:pw@h/p.json", "a.tar", "https://u:pw@h/a.tar"),
+        ("https://u:pw@h/p.json", "//cdn/a.tar", "https://cdn/a.tar"),
+        ("https://[::1]:8080/p.json", "a", "https://[::1]:8080/a"),
+        ("https://h", "a.tar", "https://h/a.tar"),
+        ("https://h/x/../d/p.json", "../a.tar", "https://h/a.tar"),
+    ] {
+        let base = ManifestBase::Url(base.to_owned());
+        assert_eq!(
+            resolve(url, &base).as_deref(),
+            Ok(want),
+            "{url} at {base:?}"
+        );
+    }
+}
+
+#[test]
+fn relative_url_in_a_path_manifest() {
+    let plain = "/repo/dist/p.json";
+    for (manifest, url, want) in [
+        (plain, "a.tar", "/repo/dist/a.tar"),
+        (plain, "x/y/a.tar", "/repo/dist/x/y/a.tar"),
+        (plain, "../x/a.tar", "/repo/x/a.tar"),
+        (plain, "../../../a.tar", "/a.tar"),
+        (plain, "/a.tar", "/a.tar"),
+        (plain, "a%20b.tar", "/repo/dist/a b.tar"),
+        (plain, "a b.tar", "/repo/dist/a b.tar"),
+        (plain, "a.tar?x=1", "/repo/dist/a.tar"),
+        ("/repo/dev/../dist/p.json", "a.tar", "/repo/dist/a.tar"),
+        ("/repo/dev/../p.json", "../a.tar", "/a.tar"),
+        // What a url gives a meaning is part of a directory's name here.
+        ("/r e/a%20b?c#d/p.json", "a.tar", "/r e/a%20b?c#d/a.tar"),
+        (
+            "/repo/\u{e9}/p.json",
+            "\u{e9}.tar",
+            "/repo/\u{e9}/\u{e9}.tar",
+        ),
+    ] {
+        let base = ManifestBase::Path(PathBuf::from(manifest));
+        assert_eq!(
+            resolve(url, &base).as_deref(),
+            Ok(want),
+            "{url} at {base:?}"
+        );
+        let absolute = resolve("https://h/a", &base);
+        assert_eq!(absolute.as_deref(), Ok("https://h/a"), "{base:?}");
+    }
+    let base = ManifestBase::Path(PathBuf::from(plain));
+    assert!(resolve("//host/a.tar", &base).is_err(), "no such file");
+}
+
+#[test]
+fn absolute_urls() {
+    for (url, want) in [
+        ("https://h/a.tar", "https://h/a.tar"),
+        ("http://h/a.tar", "http://h/a.tar"),
+        ("HTTPS://H/a.tar", "https://h/a.tar"),
+        ("https://u:pw@h/a?sig=x", "https://u:pw@h/a?sig=x"),
+    ] {
+        assert_eq!(resolve(url, &url_base()).as_deref(), Ok(want), "{url}");
+    }
+    for (url, scheme) in [
+        ("ftp://u:s3cret@h/a", "ftp"),
+        ("ST://bucket/a?sig=s3cret", "st"),
+    ] {
+        assert_eq!(
+            check_url(url),
+            Err(format!(
+                "scheme \"{scheme}\" is not known to this heph; upgrade heph"
+            )),
+            "{url}"
+        );
+    }
+}
+
+/// The message names the asset and never quotes the url: nothing says which
+/// part of it is the secret.
+#[test]
+fn malformed_urls_are_refused_unquoted() {
+    for url in [
+        "",
+        "file:///a.tar",
+        "c:/x",
+        "https://",
+        "https://h:port/a",
+        "https://u:s3cret?w@h/a",
+        "https://u:s3cret#w@h/a",
+        // An absolute url without its scheme, not a file name.
+        "me:s3cret@h/a",
+        "ghp_x:s3cret@h/a",
+        "s3cret@h/a",
+        "ghp_x?s3cret@h/a",
+        "h_1:80/a",
+    ] {
+        let m = parse(&with(base(), "/assets/src/0/url", json!(url))).unwrap();
+        let want = pre(
+            "asset src url is not valid; write an https url, or a path relative to the manifest",
+        );
+        let at_load = m.select_startup(&Platform::host(), &url_base());
+        assert_eq!(at_load.unwrap_err().to_string(), want, "{url:?}");
+        let at_publish = m.check_publishable(None);
+        assert_eq!(at_publish.unwrap_err().to_string(), want, "{url:?}");
+    }
+}
+
+/// What is shown of a url that is fetched.
+#[test]
+fn labels_and_warnings_hide_secrets() {
+    let pinned = ManifestBase::Url("https://u:s3cret@h/rel/p.json?t=s3cret".into());
+    for (url, shown) in [
+        ("a.tar", "https://h/rel/a.tar"),
+        ("a.tar?sig=s3cret#s3cret", "https://h/rel/a.tar"),
+        ("//me:s3cret@cdn/a.tar", "https://cdn/a.tar"),
+        ("http://me:s3cret@cdn/a.tar?sig=s3cret", "http://cdn/a.tar"),
+    ] {
+        let m = parse(&with(base(), "/assets/src/0/url", json!(url))).unwrap();
+        let s = m.select_startup(&Platform::host(), &pinned).unwrap();
+        assert_eq!(s[0].label(), format!("asset src ({shown})"));
+        let warnings: Vec<String> = m
+            .check_publishable(Some(&pinned))
+            .unwrap()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let want = pre(&format!(
+            "asset src url \"{shown}\" uses plain http; publish it over https"
+        ));
+        let want = url.starts_with("http:").then(|| format!("warning: {want}"));
+        assert_eq!(warnings, Vec::from_iter(want), "{url}");
+    }
+}
+
+/// A url is checked on the variant this platform selects, and on every one
+/// before publishing.
+#[test]
+fn url_checked_on_selected_variant() {
+    let mut v = native();
+    v["assets"]["lib"][0]["url"] = json!("ftp://b/a");
+    v["assets"]["protoc"] = json!([
+        {"os": "darwin", "arch": "arm64", "checksum": SUM, "url": "c:/x"},
+        {"os": "linux", "arch": "amd64", "checksum": SUM, "url": "ok"}
+    ]);
+    let m = parse(&v).unwrap();
+    let linux = Platform::new("linux", "amd64");
+    m.select_startup(&linux, &url_base()).unwrap();
+    m.select_asset("protoc", &linux, &url_base()).unwrap();
+    let darwin = Platform::new("darwin", "arm64");
+    let e = m.select_startup(&darwin, &url_base()).unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        pre("asset lib url scheme \"ftp\" is not known to this heph; upgrade heph")
+    );
+    assert!(m.select_asset("protoc", &darwin, &url_base()).is_err());
+    assert!(m.check_publishable(None).is_err());
+}
+
+/// A mirrored release directory keeps its manifest's bytes: the same parsed
+/// manifest resolves against each base.
+#[test]
+fn same_bytes_under_two_bases() {
+    let m = parse(&base()).unwrap();
+    for (pinned, want) in [
+        ("https://a/r/p.json", "https://a/r/x.tar.zst"),
+        ("https://b/m/n/p.json", "https://b/m/n/x.tar.zst"),
+    ] {
+        let s = m
+            .select_startup(&Platform::host(), &ManifestBase::Url(pinned.into()))
+            .unwrap();
+        assert_eq!(s[0].label(), format!("asset src ({want})"));
+    }
 }
 
 #[test]

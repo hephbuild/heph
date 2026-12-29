@@ -12,16 +12,26 @@ use std::borrow::Cow;
 /// The userinfo is credential material, and a presigned URL (an object
 /// store's signature, a CDN token, the URL a release asset redirects to)
 /// carries its credential in the query, so no error or log quotes a URL any
-/// other way (I7). Text that does not parse as a
-/// URL with a host (`u:p@h/x` parses as scheme `u`) is cut at its first `?` or
-/// `#`, and to what follows its last `@`.
+/// other way (I7).
+///
+/// What is not a URL with a host is `<redacted>`: nothing says which part of
+/// it is the secret. Only text with no scheme that holds none of `@`, `?` and
+/// `#` (a relative path, a `${read://…}` reference) is shown as written.
 pub fn redact_url(url: &str) -> Cow<'_, str> {
-    let mut parsed = match url::Url::parse(url) {
-        Ok(parsed) if parsed.has_host() => parsed,
-        _ => {
-            let cut = url.split(['?', '#']).next().unwrap_or(url);
-            return Cow::Borrowed(cut.rsplit('@').next().unwrap_or(cut));
+    use url::{ParseError, Position, Url};
+    let mut parsed = match Url::parse(url) {
+        // In `https://tok?x@h/a` the host is `tok`, the start of a password.
+        Ok(parsed)
+            if parsed.has_host()
+                && !(matches!(parsed.path(), "" | "/")
+                    && parsed[Position::AfterPath..].contains('@')) =>
+        {
+            parsed
         }
+        Err(ParseError::RelativeUrlWithoutBase) if !url.contains(['@', '?', '#']) => {
+            return Cow::Borrowed(url);
+        }
+        _ => return Cow::Borrowed("<redacted>"),
     };
     if parsed.query().is_none()
         && parsed.fragment().is_none()
@@ -60,11 +70,10 @@ mod tests {
             ("https://h.example/a#tok=s3cr3t", "https://h.example/a"),
             ("https://u:s3cr3t@h.example/a", "https://h.example/a"),
             ("https://s3cr3t@h.example/a", "https://h.example/a"),
-            ("not a url?sig=s3cr3t", "not a url"),
-            ("u:s3cr3t@h.example/a", "h.example/a"),
-            ("//u:s3cr3t@h.example/a?q=1", "h.example/a"),
-            ("${read://tools:tool_url}", "${read://tools:tool_url}"),
-            ("", ""),
+            // An `@` in the path is no userinfo.
+            ("https://h.example/@s/a?q=1", "https://h.example/@s/a"),
+            ("https:/u:s3cr3t@h.example/a", "https://h.example/a"),
+            ("st://u:s3cr3t@bucket/a?q=1", "st://bucket/a"),
         ] {
             assert_eq!(redact_url(url), want, "{url}");
         }
@@ -72,5 +81,40 @@ mod tests {
             redact_url("https://h.example/a"),
             std::borrow::Cow::Borrowed(_)
         ));
+    }
+
+    /// Nothing says which part of these is the secret, so none is shown.
+    #[test]
+    fn a_malformed_url_is_not_shown() {
+        for url in [
+            // A `?`, `#` or `/` in the password ends the host early.
+            "https://u:s3cr3t?w@h.example/a",
+            "https://u:s3cr3t#w@h.example/a",
+            "https://u:s3cr3t/w@h.example/a",
+            "https://s3cr3t?w@h.example/a",
+            "https://u:123#s3cr3t@h.example/a",
+            "https://u:s3cr3t",
+            "https://u:s3cr3t@",
+            "https://u:s3cr3t@h.example:port/a",
+            "https://u:s3cr3t@h ex/a",
+            "u:s3cr3t@h.example/a",
+            "u_n:s3cr3t@h.example/a",
+            "u:s3cr3t",
+            "//u:s3cr3t@h.example/a?q=1",
+            "not a url?sig=s3cr3t",
+            "a#s3cr3t",
+            "${read://tools:tool_url}?sig=s3cr3t",
+        ] {
+            assert_eq!(redact_url(url), "<redacted>", "{url}");
+        }
+    }
+
+    /// Text with no scheme and none of `@`, `?` and `#` holds no userinfo,
+    /// query or fragment.
+    #[test]
+    fn text_that_is_no_url_is_shown() {
+        for text in ["", "a/b", "not a url", "${read://tools:tool_url}"] {
+            assert_eq!(redact_url(text), text);
+        }
     }
 }

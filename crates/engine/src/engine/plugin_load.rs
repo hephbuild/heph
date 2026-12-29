@@ -27,7 +27,7 @@ use hplugin_store::{Removal, Store, StoreKey};
 use super::Engine;
 use super::config_yaml;
 use super::plugin_host::PendingPlugin;
-use super::plugin_manifest::{ManifestBase, ManifestOrigin, Platform, redact_url};
+use super::plugin_manifest::{ManifestBase, ManifestOrigin, Platform};
 
 mod assets;
 pub mod manifest;
@@ -224,7 +224,7 @@ fn read_manifest(
 ) -> anyhow::Result<PendingPlugin> {
     let (manifest, base) = match &spec.identifier {
         config_yaml::PluginIdentifier::Url(url) => {
-            let shown = redact_url(url);
+            let shown = hcore::redact::redact_url(url);
             // Refused at config parse too; a spec built in code reaches here.
             let Some(checksum) = spec.checksum.as_deref() else {
                 anyhow::bail!(config_yaml::url_without_checksum_message(url));
