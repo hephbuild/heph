@@ -22,8 +22,8 @@ use starlark::syntax::ast::{
 };
 use starlark_syntax::lexer::TokenInt;
 use starlark_syntax::syntax::top_level_stmts::top_level_stmts;
-use std::collections::{BTreeMap, HashSet};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// The host's name within the `buildfile` plugin: `buildfile.starlark`.
 pub const HOST_LOCAL: &str = "starlark";
@@ -511,7 +511,7 @@ fn signature_of(d: &DefP<AstNoPayload>) -> FnSignature {
         match &p.node {
             ParameterP::Normal(id, ty, default) => {
                 let param = Param {
-                    name: intern(&id.node.ident),
+                    name: id.node.ident.clone().into(),
                     ty: ty.as_ref().map_or(ParamType::Any, |t| param_type(&t.expr)),
                     default: default.as_ref().map(|d| default_value(d)),
                 };
@@ -524,7 +524,7 @@ fn signature_of(d: &DefP<AstNoPayload>) -> FnSignature {
             ParameterP::NoArgs => after_star = true,
             ParameterP::Args(id, _) => {
                 after_star = true;
-                sig.variadic = Some(Param::required(intern(&id.node.ident), ParamType::Any));
+                sig.variadic = Some(Param::required(id.node.ident.clone(), ParamType::Any));
             }
             ParameterP::KwArgs(..) | ParameterP::Slash => {}
         }
@@ -599,20 +599,6 @@ fn docstring(body: &AstStmt) -> Option<&str> {
         },
         _ => None,
     }
-}
-
-/// A parameter name for `'static` ([`Param::name`]), leaked once per distinct
-/// name for the process: a `local` plugin re-instantiated by every LSP engine
-/// rebuild reuses its names instead of leaking them again.
-fn intern(name: &str) -> &'static str {
-    static NAMES: LazyLock<Mutex<HashSet<&'static str>>> = LazyLock::new(Default::default);
-    let mut names = NAMES.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(n) = names.get(name) {
-        return n;
-    }
-    let leaked: &'static str = Box::leak(name.to_owned().into_boxed_str());
-    names.insert(leaked);
-    leaked
 }
 
 pub(crate) mod evaluate;

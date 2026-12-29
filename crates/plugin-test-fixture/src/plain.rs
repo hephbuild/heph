@@ -28,6 +28,7 @@ use hplugin::provider::{
     State, StateField, StateSchema, TargetSpec,
 };
 use serde_json::{Map, Value as Json, json};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::PathBuf;
@@ -464,14 +465,13 @@ choice!(ParamType {
     Named { name, fallback }
 });
 
-/// A parameter's name is `&'static str`: a script's is leaked, once per loaded
-/// script.
-impl Plain for &'static str {
+/// A parameter's name.
+impl Plain for Cow<'static, str> {
     fn to_plain(&self) -> Json {
         json!(self)
     }
     fn from_plain(j: &Json) -> anyhow::Result<Self> {
-        Ok(Box::leak(String::from_plain(j)?.into_boxed_str()))
+        String::from_plain(j).map(Cow::Owned)
     }
 }
 record!(Param { name, ty, default });

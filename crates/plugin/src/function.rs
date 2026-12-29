@@ -394,8 +394,8 @@ impl PluginFnDef {
 /// must therefore decode `Null` as its default, as `Option<T>`, `bool` and
 /// `Vec<String>` do; a bare `u32` field would fail the call instead.
 ///
-/// A [`Param`] borrows its name for `'static` and a schema owns its names, so
-/// the names come from [`SpecFields::KEYS`], the derive's literals.
+/// The names come from [`SpecFields::KEYS`], the derive's literals, which a
+/// [`Param`] borrows: no name is allocated.
 ///
 /// [`SpecFields::KEYS`]: crate::htspec::SpecFields::KEYS
 pub fn spec_params<S: crate::htspec::SpecFields>() -> Vec<Param> {
@@ -1138,7 +1138,7 @@ mod tests {
         let params = spec_params::<Args>();
         let shape: Vec<_> = params
             .iter()
-            .map(|p| (p.name, p.ty.render(), p.default.clone()))
+            .map(|p| (&*p.name, p.ty.render(), p.default.clone()))
             .collect();
         assert_eq!(
             shape,

@@ -8,6 +8,7 @@
 //! that names the offending function and parameter.
 
 use super::Value;
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 /// A parameter / return type, mirroring the kinds of [`Value`]. Container kinds
@@ -455,25 +456,27 @@ fn join_path(outer: String, inner: &str) -> String {
 #[derive(Clone, Debug)]
 #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct Param {
-    pub name: &'static str,
+    /// A literal costs nothing. A name known only at run time (a script's, one
+    /// that came from another process) is owned, and freed with the signature.
+    pub name: Cow<'static, str>,
     pub ty: ParamType,
     pub default: Option<Value>,
 }
 
 impl Param {
     /// A required parameter (no default).
-    pub fn required(name: &'static str, ty: ParamType) -> Param {
+    pub fn required(name: impl Into<Cow<'static, str>>, ty: ParamType) -> Param {
         Param {
-            name,
+            name: name.into(),
             ty,
             default: None,
         }
     }
 
     /// An optional parameter substituting `default` when omitted.
-    pub fn optional(name: &'static str, ty: ParamType, default: Value) -> Param {
+    pub fn optional(name: impl Into<Cow<'static, str>>, ty: ParamType, default: Value) -> Param {
         Param {
-            name,
+            name: name.into(),
             ty,
             default: Some(default),
         }
@@ -608,7 +611,7 @@ impl FnSignature {
 
         let mut out_named = HashMap::with_capacity(self.named.len());
         for param in &self.named {
-            match named.remove_entry(param.name) {
+            match named.remove_entry(&*param.name) {
                 Some((key, v)) => {
                     if !param.ty.matches(&v) {
                         anyhow::bail!(

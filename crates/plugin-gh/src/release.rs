@@ -286,7 +286,7 @@ pub fn release_json_url(
 /// read no plugin option: everything a call depends on is its arguments.
 pub fn functions(plugin: &str) -> Vec<PluginFnDef> {
     let mut named = spec_params::<ReleaseAssetArgs>();
-    named.sort_by_key(|p| p.name);
+    named.sort_by(|a, b| a.name.cmp(&b.name));
     vec![PluginFnDef {
         name: "release_asset".to_string(),
         signature: FnSignature {
@@ -1829,7 +1829,7 @@ mod tests {
         let defs = functions("gh");
         let [def] = defs.as_slice() else { panic!() };
         assert_eq!(def.name, "release_asset");
-        let names: Vec<_> = def.signature.named.iter().map(|p| p.name).collect();
+        let names: Vec<_> = def.signature.named.iter().map(|p| &*p.name).collect();
         for want in [
             "api_url",
             "asset",
@@ -1860,7 +1860,7 @@ mod tests {
             .named
             .iter()
             .filter(|p| p.default.is_none())
-            .map(|p| p.name)
+            .map(|p| &*p.name)
             .collect();
         assert_eq!(required, ["asset", "name", "repo", "tag"]);
     }

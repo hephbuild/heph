@@ -132,7 +132,7 @@ fn signature_from_annotations() {
     let pos: Vec<_> = s
         .positional
         .iter()
-        .map(|p| (p.name, p.ty.clone()))
+        .map(|p| (&*p.name, p.ty.clone()))
         .collect();
     assert_eq!(
         pos,
@@ -144,8 +144,8 @@ fn signature_from_annotations() {
     );
     assert_eq!(s.positional[0].default, None);
     assert_eq!(s.positional[2].default, Some(Value::Int(3)));
-    assert_eq!(s.variadic.as_ref().map(|p| p.name), Some("rest"));
-    let named: Vec<_> = s.named.iter().map(|p| (p.name, p.ty.clone())).collect();
+    assert_eq!(s.variadic.as_ref().map(|p| &*p.name), Some("rest"));
+    let named: Vec<_> = s.named.iter().map(|p| (&*p.name, p.ty.clone())).collect();
     assert_eq!(
         named,
         vec![

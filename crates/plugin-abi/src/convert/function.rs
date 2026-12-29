@@ -17,8 +17,7 @@ use hcore::htvalue::Value;
 use hcore::htvalue::signature::{FnSignature, Param};
 use hmodel::htpkg::PkgBuf;
 use hplugin::function::{DeclaredState, DeclaredTarget, FnArgs, FnOutcome, PluginFn, PluginFnDef};
-use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 /// No value of this file may hold a split reference: a function's answer goes
 /// through the BUILD file, where a reference is still a text.
@@ -68,7 +67,7 @@ pub fn fn_signature_to_pb(s: &FnSignature) -> anyhow::Result<pb::FnSignature> {
         variadic,
         returns,
     } = s);
-    once(named.iter().map(|p| p.name), "FnSignature.named")?;
+    once(named.iter().map(|p| &*p.name), "FnSignature.named")?;
     if variadic.as_ref().is_some_and(|p| p.default.is_some()) {
         bail!(VARIADIC_DEFAULT);
     }
@@ -116,8 +115,8 @@ pub fn fn_signature_from_pb(s: pb::FnSignature) -> anyhow::Result<FnSignature> {
 fn param_to_pb(p: &Param) -> anyhow::Result<pb::Param> {
     take_apart!(let Param { name, ty, default } = p);
     Ok(pb::Param {
-        name: Some((*name).to_owned()),
-        ty: param_type_to_pb(ty).context(*name)?.into(),
+        name: Some(name.to_string()),
+        ty: param_type_to_pb(ty).with_context(|| name.clone())?.into(),
         default: default
             .as_ref()
             .map(|v| value_to_pb(v, NONE).with_context(|| format!("the default of {name}")))
@@ -140,20 +139,7 @@ fn param_from_pb(p: pb::Param) -> anyhow::Result<Param> {
         .into_option()
         .map(|v| value_from_pb(v, NONE).with_context(|| format!("the default of {name}")))
         .transpose()?;
-    Ok(made!(Param::required(name: kept_name(name), ty) { default }))
-}
-
-/// `name` for as long as the process lives, which is what [`Param::name`]
-/// takes. The same name is kept once, however often a plugin is loaded.
-fn kept_name(name: String) -> &'static str {
-    static NAMES: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
-    let mut names = NAMES.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(kept) = names.get(name.as_str()) {
-        return kept;
-    }
-    let kept: &'static str = Box::leak(name.into_boxed_str());
-    names.insert(kept);
-    kept
+    Ok(made!(Param::required(name, ty) { default }))
 }
 
 // ---- A call ----
