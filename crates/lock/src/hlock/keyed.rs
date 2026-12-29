@@ -61,11 +61,12 @@ where
 
     /// Get the (shared) lock cell for `key`, creating it if absent.
     fn cell(&self, key: K) -> Arc<LockCell<K, L>> {
+        // Before every other key's caller is made to wait: most keys are asked for once.
+        let lock = (self.make)(&key);
         let mut m = self.cells.lock();
         if let Some(existing) = m.get(&key).and_then(Weak::upgrade) {
             return existing;
         }
-        let lock = (self.make)(&key);
         let cell = Arc::new(LockCell {
             key: key.clone(),
             lock,
