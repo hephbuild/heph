@@ -6,7 +6,7 @@ use crate::model::{Fallback, Gate, Label, Life, Op, OpKind, Payload, Protocol, S
 use crate::{Marks, Problems, digest};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The rules on features, ops and messages. `marks` has those that need `protocol.marks`.
+/// The rules on features, ops and messages. `marks` has those that need `protocol/marks.txt`.
 pub fn schema(protocol: &Protocol) -> Result<(), Problems> {
     let mut problems = Problems::default();
     features(protocol, &mut problems);
@@ -650,7 +650,7 @@ pub fn marks(protocol: &Protocol, marks: &Marks) -> Result<(), Problems> {
     problems.into_result()
 }
 
-/// What `protocol.marks` says of a field that is not there: nothing, that a run cannot tell, or that
+/// What `protocol/marks.txt` says of a field that is not there: nothing, that a run cannot tell, or that
 /// it can.
 fn run_can_tell(marks: &Marks, field: &str) -> Option<bool> {
     if marks.run_sees.contains_key(field) {
@@ -665,7 +665,7 @@ fn dropped_for_a_run(marks: &Marks, field: &str, feature: &str, p: &mut Problems
     match run_can_tell(marks, field) {
         Some(false) => {}
         Some(true) => p.add(at, format_args!("changes what a run sees, so `{feature}` cannot be `drop`: a run would go on without it, and be stored under the key of one that had it")),
-        None => p.add(at, format_args!("is left out by `{feature}` where it is off, and is neither `run_sees` nor `run_unseen` in protocol.marks: say whether a run can tell")),
+        None => p.add(at, format_args!("is left out by `{feature}` where it is off, and is neither `run_sees` nor `run_unseen` in protocol/marks.txt: say whether a run can tell")),
     }
 }
 
@@ -697,7 +697,7 @@ fn heph_defaults(protocol: &Protocol, marks: &Marks, p: &mut Problems) {
                 match run_can_tell(marks, &key) {
                     Some(false) => {}
                     Some(true) => p.add(&at, format_args!("answers a run with {key}, which changes what it sees, so `{feature}` cannot be `default`: the run would be stored under the key of one that heph answered")),
-                    None => p.add(&at, format_args!("has the `default` reply of `{feature}` where that is off, and {key} is neither `run_sees` nor `run_unseen` in protocol.marks: say whether a run can tell")),
+                    None => p.add(&at, format_args!("has the `default` reply of `{feature}` where that is off, and {key} is neither `run_sees` nor `run_unseen` in protocol/marks.txt: say whether a run can tell")),
                 }
             }
         }

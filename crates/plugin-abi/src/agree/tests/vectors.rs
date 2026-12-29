@@ -23,7 +23,7 @@ use crate::vectors::agreement::{self, Agreement, Answer};
 use std::ffi::OsStr;
 use std::ops::RangeInclusive;
 
-const FILE: &str = include_str!("../../../agree.vectors");
+const FILE: &str = include_str!("../../../protocol/agree.vectors");
 
 /// As long as a name can be.
 const LONG: &str = "a_name_of_64_bytes.no_name_of_a_feature_should_be_longer_than_it";
@@ -893,7 +893,7 @@ fn written() -> String {
 #[ignore = "writes agree.vectors, which only ever grows"]
 fn write_agree_vectors() {
     let here = std::env::var("CARGO_MANIFEST_DIR").expect("run by cargo");
-    let path = std::path::Path::new(&here).join("agree.vectors");
+    let path = std::path::Path::new(&here).join("protocol/agree.vectors");
     std::fs::write(path, written()).expect("write agree.vectors");
 }
 

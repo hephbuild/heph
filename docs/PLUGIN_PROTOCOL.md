@@ -16,7 +16,7 @@ How heph and a loaded plugin talk, and how to add to it without breaking a plugi
 
 `gen` writes the Rust code for the messages, with `tools/protogen`. It is in no commit.
 
-- **One number.** The protocol has one number. Each change that is merged takes the next one, and a line in `crates/plugin-abi/protocol.ledger`: the number, a digest of what it adds, a title.
+- **One number.** The protocol has one number. Each change that is merged takes the next one, and a line in `crates/plugin-abi/protocol/ledger.txt`: the number, a digest of what it adds, a title.
 - **Features.** Each addition is a named feature: `run.attached`, say. It says which side has it, and what the other side does without it (its *fallback*).
 - **Meeting.** Each side sends its numbers, their digests and its features. They use the highest number that both have with the same digest. A feature is on if its side lists it and that number is not below the feature's. Both work this out by themselves and compare the result in `create`, the first call. A plugin can say that it `needs` a feature of heph's; without it, the plugin does not load.
 - **Each message is checked** as it leaves and as it arrives. A field that the other side does not know never gets there, and an unknown one fails the call.
@@ -28,15 +28,15 @@ How heph and a loaded plugin talk, and how to add to it without breaking a plugi
 Each addition goes the same way. Only the first and the last step differ:
 
 1. Change the schema and declare a feature with the next number (`since`), as shown below.
-2. Say in `crates/plugin-abi/protocol.marks` what each new message and field is for: see [Cache keys](#cache-keys). `protogen` names each line that is missing. The lines are sorted.
-3. Append a line to `crates/plugin-abi/protocol.ledger`, with any digest: `2 0000000000000000 a target can give way to others`.
+2. Say in `crates/plugin-abi/protocol/marks.txt` what each new message and field is for: see [Cache keys](#cache-keys). `protogen` names each line that is missing. The lines are sorted.
+3. Append a line to `crates/plugin-abi/protocol/ledger.txt`, with any digest: `2 0000000000000000 a target can give way to others`.
 4. `cargo run -p protogen -- seal` writes the digest, and the file `tools/protogen/tests/number-2.lines`. Read that file: it is all that your number adds. Commit it.
 5. `gen`. It refuses a ledger that is not sealed, so it comes after `seal`.
 6. `cargo check --workspace --all-targets --keep-going` lists what has to know about it. Fix each place.
-7. Run the tests of `protogen`, `plugin-abi`, `plugin-runtime`, `plugin-sdk` and `plugin-reflector`. Some fail until they know your addition:
+7. Run the tests of `protogen`, `plugin-abi`, `plugin-runtime`, `plugin-sdk` and `plugin-test-fixture`. Some fail until they know your addition:
    - any feature: a row in `REFUSED` or `SAME` of `crates/plugin-runtime/tests/library/features_off.rs`, and the counts in `all_off.rs`;
-   - a feature of heph's: a line in `protocol.heph`, and the names in `features.rs`;
-   - an op: a scenario in `crates/plugin-reflector/tests/conformance` that calls it (`every_op.rs`), and one where its answer comes late (`late.rs`).
+   - a feature of heph's: a line in `protocol/heph.txt`, and the names in `features.rs`;
+   - an op: a scenario in `crates/plugin-test-fixture/tests/conformance` that calls it (`every_op.rs`), and one where its answer comes late (`late.rs`).
 8. `cargo run -p protogen -- check`, then `scripts/protocol-frozen.sh`.
 
 If you change the schema again before the merge, repeat 4 and 5. If somebody else merges your number first, take the next one: change `since` and your ledger line, rename your `.lines` file, take over the merged line and file, and repeat 4 and 5.
@@ -86,7 +86,7 @@ rpc Preflight(PreflightRequest) returns (PreflightReply) {
 
 With `default`, heph takes the stated reply and does not call the plugin. It has to be what heph did before. With `refuse`, the caller gets an `Absent` that it has to handle. Toward a plugin an op is `START` or `ONEWAY`, never `CALL`. It has a request and a reply message of its own, even if they are empty, so that fields can come later.
 
-Then, in `crates/plugin-sdk/src/serve/driver.rs`, implement the generated trait `driver::Preflight` and list it: `type Abilities = With<driver::ability::Preflight>`. Where an author does without, `.without_preflight()` takes it off the entry (`source.rs` does that for `sign_in`). In `crates/plugin-runtime/src/driver.rs`, call `self.handle.preflight(…)`. Nothing there asks whether the plugin has it.
+Then, in `crates/plugin-sdk/src/serve/driver.rs`, implement the generated trait `driver::Preflight` and list it: `type Abilities = With<driver::ability::Preflight>`. Where an author does without, `.without_preflight()` takes it off the entry (`source.rs` does that for `sign_in`). In `crates/plugin-runtime/src/components/driver.rs`, call `self.handle.preflight(…)`. Nothing there asks whether the plugin has it.
 
 **A plugin built last year** is never called. heph uses the stated reply.
 
@@ -129,10 +129,10 @@ If you change the converter or its examples before the merge, repeat 5 and 6.
 | add a converter without vectors, or vectors without a converter | `protogen check` |
 | add without a feature, or two features with one number | `protogen check` |
 | change `hello.proto`, or anything in the C layer but the end of a table | `scripts/protocol-frozen.sh`, `tests/root/hello_gate.rs`, `tools/c-layer/run.sh` |
-| take a feature away from heph, raise the lowest number it speaks, or need something of every plugin | the tests over `protocol.heph` |
-| refuse what an old plugin may send, or lower a limit | `protocol.limits` says for each which way it may go |
+| take a feature away from heph, raise the lowest number it speaks, or need something of every plugin | the tests over `protocol/heph.txt` |
+| refuse what an old plugin may send, or lower a limit | `protocol/limits.txt` says for each which way it may go |
 
-The commands of `cargo run -p protogen --`: `check` checks the schema, the marks and the ledger; `lines 2` prints what number 2 adds; `seal` and `generate` (which `gen` runs) write; `frozen <tree>` is what `protocol-frozen.sh` runs. CI runs that script on a pull request that touches what it holds (the `Protocol frozen` check). To run it yourself, `git fetch origin` first. `protocol.exceptions` is for a break that the owner has decided. Nobody else adds a line.
+The commands of `cargo run -p protogen --`: `check` checks the schema, the marks and the ledger; `lines 2` prints what number 2 adds; `seal` and `generate` (which `gen` runs) write; `frozen <tree>` is what `protocol-frozen.sh` runs. CI runs that script on a pull request that touches what it holds (the `Protocol frozen` check). To run it yourself, `git fetch origin` first. `protocol/exceptions.txt` is for a break that the owner has decided. Nobody else adds a line.
 
 To see what a plugin does with an older heph, start heph with `HEPH_PROTOCOL_MAX=2`, or with `HEPH_PROTOCOL_WITHOUT=run.attached`. heph reads both once, before it loads any plugin, and does not start with a value it cannot use.
 
@@ -140,7 +140,7 @@ To see what a plugin does with an older heph, start heph with `HEPH_PROTOCOL_MAX
 
 **Never in a key:** the protocol's number, a digest, the hello, which features are on, how old the plugin is. Rebuilding a plugin moves no key, unless its driver computes another `def_hash`.
 
-**In the key:** what `protocol.marks` calls `keyed`, such as `TargetDef.def_hash`, `Input.origin_id` and `Input.mode`. `crates/engine/src/engine/meta.rs` computes it, and `meta/tests/protocol_key.rs` changes each field in turn and fails where a mark is wrong. Its table `IN_NO_KEY` has the few that are marked `keyed` because they decide what is stored or served, and that move no key.
+**In the key:** what `protocol/marks.txt` calls `keyed`, such as `TargetDef.def_hash`, `Input.origin_id` and `Input.mode`. `crates/engine/src/engine/meta.rs` computes it, and `meta/tests/protocol_key.rs` changes each field in turn and fails where a mark is wrong. Its table `IN_NO_KEY` has the few that are marked `keyed` because they decide what is stored or served, and that move no key.
 
 | Mark | Says |
 |---|---|

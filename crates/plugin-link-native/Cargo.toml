@@ -2,6 +2,7 @@
 name = "plugin-link-native"
 version = "0.1.0"
 edition = "2024"
+# A link is how heph and a plugin are connected. This one opens a plugin's library file.
 
 [lints]
 workspace = true

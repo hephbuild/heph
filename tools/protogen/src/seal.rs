@@ -1,5 +1,5 @@
 //! Rewrites what is derived from the schema for a number that is not merged yet: its line in
-//! `protocol.ledger` and the golden with its lines. One command does both, so they cannot part.
+//! `protocol/ledger.txt` and the golden with its lines. One command does both, so they cannot part.
 
 use crate::ledger::Ledger;
 use crate::vectors::{self, REVS};

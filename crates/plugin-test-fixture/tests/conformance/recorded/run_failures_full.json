@@ -1,0 +1,29 @@
+{
+  "got": [
+    {"of":"//p:exits wrote","ok":[["stdout","said"]]},
+    {"err":{"artifacts":[{"content":{"Raw":{"data":"said","path":"log.txt","x":false}},"group":"","hashout":"","name":"log.txt","type":"Log"},{"content":{"File":{"out_path":"p/out","passthrough":false,"source_path":"<dir>/sandbox/ws/p/out","x":false}},"group":"g","hashout":"h","name":"file","type":"Output"},{"content":{"File":{"out_path":"p/out","passthrough":false,"source_path":"<dir>/sandbox/ws/p/out","x":false}},"group":"","hashout":"","name":"unhashed","type":"Output"},{"content":{"Raw":{"data":"hex:00ff","path":"p/raw","x":true}},"group":"g","hashout":"i","name":"raw","type":"SupportFile"},{"content":{"TarPath":{"owned":false,"path":"<dir>/sandbox/ws/t.tar"}},"group":"","hashout":"k","name":"tar","type":"Output"}],"exit":{"code":3},"frames":["","","running //p:t","process exited with status 3"]},"of":"//p:exits"},
+    {"of":"//p:after wrote","ok":[["stdout","said"]]},
+    {"err":{"artifacts":[{"content":{"Raw":{"data":"said","path":"log.txt","x":false}},"group":"","hashout":"","name":"log.txt","type":"Log"},{"content":{"File":{"out_path":"p/out","passthrough":false,"source_path":"<dir>/sandbox/ws/p/out","x":false}},"group":"g","hashout":"h","name":"file","type":"Output"},{"content":{"File":{"out_path":"p/out","passthrough":false,"source_path":"<dir>/sandbox/ws/p/out","x":false}},"group":"","hashout":"","name":"unhashed","type":"Output"},{"content":{"Raw":{"data":"hex:00ff","path":"p/raw","x":true}},"group":"g","hashout":"i","name":"raw","type":"SupportFile"},{"content":{"TarPath":{"owned":false,"path":"<dir>/sandbox/ws/t.tar"}},"group":"","hashout":"k","name":"tar","type":"Output"}],"frames":["","","","no output p/out"]},"of":"//p:after"},
+    {"of":"//p:plain wrote","ok":[["stdout","said"]]},
+    {"err":{"artifacts":[{"content":{"Raw":{"data":"said","path":"log.txt","x":false}},"group":"","hashout":"","name":"log.txt","type":"Log"},{"content":{"File":{"out_path":"p/out","passthrough":false,"source_path":"<dir>/sandbox/ws/p/out","x":false}},"group":"g","hashout":"h","name":"file","type":"Output"},{"content":{"File":{"out_path":"p/out","passthrough":false,"source_path":"<dir>/sandbox/ws/p/out","x":false}},"group":"","hashout":"","name":"unhashed","type":"Output"},{"content":{"Raw":{"data":"hex:00ff","path":"p/raw","x":true}},"group":"g","hashout":"i","name":"raw","type":"SupportFile"},{"content":{"TarPath":{"owned":false,"path":"<dir>/sandbox/ws/t.tar"}},"group":"","hashout":"k","name":"tar","type":"Output"}],"frames":["","","outer","inner é"]},"of":"//p:plain"}
+  ],
+  "sent": [
+    {"at":"create","req":{"home":null,"name":"fixture","options":{},"root":"<dir>/root"}},
+    {"at":"driver.run d","req":{"allotment":null,"args":null,"bare_inputs":0,"base_env":null,"credentials":[],"cwd":null,"deferred":{},"endpoints":{},"has_hashin":true,"has_request_id":true,"has_stderr":true,"has_stdin":true,"has_stdout":true,"inputs":[],"log_capture":true,"request_sandbox_dir":"<dir>/sandbox","sandbox_dir":"<dir>/sandbox","sandbox_pkg_dir":"<dir>/sandbox/ws/p","sandbox_ws_dir":"<dir>/sandbox/ws","scratch":[],"stdio":"Captured","target":{"addr":"//p:exits","entrypoint":null,"hash":"hash","inputs":[],"outputs":[],"raw_def":null,"support_files":[],"transparent":false},"tree_root_path":"<dir>/root","winsize":null}},
+    {"at":"driver.run d","write_file":{"ok":null}},
+    {"at":"driver.run d","write_file":{"ok":null}},
+    {"at":"driver.run d","stdout":{"ok":null}},
+    {"at":"driver.run d","fails":["artifacts","exit code"]},
+    {"at":"driver.run d","req":{"allotment":null,"args":null,"bare_inputs":0,"base_env":null,"credentials":[],"cwd":null,"deferred":{},"endpoints":{},"has_hashin":true,"has_request_id":true,"has_stderr":true,"has_stdin":true,"has_stdout":true,"inputs":[],"log_capture":true,"request_sandbox_dir":"<dir>/sandbox","sandbox_dir":"<dir>/sandbox","sandbox_pkg_dir":"<dir>/sandbox/ws/p","sandbox_ws_dir":"<dir>/sandbox/ws","scratch":[],"stdio":"Captured","target":{"addr":"//p:after","entrypoint":null,"hash":"hash","inputs":[],"outputs":[],"raw_def":null,"support_files":[],"transparent":false},"tree_root_path":"<dir>/root","winsize":null}},
+    {"at":"driver.run d","write_file":{"ok":null}},
+    {"at":"driver.run d","write_file":{"ok":null}},
+    {"at":"driver.run d","stdout":{"ok":null}},
+    {"at":"driver.run d","fails":["after_process","artifacts"]},
+    {"at":"driver.run d","req":{"allotment":null,"args":null,"bare_inputs":0,"base_env":null,"credentials":[],"cwd":null,"deferred":{},"endpoints":{},"has_hashin":true,"has_request_id":true,"has_stderr":true,"has_stdin":true,"has_stdout":true,"inputs":[],"log_capture":true,"request_sandbox_dir":"<dir>/sandbox","sandbox_dir":"<dir>/sandbox","sandbox_pkg_dir":"<dir>/sandbox/ws/p","sandbox_ws_dir":"<dir>/sandbox/ws","scratch":[],"stdio":"Captured","target":{"addr":"//p:plain","entrypoint":null,"hash":"hash","inputs":[],"outputs":[],"raw_def":null,"support_files":[],"transparent":false},"tree_root_path":"<dir>/root","winsize":null}},
+    {"at":"driver.run d","write_file":{"ok":null}},
+    {"at":"driver.run d","write_file":{"ok":null}},
+    {"at":"driver.run d","stdout":{"ok":null}},
+    {"at":"driver.run d","fails":["artifacts"]},
+    {"at":"gone","req":null}
+  ]
+}

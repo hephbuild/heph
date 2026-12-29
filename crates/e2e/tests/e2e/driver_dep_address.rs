@@ -1003,7 +1003,10 @@ fn the_bench_registers_every_cdylib_with_drivers() -> anyhow::Result<()> {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
         // The test cdylibs ship with nothing.
-        let fixture = ["plugin-entrypoint-test-cdylib", "plugin-reflector-cdylib"];
+        let fixture = [
+            "plugin-entrypoint-test-cdylib",
+            "plugin-test-fixture-cdylib",
+        ];
         if !name.ends_with("-cdylib") || fixture.contains(&name.as_str()) {
             continue;
         }

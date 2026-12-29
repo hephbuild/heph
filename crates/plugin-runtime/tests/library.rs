@@ -87,9 +87,9 @@ use hplugin::provider::{
     NoopExecutor, Provider as _, ProviderExecutor,
 };
 use hproc::process_supervisor::{SupervisorSink, init_with_sink};
+use plugin_runtime::components::provider::RemoteProvider;
 use plugin_runtime::load::{Load, Loaded, ProcessHold};
 use plugin_runtime::logs;
-use plugin_runtime::provider::RemoteProvider;
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};

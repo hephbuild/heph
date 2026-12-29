@@ -1,4 +1,4 @@
-//! `protocol.marks`: what each message and field is for. One mark a line, sorted by bytes; lines
+//! `protocol/marks.txt`: what each message and field is for. One mark a line, sorted by bytes; lines
 //! that start with `#`, all before the first mark, are comments. The format is not frozen and
 //! nothing in the file is in a digest.
 //!

@@ -12,7 +12,7 @@
 //! one of each driver that takes no dep, each kind of reference, each way an
 //! input can be staged or selected, and consumers of a runner. The drivers that
 //! ship in a cdylib are asked twice, linked in and behind the plugin
-//! interface, and so is the fixture plugin (`crates/plugin-reflector`), whose
+//! interface, and so is the fixture plugin (`crates/plugin-test-fixture`), whose
 //! def says exactly which inputs to key. Both answers are held against one
 //! recording.
 //!
@@ -45,8 +45,8 @@ use hplugin::driver::TargetAddr;
 use hplugin::driver::targetdef::{Entrypoint, Input, InputMode, TargetDef, Workdir};
 use hplugin::function::{FunctionCaller, FunctionSlot};
 use hplugin::provider::TargetSpec;
-use plugin_reflector::plain::Plain as _;
-use plugin_reflector::{Asset, HostSide};
+use plugin_test_fixture::plain::Plain as _;
+use plugin_test_fixture::{Asset, HostSide};
 use serde_json::{Value as Json, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::PermissionsExt as _;
@@ -489,7 +489,8 @@ fn fixture(dir: &Path, cases: &[Case]) -> anyhow::Result<Vec<Box<dyn ManagedDriv
     let script = script.to_string().replace("<dir>", &dir.to_string_lossy());
     let file = dir.join("script.json");
     std::fs::write(&file, script).context("the fixture's script")?;
-    let created = plugin_reflector::Created {
+    let created = plugin_test_fixture::Created {
+        // In the recorded keys, through the names of its drivers. So it never moves.
         name: "reflector".to_owned(),
         root: dir.to_owned(),
         home: Some(dir.to_owned()),
@@ -497,7 +498,7 @@ fn fixture(dir: &Path, cases: &[Case]) -> anyhow::Result<Vec<Box<dyn ManagedDriv
             .map(|(k, v)| (k.to_owned(), json!(v)))
             .into(),
     };
-    Ok(plugin_reflector::create(created, Arc::new(NoHost))?.drivers)
+    Ok(plugin_test_fixture::create(created, Arc::new(NoHost))?.drivers)
 }
 
 /// An engine serving `cases`, the group and the runners they name, and the

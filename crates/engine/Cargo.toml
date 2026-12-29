@@ -146,7 +146,7 @@ tempfile = "3.27"
 # engine` builds them with it whatever else is selected.
 engine = { path = ".", features = ["test-support"] }
 hplugin-buildfile = { package = "plugin-buildfile", path = "../plugin-buildfile" }
-# The plugin protocol's schema and `protocol.marks`, and messages of it changed
+# The plugin protocol's schema and `protocol/marks.txt`, and messages of it changed
 # field by field (`meta/tests/protocol_key.rs`). protogen depends on no crate of heph.
 protogen = { path = "../../tools/protogen" }
 buffa = { workspace = true }

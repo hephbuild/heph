@@ -1,5 +1,5 @@
 //! Works on the schema of the checkout around the current directory, below `cargo run -p protogen --`:
-//! - `check` reads and checks it, `protocol.marks`, the converters' vectors and the ledger with it;
+//! - `check` reads and checks it, `protocol/marks.txt`, the converters' vectors and the ledger with it;
 //! - `lines <number>` prints what that number's digest covers;
 //! - `seal` rewrites the ledger's digest and the golden of every number that `origin/master` does
 //!   not have yet. Run it after each change to such a number, and review the golden's diff;

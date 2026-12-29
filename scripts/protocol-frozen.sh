@@ -46,7 +46,8 @@ if [ -n "$only_changed" ]; then
   # What is held, and the gate itself; `protocol-frozen.test.sh` asks this in every case that is
   # refused, so that a file cannot be held and forgotten here. A failing `git diff` says `true`.
   if git diff --quiet "$base" -- proto/protocol buf.yaml ':(glob)crates/plugin-abi/*' \
-    crates/plugin-abi/include crates/plugin-abi/src/revs crates/plugin-abi/src/ledger.rs \
+    crates/plugin-abi/include crates/plugin-abi/protocol crates/plugin-abi/src/revs \
+    crates/plugin-abi/src/ledger.rs \
     crates/bin-e2e/fixtures ':(glob)crates/**/transcripts/**' tools/protogen \
     ':(glob)scripts/protocol-frozen*'; then
     echo "changed=false"
@@ -57,7 +58,7 @@ if [ -n "$only_changed" ]; then
 fi
 
 # In two steps: a failing git must not read as "nothing is merged".
-ledger=$(git ls-tree --name-only "$base" -- crates/plugin-abi/protocol.ledger) ||
+ledger=$(git ls-tree --name-only "$base" -- crates/plugin-abi/protocol/ledger.txt) ||
   fail "\`git ls-tree\` of the merge base failed"
 if [ -z "$ledger" ]; then
   echo "protocol-frozen: $base_ref has no plugin protocol yet, so there is nothing to compare with"

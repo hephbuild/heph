@@ -1,4 +1,4 @@
-//! The table against `protocol.limits`, the comments of `proto/protocol`, the decoder and heph's own
+//! The table against `protocol/limits.txt`, the comments of `proto/protocol`, the decoder and heph's own
 //! numbers.
 
 use super::*;
@@ -19,7 +19,7 @@ fn limits_golden() {
             )
         })
         .collect();
-    assert_eq!(text, include_str!("../../protocol.limits"));
+    assert_eq!(text, include_str!("../../protocol/limits.txt"));
 }
 
 /// The comments of a file of `proto/protocol` as one line of words, however they are wrapped.

@@ -44,8 +44,10 @@ fn lines_golden() {
     );
     assert!(golden == lines.concat(), "the golden's lines are sorted");
 
-    let ledger = Ledger::parse(include_str!("../../../crates/plugin-abi/protocol.ledger"))
-        .expect("the ledger");
+    let ledger = Ledger::parse(include_str!(
+        "../../../crates/plugin-abi/protocol/ledger.txt"
+    ))
+    .expect("the ledger");
     assert_eq!(
         digest::hex(&ledger.0.first().expect("number 1").digest),
         digest::hex(&digest::next(digest::ZERO, &lines)),

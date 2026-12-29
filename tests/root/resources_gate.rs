@@ -36,7 +36,7 @@ const EXEMPT: &[(&str, &str)] = &[
          spec: there is no declaration to carry, and they admit at the engine's default",
     ),
     (
-        "crates/plugin-reflector/src/cost.rs",
+        "crates/plugin-test-fixture/src/cost.rs",
         "a test's driver whose calls are counted; no engine admits its targets",
     ),
 ];

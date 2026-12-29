@@ -284,7 +284,7 @@ let
     "plugin-abi"
     "plugin-link-native"
     "plugin-sdk"
-    "plugin-smallest"
+    "plugin-example"
     "plugin-stabby"
     "plugin-runtime"
     "plugin-go-cdylib"
@@ -315,8 +315,8 @@ let
     "plugin-store"
     "plugin-oci-cdylib"
     "plugin-entrypoint-test-cdylib"
-    "plugin-reflector"
-    "plugin-reflector-cdylib"
+    "plugin-test-fixture"
+    "plugin-test-fixture-cdylib"
     "telemetry"
     "tui"
     "lock"
@@ -358,11 +358,11 @@ let
   pluginProtocolCrateNames = [
     "engine"
     "plugin-abi"
-    "plugin-runtime"
     "plugin-link-native"
-    "plugin-reflector"
-    "plugin-reflector-cdylib"
+    "plugin-runtime"
     "plugin-sdk"
+    "plugin-test-fixture"
+    "plugin-test-fixture-cdylib"
   ];
   pluginProtocolCrates = lib.concatMapStringsSep " " (c: "-p ${c}") pluginProtocolCrateNames;
 

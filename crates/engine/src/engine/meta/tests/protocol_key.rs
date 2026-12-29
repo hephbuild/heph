@@ -1,5 +1,5 @@
 //! What crosses the plugin protocol keys as it did, and every mark of
-//! `protocol.marks` is true.
+//! `protocol/marks.txt` is true.
 //!
 //! The marks are tested from the file and from the schema, not from a list
 //! kept here: each field of a message is changed on the wire, one at a time,

@@ -1,5 +1,5 @@
 //! What a message may hold, at each limit and one above it, on the side that sends and on the one
-//! that gets it. The numbers themselves are `protocol.limits`'.
+//! that gets it. The numbers themselves are `protocol/limits.txt`'.
 
 use super::ops::artifact::op::{Read, Write};
 use super::ops::driver::op::Parse;

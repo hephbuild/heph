@@ -8,8 +8,8 @@
 //! - the limits and heph's own hello, in the direction that breaks no plugin;
 //! - the transcripts and the pinned plugins, which only grow.
 //!
-//! `protocol.marks` is not: it may change with a review. A new `<N> break <what>` line in
-//! `protocol.exceptions` is the owner's decision, and lifts what number N defines and what the line
+//! `protocol/marks.txt` is not: it may change with a review. A new `<N> break <what>` line in
+//! `protocol/exceptions.txt` is the owner's decision, and lifts what number N defines and what the line
 //! names of the limits and of heph's hello; nothing lifts the rest.
 
 use crate::ledger::{Exception, Ledger};
@@ -20,9 +20,9 @@ use anyhow::Context;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-const LIMITS: &str = "crates/plugin-abi/protocol.limits";
-const HEPH: &str = "crates/plugin-abi/protocol.heph";
-const AGREE: &str = "crates/plugin-abi/agree.vectors";
+const LIMITS: &str = "crates/plugin-abi/protocol/limits.txt";
+const HEPH: &str = "crates/plugin-abi/protocol/heph.txt";
+const AGREE: &str = "crates/plugin-abi/protocol/agree.vectors";
 const INCLUDE: &str = "crates/plugin-abi/include";
 const HEADER: &str = "crates/plugin-abi/include/heph_plugin.h";
 const RULES: &str = "crates/plugin-abi/include/heph_plugin.rules.md";
@@ -35,8 +35,7 @@ const NEXT_NUMBER: &str = "leave it as it is, and give what you add a feature wi
 const UNDO: &str = "a merged change is not undone by a revert, for plugins that were built with it stay; \
      stop using what it added, or let the next number reshape it back";
 const LEAVE: &str = "restore it; plugins that are built rely on it";
-const BY_OWNER: &str =
-    "keep it, or have the owner decide the break and record it in protocol.exceptions by this name";
+const BY_OWNER: &str = "keep it, or have the owner decide the break and record it in protocol/exceptions.txt by this name";
 
 /// Something merged that this checkout changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,7 +56,7 @@ pub struct Report {
     /// The newest merged number, 0 before the first merge.
     pub merged: u32,
     pub breaks: Vec<Break>,
-    /// The lines that this checkout adds to `protocol.exceptions`. Only the owner decides one.
+    /// The lines that this checkout adds to `protocol/exceptions.txt`. Only the owner decides one.
     pub exceptions: Vec<String>,
 }
 
@@ -377,7 +376,7 @@ impl Gate<'_> {
     fn limits(&mut self, new_number: bool) -> anyhow::Result<()> {
         const RAISE: &str = "give the raise or the new limit a feature of the side that receives, \
              and so the next number; a lower one is a break, which only the owner decides \
-             (protocol.exceptions, by this name)";
+             (protocol/exceptions.txt, by this name)";
         let Some((master, here)) = self.both(Path::new(LIMITS))? else {
             return Ok(());
         };

@@ -1853,10 +1853,10 @@ dependencies = [
  "plugin-go",
  "plugin-k8s",
  "plugin-oci",
- "plugin-reflector",
  "plugin-sdk",
  "plugin-stabby",
  "plugin-store",
+ "plugin-test-fixture",
  "proc",
  "serde_json",
  "serde_yaml",
@@ -5368,6 +5368,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "plugin-example"
+version = "0.1.0"
+dependencies = [
+ "plugin-sdk",
+]
+
+[[package]]
 name = "plugin-exec"
 version = "0.1.0"
 dependencies = [
@@ -5652,53 +5659,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "plugin-reflector"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "attach",
- "core",
- "driver-support",
- "engine",
- "execrunner",
- "futures",
- "libloading",
- "log",
- "model",
- "plugin",
- "plugin-abi",
- "plugin-reflector-cdylib",
- "plugin-runtime",
- "proc",
- "rustix",
- "serde_json",
- "serde_yaml",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "plugin-reflector-cdylib"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "core",
- "driver-support",
- "futures",
- "plugin",
- "plugin-abi",
- "plugin-devenv",
- "plugin-oci",
- "plugin-reflector",
- "plugin-sdk",
- "serde_json",
- "serde_yaml",
-]
-
-[[package]]
 name = "plugin-runtime"
 version = "0.1.0"
 dependencies = [
@@ -5774,13 +5734,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "plugin-smallest"
-version = "0.1.0"
-dependencies = [
- "plugin-sdk",
-]
-
-[[package]]
 name = "plugin-stabby"
 version = "0.1.0"
 dependencies = [
@@ -5825,6 +5778,53 @@ dependencies = [
  "tracing",
  "zip",
  "zstd",
+]
+
+[[package]]
+name = "plugin-test-fixture"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "attach",
+ "core",
+ "driver-support",
+ "engine",
+ "execrunner",
+ "futures",
+ "libloading",
+ "log",
+ "model",
+ "plugin",
+ "plugin-abi",
+ "plugin-runtime",
+ "plugin-test-fixture-cdylib",
+ "proc",
+ "rustix",
+ "serde_json",
+ "serde_yaml",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "plugin-test-fixture-cdylib"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "core",
+ "driver-support",
+ "futures",
+ "plugin",
+ "plugin-abi",
+ "plugin-devenv",
+ "plugin-oci",
+ "plugin-sdk",
+ "plugin-test-fixture",
+ "serde_json",
+ "serde_yaml",
 ]
 
 [[package]]

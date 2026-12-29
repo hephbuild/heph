@@ -1,6 +1,6 @@
 //! Every limit of the plugin protocol, in one table.
 //!
-//! A limit is part of the interface, and no digest shows it. So `protocol.limits` holds them all as
+//! A limit is part of the interface, and no digest shows it. So `protocol/limits.txt` holds them all as
 //! a golden that is reviewed like the ledger. A plugin author reads them in the comments of
 //! `proto/protocol`, and a test finds each one's words there, with the number of this table. No test
 //! finds a limit that only a comment has: add its row here. What a later version may do to a limit is
@@ -53,7 +53,7 @@ pub enum Later {
     Either,
 }
 
-/// One row, as `protocol.limits` has it.
+/// One row, as `protocol/limits.txt` has it.
 #[derive(Debug, Clone, Copy)]
 pub struct Limit {
     pub name: &'static str,
@@ -72,7 +72,7 @@ macro_rules! limits {
         [$(($file:literal, $words:literal)),* $(,)?];)*) => {
         $($(#[$doc])* pub const $name: usize = $value;)*
 
-        /// All of them, in the order of `protocol.limits`.
+        /// All of them, in the order of `protocol/limits.txt`.
         pub const LIMITS: &[Limit] = &[$(Limit {
             name: stringify!($name),
             value: $name,

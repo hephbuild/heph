@@ -22,10 +22,10 @@ export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com
 
 abi=crates/plugin-abi
-ledger=$abi/protocol.ledger
+ledger=$abi/protocol/ledger.txt
 records=proto/protocol/records.proto
 hello=proto/protocol/hello.proto
-transcript=crates/plugin-reflector/tests/transcripts/r1/slice.json
+transcript=crates/plugin-test-fixture/tests/transcripts/r1/slice.json
 pins=crates/bin-e2e/fixtures/plugins.lock
 ran=0
 
@@ -92,12 +92,12 @@ option (heph.declare) = {
 };
 EOF
   echo '2 0000000000000000 a rank for hints' >>$ledger
-  echo 'provides hint.rank' >>$abi/protocol.heph
+  echo 'provides hint.rank' >>$abi/protocol/heph.txt
   "$PROTOGEN" seal
 }
 
 mkdir "$tmp/repo" "$tmp/files"
-tar -cf - buf.yaml proto/protocol $abi/include $abi/protocol.* $abi/agree.vectors \
+tar -cf - buf.yaml proto/protocol $abi/include $abi/protocol \
   tools/protogen/tests/number-1.lines tools/protogen/tests/toy/toy.lines scripts/protocol-frozen.sh |
   tar -xf - -C "$tmp/files"
 cd "$tmp/repo"
@@ -160,51 +160,51 @@ swap $ledger 'the first protocol' 'another title' && commit
 fails "a title" "$ledger:1:"
 
 branch vectors
-swap $abi/agree.vectors 'refuse 1' 'refuse 2' && commit
+swap $abi/protocol/agree.vectors 'refuse 1' 'refuse 2' && commit
 fails "the handshake's vectors" "agree.vectors:" "how two hellos agree"
 branch feature_line
-swap $abi/agree.vectors 'feature 1 plugin source
+swap $abi/protocol/agree.vectors 'feature 1 plugin source
 ' 'feature 1 plugin source
 feature 1 plugin another
 ' && commit
 passes "a feature line of the vectors"
 
 branch line
-swap $abi/protocol.heph 'provides plugin.assets
+swap $abi/protocol/heph.txt 'provides plugin.assets
 ' '' && commit
-fails "a feature heph no longer has" "protocol.heph:" "\`provides plugin.assets\` is gone"
+fails "a feature heph no longer has" "protocol/heph.txt:" "\`provides plugin.assets\` is gone"
 branch needs
-echo 'needs driver' >>$abi/protocol.heph && commit
-fails "heph asks for more" "protocol.heph:" "\`needs driver\` is new"
+echo 'needs driver' >>$abi/protocol/heph.txt && commit
+fails "heph asks for more" "protocol/heph.txt:" "\`needs driver\` is new"
 
 branch lower
-swap $abi/protocol.limits 'GROUP_MAX_BYTES 128 ' 'GROUP_MAX_BYTES 64 ' && commit
-fails "a lower limit" "protocol.limits:" "never lowered: was 128, is 64"
+swap $abi/protocol/limits.txt 'GROUP_MAX_BYTES 128 ' 'GROUP_MAX_BYTES 64 ' && commit
+fails "a lower limit" "protocol/limits.txt:" "never lowered: was 128, is 64"
 branch raise
-swap $abi/protocol.limits 'GROUP_MAX_BYTES 128 ' 'GROUP_MAX_BYTES 256 ' && commit
-fails "a higher limit without a number" "protocol.limits:" "under a new number only"
+swap $abi/protocol/limits.txt 'GROUP_MAX_BYTES 128 ' 'GROUP_MAX_BYTES 256 ' && commit
+fails "a higher limit without a number" "protocol/limits.txt:" "under a new number only"
 branch never
-swap $abi/protocol.limits 'HELLO_MAX_BYTES 1048576 ' 'HELLO_MAX_BYTES 2097152 ' && commit
+swap $abi/protocol/limits.txt 'HELLO_MAX_BYTES 1048576 ' 'HELLO_MAX_BYTES 2097152 ' && commit
 fails "a limit that never moves" "never moves"
 branch new_limit
-echo 'NEW_MAX 1 unit=Count receiver=Heph over=Refused later=Up' >>$abi/protocol.limits && commit
+echo 'NEW_MAX 1 unit=Count receiver=Heph over=Refused later=Up' >>$abi/protocol/limits.txt && commit
 fails "a new limit without a number" "\`NEW_MAX\` is a new limit"
 branch shown
-swap $abi/protocol.limits 'DOC_MAX_BYTES 16384 ' 'DOC_MAX_BYTES 8192 ' && commit
+swap $abi/protocol/limits.txt 'DOC_MAX_BYTES 16384 ' 'DOC_MAX_BYTES 8192 ' && commit
 passes "a limit of what is shown"
 branch decided
-swap $abi/protocol.limits 'GROUP_MAX_BYTES 128 ' 'GROUP_MAX_BYTES 64 '
-echo '1 break GROUP_MAX_BYTES is lowered, decided by the owner' >>$abi/protocol.exceptions && commit
+swap $abi/protocol/limits.txt 'GROUP_MAX_BYTES 128 ' 'GROUP_MAX_BYTES 64 '
+echo '1 break GROUP_MAX_BYTES is lowered, decided by the owner' >>$abi/protocol/exceptions.txt && commit
 passes "a limit whose break the owner decided"
 case "$out" in *"for the owner to decide: 1 break GROUP_MAX_BYTES"*) ;; *) echo "FAIL: the exception is not shown: $out"; exit 1 ;; esac
-swap $abi/protocol.limits 'NAMES_MAX 4096 ' 'NAMES_MAX 9 ' && commit
+swap $abi/protocol/limits.txt 'NAMES_MAX 4096 ' 'NAMES_MAX 9 ' && commit
 fails "a decision about another limit" "\`NAMES_MAX\` never moves"
 
 branch decided_number
 swap $records '  bytes source = 2;' '  string source = 2;' && commit
-echo '1 recomputed=0011223344556677 the tool was wrong' >>$abi/protocol.exceptions && commit
+echo '1 recomputed=0011223344556677 the tool was wrong' >>$abi/protocol/exceptions.txt && commit
 fails "a recomputed digest does not lift an edit" "\`field InputEntry.2 "
-echo '1 break a source is text, decided by the owner' >>$abi/protocol.exceptions && commit
+echo '1 break a source is text, decided by the owner' >>$abi/protocol/exceptions.txt && commit
 passes "a definition whose break the owner decided"
 merge
 swap $records '  string source = 2;' '  bytes source = 2;' && commit
@@ -265,8 +265,8 @@ printf '{"sent": 2}\n' >>$transcript && commit
 passes "a pin and a line of a transcript more"
 
 branch marks
-swap $abi/protocol.marks '# ' '# Another remark: ' && commit
-passes "protocol.marks"
+swap $abi/protocol/marks.txt '# ' '# Another remark: ' && commit
+passes "protocol/marks.txt"
 
 # An addition, and a stack on it.
 branch addition
@@ -298,7 +298,7 @@ fails "a merged converter's vectors" "r0002.vectors:2: what a merged converter d
 
 # The first published plugin is not pinned yet.
 branch wait && : >$pins && commit && merge
-echo '1 break nothing really' >>$abi/protocol.exceptions && commit
+echo '1 break nothing really' >>$abi/protocol/exceptions.txt && commit
 passes "a PR beside the protocol, before the pin"
 swap $records '// ' '// Really: ' && commit
 fails "the protocol before the pin" "the protocol waits until"

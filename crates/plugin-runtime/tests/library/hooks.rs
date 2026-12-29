@@ -156,7 +156,7 @@ async fn a_hook_that_panics_hears_nothing_more() {
     ends(&*hook).await;
     assert_eq!(heard(&file), "//a:one\n//a:panics\ngone\n");
 
-    let lines = lines("plugin_runtime::hook");
+    let lines = lines("plugin_runtime::components::hook");
     let [(level, _, line)] = &*lines else {
         panic!("one line: {lines:?}");
     };

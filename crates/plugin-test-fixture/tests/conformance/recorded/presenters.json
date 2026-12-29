@@ -1,0 +1,13 @@
+{
+  "got": [
+    {"err":{"frames":["starting the plugin \"fixture\"","plugin `fixture` panicked in credential presenter `fixture.p` during declaration: the script says so (HEPH_LOG=info,plugin_sdk::seam_panic=debug logs where it panicked)"]},"of":"load"},
+    {"err":{"frames":["starting the plugin \"fixture\"","the credential presenter `empty`","PresenterDecl.accepts[0]",": AcceptedField.spellings is empty, and it has at least one"]},"of":"load"}
+  ],
+  "sent": [
+    {"at":"create","req":{"home":null,"name":"fixture","options":{},"root":"<dir>/root"}},
+    {"at":"presenters.declaration p","fails":"panic"},
+    {"at":"gone","req":null},
+    {"at":"create","req":{"home":null,"name":"fixture","options":{},"root":"<dir>/root"}},
+    {"at":"gone","req":null}
+  ]
+}

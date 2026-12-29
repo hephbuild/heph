@@ -1554,8 +1554,8 @@ fn cdylib_plugins_lists_every_plugin_crate() {
                 .strip_suffix("-cdylib")
                 .map(str::to_owned)
         })
-        // Test fixtures. `reflector` is never built for release at all.
-        .filter(|p| p != "entrypoint-test" && p != "reflector")
+        // Test fixtures. `test-fixture` is never built for release at all.
+        .filter(|p| p != "entrypoint-test" && p != "test-fixture")
         .collect();
     let wf = parsed();
     let listed: BTreeSet<String> = cdylib_plugins(&wf).into_iter().map(str::to_owned).collect();

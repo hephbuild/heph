@@ -1,5 +1,5 @@
-//! The ledger of the plugin protocol's numbers (`protocol.ledger`) and what is recorded beside it
-//! (`protocol.exceptions`). Both formats are frozen, and both are read whole or not at all.
+//! The ledger of the plugin protocol's numbers (`protocol/ledger.txt`) and what is recorded beside it
+//! (`protocol/exceptions.txt`). Both formats are frozen, and both are read whole or not at all.
 //!
 //! `tools/protogen` compiles this file too, so it uses nothing of this crate: the tool reads the
 //! schema that this crate's generated code comes from, and could not depend on it.
@@ -19,7 +19,7 @@ pub struct Entry {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Ledger(pub Vec<Entry>);
 
-/// A line of `protocol.exceptions`.
+/// A line of `protocol/exceptions.txt`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Exception {
     /// The number's published digest is not what its definition gives; this is what it gives.

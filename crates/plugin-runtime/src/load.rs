@@ -2,16 +2,16 @@
 
 use crate::assets::{self, HostAssets};
 use crate::call::{Caller, never_stopped, wait_for};
+use crate::components::function::Functions;
+use crate::components::provider::RemoteProvider;
+use crate::components::{backend, driver, function, hook, presenter, runner, source};
 pub use crate::config::Load;
 use crate::connection::{self, Implements, PluginConnection};
-use crate::function::Functions;
 pub use crate::hold::ProcessHold;
 use crate::hold::Processes;
 use crate::kinds;
 pub use crate::kinds::why_off;
 use crate::logs::{self, EventField};
-use crate::provider::RemoteProvider;
-use crate::{backend, driver, function, hook, presenter, runner, source};
 use anyhow::{Context as _, ensure};
 use hdriver_support::driver_managed::ManagedDriver;
 use hexecrunner::registry::ExecRunner;
@@ -500,7 +500,7 @@ fn loaded(answer: Answer, caller: &Caller, hold: ProcessHold) -> anyhow::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::provider;
+    use crate::components::provider;
     use plugin_abi::protocol::plugin_hello;
     use plugin_abi::session::Refs;
 

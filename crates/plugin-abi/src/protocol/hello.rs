@@ -1,7 +1,7 @@
 //! What each side says of itself. Nothing else says it: a feature that heph gets, or the lowest
 //! number that it speaks, changes here or in the schema.
 //!
-//! `protocol.heph` beside the ledger records heph's, since a plugin that was built needs what heph
+//! `protocol/heph.txt` beside the ledger records heph's, since a plugin that was built needs what heph
 //! once offered for as long as anyone uses it. The tests under `agree` compare the two.
 
 use super::features;
@@ -35,7 +35,7 @@ pub fn plugin_hello(software: impl Into<String>, needs: &[&Feature]) -> anyhow::
 }
 
 fn hello(side: Side, software: String, needs: &[&Feature]) -> anyhow::Result<Hello> {
-    let ledger = Ledger::parse(include_str!("../../protocol.ledger"))
+    let ledger = Ledger::parse(include_str!("../../protocol/ledger.txt"))
         .context("reading the ledger of the protocol's numbers")?;
     let max = ledger.newest();
     let digests = ledger

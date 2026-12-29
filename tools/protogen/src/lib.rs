@@ -5,7 +5,7 @@
 //! descriptor::build          the .proto files, through `buf build`, as descriptors
 //!   → Protocol::read         the model; what one element cannot say is refused here
 //!   → check::schema          the rules that need the whole schema
-//!   → check::marks           `protocol.marks` against the schema
+//!   → check::marks           `protocol/marks.txt` against the schema
 //!   → vectors::read          what each converter does is recorded
 //!   → check::merged          nothing under a number of the ledger has moved
 //!   → digest::lines          the text a number's digest covers
@@ -55,8 +55,8 @@ pub use model::Protocol;
 pub const PACKAGE: &str = "heph.protocol";
 
 /// The ledger, below the checkout.
-pub const LEDGER: &str = "crates/plugin-abi/protocol.ledger";
-const EXCEPTIONS: &str = "crates/plugin-abi/protocol.exceptions";
+pub const LEDGER: &str = "crates/plugin-abi/protocol/ledger.txt";
+const EXCEPTIONS: &str = "crates/plugin-abi/protocol/exceptions.txt";
 
 /// Everything that is wrong with a schema, one sentence each, starting with the element.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -90,16 +90,16 @@ pub struct Schema {
     pub marks: Marks,
 }
 
-/// Reads the schema of a heph checkout and `protocol.marks`, and checks one against the other. What
+/// Reads the schema of a heph checkout and `protocol/marks.txt`, and checks one against the other. What
 /// is merged is not looked at: [`load`] does that.
 pub fn read_schema(root: &Path) -> anyhow::Result<Schema> {
     let set = descriptor::build(root, Path::new("proto/protocol"))?;
     let protocol = Protocol::read(&set, PACKAGE).context("reading the plugin protocol's schema")?;
     check::schema(&protocol).context("checking the plugin protocol's schema")?;
-    let path = root.join("crates/plugin-abi/protocol.marks");
+    let path = root.join("crates/plugin-abi/protocol/marks.txt");
     let text = read_file(&path)?;
     let marks = Marks::parse(&text).with_context(|| format!("reading {}", path.display()))?;
-    check::marks(&protocol, &marks).context("checking protocol.marks against the schema")?;
+    check::marks(&protocol, &marks).context("checking protocol/marks.txt against the schema")?;
     Ok(Schema {
         set,
         protocol,

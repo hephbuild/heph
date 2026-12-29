@@ -1,9 +1,9 @@
-//! What this heph really says, against the record of what it said before (`protocol.heph`).
+//! What this heph really says, against the record of what it said before (`protocol/heph.txt`).
 
 use super::*;
 use crate::protocol::{heph_hello, plugin_hello};
 
-const RECORD: &str = include_str!("../../../protocol.heph");
+const RECORD: &str = include_str!("../../../protocol/heph.txt");
 
 fn hello() -> Hello {
     heph_hello("heph 1.2.3").expect("this build has a hello")
@@ -22,7 +22,7 @@ fn minimums(record: &str, hello: &Hello) -> Result<(), String> {
     }
     Err(format!(
         "heph now asks for number {min} and for {:?}. Raising either refuses every plugin that was \
-         built before: only the user decides that, and then `protocol.heph` says it, too",
+         built before: only the user decides that, and then `protocol/heph.txt` says it, too",
         hello.needs
     ))
 }
@@ -34,7 +34,7 @@ fn list(record: &str, hello: &Hello) -> Result<(), String> {
     if !gone.is_empty() {
         return Err(format!(
             "heph no longer offers {gone:?}. This breaks every plugin that needs it: a feature stays \
-             for good, so bring it back, and leave `protocol.heph` as it is"
+             for good, so bring it back, and leave `protocol/heph.txt` as it is"
         ));
     }
     let names = hello.provides.iter().map(String::as_str);
@@ -42,7 +42,7 @@ fn list(record: &str, hello: &Hello) -> Result<(), String> {
     if !new.is_empty() {
         let lines: Vec<String> = new.iter().map(|n| format!("provides {n}")).collect();
         return Err(format!(
-            "heph offers something new, which breaks nothing. Append to `protocol.heph`:\n{}",
+            "heph offers something new, which breaks nothing. Append to `protocol/heph.txt`:\n{}",
             lines.join("\n")
         ));
     }

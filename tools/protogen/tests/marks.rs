@@ -1,10 +1,10 @@
-//! `crates/plugin-abi/protocol.marks` against the real schema.
+//! `crates/plugin-abi/protocol/marks.txt` against the real schema.
 
 use protogen::{Marks, PACKAGE, Protocol, check, descriptor, digest};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-const MARKS: &str = include_str!("../../../crates/plugin-abi/protocol.marks");
+const MARKS: &str = include_str!("../../../crates/plugin-abi/protocol/marks.txt");
 
 fn schema() -> Protocol {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -27,7 +27,7 @@ fn against(protocol: &Protocol, marks: &str) -> anyhow::Result<()> {
 #[test]
 fn cover_the_schema() {
     let protocol = schema();
-    against(&protocol, MARKS).expect("protocol.marks fits the schema");
+    against(&protocol, MARKS).expect("protocol/marks.txt fits the schema");
 
     let cases = [
         (
