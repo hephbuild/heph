@@ -85,6 +85,7 @@ use crate::engine::local_cache::{
     MANIFEST_V3_VERSION, Manifest, ManifestArtifact, ManifestArtifactContentType,
     ManifestArtifactEncoding, ManifestArtifactType,
 };
+use crate::engine::output_case;
 use crate::engine::remote_cache_credential::HTTP_ACCEPTS;
 use crate::engine::remote_cache_latency::{UNREACHABLE, load_order, store_order};
 use crate::engine::remote_cache_objstore::{self, StoreOptions, cache_env_prefix};
@@ -3356,6 +3357,11 @@ impl Engine {
                         actual: digest.to_string(),
                     }
                     .into()));
+                }
+                // Before the commit: the local cache never holds what a Mac
+                // cannot unpack, and no later read has to look again.
+                if hcore::case_clash::refused_here() {
+                    output_case::check_downloaded(&addr_owned, temp.path(), &encoding)?;
                 }
                 w.commit()
                     .with_context(|| format!("commit downloaded blob {local}"))?;
@@ -7107,6 +7113,59 @@ mod tests {
             .read_to_end(&mut stored)
             .expect("read");
         stored
+    }
+
+    /// An entry that Linux made, with two files that are one on a Mac. Linux
+    /// stores it; a Mac fails for the target, names both, and keeps nothing, so
+    /// that the next build fails too and none reads one file as the other.
+    #[tokio::test]
+    async fn an_entry_with_two_names_of_one_file_is_for_linux_only() {
+        let mut tar = hcore::hartifactcontent::tar::TarPacker::new();
+        tar.create_raw(b"upper".to_vec(), "t/2/2621A", false);
+        tar.create_raw(b"lower".to_vec(), "t/2/2621a", false);
+        let mut plain = Vec::new();
+        tar.pack(&mut plain).expect("an archive");
+        let size = plain.len() as u64;
+        for (encoding, body) in [
+            (ManifestArtifactEncoding::Zstd, zstd_stored(&plain)),
+            (ManifestArtifactEncoding::None, plain),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let blob = dir.path().join("blob");
+            std::fs::write(&blob, &body).expect("the blob");
+            let why = output_case::check_downloaded(&addr(), &blob, &encoding);
+            let why = format!("{:#}", why.expect_err("a Mac's answer, on either system"));
+            assert!(why.contains(&addr().format()), "{why}");
+            assert!(why.contains("holds t/2/2621A and t/2/2621a,"), "{why}");
+
+            let artifact = RemoteManifestArtifact {
+                size,
+                encoding,
+                ..probe_artifact(0)
+            };
+            let backend = seam_backend(&addr().format(), "h", &[artifact], &[("blob-0", body)]);
+            let backend: Arc<dyn CacheBackend> = Arc::new(backend);
+            let engine = engine_with_set(dir.path(), set_with(backend, dir.path().to_path_buf()));
+            for _ in 0..2 {
+                let rev = engine
+                    .remote_caches
+                    .fetch_manifest(&never(), &addr(), "h")
+                    .await
+                    .expect("fetch manifest")
+                    .expect("the manifest is served");
+                let pulled = engine
+                    .pull_remote_blobs(&never(), &addr(), "h", &rev, &all_blobs(&rev))
+                    .await;
+                if hcore::case_clash::refused_here() {
+                    let refused = format!("{:#}", pulled.expect_err("refused"));
+                    assert!(refused.ends_with(&why), "{refused}");
+                    assert!(stored_names(&engine).is_empty());
+                } else {
+                    assert!(pulled.expect("pulled"));
+                    assert!(!stored_names(&engine).is_empty());
+                }
+            }
+        }
     }
 
     /// A transfer that fails after writing its whole body leaves nothing in

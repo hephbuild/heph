@@ -158,8 +158,8 @@ message AssetReply {
 
     string root = 1;
     // Every file in it, in the order of the bytes of their paths. There is no link and nothing else that
-    // is neither file nor directory, and no two paths are one file on a Mac, as `artifact.proto` says. A
-    // directory without files is not told.
+    // is neither file nor directory, and on every system no two paths are one file on a Mac (`artifact.proto`
+    // says which are). A directory without files is not told.
     repeated Entry files = 2;
   }
   message FileFacts {

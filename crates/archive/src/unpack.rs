@@ -4,8 +4,8 @@
 //! It runs in-process, with the same code on every supported platform: no host
 //! `tar` or `unzip`, whose flags, defaults and symlink handling differ between
 //! GNU, BSD and busybox. Two entries whose names differ only by case (or
-//! Unicode normalization) would both extract on Linux and be one file on
-//! macOS, so the second is refused on both ([`hcore::case_clash`]).
+//! Unicode normalization) are two files on Linux and extract there; on a Mac
+//! they are one, so the second is refused ([`hcore::case_clash`]).
 //!
 //! The threat model: the archive is untrusted input (it came off the network,
 //! or out of a target nobody audited), and its author wants to write outside
@@ -615,8 +615,8 @@ struct Tree<'a> {
     candidates: Vec<String>,
     candidate_count: u64,
     exec: Exec,
-    /// The paths written, of which no two are one file on a Mac. With
-    /// `portable`, every entry's.
+    /// On a Mac the paths written, of which no two are one file there. With
+    /// `portable`, every entry's, on every system. Else empty.
     names: CaseNames<'static>,
     /// [`UnpackOptions::portable_names`].
     portable: bool,
@@ -896,12 +896,13 @@ impl<'a> Tree<'a> {
     }
 
     /// Create every parent directory of `comps`, which is about to be written,
-    /// refusing to pass through a symlink or a file. So is a path that is one
-    /// already written on a Mac, before the disk is asked.
+    /// refusing to pass through a symlink or a file. On a Mac so is a path that
+    /// is one already written there, before the disk is asked.
     fn parents(&mut self, comps: &[String]) -> anyhow::Result<()> {
-        if !self.portable {
+        // `portable` has checked the entry's name already, on every system.
+        if !self.portable && hcore::case_clash::refused_here() {
             let added = self.names.add(comps.join("/").into_bytes());
-            let not_yours = Some("leave one out with `include`");
+            let not_yours = "leave one out with `include`";
             added.map_err(|clash| {
                 anyhow::anyhow!("the archive {}", clash.held_in(["", ""], not_yours))
             })?;
@@ -3186,10 +3187,39 @@ mod tests {
         assert!(err(r).contains("names a path twice"));
     }
 
-    /// Two files on Linux and one on macOS: refused on both, in the same
-    /// words, of whatever kind the two are.
+    /// Two files on Linux, in the leaf or in a folder above it, each with its
+    /// own bytes.
     #[test]
-    fn names_differing_only_by_case_are_refused_everywhere() {
+    #[cfg_attr(target_os = "macos", ignore = "a Mac refuses such names")]
+    fn names_differing_only_by_case_are_two_files_on_linux() {
+        let bytes = tar_bytes(&[
+            E::File("terminfo/2/2621A", b"upper", 0o644),
+            E::File("terminfo/2/2621a", b"lower", 0o644),
+            E::File("Lib/x", b"in Lib", 0o644),
+            E::File("lib/x", b"in lib", 0o644),
+            E::File("\u{e9}", b"composed", 0o644),
+            E::File("e\u{301}", b"not", 0o644),
+        ]);
+        let (dir, r) = run(&bytes, Format::Tar, 0);
+        assert_eq!(r.unwrap(), 6);
+        assert_eq!(listing(&dir).len(), 6);
+        for (path, holds) in [
+            ("terminfo/2/2621A", "upper"),
+            ("terminfo/2/2621a", "lower"),
+            ("Lib/x", "in Lib"),
+            ("lib/x", "in lib"),
+            ("\u{e9}", "composed"),
+            ("e\u{301}", "not"),
+        ] {
+            let read = std::fs::read_to_string(dir.path().join("out").join(path));
+            assert_eq!(read.unwrap(), holds, "{path}");
+        }
+    }
+
+    /// One file on a Mac, of whatever kind the two are.
+    #[test]
+    #[cfg_attr(target_os = "linux", ignore = "Linux takes such names")]
+    fn names_differing_only_by_case_are_refused_on_a_mac() {
         for (first, second, shown) in [
             (
                 E::File("README", b"upper", 0o644),
@@ -3212,9 +3242,9 @@ mod tests {
             assert!(
                 msg.ends_with(&format!(
                     "the archive holds {shown}, which are one name after Unicode normalization \
-                     and case folding: on a Mac they are one file, so heph refuses them on every \
-                     system. Rename one, or, if they are not yours to rename, leave one out with \
-                     `include`"
+                     and case folding: on a Mac they are one file, so heph refuses them there. On \
+                     Linux they are two files, and this works. To build it on a Mac too, rename \
+                     one, or, if they are not yours to rename, leave one out with `include`"
                 )),
                 "{msg}"
             );

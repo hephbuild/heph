@@ -1,29 +1,98 @@
-//! What a run made has no two paths that are one file on a Mac
+//! On a Mac, what a run made has no two paths that are one file there
 //! ([`hcore::case_clash`]), over all its output groups and its support files:
 //! whoever takes the whole target gets them into one directory. Checked once
-//! per run, whatever the driver, before anything reads the artifacts; an entry
-//! restored from a cache is not checked again.
+//! per run, whatever the driver, before anything reads the artifacts. On Linux
+//! they are two files, and nothing is checked.
+//!
+//! So a remote cache can hold an entry with such a pair, made on Linux. A Mac
+//! checks each blob once, as it downloads it ([`check_downloaded`]), and stores
+//! none that has one: what its local cache holds has been checked. Two blobs of
+//! an entry can still hold one name each. Whoever writes several into one
+//! directory looks for that itself, over the paths it lists anyway: the
+//! write-back of generated files with [`check_restored`], and `heph run
+//! --copy-out` for what it copies.
 
+use crate::engine::cache_codec;
 use crate::engine::driver::RunResponse;
 use crate::engine::driver::outputartifact::{Content, OutputArtifact, Type};
+use crate::engine::local_cache::ManifestArtifactEncoding;
 use anyhow::Context as _;
 use hcore::hartifactcontent::Content as _;
+use hcore::hartifactcontent::tar_index::TarIndex;
 use hmodel::htaddr::Addr;
 use hplugin::diagnostic::{Boundary, StageContext as _};
-use std::os::unix::ffi::OsStringExt as _;
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 
-/// Fail an `Ok` run that made such a pair.
+/// Fail an `Ok` run that made such a pair, on a Mac.
+pub async fn fail_on_clash(
+    addr: &Addr,
+    run: anyhow::Result<RunResponse>,
+) -> anyhow::Result<RunResponse> {
+    if !hcore::case_clash::refused_here() {
+        return run;
+    }
+    fail_on_clash_on_a_mac(addr, run).await
+}
+
+const NOT_YOURS: &str = "keep one of them out of the outputs";
+
+/// Fail for a blob of `addr` downloaded to `blob`, an archive that `encoding`
+/// encodes, if it has such a pair. For a Mac: on Linux both files are wanted.
+pub(crate) fn check_downloaded(
+    addr: &Addr,
+    blob: &std::path::Path,
+    encoding: &ManifestArtifactEncoding,
+) -> anyhow::Result<()> {
+    match downloaded_paths(blob, encoding) {
+        Ok(paths) => check_restored(addr, paths.iter().map(|p| p.as_os_str().as_bytes())),
+        // Nobody can unpack it either, and whoever tries says why.
+        Err(e) => {
+            tracing::debug!(%addr, error = ?e, "a downloaded blob cannot be listed");
+            Ok(())
+        }
+    }
+}
+
+/// From the headers alone.
+fn downloaded_paths(
+    blob: &std::path::Path,
+    encoding: &ManifestArtifactEncoding,
+) -> anyhow::Result<Vec<std::path::PathBuf>> {
+    let file = std::fs::File::open(blob).with_context(|| format!("opening {blob:?}"))?;
+    let tar = cache_codec::decode_seekable(Box::new(file), encoding)?;
+    // Gzip, which heph reads nowhere.
+    let tar = tar.context("its encoding is not read")?;
+    Ok(TarIndex::build(tar)?.entry_paths())
+}
+
+/// Fail for `paths` of `addr`'s cache entry if two of them are one on a Mac. Of a
+/// run that this Mac made none are, so the entry is one of Linux.
+pub(crate) fn check_restored<'a>(
+    addr: &Addr,
+    paths: impl Iterator<Item = &'a [u8]> + Clone,
+) -> anyhow::Result<()> {
+    match hcore::case_clash::find(paths) {
+        None => Ok(()),
+        Some(clash) => Err(anyhow::anyhow!(
+            "the cache entry of {addr}, made on Linux, {}",
+            clash.held_in(["", ""], NOT_YOURS)
+        ))
+        .stage(Boundary::Execute, addr),
+    }
+}
+
+/// [`fail_on_clash`] where it applies.
 ///
 /// An `fs` glob is not cached, so it comes here on every build, with an
 /// artifact per file. Artifacts of one path each are checked right here, over
 /// the paths they have; only one that has to be listed first is worth a thread.
-pub async fn fail_on_clash(
+async fn fail_on_clash_on_a_mac(
     addr: &Addr,
     run: anyhow::Result<RunResponse>,
 ) -> anyhow::Result<RunResponse> {
     let mut res = run?;
     let not_yours = hbuiltins::pluginfs::how_to_leave_out(addr);
-    let not_yours = not_yours.unwrap_or("keep one of them out of the outputs");
+    let not_yours = not_yours.unwrap_or(NOT_YOURS);
     let checked = if res.artifacts.iter().any(has_a_listing) {
         let artifacts = std::mem::take(&mut res.artifacts);
         let (artifacts, checked) = hcore::blocking::run(move || {
@@ -113,10 +182,10 @@ fn check(
     let first = group_of(&clash.first).context("the first path has no artifact")?;
     let second = group_of(&clash.second).context("the second path has no artifact")?;
     if first == second {
-        anyhow::bail!("{first} {}", clash.held_in(["", ""], Some(not_yours)));
+        anyhow::bail!("{first} {}", clash.held_in(["", ""], not_yours));
     }
     let places = [&*format!(" of {first}"), &*format!(" of {second}")];
-    anyhow::bail!("the target {}", clash.held_in(places, Some(not_yours)))
+    anyhow::bail!("the target {}", clash.held_in(places, not_yours))
 }
 
 /// The path of every entry of the archive at `path`, from the headers alone.
@@ -435,17 +504,44 @@ mod tests {
                 "p/A.h of the unnamed output group and p/a.h of the unnamed support files group",
             ),
         ] {
-            let failed = build(&artifacts).await.err().expect("a refusal");
-            let says = format!("{failed:#}");
-            assert!(says.contains("//pkg:t"), "{says}");
             let why = format!(
                 "the {output} holds {both}, which are one name after Unicode normalization and \
-                 case folding: on a Mac they are one file, so heph refuses them on every system. \
-                 Rename one, or, if they are not yours to rename, keep one of them out of the \
-                 outputs"
+                 case folding: on a Mac they are one file, so heph refuses them there. On Linux \
+                 they are two files, and this works. To build it on a Mac too, rename one, or, if \
+                 they are not yours to rename, keep one of them out of the outputs"
             );
-            assert!(says.ends_with(&why), "no {why:?} in {says}");
+            // A Mac's answer, on either system.
+            let run = RunResponse {
+                artifacts: artifacts.clone(),
+                ..Default::default()
+            };
+            let failed = fail_on_clash_on_a_mac(&Built::addr(), Ok(run)).await;
+            let mut refusals = vec![failed.err().expect("a refusal")];
+            // This system's, for a whole build.
+            match build(&artifacts).await {
+                Err(failed) if hcore::case_clash::refused_here() => refusals.push(failed),
+                Err(failed) => panic!("Linux takes both: {failed:#}"),
+                Ok(_) => assert!(!hcore::case_clash::refused_here(), "{why}"),
+            }
+            for failed in refusals {
+                let says = format!("{failed:#}");
+                assert!(says.contains("//pkg:t"), "{says}");
+                assert!(says.ends_with(&why), "no {why:?} in {says}");
+            }
         }
+    }
+
+    /// Two groups of an entry that Linux made, each fine by itself.
+    #[test]
+    fn a_name_in_two_restored_artifacts_is_refused_on_a_mac() {
+        let check = |paths: &[&str]| {
+            let paths = paths.iter().map(|path| path.as_bytes());
+            check_restored(&Built::addr(), paths).map_err(|e| format!("{e:#}"))
+        };
+        let why = check(&["p/A.h", "p/b.h", "p/a.h"]).expect_err("a refusal");
+        assert!(why.contains("the cache entry of //pkg:t"), "{why}");
+        assert!(why.contains("holds p/A.h and p/a.h,"), "{why}");
+        assert_eq!(check(&["p/A.h", "p/b.h"]), Ok(()));
     }
 
     /// The files of a glob are named by whoever wrote them, not by the target.
@@ -456,13 +552,14 @@ mod tests {
             artifacts: vec![raw("", "p/A.h"), raw("", "p/a.h")],
             ..Default::default()
         };
-        let failed = fail_on_clash(&addr, Ok(made)).await;
+        let failed = fail_on_clash_on_a_mac(&addr, Ok(made)).await;
         let says = format!("{:#}", failed.err().expect("a refusal"));
         assert!(
             says.ends_with(
                 "the unnamed output group holds p/A.h and p/a.h, which are one name after Unicode \
                  normalization and case folding: on a Mac they are one file, so heph refuses them \
-                 on every system. Rename one, or, if they are not yours to rename, leave one out: \
+                 there. On Linux they are two files, and this works. To build it on a Mac too, \
+                 rename one, or, if they are not yours to rename, leave one out: \
                  `glob(…, exclude = […])`"
             ),
             "{says}"
@@ -487,6 +584,7 @@ mod tests {
 
     /// It is the target that fails: with its log, and nothing of it kept.
     #[tokio::test(flavor = "multi_thread")]
+    #[cfg_attr(target_os = "linux", ignore = "Linux takes such names")]
     async fn it_is_a_failure_of_the_target() {
         let log = OutputArtifact {
             r#type: Type::Log,
@@ -505,6 +603,7 @@ mod tests {
         }
     }
 
+    /// Of a target that a Mac refuses; Linux writes both.
     #[tokio::test(flavor = "multi_thread")]
     async fn no_generated_file_is_written_back() {
         let written = async |paths: [&str; 2]| {
@@ -513,7 +612,8 @@ mod tests {
             let done = built.build().await.is_ok();
             (done, built.root.path().join(paths[0]).exists())
         };
-        assert_eq!(written(["pkg/A.h", "pkg/a.h"]).await, (false, false));
+        let taken = !hcore::case_clash::refused_here();
+        assert_eq!(written(["pkg/A.h", "pkg/a.h"]).await, (taken, taken));
         assert_eq!(written(["pkg/A.h", "pkg/ab.h"]).await, (true, true));
     }
 }

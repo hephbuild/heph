@@ -9,6 +9,7 @@ use crate::engine::error::{
     TargetNotFoundError, UpstreamFailed,
 };
 use crate::engine::event::ScopeEnd;
+use crate::engine::output_case;
 use crate::engine::provider::{
     GetError, GetRequest, GetResponse, ListRequest, ProbeRequest, ProviderExecutor, State,
     TargetSpec,
@@ -7449,6 +7450,13 @@ impl Engine {
         let plan = if has_copy {
             hcore::blocking::run(enclose!((target, cached, root, index, addr) move || {
                 let landings = codegen_landings(&target, &cached, &root)?;
+                // Of an entry made on Linux: on a Mac the second file would
+                // replace the first in the user's tree. An `in_place` file is
+                // one of that tree's, which has no such pair.
+                if hcore::case_clash::refused_here() {
+                    let paths = landings.iter().map(|l| l.path.as_slice());
+                    output_case::check_restored(&target.addr, paths)?;
+                }
                 index.snapshot()?.needs_write_back(&addr, &landings)
             }))
             .await

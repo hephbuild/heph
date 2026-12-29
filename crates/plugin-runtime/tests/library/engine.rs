@@ -289,7 +289,7 @@ async fn protocol_an_output_without_a_hash_decides_a_dependents_key() {
     }
 }
 
-/// Two paths in a plugin's archive that are one file on a Mac fail the target, on every system.
+/// Two paths in a plugin's archive that are one file on a Mac fail the target there. On Linux they are two.
 #[tokio::test(flavor = "multi_thread")]
 async fn protocol_an_archive_with_two_names_of_one_file_is_refused() {
     let dir = hcore::fsutil::tempdir().expect("a directory");
@@ -304,7 +304,18 @@ async fn protocol_an_archive_with_two_names_of_one_file_is_refused() {
         ("a/A.h a/b a/a.h", "a/A.h and a/a.h"),
         ("a/D/x a/d/y", "a/D and a/d"),
     ] {
-        let why = packs(at).await.expect_err("a refusal");
+        let made = packs(at).await;
+        if !hcore::case_clash::refused_here() {
+            // Both arrive, as two paths of the output.
+            let made = made.expect("two files on Linux");
+            assert_eq!(
+                made.matches("x a/").count(),
+                at.split(' ').count(),
+                "{made}"
+            );
+            continue;
+        }
+        let why = made.expect_err("a refusal");
         let says = format!("the unnamed output group holds {both}, which are one name");
         assert!(format!("{why:#}").contains(&says), "{why:#}");
     }

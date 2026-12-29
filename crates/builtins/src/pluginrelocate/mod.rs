@@ -143,7 +143,10 @@ fn refuse_collisions<'a>(
             above_src.display(),
         );
     }
-    refuse_case_clashes(&placed)
+    if case_clash::refused_here() {
+        refuse_case_clashes(&placed)?;
+    }
+    Ok(())
 }
 
 /// Refuse two paths that are one file on a Mac ([`hcore::case_clash`]), naming
@@ -160,7 +163,7 @@ fn refuse_case_clashes(placed: &BTreeMap<&Path, (&Addr, &Path)>) -> anyhow::Resu
         let (other, (other_producer, other_src)) = placed
             .iter()
             .find(|(other, _)| case_clash::find([bytes(other), bytes(dst)].into_iter()).is_some())
-            .with_context(|| format!("the output {clash}"))?;
+            .with_context(|| format!("no path of the output clashes with {:?}", clash.second))?;
         let not_yours = "leave one out with `exclude`, or give it another name with `rename`";
         anyhow::bail!(
             "'{}' of {other_producer} lands on '{}' and '{}' of {producer} on '{}': the output {}",
@@ -168,7 +171,7 @@ fn refuse_case_clashes(placed: &BTreeMap<&Path, (&Addr, &Path)>) -> anyhow::Resu
             other.display(),
             src.display(),
             dst.display(),
-            clash.held_in(["", ""], Some(not_yours)),
+            clash.held_in(["", ""], not_yours),
         );
     }
     Ok(())

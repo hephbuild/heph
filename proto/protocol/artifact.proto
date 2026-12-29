@@ -11,10 +11,10 @@ edition = "2024";
 // - A path is there once, and nothing is below the path of a file or a link. The directories above an
 //   entry need no entry of their own. One for a directory adds nothing, and an empty directory is not
 //   kept: a reader may not find it.
-// - No two paths are one file on a Mac, whose disk does not tell names apart that differ only in case or in
-//   how Unicode writes a character: `A.h` and `a.h`, and `A/x` and `a/y` for the directories above. This
+// - On a Mac, no two paths are one file there. Its disk does not tell names apart that differ only in case or
+//   in how Unicode writes a character: `A.h` and `a.h`, and `A/x` and `a/y` for the directories above. This
 //   holds for all that a run hands over together, files and archives, of every output group and support
-//   files, and heph refuses it on every system.
+//   files, and heph refuses it on a Mac. On Linux they are two files, and whoever reads the output gets both.
 // - A link's target is relative to the directory the link is in. Resolved from there, it ends at a file or a
 //   directory of the same archive, where a directory is also what has an entry below it, and the root. It
 //   never leaves the archive on its way, and goes through directories only. That takes at most 32 links in

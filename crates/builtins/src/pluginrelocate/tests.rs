@@ -479,10 +479,23 @@ async fn a_dep_without_a_hashout_is_refused() {
 }
 
 /// Paths that differ only by case or Unicode normalization are one path on
-/// macOS and two on Linux. A relocate has no such pair, on any platform, of
-/// files or of directories, one the dep already has included.
+/// macOS and two on Linux, where a relocate may make such a pair, or pass on one
+/// that the dep has.
 #[tokio::test]
-async fn a_case_clash_is_refused() {
+#[cfg_attr(target_os = "macos", ignore = "a Mac refuses such names")]
+async fn a_case_clash_is_two_files_on_linux() {
+    let clash = [("a/x", "etc/README"), ("b/x", "etc/readme")];
+    let moved = relocate(&[("rename", dict(&clash))], &["a/x", "b/x"]).await;
+    assert_eq!(moved.expect("two files"), ["etc/README", "etc/readme"]);
+    let moved = relocate(&[("strip_prefix", s("p"))], &["p/Lib/x", "p/lib/x"]).await;
+    assert_eq!(moved.expect("two files"), ["Lib/x", "lib/x"]);
+}
+
+/// On a Mac a relocate has no such pair, of files or of directories, one the dep
+/// already has included.
+#[tokio::test]
+#[cfg_attr(target_os = "linux", ignore = "Linux takes such names")]
+async fn a_case_clash_is_refused_on_a_mac() {
     let clash = [("a/x", "etc/README"), ("b/x", "etc/readme")];
     for (renames, files) in [
         (&clash[..], &["a/x", "b/x"][..]),
@@ -517,8 +530,9 @@ async fn a_case_clash_is_refused() {
         let err = moved.expect_err("the dep has the two already");
         let says = format!(
             "{says} which are one name after Unicode normalization and case folding: on a Mac they \
-             are one file, so heph refuses them on every system. Rename one, or, if they are not \
-             yours to rename, leave one out with `exclude`, or give it another name with `rename`"
+             are one file, so heph refuses them there. On Linux they are two files, and this works. \
+             To build it on a Mac too, rename one, or, if they are not yours to rename, leave one \
+             out with `exclude`, or give it another name with `rename`"
         );
         assert!(err.ends_with(&says), "{err}");
         // Not when one of them is left out.

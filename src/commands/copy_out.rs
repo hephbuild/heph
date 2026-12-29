@@ -154,6 +154,10 @@ fn refuse_clashes(sources: &[Source]) -> anyhow::Result<()> {
         );
     }
 
+    if hcore::case_clash::refused_here() {
+        refuse_one_file_on_a_mac(&claimed)?;
+    }
+
     let found = identities(&shared)?;
     for (path, (first, others)) in &shared {
         let identity = |source: &Source| found.get(&(path.as_path(), source.index));
@@ -202,6 +206,27 @@ fn identities<'p>(
         }
     }
     Ok(found)
+}
+
+/// Refuse two of the paths that are one file on a Mac, whose second copy would
+/// replace the first: of two targets, or of two outputs of one that was built on
+/// Linux.
+fn refuse_one_file_on_a_mac(claimed: &BTreeMap<PathBuf, &Source>) -> anyhow::Result<()> {
+    let paths = claimed.keys().map(|p| p.as_os_str().as_encoded_bytes());
+    let Some(clash) = hcore::case_clash::find(paths) else {
+        return Ok(());
+    };
+    let of = |name: &str| {
+        let source = claimed.iter().find(|(path, _)| path.starts_with(name));
+        source.map_or_else(String::new, |(_, source)| {
+            format!(" of {}", source.describe())
+        })
+    };
+    let places = [&*of(&clash.first), &*of(&clash.second)];
+    anyhow::bail!(
+        "--copy-out: the directory {}. Nothing was copied",
+        clash.held_in(places, "copy each target into a directory of its own")
+    )
 }
 
 #[cfg(test)]
@@ -253,6 +278,30 @@ mod tests {
                 paths: vec![(PathBuf::from("g"), PathBuf::from("f"))],
             })
         }
+    }
+
+    /// On either system: the inner check of a Mac, which names both and whose
+    /// they are.
+    #[test]
+    fn two_names_of_one_file_on_a_mac_are_not_both_copied() {
+        let content = Counted::default();
+        let targets = ["//a:t", "//b:t"].map(|a| crate::htaddr::parse_addr(a).expect("addr"));
+        let sources = [0, 1].map(|index| Source {
+            index,
+            target: &targets[index],
+            content: &content,
+            origin: None,
+        });
+        let claimed = |paths: [&str; 2]| {
+            let claimed = paths.into_iter().map(PathBuf::from).zip(&sources).collect();
+            refuse_one_file_on_a_mac(&claimed).map_err(|e| e.to_string())
+        };
+        let why = claimed(["p/A", "p/a/x"]).expect_err("one name");
+        assert!(
+            why.contains("holds p/A of //a:t and p/a of //b:t, which are one name"),
+            "{why}"
+        );
+        assert_eq!(claimed(["p/A", "p/ab"]), Ok(()));
     }
 
     /// A relocate selected beside a group that holds it is one artifact, not

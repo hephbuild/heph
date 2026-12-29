@@ -296,9 +296,11 @@ from the same archive, and bumps `EXTRACT_FORMAT_VERSION`
 (`crates/plugin-archive/src/extract.rs`).
 
 Two entries whose names differ only by case or Unicode normalization
-(`README` and `readme`, `Lib/x` and `lib/y`) are one file on a Mac, so
-`archive.extract` refuses them on every system, naming both. `include` can
-leave one of them out: only what is extracted counts.
+(`README` and `readme`, `Lib/x` and `lib/y`) are two files on Linux, and
+`archive.extract` extracts both there. On a Mac they are one file, so it
+refuses them, naming both. `include` can leave one of them out: only what is
+extracted counts. A Mac refuses the result too when Linux made it and a remote
+cache serves it.
 
 ## `archive.create`
 

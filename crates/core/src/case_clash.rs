@@ -1,8 +1,11 @@
 //! Two paths that are one file on a case-insensitive disk, which a Mac's is.
 //!
 //! Such a pair is two files on Linux, and on a Mac the second replaces the
-//! first, so whatever takes or makes a tree of files refuses it on every
-//! system. Two paths are one if they are equal after canonical decomposition
+//! first. So a target's files may hold one on Linux and not on a Mac:
+//! [`refused_here`] decides, and where it says no, no check runs. Files that a
+//! plugin ships are refused on every system instead, as one release serves all.
+//!
+//! Two paths are one if they are equal after canonical decomposition
 //! (NFD) and full case folding, whether they meet in the leaf (`A.h`, `a.h`) or
 //! in a parent (`A/x`, `a/y`). That is what a Mac's disk (APFS) holds as one
 //! file, no more and no less: `ß` is `ss` and `İ` is `i` with a dot above, but
@@ -15,10 +18,23 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::hash::BuildHasher as _;
 
+/// Whether a target's files may not hold two names that clash on this system.
+/// The system decides and the disk is not asked: a Mac with a case-sensitive
+/// volume is a Mac, or what builds would depend on where the workspace is.
+pub fn refused_here() -> bool {
+    refused_on(std::env::consts::OS)
+}
+
+/// [`refused_here`] on `os`, one of [`std::env::consts::OS`].
+fn refused_on(os: &str) -> bool {
+    os == "macos"
+}
+
 /// Two spellings of what is one path on a case-insensitive disk: the first
 /// met, then the second. Either may be a directory above what was listed.
 ///
-/// Its `Display` continues a sentence whose subject is what holds the two.
+/// Its `Display` continues a sentence whose subject is what holds the two: files
+/// that a plugin ships. For a target's see [`held_in`](Self::held_in).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CaseClash {
     pub first: String,
@@ -27,28 +43,37 @@ pub struct CaseClash {
 
 impl std::fmt::Display for CaseClash {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.held_in(["", ""], None))
+        let one_file = self.one_file(["", ""]);
+        write!(
+            f,
+            "{one_file}, so heph refuses them on every system. Rename one"
+        )
     }
 }
 
 impl CaseClash {
-    /// Its `Display`, with `places` put behind the first and the second, and
-    /// `not_yours`, what to do about files that the reader cannot rename.
-    pub fn held_in(&self, places: [&str; 2], not_yours: Option<&str>) -> String {
+    /// The clash in a target's files, said to whoever builds it on a Mac. It
+    /// continues a sentence as `Display` does, with `places` put behind the
+    /// first and the second, and `not_yours`, what to do about files that the
+    /// reader cannot rename.
+    pub fn held_in(&self, places: [&str; 2], not_yours: &str) -> String {
+        format!(
+            "{}, so heph refuses them there. On Linux they are two files, and this works. To \
+             build it on a Mac too, rename one, or, if they are not yours to rename, {not_yours}",
+            self.one_file(places)
+        )
+    }
+
+    fn one_file(&self, places: [&str; 2]) -> String {
         // Escaped: two Unicode forms of one name look the same.
-        let mut says = format!(
+        format!(
             "holds {}{} and {}{}, which are one name after Unicode normalization and case \
-             folding: on a Mac they are one file, so heph refuses them on every system. Rename one",
+             folding: on a Mac they are one file",
             self.first.escape_default(),
             places[0],
             self.second.escape_default(),
             places[1],
-        );
-        if let Some(way) = not_yours {
-            says.push_str(", or, if they are not yours to rename, ");
-            says.push_str(way);
-        }
-        says
+        )
     }
 }
 
@@ -443,10 +468,18 @@ mod tests {
              folding: on a Mac they are one file, so heph refuses them on every system. Rename one"
         );
         assert_eq!(
-            clash.held_in([" of x", " of y"], Some("leave one out")),
+            clash.held_in([" of x", " of y"], "leave one out"),
             "holds \\u{e9} of x and e\\u{301} of y, which are one name after Unicode normalization \
-             and case folding: on a Mac they are one file, so heph refuses them on every system. \
-             Rename one, or, if they are not yours to rename, leave one out"
+             and case folding: on a Mac they are one file, so heph refuses them there. On Linux \
+             they are two files, and this works. To build it on a Mac too, rename one, or, if \
+             they are not yours to rename, leave one out"
         );
+    }
+
+    #[test]
+    fn only_a_mac_refuses_a_targets_files() {
+        assert!(refused_on("macos"));
+        assert!(!refused_on("linux"));
+        assert_eq!(refused_here(), cfg!(target_os = "macos"));
     }
 }

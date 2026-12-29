@@ -122,10 +122,10 @@ the options say:
   `etc/x`), are refused. One file reached twice, through two members of a
   `group`, is one file.
 - **Two paths that differ only by case** or Unicode normalization
-  (`README` and `readme`, `Lib/x` and `lib/y`) are one path on macOS and two on
-  Linux, so they are refused on both, as in every target's output. It makes no
-  difference whether the dep already has the pair; `include`, `exclude` or
-  `rename` can take it apart.
+  (`README` and `readme`, `Lib/x` and `lib/y`) are two files on Linux, which
+  takes them. On a Mac they are one, so they are refused there, as in every
+  target's output. It makes no difference whether the dep already has the pair;
+  `include`, `exclude` or `rename` can take it apart.
 - **A dep that gives its files no content hash** is refused: the new paths
   would be in no consumer's key.
 
