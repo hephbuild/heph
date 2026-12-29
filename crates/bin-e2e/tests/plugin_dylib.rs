@@ -1958,7 +1958,7 @@ fn native_plugin_from_store() {
         );
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
-            stdout.contains("plugin \"entrypoint_test\" e2e (manifest "),
+            stdout.contains("entrypoint_test  e2e\n"),
             "encoded={encoded}: the plugin is not listed: {}",
             describe(&out)
         );
