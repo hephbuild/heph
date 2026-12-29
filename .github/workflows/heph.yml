@@ -85,6 +85,13 @@ concurrency:
 # so it is not listed. `devenv.nix` keeps the same list, in the same order
 # (`plugins`), for the local install and e2e scripts; a new plugin goes in
 # both, and `ci_gate`'s `cdylib_plugins_match_devenv` fails until it does.
+#
+# PACKED_PLUGINS is every plugin without a library of heph's own: the folder
+# `plugins/<p>`, whose manifest `plugin.json` names it `<p>`. `manifests` packs
+# each with this build's heph (`heph tool plugin pack`) and publishes all that
+# this writes, the manifest as `heph-<p>-plugin.json`. To ship another, add its
+# folder and its name here (`ci_gate`'s `packed_plugins_lists_every_folder`).
+#   jq      `jq_value`: a filter's output as a target; written in Starlark
 env:
   KACHE_MAX_SIZE: "10GiB"
   CARGO_INCREMENTAL: "0"
@@ -100,6 +107,8 @@ env:
     k8s
     azure
     devenv
+  PACKED_PLUGINS: >-
+    jq
 
 jobs:
   # Which pull requests get a build.
@@ -979,8 +988,8 @@ jobs:
       # GitHub runs at most ten background steps at once, so the block stays at
       # ten or fewer: the four cloud plugins (aws, gcp, k8s, azure) share one
       # artifact, `heph-cloud-plugins_<os>_<arch>`, rather than one each. Every
-      # other artifact is named after the file it holds. Nothing downloads an
-      # artifact by name: every consumer takes a pattern with `merge-multiple`
+      # other artifact is named after the file it holds. Nothing downloads a
+      # plugin by name: every consumer takes a pattern with `merge-multiple`
       # (`heph-*-plugin*_*` in `manifests`, `heph*_<os>_<arch>*` in `bin_e2e`
       # and perf.yml), so each plugin file lands flat beside the others.
       - parallel:
@@ -1236,9 +1245,39 @@ jobs:
               || { echo "::error title=Plugin manifests::$m lacks a platform or a zstd variant"; exit 1; }
           done
 
+      - name: Download heph
+        uses: actions/download-artifact@v8
+        with:
+          name: heph_linux_amd64
+          path: ${{ runner.temp }}
+
+      # Each of $PACKED_PLUGINS, into `dist/packed/<p>`. A manifest gets the name
+      # that `install-release-plugins` looks for. The urls in it are relative to
+      # it and do not hold its name; every file that pack writes starts with the
+      # plugin's name, so they can share a release.
+      - name: Pack the plugins without a library
+        env:
+          HEPH_DISABLE_TELEMETRY: "1"
+          HEPH_NO_SELF_UPDATE: "1"
+          VERSION: ${{ needs.gen.outputs.version }}
+        run: |
+          set -euo pipefail
+          chmod +x "$RUNNER_TEMP/heph_linux_amd64"
+          mkdir "$RUNNER_TEMP/plugins"
+          for p in $PACKED_PLUGINS; do
+            src="$RUNNER_TEMP/plugins/$p" out="dist/packed/$p"
+            cp -R "plugins/$p" "$src"
+            jq --arg version "$VERSION" '.version = $version' "plugins/$p/plugin.json" > "$src/plugin.json"
+            "$RUNNER_TEMP/heph_linux_amd64" tool plugin pack "$src" --out "$out"
+            mv "$out/$p-plugin.json" "$out/heph-$p-plugin.json"
+            mv "$out/$p-plugin.json.sha256" "$out/heph-$p-plugin.json.sha256"
+            cat "$out/heph-$p-plugin.json"
+          done
+
       # The manifests, their `.sha256` sidecars and `heph-govet`, then mark the
       # pre-release complete. Every file is named, so a missing one fails the
-      # upload rather than leaving a gap.
+      # upload rather than leaving a gap. Of a packed plugin that is its folder:
+      # pack writes all of its files or fails.
       - name: Publish manifests and heph-govet
         if: needs.prerelease_create.outputs.publish == 'true'
         env:
@@ -1250,6 +1289,9 @@ jobs:
           files=()
           for p in $CDYLIB_PLUGINS; do
             files+=("dist/heph-$p-plugin.json" "dist/heph-$p-plugin.json.sha256")
+          done
+          for p in $PACKED_PLUGINS; do
+            files+=("dist/packed/$p"/*)
           done
           gh release upload "$VERSION" -R "$REPO" --clobber "${files[@]}" dist/heph-govet_*
           gh release edit "$VERSION" -R "$REPO" \

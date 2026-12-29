@@ -1623,10 +1623,37 @@ fn cdylib_plugins_match_devenv() {
     );
 }
 
+/// `PACKED_PLUGINS` names every folder in `plugins/`, and each folder's manifest
+/// has the folder's name: the release's file names are made from it. A plugin
+/// left out is tested and never ships.
+#[test]
+fn packed_plugins_lists_every_folder() {
+    let plugins = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins");
+    let on_disk: BTreeSet<String> = std::fs::read_dir(&plugins)
+        .expect("read plugins/")
+        .map(|e| e.expect("an entry of plugins/"))
+        .filter(|e| e.path().is_dir())
+        .map(|e| e.file_name().into_string().expect("utf-8"))
+        .collect();
+    let wf = parsed();
+    let listed = env_of(&wf, "PACKED_PLUGINS").expect("heph.yml sets PACKED_PLUGINS");
+    let listed: BTreeSet<String> = listed.split_whitespace().map(str::to_owned).collect();
+    assert_eq!(
+        listed, on_disk,
+        "PACKED_PLUGINS in heph.yml does not match the folders in plugins/"
+    );
+    for p in listed {
+        let manifest = std::fs::read(plugins.join(&p).join("plugin.json")).expect("plugin.json");
+        let manifest: serde_json::Value = serde_json::from_slice(&manifest).expect("JSON");
+        assert_eq!(manifest["name"], *p, "plugins/{p}/plugin.json");
+    }
+}
+
 /// Every asset family the old single `Pre-release` job published still has an
 /// upload step: the CLI in both flavours, heph-bench, each plugin cdylib in
-/// `CDYLIB_PLUGINS`, their manifests and checksums, and heph-govet — which the
-/// go plugin downloads from `releases/download/<version>/heph-govet_<os>_<arch>`.
+/// `CDYLIB_PLUGINS`, their manifests and checksums, all files of each plugin in
+/// `PACKED_PLUGINS`, and heph-govet — which the go plugin downloads from
+/// `releases/download/<version>/heph-govet_<os>_<arch>`.
 #[test]
 fn every_release_asset_has_an_uploader() {
     let wf = parsed();
@@ -1653,15 +1680,23 @@ fn every_release_asset_has_an_uploader() {
     );
 
     // The plugin families are written once, inside a loop over the list.
-    for family in [
-        "\"heph-${p}-plugin_${OS}_${ARCH}.${EXT}\"",
-        "\"dist/heph-$p-plugin.json\" \"dist/heph-$p-plugin.json.sha256\"",
+    for (list, family) in [
+        (
+            "CDYLIB_PLUGINS",
+            "\"heph-${p}-plugin_${OS}_${ARCH}.${EXT}\"",
+        ),
+        (
+            "CDYLIB_PLUGINS",
+            "\"dist/heph-$p-plugin.json\" \"dist/heph-$p-plugin.json.sha256\"",
+        ),
+        ("PACKED_PLUGINS", "\"dist/packed/$p\"/*"),
     ] {
+        let of_each = format!("for p in ${list}; do");
         assert!(
             uploads
                 .iter()
-                .any(|run| run.contains("for p in $CDYLIB_PLUGINS; do") && run.contains(family)),
-            "no `gh release upload` publishes {family} for every plugin in CDYLIB_PLUGINS"
+                .any(|run| run.contains(&of_each) && run.contains(family)),
+            "no `gh release upload` publishes {family} for every plugin in {list}"
         );
     }
 }
