@@ -83,6 +83,6 @@ mod tests {
         assert_eq!(runners, ["oci"]);
         assert_eq!(presenters, ["docker"]);
         assert_eq!(functions, ["docker"]);
-        assert!(loaded.off.is_empty(), "{loaded:?}");
+        assert!(loaded.skipped.is_empty(), "{loaded:?}");
     }
 }

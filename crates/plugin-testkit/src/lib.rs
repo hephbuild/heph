@@ -158,7 +158,7 @@ pub fn names(
     make: impl FnOnce(CreateCx) -> anyhow::Result<Plugin> + Send + 'static,
 ) -> anyhow::Result<Vec<String>> {
     let loaded = homeless(name, make)?;
-    anyhow::ensure!(loaded.off.is_empty(), "{loaded:?}");
+    anyhow::ensure!(loaded.skipped.is_empty(), "{loaded:?}");
     let functions = loaded.functions.iter().map(|f| ("function", &*f.name));
     let presenters = loaded.presenters.iter().map(|p| ("presenter", p.name()));
     let sources = loaded.sources.iter().map(|s| ("source", s.name()));

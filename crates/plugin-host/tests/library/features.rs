@@ -199,6 +199,7 @@ async fn a_kind_that_heph_lacks_is_left_out_and_told() {
     ] {
         let loaded = loaded_saying(name, &format!("-{}", kind.name)).expect("a plugin");
         assert_eq!(loaded.off, [(kind, OffReason::LeftOut)]);
+        assert_eq!(loaded.skipped, []);
         let components = (loaded.drivers.len(), loaded.presenters.len());
         assert_eq!(components, (0, 0), "{name}");
         assert_eq!((loaded.cache_backends.len(), loaded.hooks.len()), (0, 0));
@@ -242,6 +243,7 @@ async fn a_newer_plugin_agrees_on_what_both_have() {
     let newer = "newer,+toaster,+kettle.whistle,-hook";
     let newer = loaded_saying("fixture", newer).expect("a plugin");
     assert_eq!(newer.off, [(&f::HOOK, OffReason::LeftOut)]);
+    assert_eq!(newer.skipped, []);
     let functions = |loaded: &Loaded| -> Vec<String> {
         let functions = loaded.functions.iter();
         functions.map(|function| function.name.clone()).collect()

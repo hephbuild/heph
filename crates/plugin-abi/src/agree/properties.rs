@@ -415,10 +415,11 @@ fn some_switches(full: &Hello, rng: &mut Rng) -> Switches {
     Switches::parse(max.as_deref(), without.as_deref(), full).expect("good values")
 }
 
-/// Any link, and variables set: the two ends still compute one answer, and what
-/// heph uses is what the link carries.
+/// A relay in between, one behind another too, and variables set: the two ends
+/// still compute one answer, and what heph uses is what every host on the way
+/// carries.
 #[test]
-fn a_link_never_parts_the_two_ends_nor_adds_anything() {
+fn a_relay_never_parts_the_two_ends_nor_adds_anything() {
     let (mut refused, mut stopped) = (0u32, 0u32);
     for_each_world(|seed, world| {
         let (full, guest) = world.hellos();
@@ -428,19 +429,40 @@ fn a_link_never_parts_the_two_ends_nor_adds_anything() {
             full: &full,
             features: &table,
             switches: &switches,
-            over: Over::ANYTHING,
+            // One link in four has nothing but messages.
+            over: match world.rng.one_in(4) {
+                true => Over::new(Link::Pipe, |_, shares| shares.files),
+                false => Over::ANYTHING,
+            },
+            relay: None,
         };
-        // One link in four has everything, and one nothing but messages.
-        let crosses: Crosses = match world.rng.below(4) {
-            0 => |_, _| true,
-            1 => |_, shares| shares.files,
-            2 => |feature, _| feature.name.len() % 2 == 0,
-            _ => |feature, _| feature.name.len() % 2 == 1,
-        };
-        let offer = Offer {
-            over: Over::new(Link::Pipe, crosses),
-            ..direct
-        };
+        // Relays are plugins too: other builds of the plugin's tree.
+        let mut own: Option<Connection> = None;
+        for _ in 0..1 + world.rng.below(2) {
+            // They need nothing, so that most of them are there to relay.
+            let mut hello = world.plugin.full(Side::Plugin);
+            hello.provides.retain(|_| !world.rng.one_in(4));
+            let mut carries: BTreeSet<String> = names(&POOL).into_iter().collect();
+            carries.retain(|_| !world.rng.one_in(3));
+            let relay = own.as_ref().map(|own| Relay {
+                name: "outer.host",
+                carries: &carries,
+                own,
+            });
+            let next = Offer { relay, ..direct }.settle(&hello);
+            let Ok(next) = next else { return false };
+            own = Some(next);
+        }
+        let own = own.expect("at least one");
+        let mut carries: BTreeSet<String> = names(&POOL).into_iter().collect();
+        carries.retain(|_| !world.rng.one_in(3));
+        carries.extend(names(&STRANGERS));
+        let relay = Some(Relay {
+            name: "inner.host",
+            carries: &carries,
+            own: &own,
+        });
+        let offer = Offer { relay, ..direct };
 
         let ours = offer.settle(&guest);
         let theirs = agree(&offer.hello(), &guest, &world.plugin.table());
@@ -456,7 +478,7 @@ fn a_link_never_parts_the_two_ends_nor_adds_anything() {
                 assert_eq!(&ours.refusal, theirs, "seed {seed}");
                 return false;
             }
-            // heph alone knows that the plugin's feature does not reach it.
+            // heph alone knows that the guest's feature does not reach it.
             (Err(ours), Ok(_)) => {
                 let Refusal::Unmet { of_heph, of_plugin } = &ours.refusal else {
                     panic!("seed {seed}: {ours:?}")
@@ -469,9 +491,15 @@ fn a_link_never_parts_the_two_ends_nor_adds_anything() {
         };
         let theirs = theirs.expect("agreed");
         assert_eq!(connection.agreed(), &theirs, "seed {seed}");
-        let straight = straight.expect("a link takes away, so it agrees over any other");
+        let straight = straight.expect("a relay takes away, so it agrees without one");
         for f in &table {
-            let through = f.class != Class::Link || crosses(f, Link::Pipe.shares());
+            let through = match f.class {
+                Class::Always | Class::Marker => true,
+                Class::Kind => carries.contains(f.name),
+                Class::Link | Class::RaisedLimit => {
+                    carries.contains(f.name) && own.usable(f.side, f.name)
+                }
+            };
             let expected = straight.is_on(f.side, f.name) && through;
             let usable = connection.usable(f.side, f.name);
             assert_eq!(usable, expected, "seed {seed}: {f:?}");
@@ -482,5 +510,5 @@ fn a_link_never_parts_the_two_ends_nor_adds_anything() {
         }
         true
     });
-    assert!(refused > 100 && stopped > 500, "{refused} {stopped}");
+    assert!(refused > 100 && stopped > 1000, "{refused} {stopped}");
 }

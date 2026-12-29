@@ -925,7 +925,7 @@ mod tests {
         let home = tempfile::tempdir().expect("tempdir");
         let it = plugin_testkit::loaded("it", home.path(), home.path(), super::build);
         let it = it.expect("load");
-        assert!(it.off.is_empty(), "{it:?}");
+        assert!(it.skipped.is_empty(), "{it:?}");
         let drivers: Vec<_> = it.drivers.iter().map(|(name, _)| &**name).collect();
         let all = ["tool", "allot", "stream", "hostpaths", "fault", "assets"];
         assert_eq!(drivers, all);

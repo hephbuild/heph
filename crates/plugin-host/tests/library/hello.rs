@@ -51,6 +51,7 @@ fn opened_at(library: &Path, heard: &Arc<Hears>, switches: &Switches) -> (Handsh
         features: features::ALL,
         switches,
         over: PluginProtocol::over(library.link()),
+        relay: None,
     };
     let heard = heard.clone();
     let route = move |arrived: session::Arrived<'_>| heph::route(&heard, arrived);

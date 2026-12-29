@@ -1,8 +1,41 @@
-//! Why heph can use no component of a kind.
+//! Which kinds of component heph can use of a plugin, and why not the others.
 
-use plugin_abi::agree::{Connection, OffReason};
+use anyhow::bail;
+use plugin_abi::agree::{Connection, KindUse, OffReason, PluginId};
 use plugin_abi::feature::{Class, Feature, NO_UPGRADE, Side};
 use plugin_abi::protocol::features;
+
+/// A component that a plugin has and heph cannot use: what stands between the two has no way to
+/// carry its kind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Skipped {
+    /// Its name within the plugin.
+    pub name: String,
+    pub kind: &'static Feature,
+}
+
+/// Whether heph uses the component `name`, whose kind is `kind` and is called `word`. `false`: it is
+/// left out. An error refuses the plugin `id`: a [`Refused`](plugin_abi::agree::Refused) if the plugin
+/// is fine and what stands in between is not.
+pub(crate) fn used(
+    agreement: &Connection,
+    id: &PluginId,
+    kind: &'static Feature,
+    word: &str,
+    name: &str,
+) -> anyhow::Result<bool> {
+    match agreement.kind(kind.name) {
+        KindUse::Used => Ok(true),
+        KindUse::Skipped => Ok(false),
+        // Only a host in between can lack a kind that both sides have.
+        KindUse::Refused => {
+            let host = agreement.host().unwrap_or_default();
+            Err(id.kind_refused(kind.name, host).into())
+        }
+        // The message's own check comes first and says the same.
+        KindUse::Off => bail!("it has the {word} {name:?}, and said that it has no such thing"),
+    }
+}
 
 /// Why nobody can use a component of `kind` that this plugin may have, for whoever names one. It says
 /// which side lacks the kind, and what to do about it: the plugin says the same of heph in the log, and

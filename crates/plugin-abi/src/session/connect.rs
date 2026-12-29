@@ -87,6 +87,7 @@ pub fn connect<P: Protocol>(
             refusal,
             reasons: agree::Off::new(),
             speaks: offer.full.max,
+            host: offer.relay.map(|relay| relay.name.to_owned()),
         })
     };
     let hello = offer.hello().encode();
@@ -101,7 +102,7 @@ pub fn connect<P: Protocol>(
     };
     let hello = Hello::decode(&hello).map_err(undecodable)?;
     let agreement = offer.settle(&hello).map_err(|no| id.no_connection(&no))?;
-    // Not of all that they agreed on: the plugin's port lacks what the link does not carry, and that
+    // Not of all that they agreed on: a relay's port lacks what the relay does not carry, and that
     // is no fault of the plugin's.
     let used = |feature: &Feature| agreement.usable(feature.side, feature.name);
     let functions = connection.functions();
@@ -158,13 +159,14 @@ fn settle(
     let broken = |what: &str| format!("this heph is broken: {what}");
     let wrong = |wrong: Malformed| broken(&format!("its hello is wrong: {wrong}"));
     let heph = Hello::decode(hello).map_err(wrong)?;
-    // heph's own code with both hellos as they are: no variables. What the link lacks heph has left
-    // out of its own already.
+    // heph's own code with both hellos as they are: no variables, no relay. What the link lacks heph
+    // has left out of its own already.
     let offer = Offer {
         full: &heph,
         features: schema.features,
         switches: &Switches::default(),
         over: Over::ANYTHING,
+        relay: None,
     };
     let agreement = offer
         .settle(own)

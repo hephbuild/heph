@@ -26,6 +26,7 @@ pub fn check(requires: &Requires, switches: &Switches) -> anyhow::Result<()> {
         features: features::ALL,
         switches,
         over: HephProtocol::over(Link::C { layer: 1 }),
+        relay: None,
     };
     Ok(requires.check(&offer).map_err(Unmet)?)
 }

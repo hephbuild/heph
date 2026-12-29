@@ -44,6 +44,7 @@ fn offered(full: &Hello, switches: &Switches, plugin: &Hello) -> Box<NoConnectio
         features: FEATURES,
         switches,
         over: Over::ANYTHING,
+        relay: None,
     };
     offer.settle(plugin).expect_err("refused")
 }
@@ -52,23 +53,24 @@ fn settled(full: &Hello, plugin: &Hello) -> Box<NoConnection> {
     offered(full, &Switches::default(), plugin)
 }
 
-fn no(refusal: Refusal, reasons: &[(Side, &str, OffReason)]) -> NoConnection {
+fn no(refusal: Refusal, reasons: &[(Side, &str, OffReason)], host: Option<&str>) -> NoConnection {
     let reasons = reasons.iter().map(|&(s, n, r)| ((s, n.to_owned()), r));
     NoConnection {
         refusal,
         reasons: reasons.collect(),
         speaks: 14,
+        host: host.map(str::to_owned),
     }
 }
 
 /// Unmet needs as `settle` gives them.
-fn unmet(reasons: &[(Side, &str, OffReason)]) -> NoConnection {
+fn unmet(reasons: &[(Side, &str, OffReason)], host: Option<&str>) -> NoConnection {
     let of = |side| {
         let of = reasons.iter().filter(move |(s, ..)| *s == side);
         of.map(|(_, n, _)| (*n).to_owned()).collect()
     };
     let (of_heph, of_plugin) = (of(Heph), of(Plugin));
-    no(Refusal::Unmet { of_heph, of_plugin }, reasons)
+    no(Refusal::Unmet { of_heph, of_plugin }, reasons, host)
 }
 
 #[test]
@@ -76,7 +78,7 @@ fn renders_plugin_too_new() {
     let (needs, speaks) = (15, 14);
     let too_new = Refusal::NoNumber(NoNumber::PluginTooNew { needs, speaks });
     check(
-        &go("1.4.0").no_connection(&no(too_new, &[])),
+        &go("1.4.0").no_connection(&no(too_new, &[], None)),
         "plugin_too_new",
         None,
         Some(Heph),
@@ -191,10 +193,32 @@ fn renders_a_need_nobody_can_meet_as_broken() {
     }
 }
 
-/// It is the link, and nobody is too old.
+#[test]
+fn renders_host_lacks_feature() {
+    let host = Some("wasm.module");
+    let need = |side, name| go("1.4.0").no_connection(&unmet(&[(side, name, Host)], host));
+    check(
+        &need(Heph, "plugin.assets"),
+        "host_lacks_feature",
+        Some("plugin.assets"),
+        None,
+        "plugin \"go\" 1.4.0 (manifest https://x/m.json) needs \"plugin.assets\", which host \
+         \"wasm.module\" does not carry.",
+    );
+    check(
+        &need(Plugin, "run.log_capture"),
+        "host_lacks_feature",
+        Some("run.log_capture"),
+        None,
+        "this heph needs \"run.log_capture\", which host \"wasm.module\" of plugin \"go\" does \
+         not carry.",
+    );
+}
+
+/// With no host in between it is the link, and nobody is too old.
 #[test]
 fn renders_link_lacks_feature() {
-    let need = |side, name| go("1.4.0").no_connection(&unmet(&[(side, name, Host)]));
+    let need = |side, name| go("1.4.0").no_connection(&unmet(&[(side, name, Host)], None));
     check(
         &need(Heph, "plugin.assets"),
         "host_lacks_feature",
@@ -211,6 +235,42 @@ fn renders_link_lacks_feature() {
         "this heph needs \"run.log_capture\", which the connection of plugin \"go\" to heph does \
          not carry.",
     );
+}
+
+/// Each kind of component of number 1, and one that comes later.
+const KINDS: [&str; 9] = [
+    "provider",
+    "driver",
+    "function",
+    "hook",
+    "runner",
+    "credential_presenter",
+    "credential_source",
+    "cache_backend",
+    "log_sink",
+];
+
+#[test]
+fn renders_a_kind_the_host_does_not_carry() {
+    for kind in KINDS {
+        check(
+            &go("1.4.0").kind_refused(kind, "wasm.module"),
+            "host_lacks_feature",
+            Some(kind),
+            None,
+            &format!(
+                "plugin \"go\" 1.4.0 (manifest https://x/m.json) needs \"{kind}\", which host \
+                 \"wasm.module\" does not carry."
+            ),
+        );
+        assert_eq!(
+            go("1.4.0").kind_skipped(kind, "wasm.module"),
+            format!(
+                "plugin \"go\" 1.4.0 (manifest https://x/m.json): host \"wasm.module\" does not \
+                 carry \"{kind}\", so heph does without what this plugin has of that kind."
+            )
+        );
+    }
 }
 
 #[test]
@@ -244,7 +304,7 @@ fn renders_plugin_lacks_feature() {
         "this heph needs \"walk\", which plugin \"go\" 0.42.0 does not have. Install a newer \
          release of \"go\".",
     );
-    let refused = go("0.42.0").no_connection(&unmet(&[(Plugin, "walk", LeftOut)]));
+    let refused = go("0.42.0").no_connection(&unmet(&[(Plugin, "walk", LeftOut)], None));
     check(
         &refused,
         "plugin_lacks_feature",
@@ -253,7 +313,7 @@ fn renders_plugin_lacks_feature() {
         "this heph needs \"walk\", which plugin \"go\" 0.42.0 does not have. Use another release of \
          heph or of \"go\".",
     );
-    let refused = unmet(&[(Plugin, "walk", Differs { at: 4 })]);
+    let refused = unmet(&[(Plugin, "walk", Differs { at: 4 })], None);
     check(
         &go("0.42.0").no_connection(&refused),
         "plugin_lacks_feature",
@@ -271,7 +331,7 @@ fn renders_plugin_lacks_feature() {
 #[test]
 fn renders_several_needs_in_one_line() {
     let old = Predates(Heph);
-    let both = unmet(&[(Heph, "a", old), (Heph, "b", old)]);
+    let both = unmet(&[(Heph, "a", old), (Heph, "b", old)], None);
     check(
         &go("1.4.0").no_connection(&both),
         "heph_lacks_feature",
@@ -280,7 +340,7 @@ fn renders_several_needs_in_one_line() {
         "plugin \"go\" 1.4.0 (manifest https://x/m.json) needs \"a\" and \"b\", which this heph \
          does not have. Upgrade heph, or use an older release of \"go\".",
     );
-    let mixed = unmet(&[(Heph, "a", old), (Heph, "b", Host)]);
+    let mixed = unmet(&[(Heph, "a", old), (Heph, "b", Host)], Some("wasm.module"));
     let refused = go("1.4.0").no_connection(&mixed);
     assert_eq!(refused.reason, Reason::HostLacksFeature);
     assert_eq!(refused.feature.as_deref(), Some("b"));
@@ -596,7 +656,7 @@ fn renders_no_text_of_a_peer_unescaped() {
             name: evil.into(),
         }),
     };
-    let max = OffReason::Switch(Switch::Max);
+    let (max, any) = (OffReason::Switch(Switch::Max), Some(evil));
     let lacking = Lacking {
         feature: evil.into(),
         reason: Reason::HostLacksFeature,
@@ -604,7 +664,8 @@ fn renders_no_text_of_a_peer_unescaped() {
         text: evil.into(),
     };
     let mut messages = vec![
-        id.no_connection(&no(malformed, &[])).message,
+        id.kind_skipped(evil, evil),
+        id.no_connection(&no(malformed, &[], None)).message,
         id.entry_refused(None, evil).message,
         id.later_entry().message,
         id.built_before_protocol(Entry::Url { config: evil })
@@ -616,6 +677,7 @@ fn renders_no_text_of_a_peer_unescaped() {
         id.manifest_needs_mismatch(&[evil]).message,
         id.library_built_before_protocol(Some((1, 2))).message,
         id.library_built_before_protocol(None).message,
+        id.kind_refused(evil, evil).message,
         id.target_lacks(evil, lacking).message,
     ];
     let reasons = [
@@ -629,7 +691,7 @@ fn renders_no_text_of_a_peer_unescaped() {
     ];
     for reason in reasons {
         for side in [Heph, Plugin] {
-            let refused = unmet(&[(side, evil, reason)]);
+            let refused = unmet(&[(side, evil, reason)], any);
             messages.push(id.no_connection(&refused).message);
         }
     }

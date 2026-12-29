@@ -293,7 +293,7 @@ fn create_is_known_by_the_id_that_is_sent() {
     let opened = |number| {
         let sides = Sides::new(1..=number, 1..=number);
         let accept = sides.serving::<Reopened>(|arrived| arrived.unknown());
-        let handshake = sides.open::<Reopened>(accept).expect("a handshake");
+        let handshake = sides.open::<Reopened>(None, accept).expect("a handshake");
         let created = handshake.create::<Exec, _>(|_| shell(), |_| Ok(()));
         block_on(created)
             .map(drop)
@@ -305,7 +305,7 @@ fn create_is_known_by_the_id_that_is_sent() {
     // As the real one is, at any number.
     let sides = Sides::new(1..=11, 1..=11);
     let accept = sides.serving::<Toy>(|arrived| arrived.unknown());
-    let handshake = sides.open::<Toy>(accept).expect("a handshake");
+    let handshake = sides.open::<Toy>(None, accept).expect("a handshake");
     let created = handshake.create::<Create, _>(request, |_| Ok(()));
     let error = block_on(created).map(drop).expect_err("nothing serves it");
     assert!(error.to_string().starts_with("calling plugin.create"));

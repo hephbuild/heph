@@ -333,6 +333,7 @@ async fn without_a_feature_that_is_refused_only_its_use_is() {
 
         let other = lacking(&[feature], |without| loaded_without("makes", without));
         let other = other.expect("a plugin that does not need it");
+        assert_eq!(other.skipped, [], "{name}");
         let of_kinds = other.off.iter().map(|(kind, _)| kind.name);
         let is_kind = feature.class == Class::Kind;
         assert_eq!(

@@ -189,6 +189,7 @@ fn shake_as(side: &Side, heard: &Arc<Heard>, full: &Hello) -> Result<Handshake, 
         features: features::ALL,
         switches: &Switches::default(),
         over: PluginProtocol::over(side.link),
+        relay: None,
     };
     let route = move |arrived: session::Arrived<'_>| heph::route(&root, arrived);
     let limits = Limits::default();
