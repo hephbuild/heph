@@ -49,7 +49,7 @@ fn base() -> serde_json::Value {
 fn native() -> serde_json::Value {
     json!({
         "manifest": 1, "name": "go", "version": "0.42.0",
-        "host": {"name": "core.native", "requires": "0.25.0"},
+        "host": {"name": "core.native", "requires": {"protocol": [1, 1]}},
         "entries": {"drivers": "lib", "functions": "lib"},
         "assets": {
             "lib": [
@@ -84,11 +84,8 @@ const PLATFORMS: [(&str, &str); 3] = [("darwin", "arm64"), ("linux", "amd64"), (
 #[test]
 fn manifest_version_read_first() {
     assert_eq!(
-        err_raw(r#"{"name": "go", "artifacts": []}"#),
-        format!(
-            "plugin manifest {SRC} has no format version: it was published for an older heph; \
-             use a release of the plugin made for this one"
-        )
+        err_raw(r#"{"name": "go", "assets": {}}"#),
+        format!("plugin manifest {SRC} has no format version; a manifest states \"manifest\": 1")
     );
     let e = parse_manifest_bytes(
         br#"{"manifest": 2, "wat": 1, "name": 3}"#,
@@ -102,6 +99,92 @@ fn manifest_version_read_first() {
         e.to_string(),
         format!("plugin manifest {SRC} is format 2; this heph reads up to 1; upgrade heph")
     );
+}
+
+/// A released manifest from before the format version, byte for byte: it stays
+/// pinned in workspaces for good, so every later heph reads its name and its
+/// version.
+#[test]
+fn a_released_manifest_from_before_the_protocol_is_named() {
+    let released = include_bytes!("testdata/released_before_protocol.json");
+    let name = serde_json::from_slice::<serde_json::Value>(released).expect("json")["name"].clone();
+    for (origin, help) in [
+        (
+            ManifestOrigin::Url,
+            "Use the URL of a release made for this heph.",
+        ),
+        (ManifestOrigin::Path, "Rebuild or repack it."),
+        (ManifestOrigin::Pack, "Rebuild or repack it."),
+    ] {
+        let e = parse_manifest_bytes(released, SRC, origin).unwrap_err();
+        assert_eq!(e.kind(), ManifestErrorKind::BuiltBeforeProtocol);
+        assert_eq!(
+            e.to_string(),
+            format!(
+                "plugin {name} v1.0.0-alpha-build.675.4635+g0a5ff686 (manifest {SRC}) was \
+                 built before heph's plugin protocol. {help}"
+            )
+        );
+    }
+}
+
+/// Of a manifest in that form only the name has to be there.
+#[test]
+fn a_manifest_from_before_the_protocol_is_read_for_its_name_alone() {
+    let said = |manifest: &str| {
+        let e = parse_manifest_bytes(manifest.as_bytes(), SRC, ManifestOrigin::Url).unwrap_err();
+        (e.built_before().is_some(), e.to_string())
+    };
+    let before = |name| {
+        let text = format!(
+            "plugin \"{name}\" (manifest {SRC}) was built before heph's plugin protocol. Use the \
+             URL of a release made for this heph."
+        );
+        (true, text)
+    };
+    for manifest in [
+        r#"{"name": "go", "artifacts": []}"#,
+        r#"{"name": "go", "artifacts": 1, "version": 2, "wat": null, "entries": []}"#,
+    ] {
+        assert_eq!(said(manifest), before("go"));
+    }
+    // No plugin has this name; it is shown all the same, escaped.
+    let (is_before, text) = said(r#"{"name": "G\u001b[31m", "artifacts": []}"#);
+    assert!(is_before && !text.contains('\u{1b}'), "{text}");
+    for manifest in [
+        r#"{"artifacts": []}"#,
+        r#"{"name": 1, "artifacts": []}"#,
+        r#"{"name": "go", "version": "1"}"#,
+        r#"{"manifest": 1, "name": "go", "artifacts": []}"#,
+    ] {
+        assert!(!said(manifest).0, "{manifest}");
+    }
+}
+
+/// The spec's `string_requires_is_built_before`: whatever the string, on the
+/// default host or an entry's own.
+#[test]
+fn a_string_requires_is_from_before_the_protocol() {
+    for requires in ["0.28.0", "99.0.0", "wat"] {
+        let host = json!({"name": "core.native", "requires": requires});
+        let mut own = native();
+        own.as_object_mut().unwrap().remove("host");
+        own["entries"] = json!({"drivers": {"host": host, "path": "lib"}});
+        for v in [with(native(), &["host"], host.clone()), own] {
+            let e = parse(&v).unwrap_err();
+            assert_eq!(e.kind(), ManifestErrorKind::BuiltBeforeProtocol);
+            assert_eq!(
+                e.to_string(),
+                format!(
+                    "plugin \"go\" 0.42.0 (manifest {SRC}) was built before heph's plugin \
+                     protocol. Use the URL of a release made for this heph."
+                )
+            );
+        }
+    }
+    // It is `core.native` alone that once had a version there.
+    let other = json!({"name": "wasm.module", "requires": "1.0"});
+    parse(&with(base(), &["host"], other)).expect("another host's own format");
 }
 
 #[test]
@@ -686,19 +769,19 @@ fn entry_host_parse_refusals() {
     let mut v = native();
     v.as_object_mut().unwrap().remove("host");
     v["entries"] = json!({
-        "drivers": {"host": {"name": "core.native", "requires": "0.25.0"}, "path": "lib"},
-        "functions": {"host": {"name": "core.native", "requires": "0.24.0"}, "path": "lib"}
+        "drivers": {"host": {"name": "core.native", "requires": {"protocol": [1, 1]}}, "path": "lib"},
+        "functions": {"host": {"name": "core.native", "requires": {"protocol": [1, 2]}}, "path": "lib"}
     });
     assert_eq!(
         err(&v),
         format!(
-            "plugin \"go\" (manifest {SRC}): entries.drivers and entries.functions both run on core.native with different requires, \"0.25.0\" and \"0.24.0\"; entries on one host state one requires"
+            "plugin \"go\" (manifest {SRC}): entries.drivers and entries.functions both run on core.native with different requires, {{\"protocol\":[1,1]}} and {{\"protocol\":[1,2]}}; entries on one host state one requires"
         )
     );
     // Default vs own: the redundant-default check (step 4) comes first.
     let mut v = native();
     v["entries"]["functions"] =
-        json!({"host": {"name": "core.native", "requires": "0.24.0"}, "path": "lib"});
+        json!({"host": {"name": "core.native", "requires": {"protocol": [1, 2]}}, "path": "lib"});
     assert_eq!(parse(&v).unwrap_err().kind(), ManifestErrorKind::EntryForm);
 }
 
@@ -755,7 +838,7 @@ fn entry_requires_json_equality() {
 fn entry_redundant_default_host() {
     let mut v = native();
     v["entries"]["functions"] =
-        json!({"host": {"name": "core.native", "requires": "0.25.0"}, "path": "lib"});
+        json!({"host": {"name": "core.native", "requires": {"protocol": [1, 1]}}, "path": "lib"});
     assert_eq!(
         err(&v),
         format!(
@@ -847,6 +930,47 @@ fn unknown_entry_kind_is_skipped() {
         assert_eq!(m.entries, without.entries, "{value}");
         assert_eq!(m.startup_assets(), without.startup_assets(), "{value}");
     }
+}
+
+/// Every field that format 1 has, as published: a change that this test needs
+/// shuts out manifests that are out there.
+#[test]
+fn format_1_is_read_forever() {
+    let text = r#"{
+      "manifest": 1, "name": "go", "version": "0.42.0",
+      "host": {"name": "core.native",
+               "requires": {"protocol": [1, 14], "needs": ["runtime_read"], "later": {"a": 1}}},
+      "entries": {
+        "providers": "lib", "drivers": "lib", "hooks": "lib", "runners": "lib",
+        "presenters": "lib", "sources": "lib", "cache_backends": "lib",
+        "functions": {"host": {"name": "buildfile.starlark", "requires": 1}, "path": "src/f.star"}
+      },
+      "assets": {
+        "lib": [{"os": "linux", "arch": "amd64", "encoding": "zstd", "executable": true,
+                 "url": "lib.so.zst", "checksum": "SUM"}],
+        "src": [{"url": "src.tar.zst", "checksum": "SUM", "encoding": "tar+zstd"}]
+      }
+    }"#
+    .replace("SUM", SUM);
+    let m = parse_manifest_bytes(text.as_bytes(), SRC, ManifestOrigin::Url).expect("format 1");
+    assert_eq!((&*m.name, &*m.version), ("go", "0.42.0"));
+    let kinds: Vec<EntryKind> = m.entries.iter().map(|e| e.kind).collect();
+    assert_eq!(kinds, EntryKind::ALL);
+    let on = |name: &str| {
+        let mut hosts = m.hosts().into_iter();
+        let group = hosts.find(|group| group.host.name == name);
+        let group = group.expect("the host");
+        (group.host.requires.clone(), group.entries.len())
+    };
+    // As written: what is in it is the host's to read.
+    let native = json!({"protocol": [1, 14], "needs": ["runtime_read"], "later": {"a": 1}});
+    assert_eq!(on("core.native"), (native, 7));
+    assert_eq!(on("buildfile.starlark"), (json!(1), 1));
+    let lib = m.assets["lib"].variants().next().expect("a variant");
+    assert!(
+        matches!(&lib.source, VariantSource::Url { url, encoding, .. }
+        if url == "lib.so.zst" && encoding == "zstd")
+    );
 }
 
 /// With no kind this heph knows, a plugin still parses and provides nothing.

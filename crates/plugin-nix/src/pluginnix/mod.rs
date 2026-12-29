@@ -531,6 +531,9 @@ impl ManagedDriver for Driver {
         let hash = {
             let mut h = Xxh3Default::new();
             def.hash(&mut h);
+            // The output holds the target's own address: each script prints it
+            // when its store path is gone (`wrapper_script`), and that path is
+            // of an environment named after it (`sanitize_env_name`).
             req.target_spec.addr.format().hash(&mut h);
             format!("{:x}", h.finish()).into_bytes()
         };

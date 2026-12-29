@@ -1,0 +1,45 @@
+{
+  "name": "go",
+  "version": "v1.0.0-alpha-build.675.4635+g0a5ff686",
+  "artifacts": [
+    {
+      "os": "darwin",
+      "arch": "arm64",
+      "url": "https://github.com/hephbuild/heph-artifacts-v1/releases/download/v1.0.0-alpha-build.675.4635+g0a5ff686/heph-go-plugin_darwin_arm64.dylib",
+      "checksum": "sha256:7cf103f572a67b92be09d982fc30a949145fdacd29fbf00a9200bd134e0885ed",
+      "compressed": [
+        {
+          "encoding": "zstd",
+          "url": "https://github.com/hephbuild/heph-artifacts-v1/releases/download/v1.0.0-alpha-build.675.4635+g0a5ff686/heph-go-plugin_darwin_arm64.dylib.zst",
+          "checksum": "sha256:3464b8646c44a7ffe5da177d9542a12fb39b13ed41595b6ba5e3eabf07c298d3"
+        }
+      ]
+    },
+    {
+      "os": "linux",
+      "arch": "amd64",
+      "url": "https://github.com/hephbuild/heph-artifacts-v1/releases/download/v1.0.0-alpha-build.675.4635+g0a5ff686/heph-go-plugin_linux_amd64.so",
+      "checksum": "sha256:2f58a6e9731152344465f3c2e6768b775624be5f9f182c6d394f1b1fb42922f4",
+      "compressed": [
+        {
+          "encoding": "zstd",
+          "url": "https://github.com/hephbuild/heph-artifacts-v1/releases/download/v1.0.0-alpha-build.675.4635+g0a5ff686/heph-go-plugin_linux_amd64.so.zst",
+          "checksum": "sha256:8ba560082e7d50179c07c69c80f22fb985729d7736cc0d11a2e245a09ec9e9a9"
+        }
+      ]
+    },
+    {
+      "os": "linux",
+      "arch": "arm64",
+      "url": "https://github.com/hephbuild/heph-artifacts-v1/releases/download/v1.0.0-alpha-build.675.4635+g0a5ff686/heph-go-plugin_linux_arm64.so",
+      "checksum": "sha256:53c5666086cc5dcf52e1cd5d75af59e9745d3bb0736a24278bdfce4be85c32ea",
+      "compressed": [
+        {
+          "encoding": "zstd",
+          "url": "https://github.com/hephbuild/heph-artifacts-v1/releases/download/v1.0.0-alpha-build.675.4635+g0a5ff686/heph-go-plugin_linux_arm64.so.zst",
+          "checksum": "sha256:f5a1d7084ee0e15b8f9cc89ea933bf0870099bcedb6ad73d929f946aafd4ad96"
+        }
+      ]
+    }
+  ]
+}

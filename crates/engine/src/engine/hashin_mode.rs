@@ -5,8 +5,9 @@
 //! The engine asks this of every driver's final def. What only the driver can
 //! see (exec's own `runtime_env` and `runtime_pass_env`) the driver refuses.
 
-use crate::engine::deferred::{DeferredRef, RUNTIME_READ};
+use crate::engine::deferred::{DeferredRef, Producer, RUNTIME_READ};
 use crate::engine::expand::{MergedTransitives, TransitiveOption, keyed_on_hashin};
+use hcore::references::ReferenceKind;
 use hmodel::htaddr::Addr;
 use hplugin::driver::sandbox::{EnvValue, Sandbox};
 use hplugin::driver::targetdef::{InputOrigin, TargetDef};
@@ -87,7 +88,8 @@ fn unhashed_transitive(sb: &Sandbox, declared: &MergedTransitives) -> Option<Unh
 /// The first `${runtime_read://…}` of a config.
 fn runtime_read(refs: &[DeferredRef]) -> Option<Unhashed> {
     refs.iter().find_map(|r| {
-        let p = r.producers.iter().find(|p| p.kind == RUNTIME_READ)?;
+        let runtime = |p: &&Producer| p.kind == ReferenceKind::RuntimeRead;
+        let p = r.producers.iter().find(runtime)?;
         Some(Unhashed {
             what: format!("`${{{RUNTIME_READ}:{}}}` in `{}`", p.addr, r.path),
             instead: "Use `${read://…}`".to_owned(),

@@ -32,6 +32,14 @@ impl std::fmt::Display for CaseClash {
 }
 
 impl CaseClash {
+    fn of(first: &[u8], second: &[u8]) -> Self {
+        let shown = |path| String::from_utf8_lossy(path).into_owned();
+        Self {
+            first: shown(first),
+            second: shown(second),
+        }
+    }
+
     /// Its `Display`, with `places` put behind the first and the second, and
     /// `not_yours`, what to do about files that the reader cannot rename.
     pub fn held_in(&self, places: [&str; 2], not_yours: Option<&str>) -> String {
@@ -66,6 +74,40 @@ pub fn find<'a>(paths: impl Iterator<Item = &'a [u8]> + Clone) -> Option<CaseCla
     }
     let mut names = CaseNames::default();
     paths.map(|path| names.add(path)).find_map(Result::err)
+}
+
+/// The first of `new` that clashes with one of `held`, as the clash's second.
+/// No two of `held` clash; two of `new` that do are not looked at.
+///
+/// Where folding changes none of the names, this only reads them.
+pub fn find_against<'a>(
+    held: impl Iterator<Item = &'a [u8]>,
+    new: impl Iterator<Item = &'a [u8]> + Clone,
+) -> Option<CaseClash> {
+    // Of two names that clash folding changes one at least.
+    let any = new.clone().any(|path| !folds_to_itself(path));
+    let mut names = CaseNames::default();
+    for path in held.filter(|path| any || !folds_to_itself(path)) {
+        if let Err(clash) = names.add(path) {
+            return Some(clash);
+        }
+    }
+    if names.seen.is_empty() {
+        return None;
+    }
+    let mut last: &[u8] = b"";
+    for path in new {
+        for name in names_not_in(last, path) {
+            match names.seen.get(&fold(Cow::Borrowed(name))) {
+                // What is above it is held with it.
+                Some(held) if **held == *name => break,
+                Some(held) => return Some(CaseClash::of(held, name)),
+                None => {}
+            }
+        }
+        last = path;
+    }
+    None
 }
 
 /// `false` if no two of `paths` clash. By the hashes of the folded names, so
@@ -133,13 +175,7 @@ impl<'a> CaseNames<'a> {
             match self.seen.entry(fold(path.clone())) {
                 // What is above it was added with it.
                 Entry::Occupied(seen) if *seen.get() == path => return Ok(()),
-                Entry::Occupied(seen) => {
-                    let shown = |path: &[u8]| String::from_utf8_lossy(path).into_owned();
-                    return Err(CaseClash {
-                        first: shown(seen.get()),
-                        second: shown(&path),
-                    });
-                }
+                Entry::Occupied(seen) => return Err(CaseClash::of(seen.get(), &path)),
                 Entry::Vacant(new) => new.insert(path.clone()),
             };
             match parent(path) {
@@ -393,6 +429,35 @@ mod tests {
         ] {
             assert_eq!(clash(paths), None, "{paths:?}");
         }
+    }
+
+    /// [`find_against`] says what the rule says of a held path and each new
+    /// one, whatever stands around them.
+    #[test]
+    fn a_new_name_is_held_against_the_old_ones() {
+        let parts = ["a", "A", "b", "\u{e9}", "E\u{301}"];
+        let mut paths: Vec<String> = parts.map(str::to_owned).to_vec();
+        paths.extend(parts.iter().flat_map(|a| parts.map(|b| format!("{a}/{b}"))));
+        let mut clashes = 0;
+        for held in &paths {
+            for one in &paths {
+                for two in &paths {
+                    let new = [one, two].map(|p| p.as_bytes());
+                    let rule = new.iter().find_map(|p| clash(&[held.as_bytes(), p]));
+                    let found = find_against([held.as_bytes()].into_iter(), new.into_iter());
+                    let found = found.map(|c| (c.first, c.second));
+                    assert_eq!(found, rule, "{held} against {one} {two}");
+                    clashes += usize::from(rule.is_some());
+                }
+            }
+        }
+        assert!(clashes > 1000, "{clashes}");
+        // Two new names that clash with each other only.
+        let new: [&[u8]; 2] = [b"A.h", b"a.h"];
+        assert_eq!(
+            find_against([b"B".as_slice()].into_iter(), new.into_iter()),
+            None
+        );
     }
 
     /// [`may_clash`] never says that there is none where there is one, and

@@ -15,6 +15,7 @@ use anyhow::Context;
 use hlock::hlock::{FLock, FWriteGuard, Lock};
 use hmodel::htpkg::{PkgBuf, join_rel_checked_pkg};
 use hplugin::function::{FunctionRegistry, FunctionSlot, PluginFnDef};
+use hplugin_host::connection::PluginConnection;
 use hsandboxfuse as sandboxfuse;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -157,6 +158,10 @@ pub struct PluginParts {
     /// The kinds of which this heph and the plugin cannot share components,
     /// each once, and why: whoever names such a component is told.
     pub left_out: Vec<(crate::engine::plugin_host::ComponentKind, String)>,
+    /// What a manifest plugin and this heph have between them, each with the
+    /// host that made it, by its full name. A host that has nothing to agree
+    /// on with a plugin gives none.
+    pub connections: Vec<(String, PluginConnection)>,
 }
 
 /// The plugin of a component named `<plugin>[.<local>]`.
@@ -244,6 +249,10 @@ pub struct PluginInfo {
     /// The hosts it registered, as manifests name them: `<plugin>.<local>`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub hosts: Vec<String>,
+    /// As [`PluginParts::connections`]. Whoever prints them says them in its
+    /// own form.
+    #[serde(skip)]
+    pub connections: Vec<(String, PluginConnection)>,
 }
 
 /// One remote cache backend in [`PluginInfo::cache_backends`].
@@ -507,6 +516,11 @@ pub struct Engine {
     /// Each manifest plugin's manifest, base and tree, for its
     /// `//@heph/plugin/<plugin>` file targets.
     pub(crate) plugin_files: Arc<crate::engine::plugin_files::PluginFiles>,
+    /// Which plugins are left out instead of failing the load, and the ones
+    /// that were. See `Engine::leave_out_refused_plugins`.
+    pub(crate) leaves_out: crate::engine::plugin_load::LeavesOut,
+    pub(crate) refused_plugins: Vec<crate::engine::RefusedPlugin>,
+    pub(crate) failed_plugins: Vec<crate::engine::FailedPlugin>,
 
     /// Process-wide FUSE sandbox state. Mount is eager — attempted in
     /// `Engine::new` so the bridge gets a ready `LayeredFs` at
@@ -1294,8 +1308,9 @@ impl Engine {
             end: Default::default(),
             exec_runners: Arc::new({
                 let mut registry = hexecrunner::registry::RunnerRegistry::with_builtins();
+                let session = hexecrunner::session::SessionRunner::new(cfg.root.clone());
                 registry
-                    .register(Arc::new(hexecrunner::session::SessionRunner::new()))
+                    .register(Arc::new(session))
                     .context("register the builtin session exec runner")?;
                 // Each target's sandbox is below the home, and what its links
                 // lead to is in there or in the workspace.
@@ -1338,6 +1353,9 @@ impl Engine {
             hosts: crate::engine::plugin_host::HostRegistry::with_core(),
             plugin_trees: HashMap::new(),
             plugin_files: Arc::default(),
+            leaves_out: Default::default(),
+            refused_plugins: Vec::new(),
+            failed_plugins: Vec::new(),
             fuse,
             failure_slots: crate::engine::failure_slot::FailureSlots::new(&home),
             run_logs: crate::engine::run_log::RunLogs::new(&home),
@@ -1788,6 +1806,7 @@ impl Engine {
             hosts,
             holds,
             left_out,
+            connections,
         } = parts;
         if !cache_backends.is_empty() && self.remote_caches.is_finished() {
             anyhow::bail!(
@@ -1940,6 +1959,7 @@ impl Engine {
             presenters: presenters.components().map(str::to_owned).collect(),
             sources: credential_sources.iter().map(|(c, _)| c.clone()).collect(),
             hosts: host_names.clone(),
+            connections,
         };
         info.drivers.sort();
         info.functions.sort();

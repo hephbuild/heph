@@ -1,4 +1,4 @@
-//! A plugin's library over heph's new interface: the one caller of
+//! A plugin's library over heph's plugin protocol: the one caller of
 //! `plugin_host`'s loader in heph (`tests/root/load_stable_gate.rs`).
 
 use std::path::Path;
@@ -7,53 +7,117 @@ use std::sync::{Arc, Once};
 use anyhow::ensure;
 use hplugin_abi::agree::{OffReason, Switch, Switches};
 use hplugin_abi::feature::{Fallback, Feature};
-use hplugin_abi::protocol::{features, heph_hello};
+use hplugin_abi::protocol::{Requires, features, heph_hello};
 use hplugin_host::load::{self, Load, LoadError, Loaded, Reason, why_off};
+use hplugin_host::requires;
 
+use crate::engine::config_yaml::Options;
 use crate::engine::engine::{PluginDriver, PluginInit, PluginParts};
-use crate::engine::plugin_host::{ComponentKind, HostedEntry, HostedSource};
+use crate::engine::plugin_host::{CORE_NATIVE, ComponentKind, HostedEntry, HostedSource};
+use crate::engine::plugin_manifest::Platform;
 use crate::engine::provider::Provider;
 
-/// The parts of the plugin in `library`, or `None` if it has no entry of the
-/// new interface. An error is never a reason to try today's: that would hide
-/// every fault of the new one.
+/// The parts of the plugin in `library`, which sees this heph without what
+/// `switches` hold back.
 pub(super) fn load(
     init: &PluginInit,
     library: &Path,
     source: &HostedSource,
-) -> anyhow::Result<Option<PluginParts>> {
+    switches: Switches,
+) -> anyhow::Result<PluginParts> {
     let load = Load {
-        switches: switches()?,
-        name: init.name.clone(),
         version: Some(source.version.clone()),
         manifest: Some(source.manifest.clone()),
-        options: source.options.clone(),
+        assets: Some(Arc::clone(&source.assets)),
+        ..settings(init, switches, source.options.clone())
+    };
+    let declared = source.requires.as_object().and_then(Requires::parse);
+    let runtime = init.runtime.clone();
+    let loaded = load::load_declared(library, &load, declared.as_ref(), runtime)?;
+    parts(&init.name, &source.entries, loaded)
+}
+
+/// What a plugin is told, but for what its manifest says of it.
+fn settings(init: &PluginInit, switches: Switches, options: Options) -> Load {
+    Load {
+        switches,
+        name: init.name.clone(),
+        version: None,
+        manifest: None,
+        options,
         workspace_root: init.root.clone(),
         home: init.home.to_path_buf(),
         skip_dirs: init.skip_dirs.clone(),
         skip_globs: init.skip_globs.clone(),
         functions: Arc::clone(&init.functions),
-        assets: Some(Arc::clone(&source.assets)),
-    };
-    // Why a library has no entry is only in this error; `load` says any other.
-    if let Err(why) = load::required(library)
-        && let Some(why) = why.downcast_ref::<LoadError>()
-        && matches!(why.reason, Reason::BuiltBefore | Reason::NotAPlugin)
-    {
-        return Ok(None);
+        assets: None,
     }
+}
+
+/// What the library requires and the parts of its plugin, for a manifest that
+/// is yet to be written. What the user holds back of this heph is not: the
+/// manifest is for every heph.
+pub(super) fn probe(
+    init: &PluginInit,
+    library: &Path,
+    options: Options,
+) -> anyhow::Result<(Requires, PluginParts)> {
+    let load = settings(init, Switches::default(), options);
+    // First, because its refusals are those of a plugin that is loaded.
     let loaded = load::load(library, &load, init.runtime.clone())?;
-    // Nothing else says which of the two interfaces it was.
-    tracing::debug!(plugin = %init.name, "loaded over the new plugin interface");
-    parts(&init.name, &source.entries, loaded).map(Some)
+    let requires = load::required(library)?;
+    Ok((requires, parts(&init.name, &[], loaded)?))
+}
+
+/// What `pack` finds out about a library without making its plugin.
+pub(crate) enum LibraryRequires {
+    /// The library says this.
+    Says(Requires),
+    /// This machine cannot open it: why, and where to try.
+    NotOpened { why: String, pack_on: String },
+}
+
+/// What the library at `library` requires. What is no plugin that this heph
+/// could load is an error, wherever it runs.
+pub(crate) fn library_requires(library: &Path) -> anyhow::Result<LibraryRequires> {
+    let why = match load::required(library) {
+        Ok(requires) => return Ok(LibraryRequires::Says(requires)),
+        Err(why) => why,
+    };
+    let reason = why.downcast_ref::<LoadError>().map(|why| &why.reason);
+    let pack_on = match reason {
+        Some(Reason::BuiltBefore) => anyhow::bail!(
+            "the library {} was built before heph's plugin protocol. Rebuild it, then pack again",
+            library.display()
+        ),
+        Some(Reason::OtherPlatform { built_for }) => built_for.join(" or "),
+        Some(Reason::System(_)) => format!("a {} machine that can load it", Platform::host()),
+        _ => return Err(why.context("reading what the library requires")),
+    };
+    let why = why.to_string();
+    Ok(LibraryRequires::NotOpened { why, pack_on })
+}
+
+/// Whether this heph has what an object `requires` asks for, before the library
+/// is there. `None`: it is not written as one.
+pub(super) fn check_requires(
+    requires: &serde_json::Map<String, serde_json::Value>,
+    switches: &Switches,
+) -> Option<anyhow::Result<()>> {
+    let requires = Requires::parse(requires)?;
+    Some(requires::check(&requires, switches))
 }
 
 /// What a plugin's author holds back of this heph, to try the plugin against an
-/// older one. While something is, heph says so, once.
-fn switches() -> anyhow::Result<Switches> {
+/// older one. While something is, heph says so, once. A value that is wrong is
+/// an error that names its variable.
+pub(crate) fn protocol_switches() -> anyhow::Result<Switches> {
     static SAID: Once = Once::new();
     let [max, without] =
         [Switch::Max, Switch::Without].map(|switch| std::env::var_os(switch.var()));
+    if max.is_none() && without.is_none() {
+        return Ok(Switches::default());
+    }
     let switches = Switches::parse(max.as_deref(), without.as_deref(), &heph_hello("heph")?)?;
     SAID.call_once(|| {
         for warning in switches.warnings() {
@@ -63,7 +127,7 @@ fn switches() -> anyhow::Result<Switches> {
     Ok(switches)
 }
 
-/// The feature of the new interface that a component of `kind` is.
+/// The feature of the protocol that a component of `kind` is.
 fn feature(kind: ComponentKind) -> &'static Feature {
     match kind {
         ComponentKind::Providers => &features::PROVIDER,
@@ -77,7 +141,14 @@ fn feature(kind: ComponentKind) -> &'static Feature {
     }
 }
 
-/// Registered as what today's interface gives is, in the same order. A kind
+/// For `plugin-testkit`: the parts of a plugin that is linked in. No manifest
+/// lists what it should have, so nothing is said of a kind that is left out.
+#[cfg(any(test, feature = "test-support"))]
+pub fn linked_parts(plugin: &str, loaded: Loaded) -> anyhow::Result<PluginParts> {
+    parts(plugin, &[], loaded)
+}
+
+/// In the order in which the plugin gives them. A kind
 /// that the manifest's `entries` list and this connection has not is left out,
 /// with a warning if nobody has said so yet. Without its provider a plugin is not loaded: users don't
 /// name one, so nobody would see that it is gone.
@@ -94,7 +165,7 @@ fn parts(plugin: &str, entries: &[HostedEntry], loaded: Loaded) -> anyhow::Resul
         sources,
         cache_backends,
         off,
-        connection: _,
+        connection,
         hold,
     } = loaded;
     let mut left_out = Vec::new();
@@ -138,6 +209,10 @@ fn parts(plugin: &str, entries: &[HostedEntry], loaded: Loaded) -> anyhow::Resul
         // Dropped any earlier, it kills what the plugin has started.
         holds: vec![Arc::new(hold)],
         left_out,
+        connections: connection
+            .map(|connection| (CORE_NATIVE.to_owned(), connection))
+            .into_iter()
+            .collect(),
     })
 }
 

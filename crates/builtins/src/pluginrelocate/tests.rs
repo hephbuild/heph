@@ -399,11 +399,11 @@ async fn the_def_is_a_real_uncached_target() {
     let lib = || ("prefix", s("lib/x"));
     // Pinned: a change of it reruns every consumer of a relocated file, so it
     // is made on purpose, with a bump of `DEF_FORMAT`.
-    assert_eq!(String::from_utf8_lossy(&def.hash), "a2ae37b31382d83b");
+    assert_eq!(String::from_utf8_lossy(&def.hash), "873ebb286953e052");
     assert_eq!(hash("//pkg:r", "//a:t", lib()).await, def.hash, "spelling");
     assert_eq!(hash("//pkg:r", "//b:u", lib()).await, def.hash, "the dep");
-    // The target's own address is in it.
-    assert_ne!(hash("//pkg:q", "//a:t", lib()).await, def.hash);
+    // Nor is the target's own name in it: no driver hashes that.
+    assert_eq!(hash("//pkg:q", "//a:t", lib()).await, def.hash, "its name");
     let other = ("strip_prefix", s("lib/x"));
     assert_ne!(hash("//pkg:r", "//a:t", other).await, def.hash);
 

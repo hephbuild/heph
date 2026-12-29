@@ -100,12 +100,19 @@ impl Plugin {
             "aarch64" => "arm64",
             arch => arch,
         };
+        // What it says itself. A library that does not is refused by the test
+        // that loads it, whatever is written here.
+        let says = hplugin_host::load::required(&self.dir.path().join(&self.library));
+        let requires = match says {
+            Ok(requires) => requires.to_json(),
+            Err(_) => serde_json::json!({"protocol": [1, 1]}),
+        };
         let entries = kinds.iter().map(|&kind| (kind, "lib"));
         let manifest = serde_json::json!({
             "manifest": 1,
             "name": name,
             "version": "test",
-            "host": {"name": "core.native", "requires": hplugin_abi::ABI_SEMVER},
+            "host": {"name": "core.native", "requires": requires},
             "entries": entries.collect::<std::collections::BTreeMap<_, _>>(),
             "assets": {
                 "lib": [{"os": os, "arch": arch, "local": &self.library}],

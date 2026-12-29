@@ -586,11 +586,10 @@ impl Engine {
     ///
     /// Both walks must be polled inside a tokio runtime because of it. Every
     /// caller today is (the commands, `Engine::result`'s walk task,
-    /// `pluginquery::get`, and the stabby host's `DynFuture`, which host
-    /// workers poll) — but the surrounding code is otherwise runtime-agnostic,
-    /// and `HostExecutor::note_dep` already drives an engine future with
-    /// `block_on` across the synchronous seam, so state the precondition rather
-    /// than leave it to be rediscovered.
+    /// `pluginquery::get`, and a loaded plugin's `executor.query`, which
+    /// `plugin-host` spawns) — but the surrounding code is otherwise
+    /// runtime-agnostic, so state the precondition rather than leave it to be
+    /// rediscovered.
     ///
     /// `pluginbuildfile::probe`/`list` reach `run_pkg`, which takes a
     /// `PKG_EVAL_SLOTS` permit (a global semaphore sized `cores`). When `query`

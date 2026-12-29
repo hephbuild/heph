@@ -5,7 +5,7 @@ use crate::engine::meta::ResultMeta;
 use crate::engine::provider::{State, TargetSpec};
 use crate::engine::resource_pool::sampler::PoolSampler;
 use crate::engine::result::{
-    ExecutedArtifacts, ExtendedTargetDef, LockedResolution, OutputMatcher,
+    ExecutedArtifacts, ExtendedTargetDef, LockedResolution, OutputMatcher, ParsedDef,
 };
 use crate::engine::spec::EngineTargetSpec;
 use crate::engine::superseded::BusyHome;
@@ -1006,7 +1006,7 @@ pub struct RequestStateData {
     /// target no query looked at keeps no second def; the def itself starts
     /// from it, so none is parsed again. Its computation resolves no target,
     /// so it can neither meet a cycle nor wait on another cell.
-    pub(crate) mem_parsed: Memoizer<AddrKey, Result<Arc<TargetDef>, ArcErr>>,
+    pub(crate) mem_parsed: Memoizer<AddrKey, Result<Arc<ParsedDef>, ArcErr>>,
     pub(crate) mem_expanded_inputs:
         Memoizer<AddrKey, Result<Arc<crate::engine::expand::ExpandedInputs>, ArcErr>>,
     pub mem_packages: Memoizer<String, Result<Arc<Vec<String>>, ArcErr>>,

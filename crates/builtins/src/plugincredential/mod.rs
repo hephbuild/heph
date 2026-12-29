@@ -262,7 +262,6 @@ impl hplugin::driver::Driver for Driver {
         // hash and the type to drift apart. Nothing secret is in it: a
         // declaration says how to obtain material, never what the material is.
         let mut h = Xxh3::new();
-        h.update(req.target_spec.addr.format().as_bytes());
         h.update(
             serde_json::to_vec(&def)
                 .context("hash credential declaration")?

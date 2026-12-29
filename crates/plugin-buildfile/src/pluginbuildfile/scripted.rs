@@ -784,7 +784,10 @@ fn default_value(e: &AstExpr) -> Value {
         Expr::Literal(AstLiteral::String(s)) => Value::String(s.node.clone()),
         Expr::Literal(AstLiteral::Int(i)) => match &i.node {
             TokenInt::I32(n) => Value::Int(i64::from(*n)),
-            TokenInt::BigInt(_) => Value::Null(),
+            TokenInt::BigInt(n) => i64::try_from(n)
+                .map(Value::Int)
+                .or_else(|_over_i64| u64::try_from(n).map(Value::Uint))
+                .unwrap_or(Value::Null()),
         },
         Expr::Literal(AstLiteral::Float(f)) => Value::Float(f.node),
         Expr::Identifier(id) => match id.node.ident.as_str() {

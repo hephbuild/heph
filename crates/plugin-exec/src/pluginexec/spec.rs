@@ -179,8 +179,8 @@ pub(crate) struct TargetSpec {
     /// Environment variables set for the command.
     ///
     /// A value may carry a `${read://pkg:name}` reference, resolved by the host
-    /// before the command runs; a name may not. The def hash covers the
-    /// reference text, and the producer's content reaches the key as for `run`.
+    /// before the command runs; a name may not. The producer's content reaches
+    /// the key as for `run`, and its address does not.
     pub env: HashMap<String, hplugin::driver::Deferred<String>>,
     /// Names of host environment variables passed through (hashed). `"*"` passes all.
     pub pass_env: Vec<String>,

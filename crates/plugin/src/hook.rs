@@ -5,8 +5,7 @@
 //!
 //! The trait is **symmetric**, exactly like `Provider`: the same trait is
 //! implemented by the author (guest side, in the plugin) and by the host-side
-//! bridge that forwards events across the cdylib seam (see
-//! `plugin-stabby::load_stable::StableRemoteHook`). The engine holds registered
+//! bridge that forwards events to a loaded plugin (`plugin-host`'s). The engine holds registered
 //! hooks and fans every emitted event out to each via [`Hook::on_event`].
 //!
 //! The surface is deliberately tiny: one event at a time (`on_event`), an

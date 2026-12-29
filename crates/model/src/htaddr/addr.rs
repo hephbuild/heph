@@ -18,8 +18,9 @@ pub struct AddrInner {
 }
 
 /// The parts back to back, undelimited, so two addresses can write the same
-/// bytes. Frozen anyway: through a dep's `Input` these bytes reach every def
-/// hash, where each dep's content is hashed as well. Anything that must tell
+/// bytes: enough for a map, which compares the addresses too. No driver of heph
+/// hashes an `Addr` or a dep's whole `Input`, so these bytes are in none of
+/// their def hashes; a plugin's driver may hash one. Anything that must tell
 /// two addresses apart by a digest uses [`Addr::hash_str`].
 impl Hash for AddrInner {
     fn hash<H: Hasher>(&self, h: &mut H) {
@@ -116,8 +117,9 @@ impl Addr {
     /// `//ab:c` and `//a:bc`, fed back to back, would. Argument values are
     /// user-chosen (a param's value), so such a pair is reachable.
     ///
-    /// Not [`Hash`]: that one reaches every def hash through a dep's `Input`,
-    /// and keeps its bytes. Nothing here reaches a def hash or a cache key.
+    /// It is also in the sandbox id of a merged transitive and in a query
+    /// input's `_origin` argument. None of these is in a def hash or a cache
+    /// key. Not [`Hash`]: that one writes its parts back to back.
     pub fn hash_str(&self) -> String {
         fn part(h: &mut Xxh3Default, s: &str) {
             h.update(&(s.len() as u64).to_le_bytes());
@@ -131,24 +133,6 @@ impl Addr {
             part(&mut h, k);
             part(&mut h, v);
         }
-        format!("{:x}", h.digest())
-    }
-
-    /// The digest [`hash_str`](Self::hash_str) was before it delimited its
-    /// parts: the address's [`Hash`] bytes, back to back, so two addresses can
-    /// share it.
-    ///
-    /// It is in the sandbox id of a merged transitive (`transitive_id`) and in a
-    /// query input's `_origin` argument. Neither is in the key of an in-tree
-    /// driver's target: a driver gives a merged input an id of its own, and a
-    /// query is expanded into its matches. Frozen for a plugin's driver, which
-    /// may hash the addresses of its inputs: a byte of change would move the
-    /// keys of its targets. A shared value there serves nothing wrong: a
-    /// transitive id also carries the dep's index, and a cache key also covers
-    /// each dep's content.
-    pub fn frozen_hash_str(&self) -> String {
-        let mut h = Xxh3Default::new();
-        self.hash(&mut h);
         format!("{:x}", h.digest())
     }
 }
@@ -181,9 +165,8 @@ impl Eq for Addr {}
 impl Hash for Addr {
     #[inline]
     fn hash<H: Hasher>(&self, h: &mut H) {
-        // Content-based hash — Addr hashes flow into target def.hash which is
-        // persisted as a cache key, so the hash must be stable across runs.
-        // Pointer hash would change between processes and break the disk cache.
+        // By content, not by the pointer: a plugin's driver may hash an address
+        // into its def hash, which has to be the same in every process.
         self.0.hash(h);
     }
 }
@@ -402,17 +385,5 @@ mod tests {
         let b = addr("p/q", "t", &[("y", "2"), ("x", "1")]);
         assert_eq!(a, b);
         assert_eq!(a.hash_str(), b.hash_str());
-    }
-
-    /// `frozen_hash_str` can reach the keys of a plugin driver's targets (a
-    /// query input's `_origin`), so its bytes must not move. Pinned to a
-    /// constant: a comparison against something that also changed would pass
-    /// while both drifted.
-    #[test]
-    fn frozen_hash_str_is_pinned() {
-        assert_eq!(
-            addr("p", "t", &[("a", "1")]).frozen_hash_str(),
-            "6474a618dcbcea5e"
-        );
     }
 }

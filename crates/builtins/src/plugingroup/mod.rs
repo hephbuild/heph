@@ -208,8 +208,6 @@ impl hplugin::driver::Driver for Driver {
 
         let mut h = Xxh3::new();
         h.update(DEF_FORMAT);
-        h.update(addr.format().as_bytes());
-        h.update(b"\0");
         deps.hash_shape(&mut h);
         let hash = format!("{:016x}", h.digest()).into_bytes();
 
@@ -321,7 +319,7 @@ mod tests {
     }
 
     /// The def hash of `//pkg:g` with a list of two deps, pinned as a literal.
-    const UNNAMED_AB_HASH: &str = "2910c4921f63bcf4";
+    const UNNAMED_AB_HASH: &str = "fe372af2d74bd59f";
 
     /// The one option is `deps`, a list or a dict naming the deps (D13). The
     /// options a group no longer has are not completed.

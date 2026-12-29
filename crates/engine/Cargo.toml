@@ -10,14 +10,6 @@ workspace = true
 # `engine::fault_provider` for test crates outside this one (the in-process
 # e2e suite, the root crate's command tests). Never enabled by a binary.
 test-support = ["hconfig/test-support"]
-# The new plugin interface, built beside stabby. Off by default and never on in
-# a release build, so its tests need passes of their own.
-plugin-protocol = [
-    "hplugin-abi/plugin-protocol",
-    "hplugin-host/plugin-protocol",
-    # Of the tests' libraries: a dev-dependency.
-    "plugin-sdk/plugin-protocol",
-]
 
 [dependencies]
 hcore = { package = "core", path = "../core" }
@@ -33,25 +25,21 @@ hexecrunner = { package = "execrunner", path = "../execrunner" }
 hlock = { package = "lock", path = "../lock" }
 hsandboxfuse = { package = "sandboxfuse", path = "../sandboxfuse", default-features = false }
 hplugin = { package = "plugin", path = "../plugin" }
-hdriver-support = { package = "driver-support", path = "../driver-support" }
+hdriver-support = { package = "driver-support", path = "../driver-support", features = ["in-tree"] }
 hdriver-bridge = { package = "driver-bridge", path = "../driver-bridge" }
 hbuiltins = { package = "builtins", path = "../builtins" }
 hplugin-exec = { package = "plugin-exec", path = "../plugin-exec" }
 hplugin-query = { package = "plugin-query", path = "../plugin-query" }
-hplugin-stabby = { package = "plugin-stabby", path = "../plugin-stabby", features = ["host"] }
 # What the host does for a plugin over any interface: the secrets cut from its
 # log lines, and the traits its assets are read through.
 hplugin-host = { package = "plugin-host", path = "../plugin-host" }
-hplugin-abi = { package = "plugin-abi", path = "../plugin-abi", features = ["convert"] }
+hplugin-abi = { package = "plugin-abi", path = "../plugin-abi", features = ["in-tree"] }
 # The content-addressed store manifest plugins' assets are fetched into and
 # held from (`plugin_host::TreeHold`).
 hplugin-store = { package = "plugin-store", path = "../plugin-store" }
 # `heph tool plugin pack` writes a `local` directory as a tar through the
 # same reproducible writer as `archive.create`.
 archive = { path = "../archive" }
-# `core.native` judges a manifest's `requires` with the load-time ABI
-# predicate (`load_stable::accepted_plugin_abi`, a `semver::VersionReq`).
-semver = "1"
 htelemetry = { package = "telemetry", path = "../telemetry" }
 # `derive(Record)` on `file_view::FileView`, the one `inspect file` document.
 # Named `output`, unaliased: the derive emits `::output::…` paths.
@@ -148,9 +136,8 @@ hplugin-buildfile = { package = "plugin-buildfile", path = "../plugin-buildfile"
 protogen = { path = "../../tools/protogen" }
 buffa = { workspace = true }
 buffa-descriptor = { version = "=0.9.2", features = ["reflect"] }
-# What the library `tests/library_end.rs` loads is written with.
-plugin-sdk = { path = "../plugin-sdk", features = ["stabby"] }
-stabby = "72.1.16"
+# What the libraries of `tests/fixture/` are written with.
+plugin-sdk = { path = "../plugin-sdk" }
 # Tells the plugin of `tests/protocol_library/` what to say of itself.
 libloading = "0.9"
 tempfile = "3"
@@ -166,25 +153,16 @@ crate-type = ["cdylib"]
 
 # The libraries `tests/protocol_library/` loads.
 [[example]]
-name = "both_entries"
-path = "tests/fixture/both_entries.rs"
+name = "every_kind"
+path = "tests/fixture/every_kind.rs"
 crate-type = ["cdylib"]
-required-features = ["plugin-protocol"]
-
-[[example]]
-name = "todays_entry"
-path = "tests/fixture/todays_entry.rs"
-crate-type = ["cdylib"]
-required-features = ["plugin-protocol"]
 
 [[example]]
 name = "later_entry"
 path = "tests/fixture/later_entry.rs"
 crate-type = ["cdylib"]
-required-features = ["plugin-protocol"]
 
 [[example]]
 name = "no_entry"
 path = "tests/fixture/no_entry.rs"
 crate-type = ["cdylib"]
-required-features = ["plugin-protocol"]

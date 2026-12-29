@@ -404,7 +404,7 @@ fn host_checks_before_fetch() {
         err,
         pre(
             "entries.functions needs host \"b.nope\", which is not registered; registered \
-             hosts: core.native (requires an ABI version), a.s (level 1)"
+             hosts: core.native (requires a range of protocol numbers), a.s (level 1)"
         )
     );
     assert_eq!(fetched, 0);
@@ -470,8 +470,9 @@ fn host_checks_before_fetch() {
              cdylibs; rename one of them"
         )
     );
-    assert_eq!(fetched, 0);
-    assert!(!f.registered("x"));
+    // Nothing is wrong with the first, so it goes on; the second is not fetched.
+    assert_eq!(fetched, 1);
+    assert!(f.registered("x"));
 }
 
 /// An entry of a kind this heph does not know is skipped: its host, which
@@ -512,6 +513,42 @@ fn only_unknown_kinds_load_as_an_empty_plugin() {
     let calls = a.calls();
     assert_eq!(calls.len(), 1, "only y runs on a host");
     assert_eq!(calls[0].plugin, "y");
+}
+
+/// Neither a kind that this heph does not know nor one that is off on the
+/// connection is missed. Of those that are on, every one that differs is named.
+#[test]
+fn kinds_compared_over_on() {
+    use ComponentKind::Hooks;
+    let load = |left_out: &'static [ComponentKind]| {
+        let returns: Returns = Box::new(move |_: &HostedSource| {
+            let mut parts = parts(&[Functions], None);
+            parts.left_out = left_out.iter().map(|k| (*k, "off".to_owned())).collect();
+            Ok(parts)
+        });
+        let host = FakeHost::new("a.s", &[Functions, Drivers, Hooks], returns);
+        let mut f = fixture(vec![("a", "s", host)]);
+        let listed = json!({
+            "functions": "lib", "drivers": "lib", "hooks": "lib", "of_a_later_heph": {"any": 1},
+        });
+        let why = f
+            .load(
+                vec![manifest("x", Some("a.s"), listed)],
+                &CountingFetch::default(),
+            )
+            .err()
+            .map(|why| why.to_string());
+        assert_eq!(f.registered("x"), why.is_none());
+        why
+    };
+    assert_eq!(load(&[Drivers, Hooks]), None);
+    let missing = |kinds: &str| {
+        Some(pre(&format!(
+            "entries.{kinds} runs on a.s, which returned none"
+        )))
+    };
+    assert_eq!(load(&[Hooks]), missing("drivers"));
+    assert_eq!(load(&[]), missing("drivers, hooks"));
 }
 
 #[test]
@@ -1019,8 +1056,8 @@ fn entry_host_default_and_override() {
 }
 
 /// `core.native` is registered with every engine and judges its `requires`
-/// before any fetch: a wrong JSON type is a manifest error, an ABI this heph
-/// does not load names the plugin's version.
+/// before any fetch: a form it does not read is a manifest error, a protocol
+/// this heph does not have names the plugin's version.
 #[test]
 fn core_native_requires_checked_before_fetch() {
     let mut f = fixture(vec![]);
@@ -1033,33 +1070,33 @@ fn core_native_requires_checked_before_fetch() {
         });
         parse_manifest_bytes(v.to_string().as_bytes(), SRC, ManifestOrigin::Url).expect("manifest")
     };
-    // An object is what a later heph's form could be: the manifest parses, and
-    // the host refuses it, naming the upgrade.
-    for (requires, shown) in [
-        (json!(1), "the number 1"),
-        (json!({"protocol": [3, 12]}), "an object"),
+    // What a later heph's form could be: the manifest parses, and the host
+    // refuses it, naming the upgrade.
+    let (err, fetched) = f.load_err(vec![native(json!({"later": 1}))]);
+    let form = "host.requires for core.native must be an object like {\"protocol\": [1, 1]";
+    assert!(err.starts_with(&pre(form)), "{err}");
+    assert!(err.ends_with("if so, upgrade heph"), "{err}");
+    assert_eq!(fetched, 0);
+
+    // The object that this heph reads, with a key that it does not know. The
+    // message is the whole error, as a library's own refusal is.
+    for (requires, needs) in [
+        (
+            json!({"protocol": [900, 901], "later": [1]}),
+            "protocol 900 or newer; this heph speaks up to ",
+        ),
+        (
+            json!({"protocol": [1, 900], "needs": ["later.thing"], "later": {}}),
+            "\"later.thing\", which this heph does not have. ",
+        ),
     ] {
         let (err, fetched) = f.load_err(vec![native(requires)]);
-        assert_eq!(
-            err,
-            pre(&format!(
-                "host.requires for core.native must be a version string like \"{}\", got {shown}. \
-                 A manifest made for a newer heph may use a form this heph does not know; if so, \
-                 upgrade heph",
-                hplugin_abi::ABI_SEMVER
-            ))
-        );
+        let start = format!("plugin \"x\" 1.0.0 (manifest {SRC}) needs {needs}");
+        assert!(err.starts_with(&start), "{err}");
+        let end = "Upgrade heph, or use an older release of \"x\".";
+        assert!(err.ends_with(end), "{err}");
         assert_eq!(fetched, 0);
     }
-
-    let (err, fetched) = f.load_err(vec![native(json!("99.0.0"))]);
-    assert_eq!(
-        err,
-        format!(
-            "plugin \"x\" 1.0.0 (manifest {SRC}) requires plugin ABI 99.0.0; this heph provides \
-             {}. Upgrade heph",
-            hplugin_abi::ABI_SEMVER
-        )
-    );
-    assert_eq!(fetched, 0);
+    let (_, fetched) = f.load_err(vec![native(json!({"protocol": [1, 1], "later": 1}))]);
+    assert_eq!(fetched, 1, "accepted, so fetched; what comes is no library");
 }

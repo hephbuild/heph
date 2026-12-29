@@ -22,19 +22,27 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use hfetch::progress::DownloadUi;
+use hplugin_abi::agree::Entry;
 use hplugin_store::{Removal, Store, StoreKey};
 
 use super::Engine;
 use super::config_yaml;
-use super::plugin_host::PendingPlugin;
+use super::plugin_host::{PendingPlugin, protocol_switches};
 use super::plugin_manifest::{ManifestBase, ManifestOrigin, Platform, redact_url};
 
 mod assets;
+mod configured;
 pub mod manifest;
 pub mod pack;
+mod refused;
 pub mod remote;
 #[cfg(test)]
 mod tests;
+
+pub use configured::{FoundOrRefused, FoundPlugin};
+use refused::all_failures;
+pub use refused::{FailedPlugin, RefusedPlugin};
+pub(crate) use refused::{LeavesOut, NotLoaded, UnknownHost};
 
 pub(crate) use assets::stored_variant;
 use assets::{StoreFetch, read_url_manifest, url_manifest_variant, user_store_root};
@@ -80,15 +88,16 @@ impl PluginLoad {
     /// each of its assets, start-up or lazy, that is stored rather than used
     /// in place. Step 1 only: no asset is fetched and nothing is
     /// instantiated, but a `url:` manifest missing from the store is fetched,
-    /// since its assets are known only from it. `root` anchors relative
-    /// `path:` entries. What `tool gc` keeps and `resolve-plugins --force`
-    /// removes.
+    /// since its assets are known only from it. Plugins from before the plugin
+    /// protocol are an error, as they are to an engine, so that nothing is
+    /// removed beside them. `root` anchors relative `path:` entries. What
+    /// `tool gc` keeps and `resolve-plugins --force` removes.
     pub fn referenced_keys(
         &self,
         plugins: &[config_yaml::PluginSpec],
         root: &Path,
     ) -> anyhow::Result<HashSet<StoreKey>> {
-        let mut keys = HashSet::new();
+        let (mut keys, mut refused) = (HashSet::new(), Vec::new());
         for spec in plugins {
             if let config_yaml::PluginIdentifier::Url(url) = &spec.identifier
                 && let Some(checksum) = spec.checksum.as_deref()
@@ -98,17 +107,21 @@ impl PluginLoad {
             if matches!(spec.identifier, config_yaml::PluginIdentifier::Builtin(_)) {
                 continue;
             }
-            let pending = read_manifest(spec, root, self)?;
+            let plugin = match read_manifest(spec, root, self)? {
+                Ok(plugin) => plugin,
+                Err(old) => {
+                    refused.push(old.into_error());
+                    continue;
+                }
+            };
             keys.extend(
-                pending
-                    .manifest
-                    .assets
-                    .values()
+                (plugin.manifest.assets.values())
                     .filter_map(|a| a.select(&self.platform))
                     .filter_map(stored_variant)
                     .map(|v| v.key()),
             );
         }
+        all_failures(refused)?;
         Ok(keys)
     }
 
@@ -151,12 +164,15 @@ impl Engine {
     /// in-process factory (registered before this call); `path:`/`url:` entries
     /// load a manifest plugin through the user's plugin store.
     pub fn register_plugins(&mut self, plugins: &[config_yaml::PluginSpec]) -> anyhow::Result<()> {
-        let manifests = self.apply_builtins(plugins)?;
-        if manifests.is_empty() {
-            return Ok(());
-        }
-        let load = PluginLoad::user()?;
-        self.load_manifest_specs(&manifests, &load)
+        let builtin = |p: &config_yaml::PluginSpec| {
+            matches!(p.identifier, config_yaml::PluginIdentifier::Builtin(_))
+        };
+        let load = match plugins.iter().all(builtin) {
+            // They need no store, and so no home directory.
+            true => None,
+            false => Some(PluginLoad::user()?),
+        };
+        self.register_all(plugins, load.as_ref())
     }
 
     /// [`Self::register_plugins`] with the store, platform and progress line
@@ -166,54 +182,103 @@ impl Engine {
         plugins: &[config_yaml::PluginSpec],
         load: &PluginLoad,
     ) -> anyhow::Result<()> {
-        let manifests = self.apply_builtins(plugins)?;
-        self.load_manifest_specs(&manifests, load)
+        self.register_all(plugins, Some(load))
+    }
+
+    /// An entry that fails ends nothing: the others go on, and the error at the
+    /// end has each that failed, whatever it failed at. `load` is there unless
+    /// every entry is a `builtin:`.
+    fn register_all(
+        &mut self,
+        plugins: &[config_yaml::PluginSpec],
+        load: Option<&PluginLoad>,
+    ) -> anyhow::Result<()> {
+        // First, since a wrong value here is no plugin's fault.
+        self.hosts.set_core(protocol_switches()?);
+        let mut not_loaded = NotLoaded::default();
+        let manifests = self.apply_builtins(plugins, &mut not_loaded);
+        match load {
+            Some(load) if !manifests.is_empty() => {
+                self.load_manifest_specs(&manifests, load, not_loaded)
+            }
+            _ => self.end_load(not_loaded),
+        }
     }
 
     /// Applies the `builtin:` entries in order, so a builtin host serves a
-    /// manifest plugin listed before it; returns the manifest entries.
+    /// manifest plugin listed before it; returns the manifest entries, each
+    /// with its place among `plugins`.
     fn apply_builtins<'a>(
         &mut self,
         plugins: &'a [config_yaml::PluginSpec],
-    ) -> anyhow::Result<Vec<&'a config_yaml::PluginSpec>> {
+        not_loaded: &mut NotLoaded,
+    ) -> Vec<(usize, &'a config_yaml::PluginSpec)> {
         let mut manifests = Vec::new();
-        for spec in plugins {
-            match &spec.identifier {
-                config_yaml::PluginIdentifier::Builtin(name) => self
-                    .apply_builtin(name, &spec.options)
-                    .with_context(|| format!("apply builtin plugin `{name}`"))?,
-                _ => manifests.push(spec),
+        for (at, spec) in plugins.iter().enumerate() {
+            let config_yaml::PluginIdentifier::Builtin(name) = &spec.identifier else {
+                manifests.push((at, spec));
+                continue;
+            };
+            let applied = self
+                .apply_builtin(name, &spec.options)
+                .with_context(|| format!("apply builtin plugin `{name}`"));
+            if let Err(why) = applied {
+                not_loaded.builtin(at, name, why);
             }
         }
-        Ok(manifests)
+        manifests
     }
 
     /// Reads every manifest in parallel, then loads them in config order.
     fn load_manifest_specs(
         &mut self,
-        specs: &[&config_yaml::PluginSpec],
+        specs: &[(usize, &config_yaml::PluginSpec)],
         load: &PluginLoad,
+        mut not_loaded: NotLoaded,
     ) -> anyhow::Result<()> {
         use rayon::prelude::*;
 
-        if specs.is_empty() {
-            return Ok(());
-        }
         let root = self.cfg.root.clone();
-        // Collected whole, then checked in order: the error reported is the
-        // first entry's, whichever worker finished first.
-        let read: Vec<anyhow::Result<PendingPlugin>> = specs
+        let read: Vec<anyhow::Result<ReadManifest>> = specs
             .par_iter()
-            .map(|spec| read_manifest(spec, &root, load))
+            .map(|(_, spec)| read_manifest(spec, &root, load))
             .collect();
-        let pending = read.into_iter().collect::<anyhow::Result<Vec<_>>>()?;
+        let mut pending = Vec::with_capacity(read.len());
+        for ((at, spec), read) in specs.iter().zip(read) {
+            match read {
+                Ok(Ok(plugin)) => pending.push((*at, plugin)),
+                Ok(Err(old)) => not_loaded.refused(*at, *old),
+                // `add`, which gives the entry its checksum.
+                Err(_)
+                    if self.leaves_out == LeavesOut::Refused
+                        && spec.url_without_checksum().is_some() =>
+                {
+                    not_loaded.without_checksum();
+                }
+                Err(why) => not_loaded.unread(*at, base_of(spec, &root), &root, why),
+            }
+        }
         let fetch = StoreFetch {
             store: &load.store,
             downloads: &load.downloads,
         };
         // Where the plugins' lazy assets are fetched to, when a run needs one.
         self.plugin_files.set_store(load.store.clone());
-        self.load_manifest_plugins(pending, &load.platform, &fetch)
+        self.load_pending(&pending, &load.platform, &fetch, not_loaded)
+    }
+}
+
+/// The plugin of a manifest that could be read, or its refusal when it is from
+/// before heph's plugin protocol.
+type ReadManifest = Result<PendingPlugin, Box<RefusedPlugin>>;
+
+/// Where the manifest of a `path:` or `url:` entry is.
+fn base_of(spec: &config_yaml::PluginSpec, root: &Path) -> ManifestBase {
+    match &spec.identifier {
+        config_yaml::PluginIdentifier::Url(url) => ManifestBase::Url(url.clone()),
+        config_yaml::PluginIdentifier::Path(p) | config_yaml::PluginIdentifier::Builtin(p) => {
+            ManifestBase::Path(resolve_path(p, root))
+        }
     }
 }
 
@@ -223,16 +288,17 @@ fn read_manifest(
     spec: &config_yaml::PluginSpec,
     root: &Path,
     load: &PluginLoad,
-) -> anyhow::Result<PendingPlugin> {
+) -> anyhow::Result<ReadManifest> {
     let (manifest, base) = match &spec.identifier {
         config_yaml::PluginIdentifier::Url(url) => {
             let shown = redact_url(url);
-            // Refused at config parse too; a spec built in code reaches here.
+            // Refused at config parse too; a spec built in code and one of a
+            // lenient load reach here.
             let Some(checksum) = spec.checksum.as_deref() else {
                 anyhow::bail!(config_yaml::url_without_checksum_message(url));
             };
             let bytes = read_url_manifest(&load.store, &load.downloads, url, checksum)?;
-            let manifest = manifest::parse_manifest_bytes(&bytes, &shown, ManifestOrigin::Url)?;
+            let manifest = manifest::parse_manifest_bytes(&bytes, &shown, ManifestOrigin::Url);
             (manifest, ManifestBase::Url(url.clone()))
         }
         config_yaml::PluginIdentifier::Path(p) => {
@@ -240,19 +306,46 @@ fn read_manifest(
             let src = path.display().to_string();
             let file = std::fs::File::open(&path)
                 .with_context(|| format!("reading plugin manifest {src}"))?;
-            let manifest = manifest::parse_manifest(file, &src, ManifestOrigin::Path)?;
+            let manifest = manifest::parse_manifest(file, &src, ManifestOrigin::Path);
             (manifest, ManifestBase::Path(path))
         }
         config_yaml::PluginIdentifier::Builtin(_) => {
             anyhow::bail!("internal: builtin plugin reached manifest loading")
         }
     };
-    Ok(PendingPlugin {
+    let manifest = match manifest {
+        Ok(manifest) => manifest,
+        Err(error) => {
+            let Some(id) = error.built_before() else {
+                return Err(error.into());
+            };
+            let refused = match &base {
+                ManifestBase::Url(url) => {
+                    let config = &pinned_in(root, url);
+                    id.built_before_protocol(Entry::Url { config })
+                }
+                ManifestBase::Path(_) => id.built_before_protocol(Entry::Path),
+            };
+            return Ok(Err(Box::new(RefusedPlugin::new(id, base, refused))));
+        }
+    };
+    Ok(Ok(PendingPlugin {
         manifest,
         base,
         options: spec.options.clone(),
         remote_cache_writes: spec.remote_cache_writes,
-    })
+    }))
+}
+
+/// The config files at `root` with an entry for `url`, as a message names
+/// them; the base file for a spec that comes from none.
+fn pinned_in(root: &Path, url: &str) -> String {
+    let profiles = config_yaml::profiles_from_env();
+    let files = config_yaml::files_with_plugin_url(root, &profiles, url);
+    if files.is_empty() {
+        return config_yaml::config_file_name_at(root).to_owned();
+    }
+    files.join(" and ")
 }
 
 /// A `path:` as `.hephconfig` writes it, resolved lexically: `~/` (or a bare

@@ -121,6 +121,169 @@ fn pack_publishes_dot_without_manifest_or_output() {
     assert_eq!(entries, ["src/functions.star"]);
 }
 
+/// The header of a library that no heph runs on: of 64 bits, for Linux on
+/// RISC-V.
+const ELSEWHERE: &[u8] = b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0\x03\0\xf3\0";
+
+/// A native plugin in `root` whose library is `library`.
+fn native(root: &Path, library: &[u8], host: &Value, variants: &Value) -> PathBuf {
+    std::fs::create_dir_all(root).expect("mkdir");
+    std::fs::write(root.join("libp.so"), library).expect("write lib");
+    let doc = serde_json::json!({
+        "manifest": 1, "name": "p", "version": "1.0.0", "host": host,
+        "entries": {"drivers": "lib"}, "assets": {"lib": variants},
+    });
+    let path = root.join("plugin.json");
+    std::fs::write(&path, doc.to_string()).expect("write manifest");
+    path
+}
+
+/// Where the library is not for this machine, what the manifest says of it is
+/// published, with a warning. Nothing said is refused.
+#[test]
+fn pack_does_not_check_a_library_it_cannot_open() {
+    let this = Platform::host();
+    // In the order of a manifest that was read, which is what the error lists.
+    let platforms = [("darwin", "arm64"), ("linux", "amd64"), ("linux", "arm64")];
+    let others: Vec<_> = platforms
+        .iter()
+        .filter(|(os, arch)| Platform::new(*os, *arch) != this)
+        .collect();
+    let variants: Value = others
+        .iter()
+        .map(|(os, arch)| serde_json::json!({"local": "libp.so", "os": os, "arch": arch}))
+        .collect();
+    let places: Vec<_> = others
+        .iter()
+        .map(|(os, arch)| format!("{os}/{arch}"))
+        .collect();
+    let dir = hcore::fsutil::tempdir().expect("tempdir");
+    let root = dir.path().join("p");
+    let library = root.join("libp.so");
+    let riscv = "linux/machine 243 of 64 bits";
+    for (variants, why, on) in [
+        (
+            variants,
+            format!("asset lib has no variant for {this}"),
+            places.join(" or "),
+        ),
+        (
+            serde_json::json!([{"local": "libp.so"}]),
+            format!(
+                "{}: it is built for {riscv}, and this heph runs on {this}. Use the plugin's \
+                 build for {this}",
+                library.display()
+            ),
+            riscv.to_owned(),
+        ),
+    ] {
+        let requires = serde_json::json!({"protocol": [1, 9], "needs": ["later.thing"]});
+        let host = serde_json::json!({"name": "core.native", "requires": requires});
+        let path = native(&root, ELSEWHERE, &host, &variants);
+        let who = format!("plugin \"p\" (manifest {})", path.display());
+        let opts = opts(&root);
+        let packed = pack(&path, &opts).expect("packs");
+        assert_eq!(
+            packed.warnings,
+            [format!(
+                "warning: {who}: host.requires was not checked against the library: {why}"
+            )]
+        );
+        let text = std::fs::read_to_string(&packed.manifest).expect("read");
+        let doc: Value = serde_json::from_str(&text).expect("json");
+        assert_eq!(doc["host"], host);
+        std::fs::remove_dir_all(&opts.out).expect("clear dist");
+
+        let host = serde_json::json!({"name": "core.native"});
+        let path = native(&root, ELSEWHERE, &host, &variants);
+        let err = pack(&path, &opts).expect_err("nothing to publish");
+        assert_eq!(
+            format!("{err:#}"),
+            format!(
+                "{who}: host core.native has no requires, and pack cannot read it from the \
+                 library: {why}. Pack on {on}"
+            )
+        );
+        assert!(!opts.out.exists(), "nothing written");
+    }
+}
+
+/// Only `pack` reads a manifest whose `core.native` says no `requires`, and of
+/// no other host.
+#[test]
+fn only_pack_fills_in_what_a_library_requires() {
+    let dir = hcore::fsutil::tempdir().expect("tempdir");
+    let root = dir.path().join("p");
+    let variants = serde_json::json!([{"local": "libp.so"}]);
+    let parsed = |host: &str, origin| {
+        let host = serde_json::json!({"name": host});
+        let path = native(&root, ELSEWHERE, &host, &variants);
+        let bytes = std::fs::read(path).expect("read");
+        manifest::parse_manifest_bytes(&bytes, "m", origin).map_err(|e| e.to_string())
+    };
+    let missing = "plugin \"p\" (manifest m): host has no requires; a host object holds exactly \
+                   name and requires";
+    assert_eq!(
+        parsed("core.native", ManifestOrigin::Path),
+        Err(format!(
+            "{missing}. heph tool probe-native <library> prints the requires of a built library"
+        ))
+    );
+    assert_eq!(
+        parsed("buildfile.starlark", ManifestOrigin::Pack),
+        Err(missing.to_owned())
+    );
+    parsed("core.native", ManifestOrigin::Pack).expect("pack reads it");
+}
+
+/// `pack` publishes no `requires` that no heph loads: the version string of
+/// the interface before the protocol is refused where the library cannot say
+/// better.
+#[test]
+fn pack_refuses_a_version_as_requires() {
+    let dir = hcore::fsutil::tempdir().expect("tempdir");
+    let root = dir.path().join("p");
+    let variants = serde_json::json!([{"local": "libp.so"}]);
+    for requires in [serde_json::json!("0.28.0"), serde_json::json!({"later": 1})] {
+        let host = serde_json::json!({"name": "core.native", "requires": requires});
+        let path = native(&root, ELSEWHERE, &host, &variants);
+        let opts = opts(&root);
+        let err = format!("{:#}", pack(&path, &opts).expect_err("a version"));
+        let start = format!(
+            "plugin \"p\" (manifest {}): host.requires is {requires}, which is not what heph \
+             reads there, and pack cannot read it from the library: ",
+            path.display()
+        );
+        assert!(err.starts_with(&start), "{err}");
+        assert!(err.contains(". Leave requires out, and pack on "), "{err}");
+        assert!(!opts.out.exists(), "nothing written");
+    }
+}
+
+/// A file that is no library anywhere is not published, whatever the manifest
+/// says of it.
+#[test]
+fn pack_refuses_what_is_no_library() {
+    let dir = hcore::fsutil::tempdir().expect("tempdir");
+    let root = dir.path().join("p");
+    let host = serde_json::json!({"name": "core.native", "requires": {"protocol": [1, 1]}});
+    let variants = serde_json::json!([{"local": "libp.so"}]);
+    let path = native(&root, b"not a library", &host, &variants);
+    let opts = opts(&root);
+    let err = pack(&path, &opts).expect_err("no library");
+    assert_eq!(
+        format!("{err:#}"),
+        format!(
+            "plugin \"p\" (manifest {}): reading what the library requires: {}: it is not a \
+             shared library, or it is damaged. Give the path of the library that the plugin's \
+             build made",
+            path.display(),
+            root.join("libp.so").display()
+        )
+    );
+    assert!(!opts.out.exists(), "nothing written");
+}
+
 /// A native plugin whose `entries` name every credential and cache kind
 /// (`presenters`, `sources`, `cache_backends`) publishes them as written,
 /// and the published manifest parses back with each kind on its host.
@@ -129,11 +292,11 @@ fn pack_keeps_credential_and_cache_entries() {
     let dir = hcore::fsutil::tempdir().expect("tempdir");
     let root = dir.path().join("p");
     std::fs::create_dir_all(&root).expect("mkdir");
-    std::fs::write(root.join("libp.so"), b"not a library").expect("write lib");
+    std::fs::write(root.join("libp.so"), ELSEWHERE).expect("write lib");
     std::fs::write(
         root.join("plugin.json"),
         r#"{"manifest": 1, "name": "p", "version": "1.0.0",
-            "host": {"name": "core.native", "requires": "0.28.0"},
+            "host": {"name": "core.native", "requires": {"protocol": [1, 1]}},
             "entries": {"cache_backends": "lib", "presenters": "lib",
                         "sources": "lib", "drivers": "lib"},
             "assets": {"lib": [{"local": "libp.so"}]}}"#,

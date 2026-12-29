@@ -367,6 +367,92 @@ fn state_format_unknown_refused() {
     assert_eq!(meta.parts, parts(&["https://x", "1"]));
 }
 
+/// `ChoiceFrom` as a heph from before `Other` has it: it reads no other word.
+#[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum FirstChoiceFrom {
+    Declared,
+    Env,
+    Stored,
+    Only,
+    Prompt,
+}
+
+/// The files keep format 1, so a heph from before `ChoiceFrom::Other` reads
+/// them too: each word that is written is one of its own.
+#[test]
+fn an_older_heph_reads_every_choice_origin_that_is_written() {
+    let (_home, state) = fresh();
+    for (from, read) in [
+        (ChoiceFrom::Declared, FirstChoiceFrom::Declared),
+        (ChoiceFrom::Env, FirstChoiceFrom::Env),
+        (ChoiceFrom::Stored, FirstChoiceFrom::Stored),
+        (ChoiceFrom::Only, FirstChoiceFrom::Only),
+        (ChoiceFrom::Prompt, FirstChoiceFrom::Prompt),
+        (ChoiceFrom::Other, FirstChoiceFrom::Stored),
+    ] {
+        let chosen = Chosen {
+            value: "ops".into(),
+            from,
+        };
+        state.store_choice("role", "1", &chosen).unwrap();
+        let report = SignInReport {
+            selections: vec![("role".into(), chosen)],
+            ..SignInReport::default()
+        };
+        state.write_meta(&report).unwrap();
+
+        let json = |file: &str| -> serde_json::Value {
+            let bytes = std::fs::read(state.dir().join(file)).unwrap();
+            serde_json::from_slice(&bytes).unwrap()
+        };
+        let (choices, meta) = (json("choices.json"), json("meta.json"));
+        assert_eq!(
+            (&choices["format"], &meta["format"]),
+            (&1.into(), &1.into())
+        );
+        for word in [
+            choices.pointer("/choices/role~11/from"),
+            meta.pointer("/report/selections/0/1/from"),
+        ] {
+            let word = word.unwrap_or_else(|| panic!("{choices} {meta}")).clone();
+            let was: FirstChoiceFrom = serde_json::from_value(word).unwrap();
+            assert_eq!(was, read, "{from:?}");
+        }
+    }
+}
+
+/// A newer heph's word for an origin refuses neither the choice nor the
+/// report: the session stays usable.
+#[test]
+fn an_unknown_choice_origin_is_read() {
+    let (_home, state) = fresh();
+    let chosen = Chosen {
+        value: "ops".into(),
+        from: ChoiceFrom::Prompt,
+    };
+    state.store_choice("role", "1", &chosen).unwrap();
+    let report = SignInReport {
+        selections: vec![("role".into(), chosen)],
+        ..SignInReport::default()
+    };
+    state.write_meta(&report).unwrap();
+    for file in ["choices.json", "meta.json"] {
+        let path = state.dir().join(file);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let newer = text.replace("\"prompt\"", "\"from_the_future\"");
+        assert_ne!(newer, text, "{file}");
+        std::fs::write(&path, newer).unwrap();
+    }
+    let stored = state.stored_choice("role", "1").unwrap().unwrap();
+    assert_eq!(
+        (stored.value.as_str(), stored.from),
+        ("ops", ChoiceFrom::Other)
+    );
+    let meta = state.read_meta().unwrap().unwrap();
+    assert_eq!(meta.report.selections[0].1.from, ChoiceFrom::Other);
+}
+
 #[test]
 fn home_unset_refused() {
     for home in [None, Some(OsStr::new(""))] {

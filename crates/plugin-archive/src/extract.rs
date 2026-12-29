@@ -365,8 +365,6 @@ impl ManagedDriver for Driver {
         } = &def;
         let mut h = Xxh3::new();
         h.update(&EXTRACT_FORMAT_VERSION.to_le_bytes());
-        h.update(addr.format().as_bytes());
-        h.update(b"\0");
         // Not `src`: its record in the key binds the archive's bytes and its
         // file name (a gz's output is named after it), and the `|group` and
         // `[filters]` that pick the file. The run sees nothing of its address.
@@ -923,8 +921,6 @@ mod tests {
         let pinned = |strip: u32, out: &str| {
             let mut h = Xxh3::new();
             h.update(&EXTRACT_FORMAT_VERSION.to_le_bytes());
-            h.update(b"//pkg:t");
-            h.update(b"\0");
             h.update(&[1]);
             h.update(b"tar.gz");
             h.update(b"\0");
@@ -962,7 +958,6 @@ mod tests {
     async fn a_target_with_patterns_keeps_its_def_hash() {
         let mut h = Xxh3::new();
         h.update(&2u32.to_le_bytes()); // EXTRACT_FORMAT_VERSION
-        h.update(b"//pkg:t\0");
         h.update(&[1]);
         h.update(b"tar.gz\0");
         h.update(&0u32.to_le_bytes()); // strip_components

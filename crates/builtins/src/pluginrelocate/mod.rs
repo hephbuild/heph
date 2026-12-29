@@ -293,8 +293,6 @@ impl hplugin::driver::Driver for Driver {
 
         let mut h = Xxh3::new();
         h.update(DEF_FORMAT);
-        h.update(addr.format().as_bytes());
-        h.update(b"\0");
         // `Xxh3` is a `Hasher` whose `write` is `update`. `Options` derives
         // `Hash`, so a new option is hashed.
         std::hash::Hash::hash(&options, &mut h);

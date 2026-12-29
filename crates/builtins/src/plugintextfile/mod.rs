@@ -70,7 +70,6 @@ impl hplugin::driver::Driver for Driver {
         let out = pkg_out(req.target_spec.addr.package.as_str(), out_rel);
 
         let mut h = Xxh3::new();
-        h.update(req.target_spec.addr.format().as_bytes());
         hash_field(&mut h, out.as_bytes());
         h.update(&[executable as u8]);
         h.update(text.as_bytes());
@@ -383,7 +382,7 @@ mod tests {
             .parse(make_parse_req("//pkg:t", cfg), &ctoken())
             .await
             .unwrap();
-        assert_eq!(parsed.target_def.hash, b"3be3efafd145567a");
+        assert_eq!(parsed.target_def.hash, b"4ba36ce811fe0cd5");
 
         let tmp = tempfile::tempdir().unwrap();
         let request_id = "test".to_string();

@@ -1,6 +1,5 @@
-//! A plugin for `protocol_library` whose library has both entries, today's and the new one.
+//! A plugin library for `protocol_library`, with a component of every kind.
 
-mod entry;
 mod every;
 
 use every::{DRIVERS, Makes, NOTE, every};
@@ -21,7 +20,7 @@ static LACKS: Mutex<String> = Mutex::new(String::new());
 /// # Safety
 /// `feature` is `len` bytes of UTF-8.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn both_entries_lacks(feature: *const u8, len: usize) {
+pub unsafe extern "C" fn every_kind_lacks(feature: *const u8, len: usize) {
     // SAFETY: the caller's promise.
     let feature = unsafe { std::slice::from_raw_parts(feature, len) };
     let feature = String::from_utf8_lossy(feature).into_owned();
@@ -30,7 +29,7 @@ pub unsafe extern "C" fn both_entries_lacks(feature: *const u8, len: usize) {
 
 fn build(cx: CreateCx) -> anyhow::Result<Plugin> {
     let note = futures::executor::block_on(cx.assets.asset(NOTE))?;
-    let every = every(&cx.name, "new_entry", &cx.options, &note)?;
+    let every = every(&cx.name, &cx.options, &note)?;
     if cx.options.contains_key("process") {
         // A hook would keep the process alive by itself.
         return Ok(Plugin::new().function(every.function));

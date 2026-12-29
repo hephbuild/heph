@@ -17,6 +17,7 @@ use hplugin::driver::{
 use hplugin::provider::TargetSpec;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -358,6 +359,8 @@ pub async fn echo_failure_log(req: &mut RunRequest<'_, '_>, e: &anyhow::Error) {
 
 #[async_trait]
 pub trait ManagedDriver: Send + Sync {
+    /// The driver's name, and the only place that says it. A driver of a plugin is reached as
+    /// `<plugin>.<name>`, or as `<plugin>` if it has the plugin's own name.
     fn config(&self, req: ConfigRequest) -> anyhow::Result<ConfigResponse>;
     /// Config schema, forwarded by the bridge's [`Driver::schema`]. A config-less
     /// driver returns `DriverSchema::default()`. See
@@ -624,7 +627,11 @@ fn complete_deferred(
                 }
                 // The host keyed both maps by the address exactly as the author
                 // wrote it, so no re-parse and no normalization happens here.
-                if let Some(v) = reads.get(r.arg) {
+                // The word says which map: one field may read a target and
+                // name its file.
+                if r.kind.is_some_and(hcore::template::is_value_kind)
+                    && let Some(v) = reads.get(r.arg)
+                {
                     return Ok(v.clone());
                 }
                 let origin_id = srcs.get(r.arg).ok_or_else(|| {
@@ -694,12 +701,16 @@ fn staged_path(inputs: &[ManagedRunInput], origin_id: &str, arg: &str) -> anyhow
 /// into it (the OS sandbox, see [`crate::stage`]): output globs and declared
 /// paths follow those links, and no other directory link (see
 /// [`crate::output_glob`]). `None` where inputs are real directories (FUSE).
+///
+/// `staged` is what [`OutputClaims::check_outputs`] returned: a file whose name
+/// clashes with an input's is refused.
 pub async fn collect_outputs(
     target: &hplugin::driver::targetdef::TargetDef,
     hashin: Option<&str>,
     ws_dir: &Path,
     sandbox_dir: &Path,
     stage_dir: Option<&Path>,
+    staged: Option<StagedNames>,
     ctoken: &(dyn Cancellable + Send + Sync),
 ) -> anyhow::Result<Vec<outputartifact::OutputArtifact>> {
     let outputs = target.outputs.clone();
@@ -715,6 +726,7 @@ pub async fn collect_outputs(
             &ws_dir,
             &sandbox_dir,
             stage_dir.as_deref(),
+            staged.as_ref(),
             stop,
         )
     })
@@ -754,6 +766,10 @@ fn group_tar(group: &str) -> String {
 
 /// The synchronous body of [`collect_outputs`], split out so it can be handed to
 /// `hcore::blocking::run` whole.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the parameters of its one caller, and the stop"
+)]
 fn collect_outputs_inner(
     target_outputs: &[hplugin::driver::targetdef::Output],
     support_files: &[hplugin::driver::targetdef::path::Path],
@@ -761,20 +777,27 @@ fn collect_outputs_inner(
     ws_dir: &Path,
     sandbox_dir: &Path,
     stage_dir: Option<&Path>,
+    staged: Option<&StagedNames>,
     stop: &dyn Fn() -> bool,
 ) -> anyhow::Result<Vec<outputartifact::OutputArtifact>> {
+    let check = |members: &Members| match staged {
+        Some(staged) => staged.refuse_outputs(members.0.iter().map(|(name, _)| (&**name, &**name))),
+        None => Ok(()),
+    };
     let mut artifacts = Vec::new();
     for output in target_outputs {
         if !output.paths.iter().any(|path| path.collect) {
             continue;
         }
-        let mut tar = hartifactcontent::tar::TarPacker::new();
+        let mut members = Members::default();
         for path in &output.paths {
             if !path.collect {
                 continue;
             }
-            add_path_to_tar(&mut tar, ws_dir, stage_dir, path, &output.group, stop)?;
+            add_path(&mut members, ws_dir, stage_dir, path, &output.group, stop)?;
         }
+        check(&members)?;
+        let tar = members.into_tar();
         let tarpath = pack_to_artifact_tar(sandbox_dir, hashin, &output.group, tar, stop)?;
         // Owned: this tar exists only to be handed to the local cache, and
         // the sandbox it lives in is torn down right after that write.
@@ -786,10 +809,12 @@ fn collect_outputs_inner(
         );
     }
     if !support_files.is_empty() {
-        let mut tar = hartifactcontent::tar::TarPacker::new();
+        let mut members = Members::default();
         for path in support_files {
-            add_path_to_tar(&mut tar, ws_dir, stage_dir, path, "support", stop)?;
+            add_path(&mut members, ws_dir, stage_dir, path, "support", stop)?;
         }
+        check(&members)?;
+        let tar = members.into_tar();
         let (tarpath, hashout) = pack_to_artifact_tar(sandbox_dir, hashin, "support", tar, stop)?;
         let content = TarPath(ContentPath::owned(tarpath));
         artifacts.push(
@@ -1116,7 +1141,7 @@ pub fn group_inputs(inputs: Vec<RunInput>, sandbox_dir: &Path) -> anyhow::Result
 /// Writes `input`'s tree into `unpack_root` through [`unpack_blocking`] (off the
 /// worker, stopped by the run's cancellation), with the error context both
 /// sandbox runners give a failed unpack.
-pub async fn unpack_input(
+async fn unpack_input(
     input: &RunInput,
     unpack_root: &Path,
     list_path: Option<PathBuf>,
@@ -1139,6 +1164,124 @@ pub async fn unpack_input(
     })
 }
 
+/// What an input puts at its unpack root. Two inputs of one run with equal
+/// trees and one root put the same files at the same paths: a target named in
+/// two places of a declaration is an input for each of them.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct InputTree {
+    producer: Addr,
+    hashout: String,
+    /// Sorted, as in the key.
+    filters: Vec<String>,
+    /// Only a `Dep` has a list file, which a second input's is made from.
+    listed: bool,
+}
+
+impl InputTree {
+    /// `None` for a content without a hash, which is equal to no other.
+    pub fn of(input: &RunInput) -> Option<Self> {
+        // One whose hashout cannot be read fails where its content is read.
+        let hashout = input.artifact.content.hashout().ok()?;
+        if hashout.is_empty() {
+            return None;
+        }
+        let mut filters = input.filters.clone();
+        filters.sort_unstable();
+        Some(Self {
+            producer: input.source_addr.clone(),
+            hashout,
+            filters,
+            listed: matches!(input.artifact.r#type, inputartifact::Type::Dep),
+        })
+    }
+}
+
+/// Unpacks the inputs of one run, and each tree once per unpack root: a later
+/// input with the same one only gets its own list file, with the lines that
+/// the unpack wrote for the first.
+#[derive(Debug, Default)]
+pub struct Unpacker {
+    done: HashMap<PathBuf, HashMap<InputTree, Option<ListedLines>>>,
+}
+
+/// The lines one unpack appended to a list file, which other inputs of the
+/// same origin append to as well.
+#[derive(Debug, Clone)]
+struct ListedLines {
+    list: PathBuf,
+    from: u64,
+    to: u64,
+}
+
+impl Unpacker {
+    /// Writes `input`'s tree into `unpack_root`, unless an earlier input did,
+    /// and appends the paths of its files to `list_path`.
+    pub async fn unpack(
+        &mut self,
+        input: &RunInput,
+        unpack_root: &Path,
+        list_path: Option<PathBuf>,
+        ctoken: &(dyn Cancellable + Send + Sync),
+    ) -> anyhow::Result<()> {
+        let Some(tree) = InputTree::of(input) else {
+            return unpack_input(input, unpack_root, list_path, ctoken).await;
+        };
+        let done = self.done.entry(unpack_root.to_path_buf()).or_default();
+        if let Some(lines) = done.get(&tree) {
+            let (Some(lines), Some(list_path)) = (lines, list_path) else {
+                return Ok(());
+            };
+            let lines = lines.clone();
+            return crate::stop::run_blocking(ctoken, move |_| lines.append_to(&list_path))
+                .await
+                .with_context(|| {
+                    format!("list the files of the input from {}", input.source_addr)
+                });
+        }
+        let from = list_path.as_deref().map(list_len).transpose()?;
+        unpack_input(input, unpack_root, list_path.clone(), ctoken).await?;
+        let lines = match (list_path, from) {
+            (Some(list), Some(from)) => {
+                let to = list_len(&list)?;
+                Some(ListedLines { list, from, to })
+            }
+            _ => None,
+        };
+        done.insert(tree, lines);
+        Ok(())
+    }
+}
+
+impl ListedLines {
+    fn append_to(&self, list_path: &Path) -> anyhow::Result<()> {
+        use std::io::{Read as _, Seek as _};
+        let read = || -> io::Result<Vec<u8>> {
+            let mut list = fs::File::open(&self.list)?;
+            list.seek(io::SeekFrom::Start(self.from))?;
+            let mut lines = Vec::new();
+            list.take(self.to.saturating_sub(self.from))
+                .read_to_end(&mut lines)?;
+            Ok(lines)
+        };
+        let lines = read().with_context(|| format!("read list file {:?}", self.list))?;
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(list_path)
+            .and_then(|mut list| list.write_all(&lines))
+            .with_context(|| format!("append to list file {:?}", list_path))
+    }
+}
+
+/// The length of the list file at `path`, 0 before an input wrote to it.
+fn list_len(path: &Path) -> anyhow::Result<u64> {
+    match fs::metadata(path) {
+        Ok(meta) => Ok(meta.len()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(0),
+        Err(err) => Err(err).with_context(|| format!("stat list file {:?}", path)),
+    }
+}
+
 /// Reject two *different* producer targets writing the same file into one
 /// sandbox. Keyed on producer identity (`source_addr`), per the sandbox
 /// isolation model: a materialized path has exactly one owning target. A path
@@ -1159,6 +1302,9 @@ pub async fn unpack_input(
 /// zstd-compressed blob the scan decodes the frames that hold tar headers and
 /// skips those holding only file data.
 ///
+/// Two paths that differ and are one file on a Mac are rejected as well
+/// ([`OutputClaims::refuse_case_clashes`]), directories included.
+///
 /// Runs on the execution (cache-miss) path before any input is materialized, so
 /// a collision fails fast with both producers named rather than silently
 /// last-write-wins in the sandbox (regular deps `File::create`-truncate; FUSE
@@ -1167,15 +1313,16 @@ pub async fn unpack_input(
 /// Synchronous and I/O-bound: call it from
 /// [`detect_output_collisions_blocking`] rather than directly from an `async fn`.
 pub fn detect_output_collisions(groups: &BTreeMap<PathBuf, Vec<RunInput>>) -> anyhow::Result<()> {
-    detect_output_collisions_with_stop(groups, &|| false)
+    detect_output_collisions_with_stop(groups, &|| false).map(drop)
 }
 
 /// [`detect_output_collisions`], returning a cancellation error before the
-/// next input's enumeration once `stop` reads true.
-pub fn detect_output_collisions_with_stop(
-    groups: &BTreeMap<PathBuf, Vec<RunInput>>,
+/// next input's enumeration once `stop` reads true. What it returns is every
+/// input's paths, for [`OutputClaims::check_outputs`].
+pub fn detect_output_collisions_with_stop<'a>(
+    groups: &'a BTreeMap<PathBuf, Vec<RunInput>>,
     stop: &dyn Fn() -> bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<OutputClaims<'a>> {
     let mut claims = OutputClaims::default();
     for (unpack_root, inputs) in groups {
         for input in inputs {
@@ -1185,16 +1332,140 @@ pub fn detect_output_collisions_with_stop(
             claims.claim_input(unpack_root, input)?;
         }
     }
-    Ok(())
+    claims.refuse_case_clashes()?;
+    Ok(claims)
+}
+
+/// The names that a target's declaration gives its outputs and support files,
+/// for [`OutputClaims::check_outputs`].
+#[derive(Debug)]
+pub struct DeclaredOutputs {
+    /// Where they are written, and the inputs without an `unpack_root` too.
+    ws_dir: PathBuf,
+    /// Each one's path, or for a glob the directory its matches are in, and
+    /// what is declared.
+    names: Vec<(String, String)>,
+    /// Whether the run decides on some of the names.
+    more: bool,
+}
+
+impl DeclaredOutputs {
+    pub fn new(target: &hplugin::driver::targetdef::TargetDef, ws_dir: &Path) -> Self {
+        let mut more = false;
+        let paths = target.outputs.iter().flat_map(|output| &output.paths);
+        let names = paths.chain(&target.support_files).map(|path| {
+            let (name, declared) = match &path.content {
+                Content::FilePath(file) => return (file.clone(), file.clone()),
+                Content::DirPath(dir) => (dir.trim_end_matches('/'), dir),
+                Content::Glob(glob) => (literal_dir(glob), glob),
+                #[cfg(not(feature = "in-tree"))]
+                _ => return Default::default(),
+            };
+            more = true;
+            (name.to_owned(), declared.clone())
+        });
+        Self {
+            names: names.collect(),
+            ws_dir: ws_dir.to_path_buf(),
+            more,
+        }
+    }
+}
+
+/// The directory that all matches of `glob` are in, as far as `glob` spells it
+/// out.
+fn literal_dir(glob: &str) -> &str {
+    let literal = glob.split(['*', '?', '[']).next().unwrap_or_default();
+    if literal.len() == glob.len() {
+        return glob;
+    }
+    literal.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
+
+/// Whose each path is that a run's inputs have in its workspace directory. No
+/// two of them clash ([`OutputClaims::refuse_case_clashes`]).
+#[derive(Debug)]
+pub struct StagedNames {
+    ws_dir: PathBuf,
+    /// Absolute, as they were claimed.
+    paths: Vec<(PathBuf, Addr)>,
+}
+
+impl StagedNames {
+    fn names(&self) -> impl Iterator<Item = (&[u8], &Addr)> + Clone {
+        self.paths
+            .iter()
+            .filter_map(|(path, addr)| Some((name_below(&self.ws_dir, path)?, addr)))
+    }
+
+    /// Refuse one of `outputs` that is one file on a Mac with an input, or
+    /// whose directory is, unless it is spelled the same: there the run writes
+    /// over the input, on Linux beside it. Each has its path and what it is
+    /// declared as.
+    fn refuse_outputs<'p>(
+        &self,
+        outputs: impl Iterator<Item = (&'p str, &'p str)> + Clone,
+    ) -> anyhow::Result<()> {
+        let staged = self.names().map(|(name, _)| name);
+        let names = outputs.clone().map(|(name, _)| name.as_bytes());
+        let Some(clash) = hcore::case_clash::find_against(staged, names) else {
+            return Ok(());
+        };
+        let input = owner_of(self.names(), &clash.first).context("the first path has no owner")?;
+        let declared = outputs.clone().find_map(|(name, declared)| {
+            let below = name.strip_prefix(&*clash.second)?;
+            (below.is_empty() || below.starts_with('/')).then_some(declared)
+        });
+        let output = match declared.context("the second path is no output's")? {
+            same if same.trim_end_matches('/') == clash.second => " of its outputs".to_owned(),
+            below => format!(" (in {} of its outputs)", below.escape_default()),
+        };
+        anyhow::bail!(
+            "the target {}",
+            clash.held_in(
+                [&format!("{input}, an input,"), &output],
+                Some("do not take that input")
+            )
+        )
+    }
+}
+
+/// `path`, which `root` was joined with, without it.
+fn name_below<'p>(root: &Path, path: &'p Path) -> Option<&'p [u8]> {
+    let path = path.as_os_str().as_encoded_bytes();
+    let below = path.strip_prefix(root.as_os_str().as_encoded_bytes())?;
+    Some(below.strip_prefix(b"/").unwrap_or(below))
+}
+
+/// Whose `name` is, with the file below it when it is a directory.
+fn owner_of<'p>(owners: impl Iterator<Item = (&'p [u8], &'p Addr)>, name: &str) -> Option<String> {
+    let claimed = owners.filter_map(|(path, addr)| {
+        let path = String::from_utf8_lossy(path);
+        let below = path.strip_prefix(name)?;
+        if below.is_empty() {
+            return Some((String::new(), addr));
+        }
+        let file = below.starts_with('/').then(|| path.escape_default());
+        file.map(|file| (file.to_string(), addr))
+    });
+    let (file, addr) = claimed.min_by(|(a, _), (b, _)| a.cmp(b))?;
+    Some(match &*file {
+        "" => format!(" of {addr}"),
+        file => format!(" (in {file} of {addr})"),
+    })
 }
 
 /// The core of [`detect_output_collisions`]: every absolute sandbox path
 /// claimed so far, and the input that brought it first. A runner that already
 /// holds an input's index (the FUSE runner's layers) claims it with
 /// [`OutputClaims::claim_indexed`] rather than enumerating the content again.
+/// Once all are claimed, [`OutputClaims::refuse_case_clashes`] has the last word.
 #[derive(Debug, Default)]
 pub struct OutputClaims<'a> {
     owners: HashMap<PathBuf, Rc<Claimant<'a>>>,
+    /// The trees that [`claim_input`](Self::claim_input) enumerated, by unpack
+    /// root: a second input with the same one claims nothing new.
+    claimed: HashMap<&'a Path, HashSet<InputTree>>,
     /// Every directory above a claimed path. Unless `nested`, no input brings a
     /// file or a link at any of them, so nothing above one needs a look again.
     dirs: HashSet<PathBuf>,
@@ -1280,9 +1551,13 @@ impl<'a> Claimant<'a> {
     }
 
     /// Whether both hold one artifact of one target: a diamond, or a target
-    /// depended on twice. It cannot be in its own way.
+    /// depended on twice. It cannot be in its own way. Two contents without a
+    /// hash are not known to be one, unless they are one object.
     fn same_artifact(&self, other: &Self) -> anyhow::Result<bool> {
-        Ok(self.addr() == other.addr() && self.hashout()? == other.hashout()?)
+        let (a, b) = (&self.input.artifact.content, &other.input.artifact.content);
+        Ok(self.addr() == other.addr()
+            && (Arc::ptr_eq(a, b)
+                || (!self.hashout()?.is_empty() && self.hashout()? == other.hashout()?)))
     }
 
     /// What this input brings at the sandbox path `abs`, one of its own.
@@ -1291,7 +1566,9 @@ impl<'a> Claimant<'a> {
             .strip_prefix(self.unpack_root)
             .with_context(|| format!("place {abs:?} under {:?}", self.unpack_root))?;
         let entry = match self.index {
-            Some(index) => index.entries.get(rel).and_then(ClaimedEntry::from_index),
+            Some(index) => (index.entries.get(rel))
+                .or_else(|| index.entries.get(&Path::new(".").join(rel)))
+                .and_then(ClaimedEntry::from_index),
             None => self.entries()?.get(rel).cloned(),
         };
         entry.with_context(|| format!("find {rel:?} in the input from {}", self.addr().format()))
@@ -1316,7 +1593,9 @@ impl<'a> Claimant<'a> {
             return Ok(TarIndex::build(reader)?
                 .entries
                 .into_iter()
-                .filter_map(|(path, e)| Some((path, ClaimedEntry::from_index(&e)?)))
+                .filter_map(|(path, e)| {
+                    Some((undotted(&path).to_owned(), ClaimedEntry::from_index(&e)?))
+                })
                 .collect());
         }
         content
@@ -1327,7 +1606,7 @@ impl<'a> Claimant<'a> {
                     WalkEntryKind::File { x, .. } => ClaimedEntry::File { x },
                     WalkEntryKind::Symlink { target } => ClaimedEntry::Link(target),
                 };
-                Ok((entry.path, kind))
+                Ok((undotted(&entry.path).to_owned(), kind))
             })
             .collect()
     }
@@ -1346,6 +1625,11 @@ impl<'a> Claimant<'a> {
     }
 }
 
+/// `./x` is `x`; inside a path `Path` itself sees to it.
+fn undotted(rel: &Path) -> &Path {
+    rel.strip_prefix(".").unwrap_or(rel)
+}
+
 impl<'a> OutputClaims<'a> {
     /// Claim the paths `input` exposes under `unpack_root`, enumerated through
     /// [`Content::entry_paths`](hartifactcontent::Content::entry_paths) and
@@ -1355,6 +1639,11 @@ impl<'a> OutputClaims<'a> {
         unpack_root: &'a Path,
         input: &'a RunInput,
     ) -> anyhow::Result<()> {
+        if let Some(tree) = InputTree::of(input)
+            && !self.claimed.entry(unpack_root).or_default().insert(tree)
+        {
+            return Ok(());
+        }
         let paths = input.artifact.content.entry_paths().with_context(|| {
             format!(
                 "enumerate paths of the input from {} for output-collision check",
@@ -1397,7 +1686,7 @@ impl<'a> OutputClaims<'a> {
         rel_paths: impl IntoIterator<Item = &'p Path>,
     ) -> anyhow::Result<()> {
         for rel in rel_paths {
-            let abs = claimant.unpack_root.join(rel);
+            let abs = claimant.unpack_root.join(undotted(rel));
             if let Some(owner) = self.owners.get(&abs) {
                 check_shared(&abs, owner, claimant)?;
                 continue;
@@ -1428,6 +1717,61 @@ impl<'a> OutputClaims<'a> {
             self.owners.insert(abs, Rc::clone(claimant));
         }
         Ok(())
+    }
+
+    /// Refuse two claimed paths under one unpack root that are one file on a
+    /// Mac ([`hcore::case_clash`]), or whose directories are: there the second
+    /// input would replace, or join, what the first brought. Asked once, after
+    /// the last claim. Which pair is named does not depend on the order of the
+    /// inputs.
+    pub fn refuse_case_clashes(&self) -> anyhow::Result<()> {
+        let mut roots: BTreeMap<&OsStr, Vec<(&[u8], &Addr)>> = BTreeMap::new();
+        for (path, claimant) in &self.owners {
+            if let Some(name) = name_below(claimant.unpack_root, path) {
+                let names = roots.entry(claimant.unpack_root.as_os_str()).or_default();
+                names.push((name, claimant.addr()));
+            }
+        }
+        for mut names in roots.into_values() {
+            // Sorted, one directory's paths are next to each other, which is
+            // what makes `find` cheap.
+            names.sort_unstable_by_key(|(name, _)| *name);
+            let Some(clash) = hcore::case_clash::find(names.iter().map(|(name, _)| *name)) else {
+                continue;
+            };
+            let owner = |name| owner_of(names.iter().copied(), name);
+            let first = owner(&clash.first).context("the first path has no owner")?;
+            let second = owner(&clash.second).context("the second path has no owner")?;
+            anyhow::bail!(
+                "the sandbox {}",
+                clash.held_in(
+                    [&first, &second],
+                    Some("do not take both as inputs of one target")
+                )
+            );
+        }
+        Ok(())
+    }
+
+    /// Refuse a declared output that is one file on a Mac with a claimed path,
+    /// but is spelled differently, before the target runs. The names that only
+    /// the run makes are for [`collect_outputs`] to check, against what this
+    /// returns. Called after [`refuse_case_clashes`](Self::refuse_case_clashes).
+    pub fn check_outputs(self, outputs: &DeclaredOutputs) -> anyhow::Result<Option<StagedNames>> {
+        let ws_dir = outputs.ws_dir.as_path();
+        let paths = self
+            .owners
+            .into_iter()
+            .filter(|(_, claimant)| claimant.unpack_root.as_os_str() == ws_dir.as_os_str())
+            .map(|(path, claimant)| (path, claimant.addr().clone()))
+            .collect();
+        let staged = StagedNames {
+            ws_dir: ws_dir.to_path_buf(),
+            paths,
+        };
+        let names = outputs.names.iter();
+        staged.refuse_outputs(names.map(|(name, declared)| (&**name, &**declared)))?;
+        Ok(outputs.more.then_some(staged))
     }
 }
 
@@ -1532,7 +1876,8 @@ pub async fn unpack_blocking(
 }
 
 /// [`detect_output_collisions`] through `hcore::blocking::run`, taking and returning the
-/// groups so the job can own them.
+/// groups so the job can own them. The declared outputs are checked against the
+/// inputs in the same job ([`OutputClaims::check_outputs`]).
 ///
 /// The check is not the cheap map walk it looks like: `entry_paths()` on a
 /// cache-backed input is a header scan over a sqlite blob (decoding the frames
@@ -1546,11 +1891,13 @@ pub async fn unpack_blocking(
 /// Stops between inputs once `ctoken` is cancelled or this future is dropped.
 pub async fn detect_output_collisions_blocking(
     groups: BTreeMap<PathBuf, Vec<RunInput>>,
+    outputs: DeclaredOutputs,
     ctoken: &(dyn Cancellable + Send + Sync),
-) -> anyhow::Result<BTreeMap<PathBuf, Vec<RunInput>>> {
+) -> anyhow::Result<(BTreeMap<PathBuf, Vec<RunInput>>, Option<StagedNames>)> {
     crate::stop::run_blocking(ctoken, move |stop| {
-        detect_output_collisions_with_stop(&groups, stop)?;
-        anyhow::Ok(groups)
+        let claims = detect_output_collisions_with_stop(&groups, stop)?;
+        let staged = claims.check_outputs(&outputs)?;
+        anyhow::Ok((groups, staged))
     })
     .await
 }
@@ -1655,8 +2002,36 @@ fn check_stop(stop: &dyn Fn() -> bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn add_path_to_tar(
-    tar: &mut hartifactcontent::tar::TarPacker,
+/// The files of one collected artifact: each one's name in it, and its source.
+///
+/// They are packed by name and each once, however the paths that name them
+/// were declared: the archive's bytes are the artifact's hashout, which every
+/// consumer's key holds, and a target's own key sorts its paths. In the order
+/// of the declaration, one key would have two hashouts.
+#[derive(Default)]
+struct Members(Vec<(String, String)>);
+
+impl Members {
+    fn into_tar(mut self) -> hartifactcontent::tar::TarPacker {
+        // Component by component, as `sorted_walk` goes: `a/b` before `a-b`.
+        // `a//b` is the same path: of such spellings the shortest is first.
+        self.0.sort_unstable_by(|(a, _), (b, _)| {
+            let by_path = Path::new(a).cmp(Path::new(b));
+            by_path.then_with(|| (a.len(), a).cmp(&(b.len(), b)))
+        });
+        // Two paths that name one file read it at the same place.
+        self.0
+            .dedup_by(|(a, _), (b, _)| Path::new(a) == Path::new(b));
+        let mut tar = hartifactcontent::tar::TarPacker::new();
+        for (member, source) in self.0 {
+            tar.create_file(source, member);
+        }
+        tar
+    }
+}
+
+fn add_path(
+    members: &mut Members,
     ws_dir: &Path,
     stage_dir: Option<&Path>,
     path: &path::Path,
@@ -1664,7 +2039,7 @@ fn add_path_to_tar(
     stop: &dyn Fn() -> bool,
 ) -> anyhow::Result<()> {
     add_content(
-        &mut |source, member| tar.create_file(source, member),
+        &mut |source, member| members.0.push((member, source)),
         ws_dir,
         &path.content,
         group_for_err,
@@ -2341,7 +2716,7 @@ mod source_map_tests {
     use hcore::hasync::StdCancellationToken;
     use hmodel::htaddr::parse_addr;
     use hplugin::driver::inputartifact::{InputArtifact, Type};
-    use hplugin::driver::targetdef::SOURCE_MAP_ANNOTATION;
+    use hplugin::driver::targetdef::{Output, SOURCE_MAP_ANNOTATION, TargetDef};
     use std::io::{Cursor, Read};
 
     struct TarBytes(Vec<u8>);
@@ -2543,8 +2918,8 @@ mod source_map_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         fs::create_dir_all(dir.path().join("out")).expect("mkdir");
         let p = out_path(path::Content::FilePath("out".to_string()));
-        let mut tar = TarPacker::new();
-        let err = add_path_to_tar(&mut tar, dir.path(), None, &p, "bin", &|| false).unwrap_err();
+        let mut members = Members::default();
+        let err = add_path(&mut members, dir.path(), None, &p, "bin", &|| false).unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("is a directory"), "got: {msg}");
         assert!(
@@ -2560,8 +2935,8 @@ mod source_map_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         fs::write(dir.path().join("out"), b"x").expect("write");
         let p = out_path(path::Content::DirPath("out".to_string()));
-        let mut tar = TarPacker::new();
-        let err = add_path_to_tar(&mut tar, dir.path(), None, &p, "data", &|| false).unwrap_err();
+        let mut members = Members::default();
+        let err = add_path(&mut members, dir.path(), None, &p, "data", &|| false).unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("is a file"), "got: {msg}");
         assert!(
@@ -2579,6 +2954,8 @@ mod source_map_tests {
     // The files are created in reverse order on purpose: on a filesystem that
     // returns entries in insertion order (APFS), an unsorted walk reproduces
     // exactly that, so this fails without the sort rather than passing by luck.
+    //
+    // It reads what the walk alone gives, which `failure_out` packs unsorted.
     #[test]
     fn dir_output_packs_in_a_stable_order() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2589,15 +2966,10 @@ mod source_map_tests {
         }
 
         let p = out_path(path::Content::DirPath("out".to_string()));
-        let mut tar = TarPacker::new();
-        add_path_to_tar(&mut tar, dir.path(), None, &p, "data", &|| false).expect("add dir output");
-        let mut buf = Vec::new();
-        tar.pack(&mut buf).expect("pack");
+        let mut members = Members::default();
+        add_path(&mut members, dir.path(), None, &p, "data", &|| false).expect("add dir output");
 
-        let packed: Vec<String> = TarWalker::new(Cursor::new(buf))
-            .expect("walk packed tar")
-            .map(|e| e.expect("entry").path.to_string_lossy().into_owned())
-            .collect();
+        let packed: Vec<String> = members.0.into_iter().map(|(member, _)| member).collect();
         assert_eq!(
             packed,
             vec![
@@ -2608,6 +2980,33 @@ mod source_map_tests {
             ],
             "directory outputs must pack in a filesystem-independent order"
         );
+    }
+
+    /// One file under two spellings of its path is packed once, under the
+    /// same one whichever was declared first.
+    #[test]
+    fn a_file_named_twice_is_packed_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::create_dir(dir.path().join("a")).expect("mkdir");
+        fs::write(dir.path().join("a/b"), b"x").expect("write");
+        fs::write(dir.path().join("a-b"), b"y").expect("write");
+
+        let mut spellings = ["a-b", "a//b", "a/./b", "a/b", "a/b"];
+        for _ in 0..2 {
+            let mut members = Members::default();
+            for spelling in spellings {
+                let p = out_path(path::Content::FilePath(spelling.to_owned()));
+                add_path(&mut members, dir.path(), None, &p, "", &|| false).expect(spelling);
+            }
+            let mut tar = Vec::new();
+            members.into_tar().pack(&mut tar).expect("pack");
+            let packed: Vec<_> = TarWalker::new(io::Cursor::new(tar))
+                .expect("walk")
+                .map(|e| e.expect("entry").path.into_os_string())
+                .collect();
+            assert_eq!(packed, ["a/b", "a-b"]);
+            spellings.reverse();
+        }
     }
 
     fn group(inputs: Vec<ManagedRunInput>) -> BTreeMap<PathBuf, Vec<RunInput>> {
@@ -2694,6 +3093,223 @@ mod source_map_tests {
             make_input("dep|b|0", "//pkg:_b", &[("pkg/b.txt", "2")]),
         ]);
         detect_output_collisions(&groups).expect("disjoint files must not collide");
+    }
+
+    /// Two deps, `//one:h` and `//two:h`, with a file each at these paths.
+    fn case_check(one: &str, two: &str) -> anyhow::Result<()> {
+        detect_output_collisions(&group(vec![
+            make_input("dep|a|0", "//one:h", &[(one, "1")]),
+            make_input("dep|b|0", "//two:h", &[(two, "2")]),
+        ]))
+    }
+
+    #[test]
+    fn two_deps_with_one_name_on_a_mac_are_refused() {
+        for (one, two, want) in [
+            (
+                "include/A.h",
+                "include/a.h",
+                "the sandbox holds include/A.h of //one:h and include/a.h of //two:h, which are \
+                 one name after Unicode normalization and case folding: on a Mac they are one \
+                 file, so heph refuses them on every system. Rename one, or, if they are not \
+                 yours to rename, do not take both as inputs of one target",
+            ),
+            // One folder on a Mac, two on Linux.
+            (
+                "Include/x.h",
+                "include/y.h",
+                "holds Include (in Include/x.h of //one:h) and include (in include/y.h of //two:h)",
+            ),
+            // A file where the other has a directory.
+            (
+                "Lib",
+                "lib/y.h",
+                "holds Lib of //one:h and lib (in lib/y.h of //two:h)",
+            ),
+            // One name in two Unicode forms, which look the same.
+            (
+                "\u{e9}",
+                "e\u{301}",
+                "holds e\\u{301} of //two:h and \\u{e9} of //one:h",
+            ),
+        ] {
+            let err = format!("{:#}", case_check(one, two).expect_err("a clash"));
+            assert!(err.contains(want), "{one:?} {two:?}: {err}");
+            // Whichever comes first, it says the same.
+            let back = case_check(two, one).expect_err("a clash");
+            let swapped = format!("{back:#}")
+                .replace("//one:h", "//1")
+                .replace("//two:h", "//one:h")
+                .replace("//1", "//two:h");
+            assert_eq!(swapped, err);
+        }
+    }
+
+    #[test]
+    fn deps_with_nearly_one_name_are_taken() {
+        for (one, two) in [
+            ("include/A.h", "include/a.hpp"),
+            // The same directory, spelled the same.
+            ("Include/x.h", "Include/y.h"),
+            ("A/x", "B/x"),
+            ("A", "ab"),
+            // A Mac's disk keeps these two apart.
+            ("\u{131}", "i"),
+        ] {
+            case_check(one, two).unwrap_or_else(|err| panic!("{one:?} {two:?}: {err:#}"));
+        }
+        // One dep taken twice, whatever its names are.
+        let twice = |origin| make_input(origin, "//one:h", &[("A.h", "1"), ("b.h", "2")]);
+        detect_output_collisions(&group(vec![twice("dep|a|0"), twice("dep|a|1")]))
+            .expect("one dep has one set of files");
+        // Files that are not staged together.
+        let mut tool = make_input("tool|a|0", "//one:h", &[("A.h", "1")]);
+        tool.unpack_root = PathBuf::from("/sandbox/exec_tools");
+        let dep = make_input("dep|b|0", "//two:h", &[("a.h", "2")]);
+        detect_output_collisions(&group(vec![tool, dep])).expect("two folders");
+        // What a filter leaves out is not there.
+        let mut some = make_input("dep|a|0", "//one:h", &[("A.h", "1"), ("b.h", "1")]);
+        some.input.filters = vec!["b.h".to_string()];
+        let dep = make_input("dep|b|0", "//two:h", &[("a.h", "2")]);
+        detect_output_collisions(&group(vec![some, dep])).expect("A.h is left out");
+    }
+
+    /// The inputs `Docs/README.md` of `//one:h` and `lib/x` of `//two:h`, and
+    /// what a target with these outputs is told before it runs.
+    fn against_inputs(outputs: &[path::Content]) -> anyhow::Result<Option<StagedNames>> {
+        let ws = Path::new("/sandbox/ws");
+        let inputs = group(vec![
+            make_input("dep|a|0", "//one:h", &[("Docs/README.md", "1")]),
+            make_input("dep|b|0", "//two:h", &[("lib/x", "2")]),
+        ]);
+        let inputs = inputs.into_values().flatten().collect();
+        let paths = outputs.iter().cloned().map(out_path).collect();
+        let target = TargetDef {
+            outputs: vec![Output {
+                group: String::new(),
+                paths,
+            }],
+            ..TargetDef::default()
+        };
+        detect_output_collisions_with_stop(&BTreeMap::from([(ws.into(), inputs)]), &|| false)?
+            .check_outputs(&DeclaredOutputs::new(&target, ws))
+    }
+
+    #[test]
+    fn an_output_that_is_an_input_on_a_mac_is_refused() {
+        let file = |path: &str| path::Content::FilePath(path.to_owned());
+        let dir = |path: &str| path::Content::DirPath(path.to_owned());
+        let glob = |path: &str| path::Content::Glob(path.to_owned());
+        for (output, want) in [
+            (
+                file("Docs/readme.md"),
+                "the target holds Docs/README.md of //one:h, an input, and Docs/readme.md of its \
+                 outputs, which are one name after Unicode normalization and case folding: on a \
+                 Mac they are one file, so heph refuses them on every system. Rename one, or, if \
+                 they are not yours to rename, do not take that input",
+            ),
+            (
+                file("docs/b.md"),
+                "holds Docs (in Docs/README.md of //one:h), an input, and docs (in docs/b.md of \
+                 its outputs)",
+            ),
+            (dir("docs/"), "an input, and docs of its outputs"),
+            (
+                dir("LIB/gen/"),
+                "lib (in lib/x of //two:h), an input, and LIB (in LIB/gen/ of",
+            ),
+            (
+                glob("docs/**/*.md"),
+                "and docs (in docs/**/*.md of its outputs)",
+            ),
+            // An input's file is an output's directory.
+            (
+                file("Lib/X/y"),
+                "lib/x of //two:h, an input, and Lib/X (in Lib/X/y of its outputs)",
+            ),
+        ] {
+            let err = against_inputs(&[file("a"), output]).expect_err("a clash");
+            assert!(format!("{err:#}").contains(want), "{want}: {err:#}");
+        }
+        for output in [
+            // Written over an input, as `in_place` does.
+            file("Docs/README.md"),
+            file("Docs/readme.txt"),
+            dir("Docs/"),
+            glob("Docs/*.md"),
+            glob("d*/*.md"),
+            glob("Docs/r*"),
+        ] {
+            against_inputs(&[output]).expect("no clash that shows before the run");
+        }
+    }
+
+    /// The names that only the run makes are checked when they are collected,
+    /// and spelled as an input they pass.
+    #[tokio::test]
+    async fn a_collected_file_that_is_an_input_on_a_mac_is_refused() {
+        for (made, clash) in [("new.md", false), ("README.md", false), ("readme.md", true)] {
+            for content in [
+                path::Content::Glob("Docs/*.md".to_owned()),
+                path::Content::DirPath("Docs/".to_owned()),
+            ] {
+                let staged = against_inputs(std::slice::from_ref(&content)).expect("no clash");
+                assert!(staged.is_some(), "it is asked again after the run");
+                let dir = tempfile::tempdir().expect("tempdir");
+                let ws = dir.path().join("ws");
+                fs::create_dir_all(ws.join("Docs")).expect("mkdir");
+                fs::write(ws.join("Docs").join(made), "x").expect("write");
+                let mut path = out_path(content);
+                path.collect = true;
+                let target = TargetDef {
+                    outputs: vec![Output {
+                        group: String::new(),
+                        paths: vec![path],
+                    }],
+                    ..TargetDef::default()
+                };
+                let ct = StdCancellationToken::new();
+                let got = collect_outputs(&target, None, &ws, dir.path(), None, staged, &ct).await;
+                let says = got.err().map(|err| format!("{err:#}"));
+                let want = "holds Docs/README.md of //one:h, an input, and Docs/readme.md of its";
+                assert_eq!(says.is_some(), clash, "{made}: {says:?}");
+                assert!(says.is_none_or(|says| says.contains(want)), "{made}");
+            }
+        }
+        let files = path::Content::FilePath("a".to_owned());
+        let files = against_inputs(&[files]).expect("no clash");
+        assert!(files.is_none(), "every name was checked before the run");
+    }
+
+    /// What the case check costs over the check that was there before it: run
+    /// by hand, with `--release -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn case_check_cost() {
+        let input = make_input("dep|h|0", "//one:h", &[]).input;
+        for (what, dir) in [("small letters", "lib"), ("a capital in each", "Lib")] {
+            let paths: Vec<PathBuf> = (0..10_000)
+                .map(|n| PathBuf::from(format!("third_party/{dir}{}/src/file_{n}.h", n % 100)))
+                .collect();
+            let (mut claim, mut check) = (Vec::new(), Vec::new());
+            for _ in 0..200 {
+                let started = std::time::Instant::now();
+                let mut claims = OutputClaims::default();
+                let claimant = Claimant::new(Path::new("/sandbox/ws"), &input, None);
+                let paths = paths.iter().map(PathBuf::as_path);
+                claims.claim(&claimant, paths).expect("claimed");
+                claim.push(started.elapsed());
+                let started = std::time::Instant::now();
+                claims.refuse_case_clashes().expect("no clash");
+                check.push(started.elapsed());
+            }
+            claim.sort_unstable();
+            check.sort_unstable();
+            println!(
+                "{what}: claims {:?}, case check {:?}",
+                claim[100], check[100]
+            );
+        }
     }
 
     // The same relative path in two *different* unpack roots is two distinct
@@ -2839,7 +3455,8 @@ mod source_map_tests {
         input.input.artifact.content = content;
 
         let ct = StdCancellationToken::new();
-        let groups = detect_output_collisions_blocking(group(vec![input]), &ct)
+        let none = DeclaredOutputs::new(&TargetDef::default(), Path::new("/ws"));
+        let (groups, _) = detect_output_collisions_blocking(group(vec![input]), none, &ct)
             .await
             .expect("no collision");
 
@@ -2952,12 +3569,15 @@ mod source_map_tests {
             "cpu".to_string(),
             "4".to_string(),
         )]));
-        let raw = "${src://t:tool} ${runtime_read://v:ver} ${read://c:cfg} -j${resource:cpu}";
+        // `//t:tool` is there by its path and by its contents.
+        let raw = "${src://t:tool} ${read://t:tool} ${runtime_read://v:ver} ${read://c:cfg} \
+                   -j${resource:cpu}";
         req.deferred.insert(
             raw.to_string(),
             DeferredValue::NeedsSandbox {
                 reads: BTreeMap::from([
                     ("//c:cfg".to_string(), "on".to_string()),
+                    ("//t:tool".to_string(), "contents".to_string()),
                     // A producer's bytes that look like a reference stay text.
                     ("//v:ver".to_string(), "${read://c:cfg}".to_string()),
                 ]),
@@ -2967,7 +3587,7 @@ mod source_map_tests {
         complete_deferred(&mut req, &[tool]).expect("complete");
         match req.deferred.get(raw) {
             Some(DeferredValue::Ready(v)) => {
-                assert_eq!(v, "/ws/t/tool ${read://c:cfg} on -j4");
+                assert_eq!(v, "/ws/t/tool contents ${read://c:cfg} on -j4");
             }
             other => panic!("{other:?}"),
         }
@@ -3189,6 +3809,9 @@ mod input_clash_tests {
             })))
         }
         fn hashout(&self) -> anyhow::Result<String> {
+            if self.0.iter().any(|(p, _)| p.starts_with("unhashed/")) {
+                return Ok(String::new());
+            }
             Ok(format!("{:?}", self.0))
         }
     }
@@ -3212,6 +3835,21 @@ mod input_clash_tests {
         let inputs = inputs.iter().map(|i| (*i).clone()).collect();
         detect_output_collisions(&BTreeMap::from([(PathBuf::from("/ws"), inputs)]))
             .map_err(|e| format!("{e:#}"))
+    }
+
+    /// `./x` is `x`, and two contents without a hash are not one artifact.
+    #[test]
+    fn neither_a_dot_nor_a_missing_hash_hides_a_clash() {
+        for (one, other) in [("p/x", "./p/x"), ("unhashed/x", "unhashed/x")] {
+            let (plain, exe) = (
+                input("//p:a", &[(one, FILE)]),
+                input("//p:a", &[(other, EXE)]),
+            );
+            for inputs in [[&plain, &exe], [&exe, &plain]] {
+                let err = check(&inputs).expect_err("the modes differ");
+                assert!(err.contains(&format!("{one} is a")), "{err}");
+            }
+        }
     }
 
     #[test]
@@ -3523,6 +4161,78 @@ mod cancel_tests {
         sandbox.join("heph-collect-artifacts")
     }
 
+    /// A target's key sorts its paths, so the order they are declared in may not
+    /// reach what a consumer's key holds of it: the hashout of each artifact.
+    /// Nor may a second path that names the same file.
+    #[tokio::test]
+    async fn the_order_of_the_declared_paths_gives_one_hashout() {
+        let files: &[(&str, &[u8])] = &[
+            ("a-b", b"1"),
+            ("a/x", b"2"),
+            ("d/2", b"3"),
+            ("d/1", b"4"),
+            ("g2", b"5"),
+            ("g1", b"6"),
+        ];
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = dir.path().join("ws");
+        for (name, body) in files {
+            let path = ws.join(name);
+            fs::create_dir_all(path.parent().expect("a parent")).expect("mkdir");
+            fs::write(path, body).expect("write");
+        }
+        let paths = [
+            Content::Glob("g*".to_string()),
+            Content::FilePath("a/x".to_string()),
+            Content::DirPath("d".to_string()),
+            Content::FilePath("a-b".to_string()),
+        ];
+        let again = [Content::FilePath("g1".to_string())];
+        let collected = async |contents: Vec<&Content>| {
+            let paths: Vec<path::Path> = contents
+                .into_iter()
+                .map(|content| path::Path {
+                    content: content.clone(),
+                    codegen_tree: path::CodegenMode::None,
+                    collect: true,
+                })
+                .collect();
+            let target = TargetDef {
+                outputs: vec![Output {
+                    group: "bin".to_string(),
+                    paths: paths.clone(),
+                }],
+                support_files: paths,
+                ..TargetDef::default()
+            };
+            let ct = StdCancellationToken::new();
+            let made = collect_outputs(&target, Some("h"), &ws, dir.path(), None, None, &ct).await;
+            let made = made.expect("collect");
+            let hashouts: Vec<String> = made.iter().map(|a| a.hashout.clone()).collect();
+            assert_eq!(hashouts.len(), 2, "the group's and the support files'");
+            let names: Vec<Vec<String>> = made
+                .iter()
+                .map(|a| {
+                    let TarPath(tar) = &a.content else {
+                        panic!("{} is not a tar", a.name);
+                    };
+                    let tar = fs::File::open(&tar.path).expect("open");
+                    hcore::hartifactcontent::tar::TarWalker::new(tar)
+                        .expect("walk")
+                        .map(|e| e.expect("entry").path.to_string_lossy().into_owned())
+                        .collect()
+                })
+                .collect();
+            (hashouts, names)
+        };
+        let first = collected(paths.iter().collect()).await;
+        let sorted = ["a/x", "a-b", "d/1", "d/2", "g1", "g2"];
+        assert_eq!(first.1, [sorted, sorted]);
+        assert_eq!(first, collected(paths.iter().rev().collect()).await);
+        let twice = paths.iter().chain(&again).collect();
+        assert_eq!(first, collected(twice).await);
+    }
+
     /// Collection for a run already cancelled packs nothing.
     #[tokio::test]
     async fn a_cancelled_collect_packs_nothing() {
@@ -3530,7 +4240,7 @@ mod cancel_tests {
         let ct = StdCancellationToken::new();
         ct.cancel();
         let ws = dir.path().join("ws");
-        let err = collect_outputs(&target, Some("h"), &ws, dir.path(), None, &ct)
+        let err = collect_outputs(&target, Some("h"), &ws, dir.path(), None, None, &ct)
             .await
             .err()
             .expect("cancelled");
@@ -3565,6 +4275,7 @@ mod cancel_tests {
             &dir.path().join("ws"),
             dir.path(),
             None,
+            None,
             &stop,
         );
         assert!(stopped.is_err(), "a stopped collect fails");
@@ -3585,7 +4296,7 @@ mod cancel_tests {
         let ct = StdCancellationToken::new();
         let mut paths = BTreeSet::new();
         for _ in 0..2 {
-            let collected = collect_outputs(&target, None, &ws, dir.path(), None, &ct)
+            let collected = collect_outputs(&target, None, &ws, dir.path(), None, None, &ct)
                 .await
                 .expect("collect");
             assert_eq!(collected.len(), 1);
@@ -3612,11 +4323,11 @@ mod cancel_tests {
         let ws = dir.path().join("ws");
         let ct = StdCancellationToken::new();
 
-        let first = collect_outputs(&target, Some("h"), &ws, dir.path(), None, &ct)
+        let first = collect_outputs(&target, Some("h"), &ws, dir.path(), None, None, &ct)
             .await
             .expect("collect");
         fs::write(ws.join("out/a"), b"second, longer").expect("rewrite");
-        let second = collect_outputs(&target, Some("h"), &ws, dir.path(), None, &ct)
+        let second = collect_outputs(&target, Some("h"), &ws, dir.path(), None, None, &ct)
             .await
             .expect("collect");
 

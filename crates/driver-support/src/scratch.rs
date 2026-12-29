@@ -7,10 +7,8 @@
 //! Annotations are the existing way a driver tells the *host* something about a
 //! dependency edge; [`stage::READ_ONLY_ANNOTATION`](crate::stage::READ_ONLY_ANNOTATION)
 //! and [`stage::STAGE_PER_FILE_ANNOTATION`](crate::stage::STAGE_PER_FILE_ANNOTATION)
-//! are the precedent. Using one here is what keeps scratch off the plugin ABI
-//! entirely: no new proto message, no new `TargetDef` field, no `ABI_SEMVER` bump,
-//! and a third-party driver participates without being recompiled, because it
-//! already passes annotations through.
+//! are the precedent. Between heph and a loaded plugin it is the input's `role`,
+//! `SCRATCH`, which both sides make of this annotation and turn back into it.
 //!
 //! The *settings* never travel this way. They live on the referenced `scratch`
 //! target's spec config, which the host reads directly — so there is exactly one
@@ -22,7 +20,7 @@
 /// Set by a driver whose target declared the reference (pluginexec's `scratch`
 /// attribute); read by the engine, which resolves the referenced declaration and
 /// mounts its directory. An input without it is an ordinary dependency.
-pub const SCRATCH_ANNOTATION: &str = "scratch";
+pub use hplugin::driver::input_facts::SCRATCH_ANNOTATION;
 
 /// `origin_id` prefix for scratch inputs, followed by `|` and the reference's
 /// position. A scratch is unhashed, so its position reaches no cache key.
