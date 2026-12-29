@@ -1,0 +1,31 @@
+//! Whether this heph has what the manifest of a native plugin asks for, before its library is there.
+
+use plugin_abi::protocol::PluginProtocol;
+use plugin_abi::agree::{NoConnection, Offer, Switches};
+use plugin_abi::link::Link;
+use plugin_abi::protocol::{Requires, features, heph_hello};
+use plugin_abi::session::Protocol as _;
+
+/// heph cannot give what a manifest asks for.
+#[derive(Debug)]
+pub struct Unmet(pub Box<NoConnection>);
+
+impl std::fmt::Display for Unmet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("this heph does not have what the plugin requires")
+    }
+}
+
+impl std::error::Error for Unmet {}
+
+/// An [`Unmet`] says what heph lacks, with what `switches` hold back.
+pub fn check(requires: &Requires, switches: &Switches) -> anyhow::Result<()> {
+    let full = heph_hello("heph")?;
+    let offer = Offer {
+        full: &full,
+        features: features::ALL,
+        switches,
+        over: PluginProtocol::over(Link::C { layer: 1 }),
+    };
+    Ok(requires.check(&offer).map_err(Unmet)?)
+}
