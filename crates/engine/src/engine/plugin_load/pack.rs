@@ -9,6 +9,8 @@
 //! - The published manifest is `<plugin>-plugin.json`, with relative urls
 //!   (absolute ones under `--base-url`), encodings and checksums filled in,
 //!   at `manifest: 1`; its own checksum goes to `<plugin>-plugin.json.sha256`.
+//! - A variant at an absolute `https` url is copied into it as written and not
+//!   fetched: it is another project's file, which its checksum pins.
 //! - `host` and `entries` are copied as written, so an entry keeps its form.
 //! - Everything is checked before the first file is written: the parse, the
 //!   publisher's lists ([`Manifest::check_publishable`]), the tree rules, the
@@ -268,8 +270,8 @@ pub fn pack(manifest_path: &Path, opts: &PackOptions) -> anyhow::Result<Packed> 
 }
 
 /// Every output, in asset and platform order, with its tree listed and
-/// checked; refuses a url asset, a variant set mixing files and
-/// directories, and two outputs with one file name.
+/// checked; refuses a url that is not absolute `https`, a variant set mixing
+/// files and directories, and two outputs with one file name.
 fn plan(
     m: &Manifest,
     manifest_path: &Path,
@@ -281,27 +283,34 @@ fn plan(
     for (name, asset) in &m.assets {
         let mut kind = None;
         for variant in asset.variants() {
-            let VariantSource::Local { path } = &variant.source else {
-                anyhow::bail!(
-                    "{}: asset {name} has a url; pack publishes a development manifest, whose \
-                     assets are all local",
-                    prefix(m)
-                );
-            };
-            let source = manifest::url::resolve_local(path, manifest_path);
-            let meta = std::fs::symlink_metadata(&source).with_context(|| {
-                format!("{}: local asset {name} ({})", prefix(m), source.display())
-            })?;
-            let is_dir = if meta.is_dir() {
-                true
-            } else if meta.is_file() {
-                false
-            } else {
-                anyhow::bail!(
-                    "{}: local asset {name} ({}) is not a regular file or a directory",
-                    prefix(m),
-                    source.display()
-                );
+            let (is_dir, local) = match &variant.source {
+                VariantSource::Local { path } => {
+                    let source = manifest::url::resolve_local(path, manifest_path);
+                    let meta = std::fs::symlink_metadata(&source).with_context(|| {
+                        format!("{}: local asset {name} ({})", prefix(m), source.display())
+                    })?;
+                    if !meta.is_dir() && !meta.is_file() {
+                        anyhow::bail!(
+                            "{}: local asset {name} ({}) is not a regular file or a directory",
+                            prefix(m),
+                            source.display()
+                        );
+                    }
+                    (meta.is_dir(), Some((source, meta)))
+                }
+                VariantSource::Url { url, .. } => {
+                    let absolute = manifest::url::check_url(url).ok().flatten();
+                    if absolute.is_none_or(|url| url.scheme() != "https") {
+                        anyhow::bail!(
+                            "{}: asset {name} has a url that is not an absolute https one; pack \
+                             publishes a url as written. Write the file's https url, or name a \
+                             file beside the manifest with local",
+                            prefix(m)
+                        );
+                    }
+                    let is_archive = variant.known_encoding().is_some_and(Encoding::is_archive);
+                    (is_archive, None)
+                }
             };
             if kind.is_some_and(|k| k != is_dir) {
                 anyhow::bail!(
@@ -311,6 +320,9 @@ fn plan(
                 );
             }
             kind = Some(is_dir);
+            let Some((source, meta)) = local else {
+                continue;
+            };
             let (encoding, executable, members) = if is_dir {
                 let members = list_tree(&source, excluded).map_err(|e| match e {
                     ListError::Tree(v) => {
@@ -472,14 +484,14 @@ fn write_asset(p: &Planned, path: &Path) -> anyhow::Result<()> {
 }
 
 /// The published manifest: `host` and `entries` as written, every asset
-/// as its planned files with `checksum(i)` for the `i`th.
+/// as its planned files with `checksum(i)` for the `i`th, then its urls.
 fn published<'c>(
     raw: &Map<String, Value>,
     plan: &[Planned],
     url_of: &dyn Fn(&str) -> String,
     checksum: impl Fn(usize) -> &'c str,
 ) -> anyhow::Result<String> {
-    let mut assets: Map<String, Value> = Map::new();
+    let mut assets: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
     for (i, p) in plan.iter().enumerate() {
         let mut v = Map::new();
         v.insert("url".to_owned(), Value::from(url_of(&p.file)));
@@ -492,12 +504,14 @@ fn published<'c>(
             v.insert("os".to_owned(), Value::from(platform.os.as_str()));
             v.insert("arch".to_owned(), Value::from(platform.arch.as_str()));
         }
-        if let Value::Array(variants) = assets
-            .entry(p.asset.clone())
-            .or_insert_with(|| Value::Array(Vec::new()))
-        {
-            variants.push(Value::Object(v));
-        }
+        assets.entry(&p.asset).or_default().push(Value::Object(v));
+    }
+    // `plan` refused every url that cannot be published as written.
+    let written = raw.get("assets").and_then(Value::as_object);
+    for (name, variants) in written.into_iter().flatten() {
+        let urls = variants.as_array().into_iter().flatten();
+        let urls = urls.filter(|v| v.get("url").is_some_and(|url| !url.is_null()));
+        assets.entry(name).or_default().extend(urls.cloned());
     }
     let mut top = Map::new();
     top.insert("manifest".to_owned(), Value::from(FORMAT_VERSION));
@@ -506,7 +520,7 @@ fn published<'c>(
             top.insert(key.to_owned(), v.clone());
         }
     }
-    top.insert("assets".to_owned(), Value::Object(assets));
+    top.insert("assets".to_owned(), serde_json::json!(assets));
     let mut text = serde_json::to_string_pretty(&Value::Object(top))
         .context("writing the published manifest")?;
     text.push('\n');

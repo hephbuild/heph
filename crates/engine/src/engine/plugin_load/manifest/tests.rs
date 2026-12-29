@@ -423,14 +423,21 @@ fn local_assets() {
             "{bad:?}: {resolved:?}"
         );
     }
+    // Beside a local asset, a url is absolute.
     let mut v = local(".");
     v["assets"]["lib"] = json!([{"url": "y", "checksum": SUM}]);
     assert_eq!(
         parse_with(&v, ManifestOrigin::Path)
             .unwrap_err()
             .to_string(),
-        pre("a manifest's assets are all url or all local")
+        pre(
+            "asset lib has a relative url, but the manifest has local assets; name a file beside the manifest with local, or write an absolute url"
+        )
     );
+    v["assets"]["lib"] = json!([{"url": "https://h/y", "checksum": SUM}]);
+    let m = parse_with(&v, ManifestOrigin::Path).unwrap();
+    let lib = m.select_asset("lib", &Platform::host(), &base).unwrap();
+    assert_eq!(lib.label(), "asset lib (https://h/y)");
 }
 
 /// The url or path the asset at `url` is fetched from.

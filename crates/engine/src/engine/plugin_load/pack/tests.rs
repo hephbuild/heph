@@ -191,6 +191,85 @@ fn pack_refuses_unknown_entry_kind() {
     assert!(!opts.out.exists(), "nothing written");
 }
 
+/// An asset at an absolute `https` url is published as written, `executable`
+/// included, beside the packed `local` ones; also when only some of its
+/// platforms are at a url.
+#[test]
+fn pack_keeps_absolute_urls() {
+    let sum = format!("sha256:{}", "a".repeat(64));
+    let at_url = format!(
+        r#"{{"url": "https://h/rel/tool", "checksum": "{sum}", "executable": true,
+             "os": "linux", "arch": "amd64"}}"#
+    );
+    let (_dir, root) = dev(&format!(
+        r#"{{"src": [{{"local": "src"}}], "tool": [{at_url}],
+             "both": [{at_url}, {{"local": "b", "os": "darwin", "arch": "arm64"}}]}}"#
+    ));
+    std::fs::write(root.join("b"), "b").expect("write");
+    let packed = pack(&root.join("plugin.json"), &opts(&root)).expect("packs");
+    let text = std::fs::read_to_string(&packed.manifest).expect("read");
+    let doc: Value = serde_json::from_str(&text).expect("json");
+    let at_url: Value = serde_json::from_str(&at_url).expect("json");
+    assert_eq!(doc["assets"]["src"][0]["url"], "p-src.tar.zst");
+    assert_eq!(doc["assets"]["tool"], serde_json::json!([at_url]));
+    assert_eq!(doc["assets"]["both"][0]["url"], "p-both_darwin_arm64.zst");
+    assert_eq!(doc["assets"]["both"][1], at_url);
+    // Nothing is written for a url.
+    assert_eq!(packed.files.len(), 4, "{:?}", packed.files);
+}
+
+/// What `pack` cannot publish as written is refused, and the message says what
+/// to do instead. Nothing is written.
+#[test]
+fn pack_refuses_urls_it_cannot_publish() {
+    let sum = format!("sha256:{}", "a".repeat(64));
+    let not_https = "asset tool has a url that is not an absolute https one; pack publishes a url \
+                     as written. Write the file's https url, or name a file beside the manifest \
+                     with local";
+    for (assets, want) in [
+        (
+            format!(
+                r#""src": [{{"local": "src"}}], "tool": [{{"url": "t", "checksum": "{sum}"}}]"#
+            ),
+            "asset tool has a relative url, but the manifest has local assets; name a file beside \
+             the manifest with local, or write an absolute url",
+        ),
+        (
+            format!(
+                r#""src": [{{"url": "https://h/s.tar", "encoding": "tar", "checksum": "{sum}"}}],
+                   "tool": [{{"url": "t", "checksum": "{sum}"}}]"#
+            ),
+            not_https,
+        ),
+        (
+            format!(
+                r#""src": [{{"local": "src"}}],
+                   "tool": [{{"url": "http://h/t", "checksum": "{sum}"}}]"#
+            ),
+            not_https,
+        ),
+        (
+            r#""src": [{"local": "src"}], "tool": [{"url": "https://h/t"}]"#.to_owned(),
+            "a url needs a checksum, sha256:<64 lowercase hex> of its bytes",
+        ),
+        (
+            format!(
+                r#""src": [{{"local": "src"}}],
+                   "tool": [{{"local": "src", "os": "linux", "arch": "arm64"}},
+                            {{"url": "https://h/t", "checksum": "{sum}",
+                              "os": "linux", "arch": "amd64"}}]"#
+            ),
+            "asset tool mixes a file and a directory across its variants",
+        ),
+    ] {
+        let (_dir, root) = dev(&format!("{{{assets}}}"));
+        let err = pack(&root.join("plugin.json"), &opts(&root)).expect_err("refused");
+        let err = format!("{err:#}");
+        assert!(err.contains(want), "{err}");
+        assert!(!root.join("dist").exists(), "nothing written");
+    }
+}
+
 /// Two outputs with one file name are refused, naming both assets.
 #[test]
 fn pack_refuses_output_collision() {

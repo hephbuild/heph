@@ -631,7 +631,7 @@ fn check_assets(assets: &BTreeMap<String, Asset>, origin: ManifestOrigin) -> Res
             thousands(MAX_ASSETS)
         ));
     }
-    let mut any_url = false;
+    let mut relative = None;
     let mut any_local = false;
     for (name, asset) in assets {
         if !is_asset_name(name) {
@@ -643,9 +643,14 @@ fn check_assets(assets: &BTreeMap<String, Asset>, origin: ManifestOrigin) -> Res
             ));
         }
         for variant in asset.variants() {
-            let VariantSource::Local { path } = &variant.source else {
-                any_url = true;
-                continue;
+            let path = match &variant.source {
+                VariantSource::Local { path } => path,
+                VariantSource::Url { url, .. } => {
+                    if matches!(check_url(url), Ok(None)) {
+                        relative = Some(name);
+                    }
+                    continue;
+                }
             };
             any_local = true;
             if !url::is_local_path(path) {
@@ -659,8 +664,13 @@ fn check_assets(assets: &BTreeMap<String, Asset>, origin: ManifestOrigin) -> Res
     if any_local && origin == ManifestOrigin::Url {
         return Err(LOCAL_IN_URL_MANIFEST.to_owned());
     }
-    if any_local && any_url {
-        return Err("a manifest's assets are all url or all local".to_owned());
+    if let Some(name) = relative
+        && any_local
+    {
+        return Err(format!(
+            "asset {name} has a relative url, but the manifest has local assets; name a file \
+             beside the manifest with local, or write an absolute url"
+        ));
     }
     Ok(())
 }

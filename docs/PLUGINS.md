@@ -213,9 +213,10 @@ encoding the directory `<name>/`. Two assets never share a path.
 - **Selection.** Each asset takes this platform's variant, or its one
   platform-less variant. A variant for a platform this heph does not know
   (`freebsd`) is skipped, so a later platform breaks no older heph.
-- **All url or all local.** A manifest's assets all come from `url` or all
-  from `local`, and a `local` asset is refused in a manifest fetched by
-  `url:`.
+- **`local` is for development.** A `local` asset is refused in a manifest
+  fetched by `url:`. A manifest with `local` assets can have `url` ones beside
+  them, for another project's files; those urls are absolute, since a file
+  beside the manifest is named with `local`.
 - **Start-up and lazy.** The assets `entries` names are the **start-up**
   assets: each must have a variant for this platform before anything is
   downloaded (`plugin "go" 0.42.0 (manifest …) has no asset lib for
@@ -743,15 +744,16 @@ several plugins. `pack` prints every file it wrote and "upload these together
 with the manifest".
 
 - With a base url, `pack` writes absolute urls, for assets hosted elsewhere.
-- `pack` refuses a development manifest with `url` assets (it publishes
-  `local` ones), an `entries` key it does not know, an asset whose variants mix files and directories, any `os`,
+- A variant with an absolute `https` url is copied into the published manifest
+  as written, and not fetched. That is how a plugin uses another project's
+  released file (protoc) without publishing a copy. `pack` refuses a relative
+  or plain `http` url.
+- `pack` refuses an `entries` key it does not know, an asset whose variants mix files and directories, any `os`,
   `arch` or `encoding` outside the known lists, and two outputs with one file
   name: `pack: assets b and b_linux_amd64 both write p-b_linux_amd64.zst; rename one`.
 - It checks the published manifest by parsing it back before writing
   anything, so it never writes a manifest the loader would refuse.
-- A third-party file (protoc) is re-hosted by shipping it as a `local` asset,
-  or the published manifest is edited to point at its upstream url (and its
-  checksum, and the manifest's `.sha256`, updated).
+- To publish a copy of a third-party file instead, name it with `local`.
 
 Flags:
 
