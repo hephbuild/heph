@@ -600,7 +600,8 @@ pub(crate) fn auth_warning(
     msg.push('.');
     if let Some(remedy) = remedy {
         msg.push_str(" To sign in again, run `");
-        msg.push_str(remedy);
+        // A backend's own words of when it was opened, and heph may know more secrets by now.
+        msg.push_str(&crate::engine::failure_record::scrub_live(remedy));
         msg.push('`');
     }
     match unsigned {
@@ -4331,6 +4332,22 @@ mod tests {
             assert!(!warning.contains("refused-cache"), "{warning}");
             assert!(warning.contains("[redacted]"), "{warning}");
         }
+    }
+
+    /// The command to sign in again is a backend's own words, said when the cache was opened. heph
+    /// may have learned the secret in it since.
+    #[test]
+    fn the_command_to_sign_in_again_quotes_no_secret() {
+        const SECRET: &str = "secret/of/a/remedy";
+        let refused = BackendFailure::auth(anyhow::anyhow!("no access"));
+        let remedy =
+            format!("login --token {SECRET} --url https://host/?t=secret%2Fof%2Fa%2Fremedy");
+        let warning = || auth_warning("main", &refused, Some(&remedy), &Unsigned::No);
+        assert!(warning().contains(SECRET), "heph does not know it");
+        hplugin_runtime::logs::add_log_redaction("cache-remedy", [SECRET]);
+        let warning = warning();
+        let blanked = "run `login --token [redacted] --url https://host/?t=[redacted]`";
+        assert!(warning.ends_with(blanked), "{warning}");
     }
 
     /// The lines themselves, as the log has them: at debug too, which `HEPH_LOG` shows to a person.
