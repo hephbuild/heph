@@ -3276,7 +3276,10 @@ It is best-effort by construction, and that is stated rather than hidden:
   prints.
 - A secret the target *transformed* — base64, URL-encoded, split across lines —
   passes through. The live set, and so a plugin's log line, a failure and an
-  event, also has a value as `Debug`, JSON and a URL escape it.
+  event, also has a value as `Debug`, JSON and a URL (`%2F` or `%2f`) escape it.
+  A failure and an event are scrubbed of it in **base64** too, wherever it
+  begins in the encoded text, as in an `Authorization: Basic` header. A log line
+  is not: each form is one more search of every line.
 - Only material **fields** are scrubbed, not the contents of a presented *file*.
   A path is not a secret and redacting it would mangle ordinary output. So a
   target that `cat`s its own kubeconfig does put that token in `log.txt`; the
