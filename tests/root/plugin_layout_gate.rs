@@ -116,11 +116,13 @@ const ALLOWED: [(&str, &str, &str); 10] = [
     ),
 ];
 
-/// `plugin-sdk` and every plugin that is built as a library: `plugin-x-cdylib`
-/// and the `plugin-x` it is made of.
+/// `plugin-sdk`, what it re-exports of `host-api`, and every plugin that is built
+/// as a library: `plugin-x-cdylib` and the `plugin-x` it is made of.
 fn crates() -> Vec<String> {
     let dir = repo_root().join("crates");
-    let mut out = vec!["plugin-sdk".to_owned(), "plugin-example".to_owned()];
+    let mut out = ["host-api", "plugin-sdk", "plugin-example"]
+        .map(str::to_owned)
+        .to_vec();
     for entry in std::fs::read_dir(&dir).expect("crates/") {
         let name = entry.expect("an entry of crates/").file_name();
         let name = name.into_string().expect("a UTF-8 name");

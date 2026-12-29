@@ -19,7 +19,11 @@ use super::plugin_agnostic_gate::{Scanned, non_test_sources, scan};
 use std::path::Path;
 
 /// Read whole.
-const WHOLE: [&str; 2] = ["crates/plugin-runtime", "crates/plugin-sdk"];
+const WHOLE: [&str; 3] = [
+    "crates/host-api",
+    "crates/plugin-runtime",
+    "crates/plugin-sdk",
+];
 
 /// The names by which `plugin-abi` shows a number, or what an older one had.
 const WORDS: [&str; 15] = [
@@ -28,7 +32,12 @@ const WORDS: [&str; 15] = [
 ];
 
 /// What may be named all the same: below which path, what, and why.
-const ALLOWED: [(&str, &str, &str); 2] = [
+const ALLOWED: [(&str, &str, &str); 3] = [
+    (
+        "crates/host-api/src",
+        "convert",
+        "a plugin's tree is made from an `Asset`, on both sides",
+    ),
     (
         "crates/plugin-runtime/src",
         "convert",

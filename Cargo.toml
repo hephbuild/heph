@@ -25,6 +25,7 @@ members = [
     "crates/plugin",
     "crates/plugin-abi",
     "crates/plugin-link-native",
+    "crates/host-api",
     "crates/plugin-runtime",
     "crates/plugin-testkit",
     "crates/plugin-example",

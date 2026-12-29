@@ -133,6 +133,7 @@ const CRATES: &[(&str, &str)] = &[
     ("hdriver_support", "crates/driver-support"),
     ("hexecrunner", "crates/execrunner"),
     ("hmodel", "crates/model"),
+    ("host_api", "crates/host-api"),
     ("hplugin", "crates/plugin"),
     ("hproc", "crates/proc"),
     ("plugin_sdk", "crates/plugin-sdk"),

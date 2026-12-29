@@ -2837,6 +2837,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5a9dfcf92104a9752d8dbac1879032a51873d7cebcf7e4cb2bdd0513e069440f"
 
 [[package]]
+name = "host-api"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "hex",
+ "plugin-abi",
+ "sha2 0.11.1",
+ "tempfile",
+]
+
+[[package]]
 name = "hostname"
 version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5690,6 +5701,7 @@ dependencies = [
  "execrunner",
  "futures",
  "hex",
+ "host-api",
  "libc",
  "libloading",
  "log",
@@ -5727,7 +5739,7 @@ dependencies = [
  "driver-support",
  "execrunner",
  "futures",
- "hex",
+ "host-api",
  "libc",
  "log",
  "model",
@@ -5736,7 +5748,6 @@ dependencies = [
  "plugin-abi",
  "proc",
  "serde_json",
- "sha2 0.11.1",
  "tempfile",
  "tokio",
  "tracing",

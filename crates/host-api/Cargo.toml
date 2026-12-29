@@ -1,0 +1,20 @@
+[package]
+name = "host-api"
+version = "0.1.0"
+edition = "2024"
+
+[lints]
+workspace = true
+
+# What ends up in every plugin through `plugin-sdk`: never heph's side of the
+# protocol (`plugin-runtime`), what opens libraries, or the store.
+[dependencies]
+anyhow = "1.0.104"
+# `Asset`, which a tree is made from.
+plugin-abi = { path = "../plugin-abi" }
+# `PluginTree`'s verified reads and digests.
+sha2 = "0.11"
+hex = "0.4"
+
+[dev-dependencies]
+tempfile = "3"

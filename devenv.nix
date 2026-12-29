@@ -233,6 +233,7 @@ let
     "plugin"
     "plugin-abi"
     "plugin-link-native"
+    "host-api"
     "plugin-sdk"
     "plugin-runtime"
     "plugin-testkit"

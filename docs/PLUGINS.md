@@ -33,7 +33,8 @@ Where the code lives:
 | The `buildfile.starlark` host, one of the `buildfile` plugin's parts (`plugin_parts`) | `crates/plugin-buildfile/src/pluginbuildfile/scripted.rs` (+ `scripted/`) |
 | `pack` | `crates/engine/src/engine/plugin_load/pack.rs` |
 | The CLI | `src/commands/tool/plugin/` |
-| The SDK side: `plugin_file` and `PluginTree`; `CreateCx`; its `assets` | `crates/plugin-sdk/src/files.rs`; `serve/config.rs` and `serve/assets.rs` beside it |
+| The SDK side: `plugin_file`; `CreateCx`; its `assets` | `crates/plugin-sdk/src/files.rs`; `serve/config.rs` and `serve/assets.rs` beside it |
+| What the SDK and heph's side share: `PluginTree`, `ComponentKind` | `crates/host-api` |
 | A cdylib's release manifest | `tools/pluginmanifest` |
 
 How a function is written, called and kept pure is in
