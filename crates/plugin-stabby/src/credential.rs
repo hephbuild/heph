@@ -134,6 +134,10 @@ impl PluginPresenter {
     }
 }
 
+/// Each call is synchronous on this seam (`StableCredentialPresenter`), so
+/// its future is ready at its first poll and holds the polling thread until
+/// the plugin answers, as the synchronous trait did.
+#[async_trait::async_trait]
 impl CredentialPresenter for PluginPresenter {
     fn name(&self) -> &str {
         &self.name
@@ -143,11 +147,11 @@ impl CredentialPresenter for PluginPresenter {
         self.decl.clone()
     }
 
-    fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered> {
+    async fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered> {
         self.call(PRESENTER_PRESENT, "present", Stage::Run, request(req)?)
     }
 
-    fn requires(&self, config: &serde_json::Value) -> anyhow::Result<Vec<AcceptedField>> {
+    async fn requires(&self, config: &serde_json::Value) -> anyhow::Result<Vec<AcceptedField>> {
         self.call(
             PRESENTER_REQUIRES,
             "requires",
@@ -156,23 +160,23 @@ impl CredentialPresenter for PluginPresenter {
         )
     }
 
-    fn check(&self, req: &CheckRequest) -> anyhow::Result<Vec<Claim>> {
+    async fn check(&self, req: &CheckRequest) -> anyhow::Result<Vec<Claim>> {
         self.call(PRESENTER_CHECK, "check", Stage::Parse, request(req)?)
     }
 
-    fn merge(&self, req: &MergeRequest) -> anyhow::Result<Merged> {
+    async fn merge(&self, req: &MergeRequest) -> anyhow::Result<Merged> {
         self.call(PRESENTER_MERGE, "merge", Stage::Run, request(req)?)
     }
 
-    fn respond(&self, req: &RespondRequest) -> anyhow::Result<Vec<u8>> {
+    async fn respond(&self, req: &RespondRequest) -> anyhow::Result<Vec<u8>> {
         self.call(PRESENTER_RESPOND, "respond", Stage::Run, request(req)?)
     }
 
-    fn admit(&self, req: &ServeRequest) -> anyhow::Result<Admission> {
+    async fn admit(&self, req: &ServeRequest) -> anyhow::Result<Admission> {
         self.call(PRESENTER_ADMIT, "admit", Stage::Run, request(req)?)
     }
 
-    fn serve(&self, req: &ServeRequest) -> anyhow::Result<ServeResponse> {
+    async fn serve(&self, req: &ServeRequest) -> anyhow::Result<ServeResponse> {
         self.call(PRESENTER_SERVE, "serve", Stage::Run, request(req)?)
     }
 }
@@ -278,7 +282,9 @@ impl CredentialSource for PluginSource {
         &self.name
     }
 
-    fn yields(
+    /// Waited on in place: this seam answers it in one synchronous call, so
+    /// a cancel is seen only once the plugin has answered.
+    async fn yields(
         &self,
         config: &serde_json::Value,
         kinds: &[MaterialKindDecl],
@@ -317,16 +323,16 @@ impl CredentialSource for PluginSource {
     }
 
     /// The plugin's answer to `SOURCE_SIGN_IN`. An error is an error, never
-    /// read as "no sign-in" (D-S2).
-    fn sign_in_decl(&self, config: &serde_json::Value) -> anyhow::Result<Option<SignInDecl>> {
+    /// read as "no sign-in" (D-S2). Waited on in place, as `yields` is.
+    async fn sign_in_decl(&self, config: &serde_json::Value) -> anyhow::Result<Option<SignInDecl>> {
         self.call_sync(SOURCE_SIGN_IN, "sign_in", request(config)?)
     }
 }
 
 #[async_trait::async_trait]
 impl SignIn for PluginSource {
-    fn decl(&self, config: &serde_json::Value) -> anyhow::Result<SignInDecl> {
-        self.sign_in_decl(config)?.ok_or_else(|| {
+    async fn decl(&self, config: &serde_json::Value) -> anyhow::Result<SignInDecl> {
+        self.sign_in_decl(config).await?.ok_or_else(|| {
             anyhow::anyhow!(
                 "credential source `{}` does not sign in itself",
                 self.component()
@@ -701,7 +707,7 @@ mod tests {
     //! past its call are only reachable from here.
     use super::*;
     use crate::abi::{StableCredentialSource, StableSourceContextDyn as _};
-    use hplugin::credential::source::CommandOutput;
+    use hplugin::credential::source::{CommandOutput, EnvLookup};
     use std::collections::BTreeMap;
     use std::path::Path;
 
@@ -715,8 +721,9 @@ mod tests {
         fn root(&self) -> &Path {
             &self.root
         }
-        fn env(&self, name: &str) -> Option<String> {
-            self.env.get(name).cloned()
+        fn env_lookup(&self) -> Arc<dyn EnvLookup> {
+            let env = self.env.clone();
+            Arc::new(move |name: &str| env.get(name).cloned())
         }
         fn kinds(&self) -> &[MaterialKindDecl] {
             &[]

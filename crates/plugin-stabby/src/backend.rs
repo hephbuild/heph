@@ -176,7 +176,13 @@ impl CacheBackendFactory for PluginBackend {
         // it lives until the plugin unloads. `OpenReply` reads a missing
         // field as its default, so only a malformed reply gets here.
         let OpenReply { id, remedy } = answer(&reply, &self.shared.plugin, &component)
-            .with_context(|| format!("cache backend `{component}` opening {}", req.uri))?;
+            // Of the address only the scheme: the rest may hold a password.
+            .with_context(|| {
+                format!(
+                    "cache backend `{component}` opening a `{}://` cache",
+                    req.scheme()
+                )
+            })?;
         unopened.0 = None;
         Ok(Opened {
             backend: Arc::new(PluginInstance {

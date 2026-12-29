@@ -117,8 +117,8 @@ anything `get_stabbied` would reject:
   like the `hexecrunner::wire` shape above nothing rejects a mismatch — a plugin
   would silently drop events the host wants. The same holds for the host's
   translation of its own filter into one: it must never send a narrower filter
-  than it applies (`hostlog::plain_directives`, and the test beside it that
-  checks it against `EnvFilter`).
+  than it applies (`plain_directives` in
+  `crates/plugin-host/src/logs.rs`, and the test beside it that checks it against `EnvFilter`).
 - Change the `states_at` request (`plugin_abi::states_prefix`): the marker
   bytes `\0states_at\0`, what follows them, what the host answers, or the rule
   that a `states_under` prefix starting with a NUL is never a package path. It

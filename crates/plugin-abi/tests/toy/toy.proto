@@ -1,0 +1,453 @@
+edition = "2024";
+
+// A throwaway protocol with every form the generator has to produce: each fallback on each kind of
+// element, abilities of both kinds, a marker, a reshape, borrowed views, raw payloads and
+// references. `generated/` beside it is what `tools/protogen` makes of it.
+package heph.toy;
+
+import "protocol/options.proto";
+
+option (heph.declare) = { name: "driver" since: 1 side: PLUGIN absent { drop {} } effect: "its drivers are not registered" };
+option (heph.declare) = { name: "runner" since: 1 side: PLUGIN absent { drop {} } effect: "its runners are not registered" };
+option (heph.declare) = { name: "hook" since: 1 side: PLUGIN absent { drop {} } effect: "its hooks are not registered" };
+option (heph.declare) = { name: "runner.routes" since: 1 side: PLUGIN scope: COMPONENT absent { refuse {} } effect: "a target cannot be reached from outside" };
+option (heph.declare) = { name: "runner.shell" since: 1 side: PLUGIN scope: COMPONENT absent { refuse {} } effect: "nobody can look around where a target runs" };
+option (heph.declare) = { name: "runner.pause" since: 1 side: PLUGIN scope: COMPONENT absent { refuse {} } effect: "a run cannot be paused" };
+option (heph.declare) = { name: "driver.locate" since: 1 side: PLUGIN scope: COMPONENT absent { refuse {} } effect: "errors do not say where a target is" };
+option (heph.declare) = { name: "plugin.assets" since: 1 side: HEPH link: true absent { refuse {} } effect: "the plugin has no assets" };
+option (heph.declare) = { name: "run.attached" since: 1 side: HEPH link: true absent { refuse {} } effect: "a target cannot have the terminal" };
+option (heph.declare) = { name: "driver.preflight" since: 2 side: PLUGIN scope: COMPONENT absent { default { reply: "{\"done\": false}" } } effect: "inputs are always fetched" };
+option (heph.declare) = { name: "target.timeout" since: 3 side: HEPH absent { refuse {} } effect: "a target cannot set a timeout" };
+option (heph.declare) = { name: "def.note" since: 4 side: HEPH absent { drop { old_meaning: "no note was shown" } } effect: "notes are not shown" };
+option (heph.declare) = { name: "stage.links" since: 6 side: PLUGIN absent { marker {} } effect: "the old links are kept" };
+option (heph.declare) = { name: "colour.blue" since: 7 side: HEPH absent { drop {} } effect: "nothing is blue" };
+option (heph.declare) = { name: "shape.size" since: 8 side: HEPH absent { drop { old_meaning: "any shape" } } effect: "sizes are not checked" };
+option (heph.declare) = { name: "event.finished" since: 9 side: PLUGIN absent { drop { old_meaning: "it was not told" } } effect: "the plugin does not learn that a target finished" };
+option (heph.declare) = { name: "heph.uptime" since: 10 side: HEPH absent { default { reply: "{\"seconds\": \"0\"}" } } effect: "heph seems to have just started" };
+option (heph.declare) = { name: "log.target" since: 11 side: HEPH absent { drop { old_meaning: "the text alone" } } effect: "log lines do not link to a target" };
+option (heph.declare) = { name: "artifact.local_path" since: 1 side: HEPH link: true absent { drop { old_meaning: "it is read through the connection" } } effect: "artifacts are copied" };
+
+message CreateRequest {
+  bytes agreed = 1;
+  Chest chest = 2;
+}
+// Why an op is cancelled.
+message Stop {
+  option (heph.cancel) = true;
+  Why why = 1;
+}
+enum Why {
+  WHY_UNSPECIFIED = 0;
+  WHY_ASKED = 1;
+}
+// A failed call: one text for each error of the chain, and for one of them what it is.
+message Error {
+  option (heph.unset) = true;
+  // The work was stopped because its caller asked for that.
+  message Cancelled {}
+  // The call needed a feature that one side lacks.
+  message Absent {
+    string feature = 1;
+    // Absent: neither side does. What is between them cannot carry it.
+    End lacks = 2;
+  }
+  // The errors above the typed one, outermost first. All of them when there is no typed error.
+  repeated string frames = 1;
+  // The errors below the typed one, in the same order.
+  repeated string causes = 2;
+  // The one error that is more than text, which is in neither list. Of several, the first in this
+  // order.
+  oneof typed {
+    Cancelled cancelled = 3;
+    Absent absent = 4;
+    // The target that failed.
+    Addr target = 5 [(heph.feature) = "log.target"];
+  }
+}
+// One end of a connection.
+enum End {
+  END_UNSPECIFIED = 0;
+  END_HEPH = 1;
+  END_PLUGIN = 2;
+}
+// Secrets in every form a field has.
+message Chest {
+  string token = 1 [(heph.secret) = true];
+  bytes key = 2 [(heph.secret) = true];
+  repeated string lines = 3 [(heph.secret) = true];
+  map<string, bytes> files = 4 [(heph.secret) = true];
+  Addr owner = 5 [(heph.secret) = true];
+  map<string, Addr> owners = 6 [(heph.secret) = true];
+  uint32 pin = 7 [(heph.secret) = true];
+  repeated Colour colours = 8 [(heph.secret) = true];
+  string type = 9;
+  // Not a secret itself.
+  repeated Chest inner = 10;
+  oneof kind {
+    string password = 11 [(heph.secret) = true];
+    Addr place = 12 [(heph.secret) = true];
+    string open = 13;
+  }
+}
+// The same in a borrowed view, which has no `bytes`.
+message Sealed {
+  option (heph.view) = true;
+  string token = 1 [(heph.secret) = true];
+  repeated string lines = 2 [(heph.secret) = true];
+  map<string, string> env = 3 [(heph.secret) = true];
+  Addr owner = 4 [(heph.secret) = true];
+  uint32 pin = 5 [(heph.secret) = true];
+  string type = 6;
+  repeated Sealed inner = 7;
+  oneof kind {
+    string password = 8 [(heph.secret) = true];
+    Addr place = 9 [(heph.secret) = true];
+  }
+}
+message CreateReply {
+  bytes agreed = 1;
+  repeated Component components = 2;
+}
+// One component of a plugin.
+message Component {
+  // The name after the plugin's.
+  string name = 1;
+  uint32 object = 2 [(heph.ref) = "component"];
+  // The abilities its author registered.
+  repeated string implements = 3;
+  oneof kind {
+    DriverDecl driver = 4 [(heph.feature) = "driver"];
+    RunnerDecl runner = 5 [(heph.feature) = "runner"];
+    HookDecl hook = 6 [(heph.feature) = "hook"];
+  }
+}
+message DriverDecl {
+  Shape shape = 1;
+  map<string, Shape> options = 2;
+}
+message RunnerDecl {}
+message HookDecl {}
+// No arm is any shape.
+message Shape {
+  option (heph.unset) = true;
+  oneof kind {
+    Colour colour = 1;
+    string name = 2;
+    Union one_of = 3;
+    uint32 size = 4 [(heph.feature) = "shape.size"];
+  }
+  message Union {
+    repeated Shape shapes = 1;
+  }
+}
+enum Colour {
+  COLOUR_UNSPECIFIED = 0;
+  COLOUR_RED = 1;
+  COLOUR_BLUE = 2 [(heph.value_feature) = "colour.blue"];
+}
+
+message Addr {
+  option (heph.view) = true;
+  string package = 1;
+  string name = 2;
+  map<string, string> args = 3;
+}
+message ParseRequest {
+  // The target.
+  Addr addr = 1;
+  uint32 executor = 2 [(heph.ref) = "executor", (heph.until) = 12];
+  string type = 3;
+  // Number 12 has nothing in its place.
+  uint32 trace = 4 [(heph.ref) = "artifact", (heph.until) = 12];
+  Asker asker = 5 [(heph.since) = 12];
+}
+// Who wants the target.
+message Asker {
+  uint32 executor = 1 [(heph.ref) = "executor"];
+}
+message ParseReply {
+  Def def = 1;
+}
+message Def {
+  string hash = 1;
+  map<string, string> labels = 2;
+  bool pty = 3 [(heph.feature) = "run.attached", (heph.until) = 5];
+  uint64 timeout_ms = 4 [(heph.feature) = "target.timeout"];
+  // Shown beside the target.
+  string note = 5 [(heph.feature) = "def.note"];
+  Terminal terminal = 6 [(heph.since) = 5];
+}
+message Terminal {
+  Kind kind = 1 [(heph.until) = 12];
+  bool pty = 2 [(heph.since) = 12];
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    KIND_NONE = 1;
+    KIND_PTY = 2;
+  }
+}
+message PreflightRequest {
+  Def def = 1;
+}
+message PreflightReply {
+  bool done = 1;
+}
+message LocateRequest {
+  string addr = 1;
+}
+message LocateReply {
+  string path = 1;
+}
+message EventsRequest {
+  repeated Event events = 1;
+}
+message EventsReply {
+  // Of the first event that it could not take. A message has to carry `Error`, or it is refused as
+  // unused: that a failed call answers with one is no part of the schema.
+  Error failed = 1;
+}
+message Event {
+  oneof kind {
+    string started = 1;
+    Finished finished = 2 [(heph.feature) = "event.finished"];
+  }
+}
+message Finished {
+  string addr = 1;
+  map<string, Colour> colours = 2;
+}
+
+message PrepareRequest {
+  string addr = 1;
+}
+message PrepareReply {
+  repeated string argv = 1;
+}
+message RouteRequest {
+  uint32 port = 1;
+}
+message RouteReply {
+  string url = 1;
+}
+message CloseRouteRequest {
+  string url = 1;
+}
+message CloseRouteReply {}
+message ShellRequest {
+  string command = 1;
+}
+message ShellReply {
+  uint32 pid = 1;
+}
+message ExecRequest {
+  repeated string argv = 1;
+}
+message ExecReply {
+  uint32 pid = 1;
+  // Which no older number can say.
+  string host = 2;
+}
+message ResizeRequest {
+  uint32 rows = 1;
+}
+message ResizeReply {
+  uint32 rows = 1;
+}
+message PauseRequest {}
+message PauseReply {}
+message FinishedRequest {
+  string addr = 1;
+  // Which number 12 changes, as another op takes over.
+  Terminal terminal = 2;
+}
+message FinishedReply {}
+message EndedRequest {
+  string target = 1;
+  // Why it failed, which no older number can say.
+  string error = 2;
+  Terminal terminal = 3;
+}
+message EndedReply {
+  // Nor this.
+  string note = 1;
+}
+message SettledRequest {
+  // Those that ended together. Each older number is told of one at a time.
+  repeated string targets = 1;
+  string error = 2;
+  Terminal terminal = 3;
+}
+message SettledReply {
+  repeated string notes = 1;
+}
+
+message LogRequest {
+  option (heph.view) = true;
+  string text = 1;
+  Colour colour = 2;
+  repeated LogPart parts = 3;
+  repeated Colour palette = 4;
+  map<string, LogPart> named = 5;
+  Sealed sealed = 6;
+}
+message LogPart {
+  option (heph.view) = true;
+  oneof part {
+    string text = 1;
+    Addr target = 2 [(heph.feature) = "log.target"];
+  }
+}
+message AssetRequest {
+  string name = 1;
+}
+message AssetReply {
+  string path = 1;
+}
+message UptimeRequest {}
+message UptimeReply {
+  uint64 seconds = 1;
+}
+message PaletteRequest {
+  // Which number 12 changes, as it takes the op away.
+  Terminal terminal = 1;
+  uint32 sample = 2 [(heph.ref) = "artifact"];
+}
+message PaletteReply {
+  repeated Colour colours = 1;
+  Terminal terminal = 2;
+}
+message BeepRequest {
+  uint32 times = 1;
+}
+message BannerRequest {}
+message BannerReply {
+  string text = 1;
+}
+
+message NoteDepRequest {
+  option (heph.view) = true;
+  Addr addr = 1;
+}
+message NoteDepReply {}
+message ResultRequest {
+  option (heph.view) = true;
+  Addr addr = 1;
+  // The only one that is wanted.
+  string output = 2 [(heph.until) = 12];
+  // Those that are wanted. None is all of them.
+  repeated string outputs = 3 [(heph.since) = 12];
+}
+message ResultReply {
+  option (heph.view) = true;
+  repeated Artifact artifacts = 1;
+}
+message Artifact {
+  option (heph.view) = true;
+  string name = 1;
+  uint32 content = 2 [(heph.ref) = "artifact"];
+  string path = 3 [(heph.feature) = "artifact.local_path", (heph.until) = 12];
+  LocalFile file = 4 [(heph.since) = 12];
+}
+message LocalFile {
+  option (heph.view) = true;
+  string path = 1;
+}
+message LocalRequest {
+  option (heph.view) = true;
+  Addr addr = 1;
+}
+message LocalReply {
+  option (heph.view) = true;
+  Artifact artifact = 1;
+}
+message FilesRequest {
+  option (heph.view) = true;
+  repeated Addr addrs = 1;
+}
+message FilesReply {
+  option (heph.view) = true;
+  repeated Artifact artifacts = 1;
+}
+message HintRequest {
+  string target = 1;
+  uint32 sample = 2 [(heph.ref) = "artifact"];
+}
+message HintReply {
+  bool taken = 1;
+}
+message AdviseRequest {
+  repeated string targets = 1;
+  uint32 sample = 2 [(heph.ref) = "artifact"];
+}
+message AdviseReply {
+  // How many of them.
+  uint32 taken = 1;
+}
+message ReadRequest {}
+message WriteReply {}
+
+service Plugin {
+  option (heph.object) = { name: "plugin" exported_by: PLUGIN };
+  rpc Create(CreateRequest) returns (CreateReply) { option (heph.op) = { id: 1 kind: START }; }
+}
+// Turns targets into definitions.
+service Driver {
+  option (heph.object) = { name: "driver" exported_by: PLUGIN kind: "driver" component: true };
+  // Reads one target.
+  rpc Parse(ParseRequest) returns (ParseReply) { option (heph.op) = { id: 2 kind: START feature: "driver" }; }
+  // Whether the target is already done.
+  rpc Preflight(PreflightRequest) returns (PreflightReply) { option (heph.op) = { id: 12 kind: START feature: "driver.preflight" }; }
+  // Where the target is written down.
+  rpc Locate(LocateRequest) returns (LocateReply) { option (heph.op) = { id: 16 kind: START feature: "driver.locate" }; }
+  rpc Events(EventsRequest) returns (EventsReply) { option (heph.op) = { id: 3 kind: START feature: "driver" }; }
+}
+service Runner {
+  option (heph.object) = { name: "runner" exported_by: PLUGIN kind: "runner" component: true };
+  rpc Prepare(PrepareRequest) returns (PrepareReply) { option (heph.op) = { id: 4 kind: START feature: "runner" }; }
+  rpc OpenRoute(RouteRequest) returns (RouteReply) { option (heph.op) = { id: 5 kind: START feature: "runner.routes" }; }
+  rpc CloseRoute(CloseRouteRequest) returns (CloseRouteReply) { option (heph.op) = { id: 6 kind: START feature: "runner.routes" }; }
+  // An ability of which one op was replaced, and another one taken away.
+  rpc Shell(ShellRequest) returns (ShellReply) { option (heph.op) = { id: 26 kind: START feature: "runner.shell" until: 12 }; }
+  // Runs a command where the target runs.
+  rpc Exec(ExecRequest) returns (ExecReply) { option (heph.op) = { id: 27 kind: START since: 12 }; }
+  rpc Resize(ResizeRequest) returns (ResizeReply) { option (heph.op) = { id: 28 kind: START feature: "runner.shell" until: 14 }; }
+  // An ability of which nothing is left.
+  rpc Pause(PauseRequest) returns (PauseReply) { option (heph.op) = { id: 29 kind: START feature: "runner.pause" until: 15 }; }
+}
+// A kind of component that has no ability yet.
+service Hook {
+  option (heph.object) = { name: "hook" exported_by: PLUGIN kind: "hook" component: true };
+  rpc Finished(FinishedRequest) returns (FinishedReply) { option (heph.op) = { id: 15 kind: START feature: "hook" until: 12 }; }
+  rpc Ended(EndedRequest) returns (EndedReply) { option (heph.op) = { id: 17 kind: START since: 12 until: 14 }; }
+  // Targets ended.
+  rpc Settled(SettledRequest) returns (SettledReply) { option (heph.op) = { id: 23 kind: START since: 14 }; }
+}
+service Heph {
+  option (heph.object) = { name: "heph" exported_by: HEPH };
+  rpc Log(LogRequest) returns (heph.None) { option (heph.op) = { id: 7 kind: ONEWAY }; }
+  // The files of one of the plugin's own assets.
+  rpc Asset(AssetRequest) returns (AssetReply) { option (heph.op) = { id: 8 kind: START feature: "plugin.assets" }; }
+  rpc Uptime(UptimeRequest) returns (UptimeReply) { option (heph.op) = { id: 13 kind: CALL feature: "heph.uptime" }; }
+  // Which colours a terminal shows. Every terminal shows them all now.
+  rpc Palette(PaletteRequest) returns (PaletteReply) { option (heph.op) = { id: 18 kind: CALL until: 12 }; }
+  rpc Beep(BeepRequest) returns (heph.None) { option (heph.op) = { id: 19 kind: ONEWAY until: 12 }; }
+  // What heph prints first. The one thing that number 13 changes.
+  rpc Banner(BannerRequest) returns (BannerReply) { option (heph.op) = { id: 20 kind: START until: 13 }; }
+}
+// What a driver may ask while it parses.
+service Executor {
+  option (heph.object) = { name: "executor" exported_by: HEPH };
+  rpc NoteDep(NoteDepRequest) returns (NoteDepReply) { option (heph.op) = { id: 9 kind: CALL }; }
+  rpc Result(ResultRequest) returns (ResultReply) { option (heph.op) = { id: 10 kind: START }; }
+  rpc Local(LocalRequest) returns (LocalReply) { option (heph.op) = { id: 24 kind: CALL until: 12 }; }
+  // The files of targets that are there already.
+  rpc Files(FilesRequest) returns (FilesReply) { option (heph.op) = { id: 25 kind: CALL since: 12 }; }
+  // What it may want soon. Another op took over from this one, and then nobody wanted that either.
+  rpc Hint(HintRequest) returns (HintReply) { option (heph.op) = { id: 21 kind: CALL until: 14 }; }
+  rpc Advise(AdviseRequest) returns (AdviseReply) { option (heph.op) = { id: 22 kind: CALL since: 14 until: 15 }; }
+}
+service ArtifactContent {
+  option (heph.object) = { name: "artifact" exported_by: HEPH };
+  rpc Read(ReadRequest) returns (heph.Raw) { option (heph.op) = { id: 11 kind: START }; }
+  rpc Write(heph.Raw) returns (WriteReply) { option (heph.op) = { id: 14 kind: START }; }
+}
