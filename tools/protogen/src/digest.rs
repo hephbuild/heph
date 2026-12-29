@@ -53,8 +53,12 @@ pub fn lines(protocol: &Protocol, converters: &BTreeMap<u32, [u8; 32]>, n: u32) 
         for f in m.fields.iter().filter(|f| f.life.since == n) {
             let (number, name, ty, label) = (f.number, &f.name, &f.ty, &f.label);
             let gate = gate(&f.life);
+            let records = match &f.records {
+                Some(record) => format!(" records={record}"),
+                None => String::new(),
+            };
             out.push(format!(
-                "field {message}.{number} name={name} type={ty} label={label} gate={gate}\n"
+                "field {message}.{number} name={name} type={ty} label={label} gate={gate}{records}\n"
             ));
         }
     }

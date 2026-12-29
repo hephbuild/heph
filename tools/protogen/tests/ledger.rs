@@ -182,6 +182,7 @@ fn digest_covers_each_attribute() {
             "  option (heph.cancel) = true;\n  Why why = 1;\n}",
             "  Why why = 1;\n}\nmessage Halt {\n  option (heph.cancel) = true;\n  Stop stop = 1;\n}",
         ),
+        (1, "bytes path = 1;", "string path = 1;"),
         (1, "{ id: 5 kind: START }", "{ id: 5 kind: CALL }"),
         (1, "rpc Stdout(heph.Raw)", "rpc Stdout(CreateRequest)"),
         (
@@ -206,6 +207,26 @@ fn digest_covers_each_attribute() {
                 a.number
             );
         }
+    }
+}
+
+/// A file is read by the message that its field names, so the digest has that name: here both
+/// messages stay as they are, and each file changes from one to the other.
+#[test]
+fn digest_covers_the_format_of_a_records_file() {
+    let field = "string entries_file = 2 [(heph.records) = \"Entry\"];\n}\n";
+    let files = |one: &str, two: &str| {
+        let two_files = format!(
+            "string entries_file = 2 [(heph.records) = \"{one}\"];
+             string lines_file = 3 [(heph.records) = \"{two}\"];
+             }}
+             message Line {{ option (heph.file) = true; string text = 1; }}\n"
+        );
+        ledger_of(&with(TOY, &[(field, &two_files)]))
+    };
+    let (before, after) = (files("Entry", "Line"), files("Line", "Entry"));
+    for (a, b) in before.0.iter().zip(&after.0) {
+        assert_ne!(a.digest, b.digest, "number {}", a.number);
     }
 }
 

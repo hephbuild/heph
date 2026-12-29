@@ -644,7 +644,7 @@ field RunInput.4 name=filters type=string label=repeated gate=base
 field RunInput.5 name=annotations type=string,string label=map gate=base
 field RunInput.6 name=unpack_dir type=string label=optional gate=base
 field RunInput.7 name=entries_inline type=message:InputEntries label=oneof:entries gate=base
-field RunInput.8 name=entries_file type=string label=oneof:entries gate=base
+field RunInput.8 name=entries_file type=string label=oneof:entries gate=base records=InputEntry
 field RunInput.9 name=hashout type=string label=optional gate=base
 field RunInteractiveReply.1 name=exit type=message:ExitStatus label=oneof:end gate=base
 field RunInteractiveReply.2 name=timed_out type=message:RunInteractiveReply.TimedOut label=oneof:end gate=base
@@ -666,7 +666,7 @@ field RunOutput.2 name=host_paths type=string label=repeated gate=base
 field RunReply.1 name=output type=message:RunOutput label=oneof:outcome gate=base
 field RunReply.2 name=failure type=message:RunFailure label=oneof:outcome gate=base
 field RunRequest.1 name=request_id type=string label=optional gate=base
-field RunRequest.10 name=source_map_file type=string label=optional gate=base
+field RunRequest.10 name=source_map_file type=string label=optional gate=base records=SourceMapEntry
 field RunRequest.11 name=scratch type=message:ScratchMount label=repeated gate=base
 field RunRequest.12 name=credentials type=message:CredentialMount label=repeated gate=base
 field RunRequest.13 name=templates type=message:ResolvedTemplate label=repeated gate=base

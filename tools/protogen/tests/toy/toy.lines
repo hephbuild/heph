@@ -12,7 +12,7 @@ field Entry.1 name=path type=bytes label=optional gate=base
 field LogRequest.1 name=text type=string label=optional gate=base
 field ParseReply.1 name=def type=message:Def label=optional gate=base
 field ParseRequest.1 name=run type=ref:run label=optional gate=base
-field ParseRequest.2 name=entries_file type=string label=optional gate=base
+field ParseRequest.2 name=entries_file type=string label=optional gate=base records=Entry
 field Shape.1 name=colour type=enum:Colour label=oneof:shape gate=base
 field Shape.2 name=name type=string label=oneof:shape gate=base
 field Stop.1 name=why type=enum:Why label=optional gate=base

@@ -187,8 +187,7 @@ pub struct Field {
     pub ty: Type,
     pub label: Label,
     pub life: Life,
-    /// The field is the path of a records file; this is the message of its records. Not in the
-    /// digest.
+    /// The field is the path of a records file; this is the message of its records.
     pub records: Option<String>,
     /// It may hold a secret: debug output says that it is there and how long it is, never what is in
     /// it. Of a map the keys are shown, of a message nothing. Not in the digest.
