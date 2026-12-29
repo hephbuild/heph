@@ -2,7 +2,7 @@
 //! the plugin, as the host decodes it. Each test crosses the seam both ways:
 //! the host's executor behind [`HostExecutor`](hplugin_stabby::host::HostExecutor)
 //! (`StableRemoteProvider::list` wraps it), the plugin's provider behind
-//! [`make_dyn_provider`](crate::serve::make_dyn_provider), whose `list` calls the
+//! [`make_dyn_provider`](crate::old_serve::make_dyn_provider), whose `list` calls the
 //! callback and returns its error under a context of its own.
 
 use anyhow::Result;
@@ -116,7 +116,7 @@ fn list_error(callback: &str, host: fn() -> anyhow::Error) -> anyhow::Error {
 
 fn list_error_of_host(callback: &str, host: fn() -> anyhow::Error) -> anyhow::Error {
     let provider = StableRemoteProvider::new(
-        crate::serve::make_dyn_plugin_provider("cb", Arc::new(CallsBack)),
+        crate::old_serve::make_dyn_plugin_provider("cb", Arc::new(CallsBack)),
         "cb",
     )
     .expect("load");

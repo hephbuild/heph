@@ -64,7 +64,7 @@ impl PluginCtx {
     /// The engine's functions, through this handle: what
     /// [`guest_functions`](crate::stabby::guest_functions) returns.
     pub fn functions(&self) -> Arc<dyn FunctionCaller> {
-        crate::serve::guest_functions_shared(Arc::clone(&self.reg))
+        crate::old_serve::guest_functions_shared(Arc::clone(&self.reg))
     }
 
     /// The plugin's asset `name` with verified reads, fetched if it is a lazy
@@ -141,7 +141,7 @@ impl PluginCtx {
         };
         let reg = Arc::clone(&self.reg);
         let owned = name.to_owned();
-        let call = crate::serve::cdylib_runtime_handle()
+        let call = crate::old_serve::cdylib_runtime_handle()
             .spawn_blocking(move || reg.asset(owned.as_str().into(), key));
         (cancel, call)
     }

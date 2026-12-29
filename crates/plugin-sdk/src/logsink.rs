@@ -12,14 +12,14 @@
 //! discard are not formatted and forwarded first; it still filters what arrives.
 //! Without one, every event is forwarded.
 
+use crate::log_filter::{self, HOST_FILTER, HostFilter, set_filter};
 use hplugin_stabby::abi::{DynLogSink, StableLogSinkDyn};
 use stabby::string::String as SString;
-use std::sync::{PoisonError, RwLock};
 use tracing::field::{Field, Visit};
 use tracing::level_filters::LevelFilter;
 use tracing::subscriber::Interest;
 use tracing::{Event, Level, Metadata, Subscriber};
-use tracing_log::{AsLog, NormalizeEvent};
+use tracing_log::NormalizeEvent;
 use tracing_subscriber::filter::Targets;
 use tracing_subscriber::layer::{Context, Layer};
 
@@ -71,13 +71,6 @@ impl Visit for MsgVisitor {
     }
 }
 
-/// The host's log filter (`pb::LogFilter`) as this plugin applies it. `None` until
-/// the host sends one: then every event is forwarded.
-type HostFilter = RwLock<Option<Targets>>;
-
-/// The filter [`install_log_filter`] sets and the installed [`ForwardLayer`] reads.
-static HOST_FILTER: HostFilter = RwLock::new(None);
-
 /// A `tracing` layer that forwards each event to the host sink. Holds the
 /// ABI-stable [`DynLogSink`] (`Send + Sync`), so it satisfies the global
 /// subscriber's bounds.
@@ -86,44 +79,17 @@ struct ForwardLayer {
     filter: &'static HostFilter,
 }
 
-impl ForwardLayer {
-    fn would_forward(&self, meta: &Metadata<'_>) -> bool {
-        self.filter
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .is_none_or(|t| t.would_enable(meta.target(), meta.level()))
-    }
-}
-
 impl<S: Subscriber> Layer<S> for ForwardLayer {
-    // Interest is cached per callsite; `install_log_filter` rebuilds it, so a
-    // filter arriving after a callsite was first hit still applies to it.
     fn register_callsite(&self, meta: &'static Metadata<'static>) -> Interest {
-        // tracing-log's per-level callsites carry target `log` for every bridged
-        // record; its `LogTracer` asks `enabled` with the record's real target.
-        // tracing-log 0.2 ignores the interest it is given, so this only guards
-        // against a version that caches it: never decide by the placeholder.
-        if meta.target() == "log" {
-            return Interest::sometimes();
-        }
-        if self.would_forward(meta) {
-            Interest::always()
-        } else {
-            Interest::never()
-        }
+        log_filter::interest(self.filter, meta)
     }
 
     fn enabled(&self, meta: &Metadata<'_>, _ctx: Context<'_, S>) -> bool {
-        self.would_forward(meta)
+        log_filter::would_forward(self.filter, meta)
     }
 
     fn max_level_hint(&self) -> Option<LevelFilter> {
-        self.filter
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .map(max_level)
+        log_filter::max_level_hint(self.filter)
     }
 
     fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
@@ -191,38 +157,21 @@ pub fn install_log_filter(bytes: &[u8]) {
     }
 }
 
-fn set_filter(slot: &HostFilter, targets: Targets) {
-    let max = max_level(&targets);
-    *slot.write().unwrap_or_else(PoisonError::into_inner) = Some(targets);
-    // A dep logging through `log` checks `log::max_level()` before reaching
-    // tracing-log at all; lower it so a disabled `log::trace!` costs one compare.
-    tracing_log::log::set_max_level(max.as_log());
-    // Re-ask every registered callsite, so ones cached before the filter arrived
-    // pick it up (and the global max level drops with it).
-    tracing_core::callsite::rebuild_interest_cache();
-}
-
 /// `pb::LogFilter` as a `Targets`, whose matching is the proto's: the longest
 /// target prefix wins, else the default. An absent, unspecified or unknown level
 /// reads as TRACE, and a prefix sent twice keeps its more verbose level — forward
 /// rather than drop. A directive with no prefix is malformed: reading it as `""`
 /// (every target) could narrow what is forwarded.
 fn targets(filter: &plugin_abi::pb::LogFilter) -> anyhow::Result<Targets> {
-    let mut merged: std::collections::HashMap<&str, LevelFilter> = Default::default();
-    for d in &filter.directives {
-        let level = level_filter(d.level);
-        let prefix = d
-            .target_prefix
-            .as_deref()
+    let directives = filter.directives.iter().map(|d| {
+        let prefix = d.target_prefix.as_deref();
+        let prefix = prefix
             .ok_or_else(|| anyhow::anyhow!("missing field LogFilter.Directive.target_prefix"))?;
-        merged
-            .entry(prefix)
-            .and_modify(|l| *l = (*l).max(level))
-            .or_insert(level);
-    }
-    Ok(Targets::new()
-        .with_default(level_filter(filter.default_level))
-        .with_targets(merged.into_iter().map(|(t, l)| (t.to_string(), l))))
+        anyhow::Ok((prefix, level_filter(d.level)))
+    });
+    let directives = directives.collect::<anyhow::Result<Vec<_>>>()?;
+    let default = level_filter(filter.default_level);
+    Ok(log_filter::merged(default, directives))
 }
 
 fn level_filter(level: Option<buffa::EnumValue<plugin_abi::pb::log_filter::Level>>) -> LevelFilter {
@@ -237,19 +186,10 @@ fn level_filter(level: Option<buffa::EnumValue<plugin_abi::pb::log_filter::Level
     }
 }
 
-/// The most verbose level `targets` admits anywhere.
-fn max_level(targets: &Targets) -> LevelFilter {
-    targets
-        .iter()
-        .map(|(_, level)| level)
-        .chain(targets.default_level())
-        .max()
-        .unwrap_or(LevelFilter::OFF)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::log_filter::tests::own_slot as new_slot;
     use hplugin_stabby::abi::StableLogSink;
     use plugin_abi::pb;
     use plugin_abi::pb::log_filter::Level as L;
@@ -272,11 +212,6 @@ mod tests {
 
     fn forwarded(f: impl FnOnce()) -> Vec<(u8, String, String)> {
         forwarded_through(new_slot(), f)
-    }
-
-    /// A filter slot of the test's own, so tests don't share [`HOST_FILTER`].
-    fn new_slot() -> &'static HostFilter {
-        Box::leak(Box::new(RwLock::new(None)))
     }
 
     fn forwarded_through(
@@ -427,6 +362,8 @@ mod tests {
     #[test]
     fn install_log_filter_decodes_and_ignores_garbage() {
         use buffa::Message;
+        // For what it does besides: this thread has no subscriber.
+        new_slot();
         install_log_filter(&[0xff, 0xff, 0xff]);
         assert!(HOST_FILTER.read().expect("lock").is_none());
         // A directive with no prefix is malformed, not "every target".
