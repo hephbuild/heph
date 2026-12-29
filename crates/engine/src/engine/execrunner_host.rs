@@ -78,7 +78,9 @@ impl RunRegistration {
 
 impl Drop for RunRegistration {
     fn drop(&mut self) {
-        self.engine.live_runs.lock().remove(&self.id);
+        // Dropped after the lock: it can be the last holder of the whole request.
+        let run = self.engine.live_runs.lock().remove(&self.id);
+        drop(run);
     }
 }
 
