@@ -43,6 +43,7 @@ mod gc_cli;
 mod gen_script;
 mod incomplete_cli;
 mod inspect_file_cli;
+mod install_release_plugins;
 mod json_cli;
 mod json_out_cli;
 mod json_print_gate;
