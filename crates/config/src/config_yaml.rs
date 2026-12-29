@@ -973,8 +973,9 @@ pub enum LockBackendConfig {
 /// a full trust chain: config pins the manifest, the manifest pins each asset.
 ///
 /// `remote_cache_writes: true` (on a `path:` entry only) keeps remote-cache
-/// writes on while this plugin provides drivers or runners from a `local`
-/// asset; without it such a plugin turns them off (D30).
+/// writes on although this plugin has a `local` asset; without it, such a plugin
+/// turns them off if it provides drivers or runners, or the host of a plugin
+/// that does (D30).
 ///
 /// A `host:` key is refused: the manifest names the host each entry runs on,
 /// never the user (I2).

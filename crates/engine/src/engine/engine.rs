@@ -7,6 +7,7 @@ use crate::engine::local_cache::LocalCache;
 use crate::engine::local_cache_mem::LocalCacheMem;
 use crate::engine::local_cache_sqlite::LocalCacheSQLite;
 use crate::engine::plugin_claims::Claimant;
+use crate::engine::plugin_listing::ProvidedHost;
 use crate::engine::provider::Provider as SDKProvider;
 use crate::engine::request_state::RequestState;
 use crate::engine::result_lock::ResultLock;
@@ -92,8 +93,8 @@ pub struct PluginInfo {
     pub presenters: Vec<String>,
     /// The full name of each credential source it contributed.
     pub sources: Vec<String>,
-    /// The hosts it registered, as manifests name them: `<plugin>.<local>`.
-    pub hosts: Vec<String>,
+    /// The hosts it registered, sorted by name.
+    pub hosts: Vec<ProvidedHost>,
     /// As [`PluginParts::connections`]. Whoever prints them says them in its
     /// own form.
     #[serde(skip)]
@@ -265,6 +266,7 @@ pub struct Engine {
     /// ([`PluginParts::left_out`]).
     drivers_left_out: HashMap<String, String>,
     sources_left_out: HashMap<String, String>,
+    pub(crate) hosts_left_out: HashMap<String, String>,
     /// What each of them answered when asked for its sign-in.
     pub(crate) declared_sign_ins: crate::engine::credential::DeclaredSignIns,
     /// The locks on per-user sign-in states, made on first use: one
@@ -822,6 +824,43 @@ fn sweep_stale_sandboxfuse_dirs(home: &Path) {
     }
 }
 
+/// The names that all plugins share, with those of the plugins that are checked
+/// and not inserted yet ([`Engine::prepare_plugin`]).
+pub(crate) struct SharedNames {
+    presenters: Arc<crate::engine::credential_presenter::PresenterRegistry>,
+    cache_backends: crate::engine::cache_backend_registry::CacheBackendRegistry,
+    runners: hexecrunner::registry::RunnerRegistry,
+}
+
+/// A plugin that is checked and not inserted: dropping it leaves nothing behind.
+pub(crate) struct PreparedPlugin {
+    info: PluginInfo,
+    provider: Option<Arc<Provider>>,
+    drivers: Vec<Driver>,
+    functions: Vec<hplugin::function::PluginFnDef>,
+    hooks: Vec<Arc<dyn SDKHook>>,
+    runners: Vec<Arc<dyn hexecrunner::registry::ExecRunner>>,
+    presenters: crate::engine::credential_presenter::PreparedPresenters,
+    credential_sources: Vec<(
+        String,
+        Arc<dyn hplugin::credential::source::CredentialSource>,
+    )>,
+    cache_backends: Vec<Arc<crate::engine::cache_backend_registry::RegisteredBackend>>,
+    left_out: Vec<(crate::engine::plugin_host::ComponentKind, String)>,
+    hosts: crate::engine::plugin_host::NamedHosts,
+    /// Set by whoever loaded it: a builtin plugin runs on no host.
+    pub(crate) on: crate::engine::plugin_host::RunsOn,
+    /// Last, so that it is dropped after everything that it keeps usable.
+    holds: Vec<Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+impl PreparedPlugin {
+    /// Whether it brings the host `full`.
+    pub(crate) fn has_host(&self, full: &str) -> bool {
+        self.hosts.iter().any(|host| host.name == full)
+    }
+}
+
 pub struct Provider {
     pub name: String,
     pub provider: Box<dyn SDKProvider>,
@@ -1148,6 +1187,7 @@ impl Engine {
             credential_sources: HashMap::new(),
             drivers_left_out: HashMap::new(),
             sources_left_out: HashMap::new(),
+            hosts_left_out: HashMap::new(),
             declared_sign_ins: Default::default(),
             sign_in_locks: std::sync::OnceLock::new(),
             sign_in_generation_reads: std::sync::atomic::AtomicUsize::new(0),
@@ -1637,6 +1677,33 @@ impl Engine {
         source: String,
         parts: PluginParts,
     ) -> anyhow::Result<()> {
+        let hosts = crate::engine::plugin_host::named_hosts(by.plugin, &parts.hosts)?;
+        let mut shared = self.shared_names();
+        let prepared = self.prepare_plugin(by, source, parts, hosts, &mut shared)?;
+        self.insert_prepared(prepared)
+    }
+
+    /// The names that plugins share, as they are now.
+    pub(crate) fn shared_names(&self) -> SharedNames {
+        SharedNames {
+            presenters: Arc::clone(&self.presenters),
+            cache_backends: self.remote_caches.cache_backends.clone(),
+            runners: self.exec_runners.as_ref().clone(),
+        }
+    }
+
+    /// Resolves and checks everything of a plugin whose name is checked, and
+    /// registers nothing. `hosts` are those of `parts`, by their names. What it
+    /// claims goes into `shared`, which the plugins checked with it clash with
+    /// as if they were inserted.
+    pub(crate) fn prepare_plugin(
+        &self,
+        by: Claimant<'_>,
+        source: String,
+        parts: PluginParts,
+        hosts: crate::engine::plugin_host::NamedHosts,
+        shared: &mut SharedNames,
+    ) -> anyhow::Result<PreparedPlugin> {
         let name = by.plugin;
         if self.function_slot.is_sealed() {
             anyhow::bail!(
@@ -1654,7 +1721,7 @@ impl Engine {
             credential_decl,
             sources,
             cache_backends,
-            hosts,
+            hosts: _,
             holds,
             left_out,
             connections,
@@ -1665,14 +1732,13 @@ impl Engine {
                  every plugin must be registered before the first remote cache use"
             );
         }
-        let cache_backends = self
-            .remote_caches
+        let cache_backends = shared
             .cache_backends
             .prepare(by, cache_backends, |local| {
                 resolve_component_name(name, local, "cache backend")
             })
             .with_context(|| format!("registering the cache backends of {source}"))?;
-        let presenters = self
+        let presenters = shared
             .presenters
             .prepare(by, presenters, credential_decl, |local| {
                 resolve_component_name(name, local, "credential presenter")
@@ -1691,18 +1757,6 @@ impl Engine {
                 );
             }
             credential_sources.push((component, s));
-        }
-
-        let mut host_names: Vec<String> = Vec::with_capacity(hosts.len());
-        for def in &hosts {
-            let full = resolve_component_name(name, &def.local, "host")?;
-            if host_names.contains(&full) || self.hosts.get(&full).is_some() {
-                anyhow::bail!(
-                    "plugin {name:?} registers host {full:?} twice; give each host of one \
-                     plugin its own local name"
-                );
-            }
-            host_names.push(full);
         }
 
         let provider = match provider {
@@ -1727,7 +1781,7 @@ impl Engine {
             None => None,
         };
 
-        let mut resolved: Vec<Arc<Driver>> = Vec::with_capacity(drivers.len());
+        let mut resolved: Vec<Driver> = Vec::with_capacity(drivers.len());
         for driver in drivers {
             let (driver, managed): (Box<dyn SDKDriver>, bool) = match driver {
                 PluginDriver::Plain(d) => (d, false),
@@ -1758,12 +1812,12 @@ impl Engine {
                      plugin its own local name (at most one may omit it)"
                 );
             }
-            resolved.push(Arc::new(Driver {
+            resolved.push(Driver {
                 name: full,
                 driver,
                 managed,
                 hosts: Arc::default(),
-            }));
+            });
         }
 
         // Plugin names are unique and a component name always starts with its
@@ -1810,7 +1864,7 @@ impl Engine {
                 .collect(),
             presenters: presenters.components().map(str::to_owned).collect(),
             sources: credential_sources.iter().map(|(c, _)| c.clone()).collect(),
-            hosts: host_names.clone(),
+            hosts: (hosts.iter()).map(ProvidedHost::new).collect(),
             connections,
         };
         info.drivers.sort();
@@ -1819,10 +1873,72 @@ impl Engine {
         info.cache_backends.sort_by(|a, b| a.name.cmp(&b.name));
         info.presenters.sort();
         info.sources.sort();
-        info.hosts.sort();
+        info.hosts.sort_by(|a, b| a.name.cmp(&b.name));
 
-        // All or nothing, and refused before any other part lands. `get_mut`
-        // fails only once the registry has been handed out, which sealing does.
+        self.functions
+            .check(name, &functions, presenters.id_token_providers())
+            .with_context(|| format!("registering the functions of {source}"))?;
+        // Last, since it is what `shared` gets that may be refused.
+        if !runners.is_empty() {
+            let mut names = shared.runners.clone();
+            for runner in &runners {
+                names
+                    .register(Arc::clone(runner))
+                    .with_context(|| format!("registering an exec runner of plugin {name:?}"))?;
+            }
+            shared.runners = names;
+        }
+        if !presenters.declares_nothing() {
+            Arc::make_mut(&mut shared.presenters).insert(presenters.clone())?;
+        }
+        shared.cache_backends.insert(cache_backends.clone());
+
+        Ok(PreparedPlugin {
+            info,
+            provider,
+            drivers: resolved,
+            functions,
+            hooks,
+            runners,
+            presenters,
+            credential_sources,
+            cache_backends,
+            left_out,
+            hosts,
+            on: Default::default(),
+            holds,
+        })
+    }
+
+    /// Registers a plugin that [`Self::prepare_plugin`] has passed. The plugins
+    /// that were checked before it are in, or have no part in it.
+    pub(crate) fn insert_prepared(&mut self, plugin: PreparedPlugin) -> anyhow::Result<()> {
+        let PreparedPlugin {
+            info,
+            provider,
+            drivers,
+            functions,
+            hooks,
+            runners,
+            presenters,
+            credential_sources,
+            cache_backends,
+            left_out,
+            hosts,
+            on,
+            holds,
+        } = plugin;
+        let (name, source) = (info.name.as_str(), info.source.as_str());
+
+        // All or nothing, so both are refused before the first part lands.
+        // `get_mut` fails only once a registry has been handed out, which for
+        // the functions sealing does.
+        let mut off = left_out.iter().map(|(kind, _)| *kind);
+        let no_runners = off.any(|kind| kind == crate::engine::plugin_host::ComponentKind::Runners);
+        let for_runners = no_runners || !runners.is_empty();
+        if for_runners && Arc::get_mut(&mut self.exec_runners).is_none() {
+            anyhow::bail!("{source} registered after the engine handed out its exec runners");
+        }
         let registry = Arc::get_mut(&mut self.functions).ok_or_else(|| {
             anyhow::anyhow!("{source} registered after the engine handed out its function registry")
         })?;
@@ -1847,23 +1963,27 @@ impl Engine {
             self.providers_by_name
                 .insert(provider.name.clone(), provider);
         }
-        for driver in resolved {
+        for driver in drivers {
+            let driver = Arc::new(Driver {
+                hosts: Arc::clone(&on.drivers),
+                ..driver
+            });
             self.drivers.push(Arc::clone(&driver));
             self.drivers_by_name.insert(driver.name.clone(), driver);
         }
         self.hooks.extend(hooks);
         self.end.hold(holds);
-        for (full, def) in host_names.into_iter().zip(hosts) {
-            self.hosts.insert(full, def.host)?;
+        for host in hosts {
+            self.hosts.insert(host, &on)?;
         }
-        Arc::make_mut(&mut self.presenters).insert(presenters);
+        Arc::make_mut(&mut self.presenters).insert(presenters)?;
         self.remote_caches.kinds = self.presenters.kinds().to_vec();
         self.remote_caches.cache_backends.insert(cache_backends);
         self.credential_sources.extend(credential_sources);
-        self.plugins.insert(name.to_string(), info);
         for (kind, why) in left_out {
             self.leave_out(name, kind, &why)?;
         }
+        self.plugins.insert(name.to_string(), info);
         Ok(())
     }
 
@@ -1900,8 +2020,9 @@ impl Engine {
             ComponentKind::CacheBackends => self.remote_caches.cache_backends.leave_out(why),
             // Nobody names a hook, and no plugin is loaded without its provider.
             ComponentKind::Hooks | ComponentKind::Providers => {}
-            // No manifest can list one yet (`ComponentKind::ALL`).
-            ComponentKind::Hosts => {}
+            ComponentKind::Hosts => {
+                self.hosts_left_out.insert(plugin.to_owned(), why);
+            }
         }
         Ok(())
     }

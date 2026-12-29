@@ -104,6 +104,9 @@ pub struct Packed {
     /// Publisher warnings on the published manifest: plain `http`, and a
     /// `requires` that the library was not asked about.
     pub warnings: Vec<String>,
+    /// The full names of the hosts it runs on but the engine's own, sorted:
+    /// nothing here has looked at what it `requires` of them.
+    pub other_hosts: Vec<String>,
 }
 
 /// The development manifest `pack` and `check` read for `path`: the file
@@ -277,6 +280,10 @@ pub fn pack(manifest_path: &Path, opts: &PackOptions) -> anyhow::Result<Packed> 
         checksum,
         files,
         warnings,
+        other_hosts: (m.hosts().iter())
+            .map(|h| h.host.name.clone())
+            .filter(|host| host != CORE_NATIVE)
+            .collect(),
     })
 }
 

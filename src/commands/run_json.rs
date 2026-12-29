@@ -551,6 +551,9 @@ pub struct PluginFeatureAbsent {
     pub plugin: String,
     /// Its version; null when no manifest gave one.
     pub version: Option<String>,
+    /// The host it runs on, `<plugin>.<name>`; null unless another plugin
+    /// provides that.
+    pub host: Option<String>,
     /// The feature's name, an open set: a newer heph or plugin has more.
     pub feature: String,
     /// The reason's code, `plugin_lacks_feature`; an open set.
@@ -569,6 +572,7 @@ impl PluginFeatureAbsent {
         Self {
             plugin: line(&data.plugin),
             version: data.version.as_deref().map(&line),
+            host: data.host.as_deref().map(&line),
             feature: line(&data.feature),
             reason: line(&data.reason),
             upgrade: data.upgrade.as_deref().map(&line),
@@ -1963,6 +1967,7 @@ mod tests {
             plugin_feature_absent: Some(PluginFeatureAbsent {
                 plugin: "acme".to_string(),
                 version: Some("1.4.0".to_string()),
+                host: Some("text.lines".to_string()),
                 feature: "driver.x".to_string(),
                 reason: "plugin_lacks_feature".to_string(),
                 upgrade: Some("plugin".to_string()),

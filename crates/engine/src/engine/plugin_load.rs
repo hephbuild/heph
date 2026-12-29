@@ -8,12 +8,12 @@
 //! 1. its manifest is read and checked: a `url:` manifest from the store,
 //!    keyed by its `.hephconfig` checksum (fetched on a cold store), a
 //!    `path:` manifest from disk on every run;
-//! 2. before any asset is fetched, its name, hosts, entry kinds, `requires`
-//!    and the start-up assets' variants for this platform are checked
-//!    ([`Engine::load_manifest_plugins`]);
-//! 3. its start-up assets are fetched into the store (a `local` asset is used
-//!    in place), its hosts instantiate it, and it is inserted in
-//!    `.hephconfig` order.
+//! 2. before any asset is fetched, its name and the start-up assets' variants
+//!    for this platform are checked ([`Engine::load_manifest_plugins`]);
+//! 3. once its hosts are in and agree to its entry kinds and `requires`, its
+//!    start-up assets are fetched into the store (a `local` asset is used in
+//!    place) and its hosts instantiate it. All are inserted in `.hephconfig`
+//!    order.
 //!
 //! A stored asset was verified when it was built and is never re-hashed.
 
@@ -43,7 +43,7 @@ mod tests;
 pub use configured::{FoundOrRefused, FoundPlugin};
 use refused::all_failures;
 pub use refused::{FailedPlugin, RefusedPlugin};
-pub(crate) use refused::{LeavesOut, NotLoaded, UnknownHost};
+pub(crate) use refused::{LeavesOut, NotLoaded};
 
 pub(crate) use assets::stored_variant;
 use assets::{StoreFetch, read_url_manifest, url_manifest_variant, user_store_root};

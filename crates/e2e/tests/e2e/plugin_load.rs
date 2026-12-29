@@ -67,7 +67,7 @@ mod remote_writes {
     use std::sync::Arc;
 
     use heph::engine::config_yaml::{ConfigYaml, Options, PluginIdentifier, PluginSpec};
-    use heph::engine::plugin_host::{ComponentKind, HostDef, HostedSource, PluginHost, Revision};
+    use heph::engine::plugin_host::{ComponentKind, HostDef, HostedSource, PluginHost};
     use heph::engine::plugin_manifest::Platform;
     use heph::engine::{
         Config, Engine, HomeDir, PluginDriver, PluginInit, PluginLoad, PluginParts, RemoteCacheDef,
@@ -90,9 +90,6 @@ mod remote_writes {
         }
         fn requires_summary(&self) -> String {
             "anything".to_owned()
-        }
-        fn revision(&self) -> Revision {
-            Revision::NeverMatters
         }
         fn instantiate(&self, _: &PluginInit, _: HostedSource) -> anyhow::Result<PluginParts> {
             Ok(PluginParts {
@@ -236,7 +233,7 @@ mod remote_writes {
         .await;
         assert_eq!(objects(&ws.remote), pushed, "nothing was written");
         let why = "remote cache writes are off: plugin \"devdrv\" provides drivers or runners \
-                   from a local asset";
+                   and has a local asset";
         assert_eq!(log.matches(why).count(), 1, "{log}");
         assert!(log.contains("remote_cache_writes: true"), "{log}");
     }

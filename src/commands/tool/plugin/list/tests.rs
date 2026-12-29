@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::engine::FeatureOff;
-use crate::engine::plugin_listing::describe;
+use crate::engine::plugin_listing::{ProvidedHost, describe};
 use crate::engine::plugin_manifest::{
     ManifestBase, ManifestOrigin, Platform, parse_manifest_bytes,
 };
@@ -233,10 +233,13 @@ fn plugin_list_json() {
             "sources": [],
             "hosts": [],
             "version": "0.42.0",
+            "description": null,
             "runs_on": [
-                {"name": "buildfile.starlark", "requires": 1, "kinds": ["functions"],
+                {"name": "buildfile.starlark", "plugin": "buildfile", "version": null,
+                 "requires": 1, "kinds": ["functions"],
                  "protocol": null, "features": null},
-                {"name": "core.native", "requires": {"protocol": [1, 1]},
+                {"name": "core.native", "plugin": null, "version": null,
+                 "requires": {"protocol": [1, 1]},
                  "kinds": ["drivers", "hooks", "providers"],
                  "protocol": null, "features": null},
             ],
@@ -440,7 +443,7 @@ fn a_refused_plugin_is_named_once() {
         let plugin = RefusedPlugin::of_manifest(&error, &ManifestBase::Url(src.to_owned()))
             .expect("refused");
         assert_eq!(
-            render_text(&[PluginRow::refused(&plugin, src.to_owned())]),
+            render_text(&[PluginRow::refused(&plugin, src.to_owned(), &[])]),
             [
                 first,
                 &format!("  manifest   {src}"),
@@ -481,12 +484,20 @@ fn a_failed_plugin_is_named_once() {
 #[test]
 fn a_provided_host_is_told_from_the_one_it_runs_on() {
     let info = cloud_info();
-    let provides = |hosts: &[&str], plugin| PluginInfo {
-        hosts: hosts.iter().map(|h| (*h).to_owned()).collect(),
-        ..plugin
+    let host = |name: &str| ProvidedHost {
+        name: name.to_owned(),
+        kinds: vec!["functions"],
+        requires: "level 1".to_owned(),
+        carries: None,
     };
-    let builtin = provides(&["auth.js", "auth.lua"], auth());
-    let manifest = provides(&["cloud.wasm"], cloud());
+    let builtin = PluginInfo {
+        hosts: vec![host("auth.js"), host("auth.lua")],
+        ..auth()
+    };
+    let manifest = PluginInfo {
+        hosts: vec![host("cloud.js")],
+        ..cloud()
+    };
     let rows = vec![
         PluginRow::new(&builtin, None),
         PluginRow::new(&manifest, Some(&info)),
@@ -504,13 +515,16 @@ fn a_provided_host_is_told_from_the_one_it_runs_on() {
         hosts(&rows[1]),
         [
             "  runs on    core.native  requires {\"protocol\":[1,1]}",
-            "  host       cloud.wasm",
+            "  host       cloud.js",
         ]
     );
     let doc = json_of(rows);
-    assert_eq!(doc[0]["hosts"], json!(["auth.js", "auth.lua"]));
+    assert_eq!(
+        doc[0]["hosts"],
+        json!([{"name": "auth.js"}, {"name": "auth.lua"}])
+    );
     assert_eq!(doc[0]["runs_on"], json!([]));
-    assert_eq!(doc[1]["hosts"], json!(["cloud.wasm"]));
+    assert_eq!(doc[1]["hosts"], json!([{"name": "cloud.js"}]));
     assert_eq!(doc[1]["runs_on"][0]["name"], "core.native");
 }
 
@@ -538,7 +552,8 @@ fn credential_and_cache_kinds_are_listed_on_their_host() {
     let doc = json_of(vec![row]);
     assert_eq!(
         doc[0]["runs_on"],
-        json!([{"name": "core.native", "requires": {"protocol": [1, 1]},
+        json!([{"name": "core.native", "plugin": null, "version": null,
+                "requires": {"protocol": [1, 1]},
                 "kinds": ["cache_backends", "presenters", "sources"],
                 "protocol": null, "features": null}])
     );
@@ -725,6 +740,7 @@ fn list_json_keeps_keys() {
         "a plugin with none has empty lists"
     );
     let added = [
+        "description",
         "version",
         "runs_on",
         "skipped_entries",

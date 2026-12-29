@@ -11,13 +11,13 @@ use std::sync::Arc;
 
 /// The plugin that is loaded from now on says that it lacks `feature`, for as long as the library that
 /// this returns is open.
-fn lacks(plugin: &Plugin, feature: &str) -> libloading::Library {
+pub(super) fn lacks(plugin: &Plugin, feature: &str) -> libloading::Library {
     type Lacks = unsafe extern "C" fn(*const u8, usize);
     let library = plugin.dir.path().join(&plugin.library);
     // SAFETY: the library that the engine loads, which does nothing as it is opened.
     let library = unsafe { libloading::Library::new(library) }.expect("the library");
-    // SAFETY: `fixture/every_kind.rs` has it with this signature.
-    let lacks = unsafe { library.get::<Lacks>(b"every_kind_lacks") }.expect("its setter");
+    // SAFETY: `fixture/lacks.rs` has it with this signature.
+    let lacks = unsafe { library.get::<Lacks>(b"fixture_lacks") }.expect("its setter");
     // SAFETY: the bytes of a text, with their length.
     unsafe { lacks(feature.as_ptr(), feature.len()) };
     library
@@ -80,6 +80,8 @@ async fn protocol_a_kind_that_is_off_is_left_out_and_the_rest_works() {
             "credential_presenter" => ("presenters", serde_json::json!([])),
             "credential_source" => ("sources", serde_json::json!([])),
             "cache_backend" => ("cache_backends", serde_json::json!([])),
+            // It has none (`hosted.rs` has a plugin with one).
+            "host" => ("hosts", serde_json::json!([])),
             new => panic!("say here what is missing of a plugin without {new}"),
         };
         let mut rest = all.clone();
@@ -115,7 +117,8 @@ async fn protocol_a_kind_that_is_off_is_left_out_and_the_rest_works() {
         };
         // Nothing asks for a hook. A runner and a source are asked for by what the engine keeps to
         // itself: `a_kind_that_is_off_says_why_to_whoever_asks` in `protocol_load.rs` has them.
-        if ["hook", "runner", "credential_source"].contains(&kind.name) {
+        // And a host is only named in a manifest.
+        if ["hook", "runner", "credential_source", "host"].contains(&kind.name) {
             continue;
         }
         let why = format!("{:#}", asked.expect("there is none"));
@@ -128,7 +131,7 @@ async fn protocol_a_kind_that_is_off_is_left_out_and_the_rest_works() {
         );
         assert!(why.contains(&says), "{}: {why}", kind.name);
     }
-    assert_eq!(kinds, 7);
+    assert_eq!(kinds, 8);
 }
 
 /// That is not said of a kind that both have: this library has no such component.

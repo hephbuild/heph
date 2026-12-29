@@ -233,6 +233,14 @@ fn known_keys_are_checked() {
         (without(base(), "version"), "missing field `version`"),
         (with(base(), "/host", json!("a.b")), "host: invalid type"),
         (
+            with(base(), "/host/url", json!(1)),
+            "host.url: invalid type",
+        ),
+        (
+            with(base(), "/description", json!(1)),
+            "description: invalid type",
+        ),
+        (
             with(base(), "/host", json!({"name": "a.b"})),
             "host a.b has no requires",
         ),
@@ -795,6 +803,7 @@ fn entries_every_component_kind() {
         native(),
         "/entries",
         json!({
+            "hosts": "lib",
             "cache_backends": "lib",
             "sources": "lib",
             "presenters": "lib",
@@ -919,17 +928,179 @@ fn unknown_entry_kind_is_skipped() {
     assert!(parse(&v).is_err());
 }
 
+/// Whatever form the value of a later key takes, and of an entry's own host too.
+/// Where the host's plugin is does not make two hosts of one.
+#[test]
+fn unknown_host_keys_are_skipped() {
+    for value in [json!(null), json!("a"), json!([1, {"name": 2}])] {
+        let own = |url: &str| {
+            json!({
+                "host": {"name": "h.d", "requires": 1, "url": url, "later": value},
+                "path": "src/a"
+            })
+        };
+        let mut v = with(base(), "/host/Name", value.clone());
+        v["host"]["later"] = value.clone();
+        v["entries"]["drivers"] = own("https://h/a.json");
+        v["entries"]["hooks"] = own("https://h/b.json");
+        let m = parse(&v).unwrap_or_else(|e| panic!("{value}: {e}"));
+        let skipped: Vec<_> = m.skipped_host_keys().into_iter().collect();
+        assert_eq!(
+            skipped,
+            [
+                ("buildfile.starlark", "Name"),
+                ("buildfile.starlark", "later"),
+                ("h.d", "later")
+            ]
+        );
+        assert_eq!(m.hosts().len(), 2);
+        let known = m.host.expect("a host");
+        assert_eq!(
+            (&*known.name, known.requires),
+            ("buildfile.starlark", json!(1))
+        );
+    }
+    // One that is misspelled is no `requires`.
+    let host = json!({"name": "h.d", "require": 1});
+    assert_eq!(
+        err(&with(base(), "/host", host)),
+        pre("host h.d has no requires")
+    );
+}
+
+/// Only an address that `add` could take is advised, and no secret of it.
+#[test]
+fn host_urls_are_advice() {
+    for (url, want) in [
+        (json!(null), None),
+        (json!("https://h/p.json"), Some("https://h/p.json")),
+        (json!("http://h/p.json"), Some("http://h/p.json")),
+        (
+            json!("https://u:s3cr3t@h/p.json?tok=s3cr3t"),
+            Some("https://h/p.json"),
+        ),
+        (
+            json!("https://h/a b\n\u{1b}[2J.json"),
+            Some("https://h/a%20b%1B[2J.json"),
+        ),
+        (json!(""), None),
+        (json!("p.json"), None),
+        (json!("tok:s3cr3t@h/p.json"), None),
+        (json!("file:///p.json"), None),
+        (json!("later://h/p.json"), None),
+        (json!("https://"), None),
+    ] {
+        let m = parse(&with(base(), "/host/url", url.clone()));
+        let m = m.unwrap_or_else(|e| panic!("{url}: {e}"));
+        assert_eq!(
+            m.host.as_ref().expect("a host").url.as_deref(),
+            url.as_str()
+        );
+        let hosts = m.hosts();
+        assert_eq!(hosts[0].advised_url().as_deref(), want, "{url}");
+    }
+}
+
+#[test]
+fn host_names() {
+    let on = |name: &str| with(base(), "/host/name", json!(name));
+    for name in ["wasm.module", "was.module", "_a.b2", "core.module"] {
+        let m = parse(&on(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(m.hosts()[0].host.name, name);
+    }
+    for name in [
+        "",
+        ".",
+        "wasm",
+        "wasm.",
+        ".module",
+        "wasm.module.x",
+        "wasm..x",
+        "Wasm.module",
+        "wasm.mod-ule",
+        "wasm.module ",
+        "wasm.m\n",
+    ] {
+        let want = format!(
+            "entries.functions runs on host \"{}\", which is not the name of a host; a host is \
+             <plugin>.<name>",
+            name.escape_default()
+        );
+        assert_eq!(err(&on(name)), pre(&want));
+    }
+}
+
+/// Whatever it says, the plugin loads; what is shown stays on one line.
+#[test]
+fn a_description_is_shown_as_text() {
+    let long = "é".repeat(200);
+    let cut = format!("{}…", "é".repeat(98));
+    for (text, want) in [
+        ("", None),
+        (" \n", None),
+        ("A proof of concept", Some("A proof of concept")),
+        ("one\ntwo\tthree\r\n", Some("one\\ntwo\\tthree")),
+        ("a\u{1b}[2Jb\u{202e}c", Some("a\\x1b[2Jb\\u{202e}c")),
+        (&long, Some(&*cut)),
+    ] {
+        let m = parse(&with(base(), "/description", json!(text)));
+        let m = m.unwrap_or_else(|e| panic!("{text:?}: {e}"));
+        assert_eq!(m.description.as_deref(), Some(text));
+        assert_eq!(m.shown_description().as_deref(), want, "{text:?}");
+    }
+    assert_eq!(parse(&base()).expect("none").shown_description(), None);
+}
+
+/// What a host reads is what the manifest has, on the default host and on an
+/// entry's own. Only `null` says nothing, and is refused as such.
+#[test]
+fn requires_is_passed_as_it_is() {
+    let nested = (0..100).fold(json!(1), |inner, _| json!([inner]));
+    for requires in [
+        json!(""),
+        json!(9_007_199_254_740_993_u64),
+        json!(u64::MAX),
+        json!(1.0),
+        json!(false),
+        json!({"é\u{0}": "日本", "url": 1, "name": null}),
+        nested,
+    ] {
+        let mut v = with(base(), "/host/requires", requires.clone());
+        v["entries"]["drivers"] =
+            json!({"host": {"name": "h.d", "requires": requires}, "path": "src/a"});
+        let m = parse(&v).unwrap_or_else(|e| panic!("{requires}: {e}"));
+        for group in m.hosts() {
+            assert_eq!(group.host.requires, requires);
+            assert_eq!(group.host.requires.to_string(), requires.to_string());
+        }
+    }
+    // As much of it as a manifest can hold.
+    let empty = with(base(), "/host/requires", json!("")).to_string().len();
+    let text = json!("x".repeat(MAX_MANIFEST_BYTES - empty));
+    let v = with(base(), "/host/requires", text.clone());
+    assert_eq!(v.to_string().len(), MAX_MANIFEST_BYTES);
+    assert_eq!(
+        parse(&v).expect("at the cap").hosts()[0].host.requires,
+        text
+    );
+
+    assert_eq!(
+        err(&with(base(), "/host/requires", json!(null))),
+        pre("host buildfile.starlark has no requires")
+    );
+}
+
 /// Every field that format 1 has, as published: a change that this test needs
 /// shuts out manifests that are out there.
 #[test]
 fn format_1_is_read_forever() {
     let text = r#"{
-      "manifest": 1, "name": "go", "version": "0.42.0",
-      "host": {"name": "core.native",
+      "manifest": 1, "name": "go", "version": "0.42.0", "description": "Go",
+      "host": {"name": "core.native", "url": "https://h/p.json",
                "requires": {"protocol": [1, 14], "needs": ["runtime_read"], "later": {"a": 1}}},
       "entries": {
         "providers": "lib", "drivers": "lib", "hooks": "lib", "runners": "lib",
-        "presenters": "lib", "sources": "lib", "cache_backends": "lib",
+        "presenters": "lib", "sources": "lib", "cache_backends": "lib", "hosts": "lib",
         "functions": {"host": {"name": "buildfile.starlark", "requires": 1}, "path": "src/f.star"}
       },
       "assets": {
@@ -951,7 +1122,7 @@ fn format_1_is_read_forever() {
     };
     // As written: what is in it is the host's to read.
     let native = json!({"protocol": [1, 14], "needs": ["runtime_read"], "later": {"a": 1}});
-    assert_eq!(on("core.native"), (native, 7));
+    assert_eq!(on("core.native"), (native, 8));
     assert_eq!(on("buildfile.starlark"), (json!(1), 1));
     let lib = m.assets["lib"].variants().next().expect("a variant");
     assert!(

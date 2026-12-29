@@ -1,6 +1,7 @@
 //! What `heph tool plugin list` and `check` say of a plugin's connection: which
 //! protocol number it and this heph speak, and which features are off.
 
+use crate::engine::plugin_host::MissingHost;
 use crate::engine::{FeatureOff, PluginConnection, PluginInfo, RefusedPlugin};
 use crate::pluginbuildfile::scripted::PluginEvalFailed;
 
@@ -41,8 +42,33 @@ pub struct ErrorRow {
     at: Option<String>,
     /// The module that failed, `@<name>/<relpath>`, for an evaluation error.
     module: Option<String>,
+    /// The host that it runs on and whose plugin the config lacks, `{host,
+    /// plugin, url}`; `null` for any other error.
+    missing_host: Option<MissingHostRow>,
     /// The whole message. Its wording is not contract.
     message: String,
+}
+
+/// A host whose plugin is not in the config.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, output::Shape)]
+pub struct MissingHostRow {
+    /// `<plugin>.<local>`.
+    host: String,
+    /// The plugin to add.
+    plugin: String,
+    /// Its manifest's url without userinfo or query, for `heph tool plugin
+    /// add`; `null` when nobody says it.
+    url: Option<String>,
+}
+
+impl From<&MissingHost> for MissingHostRow {
+    fn from(it: &MissingHost) -> Self {
+        Self {
+            host: it.host.clone(),
+            plugin: it.plugin.clone(),
+            url: it.url.clone(),
+        }
+    }
 }
 
 impl ErrorRow {
@@ -53,6 +79,8 @@ impl ErrorRow {
         Self {
             at: typed.and_then(|t| t.at().map(str::to_owned)),
             module: typed.and_then(|t| t.module().map(str::to_owned)),
+            missing_host: hcore::hmemoizer::downcast_chain_ref::<MissingHost>(e)
+                .map(MissingHostRow::from),
             message,
         }
     }
@@ -157,13 +185,13 @@ impl From<&PluginConnection> for ProtocolRow {
     }
 }
 
-impl From<&FeatureOff> for FeatureOffRow {
-    fn from(f: &FeatureOff) -> Self {
+impl FeatureOffRow {
+    fn new(f: &FeatureOff, c: &PluginConnection) -> Self {
         Self {
             name: f.name.clone(),
             side: f.side.word(),
             reason: f.reason.code(),
-            upgrade: f.upgrade(None),
+            upgrade: f.upgrade(c.host.as_ref()),
             differs_at: f.differs_at(),
             effect: f.effect,
         }
@@ -179,7 +207,7 @@ impl From<&PluginConnection> for FeaturesRow {
         });
         Self {
             on: c.on.clone(),
-            off: c.off.iter().map(FeatureOffRow::from).collect(),
+            off: c.off.iter().map(|f| FeatureOffRow::new(f, c)).collect(),
             not_implemented: not_implemented.collect(),
         }
     }
@@ -205,6 +233,6 @@ pub fn off_text(c: &PluginConnection, plugin: &str) -> Vec<String> {
     let width = names.iter().map(|n| n.chars().count()).max().unwrap_or(0);
     let lines = c.off.iter().zip(&names);
     lines
-        .map(|(f, name)| format!("{name:<width$}  {}", f.said(plugin, None)))
+        .map(|(f, name)| format!("{name:<width$}  {}", f.said(plugin, c.host.as_ref())))
         .collect()
 }

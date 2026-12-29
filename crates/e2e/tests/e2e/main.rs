@@ -96,6 +96,7 @@ mod hashes_golden;
 mod hashin_mode;
 mod home_dir;
 mod host_paths;
+mod host_revisions;
 mod http_fetch;
 mod input_clash;
 mod inspect_failure;

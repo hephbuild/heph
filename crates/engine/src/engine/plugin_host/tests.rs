@@ -17,6 +17,9 @@ use hcore::hasync::Cancellable;
 use hcore::htvalue::signature::FnSignature;
 use hplugin::function::{FnArgs, FnCallContext, FnOutcome, PluginFn, PluginFnDef};
 
+mod chain;
+mod loading;
+
 const SRC: &str = "m.json";
 const SUM: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
 
@@ -124,10 +127,30 @@ pub(crate) fn parts(kinds: &[ComponentKind], drops: Option<&Arc<AtomicUsize>>) -
                     },
                 )]);
             }
+            ComponentKind::Runners => parts.runners.push(Arc::new(NullRunner)),
+            // Each test has hosts of its own.
+            ComponentKind::Hosts => {}
             other => panic!("no fake for {other}"),
         }
     }
     parts
+}
+
+/// A runner that changes nothing.
+struct NullRunner;
+
+#[async_trait::async_trait]
+impl hexecrunner::registry::ExecRunner for NullRunner {
+    fn name(&self) -> &str {
+        "null"
+    }
+    async fn prepare(
+        &self,
+        _: &hexecrunner::registry::RunnerCtx<'_>,
+        spec: hexecrunner::SpecRewrite,
+    ) -> anyhow::Result<hexecrunner::SpecRewrite> {
+        Ok(spec)
+    }
 }
 
 /// A presenter that renders nothing.
@@ -266,10 +289,6 @@ impl PluginHost for FakeHost {
         "level 1".to_owned()
     }
 
-    fn revision(&self) -> hplugin_runtime::host::Revision {
-        hplugin_runtime::host::Revision::NeverMatters
-    }
-
     fn instantiate(&self, init: &PluginInit, source: HostedSource) -> anyhow::Result<PluginParts> {
         self.order.lock().expect("order").push(self.name.clone());
         let out = (self.returns)(&source);
@@ -391,7 +410,7 @@ impl Fixture {
 use ComponentKind::{Drivers, Functions, Providers};
 
 fn pre(rest: &str) -> String {
-    format!("plugin \"x\" (manifest {SRC}): {rest}")
+    format!("plugin \"x\" 1.0.0 (manifest {SRC}): {rest}")
 }
 
 #[test]
@@ -408,8 +427,7 @@ fn host_checks_before_fetch() {
     assert_eq!(
         err,
         pre(
-            "entries.functions needs host \"b.nope\", which is not registered; registered \
-             hosts: core.native (requires a range of protocol numbers), a.s (level 1)"
+            "entries.functions needs host \"b.nope\", which is not registered. Add the plugin \"b\" to .hephconfig, before or after this one"
         )
     );
     assert_eq!(fetched, 0);
@@ -690,35 +708,86 @@ fn credential_declaration_alone_refused() {
     assert!(!f.registered("x"));
 }
 
+/// A plugin that is checked clashes with those checked before it, though none is
+/// inserted, and one that is then left out leaves nothing behind.
 #[test]
-fn host_returning_hosts_refused() {
-    let returns_host: Returns = Box::new(|_: &HostedSource| {
-        let mut p = parts(&[Functions], None);
-        p.hosts.push(HostDef {
-            local: "inner".to_owned(),
-            host: FakeHost::echo("inner", &[Functions]),
-        });
-        Ok(p)
+fn a_checked_plugin_claims_its_names_and_leaves_none_behind() {
+    use crate::engine::plugin_claims::Claimant;
+    use hplugin::credential::{CiDetector, PluginCredentialDecl};
+
+    let mut f = fixture(vec![]);
+    let claims = || {
+        parts(&[ComponentKind::CacheBackends], None).with_credential_decl(PluginCredentialDecl {
+            ci_detectors: vec![CiDetector::new("ci", "X_CI")],
+            ..Default::default()
+        })
+    };
+    let mut shared = f.engine.shared_names();
+    let mut check = |name: &str, parts| {
+        let by = Claimant::loaded(name);
+        (f.engine).prepare_plugin(by, name.to_owned(), parts, Vec::new(), &mut shared)
+    };
+    let left_out = check("one", claims()).expect("nothing clashes");
+    let err = check("two", claims()).err().expect("the scheme is taken");
+    let err = format!("{err:#}");
+    assert!(err.contains("fake") && err.contains("one"), "{err}");
+    let other = parts(&[], None).with_credential_decl(PluginCredentialDecl {
+        ci_detectors: vec![CiDetector::new("ci", "Y_CI")],
+        ..Default::default()
     });
-    let mut f = fixture(vec![(
-        "a",
-        "s",
-        FakeHost::new("a.s", &[Functions], returns_host),
-    )]);
-    let (err, _) = f.load_err(vec![manifest(
-        "x",
-        Some("a.s"),
-        json!({"functions": "lib"}),
-    )]);
-    assert_eq!(
-        err,
-        format!(
-            "plugin \"x\" (host a.s, manifest {SRC}) returned hosts; a plugin loaded from a \
-             manifest cannot provide hosts"
-        )
-    );
-    assert!(!f.registered("x"));
-    assert!(f.engine.hosts.get("x.inner").is_none());
+    let other = check("other", other).expect("nothing clashes");
+    assert!(!f.registered("one") && !f.registered("other"));
+
+    drop(left_out);
+    f.engine.insert_prepared(other).expect("inserted");
+    assert!(f.registered("other") && !f.registered("one"));
+    let detectors = f.engine.presenters.reservations().ci_detectors().len();
+    assert_eq!(detectors, 1, "only that of the inserted plugin");
+    assert!(f.engine.remote_caches.cache_backends.get("fake").is_none());
+}
+
+/// All or nothing, also for a plugin that comes once the exec runners were given
+/// away and those of the functions were not.
+#[test]
+fn a_plugin_that_is_too_late_leaves_nothing_behind() {
+    use ComponentKind::Runners;
+    let mut leaves_out = parts(&[Functions], None);
+    leaves_out.left_out = vec![(Runners, "it is off".to_owned())];
+    for late in [parts(&[Functions, Drivers, Runners], None), leaves_out] {
+        let mut f = fixture(vec![]);
+        let given_away = Arc::clone(&f.engine.exec_runners);
+        let err = f.engine.register_plugin("x", |_| Ok(late));
+        let err = format!("{:#}", err.expect_err("too late"));
+        let why = "builtin plugin \"x\" registered after the engine handed out its exec runners";
+        assert_eq!(err, why);
+        drop(given_away);
+        assert!(!f.registered("x"));
+        // So there is nothing in its way now.
+        let again = f
+            .engine
+            .register_plugin("x", |_| Ok(parts(&[Functions, Runners], None)));
+        again.expect("registered");
+    }
+}
+
+/// A host is reachable by `<plugin>.<local>` alone, its plugin's own name too.
+#[test]
+fn a_host_has_a_local_name() {
+    let host = |local: &str| HostDef {
+        local: local.to_owned(),
+        host: FakeHost::echo("h", &[Functions]),
+    };
+    let named = named_hosts("a", &[host("a"), host("b")]).expect("two names");
+    let names: Vec<_> = named.iter().map(|it| it.name.as_str()).collect();
+    assert_eq!(names, ["a.a", "a.b"]);
+    for (hosts, want) in [
+        (vec![host("")], "local name \"\""),
+        (vec![host("b.c")], "local name \"b.c\""),
+        (vec![host("b"), host("b")], "registers host \"a.b\" twice"),
+    ] {
+        let err = named_hosts("a", &hosts).err().expect("refused");
+        assert!(format!("{err:#}").contains(want), "{err:#}");
+    }
 }
 
 /// A plugin from a manifest is a loaded one, whatever host runs it, and what

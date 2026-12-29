@@ -125,7 +125,7 @@ impl JsonSchema for PluginSpec {
                 },
                 "remote_cache_writes": {
                     "type": "boolean",
-                    "description": "Keep remote-cache writes on while this plugin provides drivers or runners from a `local` asset; without it such a plugin turns them off. Only valid with `path:`."
+                    "description": "Keep remote-cache writes on although this plugin has a `local` asset; without it, such a plugin turns them off if it provides drivers or runners, or the host of a plugin that does. Only valid with `path:`."
                 },
                 "options": {
                     "type": ["object", "null"],

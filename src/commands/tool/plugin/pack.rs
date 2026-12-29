@@ -156,6 +156,21 @@ pub fn options(args: &Args) -> anyhow::Result<(PathBuf, PackOptions)> {
     ))
 }
 
+/// [`plugin_pack::pack`], with a warning for each host of another plugin: no
+/// workspace is read here, so nothing can ask that host.
+pub fn pack(manifest: &Path, opts: &PackOptions) -> anyhow::Result<Packed> {
+    let mut packed = plugin_pack::pack(manifest, opts)?;
+    let of_heph = format!("buildfile.{}", crate::pluginbuildfile::scripted::HOST_LOCAL);
+    let unknown = packed.other_hosts.iter().filter(|host| **host != of_heph);
+    packed.warnings.extend(unknown.map(|host| {
+        format!(
+            "warning: plugin {:?}: host {host:?} is not known here, so its requires was not checked",
+            packed.name
+        )
+    }));
+    Ok(packed)
+}
+
 /// The text `pack` prints: each file written, then the upload line.
 pub fn render_text(p: &Packed) -> Vec<String> {
     p.files
@@ -171,7 +186,7 @@ fn display(p: &Path) -> String {
 
 pub fn execute(args: &Args) -> anyhow::Result<()> {
     let (manifest, opts) = options(args)?;
-    let packed = plugin_pack::pack(&manifest, &opts)?;
+    let packed = pack(&manifest, &opts)?;
     {
         let mut err = std::io::stderr().lock();
         for w in &packed.warnings {

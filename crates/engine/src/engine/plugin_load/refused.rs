@@ -7,13 +7,31 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use hcore::redact::redact_url;
-use hplugin_abi::agree::{Entry, PluginId, Refused};
+use hplugin_abi::agree::{Entry, PluginId, Reason, Refused};
 
 use super::failure::EntryFailed;
 use crate::engine::Engine;
 use crate::engine::plugin_host::PendingPlugin;
-use crate::engine::plugin_listing::shown_base;
-use crate::engine::plugin_manifest::{ManifestBase, ManifestError};
+use crate::engine::plugin_listing::{HostInfo, hosts_of, shown_base};
+use crate::engine::plugin_manifest::{Manifest, ManifestBase, ManifestError};
+
+/// What the manifest of a plugin that is not loaded says of it. Nothing, if the
+/// manifest could not be read.
+#[derive(Debug, Clone, Default)]
+pub struct Said {
+    /// Ready to show ([`Manifest::shown_description`]).
+    pub description: Option<String>,
+    hosts: Vec<HostInfo>,
+}
+
+impl Said {
+    fn by(manifest: &Manifest) -> Self {
+        Self {
+            description: manifest.shown_description(),
+            hosts: hosts_of(manifest),
+        }
+    }
+}
 
 /// A `plugins:` entry whose plugin is refused with a typed reason: from before
 /// the plugin protocol, too new, too old.
@@ -21,6 +39,7 @@ use crate::engine::plugin_manifest::{ManifestBase, ManifestError};
 pub struct RefusedPlugin {
     pub name: String,
     pub version: Option<String>,
+    pub said: Said,
     /// How messages name it, as a loaded plugin's `PluginInfo.source`.
     pub source: String,
     /// Where the config pins its manifest, as [`ManifestBase`] resolved it.
@@ -33,6 +52,7 @@ impl RefusedPlugin {
         Self {
             name: id.name.clone(),
             version: id.version.clone(),
+            said: Said::default(),
             source: source_of(id),
             base,
             refused,
@@ -53,6 +73,12 @@ impl RefusedPlugin {
     /// The code of the reason, `built_before_protocol`: an open set.
     pub fn reason(&self) -> &'static str {
         self.refused.reason.code()
+    }
+
+    /// Whether nothing is known to be wrong with it but that the plugin of its
+    /// host is not loaded.
+    pub fn is_for_its_host(&self) -> bool {
+        self.refused.reason == Reason::HostRefused
     }
 
     /// The feature the refusal is about, if it is about one.
@@ -111,6 +137,7 @@ pub struct FailedPlugin {
     /// nothing names it.
     pub name: String,
     pub version: Option<String>,
+    pub said: Said,
     /// How messages name it, as a loaded plugin's `PluginInfo.source`.
     pub source: String,
     /// Where the config pins its manifest; `None` for a builtin.
@@ -124,6 +151,7 @@ impl FailedPlugin {
         Self {
             name: name.to_owned(),
             version: None,
+            said: Said::default(),
             source: format!("builtin plugin {name:?}"),
             base: None,
             why,
@@ -140,6 +168,7 @@ impl FailedPlugin {
         Self {
             name: shown_base(&base, root),
             version: None,
+            said: Said::default(),
             source: format!("manifest {shown}, not read"),
             base: Some(base),
             why,
@@ -209,11 +238,18 @@ impl Engine {
         (plugin.base.as_ref()).map(|base| shown_base(base, &self.cfg.root))
     }
 
+    /// The hosts that a plugin which is not loaded runs on, as its manifest
+    /// `said`.
+    pub fn hosts_said(&self, said: &Said) -> Vec<HostInfo> {
+        let mut hosts = said.hosts.clone();
+        self.add_versions(&mut hosts);
+        hosts
+    }
+
     /// What a load ends with: every plugin that `not_loaded` holds in one
     /// error, in the config's order. Those that this engine leaves out are no
     /// part of it.
-    pub(crate) fn end_load(&mut self, mut not_loaded: NotLoaded) -> anyhow::Result<()> {
-        not_loaded.settle();
+    pub(crate) fn end_load(&mut self, not_loaded: NotLoaded) -> anyhow::Result<()> {
         let NotLoaded {
             mut refused,
             mut failed,
@@ -246,15 +282,35 @@ pub(crate) struct NotLoaded {
     names: BTreeSet<String>,
     refused: Vec<(usize, RefusedPlugin)>,
     failed: Vec<(usize, FailedPlugin)>,
-    /// Those that need a host which is not registered. Whether it is their fault
-    /// is known at the end, when it is known which plugins are not loaded.
-    hostless: Vec<(usize, PluginId, ManifestBase, UnknownHost)>,
     /// Whether a `url:` entry was left out for having no checksum. Its manifest
     /// was not read, so any missing host may be its plugin's.
     without_checksum: bool,
+    /// Whether a manifest could not be read. It may be any plugin's too.
+    unread: bool,
 }
 
 impl NotLoaded {
+    /// The names of the plugins that `engine` was built without.
+    pub(crate) fn by(engine: &Engine) -> Self {
+        let refused = engine.refused_plugins.iter().map(|p| &p.name);
+        let failed = engine.failed_plugins.iter().map(|p| &p.name);
+        Self {
+            names: refused.chain(failed).cloned().collect(),
+            ..Self::default()
+        }
+    }
+
+    /// Whether `plugin` is one of them. An entry with no checksum is taken to be
+    /// any plugin that is asked for.
+    pub(crate) fn may_be(&self, plugin: &str) -> bool {
+        self.without_checksum || self.names.contains(plugin)
+    }
+
+    /// Whether one of them has a manifest that could not be read.
+    pub(crate) fn any_unread(&self) -> bool {
+        self.unread
+    }
+
     /// An entry is left out for having no checksum.
     pub(crate) fn without_checksum(&mut self) {
         self.without_checksum = true;
@@ -281,65 +337,33 @@ impl NotLoaded {
         root: &Path,
         why: anyhow::Error,
     ) {
+        self.unread = true;
         self.failed
             .push((at, FailedPlugin::unread(base, root, why)));
-    }
-
-    fn failed(&mut self, at: usize, id: &PluginId, base: ManifestBase, why: anyhow::Error) {
-        self.names.insert(id.name.clone());
-        let plugin = FailedPlugin {
-            name: id.name.clone(),
-            version: id.version.clone(),
-            source: source_of(id),
-            base: Some(base),
-            why,
-        };
-        self.failed.push((at, plugin));
     }
 
     /// `plugin`, from the entry at `at`, failed for the reason `why`.
     pub(crate) fn plugin(&mut self, at: usize, plugin: &PendingPlugin, why: anyhow::Error) {
         let (id, base) = (plugin.manifest.id(), plugin.base.clone());
-        let why = match why.downcast::<Refused>() {
-            Ok(refused) => return self.refused(at, RefusedPlugin::new(&id, base, refused)),
-            Err(why) => why,
-        };
-        match why.downcast::<UnknownHost>() {
-            Ok(host) => self.hostless.push((at, id, base, host)),
-            Err(why) => self.failed(at, &id, base, why),
+        let said = Said::by(&plugin.manifest);
+        match why.downcast::<Refused>() {
+            Ok(refused) => {
+                let plugin = RefusedPlugin::new(&id, base, refused);
+                self.refused(at, RefusedPlugin { said, ..plugin });
+            }
+            Err(why) => {
+                self.names.insert(id.name.clone());
+                let plugin = FailedPlugin {
+                    source: source_of(&id),
+                    name: id.name,
+                    version: id.version,
+                    said,
+                    base: Some(base),
+                    why,
+                };
+                self.failed.push((at, plugin));
+            }
         }
-    }
-
-    /// Says of each plugin without its host whose fault it is. It is refused for
-    /// that if the plugin of the host is not loaded either, and it fails if there
-    /// is no such plugin.
-    fn settle(&mut self) {
-        // Again, since a plugin that is refused here may itself have a host.
-        while let Some(next) = (self.hostless.iter())
-            .position(|(_, _, _, host)| self.without_checksum || self.names.contains(host.plugin()))
-        {
-            let (at, id, base, host) = self.hostless.remove(next);
-            let refused = id.host_refused(&host.name, host.plugin());
-            self.refused(at, RefusedPlugin::new(&id, base, refused));
-        }
-        for (at, id, base, host) in std::mem::take(&mut self.hostless) {
-            self.failed(at, &id, base, host.into());
-        }
-    }
-}
-
-/// A manifest names a host that no plugin has registered.
-#[derive(Debug, thiserror::Error)]
-#[error("{message}")]
-pub(crate) struct UnknownHost {
-    pub(crate) name: String,
-    pub(crate) message: String,
-}
-
-impl UnknownHost {
-    /// The plugin whose host it would be: a host is `<plugin>.<local>`.
-    fn plugin(&self) -> &str {
-        self.name.split('.').next().unwrap_or_default()
     }
 }
 

@@ -9,7 +9,7 @@ use heph::commands::bootstrap;
 use heph::commands::inspect::functions as inspect_functions;
 use heph::commands::tool::plugin::{add, check, list, pack};
 use heph::engine::config_yaml;
-use heph::engine::plugin_host::{ComponentKind, HostDef, HostedSource, PluginHost, Revision};
+use heph::engine::plugin_host::{ComponentKind, HostDef, HostedSource, PluginHost};
 use heph::engine::plugin_manifest::{Encoding, Platform};
 use heph::engine::plugin_pack::{self, DirEncoding, PackOptions};
 use heph::engine::{
@@ -158,9 +158,6 @@ impl PluginHost for DriverHost {
     fn requires_summary(&self) -> String {
         "anything".to_owned()
     }
-    fn revision(&self) -> Revision {
-        Revision::NeverMatters
-    }
     fn instantiate(&self, _: &PluginInit, _: HostedSource) -> anyhow::Result<PluginParts> {
         Ok(PluginParts {
             drivers: vec![PluginDriver::Managed(Box::new(
@@ -206,16 +203,16 @@ async fn plugin_list_json_hosts() {
     assert_eq!(
         node["runs_on"],
         json!([
-            {"name": "buildfile.starlark", "requires": 1, "kinds": ["functions"],
-             "protocol": null, "features": null},
-            {"name": "dev.d", "requires": {"level": 1}, "kinds": ["drivers"],
-             "protocol": null, "features": null},
+            {"name": "buildfile.starlark", "plugin": "buildfile", "version": null, "requires": 1,
+             "kinds": ["functions"], "protocol": null, "features": null},
+            {"name": "dev.d", "plugin": "dev", "version": null, "requires": {"level": 1},
+             "kinds": ["drivers"], "protocol": null, "features": null},
         ])
     );
     assert_eq!(node["hosts"], json!([]));
     let buildfile = row(&doc, "buildfile");
     assert_eq!(buildfile["runs_on"], json!([]));
-    assert_eq!(buildfile["hosts"], json!(["buildfile.starlark"]));
+    assert_eq!(buildfile["hosts"], json!([{"name": "buildfile.starlark"}]));
     assert_eq!(buildfile["version"], json!(null));
     for asset in node["assets"].as_array().expect("assets") {
         let keys: Vec<&String> = asset.as_object().expect("asset").keys().collect();
@@ -234,6 +231,7 @@ async fn plugin_list_json_hosts() {
             [
                 "assets",
                 "cache_backends",
+                "description",
                 "drivers",
                 "error",
                 "functions",
@@ -938,7 +936,7 @@ async fn plugin_check_reports_eval_error() {
     ws.write_manifest(&dev_manifest("src", "src/functions.star", &json!({})));
     let load = PluginLoad::new(&ws.store(), Platform::host());
     let node = ws.root.join("node");
-    let checked = check::check(node.to_str().expect("utf-8"), &load)
+    let checked = check::check(node.to_str().expect("utf-8"), &load, None)
         .await
         .expect("the manifest checks");
     let report = serde_json::to_value(&checked.report).expect("report");
@@ -955,7 +953,7 @@ async fn plugin_check_reports_eval_error() {
 
     // Fixed, it loads and evaluates.
     ws.write("node/src/functions.star", FUNCTIONS);
-    let checked = check::check(node.to_str().expect("utf-8"), &load)
+    let checked = check::check(node.to_str().expect("utf-8"), &load, None)
         .await
         .expect("checks");
     assert!(checked.failure.is_none());
@@ -974,15 +972,16 @@ async fn plugin_check_names_skipped_kinds() {
     m["entries"]["widgets"] = json!({"host": {"name": "nope.host"}, "path": "ui/w", "v": 2});
     ws.write_manifest(&m);
     let load = PluginLoad::new(&ws.store(), Platform::host());
-    let checked = check::check(ws.root.join("node").to_str().expect("utf-8"), &load)
+    let checked = check::check(ws.root.join("node").to_str().expect("utf-8"), &load, None)
         .await
         .expect("checks");
     assert!(checked.failure.is_none(), "{:?}", checked.failure);
     let report = serde_json::to_value(&checked.report).expect("report");
     assert_eq!(report["skipped_entries"], json!(["widgets"]));
     let text = check::render_text(&checked);
+    assert_eq!(text[2], "  runs on  buildfile.starlark  requires 1");
     assert_eq!(
-        text[1],
+        text[3],
         "  skipped  \"widgets\"  a kind of component this heph does not know; upgrade heph to \
          use it"
     );
@@ -1044,7 +1043,7 @@ async fn plugin_check_lists_platforms() {
         vec![Resp::Body(published.to_string().into_bytes())],
     );
     let load = PluginLoad::new(&ws.store(), Platform::host());
-    let checked = check::check(&srv.url("/node-plugin.json"), &load)
+    let checked = check::check(&srv.url("/node-plugin.json"), &load, None)
         .await
         .expect("checks");
     assert!(checked.failure.is_none(), "{:?}", checked.failure);
@@ -1065,6 +1064,23 @@ async fn plugin_check_lists_platforms() {
     for (os, arch) in platforms {
         assert_eq!(srv.hits(&format!("/data-{os}-{arch}")), 0, "no lazy asset");
     }
+    let here = Platform::host().to_string();
+    let others = platforms.map(|(os, arch)| format!("{os}/{arch}"));
+    let others: Vec<&str> = (others.iter().map(String::as_str))
+        .filter(|platform| *platform != here)
+        .collect();
+    let (file, others) = (here.replace('/', "-"), others.join(", "));
+    let text = check::render_text(&checked);
+    let text: Vec<&String> = (text.iter())
+        .filter(|line| line.starts_with("  code") || line.starts_with("  asset"))
+        .collect();
+    let want = [
+        "  code  src.tar  downloaded".to_owned(),
+        format!(
+            "  asset  data  data-{file}  {here} (this machine)  not downloaded yet  also {others}"
+        ),
+    ];
+    assert_eq!(text, want.iter().collect::<Vec<_>>());
 
     // The publisher's lists, on a path manifest.
     for (data, refused) in [
@@ -1076,6 +1092,7 @@ async fn plugin_check_lists_platforms() {
         let err = check::check(
             ws.root.join("node/plugin.json").to_str().expect("utf-8"),
             &load,
+            None,
         )
         .await
         .expect_err("refused");

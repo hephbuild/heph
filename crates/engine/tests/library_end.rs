@@ -9,8 +9,11 @@
 
 mod support;
 
+use engine::engine::config_yaml::{PluginIdentifier, PluginSpec};
 use engine::engine::{Config, Engine};
 use hcore::events::{BuildEvent, BuildEventKind};
+use hplugin::function::{FnArgs, FnCallContext};
+use std::path::Path;
 use support::{Plugin, Process, socket};
 
 /// Held by each test: on macOS, a process started while another test makes a
@@ -66,6 +69,59 @@ async fn a_plugins_processes_end_with_the_engine_that_loaded_it() {
     assert!(third.process.answers());
     drop(third.engine);
     third.process.assert_ended();
+}
+
+/// An engine with a host of `plugin` and a guest on that, and the process that each started.
+fn with_a_guest(plugin: &Plugin, root: &Path) -> (Engine, [Process; 2]) {
+    let mut engine = Engine::new(Config::for_tests(root)).expect("engine");
+    let ((by_host, host_fd), (by_guest, guest_fd)) = (socket(), socket());
+    let options = [("process", host_fd.into()), ("is_a_host", true.into())];
+    let host = plugin.named("procs", &["hosts"], options);
+    let manifest = serde_json::json!({
+        "manifest": 1,
+        "name": "guest",
+        "version": "test",
+        "host": {"name": "procs.here", "requires": 1},
+        "entries": {"functions": "note"},
+        "assets": {"note": [{"local": "note"}]},
+    });
+    let at = plugin.dir.path().join("guest.json");
+    std::fs::write(&at, manifest.to_string()).expect("the guest's manifest");
+    let guest = PluginSpec {
+        identifier: PluginIdentifier::Path(at.display().to_string()),
+        options: [("process".to_owned(), guest_fd.into())].into(),
+        checksum: None,
+        remote_cache_writes: false,
+    };
+    let plugins = [host.expect("the host's manifest"), guest];
+    engine.register_plugins(&plugins).expect("load both");
+    (engine, [by_guest, by_host].map(Process))
+}
+
+/// The close of an engine ends the processes of its host and its guest, although the engine is still there
+/// and has both. Those of another engine go on, and its guest answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_engines_have_two_guests() {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let plugin = Plugin::new("process_plugin");
+    let roots = [(); 2].map(|()| hcore::fsutil::tempdir().expect("tempdir"));
+    let [(first, mut of_first), (second, mut of_second)] = roots
+        .each_ref()
+        .map(|root| with_a_guest(&plugin, root.path()));
+    assert!(of_first.iter_mut().all(Process::answers));
+
+    first.close().await;
+    of_first.iter_mut().for_each(Process::assert_ended);
+    assert!(of_second.iter_mut().all(Process::answers));
+    let functions = second.function_registry();
+    let nothing = functions.resolve("guest", "nothing").expect("a function");
+    let ctx = FnCallContext::new("a", roots[1].path());
+    let called = nothing.func.call(&ctx, FnArgs::default()).await;
+    called.map(drop).expect("an answer");
+
+    second.close().await;
+    of_second.iter_mut().for_each(Process::assert_ended);
+    drop((first, second));
 }
 
 /// A hook handles its last events after its engine is gone, and may need what

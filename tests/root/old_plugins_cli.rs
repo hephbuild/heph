@@ -338,7 +338,7 @@ fn list_has_a_row_for_each_plugin_whose_manifest_cannot_be_read() {
         let error = row["error"]["message"].as_str().expect("why");
         assert_eq!(
             row["error"],
-            json!({"at": null, "module": null, "message": error})
+            json!({"at": null, "module": null, "missing_host": null, "message": error})
         );
         assert!(error.contains(why) && !error.contains('\n'), "{error}");
         errors.push((manifest, error));

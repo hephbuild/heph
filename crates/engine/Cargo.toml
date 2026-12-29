@@ -104,6 +104,7 @@ zstd = "0.14"
 sha2 = "0.11"
 hex = "0.4"
 serde_yaml = "0.9"
+shlex = "2"
 similar = "3"
 smallvec = "1.16"
 stacker = "0.1"
@@ -133,8 +134,6 @@ tempfile = "3.27"
 # `test-support` for the integration tests under `tests/`, so `cargo test -p
 # engine` builds them with it whatever else is selected.
 engine = { path = ".", features = ["test-support"] }
-# `load::linked`: a plugin with a host that is linked in.
-hplugin-runtime = { package = "plugin-runtime", path = "../plugin-runtime", features = ["test-support"] }
 hplugin-buildfile = { package = "plugin-buildfile", path = "../plugin-buildfile" }
 # The plugin protocol's schema and `protocol/marks.txt`, and messages of it changed
 # field by field (`meta/tests/protocol_key.rs`). protogen depends on no crate of heph.
@@ -160,6 +159,11 @@ crate-type = ["cdylib"]
 [[example]]
 name = "every_kind"
 path = "tests/fixture/every_kind.rs"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "every_host"
+path = "tests/fixture/every_host.rs"
 crate-type = ["cdylib"]
 
 [[example]]

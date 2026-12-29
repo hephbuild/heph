@@ -49,7 +49,7 @@ impl std::fmt::Debug for RegisteredBackend {
 }
 
 /// Every registered backend, by scheme.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct CacheBackendRegistry {
     by_scheme: HashMap<String, Arc<RegisteredBackend>>,
     /// The backends that claim an `https://` host, for [`Self::claim_https`].
@@ -335,10 +335,10 @@ impl CacheBackendRegistry {
         by: impl Into<Claimant<'a>>,
         backends: Vec<Arc<dyn CacheBackendFactory>>,
         resolve: impl Fn(&str) -> anyhow::Result<String>,
-    ) -> anyhow::Result<Vec<RegisteredBackend>> {
+    ) -> anyhow::Result<Vec<Arc<RegisteredBackend>>> {
         let by = by.into();
         let Claimant { plugin, origin } = by;
-        let mut out: Vec<RegisteredBackend> = Vec::with_capacity(backends.len());
+        let mut out: Vec<Arc<RegisteredBackend>> = Vec::with_capacity(backends.len());
         for factory in backends {
             let component = resolve(factory.name())?;
             if out.iter().any(|b| b.component == component) {
@@ -380,25 +380,24 @@ impl CacheBackendRegistry {
                     .with_context(|| format!("registering the cache backend `{component}`"));
                 }
             }
-            let claiming = self.claiming.iter().map(Arc::as_ref);
-            let claiming = claiming.filter(|b| b.origin == origin);
-            check_https_hosts(&component, &decl, out.iter().chain(claiming))?;
-            out.push(RegisteredBackend {
+            let claiming = self.claiming.iter().filter(|b| b.origin == origin);
+            let claiming = out.iter().chain(claiming).map(Arc::as_ref);
+            check_https_hosts(&component, &decl, claiming)?;
+            out.push(Arc::new(RegisteredBackend {
                 plugin: plugin.to_owned(),
                 origin,
                 component,
                 factory,
                 decl,
-            });
+            }));
         }
         Ok(out)
     }
 
     /// Register what [`prepare`](Self::prepare) returned. A scheme that a
     /// builtin and a loaded plugin both serve is the loaded plugin's.
-    pub(crate) fn insert(&mut self, prepared: Vec<RegisteredBackend>) {
+    pub(crate) fn insert(&mut self, prepared: Vec<Arc<RegisteredBackend>>) {
         for b in prepared {
-            let b = Arc::new(b);
             for scheme in &b.decl.schemes {
                 let has = self.by_scheme.get(scheme).map(|b| b.origin);
                 if b.origin == Origin::Builtin && has == Some(Origin::Loaded) {

@@ -6,16 +6,20 @@
 use std::path::Path;
 
 use hcore::redact::redact_url;
+use hplugin_store::{Store, Variant};
 
-use super::Engine;
+use super::plugin_host::{CORE_NATIVE, NamedHost, provider_of};
 use super::plugin_load::stored_variant;
-use super::plugin_manifest::{Manifest, ManifestBase, Platform, ResolvedSource};
+use super::plugin_manifest::{HostEntries, Manifest, ManifestBase, Platform, ResolvedSource};
+use super::{Engine, PluginLoad};
 
 /// A manifest plugin as `tool plugin list` shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManifestPluginInfo {
     /// The plugin's own version, as its manifest writes it.
     pub version: String,
+    /// What it says it is, ready to show ([`Manifest::shown_description`]).
+    pub description: Option<String>,
     /// Where `.hephconfig` pins the manifest: a `url:` without userinfo or
     /// query, or a `path:` relative to the workspace root when under it.
     pub manifest: String,
@@ -34,10 +38,28 @@ pub struct ManifestPluginInfo {
 pub struct HostInfo {
     /// `<plugin>.<local>`, as the manifest names it.
     pub name: String,
+    /// The plugin that provides it; `None` for the engine's own.
+    pub plugin: Option<String>,
+    /// That plugin's version; `None` for a builtin.
+    pub version: Option<String>,
     /// What the plugin needs from it, in the host's own format.
     pub requires: serde_json::Value,
     /// The `entries` kinds it runs, sorted by name.
     pub kinds: Vec<&'static str>,
+}
+
+/// A host a plugin provides, for other plugins to run on.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ProvidedHost {
+    /// `<plugin>.<local>`.
+    pub name: String,
+    /// The `entries` kinds its guests can have, in kind order.
+    pub kinds: Vec<&'static str>,
+    /// What it takes as a manifest's `host.requires`, in words.
+    pub requires: String,
+    /// The optional parts of heph's plugin protocol that its guests can use.
+    /// `None` for a host that makes their components itself.
+    pub carries: Option<Vec<String>>,
 }
 
 /// One asset of a manifest plugin, on this platform.
@@ -68,16 +90,57 @@ impl Engine {
     pub fn manifest_plugin_info(&self, name: &str) -> Option<ManifestPluginInfo> {
         let loaded = self.plugin_files.get(name)?;
         let store = self.plugin_files.store();
-        Some(describe(
+        let mut info = describe(
             &loaded.manifest,
             &loaded.base,
             &loaded.platform,
             &self.cfg.root,
-            |variant| {
-                let store = store?;
-                Some(matches!(store.hold(variant, &|| false), Ok(Some(_))))
-            },
-        ))
+            |variant| Some(is_stored(store?, variant)),
+        );
+        self.add_versions(&mut info.hosts);
+        Some(info)
+    }
+
+    /// Gives each host the version of its plugin, if that is loaded.
+    pub(crate) fn add_versions(&self, hosts: &mut [HostInfo]) {
+        for host in hosts {
+            let provider = host.plugin.as_deref();
+            let provider = provider.and_then(|plugin| self.plugin_files.get(plugin));
+            host.version = provider.map(|it| it.manifest.version.clone());
+        }
+    }
+}
+
+impl PluginLoad {
+    /// The assets of `m`, whose manifest is at `base`, on this platform, and
+    /// whether each is in the store. A path beside the manifest is relative to
+    /// it. Fetches nothing.
+    pub fn assets_of(&self, m: &Manifest, base: &ManifestBase) -> Vec<AssetInfo> {
+        let dir = match base {
+            ManifestBase::Path(path) => path.parent(),
+            ManifestBase::Url(_) => None,
+        };
+        let dir = dir.unwrap_or(Path::new(""));
+        let is_fetched = |variant: &_| Some(is_stored(&self.store, variant));
+        describe(m, base, &self.platform, dir, is_fetched).assets
+    }
+}
+
+/// Holds its entry in `store` for a moment to tell.
+fn is_stored(store: &Store, variant: &Variant) -> bool {
+    matches!(store.hold(variant, &|| false), Ok(Some(_)))
+}
+
+impl ProvidedHost {
+    pub(crate) fn new(named: &NamedHost) -> Self {
+        let NamedHost { name, host } = named;
+        let carries = host.carries();
+        Self {
+            name: name.clone(),
+            kinds: host.components().iter().map(|kind| kind.key()).collect(),
+            requires: host.requires_summary(),
+            carries: carries.map(|names| names.into_iter().map(str::to_owned).collect()),
+        }
     }
 }
 
@@ -88,21 +151,8 @@ pub fn describe(
     base: &ManifestBase,
     platform: &Platform,
     root: &Path,
-    is_fetched: impl Fn(&hplugin_store::Variant) -> Option<bool>,
+    is_fetched: impl Fn(&Variant) -> Option<bool>,
 ) -> ManifestPluginInfo {
-    let hosts = m
-        .hosts()
-        .into_iter()
-        .map(|h| {
-            let mut kinds: Vec<&'static str> = h.entries.iter().map(|e| e.kind.key()).collect();
-            kinds.sort_unstable();
-            HostInfo {
-                name: h.host.name.clone(),
-                requires: h.host.requires.clone(),
-                kinds,
-            }
-        })
-        .collect();
     let startup = m.startup_assets();
     let mut local = false;
     let assets = m
@@ -146,12 +196,30 @@ pub fn describe(
         .collect();
     ManifestPluginInfo {
         version: m.version.clone(),
+        description: m.shown_description(),
         manifest: shown_base(base, root),
         local,
-        hosts,
+        hosts: hosts_of(m),
         skipped_entries: m.skipped_entries.clone(),
         assets,
     }
+}
+
+/// The hosts that `m` runs on, without the versions of their plugins.
+pub(crate) fn hosts_of(m: &Manifest) -> Vec<HostInfo> {
+    let info = |h: HostEntries<'_>| {
+        let mut kinds: Vec<&'static str> = h.entries.iter().map(|e| e.kind.key()).collect();
+        kinds.sort_unstable();
+        let name = &h.host.name;
+        HostInfo {
+            name: name.clone(),
+            plugin: (name != CORE_NATIVE).then(|| provider_of(name).to_owned()),
+            version: None,
+            requires: h.host.requires.clone(),
+            kinds,
+        }
+    };
+    m.hosts().into_iter().map(info).collect()
 }
 
 /// Where the config pins a manifest: a url without userinfo or query, or a

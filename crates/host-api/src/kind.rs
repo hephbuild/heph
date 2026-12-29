@@ -34,6 +34,7 @@ impl ComponentKind {
         Self::Presenters,
         Self::Sources,
         Self::CacheBackends,
+        Self::Hosts,
     ];
 
     /// The `entries` key.

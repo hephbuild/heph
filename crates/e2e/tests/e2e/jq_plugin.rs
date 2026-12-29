@@ -175,7 +175,7 @@ async fn the_checked_in_plugin_checks_and_packs() {
     let dir = hcore::fsutil::tempdir().expect("tempdir");
     let load = PluginLoad::new(&dir.path().join("store"), Platform::host());
     let plugin = plugin_dir();
-    let checked = check::check(plugin.to_str().expect("utf-8"), &load)
+    let checked = check::check(plugin.to_str().expect("utf-8"), &load, None)
         .await
         .expect("the manifest checks");
     assert!(checked.failure.is_none(), "{:?}", checked.failure);

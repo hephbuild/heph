@@ -387,8 +387,8 @@ fn pack_refuses_unknown_entry_kind() {
     assert!(
         err.ends_with(
             "entries key \"function\" is not known to this heph; use one of providers, drivers, \
-             functions, hooks, runners, presenters, sources, cache_backends, or a heph that knows \
-             it"
+             functions, hooks, runners, presenters, sources, cache_backends, hosts, or a heph \
+             that knows it"
         ),
         "{err}"
     );

@@ -45,6 +45,10 @@
 //!   (`skips_unknown_requires_key`), so either may gain one. What every heph
 //!   understands in that `requires` is `protocol` and `needs`
 //!   (`hplugin_abi::protocol::Requires`).
+//! - So is one in a `host` object (`unknown_host_keys_are_skipped`). A later key
+//!   there is advice: what an earlier heph must not miss goes into `requires`.
+//! - No manifest is refused for what its `description` or a `host.url` says,
+//!   only for one that is no string.
 //! - A new field anywhere else is a new format, which an earlier heph answers
 //!   with "upgrade heph" (`manifest_version_read_first`). Passed over, it could
 //!   have the wrong files used without a word.
@@ -56,6 +60,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::Read;
 
+use hplugin::function::is_valid_name_segment;
 use hplugin_abi::agree::{Entry as Pinned, PluginId};
 pub use hplugin_runtime::parts::ComponentKind as EntryKind;
 pub use path::{AssetKind, PathKindError, PluginPath, PluginPathError, is_asset_name};
@@ -73,6 +78,8 @@ pub const MAX_ASSETS: usize = 1000;
 /// The engine's own host, the native loader: the one host name the parser
 /// knows, for the one-library rule (D25).
 pub const CORE_NATIVE: &str = "core.native";
+/// The longest description shown, in bytes; a longer one is cut.
+const MAX_SHOWN_DESCRIPTION: usize = 200;
 /// The operating systems `pack` and `check` accept, in Go's spelling.
 pub const KNOWN_OS: &[&str] = &["darwin", "linux"];
 /// The architectures `pack` and `check` accept, in Go's spelling.
@@ -131,11 +138,25 @@ impl ManifestError {
 /// the host's own format, compared as a JSON value (`1` is not `1.0`).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct HostRef {
+    /// `<plugin>.<name>`, for a host that an entry of a known kind runs on.
     pub name: String,
     /// `null` where it is left out, which only [`ManifestOrigin::Pack`] lets
     /// pass.
     #[serde(default)]
     pub requires: Json,
+    /// Where the manifest of the host's plugin is, as written: advice for the
+    /// user ([`Self::advised_url`]), which nothing fetches or compares.
+    pub url: Option<String>,
+}
+
+impl HostRef {
+    /// [`Self::url`] for a message, without userinfo or query. `None` for one
+    /// that `heph tool plugin add` could not take: not an absolute url, or of a
+    /// scheme that is not fetched.
+    pub fn advised_url(&self) -> Option<String> {
+        let url = check_url(self.url.as_deref()?).ok()??;
+        Some(hcore::redact::redact_url(url.as_str()).into_owned())
+    }
 }
 
 /// One `entries` value: the plugin path serving `kind`, on `host`.
@@ -154,6 +175,13 @@ pub struct HostEntries<'m> {
     pub host: &'m HostRef,
     /// In kind order.
     pub entries: Vec<&'m Entry>,
+}
+
+impl HostEntries<'_> {
+    /// [`HostRef::advised_url`] of the first of the entries that has one.
+    pub fn advised_url(&self) -> Option<String> {
+        self.entries.iter().find_map(|e| e.host.advised_url())
+    }
 }
 
 /// A platform in Go's spelling (`linux/arm64`).
@@ -473,6 +501,9 @@ pub struct Manifest {
     pub name: String,
     /// Informational only: messages and `list`, never hashed.
     pub version: String,
+    /// What the plugin says it is, as written; messages show
+    /// [`Manifest::shown_description`]. Never hashed.
+    pub description: Option<String>,
     /// The default host, for entries written as plain paths.
     pub host: Option<HostRef>,
     /// In kind order, each kind once. Empty when this heph knows none of the
@@ -499,6 +530,7 @@ struct RawManifest {
     _format: u64,
     name: String,
     version: String,
+    description: Option<String>,
     host: Option<HostRef>,
     /// Read by [`check_entries`], for the kinds this heph knows.
     entries: BTreeMap<String, Json>,
@@ -585,6 +617,7 @@ pub fn parse_manifest_bytes(
         src: src.to_owned(),
         name: raw.name,
         version: raw.version,
+        description: raw.description,
         host: raw.host,
         entries: Vec::new(),
         skipped_entries: Vec::new(),
@@ -826,6 +859,17 @@ fn check_entries(
             }
             (own.host, own.path)
         };
+        // Not of a skipped entry's, which a later heph may name otherwise.
+        let mut segments = host.name.split('.');
+        let (plugin, local) = (segments.next(), segments.next());
+        let named = |segment: Option<&str>| segment.is_some_and(is_valid_name_segment);
+        if !named(plugin) || !named(local) || segments.next().is_some() {
+            return Err(format!(
+                "entries.{kind} runs on host {}, which is not the name of a host; a host is \
+                 <plugin>.<name>",
+                quoted(&host.name)
+            ));
+        }
         let path = PluginPath::parse(&path).map_err(|e| {
             format!(
                 "entries.{kind} names {}, which is not a plugin path: {e}",
@@ -899,6 +943,30 @@ impl Manifest {
             manifest: Some(self.src.clone()),
             ..PluginId::default()
         }
+    }
+
+    /// The description on one line, with control characters escaped and a long
+    /// one cut. `None` where there is nothing to show.
+    pub fn shown_description(&self) -> Option<String> {
+        let text = self.description.as_deref()?.trim();
+        // The two that `bound_text` leaves as they are.
+        let line = text.replace('\n', "\\n").replace('\t', "\\t");
+        let shown = hcore::diagnostic::bound_text(&line, MAX_SHOWN_DESCRIPTION, &mut false);
+        (!shown.is_empty()).then_some(shown)
+    }
+
+    /// Those of [`Self::skipped_keys`] that are in the manifest's `host`
+    /// objects, each with the name of its host, sorted.
+    pub fn skipped_host_keys(&self) -> BTreeSet<(&str, &str)> {
+        let default = self.host.iter().map(|host| (host, "host.".to_owned()));
+        let own =
+            (self.entries.iter()).map(|e| (&e.host, format!("entries.{}.host.", e.kind.key())));
+        (default.chain(own))
+            .flat_map(|(host, at)| {
+                let keys = self.skipped_keys.iter();
+                keys.filter_map(move |key| Some((&*host.name, key.strip_prefix(&*at)?)))
+            })
+            .collect()
     }
 
     /// The start-up assets: the ones `entries` name, fetched at load.

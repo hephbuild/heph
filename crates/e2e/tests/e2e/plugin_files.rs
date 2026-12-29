@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use futures::TryStreamExt as _;
 use heph::engine::config_yaml::{Options, PluginIdentifier, PluginSpec};
-use heph::engine::plugin_host::{ComponentKind, HostDef, HostedSource, PluginHost, Revision};
+use heph::engine::plugin_host::{ComponentKind, HostDef, HostedSource, PluginHost};
 use heph::engine::plugin_manifest::Platform;
 use heph::engine::{
     Config, Discovery, Engine, HomeDir, OutputMatcher, PluginDriver, PluginInit, PluginLoad,
@@ -108,9 +108,6 @@ impl PluginHost for DevHost {
     }
     fn requires_summary(&self) -> String {
         "anything".to_owned()
-    }
-    fn revision(&self) -> Revision {
-        Revision::NeverMatters
     }
     fn instantiate(&self, _: &PluginInit, _: HostedSource) -> anyhow::Result<PluginParts> {
         Ok(PluginParts {
@@ -1118,9 +1115,6 @@ impl PluginHost for CtxHost {
     fn requires_summary(&self) -> String {
         "anything".to_owned()
     }
-    fn revision(&self) -> Revision {
-        Revision::NeverMatters
-    }
     fn instantiate(&self, init: &PluginInit, source: HostedSource) -> anyhow::Result<PluginParts> {
         let load = Load {
             functions: Arc::clone(&init.functions),
@@ -1128,6 +1122,8 @@ impl PluginHost for CtxHost {
             ..plugin_testkit::load(&init.name, &init.root, &init.home)
         };
         let ctx = Arc::clone(&self.ctx);
+        // The testkit takes the current runtime, and a load has none.
+        let _runtime = init.runtime.enter();
         plugin_testkit::parts_with(load, move |cx| {
             *ctx.lock()
                 .map_err(|err| anyhow::anyhow!("ctx lock poisoned: {err}"))? = Some(cx.assets);
@@ -1315,9 +1311,6 @@ impl PluginHost for DeclHost {
     }
     fn requires_summary(&self) -> String {
         "anything".to_owned()
-    }
-    fn revision(&self) -> Revision {
-        Revision::NeverMatters
     }
     fn instantiate(&self, init: &PluginInit, _: HostedSource) -> anyhow::Result<PluginParts> {
         let dep = hplugin_sdk::plugin_file_in(&init.name, DECL_PATH)?;
