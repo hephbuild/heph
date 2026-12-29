@@ -40,7 +40,10 @@
 //! manifests: a local artifact is matched with the remote entry describing the
 //! same content ([`RemoteRevision::blob`]). A manifest an older heph uploaded
 //! names plain `<entry>` objects, which that heph overwrites in place; those are
-//! still read, unverified.
+//! still read, unverified. That read stays for `heph log` on an entry which an
+//! older heph mirrored here and whose log is still on the remote only
+//! (`Engine::fetch_remote_log`). No build gets there: every key it asks for
+//! begins with the name of today's key format, which such an entry's never does.
 //!
 //! **Streaming.** No blob is ever held whole in memory. Each blob moves through a
 //! temp file: on upload the engine copies the local blob into a temp file

@@ -71,7 +71,7 @@ use crate::engine::references::{ReferenceRefused, check_key};
 use crate::engine::request_state::RequestState;
 use anyhow::Context as _;
 use hcore::htvalue::Value;
-use hcore::references::{Read, Template, read};
+use hcore::references::{Read, Reference, ReferenceKind, Template, read};
 use hmodel::htaddr::Addr;
 use hmodel::htpkg::PkgBuf;
 use hplugin::provider::TargetSpec;
@@ -89,20 +89,10 @@ pub use hcore::template::READ_KIND as READ;
 /// `hashin`, so it is built and read only when the consumer misses, and a hit
 /// keeps whatever value it was built with — local and remote alike. That is
 /// the point: a version stamp that should not relink a binary every time it
-/// moves. The def hash still covers the reference text, plus
-/// [`RUNTIME_READ_DEF_HASH_MARKER`].
+/// moves. The key says that there is one (part 4), so a heph that takes it for
+/// text never shares an entry with this one; what it names is there only when
+/// the driver hashes it.
 pub use hcore::template::RUNTIME_READ_KIND as RUNTIME_READ;
-
-/// Folded into the def hash of every target whose config carries a claimed
-/// `${runtime_read://…}` (I9).
-///
-/// A heph from before the kind passes the reference through as literal text,
-/// and the edge adds nothing to `hashin`, so without a marker both versions
-/// compute one key for one target — and the older one can put an artifact
-/// stamped with the literal reference into a shared cache the newer one then
-/// hits. Targets without the form keep their keys. Bump the version if what a
-/// runtime read means ever changes.
-pub const RUNTIME_READ_DEF_HASH_MARKER: &[u8] = b"\0runtime_read/1";
 
 /// The sandbox *path* of a producer's artifact.
 ///
@@ -150,27 +140,58 @@ pub const DEFERRED_ORIGIN_PREFIX: &str = "option";
 /// `collect_transitive_deps` filters on `runtime`, and a `${src:}` input must be
 /// `runtime: true` for the artifact to reach the sandbox at all — so the
 /// exclusion needs its own mark. See [`inputs_for`].
-pub const DEFERRED_SRC_ANNOTATION: &str = "heph.deferred.src";
+pub use hplugin::driver::input_facts::DEFERRED_SRC_ANNOTATION;
 
 /// One producer a reference names, and what the author asked of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Producer {
-    /// [`READ`], [`RUNTIME_READ`] or [`SRC`] — which decides the edge shape
-    /// and who substitutes.
-    pub kind: &'static str,
+    /// Which decides the input it becomes ([`shape`]) and who substitutes.
+    pub kind: ReferenceKind,
     /// The target, with any `|group` and `[filters]` the author wrote. Parsed by
     /// [`TargetAddr::parse`], the same function `deps` goes through, so a
     /// reference and a dep agree about what an address is.
     pub addr: TargetAddr,
 }
 
-/// One reference found in a target's config.
+/// The input a reference that names a target becomes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Shape {
+    /// Its producer's content is in the consumer's key.
+    hashed: bool,
+    /// Its producer's files are in the consumer's sandbox.
+    staged: bool,
+    origin: InputOrigin,
+}
+
+/// The input a reference of `kind` becomes, or `None` for one that names no
+/// target.
+fn shape(kind: ReferenceKind) -> Option<Shape> {
+    let (hashed, staged, origin) = match kind {
+        ReferenceKind::Read => (true, false, InputOrigin::Read),
+        // The fourth cell, `(not hashed, not staged)`. Unhashed is the whole
+        // point (I1); unstaged, because the host reads the bytes, and that
+        // also keeps the producer's `transitive` out of the consumer (I6).
+        ReferenceKind::RuntimeRead => (false, false, InputOrigin::RuntimeRead),
+        ReferenceKind::Src => (true, true, InputOrigin::Src),
+        ReferenceKind::Resource | ReferenceKind::Endpoint => return None,
+    };
+    Some(Shape {
+        hashed,
+        staged,
+        origin,
+    })
+}
+
+/// One field of a target's config that holds references.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeferredRef {
     /// The field's whole text — a lone reference, or a template containing one.
     /// This is the key both ends agree on: a driver's `Deferred<T>` carries the
     /// text it decoded and knows nothing about where in the config it came from.
     pub raw: String,
+    /// Every reference of this text, in order of appearance: what the key
+    /// holds of them (its part 4).
+    pub references: Vec<Reference>,
     /// The producers this text names, in order of appearance.
     pub producers: Vec<Producer>,
     /// The runtime values this text names (`${resource:…}`, `${endpoint:…}`),
@@ -187,61 +208,60 @@ impl DeferredRef {
     /// Whether any producer here needs the sandbox, and therefore cannot be
     /// substituted until the artifact has been staged.
     pub fn needs_sandbox(&self) -> bool {
-        self.producers.iter().any(|p| p.kind == SRC)
+        self.producers.iter().any(|p| p.kind == ReferenceKind::Src)
+    }
+
+    /// The producers here whose contents heph reads: those it does not stage.
+    fn values(&self) -> impl Iterator<Item = &Producer> {
+        self.producers
+            .iter()
+            .filter(|p| shape(p.kind).is_some_and(|s| !s.staged))
     }
 }
 
-/// Whether any reference in `refs` is a `${runtime_read://…}`: what decides
-/// [`RUNTIME_READ_DEF_HASH_MARKER`].
-pub fn has_runtime_read(refs: &[DeferredRef]) -> bool {
-    refs.iter()
-        .flat_map(|r| &r.producers)
-        .any(|p| p.kind == RUNTIME_READ)
-}
-
-/// Refuse what a credential declaration may not reference: a
-/// `${runtime_read://…}` or a `${endpoint:…}`.
+/// Refuse what a credential declaration may not reference: whatever becomes no
+/// hashed input of the consumer, so that no kind is let through because nobody
+/// thought of it here.
 ///
-/// What a credential presents selects what its consumer may reach, and a
-/// runtime read is kept out of the cache key: a label, never a selector. The
-/// credential plugin refuses one in a presentation at parse; this is the
-/// host's own check, so a declaration from any plugin is held to it.
-///
-/// An endpoint (EP2) is bound for one invocation of the target that declares
-/// it, and a credential is acquired for whoever consumes it.
+/// What a credential presents selects what its consumer may reach, so the
+/// consumer's key has to hold it. The credential plugin refuses the same in a
+/// presentation at parse; this is the host's own check, so a declaration from
+/// any plugin is held to it.
 pub fn refuse_in_credential(refs: &[DeferredRef], cred: &Addr) -> anyhow::Result<()> {
-    if let Some((r, name)) = refs.iter().find_map(|r| {
-        r.runtime.iter().find_map(|rr| match rr {
-            RuntimeRef::Endpoint(name) => Some((r, name)),
-            RuntimeRef::Resource(_) => None,
-        })
-    }) {
-        anyhow::bail!(
-            "credential {cred}: `{}` in `{}` — a credential refuses `${{endpoint:{name}}}`. An \
-             endpoint is bound for one invocation of the target that declares it, and a \
+    let found = refs.iter().find_map(|r| {
+        let unkeyed = |k: ReferenceKind| shape(k).is_none_or(|s| !s.hashed);
+        let refused = r.references.iter().find(|r| unkeyed(r.kind()))?;
+        Some((r, refused))
+    });
+    let Some((r, refused)) = found else {
+        return Ok(());
+    };
+    let instead = match refused.kind() {
+        ReferenceKind::RuntimeRead => "Use `${read://…}`, which is in the key",
+        ReferenceKind::Endpoint => {
+            "An endpoint is bound for one invocation of the target that declares it, and a \
              credential is acquired for whoever consumes it: move the reference into the \
-             entrypoint's own config",
-            r.raw,
-            r.path
-        );
-    }
-    if let Some(r) = refs
-        .iter()
-        .find(|r| r.producers.iter().any(|p| p.kind == RUNTIME_READ))
-    {
-        anyhow::bail!(
-            "credential {cred}: `{}` in `{}` — a credential refuses `${{runtime_read://…}}`, \
-             which is kept out of the cache key. What a credential presents selects what its \
-             consumer reaches, and a runtime read is a label, never a selector: use \
-             `${{read://…}}`",
-            r.raw,
-            r.path
-        );
-    }
-    Ok(())
+             entrypoint's own config"
+        }
+        ReferenceKind::Resource => {
+            "An allotment is one run's, and a credential is acquired for whoever consumes it: \
+             write the value itself"
+        }
+        ReferenceKind::Read | ReferenceKind::Src => "Write the value itself",
+    };
+    anyhow::bail!(
+        "credential {cred}: `{}` in `{}` — a credential refuses `{}`, whose value is in no cache \
+         key, since what a credential presents selects what its consumer reaches. {instead}",
+        r.raw,
+        r.path,
+        refused.text(),
+    )
 }
 
-/// Every deferred reference in a target's config, in a stable order.
+/// Every field of a target's config that holds deferred references, by where it
+/// is: the options and each map by key, a list by index. Never by a field's
+/// text, which holds addresses, and none is merged with another that reads the
+/// same: each is a place of its own in the key ([`edges`]).
 ///
 /// Walks the raw `HashMap<String, Value>` the host already holds, so it needs to
 /// know nothing about the driver's types — which matters, because references
@@ -255,15 +275,37 @@ pub fn collect(
     config: &std::collections::HashMap<String, Value>,
     pkg: &PkgBuf,
 ) -> anyhow::Result<Vec<DeferredRef>> {
+    Ok(search(config, pkg)?.references)
+}
+
+/// What one search of a target's options finds.
+#[derive(Default)]
+struct Found<'a> {
+    references: Vec<DeferredRef>,
+    /// Each option that holds a reference, by its name, with the strings that
+    /// do split.
+    split: Vec<(&'a str, Value)>,
+    /// Whether there is a `${` at all, heph's or not.
+    any: bool,
+}
+
+/// [`collect`], and the options split on the way.
+fn search<'a>(
+    config: &'a std::collections::HashMap<String, Value>,
+    pkg: &PkgBuf,
+) -> anyhow::Result<Found<'a>> {
     // Nothing to find in the overwhelming majority of targets, and this is the
     // `get_def` path — every target, every run, cache hits included. So the scan
     // comes first and allocates nothing: no key sort, no path `String`, no
     // tokenizing, just one `memchr`-shaped pass per string leaf looking for `${`.
     if !config_has_ref(config) {
-        return Ok(Vec::new());
+        return Ok(Found::default());
     }
 
-    let mut out: Vec<DeferredRef> = Vec::new();
+    let mut found = Found {
+        any: true,
+        ..Found::default()
+    };
     let mut keys: Vec<&String> = config.keys().collect();
     // Deterministic: a synthesized input's position must not depend on hash order.
     keys.sort_unstable();
@@ -271,55 +313,69 @@ pub fn collect(
         check_key(k, "options")?;
         if let Some(v) = config.get(k)
             && any_ref(v)
+            && let Some(v) = walk(v, &path_key(k), pkg, &mut found.references)?
         {
-            walk(v, &path_key(k), pkg, &mut out)?;
+            found.split.push((k, v));
         }
     }
-    // One edge per distinct text, however many fields carry it. Sorted first,
-    // because `dedup_by` only removes *adjacent* duplicates — two fields far
-    // apart in the config carrying the same reference would otherwise each get an
-    // entry.
-    out.sort_by(|a, b| a.raw.cmp(&b.raw));
-    out.dedup_by(|a, b| a.raw == b.raw);
-    Ok(out)
+    Ok(found)
 }
 
-/// `spec` as a driver parses it: each string of its options that holds a
-/// reference split into a [`Value::Template`], or `spec` itself when none
-/// does. Refuses what [`collect`] refuses, before the driver sees it.
+/// A spec as a driver parses it, and what the search that made it found.
+pub struct SplitSpec {
+    /// The spec, each string of its options that holds a reference split into
+    /// a [`Value::Template`], or the spec itself when none does.
+    pub spec: Arc<TargetSpec>,
+    /// What [`collect`] finds in the options.
+    pub references: Vec<DeferredRef>,
+    /// Whether the options have a `${` at all, heph's or not.
+    pub any: bool,
+}
+
+/// `spec` as a driver parses it. Refuses what [`collect`] refuses, before the
+/// driver sees it.
 ///
 /// Only the driver is handed the split form. The spec heph keeps stays text,
 /// which is what every other reader of it (params, `heph inspect`, the
 /// credential declarations) works on.
-pub fn split_spec(spec: &Arc<TargetSpec>) -> anyhow::Result<Arc<TargetSpec>> {
-    if collect_for(spec)?.is_empty() {
-        return Ok(Arc::clone(spec));
-    }
-    let mut split = TargetSpec::clone(spec);
-    split.config.values_mut().for_each(split_value);
-    Ok(Arc::new(split))
-}
-
-fn split_value(v: &mut Value) {
-    match v {
-        Value::String(s) => {
-            if let Some(t) = Template::of(s) {
-                *v = Value::Template(Box::new(t));
+pub fn split_spec(spec: &Arc<TargetSpec>) -> anyhow::Result<SplitSpec> {
+    let Found {
+        references,
+        split,
+        any,
+    } = search_for(spec)?;
+    let spec = if split.is_empty() {
+        Arc::clone(spec)
+    } else {
+        let mut driver_spec = TargetSpec::clone(spec);
+        for (name, v) in split {
+            if let Some(option) = driver_spec.config.get_mut(name) {
+                *option = v;
             }
         }
-        Value::List(items) => items.iter_mut().for_each(split_value),
-        Value::Map(m) => m.values_mut().for_each(split_value),
-        _ => {}
-    }
+        Arc::new(driver_spec)
+    };
+    Ok(SplitSpec {
+        spec,
+        references,
+        any,
+    })
 }
 
-/// [`collect`] over `spec`'s options, a refusal said as its target's.
-fn collect_for(spec: &TargetSpec) -> anyhow::Result<Vec<DeferredRef>> {
-    collect(&spec.config, &spec.addr.package).map_err(|e| match e.downcast::<ReferenceRefused>() {
+/// [`search`] of `spec`'s options, a refusal said as its target's.
+fn search_for(spec: &TargetSpec) -> anyhow::Result<Found<'_>> {
+    #[cfg(test)]
+    SEARCHED.lock().expect("searched").push(spec.addr.clone());
+    search(&spec.config, &spec.addr.package).map_err(|e| match e.downcast::<ReferenceRefused>() {
         Ok(refused) => refused.of(&spec.addr),
         Err(e) => e.context(spec.addr.to_string()),
     })
 }
+
+/// The target of each [`search_for`] of this process: a second search of one
+/// target finds the same, so only a count shows it.
+#[cfg(test)]
+pub(crate) static SEARCHED: std::sync::Mutex<Vec<Addr>> = std::sync::Mutex::new(Vec::new());
 
 /// Whether any string anywhere in `config`, a map's keys included, contains a
 /// `${…}`.
@@ -355,10 +411,20 @@ pub(crate) fn path_key(key: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-fn walk(v: &Value, path: &str, pkg: &PkgBuf, out: &mut Vec<DeferredRef>) -> anyhow::Result<()> {
+/// Adds the references of `v` to `out`. Returns `v` with each string that holds
+/// one split, or `None` if there is no such string.
+fn walk(
+    v: &Value,
+    path: &str,
+    pkg: &PkgBuf,
+    out: &mut Vec<DeferredRef>,
+) -> anyhow::Result<Option<Value>> {
     match v {
         Value::String(s) => match read(s) {
-            Read::Template(t) => out.push(deferred_ref(&t, pkg, path)?),
+            Read::Template(t) => {
+                out.push(deferred_ref(&t, pkg, path)?);
+                return Ok(Some(Value::Template(Box::new(t))));
+            }
             Read::Unsplittable { opening } => {
                 return Err(ReferenceRefused::Unsplittable {
                     at: path.to_owned(),
@@ -371,32 +437,41 @@ fn walk(v: &Value, path: &str, pkg: &PkgBuf, out: &mut Vec<DeferredRef>) -> anyh
         },
         Value::Template(t) => out.push(deferred_ref(t, pkg, path)?),
         Value::List(items) => {
+            let mut split: Option<Vec<Value>> = None;
             for (i, item) in items.iter().enumerate() {
                 // The path is a diagnostic, so it is built only for the branches
                 // that actually contain a reference — a `deps` group of two
                 // hundred globbed entries would otherwise cost two hundred
                 // discarded `String`s per `get_def`, on every target, on a warm
                 // build.
-                if any_ref(item) {
-                    walk(item, &format!("{path}[{i}]"), pkg, out)?;
+                if any_ref(item)
+                    && let Some(v) = walk(item, &format!("{path}[{i}]"), pkg, out)?
+                    && let Some(at) = split.get_or_insert_with(|| items.clone()).get_mut(i)
+                {
+                    *at = v;
                 }
             }
+            return Ok(split.map(Value::List));
         }
         Value::Map(m) => {
+            let mut split = None;
             let mut keys: Vec<&String> = m.keys().collect();
             keys.sort_unstable();
             for k in keys {
                 check_key(k, path)?;
                 if let Some(item) = m.get(k)
                     && any_ref(item)
+                    && let Some(v) = walk(item, &format!("{path}.{}", path_key(k)), pkg, out)?
+                    && let Some(at) = split.get_or_insert_with(|| m.clone()).get_mut(k)
                 {
-                    walk(item, &format!("{path}.{}", path_key(k)), pkg, out)?;
+                    *at = v;
                 }
             }
+            return Ok(split.map(Value::Map));
         }
         _ => {}
     }
-    Ok(())
+    Ok(None)
 }
 
 /// What the references of one string name.
@@ -416,7 +491,7 @@ fn deferred_ref(t: &Template, pkg: &PkgBuf, path: &str) -> anyhow::Result<Deferr
             runtime.push(rr);
             continue;
         }
-        let kind = reference.kind().word();
+        let kind = reference.kind();
         // `TargetAddr::parse`, not a bare address parse: `|group` and `[filters]`
         // are how every other dep narrows a multi-output producer, and a
         // reference has exactly the same need.
@@ -430,54 +505,41 @@ fn deferred_ref(t: &Template, pkg: &PkgBuf, path: &str) -> anyhow::Result<Deferr
     }
     Ok(DeferredRef {
         raw: t.text().to_string(),
+        references: t.references().cloned().collect(),
         producers,
         runtime,
         path: path.to_string(),
     })
 }
 
-/// The edge one producer of a target's config gets.
-struct Edge<'a> {
-    producer: &'a Producer,
-    /// Where the run reads the value: the field, by its path in the config,
-    /// and which of the field's producers it is. Two references in one field
-    /// are two places, so swapping their contents moves the key. Another field
-    /// naming the same producer reads this edge's; the def hash holds the text
-    /// of both.
-    origin_id: String,
+/// Where the run reads the `i`th producer of `r`: the field, by its path in the
+/// config, and which of the field's producers it is. It is the id of the input
+/// that producer gets, and a pending `${src:}` field finds its staged file by
+/// it.
+///
+/// `credential` is set when `r` is in the declaration of a credential the
+/// target names, not in the target's own config: the position of that
+/// credential, since its paths are into another config.
+fn place(r: &DeferredRef, i: usize, credential: Option<usize>) -> String {
+    let from = credential.map_or_else(String::new, |n| format!("credential[{n}]|"));
+    let kind = r.producers.get(i).map_or("", |p| p.kind.word());
+    format!("{DEFERRED_ORIGIN_PREFIX}|{from}{kind}|{}|{i}", r.path)
 }
 
-/// The edges of `refs`: one per producer and kind, under the first field that
-/// names it.
+/// One input per place a producer of `refs` is named in, none merged with
+/// another that names the same one.
 ///
-/// Both the inputs and a pending `${src:}` field read their ids from here: a
-/// mismatch would leave the artifact staged and its path not found.
-///
-/// `credential` is set when the references are in the declaration of a
-/// credential the target names, not in the target's own config: the position
-/// of that credential, since its paths are into another config.
-fn edges(refs: &[DeferredRef], credential: Option<usize>) -> Vec<Edge<'_>> {
-    // Keyed on the *kind* as well as the address: each kind is its own cell.
-    // Deduping on the address alone silently dropped one of them the moment two
-    // kinds existed: `collect` sorts refs by their whole field text, so
-    // `"${read://a:b}"` sorts before `"${src://a:b}"`, the `read` edge won, and
-    // the artifact was never staged — with the winner depending on the
-    // surrounding literal characters. Keyed on `staged` alone, the same sort
-    // would let an unhashed `${runtime_read://a:b}` edge swallow the hashed
-    // `${read://a:b}` one, and the producer's content would silently leave the
-    // key of a target that asked for it to be in it (D11).
-    let mut seen: std::collections::BTreeSet<(String, &'static str)> =
-        std::collections::BTreeSet::new();
-    let from = credential.map_or_else(String::new, |n| format!("credential[{n}]|"));
+/// Merged, `a=X b=Y c=X` and `a=X b=Y c=Y` have the same inputs, and nothing in
+/// the key but a def hash that holds the addresses tells them apart. And which
+/// place kept the input was decided by the addresses, so a rename moved keys.
+/// A target is built and its value read once however many inputs name it.
+fn edges(refs: &[DeferredRef], credential: Option<usize>) -> Vec<Input> {
     let mut out = Vec::new();
     for r in refs {
         for (i, producer) in r.producers.iter().enumerate() {
-            let (kind, path) = (producer.kind, &r.path);
-            if seen.insert((producer.addr.to_string(), kind)) {
-                out.push(Edge {
-                    producer,
-                    origin_id: format!("{DEFERRED_ORIGIN_PREFIX}|{from}{kind}|{path}|{i}"),
-                });
+            // `deferred_ref` makes a producer of a kind that has a shape only.
+            if let Some(shape) = shape(producer.kind) {
+                out.push(input_of(producer, shape, place(r, i, credential)));
             }
         }
     }
@@ -489,7 +551,7 @@ fn edges(refs: &[DeferredRef], credential: Option<usize>) -> Vec<Edge<'_>> {
 /// `(hashed, not staged)`. See the module docs for why `runtime: true` would be
 /// wrong in two separate ways.
 pub fn inputs_for(refs: &[DeferredRef]) -> Vec<Input> {
-    inputs_of(edges(refs, None))
+    edges(refs, None)
 }
 
 /// The inputs a target gets through the credentials it names: `refs` of each,
@@ -504,7 +566,7 @@ pub fn inputs_through_credentials<'a>(
     refs.into_iter()
         .filter(|refs| refs.iter().any(|r| !r.producers.is_empty()))
         .enumerate()
-        .flat_map(|(n, refs)| inputs_of(edges(refs, Some(n))))
+        .flat_map(|(n, refs)| edges(refs, Some(n)))
         .collect()
 }
 
@@ -520,46 +582,27 @@ pub(crate) fn declared_origin(input: &Input) -> Option<&'static str> {
     input.origin.label()
 }
 
-fn inputs_of(edges: Vec<Edge<'_>>) -> Vec<Input> {
-    edges
-        .into_iter()
-        .map(|edge| {
-            let p = edge.producer;
-            let staged = p.kind == SRC;
-            // `${runtime_read://…}`: the fourth cell, `(not hashed, not
-            // staged)`. Unhashed is the whole point (I1); unstaged, because
-            // the host reads the bytes, and `runtime: false` also keeps the
-            // producer's `transitive` out of the consumer (I6). Never a
-            // credential: that predicate reads an annotation this edge does
-            // not carry.
-            let hashed = p.kind != RUNTIME_READ;
-            let mut annotations = BTreeMap::new();
-            if staged {
-                // The third cell: staged like a `deps` edge, but excluded from
-                // `collect_transitive_deps`. Writing `${src://tools:go}` asks for
-                // a path; it does not ask to inherit the producer's `transitive`
-                // environment — which `apply_transitive` would fold into this
-                // target's *def hash* from `std::env::var`, so a consumer's key
-                // would move with the host environment of a target it only
-                // wanted a filename from.
-                annotations.insert(DEFERRED_SRC_ANNOTATION.to_string(), String::new());
-            }
-            Input {
-                dep_name: String::new(),
-                r#ref: p.addr.clone(),
-                mode: InputMode::Standard,
-                origin_id: edge.origin_id,
-                annotations,
-                hashed,
-                runtime: staged,
-                origin: match p.kind {
-                    SRC => InputOrigin::Src,
-                    RUNTIME_READ => InputOrigin::RuntimeRead,
-                    _ => InputOrigin::Read,
-                },
-            }
-        })
-        .collect()
+fn input_of(producer: &Producer, shape: Shape, origin_id: String) -> Input {
+    let mut annotations = BTreeMap::new();
+    if shape.staged {
+        // The third cell: staged like a `deps` edge, but excluded from
+        // `collect_transitive_deps`. Writing `${src://tools:go}` asks for a
+        // path; it does not ask to inherit the producer's `transitive`
+        // environment — which `apply_transitive` would fold into this target's
+        // *def hash* from `std::env::var`, so a consumer's key would move with
+        // the host environment of a target it only wanted a filename from.
+        annotations.insert(DEFERRED_SRC_ANNOTATION.to_string(), String::new());
+    }
+    Input {
+        dep_name: String::new(),
+        r#ref: producer.addr.clone(),
+        mode: InputMode::Standard,
+        origin_id,
+        annotations,
+        hashed: shape.hashed,
+        runtime: shape.staged,
+        origin: shape.origin,
+    }
 }
 
 impl Engine {
@@ -576,37 +619,42 @@ impl Engine {
         spec: &crate::engine::provider::TargetSpec,
         driver: &str,
     ) -> anyhow::Result<Vec<DeferredRef>> {
-        // First, and before anything allocates: almost no target contains a
-        // `${` at all, and this runs for every target on every build including
-        // a full cache hit. One `memchr`-shaped pass per string leaf, no key
-        // sort, no path `String`, no tokenizing — and, critically, no
-        // `Driver::schema()`, which the derive rebuilds from scratch on every
-        // call (17 `DriverField`s for `exec`, 82 allocations and ~1.6 µs). Asking
-        // the schema before knowing there is anything to gate put that on the
-        // warm path of every workspace, including those using none of this.
-        let refs = collect_for(spec)?;
-        // `${OUT}` and `${SRC_*}` pass the pre-scan above, so the schema is
-        // still asked only once a reference has actually been found.
-        if refs.is_empty() {
-            return Ok(refs);
-        }
+        let refs = search_for(spec)?.references;
+        self.check_accepts(&spec.addr, driver, &refs)?;
+        Ok(refs)
+    }
+
+    /// Refuse `refs`, the references in `addr`'s options, if `driver` takes
+    /// none.
+    pub(crate) fn check_accepts(
+        &self,
+        addr: &Addr,
+        driver: &str,
+        refs: &[DeferredRef],
+    ) -> anyhow::Result<()> {
+        // This runs for every target on every build, a full cache hit included,
+        // and almost none has a reference. So `Driver::schema()` is asked only
+        // once there is one: the derive rebuilds it from scratch on every call
+        // (17 `DriverField`s for `exec`, 82 allocations and ~1.6 µs).
+        let Some(first) = refs.first() else {
+            return Ok(());
+        };
         let accepts = self
             .drivers_by_name
             .get(driver)
             .is_some_and(|d| d.driver.schema().accepts_deferred);
         if !accepts {
-            let r = refs.first().map(|r| r.raw.as_str()).unwrap_or_default();
+            let r = &first.raw;
             anyhow::bail!(
-                "{}: `{r}` is a deferred value, and the `{driver}` driver does not accept one. \
+                "{addr}: `{r}` is a deferred value, and the `{driver}` driver does not accept one. \
                  Either the field is not deferrable, or this plugin was built before deferred \
                  values existed — a plugin that predates them would decode the reference as a \
                  literal and run the target with that text as the value, so heph refuses it here \
                  instead. Rebuild the plugin against this heph, or move the value into a field \
-                 that takes one",
-                spec.addr
+                 that takes one"
             );
         }
-        Ok(refs)
+        Ok(())
     }
 
     /// Resolve every reference on a def, ready for `RunRequest.deferred`.
@@ -660,14 +708,12 @@ impl Engine {
         runtime: hplugin::driver::RuntimeValues<'_>,
     ) -> anyhow::Result<BTreeMap<String, DeferredValue>> {
         let mut values: BTreeMap<String, DeferredValue> = BTreeMap::new();
-        // The staged input of a `${src://…}` is found by the id of the edge
-        // that was made for it, which may be another field's.
-        let edges = if refs.iter().any(DeferredRef::needs_sandbox) {
-            edges(refs, None)
-        } else {
-            Vec::new()
-        };
         for r in refs {
+            // Two fields with one text have one value: their inputs stage the
+            // same files in the same place.
+            if values.contains_key(&r.raw) {
+                continue;
+            }
             // A field naming a `${src://…}` cannot be finished here: the path
             // exists only once the artifact is staged, and under FUSE the
             // sandbox root is redirected after this runs. Hand it on whole,
@@ -681,9 +727,7 @@ impl Engine {
                     r.raw.clone(),
                     DeferredValue::NeedsSandbox {
                         reads: r
-                            .producers
-                            .iter()
-                            .filter(|p| hcore::template::is_value_kind(p.kind))
+                            .values()
                             .filter_map(|p| {
                                 by_addr
                                     .get(&p.addr.to_string())
@@ -693,13 +737,9 @@ impl Engine {
                         srcs: r
                             .producers
                             .iter()
-                            .filter(|p| p.kind == SRC)
-                            .filter_map(|p| {
-                                edges
-                                    .iter()
-                                    .find(|e| e.producer.kind == SRC && e.producer.addr == p.addr)
-                                    .map(|e| (p.addr.to_string(), e.origin_id.clone()))
-                            })
+                            .enumerate()
+                            .filter(|(_, p)| p.kind == ReferenceKind::Src)
+                            .map(|(i, p)| (p.addr.to_string(), place(r, i, None)))
                             .collect(),
                     },
                 );
@@ -751,11 +791,7 @@ impl Engine {
     ) -> anyhow::Result<BTreeMap<String, String>> {
         let mut by_addr: BTreeMap<String, String> = BTreeMap::new();
         for r in refs {
-            for p in r
-                .producers
-                .iter()
-                .filter(|p| hcore::template::is_value_kind(p.kind))
-            {
+            for p in r.values() {
                 // One value per address whichever kind named it: `${read://a:b}`
                 // and `${runtime_read://a:b}` are the same bytes, and only the
                 // key differs.
@@ -763,7 +799,7 @@ impl Engine {
                 if by_addr.contains_key(&key) {
                     continue;
                 }
-                let origin = if p.kind == RUNTIME_READ {
+                let origin = if p.kind == ReferenceKind::RuntimeRead {
                     InputOrigin::RuntimeRead
                 } else {
                     InputOrigin::Read
@@ -1362,7 +1398,12 @@ mod tests {
             ),
             ("esc", s("$${read://a:b}")),
         ]));
-        let split = split_spec(&spec).expect("split");
+        let SplitSpec {
+            spec: split,
+            references,
+            any,
+        } = split_spec(&spec).expect("split");
+        assert!(any);
         let is_template = |v: &Value| matches!(v, Value::Template(_));
         match (&split.config["run"], &split.config["env"]) {
             (Value::List(run), Value::Map(env)) => {
@@ -1376,14 +1417,21 @@ mod tests {
             Value::Map(env) => assert!(!is_template(&env["X"])),
             other => panic!("{other:?}"),
         }
-        // Reading the split form again finds the same.
+        // The split form holds the same references, and has nothing to split.
         assert_eq!(
-            collect(&split.config, &pkg()).expect("split"),
-            collect(&spec.config, &pkg()).expect("text")
+            references,
+            collect(&spec.config, &pkg()).expect("the text's")
         );
+        let again = split_spec(&split).expect("split already");
+        assert_eq!(again.references, references);
+        assert!(Arc::ptr_eq(&again.spec, &split));
         // Nothing to split: the spec itself, not a copy.
-        let plain = spec_of(cfg(&[("run", s("${VAR} $${read://a:b}"))]));
-        assert!(Arc::ptr_eq(&plain, &split_spec(&plain).expect("plain")));
+        for (text, any) in [("${VAR} $${read://a:b}", true), ("$VAR", false)] {
+            let plain = spec_of(cfg(&[("run", s(text))]));
+            let split = split_spec(&plain).expect("plain");
+            assert!(Arc::ptr_eq(&plain, &split.spec), "{text}");
+            assert_eq!(split.any, any, "{text}");
+        }
     }
 
     /// A word heph does not know is text, in a value and in a key: the driver
@@ -1398,7 +1446,7 @@ mod tests {
         ] {
             let map = Value::Map(HashMap::from([(text.to_owned(), s(text))]));
             let spec = spec_of(cfg(&[("env", map.clone()), (text, Value::List(vec![map]))]));
-            let split = split_spec(&spec).expect(text);
+            let split = split_spec(&spec).expect(text).spec;
             assert!(Arc::ptr_eq(&spec, &split), "{text}");
         }
     }
@@ -1455,7 +1503,8 @@ mod tests {
         for k in ["$${read://a:b}", "${VAR}", "a${", "${read:"] {
             let inner = Value::Map(HashMap::from([(k.to_owned(), s("v"))]));
             let spec = spec_of(cfg(&[("a", Value::List(vec![inner]))]));
-            assert!(Arc::ptr_eq(&spec, &split_spec(&spec).expect(k)), "{k}");
+            let split = split_spec(&spec).expect(k).spec;
+            assert!(Arc::ptr_eq(&spec, &split), "{k}");
         }
     }
 
@@ -1524,13 +1573,23 @@ mod tests {
     }
 
     #[test]
-    fn one_producer_named_twice_is_one_edge() {
+    fn one_producer_named_twice_has_an_input_per_place() {
+        let list = Value::List(vec![s("${read://infra:x}"), s("${read://infra:x}")]);
         let refs = collect(
-            &cfg(&[("a", s("${read://infra:x}")), ("b", s("${read://infra:x}"))]),
+            &cfg(&[("b", list), ("a", s("${read://infra:x} ${read://infra:x}"))]),
             &pkg(),
         )
         .expect("collect");
-        assert_eq!(inputs_for(&refs).len(), 1);
+        let ids: Vec<_> = inputs_for(&refs).into_iter().map(|i| i.origin_id).collect();
+        assert_eq!(
+            ids,
+            [
+                "option|read|a|0",
+                "option|read|a|1",
+                "option|read|b[0]|0",
+                "option|read|b[1]|0",
+            ],
+        );
     }
 
     /// Two references in one field are read in two places: under one id,
@@ -1587,10 +1646,10 @@ mod tests {
         assert_eq!(inputs_for(&one)[0].origin_id, "option|read|role|0");
     }
 
-    /// One `${src://…}` in two fields is one edge, staged under one id: both
-    /// fields find the staged file by it.
+    /// One `${src://…}` in two fields is two inputs, and each field finds the
+    /// staged file by its own, also beside a `${read://…}` of the same target.
     #[test]
-    fn a_src_reference_in_two_fields_is_found_by_its_edges_id() {
+    fn a_src_reference_in_two_fields_is_found_by_its_own_id() {
         let def = TargetDef {
             addr: hmodel::htaddr::parse_addr("//p:t").expect("addr"),
             ..Default::default()
@@ -1598,21 +1657,23 @@ mod tests {
         let refs = collect(
             &cfg(&[
                 ("a", s("${src://t:tool} build")),
-                ("b", s("run ${src://t:tool}")),
+                ("b", s("run ${read://t:tool} ${src://t:tool}")),
             ]),
             &pkg(),
         )
         .expect("collect");
-        let edges = inputs_for(&refs);
-        assert_eq!(edges.len(), 1);
-        let out = Engine::render_deferred(&def, &refs, &BTreeMap::new(), rt(None)).expect("render");
-        assert_eq!(out.len(), 2);
-        for (field, value) in &out {
-            let DeferredValue::NeedsSandbox { srcs, .. } = value else {
-                panic!("{field}: {value:?}");
-            };
-            assert_eq!(srcs["//t:tool"], edges[0].origin_id, "{field}");
-        }
+        let ids: Vec<_> = inputs_for(&refs).into_iter().map(|i| i.origin_id).collect();
+        assert_eq!(ids, ["option|src|a|0", "option|read|b|0", "option|src|b|1"]);
+        let read = BTreeMap::from([("//t:tool".to_owned(), "v".to_owned())]);
+        let out = Engine::render_deferred(&def, &refs, &read, rt(None)).expect("render");
+        let srcs: Vec<_> = out
+            .iter()
+            .map(|(field, value)| match value {
+                DeferredValue::NeedsSandbox { srcs, .. } => srcs["//t:tool"].as_str(),
+                DeferredValue::Ready(_) => panic!("{field}: {value:?}"),
+            })
+            .collect();
+        assert_eq!(srcs, ["option|src|a|0", "option|src|b|1"]);
     }
 
     /// The cell that matters. `runtime: true` would merge the producer's
@@ -1774,12 +1835,30 @@ mod tests {
                 i.origin_id
             );
             assert_eq!(i.r#ref.r#ref.format(), "//infra:version", "{text}");
-            assert!(has_runtime_read(&refs), "{text}");
         }
-        // The marker's predicate is about the kind, not about any reference.
-        let read = collect(&cfg(&[("run", s("${read://infra:v}"))]), &pkg()).expect("read");
-        assert!(!has_runtime_read(&read));
-        assert!(!has_runtime_read(&[]));
+    }
+
+    /// A credential may reference only what becomes a hashed input of its
+    /// consumer: a kind that does not is refused, by that and by no list.
+    #[test]
+    fn a_credential_refuses_every_reference_no_key_holds() {
+        let cred = hmodel::htaddr::parse_addr("//auth:c").expect("addr");
+        let check = |text: &str| {
+            let refs = collect(&cfg(&[("role", s(text))]), &pkg()).expect(text);
+            refuse_in_credential(&refs, &cred)
+        };
+        for text in ["${read://p:a}", "${src://p:a}", "${resource}", "plain"] {
+            check(text).expect(text);
+        }
+        for text in [
+            "${runtime_read://p:a}",
+            "${resource:cpu}",
+            "${endpoint:debug}",
+        ] {
+            let err = check(&format!("${{read://p:a}}-{text}")).expect_err(text);
+            let refused = format!("a credential refuses `{text}`, whose value is in no cache key");
+            assert!(err.to_string().contains(&refused), "{err:#}");
+        }
     }
 
     /// D11: a `${read:}` and a `${runtime_read:}` of one producer are two cells,

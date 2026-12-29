@@ -1,6 +1,6 @@
 //! What ending an engine does to the processes its plugins started, with a
-//! real library: two engines that load it share one copy of its code, and so
-//! one record of what it started.
+//! real library: two engines that load it share one copy of its code, but each
+//! has its own record of what it started for that one.
 //!
 //! The library is `fixture/process_plugin.rs`, an example of this crate. Cargo
 //! builds it when all of the crate's tests are run, but not for
@@ -43,10 +43,10 @@ struct Loaded {
 }
 
 /// The language server's case: it opens its next engine before it ends the one
-/// that runs. The library keeps the first engine's supervisor handle, so what
-/// it starts for the second is reported through the first one's.
+/// that runs. Each engine has a connection of its own to the library, which
+/// reports what it starts over the one it starts it for.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_plugins_processes_end_with_the_last_engine_that_loaded_it() {
+async fn a_plugins_processes_end_with_the_engine_that_loaded_it() {
     let _alone = ONE_AT_A_TIME.lock().await;
     let plugin = Plugin::new("process_plugin");
     let mut first = load(&plugin, None);
@@ -54,12 +54,11 @@ async fn a_plugins_processes_end_with_the_last_engine_that_loaded_it() {
 
     first.engine.close().await;
     drop(first.engine);
+    first.process.assert_ended();
     assert!(second.process.answers(), "it is the second engine's");
-    assert!(first.process.answers(), "nobody knows that it is not");
 
     second.engine.close().await;
     drop(second.engine);
-    first.process.assert_ended();
     second.process.assert_ended();
 
     // The code is still loaded, and starts over with the next engine.

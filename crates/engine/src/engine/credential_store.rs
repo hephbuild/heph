@@ -51,7 +51,13 @@ const STORE_FORMAT: u32 = 2;
 /// every key (`credential_keys_golden.rs` pins them): a moved key is a
 /// forced re-acquire, and a format bump already forces one by refusing the
 /// old entries.
-const KEY_FORMAT: u32 = 1;
+///
+/// The key names the entry's file, so an entry under another format's key is
+/// never found.
+///
+/// 2: what a key says of the credential's inputs is made of the records of the
+/// `k4` cache key.
+const KEY_FORMAT: u32 = 2;
 
 /// Material and its skew margin are the presenter seam's types: a presenter
 /// plugin reads the same `Material` the store writes.
@@ -1561,6 +1567,31 @@ mod tests {
             a, c,
             "material minted under one root identity must not be served to another"
         );
+    }
+
+    /// The key as [`KEY_FORMAT`] 1 made it, written out: an entry an older
+    /// heph left there is valid in itself, and is not served.
+    #[test]
+    fn an_entry_under_a_key_of_format_1_is_not_found() {
+        use std::hash::{Hash as _, Hasher as _};
+        let (addr, config, parent) = ("//auth:cloud", "exec(cloud)", "parent-1");
+        let mut h = xxhash_rust::xxh3::Xxh3Default::new();
+        1u32.hash(&mut h);
+        addr.hash(&mut h);
+        config.hash(&mut h);
+        parent.hash(&mut h);
+        let old = format!("{:016x}", h.finish());
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = CredentialStore::new(dir.path());
+        let now = SystemTime::now();
+        store
+            .put(&old, addr, config, &[], &material(Some(3600), now), now)
+            .expect("put");
+        assert!(store.get(&old, now).is_some(), "a valid entry");
+
+        let key = resolution_key(addr, config, &[parent.to_string()]);
+        assert!(store.get(&key, now).is_none(), "found under {key}");
     }
 
     #[test]

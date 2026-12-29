@@ -245,8 +245,6 @@ impl ManagedDriver for Driver {
         } = &def;
         let mut h = Xxh3::new();
         h.update(&CREATE_FORMAT_VERSION.to_le_bytes());
-        h.update(addr.format().as_bytes());
-        h.update(b"\0");
         // How many deps, not which: each one's record in the key binds its
         // files' bytes and staged paths, which name the entries, and the
         // `|group` and `[filters]` that pick them. The run sees nothing of

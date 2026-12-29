@@ -27,6 +27,7 @@ use hplugin::driver::{
 use hplugin::htspec::Spec;
 use htemplate::{TEMPLATE_FORMAT_VERSION, render};
 use std::collections::BTreeMap;
+use std::hash::Hash as _;
 use std::sync::Arc;
 use xxhash_rust::xxh3::Xxh3;
 
@@ -136,19 +137,18 @@ impl hplugin::driver::Driver for Driver {
         let mut h = Xxh3::new();
         h.update(DEF_FORMAT);
         h.update(&TEMPLATE_FORMAT_VERSION.to_le_bytes());
-        h.update(req.target_spec.addr.format().as_bytes());
         hash_field(&mut h, out.as_bytes());
         h.update(&[u8::from(*executable)]);
         // Not `src`: its record in the key binds the template's bytes, and the
         // `|group` and `[filters]` that pick the file. The run names the
         // address only in errors, and a failure is never cached.
-        // The *unresolved* text: a `${read:}` producer's bytes reach `hashin`
-        // through the edge the host appends, so the def stays computable
-        // without building anything — and a plain value hashes exactly as it
-        // did before `vars` became deferrable.
+        // Unresolved: a `${read:}` producer's bytes reach `hashin` through the
+        // edge the host appends, so the def stays computable without building
+        // anything. That edge also says which place they fill, so the hash of
+        // a value holds no address, and it delimits itself.
         for (k, v) in vars {
             hash_field(&mut h, k.as_bytes());
-            hash_field(&mut h, v.raw().as_bytes());
+            v.hash(&mut h);
         }
         let hash = format!("{:016x}", h.digest()).into_bytes();
         let out = out.clone();

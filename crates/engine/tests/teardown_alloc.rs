@@ -210,7 +210,7 @@ fn walk_without_reference_allocates_nothing() {
         ..TargetSpec::default()
     });
     let allocs = allocs_during(|| {
-        let split = deferred::split_spec(&spec).expect("nothing to refuse");
+        let split = deferred::split_spec(&spec).expect("nothing to refuse").spec;
         assert!(Arc::ptr_eq(&split, &spec));
         references::check_transitive(&spec.transitive, true).expect("nothing to refuse");
     });

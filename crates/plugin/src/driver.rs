@@ -2848,9 +2848,8 @@ pub struct Resources {
 }
 
 /// `2^53`: an `f64` holds every integer up to here exactly, and none above it
-/// reliably. `starlark_to_rust` turns an int that does not fit an `i32`
-/// into a float, so a float that is an exact integer up to here is read as
-/// that integer.
+/// reliably. A float that is an exact integer up to here, as a computed amount
+/// may be (`4 * 0.5`), is read as that integer.
 const MAX_EXACT_INT_FLOAT: f64 = 9_007_199_254_740_992.0;
 
 impl Resources {
@@ -2894,9 +2893,8 @@ impl Resources {
     /// ([`parse`](Self::parse)).
     ///
     /// A number is kept as its decimal text. A float that is an exact integer
-    /// up to 2^53 counts as that integer, because the BUILD-file bridge hands
-    /// an int that does not fit 32 bits over as a float; an integral float
-    /// above 2^53 is refused, since it may not be what was written.
+    /// up to 2^53 counts as that integer; an integral float above 2^53 is
+    /// refused, since it may not be what was written.
     pub fn from_value(v: &Value) -> anyhow::Result<Self> {
         let map = match v {
             Value::Null() => return Ok(Self::default()),
@@ -3644,7 +3642,7 @@ mod resources_tests {
         Ok(d.declared(pool).expect("declared"))
     }
 
-    /// `starlark_to_rust` hands `2**31` and up over as floats.
+    /// A float that is a whole number is an amount like that number.
     #[test]
     fn integral_floats_parse_as_ints() {
         for p in [31, 40, 53] {
@@ -5104,8 +5102,9 @@ mod schema_slot_tests {
 /// Not cosmetic: `heph inspect def` prints a driver's `raw_def` verbatim, so
 /// without this, retyping `run` from `Vec<String>` to `Vec<Deferred<String>>`
 /// would turn `["sh", "-c", …]` into `[{"raw":"sh"}, …]` for every exec and bash
-/// target — a silent shape change for anything parsing that output. The `Hash`
-/// impl below carries the same invariant for the cache key.
+/// target — a silent shape change for anything parsing that output. A def hash
+/// is not made of that shape: it holds addresses, and `Hash` below leaves them
+/// out.
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(transparent)]
 pub struct Deferred<T> {
@@ -5136,16 +5135,16 @@ impl<T> Deferred<T> {
     }
 }
 
-/// Delegates to the raw text, so a def hash is **byte-identical** to what it was
-/// before the field's type changed.
+/// By its parts, a `${read://…}` and a `${src://…}` without their address: heph
+/// makes each a hashed input whose record in the key binds the content to its
+/// place, so renaming a producer rebuilds nothing
+/// ([`hash_text`](hcore::references::hash_text) has the bytes).
 ///
-/// This is the invariant that makes retyping an existing field safe. Without it
-/// every target of that driver invalidates on upgrade, and a mixed fleet —
-/// laptops on N−1, CI on N, one shared remote — double-populates the remote for
-/// the whole workspace. The `runner` field carries exactly this invariant already.
+/// It is not what a `String` hashes to, a text without a reference included. So
+/// retyping a field moves the def hash of every target of the driver.
 impl<T> std::hash::Hash for Deferred<T> {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.raw.hash(state);
+        hcore::references::hash_text(&self.raw, state);
     }
 }
 
@@ -5230,7 +5229,6 @@ pub trait Driver: Send + Sync {
     ///
     /// True makes the engine build the target's def while it builds a
     /// consumer's, so it is asked of the driver, before any def is at hand.
-    /// It does not cross the `stabby` plugin ABI, where it is always false.
     fn forwards_transitive(&self) -> bool {
         false
     }

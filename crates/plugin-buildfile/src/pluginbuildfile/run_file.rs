@@ -629,13 +629,28 @@ impl<'v> starlark::values::StarlarkValue<'v> for ProviderNativeFn {
         let positional: Vec<htvalue::Value> = optional
             .iter()
             .flatten()
-            .map(starlark_to_rust)
+            .enumerate()
+            .map(|(i, v)| {
+                starlark_to_rust(v).map_err(|refused| {
+                    let param = self.signature.positional.get(i);
+                    refused.at(|path| match param.or(self.signature.variadic.as_ref()) {
+                        Some(p) => format!("{}: argument `{}{path}`", self.display, p.name),
+                        None => format!("{}: positional argument {}{path}", self.display, i + 1),
+                    })
+                })
+            })
             .collect::<anyhow::Result<_>>()
             .map_err(starlark::Error::new_other)?;
         let named: HashMap<String, htvalue::Value> = args
             .names_map()?
             .iter()
-            .map(|(k, v)| Ok((k.as_str().to_string(), starlark_to_rust(v)?)))
+            .map(|(k, v)| {
+                let k = k.as_str();
+                let v = starlark_to_rust(v).map_err(|refused| {
+                    refused.at(|path| format!("{}: argument `{k}{path}`", self.display))
+                })?;
+                Ok((k.to_string(), v))
+            })
             .collect::<anyhow::Result<_>>()
             .map_err(starlark::Error::new_other)?;
 
@@ -1501,12 +1516,58 @@ pub(crate) struct PackageEval<'a> {
 /// workspace-relative path and the digest of the text evaluated.
 type SourceFile = (Arc<str>, [u8; 16]);
 
+/// A value that [`starlark_to_rust`] refuses.
+#[derive(Debug)]
+pub(crate) struct Refused {
+    /// Which part of the value it is about, as written behind the value's
+    /// name: `.PORT[3]`. Empty for the value itself.
+    path: String,
+    why: anyhow::Error,
+}
+
+impl Refused {
+    /// The same, of the value that has this one at `step`.
+    fn inside(mut self, step: &str) -> Self {
+        self.path.insert_str(0, step);
+        self
+    }
+
+    /// The error, behind the place that `place` makes of the path.
+    fn at(self, place: impl FnOnce(&str) -> String) -> anyhow::Error {
+        self.why.context(place(&self.path))
+    }
+}
+
+impl From<anyhow::Error> for Refused {
+    fn from(why: anyhow::Error) -> Self {
+        let path = String::new();
+        Self { path, why }
+    }
+}
+
+/// The step to the value of `key`: `.key`, or `["a key"]` for one that isn't an
+/// identifier.
+fn key_step(key: &str) -> String {
+    let part = |c: char| c == '_' || c.is_ascii_alphanumeric();
+    if key.chars().all(part) && !key.is_empty() && !key.starts_with(|c: char| c.is_ascii_digit()) {
+        format!(".{key}")
+    } else {
+        format!("[{key:?}]")
+    }
+}
+
+/// [`starlark_to_rust`] for the value of the argument `name`: an error says
+/// where in it the fault is, as `` `name.key[3]` ``.
+fn starlark_field(name: &str, v: &Value) -> anyhow::Result<htvalue::Value> {
+    starlark_to_rust(v).map_err(|refused| refused.at(|path| format!("`{name}{path}`")))
+}
+
 /// Unsupported starlark value types (not str/bool/int/float/list/dict) are a
 /// BUILD-file authoring error (e.g. passing a namespace or a native function
 /// value where a plain value is expected) — never a programming error, so
 /// this must return an error rather than panic: it runs inside the LSP, which
 /// must survive a malformed BUILD file rather than crash the whole server.
-pub(crate) fn starlark_to_rust(v: &Value) -> anyhow::Result<htvalue::Value> {
+pub(crate) fn starlark_to_rust(v: &Value) -> Result<htvalue::Value, Refused> {
     if v.is_none() {
         return Ok(htvalue::Value::Null());
     }
@@ -1519,8 +1580,16 @@ pub(crate) fn starlark_to_rust(v: &Value) -> anyhow::Result<htvalue::Value> {
         return Ok(htvalue::Value::Bool(b));
     }
 
-    if let Some(i) = v.unpack_i32() {
-        return Ok(htvalue::Value::Int(i as i64));
+    // An error is an int that does not fit; `None` is no int.
+    match i64::unpack_value(*v) {
+        Ok(Some(i)) => return Ok(htvalue::Value::Int(i)),
+        Ok(None) => {}
+        Err(_over_i64) => {
+            return match u64::unpack_value(*v) {
+                Ok(Some(u)) => Ok(htvalue::Value::Uint(u)),
+                Ok(None) | Err(_) => Err(over_64_bits(v).into()),
+            };
+        }
     }
 
     if let Ok(Some(UnpackFloat(f))) = UnpackFloat::unpack_value(*v) {
@@ -1531,8 +1600,9 @@ pub(crate) fn starlark_to_rust(v: &Value) -> anyhow::Result<htvalue::Value> {
         return Ok(htvalue::Value::List(
             l.content()
                 .iter()
-                .map(starlark_to_rust)
-                .collect::<anyhow::Result<_>>()?,
+                .enumerate()
+                .map(|(i, v)| starlark_to_rust(v).map_err(|e| e.inside(&format!("[{i}]"))))
+                .collect::<Result<_, Refused>>()?,
         ));
     }
 
@@ -1543,26 +1613,45 @@ pub(crate) fn starlark_to_rust(v: &Value) -> anyhow::Result<htvalue::Value> {
             .iter()
             .map(|(k, val)| {
                 let Some(k) = k.unpack_str() else {
-                    anyhow::bail!(
+                    return Err(Refused::from(anyhow::anyhow!(
                         "dict key {} is a {}; config dict keys must be strings",
                         k,
                         k.get_type()
-                    );
+                    )));
                 };
-                Ok((k.to_string(), starlark_to_rust(&val)?))
+                let val = starlark_to_rust(&val).map_err(|e| e.inside(&key_step(k)))?;
+                Ok((k.to_string(), val))
             })
-            .collect::<anyhow::Result<_>>()?;
+            .collect::<Result<_, Refused>>()?;
         return Ok(htvalue::Value::Map(map));
     }
 
-    Err(anyhow::anyhow!(
+    Err(Refused::from(anyhow::anyhow!(
         "unsupported starlark value type: {} (expected None/str/bool/int/float/list/dict)",
         v.get_type()
-    ))
+    )))
+}
+
+/// The refusal of a whole number no [`htvalue::Value`] holds. A float would
+/// hold it rounded, which is another number than the one written.
+fn over_64_bits(v: &Value) -> anyhow::Error {
+    /// The most characters of the number the message repeats.
+    const SHOWN: usize = 40;
+    let number = v.to_string();
+    let range = format!(
+        "a whole number is at least {} and at most {}",
+        i64::MIN,
+        u64::MAX
+    );
+    if number.chars().count() > SHOWN {
+        let start: String = number.chars().take(SHOWN).collect();
+        return anyhow::anyhow!("{start}… does not fit 64 bits: {range}. Write it as text");
+    }
+    anyhow::anyhow!("{number} does not fit 64 bits: {range}. Write it as text: \"{number}\"")
 }
 
 /// Returns `path` prefixed with the current package and lexically normalized
-/// (e.g. `"./src/main.rs"` from pkg `"foo/bar"` becomes `"foo/bar/src/main.rs"`).
+/// (e.g.`"./src/main.rs"` from pkg `"foo/bar"` becomes `"foo/bar/src/main.rs"`).
 /// If `abs` is true, returns `path` unchanged; at the workspace root the package
 /// prefix is empty but the path is still normalized. Errors when a `..` segment
 /// would escape the workspace root.
@@ -1809,18 +1898,19 @@ fn starlark_module(builder: &mut GlobalsBuilder) {
                 "transitive" => {
                     // Parsed after the loop: whether a `${param:…}` in it is
                     // refused depends on `params`, which may come later.
-                    transitive_raw = starlark_to_rust(value)?;
+                    transitive_raw = starlark_field("transitive", value)?;
                 }
                 "approval" => {
-                    approval =
-                        approval_from(starlark_to_rust(value)?).with_context(|| "approval")?;
+                    let value = starlark_field("approval", value)?;
+                    approval = approval_from(value).with_context(|| "approval")?;
                 }
                 "doc" => meta_values[0] = Some(*value),
                 "params" => meta_values[1] = Some(*value),
                 "attach" => meta_values[2] = Some(*value),
                 "endpoints" => meta_values[3] = Some(*value),
                 key => {
-                    config.insert(key.to_string(), starlark_to_rust(value)?);
+                    let value = starlark_field(key, value)?;
+                    config.insert(key.to_string(), value);
                 }
             }
         }
@@ -1994,7 +2084,8 @@ fn starlark_module(builder: &mut GlobalsBuilder) {
                     }
                 }
                 key => {
-                    kwargs.insert(key.to_string(), starlark_to_rust(value)?);
+                    let value = starlark_field(key, value)?;
+                    kwargs.insert(key.to_string(), value);
                 }
             }
         }
@@ -5225,6 +5316,136 @@ target(
         format!("{err:#}")
     }
 
+    /// The borders of what a whole number may be, each exact: `Int` up to
+    /// `i64::MAX`, `Uint` above it. A float stays one, however whole.
+    #[test]
+    fn whole_numbers_arrive_exactly() {
+        use htvalue::Value::{Float, Int, Uint};
+        for (expr, want) in [
+            ("5", Int(5)),
+            ("2147483647", Int(2_147_483_647)),
+            ("2147483648", Int(2_147_483_648)),
+            ("9007199254740993", Int(9_007_199_254_740_993)),
+            ("9223372036854775807", Int(i64::MAX)),
+            ("9223372036854775808", Uint(9_223_372_036_854_775_808)),
+            ("18446744073709551615", Uint(u64::MAX)),
+            ("-2147483649", Int(-2_147_483_649)),
+            ("-9223372036854775808", Int(i64::MIN)),
+            ("2147483648.0", Float(2_147_483_648.0)),
+            ("1e3", Float(1000.0)),
+        ] {
+            let content = format!(
+                r#"target(name = "t", driver = "d", n = {expr}, l = [{expr}], m = {{"k": {expr}}})"#
+            );
+            let config = run_target_config(&content);
+            assert_eq!(config.get("n"), Some(&want), "{expr}");
+            let list = htvalue::Value::List(vec![want.clone()]);
+            assert_eq!(config.get("l"), Some(&list), "[{expr}]");
+            let map = htvalue::Value::Map([("k".to_string(), want)].into());
+            assert_eq!(config.get("m"), Some(&map), "{{k: {expr}}}");
+        }
+    }
+
+    /// A whole number over 64 bits is refused wherever a BUILD file hands one
+    /// over, with the line and the field it is in.
+    #[test]
+    fn whole_numbers_over_64_bits_are_refused() {
+        const OVER: &str = "18446744073709551616";
+        const UNDER: &str = "-9223372036854775809";
+        let why = |n: &str| {
+            format!(
+                "{n} does not fit 64 bits: a whole number is at least -9223372036854775808 and \
+                 at most 18446744073709551615. Write it as text: \"{n}\""
+            )
+        };
+        for (call, field, n) in [
+            (
+                format!(r#"target(name = "t", driver = "d", size = {OVER})"#),
+                "`size`: ",
+                OVER,
+            ),
+            (
+                format!(r#"target(name = "t", driver = "d", size = {UNDER})"#),
+                "`size`: ",
+                UNDER,
+            ),
+            (
+                format!(r#"target(name = "t", driver = "d", resources = {{"cpu": {OVER}}})"#),
+                "`resources.cpu`: ",
+                OVER,
+            ),
+            (
+                format!(r#"target(name = "t", driver = "d", args = [1, 2, 3, {OVER}])"#),
+                "`args[3]`: ",
+                OVER,
+            ),
+            (
+                format!(r#"target(name = "t", driver = "d", deps = [{{}}, {{"a": [{OVER}]}}])"#),
+                "`deps[1].a[0]`: ",
+                OVER,
+            ),
+            // Quoted where it would read as another path.
+            (
+                format!(r#"target(name = "t", driver = "d", env = {{"a.b": {{"": {OVER}}}}})"#),
+                r#"`env["a.b"][""]`: "#,
+                OVER,
+            ),
+            (
+                format!(
+                    r#"heph.core.matrix(axes = {{"n": [1, {OVER}]}}, cell = lambda n: target(name = "t%s" % n, driver = "d", env = {{"PORT": n}}))"#
+                ),
+                "`env.PORT`: ",
+                OVER,
+            ),
+            (
+                format!(
+                    "def f(args = [1, {OVER}]): target(name = 't', driver = 'd', args = args)\nf()"
+                ),
+                "`args[1]`: ",
+                OVER,
+            ),
+            (
+                format!(r#"target(name = "t", driver = "d", transitive = {{"env": {OVER}}})"#),
+                "`transitive.env`: ",
+                OVER,
+            ),
+            (
+                format!(r#"target(name = "t", driver = "d", approval = {{"notice": {OVER}}})"#),
+                "`approval.notice`: ",
+                OVER,
+            ),
+            (
+                format!(r#"provider_state(provider = "p", size = {OVER})"#),
+                "`size`: ",
+                OVER,
+            ),
+            (
+                format!("heph.fs.glob({OVER})"),
+                "heph.fs.glob: argument `pattern`: ",
+                OVER,
+            ),
+            (
+                format!(r#"heph.fs.glob("*", exclude = {OVER})"#),
+                "heph.fs.glob: argument `exclude`: ",
+                OVER,
+            ),
+            (
+                format!(r#"heph.fs.glob("*", exclude = ["a", {OVER}])"#),
+                "heph.fs.glob: argument `exclude[1]`: ",
+                OVER,
+            ),
+        ] {
+            let err = run_target_config_err(&format!("# a comment\n{call}"));
+            let want = format!("{field}{}", why(n));
+            assert!(err.contains(&want), "{call}: {err}");
+            assert!(err.contains("mypkg/BUILD:2:"), "{call}: {err}");
+        }
+        // A number as long as a page is not repeated.
+        let long = run_target_config_err(r#"target(name = "t", driver = "d", size = 1 << 4000)"#);
+        assert!(long.contains("… does not fit 64 bits"), "{long}");
+        assert!(long.len() < 2000, "{long}");
+    }
+
     /// `resources` as a BUILD file writes it, through `target()`'s
     /// `starlark_to_rust` and into the SDK helper a driver's `parse` calls.
     #[test]
@@ -5274,7 +5495,16 @@ target(
             (r#"{"cpu": {"n": 1}}"#, Fails),
             (r#"{"cpu": 2147483648}"#, Pool("cpu", (1 << 31) * M)),
             (r#"{"cpu": 1099511627776}"#, Pool("cpu", (1 << 40) * M)),
-            (r#"{"cpu": 18446744073709551616}"#, Fails),
+            // 2^53 + 1, which no float holds.
+            (
+                r#"{"gpu": 9007199254740993}"#,
+                Pool("gpu", 9_007_199_254_740_993),
+            ),
+            (r#"{"gpu": 18446744073709551615}"#, Pool("gpu", u64::MAX)),
+            (
+                r#"{"cpu": 18446744073709551616}"#,
+                BridgeRefuses("does not fit 64 bits"),
+            ),
             (r#"{"cpu": float("nan")}"#, Fails),
             (r#"{"cpu": float("inf")}"#, Fails),
             (r#"{"cpu": 1e30}"#, Fails),

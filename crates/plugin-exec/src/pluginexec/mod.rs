@@ -5,6 +5,7 @@ mod spec;
 
 use anyhow::Context;
 use async_trait::async_trait;
+use hcore::case_clash::CaseNames;
 use hcore::debug_hash::DebugHasher;
 use hcore::hasync::Cancellable;
 use hdriver_support::driver_managed::{ManagedRunRequest, ManagedRunResponse};
@@ -113,9 +114,9 @@ struct TargetDef {
     /// Declared `support_files`, normalized. Hashed for the same reason as
     /// `outputs` — they are packed into the target's artifact set.
     pub support_files: Vec<Path>,
-    /// Unresolved like `run`, and for the same reason. `Deferred`'s `Hash` is its
-    /// raw text, so a def with no reference hashes as it did when this was a
-    /// `String` map.
+    /// Unresolved like `run`, and for the same reason. `Deferred`'s `Hash` leaves
+    /// out which target a `${read://…}` or a `${src://…}` names: the key binds
+    /// the content to its place.
     pub env: BTreeMap<String, hplugin::driver::Deferred<String>>,
     /// Host snapshots only: a name the target (or a dependency's hashed
     /// transitive `Pass`) passes, with the host value read at parse. A
@@ -304,7 +305,8 @@ fn sorted_by_group(m: HashMap<String, Vec<String>>) -> Vec<(String, Vec<String>)
 // What an input's `origin_id` starts with: `<prefix>|<group>`. The run reads
 // a group's inputs as one set, so they share an id and nothing in it says
 // where the target lists each. No prefix holds a `|`, so an id reads one way
-// whatever the group's name holds.
+// whatever the group's name holds. A hash-only kind leaves the group out
+// ([`origin_id`]).
 //
 // This driver gives each prefix to one kind of input, hashed or not: staging
 // learns from the id which inputs the key holds. There is one exception, made
@@ -325,7 +327,15 @@ const TRANSITIVE_TOOL: &str = "transitive_tool";
 const TRANSITIVE_RUNTIME_TOOL: &str = "transitive_runtime_tool";
 
 /// The `origin_id` of the inputs of `group` that `prefix` is the kind of.
+///
+/// Without the group's name for the hash-only kinds: a run is shown neither
+/// their files nor the name, so all of them are one set and renaming a group
+/// moves no key. `Input::dep_name` still has the name.
 fn origin_id(prefix: &str, group: &str) -> String {
+    let group = match prefix {
+        HASH_DEP | TRANSITIVE_HASH_DEP => "",
+        _ => group,
+    };
     format!("{prefix}|{group}")
 }
 
@@ -704,6 +714,17 @@ fn refs_label(inputs: &[&Input]) -> String {
         label.push_str(&format!(" and {more} more"));
     }
     label
+}
+
+/// ` of <target>`, for the input that brought the staged `file`, or nothing.
+/// It lists the inputs, so it is for an error only.
+fn tool_of(inputs: &[hdriver_support::driver_managed::ManagedRunInput], file: &str) -> String {
+    let brought = inputs.iter().find(|m| {
+        let rel = std::path::Path::new(file).strip_prefix(&m.unpack_root);
+        let listed = m.input.artifact.content.entry_paths().unwrap_or_default();
+        rel.is_ok_and(|rel| listed.iter().any(|path| path == rel))
+    });
+    brought.map_or_else(String::new, |m| format!(" of {}", m.input.source_addr))
 }
 
 fn render_shell_init(run: &[String]) -> anyhow::Result<String> {
@@ -1186,6 +1207,15 @@ fn spec_path_to_target_path(
         codegen_tree: codegen.clone(),
         collect: true,
     })
+}
+
+/// What tells two declared paths apart, to sort them by.
+fn kind_and_text(content: &Content) -> (u8, &str) {
+    match content {
+        Content::FilePath(p) => (0, p),
+        Content::DirPath(p) => (1, p),
+        Content::Glob(p) => (2, p),
+    }
 }
 
 fn decode_path(opts: &hplugin::config::Options) -> anyhow::Result<Vec<String>> {
@@ -1834,7 +1864,8 @@ impl hdriver_support::driver_managed::ManagedDriver for Driver {
             InputOrigin::HashDeps,
             true,
             false,
-            &read_only_groups,
+            // Nothing of these is staged, so nothing is linked read-only.
+            &Default::default(),
         )
         .context(OptionContext { key: "hash_deps" })?;
         let runtime_dep_inputs = build_dep_inputs(
@@ -1916,11 +1947,14 @@ impl hdriver_support::driver_managed::ManagedDriver for Driver {
             })
             .collect::<anyhow::Result<BTreeMap<String, Vec<Path>>>>()?;
 
-        let support_files = spec
+        let mut support_files = spec
             .support_files
             .iter()
             .map(|p| spec_path_to_target_path(p, &pkg, &CodegenMode::None))
             .collect::<anyhow::Result<Vec<_>>>()?;
+        // A set: no run is shown their order, so it moves no key. That of
+        // `out` does, since `$OUT` lists a group's paths as declared.
+        support_files.sort_by(|a, b| kind_and_text(&a.content).cmp(&kind_and_text(&b.content)));
 
         // Never on exec's own def: it reaches no hash, no env, argv or LIST
         // file, and no sandbox mkdir (D19). Only the engine's def carries it.
@@ -2463,8 +2497,9 @@ impl Driver {
             // to the same list file. The engine holds each output to 1 file: at link
             // (engine/link.rs) when its declaration counts them, else at run
             // over its artifacts (`Engine::inputs_result_exec`).
-            let mut linked: std::collections::HashSet<std::ffi::OsString> =
-                std::collections::HashSet::new();
+            let mut linked: HashMap<OsString, String> = HashMap::new();
+            // `Fmt` and `fmt` are two names, of which a Mac holds one.
+            let mut names = CaseNames::default();
             for (group, inputs) in &def.tool_group_inputs {
                 let tool_key = tool_key(group);
                 // `$TOOL_<G>_ROOT`: each tool's package directory in the tree
@@ -2569,9 +2604,24 @@ impl Driver {
                         entry.push_str(bin_path_str);
                     }
 
-                    if !linked.insert(filename) {
+                    if linked.contains_key(&filename) {
                         continue;
                     }
+                    if let Err(clash) = names.add(filename.as_bytes().to_vec()) {
+                        let first = linked
+                            .iter()
+                            .find(|(name, _)| name.to_string_lossy() == clash.first)
+                            .map(|(_, file)| tool_of(&req.inputs, file));
+                        let places = [first.unwrap_or_default(), tool_of(&req.inputs, &file_path)];
+                        anyhow::bail!(
+                            "the folder of the target's tools {}",
+                            clash.held_in(
+                                [&places[0], &places[1]],
+                                "do not take both as tools of one target"
+                            )
+                        );
+                    }
+                    linked.insert(filename, file_path.clone());
                     #[cfg(unix)]
                     std::os::unix::fs::symlink(&file_path, &bin_path)
                         .with_context(|| format!("symlink tool {file_path:?} -> {bin_path:?}"))?;
@@ -5423,17 +5473,13 @@ mod tests {
         Ok(())
     }
 
-    /// **The invariant that makes retyping `run` safe.**
+    /// A change of how `run` is hashed invalidates every exec and bash target in
+    /// every workspace on upgrade, and a mixed fleet (laptops on N−1, CI on N,
+    /// one shared remote) double-populates the remote for the whole workspace.
     ///
-    /// `run` went from `Vec<String>` to `Vec<Deferred<String>>`. If that moved the
-    /// def hash, every exec and bash target in every workspace would invalidate on
-    /// upgrade — and a mixed fleet (laptops on N−1, CI on N, one shared remote)
-    /// would double-populate the remote for the whole workspace.
-    ///
-    /// The digest is pinned to a constant rather than compared against a `String`
-    /// version, because the point is that it does not move *at all*: a comparison
-    /// against something that also changed would pass while both drifted. Update
-    /// this only alongside a deliberate `EXEC_DEF_FORMAT_VERSION` bump.
+    /// The digest is pinned to a constant: a comparison against something that
+    /// also changed would pass while both drifted. Update this only alongside a
+    /// deliberate `EXEC_DEF_FORMAT_VERSION` bump, or a new key format.
     #[test]
     fn the_def_hash_of_a_reference_free_run_is_pinned() {
         use std::hash::{Hash as _, Hasher as _};
@@ -5445,22 +5491,9 @@ mod tests {
         def.hash(&mut h);
         assert_eq!(
             format!("{:016x}", h.finish()),
-            "d1190213987d3ea9",
-            "retyping `run` must not move the def hash — see the doc comment"
+            "36a0157aac6b31af",
+            "the def hash of a `run` moved — see the doc comment"
         );
-
-        // …and the reason it does not: `Vec<T>` hashes a length prefix then each
-        // element, and `Deferred<String>` hashes as the `String` it holds. The two
-        // together are what make the pinned digest above the pre-change one.
-        let mut a = Xxh3Default::new();
-        vec!["sh".to_string(), "-c".to_string()].hash(&mut a);
-        let mut b = Xxh3Default::new();
-        vec![
-            D::<String>::new("sh".to_string()),
-            D::<String>::new("-c".to_string()),
-        ]
-        .hash(&mut b);
-        assert_eq!(a.finish(), b.finish());
     }
 
     /// A fully populated exec spec — every hashed field set — at a fixed address.
@@ -5833,7 +5866,8 @@ mod tests {
 
     /// One id per (kind, group), whatever the group's name holds: a hashed and
     /// an unhashed input never share one, nor a merged one and the target's
-    /// own. Every input goes by the name of its group.
+    /// own. Every input goes by the name of its group. A hash-only kind has one
+    /// id for all its groups, as a run cannot see which it is in.
     #[test]
     fn an_origin_id_is_of_one_kind_and_one_group() -> anyhow::Result<()> {
         use hplugin::driver::sandbox::{Dep, Mode, Sandbox, Tool};
@@ -5906,13 +5940,18 @@ mod tests {
         );
 
         let mut kinds: HashMap<&str, _> = HashMap::new();
+        let mut hash_only_names = std::collections::BTreeSet::new();
         for i in &inputs {
+            let hash_only = i.hashed && !i.runtime;
+            if hash_only {
+                hash_only_names.insert(i.dep_name.as_str());
+            }
             let kind = (
                 i.origin.label(),
                 matches!(i.mode, InputMode::Tool),
                 i.hashed,
                 i.runtime,
-                i.dep_name.as_str(),
+                (!hash_only).then_some(i.dep_name.as_str()),
             );
             assert_eq!(
                 *kinds.entry(&i.origin_id).or_insert(kind),
@@ -5921,9 +5960,11 @@ mod tests {
                 i.origin_id
             );
         }
-        // Own deps, hash deps, runtime deps and tools; merged deps of each
-        // (hash, runtime) and tools of each hash.
-        assert_eq!(kinds.len(), groups.len() * (4 + 4 + 2));
+        // Own deps, runtime deps and tools; merged deps of each (hash, runtime)
+        // but hash-only, and tools of each hash. Then own and merged hash-only
+        // deps, whose names are kept beside the id.
+        assert_eq!(kinds.len(), groups.len() * (3 + 3 + 2) + 2);
+        assert_eq!(hash_only_names, groups.into_iter().collect());
         Ok(())
     }
 
@@ -5944,7 +5985,7 @@ mod tests {
         Ok(())
     }
 
-    const EXEC_DEF_GOLDEN_POPULATED: &str = r#"exec parse: f1fc277eba179fb9
+    const EXEC_DEF_GOLDEN_POPULATED: &str = r#"exec parse: 832910459c0c779
   dep|sdk //tools/go:sdk hashed=true runtime=true {}
   dep|srcs //app:a hashed=true runtime=true {}
   dep|srcs //app:b hashed=true runtime=true {}
@@ -5954,7 +5995,7 @@ mod tests {
   tool| //tools:yq hashed=true runtime=true {"read_only": "true", "stage_per_file": "true", "unpack_root": "tools"}
   tool|cc //toolchain:gcc hashed=true runtime=true {"read_only": "true", "stage_per_file": "true", "unpack_root": "tools"}
   runner //tools/devenv:runner hashed=true runtime=false {}
-exec apply_transitive: f365ab36edbd818e
+exec apply_transitive: 9f0935cc252e0c96
   dep|sdk //tools/go:sdk hashed=true runtime=true {}
   dep|srcs //app:a hashed=true runtime=true {}
   dep|srcs //app:b hashed=true runtime=true {}
@@ -5967,11 +6008,11 @@ exec apply_transitive: f365ab36edbd818e
   transitive_tool|node //tools/node:node hashed=true runtime=true {"read_only": "true", "stage_per_file": "true", "unpack_root": "tools"}
   transitive_dep|lib //lib:mods hashed=true runtime=true {}
   transitive_runtime_dep|lib //lib:rt_only hashed=false runtime=true {}
-  transitive_hash_dep|lib //lib:hash_only hashed=true runtime=false {}
-exec+coreutils parse: 574b5c0f9125ac13
-exec+coreutils apply_transitive: a3774218652d6cc5
-bash parse: f1fc277eba179fb9
-bash apply_transitive: f365ab36edbd818e
+  transitive_hash_dep| //lib:hash_only hashed=true runtime=false {}
+exec+coreutils parse: c4cc106cbcbf7fbe
+exec+coreutils apply_transitive: 469da4292adf9c42
+bash parse: 832910459c0c779
+bash apply_transitive: 9f0935cc252e0c96
 "#;
 
     /// `entrypoint = False` is no flag at all: the golden's exec and bash def
@@ -6007,7 +6048,7 @@ bash apply_transitive: f365ab36edbd818e
             let mut config = golden_populated_config();
             config.insert("entrypoint".to_string(), Value::Bool(false));
             let def = parse(driver(), config).await?;
-            assert_eq!(String::from_utf8_lossy(&def.hash), "f1fc277eba179fb9");
+            assert_eq!(String::from_utf8_lossy(&def.hash), "832910459c0c779");
             assert!(def.entrypoint.is_none());
             let json = serde_json::to_string(&def)?;
             assert!(!json.contains("entrypoint"), "{json}");
@@ -6853,6 +6894,38 @@ bash apply_transitive: f365ab36edbd818e
         )]))
         .await?;
         assert_ne!(with_a.hash, with_b.hash);
+        Ok(())
+    }
+
+    /// The order support files are declared in is in neither def, nor in the
+    /// hash. That of a group's outputs is: `$OUT` lists them in it.
+    #[tokio::test]
+    async fn support_files_are_a_set_and_outputs_a_list() -> anyhow::Result<()> {
+        use hcore::htvalue::Value;
+        let parse = async |key: &str, paths: &[&str]| {
+            let paths = paths.iter().map(|p| Value::String((*p).to_owned()));
+            parse_with(HashMap::from([(
+                key.to_owned(),
+                Value::List(paths.collect()),
+            )]))
+            .await
+        };
+        let one = parse("support_files", &["b*", "d/", "c", "a"]).await?;
+        let two = parse("support_files", &["a", "b*", "c", "d/"]).await?;
+        assert_eq!(one.hash, two.hash);
+        let texts = |paths: &[Path]| -> Vec<String> {
+            paths.iter().map(|p| p.content.to_string()).collect()
+        };
+        assert_eq!(texts(&one.support_files).len(), 4);
+        assert_eq!(texts(&one.support_files), texts(&two.support_files));
+        assert_eq!(
+            texts(&one.def::<TargetDef>().support_files),
+            texts(&one.support_files)
+        );
+
+        let one = parse("out", &["b", "a"]).await?;
+        let two = parse("out", &["a", "b"]).await?;
+        assert_ne!(one.hash, two.hash);
         Ok(())
     }
 
@@ -8137,7 +8210,7 @@ bash apply_transitive: f365ab36edbd818e
         let off = parse_and_apply_transitive(&Driver::new_exec(), sandbox).await?;
         assert_eq!(
             String::from_utf8_lossy(&off.hash),
-            "5c91d58c23b71a63",
+            "f75235aee8afe197",
             "the toolbox-off transitive def hash must not move"
         );
         Ok(())

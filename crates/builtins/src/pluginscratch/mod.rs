@@ -18,6 +18,7 @@
 //! disagree about a slot's `access` or `version`, and the addr gives packages,
 //! visibility and `heph query revdeps` for free.
 
+use crate::raw_file::hash_field;
 use anyhow::Context as _;
 use async_trait::async_trait;
 use hcore::hasync::Cancellable;
@@ -301,14 +302,17 @@ impl hplugin::driver::Driver for Driver {
         // precisely because a target's outputs must be identical whether its
         // scratch is warm, cold, or absent. Folding this in would mean a `version`
         // bump rebuilt the world for no correctness gain.
+        //
+        // Not the address either, though it says which cache this is: the
+        // engine's store takes it from the target, never from this hash.
         let mut h = Xxh3::new();
-        h.update(req.target_spec.addr.format().as_bytes());
-        h.update(def.path.as_bytes());
-        h.update(def.env.as_bytes());
-        h.update(def.access.as_str().as_bytes());
-        h.update(def.version.as_bytes());
+        hash_field(&mut h, def.path.as_bytes());
+        hash_field(&mut h, def.env.as_bytes());
+        hash_field(&mut h, def.access.as_str().as_bytes());
+        hash_field(&mut h, def.version.as_bytes());
         h.update(&[def.remote as u8]);
-        h.update(def.max_size.as_deref().unwrap_or("").as_bytes());
+        // Unset is empty here: an empty `max_size` is refused.
+        hash_field(&mut h, def.max_size.as_deref().unwrap_or("").as_bytes());
         let hash = format!("{:016x}", h.digest()).into_bytes();
 
         Ok(ParseResponse {
@@ -635,10 +639,35 @@ mod tests {
         }
     }
 
-    /// Two declarations differing only in package are different caches; the addr
-    /// is the identity, which is what gives packages namespacing for free.
+    /// Two declarations whose fields are one text cut in other places are two
+    /// declarations.
     #[tokio::test]
-    async fn the_addr_is_part_of_the_def_hash() {
+    async fn fields_do_not_run_together_in_the_def_hash() {
+        for (a, b) in [
+            (
+                &[("path", s("c")), ("env", s("GOCACHE"))][..],
+                &[("path", s("cGO")), ("env", s("CACHE"))][..],
+            ),
+            (
+                &[("path", s("c")), ("env", s("Aexclusive"))][..],
+                &[
+                    ("path", s("c")),
+                    ("env", s("A")),
+                    ("access", s("exclusive")),
+                    ("version", s("exclusive")),
+                ][..],
+            ),
+        ] {
+            let hash = |pairs| async move { parse_def(pairs, "n").await.expect("parse").hash };
+            assert_ne!(hash(a).await, hash(b).await, "{a:?} and {b:?}");
+        }
+    }
+
+    /// Two declarations differing only in package are different caches, which
+    /// the engine's store tells apart by their address. The def hash holds the
+    /// declaration alone.
+    #[tokio::test]
+    async fn the_addr_is_not_in_the_def_hash() {
         use hplugin::driver::Driver as _;
         let mk = |pkg: &str| {
             let spec = hplugin::provider::TargetSpec {
@@ -665,7 +694,7 @@ mod tests {
                     .hash
             }
         };
-        assert_ne!(mk("go").await, mk("rust").await);
+        assert_eq!(mk("go").await, mk("rust").await);
     }
 
     /// Resolving a declaration directly is legal — the engine executes any target

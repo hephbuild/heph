@@ -1,9 +1,8 @@
-//! An engine with a real plugin library: over which interface it is loaded, and that nothing else
-//! depends on that.
+//! An engine with a real plugin library.
 //!
 //! The libraries are examples of this crate, in `fixture/`. Cargo builds them when all of the crate's
-//! tests are run, but not for `--test protocol_library` alone: `cargo build -p engine --examples
-//! --features plugin-protocol` first, and after a change to them.
+//! tests are run, but not for `--test protocol_library` alone: `cargo build -p engine --examples`
+//! first, and after a change to them.
 
 #[path = "../support/mod.rs"]
 pub(super) mod support;
@@ -35,7 +34,10 @@ use support::{Plugin, Process, socket};
 /// socket pair could inherit it, and then that socket never ends.
 pub(super) static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// The kinds of the plugin in `fixture/every`, as a manifest has them.
+/// The library of the plugin in `fixture/every`.
+pub(super) const LIBRARY: &str = "every_kind";
+
+/// The kinds of that plugin, as a manifest has them.
 pub(super) const KINDS: &[&str] = &[
     "providers",
     "drivers",
@@ -51,21 +53,11 @@ fn engine(root: &Path) -> Engine {
     Engine::new(Config::for_tests(root)).expect("an engine")
 }
 
-/// The entry through which `plugin` was loaded: its function says so in its signature.
-fn entry(engine: &Engine, plugin: &str) -> String {
-    let functions = engine.functions();
-    let mut says = functions.iter().filter(|(of, ..)| of == plugin);
-    let (.., signature) = says.next().expect("its function");
-    let (_, entry) = signature.split_once('(').expect("a signature");
-    let (entry, _) = entry.split_once(':').expect("an argument");
-    entry.to_owned()
-}
-
-/// Loads the library `library` as the plugin `every`, whose runs are noted in the file `ran` of `root`.
-fn loaded(library: &str, root: &Path) -> Engine {
+/// Loads the library as the plugin `every`, whose runs are noted in the file `ran` of `root`.
+fn loaded(root: &Path) -> Engine {
     let mut engine = engine(root);
     let ran = root.join("ran").display().to_string();
-    Plugin::new(library)
+    Plugin::new(LIBRARY)
         .register(&mut engine, "every", KINDS, [("ran", ran.into())])
         .expect("a plugin");
     engine
@@ -126,27 +118,15 @@ pub(super) fn ran(root: &Path) -> String {
     ran
 }
 
+/// A library with neither entry is refused as that.
 #[tokio::test(flavor = "multi_thread")]
-async fn protocol_a_library_is_loaded_over_the_new_interface_if_it_has_that() {
-    let _alone = ONE_AT_A_TIME.lock().await;
-    for (library, over) in [
-        ("both_entries", "new_entry"),
-        ("todays_entry", "todays_entry"),
-    ] {
-        let root = hcore::fsutil::tempdir().expect("tempdir");
-        assert_eq!(entry(&loaded(library, root.path()), "every"), over);
-    }
-}
-
-/// A library with neither entry is refused in today's words.
-#[tokio::test(flavor = "multi_thread")]
-async fn protocol_a_library_that_is_no_plugin_is_refused_as_today() {
+async fn protocol_a_library_that_is_no_plugin_is_refused() {
     let _alone = ONE_AT_A_TIME.lock().await;
     let root = hcore::fsutil::tempdir().expect("tempdir");
     let refused = Plugin::new("no_entry").register(&mut engine(root.path()), "every", KINDS, []);
     let refused = format!("{:#}", refused.expect_err("it is no plugin"));
-    assert!(refused.contains("load plugin library "), "{refused}");
-    assert!(refused.contains("it reports no ABI version"), "{refused}");
+    let why = "is not a usable heph plugin: it is a shared library, but not one of a heph plugin.";
+    assert!(refused.contains(why), "{refused}");
 }
 
 /// Of three, each says for itself what to do. A refusal stays typed, and nothing is said around it.
@@ -154,7 +134,7 @@ async fn protocol_a_library_that_is_no_plugin_is_refused_as_today() {
 async fn protocol_every_plugin_that_does_not_load_says_why() {
     let _alone = ONE_AT_A_TIME.lock().await;
     let root = hcore::fsutil::tempdir().expect("tempdir");
-    let [text, later, fails] = ["no_entry", "later_entry", "both_entries"].map(Plugin::new);
+    let [text, later, fails] = ["no_entry", "later_entry", LIBRARY].map(Plugin::new);
     let library = text.dir.path().join(&text.library);
     std::fs::write(&library, "no library").expect("a text");
     let at = |plugin: &Plugin, name| plugin.dir.path().join(format!("{name}.json"));
@@ -210,19 +190,34 @@ async fn protocol_every_plugin_that_does_not_load_says_why() {
 #[test]
 fn protocol_a_heph_that_holds_something_back_loads_as_an_older_one() {
     let child = "protocol_load::protocol_in_a_heph_that_holds_assets_back";
-    for (value, says) in [
+    // A wrong value is said right after `refused: `, so of no plugin.
+    for (var, value, says) in [
         (
+            "HEPH_PROTOCOL_WITHOUT",
             "plugin.assets",
             "reading asset \"note\": the plugin's connection cannot carry `plugin.assets`",
         ),
         (
+            "HEPH_PROTOCOL_WITHOUT",
             "nothing_like_it",
-            "HEPH_PROTOCOL_WITHOUT names \"nothing_like_it\"",
+            "refused: HEPH_PROTOCOL_WITHOUT names \"nothing_like_it\", which is not a feature this \
+             heph provides. It provides: ",
+        ),
+        (
+            "HEPH_PROTOCOL_WITHOUT",
+            "plugin.assets,",
+            "refused: HEPH_PROTOCOL_WITHOUT is \"plugin.assets,\", which has an empty name in it.",
+        ),
+        (
+            "HEPH_PROTOCOL_MAX",
+            "900",
+            "refused: HEPH_PROTOCOL_MAX is \"900\", which is not a protocol number this heph \
+             speaks. Use one from ",
         ),
     ] {
         let run = std::process::Command::new(std::env::current_exe().expect("this test"))
             .args([child, "--exact", "--ignored", "--nocapture"])
-            .env("HEPH_PROTOCOL_WITHOUT", value)
+            .env(var, value)
             .output()
             .expect("it runs");
         let out = String::from_utf8_lossy(&run.stdout).into_owned();
@@ -237,33 +232,24 @@ fn protocol_a_heph_that_holds_something_back_loads_as_an_older_one() {
 #[ignore = "run by the test above, with its environment"]
 async fn protocol_in_a_heph_that_holds_assets_back() {
     let root = hcore::fsutil::tempdir().expect("tempdir");
-    let library = Plugin::new("both_entries");
+    let library = Plugin::new(LIBRARY);
     let refused = library.register(&mut engine(root.path()), "every", KINDS, []);
     println!("refused: {:#}", refused.expect_err("it reads an asset"));
 }
 
-/// Over both interfaces, every component has the same name and declares the same.
+/// Every component has the name that it has linked in, and a driver declares the same.
 #[tokio::test(flavor = "multi_thread")]
-async fn protocol_every_kind_is_registered_as_over_todays_interface() {
+async fn protocol_every_kind_is_registered() {
     let _alone = ONE_AT_A_TIME.lock().await;
-    let registered = |library| {
-        let root = hcore::fsutil::tempdir().expect("tempdir");
-        let engine = loaded(library, root.path());
-        let plugins = engine.plugins();
-        let every = plugins.iter().find(|plugin| plugin.name == "every");
-        let mut every = serde_json::to_value(every.expect("the plugin")).expect("JSON");
-        // It names the directory of the library.
-        every.as_object_mut().expect("an object").remove("source");
-        let schema = |name: &str| format!("{:?}", engine.driver_schema(name));
-        (
-            every,
-            DRIVERS.map(|name| schema(&format!("every.{name}"))),
-            engine.remote_cache_kinds(),
-        )
-    };
-    let (new, schemas, kinds) = registered("both_entries");
+    let root = hcore::fsutil::tempdir().expect("tempdir");
+    let engine = loaded(root.path());
+    let plugins = engine.plugins();
+    let every = plugins.iter().find(|plugin| plugin.name == "every");
+    let mut every = serde_json::to_value(every.expect("the plugin")).expect("JSON");
+    // It names the directory of the library.
+    every.as_object_mut().expect("an object").remove("source");
     assert_eq!(
-        new,
+        every,
         serde_json::json!({
             "name": "every",
             "provider": "every",
@@ -277,21 +263,25 @@ async fn protocol_every_kind_is_registered_as_over_todays_interface() {
             "sources": ["every.obtains"],
         })
     );
-    assert_eq!((new, schemas, kinds), registered("todays_entry"));
+    let other = hcore::fsutil::tempdir().expect("tempdir");
+    let linked_in = linked_in(other.path());
+    for name in DRIVERS.map(|name| format!("every.{name}")) {
+        let schema = linked_in.driver_schema(&name).expect("its schema");
+        let loaded = engine.driver_schema(&name).expect("its schema");
+        assert_eq!(format!("{loaded:?}"), format!("{schema:?}"), "{name}");
+    }
 }
 
 /// What a plugin says about credentials arrives too: heph refuses a plugin that has only that.
 #[tokio::test(flavor = "multi_thread")]
 async fn protocol_a_declaration_without_a_component_is_refused() {
     let _alone = ONE_AT_A_TIME.lock().await;
-    for library in ["both_entries", "todays_entry"] {
-        let root = hcore::fsutil::tempdir().expect("tempdir");
-        let only = [("only", "credentials".into())];
-        let refused = Plugin::new(library).register(&mut engine(root.path()), "every", KINDS, only);
-        let refused = format!("{:#}", refused.expect_err("it has no component"));
-        let why = "returned only a credential declaration";
-        assert!(refused.contains(why), "{library}: {refused}");
-    }
+    let root = hcore::fsutil::tempdir().expect("tempdir");
+    let only = [("only", "credentials".into())];
+    let refused = Plugin::new(LIBRARY).register(&mut engine(root.path()), "every", KINDS, only);
+    let refused = format!("{:#}", refused.expect_err("it has no component"));
+    let why = "returned only a credential declaration";
+    assert!(refused.contains(why), "{refused}");
 }
 
 /// Whatever the one kind is that a plugin has, it loads, is listed without a provider, and is not in
@@ -299,12 +289,8 @@ async fn protocol_a_declaration_without_a_component_is_refused() {
 #[tokio::test(flavor = "multi_thread")]
 async fn protocol_a_plugin_needs_no_provider() {
     let _alone = ONE_AT_A_TIME.lock().await;
-    let kinds = KINDS.iter().filter(|kind| **kind != "providers");
-    for (library, &kind) in ["both_entries", "todays_entry"]
-        .iter()
-        .flat_map(|library| kinds.clone().map(move |kind| (library, kind)))
-    {
-        let of = format!("{kind} of {library}");
+    for &kind in KINDS.iter().filter(|kind| **kind != "providers") {
+        let of = format!("a plugin with {kind}");
         let root = hcore::fsutil::tempdir().expect("tempdir");
         let mut engine = engine(root.path());
         // The name of its target comes from the plugin's function, if it has that.
@@ -315,7 +301,7 @@ async fn protocol_a_plugin_needs_no_provider() {
         let build = format!("target(name = {name}, driver = \"maker.makes\", needs = \"\")");
         write_p(root.path(), &build);
         reads_build_files(&mut engine);
-        let library = Plugin::new(library);
+        let library = Plugin::new(LIBRARY);
         let ran = root.path().join("ran").display().to_string();
         let plugins = [("every", kind), ("maker", "drivers")].map(|(name, only)| {
             let options = [("only", only.into()), ("ran", ran.clone().into())];
@@ -366,12 +352,37 @@ async fn protocol_a_plugin_needs_no_provider() {
     }
 }
 
+/// Whatever the two are called. Nothing of the plugin is left in the engine.
+#[tokio::test(flavor = "multi_thread")]
+async fn protocol_a_plugin_with_two_providers_is_refused() {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let root = hcore::fsutil::tempdir().expect("tempdir");
+    let mut engine = engine(root.path());
+    let library = Plugin::new(LIBRARY);
+    let refused = library.register(&mut engine, "every", KINDS, [("twice", true.into())]);
+    let refused = refused.expect_err("it has two");
+    let at = library.dir.path().join(&library.library);
+    assert_eq!(
+        format!("{refused:#}"),
+        format!(
+            "plugin \"every\" test ({}) is not a usable heph plugin: it has two providers named `every`. \
+             Use another release of \"every\", or report this to its author. If you build it yourself, \
+             correct it and rebuild it.",
+            at.display()
+        )
+    );
+    let refused = refused.downcast_ref::<Refused>();
+    assert_eq!(refused.expect("a refusal").reason.code(), "broken");
+    assert!(engine.plugins().iter().all(|it| it.name != "every"));
+    assert!(!engine.drivers_by_name.contains_key("every.makes"));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn protocol_one_library_can_be_two_plugins() {
     let _alone = ONE_AT_A_TIME.lock().await;
     let root = hcore::fsutil::tempdir().expect("tempdir");
     let mut engine = engine(root.path());
-    let library = Plugin::new("both_entries");
+    let library = Plugin::new(LIBRARY);
     let ran = root.path().join("ran").display().to_string();
     let plugins = ["one", "two"].map(|name| {
         let named = library.named(name, KINDS, [("ran", ran.clone().into())]);
@@ -380,26 +391,21 @@ async fn protocol_one_library_can_be_two_plugins() {
     engine.register_plugins(&plugins).expect("two plugins");
     let engine = Arc::new(engine);
     for name in ["one", "two"] {
-        assert_eq!(entry(&engine, name), "new_entry");
         let made = made(engine.clone(), &format!("//{name}:user")).await;
         assert_eq!(made, format!("//{name}:user;//{name}:dep;"));
     }
 }
 
-/// What was built over one interface is in the cache for the other: both give a target the same key.
-/// So a user's cache outlives the change of the interface, and a heph without the new one shares it.
+/// The next heph loads the plugin anew, and finds in the cache what this one built.
 #[tokio::test(flavor = "multi_thread")]
-async fn protocol_a_target_has_the_same_key_over_both_interfaces() {
+async fn protocol_a_second_engine_runs_nothing_again() {
     let _alone = ONE_AT_A_TIME.lock().await;
-    let (new, today) = ("both_entries", "todays_entry");
-    for (first, then) in [(new, today), (today, new)] {
-        let root = hcore::fsutil::tempdir().expect("tempdir");
-        let root = root.path();
-        for (library, runs) in [(first, "dep user "), (first, ""), (then, "")] {
-            let made = made(Arc::new(loaded(library, root)), "//every:user").await;
-            assert_eq!(made, "//every:user;//every:dep;");
-            assert_eq!(ran(root), runs, "{library} after {first}");
-        }
+    let root = hcore::fsutil::tempdir().expect("tempdir");
+    let root = root.path();
+    for (engine, runs) in [("the first", "dep user "), ("the second", "")] {
+        let made = made(Arc::new(loaded(root)), "//every:user").await;
+        assert_eq!(made, "//every:user;//every:dep;");
+        assert_eq!(ran(root), runs, "{engine}");
     }
 }
 
@@ -434,7 +440,7 @@ async fn key(engine: &Arc<Engine>, addr: &str) -> (String, String, Vec<String>) 
     (def, meta.hashin, realize)
 }
 
-/// Over the new interface, a run is told the hash of an input's content exactly when a driver that is
+/// Over the interface, a run is told the hash of an input's content exactly when a driver that is
 /// linked in is: when the key of its target holds it. All inputs of a target have one id here, so each
 /// is told by itself and not by its id. The keys are the same whatever a run is told.
 #[tokio::test(flavor = "multi_thread")]
@@ -465,14 +471,14 @@ async fn protocol_a_run_is_told_the_hashes_that_a_linked_in_one_is() {
     }
 
     let mut keys = Vec::new();
-    for of in ["linked in", "both_entries", "todays_entry"] {
+    for (of, made_in) in [
+        ("linked in", linked_in as fn(&Path) -> _),
+        ("loaded", loaded),
+    ] {
         let root = hcore::fsutil::tempdir().expect("tempdir");
         let root = root.path();
         write_p(root, &build);
-        let mut engine = match of {
-            "linked in" => linked_in(root),
-            library => loaded(library, root),
-        };
+        let mut engine = made_in(root);
         reads_build_files(&mut engine);
         let engine = Arc::new(engine);
         let mut hashes = BTreeMap::new();
@@ -493,32 +499,24 @@ async fn protocol_a_run_is_told_the_hashes_that_a_linked_in_one_is() {
                 false => format!("{dep} none\n"),
             };
             let hashed = needs.split_whitespace();
+            let hashed = hashed.map(|dep| line(dep, told.contains(&dep)));
             let unhashed = unhashed.split_whitespace();
-            let mut want: Vec<_> = match of {
-                // On purpose: it says every hash, as it always has, until it is deleted.
-                "todays_entry" => hashed.chain(unhashed).map(|dep| line(dep, true)).collect(),
-                _ => {
-                    let hashed = hashed.map(|dep| line(dep, told.contains(&dep)));
-                    let unhashed = unhashed.map(|dep| line(dep, false));
-                    hashed.chain(unhashed).collect()
-                }
-            };
+            let unhashed = unhashed.map(|dep| line(dep, false));
+            let mut want: Vec<_> = hashed.chain(unhashed).collect();
             want.sort();
             let got = made(engine.clone(), &addr).await;
             assert_eq!(got, want.concat(), "{of}: {:?}", rows[at]);
             keys_here.push(key(&engine, &addr).await);
         }
-        keys.push((of, keys_here));
+        keys.push(keys_here);
     }
-    let [(_, linked_in), over @ ..] = keys.as_slice() else {
-        panic!("three ways");
+    let [linked_in, loaded] = keys.as_slice() else {
+        panic!("two ways");
     };
     // A key that has `ins` by what it is made from says so.
     assert_eq!(linked_in[2].2, [""; 0]);
     assert_eq!(linked_in[3].2, [ins]);
-    for (of, keys) in over {
-        assert_eq!(keys, linked_in, "{of}");
-    }
+    assert_eq!(loaded, linked_in);
 }
 
 /// What a ctrl-c does: the plugin hears of it, and the build ends as a cancel, for which heph exits
@@ -526,33 +524,31 @@ async fn protocol_a_run_is_told_the_hashes_that_a_linked_in_one_is() {
 #[tokio::test(flavor = "multi_thread")]
 async fn protocol_a_plugins_run_is_stopped_with_the_build() {
     let _alone = ONE_AT_A_TIME.lock().await;
-    for library in ["both_entries", "todays_entry"] {
-        let root = hcore::fsutil::tempdir().expect("tempdir");
-        let engine = Arc::new(loaded(library, root.path()));
-        let waits = parse_addr("//every:waits").expect("an address");
-        let all = ResultOptions::default();
-        let state = engine.new_state();
-        let build = (engine.clone()).result_addr(state, &waits, OutputMatcher::All, &all);
-        let stop = async {
-            while std::fs::read_to_string(root.path().join("ran")).unwrap_or_default() != "waits " {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            engine.cancel_all_requests();
-        };
-        let both = async { tokio::join!(build, stop) };
-        let both = tokio::time::timeout(Duration::from_secs(60), both).await;
-        let (stopped, ()) = both.expect("the build ends");
-        let why = stopped.err().expect("nothing is built");
-        assert!(is_cancelled(&why), "{library}: {why:#}");
-        assert_eq!(ran(root.path()), "waits stopped ", "{library}");
-    }
+    let root = hcore::fsutil::tempdir().expect("tempdir");
+    let engine = Arc::new(loaded(root.path()));
+    let waits = parse_addr("//every:waits").expect("an address");
+    let all = ResultOptions::default();
+    let state = engine.new_state();
+    let build = (engine.clone()).result_addr(state, &waits, OutputMatcher::All, &all);
+    let stop = async {
+        while std::fs::read_to_string(root.path().join("ran")).unwrap_or_default() != "waits " {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        engine.cancel_all_requests();
+    };
+    let both = async { tokio::join!(build, stop) };
+    let both = tokio::time::timeout(Duration::from_secs(60), both).await;
+    let (stopped, ()) = both.expect("the build ends");
+    let why = stopped.err().expect("nothing is built");
+    assert!(is_cancelled(&why), "{why:#}");
+    assert_eq!(ran(root.path()), "waits stopped ");
 }
 
 /// Each engine has its own connection to the plugin, and what the plugin starts ends with that one.
 #[tokio::test(flavor = "multi_thread")]
 async fn protocol_a_plugins_processes_live_as_long_as_its_engine() {
     let _alone = ONE_AT_A_TIME.lock().await;
-    let library = Plugin::new("both_entries");
+    let library = Plugin::new(LIBRARY);
     let load = || {
         let root = hcore::fsutil::tempdir().expect("tempdir");
         let mut engine = engine(root.path());

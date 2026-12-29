@@ -1,7 +1,7 @@
 use crate::driver_managed::{
-    GroupedInputs, ManagedDriver, ManagedRunInput, ManagedRunResponse, ShellFallback,
-    collect_outputs, detect_output_collisions_blocking, group_inputs, invoke_inner, unpack_input,
-    write_source_map_blocking,
+    DeclaredOutputs, GroupedInputs, ManagedDriver, ManagedRunInput, ManagedRunResponse,
+    ShellFallback, Unpacker, collect_outputs, detect_output_collisions_blocking, group_inputs,
+    invoke_inner, write_source_map_blocking,
 };
 use anyhow::Context;
 use hcore::hasync::Cancellable;
@@ -123,16 +123,18 @@ impl ManagedDriverOs {
         // last-write-wins. Off the worker: the check enumerates every input's
         // entry paths, which for a cache-backed input is a header scan over a
         // sqlite blob and can park on that key's queued write.
-        let groups = detect_output_collisions_blocking(groups, ctoken)
+        let target = req.target.whole()?;
+        let outputs = DeclaredOutputs::new(target, &ws_dir);
+        let (groups, staged) = detect_output_collisions_blocking(groups, outputs, ctoken)
             .await
             .with_context(|| format!("output-collision check for {}", req.target.addr.format()))?;
 
-        let target = req.target.whole()?;
         let mut inputs: Vec<ManagedRunInput> = Vec::new();
         let mut holds: Vec<crate::stage::StageHold> = Vec::new();
         // The list the last staged input appended to, still open: a
         // multi-output tool's inputs are adjacent and share one.
         let mut open_list: Option<crate::stage::ListFile> = None;
+        let mut unpacker = Unpacker::default();
         for (unpack_root, mut group) in groups {
             fs::create_dir_all(&unpack_root)
                 .with_context(|| format!("create unpack root {:?}", unpack_root))?;
@@ -180,7 +182,9 @@ impl ManagedDriverOs {
                     }
                     _ => {
                         // Writes the input's entire tree to disk.
-                        unpack_input(&input, &unpack_root, list_path.clone(), ctoken).await?;
+                        unpacker
+                            .unpack(&input, &unpack_root, list_path.clone(), ctoken)
+                            .await?;
                     }
                 }
                 inputs.push(ManagedRunInput {
@@ -270,6 +274,7 @@ impl ManagedDriverOs {
                 &ws_dir,
                 &sandbox_dir,
                 self.stage_dir.as_deref(),
+                staged,
                 ctoken,
             )
             .await?,
@@ -300,6 +305,7 @@ mod tests {
         ParseRequest, ParseResponse, RunInput,
     };
     use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// A driver whose run writes `report.txt` into its package dir, then
     /// succeeds (`None`) or fails with the error the function makes.
@@ -654,6 +660,108 @@ mod tests {
         }
         lines.sort_unstable();
         Ok(lines)
+    }
+
+    /// A content that counts how often it was walked and its paths enumerated.
+    struct Counted {
+        content: Arc<dyn hcore::hartifactcontent::Content>,
+        hashout: &'static str,
+        walks: Arc<AtomicUsize>,
+        listings: Arc<AtomicUsize>,
+    }
+
+    impl hcore::hartifactcontent::Content for Counted {
+        fn reader(&self) -> anyhow::Result<Box<dyn std::io::Read>> {
+            self.content.reader()
+        }
+        fn walk(
+            &self,
+        ) -> anyhow::Result<
+            Box<dyn Iterator<Item = anyhow::Result<hcore::hartifactcontent::WalkEntry>> + '_>,
+        > {
+            self.walks.fetch_add(1, Ordering::Relaxed);
+            self.content.walk()
+        }
+        fn entry_paths(&self) -> anyhow::Result<Vec<PathBuf>> {
+            self.listings.fetch_add(1, Ordering::Relaxed);
+            self.content.entry_paths()
+        }
+        fn hashout(&self) -> anyhow::Result<String> {
+            Ok(self.hashout.to_owned())
+        }
+    }
+
+    /// A target named in several places is an input for each. Its tree is
+    /// unpacked once, and every place has its own list. Another selection of
+    /// its files, and a content without a hash, are unpacked on their own.
+    #[tokio::test]
+    async fn an_input_of_two_places_is_unpacked_once() -> anyhow::Result<()> {
+        // The hashout, the filters of each place, how often it is unpacked,
+        // and what the lists name.
+        type Case = (
+            &'static str,
+            &'static [&'static [&'static str]],
+            usize,
+            &'static [&'static [&'static str]],
+        );
+        const BOTH: &[&str] = &["p/a", "p/b"];
+        let cases: [Case; 4] = [
+            ("h", &[&[], &[]], 1, &[BOTH, BOTH]),
+            ("h", &[&["p/a"], &["p/a"]], 1, &[&["p/a"], &["p/a"]]),
+            (
+                "h",
+                &[&["p/a"], &[], &["p/a"]],
+                2,
+                &[&["p/a"], BOTH, &["p/a"]],
+            ),
+            ("", &[&[], &[]], 2, &[BOTH, BOTH]),
+        ];
+        for (hashout, places, times, want) in cases {
+            let tmp = hcore::fsutil::tempdir()?;
+            let (walks, listings) = <(Arc<AtomicUsize>, Arc<AtomicUsize>)>::default();
+            let mut first = read_only_input();
+            first.annotations.clear();
+            first.artifact.content = Arc::new(Counted {
+                content: crate::stage::tests::content(
+                    "h",
+                    &[("p/a", "a", false), ("p/b", "b", false)],
+                ),
+                hashout,
+                walks: Arc::clone(&walks),
+                listings: Arc::clone(&listings),
+            });
+            let target = TargetDef::default();
+            let id = "t".to_string();
+            let sandbox = tmp.path().join("sandbox");
+            let mut req = RunRequest::new(&id, &target, sandbox.clone());
+            for (at, filters) in places.iter().enumerate() {
+                let mut input = first.clone();
+                input.origin_id = format!("place|{at}");
+                input.filters = filters.iter().map(|f| (*f).to_owned()).collect();
+                req.inputs.push(input);
+            }
+            os(true, &tmp.path().join("stage"))
+                .run_inner(req, &StdCancellationToken::new(), false)
+                .await?;
+
+            let ws = sandbox.join("ws");
+            assert_eq!(fs::read_to_string(ws.join("p/a"))?, "a");
+            assert_eq!(walks.load(Ordering::Relaxed), times, "{hashout} {places:?}");
+            assert_eq!(
+                listings.load(Ordering::Relaxed),
+                times,
+                "{hashout} {places:?}"
+            );
+            for (at, want) in want.iter().enumerate() {
+                let list = fs::read_to_string(sandbox.join(format!("list/input_{at}.list")))?;
+                let want: String = want
+                    .iter()
+                    .map(|file| format!("{}\n", ws.join(file).display()))
+                    .collect();
+                assert_eq!(list, want, "{places:?}");
+            }
+        }
+        Ok(())
     }
 
     /// Of two read-only inputs sharing a directory, the first linked lists the

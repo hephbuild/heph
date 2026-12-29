@@ -2,6 +2,7 @@
 //! make it ([`PluginInit`]): the same for a builtin plugin and for one that a
 //! host ([`crate::host`]) runs.
 
+use crate::connection::PluginConnection;
 use crate::host::{HostDef, PluginHost};
 use hdriver_support::driver_managed::ManagedDriver as SDKManagedDriver;
 use hplugin::driver::Driver as SDKDriver;
@@ -166,6 +167,10 @@ pub struct PluginParts {
     /// The kinds of which this heph and the plugin cannot share components,
     /// each once, and why: whoever names such a component is told.
     pub left_out: Vec<(ComponentKind, String)>,
+    /// What a manifest plugin and this heph have between them, each with the
+    /// host that made it, by its full name. A host that has nothing to agree
+    /// on with a plugin gives none.
+    pub connections: Vec<(String, PluginConnection)>,
 }
 
 impl PluginParts {

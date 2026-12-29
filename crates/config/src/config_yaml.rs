@@ -820,7 +820,10 @@ pub struct FsConfig {
     #[schemars(
         description = "Root-relative directories and globs no tree walk enters: package \
                        discovery, `fs` globs and the Go provider alike. `.git` and every \
-                       directory named `.heph*` are always skipped."
+                       directory named `.heph*` are always skipped. The Go provider still \
+                       builds a package in a skipped directory for one outside that imports \
+                       it, if its files can be read: `vendor` leaves them readable, \
+                       `vendor/**` hides them too."
     )]
     #[serde(default)]
     #[schemars(transform = crate::schema::empty_is_null)]
@@ -992,8 +995,20 @@ pub fn url_without_checksum_message(url: &str) -> String {
     let shown = hcore::redact::redact_url(url);
     format!(
         "plugins entry {shown} has no checksum; run heph tool plugin add {shown}, or copy the \
-         checksum from the release's .sha256 file"
+         checksum from the release's .sha256 file, or remove the entry"
     )
+}
+
+impl PluginSpec {
+    /// The url of an entry that must have a checksum (D19) and has none. No
+    /// load but [`load_lenient`]'s and [`load_from_root_lenient`]'s returns
+    /// such an entry, and no engine loads its plugin.
+    pub fn url_without_checksum(&self) -> Option<&str> {
+        match (&self.identifier, &self.checksum) {
+            (PluginIdentifier::Url(url), None) => Some(url),
+            _ => None,
+        }
+    }
 }
 
 // Hand-rolled so the source kind (builtin/path/url) sits at the top of the entry
@@ -1062,18 +1077,13 @@ impl<'de> Deserialize<'de> for PluginSpec {
 
         let identifier = source
             .ok_or_else(|| D::Error::custom("plugin entry must set one of builtin/path/url"))?;
-        // `checksum` pins a downloaded manifest, so it only applies to `url:`,
-        // where it is required.
-        match (&identifier, &checksum) {
-            (PluginIdentifier::Url(url), None) => {
-                return Err(D::Error::custom(url_without_checksum_message(url)));
-            }
-            (PluginIdentifier::Url(_), Some(_)) | (_, None) => {}
-            (_, Some(_)) => {
-                return Err(D::Error::custom(
-                    "plugin `checksum` is only valid with a `url:` source",
-                ));
-            }
+        // `checksum` pins a downloaded manifest, so it only applies to `url:`.
+        // That it is there is `parse_strict`'s to check: `heph tool plugin add`
+        // must read a config without it.
+        if checksum.is_some() && !matches!(identifier, PluginIdentifier::Url(_)) {
+            return Err(D::Error::custom(
+                "plugin `checksum` is only valid with a `url:` source",
+            ));
         }
         // Only a `path:` manifest can load code from a `local` asset; on any
         // other entry the opt-in would mean nothing.
@@ -1173,7 +1183,19 @@ pub fn load_from_root(root: &Path) -> anyhow::Result<ConfigYaml> {
 /// Core of [`load_from_root`], with the profile list passed in so it can be
 /// exercised without touching the process environment.
 fn load_with_profiles(root: &Path, profiles: &[impl AsRef<str>]) -> anyhow::Result<ConfigYaml> {
-    load_layered(root, profiles, ConfigYaml::try_merge)
+    load_layered(root, profiles, parse_strict, ConfigYaml::try_merge)
+}
+
+/// [`load_from_root`] that keeps a `url:` entry with no checksum, which older
+/// hephs allowed. For what a user gets out of that with (`heph tool plugin add`
+/// and `list`) and for the telemetry opt-out; a build refuses such a config.
+pub fn load_from_root_lenient(root: &Path) -> anyhow::Result<ConfigYaml> {
+    load_layered(
+        root,
+        &profiles_from_env(),
+        parse_yaml,
+        ConfigYaml::try_merge,
+    )
 }
 
 /// The version pin alone, parsed **leniently**: every other key — known,
@@ -1235,30 +1257,66 @@ impl VersionPin {
 /// use [`profiles_from_env`]) so the self-upgrade path that depends on it stays
 /// testable without touching the process environment.
 pub fn load_version_pin(root: &Path, profiles: &[impl AsRef<str>]) -> anyhow::Result<VersionPin> {
-    load_layered(root, profiles, |pin, overlay| {
-        pin.merge(overlay);
-        Ok(())
-    })
+    load_layered(
+        root,
+        profiles,
+        parse_yaml,
+        |pin: &mut VersionPin, overlay| {
+            pin.merge(overlay);
+            Ok(())
+        },
+    )
+}
+
+/// The file of each profile, in order. `base_name` has the leading dot, so it
+/// is `<profile>.hephconfig` (or `<profile>.hephconfig2` for a legacy
+/// workspace).
+fn profile_files(base_name: &str, profiles: &[impl AsRef<str>]) -> impl Iterator<Item = String> {
+    (profiles.iter()).map(move |profile| format!("{}{base_name}", profile.as_ref()))
+}
+
+/// The names of the files that make up the config at `root`, each once: the
+/// base file, then the profiles' in the order [`load_from_root`] applies them.
+pub fn layer_files(root: &Path, profiles: &[impl AsRef<str>]) -> Vec<String> {
+    let base_name = config_file_name_at(root);
+    let mut files = vec![base_name.to_owned()];
+    for file in profile_files(base_name, profiles) {
+        if !files.contains(&file) {
+            files.push(file);
+        }
+    }
+    files
+}
+
+/// Those of [`layer_files`] with a `plugins:` entry for `url`. Several can
+/// have one, since a profile overrides an entry by repeating its url. A file
+/// that does not load has none.
+pub fn files_with_plugin_url(root: &Path, profiles: &[impl AsRef<str>], url: &str) -> Vec<String> {
+    let mut files = layer_files(root, profiles);
+    files.retain(|file| {
+        load_lenient(&root.join(file)).is_ok_and(|config| {
+            (config.plugins.iter())
+                .any(|p| matches!(&p.identifier, PluginIdentifier::Url(u) if u == url))
+        })
+    });
+    files
 }
 
 /// The base-file + profile layering shared by the full config loader and the
 /// lenient [`VersionPin`] one, so the two can never disagree about *which* files
-/// make up the config or in what order they apply. `merge` is how the shape being
-/// loaded applies an overlay.
-fn load_layered<T: serde::de::DeserializeOwned + Default>(
+/// make up the config or in what order they apply. `parse` reads one file, and
+/// `merge` is how the shape being loaded applies an overlay.
+fn load_layered<T: Default>(
     root: &Path,
     profiles: &[impl AsRef<str>],
+    parse: fn(&[u8]) -> anyhow::Result<T>,
     merge: fn(&mut T, T) -> anyhow::Result<()>,
 ) -> anyhow::Result<T> {
     let base_name = config_file_name_at(root);
-    let mut cfg: T = load_file(&root.join(base_name))?;
-    for profile in profiles {
-        let profile = profile.as_ref();
-        // base_name carries the leading dot, so this is `<profile>.hephconfig`
-        // (or `<profile>.hephconfig2` for a legacy workspace).
-        let file_name = format!("{profile}{base_name}");
-        tracing::debug!(profile, file = %file_name, "applying config profile");
-        let overlay: T = load_file(&root.join(&file_name))
+    let mut cfg: T = load_file(&root.join(base_name), parse)?;
+    for file_name in profile_files(base_name, profiles) {
+        tracing::debug!(file = %file_name, "applying config profile");
+        let overlay: T = load_file(&root.join(&file_name), parse)
             .with_context(|| format!("loading config profile {file_name}"))?;
         merge(&mut cfg, overlay).with_context(|| format!("applying config profile {file_name}"))?;
     }
@@ -1266,20 +1324,37 @@ fn load_layered<T: serde::de::DeserializeOwned + Default>(
 }
 
 pub fn load(path: &Path) -> anyhow::Result<ConfigYaml> {
-    load_file(path)
+    load_file(path, parse_strict)
 }
 
-fn load_file<T: serde::de::DeserializeOwned + Default>(path: &Path) -> anyhow::Result<T> {
+/// [`load`], keeping what [`load_from_root_lenient`] keeps.
+pub fn load_lenient(path: &Path) -> anyhow::Result<ConfigYaml> {
+    load_file(path, parse_yaml)
+}
+
+fn load_file<T: Default>(path: &Path, parse: fn(&[u8]) -> anyhow::Result<T>) -> anyhow::Result<T> {
     let bytes =
         std::fs::read(path).with_context(|| format!("reading config file {}", path.display()))?;
     if bytes.is_empty() {
         return Ok(T::default());
     }
-    // serde's unknown-key error lists every expected key, which is what the
-    // user picks the name from (CLI-02). Nothing reads its text (U44).
-    let cfg: T = serde_yaml::from_slice(&bytes)
-        .with_context(|| format!("parsing YAML config {}", path.display()))?;
-    Ok(cfg)
+    parse(&bytes).with_context(|| format!("parsing YAML config {}", path.display()))
+}
+
+/// serde's unknown-key error lists every expected key, which is what the user
+/// picks the name from (CLI-02). Nothing reads its text (U44).
+fn parse_yaml<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> anyhow::Result<T> {
+    Ok(serde_yaml::from_slice(bytes)?)
+}
+
+/// The config of one file, whose `url:` entries all have their checksum (D19).
+/// Whatever else is wrong with the file is said first.
+pub(crate) fn parse_strict(bytes: &[u8]) -> anyhow::Result<ConfigYaml> {
+    let config: ConfigYaml = parse_yaml(bytes)?;
+    match (config.plugins.iter()).find_map(PluginSpec::url_without_checksum) {
+        Some(url) => anyhow::bail!(url_without_checksum_message(url)),
+        None => Ok(config),
+    }
 }
 
 #[cfg(test)]
@@ -1878,6 +1953,35 @@ caches:
         );
     }
 
+    /// The files are the ones that were layered, each once; one that does not
+    /// load has no entry.
+    #[test]
+    fn files_with_plugin_url_follows_the_layers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let write = |file: &str, text: &str| {
+            std::fs::write(dir.path().join(file), text).expect("write");
+        };
+        let sum = "0".repeat(64);
+        let pin = format!("plugins:\n- url: https://x/m.json\n  checksum: sha256:{sum}\n");
+        write(".hephconfig", &pin);
+        write("a.hephconfig", "homeDir: .a\n");
+        write("b.hephconfig", &pin);
+        write("c.hephconfig", &format!("{pin}nope: 1\n"));
+
+        let files = |profiles: &[&str], url| files_with_plugin_url(dir.path(), profiles, url);
+        let url = "https://x/m.json";
+        assert_eq!(files(&[], url), [".hephconfig"]);
+        assert_eq!(
+            files(&["b", "a", "c", "b"], url),
+            [".hephconfig", "b.hephconfig"]
+        );
+        assert!(files(&["b"], "https://x/m").is_empty());
+
+        write(".hephconfig2", "homeDir: .b\n");
+        write("b.hephconfig2", &pin);
+        assert_eq!(files(&["b"], url), ["b.hephconfig2"]);
+    }
+
     #[test]
     fn load_with_profiles_no_profiles_is_base() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2165,32 +2269,66 @@ plugins:
     /// needs none.
     #[test]
     fn url_manifest_needs_checksum() {
-        let err = serde_yaml::from_str::<ConfigYaml>("plugins:\n  - url: https://e/x.json\n")
+        let err = parse_strict(b"plugins:\n  - url: https://e/x.json\n")
             .expect_err("a url needs its checksum");
         assert!(err.to_string().contains("has no checksum"), "{err}");
-        let cfg: ConfigYaml =
-            serde_yaml::from_str("plugins:\n  - path: x.json\n").expect("a path needs none");
+        let cfg = parse_strict(b"plugins:\n  - path: x.json\n").expect("a path needs none");
         assert!(cfg.plugins[0].checksum.is_none());
+    }
+
+    /// The refusal is of each file, whatever another layer says of the entry.
+    /// The lenient loads keep the entry, and refuse what else is wrong, which
+    /// the strict ones say first.
+    #[test]
+    fn only_the_lenient_load_keeps_a_url_without_checksum() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bare = "plugins:\n  - url: https://e/x.json\n";
+        let pinned = "plugins:\n  - url: https://e/x.json\n    checksum: sha256:00\n";
+        let write = |file: &str, text: &str| {
+            std::fs::write(dir.path().join(file), text).expect("write");
+        };
+        let strict = |profiles: &[&str]| {
+            load_with_profiles(dir.path(), profiles).map_err(|e| format!("{e:#}"))
+        };
+        write("ci.hephconfig", pinned);
+        write(CONFIG_FILE_NAME, bare);
+        for profiles in [&[][..], &["ci"]] {
+            let err = strict(profiles).expect_err("the base file has none");
+            assert!(err.contains("https://e/x.json has no checksum"), "{err}");
+            assert!(err.contains("parsing YAML config"), "{err}");
+        }
+        write(CONFIG_FILE_NAME, pinned);
+        write("ci.hephconfig", bare);
+        strict(&[]).expect("the profile is not in use");
+        let err = strict(&["ci"]).expect_err("the profile has none");
+        assert!(err.contains("loading config profile ci"), "{err}");
+
+        let path = dir.path().join("ci.hephconfig");
+        let kept = load_lenient(&path).expect("loads");
+        assert_eq!(
+            kept.plugins[0].url_without_checksum(),
+            Some("https://e/x.json")
+        );
+        write("ci.hephconfig", &format!("{bare}bogus: 1\n"));
+        for load in [load, load_lenient] {
+            let err = format!("{:#}", load(&path).expect_err("broken"));
+            assert!(err.contains("bogus") && !err.contains("checksum;"), "{err}");
+        }
     }
 
     /// The message names `heph tool plugin add` and the `.sha256` file, and
     /// quotes the url redacted. The schema half is `schema::tests::REJECTED`.
     #[test]
     fn url_entry_without_checksum_message() {
-        let err = serde_yaml::from_str::<ConfigYaml>(
-            "plugins:\n  - url: https://u:s3cr3t@e.example/x.json?sig=s3cr3t\n",
-        )
-        .expect_err("refused");
-        let msg = err.to_string();
-        assert!(
-            msg.contains(
-                "plugins entry https://e.example/x.json has no checksum; run heph \
-                 tool plugin add https://e.example/x.json, or copy the checksum from the \
-                 release's .sha256 file"
-            ),
-            "{msg}"
+        let err =
+            parse_strict(b"plugins:\n  - url: https://u:s3cr3t@e.example/x.json?sig=s3cr3t\n")
+                .expect_err("refused");
+        assert_eq!(
+            err.to_string(),
+            "plugins entry https://e.example/x.json has no checksum; run heph \
+             tool plugin add https://e.example/x.json, or copy the checksum from the \
+             release's .sha256 file, or remove the entry"
         );
-        assert!(!msg.contains("s3cr3t"), "{msg}");
     }
 
     /// I2: the user never names a plugin's host.

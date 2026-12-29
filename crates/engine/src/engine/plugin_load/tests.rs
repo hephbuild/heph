@@ -412,7 +412,7 @@ fn types_name_reserved() {
     std::fs::write(
         &manifest,
         br#"{"manifest": 1, "name": "types", "version": "1.0.0",
-            "host": {"name": "core.native", "requires": "0.0.0"},
+            "host": {"name": "core.native", "requires": {"protocol": [1, 1]}},
             "entries": {"drivers": "lib"},
             "assets": {"lib": [{"os": "linux", "arch": "amd64", "local": "lib.so"}]}}"#,
     )
@@ -424,6 +424,250 @@ fn types_name_reserved() {
     let msg = format!("{err:#}");
     assert!(msg.contains("\"types\" is reserved"), "{msg}");
     assert!(msg.contains(&manifest.display().to_string()), "{msg}");
+}
+
+/// A plugin released before heph's plugin protocol: the error names it and the
+/// config file its entry is in, and is typed.
+#[test]
+fn a_plugin_from_before_the_protocol_says_what_to_do() {
+    use hplugin_abi::agree::{Reason, Refused};
+
+    let mut e = env();
+    let bytes = include_bytes!("manifest/testdata/released_before_protocol.json");
+    let srv = serve(vec![("/old.json", vec![Resp::Body(bytes.to_vec())])]);
+    let url = srv.url("/old.json");
+    let path = e.dir.path().join("old.json");
+    std::fs::write(&path, bytes).expect("write");
+    let name = serde_json::from_slice::<serde_json::Value>(bytes).expect("json")["name"].clone();
+    let version = "v1.0.0-alpha-build.675.4635+g0a5ff686";
+    let before = "was built before heph's plugin protocol.";
+    for (spec, src, help) in [
+        (
+            url_spec(&url, &sum(bytes)),
+            url.clone(),
+            "Replace its entry in .hephconfig: heph tool plugin add <url of a release made for \
+             this heph>",
+        ),
+        (
+            path_spec(&path),
+            path.display().to_string(),
+            "Rebuild or repack it.",
+        ),
+    ] {
+        let loaded = e.engine.register_plugins_with(&[spec], &e.load);
+        let err = loaded.expect_err("from before the protocol");
+        let refused = err.downcast_ref::<Refused>().expect("typed");
+        assert_eq!(refused.reason, Reason::BuiltBeforeProtocol);
+        assert_eq!(
+            format!("{err:#}"),
+            format!("plugin {name} {version} (manifest {src}) {before} {help}")
+        );
+    }
+}
+
+/// Four entries that fail at four stages (a builtin, reading, checking, loading)
+/// and two good ones: one error, in the config's order whatever the stage, and
+/// the good ones went on. An engine that leaves refused plugins out has them.
+#[test]
+fn every_stage_is_in_one_error_and_the_good_go_on() {
+    let mut e = env();
+    let lib: &[u8] = b"the library";
+    let write = |e: &Env, name: &str, h: &str, extra: serde_json::Value| {
+        let dir = e.dir.path().join(name);
+        write_files(&dir, &[("lib.bin", lib)]);
+        let assets = json!({"lib": [{"url": "lib.bin", "checksum": sum(lib)}]});
+        let mut m = manifest(name, h, json!({"functions": "lib"}), assets);
+        if !extra.is_null() {
+            m["host"] = extra;
+        }
+        path_spec(&write_manifest(&dir, &m))
+    };
+    let old = e.dir.path().join("old.json");
+    let bytes = include_bytes!("manifest/testdata/released_before_protocol.json");
+    std::fs::write(&old, bytes).expect("write");
+    let too_new = json!({"name": "core.native", "requires": {"protocol": [900, 901], "needs": []}});
+    let refused = [
+        write(&e, "broken", "a.broken", json!(null)),
+        write(&e, "newer", "", too_new),
+        path_spec(&old),
+    ];
+    let good = [
+        write(&e, "first", "a.good", json!(null)),
+        write(&e, "last", "a.good", json!(null)),
+    ];
+    let [broken, newer, old] = refused;
+    let [first, last] = good;
+    let specs = [first, broken, newer, builtin_spec("nope"), old, last];
+
+    let with_hosts = |e: &mut Env| {
+        let good = FakeHost::echo("a.good", &[Functions]);
+        let broken: Returns = Box::new(|_| Err(plugin_id("broken").broken("no table").into()));
+        let broken = FakeHost::new("a.broken", &[Functions], broken);
+        e.hosts("a", vec![("good", good), ("broken", broken)]);
+    };
+    with_hosts(&mut e);
+    let err = e.load(&specs).expect_err("four are bad");
+    let all = err.downcast::<hcore::hmemoizer::MultiError>();
+    let all: Vec<_> = (all.expect("one error for all").0.iter())
+        .map(|why| format!("{why:#}"))
+        .collect();
+    let starts = [
+        "plugin \"broken\"",
+        "plugin \"newer\"",
+        "apply builtin plugin `nope`",
+        "plugin \"go\"",
+    ];
+    assert_eq!(all.len(), starts.len(), "{all:#?}");
+    for (why, start) in all.iter().zip(starts) {
+        assert!(why.starts_with(start), "{why:?} is not of {start:?}");
+    }
+
+    // Without the entry whose fault is no refusal.
+    e.next_run(1);
+    with_hosts(&mut e);
+    e.engine.leave_out_refused_plugins();
+    let specs: Vec<_> = (specs.into_iter())
+        .filter(|spec| !matches!(spec.identifier, config_yaml::PluginIdentifier::Builtin(_)))
+        .collect();
+    e.load(&specs).expect("the refused ones are left out");
+    let out: Vec<_> = (e.engine.refused_plugins().iter())
+        .map(|p| (p.name.as_str(), p.reason()))
+        .collect();
+    let expected = [
+        ("broken", "broken"),
+        ("newer", "plugin_too_new"),
+        ("go", "built_before_protocol"),
+    ];
+    assert_eq!(out, expected);
+    for name in ["first", "last"] {
+        assert!(e.engine.plugin_tree(name).is_some(), "{name} is loaded");
+    }
+}
+
+/// A plugin is found by the name in its manifest and not by its file's: with its
+/// options and an absolute path, or its refusal. One that cannot be read is an
+/// error only for a name that no other has.
+#[test]
+fn a_configured_plugin_is_found_by_its_name() {
+    let e = env();
+    let root = e.dir.path();
+    let assets = json!({"lib": [{"local": "lib"}]});
+    let m = manifest("acme", "a.f", json!({"functions": "lib"}), assets).to_string();
+    write_files(&root.join("elsewhere"), &[("plugin.json", m.as_bytes())]);
+    let old = include_bytes!("manifest/testdata/released_before_protocol.json");
+    std::fs::write(root.join("old.json"), old).expect("write");
+    let mut acme = path_spec(Path::new("elsewhere/plugin.json"));
+    acme.options.insert("color".to_owned(), "red".into());
+    let mut specs = vec![
+        builtin_spec("fs"),
+        path_spec(Path::new("old.json")),
+        path_spec(Path::new("gone.json")),
+        acme,
+    ];
+
+    let find = |specs: &[_], name| e.load.configured(specs, root, name);
+    let found = find(&specs, "acme").expect("read").expect("configured");
+    let found = found.expect("not refused");
+    assert_eq!(found.manifest.name, "acme");
+    let path = root.join("elsewhere/plugin.json").display().to_string();
+    let config_yaml::PluginIdentifier::Path(at) = &found.spec.identifier else {
+        panic!("{:?}", found.spec);
+    };
+    assert_eq!(*at, path);
+    assert_eq!(found.spec.options.len(), 1);
+
+    let refused = find(&specs, "go").expect("read").expect("configured");
+    let refused = refused.expect_err("from before the protocol");
+    assert_eq!(refused.reason(), "built_before_protocol");
+    assert_eq!(
+        refused.manifest(),
+        root.join("old.json").display().to_string()
+    );
+
+    let unread = find(&specs, "elsewhere").expect_err("gone.json might be it");
+    assert!(format!("{unread:#}").contains("gone.json"), "{unread:#}");
+    specs.remove(2);
+    for name in ["elsewhere", "fs", "acm"] {
+        assert!(find(&specs, name).expect("read").is_none(), "{name}");
+    }
+}
+
+fn plugin_id(name: &str) -> hplugin_abi::agree::PluginId {
+    hplugin_abi::agree::PluginId {
+        name: name.to_owned(),
+        ..Default::default()
+    }
+}
+
+/// The plugin that has the host is refused, so the one that runs on it is too,
+/// for that, whichever is listed first. A host of nobody stays the fault of who
+/// names it.
+#[test]
+fn a_plugin_on_a_refused_host_says_whose_fault_it_is() {
+    let mut e = env();
+    let assets = json!({"lib": [{"url": "lib.bin", "checksum": sum(b"lib")}]});
+    let on = |e: &Env, name: &str, h: serde_json::Value| {
+        let mut m = manifest(name, "", json!({"functions": "lib"}), assets.clone());
+        m["host"] = h;
+        path_spec(&write_manifest(&e.dir.path().join(name), &m))
+    };
+    let too_new = json!({"name": "core.native", "requires": {"protocol": [900, 901], "needs": []}});
+    let guest = on(&e, "guest", host("wasm.module"));
+    let provider = on(&e, "wasm", too_new);
+    let says = "runs on host \"wasm.module\", whose plugin \"wasm\" is not loaded. Nothing is known \
+                to be wrong with \"guest\" itself: fix \"wasm\" first.";
+    let entries = [guest.clone(), provider];
+    let err = e.load(&entries).expect_err("both are refused");
+    let all = err
+        .downcast::<hcore::hmemoizer::MultiError>()
+        .expect("both");
+    let guests = format!("{:#}", all.0[0]);
+    assert!(guests.ends_with(says), "{guests}");
+    let providers = format!("{:#}", all.0[1]);
+    assert!(providers.contains("needs protocol 900"), "{providers}");
+
+    // `tool plugin add` and `list`, which are the way out, go on.
+    e.next_run(1);
+    e.engine.leave_out_refused_plugins();
+    e.load(&entries).expect("both are left out");
+    let out: Vec<_> = (e.engine.refused_plugins().iter())
+        .map(|p| (p.name.as_str(), p.reason()))
+        .collect();
+    assert_eq!(out, [("guest", "host_refused"), ("wasm", "plugin_too_new")]);
+
+    // A builtin that could not be applied has no hosts either.
+    e.next_run(2);
+    e.engine
+        .register_plugin_factory("wasm", |_, _| anyhow::bail!("a wrong option"))
+        .expect("a factory");
+    let entries = [guest.clone(), builtin_spec("wasm")];
+    let err = format!("{:#}", e.load(&entries).expect_err("neither loads"));
+    assert!(
+        err.contains(says) && err.contains("a wrong option"),
+        "{err}"
+    );
+
+    e.next_run(3);
+    e.engine.leave_out_refused_plugins();
+    let err = e
+        .load(std::slice::from_ref(&guest))
+        .expect_err("nobody has the host");
+    let err = format!("{err:#}");
+    assert!(
+        err.contains("entries.functions needs host \"wasm.module\", which is not registered"),
+        "{err}"
+    );
+
+    // An entry with no checksum is not read, so it may be the host's plugin's.
+    e.next_run(4);
+    e.engine.leave_out_refused_plugins();
+    let mut bare = url_spec("http://127.0.0.1:1/p.json", "");
+    bare.checksum = None;
+    e.load(&[guest, bare]).expect("both are left out");
+    let [guest] = e.engine.refused_plugins() else {
+        panic!("{:?}", e.engine.refused_plugins());
+    };
+    assert!(guest.message().ends_with(says), "{}", guest.message());
 }
 
 /// Host `a.f` (functions) and `b.d` (drivers), echoing their entries.
@@ -848,9 +1092,25 @@ fn url_entry_without_checksum_refused() {
         err,
         format!(
             "plugins entry {url} has no checksum; run heph tool plugin add {url}, or copy the \
-             checksum from the release's .sha256 file"
+             checksum from the release's .sha256 file, or remove the entry"
         )
     );
+    assert_eq!(srv.total(), 0);
+}
+
+/// `list`'s engine keeps such an entry as one that failed, unread.
+#[test]
+fn url_entry_without_checksum_is_listed_as_failed() {
+    let srv = serve(vec![]);
+    let mut bare = url_spec(&srv.url("/p.json"), "");
+    bare.checksum = None;
+    let mut e = env();
+    e.engine.leave_out_failed_plugins();
+    e.load(&[bare]).expect("left out");
+    let [failed] = e.engine.failed_plugins() else {
+        panic!("{:?}", e.engine.failed_plugins());
+    };
+    assert!(failed.error().contains("has no checksum"), "{failed:?}");
     assert_eq!(srv.total(), 0);
 }
 

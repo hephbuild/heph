@@ -2,7 +2,7 @@
 //! out, and the rest of the plugin works.
 
 use super::protocol_load::support::Plugin;
-use super::protocol_load::{KINDS, ONE_AT_A_TIME, made_or_not, ran};
+use super::protocol_load::{KINDS, LIBRARY, ONE_AT_A_TIME, made_or_not, ran};
 use engine::engine::{Config, Engine, MissingBackend, RemoteCacheDef};
 use hplugin_abi::feature::Class;
 use hplugin_abi::protocol::features;
@@ -16,8 +16,8 @@ fn lacks(plugin: &Plugin, feature: &str) -> libloading::Library {
     let library = plugin.dir.path().join(&plugin.library);
     // SAFETY: the library that the engine loads, which does nothing as it is opened.
     let library = unsafe { libloading::Library::new(library) }.expect("the library");
-    // SAFETY: `fixture/both_entries.rs` has it with this signature.
-    let lacks = unsafe { library.get::<Lacks>(b"both_entries_lacks") }.expect("its setter");
+    // SAFETY: `fixture/every_kind.rs` has it with this signature.
+    let lacks = unsafe { library.get::<Lacks>(b"every_kind_lacks") }.expect("its setter");
     // SAFETY: the bytes of a text, with their length.
     unsafe { lacks(feature.as_ptr(), feature.len()) };
     library
@@ -51,7 +51,7 @@ async fn protocol_a_kind_that_is_off_is_left_out_and_the_rest_works() {
     let _alone = ONE_AT_A_TIME.lock().await;
     let root = hcore::fsutil::tempdir().expect("tempdir");
     let root = root.path();
-    let plugin = Plugin::new("both_entries");
+    let plugin = Plugin::new(LIBRARY);
     let (user, makes) = ("//every:user", "//every:user;//every:dep;");
     let engine = Arc::new(loaded(&plugin, root).expect("a plugin"));
     let all = serde_json::to_value(engine.plugins()).expect("JSON");
@@ -139,8 +139,7 @@ async fn protocol_a_kind_that_is_on_has_to_be_there() {
     let mut engine = Engine::new(Config::for_tests(root.path())).expect("an engine");
     let (_ours, fd) = super::protocol_load::support::socket();
     let only_a_function = [("process", fd.into())];
-    let refused =
-        Plugin::new("both_entries").register(&mut engine, "every", KINDS, only_a_function);
+    let refused = Plugin::new(LIBRARY).register(&mut engine, "every", KINDS, only_a_function);
     let refused = format!("{:#}", refused.expect_err("it lacks what it lists"));
     assert!(refused.contains("which returned none"), "{refused}");
 }

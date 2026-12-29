@@ -144,17 +144,22 @@ pub fn describe(
             }
         })
         .collect();
-    let manifest = match base {
-        ManifestBase::Url(url) => redact_url(url).into_owned(),
-        ManifestBase::Path(path) => shown_path(path, root),
-    };
     ManifestPluginInfo {
         version: m.version.clone(),
-        manifest,
+        manifest: shown_base(base, root),
         local,
         hosts,
         skipped_entries: m.skipped_entries.clone(),
         assets,
+    }
+}
+
+/// Where the config pins a manifest: a url without userinfo or query, or a
+/// path as [`shown_path`] has it.
+pub(crate) fn shown_base(base: &ManifestBase, root: &Path) -> String {
+    match base {
+        ManifestBase::Url(url) => redact_url(url).into_owned(),
+        ManifestBase::Path(path) => shown_path(path, root),
     }
 }
 

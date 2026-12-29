@@ -142,7 +142,12 @@ pub enum ChoiceFrom {
     /// Asked at the terminal.
     Prompt,
     /// Somebody that this version has no word for: a plugin or a heph that is
-    /// newer named them. It is stored and shown, and nothing decides on it.
+    /// newer named them. It is shown, and nothing decides on it.
+    ///
+    /// A sign-in state's files read every unknown word as this, and hold
+    /// `stored` for it: a heph from before this variant refuses a file with a
+    /// word that it does not know. What is read back is therefore `Stored`.
+    #[serde(other, rename(serialize = "stored"))]
     Other,
 }
 

@@ -600,7 +600,7 @@ pub struct ListenerDecl {
     /// presenter's own words (e.g. the option that presents without one).
     /// The host appends it to the refusal of a run whose runner says its
     /// process has no route to the listener
-    /// (`ExecRunner::route_to_client`). Empty: the refusal has no remedy to
+    /// (`HostRoute::route_to_client`). Empty: the refusal has no remedy to
     /// name.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub unreachable_hint: String,
@@ -1366,7 +1366,7 @@ pub trait CredentialPresenter: Send + Sync {
     /// anything is acquired: refuse a config this presenter cannot render,
     /// and return the [`Claim`]s it makes on the consumer. None by default.
     ///
-    /// A plugin served by `plugin_sdk` is asked this, and
+    /// A plugin that `plugin_sdk::export!` exports is asked this, and
     /// [`requires`](Self::requires), only once the config's names and types are
     /// those of its [`helper_fields`](PresenterDecl::helper_fields): what is
     /// left to refuse here is a setting that is missing, and what a type does

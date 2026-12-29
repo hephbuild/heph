@@ -6,31 +6,14 @@ use std::path::{Path, PathBuf};
 use hcore::hmemoizer;
 use hplugin::load_error::{NotLoadedEntry, PluginFileError, PluginsNotLoaded};
 
-use super::manifest::{ManifestBase, ManifestOrigin, VariantSource, parse_manifest, url};
+use super::manifest::{ManifestOrigin, VariantSource, parse_manifest, url};
 use super::resolve_path;
 use crate::engine::config_yaml::{PluginIdentifier, PluginSpec};
 
-/// What an entry names, as a load knows it once the entry is read.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum EntrySource {
-    Builtin(String),
-    Manifest(ManifestBase),
-}
-
-impl EntrySource {
-    /// What `entry` names, under the workspace root `root`.
-    pub(crate) fn of(entry: &PluginIdentifier, root: &Path) -> Self {
-        match entry {
-            PluginIdentifier::Builtin(name) => Self::Builtin(name.clone()),
-            PluginIdentifier::Url(url) => Self::Manifest(ManifestBase::Url(url.clone())),
-            PluginIdentifier::Path(p) => Self::Manifest(ManifestBase::Path(resolve_path(p, root))),
-        }
-    }
-}
-
-/// The error is one entry's: a context with no text.
+/// The error is that of the entry at this place among the config's `plugins:`:
+/// a context with no text.
 #[derive(Debug)]
-pub(crate) struct EntryFailed(pub(crate) EntrySource);
+pub(crate) struct EntryFailed(pub(crate) usize);
 
 impl EntryFailed {
     /// `e`, which reads as before and is known to be the entry's.
@@ -53,9 +36,7 @@ pub(crate) fn of_entries(e: anyhow::Error, plugins: &[PluginSpec], root: &Path) 
     let mut entries = Vec::new();
     let _end = hmemoizer::walk::<std::convert::Infallible>(&e, &mut |frame| {
         if let Some(failed) = frame.downcast_ref::<EntryFailed>()
-            && let Some(spec) = plugins
-                .iter()
-                .find(|s| EntrySource::of(&s.identifier, root) == failed.0)
+            && let Some(spec) = plugins.get(failed.0)
         {
             entries.push(NotLoadedEntry {
                 entry: spec.identifier.clone(),

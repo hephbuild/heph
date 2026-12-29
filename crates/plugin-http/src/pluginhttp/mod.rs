@@ -135,9 +135,9 @@ struct HttpFetchSpec {
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct HttpFetchDef {
     /// The URL as written (any `${param:…}` already substituted by the host),
-    /// or the unresolved `${read:…}` text of a deferred one. Hashed and
-    /// serialized as the plain string either way (`Deferred` is transparent),
-    /// so a literal URL's def is what it was before `url` was deferrable.
+    /// or the unresolved `${read:…}` text of a deferred one. Serialized as the
+    /// plain string either way (`Deferred` is transparent), and hashed without
+    /// the address of a `${read:…}`.
     url: Deferred<String>,
     sha256: String,
     /// Package-relative output path.
@@ -1554,9 +1554,8 @@ mod tests {
         assert!(format!("{err:#}").contains("set `out`"), "got: {err:#}");
     }
 
-    /// A literal url's def hash, pinned from before `url` became deferrable:
-    /// every existing target must keep its key (and its remote-cache entries).
-    /// The url is what the old `{goos}`/`{{v}}` template rendered to on
+    /// A literal url's def hash, as a literal: every target that has one must
+    /// keep its key (and its remote-cache entries). The url is what the old `{goos}`/`{{v}}` template rendered to on
     /// `@goos=linux`, so the pin also shows a target moved off that template
     /// (onto `${param:goos}`) keeps its key.
     #[tokio::test]
@@ -1577,7 +1576,7 @@ mod tests {
             .await
             .expect("parse")
             .target_def;
-        assert_eq!(String::from_utf8_lossy(&def.hash), "2063a9b3bc1835a4");
+        assert_eq!(String::from_utf8_lossy(&def.hash), "af581a186a8f4b6d");
         assert_eq!(
             def.def::<HttpFetchDef>().url.raw(),
             "https://x/linux/tool_{v}"
@@ -1854,8 +1853,8 @@ mod tests {
         ("out", Value::String(name.to_string()))
     }
 
-    /// A computed url is held as written (the reference is what the def hash
-    /// covers) and needs `out`.
+    /// A computed url is held as written, hashed without the address it reads,
+    /// and needs `out`.
     #[tokio::test]
     async fn a_deferred_url_is_held_unresolved_and_needs_out() {
         let def = parse_deferred(REF, &[out("tool.tgz")])
@@ -1866,7 +1865,7 @@ mod tests {
         let other = parse_deferred("${read://gh:other_url}", &[out("tool.tgz")])
             .await
             .expect("parse");
-        assert_ne!(def.hash, other.hash, "the reference is hashed as written");
+        assert_eq!(def.hash, other.hash, "the key binds what is read");
         // Text around the reference is fine, braces included; `$$` is
         // reproduced.
         for url in [
@@ -2307,7 +2306,7 @@ mod tests {
         .hash(&mut h);
         let mut old = DebugHasher::new(Xxh3Default::new(), || "pin".to_string());
         HTTP_FETCH_FORMAT_VERSION.hash(&mut old);
-        "https://x/tool".hash(&mut old);
+        Deferred::<String>::new("https://x/tool").hash(&mut old);
         "".hash(&mut old);
         "dl/tool".hash(&mut old);
         false.hash(&mut old);

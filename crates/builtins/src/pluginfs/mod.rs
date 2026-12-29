@@ -1545,9 +1545,9 @@ impl hplugin::driver::Driver for Driver {
             (None, Some(pattern)) => {
                 let mut h = Xxh3::new();
                 h.update(b"fs_glob");
-                h.update(pattern.as_bytes());
+                crate::raw_file::hash_field(&mut h, pattern.as_bytes());
                 for e in &exclude {
-                    h.update(e.as_bytes());
+                    crate::raw_file::hash_field(&mut h, e.as_bytes());
                 }
                 let hash = format!("{:x}", h.digest()).into_bytes();
 
@@ -3466,6 +3466,31 @@ mod tests {
             .target_def
             .hash;
         assert_eq!(h1, h2);
+    }
+
+    /// Two globs whose pattern and excludes are one text cut in other places
+    /// match different files.
+    #[tokio::test]
+    async fn a_glob_and_its_excludes_do_not_run_together_in_the_def_hash() {
+        let driver = Driver::default();
+        let hash = async |p: &str, e: &str| {
+            let cfg = std::collections::HashMap::from([
+                ("p".to_string(), Value::String(p.to_string())),
+                ("e".to_string(), Value::String(e.to_string())),
+            ]);
+            let req = make_parse_req(cfg);
+            driver.parse(req, &ctoken()).await.unwrap().target_def.hash
+        };
+        let globs = [
+            ("*.rs", "ab"),
+            ("*.rsa", "b"),
+            ("*.rs", "a,b"),
+            ("*.rsab", ""),
+        ];
+        let mut seen = std::collections::BTreeSet::new();
+        for (p, e) in globs {
+            assert!(seen.insert(hash(p, e).await), "p={p:?} e={e:?}");
+        }
     }
 
     #[tokio::test]

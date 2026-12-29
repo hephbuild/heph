@@ -473,7 +473,9 @@ pub(crate) async fn prepare(
 /// in tools order winning a clash. A tool whose `required` is set must
 /// provide at least one file.
 fn link_bin(bin: &Path, lists: &[(String, PathBuf, bool)]) -> anyhow::Result<()> {
-    let mut linked = std::collections::HashSet::<OsString>::new();
+    let mut linked = HashMap::<OsString, &str>::new();
+    // `Cli` and `cli` are two names, of which a Mac holds one.
+    let mut names = hcore::case_clash::CaseNames::default();
     for (addr, list, required) in lists {
         // No list: the tool had no artifact that is not a support file.
         let bytes = match std::fs::read(list) {
@@ -489,9 +491,19 @@ fn link_bin(bin: &Path, lists: &[(String, PathBuf, bool)]) -> anyhow::Result<()>
             let name = file.file_name().with_context(|| {
                 format!("{addr} lists {}, which has no file name", file.display())
             })?;
-            if !linked.insert(name.to_os_string()) {
+            if linked.contains_key(name) {
                 continue;
             }
+            if let Err(clash) = names.add(name.as_bytes().to_vec()) {
+                let first = linked
+                    .iter()
+                    .find(|(name, _)| name.to_string_lossy() == clash.first)
+                    .map_or_else(String::new, |(_, addr)| format!(" of {addr}"));
+                let way = "leave one of the two tools out";
+                let clash = clash.held_in([&first, &format!(" of {addr}")], way);
+                anyhow::bail!("the folder of the tools {clash}");
+            }
+            linked.insert(name.to_os_string(), addr);
             let link = bin.join(name);
             std::os::unix::fs::symlink(file, &link)
                 .with_context(|| format!("linking {} to {}", link.display(), file.display()))?;
@@ -1484,6 +1496,30 @@ mod tests {
             .filter(|n| n != PID_LOCK)
             .collect();
         assert!(left.is_empty(), "{left:?}");
+    }
+
+    /// `bin/` is one folder for all tools, so two names that are one file on a
+    /// Mac are refused on every system.
+    #[tokio::test]
+    async fn two_tools_with_one_name_on_a_mac_are_refused() {
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
+        let tools = vec![
+            tool("//a:cli", vec![content("aaaa", &["a/Cli"])], vec![]),
+            tool("//b:cli", vec![content("bbbb", &["b/cli"])], vec![]),
+        ];
+        let err = prepare(
+            tmp.path(),
+            pid_hold(tmp.path()),
+            "//auth:cli",
+            tools,
+            Transitive::default(),
+            &StdCancellationToken::new(),
+        )
+        .await
+        .expect_err("a clash");
+        let err = format!("{err:#}");
+        let want = "holds Cli of //a:cli and cli of //b:cli, which are one name";
+        assert!(err.contains(want), "{err}");
     }
 
     /// A hand-built tool layout for the T-T table: `root` is one tool's output,
