@@ -7,9 +7,6 @@ edition = "2024"
 workspace = true
 
 [dependencies]
-# The old interface, until it goes.
-hproto-gen = { package = "proto-gen", path = "../../gen/proto" }
-libc = "0.2"
 # The generated code's runtime.
 buffa = { workspace = true }
 anyhow = "1.0.104"
@@ -33,8 +30,6 @@ thiserror = "2.0.21"
 chrono = "0.4"
 
 [features]
-convert = []
-plugin-protocol = []
 # heph's own build: every field and variant has to be named (`src/convert`).
 in-tree = ["hcore/in-tree", "hexecrunner/in-tree", "hmodel/in-tree", "hplugin/in-tree"]
 # `session::watch`: which ops crossed, and answers that are held back.

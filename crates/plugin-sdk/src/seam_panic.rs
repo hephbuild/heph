@@ -6,8 +6,8 @@
 //! the error's; std's panic hook would print it a second time, raw, on
 //! stderr, before the error was even rendered. So a panic inside a
 //! [`guarded`] call goes to `tracing` at `debug`, with its location, and only
-//! a panic outside one keeps the hook it had. A cdylib's create entry is
-//! guarded too, through [`create_entry`](crate::stabby::create_entry).
+//! a panic outside one keeps the hook it had. The function that builds
+//! the plugin is guarded too ([`catch`]).
 
 use std::cell::Cell;
 use std::future::Future;
@@ -43,17 +43,6 @@ impl SeamLabel {
             kind,
             component,
         }
-    }
-
-    /// The plugin's name, when the component was wrapped with one.
-    pub(crate) fn plugin(&self) -> Option<&str> {
-        self.plugin.as_deref()
-    }
-
-    /// [`plugin`](Self::plugin), shared, for a value that outlives the label's
-    /// borrow (a call's executor).
-    pub(crate) fn plugin_shared(&self) -> Option<Arc<str>> {
-        self.plugin.clone()
     }
 
     /// The component's name in the engine.
@@ -165,9 +154,6 @@ fn install_hook() {
 }
 
 /// What a panic said, as well as that can be known.
-///
-/// The host's half of the stabby interface has a copy
-/// (`plugin_stabby::seam::panic_text`), which goes away with it.
 pub(crate) fn panic_text(panic: &(dyn std::any::Any + Send)) -> &str {
     if let Some(text) = panic.downcast_ref::<&'static str>() {
         text

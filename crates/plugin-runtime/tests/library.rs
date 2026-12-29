@@ -49,6 +49,8 @@ mod names;
 mod older_heph;
 #[path = "library/outputs.rs"]
 mod outputs;
+#[path = "library/packs.rs"]
+mod packs;
 #[path = "library/presenters.rs"]
 mod presenters;
 #[path = "library/remote.rs"]
@@ -176,6 +178,24 @@ fn a_library_older_than_a_source_is_stale() {
     assert_eq!(changed(), Some(first));
 }
 
+/// Compiles `source`, C, into a library in `dir`. What it calls may be nowhere. A missing compiler
+/// fails the test: a skip would read as a pass.
+fn c_library(dir: &Path, source: &str) -> PathBuf {
+    let (file, library) = (dir.join("library.c"), dir.join("library.so"));
+    std::fs::write(&file, source).expect("a C file");
+    let undefined: &[&str] = match cfg!(target_os = "macos") {
+        true => &["-Wl,-undefined,dynamic_lookup"],
+        false => &[],
+    };
+    let cc = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
+    let mut cc = Command::new(cc);
+    cc.args(["-shared", "-fPIC", "-o"]).args([&library, &file]);
+    let ran = cc.args(undefined).output().expect("running cc");
+    let said = String::from_utf8_lossy(&ran.stderr);
+    assert!(ran.status.success(), "{said}");
+    library
+}
+
 fn given(name: &str, home: &Path) -> Load {
     Load {
         name: name.to_owned(),
@@ -233,6 +253,101 @@ async fn a_library_is_held_to_its_manifest() {
         let why = why.downcast::<plugin_abi::agree::Refused>();
         let message = why.expect("typed").message;
         assert!(message.contains(&said), "{message}");
+    }
+}
+
+/// It is refused with a manifest, without one, and where a manifest is written for it. None of its
+/// functions is called: each would end this process.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_library_built_before_is_refused_and_not_called() {
+    use plugin_abi::agree::{Reason, Refused};
+    use plugin_abi::protocol::Requires;
+
+    let dir = tempfile::tempdir().expect("a directory");
+    let before = c_library(
+        dir.path(),
+        "#include <stdlib.h>\n\
+         const char *heph_plugin_abi_semver(void) { abort(); }\n\
+         void heph_plugin_set_log_sink(void) { abort(); }\n\
+         void heph_plugin_set_supervisor(void) { abort(); }\n\
+         void heph_plugin_create(void) { abort(); }",
+    );
+    let without = |name: &str| {
+        let library = before.display();
+        format!(
+            "plugin \"{name}\" ({library}) was built before heph's plugin protocol. Install a \
+             newer release of \"{name}\", or rebuild it."
+        )
+    };
+    let requires = Requires {
+        protocol: (1, 3),
+        needs: Default::default(),
+    };
+    for (declared, reason, message) in [
+        (None, Reason::BuiltBeforeProtocol, without("provider")),
+        (
+            Some(&requires),
+            Reason::ManifestMismatch,
+            "plugin \"provider\": its manifest says protocol 1 to 3, its library was built before \
+             heph's plugin protocol. Use another release of \"provider\", or report this to its \
+             author. If you build it yourself, rebuild and repack it."
+                .to_owned(),
+        ),
+    ] {
+        let given = given("provider", dir.path());
+        let loaded =
+            plugin_runtime::load::load_declared(&before, &given, declared, Handle::current());
+        let why = loaded.expect_err("it is old").downcast::<Refused>();
+        let why = why.expect("typed");
+        assert_eq!((why.reason, why.message), (reason, message));
+    }
+
+    let home = hcore::fsutil::tempdir().expect("a directory");
+    let engine = Engine::new(Config::for_tests(home.path())).expect("an engine");
+    let probed = engine.probe_native_library(&before, Default::default());
+    let name = before.file_stem().expect("a name").to_string_lossy();
+    assert_eq!(probed.expect_err("it is old").to_string(), without(&name));
+}
+
+/// What it says is what its manifest is written from: also of a library that needs what this heph has
+/// not, and whatever the user holds back of heph.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_library_says_what_it_requires() {
+    use plugin_abi::protocol::plugin_hello;
+
+    let own = plugin_hello("fixture", &[]).expect("a hello");
+    let said = || {
+        let requires = plugin_runtime::load::required(&library()).expect("its hello");
+        requires.to_json()
+    };
+    let protocol = serde_json::json!([own.min, own.max]);
+    assert_eq!(said(), serde_json::json!({"protocol": protocol}));
+    let more = features::saying("!later.thing", said).expect("the fixture");
+    assert_eq!(
+        more,
+        serde_json::json!({"protocol": protocol, "needs": ["later.thing"]})
+    );
+
+    // As the engine has it, with the kinds, from a plugin that has a component of one.
+    // A release's library, and one that begins with a digit, is no plugin's name.
+    let dir = hcore::fsutil::tempdir().expect("a directory");
+    let engine = Engine::new(Config::for_tests(dir.path())).expect("an engine");
+    for (file, kinds) in [
+        ("drives", &["drivers"][..]),
+        (
+            "heph-X.plugin_darwin_arm64.dylib",
+            &["providers", "functions"],
+        ),
+        ("7zip.so", &["providers", "functions"]),
+    ] {
+        let named = dir.path().join(file);
+        std::fs::copy(library(), &named).expect("a library of its own");
+        let probe = engine.probe_native_library(&named, Default::default());
+        let probe = serde_json::to_value(probe.expect(file)).expect("JSON");
+        assert_eq!(
+            probe,
+            serde_json::json!({"requires": {"protocol": protocol}, "kinds": kinds})
+        );
     }
 }
 

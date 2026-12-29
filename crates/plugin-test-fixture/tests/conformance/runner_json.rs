@@ -217,3 +217,18 @@ async fn each_runner_has_a_fingerprint_and_its_targets_a_key_of_their_own() -> a
     }
     Ok(())
 }
+
+/// A `runner.json` names neither the workspace's root nor heph's home, so a runner and the targets that
+/// run there have one key in every checkout.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_checkouts_have_one_runner_json_and_one_key() -> anyhow::Result<()> {
+    let dir = hcore::fsutil::tempdir()?;
+    stand_in(dir.path())?;
+    for runner in &runners() {
+        let name = runner.name;
+        let here = made(dir.path(), runner, "root").await.context(name)?;
+        let there = made(dir.path(), runner, "elsewhere/ws").await;
+        assert_eq!(there.context(name)?, here, "{name}");
+    }
+    Ok(())
+}

@@ -2341,7 +2341,7 @@ pub mod outputartifact {
     ///
     /// Host-only: a view holds a live `Arc<dyn Content>` into the host's cache,
     /// so it cannot cross the plugin ABI (see
-    /// [`output_artifact_to_pb`](../../../plugin_abi/convert_stabby/fn.output_artifact_to_pb.html)).
+    /// [`output_artifact_to_pb`](../../../plugin_abi/convert/run/artifact/fn.output_artifact_to_pb.html)).
     /// Only in-process built-in drivers construct one.
     #[derive(Clone)]
     #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]

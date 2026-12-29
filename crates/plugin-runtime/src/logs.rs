@@ -593,7 +593,7 @@ pub fn set_plugin_log_filter(directives: &str, max: Option<LevelFilter>) {
 }
 
 /// The filter to hand a plugin being loaded, if the host set one.
-pub fn plugin_log_filter() -> Option<pb::LogFilter> {
+pub(crate) fn plugin_log_filter() -> Option<pb::LogFilter> {
     LOG_FILTER
         .read()
         .unwrap_or_else(PoisonError::into_inner)
