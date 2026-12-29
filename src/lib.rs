@@ -54,4 +54,3 @@ pub mod fdlimit;
 pub mod log;
 #[cfg(test)]
 mod pluginquery_test;
-pub mod starlark_host;

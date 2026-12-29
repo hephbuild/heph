@@ -256,32 +256,7 @@ pub fn register_builtin_factories_with(
 ) -> anyhow::Result<()> {
     use engine::PluginParts;
     e.register_plugin_factory("buildfile", move |init, opts| {
-        // The provider (with the check targets) and the drivers that run
-        // them, from one decode of the options.
-        let parts = pluginbuildfile::plugin_parts(
-            pluginbuildfile::PartsInit {
-                root: init.root.to_path_buf(),
-                skip_dirs: &init.skip_dirs,
-                skip_globs: &init.skip_globs,
-                runtime: init.runtime.clone(),
-                walker: init.walker.clone(),
-                // `heph.<plugin>.<fn>`: read from this engine's registry once
-                // sealed, before the first BUILD evaluation.
-                functions: Arc::clone(&init.functions),
-                // `heph.types.<driver>.Kwargs`: from this engine's driver
-                // schemas, sealed with the function registry.
-                drivers: Arc::clone(&init.drivers),
-                shadowed: shadowed.clone(),
-            },
-            opts,
-        )?;
-        let mut out = parts.drivers.into_iter().fold(
-            PluginParts::default().with_provider(Box::new(parts.provider)),
-            PluginParts::with_managed_driver,
-        );
-        // `buildfile.starlark`: runs Starlark plugins' functions.
-        out.hosts.push(crate::starlark_host::host_def());
-        Ok(out)
+        pluginbuildfile::plugin_parts(init, opts, shadowed.clone())
     })?;
     // The exec and bash drivers take a closure rather than the path itself, so
     // `plugin-exec` — which most of the workspace links — does not have to

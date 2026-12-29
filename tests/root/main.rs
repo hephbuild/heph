@@ -55,6 +55,7 @@ mod lsp_lifecycle;
 mod missing_target_cli;
 mod origin_id_gate;
 mod plugin_agnostic_gate;
+mod plugin_host_gate;
 mod pluginmanifest_contract;
 mod prepare_cli;
 mod resources_gate;

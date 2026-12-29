@@ -1,8 +1,7 @@
-//! The `buildfile.starlark` host's engine-free half: a Starlark plugin's
-//! modules parsed (never evaluated) at instantiate, its exports and their
-//! signatures. The `PluginHost` adapter that reads the plugin's tree is the
-//! engine's side of the seam and lives with the engine's types; it hands this
-//! module the files through [`PluginFiles`].
+//! The `buildfile.starlark` host: a Starlark plugin's modules parsed (never
+//! evaluated) at instantiate, its exports and their signatures. [`host`]
+//! implements `PluginHost` with it. The files come through [`PluginFiles`]: a
+//! plugin's held tree when heph runs it, anything a test makes up otherwise.
 //!
 //! The AST parsed here is the one later evaluated (I11): exports and the
 //! evaluated defs cannot disagree, and no file is read twice.
@@ -33,7 +32,7 @@ pub const HOST_LOCAL: &str = "starlark";
 pub const API_LEVEL: u64 = 1;
 
 /// A plugin's files, by plugin path (`<asset>[/<relpath>]`, lexically
-/// normalized). Implemented over the engine's held tree.
+/// normalized). [`host`] implements it for a plugin's held tree.
 pub trait PluginFiles {
     fn read(&self, path: &str) -> Result<String, FileError>;
 
@@ -813,6 +812,7 @@ fn intern(name: &str) -> &'static str {
 }
 
 pub(crate) mod evaluate;
+pub(crate) mod host;
 pub use evaluate::{CancelCheck, PluginEvalFailed, evaluate_plugins};
 
 #[cfg(test)]
