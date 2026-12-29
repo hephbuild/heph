@@ -179,6 +179,14 @@ impl Engine {
             .resolve_credentials(&rs, addr, &def.target.inputs)
             .await
             .stage(Boundary::ResolveCredentials, addr)?;
+        let reach = RunReach::of(RunFacts::new(
+            driver.managed,
+            &def.target,
+            shell,
+            outputs_are_material,
+            &resolved_credentials,
+            &resolved_scratch,
+        ));
 
         let Admitted {
             credentials,
@@ -192,7 +200,7 @@ impl Engine {
             .admit_with_credentials(
                 &rs,
                 addr,
-                &driver,
+                reach,
                 def,
                 resolved_credentials,
                 RunScratch {
@@ -208,7 +216,9 @@ impl Engine {
 
         // This target resolves again: its last failure no longer describes it.
         // Under the execute lock, before the sandbox exists, so a failure of
-        // this run fills a slot nothing clears behind it.
+        // this run fills a slot nothing clears behind it. (A `Process` run's
+        // lock is this process's own: another heph running the same address
+        // may clear or replace the slot, whole either way.)
         rs.clear_failure(&self.failure_slots, addr).await;
 
         // Counted once the reservation is actually in hand.
@@ -301,8 +311,8 @@ impl Engine {
                 // declines. See `sandbox_cleaner::generation`; `claim` takes
                 // only the fast generation lock, never the walk lock, so it is
                 // safe on the async path.
-                let sandbox_generation =
-                    crate::engine::sandbox_cleaner::generation::claim(&sandbox_dir);
+                let sandbox_generation = (reach != RunReach::Process)
+                    .then(|| crate::engine::sandbox_cleaner::generation::claim(&sandbox_dir));
                 // From the moment the path is claimed, its teardown is owned,
                 // and every exit resolves it exactly once:
                 // - completion hands the bridge's cleanup job to `complete()`
@@ -872,7 +882,7 @@ impl Engine {
                  is a bug in heph"
             );
         }
-        let sandbox_dir = lease.dir().to_path_buf();
+        let sandbox_dir = lease.run_dir().to_path_buf();
 
         hcore::hmemoizer::set_phase("execute:sandbox_remove");
         lease.prepare().await?;
@@ -1290,7 +1300,7 @@ impl Engine {
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         addr: &Addr,
-        driver: &crate::engine::engine::Driver,
+        reach: RunReach,
         def: &LinkedTargetDef,
         resolved: Vec<crate::engine::ResolvedCredential>,
         scratch: RunScratch<'_>,
@@ -1317,15 +1327,23 @@ impl Engine {
                 // is per addr. After deps and credentials (holding it across a
                 // build could deadlock with a forced rebuild of that build).
                 // Returned to the caller, which holds it until the outputs are
-                // cached. See `ResultLock::lock_execute`.
+                // cached. See `ResultLock::lock_execute`. Within this process
+                // only when nothing of the run is shared with another
+                // (`RunReach`): thousands of source files and globs each made
+                // and deleted a lock file on every warm build.
                 hcore::hmemoizer::set_phase("execute:execute_lock");
                 let execute_guard = self
-                    .acquire_with_notice(
-                        rs,
-                        addr,
-                        None,
-                        self.result_lock().lock_execute(addr, rs.ctoken()),
-                    )
+                    .acquire_with_notice(rs, addr, None, async {
+                        let locks = self.result_lock();
+                        match reach {
+                            RunReach::Sandbox | RunReach::Home => {
+                                locks.lock_execute(addr, rs.ctoken()).await
+                            }
+                            RunReach::Process => {
+                                locks.lock_execute_in_process(addr, rs.ctoken()).await
+                            }
+                        }
+                    })
                     .await?;
 
                 // Admission AFTER dep resolution so nothing is reserved while
@@ -1335,7 +1353,7 @@ impl Engine {
                 hcore::hmemoizer::set_phase("execute:semaphore_acquire");
                 let admit_started = std::time::Instant::now();
                 let mut reservation = self
-                    .admit(rs, addr, &def.target.demand, driver.managed)
+                    .admit(rs, addr, &def.target.demand, reach == RunReach::Sandbox)
                     .await?;
                 // On `ExecuteStart`, so a wait under the notice threshold (which
                 // announces nothing) is still answerable from the stream.
@@ -1368,19 +1386,23 @@ impl Engine {
         })
     }
 
-    /// Own the teardown of the sandbox `dir` just claimed as `generation`,
-    /// carrying the run's `sandbox` pool slot into its removal.
+    /// Own the teardown of the sandbox `dir` just claimed as `generation`
+    /// (`None`: a run that claimed none), carrying the run's `sandbox` pool
+    /// slot into its removal.
     fn sandbox_teardown(
         &self,
         dir: std::path::PathBuf,
-        generation: u64,
+        generation: Option<u64>,
         pending: crate::engine::sandbox_cleaner::PendingCounter,
         slot: Option<crate::engine::resource_pool::Reservation>,
         removals: crate::engine::sandbox_cleaner::PendingCounter,
     ) -> crate::engine::sandbox_cleaner::SandboxTeardown {
-        let teardown =
-            crate::engine::sandbox_cleaner::SandboxTeardown::arm(dir, generation, pending)
-                .with_sandbox_slot(slot, removals);
+        use crate::engine::sandbox_cleaner::SandboxTeardown;
+        let teardown = match generation {
+            Some(generation) => SandboxTeardown::arm(dir, generation, pending),
+            None => SandboxTeardown::unclaimed(dir, pending),
+        }
+        .with_sandbox_slot(slot, removals);
         #[cfg(any(test, feature = "test-support"))]
         let teardown = teardown.with_removal_hold(self.sandbox_removal_hold.clone());
         teardown
@@ -1509,7 +1531,9 @@ pub(crate) enum SandboxLease<'l> {
     /// tree for the failure diagnostic, on a drop it reclaims it.
     PerAddr {
         dir: &'l std::path::Path,
-        generation: u64,
+        /// `None` for a run that claimed none ([`RunReach::Process`]): the
+        /// directory is not its to prepare or to remove.
+        generation: Option<u64>,
     },
     /// An invocation's own directory, created empty and exclusively, held
     /// through its `.owner` lock. Nothing to prepare; the owner removes it,
@@ -1535,18 +1559,32 @@ impl<'l> SandboxLease<'l> {
         }
     }
 
+    /// The directory the driver is given: [`NO_SANDBOX`] for a run that
+    /// claimed none.
+    fn run_dir(&self) -> &'l std::path::Path {
+        match *self {
+            Self::PerAddr {
+                generation: None, ..
+            } => std::path::Path::new(NO_SANDBOX),
+            Self::PerAddr { .. } | Self::Invocation { .. } => self.dir(),
+        }
+    }
+
     /// The generation a per-address directory was claimed as; `None` for
-    /// an invocation's, which no other run reuses.
+    /// one never claimed, and for an invocation's, which no other run reuses.
     pub(crate) fn generation(&self) -> Option<u64> {
         match *self {
-            Self::PerAddr { generation, .. } => Some(generation),
+            Self::PerAddr { generation, .. } => generation,
             Self::Invocation { .. } => None,
         }
     }
 
     async fn prepare(&self) -> anyhow::Result<()> {
         match *self {
-            Self::PerAddr { dir, generation } => {
+            Self::PerAddr {
+                dir,
+                generation: Some(generation),
+            } => {
                 // Stale cleanup only — the driver bridge owns the create step
                 // because it may redirect this path into a FUSE mount (v2
                 // single-mount mode). Creating here would waste an inode and
@@ -1564,7 +1602,125 @@ impl<'l> SandboxLease<'l> {
                 .await
                 .with_context(|| format!("remove stale sandbox dir {}", dir.display()))
             }
-            Self::Invocation { .. } => Ok(()),
+            Self::PerAddr {
+                generation: None, ..
+            }
+            | Self::Invocation { .. } => Ok(()),
+        }
+    }
+}
+
+/// What of a run another heph process on the same home could be using at the
+/// same time, and so which execute lock orders it: decided once per run, from
+/// what the engine knows of the driver, the def and the caller's flags.
+///
+/// The execute lock's file orders these between processes: the per-address
+/// sandbox, with what is presented in it (credentials) and read back out of
+/// it into the cache; and an `in_place` run's fixes over the tree. The rest
+/// needs no such order: a failed run's slot is put in place whole, a run log
+/// is this engine's own file, an uncached run's outputs are stored under a
+/// key and blob names of their own, a scratch slot and a codegen write-back
+/// have locks of their own, and an upload follows a stored entry, which the
+/// target's gateway orders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunReach {
+    /// A managed driver's run: it has the per-address sandbox. The lock file.
+    Sandbox,
+    /// No sandbox tree, but not proven to share nothing. The lock file.
+    Home,
+    /// No sandbox, nothing cached, nothing written to the tree, no
+    /// credential, no scratch: only this process has a part in it. It neither
+    /// claims nor removes the per-address directory, and its driver is not
+    /// told of it ([`NO_SANDBOX`]): another worktree on this home may give the
+    /// same address a sandbox, and be running it.
+    ///
+    /// This lock puts no order between two processes' runs of one address:
+    /// they may run at once, and end in any order. What a plain driver writes
+    /// outside its outputs is not known here; its trait's docs tell it not to
+    /// count on more.
+    Process,
+}
+
+/// What a [`RunReach::Process`] run's driver gets as its `sandbox_dir`: a path
+/// nothing can be created at, so one that writes there after all fails, rather
+/// than write into another process's sandbox.
+const NO_SANDBOX: &str = "/dev/null/heph-no-sandbox";
+
+impl RunReach {
+    fn of(facts: RunFacts) -> Self {
+        let RunFacts {
+            managed,
+            shell,
+            material,
+            credentials,
+            scratch,
+            failure_outputs,
+            copy,
+            in_place,
+            cached,
+        } = facts;
+        if managed {
+            Self::Sandbox
+        } else if shell
+            || material
+            || credentials
+            || scratch
+            || failure_outputs
+            || copy
+            || in_place
+            || cached
+        {
+            Self::Home
+        } else {
+            Self::Process
+        }
+    }
+}
+
+/// All that [`RunReach::of`] decides from: a new condition is a new field,
+/// which its table of tests then has to have a row for.
+#[derive(Debug, Clone, Copy)]
+struct RunFacts {
+    /// The driver runs in the sandbox layer.
+    managed: bool,
+    /// A `--shell` run.
+    shell: bool,
+    /// A credential's producer: its outputs are material.
+    material: bool,
+    /// It declares credentials.
+    credentials: bool,
+    /// It declares scratch slots.
+    scratch: bool,
+    /// It declares `failure_out`.
+    failure_outputs: bool,
+    /// It has a `copy` codegen output.
+    copy: bool,
+    /// It has an `in_place` codegen output.
+    in_place: bool,
+    /// Its outputs are cached.
+    cached: bool,
+}
+
+impl RunFacts {
+    fn new(
+        managed: bool,
+        target: &hplugin::driver::targetdef::TargetDef,
+        shell: bool,
+        material: bool,
+        credentials: &[crate::engine::ResolvedCredential],
+        scratch: &[crate::engine::scratch::ResolvedScratch],
+    ) -> Self {
+        let (copy, in_place) = crate::engine::result::codegen_modes(target);
+        Self {
+            managed,
+            shell,
+            material,
+            credentials: !credentials.is_empty(),
+            scratch: !scratch.is_empty(),
+            failure_outputs: !target.failure_outputs.is_empty(),
+            copy,
+            in_place,
+            cached: target.cache.enabled,
         }
     }
 }
@@ -1907,6 +2063,157 @@ mod tests {
     use hcore::events::AdmittedKind;
     use hplugin::driver::{Demand, Resources};
     use hplugin::provider::PoolName;
+
+    /// A run that claimed no sandbox cannot write to the per-address
+    /// directory another process may be using, nor make its own.
+    #[test]
+    fn a_run_that_claimed_no_sandbox_is_given_none() {
+        let dir = std::path::Path::new("/home/sandbox/x");
+        let lease = |generation| SandboxLease::PerAddr { dir, generation };
+        assert_eq!(lease(Some(1)).run_dir(), dir);
+        let none = lease(None).run_dir();
+        assert_ne!(none, dir);
+        let made = std::fs::create_dir_all(none).expect_err("nothing goes there");
+        assert_eq!(made.kind(), std::io::ErrorKind::NotADirectory);
+    }
+
+    /// Each fact of a run, alone, takes a run that shares nothing with another
+    /// process to the lock file. A new fact, reach or codegen mode does not
+    /// compile here until it has its row or its arm.
+    #[test]
+    fn each_fact_alone_takes_a_run_to_the_lock_file() {
+        use hplugin::driver::targetdef::path::{CodegenMode, Content, Path};
+        use hplugin::driver::targetdef::{CacheConfig, FailureOutput, Output, TargetDef};
+
+        #[derive(Default)]
+        struct Run {
+            managed: bool,
+            target: TargetDef,
+            shell: bool,
+            material: bool,
+            credentials: Vec<crate::engine::ResolvedCredential>,
+            scratch: Vec<crate::engine::scratch::ResolvedScratch>,
+        }
+        type Change = fn(&mut Run);
+        fn addr() -> Addr {
+            hmodel::htaddr::parse_addr("//p:declared").expect("addr")
+        }
+        fn writes(run: &mut Run, mode: CodegenMode) {
+            match mode {
+                CodegenMode::None | CodegenMode::Copy | CodegenMode::InPlace { .. } => {}
+            }
+            run.target.outputs = vec![Output {
+                group: String::new(),
+                paths: vec![Path {
+                    codegen_tree: mode,
+                    ..Path::new(Content::FilePath("p/f".into()))
+                }],
+            }];
+        }
+        // The run as it is, with a plain output, but for one change.
+        let facts = |change: Change| {
+            let mut run = Run::default();
+            run.target.cache = CacheConfig::off();
+            writes(&mut run, CodegenMode::None);
+            change(&mut run);
+            RunFacts::new(
+                run.managed,
+                &run.target,
+                run.shell,
+                run.material,
+                &run.credentials,
+                &run.scratch,
+            )
+        };
+        let takes_lock_file = |reach| match reach {
+            RunReach::Sandbox | RunReach::Home => true,
+            RunReach::Process => false,
+        };
+
+        const FACTS: usize = 9;
+        let each = |facts| -> [bool; FACTS] {
+            let RunFacts {
+                managed,
+                shell,
+                material,
+                credentials,
+                scratch,
+                failure_outputs,
+                copy,
+                in_place,
+                cached,
+            } = facts;
+            [
+                managed,
+                shell,
+                material,
+                credentials,
+                scratch,
+                failure_outputs,
+                copy,
+                in_place,
+                cached,
+            ]
+        };
+        // In the order of `each`.
+        let table: [(Change, RunReach); FACTS] = [
+            (|r| r.managed = true, RunReach::Sandbox),
+            (|r| r.shell = true, RunReach::Home),
+            (|r| r.material = true, RunReach::Home),
+            (
+                |r| {
+                    r.credentials = vec![crate::engine::ResolvedCredential {
+                        addr: addr(),
+                        def: hbuiltins::plugincredential::CredentialDef {
+                            sources: vec![],
+                            present: None,
+                            ttl: None,
+                            persist: false,
+                        },
+                        deferred: vec![],
+                    }]
+                },
+                RunReach::Home,
+            ),
+            (
+                |r| {
+                    r.scratch = vec![crate::engine::scratch::ResolvedScratch {
+                        addr: addr(),
+                        def: hbuiltins::pluginscratch::ScratchDef {
+                            path: String::new(),
+                            env: "S".to_string(),
+                            access: hbuiltins::pluginscratch::Access::Shared,
+                            version: String::new(),
+                            remote: false,
+                            max_size: None,
+                        },
+                    }]
+                },
+                RunReach::Home,
+            ),
+            (
+                |r| r.target.failure_outputs = vec![FailureOutput::new("", vec![])],
+                RunReach::Home,
+            ),
+            (|r| writes(r, CodegenMode::Copy), RunReach::Home),
+            (|r| writes(r, CodegenMode::in_place(true)), RunReach::Home),
+            (|r| r.target.cache = CacheConfig::on(false), RunReach::Home),
+        ];
+
+        let baseline = facts(|_| {});
+        assert_eq!(each(baseline), [false; FACTS]);
+        assert!(!takes_lock_file(RunReach::of(baseline)));
+        for (i, (change, reach)) in table.into_iter().enumerate() {
+            let facts = facts(change);
+            assert_eq!(
+                each(facts),
+                std::array::from_fn(|n| n == i),
+                "row {i} changes its own fact alone"
+            );
+            assert_eq!(RunReach::of(facts), reach, "{facts:?}");
+            assert!(takes_lock_file(reach), "{facts:?}");
+        }
+    }
 
     const CPU: u64 = Resources::MICROS_PER_CPU;
 

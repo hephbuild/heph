@@ -49,6 +49,42 @@ target(name = "t", driver = "bash", deps = {deps}, {read_only} out = "out",
     Ok(())
 }
 
+/// The same with a source file below the link: read without a lock file, it is
+/// still named, and the failure is that of the target that has both.
+#[tokio::test]
+async fn a_source_file_below_a_deps_link_is_refused_for_the_target_with_both() -> anyhow::Result<()>
+{
+    for deps in [
+        r#"[":tree", file("tree/to/x")]"#,
+        r#"[file("tree/to/x"), ":tree"]"#,
+    ] {
+        let ws = Workspace::new();
+        ws.write_file("p/tree/to/x", "x");
+        ws.write_build_file(
+            "p",
+            &format!(
+                r#"
+target(name = "tree", driver = "bash", out = "tree/",
+       run = "mkdir -p tree/real && echo y > tree/real/y && ln -s real tree/to")
+target(name = "t", driver = "bash", deps = {deps}, out = "out", run = "ls -R tree > out")
+"#
+            ),
+        );
+        let Err(err) = ws.run("//p:t").await else {
+            anyhow::bail!("the two deps must be refused: {deps}");
+        };
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("//p:t")
+                && msg
+                    .contains("p/tree/to is a symlink to 'real' in //p:tree, and //@heph/fs:file")
+                && msg.contains("p/tree/to/x, which is below it"),
+            "must name the target, both deps and both paths: {msg}"
+        );
+    }
+    Ok(())
+}
+
 /// Two outputs of one target that hold the same links are no clash. Whether they
 /// are is read from the headers of what the cache has, a link's included.
 #[tokio::test]

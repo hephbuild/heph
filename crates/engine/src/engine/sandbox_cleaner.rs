@@ -349,7 +349,9 @@ pub mod generation {
 /// during the fill, a run abandoned after its timeout) — drops it at once.
 pub struct SandboxTeardown {
     dir: PathBuf,
-    generation: u64,
+    /// The claim on `dir`, `None` for a run that claimed none
+    /// ([`unclaimed`](Self::unclaimed)).
+    generation: Option<u64>,
     pending: PendingCounter,
     /// The bridge-owned cleanup closure, handed over once the run responded.
     job: Option<SandboxCleanupJob>,
@@ -540,7 +542,7 @@ impl SandboxTeardown {
     pub fn arm(dir: PathBuf, generation: u64, pending: PendingCounter) -> Self {
         Self {
             dir,
-            generation,
+            generation: Some(generation),
             pending,
             job: None,
             slot: None,
@@ -548,6 +550,16 @@ impl SandboxTeardown {
             hold: RemovalHold::default(),
             armed: true,
         }
+    }
+
+    /// The teardown of a run that makes no sandbox and holds no lock another
+    /// process sees: `dir` may be another process's live sandbox of the same
+    /// address, so nothing here ever removes it.
+    pub fn unclaimed(dir: PathBuf, pending: PendingCounter) -> Self {
+        let mut teardown = Self::arm(dir, 0, pending);
+        teardown.generation = None;
+        teardown.armed = false;
+        teardown
     }
 
     /// Hand this teardown the run's `sandbox` pool slot, released when the
@@ -579,7 +591,7 @@ impl SandboxTeardown {
     }
 
     /// The generation this run [`generation::claim`]ed the directory at.
-    pub fn generation(&self) -> u64 {
+    pub fn generation(&self) -> Option<u64> {
         self.generation
     }
 
@@ -602,7 +614,10 @@ impl SandboxTeardown {
                 Lane::Reclaim,
                 label,
                 releasing(
-                    generation::guarded(self.dir.clone(), self.generation, job),
+                    match self.generation {
+                        Some(claimed) => generation::guarded(self.dir.clone(), claimed, job),
+                        None => job,
+                    },
                     slot,
                     std::mem::take(&mut self.hold),
                     self.removals.take(),
@@ -668,7 +683,7 @@ impl SandboxTeardown {
     pub fn reclaim(mut self, fuse_upper: Option<PathBuf>) {
         self.armed = false;
         self.job = None;
-        let Some(upper) = fuse_upper else {
+        let (Some(upper), Some(claimed)) = (fuse_upper, self.generation) else {
             self.enqueue_reclaim();
             return;
         };
@@ -687,7 +702,7 @@ impl SandboxTeardown {
             Lane::Reclaim,
             format!("reclaim {}", self.dir.display()),
             releasing(
-                generation::guarded(self.dir.clone(), self.generation, job),
+                generation::guarded(self.dir.clone(), claimed, job),
                 self.slot.take(),
                 std::mem::take(&mut self.hold),
                 self.removals.take(),
@@ -697,7 +712,10 @@ impl SandboxTeardown {
     }
 
     fn enqueue_reclaim(&mut self) {
-        let (dir, generation) = (self.dir.clone(), self.generation);
+        let Some(generation) = self.generation else {
+            return;
+        };
+        let dir = self.dir.clone();
         let label = format!("reclaim {}", dir.display());
         enqueue(
             Lane::Reclaim,
