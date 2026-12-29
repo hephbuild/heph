@@ -27,10 +27,9 @@
 //!
 //! A cdylib statically links its **own** copy of this crate, so its host
 //! registry is a different global from the host binary's and starts empty. The
-//! host hands each plugin a forwarder into its own at load time
-//! (`heph_plugin_set_runner_host`); see [`wire`] for what crosses. An
-//! uninstalled host with a non-local runner is a hard error, never a silent
-//! fall back to a local spawn — see [`prepare`].
+//! plugin SDK installs a host there when the plugin starts, which asks heph
+//! through the run itself. An uninstalled host with a non-local runner is a
+//! hard error, never a silent fall back to a local spawn — see [`prepare`].
 //!
 //! The registry is a *list* of hosts purely to serve test binaries, which build
 //! many engines in one process. A shipped `heph` installs exactly one. See
@@ -42,7 +41,6 @@ pub mod config;
 pub mod foreground;
 pub mod registry;
 pub mod session;
-pub mod wire;
 
 use hcore::hasync::Cancellable;
 use hmodel::htaddr::Addr;
@@ -611,10 +609,9 @@ fn resolve_host(run_id: &str, addr: &TargetAddr) -> anyhow::Result<Arc<dyn Runne
         } else {
             anyhow::anyhow!(
                 "target requests exec runner {} but no runner host is installed in this \
-                 component. A plugin cdylib links its own copy of the exec-runner crate, so it is \
-                 handed a handle to the host's at load time via `heph_plugin_set_runner_host`; a \
-                 plugin built against an SDK older than that symbol does not export it and cannot \
-                 run targets anywhere but locally. Rebuild the plugin against this heph's SDK.",
+                 component. A plugin cdylib links its own copy of the exec-runner crate, and the \
+                 plugin SDK installs a host there when the plugin starts; without one, targets run \
+                 locally only.",
                 addr,
             )
         }

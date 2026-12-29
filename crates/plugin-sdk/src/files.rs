@@ -26,35 +26,17 @@
 use std::collections::HashMap;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex, RwLock};
+use std::sync::{LazyLock, Mutex};
 
 use anyhow::Context as _;
 use hmodel::htaddr::Addr;
 use sha2::{Digest as _, Sha256};
 
-/// The plugin's name, as the host loaded it: `CreateConfig.name`, recorded
-/// at create. Empty before create.
-static PLUGIN_NAME: RwLock<String> = RwLock::new(String::new());
-
-/// Records `name` as this plugin's: called by the SDK at create.
-pub(crate) fn record_plugin_name(name: &str) {
-    let mut held = PLUGIN_NAME
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    name.clone_into(&mut held);
-}
-
-/// The plugin's name as the host loaded it, recorded at create; `None`
-/// before create.
+/// The name the host loaded the plugin under, recorded at create; `None`
+/// before create. One library can be several plugins: it is the one that the
+/// code running here works for.
 pub fn plugin_name() -> Option<String> {
-    // One library can be several plugins, and there each call says for which.
-    if let Some(name) = crate::serve::plugin_name() {
-        return Some(name);
-    }
-    let held = PLUGIN_NAME
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    (!held.is_empty()).then(|| held.clone())
+    crate::serve::plugin_name()
 }
 
 /// The address of this plugin's file `path` (`<asset>` or
@@ -87,6 +69,7 @@ pub fn plugin_file_in(plugin: &str, path: &str) -> anyhow::Result<Addr> {
 /// One file of a [`PluginTree`]: its relpath, sha256 (64 lowercase hex) and
 /// exec bit. What a component folds into a def hash for a file it read.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct FileDigest {
     pub relpath: String,
     pub sha256: String,
@@ -126,36 +109,8 @@ type Pinned = ([u8; 32], bool);
 type Pins = HashMap<PathBuf, Pinned>;
 
 impl PluginTree {
-    /// The tree the host answered for asset `name`: `root` on disk and each
-    /// file's `(relpath, sha256, executable)`, `sha256` empty for a `local`
-    /// asset. A file asset is told from a directory by one stat of `root`.
-    pub(crate) fn new(
-        name: String,
-        root: PathBuf,
-        files: impl IntoIterator<Item = (String, String, bool)>,
-    ) -> anyhow::Result<Self> {
-        let meta = std::fs::symlink_metadata(&root)
-            .with_context(|| format!("asset {name}: stat {}", root.display()))?;
-        let files = files
-            .into_iter()
-            .map(|(relpath, sha256, executable)| {
-                let recorded = if sha256.is_empty() {
-                    None
-                } else {
-                    Some((
-                        parse_sha256(&sha256).with_context(|| {
-                            format!("asset {name} file {relpath:?}: bad sha256 {sha256:?}")
-                        })?,
-                        executable,
-                    ))
-                };
-                Ok(TreeFile { relpath, recorded })
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        Self::of_kind(name, root, meta.is_file(), files)
-    }
-
-    /// The tree over heph's new interface, where heph says whether it is a file.
+    /// The tree the host answered for asset `name`: a file without a digest is
+    /// a `local` asset's.
     pub(crate) fn from_asset(
         name: &str,
         asset: plugin_abi::convert1::asset::Asset,
@@ -165,25 +120,16 @@ impl PluginTree {
             relpath,
             recorded: sha256.map(|sha256| (sha256, executable)),
         };
-        let (root, is_file, files) = match asset {
+        let (root, is_file, mut files) = match asset {
             Asset::File { path, facts } => (path, true, vec![file(name.to_owned(), facts)]),
             Asset::Directory { root, files } => {
                 let files = files.into_iter();
                 let files = files.map(|Entry { path, facts }| file(path, facts));
-                (root, false, files.collect())
+                (root, false, files.collect::<Vec<_>>())
             }
         };
         std::fs::symlink_metadata(&root)
             .with_context(|| format!("asset {name}: stat {}", root.display()))?;
-        Self::of_kind(name.to_owned(), root, is_file, files)
-    }
-
-    fn of_kind(
-        name: String,
-        root: PathBuf,
-        is_file: bool,
-        mut files: Vec<TreeFile>,
-    ) -> anyhow::Result<Self> {
         files.sort_unstable_by(|a, b| a.relpath.as_bytes().cmp(b.relpath.as_bytes()));
         if let Some(twice) = files
             .iter()
@@ -192,11 +138,8 @@ impl PluginTree {
         {
             anyhow::bail!("asset {name}: file {twice:?} is listed twice");
         }
-        if is_file && !matches!(files.as_slice(), [only] if only.relpath == name) {
-            anyhow::bail!("asset {name}: a file asset must list exactly one file, named {name:?}");
-        }
         Ok(Self {
-            name,
+            name: name.to_owned(),
             root,
             is_file,
             files,
@@ -366,15 +309,6 @@ fn open_regular(path: &Path) -> anyhow::Result<(std::fs::Metadata, std::fs::File
     Ok((meta, file))
 }
 
-fn parse_sha256(hex: &str) -> anyhow::Result<[u8; 32]> {
-    if hex.len() != 64 || hex.bytes().any(|b| !matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-        anyhow::bail!("not 64 lowercase hex digits");
-    }
-    let mut out = [0u8; 32];
-    hex::decode_to_slice(hex, &mut out).context("decoding hex")?;
-    Ok(out)
-}
-
 /// A file of a [`PluginTree`] being read: its bytes are checked against the
 /// recorded digest as they are read, and the read that reaches the end fails
 /// with [`std::io::ErrorKind::InvalidData`] on a mismatch.
@@ -417,6 +351,7 @@ impl std::io::Read for VerifiedFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use plugin_abi::convert1::asset::{Asset, Entry, Facts};
     use std::os::unix::fs::PermissionsExt as _;
 
     fn sha(bytes: &[u8]) -> String {
@@ -428,14 +363,26 @@ mod tests {
     }
 
     fn stored(root: &Path, files: &[(&str, &[u8], bool)]) -> PluginTree {
-        PluginTree::new(
-            "src".to_owned(),
-            root.to_path_buf(),
-            files
-                .iter()
-                .map(|(rel, bytes, x)| ((*rel).to_owned(), sha(bytes), *x)),
-        )
-        .expect("tree")
+        let files = files
+            .iter()
+            .map(|(rel, bytes, x)| (*rel, Some(Sha256::digest(bytes).into()), *x));
+        directory("src", root, files)
+    }
+
+    fn directory<'a>(
+        name: &str,
+        root: &Path,
+        files: impl IntoIterator<Item = (&'a str, Option<[u8; 32]>, bool)>,
+    ) -> PluginTree {
+        let files = files.into_iter().map(|(rel, sha256, executable)| Entry {
+            path: rel.to_owned(),
+            facts: Facts { sha256, executable },
+        });
+        let asset = Asset::Directory {
+            root: root.to_path_buf(),
+            files: files.collect(),
+        };
+        PluginTree::from_asset(name, asset).expect("tree")
     }
 
     fn read_err(tree: &PluginTree, relpath: &str) -> String {
@@ -525,49 +472,35 @@ mod tests {
         let local_root = dir.path().join("local");
         std::fs::create_dir_all(&local_root).expect("mkdir");
         std::fs::write(local_root.join("x"), "one").expect("write");
-        let local = PluginTree::new(
-            "local".to_owned(),
-            local_root.clone(),
-            [("x".to_owned(), String::new(), false)],
-        )
-        .expect("local tree");
+        let local = directory("local", &local_root, [("x", None, false)]);
         assert_eq!(local.digest("x").expect("digest").sha256, sha(b"one"));
         assert_eq!(local.read("x").expect("read"), b"one");
         std::fs::write(local_root.join("x"), "two").expect("edit");
         let err = read_err(&local, "x");
         assert!(err.contains("does not match its recorded digest"), "{err}");
         // Pinned for the process: a new tree of the same file still holds it.
-        let again = PluginTree::new(
-            "local".to_owned(),
-            local_root,
-            [("x".to_owned(), String::new(), false)],
-        )
-        .expect("local tree");
+        let again = directory("local", &local_root, [("x", None, false)]);
         assert_eq!(again.digest("x").expect("digest").sha256, sha(b"one"));
 
         // A file asset: one file, named by the asset, at the root itself.
-        let file = PluginTree::new(
-            "protoc".to_owned(),
-            root.join("d/b"),
-            [("protoc".to_owned(), sha(b"b"), false)],
-        )
-        .expect("file asset");
+        let asset = Asset::File {
+            path: root.join("d/b"),
+            facts: Facts {
+                sha256: Some(Sha256::digest(b"b").into()),
+                executable: false,
+            },
+        };
+        let file = PluginTree::from_asset("protoc", asset).expect("file asset");
         assert!(file.is_file());
         assert_eq!(file.read("protoc").expect("read"), b"b");
-        PluginTree::new(
-            "protoc".to_owned(),
-            root.join("d/b"),
-            [("other".to_owned(), sha(b"b"), false)],
-        )
-        .expect_err("a file asset's one file is named by the asset");
     }
 
-    /// `plugin_file` builds the same address `heph.plugin.file` gives, from
-    /// the name recorded at create, with no call into the host; a path
-    /// outside the plugin-path grammar is refused at the call.
+    /// `plugin_file_in` builds the same address `heph.plugin.file` gives, with
+    /// no call into the host; a path outside the plugin-path grammar is refused
+    /// at the call. That `plugin_file` has the plugin's own name, `plugin-host`'s
+    /// tests hold over a library.
     #[test]
     fn heph_plugin_file_address() {
-        let _global = crate::capabilities::host_capabilities_test_lock();
         let want =
             hmodel::htaddr::parse_addr(r#"//@heph/plugin/node:file@path="src/scripts/build.sh""#)
                 .expect("addr");
@@ -575,16 +508,13 @@ mod tests {
             plugin_file_in("node", "src/scripts/build.sh").expect("in"),
             want
         );
-        record_plugin_name("node");
-        assert_eq!(plugin_file("src/scripts/build.sh").expect("recorded"), want);
         for bad in ["", "/abs", "src/../x", "Src/x", "src//x"] {
-            let err = format!("{:#}", plugin_file(bad).expect_err(bad));
+            let err = format!("{:#}", plugin_file_in("node", bad).expect_err(bad));
             assert!(
                 err.starts_with(&format!("plugin node has no file {bad:?}: ")),
                 "{bad}: {err}"
             );
         }
-        record_plugin_name("");
         let err = format!("{:#}", plugin_file("src/x").expect_err("before create"));
         assert!(err.contains("call it from create or later"), "{err}");
     }

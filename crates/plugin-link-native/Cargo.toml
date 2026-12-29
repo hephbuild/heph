@@ -34,6 +34,3 @@ crate-type = ["cdylib"]
 name = "native_number1"
 path = "fixture/number1.rs"
 crate-type = ["cdylib"]
-
-[features]
-plugin-protocol = []

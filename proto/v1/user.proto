@@ -1,9 +1,0 @@
-edition = "2024";
-
-package heph.v1;
-
-message User {
-  string id = 1;
-  string username = 2;
-  string email = 3;
-}

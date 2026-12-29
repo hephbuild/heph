@@ -1,7 +1,6 @@
-//! The threads that a library's cache backends run on, the same over every interface.
+//! The threads that a library's cache backends run on.
 
 use anyhow::Context as _;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use tokio::runtime::{Builder, Runtime};
 
@@ -19,10 +18,6 @@ pub(crate) const BACKEND_WORKERS: usize = 4;
 /// so a small pool queues them briefly instead of growing a thread per call.
 /// Raising it to 64 measured no different.
 const BACKEND_BLOCKING_THREADS: usize = 8;
-
-/// How many backend runtimes this cdylib has built: at most one, however
-/// many caches it opens. Read by a test.
-static BACKEND_RUNTIMES_BUILT: AtomicU64 = AtomicU64::new(0);
 
 static RT: OnceLock<Runtime> = OnceLock::new();
 
@@ -57,11 +52,5 @@ pub(crate) fn backend_runtime() -> anyhow::Result<&'static Runtime> {
         .enable_all()
         .build()
         .context("build the cache backends' runtime")?;
-    BACKEND_RUNTIMES_BUILT.fetch_add(1, Ordering::Relaxed);
     Ok(RT.get_or_init(|| rt))
-}
-
-#[cfg(test)]
-pub(crate) fn backend_runtimes_built() -> u64 {
-    BACKEND_RUNTIMES_BUILT.load(Ordering::Relaxed)
 }

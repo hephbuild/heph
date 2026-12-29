@@ -116,6 +116,62 @@ async fn what_a_called_function_declares_is_passed_on() {
         .expect_err("it declared something");
 }
 
+/// A large whole number of a BUILD file goes to the plugin as an argument, comes back as the result, and
+/// is the same in the target that is declared with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_whole_number_crosses_the_link_and_comes_back() {
+    let root = hcore::fsutil::tempdir().expect("a workspace");
+    let package = root.path().join("p");
+    std::fs::create_dir(&package).expect("a package");
+    let build = r#"target(
+    name = "t",
+    driver = "d",
+    int = heph.fixture.echoes(9007199254740993),
+    least = heph.fixture.echoes(-9223372036854775808),
+    uint = heph.fixture.echoes(18446744073709551615),
+)"#;
+    std::fs::write(package.join("BUILD"), build).expect("a BUILD file");
+
+    let mut engine = Engine::new(Config::for_tests(root.path())).expect("an engine");
+    let loaded = load(
+        &library(),
+        &given("fixture", root.path()),
+        Handle::current(),
+    )
+    .expect("a plugin");
+    let fixture = |_: &PluginInit| {
+        Ok(PluginParts {
+            functions: loaded.functions,
+            ..PluginParts::default()
+        })
+    };
+    engine.register_plugin("fixture", fixture).expect("fixture");
+    let files = |init: &PluginInit| {
+        let files = hplugin_buildfile::pluginbuildfile::Provider::new(
+            init.root.clone(),
+            init.runtime.clone(),
+            init.functions.clone(),
+        );
+        Ok(PluginParts {
+            provider: Some(Box::new(files)),
+            ..PluginParts::default()
+        })
+    };
+    engine.register_plugin("files", files).expect("files");
+
+    let engine = Arc::new(engine);
+    let addr = parse_addr("//p:t").expect("an address");
+    let spec = engine.clone().get_spec(engine.new_state(), &addr).await;
+    let spec = spec.expect("a target");
+    for (name, want) in [
+        ("int", Value::Int(9_007_199_254_740_993)),
+        ("least", Value::Int(i64::MIN)),
+        ("uint", Value::Uint(u64::MAX)),
+    ] {
+        assert_eq!(spec.config.get(name), Some(&want), "{name}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_functions_failure_says_whose_it_is() {
     let all = every_function(channel().0);

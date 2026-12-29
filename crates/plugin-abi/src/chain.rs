@@ -41,25 +41,6 @@ impl Typed {
             }
         }
     }
-
-    /// The typed error `err` crosses as: a dependency cycle or a cancellation
-    /// anywhere on its chain (what the error *is*, whatever diagnostic it also
-    /// carries), else its [`Diagnostic`]; `None` for none of these.
-    pub fn of(err: &anyhow::Error) -> Option<Self> {
-        if is_cycle(err) {
-            Some(Typed::Cycle)
-        } else if hplugin::error::is_cancelled(err) {
-            Some(Typed::Cancelled)
-        } else {
-            Self::diagnostic_of(err)
-        }
-    }
-
-    /// [`Typed::Diagnostic`] when `err` carries a [`Diagnostic`]: the only
-    /// typed error a run failure and a create error send.
-    pub fn diagnostic_of(err: &anyhow::Error) -> Option<Self> {
-        hplugin::diagnostic::find_diagnostic(err).map(|_| Typed::Diagnostic)
-    }
 }
 
 /// An error's chain as it crosses the seam: the frames above its typed error
@@ -89,7 +70,7 @@ impl ChainFrames {
     }
 
     /// A chain with no typed error in it: `frames` alone, outermost first.
-    pub(crate) fn untyped(frames: Vec<String>) -> Self {
+    fn untyped(frames: Vec<String>) -> Self {
         Self {
             frames,
             causes: Vec::new(),
@@ -110,38 +91,11 @@ impl ChainFrames {
 ///
 /// Which frame is the typed one is a typed downcast, never a text match.
 pub fn chain_frames(err: &anyhow::Error, typed: Option<Typed>) -> ChainFrames {
-    chain_frames_with(err, typed, |_| ()).0
-}
-
-/// [`chain_frames`], and `payload` of the frame the chain is split at: the
-/// typed error's payload (a cycle's path) is read from the very frame the
-/// split is around, so the two agree by construction. `None` when the chain
-/// is not split.
-pub fn chain_frames_with<R>(
-    err: &anyhow::Error,
-    typed: Option<Typed>,
-    payload: impl FnOnce(&ErrorFrame<'_>) -> R,
-) -> (ChainFrames, Option<R>) {
-    chain_frames_skipping(err, typed, |_| false, payload)
-}
-
-/// [`chain_frames_with`] without the frames `skip` holds for, in either
-/// list: the ones a carrier sends typed in fields of its own
-/// ([`is_after_exit_frame`](hplugin::error::is_after_exit_frame) for a
-/// run failure), which its receiver puts back itself, so sent as frames too
-/// they would be said twice. `skip` is a typed downcast, never a text match.
-pub(crate) fn chain_frames_skipping<R>(
-    err: &anyhow::Error,
-    typed: Option<Typed>,
-    skip: impl Fn(&ErrorFrame<'_>) -> bool,
-    payload: impl FnOnce(&ErrorFrame<'_>) -> R,
-) -> (ChainFrames, Option<R>) {
     let frames = hcore::hmemoizer::frames(err);
     let at = typed.and_then(|t| frames.iter().position(|f| t.is(f)));
-    let typed_payload = at.and_then(|i| frames.get(i)).map(payload);
     let mut chain = ChainFrames::default();
     for (i, f) in frames.iter().enumerate() {
-        if Some(i) == at || skip(f) {
+        if Some(i) == at {
             continue;
         }
         let list = match at {
@@ -150,7 +104,7 @@ pub(crate) fn chain_frames_skipping<R>(
         };
         list.push(f.error().to_string());
     }
-    (chain, typed_payload)
+    chain
 }
 
 /// A typed error the other side sent, decoded: what [`rebuild_chain`] puts
@@ -202,8 +156,7 @@ pub struct Rebuild {
 /// typed error). An empty chain with no typed error is an error that says so
 /// ([`UNSPECIFIED_ERROR`]), never a success and never one with no text.
 ///
-/// Every decode of an error from the other side over today's interface ends
-/// here, so this is where the chain is held to its caps: each of `frames` and
+/// This is where the chain is held to its caps: each of `frames` and
 /// `causes` keeps at most [`CHAIN_FRAMES_CAP`] frames (the outermost half and
 /// the innermost half, a typed [`FramesElided`] between them), and their texts
 /// come to at most [`CHAIN_BYTES_CAP`] bytes in all.
@@ -283,7 +236,7 @@ pub const CHAIN_FRAMES_CAP: usize = 64;
 pub const CHAIN_BYTES_CAP: usize = hcore::failure_log::TAIL_MAX_BYTES;
 
 /// One link of a chain [`rebuild_chain`] puts back.
-pub(crate) enum Link {
+enum Link {
     Text(String),
     /// [`FramesElided`] of this many frames.
     Elided(usize),
@@ -292,7 +245,7 @@ pub(crate) enum Link {
 /// `list`'s texts through `text`, held to [`CHAIN_FRAMES_CAP`]: over it, the
 /// outermost and innermost halves with the count left out between them.
 /// Only the kept texts are passed to `text`.
-pub(crate) fn capped_links(list: Vec<String>, text: impl Fn(String) -> String) -> Vec<Link> {
+fn capped_links(list: Vec<String>, text: impl Fn(String) -> String) -> Vec<Link> {
     let n = list.len();
     if n <= CHAIN_FRAMES_CAP {
         return list.into_iter().map(|s| Link::Text(text(s))).collect();
@@ -310,7 +263,7 @@ pub(crate) fn capped_links(list: Vec<String>, text: impl Fn(String) -> String) -
 /// Holds the texts of `frames` and `causes` to [`CHAIN_BYTES_CAP`] in all:
 /// over it, each text is cut to an equal share at a character boundary, an
 /// ellipsis marking the cut. Every frame stays, so the chain's shape does.
-pub(crate) fn cap_link_bytes(frames: &mut [Link], causes: &mut [Link]) {
+fn cap_link_bytes(frames: &mut [Link], causes: &mut [Link]) {
     let texts = || frames.iter().chain(causes.iter());
     let (total, n) = texts().fold((0usize, 0usize), |(b, n), l| match l {
         Link::Text(t) => (b.saturating_add(t.len()), n + 1),
@@ -334,7 +287,6 @@ pub(crate) fn cap_link_bytes(frames: &mut [Link], causes: &mut [Link]) {
     }
 }
 
-/// Without a message of today's interface, so that they outlive it.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -371,8 +323,8 @@ mod tests {
     /// `chain_frames` splits a chain at its typed frame, found by a typed
     /// downcast, into the frames above it and the causes below it, each one
     /// frame's own text: through a memoizer-shared error, a frame that holds
-    /// `": "` or embeds the typed error's text kept whole (it says it twice,
-    /// U44), an empty frame kept, and no frames when the typed error is
+    /// `": "` or embeds the typed error's text kept whole (it says it twice),
+    /// an empty frame kept, and no frames when the typed error is
     /// outermost. Without a typed frame on the walk (an aggregate holding
     /// it), or without a typed error asked for, it is the whole chain.
     #[test]
@@ -427,21 +379,14 @@ mod tests {
         );
     }
 
-    /// A cycle and a cancel are what the error is, whatever else is on it, and
-    /// a text that reads like one is neither.
+    /// A cycle is what the error is, whatever else is on it, and a text that
+    /// reads like one is none.
     #[test]
-    fn what_an_error_crosses_as() {
+    fn a_cycle_is_found_by_its_type() {
         let cycle = anyhow::Error::new(ring()).context("get");
         assert!(is_cycle(&cycle) && is_cycle(&nest(cycle).context("outer")));
-        let waited = anyhow::Error::new(WaitCycle).context(diag());
-        assert_eq!(Typed::of(&waited), Some(Typed::Cycle));
-        let stopped = anyhow::Error::new(CancelledError).context(diag());
-        assert_eq!(Typed::of(&stopped), Some(Typed::Cancelled));
-        let diagnosed = anyhow::Error::new(diag()).context("get");
-        assert_eq!(Typed::of(&diagnosed), Some(Typed::Diagnostic));
-        let text = anyhow::anyhow!("{}", ring());
-        assert!(!is_cycle(&text));
-        assert_eq!(Typed::of(&text), None);
+        assert!(is_cycle(&anyhow::Error::new(WaitCycle).context(diag())));
+        assert!(!is_cycle(&anyhow::anyhow!("{}", ring())));
     }
 
     /// Frame for frame, an empty one too, with the typed error as itself.
@@ -472,7 +417,8 @@ mod tests {
         assert!(is_cancelled(&got));
 
         let got = back(&around(below()), None);
-        assert_eq!(Typed::of(&got), None);
+        assert!(!is_cycle(&got) && !is_cancelled(&got));
+        assert!(hplugin::diagnostic::find_diagnostic(&got).is_none());
     }
 
     /// The exit is the innermost text's, and a chain without a text gets one

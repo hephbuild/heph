@@ -39,6 +39,3 @@ libloading = "0.9"
 serde_yaml = "0.9"
 tracing-subscriber = "0.3"
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "process"] }
-
-[features]
-plugin-protocol = []

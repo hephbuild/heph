@@ -181,7 +181,7 @@ pub(super) fn built_in(
             sources,
             cache_backends,
             off,
-            connection: _,
+            connection,
             hold,
         } = load(&library(), &given, Handle::current()).expect("a plugin");
         let drivers = drivers.into_iter();
@@ -202,6 +202,10 @@ pub(super) fn built_in(
                 hosts: Vec::new(),
                 holds: vec![Arc::new(hold)],
                 left_out: left_out.collect(),
+                connections: connection
+                    .map(|connection| ("core.native".to_owned(), connection))
+                    .into_iter()
+                    .collect(),
             })
         };
         engine.register_plugin(name, parts).expect("a plugin");
@@ -310,6 +314,32 @@ async fn protocol_an_archive_with_two_names_of_one_file_is_refused() {
     }
     let made = packs("a/D/x a/D/y").await.expect("two files everywhere");
     assert_eq!(made, "x a/D/x;x a/D/y;");
+}
+
+/// Nor may a plugin's target write what is one file on a Mac with one of its inputs: it is not run.
+#[tokio::test(flavor = "multi_thread")]
+async fn protocol_an_output_that_is_an_input_on_a_mac_is_refused() {
+    let dir = hcore::fsutil::tempdir().expect("a directory");
+    let ran = dir.path().join("ran");
+    let file = ran.to_str().expect("a path");
+    for (at, refused) in [("a/readme", true), ("a/README.txt", false)] {
+        std::fs::write(&ran, "").expect("a file");
+        let dep = [("says", "x"), ("at", "a/README"), ("file", file)];
+        let user = [
+            ("says", "u"),
+            ("needs", "//a:dep"),
+            ("at", at),
+            ("file", file),
+        ];
+        let targets = vec![target("//a:dep", &dep), target("//a:user", &user)];
+        let made = made(engine(dir.path(), targets), "//a:user").await;
+        let ran = std::fs::read_to_string(&ran).expect("a file");
+        assert_eq!(ran.contains("user"), !refused, "{at}: {ran}");
+        let says = made.err().map(|err| format!("{err:#}"));
+        assert_eq!(says.is_some(), refused, "{at}: {says:?}");
+        let want = "holds a/README of //a:dep, an input, and a/readme of its outputs";
+        assert!(says.is_none_or(|says| says.contains(want)), "{at}");
+    }
 }
 
 /// A driver with no option that takes a reference would read one as plain text or as nothing, and run

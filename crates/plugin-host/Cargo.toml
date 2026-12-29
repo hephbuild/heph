@@ -38,7 +38,6 @@ plugin-link-native = { path = "../plugin-link-native" }
 tokio = { version = "1.54", features = ["rt-multi-thread", "io-util", "macros", "sync", "time"] }
 
 [features]
-plugin-protocol = []
 # `load::linked`, for tests: a plugin that is linked in, over the interface that a
 # library's crosses.
 test-support = ["plugin-abi/test-support"]

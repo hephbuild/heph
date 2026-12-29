@@ -32,6 +32,3 @@ serde_yaml = "0.9"
 # Answers that wait (`late.rs`).
 futures = "0.3.34"
 plugin-abi = { path = "../plugin-abi", features = ["test-support"] }
-
-[features]
-plugin-protocol = []
