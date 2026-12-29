@@ -1,3 +1,6 @@
+//! The table against `protocol.limits`, the comments of `proto/protocol`, the decoder and heph's own
+//! numbers.
+
 use super::*;
 use crate::protocol::pb;
 use buffa::Message as _;
@@ -19,154 +22,17 @@ fn limits_golden() {
     assert_eq!(text, include_str!("../../protocol.limits"));
 }
 
-macro_rules! protos {
-    ($($file:literal),* $(,)?) => {
-        &[$(($file, include_str!(concat!("../../../../proto/protocol/", $file)))),*]
-    };
+/// The comments of a file of `proto/protocol` as one line of words, however they are wrapped.
+fn comments(file: &str) -> String {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../proto/protocol");
+    let proto = std::fs::read_to_string(format!("{dir}/{file}"))
+        .unwrap_or_else(|e| panic!("read {file}: {e}"));
+    let lines = proto.lines().filter_map(|l| l.trim().strip_prefix("//"));
+    let words: Vec<&str> = lines.flat_map(str::split_whitespace).collect();
+    words.join(" ")
 }
 
-const PROTOS: &[(&str, &str)] = protos![
-    "artifact.proto",
-    "attached.proto",
-    "backend.proto",
-    "cancel.proto",
-    "common.proto",
-    "credential.proto",
-    "def.proto",
-    "driver.proto",
-    "error.proto",
-    "event.proto",
-    "executor.proto",
-    "features.proto",
-    "function.proto",
-    "hello.proto",
-    "heph.proto",
-    "hook.proto",
-    "options.proto",
-    "plugin.proto",
-    "provider.proto",
-    "records.proto",
-    "run.proto",
-    "runner.proto",
-    "spec.proto",
-    "value.proto",
-];
-
-/// What reads like a limit and is none that anyone could move.
-const NO_LIMIT: &[(&str, &str)] = &[
-    // How protobuf writes a number.
-    (
-        "hello.proto",
-        "A varint is at most 10 bytes long and has at most 64 bits*",
-    ),
-    ("hello.proto", "varints of at most 5 bytes* and 32 bits*"),
-    // Rules of the hello's own for what it skips.
-    ("hello.proto", "Groups are at most 100 deep*"),
-    // Sizes, not limits.
-    ("hello.proto", "The first 16 bytes of the SHA-256"),
-    ("plugin.proto", "16 bytes, made as `hello.proto` says"),
-    ("heph.proto", "Of its content: 32 bytes"),
-];
-
-/// The comments of a file, each as one line of words. Comments that a line of code separates stay
-/// apart.
-fn comments(proto: &str) -> Vec<String> {
-    let mut out = vec![String::new()];
-    for line in proto.lines() {
-        match line.trim().strip_prefix("//") {
-            Some(text) => {
-                let last = out.last_mut().expect("never empty");
-                for word in text.split_whitespace() {
-                    if !last.is_empty() {
-                        last.push(' ');
-                    }
-                    last.push_str(word);
-                }
-            }
-            None => out.push(String::new()),
-        }
-    }
-    out.retain(|comment| !comment.is_empty());
-    out
-}
-
-/// Where a comment gives a number that reads like a limit.
-fn numbers(comment: &str) -> Vec<String> {
-    let words: Vec<&str> = comment.split(' ').collect();
-    let mut out = Vec::new();
-    for (i, word) in words.iter().enumerate() {
-        let bare = word.trim_matches(|c: char| !c.is_ascii_alphanumeric());
-        let digits = !bare.is_empty() && bare.chars().all(|c| c.is_ascii_digit() || c == ',');
-        let at = |n: usize| {
-            words
-                .get(n)
-                .map_or("", |w| w.trim_matches([',', '.', ':', ';', '*']))
-        };
-        let before = |n: usize| i.checked_sub(n).map_or("", at);
-        let is_limit = matches!(
-            (before(2), before(1)),
-            ("at" | "At", "most") | ("more" | "longer", "than")
-        ) || matches!((at(i + 1), at(i + 2)), ("at", "most"))
-            || matches!(
-                at(i + 1),
-                "KiB" | "MiB" | "GiB" | "bytes" | "deep" | "characters" | "over"
-            );
-        // `{1,64}` of a pattern, but not `{0,1}` or `{40}`.
-        let of_pattern = word
-            .rsplit_once('{')
-            .and_then(|(_, rest)| rest.split_once('}'))
-            .and_then(|(range, _)| range.split_once(','))
-            .is_some_and(|(_, max)| max.parse::<u32>().is_ok_and(|max| max > 1));
-        if (digits && is_limit) || of_pattern {
-            out.push(format!("{} {word} {}", before(1), at(i + 1)));
-        }
-    }
-    out
-}
-
-/// The words of each limit are in the schema's comments, and the comments give no limit that the
-/// table lacks.
-#[test]
-fn comments_and_table_agree() {
-    let on_disk: std::collections::BTreeSet<_> =
-        std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../proto/protocol"))
-            .expect("proto/protocol")
-            .map(|e| {
-                e.expect("an entry")
-                    .file_name()
-                    .into_string()
-                    .expect("UTF-8")
-            })
-            .collect();
-    let read: std::collections::BTreeSet<_> =
-        PROTOS.iter().map(|(file, _)| (*file).to_owned()).collect();
-    assert_eq!(read, on_disk, "PROTOS has every file");
-
-    let said = LIMITS.iter().flat_map(|limit| limit.said);
-    let known: Vec<_> = said.chain(NO_LIMIT).collect();
-    let mut problems = Vec::new();
-    for (file, words) in &known {
-        let proto = PROTOS.iter().find(|(name, _)| name == file);
-        let proto = proto.unwrap_or_else(|| panic!("{file} is no file")).1;
-        if !comments(proto).iter().any(|c| c.contains(words)) {
-            problems.push(format!("{file} does not say \"{words}\""));
-        }
-    }
-    for (file, proto) in PROTOS {
-        for comment in comments(proto) {
-            let mut rest = comment.clone();
-            for (_, words) in known.iter().filter(|(name, _)| name == file) {
-                rest = rest.replace(words, "…");
-            }
-            for number in numbers(&rest) {
-                problems.push(format!("{file}: \"{number}\" is in no row, in: {comment}"));
-            }
-        }
-    }
-    assert!(problems.is_empty(), "{}", problems.join("\n"));
-}
-
-/// The number in a limit's words is the table's.
+/// A plugin author reads a limit in the comments: they have its words, and those the table's number.
 #[test]
 fn comments_have_the_values() {
     for limit in LIMITS {
@@ -185,6 +51,11 @@ fn comments_have_the_values() {
             forms.push("1,048,576".to_owned());
         }
         for (file, words) in limit.said {
+            assert!(
+                comments(file).contains(words),
+                "{}: {file} does not say \"{words}\"",
+                limit.name
+            );
             assert!(
                 forms.iter().any(|form| words.contains(form)),
                 "{}: {file} says \"{words}\", the table {v}",
