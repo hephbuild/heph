@@ -1,0 +1,14 @@
+{
+  "got": [
+    {"of":"yields","ok":{"Fields":["a","b"]}},
+    {"of":"Probe","ok":{"Skip":{"reason":"why","sign_in_repairs":true}}},
+    {"of":"Acquire","ok":{"Material":{"env_digest":"digest","expires_at":18446744073709551615,"expiry_note":"JwtExp","fields":{"empty":"","token":"made-up-secret é"},"files":{"key":"/run/a key"}}}}
+  ],
+  "sent": [
+    {"at":"create","req":{"home":null,"name":"reflector","options":{},"root":"<dir>/root"}},
+    {"at":"source.yields full","req":{"config":{"big":18446744073709551615,"f":1.5,"list":[],"map":{"k":[true,"é"]},"n":-1,"none":null},"kinds":[{"aliases":{"a":["x","y"]},"fields":["a"],"name":"kind","optional":["b"]},{"aliases":{},"fields":[],"name":"bare","optional":[]}]}},
+    {"at":"source.probe full","req":{"config":{"big":18446744073709551615,"f":1.5,"list":[],"map":{"k":[true,"é"]},"n":-1,"none":null},"kinds":[{"aliases":{"a":["x","y"]},"fields":["a"],"name":"kind","optional":["b"]},{"aliases":{},"fields":[],"name":"bare","optional":[]}],"of":null,"root":"<dir>/root","state_dir":"/state é"}},
+    {"at":"source.acquire full","req":{"config":{"big":18446744073709551615,"f":1.5,"list":[],"map":{"k":[true,"é"]},"n":-1,"none":null},"kinds":[{"aliases":{"a":["x","y"]},"fields":["a"],"name":"kind","optional":["b"]},{"aliases":{},"fields":[],"name":"bare","optional":[]}],"of":null,"root":"<dir>/root","state_dir":"/state é"}},
+    {"at":"gone","req":null}
+  ]
+}

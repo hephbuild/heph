@@ -10,6 +10,10 @@
 //! `fuse-sandbox` feature disabled, `support_check` returns `Unavailable`
 //! and `Mount::mount` returns an error, so the bridge falls back to the
 //! existing copy path.
+//!
+//! On macOS a binary with this crate in it loads libfuse. The linker wrapper
+//! (`ld64.heph` in `devenv.nix`) makes that a weak load, so the binary starts
+//! on a machine without macFUSE too.
 #![cfg_attr(
     test,
     expect(

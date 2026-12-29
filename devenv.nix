@@ -442,8 +442,21 @@ in
     # ld64 is not used). Xcode's ld-prime when the machine has one, since it
     # links in half lld's time; nix's lld otherwise. ld-prime is not open
     # source, so nix cannot pin it. `enterShell` picks which one.
+    #
+    # It makes every link to libfuse a weak one, so that whatever reaches
+    # `fuser` starts on a machine without macFUSE. A `build.rs` cannot do that
+    # for its dependents, nor for a cdylib crate's tests alone: the shipped
+    # plugin would load libfuse too. The compiler passes a long command line in
+    # a file (`@path`). kache does not key on this script: after a change to it,
+    # a binary it stored earlier still comes back as it was.
     pkgs.lld
     (pkgs.writeShellScriptBin "ld64.heph" ''
+      for arg in "$@"; do
+        if [ "$arg" = -lfuse ] || { [[ $arg == @* ]] && ${pkgs.gnugrep}/bin/grep -qsw -e -lfuse "''${arg#@}"; }; then
+          set -- "$@" -weak-lfuse
+          break
+        fi
+      done
       exec "''${HEPH_DARWIN_LD:-ld64.lld}" "$@"
     '')
   ] ++ lib.optionals pkgs.stdenv.isLinux [
