@@ -185,6 +185,7 @@ async fn the_checked_in_plugin_checks_and_packs() {
         &PackOptions {
             out: dir.path().join("out"),
             dir_encoding: DirEncoding::TarZstd,
+            version: None,
             base_url: None,
         },
     )

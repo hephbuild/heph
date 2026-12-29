@@ -35,6 +35,7 @@ impl Plugin {
         let options = PackOptions {
             out: self.dir.path().join("dist"),
             dir_encoding: DirEncoding::TarZstd,
+            version: None,
             base_url: None,
         };
         if options.out.exists() {

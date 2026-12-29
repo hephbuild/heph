@@ -78,6 +78,46 @@ pub struct WriteOptions {
     /// Seconds since the Unix epoch, stamped on every tar entry. Zip ignores
     /// it (see the module docs).
     pub mtime: u64,
+    /// How a `tar.zst` is compressed.
+    pub zstd: Zstd,
+}
+
+/// How hard zstd compresses. The default is what `archive.create` and the
+/// `tar` coreutil write; a change to it changes their cached outputs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Zstd {
+    pub level: i32,
+    /// Matches repeats up to 2^this bytes back. `None` is the level's own
+    /// window. Whoever decodes needs that much memory, and has to allow it.
+    pub long_window: Option<u32>,
+}
+
+impl Default for Zstd {
+    fn default() -> Self {
+        Self {
+            level: ZSTD_LEVEL,
+            long_window: None,
+        }
+    }
+}
+
+impl Zstd {
+    /// A zstd stream into `out`. It works on one thread, so its bytes are the
+    /// same on every machine.
+    pub fn encoder<W: Write>(
+        self,
+        out: W,
+    ) -> anyhow::Result<zstd::stream::write::Encoder<'static, W>> {
+        let mut encoder =
+            zstd::stream::write::Encoder::new(out, self.level).context("open zstd stream")?;
+        if let Some(log) = self.long_window {
+            encoder.window_log(log).context("set the zstd window")?;
+            encoder
+                .long_distance_matching(true)
+                .context("match over the whole zstd window")?;
+        }
+        Ok(encoder)
+    }
 }
 
 /// Write `members` into `out` as one `format` archive, sorted by name, and
@@ -110,7 +150,7 @@ pub fn write<W: Write + Seek>(
             gz.finish().context("finish the gzip stream")
         }
         Format::TarZst => {
-            let zst = zstd::stream::Encoder::new(out, ZSTD_LEVEL).context("open zstd stream")?;
+            let zst = opts.zstd.encoder(out)?;
             let mut zst = write_tar(zst, &members, opts.mtime, cancelled)?;
             flush_before_finish(&mut zst)?;
             zst.finish().context("finish the zstd stream")
@@ -429,7 +469,10 @@ mod tests {
             Cursor::new(Vec::new()),
             format,
             members,
-            WriteOptions { mtime },
+            WriteOptions {
+                mtime,
+                ..WriteOptions::default()
+            },
             &never,
         )
         .unwrap()

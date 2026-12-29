@@ -29,7 +29,7 @@ pub use portable::{NodeKind, TreeViolation, check_tree};
 #[cfg(feature = "codec")]
 pub use unpack::{Executable, Globs, UnpackOptions, gz_holds_tar, unpack};
 #[cfg(feature = "codec")]
-pub use write::{GZIP_LEVEL, Member, WriteOptions, ZIP_DEFLATE_LEVEL, ZSTD_LEVEL, write};
+pub use write::{GZIP_LEVEL, Member, WriteOptions, ZIP_DEFLATE_LEVEL, ZSTD_LEVEL, Zstd, write};
 
 use anyhow::Context as _;
 

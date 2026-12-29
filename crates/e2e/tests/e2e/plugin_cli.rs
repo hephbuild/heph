@@ -384,6 +384,7 @@ fn pack_opts(out: PathBuf, dir_encoding: DirEncoding, base_url: Option<&str>) ->
     PackOptions {
         out,
         dir_encoding,
+        version: None,
         base_url: base_url.map(str::to_owned),
     }
 }

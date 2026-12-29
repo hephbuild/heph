@@ -199,7 +199,10 @@ fn tar_create_at(o: &TarOptions, mtime: u64) -> io::Result<()> {
         out,
         format,
         members,
-        harchive::WriteOptions { mtime },
+        harchive::WriteOptions {
+            mtime,
+            ..harchive::WriteOptions::default()
+        },
         &|| false,
     )
     .map_err(|e| io::Error::other(format!("{e:#}")))?

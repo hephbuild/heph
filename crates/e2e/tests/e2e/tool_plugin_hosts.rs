@@ -665,6 +665,7 @@ fn pack_says_that_no_host_was_asked() {
     let options = PackOptions {
         out: ws.0.dir.path().join("dist"),
         dir_encoding: DirEncoding::TarZstd,
+        version: None,
         base_url: None,
     };
     let packed = pack::pack(&ws.0.root.join("every/plugin.json"), &options).expect("packs");

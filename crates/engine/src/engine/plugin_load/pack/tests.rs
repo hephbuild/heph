@@ -28,8 +28,105 @@ fn opts(root: &Path) -> PackOptions {
     PackOptions {
         out: root.join("dist"),
         dir_encoding: DirEncoding::TarZstd,
+        version: None,
         base_url: None,
     }
+}
+
+/// `--version` is what a release is published as; the development manifest
+/// stays as it is.
+#[test]
+fn pack_publishes_the_version_it_is_given() {
+    let (_dir, root) = dev(r#"{"src": [{"local": "src"}]}"#);
+    let manifest = root.join("plugin.json");
+    let before = std::fs::read(&manifest).expect("read");
+    let version = Some("2.3.4".to_owned());
+    let options = PackOptions {
+        version,
+        ..opts(&root)
+    };
+    let packed = pack(&manifest, &options).expect("packs");
+    assert_eq!(packed.version, "2.3.4");
+    let text = std::fs::read_to_string(&packed.manifest).expect("read");
+    let doc: Value = serde_json::from_str(&text).expect("json");
+    assert_eq!(doc["version"], "2.3.4");
+    assert_eq!(std::fs::read(&manifest).expect("read"), before);
+}
+
+/// A release with one platform missing would be a plugin that this platform
+/// cannot load.
+#[test]
+fn pack_names_the_platform_whose_file_is_missing() {
+    let (_dir, root) = dev(r#"{"src": [{"local": "src"}], "tool": [
+        {"os": "linux", "arch": "amd64", "local": "tool_amd64"},
+        {"os": "linux", "arch": "arm64", "local": "tool_arm64"}]}"#);
+    std::fs::write(root.join("tool_amd64"), "tool").expect("write");
+    let err = pack(&root.join("plugin.json"), &opts(&root)).expect_err("a file is missing");
+    let err = format!("{err:#}");
+    let missing = root.join("tool_arm64");
+    let at = format!("local asset tool for linux/arm64 ({}): ", missing.display());
+    assert!(
+        err.starts_with("plugin \"p\" (manifest ") && err.contains(&at),
+        "{err}"
+    );
+    assert!(!root.join("dist").exists(), "nothing written");
+}
+
+/// The window reaches over a whole file, which the level alone does not do,
+/// and heph's decoder takes the largest one.
+#[test]
+fn heph_decodes_the_window_that_pack_compresses_with() {
+    // Nothing in it repeats, but for all of it 10 MiB on: too far for the level.
+    let mut state = 1u64;
+    let mut random = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state.to_le_bytes()
+    };
+    let block: Vec<u8> = std::iter::repeat_with(&mut random)
+        .take(1 << 16)
+        .flatten()
+        .collect();
+    let mut tool = block.clone();
+    tool.resize(10 << 20, 0);
+    tool.extend_from_slice(&block);
+
+    let (_dir, root) = dev(r#"{"src": [{"local": "src"}], "tool": [{"local": "tool"}]}"#);
+    std::fs::write(root.join("tool"), &tool).expect("write");
+    pack(&root.join("plugin.json"), &opts(&root)).expect("packs");
+    let packed = std::fs::read(root.join("dist/p-tool.zst")).expect("read");
+    assert!(
+        packed.len() < block.len() * 3 / 2,
+        "the second block is not matched: {}",
+        packed.len()
+    );
+    // As the plugin store does it.
+    let decoded = |packed: &[u8]| {
+        let [from, to] = ["packed", "decoded"].map(|name| root.join(name));
+        std::fs::write(&from, packed).expect("write");
+        let opts = archive::decode::DecodeOptions {
+            limits: archive::Limits {
+                max_bytes: MAX_ASSET_BYTES,
+                max_entries: 1,
+            },
+            executable: false,
+        };
+        archive::decode(&from, archive::Encoding::Zstd, &to, opts, &|| false)
+            .expect("heph decodes it");
+        let bytes = std::fs::read(&to).expect("read");
+        std::fs::remove_file(&to).expect("remove");
+        bytes
+    };
+    assert!(decoded(&packed) == tool, "the same bytes");
+
+    let largest = compression(MAX_ASSET_BYTES);
+    assert_eq!(largest.long_window, Some(27));
+    let mut encoder = largest.encoder(Vec::new()).expect("a stream");
+    encoder.write_all(b"small").expect("write");
+    // Without this, the end of the input is known and shrinks the window.
+    encoder.flush().expect("flush");
+    assert_eq!(decoded(&encoder.finish().expect("finish")), b"small");
 }
 
 /// A symlink, or two names one case-insensitive filesystem holds as one

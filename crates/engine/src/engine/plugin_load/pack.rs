@@ -62,6 +62,8 @@ pub struct PackOptions {
     /// The directory the published manifest and its files go to.
     pub out: PathBuf,
     pub dir_encoding: DirEncoding,
+    /// Published in place of the development manifest's `version`.
+    pub version: Option<String>,
     /// Absolute urls under this base instead of relative ones.
     pub base_url: Option<String>,
 }
@@ -155,6 +157,23 @@ struct Planned {
     file: String,
     /// A directory's files, `(relpath, path)`, sorted by relpath.
     members: Vec<(String, PathBuf)>,
+    /// How much its files hold.
+    bytes: u64,
+}
+
+/// What `pack` compresses with. The first 1 % that level 19 is smaller costs a
+/// quarter more time. A plugin is packed once and fetched by everybody.
+///
+/// The window covers all of `bytes`, up to the most that heph decodes, and is
+/// no larger: heph needs its size in memory to load the plugin.
+fn compression(bytes: u64) -> archive::Zstd {
+    // 2^10 is zstd's smallest window, and 2^27 the largest that decoders take
+    // by default.
+    let log = bytes.max(1).ilog2() + 1;
+    archive::Zstd {
+        level: 18,
+        long_window: Some(log.clamp(10, 27)),
+    }
 }
 
 /// `<plugin>-<asset>[_<os>_<arch>].<ext>`.
@@ -197,11 +216,15 @@ pub fn pack(manifest_path: &Path, opts: &PackOptions) -> anyhow::Result<Packed> 
     let src = manifest_path.display().to_string();
     let bytes =
         std::fs::read(manifest_path).with_context(|| format!("reading plugin manifest {src}"))?;
-    let m = manifest::parse_manifest_bytes(&bytes, &src, ManifestOrigin::Pack)?;
+    let mut m = manifest::parse_manifest_bytes(&bytes, &src, ManifestOrigin::Pack)?;
     m.check_known_keys()?;
     m.check_publishable(None)?;
     let mut raw: Map<String, Value> =
         serde_json::from_slice(&bytes).with_context(|| format!("reading plugin manifest {src}"))?;
+    if let Some(version) = &opts.version {
+        m.version.clone_from(version);
+        raw.insert("version".to_owned(), Value::from(version.as_str()));
+    }
 
     // Left out of a `local: "."` tree: the manifest and pack's own output.
     let excluded: Vec<PathBuf> = [manifest_path, opts.out.as_path()]
@@ -405,7 +428,13 @@ fn plan(
                 VariantSource::Local { path } => {
                     let source = manifest::url::resolve_local(path, manifest_path);
                     let meta = std::fs::symlink_metadata(&source).with_context(|| {
-                        format!("{}: local asset {name} ({})", prefix(m), source.display())
+                        let of = variant.platform.as_ref();
+                        let of = of.map_or_else(String::new, |p| format!(" for {p}"));
+                        format!(
+                            "{}: local asset {name}{of} ({})",
+                            prefix(m),
+                            source.display()
+                        )
                     })?;
                     if !meta.is_dir() && !meta.is_file() {
                         anyhow::bail!(
@@ -441,8 +470,8 @@ fn plan(
             let Some((source, meta)) = local else {
                 continue;
             };
-            let (encoding, executable, members) = if is_dir {
-                let members = list_tree(&source, excluded).map_err(|e| match e {
+            let (encoding, executable, (members, bytes)) = if is_dir {
+                let listed = list_tree(&source, excluded).map_err(|e| match e {
                     ListError::Tree(v) => {
                         anyhow::anyhow!("{}: asset {name} ({}) {v}", prefix(m), source.display())
                     }
@@ -450,7 +479,7 @@ fn plan(
                         e.context(format!("{}: listing asset {name}", prefix(m)))
                     }
                 })?;
-                (dir_encoding.encoding(), false, members)
+                (dir_encoding.encoding(), false, listed)
             } else {
                 use std::os::unix::fs::PermissionsExt as _;
                 if meta.len() > MAX_ASSET_BYTES {
@@ -463,7 +492,7 @@ fn plan(
                 (
                     Encoding::Zstd,
                     meta.permissions().mode() & 0o111 != 0,
-                    Vec::new(),
+                    (Vec::new(), meta.len()),
                 )
             };
             let file = asset_file_name(&m.name, name, variant.platform.as_ref(), encoding);
@@ -478,6 +507,7 @@ fn plan(
                 executable,
                 file,
                 members,
+                bytes,
             });
         }
     }
@@ -498,8 +528,11 @@ impl From<std::io::Error> for ListError {
 
 /// Lists the directory `root`, never following a link, leaving out
 /// `excluded` (canonical paths), and checks it against the tree rules and
-/// the asset caps. Returns its files, sorted by relpath.
-fn list_tree(root: &Path, excluded: &[PathBuf]) -> Result<Vec<(String, PathBuf)>, ListError> {
+/// the asset caps. Returns its files, sorted by relpath, and their size.
+fn list_tree(
+    root: &Path,
+    excluded: &[PathBuf],
+) -> Result<(Vec<(String, PathBuf)>, u64), ListError> {
     let canon = std::fs::canonicalize(root)?;
     let mut nodes: Vec<(String, NodeKind)> = Vec::new();
     let mut files = Vec::new();
@@ -554,7 +587,7 @@ fn list_tree(root: &Path, excluded: &[PathBuf]) -> Result<Vec<(String, PathBuf)>
         )));
     }
     files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    Ok(files)
+    Ok((files, bytes))
 }
 
 fn write_asset(p: &Planned, path: &Path) -> anyhow::Result<()> {
@@ -563,8 +596,7 @@ fn write_asset(p: &Planned, path: &Path) -> anyhow::Result<()> {
         Encoding::Zstd => {
             let mut input =
                 File::open(&p.source).with_context(|| format!("reading {}", p.source.display()))?;
-            let mut enc = zstd::stream::Encoder::new(BufWriter::new(out), archive::ZSTD_LEVEL)
-                .context("opening the zstd stream")?;
+            let mut enc = compression(p.bytes).encoder(BufWriter::new(out))?;
             std::io::copy(&mut input, &mut enc)
                 .with_context(|| format!("compressing {}", p.source.display()))?;
             enc.finish()
@@ -590,7 +622,10 @@ fn write_asset(p: &Planned, path: &Path) -> anyhow::Result<()> {
                 BufWriter::new(out),
                 format,
                 members,
-                archive::WriteOptions { mtime: 0 },
+                archive::WriteOptions {
+                    mtime: 0,
+                    zstd: compression(p.bytes),
+                },
                 &|| false,
             )?
             .flush()

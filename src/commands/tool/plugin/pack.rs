@@ -19,6 +19,9 @@ pub struct Args {
     /// How a directory asset is written; a file is always `zstd`
     #[arg(long, value_enum, default_value_t = EncodingArg::TarZstd)]
     pub encoding: EncodingArg,
+    /// Publish this version, not the one in the development manifest
+    #[arg(long)]
+    pub version: Option<String>,
     /// Write absolute urls under this base instead of relative ones, for
     /// assets hosted apart from the manifest
     #[arg(long, value_name = "URL")]
@@ -151,6 +154,7 @@ pub fn options(args: &Args) -> anyhow::Result<(PathBuf, PackOptions)> {
         PackOptions {
             out,
             dir_encoding: args.encoding.into(),
+            version: args.version.clone(),
             base_url: args.base_url.clone(),
         },
     ))

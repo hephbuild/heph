@@ -101,6 +101,11 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
+# C, and slow without: a test that packs a plugin compresses its library for a minute.
+[profile.dev.package.zstd-sys]
+debug = false
+opt-level = 3
+
 [profile.profiling]
 inherits = "release"
 debug = true
