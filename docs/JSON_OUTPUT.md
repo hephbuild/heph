@@ -690,7 +690,7 @@ on `choice_unavailable`, `ran` when commands ran.
 
 The other enums of the sign-in fields are open the same way:
 `sign_in.selections[].from` on `login` and `status` (`declared`, `env`,
-`only`, `prompt`, `stored`), and `credentials[].signed_out[].outcome` on
+`only`, `other`, `prompt`, `stored`), and `credentials[].signed_out[].outcome` on
 `logout` (`signed_out`, `not_signed_in`). See `docs/CREDENTIALS.md` for what
 each field says.
 

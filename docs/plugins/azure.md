@@ -448,7 +448,7 @@ command sees and how to read the warning when it still fails are in
 - `` `endpoint` is not a setting of the backend that serves az://…: it takes none ``
   (or `` `region` ``): drop the option; see [Remote cache](#remote-cache).
   <!-- tested: crates/plugin-azure/src/tests.rs::endpoint_or_region_on_an_azure_scheme_is_rejected -->
-- `` unknown remote cache setting `HEPH_AZURE_ACOUNT_NAME`: `HEPH_AZURE_` is heph's own namespace, and `acount_name` is not a setting this store understands ``:
+- `` unknown remote cache setting `HEPH_AZURE_ACOUNT_NAME`: `HEPH_AZURE_` is heph's own namespace, and `acount_name` is not a setting this store understands; remove it, or see the store's documentation for its settings ``:
   a misspelt variable. `HEPH_CACHE_<NAME>_…` is checked the same way.
   <!-- tested: crates/plugin-azure/src/tests.rs::an_unknown_scoped_setting_is_rejected_by_name -->
 - `` remote cache uri https://acmecache.blob.core.windows.net/heph-cache/main is a cloud object store's own host over https://, which a plain HTTP cache would reach without signing: write it as `az://heph-cache@acmecache.blob.core.windows.net/main`, which the cache backend `azure` serves … ``:

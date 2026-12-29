@@ -153,6 +153,9 @@ A **pattern** is a Rust `regex`, matched against each line on its own (no
 multi-line mode), with at most one capture group: the symbol. A pattern that
 does not compile is refused when the BUILD file is evaluated.
 
+What heph accepts as a glob or a pattern, every later heph accepts, with the
+same meaning (`patterns_keep_their_meaning`, `regexes_keep_their_meaning`).
+
 **Bind templates.** Every key of `bind` is a declared param; its value is a
 template:
 

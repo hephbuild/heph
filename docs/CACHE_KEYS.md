@@ -149,6 +149,14 @@ They hold no address either, but a `hashin` holds the target's own when its
 driver hashes it. The `nix` driver does, so renaming a `nix` target reruns its
 dependents.
 
+A dependent's driver is not told the hash of such a dep's content. The key
+does not hold it, so an output made from it, such as a tag, could differ under
+one key. `oci_push` fails when its `ref` uses `${image_hashout}` and the
+image's target, or the member of a `group` it comes from, has
+`"key_on": "inputs"`. A `relocate` in between is a target of its own, with its
+own `key_on`, so `${image_hashout}` works there. A driver is not told the hash
+of a dep that its target doesn't hash either, such as one in `runtime_deps`.
+
 Compared with keying on the output, a change to the target reruns every
 dependent, also when the new output has the same bytes.
 `heph inspect hashin --inputs` marks these deps with `keyed_on=inputs`.
@@ -239,8 +247,13 @@ a stale result, with no error.
 
 `Input.dep_name` is not the place: it is the name the target's author gave the
 dep, for approval notices and for selecting from a group, and is in no record.
-Only a driver built into heph sets it. A def from a plugin's driver that names
-an input is refused.
+A consumer of `//p:G|lib` is keyed on the members it gets, whatever the name. A
+plugin's driver may set it as a builtin one does. Only the plugin interface
+before protocol 1 cannot carry it: there, a def that names an input is refused.
+
+A driver that hashes its `Input`s into its def hash with their own `Hash` has
+the name in there, where there is one, so for such a driver renaming a dep
+reruns the target.
 
 What the builtin drivers do:
 
