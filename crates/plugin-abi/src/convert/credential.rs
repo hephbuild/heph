@@ -9,14 +9,12 @@
 pub mod present;
 pub mod source;
 
-use super::value::{Templates, param_type_from_pb, param_type_to_pb, value_from_pb, value_to_pb};
+use super::value::{Templates, json_from_pb, json_to_pb, param_type_from_pb, param_type_to_pb};
 use super::{each, from_msg, not_empty, once, required, unless_empty};
 use crate::protocol::pb;
 use anyhow::{Context as _, bail};
 use buffa::{MessageField, ProtoBox};
-use hcore::htvalue::Value;
 use hcore::htvalue::signature::ParamType;
-use hcore::references::Template;
 use hplugin::credential::source::MaterialKindDecl;
 use hplugin::credential::{
     AcceptedField, CiDetector, Claim, EnvClaim, EnvName, HelperField, HelperFieldType,
@@ -53,87 +51,12 @@ fn paths_from_pb(paths: BTreeMap<String, String>) -> BTreeMap<String, PathBuf> {
     paths.map(|(name, path)| (name, path.into())).collect()
 }
 
-/// A config, which is JSON in heph's types, as the value it was made from.
-///
-/// Where templates have a place, a string that heph splits is one: heph made
-/// the JSON's text from a template, and splitting it gives the same one back.
-/// Elsewhere every string is a text.
-pub fn config_value(config: &serde_json::Value, templates: Templates) -> anyhow::Result<Value> {
-    use serde_json::Value as J;
-    Ok(match config {
-        J::Null => Value::Null(),
-        J::Bool(b) => Value::Bool(*b),
-        J::Number(n) => match (n.as_i64(), n.as_u64(), n.as_f64()) {
-            (Some(i), _, _) => Value::Int(i),
-            (None, Some(u), _) => Value::Uint(u),
-            (None, None, Some(f)) => Value::Float(f),
-            (None, None, None) => bail!("{n} is no number that a message can hold"),
-        },
-        J::String(s) => text_value(s, templates),
-        J::Array(items) => Value::List(each(items, "the list", |v| config_value(v, templates))?),
-        J::Object(entries) => Value::Map(
-            entries
-                .iter()
-                .map(|(k, v)| {
-                    let v = config_value(v, templates).with_context(|| k.clone())?;
-                    Ok((k.clone(), v))
-                })
-                .collect::<anyhow::Result<_>>()?,
-        ),
-    })
-}
-
-fn text_value(s: &str, templates: Templates) -> Value {
-    let template = match templates {
-        Templates::Allowed => Template::of(s),
-        Templates::Refused => None,
-    };
-    match template {
-        Some(t) => Value::Template(Box::new(t)),
-        None => Value::String(s.to_owned()),
-    }
-}
-
-/// The JSON a config is decoded from: a template is its text, and an object
-/// has its keys in order.
-fn config_json(config: Value) -> anyhow::Result<serde_json::Value> {
-    use serde_json::Value as J;
-    Ok(match config {
-        Value::Null() => J::Null,
-        Value::Bool(b) => J::Bool(b),
-        Value::Int(i) => J::from(i),
-        Value::Uint(u) => J::from(u),
-        Value::Float(f) => match serde_json::Number::from_f64(f) {
-            Some(n) => J::Number(n),
-            None => bail!("{f} has no JSON form"),
-        },
-        Value::String(s) => J::String(s),
-        Value::Template(t) => J::String(t.text().to_owned()),
-        Value::List(items) => J::Array(each(items, "the list", config_json)?),
-        Value::Map(entries) => {
-            let sorted: BTreeMap<_, _> = entries.into_iter().collect();
-            sorted
-                .into_iter()
-                .map(|(k, v)| {
-                    let v = config_json(v).with_context(|| k.clone())?;
-                    Ok((k, v))
-                })
-                .collect::<anyhow::Result<_>>()
-                .map(J::Object)?
-        }
-        #[cfg(not(feature = "in-tree"))]
-        _ => bail!("a value of a kind that this plugin does not know"),
-    })
-}
-
 fn config_to_pb(
     config: &serde_json::Value,
     field: &'static str,
     templates: Templates,
 ) -> anyhow::Result<pb::Value> {
-    config_value(config, templates)
-        .and_then(|v| value_to_pb(&v, templates))
-        .context(field)
+    json_to_pb(config, templates).context(field)
 }
 
 fn config_from_pb(
@@ -141,7 +64,7 @@ fn config_from_pb(
     field: &'static str,
     templates: Templates,
 ) -> anyhow::Result<serde_json::Value> {
-    from_msg(config, field, |v| config_json(value_from_pb(v, templates)?))
+    from_msg(config, field, |v| json_from_pb(v, templates))
 }
 
 /// Material as a presenter gets it. What a source said about where it came

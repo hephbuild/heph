@@ -472,9 +472,10 @@ async fn a_plugin_is_built_from_what_heph_gives_it() {
         let found = get(&provider, "//a:built_from").await.expect("a target");
         let found = says(&found).expect("its text");
         let found: serde_yaml::Value = serde_yaml::from_str(found).expect("YAML");
-        // A tag does not arrive.
+        // A tag arrives as a map of one entry.
         let mut options = given.options.clone();
-        options.insert("tagged".to_owned(), vec!["x".to_owned()].into());
+        let tagged = serde_yaml::from_str("{'!t': [x]}").expect("YAML");
+        options.insert("tagged".to_owned(), tagged);
         let expected = serde_yaml::to_value((
             options,
             root,

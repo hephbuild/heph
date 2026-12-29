@@ -9,11 +9,10 @@ mod tests;
 use super::addr::{addr_from_pb, addr_to_pb};
 use super::run::attached::{check_absolute_bytes, check_key, env_var_from_pb, env_var_to_pb};
 use super::run::{path_from_pb, path_to_pb};
-use super::value::{Templates, value_from_pb, value_to_pb};
+use super::value::{Templates, json_from_pb, json_to_pb};
 use super::{each, from_msg, not_empty, required};
 use crate::protocol::pb;
 use anyhow::{Context as _, bail};
-use hcore::htvalue::Value;
 use hexecrunner::client::{ClientEndpoint, ClientRoute};
 use hexecrunner::registry::{ExecRunner, RunnerCtx};
 use hexecrunner::{PathPolicy, SpecRewrite};
@@ -167,75 +166,12 @@ pub fn drop_unnameable(env: &mut Vec<(OsString, OsString)>) {
     });
 }
 
-/// `config` as it crosses.
 fn config_to_pb(config: &serde_json::Value) -> anyhow::Result<pb::Value> {
-    value_to_pb(&value_of_json(config)?, Templates::Refused)
+    json_to_pb(config, Templates::Refused)
 }
 
 fn config_from_pb(config: pb::Value) -> anyhow::Result<serde_json::Value> {
-    json_of_value(value_from_pb(config, Templates::Refused)?)
-}
-
-fn value_of_json(v: &serde_json::Value) -> anyhow::Result<Value> {
-    use serde_json::Value as Json;
-    Ok(match v {
-        Json::Null => Value::Null(),
-        Json::Bool(b) => Value::Bool(*b),
-        Json::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Value::Int(i)
-            } else if let Some(u) = n.as_u64() {
-                Value::Uint(u)
-            } else if let Some(f) = n.as_f64() {
-                Value::Float(f)
-            } else {
-                bail!("{n} is a number that does not cross")
-            }
-        }
-        Json::String(s) => Value::String(s.clone()),
-        Json::Array(items) => Value::List(
-            items
-                .iter()
-                .map(value_of_json)
-                .collect::<anyhow::Result<_>>()?,
-        ),
-        Json::Object(entries) => Value::Map(
-            entries
-                .iter()
-                .map(|(k, v)| Ok((k.clone(), value_of_json(v)?)))
-                .collect::<anyhow::Result<_>>()?,
-        ),
-    })
-}
-
-fn json_of_value(v: Value) -> anyhow::Result<serde_json::Value> {
-    use serde_json::Value as Json;
-    Ok(match v {
-        Value::Null() => Json::Null,
-        Value::Bool(b) => Json::Bool(b),
-        Value::Int(i) => Json::from(i),
-        Value::Uint(u) => Json::from(u),
-        Value::Float(f) => match serde_json::Number::from_f64(f) {
-            Some(n) => Json::Number(n),
-            None => bail!("{f} is a number that no `runner.json` can hold"),
-        },
-        Value::String(s) => Json::String(s),
-        Value::List(items) => Json::Array(
-            items
-                .into_iter()
-                .map(json_of_value)
-                .collect::<anyhow::Result<_>>()?,
-        ),
-        Value::Map(entries) => Json::Object(
-            entries
-                .into_iter()
-                .map(|(k, v)| Ok((k, json_of_value(v)?)))
-                .collect::<anyhow::Result<_>>()?,
-        ),
-        Value::Template(_) => bail!("a `runner.json` holds no split reference"),
-        #[cfg(not(feature = "in-tree"))]
-        _ => bail!("a value of a kind that this plugin does not know"),
-    })
+    json_from_pb(config, Templates::Refused)
 }
 
 fn visible_dirs_to_pb(dirs: &[PathBuf], field: &'static str) -> anyhow::Result<Vec<String>> {

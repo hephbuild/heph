@@ -160,7 +160,7 @@ fn present_crosses() {
     let back = present_request_from_pb(m).expect("back");
     assert_eq!(back.credential.format(), req.credential);
     same_material(&back.material, &req.material);
-    let config = super::super::config_json(back.config.clone()).expect("json");
+    let config = json_of_value(back.config.clone()).expect("json");
     assert_eq!(config.to_string(), req.config.to_string());
     assert_eq!((&back.dir, &back.files), (&req.dir, &req.files));
     assert_eq!(back.helper, req.helper);

@@ -2,7 +2,9 @@
 //! something is refused.
 
 use super::super::testing::{refused, sent};
+use super::super::value::{text_value, value_to_pb};
 use super::*;
+use hcore::htvalue::Value;
 use hplugin::credential::{ExpiryNote, helper_ty};
 use serde_json::json;
 

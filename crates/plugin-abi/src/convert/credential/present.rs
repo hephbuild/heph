@@ -7,12 +7,13 @@
 
 use super::super::addr::{addr_from_pb, addr_to_pb};
 use super::super::runner::{loopback_from_pb, loopback_to_pb};
-use super::super::value::{Templates, value_from_pb, value_to_pb};
+use super::super::value::{
+    Templates, json_of_value, text_value, value_from_pb, value_of_json, value_to_pb,
+};
 use super::super::{each, from_msg, missing, required};
 use super::{
     accepted_field_from_pb, accepted_field_to_pb, claim_from_pb, claim_to_pb, config_from_pb,
-    config_json, config_to_pb, config_value, material_from_pb, material_to_pb, path_to_pb,
-    paths_from_pb, paths_to_pb, text_value,
+    config_to_pb, material_from_pb, material_to_pb, path_to_pb, paths_from_pb, paths_to_pb,
 };
 use crate::protocol::pb;
 use crate::secret::Shown;
@@ -295,7 +296,7 @@ impl Present {
         if addr.package.as_str() != package {
             bail!("the package of {credential} is said to be {package:?}");
         }
-        let config = config_value(&config, SPLIT).context("PresentRequest.config")?;
+        let config = value_of_json(&config, SPLIT).context("PresentRequest.config")?;
         let mut templates = BTreeMap::new();
         templates_of(&config, &mut templates);
         let templates = templates
@@ -352,7 +353,7 @@ impl Present {
             credential: credential.format(),
             package: credential.package.to_string(),
             material,
-            config: config_json(config).context("PresentRequest.config")?,
+            config: json_of_value(config).context("PresentRequest.config")?,
             dir,
         ) {
             deferred,

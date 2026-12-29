@@ -9,9 +9,9 @@ use hplugin::credential::{
 };
 use plugin_abi::ability::With;
 use plugin_abi::convert::credential::{
-    config_value, credential_decl_to_pb, present as convert, presenter_decl_to_pb,
+    credential_decl_to_pb, present as convert, presenter_decl_to_pb,
 };
-use plugin_abi::convert::value::Templates;
+use plugin_abi::convert::value::{Templates, value_of_json};
 use plugin_abi::protocol::ops::presenter::{self, ability};
 use plugin_abi::protocol::pb;
 use plugin_abi::session::Cx;
@@ -64,7 +64,7 @@ struct Served {
 impl Served {
     /// heph holds only what a function declares to the settings, and no author has to think of that.
     fn holds_to_settings(&self, config: &serde_json::Value) -> anyhow::Result<()> {
-        let config = config_value(config, Templates::Allowed)?;
+        let config = value_of_json(config, Templates::Allowed)?;
         check_helper_config(&self.name, &self.settings, &config)
     }
 }

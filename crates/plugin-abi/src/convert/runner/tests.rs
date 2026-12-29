@@ -202,12 +202,14 @@ fn a_number_of_a_config_is_in_the_arm_it_fits() {
     assert!(matches!(kind("null"), Kind::NullVal(_)));
 
     let mut m = message();
-    m.config = value_to_pb(&Value::Float(f64::NAN), Templates::Refused)
-        .expect("crosses")
-        .into();
+    m.config = pb::Value {
+        kind: Some(Kind::FloatVal(f64::NAN)),
+        ..Default::default()
+    }
+    .into();
     refused(
         prepare_from_pb(sent(&m)),
-        "RunnerPrepareRequest.config: NaN is a number that no `runner.json` can hold",
+        "RunnerPrepareRequest.config: NaN has no JSON form",
     );
 }
 

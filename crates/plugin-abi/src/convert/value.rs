@@ -11,7 +11,7 @@ use hcore::references::{Part, Reference, ReferenceKind, Template};
 use hplugin::config::Options;
 use hplugin::driver::{DriverField, DriverSchema};
 use hplugin::provider::{StateField, StateSchema};
-use serde_yaml::Value as Yaml;
+use serde::Deserialize as _;
 use std::collections::BTreeMap;
 
 /// Whether the place a value goes to, or came from, is one of those where the
@@ -112,117 +112,130 @@ pub fn values_from_pb<C: FromIterator<(String, Value)>>(
         .collect()
 }
 
-// ---- Options ----
+// ---- JSON ----
 
-/// What a user wrote in YAML. A tag is left out, since the schema has no place
-/// for one. A key that is no string becomes the YAML it is written as, its line
-/// break included: `1: x` has the key `"1\n"`. An error names no value, which
-/// may be secret.
-pub fn yaml_to_pb(yaml: &Yaml) -> anyhow::Result<pb::Value> {
-    use pb::value::Kind;
-    let kind = match yaml {
-        Yaml::Null => Kind::from(pb::NullValue {
-            __buffa_unknown_fields: Default::default(),
-        }),
-        Yaml::Bool(b) => Kind::BoolVal(*b),
-        Yaml::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Kind::IntVal(i)
-            } else if let Some(u) = n.as_u64() {
-                Kind::UintVal(u)
-            } else {
-                Kind::FloatVal(
-                    n.as_f64()
-                        .context("a number is neither 64 bits nor a double")?,
-                )
-            }
-        }
-        Yaml::String(s) => Kind::StringVal(s.clone()),
-        Yaml::Sequence(items) => Kind::from(pb::ListValue {
-            items: each(items, "ListValue.items", yaml_to_pb)?,
-            __buffa_unknown_fields: Default::default(),
-        }),
-        Yaml::Mapping(entries) => Kind::from(pb::MapValue {
-            entries: yamls_to_pb(
-                entries.iter().map(|(k, v)| Ok((yaml_key(k)?, v))),
-                "MapValue.entries",
-            )?,
-            __buffa_unknown_fields: Default::default(),
-        }),
-        Yaml::Tagged(tagged) => return yaml_to_pb(&tagged.value),
-    };
-    Ok(pb::Value {
-        kind: Some(kind),
-        __buffa_unknown_fields: Default::default(),
+pub fn json_to_pb(json: &serde_json::Value, templates: Templates) -> anyhow::Result<pb::Value> {
+    value_to_pb(&value_of_json(json, templates)?, templates)
+}
+
+pub fn json_from_pb(v: pb::Value, templates: Templates) -> anyhow::Result<serde_json::Value> {
+    json_of_value(value_from_pb(v, templates)?)
+}
+
+/// JSON as the value it was made from. An error names no value, which may be
+/// secret.
+///
+/// Where templates have a place, a string that heph splits is one: heph made
+/// the JSON's text from a template, and splitting it gives the same one back.
+/// Elsewhere every string is a text.
+pub fn value_of_json(json: &serde_json::Value, templates: Templates) -> anyhow::Result<Value> {
+    use serde_json::Value as J;
+    Ok(match json {
+        J::Null => Value::Null(),
+        J::Bool(b) => Value::Bool(*b),
+        J::Number(n) => match (n.as_i64(), n.as_u64(), n.as_f64()) {
+            (Some(i), _, _) => Value::Int(i),
+            (None, Some(u), _) => Value::Uint(u),
+            (None, None, Some(f)) => Value::Float(f),
+            (None, None, None) => bail!("a number is neither 64 bits nor a double"),
+        },
+        J::String(s) => text_value(s, templates),
+        J::Array(items) => Value::List(each(items, "the list", |v| value_of_json(v, templates))?),
+        J::Object(entries) => Value::Map(
+            entries
+                .iter()
+                .map(|(k, v)| {
+                    let v = value_of_json(v, templates).with_context(|| k.clone())?;
+                    Ok((k.clone(), v))
+                })
+                .collect::<anyhow::Result<_>>()?,
+        ),
     })
 }
 
-fn yaml_key(key: &Yaml) -> anyhow::Result<String> {
-    match key {
-        Yaml::String(s) => Ok(s.clone()),
-        Yaml::Null
-        | Yaml::Bool(_)
-        | Yaml::Number(_)
-        | Yaml::Sequence(_)
-        | Yaml::Mapping(_)
-        | Yaml::Tagged(_) => serde_yaml::to_string(key).context("writing a key that is no string"),
+pub(super) fn text_value(s: &str, templates: Templates) -> Value {
+    let template = match templates {
+        Templates::Allowed => Template::of(s),
+        Templates::Refused => None,
+    };
+    match template {
+        Some(t) => Value::Template(Box::new(t)),
+        None => Value::String(s.to_owned()),
     }
 }
 
-/// The value as the reader of a configuration has it. A mapping comes sorted by
-/// its keys.
-pub fn yaml_from_pb(v: pb::Value) -> anyhow::Result<Yaml> {
-    use pb::value::Kind;
-    let pb::Value {
-        kind,
-        __buffa_unknown_fields: _,
-    } = v;
-    Ok(match required(kind, "Value.kind")? {
-        Kind::StringVal(s) => Yaml::String(s),
-        Kind::BoolVal(b) => Yaml::Bool(b),
-        Kind::FloatVal(f) => Yaml::Number(f.into()),
-        Kind::IntVal(i) => Yaml::Number(i.into()),
-        Kind::UintVal(u) => Yaml::Number(u.into()),
-        Kind::NullVal(_) => Yaml::Null,
-        Kind::ListVal(l) => Yaml::Sequence(each(l.items, "ListValue.items", yaml_from_pb)?),
-        Kind::MapVal(m) => {
-            let entries = options_from_pb(m.entries, "MapValue.entries")?;
-            Yaml::Mapping(entries.into_iter().map(|(k, v)| (k.into(), v)).collect())
+/// The JSON a value is decoded from: a template is its text, and an object has
+/// its keys in order.
+pub(super) fn json_of_value(v: Value) -> anyhow::Result<serde_json::Value> {
+    use serde_json::Value as J;
+    Ok(match v {
+        Value::Null() => J::Null,
+        Value::Bool(b) => J::Bool(b),
+        Value::Int(i) => J::from(i),
+        Value::Uint(u) => J::from(u),
+        Value::Float(f) => match serde_json::Number::from_f64(f) {
+            Some(n) => J::Number(n),
+            // It is infinite or no number, so this shows nothing.
+            None => bail!("{f} has no JSON form"),
+        },
+        Value::String(s) => J::String(s),
+        Value::Template(t) => J::String(t.text().to_owned()),
+        Value::List(items) => J::Array(each(items, "the list", json_of_value)?),
+        Value::Map(entries) => {
+            let sorted: BTreeMap<_, _> = entries.into_iter().collect();
+            sorted
+                .into_iter()
+                .map(|(k, v)| {
+                    let v = json_of_value(v).with_context(|| k.clone())?;
+                    Ok((k, v))
+                })
+                .collect::<anyhow::Result<_>>()
+                .map(J::Object)?
         }
-        Kind::Template(_) => bail!(TEMPLATE_ELSEWHERE),
+        #[cfg(not(feature = "in-tree"))]
+        _ => bail!("a value of a kind that this plugin does not know"),
     })
 }
 
-/// A plugin's `options:`, each by [`yaml_to_pb`]. An error names the key it is
-/// about.
+// ---- Options ----
+
+/// A plugin's `options:`, which a user wrote in YAML, as the JSON that serde
+/// makes of them:
+///
+/// - A number or a bool as a key is its text: `1: x` has the key `"1"`. Any
+///   other key that is no string is refused.
+/// - A tag is a map of one entry: `!t x` is `{"!t": "x"}`.
+/// - A whole number is exact up to 64 bits. `.inf` and `.nan` are null.
+///
+/// An error names the option it is in, and no value, which may be secret.
 pub fn options_to_pb(
     options: &Options,
     field: &'static str,
 ) -> anyhow::Result<BTreeMap<String, pb::Value>> {
-    yamls_to_pb(options.iter().map(|(k, v)| Ok((k.clone(), v))), field)
-}
-
-fn yamls_to_pb<'a>(
-    entries: impl Iterator<Item = anyhow::Result<(String, &'a Yaml)>>,
-    field: &'static str,
-) -> anyhow::Result<BTreeMap<String, pb::Value>> {
-    entries
-        .map(|entry| {
-            let (k, v) = entry.context(field)?;
-            let v = yaml_to_pb(v).with_context(|| format!("{field}[{k:?}]"))?;
-            Ok((k, v))
+    let to_pb = |v| json_to_pb(&serde_json::to_value(v)?, Templates::Refused);
+    options
+        .iter()
+        .map(|(k, v)| {
+            let v = to_pb(v).with_context(|| format!("{field}[{k:?}]"))?;
+            Ok((k.clone(), v))
         })
         .collect()
 }
 
-/// Each by [`yaml_from_pb`].
+/// The options as their reader has them. A mapping comes sorted by its keys.
 pub fn options_from_pb(
     map: BTreeMap<String, pb::Value>,
     field: &'static str,
 ) -> anyhow::Result<Options> {
+    // Not `serde_yaml::to_value`: starlark turns on serde_json's `arbitrary_precision`, under which
+    // that makes a map of each number.
+    let from_pb = |v| {
+        let json = json_from_pb(v, Templates::Refused)?;
+        anyhow::Ok(serde_yaml::Value::deserialize(json)?)
+    };
     map.into_iter()
         .map(|(k, v)| {
-            let v = yaml_from_pb(v).with_context(|| format!("{field}[{k:?}]"))?;
+            let v = from_pb(v).with_context(|| format!("{field}[{k:?}]"))?;
             Ok((k, v))
         })
         .collect()
@@ -572,6 +585,7 @@ mod tests {
     use super::super::testing::{refused, sent};
     use super::*;
     use buffa::EnumValue;
+    use serde_yaml::Value as Yaml;
     use std::collections::HashMap;
 
     fn template(s: &str) -> Value {
@@ -713,36 +727,33 @@ mod tests {
             ),
             ("3.0", Kind::FloatVal(3.0), "3.0"),
             ("-1.5e3", Kind::FloatVal(-1500.0), "-1500.0"),
-            (".inf", Kind::FloatVal(f64::INFINITY), ".inf"),
+            (".inf", null(), "~"),
+            (".nan", null(), "~"),
             ("'3'", text("3"), "'3'"),
             // Tags.
-            ("!env HOME", text("HOME"), "HOME"),
             (
-                "!t {a: !u [!v 1]}",
-                map(vec![("a", list(vec![Kind::IntVal(1)]))]),
-                "{a: [1]}",
+                "!env HOME",
+                map(vec![("!env", text("HOME"))]),
+                "{'!env': HOME}",
+            ),
+            (
+                "!t {a: !u [1]}",
+                map(vec![(
+                    "!t",
+                    map(vec![("a", map(vec![("!u", list(vec![Kind::IntVal(1)]))]))]),
+                )]),
+                "{'!t': {a: {'!u': [1]}}}",
             ),
             // Keys that are no strings.
-            ("{1: a}", map(vec![("1\n", text("a"))]), r#"{"1\n": a}"#),
-            ("{'1': a}", map(vec![("1", text("a"))]), "{'1': a}"),
+            ("{1: a}", map(vec![("1", text("a"))]), "{'1': a}"),
             (
-                "{true: a, 1.5: b, ~: c}",
+                "{true: a, 1.5: b, 18446744073709551615: c}",
                 map(vec![
-                    ("1.5\n", text("b")),
-                    ("null\n", text("c")),
-                    ("true\n", text("a")),
+                    ("1.5", text("b")),
+                    ("18446744073709551615", text("c")),
+                    ("true", text("a")),
                 ]),
-                r#"{"1.5\n": b, "null\n": c, "true\n": a}"#,
-            ),
-            (
-                "{[x, y]: a}",
-                map(vec![("- x\n- y\n", text("a"))]),
-                r#"{"- x\n- y\n": a}"#,
-            ),
-            (
-                "{!t k: a}",
-                map(vec![("!t k\n", text("a"))]),
-                r#"{"!t k\n": a}"#,
+                "{'1.5': b, '18446744073709551615': c, 'true': a}",
             ),
             // Nesting, sorted by its keys.
             (
@@ -762,19 +773,24 @@ mod tests {
         ]
     }
 
+    /// Each under its own name, whatever is in that.
     #[test]
     fn what_an_option_becomes() {
+        let written = options()
+            .into_iter()
+            .map(|(written, ..)| (written.to_owned(), yaml(written)))
+            .collect();
+        let out = options_to_pb(&written, "CreateConfig.options").expect("goes out");
+        let came = out.iter().map(|(k, v)| (k.clone(), sent(v))).collect();
+        let back = options_from_pb(came, "CreateConfig.options").expect("comes back");
+        assert_eq!((out.len(), back.len()), (options().len(), options().len()));
         for (written, kind, read) in options() {
-            let out = yaml_to_pb(&yaml(written)).expect(written);
-            assert_eq!(out.kind, Some(kind), "{written}");
-            let back = yaml_from_pb(sent(&out)).expect(written);
-            assert_eq!(back, yaml(read), "{written}");
+            assert_eq!(out[written].kind, Some(kind), "{written}");
+            assert_eq!(back[written], yaml(read), "{written}");
             // A mapping equals one of another order. Its text does not.
             let text = |y: &Yaml| serde_yaml::to_string(y).expect(written);
-            assert_eq!(text(&back), text(&yaml(read)), "{written}");
+            assert_eq!(text(&back[written]), text(&yaml(read)), "{written}");
         }
-        let nan = yaml_from_pb(sent(&yaml_to_pb(&yaml(".nan")).expect("goes out")));
-        assert!(nan.expect("back").as_f64().is_some_and(f64::is_nan));
     }
 
     #[test]
@@ -797,42 +813,13 @@ mod tests {
             "CreateConfig.options[\"k\"]: Value.template is set, and a split reference of heph's \
              has no place here",
         );
-        // YAML has no way to write it, so there is no text for the key.
-        let tagged = |value| {
-            Yaml::Tagged(Box::new(serde_yaml::value::TaggedValue {
-                tag: serde_yaml::value::Tag::new("t"),
-                value,
-            }))
-        };
-        let key = tagged(tagged(yaml("x")));
-        let options = Options::from([(
-            "k".to_owned(),
-            Yaml::Mapping([(key, Yaml::Null)].into_iter().collect()),
-        )]);
-        let why = options_to_pb(&options, "CreateConfig.options").expect_err("no text");
-        let why: Vec<String> = why.chain().take(3).map(ToString::to_string).collect();
-        assert_eq!(
-            why,
-            [
-                "CreateConfig.options[\"k\"]",
-                "MapValue.entries",
-                "writing a key that is no string"
-            ]
-        );
-    }
-
-    /// Each under its own name, whatever is in that.
-    #[test]
-    fn every_option_keeps_its_name() {
-        let named = |of: fn((&str, pb::value::Kind, &str)) -> (String, Yaml)| -> Options {
-            options().into_iter().map(of).collect()
-        };
-        let written = named(|(written, ..)| (written.to_owned(), yaml(written)));
-        let read = named(|(written, _, read)| (written.to_owned(), yaml(read)));
-        assert_eq!(written.len(), options().len());
-        let out = options_to_pb(&written, "CreateConfig.options").expect("goes out");
-        let back = options_from_pb(out, "CreateConfig.options").expect("comes back");
-        assert_eq!(back, read);
+        for key in ["~", "[s3cret]", "{s3cret: 1}", "!t s3cret"] {
+            let options = Options::from([("k".to_owned(), yaml(&format!("{{? {key} : s3cret}}")))]);
+            refused(
+                options_to_pb(&options, "CreateConfig.options"),
+                "CreateConfig.options[\"k\"]: key must be a string",
+            );
+        }
     }
 
     fn part(part: impl Into<Option<pb::template_part::Part>>) -> pb::TemplatePart {
