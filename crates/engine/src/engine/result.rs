@@ -1172,6 +1172,9 @@ impl Content for GuardedArtifact {
     fn reader(&self) -> anyhow::Result<Box<dyn std::io::Read>> {
         self.inner.reader()
     }
+    fn ready_reader(&self) -> Option<Box<dyn std::io::Read>> {
+        self.inner.ready_reader()
+    }
     fn walk(&self) -> anyhow::Result<Box<dyn Iterator<Item = anyhow::Result<WalkEntry>> + '_>> {
         self.inner.walk()
     }

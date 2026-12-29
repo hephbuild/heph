@@ -659,6 +659,26 @@ impl Targets {
                 }
                 Ok(Some(read.join("\n")))
             }
+            // One reader, to its end and once more. Says how much there was.
+            "reads_past_the_end" => {
+                let result = request.executor.result(&parse_addr("//a:asked")?).await?;
+                let mut reader = result.artifacts.first().context("an artifact")?.reader()?;
+                let mut read = Vec::new();
+                let length = reader.read_to_end(&mut read)?;
+                let more = reader.read_to_end(&mut read)?;
+                Ok(Some(format!("{length}, and {more}")))
+            }
+            // Its worker keeps what it has just spawned for itself, until the worker waits in a way that
+            // the runtime knows of.
+            "reads_beside_a_task" => {
+                let result = request.executor.result(&parse_addr("//a:asked")?).await?;
+                let content = result.artifacts.first().context("an artifact")?;
+                let (executor, ran) = (request.executor.clone(), parse_addr("//a:ran")?);
+                let beside = tokio::spawn(async move { executor.note_dep(&ran).await });
+                let files = entries(content.walk()?)?;
+                beside.await??;
+                Ok(Some(files.join(", ")))
+            }
             // Asks twice, whatever it hears, and then fails for something of its own.
             after @ ("fails_after" | "gives_up_after") => {
                 for asked in ["//a:asked", "//a:asked_too"] {

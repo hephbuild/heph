@@ -131,6 +131,12 @@ impl std::fmt::Debug for dyn Content {
 
 pub trait Content: Send + Sync {
     fn reader(&self) -> anyhow::Result<Box<dyn io::Read>>;
+    /// [`reader`](Self::reader) for a thread that must not wait, as a plugin's worker: of bytes that
+    /// are read already, with no wait for anything but the disk. `None`, also for a failure:
+    /// `reader` has it, or says why not, on a thread that may block.
+    fn ready_reader(&self) -> Option<Box<dyn io::Read>> {
+        None
+    }
     fn walk(&self) -> anyhow::Result<Box<dyn Iterator<Item = anyhow::Result<WalkEntry>> + '_>>;
     fn hashout(&self) -> anyhow::Result<String>;
     /// Relative paths of the file and symlink entries in this content —

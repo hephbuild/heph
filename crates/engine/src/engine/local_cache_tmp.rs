@@ -193,6 +193,12 @@ impl LocalCache for LocalCacheTmp {
         self.durable.reader(addr, hashin, name)
     }
 
+    fn read_now(&self, addr: &Addr, hashin: &str, name: &str) -> Option<Arc<[u8]>> {
+        let key = Self::key(addr, hashin, name);
+        let resident = self.store.map.read().get(&key).cloned();
+        resident.or_else(|| self.durable.read_now(addr, hashin, name))
+    }
+
     fn writer(&self, addr: &Addr, hashin: &str, name: &str) -> Result<Box<dyn EntryWriter>> {
         let key = Self::key(addr, hashin, name);
         // Drop any stale value before the write lands (tmp keys are unique, so
