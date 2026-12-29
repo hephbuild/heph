@@ -7,35 +7,22 @@
 //! from its bytes alone; it fetches nothing and knows no host but
 //! `core.native`, and that only for the one-library rule (D25).
 //!
-//! A manifest wrong in two ways reports the earlier of these checks:
-//!
-//! 1. Format version, read before anything else, so a newer format is never
-//!    reported as an unknown field ([`parse_manifest`]).
-//! 2. Strict parse: JSON types, unknown fields, duplicate keys, and each
-//!    variant's own fields (their combinations, `checksum`, `os`/`arch` and
-//!    `encoding` spellings).
-//! 3. Names: the plugin's, then the assets' (and their count); then each
-//!    asset's variant set (one platform-less variant or one per platform, one
-//!    kind), `local` only in a `path:` manifest, never beside `url`, and
-//!    staying inside the manifest's directory.
-//! 4. Entry forms: `entries` not empty, a default host for a plain path, no
-//!    object naming the default host, no unused default host.
-//! 5. `requires` agreement among the entries on one host.
-//! 6. Entry paths against the assets, and one library for `core.native`.
+//! The format version is read before anything else, so a newer format is never
+//! reported as an unknown field. serde then reads the rest into the types
+//! below; what they cannot say, [`check_assets`] and [`check_entries`] check.
+//! What only the platform decides (the variant, its encoding, its url) is
+//! checked at load, for the variants it selects ([`Manifest::select_startup`],
+//! [`Manifest::select_asset`]).
 //!
 //! An `entries` key this heph does not know is skipped, not refused: a later
 //! heph may add a component kind, and the rest of the plugin still works on
 //! this one. Its value is not looked at, since a later kind may take any
 //! form. [`Manifest::skipped_entries`] names what was skipped.
 //!
-//! 7. At load, per variant this platform selects ([`Manifest::select_startup`],
-//!    [`Manifest::select_asset`]): the platform, the encoding, then the url.
-//!
 //! A url, as written or resolved, reaches no hash: nothing here is keyed by
 //! one, and a parsed [`Manifest`] holds no base, so resolving against another
 //! base gives other urls from the same bytes (I24).
 
-mod json;
 pub mod path;
 pub mod url;
 
@@ -43,8 +30,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::Read;
 
-use json::Json;
 pub use path::{AssetKind, PathKindError, PluginPath, PluginPathError, is_asset_name};
+use serde::Deserialize;
+use serde::de::{DeserializeOwned, Deserializer, Error as _};
+use serde_json::Value as Json;
 pub use url::{
     AssetUrl, LocalPathError, ManifestBase, ResolvedSource, UrlError, UrlForm, check_url,
     classify_url, redact_url, resolve_url,
@@ -64,21 +53,6 @@ pub const KNOWN_OS: &[&str] = &["darwin", "linux"];
 /// The architectures `pack` and `check` accept, in Go's spelling.
 pub const KNOWN_ARCH: &[&str] = &["amd64", "arm64"];
 
-const TOP_FIELDS: &[&str] = &["manifest", "name", "version", "host", "entries", "assets"];
-const HOST_FIELDS: &[&str] = &["name", "requires"];
-const ENTRY_FIELDS: &[&str] = &["host", "path"];
-const VARIANT_FIELDS: &[&str] = &[
-    "url",
-    "local",
-    "checksum",
-    "os",
-    "arch",
-    "encoding",
-    "executable",
-];
-const HOST_HINT: &str = "a host object holds exactly name and requires";
-const ENTRY_HINT: &str = "an entry object holds exactly host and path";
-
 /// How the manifest was reached: a `local` asset is allowed only in a
 /// manifest read through `path:` (I19).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,84 +63,11 @@ pub enum ManifestOrigin {
     Path,
 }
 
-/// What went wrong, for a caller that acts on it; the message says the rest.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ManifestErrorKind {
-    /// The manifest could not be read.
-    Read,
-    /// The manifest is over [`MAX_MANIFEST_BYTES`].
-    TooLarge,
-    /// The manifest is not one JSON document.
-    Json,
-    /// No `manifest` field: published for an older heph.
-    NoFormatVersion,
-    /// A format newer than this heph reads: upgrade heph.
-    FormatTooNew,
-    /// A `manifest` field that is not a format number.
-    BadFormatVersion,
-    /// A wrong JSON type, an unknown or missing field, a duplicate key, or a
-    /// variant field spelled or combined wrong.
-    Shape,
-    /// The plugin's name is invalid or reserved.
-    Name,
-    /// An asset name outside the grammar.
-    AssetName,
-    /// More than [`MAX_ASSETS`] assets.
-    AssetCount,
-    /// An asset's variant set breaks the variant rules.
-    Variants,
-    /// A `local` asset in a manifest fetched by `url:`.
-    LocalInUrlManifest,
-    /// `url` and `local` assets in one manifest.
-    MixedSources,
-    /// A `local` path that leaves the manifest's directory, or is malformed.
-    LocalPath,
-    /// `entries` empty, or an entry's host form wrong.
-    EntryForm,
-    /// Two entries on one host with different `requires`.
-    RequiresConflict,
-    /// An entry path that is malformed or does not fit its asset.
-    EntryPath,
-    /// `core.native` entries naming more than one file.
-    NativeLibraries,
-    /// No variant of an asset for this platform.
-    MissingVariant,
-    /// No asset of that name.
-    UnknownAsset,
-    /// An encoding this heph does not know: upgrade heph.
-    UnknownEncoding,
-    /// A url that is malformed, or does not resolve.
-    Url,
-    /// A url scheme this heph does not fetch: upgrade heph.
-    UnknownScheme,
-    /// A value `pack` and `check` refuse that a loader would skip.
-    Publish,
-}
-
 /// A manifest refused, with the message to show.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{message}")]
 pub struct ManifestError {
-    kind: ManifestErrorKind,
     message: String,
-}
-
-impl ManifestError {
-    /// What went wrong.
-    pub fn kind(&self) -> ManifestErrorKind {
-        self.kind
-    }
-
-    /// Whether the fix is a newer heph.
-    pub fn is_upgrade(&self) -> bool {
-        matches!(
-            self.kind,
-            ManifestErrorKind::FormatTooNew
-                | ManifestErrorKind::UnknownEncoding
-                | ManifestErrorKind::UnknownScheme
-        )
-    }
 }
 
 /// A component kind an entry serves, in kind order.
@@ -226,23 +127,20 @@ impl fmt::Display for EntryKind {
 
 /// A host an entry runs on: its name and what the plugin needs from it, in
 /// the host's own format, compared as a JSON value (`1` is not `1.0`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HostRef {
     pub name: String,
-    pub requires: serde_json::Value,
+    pub requires: Json,
 }
 
 /// One `entries` value: the plugin path serving `kind`, on `host`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct Entry {
     pub kind: EntryKind,
     /// The host it runs on: the manifest's default for a plain path, its own
     /// otherwise.
     pub host: HostRef,
-    /// Whether the entry names its own host (the object form).
-    pub own_host: bool,
     pub path: PluginPath,
 }
 
@@ -305,17 +203,16 @@ impl fmt::Display for Platform {
 /// the decoder cannot disagree on a spelling.
 pub use hplugin_store::Encoding;
 
-/// How a message names a JSON value's type, as the parser's own messages do:
-/// the value itself for a number or a string, the type otherwise (`the number
-/// 1`, `an array`). For hosts wording a `requires` they refuse.
-pub fn describe_json(value: &serde_json::Value) -> String {
+/// How a host words a `requires` it refuses: the value itself for a number or
+/// a string, the type otherwise (`the number 1`, `an array`).
+pub fn describe_json(value: &Json) -> String {
     match value {
-        serde_json::Value::Null => "null".to_owned(),
-        serde_json::Value::Bool(_) => "a boolean".to_owned(),
-        serde_json::Value::Number(n) => format!("the number {n}"),
-        serde_json::Value::String(s) => format!("the string \"{}\"", s.escape_default()),
-        serde_json::Value::Array(_) => "an array".to_owned(),
-        serde_json::Value::Object(_) => "an object".to_owned(),
+        Json::Null => "null".to_owned(),
+        Json::Bool(_) => "a boolean".to_owned(),
+        Json::Number(n) => format!("the number {n}"),
+        Json::String(s) => format!("the string {}", quoted(s)),
+        Json::Array(_) => "an array".to_owned(),
+        Json::Object(_) => "an object".to_owned(),
     }
 }
 
@@ -335,42 +232,36 @@ pub fn path_kind_message(kind: EntryKind, path: &PluginPath, err: PathKindError)
     }
 }
 
-/// The encoding a variant that names none uses.
-pub const DEFAULT_ENCODING: Encoding = Encoding::Identity;
-
-/// A file encoding gives the file `<name>`, an archive the directory
-/// `<name>/`.
-pub fn encoding_kind(encoding: Encoding) -> AssetKind {
-    if encoding.is_archive() {
-        AssetKind::Archive
-    } else {
-        AssetKind::File
-    }
-}
-
 /// A `sha256:` checksum of an asset's bytes as fetched.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[serde(try_from = "String")]
 pub struct Sha256Checksum([u8; 32]);
 
 impl Sha256Checksum {
     /// Parses `sha256:` followed by 64 lowercase hex digits, and nothing else.
     pub fn parse(s: &str) -> Option<Self> {
-        let hex_digits = s.strip_prefix("sha256:")?;
-        if hex_digits.len() != 64
-            || !hex_digits
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
-            return None;
-        }
+        let digits = s.strip_prefix("sha256:")?;
         let mut digest = [0u8; 32];
-        hex::decode_to_slice(hex_digits, &mut digest).ok()?;
-        Some(Self(digest))
+        hex::decode_to_slice(digits, &mut digest).ok()?;
+        (!digits.bytes().any(|b| b.is_ascii_uppercase())).then_some(Self(digest))
     }
 
     /// The digest.
     pub fn digest(&self) -> &[u8; 32] {
         &self.0
+    }
+}
+
+impl TryFrom<String> for Sha256Checksum {
+    type Error = String;
+
+    fn try_from(s: String) -> Result<Self, String> {
+        Self::parse(&s).ok_or_else(|| {
+            format!(
+                "{} is not sha256: followed by 64 lowercase hex digits",
+                quoted(&s)
+            )
+        })
     }
 }
 
@@ -388,7 +279,6 @@ impl fmt::Debug for Sha256Checksum {
 
 /// Where one variant's bytes come from.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum VariantSource {
     /// Fetched (or, relative in a `path:` manifest, read beside it),
     /// checksummed, decoded and stored.
@@ -396,8 +286,8 @@ pub enum VariantSource {
         /// As written: absolute, or relative to the manifest.
         url: String,
         checksum: Sha256Checksum,
-        /// As written, an opaque `[a-z0-9_+]+`; checked against
-        /// [`Encoding`] only on the variant this platform selects.
+        /// As written; checked against [`Encoding`] only on the variant this
+        /// platform selects.
         encoding: String,
         executable: bool,
     },
@@ -406,12 +296,87 @@ pub enum VariantSource {
 }
 
 /// One variant of an asset.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "RawVariant")]
 pub struct Variant {
     /// `None` for the one variant serving every platform.
     pub platform: Option<Platform>,
     pub source: VariantSource,
+}
+
+/// A [`Variant`] as written.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawVariant {
+    url: Option<String>,
+    local: Option<String>,
+    checksum: Option<Sha256Checksum>,
+    #[serde(default, deserialize_with = "token")]
+    os: Option<String>,
+    #[serde(default, deserialize_with = "token")]
+    arch: Option<String>,
+    #[serde(default, deserialize_with = "token")]
+    encoding: Option<String>,
+    executable: Option<bool>,
+}
+
+/// An `os`, `arch` or `encoding`, which a later heph may know when this one
+/// does not: only its spelling is checked.
+fn token<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let s = String::deserialize(d)?;
+    let ok = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'+');
+    if s.is_empty() || !s.bytes().all(ok) {
+        return Err(D::Error::custom(format!(
+            "{} does not match [a-z0-9_+]+",
+            quoted(&s)
+        )));
+    }
+    Ok(Some(s))
+}
+
+impl TryFrom<RawVariant> for Variant {
+    type Error = &'static str;
+
+    fn try_from(raw: RawVariant) -> Result<Self, Self::Error> {
+        let source = match (raw.url, raw.local) {
+            (Some(url), None) => {
+                let encoding = raw
+                    .encoding
+                    .unwrap_or_else(|| Encoding::Identity.as_str().to_owned());
+                if raw.executable.is_some()
+                    && Encoding::parse(&encoding).is_some_and(Encoding::is_archive)
+                {
+                    return Err(
+                        "executable is for a file; an archive's entries carry their own modes",
+                    );
+                }
+                VariantSource::Url {
+                    url,
+                    checksum: raw
+                        .checksum
+                        .ok_or("a url needs a checksum, sha256:<64 lowercase hex> of its bytes")?,
+                    encoding,
+                    executable: raw.executable.unwrap_or(false),
+                }
+            }
+            (None, Some(path)) => {
+                if raw.checksum.is_some() || raw.encoding.is_some() || raw.executable.is_some() {
+                    return Err(
+                        "a local asset is used in place, as it is: it takes no checksum, \
+                         encoding or executable",
+                    );
+                }
+                VariantSource::Local { path }
+            }
+            _ => return Err("a variant has exactly one of url and local"),
+        };
+        let platform = match (raw.os, raw.arch) {
+            (None, None) => None,
+            (Some(os), Some(arch)) => Some(Platform { os, arch }),
+            _ => return Err("a platform variant states both os and arch"),
+        };
+        Ok(Self { platform, source })
+    }
 }
 
 impl Variant {
@@ -424,43 +389,53 @@ impl Variant {
     }
 }
 
-/// An asset's variants: one for every platform, or one per platform.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Variants {
-    All(Variant),
-    /// Sorted by platform, each platform once.
-    PerPlatform(Vec<Variant>),
+/// One asset: its place in the namespace is its name (the map key).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "Vec<Variant>")]
+pub struct Asset {
+    /// One without a platform, or one per platform, sorted; all of one kind
+    /// (D40).
+    variants: Vec<Variant>,
 }
 
-/// One asset: its place in the namespace is its name (the map key).
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct Asset {
-    pub variants: Variants,
+impl TryFrom<Vec<Variant>> for Asset {
+    type Error = &'static str;
+
+    fn try_from(mut variants: Vec<Variant>) -> Result<Self, Self::Error> {
+        variants.sort_by(|a, b| a.platform.cmp(&b.platform));
+        let platforms: BTreeSet<_> = variants.iter().map(|v| &v.platform).collect();
+        if platforms.len() != variants.len()
+            || variants.is_empty()
+            || variants.len() > 1 && platforms.contains(&None)
+        {
+            return Err("an asset has one variant for every platform, or one per platform");
+        }
+        let kinds: BTreeSet<_> = variants
+            .iter()
+            .filter_map(Variant::known_encoding)
+            .map(Encoding::is_archive)
+            .collect();
+        if kinds.len() > 1 {
+            return Err("an asset's variants are all files or all archives");
+        }
+        Ok(Self { variants })
+    }
 }
 
 impl Asset {
     /// Every variant, in platform order.
     pub fn variants(&self) -> impl Iterator<Item = &Variant> {
-        let (all, per): (Option<&Variant>, &[Variant]) = match &self.variants {
-            Variants::All(v) => (Some(v), &[]),
-            Variants::PerPlatform(vs) => (None, vs),
-        };
-        all.into_iter().chain(per)
+        self.variants.iter()
     }
 
     /// The variant `platform` takes: the platform-less one, or the one for
     /// exactly this platform. A platform this heph does not know selects no
     /// per-platform variant.
     pub fn select(&self, platform: &Platform) -> Option<&Variant> {
-        match &self.variants {
-            Variants::All(v) => Some(v),
-            Variants::PerPlatform(vs) if platform.is_known() => {
-                vs.iter().find(|v| v.platform.as_ref() == Some(platform))
-            }
-            Variants::PerPlatform(_) => None,
-        }
+        self.variants().find(|v| match &v.platform {
+            None => true,
+            Some(p) => p == platform && platform.is_known(),
+        })
     }
 
     /// Whether the asset is a file or a directory, when its manifest says:
@@ -468,16 +443,18 @@ impl Asset {
     /// `local` asset, whose kind is the filesystem's, and for an asset whose
     /// every encoding is unknown to this heph.
     pub fn kind(&self) -> Option<AssetKind> {
-        self.variants()
-            .find_map(Variant::known_encoding)
-            .map(encoding_kind)
+        let encoding = self.variants().find_map(Variant::known_encoding)?;
+        Some(if encoding.is_archive() {
+            AssetKind::Archive
+        } else {
+            AssetKind::File
+        })
     }
 }
 
 /// A parsed, checked manifest. It holds no base: urls are resolved per load
 /// against the location `.hephconfig` pins, never cached with the manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct Manifest {
     /// The manifest as messages name it.
     pub src: String,
@@ -492,6 +469,37 @@ pub struct Manifest {
     /// The `entries` keys this heph does not know and skipped, sorted.
     pub skipped_entries: Vec<String>,
     pub assets: BTreeMap<String, Asset>,
+}
+
+/// The one field every format has.
+#[derive(Deserialize)]
+struct Format {
+    manifest: Option<u64>,
+}
+
+/// A format 1 manifest as written.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawManifest {
+    #[serde(rename = "manifest")]
+    _format: u64,
+    name: String,
+    version: String,
+    host: Option<HostRef>,
+    /// Read by [`check_entries`], for the kinds this heph knows.
+    entries: BTreeMap<String, Json>,
+    assets: BTreeMap<String, Asset>,
+}
+
+/// An entry that is not a plain path.
+#[derive(Deserialize)]
+#[serde(
+    deny_unknown_fields,
+    expecting = "a plugin path, or an object with host and path"
+)]
+struct OwnHostEntry {
+    host: HostRef,
+    path: String,
 }
 
 /// One variant this platform selected, checked, with where to get it.
@@ -526,106 +534,13 @@ impl fmt::Display for PublishWarning {
 
 pub(crate) use hmodel::plugin_path::thousands;
 
-/// An object key in a JSON path: bare when plain, quoted and escaped
-/// otherwise.
-fn key_label(key: &str) -> String {
-    if !key.is_empty()
-        && key
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
-    {
-        key.to_owned()
-    } else {
-        format!("\"{}\"", key.escape_default())
-    }
-}
-
-/// `[a-z0-9_+]+`: the opaque spelling of `os`, `arch` and `encoding`.
-fn is_token(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'+'))
-}
-
 fn quoted(s: &str) -> String {
     format!("\"{}\"", s.escape_default())
 }
 
-/// Builds messages with the manifest's prefix: `plugin manifest <src>` until
-/// the plugin's name is read, `plugin "x" (manifest <src>)` after.
-struct Ctx<'a> {
-    src: &'a str,
-    name: Option<&'a str>,
-}
-
-impl Ctx<'_> {
-    fn prefix(&self) -> String {
-        match self.name {
-            Some(name) => format!("plugin {} (manifest {})", quoted(name), self.src),
-            None => format!("plugin manifest {}", self.src),
-        }
-    }
-
-    /// `<prefix>: <detail>`.
-    fn err(&self, kind: ManifestErrorKind, detail: impl fmt::Display) -> ManifestError {
-        ManifestError {
-            kind,
-            message: format!("{}: {detail}", self.prefix()),
-        }
-    }
-
-    /// `<prefix> <detail>`, for a detail that reads on from the plugin.
-    fn err_has(&self, kind: ManifestErrorKind, detail: impl fmt::Display) -> ManifestError {
-        ManifestError {
-            kind,
-            message: format!("{} {detail}", self.prefix()),
-        }
-    }
-
-    /// Refuses a key given twice, then a key outside `allowed`, in an object
-    /// at `path` (`""` for the top level).
-    fn check_fields(
-        &self,
-        path: &str,
-        members: &[(String, Json)],
-        allowed: &[&str],
-        hint: &str,
-    ) -> Result<(), ManifestError> {
-        let at = |detail: String| {
-            if path.is_empty() {
-                self.err_has(ManifestErrorKind::Shape, detail)
-            } else {
-                self.err(ManifestErrorKind::Shape, format!("{path} {detail}"))
-            }
-        };
-        if let Some(key) = json::duplicate_key(members) {
-            return Err(at(format!("has field {} twice", quoted(key))));
-        }
-        if let Some((key, _)) = members.iter().find(|(k, _)| !allowed.contains(&k.as_str())) {
-            return Err(at(format!("has unknown field {}; {hint}", quoted(key))));
-        }
-        Ok(())
-    }
-
-    /// A string field, or a type error naming `path`.
-    fn string(&self, path: &str, value: &Json, what: &str) -> Result<String, ManifestError> {
-        match value {
-            Json::String(s) => Ok(s.clone()),
-            other => Err(self.err(
-                ManifestErrorKind::Shape,
-                format!("{path} is {}; {what}", other.describe()),
-            )),
-        }
-    }
-}
-
-fn get<'j>(members: &'j [(String, Json)], key: &str) -> Option<&'j Json> {
-    members.iter().find(|(k, _)| k == key).map(|(_, v)| v)
-}
-
 /// Reads one manifest from `reader`, at most [`MAX_MANIFEST_BYTES`] of it,
-/// and checks it (steps 1–6). `src` names the manifest in messages; `origin`
-/// says whether it came by `url:` or `path:`.
+/// and checks it. `src` names the manifest in messages; `origin` says whether
+/// it came by `url:` or `path:`.
 pub fn parse_manifest(
     reader: impl Read,
     src: &str,
@@ -634,14 +549,10 @@ pub fn parse_manifest(
     let mut bytes = Vec::new();
     // One byte past the cap tells an oversized manifest from one at the cap,
     // without reading the rest of it.
-    let limit = u64::try_from(MAX_MANIFEST_BYTES)
-        .unwrap_or(u64::MAX)
-        .saturating_add(1);
     reader
-        .take(limit)
+        .take(MAX_MANIFEST_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| ManifestError {
-            kind: ManifestErrorKind::Read,
             message: format!("reading plugin manifest {src}: {e}"),
         })?;
     parse_manifest_bytes(&bytes, src, origin)
@@ -653,716 +564,207 @@ pub fn parse_manifest_bytes(
     src: &str,
     origin: ManifestOrigin,
 ) -> Result<Manifest, ManifestError> {
-    let unnamed = Ctx { src, name: None };
-    if bytes.len() > MAX_MANIFEST_BYTES {
-        return Err(unnamed.err_has(
-            ManifestErrorKind::TooLarge,
-            format!(
-                "is over 1 MiB; a manifest holds at most {} bytes",
-                thousands(MAX_MANIFEST_BYTES)
-            ),
-        ));
-    }
-    let doc = json::parse(bytes)
-        .map_err(|e| unnamed.err_has(ManifestErrorKind::Json, format!("is not valid JSON: {e}")))?;
-    let Json::Object(top) = doc else {
-        return Err(unnamed.err_has(
-            ManifestErrorKind::Json,
-            format!("is {}; a manifest is a JSON object", doc.describe()),
-        ));
-    };
-
-    // 1. The format version, before any other field is looked at.
-    read_format_version(&top, &unnamed)?;
-
-    // 2. Strict parse. A repeated top-level key is refused before the name
-    // is read, since `name` itself may be the repeated one.
-    if let Some(key) = json::duplicate_key(&top) {
-        return Err(unnamed.err_has(
-            ManifestErrorKind::Shape,
-            format!("has field {} twice", quoted(key)),
-        ));
-    }
-    let name = match get(&top, "name") {
-        None => {
-            return Err(unnamed.err_has(
-                ManifestErrorKind::Shape,
-                "has no name; a manifest names its plugin",
-            ));
-        }
-        Some(v) => unnamed.string("name", v, "a name is a string")?,
-    };
-    let ctx = Ctx {
-        src,
-        name: Some(&name),
-    };
-    // Unknown fields, once the message can name the plugin.
-    if let Some((key, _)) = top.iter().find(|(k, _)| !TOP_FIELDS.contains(&k.as_str())) {
-        return Err(ctx.err_has(
-            ManifestErrorKind::Shape,
-            format!(
-                "has unknown field {}; a format 1 manifest holds manifest, name, version, host, \
-                 entries and assets",
-                quoted(key)
-            ),
-        ));
-    }
-    let version = match get(&top, "version") {
-        None => {
-            return Err(ctx.err_has(
-                ManifestErrorKind::Shape,
-                "has no version; a manifest states its plugin's version",
-            ));
-        }
-        Some(v) => ctx.string("version", v, "a version is a string")?,
-    };
-    let host = get(&top, "host")
-        .map(|h| parse_host(&ctx, "host", h))
-        .transpose()?;
-    let (raw_entries, skipped_entries) = match get(&top, "entries") {
-        None => {
-            return Err(ctx.err_has(
-                ManifestErrorKind::Shape,
-                "has no entries; a plugin provides at least one kind",
-            ));
-        }
-        Some(e) => parse_entries(&ctx, e)?,
-    };
-    let raw_assets = match get(&top, "assets") {
-        None => {
-            return Err(ctx.err_has(
-                ManifestErrorKind::Shape,
-                "has no assets; a manifest lists the files its entries name",
-            ));
-        }
-        Some(a) => parse_assets(&ctx, a)?,
-    };
-
-    // 3. Names, then the assets' variant sets and sources.
-    if let Err(e) = crate::engine::engine::validate_plugin_name(&name) {
-        return Err(unnamed.err(ManifestErrorKind::Name, format!("{e:#}")));
-    }
-    let assets = check_assets(&ctx, raw_assets, origin)?;
-
-    // 4–6. Entries.
-    let entries = check_entries(&ctx, host.as_ref(), raw_entries, &skipped_entries, &assets)?;
-
-    Ok(Manifest {
+    let raw = read_manifest(bytes).map_err(|detail| ManifestError {
+        message: format!("plugin manifest {src}: {detail}"),
+    })?;
+    let mut manifest = Manifest {
         src: src.to_owned(),
-        name,
-        version,
-        host,
-        entries,
-        skipped_entries,
-        assets,
-    })
+        name: raw.name,
+        version: raw.version,
+        host: raw.host,
+        entries: Vec::new(),
+        skipped_entries: Vec::new(),
+        assets: raw.assets,
+    };
+    check_assets(&manifest.assets, origin).map_err(|e| manifest.err(e))?;
+    let (entries, skipped) = check_entries(raw.entries, manifest.host.as_ref(), &manifest.assets)
+        .map_err(|e| manifest.err(e))?;
+    manifest.entries = entries;
+    manifest.skipped_entries = skipped;
+    Ok(manifest)
 }
 
-fn read_format_version(top: &[(String, Json)], ctx: &Ctx<'_>) -> Result<(), ManifestError> {
-    let mut versions = top.iter().filter(|(k, _)| k == "manifest").map(|(_, v)| v);
-    let (Some(version), None) = (versions.next(), versions.next()) else {
-        return Err(if top.iter().any(|(k, _)| k == "manifest") {
-            ctx.err_has(
-                ManifestErrorKind::BadFormatVersion,
-                "has field \"manifest\" twice",
-            )
-        } else {
-            ctx.err_has(
-                ManifestErrorKind::NoFormatVersion,
-                "has no format version: it was published for an older heph; use a release of the \
-                 plugin made for this one",
-            )
-        });
-    };
-    match version {
-        Json::Number(n) => match n.as_u64() {
-            Some(FORMAT_VERSION) => Ok(()),
-            Some(v) if v > FORMAT_VERSION => Err(ctx.err_has(
-                ManifestErrorKind::FormatTooNew,
-                format!("is format {v}; this heph reads up to {FORMAT_VERSION}; upgrade heph"),
-            )),
-            _ => Err(ctx.err_has(
-                ManifestErrorKind::BadFormatVersion,
-                format!(
-                    "has format version {n}; a format version is a whole number, \
-                     {FORMAT_VERSION} for this heph"
-                ),
-            )),
-        },
-        other => Err(ctx.err(
-            ManifestErrorKind::BadFormatVersion,
-            format!(
-                "manifest is {}; the format version is a number, {FORMAT_VERSION}",
-                other.describe()
-            ),
-        )),
-    }
-}
-
-fn parse_host(ctx: &Ctx<'_>, path: &str, value: &Json) -> Result<HostRef, ManifestError> {
-    let Json::Object(members) = value else {
-        return Err(ctx.err(
-            ManifestErrorKind::Shape,
-            format!(
-                "{path} is {}; a host is an object with name and requires",
-                value.describe()
-            ),
-        ));
-    };
-    ctx.check_fields(path, members, HOST_FIELDS, HOST_HINT)?;
-    let missing = |field: &str| {
-        ctx.err(
-            ManifestErrorKind::Shape,
-            format!("{path} has no {field}; {HOST_HINT}"),
-        )
-    };
-    let name = get(members, "name").ok_or_else(|| missing("name"))?;
-    let requires = get(members, "requires").ok_or_else(|| missing("requires"))?;
-    let name = ctx.string(&format!("{path}.name"), name, "a host name is a string")?;
-    if let Some((at, key)) = requires.first_duplicate() {
-        return Err(ctx.err(
-            ManifestErrorKind::Shape,
-            format!("{path}.requires{at} has field {} twice", quoted(key)),
+fn read_manifest(bytes: &[u8]) -> Result<RawManifest, String> {
+    if bytes.len() > MAX_MANIFEST_BYTES {
+        return Err(format!(
+            "over 1 MiB; a manifest holds at most {} bytes",
+            thousands(MAX_MANIFEST_BYTES)
         ));
     }
-    Ok(HostRef {
-        name,
-        requires: requires.clone().into_value(),
-    })
-}
-
-/// An `entries` value before its paths and hosts are checked.
-enum RawEntry {
-    Plain(String),
-    Own { host: HostRef, path: String },
-}
-
-/// The entries of kinds this heph knows, and the keys of those it does not,
-/// sorted.
-type ParsedEntries = (Vec<(EntryKind, RawEntry)>, Vec<String>);
-
-fn parse_entries(ctx: &Ctx<'_>, value: &Json) -> Result<ParsedEntries, ManifestError> {
-    let Json::Object(members) = value else {
-        return Err(ctx.err(
-            ManifestErrorKind::Shape,
-            format!(
-                "entries is {}; entries maps component kinds to plugin paths",
-                value.describe()
-            ),
-        ));
-    };
-    if let Some(key) = json::duplicate_key(members) {
-        return Err(ctx.err(
-            ManifestErrorKind::Shape,
-            format!("entries lists {} twice", quoted(key)),
-        ));
-    }
-    let mut entries = Vec::with_capacity(members.len());
-    let mut skipped = Vec::new();
-    for (key, value) in members {
-        let Some(kind) = EntryKind::from_key(key) else {
-            skipped.push(key.clone());
-            continue;
-        };
-        let path = format!("entries.{key}");
-        let raw = match value {
-            Json::String(s) => RawEntry::Plain(s.clone()),
-            Json::Object(fields) => {
-                ctx.check_fields(&path, fields, ENTRY_FIELDS, ENTRY_HINT)?;
-                let missing = |field: &str| {
-                    ctx.err(
-                        ManifestErrorKind::Shape,
-                        format!("{path} has no {field}; {ENTRY_HINT}"),
-                    )
-                };
-                let host = get(fields, "host").ok_or_else(|| missing("host"))?;
-                let entry_path = get(fields, "path").ok_or_else(|| missing("path"))?;
-                RawEntry::Own {
-                    host: parse_host(ctx, &format!("{path}.host"), host)?,
-                    path: ctx.string(
-                        &format!("{path}.path"),
-                        entry_path,
-                        "a path is a plugin path string",
-                    )?,
-                }
-            }
-            other => {
-                return Err(ctx.err(
-                    ManifestErrorKind::Shape,
-                    format!(
-                        "{path} is {}; an entry is a plugin path string or an object with host \
-                         and path",
-                        other.describe()
-                    ),
-                ));
-            }
-        };
-        entries.push((kind, raw));
-    }
-    entries.sort_by_key(|(kind, _)| *kind);
-    skipped.sort_unstable();
-    Ok((entries, skipped))
-}
-
-fn parse_assets(ctx: &Ctx<'_>, value: &Json) -> Result<Vec<(String, Vec<Variant>)>, ManifestError> {
-    let Json::Object(members) = value else {
-        return Err(ctx.err(
-            ManifestErrorKind::Shape,
-            format!(
-                "assets is {}; assets maps asset names to their variants",
-                value.describe()
-            ),
-        ));
-    };
-    if let Some(key) = json::duplicate_key(members) {
-        return Err(ctx.err(
-            ManifestErrorKind::Shape,
-            format!("assets lists {} twice", quoted(key)),
-        ));
-    }
-    members
-        .iter()
-        .map(|(name, value)| {
-            let path = format!("assets.{}", key_label(name));
-            let Json::Array(items) = value else {
-                return Err(ctx.err(
-                    ManifestErrorKind::Shape,
-                    format!(
-                        "{path} is {}; an asset is a list of variants",
-                        value.describe()
-                    ),
-                ));
-            };
-            let variants = items
-                .iter()
-                .enumerate()
-                .map(|(i, item)| parse_variant(ctx, &format!("{path}[{i}]"), item))
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok((name.clone(), variants))
-        })
-        .collect()
-}
-
-fn parse_variant(ctx: &Ctx<'_>, path: &str, value: &Json) -> Result<Variant, ManifestError> {
-    let Json::Object(members) = value else {
-        return Err(ctx.err(
-            ManifestErrorKind::Shape,
-            format!("{path} is {}; a variant is an object", value.describe()),
-        ));
-    };
-    ctx.check_fields(
-        path,
-        members,
-        VARIANT_FIELDS,
-        "a variant holds url or local, checksum, os, arch, encoding and executable",
-    )?;
-    let string = |field: &str| {
-        get(members, field)
-            .map(|v| {
-                ctx.string(
-                    &format!("{path}.{field}"),
-                    v,
-                    &format!("{field} is a string"),
-                )
-            })
-            .transpose()
-    };
-    let url = string("url")?;
-    let local = string("local")?;
-    let checksum = string("checksum")?;
-    let os = string("os")?;
-    let arch = string("arch")?;
-    let encoding = string("encoding")?;
-    let executable = match get(members, "executable") {
-        None => None,
-        Some(Json::Bool(b)) => Some(*b),
-        Some(other) => {
-            return Err(ctx.err(
-                ManifestErrorKind::Shape,
-                format!(
-                    "{path}.executable is {}; executable is true or false",
-                    other.describe()
-                ),
-            ));
-        }
-    };
-    let shape = |detail: String| ctx.err(ManifestErrorKind::Shape, format!("{path} {detail}"));
-
-    // Field combinations.
-    let source = match (url, local) {
-        (Some(_), Some(_)) => {
-            return Err(shape(
-                "has both url and local; a variant has exactly one".to_owned(),
-            ));
-        }
-        (None, None) => {
-            return Err(shape(
-                "has neither url nor local; a variant has exactly one".to_owned(),
-            ));
-        }
-        (Some(url), None) => {
-            let checksum = checksum.ok_or_else(|| {
-                shape(
-                    "has a url but no checksum; a url variant states sha256:<64 lowercase hex> \
-                     of its bytes"
-                        .to_owned(),
-                )
-            })?;
-            let checksum = Sha256Checksum::parse(&checksum).ok_or_else(|| {
-                ctx.err(
-                    ManifestErrorKind::Shape,
-                    format!(
-                        "{path}.checksum {} is not sha256: followed by 64 lowercase hex digits",
-                        quoted(&checksum)
-                    ),
-                )
-            })?;
-            let encoding = encoding.unwrap_or_else(|| DEFAULT_ENCODING.as_str().to_owned());
-            if !is_token(&encoding) {
-                return Err(ctx.err(
-                    ManifestErrorKind::Shape,
-                    format!(
-                        "{path}.encoding {} is not an encoding name; an encoding matches \
-                         [a-z0-9_+]+",
-                        quoted(&encoding)
-                    ),
-                ));
-            }
-            if executable.is_some() && Encoding::parse(&encoding).is_some_and(Encoding::is_archive)
-            {
-                return Err(shape(format!(
-                    "has executable with the archive encoding {}; an archive's entries carry \
-                     their own modes",
-                    quoted(&encoding)
-                )));
-            }
-            VariantSource::Url {
-                url,
-                checksum,
-                encoding,
-                executable: executable.unwrap_or(false),
-            }
-        }
-        (None, Some(local)) => {
-            if checksum.is_some() {
-                return Err(shape(
-                    "has a checksum on a local variant; a local asset is used in place, with no \
-                     checksum"
-                        .to_owned(),
-                ));
-            }
-            if encoding.is_some() {
-                return Err(shape(
-                    "has an encoding on a local variant; a local file or directory is used as it \
-                     is"
+    match read_json::<Format>(bytes)?.manifest {
+        Some(FORMAT_VERSION) => {}
+        None => {
+            return Err(
+                "no format version: it was published for an older heph; use a release of the \
+                 plugin made for this one"
                     .to_owned(),
-                ));
-            }
-            if executable.is_some() {
-                return Err(shape(
-                    "has executable on a local variant; a local file keeps its own mode".to_owned(),
-                ));
-            }
-            VariantSource::Local { path: local }
+            );
         }
-    };
-
-    let platform = match (os, arch) {
-        (None, None) => None,
-        (Some(_), None) => {
-            return Err(shape(
-                "has os but no arch; a platform variant states both".to_owned(),
+        Some(v) => {
+            return Err(format!(
+                "format {v}; this heph reads up to {FORMAT_VERSION}; upgrade heph"
             ));
         }
-        (None, Some(_)) => {
-            return Err(shape(
-                "has arch but no os; a platform variant states both".to_owned(),
-            ));
-        }
-        (Some(os), Some(arch)) => {
-            for (field, value) in [("os", &os), ("arch", &arch)] {
-                if !is_token(value) {
-                    return Err(ctx.err(
-                        ManifestErrorKind::Shape,
-                        format!(
-                            "{path}.{field} {} is not a platform name; os and arch match \
-                             [a-z0-9_+]+",
-                            quoted(value)
-                        ),
-                    ));
-                }
-            }
-            Some(Platform { os, arch })
-        }
-    };
-    Ok(Variant { platform, source })
+    }
+    let raw: RawManifest = read_json(bytes)?;
+    crate::engine::engine::validate_plugin_name(&raw.name).map_err(|e| format!("{e:#}"))?;
+    Ok(raw)
 }
 
-/// Step 3 for the assets: count, names, variant sets, then sources.
-fn check_assets(
-    ctx: &Ctx<'_>,
-    raw: Vec<(String, Vec<Variant>)>,
-    origin: ManifestOrigin,
-) -> Result<BTreeMap<String, Asset>, ManifestError> {
-    if raw.len() > MAX_ASSETS {
-        return Err(ctx.err_has(
-            ManifestErrorKind::AssetCount,
-            format!(
-                "lists {} assets; a manifest lists at most {}",
-                thousands(raw.len()),
-                thousands(MAX_ASSETS)
-            ),
+/// Reads one JSON document; an error says where in it (`assets.lib[0].os`).
+fn read_json<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
+    let mut json = serde_json::Deserializer::from_slice(bytes);
+    let value = serde_path_to_error::deserialize(&mut json).map_err(|e| e.to_string())?;
+    json.end().map_err(|e| e.to_string())?;
+    Ok(value)
+}
+
+/// The assets' count and names, and what a `local` one may be.
+fn check_assets(assets: &BTreeMap<String, Asset>, origin: ManifestOrigin) -> Result<(), String> {
+    if assets.len() > MAX_ASSETS {
+        return Err(format!(
+            "{} assets; a manifest lists at most {}",
+            thousands(assets.len()),
+            thousands(MAX_ASSETS)
         ));
     }
-    if let Some((name, _)) = raw.iter().find(|(name, _)| !is_asset_name(name)) {
-        return Err(ctx.err(
-            ManifestErrorKind::AssetName,
-            format!(
+    let mut any_url = false;
+    let mut any_local = false;
+    for (name, asset) in assets {
+        if !is_asset_name(name) {
+            return Err(format!(
                 "asset name {} is not valid; an asset name matches {} and holds at most {} bytes",
                 quoted(name),
                 path::ASSET_NAME_RULE,
                 path::MAX_ASSET_NAME_BYTES
-            ),
-        ));
+            ));
+        }
+        for variant in asset.variants() {
+            let VariantSource::Local { path } = &variant.source else {
+                any_url = true;
+                continue;
+            };
+            any_local = true;
+            url::check_local_path(path)
+                .map_err(|e| format!("asset {name} local {} {e}", quoted(path)))?;
+        }
     }
-
-    let mut assets = BTreeMap::new();
-    for (name, variants) in raw {
-        let asset = check_variants(ctx, &name, variants)?;
-        assets.insert(name, asset);
-    }
-
-    let is_local = |v: &Variant| matches!(v.source, VariantSource::Local { .. });
-    let any_local = assets.values().flat_map(Asset::variants).any(is_local);
-    let any_url = assets
-        .values()
-        .flat_map(Asset::variants)
-        .any(|v| !is_local(v));
     if any_local && origin == ManifestOrigin::Url {
-        return Err(ctx.err_has(
-            ManifestErrorKind::LocalInUrlManifest,
-            "has a local asset, but the manifest was fetched from a URL; local assets are for \
-             path: manifests only",
-        ));
+        return Err(LOCAL_IN_URL_MANIFEST.to_owned());
     }
     if any_local && any_url {
-        return Err(ctx.err_has(
-            ManifestErrorKind::MixedSources,
-            "mixes url and local assets; a manifest's assets are all url or all local",
-        ));
+        return Err("a manifest's assets are all url or all local".to_owned());
     }
-    for (name, asset) in &assets {
-        for variant in asset.variants() {
-            if let VariantSource::Local { path } = &variant.source
-                && let Err(e) = url::check_local_path(path)
-            {
-                return Err(ctx.err(
-                    ManifestErrorKind::LocalPath,
-                    format!("asset {name} local {} {e}", quoted(path)),
-                ));
-            }
-        }
-    }
-    Ok(assets)
+    Ok(())
 }
 
-/// One platform-less variant, or at most one per platform, never both; all
-/// variants of one kind (D40).
-fn check_variants(
-    ctx: &Ctx<'_>,
-    name: &str,
-    variants: Vec<Variant>,
-) -> Result<Asset, ManifestError> {
-    let err = |detail: String| ctx.err(ManifestErrorKind::Variants, detail);
-    let platformless = variants.iter().filter(|v| v.platform.is_none()).count();
-    let variants = match (platformless, variants.len()) {
-        (_, 0) => {
-            return Err(err(format!(
-                "asset {name} has no variants; list one for every platform, or one per platform"
-            )));
-        }
-        (1, 1) => Variants::All(
-            variants
-                .into_iter()
-                .next()
-                .ok_or_else(|| err(format!("asset {name} has no variants")))?,
-        ),
-        (0, _) => {
-            let mut variants = variants;
-            variants.sort_by(|a, b| a.platform.cmp(&b.platform));
-            if let Some(pair) = variants
-                .windows(2)
-                .find(|pair| matches!(pair, [a, b] if a.platform == b.platform))
-                && let Some(Some(platform)) = pair.first().map(|v| v.platform.as_ref())
-            {
-                return Err(err(format!(
-                    "asset {name} has two variants for {platform}; list at most one per platform"
-                )));
-            }
-            Variants::PerPlatform(variants)
-        }
-        (n, total) if n == total => {
-            return Err(err(format!(
-                "asset {name} has {n} variants with no os and arch; list exactly one, or one per \
-                 platform"
-            )));
-        }
-        _ => {
-            return Err(err(format!(
-                "asset {name} mixes a variant with no os and arch with per-platform variants; \
-                 list one variant for every platform, or one per platform"
-            )));
-        }
-    };
-    let asset = Asset { variants };
-    let kinds: BTreeSet<_> = asset
-        .variants()
-        .filter_map(Variant::known_encoding)
-        .map(Encoding::is_archive)
-        .collect();
-    if kinds.len() > 1 {
-        return Err(err(format!(
-            "asset {name} mixes file and archive encodings across its variants"
-        )));
-    }
-    Ok(asset)
-}
+const LOCAL_IN_URL_MANIFEST: &str = "a local asset, but the manifest was fetched from a URL; local \
+                                     assets are for path: manifests only";
 
-/// Steps 4–6: entry forms, `requires` agreement, entry paths.
+/// The entries of the kinds this heph knows, in kind order, and the keys of
+/// the others.
 fn check_entries(
-    ctx: &Ctx<'_>,
+    raw: BTreeMap<String, Json>,
     default: Option<&HostRef>,
-    raw: Vec<(EntryKind, RawEntry)>,
-    skipped: &[String],
     assets: &BTreeMap<String, Asset>,
-) -> Result<Vec<Entry>, ManifestError> {
-    let form = |detail: String| ctx.err(ManifestErrorKind::EntryForm, detail);
-
-    // 4. Entry forms.
-    if raw.is_empty() && skipped.is_empty() {
-        return Err(form(
-            "entries is empty; a plugin provides at least one kind".to_owned(),
-        ));
+) -> Result<(Vec<Entry>, Vec<String>), String> {
+    if raw.is_empty() {
+        return Err("entries is empty; a plugin provides at least one kind".to_owned());
     }
-    let mut entries = Vec::with_capacity(raw.len());
+    let mut entries: Vec<Entry> = Vec::with_capacity(raw.len());
+    let mut skipped = Vec::new();
     let mut default_used = false;
-    for (kind, raw) in &raw {
-        if let RawEntry::Plain(_) = raw {
+    for (key, value) in raw {
+        let Some(kind) = EntryKind::from_key(&key) else {
+            skipped.push(key);
+            continue;
+        };
+        let (host, path) = if let Json::String(path) = value {
             default_used = true;
-            if default.is_none() {
-                return Err(form(format!(
+            let host = default.cloned().ok_or_else(|| {
+                format!(
                     "entries.{kind} is a plain path, but the manifest has no host; add a \
                      top-level host, or give the entry its own"
-                )));
+                )
+            })?;
+            (host, path)
+        } else {
+            let own: OwnHostEntry = serde_path_to_error::deserialize(value)
+                .map_err(|e| format!("entries.{kind}: {e}"))?;
+            if default.is_some_and(|default| default.name == own.host.name) {
+                return Err(format!(
+                    "entries.{kind} names host {}, the manifest's default; write it as the plain \
+                     path {}",
+                    own.host.name,
+                    quoted(&own.path)
+                ));
             }
+            (own.host, own.path)
+        };
+        let path = PluginPath::parse(&path).map_err(|e| {
+            format!(
+                "entries.{kind} names {}, which is not a plugin path: {e}",
+                quoted(&path)
+            )
+        })?;
+        let asset = assets.get(path.asset()).ok_or_else(|| {
+            format!(
+                "entries.{kind} names asset {}, which the manifest does not list",
+                quoted(path.asset())
+            )
+        })?;
+        if let Some(asset_kind) = asset.kind() {
+            path.check_kind(asset_kind)
+                .map_err(|e| path_kind_message(kind, &path, e))?;
         }
-    }
-    for (kind, raw) in &raw {
-        if let (RawEntry::Own { host, path }, Some(default)) = (raw, default)
-            && host.name == default.name
-        {
-            return Err(form(format!(
-                "entries.{kind} names host {}, the manifest's default; write it as the plain \
-                 path {}",
-                host.name,
-                quoted(path)
-            )));
-        }
+        entries.push(Entry { kind, host, path });
     }
     // A skipped entry may be the one that runs on the default host.
     if let Some(default) = default
         && !default_used
         && skipped.is_empty()
     {
-        return Err(form(format!(
+        return Err(format!(
             "host {} runs no entry; remove it, or write an entry as a plain path",
             default.name
-        )));
-    }
-    for (kind, raw) in raw {
-        let (host, own_host, path) = match raw {
-            RawEntry::Plain(path) => match default {
-                Some(default) => (default.clone(), false, path),
-                None => {
-                    return Err(form(format!("entries.{kind} is a plain path, but no host")));
-                }
-            },
-            RawEntry::Own { host, path } => (host, true, path),
-        };
-        entries.push((kind, host, own_host, path));
-    }
-
-    // 5. One `requires` per host, compared as JSON values; the first two
-    // conflicting entries in kind order are named.
-    let mut first_on_host: BTreeMap<&str, (EntryKind, &serde_json::Value)> = BTreeMap::new();
-    for (kind, host, _, _) in &entries {
-        match first_on_host.get(host.name.as_str()) {
-            None => {
-                first_on_host.insert(&host.name, (*kind, &host.requires));
-            }
-            Some((first_kind, first_requires)) if **first_requires != host.requires => {
-                return Err(ctx.err(
-                    ManifestErrorKind::RequiresConflict,
-                    format!(
-                        "entries.{first_kind} and entries.{kind} both run on {} with different \
-                         requires, {} and {}; entries on one host state one requires",
-                        host.name, first_requires, host.requires
-                    ),
-                ));
-            }
-            Some(_) => {}
-        }
-    }
-
-    // 6. Entry paths against the assets.
-    let path_err = |detail: String| ctx.err(ManifestErrorKind::EntryPath, detail);
-    let mut checked = Vec::with_capacity(entries.len());
-    for (kind, host, own_host, raw_path) in entries {
-        let path = PluginPath::parse(&raw_path).map_err(|e| {
-            path_err(format!(
-                "entries.{kind} names {}, which is not a plugin path: {e}",
-                quoted(&raw_path)
-            ))
-        })?;
-        let asset_name = path.asset();
-        let asset = assets.get(asset_name).ok_or_else(|| {
-            path_err(format!(
-                "entries.{kind} names asset {}, which the manifest does not list",
-                quoted(asset_name)
-            ))
-        })?;
-        if let Some(asset_kind) = asset.kind() {
-            path.check_kind(asset_kind)
-                .map_err(|e| path_err(path_kind_message(kind, &path, e)))?;
-        }
-        checked.push(Entry {
-            kind,
-            host,
-            own_host,
-            path,
-        });
-    }
-    // One library for `core.native` (D25).
-    let mut native = checked.iter().filter(|e| e.host.name == CORE_NATIVE);
-    if let Some(first) = native.next()
-        && let Some(other) = native.find(|e| e.path != first.path)
-    {
-        return Err(ctx.err(
-            ManifestErrorKind::NativeLibraries,
-            format!(
-                "{CORE_NATIVE} loads one library; entries.{} names {} and entries.{} names {}",
-                first.kind, first.path, other.kind, other.path
-            ),
         ));
     }
-    Ok(checked)
+    entries.sort_by_key(|e| e.kind);
+    for (i, entry) in entries.iter().enumerate() {
+        let Some(first) = entries
+            .iter()
+            .take(i)
+            .find(|first| first.host.name == entry.host.name)
+        else {
+            continue;
+        };
+        if first.host.requires != entry.host.requires {
+            return Err(format!(
+                "entries.{} and entries.{} both run on {} with different requires, {} and {}; \
+                 entries on one host state one requires",
+                first.kind, entry.kind, entry.host.name, first.host.requires, entry.host.requires
+            ));
+        }
+        // One library for `core.native` (D25).
+        if entry.host.name == CORE_NATIVE && first.path != entry.path {
+            return Err(format!(
+                "{CORE_NATIVE} loads one library; entries.{} names {} and entries.{} names {}",
+                first.kind, first.path, entry.kind, entry.path
+            ));
+        }
+    }
+    Ok((entries, skipped))
 }
 
 impl Manifest {
-    fn ctx(&self) -> Ctx<'_> {
-        Ctx {
-            src: &self.src,
-            name: Some(&self.name),
+    /// `detail` as an error, after the plugin and its manifest.
+    fn err(&self, detail: impl fmt::Display) -> ManifestError {
+        ManifestError {
+            message: format!(
+                "plugin {} (manifest {}): {detail}",
+                quoted(&self.name),
+                self.src
+            ),
         }
     }
 
@@ -1388,23 +790,21 @@ impl Manifest {
         hosts.into_values().collect()
     }
 
-    /// Step 7 for the start-up assets, in name order, before any download:
-    /// each has a variant for `platform`, then each selected variant's
-    /// encoding is known and its url checks and resolves against `base`.
+    /// The start-up assets' variants for `platform`, in name order, before any
+    /// download: each asset has one, then each one's encoding is known and its
+    /// url resolves against `base`.
     pub fn select_startup(
         &self,
         platform: &Platform,
         base: &ManifestBase,
     ) -> Result<Vec<Selected<'_>>, ManifestError> {
-        let startup = self.startup_assets();
-        let mut picked = Vec::with_capacity(startup.len());
-        for name in startup {
+        let mut picked = Vec::new();
+        for name in self.startup_assets() {
             let variant = self
                 .assets
                 .get(name)
                 .and_then(|asset| asset.select(platform))
                 .ok_or_else(|| ManifestError {
-                    kind: ManifestErrorKind::MissingVariant,
                     message: format!(
                         "plugin {} {} (manifest {}) has no asset {name} for {platform}",
                         quoted(&self.name),
@@ -1420,8 +820,8 @@ impl Manifest {
             .collect()
     }
 
-    /// Step 7 for one asset fetched on first use: the plugin still loads
-    /// when it has no variant for `platform`, so this fails at use.
+    /// The variant for `platform` of one asset fetched on first use: the
+    /// plugin still loads when it has none, so this fails at use.
     pub fn select_asset(
         &self,
         name: &str,
@@ -1431,17 +831,8 @@ impl Manifest {
         let (name, asset) = self
             .assets
             .get_key_value(name)
-            .ok_or_else(|| ManifestError {
-                kind: ManifestErrorKind::UnknownAsset,
-                message: format!(
-                    "plugin {} (manifest {}) lists no asset {}",
-                    quoted(&self.name),
-                    self.src,
-                    quoted(name)
-                ),
-            })?;
+            .ok_or_else(|| self.err(format!("no asset {} in it", quoted(name))))?;
         let variant = asset.select(platform).ok_or_else(|| ManifestError {
-            kind: ManifestErrorKind::MissingVariant,
             message: format!(
                 "plugin {} has no asset {name} for {platform}",
                 quoted(&self.name)
@@ -1457,43 +848,34 @@ impl Manifest {
         variant: &'m Variant,
         base: &ManifestBase,
     ) -> Result<Selected<'m>, ManifestError> {
-        let ctx = self.ctx();
-        match &variant.source {
+        let (encoding, source) = match &variant.source {
             VariantSource::Url { url, encoding, .. } => {
                 let known = Encoding::parse(encoding).ok_or_else(|| {
-                    ctx.err(
-                        ManifestErrorKind::UnknownEncoding,
-                        format!(
-                            "asset {name} encoding {} is not known to this heph; upgrade heph",
-                            quoted(encoding)
-                        ),
-                    )
+                    self.err(format!(
+                        "asset {name} encoding {} is not known to this heph; upgrade heph",
+                        quoted(encoding)
+                    ))
                 })?;
-                let source = resolve_url(url, base).map_err(|e| url_error(&ctx, name, url, &e))?;
-                Ok(Selected {
-                    name,
-                    variant,
-                    encoding: Some(known),
-                    source,
-                })
+                let source = resolve_url(url, base).map_err(|e| self.err(e.message(name, url)))?;
+                (Some(known), source)
             }
-            VariantSource::Local { path } => match base {
-                ManifestBase::Path(manifest) => Ok(Selected {
-                    name,
-                    variant,
-                    encoding: None,
-                    source: ResolvedSource::Local {
-                        written: path.clone(),
-                        path: url::resolve_local(path, manifest),
-                    },
-                }),
-                ManifestBase::Url(_) => Err(ctx.err_has(
-                    ManifestErrorKind::LocalInUrlManifest,
-                    "has a local asset, but the manifest was fetched from a URL; local assets \
-                     are for path: manifests only",
-                )),
-            },
-        }
+            VariantSource::Local { path } => {
+                let ManifestBase::Path(manifest) = base else {
+                    return Err(self.err(LOCAL_IN_URL_MANIFEST));
+                };
+                let source = ResolvedSource::Local {
+                    written: path.clone(),
+                    path: url::resolve_local(path, manifest),
+                };
+                (None, source)
+            }
+        };
+        Ok(Selected {
+            name,
+            variant,
+            encoding,
+            source,
+        })
     }
 
     /// What `heph tool plugin pack` and `check` add to the parse: every
@@ -1504,75 +886,50 @@ impl Manifest {
         &self,
         base: Option<&ManifestBase>,
     ) -> Result<Vec<PublishWarning>, ManifestError> {
-        let ctx = self.ctx();
         let mut warnings = Vec::new();
-        for (name, asset) in &self.assets {
-            for variant in asset.variants() {
-                if let Some(platform) = &variant.platform {
-                    if !KNOWN_OS.contains(&platform.os.as_str()) {
-                        return Err(ctx.err(
-                            ManifestErrorKind::Publish,
-                            format!(
-                                "asset {name} os {} is not one heph publishes for; use {}",
-                                quoted(&platform.os),
-                                KNOWN_OS.join(" or ")
-                            ),
-                        ));
-                    }
-                    if !KNOWN_ARCH.contains(&platform.arch.as_str()) {
-                        return Err(ctx.err(
-                            ManifestErrorKind::Publish,
-                            format!(
-                                "asset {name} arch {} is not one heph publishes for; use {}",
-                                quoted(&platform.arch),
-                                KNOWN_ARCH.join(" or ")
-                            ),
-                        ));
-                    }
+        for (name, variant) in self
+            .assets
+            .iter()
+            .flat_map(|(name, asset)| asset.variants().map(move |v| (name, v)))
+        {
+            let known = |field: &str, value: &str, known: &[&str]| {
+                if known.contains(&value) {
+                    return Ok(());
                 }
-                let VariantSource::Url { url, encoding, .. } = &variant.source else {
-                    continue;
-                };
-                if Encoding::parse(encoding).is_none() {
-                    let known: Vec<&str> = Encoding::ALL.iter().map(|e| e.as_str()).collect();
-                    return Err(ctx.err(
-                        ManifestErrorKind::Publish,
-                        format!(
-                            "asset {name} encoding {} is not one of {}",
-                            quoted(encoding),
-                            known.join(", ")
-                        ),
-                    ));
-                }
-                let form = match base {
-                    Some(base) => resolve_url(url, base).map(|_| ()),
-                    None => check_url(url).map(|_| ()),
-                };
-                form.map_err(|e| url_error(&ctx, name, url, &e))?;
-                if let Ok(UrlForm::Absolute { scheme: "http" }) = classify_url(url) {
-                    warnings.push(PublishWarning {
-                        asset: name.clone(),
-                        message: format!(
-                            "warning: {}: asset {name} url {} uses plain http; publish it over \
-                             https",
-                            ctx.prefix(),
+                Err(self.err(format!(
+                    "asset {name} {field} {} is not one heph publishes for; use {}",
+                    quoted(value),
+                    known.join(" or ")
+                )))
+            };
+            if let Some(platform) = &variant.platform {
+                known("os", &platform.os, KNOWN_OS)?;
+                known("arch", &platform.arch, KNOWN_ARCH)?;
+            }
+            let VariantSource::Url { url, encoding, .. } = &variant.source else {
+                continue;
+            };
+            known("encoding", encoding, &Encoding::ALL.map(|e| e.as_str()))?;
+            match base {
+                Some(base) => resolve_url(url, base).map(|_| ()),
+                None => check_url(url).map(|_| ()),
+            }
+            .map_err(|e| self.err(e.message(name, url)))?;
+            if let Ok(UrlForm::Absolute { scheme: "http" }) = classify_url(url) {
+                warnings.push(PublishWarning {
+                    asset: name.clone(),
+                    message: format!(
+                        "warning: {}",
+                        self.err(format!(
+                            "asset {name} url {} uses plain http; publish it over https",
                             quoted(&redact_url(url))
-                        ),
-                    });
-                }
+                        ))
+                    ),
+                });
             }
         }
         Ok(warnings)
     }
-}
-
-fn url_error(ctx: &Ctx<'_>, asset: &str, url: &str, e: &UrlError) -> ManifestError {
-    let kind = if e.is_upgrade() {
-        ManifestErrorKind::UnknownScheme
-    } else {
-        ManifestErrorKind::Url
-    };
-    ctx.err(kind, e.message(asset, url))
 }
 
 #[cfg(test)]

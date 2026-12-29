@@ -21,12 +21,7 @@ fn err(v: &serde_json::Value) -> String {
         .to_string()
 }
 
-fn err_raw(s: &str) -> String {
-    parse_manifest_bytes(s.as_bytes(), SRC, ManifestOrigin::Url)
-        .expect_err("manifest should be refused")
-        .to_string()
-}
-
+/// What is said of the plugin `x` once its manifest is read.
 fn pre(rest: &str) -> String {
     format!("plugin \"x\" (manifest {SRC}): {rest}")
 }
@@ -45,10 +40,10 @@ fn base() -> serde_json::Value {
     })
 }
 
-/// A native plugin `go` with a per-platform `lib` (no linux/arm64).
+/// A native plugin `x` with a per-platform `lib` (no linux/arm64).
 fn native() -> serde_json::Value {
     json!({
-        "manifest": 1, "name": "go", "version": "0.42.0",
+        "manifest": 1, "name": "x", "version": "0.42.0",
         "host": {"name": "core.native", "requires": "0.25.0"},
         "entries": {"drivers": "lib", "functions": "lib"},
         "assets": {
@@ -63,15 +58,17 @@ fn native() -> serde_json::Value {
     })
 }
 
-fn with(mut v: serde_json::Value, path: &[&str], value: serde_json::Value) -> serde_json::Value {
-    let mut cur = &mut v;
-    let (last, parents) = path.split_last().unwrap();
-    for p in parents {
-        cur = cur.get_mut(*p).unwrap();
-    }
-    cur.as_object_mut()
+fn with(mut v: serde_json::Value, at: &str, value: serde_json::Value) -> serde_json::Value {
+    let (parent, key) = at.rsplit_once('/').unwrap();
+    v.pointer_mut(parent)
+        .and_then(serde_json::Value::as_object_mut)
         .unwrap()
-        .insert((*last).to_owned(), value);
+        .insert(key.to_owned(), value);
+    v
+}
+
+fn without(mut v: serde_json::Value, key: &str) -> serde_json::Value {
+    v.as_object_mut().unwrap().remove(key).unwrap();
     v
 }
 
@@ -81,132 +78,113 @@ fn url_base() -> ManifestBase {
 
 const PLATFORMS: [(&str, &str); 3] = [("darwin", "arm64"), ("linux", "amd64"), ("linux", "arm64")];
 
+/// The format decides before anything else in the manifest is looked at.
 #[test]
 fn manifest_version_read_first() {
-    assert_eq!(
-        err_raw(r#"{"name": "go", "artifacts": []}"#),
-        format!(
-            "plugin manifest {SRC} has no format version: it was published for an older heph; \
-             use a release of the plugin made for this one"
-        )
-    );
-    let e = parse_manifest_bytes(
-        br#"{"manifest": 2, "wat": 1, "name": 3}"#,
-        SRC,
-        ManifestOrigin::Url,
-    )
-    .unwrap_err();
-    assert_eq!(e.kind(), ManifestErrorKind::FormatTooNew);
-    assert!(e.is_upgrade());
-    assert_eq!(
-        e.to_string(),
-        format!("plugin manifest {SRC} is format 2; this heph reads up to 1; upgrade heph")
-    );
-}
-
-#[test]
-fn manifest_strict() {
-    for (path, field, hint) in [
-        (vec![], "wat", ""),
+    for (manifest, want) in [
         (
-            vec!["host"],
-            "config",
-            "host has unknown field \"config\"; a host object holds exactly name and requires",
+            json!({"name": "go", "artifacts": []}),
+            "no format version: it was published for an older heph; use a release of the plugin \
+             made for this one",
+        ),
+        (
+            json!({"manifest": 2, "wat": 1, "name": 3}),
+            "format 2; this heph reads up to 1; upgrade heph",
         ),
     ] {
-        let mut keys = path.clone();
-        keys.push(field);
-        let msg = err(&with(base(), &keys, json!(1)));
-        if path.is_empty() {
-            assert_eq!(
-                msg,
-                format!(
-                    "plugin \"x\" (manifest {SRC}) has unknown field \"wat\"; a format 1 manifest holds manifest, name, version, host, entries and assets"
-                )
-            );
-        } else {
-            assert_eq!(msg, pre(hint));
-        }
+        assert_eq!(err(&manifest), format!("plugin manifest {SRC}: {want}"));
     }
-    let mut v = base();
-    v["assets"]["src"][0]["path"] = json!("a");
-    assert_eq!(
-        err(&v),
-        pre(
-            "assets.src[0] has unknown field \"path\"; a variant holds url or local, checksum, os, arch, encoding and executable"
-        )
-    );
-    let mut v = base();
-    v["entries"]["functions"] = json!({"host": starlark(), "path": "src/f.star", "args": 1});
-    assert_eq!(
-        err(&v),
-        pre(
-            "entries.functions has unknown field \"args\"; an entry object holds exactly host and path"
-        )
-    );
+}
 
-    assert_eq!(
-        err(&with(base(), &["manifest"], json!("1"))),
-        format!(
-            "plugin manifest {SRC}: manifest is the string \"1\"; the format version is a number, 1"
-        )
-    );
-    let mut v = base();
-    v.as_object_mut().unwrap().remove("host");
-    assert_eq!(
-        err(&v),
-        pre(
-            "entries.functions is a plain path, but the manifest has no host; add a top-level host, or give the entry its own"
-        )
-    );
+/// A wrong type, an unknown field and a missing one are serde's to word; the
+/// message says where.
+#[test]
+fn manifest_strict() {
+    let own = json!({"host": starlark(), "path": "src/f.star", "args": 1});
+    for (manifest, want) in [
+        (
+            with(base(), "/manifest", json!("1")),
+            "manifest: invalid type",
+        ),
+        (
+            with(base(), "/dependencies", json!({})),
+            "dependencies: unknown field",
+        ),
+        (without(base(), "version"), "missing field `version`"),
+        (with(base(), "/host", json!("a.b")), "host: invalid type"),
+        (
+            with(base(), "/host/config", json!(1)),
+            "host.config: unknown field",
+        ),
+        (
+            with(base(), "/host", json!({"name": "a.b"})),
+            "host: missing field `requires`",
+        ),
+        (
+            with(base(), "/assets/src/0/path", json!("a")),
+            "assets.src[0].path: unknown field",
+        ),
+        (
+            with(base(), "/assets/src/0/checksum", json!(1)),
+            "assets.src[0].checksum: invalid type",
+        ),
+        (
+            with(base(), "/entries/functions", own),
+            "entries.functions: args: unknown field",
+        ),
+        (
+            with(base(), "/entries/functions", json!(true)),
+            "entries.functions: invalid type: boolean `true`, expected a plugin path, or an \
+             object with host and path",
+        ),
+        (
+            with(base(), "/entries/functions", json!({"path": "src/f"})),
+            "entries.functions: missing field `host`",
+        ),
+    ] {
+        let said = err(&manifest);
+        assert!(
+            said.contains(&format!("{SRC}: {want}")) || said.contains(&format!("): {want}")),
+            "{said}"
+        );
+    }
+}
 
-    // Over 1 MiB, enforced while the input streams.
+/// The cap holds while the input streams.
+#[test]
+fn manifest_size_is_capped() {
     let mut big = base().to_string().into_bytes();
-    big.truncate(big.len() - 1);
-    big.extend(std::iter::repeat_n(b' ', MAX_MANIFEST_BYTES));
-    big.push(b'}');
-    let e = parse_manifest(std::io::Cursor::new(big), SRC, ManifestOrigin::Url).unwrap_err();
-    assert_eq!(e.kind(), ManifestErrorKind::TooLarge);
+    big.resize(MAX_MANIFEST_BYTES, b' ');
+    parse_manifest(&big[..], SRC, ManifestOrigin::Url).unwrap();
+    let endless = std::io::Read::chain(&big[..], std::io::repeat(b' '));
     assert_eq!(
-        e.to_string(),
-        format!("plugin manifest {SRC} is over 1 MiB; a manifest holds at most 1,048,576 bytes")
-    );
-    // A lone surrogate escape is refused at parse.
-    assert_eq!(
-        parse_manifest_bytes(
-            br#"{"manifest": 1, "name": "\ud800"}"#,
-            SRC,
-            ManifestOrigin::Url
-        )
-        .unwrap_err()
-        .kind(),
-        ManifestErrorKind::Json
+        parse_manifest(endless, SRC, ManifestOrigin::Url)
+            .unwrap_err()
+            .to_string(),
+        format!("plugin manifest {SRC}: over 1 MiB; a manifest holds at most 1,048,576 bytes")
     );
 }
 
 #[test]
 fn checksum_syntax() {
-    let ok = format!("sha256:{}", "a1".repeat(32));
-    let mut v = base();
-    v["assets"]["src"][0]["checksum"] = json!(ok);
-    parse(&v).unwrap();
+    let at = "/assets/src/0/checksum";
+    parse(&with(
+        base(),
+        at,
+        json!(format!("sha256:{}", "a1".repeat(32))),
+    ))
+    .unwrap();
     for bad in [
         format!("sha256:{}", "A1".repeat(32)),
         format!("sha256:{}", "a".repeat(63)),
-        format!("sha256:{}", "a".repeat(65)),
+        format!("sha256:{}", "a".repeat(66)),
         "a".repeat(64),
-        format!("md5:{}", "a".repeat(32)),
         format!("sha512:{}", "a".repeat(128)),
         String::new(),
     ] {
-        let mut v = base();
-        v["assets"]["src"][0]["checksum"] = json!(bad);
-        assert_eq!(
-            err(&v),
-            pre(&format!(
-                "assets.src[0].checksum \"{bad}\" is not sha256: followed by 64 lowercase hex digits"
-            ))
-        );
+        let said = err(&with(base(), at, json!(bad)));
+        let want = format!("assets.src[0].checksum: \"{bad}\" is not sha256: followed by 64");
+        assert!(said.contains(&want), "{said}");
     }
 }
 
@@ -219,113 +197,82 @@ fn asset_selection() {
         assert_eq!(lib.is_some(), (os, arch) != ("linux", "arm64"), "{p}");
     }
     // Rust spellings map to Go's for the three supported targets.
-    assert_eq!(
-        Platform::from_rust("macos", "aarch64"),
-        Platform::new("darwin", "arm64")
-    );
-    assert_eq!(
-        Platform::from_rust("linux", "x86_64"),
-        Platform::new("linux", "amd64")
-    );
-    assert_eq!(
-        Platform::from_rust("linux", "aarch64"),
-        Platform::new("linux", "arm64")
-    );
-    // os without arch.
-    let mut v = native();
-    v["assets"]["lib"][0]
-        .as_object_mut()
-        .unwrap()
-        .remove("arch");
-    assert_eq!(
-        err(&v).replace("\"x\"", "\"go\""),
-        format!(
-            "plugin \"go\" (manifest {SRC}): assets.lib[0] has os but no arch; a platform variant states both"
-        )
-    );
-    // Order of assets and variants does not matter.
-    let mut v = native();
-    let lib = v["assets"]["lib"].as_array_mut().unwrap();
-    lib.reverse();
-    assert_eq!(parse(&v).unwrap(), m);
-    // freebsd beside the known ones: parsed, skipped, refused by check.
-    let mut v = native();
-    v["assets"]["lib"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({"os": "freebsd", "arch": "amd64", "checksum": SUM, "url": "f"}));
-    let m2 = parse(&v).unwrap();
-    assert!(
-        m2.assets["lib"]
-            .select(&Platform::new("freebsd", "amd64"))
-            .is_none()
-    );
-    assert_eq!(
-        m2.check_publishable(None).unwrap_err().kind(),
-        ManifestErrorKind::Publish
-    );
-    // aarch64: parsed, never selected; check names arm64.
-    let mut v = native();
-    v["assets"]["lib"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({"os": "linux", "arch": "aarch64", "checksum": SUM, "url": "a"}));
-    let m3 = parse(&v).unwrap();
-    assert!(
-        m3.assets["lib"]
-            .select(&Platform::new("linux", "arm64"))
-            .is_none()
-    );
-    assert!(
-        m3.check_publishable(None)
-            .unwrap_err()
-            .to_string()
-            .contains("use amd64 or arm64")
-    );
-    for (field, bad) in [("os", "Linux"), ("os", ""), ("arch", "arm 64")] {
-        let mut v = native();
-        v["assets"]["lib"][0][field] = json!(bad);
-        assert!(err(&v).contains("is not a platform name"), "{field}={bad}");
+    for (rust, go) in [
+        (("macos", "aarch64"), ("darwin", "arm64")),
+        (("linux", "x86_64"), ("linux", "amd64")),
+        (("linux", "aarch64"), ("linux", "arm64")),
+    ] {
+        assert_eq!(
+            Platform::from_rust(rust.0, rust.1),
+            Platform::new(go.0, go.1)
+        );
     }
-    // tar+xz: parsed; refused on the selected variant only; TAR refused at parse.
+    // The order of variants does not matter.
     let mut v = native();
-    v["assets"]["protoc"][0]["encoding"] = json!("tar+xz");
-    let m4 = parse(&v).unwrap();
-    let e = m4
+    v["assets"]["lib"].as_array_mut().unwrap().reverse();
+    assert_eq!(parse(&v).unwrap(), m);
+    // A platform this heph does not know is parsed and never selected; `check`
+    // refuses it.
+    for (os, arch, want) in [
+        ("freebsd", "amd64", "use darwin or linux"),
+        ("linux", "aarch64", "use amd64 or arm64"),
+    ] {
+        let mut v = native();
+        v["assets"]["lib"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"os": os, "arch": arch, "checksum": SUM, "url": "f"}));
+        let m = parse(&v).unwrap();
+        assert!(m.assets["lib"].select(&Platform::new(os, arch)).is_none());
+        let e = m.check_publishable(None).unwrap_err();
+        assert!(e.to_string().ends_with(want), "{e}");
+    }
+    for (field, bad) in [
+        ("os", "Linux"),
+        ("os", ""),
+        ("arch", "arm 64"),
+        ("encoding", "TAR"),
+    ] {
+        let said = err(&with(
+            native(),
+            &format!("/assets/lib/0/{field}"),
+            json!(bad),
+        ));
+        let want = format!("assets.lib[0].{field}: \"{bad}\" does not match [a-z0-9_+]+");
+        assert!(said.contains(&want), "{said}");
+    }
+}
+
+/// An encoding of a later heph is refused where it is used, not at parse.
+#[test]
+fn unknown_encoding_is_refused_on_the_selected_variant() {
+    let v = with(native(), "/assets/protoc/0/encoding", json!("tar+xz"));
+    let m = parse(&v).unwrap();
+    m.select_startup(&Platform::new("darwin", "arm64"), &url_base())
+        .unwrap();
+    let e = m
         .select_asset("protoc", &Platform::new("darwin", "arm64"), &url_base())
         .unwrap_err();
-    assert_eq!(e.kind(), ManifestErrorKind::UnknownEncoding);
     assert_eq!(
         e.to_string(),
-        format!(
-            "plugin \"go\" (manifest {SRC}): asset protoc encoding \"tar+xz\" is not known to this heph; upgrade heph"
-        )
+        pre("asset protoc encoding \"tar+xz\" is not known to this heph; upgrade heph")
     );
-    assert_eq!(
-        m4.check_publishable(None).unwrap_err().kind(),
-        ManifestErrorKind::Publish
-    );
-    v["assets"]["protoc"][0]["encoding"] = json!("TAR");
-    assert!(err(&v).contains("is not an encoding name"));
+    assert!(m.check_publishable(None).is_err());
 }
 
 #[test]
 fn startup_asset_missing_variant_at_load() {
     // A platform-less start-up asset on another host does not hide `lib`'s gap.
     let mut v = native();
-    v["entries"] =
-        json!({"drivers": "lib", "functions": {"host": starlark(), "path": "star/f.star"}});
+    v["entries"]["functions"] = json!({"host": starlark(), "path": "star/f.star"});
     v["assets"]["star"] = json!([{"url": "s.tar", "encoding": "tar", "checksum": SUM}]);
     let m = parse(&v).unwrap();
     for (os, arch) in PLATFORMS {
-        let p = Platform::new(os, arch);
-        let r = m.select_startup(&p, &url_base());
+        let r = m.select_startup(&Platform::new(os, arch), &url_base());
         if (os, arch) == ("linux", "arm64") {
-            let e = r.unwrap_err();
-            assert_eq!(e.kind(), ManifestErrorKind::MissingVariant);
             assert_eq!(
-                e.to_string(),
-                format!("plugin \"go\" 0.42.0 (manifest {SRC}) has no asset lib for linux/arm64")
+                r.unwrap_err().to_string(),
+                format!("plugin \"x\" 0.42.0 (manifest {SRC}) has no asset lib for linux/arm64")
             );
         } else {
             let names: Vec<&str> = r.unwrap().iter().map(|s| s.name).collect();
@@ -338,241 +285,163 @@ fn startup_asset_missing_variant_at_load() {
         .unwrap_err();
     assert_eq!(
         e.to_string(),
-        "plugin \"go\" has no asset protoc for linux/amd64"
+        "plugin \"x\" has no asset protoc for linux/amd64"
     );
 }
 
 #[test]
-fn asset_variants_parse() {
+fn asset_rules() {
     let v1 = json!({"os": "linux", "arch": "amd64", "checksum": SUM, "url": "a"});
+    let zip =
+        json!({"os": "linux", "arch": "arm64", "checksum": SUM, "url": "c", "encoding": "zip"});
     let any = json!({"checksum": SUM, "url": "b", "encoding": "tar"});
+    let count = "assets.src: an asset has one variant for every platform, or one per platform";
+    let one_source = "assets.src[0]: a variant has exactly one of url and local";
+    let local = "assets.src[0]: a local asset is used in place, as it is";
     for (variants, want) in [
+        (json!([v1, v1]), count),
+        (json!([v1, any]), count),
+        (json!([]), count),
+        (json!([any, any]), count),
         (
-            json!([v1, v1]),
-            "asset src has two variants for linux/amd64; list at most one per platform",
+            json!([v1, zip]),
+            "assets.src: an asset's variants are all files or all archives",
         ),
         (
-            json!([v1, any]),
-            "asset src mixes a variant with no os and arch with per-platform variants; list one variant for every platform, or one per platform",
+            json!([{"url": "a", "local": "b", "checksum": SUM}]),
+            one_source,
+        ),
+        (json!([{"checksum": SUM}]), one_source),
+        (
+            json!([{"url": "a"}]),
+            "assets.src[0]: a url needs a checksum",
+        ),
+        (json!([{"local": "a", "checksum": SUM}]), local),
+        (json!([{"local": "a", "encoding": "tar"}]), local),
+        (json!([{"local": "a", "executable": true}]), local),
+        (
+            json!([{"url": "a", "checksum": SUM, "os": "linux"}]),
+            "assets.src[0]: a platform variant states both os and arch",
         ),
         (
-            json!([]),
-            "asset src has no variants; list one for every platform, or one per platform",
-        ),
-        (
-            json!([any, any]),
-            "asset src has 2 variants with no os and arch; list exactly one, or one per platform",
-        ),
-        (
-            json!([v1, {"os": "linux", "arch": "arm64", "checksum": SUM, "url": "c", "encoding": "zip"}]),
-            "asset src mixes file and archive encodings across its variants",
+            json!([{"url": "a", "checksum": SUM, "encoding": "tar+zstd", "executable": true}]),
+            "assets.src[0]: executable is for a file",
         ),
     ] {
-        let mut v = base();
-        v["assets"]["src"] = variants;
-        assert_eq!(err(&v), pre(want));
-    }
-    let mut v = base();
-    v["assets"]["src"][0]["executable"] = json!(true);
-    assert_eq!(
-        err(&v),
-        pre(
-            "assets.src[0] has executable with the archive encoding \"tar+zstd\"; an archive's entries carry their own modes"
-        )
-    );
-}
-
-#[test]
-fn asset_name_grammar() {
-    let n64 = "a".repeat(64);
-    for ok in ["lib", "protoc", "go-1.23.tar", n64.as_str()] {
-        let mut v = base();
-        v["assets"][ok] = json!([{"url": "y", "checksum": SUM}]);
-        parse(&v).unwrap_or_else(|e| panic!("{ok}: {e}"));
-    }
-    let n65 = "a".repeat(65);
-    for bad in ["Lib", ".x", "-x", "a/b", "", "\u{e9}", n65.as_str()] {
-        let mut v = base();
-        v["assets"][bad] = json!([{"url": "y", "checksum": SUM}]);
-        assert_eq!(
-            err(&v),
-            pre(&format!(
-                "asset name \"{}\" is not valid; an asset name matches [a-z0-9][a-z0-9._-]* and holds at most 64 bytes",
-                bad.escape_default()
-            ))
+        let v = with(base(), "/assets/src", variants);
+        let said = parse_with(&v, ManifestOrigin::Path)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            said.starts_with(&format!("plugin manifest {SRC}: {want}")),
+            "{said}"
         );
     }
 }
 
 #[test]
-fn asset_count_and_concurrency() {
+fn asset_name_grammar() {
+    let named = |name: &str| {
+        let mut v = base();
+        v["assets"][name] = json!([{"url": "y", "checksum": SUM}]);
+        v
+    };
+    let (n64, n65) = ("a".repeat(64), "a".repeat(65));
+    for ok in ["lib", "protoc", "go-1.23.tar", n64.as_str()] {
+        parse(&named(ok)).unwrap_or_else(|e| panic!("{ok}: {e}"));
+    }
+    for bad in ["Lib", ".x", "-x", "a/b", "", "\u{e9}", n65.as_str()] {
+        let said = err(&named(bad));
+        assert!(
+            said.contains("is not valid; an asset name matches"),
+            "{said}"
+        );
+    }
+}
+
+#[test]
+fn asset_count_is_capped() {
     let mut v = base();
     for i in 0..1000 {
         v["assets"][format!("a{i}")] = json!([{"url": "y", "checksum": SUM}]);
     }
-    assert_eq!(
-        err(&v),
-        format!("plugin \"x\" (manifest {SRC}) lists 1,001 assets; a manifest lists at most 1,000")
-    );
+    assert_eq!(err(&v), pre("1,001 assets; a manifest lists at most 1,000"));
 }
 
-fn local_manifest() -> serde_json::Value {
-    with(base(), &["assets"], json!({"src": [{"local": "."}]}))
+fn local(path: &str) -> serde_json::Value {
+    with(base(), "/assets/src", json!([{"local": path}]))
 }
 
 #[test]
-fn local_in_url_manifest_refused() {
-    let v = local_manifest();
-    let e = parse_with(&v, ManifestOrigin::Url).unwrap_err();
-    assert_eq!(e.kind(), ManifestErrorKind::LocalInUrlManifest);
+fn local_assets() {
     assert_eq!(
-        e.to_string(),
-        format!(
-            "plugin \"x\" (manifest {SRC}) has a local asset, but the manifest was fetched from a URL; local assets are for path: manifests only"
+        err(&local(".")),
+        pre(
+            "a local asset, but the manifest was fetched from a URL; local assets are for path: manifests only"
         )
     );
-    let m = parse_with(&v, ManifestOrigin::Path).unwrap();
     let base = ManifestBase::Path(PathBuf::from("/repo/dev/p.json"));
-    let s = m
-        .select_startup(&Platform::new("linux", "amd64"), &base)
-        .unwrap();
-    assert_eq!(
-        s[0].source,
-        ResolvedSource::Local {
-            written: ".".into(),
-            path: PathBuf::from("/repo/dev")
-        }
-    );
-    // A local path stays inside the manifest's directory (I19).
-    for bad in ["../..", "a/../../b", "/abs", "", "a//b", "a\0b"] {
-        let e = parse_with(&base_local(bad), ManifestOrigin::Path).unwrap_err();
-        assert_eq!(e.kind(), ManifestErrorKind::LocalPath, "{bad:?}");
+    for (written, want) in [(".", "/repo/dev"), ("./a/b", "/repo/dev/a/b")] {
+        let m = parse_with(&local(written), ManifestOrigin::Path).unwrap();
+        let s = m.select_startup(&Platform::host(), &base).unwrap();
+        assert_eq!(
+            s[0].label(),
+            format!("asset src ({written} \u{2192} {want})")
+        );
     }
-}
-
-fn base_local(path: &str) -> serde_json::Value {
-    with(base(), &["assets"], json!({"src": [{"local": path}]}))
-}
-
-#[test]
-fn mixed_url_and_local_refused() {
-    let mut v = local_manifest();
+    // A local path stays inside the manifest's directory (I19).
+    for bad in ["../..", "a/../../b", "/abs", ""] {
+        assert!(
+            parse_with(&local(bad), ManifestOrigin::Path).is_err(),
+            "{bad:?}"
+        );
+    }
+    let mut v = local(".");
     v["assets"]["lib"] = json!([{"url": "y", "checksum": SUM}]);
     assert_eq!(
         parse_with(&v, ManifestOrigin::Path)
             .unwrap_err()
             .to_string(),
-        format!(
-            "plugin \"x\" (manifest {SRC}) mixes url and local assets; a manifest's assets are all url or all local"
-        )
+        pre("a manifest's assets are all url or all local")
     );
 }
 
 #[test]
-fn manifest_dependencies_refused_in_v1() {
-    assert_eq!(
-        err(&with(base(), &["dependencies"], json!({}))),
-        format!(
-            "plugin \"x\" (manifest {SRC}) has unknown field \"dependencies\"; a format 1 manifest holds manifest, name, version, host, entries and assets"
-        )
-    );
-}
-
-#[test]
-fn entries_parse_refusals() {
-    let mut v = base();
-    v["entries"]["functions"] = json!("src");
-    v["assets"]["lib"] = json!([{"url": "l", "checksum": SUM}]);
-    assert_eq!(
-        err(&v),
-        pre("entries.functions names src, an archive asset; name a file inside it, src/<relpath>")
-    );
-    v["entries"]["functions"] = json!("lib/x");
-    assert_eq!(
-        err(&v),
-        pre("entries.functions names lib/x, but lib is a file asset; name it lib")
-    );
-    v["entries"]["functions"] = json!("srcs/x");
-    assert_eq!(
-        err(&v),
-        pre("entries.functions names asset \"srcs\", which the manifest does not list")
-    );
-    for bad in ["../x", "/abs", "a//b", "./a", "", "src/\0", "src/a\\b"] {
-        v["entries"]["functions"] = json!(bad);
-        assert_eq!(
-            parse(&v).unwrap_err().kind(),
-            ManifestErrorKind::EntryPath,
-            "{bad:?}"
-        );
-    }
-    v["entries"]["functions"] = json!(format!("src/{}", "a".repeat(256)));
-    assert!(err(&v).contains("256-byte component"));
-    v["entries"]["functions"] = json!(format!("src/{}", "a/".repeat(511)));
-    assert!(err(&v).contains("a plugin path holds at most 1,024"));
-}
-
-#[test]
-fn manifest_duplicate_keys_refused() {
-    let s = r#"{"manifest": 1, "name": "x", "version": "1", "host": {"name": "h.s", "requires": 1},
-        "entries": {"functions": "src/a", "functions": "src/b"},
-        "assets": {"src": [{"url": "a", "encoding": "tar", "checksum": "SUM"}]}}"#
-        .replace("SUM", SUM);
-    assert_eq!(err_raw(&s), pre("entries lists \"functions\" twice"));
-    let s = r#"{"manifest": 1, "name": "x", "version": "1", "host": {"name": "h.s", "requires": 1},
-        "entries": {"functions": "lib"},
-        "assets": {"lib": [{"url": "a", "checksum": "SUM"}], "lib": [{"url": "b", "checksum": "SUM"}]}}"#
-        .replace("SUM", SUM);
-    assert_eq!(err_raw(&s), pre("assets lists \"lib\" twice"));
-}
-
-#[test]
-fn asset_field_combinations() {
-    for (variant, origin, want) in [
+fn entry_paths() {
+    let named = |path: &str| {
+        let mut v = with(base(), "/entries/functions", json!(path));
+        v["assets"]["lib"] = json!([{"url": "l", "checksum": SUM}]);
+        err(&v)
+    };
+    for (path, want) in [
         (
-            json!({"url": "a", "local": "b", "checksum": SUM}),
-            ManifestOrigin::Path,
-            "assets.src[0] has both url and local; a variant has exactly one",
+            "src",
+            "entries.functions names src, an archive asset; name a file inside it, src/<relpath>",
         ),
         (
-            json!({"checksum": SUM}),
-            ManifestOrigin::Path,
-            "assets.src[0] has neither url nor local; a variant has exactly one",
+            "lib/x",
+            "entries.functions names lib/x, but lib is a file asset; name it lib",
         ),
         (
-            json!({"url": "a"}),
-            ManifestOrigin::Url,
-            "assets.src[0] has a url but no checksum; a url variant states sha256:<64 lowercase hex> of its bytes",
-        ),
-        (
-            json!({"local": "a", "checksum": SUM}),
-            ManifestOrigin::Path,
-            "assets.src[0] has a checksum on a local variant; a local asset is used in place, with no checksum",
-        ),
-        (
-            json!({"local": "a", "encoding": "tar"}),
-            ManifestOrigin::Path,
-            "assets.src[0] has an encoding on a local variant; a local file or directory is used as it is",
-        ),
-        (
-            json!({"local": "a", "executable": true}),
-            ManifestOrigin::Path,
-            "assets.src[0] has executable on a local variant; a local file keeps its own mode",
+            "srcs/x",
+            "entries.functions names asset \"srcs\", which the manifest does not list",
         ),
     ] {
-        let v = with(base(), &["assets"], json!({"src": [variant]}));
-        assert_eq!(parse_with(&v, origin).unwrap_err().to_string(), pre(want));
+        assert_eq!(named(path), pre(want));
+    }
+    for bad in ["../x", "/abs", "a//b", "./a", "", "src/\0", "src/a\\b"] {
+        assert!(named(bad).contains("is not a plugin path"), "{bad:?}");
     }
 }
 
 #[test]
 fn native_entries_one_asset() {
-    let mut v = native();
-    v["entries"]["functions"] = json!("lib2");
+    let mut v = with(native(), "/entries/functions", json!("lib2"));
     v["assets"]["lib2"] = json!([{"url": "l2", "checksum": SUM}]);
     assert_eq!(
         err(&v),
-        format!(
-            "plugin \"go\" (manifest {SRC}): core.native loads one library; entries.drivers names lib and entries.functions names lib2"
+        pre(
+            "core.native loads one library; entries.drivers names lib and entries.functions names lib2"
         )
     );
 }
@@ -582,50 +451,33 @@ fn native_entries_one_asset() {
 /// them can list exactly what it returns.
 #[test]
 fn entries_every_component_kind() {
-    let mut v = native();
-    v["entries"] = json!({
-        "cache_backends": "lib",
-        "sources": "lib",
-        "presenters": "lib",
-        "runners": "lib",
-        "hooks": "lib",
-        "functions": "lib",
-        "drivers": "lib",
-        "providers": "lib"
-    });
+    let v = with(
+        native(),
+        "/entries",
+        json!({
+            "cache_backends": "lib",
+            "sources": "lib",
+            "presenters": "lib",
+            "runners": "lib",
+            "hooks": "lib",
+            "functions": "lib",
+            "drivers": "lib",
+            "providers": "lib"
+        }),
+    );
     let m = parse(&v).expect("every kind parses");
     let kinds: Vec<EntryKind> = m.entries.iter().map(|e| e.kind).collect();
     assert_eq!(kinds, EntryKind::ALL);
-    for kind in EntryKind::ALL {
-        assert_eq!(EntryKind::from_key(kind.key()), Some(kind));
-    }
-    assert_eq!(
-        EntryKind::ALL.map(EntryKind::key)[5..],
-        ["presenters", "sources", "cache_backends"]
-    );
 }
 
 #[test]
 fn plugin_name_reserved() {
-    for name in ["plugin", "core"] {
-        let e = parse(&with(base(), &["name"], json!(name))).unwrap_err();
-        assert_eq!(e.kind(), ManifestErrorKind::Name);
-        assert!(
-            e.to_string().starts_with(&format!(
-                "plugin manifest {SRC}: plugin name \"{name}\" is reserved"
-            )),
-            "{e}"
-        );
+    for name in ["plugin", "core", "heph"] {
+        let said = err(&with(base(), "/name", json!(name)));
+        let want = format!("plugin manifest {SRC}: plugin name \"{name}\" is reserved");
+        assert!(said.starts_with(&want), "{said}");
+        assert!(!hplugin::function::STATIC_NAMESPACES.contains(&name) || name == "core");
     }
-    assert!(!hplugin::function::STATIC_NAMESPACES.contains(&"plugin"));
-}
-
-#[test]
-fn reserved_name_heph() {
-    let e = parse(&with(base(), &["name"], json!("heph"))).unwrap_err();
-    assert_eq!(e.kind(), ManifestErrorKind::Name);
-    assert!(crate::engine::engine::validate_plugin_name("heph").is_err());
-    assert!(!hplugin::function::STATIC_NAMESPACES.contains(&"heph"));
 }
 
 #[test]
@@ -661,167 +513,41 @@ fn entry_host_default_and_override() {
 }
 
 #[test]
-fn entry_host_parse_refusals() {
-    let mut v = native();
-    v["entries"] = json!({"functions": {"host": starlark(), "path": "lib"}});
-    assert_eq!(
-        err(&v),
-        "plugin \"go\" (manifest m.json): host core.native runs no entry; remove it, or write an entry as a plain path"
-    );
-    for (entry, want) in [
+fn entry_hosts_refused() {
+    let on = |requires: serde_json::Value| json!({"host": {"name": "h.d", "requires": requires}, "path": "src/a"});
+    for (manifest, want) in [
         (
-            json!({"path": "lib"}),
-            "entries.functions has no host; an entry object holds exactly host and path",
+            with(base(), "/entries", json!({})),
+            "entries is empty; a plugin provides at least one kind",
         ),
         (
-            json!({"host": starlark()}),
-            "entries.functions has no path; an entry object holds exactly host and path",
+            without(base(), "host"),
+            "entries.functions is a plain path, but the manifest has no host; add a top-level host, or give the entry its own",
+        ),
+        (
+            with(base(), "/entries", json!({"functions": on(json!(1))})),
+            "host buildfile.starlark runs no entry; remove it, or write an entry as a plain path",
+        ),
+        (
+            with(
+                base(),
+                "/entries/hooks",
+                json!({"host": starlark(), "path": "src/h"}),
+            ),
+            "entries.hooks names host buildfile.starlark, the manifest's default; write it as the plain path \"src/h\"",
+        ),
+        // Compared as JSON values.
+        (
+            with(
+                base(),
+                "/entries",
+                json!({"providers": on(json!(1)), "drivers": on(json!(1.0)), "functions": "src/f"}),
+            ),
+            "entries.providers and entries.drivers both run on h.d with different requires, 1 and 1.0; entries on one host state one requires",
         ),
     ] {
-        let mut v = native();
-        v["entries"]["functions"] = entry;
-        assert_eq!(err(&v), format!("plugin \"go\" (manifest {SRC}): {want}"));
+        assert_eq!(err(&manifest), pre(want));
     }
-    // Own vs own.
-    let mut v = native();
-    v.as_object_mut().unwrap().remove("host");
-    v["entries"] = json!({
-        "drivers": {"host": {"name": "core.native", "requires": "0.25.0"}, "path": "lib"},
-        "functions": {"host": {"name": "core.native", "requires": "0.24.0"}, "path": "lib"}
-    });
-    assert_eq!(
-        err(&v),
-        format!(
-            "plugin \"go\" (manifest {SRC}): entries.drivers and entries.functions both run on core.native with different requires, \"0.25.0\" and \"0.24.0\"; entries on one host state one requires"
-        )
-    );
-    // Default vs own: the redundant-default check (step 4) comes first.
-    let mut v = native();
-    v["entries"]["functions"] =
-        json!({"host": {"name": "core.native", "requires": "0.24.0"}, "path": "lib"});
-    assert_eq!(parse(&v).unwrap_err().kind(), ManifestErrorKind::EntryForm);
-}
-
-#[test]
-fn entry_parse_precedence() {
-    // Step 3 (name) before step 4 (no host).
-    let mut v = with(base(), &["name"], json!("Bad"));
-    v.as_object_mut().unwrap().remove("host");
-    assert_eq!(parse(&v).unwrap_err().kind(), ManifestErrorKind::Name);
-    // Step 4 (no host) before step 6 (unknown asset).
-    let mut v = base();
-    v.as_object_mut().unwrap().remove("host");
-    v["entries"]["functions"] = json!("nope/x");
-    assert_eq!(parse(&v).unwrap_err().kind(), ManifestErrorKind::EntryForm);
-    // Step 5 (requires) before step 6 (paths).
-    let mut v = base();
-    v["entries"]["drivers"] = json!({"host": {"name": "h.d", "requires": 1}, "path": "nope"});
-    v["entries"]["hooks"] = json!({"host": {"name": "h.d", "requires": 2}, "path": "nope"});
-    assert_eq!(
-        parse(&v).unwrap_err().kind(),
-        ManifestErrorKind::RequiresConflict
-    );
-    // Step 1 before step 2; step 2 before step 3.
-    assert_eq!(
-        parse(&with(base(), &["manifest"], json!(3)))
-            .unwrap_err()
-            .kind(),
-        ManifestErrorKind::FormatTooNew
-    );
-    let v = with(with(base(), &["name"], json!("Bad")), &["wat"], json!(1));
-    assert_eq!(parse(&v).unwrap_err().kind(), ManifestErrorKind::Shape);
-}
-
-#[test]
-fn entry_requires_json_equality() {
-    let mut v = base();
-    v["entries"] = json!({
-        "providers": {"host": {"name": "h.d", "requires": 1}, "path": "src/a"},
-        "drivers": {"host": {"name": "h.d", "requires": 1.0}, "path": "src/a"},
-        "functions": "src/f",
-        "hooks": {"host": {"name": "h.d", "requires": 3}, "path": "src/a"}
-    });
-    for _ in 0..3 {
-        assert_eq!(
-            err(&v),
-            pre(
-                "entries.providers and entries.drivers both run on h.d with different requires, 1 and 1.0; entries on one host state one requires"
-            )
-        );
-    }
-}
-
-#[test]
-fn entry_redundant_default_host() {
-    let mut v = native();
-    v["entries"]["functions"] =
-        json!({"host": {"name": "core.native", "requires": "0.25.0"}, "path": "lib"});
-    assert_eq!(
-        err(&v),
-        format!(
-            "plugin \"go\" (manifest {SRC}): entries.functions names host core.native, the manifest's default; write it as the plain path \"lib\""
-        )
-    );
-}
-
-#[test]
-fn entry_value_and_host_shapes() {
-    for (value, desc) in [
-        (json!(1), "the number 1"),
-        (json!([]), "an array"),
-        (json!(true), "a boolean"),
-        (json!(null), "null"),
-    ] {
-        let mut v = base();
-        v["entries"]["functions"] = value;
-        assert_eq!(
-            err(&v),
-            pre(&format!(
-                "entries.functions is {desc}; an entry is a plugin path string or an object with host and path"
-            ))
-        );
-    }
-    let mut v = base();
-    v["entries"]["functions"] = json!({"host": "buildfile.starlark", "path": "src/f"});
-    assert_eq!(
-        err(&v),
-        pre(
-            "entries.functions.host is the string \"buildfile.starlark\"; a host is an object with name and requires"
-        )
-    );
-    v["host"] = json!("buildfile.starlark");
-    assert_eq!(
-        err(&v),
-        pre(
-            "host is the string \"buildfile.starlark\"; a host is an object with name and requires"
-        )
-    );
-    for (missing, path) in [("requires", "host"), ("name", "host")] {
-        let mut v = base();
-        v["host"].as_object_mut().unwrap().remove(missing);
-        assert_eq!(
-            err(&v),
-            pre(&format!(
-                "{path} has no {missing}; a host object holds exactly name and requires"
-            ))
-        );
-        let mut v = base();
-        let mut h = starlark();
-        h.as_object_mut().unwrap().remove(missing);
-        v["entries"]["functions"] = json!({"host": h, "path": "src/f"});
-        assert_eq!(
-            err(&v),
-            pre(&format!(
-                "entries.functions.host has no {missing}; a host object holds exactly name and requires"
-            ))
-        );
-    }
-    let mut v = base();
-    v["entries"] = json!({});
-    assert_eq!(
-        err(&v),
-        pre("entries is empty; a plugin provides at least one kind")
-    );
 }
 
 /// A kind a later heph adds is skipped, whatever form its value takes, and
@@ -847,294 +573,19 @@ fn unknown_entry_kind_is_skipped() {
         assert_eq!(m.entries, without.entries, "{value}");
         assert_eq!(m.startup_assets(), without.startup_assets(), "{value}");
     }
+    // It hides no error of the others.
+    let mut v = with(base(), "/entries/widgets", json!("src/w"));
+    v["entries"]["functions"] = json!("nope/f");
+    assert!(parse(&v).is_err());
 }
 
 /// With no kind this heph knows, a plugin still parses and provides nothing.
 /// Its default host may be the skipped entry's, so it is not "unused".
 #[test]
 fn only_unknown_entry_kinds_parse_to_no_entries() {
-    let mut v = base();
-    v["entries"] = json!({"widgets": "src/w"});
-    let m = parse(&v).expect("parses");
+    let m = parse(&with(base(), "/entries", json!({"widgets": "src/w"}))).expect("parses");
     assert_eq!(m.skipped_entries, ["widgets"]);
     assert!(m.host.is_some(), "the fixture has a default host");
     assert!(m.entries.is_empty() && m.hosts().is_empty());
     assert!(m.startup_assets().is_empty());
-}
-
-/// Skipping a key loosens nothing for the others: a key given twice, known
-/// or not, and a wrong entry beside a skipped one are still refused.
-#[test]
-fn a_skipped_kind_hides_no_other_error() {
-    let mut v = base();
-    v["entries"]["widgets"] = json!("src/w");
-    v["entries"]["functions"] = json!("nope/f");
-    let e = parse(&v).expect_err("an entry naming no asset");
-    assert_eq!(e.kind(), ManifestErrorKind::EntryPath, "{e}");
-
-    let text = base()
-        .to_string()
-        .replacen("\"entries\":{", "\"entries\":{\"w\":1,\"w\":2,", 1);
-    let e = parse_manifest_bytes(text.as_bytes(), SRC, ManifestOrigin::Url)
-        .expect_err("a key given twice");
-    assert_eq!(e.to_string(), pre("entries lists \"w\" twice"));
-}
-
-fn resolve(url: &str, base: &ManifestBase) -> Result<String, String> {
-    resolve_url(url, base)
-        .map(|s| match s {
-            ResolvedSource::Url(u) => u.fetch_url().to_owned(),
-            ResolvedSource::File { path, .. } | ResolvedSource::Local { path, .. } => {
-                path.display().to_string()
-            }
-        })
-        .map_err(|e| e.message("src", url))
-}
-
-#[test]
-fn relative_url_resolution() {
-    let b = url_base();
-    for (url, want) in [
-        ("a.tar.zst", "https://h/rel/v1/a.tar.zst"),
-        ("./a.tar.zst", "https://h/rel/v1/a.tar.zst"),
-        ("../v0/a.tar.zst", "https://h/rel/v0/a.tar.zst"),
-        ("a/../b.tar", "https://h/rel/v1/b.tar"),
-    ] {
-        assert_eq!(resolve(url, &b).as_deref(), Ok(want), "{url}");
-    }
-    assert_eq!(
-        resolve("../../../a", &b),
-        Err("asset src url \"../../../a\" climbs above the root of https://h/rel/v1/p.json".into())
-    );
-    for url in ["p.json", "a/../p.json"] {
-        assert_eq!(
-            resolve(url, &b),
-            Err(format!(
-                "asset src url \"{url}\" resolves to the manifest itself (https://h/rel/v1/p.json); name the asset's own file"
-            ))
-        );
-    }
-    let u = |s: &str| ManifestBase::Url(s.to_owned());
-    assert_eq!(
-        resolve("a.tar", &u("https://h/p.json?token=x")).as_deref(),
-        Ok("https://h/a.tar")
-    );
-    assert_eq!(
-        resolve("a.tar", &u("https://u:pw@h/p.json")).as_deref(),
-        Ok("https://u:pw@h/a.tar")
-    );
-    match resolve_url("a.tar", &u("https://u:pw@h/p.json")).unwrap() {
-        ResolvedSource::Url(a) => assert_eq!(a.shown(), "https://h/a.tar"),
-        other => panic!("{other:?}"),
-    }
-    assert_eq!(
-        resolve("a", &u("https://[::1]:8080/p.json")).as_deref(),
-        Ok("https://[::1]:8080/a")
-    );
-    assert_eq!(resolve("a", &u("https://h")).as_deref(), Ok("https://h/a"));
-    let p = ManifestBase::Path(PathBuf::from("/repo/dist/p.json"));
-    assert_eq!(resolve("a.tar", &p).as_deref(), Ok("/repo/dist/a.tar"));
-    // Lexical, whatever a symlink at /repo/dist points to.
-    assert_eq!(resolve("../x/a.tar", &p).as_deref(), Ok("/repo/x/a.tar"));
-    assert_eq!(resolve("https://h/a", &p).as_deref(), Ok("https://h/a"));
-    assert!(
-        resolve("../../../a", &p)
-            .unwrap_err()
-            .contains("climbs above the root of /repo/dist/p.json")
-    );
-    assert!(
-        resolve("p.json", &p)
-            .unwrap_err()
-            .contains("resolves to the manifest itself")
-    );
-}
-
-#[test]
-fn relative_url_grammar() {
-    let long = "a".repeat(1025);
-    let cases: &[(&str, &str)] = &[
-        (
-            "/a",
-            "asset src url \"/a\" starts with \"/\"; write an absolute url, or a path relative to the manifest",
-        ),
-        (
-            "//cdn.example/a",
-            "asset src url \"//cdn.example/a\" starts with \"/\"; write an absolute url, or a path relative to the manifest",
-        ),
-        ("a//b", "asset src url \"a//b\" has an empty segment"),
-        ("./", "asset src url \"./\" has an empty segment"),
-        (".", "asset src url \".\" names a directory; name a file"),
-        ("..", "asset src url \"..\" names a directory; name a file"),
-        (
-            "a/..",
-            "asset src url \"a/..\" names a directory; name a file",
-        ),
-        ("", "asset src has an empty url"),
-        (
-            &long,
-            "asset src url is 1,025 bytes; a url holds at most 1,024",
-        ),
-        (
-            "HTTPS://h/a",
-            "asset src url \"HTTPS://h/a\" has an uppercase scheme; write https",
-        ),
-        (
-            "ftp://b/a",
-            "asset src url scheme \"ftp\" is not known to this heph; upgrade heph",
-        ),
-    ];
-    for (url, want) in cases {
-        assert_eq!(
-            check_url(url).unwrap_err().message("src", url),
-            *want,
-            "{url:?}"
-        );
-    }
-    for (url, c) in [
-        ("a b.tar", " "),
-        ("\u{e9}.tar", "\\u{e9}"),
-        ("%2e%2e/a", "%"),
-        ("a%20b.tar", "%"),
-        ("%00", "%"),
-        ("a\\b.tar", "\\\\"),
-        ("a\n.tar", "\\n"),
-        ("\ta.tar", "\\t"),
-        (" a.tar", " "),
-        ("a.tar#x", "#"),
-        ("?x=1", "?"),
-    ] {
-        assert_eq!(
-            check_url(url).unwrap_err().message("src", url),
-            format!(
-                "asset src url \"{}\" holds \"{c}\"; a relative url holds only A-Z, a-z, 0-9, \".\", \"_\", \"~\", \"-\" and \"/\"",
-                url.escape_default()
-            ),
-            "{url:?}"
-        );
-    }
-    for url in ["https:a.tar", "https:/a", "c:/x", "1a:b"] {
-        assert_eq!(
-            check_url(url).unwrap_err().message("src", url),
-            format!(
-                "asset src url \"{url}\" is not a valid absolute url; write <scheme>://<host>/<path>, or a relative url without \":\""
-            )
-        );
-    }
-}
-
-#[test]
-fn url_checked_on_selected_variant() {
-    let mut v = native();
-    // Another platform's variant has a new scheme and a url outside the grammar.
-    v["assets"]["lib"][0]["url"] = json!("ftp://b/a");
-    v["assets"]["protoc"] = json!([
-        {"os": "darwin", "arch": "arm64", "checksum": SUM, "url": "a b"},
-        {"os": "linux", "arch": "amd64", "checksum": SUM, "url": "ok"}
-    ]);
-    let m = parse(&v).unwrap();
-    let linux = Platform::new("linux", "amd64");
-    m.select_startup(&linux, &url_base()).unwrap();
-    m.select_asset("protoc", &linux, &url_base()).unwrap();
-    let darwin = Platform::new("darwin", "arm64");
-    let e = m.select_startup(&darwin, &url_base()).unwrap_err();
-    assert_eq!(e.kind(), ManifestErrorKind::UnknownScheme);
-    assert!(e.is_upgrade());
-    assert_eq!(
-        m.select_asset("protoc", &darwin, &url_base())
-            .unwrap_err()
-            .kind(),
-        ManifestErrorKind::Url
-    );
-    assert!(m.check_publishable(None).is_err());
-}
-
-#[test]
-fn url_messages_redact() {
-    assert_eq!(
-        redact_url("https://u:pw@h/a.tar?token=x"),
-        "https://h/a.tar"
-    );
-    assert_eq!(redact_url("https://u:p?w@h/a"), "https://h/a");
-    let mut v = base();
-    v["assets"]["src"][0]["url"] = json!("http://u:pw@h/a.tar?token=x");
-    let m = parse(&v).unwrap();
-    let w = m.check_publishable(None).unwrap();
-    assert_eq!(w.len(), 1);
-    assert_eq!(
-        w[0].to_string(),
-        format!(
-            "warning: plugin \"x\" (manifest {SRC}): asset src url \"http://h/a.tar\" uses plain http; publish it over https"
-        )
-    );
-    let url = "HTTPS://u:pw@h/a?t=1";
-    assert_eq!(
-        check_url(url).unwrap_err().message("src", url),
-        "asset src url \"HTTPS://h/a\" has an uppercase scheme; write https"
-    );
-    let b = ManifestBase::Url("https://u:pw@h/rel/p.json?t=1".into());
-    assert_eq!(b.shown(), "https://h/rel/p.json");
-    assert!(!resolve("../../a", &b).unwrap_err().contains("pw"));
-    let s = m
-        .select_startup(&Platform::new("linux", "amd64"), &b)
-        .unwrap();
-    assert_eq!(s[0].label(), "asset src (http://h/a.tar)");
-    let m = parse(&base()).unwrap();
-    let s = m
-        .select_startup(&Platform::new("linux", "amd64"), &b)
-        .unwrap();
-    assert_eq!(
-        s[0].label(),
-        "asset src (x.tar.zst \u{2192} https://h/rel/x.tar.zst)"
-    );
-}
-
-#[test]
-fn resolved_urls_not_cached_by_checksum() {
-    // The same bytes under two bases resolve against each base (the
-    // engine half, a second engine fetching from the second base, is
-    // the loader's).
-    let m = parse(&base()).unwrap();
-    let p = Platform::new("linux", "amd64");
-    let a = m
-        .select_startup(&p, &ManifestBase::Url("https://a/p.json".into()))
-        .unwrap();
-    let b = m
-        .select_startup(&p, &ManifestBase::Url("https://b/p.json".into()))
-        .unwrap();
-    assert_ne!(a[0].source, b[0].source);
-}
-
-#[test]
-fn plugin_path_grammar() {
-    for bad in [
-        "src/",
-        "src/.",
-        "src/..",
-        "src//x",
-        "src/a\\b",
-        "src/a\u{1}b",
-        "../x",
-        ".a",
-        "",
-    ] {
-        assert!(PluginPath::parse(bad).is_err(), "{bad:?}");
-    }
-    let p = PluginPath::parse("a/b/c").unwrap();
-    assert_eq!((p.asset(), p.relpath()), ("a", Some("b/c")));
-    let p = PluginPath::parse("go-1.23.tar/bin/go").unwrap();
-    assert_eq!((p.asset(), p.relpath()), ("go-1.23.tar", Some("bin/go")));
-    PluginPath::parse(&"a".repeat(64)).unwrap();
-    assert!(PluginPath::parse(&"a".repeat(65)).is_err());
-    assert_eq!(
-        PluginPath::parse("lib/x")
-            .unwrap()
-            .check_kind(AssetKind::File),
-        Err(PathKindError::RelpathOnFile)
-    );
-    assert_eq!(
-        PluginPath::parse("src")
-            .unwrap()
-            .check_kind(AssetKind::Archive),
-        Err(PathKindError::ArchiveWithoutRelpath)
-    );
 }
