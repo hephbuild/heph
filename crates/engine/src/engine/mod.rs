@@ -93,6 +93,8 @@ mod cache_codec;
 mod engine_end;
 pub use engine_end::EngineEnding;
 pub mod event;
+#[cfg(test)]
+mod event_secrets_tests;
 mod labels;
 pub use labels::LabelSource;
 pub mod listed;

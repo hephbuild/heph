@@ -22,6 +22,7 @@ use crate::engine::credential_refresh::Clock;
 use crate::engine::credential_store::{CredentialStore, store_stamp};
 use crate::engine::driver::targetdef::InputOrigin;
 use crate::engine::error::CycleError;
+use crate::engine::failure_record::Scrub;
 use crate::engine::live_credential::{Held, Refresher, Remembered, SharedRefresh, refresh_shared};
 use crate::engine::remote_cache_credential::{
     Accepts, KindMismatch, UnregisteredCacheKind, fit_kind,
@@ -663,7 +664,10 @@ impl CacheCredentialCell {
                 message,
                 remembered: true,
             } => {
-                let (line, _) = crate::engine::remote_cache::one_line(&message);
+                // The cache client has no request: what the process knows.
+                let mut known = Scrub::default();
+                known.extend_live(hplugin_host::logs::live_needles().as_deref());
+                let line = reason_line(&message, &known);
                 self.disable_enabled(
                     CacheDisablePhase::Refresh,
                     format!("could not be refreshed ({line})"),
@@ -1845,8 +1849,8 @@ impl Engine {
             match &fetched {
                 Ok(acquired) => claim.settle(acquired, refresh.clone()),
                 Err(e) => {
-                    let (line, _) =
-                        crate::engine::remote_cache::one_line(&hcore::hmemoizer::chain_message(e));
+                    let why = hcore::hmemoizer::chain_message(e);
+                    let line = reason_line(&why, &rs.data.known_scrub());
                     claim.disable(
                         CacheDisablePhase::Acquire,
                         format!("could not be acquired ({line})"),
@@ -2102,8 +2106,8 @@ impl Engine {
                 return false;
             }
             Err(e) => {
-                let (line, _) =
-                    crate::engine::remote_cache::one_line(&hcore::hmemoizer::chain_message(&e));
+                let why = hcore::hmemoizer::chain_message(&e);
+                let line = reason_line(&why, &rs.data.known_scrub());
                 tracing::warn!(
                     credential = %credential,
                     caches = ?caches,
@@ -2257,6 +2261,14 @@ impl RequestState {
     }
 }
 
+/// `why` a cache is off, on one line and cut, for the warning and the event
+/// that hooks get. Scrubbed first: the cut can halve a secret, and joining the
+/// lines changes one that has a line break. No target's failure record does it
+/// for a cache's credential, since no target is handed that.
+fn reason_line(why: &str, known: &Scrub) -> String {
+    crate::engine::remote_cache::one_line(&known.apply(why)).0
+}
+
 /// The error a client sees when it is asked for material it does not have.
 /// Unreachable while the cache is consulted only once enabled.
 /// The closure walk turned `caches` off for this request (D28, D36): one
@@ -2280,6 +2292,19 @@ mod tests {
     use crate::engine::credential::Material;
     use crate::engine::result_lock::LockBackend;
     use object_store::client::{HttpError, HttpErrorKind};
+
+    /// The cut is at 300 characters, in the middle of the second secret. The first has a line break,
+    /// which joining the lines would change.
+    #[test]
+    fn a_reason_is_scrubbed_before_it_is_cut() {
+        let secrets = ["a-cache-secret-of\ntwo-lines", "a-cache-secret-at-the-cut"];
+        let known = Scrub::new(secrets.map(str::to_owned));
+        let [first, second] = secrets;
+        let why = format!("{first} {}{second}", "x".repeat(300 - first.len() - 10));
+        let line = reason_line(&why, &known);
+        assert!(line.starts_with("[redacted] xx"), "{line}");
+        assert!(line.ends_with("xx[redacted]"), "{line}");
+    }
 
     fn material(fields: &[(&str, &str)]) -> Material {
         Material {
