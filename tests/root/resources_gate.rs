@@ -35,6 +35,10 @@ const EXEMPT: &[(&str, &str)] = &[
         "the provider generates the BUILD-file checks and writes no `resources` into their \
          spec: there is no declaration to carry, and they admit at the engine's default",
     ),
+    (
+        "crates/plugin-reflector/src/cost.rs",
+        "a test's driver whose calls are counted; no engine admits its targets",
+    ),
 ];
 
 /// Whether `code` builds a driver's parse response around a `TargetDef`.

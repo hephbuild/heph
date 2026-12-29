@@ -1,0 +1,328 @@
+#!/usr/bin/env bash
+#
+# Tests of scripts/protocol-frozen.sh, on small git repositories with a copy of the real protocol.
+# Needs what the dev shell provides: cargo, buf, git. Reaches no network.
+#
+# Usage: scripts/protocol-frozen.test.sh
+
+set -euo pipefail
+# bash 5.2 gives `&` a meaning in `${text/old/new}`, which older ones do not have.
+shopt -u patsub_replacement 2>/dev/null || true
+
+checkout=$(cd "$(dirname "$0")/.." && pwd)
+cd "$checkout"
+cargo build --quiet -p protogen
+target=$(cargo metadata --format-version 1 --no-deps | sed 's/.*"target_directory":"\([^"]*\)".*/\1/')
+export PROTOGEN="$target/debug/protogen"
+unset GITHUB_ACTIONS
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
+export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com
+
+abi=crates/plugin-abi
+ledger=$abi/protocol.ledger
+records=proto/protocol/records.proto
+hello=proto/protocol/hello.proto
+transcript=crates/plugin-reflector/tests/transcripts/r1/slice.json
+pins=crates/bin-e2e/fixtures/plugins.lock
+ran=0
+
+commit() { git add -A && git commit -q --allow-empty -m "${1:-a change}"; }
+merge() { git update-ref refs/remotes/origin/master HEAD; }
+
+# swap FILE OLD NEW: replaces the first OLD, which has to be there.
+swap() {
+  local text
+  text=$(cat "$1" && printf x)
+  case "$text" in
+    *"$2"*) ;;
+    *) echo "$1 has no \`$2\`" >&2; exit 1 ;;
+  esac
+  text=${text/"$2"/$3}
+  printf %s "${text%x}" >"$1"
+}
+
+# A branch of its own off what is merged.
+branch() { git checkout -q -f -B "$1" origin/master && git clean -q -f -d; }
+
+run() { status=0; out=$(scripts/protocol-frozen.sh 2>&1) || status=$?; }
+
+passes() {
+  ran=$((ran + 1))
+  run
+  if [ "$status" != 0 ]; then printf 'FAIL: %s: was refused\n%s\n' "$1" "$out"; exit 1; fi
+}
+
+# fails NAME WORDS...: exits 1 and says each of the words; and CI would have run it.
+fails() {
+  local name=$1 words
+  shift
+  ran=$((ran + 1))
+  run
+  if [ "$status" != 1 ]; then printf 'FAIL: %s: exit %s\n%s\n' "$name" "$status" "$out"; exit 1; fi
+  for words in "$@"; do
+    case "$out" in
+      *"$words"*) ;;
+      *) printf 'FAIL: %s: does not say `%s`\n%s\n' "$name" "$words" "$out"; exit 1 ;;
+    esac
+  done
+  if [ "$(scripts/protocol-frozen.sh --changed)" != changed=true ]; then
+    echo "FAIL: $name: --changed says that there is nothing to check"
+    exit 1
+  fi
+}
+
+# Number 2: a field that a plugin may send with a hint, under a feature of heph's.
+add_number_2() {
+  swap proto/protocol/error.proto '  string text = 2;
+}' '  string text = 2;
+  uint32 rank = 3 [(heph.feature) = "hint.rank"];
+}'
+  cat >>proto/protocol/features.proto <<'EOF'
+option (heph.declare) = {
+  name: "hint.rank"
+  since: 2
+  side: HEPH
+  absent: {
+    drop: {old_meaning: "hints are shown in the order they came in"}
+  }
+  effect: "hints are not sorted"
+};
+EOF
+  echo '2 0000000000000000 a rank for hints' >>$ledger
+  echo 'provides hint.rank' >>$abi/protocol.heph
+  "$PROTOGEN" seal
+}
+
+mkdir "$tmp/repo" "$tmp/files"
+tar -cf - buf.yaml proto/protocol $abi/include $abi/protocol.* $abi/agree.vectors \
+  tools/protogen/tests/number-1.lines tools/protogen/tests/toy/toy.lines scripts/protocol-frozen.sh |
+  tar -xf - -C "$tmp/files"
+cd "$tmp/repo"
+git init -q -b master
+
+# Before the first merge.
+echo heph >README && commit "no protocol yet"
+merge
+git checkout -q -b first
+mkdir -p "$(dirname $transcript)" "$(dirname $pins)"
+cp -R "$tmp/files/." .
+printf '{"sent": 1}\n' >$transcript
+printf 'r1 https://example.com/r1.tar sha256=00\n' >$pins
+commit "number 1"
+passes "nothing is merged yet"
+case "$out" in *"nothing to compare with"*) ;; *) echo "FAIL: does not say that nothing is merged: $out"; exit 1 ;; esac
+swap $records '  bytes source = 2;' '  string source = 2;'
+"$PROTOGEN" seal
+commit
+passes "a number that is not merged changes"
+git reset -q --hard HEAD~1
+merge
+
+# Number 1 is merged.
+branch same && passes "nothing changed"
+[ "$(scripts/protocol-frozen.sh --changed)" = changed=false ] || { echo "FAIL: --changed without a change"; exit 1; }
+mkdir -p $abi/src/link crates/bin-e2e/tests
+touch $abi/src/link/mod.rs crates/bin-e2e/tests/cli.rs && commit
+[ "$(scripts/protocol-frozen.sh --changed)" = changed=false ] || { echo "FAIL: --changed for code that nothing holds"; exit 1; }
+
+branch definition
+swap $records '  bytes source = 2;' '  string source = 2;' && commit
+fails "a merged definition" "proto/protocol/records.proto:" "number 1 is merged" "was \`field InputEntry.2 " "instead:" "next number"
+
+branch both
+swap $records '  bytes source = 2;' '  string source = 2;'
+# What `seal` would do if it did not look at origin/master.
+git update-ref refs/remotes/origin/master master
+"$PROTOGEN" seal
+git update-ref refs/remotes/origin/master first
+commit
+"$PROTOGEN" check # every other check of the tree passes
+fails "a definition and its ledger" "$ledger:1: the line of a merged number" "number-1.lines:" "was \`field InputEntry.2 "
+
+branch joins
+swap $records '  bytes source = 2;' '  bytes source = 2;
+  uint32 mode = 9;' && commit
+fails "an element without a feature" "nothing joins it: \`field InputEntry.9 "
+
+branch gone
+swap $records '  bytes source = 2;' '' && commit
+fails "a definition that is gone" "records.proto:" "(on master)" "\`field InputEntry.2 "
+
+branch digest
+swap $ledger '1 ' '1 0' && swap $ledger ' the' 'the' && commit
+fails "a digest" "$ledger:1:"
+
+branch title
+swap $ledger 'the first protocol' 'another title' && commit
+fails "a title" "$ledger:1:"
+
+branch vectors
+swap $abi/agree.vectors 'refuse 1' 'refuse 2' && commit
+fails "the handshake's vectors" "agree.vectors:" "how two hellos agree"
+branch feature_line
+swap $abi/agree.vectors 'feature 1 plugin source
+' 'feature 1 plugin source
+feature 1 plugin another
+' && commit
+passes "a feature line of the vectors"
+
+branch line
+swap $abi/protocol.heph 'provides plugin.assets
+' '' && commit
+fails "a feature heph no longer has" "protocol.heph:" "\`provides plugin.assets\` is gone"
+branch needs
+echo 'needs driver' >>$abi/protocol.heph && commit
+fails "heph asks for more" "protocol.heph:" "\`needs driver\` is new"
+
+branch lower
+swap $abi/protocol.limits 'GROUP_MAX_BYTES 128 ' 'GROUP_MAX_BYTES 64 ' && commit
+fails "a lower limit" "protocol.limits:" "never lowered: was 128, is 64"
+branch raise
+swap $abi/protocol.limits 'GROUP_MAX_BYTES 128 ' 'GROUP_MAX_BYTES 256 ' && commit
+fails "a higher limit without a number" "protocol.limits:" "under a new number only"
+branch never
+swap $abi/protocol.limits 'HELLO_MAX_BYTES 1048576 ' 'HELLO_MAX_BYTES 2097152 ' && commit
+fails "a limit that never moves" "never moves"
+branch new_limit
+echo 'NEW_MAX 1 unit=Count receiver=Heph over=Refused later=Up' >>$abi/protocol.limits && commit
+fails "a new limit without a number" "\`NEW_MAX\` is a new limit"
+branch shown
+swap $abi/protocol.limits 'DOC_MAX_BYTES 16384 ' 'DOC_MAX_BYTES 8192 ' && commit
+passes "a limit of what is shown"
+branch decided
+swap $abi/protocol.limits 'GROUP_MAX_BYTES 128 ' 'GROUP_MAX_BYTES 64 '
+echo '1 break GROUP_MAX_BYTES is lowered, decided by the owner' >>$abi/protocol.exceptions && commit
+passes "a limit whose break the owner decided"
+case "$out" in *"for the owner to decide: 1 break GROUP_MAX_BYTES"*) ;; *) echo "FAIL: the exception is not shown: $out"; exit 1 ;; esac
+swap $abi/protocol.limits 'NAMES_MAX 4096 ' 'NAMES_MAX 9 ' && commit
+fails "a decision about another limit" "\`NAMES_MAX\` never moves"
+
+branch decided_number
+swap $records '  bytes source = 2;' '  string source = 2;' && commit
+echo '1 recomputed=0011223344556677 the tool was wrong' >>$abi/protocol.exceptions && commit
+fails "a recomputed digest does not lift an edit" "\`field InputEntry.2 "
+echo '1 break a source is text, decided by the owner' >>$abi/protocol.exceptions && commit
+passes "a definition whose break the owner decided"
+merge
+swap $records '  string source = 2;' '  bytes source = 2;' && commit
+fails "a second edit, after the one that was decided" "\`field InputEntry.2 "
+git update-ref refs/remotes/origin/master first
+
+branch rule
+swap $hello '// 4. Needs. There is no' '// 4. Needs. There may be no' && commit
+fails "a rule of the handshake" "hello.proto:" "the first handshake never changes"
+branch hello_option
+swap $hello 'package heph.hello;' 'package heph.hello;
+option features.field_presence = IMPLICIT;' && commit
+fails "an annotation on the hello" "hello.proto:" "cannot come here"
+branch hello_field
+swap $hello '  string refusal = 7;' '  string refusal = 7;
+  // Something later.
+  repeated uint32 later = 8;' && commit
+passes "a field more in the hello"
+
+header=$abi/include/heph_plugin.h
+branch header
+swap $header '#define HEPH_GONE          4' '#define HEPH_GONE          5' && commit
+fails "a status of the C layer" "heph_plugin.h:" "the C layer never changes"
+branch table_middle
+swap $header 'struct heph_port_vt {
+' 'struct heph_port_vt {
+  int32_t (*first)(void *ctx);
+' && commit
+fails "a function in the middle of a table" "heph_plugin.h:" "cannot come here"
+branch table_end
+# The first \`};\` is the end of the first table.
+swap $header '
+};
+struct heph_future_vt {' '
+  int32_t (*later)(void *data);
+};
+struct heph_future_vt {' && commit
+passes "a function at the end of a table"
+branch rules
+swap $abi/include/heph_plugin.rules.md '32 bytes' '40 bytes' && commit
+fails "a rule of the C layer" "heph_plugin.rules.md:"
+branch forms
+swap tools/protogen/tests/toy/toy.lines 'gate=base' 'gate=one' && commit
+fails "the format of digests" "toy.lines:" "the format of digests"
+
+branch transcript
+printf '{"sent": 2}\n' >$transcript && commit
+fails "a transcript" "$transcript:1:" "what an old peer is sent"
+branch no_transcript
+git rm -q $transcript && commit
+fails "a transcript that is gone" "$transcript:1 (on master)"
+branch unpinned
+: >$pins && commit
+fails "a pinned plugin" "$pins:1:" "a pinned plugin"
+branch more
+printf 'r2 https://example.com/r2.tar sha256=01\n' >>$pins
+printf '{"sent": 2}\n' >>$transcript && commit
+passes "a pin and a line of a transcript more"
+
+branch marks
+swap $abi/protocol.marks '# ' '# Another remark: ' && commit
+passes "protocol.marks"
+
+# An addition, and a stack on it.
+branch addition
+add_number_2 && commit
+passes "an addition with a feature"
+git rm -q --cached tools/protogen/tests/number-2.lines && rm tools/protogen/tests/number-2.lines
+commit
+fails "a new number without its lines" "number-2.lines:" "protogen -- seal"
+git reset -q --hard HEAD~1
+git checkout -q -b above
+swap proto/protocol/error.proto 'uint32 rank = 3' 'uint64 rank = 3' && "$PROTOGEN" seal && commit
+passes "a stacked branch changes the number of the layer below"
+git checkout -q addition
+swap $records '  bytes source = 2;' '  string source = 2;' && commit "a lower layer breaks number 1"
+git checkout -q -b top && echo more >README && commit "the top does not"
+fails "a break in a lower layer of a stack" "\`field InputEntry.2 "
+
+# Number 2 is merged too.
+branch second && add_number_2 && commit "number 2" && merge
+git revert --no-edit HEAD >/dev/null
+fails "a revert" "$ledger:2: the line of a merged number" "a merged change is not undone by a revert" "stop using what it added"
+branch late
+mkdir -p $abi/src/revs && echo 'heph-vectors 1' >$abi/src/revs/r0002.vectors && commit
+fails "a converter for a merged number" "r0002.vectors:1: a merged number gets no converter later"
+merge
+branch converter
+echo 'more' >>$abi/src/revs/r0002.vectors && commit
+fails "a merged converter's vectors" "r0002.vectors:2: what a merged converter does"
+
+# The first published plugin is not pinned yet.
+branch wait && : >$pins && commit && merge
+echo '1 break nothing really' >>$abi/protocol.exceptions && commit
+passes "a PR beside the protocol, before the pin"
+swap $records '// ' '// Really: ' && commit
+fails "the protocol before the pin" "the protocol waits until"
+printf 'r1 https://example.com/r1.tar sha256=00\n' >$pins && commit
+passes "the PR that pins"
+
+# What cannot be compared fails.
+git clone -q --depth 1 --no-local "file://$tmp/repo" "$tmp/shallow" 2>/dev/null
+cd "$tmp/shallow"
+git update-ref refs/remotes/origin/master HEAD
+fails_to_compare() {
+  ran=$((ran + 1))
+  run
+  case "$status$out" in
+    1*"$2"*) ;;
+    *) printf 'FAIL: %s: exit %s\n%s\n' "$1" "$status" "$out"; exit 1 ;;
+  esac
+  if scripts/protocol-frozen.sh --changed >/dev/null 2>&1; then echo "FAIL: $1: --changed passes"; exit 1; fi
+}
+fails_to_compare "a shallow clone" "this clone is shallow"
+cd "$tmp/repo"
+git checkout -q --orphan alone && commit
+fails_to_compare "no commit in common" "no commit in common"
+git update-ref -d refs/remotes/origin/master
+fails_to_compare "no origin/master" "git fetch origin"
+
+echo "protocol-frozen: $ran cases passed"

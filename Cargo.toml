@@ -25,7 +25,10 @@ members = [
     "crates/sandboxfuse",
     "crates/plugin",
     "crates/plugin-abi",
+    "crates/plugin-link-native",
     "crates/plugin-stabby",
+    "crates/plugin-host",
+    "crates/plugin-smallest",
     "crates/plugin-sdk",
     "crates/plugin-go-cdylib",
     "crates/builtins",
@@ -56,6 +59,8 @@ members = [
     "crates/plugin-store",
     "crates/plugin-oci-cdylib",
     "crates/plugin-entrypoint-test-cdylib",
+    "crates/plugin-reflector",
+    "crates/plugin-reflector-cdylib",
     "crates/telemetry",
     "crates/tui",
     "crates/lock",
@@ -68,6 +73,7 @@ members = [
     "crates/bench",
     "crates/output",
     "crates/output-derive",
+    "tools/protogen",
 ]
 
 [workspace.dependencies]
@@ -219,8 +225,8 @@ hselfupdate = { package = "selfupdate", path = "crates/selfupdate" }
 hengine = { package = "engine", path = "crates/engine" }
 # The Starlark host checks a `local` plugin file against the tree rules.
 hplugin-store = { package = "plugin-store", path = "crates/plugin-store" }
-# Hands the host's log filter to the plugin loader (`log::init`).
-hplugin-stabby = { package = "plugin-stabby", path = "crates/plugin-stabby", features = ["host"] }
+# Records the host's log filter for the plugins it loads (`log::init`).
+hplugin-host = { package = "plugin-host", path = "crates/plugin-host" }
 hxstarlark-fmt = { package = "xstarlark-fmt", path = "crates/xstarlark-fmt" }
 # `--json`/`--fields`/`--jq`. Named `output`, unaliased: `#[derive(Record)]`
 # emits `::output::…` paths.

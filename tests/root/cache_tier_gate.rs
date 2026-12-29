@@ -30,6 +30,14 @@ const ALLOWED: &[(&str, &str)] = &[
         "touches the target's progress; counts nothing",
     ),
     (
+        "crates/plugin-abi/src/convert1/event.rs",
+        "passes each event on to a hook as it is; counts nothing",
+    ),
+    (
+        "crates/plugin-abi/src/convert1/event/tests.rs",
+        "the tests of that, in a file of their own",
+    ),
+    (
         "crates/plugin-gh/src/tally.rs",
         "an explicit no-op match arm; never counts them",
     ),

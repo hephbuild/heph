@@ -282,8 +282,10 @@ let
     "sandboxfuse"
     "plugin"
     "plugin-abi"
+    "plugin-link-native"
     "plugin-sdk"
     "plugin-stabby"
+    "plugin-host"
     "plugin-go-cdylib"
     "builtins"
     "plugin-buildfile"
@@ -312,6 +314,8 @@ let
     "plugin-store"
     "plugin-oci-cdylib"
     "plugin-entrypoint-test-cdylib"
+    "plugin-reflector"
+    "plugin-reflector-cdylib"
     "telemetry"
     "tui"
     "lock"
@@ -324,6 +328,7 @@ let
     "bench"
     "output"
     "output-derive"
+    "protogen"
   ];
   qualityCrates = lib.concatMapStringsSep " " (c: "-p ${c}") qualityCrateNames;
 
@@ -342,6 +347,27 @@ let
     "bench"
   ];
   clippyExcludes = lib.concatMapStringsSep " " (c: "--exclude ${c}") clippyExcludeNames;
+
+  # The crates that declare the cargo feature `plugin-protocol`: the new plugin
+  # interface, built beside stabby and off by default. `tst`, `lint` and `fix`
+  # each have a pass that turns it on, for exactly these crates: with it off,
+  # their tests compile to nothing, and a suite that never ran reads as one
+  # that passed. `tests/root/tst_script.rs` fails when a crate that declares
+  # the feature is missing here.
+  pluginProtocolCrateNames = [
+    "engine"
+    "plugin-abi"
+    "plugin-host"
+    "plugin-link-native"
+    "plugin-reflector"
+    "plugin-reflector-cdylib"
+    "plugin-sdk"
+  ];
+  pluginProtocolCrates = lib.concatMapStringsSep " " (c: "-p ${c}") pluginProtocolCrateNames;
+
+  # Where `heph-clang` (Linux, below) finds clang's own headers, the C++ library
+  # and the C library.
+  linuxClangFlags = "-resource-dir ${pkgs.zig}/lib/zig --gcc-toolchain=${pkgs.stdenv.cc.cc} --sysroot=${lib.getDev pkgs.stdenv.cc.libc}";
 
   # What `lint` shows fuser's build script when it lints darwin from Linux:
   # the script only asks pkg-config whether macFUSE's `fuse` exists, and
@@ -461,6 +487,21 @@ in
     '')
   ] ++ lib.optionals pkgs.stdenv.isLinux [
     pkgs.fuse3
+    # `plugin-abi`'s `header_compiles` builds the C header for all three
+    # targets, which takes one compiler with every backend: clang. The macOS
+    # shell's C compiler is clang already; on Linux it is gcc, and `$HEPH_CLANG`
+    # names the clang inside zig, which this shell has anyway (`pkgs.clang`
+    # would add up to 830 MB). `zig clang` is the plain clang driver, unlike
+    # `zig cc`, which knows neither `-fsyntax-only` nor these target names. It
+    # finds no headers by itself: clang's own come from zig's `lib`, the C and
+    # C++ libraries from the shell's gcc and glibc, never from the host. To
+    # check code only: nothing here links with it.
+    (pkgs.writeShellScriptBin "heph-clang" ''
+      exec zig clang ${linuxClangFlags} "$@"
+    '')
+    (pkgs.writeShellScriptBin "heph-clang++" ''
+      exec zig clang --driver-mode=g++ ${linuxClangFlags} "$@"
+    '')
     # The aarch64-linux dev linker (`.cargo/config.toml` names it for
     # `aarch64-unknown-linux-gnu`). rustc links x86_64 Linux with its bundled
     # lld already; aarch64 still goes through the C compiler's GNU ld, which
@@ -514,6 +555,10 @@ in
   # `kache daemon restart` — the daemon owns every remote lookup and upload,
   # and one already running keeps the environment it started with.
   env.RUSTC_WRAPPER = "kache-rustc";
+
+  # The clang that checks the plugin protocol's C header, and `$HEPH_CLANG++` for
+  # C++. On Linux it is zig's; see `heph-clang` in `packages`.
+  env.HEPH_CLANG = if pkgs.stdenv.isLinux then "heph-clang" else "clang";
 
   # Use the shell's Go, always. With the default (`auto`), a go.mod that asks for
   # a newer Go silently downloads that toolchain into the module cache — so the
@@ -575,12 +620,19 @@ in
   # checkout's `gen/` under whatever was building there, and the worktree
   # still had none. A workspace without heph's `buf.gen.yaml` and
   # `proto/Cargo.toml.tpl` is refused rather than having its `gen/` removed.
+  #
+  # `gen` writes two things: `gen/proto`, by buf, and the code of the plugin
+  # protocol inside `crates/plugin-abi`, by `tools/protogen`. The second comes
+  # last, because cargo can't read the workspace before `gen/proto` is there.
+  # A file that comes out the same is not written again: cargo would build
+  # everything above it for its new time. `--locked` in CI, whose jobs get their
+  # `Cargo.lock` from the job that ran this: they are to refuse a stale one.
   # `tests/root/gen_script.rs` runs this text.
   scripts.gen-proto.exec = ''
     set -euo pipefail
     root="$(cargo locate-project --workspace --message-format plain)"
     cd "''${root%/Cargo.toml}"
-    buf generate
+    buf generate "''${@}"
   '';
   scripts.gen.exec = ''
     set -euo pipefail
@@ -590,10 +642,18 @@ in
       echo "gen: $root is not a heph checkout (no buf.gen.yaml or proto/Cargo.toml.tpl); run gen from inside one" >&2
       exit 1
     fi
-    echo "gen: regenerating $root/gen" >&2
-    rm -rf "$root/gen"
-    (cd "$root" && gen-proto)
-    cp "$root/proto/Cargo.toml.tpl" "$root/gen/proto/Cargo.toml"
+    fresh="$(mktemp -d)"
+    trap 'rm -rf "$fresh"' EXIT
+    (cd "$root" && gen-proto -o "$fresh")
+    cp "$root/proto/Cargo.toml.tpl" "$fresh/gen/proto/Cargo.toml"
+    if diff -r "$fresh/gen" "$root/gen" >/dev/null 2>&1; then
+      echo "gen: $root/gen is up to date" >&2
+    else
+      echo "gen: regenerating $root/gen" >&2
+      rm -rf "$root/gen"
+      mv "$fresh/gen" "$root/gen"
+    fi
+    (cd "$root" && cargo run ''${CI:+--locked} -p protogen -- generate)
   '';
   scripts.gen-go-large.exec = ''
     rm -rf $DEVENV_ROOT/example/go/large
@@ -769,6 +829,10 @@ in
     fi
     echo '> clippy --no-default-features'
     cargo clippy --workspace ${clippyExcludes} --all-targets --no-default-features --locked -- -D warnings
+    # `--all-features` above has it on too, but only together with every other
+    # feature. This is the selection `tst` runs the tests of.
+    echo '> clippy --features plugin-protocol'
+    cargo clippy ${pluginProtocolCrates} --all-targets --features plugin-protocol --locked -- -D warnings
     echo '> fmt'
     cargo fmt --check ${qualityCrates}
   '';
@@ -786,12 +850,14 @@ in
     # Per-selection resolve for the feature-off arm, as in `lint`.
     unset __CARGO_TEST_CHANNEL_OVERRIDE_DO_NOT_USE_THIS CARGO_UNSTABLE_FEATURE_UNIFICATION CARGO_RESOLVER_FEATURE_UNIFICATION
     cargo clippy --fix --workspace ${clippyExcludes} --all-targets --no-default-features --allow-dirty --allow-staged
+    cargo clippy --fix ${pluginProtocolCrates} --all-targets --features plugin-protocol --allow-dirty --allow-staged
     cargo fmt ${qualityCrates}
   '';
   # Test everything. The default pass covers all crates with default features; the
   # targeted passes exercise the feature-gated transport code, off by default:
-  # the stabby host loader/adapters (plugin-stabby `host`) and the stabby guest
-  # serving (plugin-sdk `stabby` — the SDK is transport-agnostic by default).
+  # the stabby host loader/adapters (plugin-stabby `host`), the stabby guest
+  # serving (plugin-sdk `stabby` — the SDK is transport-agnostic by default) and
+  # the new plugin interface (`plugin-protocol`, see `pluginProtocolCrateNames`).
   # `bin-e2e` is excluded on purpose: it drives *shipped artifacts*, not this
   # source tree, and has no meaning without a staged dist. Run it with `e2e`.
   #
@@ -808,6 +874,16 @@ in
   # `NEXTEST_PROFILE=ci` (`.config/nextest.toml`: a per-test timeout, no
   # retries).
   #
+  # The `plugin-protocol` pass runs of `engine` only the tests under a module or
+  # a function whose name starts with `protocol_`: the first pass has run the
+  # others already. The name of a file in `tests/` doesn't count, because
+  # nextest refuses a `binary(…)` that matches nothing, and today none would.
+  # `tests/root/tst_script.rs` fails on a test behind the feature that has
+  # another name, since no pass would run it. What it can't see is a test that
+  # is not behind the feature but whose subject behaves differently with it on:
+  # that one runs only with the feature off. Put such a test under a name that
+  # starts with `protocol_` too; then both passes run it.
+  #
   # `TST_SCOPE` replaces the first pass's package selection — `--workspace
   # --exclude bin-e2e` by default — and nothing else. CI uses it to run the
   # workspace minus `plugingo-e2e`, which runs sharded on its own; locally,
@@ -818,7 +894,7 @@ in
   # (`--test x` or `-p x` would fail the passes that have no such target, and
   # nextest rejects `-- --test-threads=N`; use `-j N` before the filter). With
   # args, a pass that matches no test only warns (`--no-tests=warn`), because a
-  # filter aimed at one crate matches nothing in the two feature passes; a bare
+  # filter aimed at one crate matches nothing in the feature passes; a bare
   # `tst` that runs no test at all fails (`--no-tests=fail`).
   # `tests/root/tst_script.rs` runs this text against a stub cargo. `rc`, not
   # `status`: that name is read-only in zsh.
@@ -835,6 +911,8 @@ in
     cargo test --locked --no-fail-fast --doc -p plugin-stabby --features host "$@" || rc=$?
     cargo nextest run --locked --no-fail-fast --no-tests="$no_tests" -p plugin-sdk --features stabby "$@" || rc=$?
     cargo test --locked --no-fail-fast --doc -p plugin-sdk --features stabby "$@" || rc=$?
+    cargo nextest run --locked --no-fail-fast --no-tests="$no_tests" ${pluginProtocolCrates} --features plugin-protocol -E 'not package(=engine) or test(/(^|::)protocol_/)' "$@" || rc=$?
+    cargo test --locked --no-fail-fast --doc ${pluginProtocolCrates} --features plugin-protocol "$@" || rc=$?
     exit "$rc"
   '';
 

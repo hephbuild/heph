@@ -212,7 +212,7 @@ pub(super) fn scan(text: &str) -> Scanned {
 
 /// Whether a literal starts at `i`: `"`, `r"`, `r#"`, `b"`, `br"`, `br#"`
 /// (the caller has already ruled out the middle of an identifier).
-fn starts_literal(chars: &[char], i: usize) -> bool {
+pub(super) fn starts_literal(chars: &[char], i: usize) -> bool {
     let mut j = i;
     if chars.get(j) == Some(&'b') {
         j += 1;
@@ -228,7 +228,7 @@ fn starts_literal(chars: &[char], i: usize) -> bool {
 
 /// The literal starting at `i`: its contents, the index past it, and how
 /// many newlines it spans.
-fn read_literal(chars: &[char], i: usize) -> (String, usize, usize) {
+pub(super) fn read_literal(chars: &[char], i: usize) -> (String, usize, usize) {
     let mut j = i;
     if chars.get(j) == Some(&'b') {
         j += 1;
