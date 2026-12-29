@@ -208,6 +208,9 @@ no_key CallerProcess input and terminal of a target that its caller runs, which 
 no_key Cancel a cancelled or timed-out run stores nothing
 no_key CheckReply no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
 no_key CheckRequest no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key CheckRequiresReply decides whether a plugin is loaded, not what its targets make
+no_key CheckRequiresReply.Fits decides whether a plugin is loaded, not what its targets make
+no_key CheckRequiresRequest decides whether a plugin is loaded, not what its targets make
 no_key ChoiceReply no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
 no_key ChoiceRequest no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
 no_key ChooseReply no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
@@ -255,6 +258,9 @@ no_key GetToFileRequest moves stored results under names that heph made from the
 no_key HelperCall no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
 no_key HelperDecl no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
 no_key HookDecl the end of a hook, or what a hook says about itself
+no_key HostDecl what a host can run; a guest's driver answers for its own def hash, as every driver does
+no_key HostDecl.EveryKind what a host can run; a guest's driver answers for its own def hash, as every driver does
+no_key HostDecl.KindList what a host can run; a guest's driver answers for its own def hash, as every driver does
 no_key HostEndpoint how a run reaches heph's own listener, which may not reach an output
 no_key HostEndpoint.HelperSocket how a run reaches heph's own listener, which may not reach an output
 no_key HostRewrite where stored results are kept, not what they are stored under
@@ -308,6 +314,9 @@ no_key NextInputRequest input and terminal of a target that its caller runs, whi
 no_key NoObject where stored results are kept, not what they are stored under
 no_key NoteDepReply what a provider is told of other targets while it answers, whose answer is keyed as a spec
 no_key NoteDepRequest what a provider is told of other targets while it answers, whose answer is keyed as a spec
+no_key OpenReply starts a guest, whose driver answers for its own def hash, as every driver does
+no_key OpenRequest starts a guest, whose driver answers for its own def hash, as every driver does
+no_key OpenRequest.Entry starts a guest, whose driver answers for its own def hash, as every driver does
 no_key PackagePagesNextReply decides which targets a query finds, and those are keyed as the inputs of whoever depends on the query
 no_key PackagePagesNextRequest a request for targets or packages, whose answers are keyed as specs and as the inputs of whoever queries them
 no_key Param a default or a result becomes an option of a target when a BUILD file uses it, and is keyed there

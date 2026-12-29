@@ -99,6 +99,10 @@ Then, in `crates/plugin-sdk/src/serve/driver.rs`, implement the generated trait 
 
 A feature `side: PLUGIN` with `drop`; an arm in `Component.kind` (`plugin.proto`) with a message for what it declares; a `service` with `(heph.object) = { name: "…"  exported_by: PLUGIN  kind: "<the feature>"  component: true }`. Then a module in `plugin-sdk/src/serve` and one in `plugin-runtime/src`, and a key in the manifest's `entries`. **A plugin built last year** has none. An old heph loads a new plugin without its components of that kind.
 
+### … what a relay cannot just pass on
+
+A host can be a relay: it passes a guest's messages on unread, also those of a protocol newer than itself. A message is what bytes and references to objects can say. If a feature needs more of what stands between heph and the guest, such as a C function or one file system on both sides, declare it with `link: true`. heph then has it off for a guest unless the relay lists it in `HostDecl.carries`. Without the mark a guest would have it on, and it would fail at its first use.
+
 ### … a function of the C layer
 
 Only for what bytes cannot carry, such as an open file descriptor. Add one line at the **end** of a table in `heph_plugin.h` and its rules in `heph_plugin.rules.md`. In `crates/plugin-abi/src/capi`, `raw.rs` has the same table, and `tables.rs` says where the function goes (`PortFn`, `PortFns`, `added`). Declare a feature with `link: true` for each side that fills it. In `src/protocol/schema.rs`, `carries` says which feature needs the function and `crosses` over which links it works. Check with `tools/c-layer/run.sh`.
@@ -142,7 +146,7 @@ To see what a plugin does with an older heph, start heph with `HEPH_PROTOCOL_MAX
 
 ## Cache keys
 
-**Never in a key:** the protocol's number, a digest, the hello, which features are on, how old the plugin is. Rebuilding a plugin moves no key, unless its driver computes another `def_hash`.
+**Never in a key:** the protocol's number, a digest, the hello, which features are on, how old the plugin is. Rebuilding a plugin moves no key, unless its driver computes another `def_hash`. Nor does the host that a plugin runs on: a guest's driver answers for its own `def_hash`, as every driver does.
 
 **In the key:** what `protocol/marks.txt` calls `keyed`, such as `TargetDef.def_hash`, `Input.origin_id` and `Input.mode`. `crates/engine/src/engine/meta.rs` computes it, and `meta/tests/protocol_key.rs` changes each field in turn and fails where a mark is wrong. Its table `IN_NO_KEY` has the few that are marked `keyed` because they decide what is stored or served, and that move no key.
 

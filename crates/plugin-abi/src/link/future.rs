@@ -39,7 +39,7 @@ impl ReplyFuture {
         }
     }
 
-    pub(super) fn failed(failure: Failure) -> Self {
+    pub(crate) fn failed(failure: Failure) -> Self {
         Self {
             state: Reply::Failed(failure),
         }

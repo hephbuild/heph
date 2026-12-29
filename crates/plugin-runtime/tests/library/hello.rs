@@ -61,7 +61,8 @@ fn opened_at(library: &Path, heard: &Arc<Hears>, switches: &Switches) -> (Handsh
         Ok(connected)
     };
     let (id, limits) = (PluginId::default(), Limits::default());
-    let shaken = session::connect::<PluginProtocol>(&id, &offer, &limits, route, connect);
+    let shaken =
+        session::connect::<PluginProtocol, _, ConnectError>(&id, &offer, &limits, route, connect);
     (shaken.expect("a handshake"), said)
 }
 

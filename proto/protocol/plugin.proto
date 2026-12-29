@@ -11,6 +11,7 @@ import "protocol/credential.proto";
 import "protocol/driver.proto";
 import "protocol/function.proto";
 import "protocol/hook.proto";
+import "protocol/host.proto";
 import "protocol/options.proto";
 import "protocol/provider.proto";
 import "protocol/runner.proto";
@@ -120,7 +121,8 @@ message CreateConfig {
 message Component {
   // Its name within the plugin, `[a-z_][a-z0-9_]*`. Users reach it as `<plugin>.<name>`, or as
   // `<plugin>` alone where it is absent or is the plugin's own name. Two components of one kind with
-  // one name are refused. A function always has one.
+  // one name are refused. A function always has one, and so does a host, which is always
+  // `<plugin>.<name>`.
   string name = 1;
   // The object that the ops of its kind are sent to. It lasts as long as the connection.
   uint32 object = 2 [(heph.ref) = "component"];
@@ -141,6 +143,7 @@ message Component {
     PresenterDecl presenter = 9 [(heph.feature) = "credential_presenter"];
     SourceDecl source = 10 [(heph.feature) = "credential_source"];
     BackendDecl backend = 11 [(heph.feature) = "cache_backend"];
+    HostDecl host = 12 [(heph.feature) = "host"];
   }
 }
 

@@ -629,7 +629,7 @@ fn released_before_protocol(bytes: &[u8], src: &str) -> Option<PluginId> {
         name: released.name,
         version: released.version.and_then(|v| v.as_str().map(str::to_owned)),
         manifest: Some(src.to_owned()),
-        library: None,
+        ..PluginId::default()
     })
 }
 
@@ -897,7 +897,7 @@ impl Manifest {
             name: self.name.clone(),
             version: Some(self.version.clone()),
             manifest: Some(self.src.clone()),
-            library: None,
+            ..PluginId::default()
         }
     }
 

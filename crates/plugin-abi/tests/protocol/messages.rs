@@ -263,6 +263,37 @@ impl Each for Secrets {
     }
 }
 
+/// The paths in `assets` are of this machine, so they are neither in debug output nor in the error for
+/// a request that breaks a rule. A guest's options are not in the message at all.
+#[test]
+fn an_open_request_shows_no_secret() {
+    use plugin_abi::codec::Message as _;
+    use plugin_abi::protocol::pb;
+    let path = "/Users/somebody/plugins/fmt.txt";
+    let file = pb::asset_reply::File {
+        path: Some(path.to_owned()),
+        ..Default::default()
+    };
+    let asset = pb::AssetReply {
+        asset: Some(file.into()),
+        ..Default::default()
+    };
+    let request = pb::OpenRequest {
+        plugin: Some("fmt".to_owned()),
+        assets: [("main".to_owned(), asset)].into_iter().collect(),
+        heph: Some(3),
+        ..Default::default()
+    };
+    let shown = format!("{request:?}");
+    assert!(shown.contains("fmt"), "{shown}");
+    assert!(!shown.contains("somebody"), "{shown}");
+
+    // It names a reference that did not come with it.
+    let wrong = request.incoming_with(0, &everything());
+    let wrong = wrong.expect_err("no such reference").to_string();
+    assert!(!wrong.contains("somebody"), "{wrong}");
+}
+
 /// What is asked is the schema's model, not the generated code: a mark that the generator lost
 /// shows here, at whatever depth.
 #[test]

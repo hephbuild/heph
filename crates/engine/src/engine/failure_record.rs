@@ -2677,6 +2677,7 @@ mod tests {
             let refused = TargetLacks {
                 plugin: "acme".to_owned(),
                 version: Some("1.4.0".to_owned()),
+                host: None,
                 feature: feature.to_owned(),
                 reason: hplugin_abi::agree::Reason::PluginLacksFeature,
                 upgrade: Some(hplugin_abi::feature::Side::Plugin),

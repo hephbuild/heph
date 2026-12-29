@@ -277,6 +277,7 @@ fn id(load: &Load) -> PluginId {
         version: load.version.clone(),
         manifest: load.manifest.clone(),
         library: None,
+        host: None,
     }
 }
 
@@ -320,7 +321,8 @@ fn over(
         said = connected.hello.to_vec();
         Ok(connected)
     };
-    let shaken = session::connect::<HephProtocol>(id, &offer, &limits, route, connect)?;
+    let shaken =
+        session::connect::<HephProtocol, _, ConnectError>(id, &offer, &limits, route, connect)?;
     let plugin = Hello::decode(&said).map_err(|why| id.broken(&why.to_string()))?;
     if let Some(declared) = declared {
         declared.check_library(id, &plugin)?;
@@ -466,6 +468,7 @@ fn known(kind: &Kind) -> Known {
             ("credential source", feature, &ops::source::ABILITIES)
         }
         Kind::Backend(_) => ("cache backend", &f::CACHE_BACKEND, &ops::backend::ABILITIES),
+        Kind::Host(_) => ("host", &f::HOST, &ops::host::ABILITIES),
     }
 }
 
@@ -513,6 +516,12 @@ fn loaded(answer: Answer, caller: &Caller, hold: ProcessHold) -> anyhow::Result<
             Kind::Presenter(decl) => loaded.presenters.push(presenter::remote(created, *decl)?),
             Kind::Source(decl) => loaded.sources.push(source::remote(created, *decl)?),
             Kind::Backend(decl) => loaded.cache_backends.push(backend::remote(created, *decl)?),
+            // No plugin can run on it yet.
+            Kind::Host(_) => tracing::warn!(
+                plugin = %caller.plugin,
+                host = %created.name,
+                "this version cannot use the hosts of plugins yet, so it leaves this one out"
+            ),
         }
     }
     Ok(loaded)
@@ -563,7 +572,7 @@ mod tests {
     }
 
     /// One of each kind.
-    fn kinds() -> [Kind; 8] {
+    fn kinds() -> [Kind; 9] {
         [
             pb::ProviderDecl::default().into(),
             pb::DriverDecl::default().into(),
@@ -573,6 +582,7 @@ mod tests {
             pb::PresenterDecl::default().into(),
             pb::SourceDecl::default().into(),
             pb::BackendDecl::default().into(),
+            pb::HostDecl::default().into(),
         ]
     }
 

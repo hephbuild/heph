@@ -42,7 +42,7 @@ impl Refs {
         let remote = self.entries.take_remote(position)?;
         let line = self.line.clone();
         let line = line.context("the message was not received")?;
-        Ok(Remote::object(remote, line))
+        Ok(Remote::object(remote, line.holding_root()?))
     }
 
     /// The object of this side at `position`, which came back, once.
@@ -94,6 +94,14 @@ impl Own {
     /// For a link, as its root object.
     pub fn into_object(self) -> Arc<dyn link::Object> {
         self.0
+    }
+}
+
+/// A root object that a session made for a link, to be sent as a reference instead: a guest's, or heph's
+/// for a guest.
+impl From<Arc<dyn link::Object>> for Own {
+    fn from(object: Arc<dyn link::Object>) -> Self {
+        Self(object)
     }
 }
 

@@ -211,7 +211,7 @@ fn every_feature_has_a_row() {
          build is the same without it"
     );
     assert_eq!(rows, all, "each has one row");
-    assert_eq!(all.len(), 16);
+    assert_eq!(all.len(), 17);
     for feature in f::ALL {
         let Feature { name, since, .. } = feature;
         assert_eq!(

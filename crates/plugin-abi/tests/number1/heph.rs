@@ -192,7 +192,10 @@ fn shake_as(side: &Side, heard: &Arc<Heard>, full: &Hello) -> Result<Handshake, 
     };
     let route = move |arrived: session::Arrived<'_>| heph::route(&root, arrived);
     let limits = Limits::default();
-    session::connect::<PluginProtocol>(&id, &offer, &limits, route, &side.connect)
+    let shaken =
+        session::connect::<PluginProtocol, _, _>(&id, &offer, &limits, route, &side.connect);
+    let refused = |why| anyhow::Error::from(why).downcast();
+    shaken.map_err(|why| refused(why).expect("no host is there that could fail"))
 }
 
 fn request(agreed: [u8; 16]) -> pb::CreateRequest {

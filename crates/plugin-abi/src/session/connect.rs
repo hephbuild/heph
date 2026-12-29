@@ -4,17 +4,17 @@
 //! the reason, and in the plugin's where only the plugin does.
 
 use super::serve::{called, started};
-use super::{Answer, Arrived, Limits, Line, Schema, Whole, create};
+use super::{Answer, Arrived, Connected, Connection, Limits, Line, OpenError, Remote, Schema};
+use super::{Whole, create};
 use crate::agree::{
     self, Hello, Malformed, NoConnection, OffReason, Offer, Over, PluginId, Refusal, Refused,
     Switches, shown,
 };
 use crate::feature::{Feature, Features, Side, Why};
 use crate::link::{
-    self, ConnectError, Connected, ErrorEncoder, Link, Object, Outcome, PortFns, Request, Start,
-    Started,
+    self, ConnectError, ErrorEncoder, Link, Object, Outcome, PortFns, Request, Start, Started,
 };
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 
 /// A protocol, as a type: a link takes plain functions, which have no other way to its [`Schema`].
 pub trait Protocol: 'static {
@@ -22,7 +22,7 @@ pub trait Protocol: 'static {
 
     /// What an [`Offer`] says of the `link` that reaches the plugin.
     #[must_use]
-    fn over(link: Link) -> Over {
+    fn over(link: Link) -> Over<'static> {
         Over::new(link, Self::SCHEMA.crosses)
     }
 }
@@ -50,7 +50,7 @@ pub fn refuse(own: &Hello, why: &str) -> Vec<u8> {
 #[derive(Debug)]
 pub struct Handshake {
     pub(super) id: PluginId,
-    pub(super) connection: link::Connection,
+    pub(super) connection: Connection,
     pub(super) line: Line,
     pub(super) agreement: agree::Connection,
 }
@@ -62,16 +62,41 @@ impl Handshake {
     }
 }
 
-/// heph opens a connection, with `open` of whichever link it is.
+/// Why [`connect`] has no handshake.
+#[derive(Debug)]
+pub enum NotConnected {
+    /// The plugin and heph do not fit, or one of them is broken.
+    Refused(Refused),
+    /// The plugin's host did not open it. The host's own error is in here, with its type and causes.
+    Host(anyhow::Error),
+}
+
+impl From<Refused> for NotConnected {
+    fn from(refused: Refused) -> Self {
+        Self::Refused(refused)
+    }
+}
+
+/// Either is found in it by a downcast.
+impl From<NotConnected> for anyhow::Error {
+    fn from(why: NotConnected) -> Self {
+        match why {
+            NotConnected::Refused(refused) => refused.into(),
+            NotConnected::Host(error) => error,
+        }
+    }
+}
+
+/// heph opens a connection, with `open` of whichever link it is, or of a host ([`Connected::guest`]).
 ///
 /// `route` is the generated function of heph's root object. It serves nothing yet.
-pub fn connect<P: Protocol>(
+pub fn connect<P: Protocol, C: Into<Connected>, E: Into<OpenError>>(
     id: &PluginId,
     offer: &Offer<'_>,
     limits: &Limits,
     route: impl Fn(Arrived<'_>) -> Answer + Send + Sync + 'static,
-    open: impl FnOnce(&[u8], Arc<dyn Object>, ErrorEncoder) -> Result<Connected, ConnectError>,
-) -> Result<Handshake, Refused> {
+    open: impl FnOnce(&[u8], Arc<dyn Object>, ErrorEncoder) -> Result<C, E>,
+) -> Result<Handshake, NotConnected> {
     let schema = P::SCHEMA;
     let root = Arc::new(Root {
         line: OnceLock::new(),
@@ -87,17 +112,22 @@ pub fn connect<P: Protocol>(
             refusal,
             reasons: agree::Off::new(),
             speaks: offer.full.max,
+            host: None,
         })
     };
     let hello = offer.hello().encode();
-    let Connected { connection, hello } = match open(&hello, root.clone(), encode_error::<P>) {
-        Ok(connected) => connected,
-        Err(ConnectError::Refused { hello }) => {
+    let opened = open(&hello, root.clone(), encode_error::<P>);
+    let Connected { connection, hello } = match opened.map_err(Into::into) {
+        Ok(connected) => connected.into(),
+        Err(OpenError::Link(ConnectError::Refused { hello })) => {
             let hello = Hello::decode(&hello).map_err(undecodable)?;
             let no = offer.settle(&hello).err();
-            return Err(id.entry_refused(no.as_deref(), &hello.refusal));
+            return Err(id.entry_refused(no.as_deref(), &hello.refusal).into());
         }
-        Err(ConnectError::Broken(why)) => return Err(id.broken(&why)),
+        Err(OpenError::Link(ConnectError::Broken(why))) => return Err(id.broken(&why).into()),
+        Err(OpenError::Host { host, error }) => {
+            return Err(NotConnected::Host(error.context(id.not_opened(&host))));
+        }
     };
     let hello = Hello::decode(&hello).map_err(undecodable)?;
     let agreement = offer.settle(&hello).map_err(|no| id.no_connection(&no))?;
@@ -106,9 +136,16 @@ pub fn connect<P: Protocol>(
     let used = |feature: &Feature| agreement.usable(feature.side, feature.name);
     let functions = connection.functions();
     if let Some(what) = lacks_function(schema, Side::Plugin, functions, used) {
-        return Err(id.broken(&what));
+        return Err(id.broken(&what).into());
     }
-    let line = line(schema, Side::Heph, limits, &agreement, used);
+    let line = line(
+        schema,
+        Side::Heph,
+        limits,
+        &agreement,
+        used,
+        connection.guest(),
+    );
     root.line.get_or_init(|| line.clone());
     Ok(Handshake {
         id: id.clone(),
@@ -129,11 +166,43 @@ pub fn accept<P: Protocol>(
     functions: PortFns,
     route: impl Fn(Arrived<'_>) -> Answer + Send + Sync + 'static,
 ) -> link::Answer {
+    accepted::<P>(own, id, limits, hello, functions, None, route)
+}
+
+/// [`accept`] for a guest whose host is in this process and answers for it. `heph` is heph's root for
+/// the guest, as it came with the request to open it. It ends with the root that is in the answer.
+pub fn accept_guest<P: Protocol>(
+    own: &Hello,
+    id: &PluginId,
+    limits: &Limits,
+    hello: &[u8],
+    heph: Remote,
+    route: impl Fn(Arrived<'_>) -> Answer + Send + Sync + 'static,
+) -> anyhow::Result<link::Answer> {
+    let heph = heph.into_link()?;
+    let functions = heph.functions();
+    let heph = Some(Arc::new(heph));
+    Ok(accepted::<P>(
+        own, id, limits, hello, functions, heph, route,
+    ))
+}
+
+fn accepted<P: Protocol>(
+    own: &Hello,
+    id: &PluginId,
+    limits: &Limits,
+    hello: &[u8],
+    functions: PortFns,
+    heph: Option<Arc<link::Remote>>,
+    route: impl Fn(Arrived<'_>) -> Answer + Send + Sync + 'static,
+) -> link::Answer {
     match settle(P::SCHEMA, own, id, hello, functions) {
         Ok(agreement) => {
             let used = agreed(&agreement);
-            let line = line(P::SCHEMA, Side::Plugin, limits, &agreement, used);
-            let root = Arc::new(create::Root { line, route });
+            let guest = heph.as_ref().map(Arc::downgrade);
+            let line = line(P::SCHEMA, Side::Plugin, limits, &agreement, used, guest);
+            let _heph = heph;
+            let root = Arc::new(create::Root { line, route, _heph });
             link::Answer {
                 hello: own.encode(),
                 root: Some(root),
@@ -189,9 +258,11 @@ fn line(
     limits: &Limits,
     agreement: &agree::Connection,
     used: impl Fn(&Feature) -> bool,
+    guest: Option<Weak<link::Remote>>,
 ) -> Line {
     let both = agreement.agreed();
-    let whole = Whole::new(schema, side, limits, create::State::new(), both.digest());
+    let state = create::State::new();
+    let whole = Whole::new(schema, side, limits, state, both.digest(), guest);
     let sending = features(schema, agreement, used);
     let receiving = features(schema, agreement, agreed(agreement));
     Line::of(whole, both.number(), (sending, receiving), limits)

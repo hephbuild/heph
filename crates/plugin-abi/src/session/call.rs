@@ -22,7 +22,8 @@ pub struct Remote {
 
 #[derive(Debug)]
 pub(super) enum To {
-    /// The connection's, which is not counted.
+    /// The session's, which this handle does not hold. For a guest's session it is the one that the
+    /// line knows ([`Line::guests_root`]), and not the link's.
     Root(link::Peer),
     Object(link::Remote),
 }
@@ -38,7 +39,9 @@ impl Remote {
         Self { to, line }
     }
 
-    pub(super) fn into_link(self) -> anyhow::Result<link::Remote> {
+    /// The bare reference, which no line binds any more: for a relay, whose sides agree on their own.
+    /// Fails for the root of a connection.
+    pub fn into_link(self) -> anyhow::Result<link::Remote> {
         match self.to {
             To::Object(remote) => Ok(remote),
             To::Root(_) => bail!("the root object of a connection is no reference"),
@@ -66,7 +69,11 @@ impl Remote {
 
     fn start_raw(&self, op: u32, data: &[u8], refs: Refs) -> link::ReplyFuture {
         match &self.to {
-            To::Root(peer) => peer.start(op, data, refs.into_entries()),
+            To::Root(peer) => match self.line.guests_root() {
+                None => peer.start(op, data, refs.into_entries()),
+                Some(Some(root)) => root.start(op, data, refs.into_entries()),
+                Some(None) => link::ReplyFuture::failed(Failure::Gone),
+            },
             To::Object(remote) => remote.start(op, data, refs.into_entries()),
         }
     }
@@ -160,7 +167,11 @@ impl op::Remote<Session> for Remote {
         request: RequestOut<'_, O, Session>,
     ) -> anyhow::Result<ReplyIn<O, Session>> {
         let answer = self.send::<O, _>(request, |op, data, refs| match &self.to {
-            To::Root(peer) => peer.call(op, data, refs.into_entries()),
+            To::Root(peer) => match self.line.guests_root() {
+                None => peer.call(op, data, refs.into_entries()),
+                Some(Some(root)) => root.call(op, data, refs.into_entries()),
+                Some(None) => Err(Failure::Gone),
+            },
             To::Object(remote) => remote.call(op, data, refs.into_entries()),
         })?;
         receive::<O>(answer, &self.line)
@@ -179,7 +190,12 @@ impl op::Remote<Session> for Remote {
         let sent = self.send::<O, _>(request, |op, data, refs| {
             ensure!(refs.is_empty(), "a one-way op has no references");
             match &self.to {
-                To::Root(peer) => peer.notify(op, data),
+                To::Root(peer) => match self.line.guests_root() {
+                    None => peer.notify(op, data),
+                    Some(Some(root)) => root.notify(op, data),
+                    // After the end it is lost without a word, as over a link.
+                    Some(None) => {}
+                },
                 To::Object(remote) => remote.notify(op, data),
             }
             Ok(())

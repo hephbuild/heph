@@ -96,10 +96,16 @@ limits! {
         [("hello.proto", "at most 1 MiB"), ("hello.proto", "a hello is longer than 1 MiB")];
     /// The most names one list of a hello may have.
     NAMES_MAX = 4096, Count, Both, Refused, Never,
-        [("hello.proto", "`provides` or `needs` has more than 4096 names")];
+        [
+            ("hello.proto", "`provides` or `needs` has more than 4096 names"),
+            ("host.proto", "as in a hello: at most 4096, each of at most 64 bytes"),
+        ];
     /// The most bytes in the name of a feature.
     NAME_MAX_BYTES = 64, Bytes, Both, Refused, Never,
-        [("hello.proto", "a name in them is longer than 64 bytes")];
+        [
+            ("hello.proto", "a name in them is longer than 64 bytes"),
+            ("host.proto", "as in a hello: at most 4096, each of at most 64 bytes"),
+        ];
     /// The bytes one protocol number takes in a hello's `digests`: no fewer either.
     DIGEST_BYTES = 8, Bytes, Both, Refused, Never,
         [
@@ -203,6 +209,12 @@ limits! {
         [("spec.proto", "a text over 16 KiB")];
     DOC_TITLE_MAX_CHARS = 120, Chars, Heph, Cut, Either,
         [("spec.proto", "a title over 120 characters")];
+
+    // Hosts.
+
+    /// Of what a host says that it takes in `requires`.
+    HOST_REQUIRES_SUMMARY_MAX_BYTES = 256, Bytes, Heph, Refused, Up,
+        [("host.proto", "`API level 1 to 3`. At most 256 bytes")];
 
     // Credentials.
 

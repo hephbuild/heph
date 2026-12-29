@@ -355,7 +355,7 @@ async fn ends(test: impl Future<Output = ()>) {
 #[tokio::test(flavor = "multi_thread")]
 async fn without_all_that_plugins_provide_only_hephs_own_is_built() {
     let off = of(Side::Plugin);
-    assert_eq!(off.len(), 13);
+    assert_eq!(off.len(), 14);
     let refused = [
         ("//a:in_runner", without("runs_elsewhere", &f::RUNNER)),
         // It lacks its presenter too, which is asked for below: heph asks for the source first.

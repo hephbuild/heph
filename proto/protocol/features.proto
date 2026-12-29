@@ -78,6 +78,15 @@ option (heph.declare) = {
   effect: "caches cannot be on the stores that the plugin serves"
 };
 option (heph.declare) = {
+  name: "host"
+  since: 1
+  side: PLUGIN
+  absent: {
+    drop: {old_meaning: "the plugin is loaded without its hosts, and a plugin that runs on one of them is refused, which says why"}
+  }
+  effect: "no plugin can run on the plugin's hosts"
+};
+option (heph.declare) = {
   name: "runner.host_route"
   since: 1
   side: PLUGIN

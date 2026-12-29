@@ -186,7 +186,10 @@ pub(super) fn built_in(
         } = load(&library(), &given, Handle::current()).expect("a plugin");
         let drivers = drivers.into_iter();
         let drivers = drivers.map(|(_, driver)| PluginDriver::Managed(driver));
-        let off = off.into_iter();
+        // The engine has no kind for a plugin's hosts yet, so there is nothing to say of them.
+        let off = off
+            .into_iter()
+            .filter(|(kind, _)| kind.name != plugin_abi::protocol::features::HOST.name);
         let left_out = off.map(|(kind, why)| (kind_of(kind), why_off(kind, why)));
         let parts = |_: &PluginInit| {
             Ok(PluginParts {
