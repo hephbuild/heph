@@ -11,6 +11,9 @@ use anyhow::Context as _;
 use super::{ComponentKind, HostedSource, PluginHost, RequiresShapeError};
 use crate::engine::engine::{PluginInit, PluginParts};
 
+#[cfg(feature = "plugin-protocol")]
+mod protocol_load;
+
 /// The engine's `core.native` host. Stateless: everything a load needs is in
 /// the [`PluginInit`] it is handed.
 #[derive(Debug, Default)]
@@ -94,6 +97,10 @@ impl PluginHost for NativeHost {
                 entry.path.as_str()
             )
         })?;
+        #[cfg(feature = "plugin-protocol")]
+        if let Some(parts) = protocol_load::load(init, &library, &source)? {
+            return Ok(parts);
+        }
         Ok(load_library(init, &library, source.options, Some(source.assets))?.0)
     }
 }

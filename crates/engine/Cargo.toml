@@ -10,6 +10,14 @@ workspace = true
 # `engine::fault_provider` for test crates outside this one (the in-process
 # e2e suite, the root crate's command tests). Never enabled by a binary.
 test-support = ["hconfig/test-support"]
+# The new plugin interface, built beside stabby. Off by default and never on in
+# a release build, so its tests need passes of their own.
+plugin-protocol = [
+    "hplugin-abi/plugin-protocol",
+    "hplugin-host/plugin-protocol",
+    # Of the tests' libraries: a dev-dependency.
+    "plugin-sdk/plugin-protocol",
+]
 
 [dependencies]
 hcore = { package = "core", path = "../core" }
@@ -135,7 +143,48 @@ tempfile = "3.27"
 # engine` builds them with it whatever else is selected.
 engine = { path = ".", features = ["test-support"] }
 hplugin-buildfile = { package = "plugin-buildfile", path = "../plugin-buildfile" }
+# The plugin protocol's schema and `protocol.marks`, and messages of it changed
+# field by field (`meta/protocol_key.rs`). protogen depends on no crate of heph.
+protogen = { path = "../../tools/protogen" }
+buffa = { workspace = true }
+buffa-descriptor = { version = "=0.9.2", features = ["reflect"] }
+# What the library `tests/library_end.rs` loads is written with.
+plugin-sdk = { path = "../plugin-sdk", features = ["stabby"] }
+stabby = "72.1.16"
+# Tells the plugin of `tests/protocol_library/` what to say of itself.
+libloading = "0.9"
 tempfile = "3"
 # The paused clock (`start_paused`, `time::advance`), for tests only.
 tokio = { version = "1.54.1", features = ["test-util"] }
 tracing-subscriber = "0.3"
+
+# The plugin `tests/library_end.rs` loads as a real library.
+[[example]]
+name = "process_plugin"
+path = "tests/fixture/process_plugin.rs"
+crate-type = ["cdylib"]
+
+# The libraries `tests/protocol_library/` loads.
+[[example]]
+name = "both_entries"
+path = "tests/fixture/both_entries.rs"
+crate-type = ["cdylib"]
+required-features = ["plugin-protocol"]
+
+[[example]]
+name = "todays_entry"
+path = "tests/fixture/todays_entry.rs"
+crate-type = ["cdylib"]
+required-features = ["plugin-protocol"]
+
+[[example]]
+name = "later_entry"
+path = "tests/fixture/later_entry.rs"
+crate-type = ["cdylib"]
+required-features = ["plugin-protocol"]
+
+[[example]]
+name = "no_entry"
+path = "tests/fixture/no_entry.rs"
+crate-type = ["cdylib"]
+required-features = ["plugin-protocol"]

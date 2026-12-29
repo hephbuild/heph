@@ -540,6 +540,7 @@ fn instantiate_hosts(
         };
         let parts = host.instantiate(init, source).map_err(|why| {
             // It names the plugin and its file itself.
+            #[cfg(feature = "plugin-protocol")]
             if why.is::<hplugin_abi::agree::Refused>() {
                 return why;
             }
