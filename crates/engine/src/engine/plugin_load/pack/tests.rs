@@ -395,6 +395,20 @@ fn pack_refuses_unknown_entry_kind() {
     assert!(!opts.out.exists(), "nothing written");
 }
 
+/// `list` and `check` show it, and the author wrote it for the release.
+#[test]
+fn pack_keeps_the_description() {
+    let (_dir, root) = dev(r#"{"src": [{"local": "src"}]}"#);
+    let manifest = root.join("plugin.json");
+    let text = std::fs::read_to_string(&manifest).expect("read");
+    let text = text.replacen('{', r#"{"description": "Greets", "#, 1);
+    std::fs::write(&manifest, text).expect("write");
+    let packed = pack(&manifest, &opts(&root)).expect("packs");
+    let text = std::fs::read_to_string(&packed.manifest).expect("read");
+    let doc: Value = serde_json::from_str(&text).expect("json");
+    assert_eq!(doc["description"], "Greets");
+}
+
 /// An asset at an absolute `https` url is published as written, `executable`
 /// included, beside the packed `local` ones; also when only some of its
 /// platforms are at a url.

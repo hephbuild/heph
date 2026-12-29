@@ -633,7 +633,7 @@ fn published<'c>(
     }
     let mut top = Map::new();
     top.insert("manifest".to_owned(), Value::from(FORMAT_VERSION));
-    for key in ["name", "version", "host", "entries"] {
+    for key in ["name", "version", "description", "host", "entries"] {
         if let Some(v) = raw.get(key) {
             top.insert(key.to_owned(), v.clone());
         }
