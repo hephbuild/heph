@@ -10,7 +10,10 @@ compiled into heph has this one shape, whatever it is written in:
   `buildfile` plugin's host, `buildfile.starlark`. Its public `def`s become
   `heph.<plugin>.<fn>`, which BUILD files call to declare targets on drivers
   that already exist: a team writes the paved road once, and every package
-  takes it with one call.
+  takes it with one call;
+- a plugin can also run on a host that **another plugin** provides, and be
+  written in whatever that one reads. See
+  [A plugin on another plugin's host](#a-plugin-on-another-plugins-host).
 
 A user installs either kind the same way: one `plugins:` entry in
 `.hephconfig` naming the manifest by `url:` (with its `checksum:`) or by
@@ -106,8 +109,9 @@ one zip per platform from its upstream release.
 | `manifest` | Format version | Must be `1`. Read before anything else, so a manifest of a later format is reported as that, not by what this heph cannot read in it. |
 | `name` | The plugin's `heph.<name>` namespace | `[a-z_][a-z0-9_]*`, unique across every plugin. `core`, `plugin` and `heph` are reserved, as is every builtin's name. |
 | `version` | The plugin's own version | Shown in messages and `heph tool plugin list`. Never hashed. |
-| `host` | The plugin's default host, `{ "name", "requires" }` | Runs every entry written as a plain path. Required when an entry is a plain path; refused when no entry uses it (unless an entry is skipped, which may be the one). |
-| `entries` | Which plugin path serves each component kind, and on which host: `providers`, `drivers`, `functions`, `hooks`, `runners`, `presenters` and `sources` (credentials, see [CREDENTIALS.md](CREDENTIALS.md)), `cache_backends` (remote cache backends) | At least one. A key this heph does not know is skipped (below). A plain path runs on the default `host`; an object `{ "host": {…}, "path": "…" }` runs on its own host. |
+| `description` | What the plugin is, in one line | Optional. `add`, `check` and `list` show it, with control characters escaped and at most 200 bytes of it. Never hashed. |
+| `host` | The plugin's default host, `{ "name", "requires" }`, and optionally `url`: where the manifest of the host's plugin is published | Runs every entry written as a plain path. Required when an entry is a plain path; refused when no entry uses it (unless an entry is skipped, which may be the one). |
+| `entries` | Which plugin path serves each component kind, and on which host: `providers`, `drivers`, `functions`, `hooks`, `runners`, `presenters` and `sources` (credentials, see [CREDENTIALS.md](CREDENTIALS.md)), `cache_backends` (remote cache backends), `hosts` (see [Writing a host](#writing-a-host)) | At least one. A key this heph does not know is skipped (below). A plain path runs on the default `host`; an object `{ "host": {…}, "path": "…" }` runs on its own host. |
 | `assets` | The files the plugin ships: asset name → variants | At most 1,000. See [Assets](#assets). |
 
 A plugin has at most one provider, and needs none: one with only a driver, or
@@ -121,9 +125,11 @@ nothing. `heph tool plugin list`, `check` and `add` name what is skipped, and
 
 Any other key this heph does not know is ignored too, at every level and
 whatever its value, so a misspelled optional key counts as left out. Loading
-says nothing of it. `pack` refuses it by its path, and publishes nothing:
+says nothing of it; `check` names the ones inside a `host` object. `pack`
+refuses it by its path, and publishes nothing:
 `key "assets.src[0].encodng" is not known to this heph, which ignores it at
-load; correct or remove it, or use a heph that knows it`.
+load; correct or remove it, or use a heph that knows it`. What an older heph
+must not miss goes into `requires`, which the host judges.
 
 A key heph knows is refused when it is missing or its value is wrong, and so is
 a manifest over 1 MiB. Of a key given twice in `assets` or `entries`, the last
@@ -143,11 +149,54 @@ know is refused, with a hint to upgrade heph: a later heph may add one.
 | --- | --- | --- | --- |
 | `core.native` | The engine | An object, `{"protocol": [1, 1], "needs": ["runtime_read"]}`: see [below](#what-a-library-requires) | Every kind |
 | `buildfile.starlark` | The builtin `buildfile` plugin | An integer API level, today `1`. A level-N host runs every plugin of level N or lower unchanged | `functions` |
+| `<plugin>.<local>` | Another plugin in `plugins:` | Its own format: see its docs. `heph tool plugin check <plugin>` says it in short | What it says; `check` lists them |
 
 Every entry a plugin runs on `core.native` names the same file: one library
 is one plugin. The library's other assets are data it reaches as
 `//@heph/plugin` targets or through `ctx.asset` (see
 [Files a plugin ships](#files-a-plugin-ships)).
+
+### A plugin on another plugin's host
+
+Say the plugin `text` provides the host `text.lines`, and `greet` runs on it.
+To use `greet`, install both, in any order:
+
+```yaml
+plugins:
+  - builtin: buildfile
+  - url: https://h/greet-plugin.json
+    checksum: sha256:41d7…
+  - url: https://h/text-plugin.json
+    checksum: sha256:9be0…
+```
+
+From there on `greet` is a plugin like any other: a BUILD file calls
+`heph.greet.hello()`, and its options are on its own entry.
+
+- **Without `text`, `greet` doesn't load.** The error says which plugin to add,
+  and where to get it if `greet`'s manifest has a `host.url`. heph never fetches
+  that address itself.
+- **You trust `text` with all that `greet` gets:** its options, its files and its
+  credentials, secrets included. `heph tool plugin add` names every plugin below
+  the new one.
+- **An error starts with the plugin it is about:** `plugin "greet" 0.3.0 (on host
+  "text.lines" of plugin "text" 1.0.0): …` is `greet`'s, and `plugin "text" 1.0.0
+  (…) is not a usable heph plugin: its host "lines" did not say whether it can
+  run the plugin "greet": …` is `text`'s.
+
+`greet`'s manifest:
+
+```json
+{
+  "manifest": 1,
+  "name": "greet",
+  "version": "0.3.0",
+  "description": "Greetings for BUILD files",
+  "host": { "name": "text.lines", "requires": 1, "url": "https://h/text-plugin.json" },
+  "entries": { "functions": "words" },
+  "assets": { "words": [ { "checksum": "sha256:c21b…", "url": "greet-words.txt" } ] }
+}
+```
 
 ### What a library requires
 
@@ -162,7 +211,9 @@ A plugin that this heph cannot satisfy is refused before any of its assets is
 downloaded, and the message names the side to upgrade. heph goes on with the
 other entries and then fails once, with every plugin that it could not load, in
 the order of `plugins:`. A plugin on a host whose own plugin is not loaded says
-so by the host's name (`host_refused`). Once the library is
+so by the host's name (`host_refused`); one whose host nobody has says which
+plugin to add; plugins that run on each other's hosts are named with the circle
+they form. Once the library is
 there it has the last word, and a manifest that says something else of it is
 refused with what differs: repack the plugin. A key that heph does not know
 inside this object is skipped, as one in `entries` is, so a later heph can add
@@ -348,7 +399,9 @@ A `host:` key is refused: the manifest names the host of each entry.
 
 Plugins register in `.hephconfig` order, whatever their hosts: always-on
 builtins, then `builtin:` entries, then `path:`/`url:` entries in the order
-written.
+written. That is the order in which they are asked. It does not have to follow
+the hosts: a plugin may be listed before the one whose host it runs on, and is
+loaded once that one is.
 
 **Nobody writes a checksum by hand.** `heph tool plugin add <manifest-url>`
 writes the `url:` entry with its checksum, and `pack` writes the checksum
@@ -368,17 +421,22 @@ then publish and install by `url:`.
 
 ### Remote-cache writes and `local` plugins
 
-A `local` asset's code is in no cache key. So while a plugin provides
-**drivers or runners** from a `local` asset, heph refuses remote-cache
-**writes** for the run (reads are kept), and says why once:
+A `local` asset is in no cache key. So while a plugin provides **drivers or
+runners** and has a `local` asset, heph refuses remote-cache **writes** for the
+run (reads are kept), and says why once:
 
 ```
-remote cache writes are off: plugin "proto" provides drivers or runners from a local asset, which no cache key covers; set remote_cache_writes: true on its plugins entry to keep them
+remote cache writes are off: plugin "proto" provides drivers or runners and has a local asset, which no cache key covers; set remote_cache_writes: true on its plugins entry to keep them
 ```
+
+Any `local` asset that this platform takes counts, not only the one that an
+entry names: a released library may read the `local` file beside it, and heph
+does not know whether it does.
 
 Without this, a development driver's outputs would be pushed under the keys
-of the released one. A plugin whose `local` entries are functions only does
-not turn writes off: its functions are hashed as the targets they declare.
+of the released one. A plugin that provides neither, such as one with functions
+only, does not turn writes off: its functions are hashed as the targets they
+declare.
 The opt-in is per plugin, so trusting one local plugin does not open the cache
 to another:
 
@@ -387,6 +445,11 @@ plugins:
   - path: ../heph-proto/plugin.json
     remote_cache_writes: true
 ```
+
+The same goes for a plugin whose drivers or runners run on the host of a plugin
+with a `local` asset, since what that host does is in no key either. The warning
+then names the host's plugin, and the switch goes on that one's entry. What was built with
+a `local` host stays in the local cache after you go back to its release.
 
 ## The plugin store
 
@@ -636,9 +699,10 @@ and `HEPH_PROTOCOL_*` changes nothing of what it prints.
 ```console
 $ heph tool plugin check .
 plugin hello 0.1.0 (/home/me/hello/plugin.json)
+  code  target/debug/libhello.dylib  darwin/arm64 (this machine)  local (live)  also linux/amd64, linux/arm64
+  runs on  core.native  requires {"protocol":[1,1]}
   status  ok, protocol 1
-  asset  lib  start-up  darwin/arm64, linux/amd64, linux/arm64
-loads, and every module evaluates
+loads
 ```
 
 **4. Use it in a workspace.** `example/.hephconfig`:
@@ -855,6 +919,132 @@ A new trait method comes with a body, so your `impl` needs no change.
 A few types stay as they are for ever, and can be matched in full: `Exit` and
 `Disposition`, for example.
 
+## Writing a host
+
+A native plugin can provide hosts, so that others write plugins in a language or
+a format that heph doesn't know. A host is an `Adapter`: heph hands it a guest,
+which is a manifest and its files, and the adapter returns the guest's
+components. They are the same functions, drivers and providers that a native
+plugin has.
+
+This is a whole plugin, which provides the host `text.lines`:
+
+```rust
+use plugin_sdk::function::{FnArgs, FnCallContext, FnOutcome, PluginFn, PluginFnDef};
+use plugin_sdk::host::{Adapter, AdapterInfo, ComponentKind, Components, Guest, RequiresError};
+use plugin_sdk::value::{FnSignature, ParamType, Value};
+use plugin_sdk::{CreateCx, Plugin, PluginDef, anyhow, async_trait, serde_json};
+use std::sync::Arc;
+
+plugin_sdk::export!(PluginDef::new(build));
+
+fn build(_: CreateCx) -> anyhow::Result<Plugin> {
+    Ok(Plugin::new().adapter(Arc::new(Lines)))
+}
+
+/// A guest is lines of `name = text`. Each becomes a function that returns the text.
+struct Lines;
+
+impl Adapter for Lines {
+    fn info(&self) -> AdapterInfo {
+        AdapterInfo::new("lines", &[ComponentKind::Functions], "level 1")
+    }
+
+    fn check_requires(&self, _: &str, requires: &serde_json::Value) -> Result<(), RequiresError> {
+        match requires.as_u64() {
+            Some(1) => Ok(()),
+            Some(level) => {
+                let why = format!("requires level {level} of text.lines; this one has 1");
+                Err(RequiresError::Unmet(why))
+            }
+            None => {
+                let why = format!("host.requires is a number for text.lines, not {requires}");
+                Err(RequiresError::Misshapen(why))
+            }
+        }
+    }
+
+    fn start(&self, guest: Guest) -> anyhow::Result<Components> {
+        let path = guest.entry(ComponentKind::Functions)?;
+        let mut made = Components::default();
+        for line in guest.files.read_text(path)?.lines() {
+            let Some((name, text)) = line.split_once(" = ") else {
+                anyhow::bail!("{path}: no ` = ` in {line:?}");
+            };
+            let signature = FnSignature::returning(ParamType::String);
+            let says = Arc::new(Says(text.to_owned()));
+            made.functions.push(PluginFnDef::new(name, signature, says));
+        }
+        Ok(made)
+    }
+}
+
+struct Says(String);
+
+#[async_trait]
+impl PluginFn for Says {
+    async fn call(&self, _: &FnCallContext<'_>, _: FnArgs) -> anyhow::Result<FnOutcome> {
+        Ok(Value::String(self.0.clone()).into())
+    }
+}
+```
+
+Its manifest is that of any native plugin, with `hosts` in `entries`:
+
+```json
+{
+  "manifest": 1,
+  "name": "text",
+  "version": "1.0.0",
+  "host": { "name": "core.native", "requires": { "protocol": [1, 1] } },
+  "entries": { "hosts": "lib" },
+  "assets": { "lib": [{ "local": "target/debug/libtext.dylib" }] }
+}
+```
+
+The host's full name, which guests write, is `<plugin name>.<first argument of
+AdapterInfo::new>`: `text.lines`. The third argument says what it takes as
+`requires`; `heph tool plugin check` prints it after `accepts`.
+
+A guest with the file `hello = Hello, world` gives BUILD files
+`heph.greet.hello()`; its manifest is
+[above](#a-plugin-on-another-plugins-host). While you write either,
+`heph tool plugin check <name>` loads it with its host and says what is wrong.
+
+**`requires` is your format.** heph asks `check_requires` before it downloads the
+guest. A new release has to go on taking the `requires`, and the guests, that an
+earlier one took.
+
+**You see everything.** The host gets its guests' options, files and
+credentials, secrets included. Keep guests apart: none may reach another one's
+files, options or secrets through you. heph can't tell if one does.
+
+**heph puts nothing of a host or of a guest's code into a key.** A driver whose
+output depends on its own code, on its options or on its host's version has that
+in its def hash, as every driver does, and a runner has it in its `fingerprint`.
+`asset.tree()?.digest_of("")` hashes a file of the guest. A host whose version
+can change results tells its guests its version.
+
+**One library, many guests:**
+
+- `start` runs once for each guest and each time heph loads the plugins, also at
+  the same time. It may wait. A panic or an error in it fails that guest only.
+- An error of a guest's function or driver reaches the user in its own words,
+  after the guest's name and yours. heph adds no advice to it, so it has to say
+  what to do.
+- heph waits for nothing when a guest ends: what has to finish has to be part of
+  a call.
+- A program that is started inside `start` or a call of a guest's component ends
+  with that guest. One from a thread or task of your own counts as the host's,
+  and ends with the host.
+- There is one log filter for the whole library, the one of the host's plugin.
+- All versions of a guest share its `state_dir`, and so do all heph processes of
+  the workspace. Name what you keep there, such as compiled code, by its content, the host's build, the platform
+  and the settings.
+
+`plugin_sdk::relay`, for a host that passes heph's protocol on to guests that
+speak it, is unstable (feature `unstable-relay`): any release can change it.
+
 ## Authoring a Starlark plugin
 
 A Starlark plugin is a module whose public top-level `def`s appear as
@@ -949,10 +1139,11 @@ declares `//web:web`, `//web:web_install` and `//web:web_test`.
 
 `load()` inside a plugin resolves in the plugin's own namespace: `./` and
 `../` relative to the module, `//` the plugin root (not the workspace root).
-It never leaves the plugin's tree, and it reaches start-up assets only: a load
-into a lazy asset is refused at load. A workspace file reaches a plugin only
-through `heph.<plugin>.<fn>`, never by `load()`. Starlark plugins do not see
-each other.
+It never leaves the plugin's tree, and it reaches only the assets that the
+plugin's entries on `buildfile.starlark` name: a load into a lazy asset, or into
+one that only an entry on another host names, is refused at load. A workspace
+file reaches a plugin only through `heph.<plugin>.<fn>`, never by `load()`.
+Starlark plugins do not see each other.
 
 ### What is refused
 
@@ -1039,16 +1230,17 @@ For a native plugin, see
 
 | Command | Does |
 | --- | --- |
-| `heph tool plugin list` | Every registered plugin: its version, or `(builtin)`; where its `manifest` is; its `code`, the assets `entries` names, which are the plugin itself; a `runs on` line per host it runs on with its `requires`, each component under the name a BUILD file uses (and `(on <host>)` when the plugin runs on several), a host it provides for other plugins included (`host`, as `buildfile` provides `buildfile.starlark`), each `entries` key this heph skips, and each other `asset`. Of its code and of an asset it shows the file (its name alone when beside the manifest), the platform it is for, and whether it is downloaded. A `local` plugin shows `local (live)`. A native plugin has a `status` line with the protocol number it shares with this heph: `ok`, or `partial` when a feature is off between the two, with one `off` line per feature: why, what comes of it, and which side to upgrade. A plugin that this heph refuses has a `refused` line, and one that does not load for another reason (its manifest cannot be fetched or read, an option is wrong) a `failed` line that says why; the others are still listed, and the command exits 0. A plugin whose manifest was not read is listed under where that is. It fetches what loading the plugins needs, and never a lazy asset. |
+| `heph tool plugin list` | Every registered plugin: its version, or `(builtin)`; where its `manifest` is; its `code`, the assets `entries` names, which are the plugin itself; what it says it is; a `runs on` line per host it runs on, with the plugin that provides it and its `requires`; each component under the name a BUILD file uses (and `(on <host>)` when the plugin runs on several); a `host` line per host it provides for other plugins; each `entries` key this heph skips, and each other `asset`. Of its code and of an asset it shows the file (its name alone when beside the manifest), the platform it is for, and whether it is downloaded. A `local` plugin shows `local (live)`. A native plugin has a `status` line with the protocol number it shares with this heph: `ok`, or `partial` when a feature is off between the two, with one `off` line per feature: why, what comes of it, and which side to upgrade. A plugin that this heph refuses has a `refused` line, and one that does not load for another reason (its manifest cannot be fetched or read, an option is wrong) a `failed` line that says why; the others are still listed, and the command exits 0. A plugin whose manifest was not read is listed under where that is. It fetches what loading the plugins needs, and never a lazy asset. |
 | `heph tool plugin pack <dir>` | Publishes a development manifest (see below). |
-| `heph tool plugin add <manifest-url>` | Fetches the manifest, never an asset; checks it against this heph (each host and its `requires`, the entries, a variant of every start-up asset for this platform); prints its name, version, each host with what runs on it and each `entries` key this heph skips; says that installing a plugin trusts its author with code execution; and writes the `url:` entry with the manifest's checksum into `.hephconfig`, in the place of a release of that plugin that this heph refuses, or of its entry that has no checksum. It names the other entries that have none. A manifest it refuses writes nothing. |
-| `heph tool plugin check <name\|dir\|manifest\|url>` | Says what the plugin's connection to this heph is like: its status, and each feature that is off, as `list` does. A plugin that this heph refuses exits 1. Also everything `pack` checks, except that a key this heph does not know is not refused: one in `entries` is listed as skipped, any other is ignored, as at load; and lists the platforms each asset covers. It fetches the start-up assets of a url manifest and nothing else (a `local` plugin needs no fetch), then evaluates every module of a Starlark plugin and reports the first error with its `@<name>/<relpath>:<line>`. |
+| `heph tool plugin add <manifest-url>` | Fetches the manifest, never an asset; checks it against this heph (each host and its `requires`, the entries, a variant of every start-up asset for this platform); prints its name, version, description, each host with what runs on it, every plugin below it (these see its options and credentials) and each `entries` key this heph skips; says that installing a plugin trusts its author with code execution; and writes the `url:` entry with the manifest's checksum into `.hephconfig`, in the place of a release of that plugin that this heph refuses, or of its entry that has no checksum. It names the other entries that have none. A manifest it refuses writes nothing. For a manifest on this machine it writes nothing either, and shows the `path:` entry to add. |
+| `heph tool plugin check <name\|dir\|manifest\|url>` | Says what the plugin's connection to this heph is like: its status, and each feature that is off, as `list` does. A plugin that this heph refuses exits 1. Also everything `pack` checks, except that a key this heph does not know is not refused: one in `entries` or in a `host` is listed as skipped, any other is ignored, as at load; and lists the platforms each asset covers. It fetches the start-up assets of a url manifest and nothing else (a `local` plugin needs no fetch), then evaluates every module of a Starlark plugin and reports the first error with its `@<name>/<relpath>:<line>`. |
 | `heph tool resolve-plugins` | Loads every configured plugin, fetching its start-up assets; `--force` re-fetches them. |
 | `heph tool gc` | Among the rest, removes unused store entries (see [The plugin store](#the-plugin-store)). |
 
 `add` takes the manifest's url and no flags of its own. It prints
-`plugin <name> <version>`, one `runs on <host> <kinds>` line per host,
-one `skipped "<key>"` line per `entries` key this heph does not know,
+`plugin <name> <version>`, its description, one `runs on <host> <kinds>` line per
+host, one `plugin <name> <version> (<manifest>) runs it and sees its options and
+credentials` line per plugin below it, one `skipped "<key>"` line per `entries` key this heph does not know,
 the trust statement, then `added to <config file>: url <url>, checksum
 sha256:…`. It appends the entry at the end of the `plugins:` list, keeping
 the rest of the file as written, and writes only if the file parses back with
@@ -1067,27 +1259,36 @@ manifest, or a published manifest's url (fetched, at most 1 MiB). A bare name is
 the configured plugin first, checked with its `options:`, and then a path:
 write `./node` for the directory. A manifest that does not parse, or that `pack`
 would refuse for more than an unknown key, is an error. Otherwise it loads the
-plugin into an empty workspace and evaluates every module. Text output has a
-`status` line for a native plugin, with an `off` line for each feature that is
-off and a `not implemented` line for each that a component does without; lists
-each asset as `asset <name> start-up|lazy <platforms>`; and ends with `loads, and every
-module evaluates`. `--json` prints one record `{name, version, manifest,
+plugin into an empty workspace and evaluates every module. The plugins whose
+hosts it runs on are loaded too, as `plugins:` has them; without one of them the check fails, after
+it has said what it can. For each host that the plugin provides, it prints the
+kinds it runs, what it takes as `requires`, and, if it passes
+heph's protocol on, which optional parts of it. It names each key in the
+manifest's `host` that this heph skips. Text output has a `status` line for a
+native plugin, with an `off` line for each feature that is off and a `not
+implemented` line for each that a component does without; has the `code` and
+`asset` lines of `list`, each with the other platforms the asset has a file for;
+and ends with `loads`, or `loads, and every module evaluates` for a Starlark
+plugin. `--json` prints one record `{name, version, manifest,
 checksum, skipped_entries, assets: [{name, startup, platforms}], warnings,
-error, status, refused, runs_on, hosts}`: `status` is `ok`, `partial`, `refused` or
-`failed` (it did not load, for the reason in `error`); `refused`, `runs_on` and
-`hosts` are those of `heph tool plugin list --json`;
+error, status, refused, runs_on, description, skipped_host_keys, hosts}`:
+`status` is `ok`, `partial`, `refused` or
+`failed` (it did not load, for the reason in `error`); `refused`, `runs_on`,
+`description` and `hosts` are those of `heph tool plugin list --json`;
+`skipped_host_keys` holds the skipped keys as `{host, key}`;
 `skipped_entries` holds the `entries` keys this heph does not know,
 `checksum` is set for a url only, a platform is `linux/amd64` or `all`, and
-`error` (`{at, module, message}`, `null` on success) is also the command's
+`error` (`{at, module, missing_host, message}`, `null` on success) is also the command's
 failure, so it exits non-zero after printing it.
 
 `heph tool plugins` is removed, with no alias: use `heph tool plugin list`.
 Its `--json` keeps the old keys with their meaning (`name`, `source`,
 `provider`, `drivers`, `functions`, `runners`, `hooks`, `cache_backends`,
-`presenters`, `sources`) and adds `version`,
-`runs_on` (the hosts it runs on, `{name, requires, kinds}`, sorted by name;
-`requires` is in its host's format, so read it by `name`), `hosts` (the full
-name of each host it provides), `skipped_entries` (the `entries` keys
+`presenters`, `sources`) and adds `version`, `description`,
+`runs_on` (the hosts it runs on, `{name, plugin, version, requires, kinds}`,
+sorted by name; `requires` is in its host's format, so read it by `name`),
+`hosts` (each host it provides, `{name}`),
+`skipped_entries` (the `entries` keys
 this heph does not know, whose components are not loaded), `manifest`, `assets`
 (`{name, startup, fetched, url, platform}`) and `local`. See
 [JSON_OUTPUT.md](JSON_OUTPUT.md).
@@ -1164,7 +1365,8 @@ Flags:
 | `--base-url <url>` | Write absolute urls `<url>/<file>` instead of relative ones |
 | `--json` | One record `{name, version, manifest, checksum, files, warnings}`: `manifest` is the published manifest's path under `--out`, `checksum` its `sha256:<hex>`, and each of `files` is `{path, kind, asset, platform, encoding, checksum}` with `kind` `asset`, `manifest` or `checksum` |
 
-Warnings (a plain `http` url) go to stderr.
+Warnings go to stderr: a plain `http` url, and a `requires` for another plugin's
+host. `pack` reads no workspace, so it can't ask that host; `check` does.
 
 ### Native plugin releases
 
@@ -1216,12 +1418,14 @@ affected (see [PLUGIN_PROTOCOL.md](PLUGIN_PROTOCOL.md)).
   host.
 - **`local` assets** appear only in a `path:` manifest and stay inside its
   directory.
-- **Nothing about a plugin reaches a def hash by itself.** Not its version,
-  an asset's store key, its url or its path. A function's output is hashed as
-  the targets it declares, so a plugin release that changes no declared target
-  and no asset its targets use changes no key. The one plugin-derived identity
-  is a `//@heph/plugin` asset target's hashout, which its consumers fold in as
-  any dep's.
+- **Nothing about a plugin reaches a def hash by itself.** Not its version, its
+  host, an asset's store key, its url or its path. A function's output is hashed
+  as the targets it declares, so a plugin release that changes no declared
+  target and no asset its targets use changes no key. A driver puts what its
+  outputs depend on into its def hash. A `//@heph/plugin` asset target's hashout
+  is in its consumers' keys, as any dep's is.
+- **A host answers for its guests.** It sees all that they get, and heph can't
+  check that it keeps them apart.
 - **No absolute path** reaches a Starlark value, a declaration or a Starlark
   error: modules are named `@<plugin>/<path>`. A native plugin holds absolute
   paths, so keeping them out of hashes and outputs is its duty (see
