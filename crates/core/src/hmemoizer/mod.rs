@@ -1138,11 +1138,7 @@ where
     match std::panic::AssertUnwindSafe(fut).catch_unwind().await {
         Ok(r) => r.map_err(Arc::new),
         Err(panic) => {
-            let msg = panic
-                .downcast_ref::<&str>()
-                .map(|s| (*s).to_string())
-                .or_else(|| panic.downcast_ref::<String>().cloned())
-                .unwrap_or_else(|| "<non-string panic payload>".to_string());
+            let msg = crate::panics::panic_text(&*panic);
             Err(Arc::new(anyhow::anyhow!("memoized task panicked: {msg}")))
         }
     }

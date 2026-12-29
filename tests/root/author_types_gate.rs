@@ -77,6 +77,10 @@ const REQUIRED: &[(&str, &[&str])] = &[
     ),
     ("hexecrunner::registry::ExecRunner", &["name", "prepare"]),
     ("hexecrunner::registry::HostRoute", &["route_to_client"]),
+    (
+        "host_api::adapter::Adapter",
+        &["info", "check_requires", "start"],
+    ),
     ("hplugin::cache_backend::BackendContext", &["material"]),
     (
         "hplugin::cache_backend::CacheBackend",

@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use hplugin_runtime::host::{HostedSource, PluginAssets, PluginHost};
+use hplugin_runtime::host::{HostedSource, PluginAssets, PluginHost, Revision};
 use hplugin_runtime::parts::{ComponentKind, PluginInit, PluginParts};
 
 use super::{FileError, PluginFiles, ScriptedPlugin};
@@ -25,6 +25,11 @@ impl PluginHost for StarlarkHost {
 
     fn requires_summary(&self) -> String {
         super::requires_summary()
+    }
+
+    /// It runs functions alone, and what one answers is in the target by value.
+    fn revision(&self) -> Revision {
+        Revision::NeverMatters
     }
 
     fn instantiate(&self, init: &PluginInit, source: HostedSource) -> anyhow::Result<PluginParts> {

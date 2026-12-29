@@ -2,7 +2,7 @@
 
 use super::connection::Connection;
 use super::runtime::Component;
-use super::{Plugin, driver, presenter, provider};
+use super::{Plugin, driver, host, presenter, provider};
 use crate::seam_panic::{self, SeamLabel};
 use anyhow::ensure;
 use hplugin::function::component_name;
@@ -42,10 +42,22 @@ impl Components<'_> {
         kind: &'static str,
         name: impl FnOnce() -> anyhow::Result<String>,
     ) -> anyhow::Result<(String, Component)> {
-        let failed = |panic: String| SeamLabel::panicked_unnamed(self.plugin, kind, &panic);
-        let name = seam_panic::catch(name).map_err(|panic| anyhow::Error::msg(failed(panic)))??;
-        let of = self.component(kind, &name);
+        let (name, (), of) = self.made(kind, "name", || Ok((name()?, ())))?;
         Ok((name, of))
+    }
+
+    /// As [`named`](Self::named), where the author's `method` answers more than the name.
+    pub(super) fn made<T>(
+        &self,
+        kind: &'static str,
+        method: &str,
+        make: impl FnOnce() -> anyhow::Result<(String, T)>,
+    ) -> anyhow::Result<(String, T, Component)> {
+        let failed = |panic: String| SeamLabel::panicked_unnamed(self.plugin, kind, method, &panic);
+        let made = seam_panic::catch(make).map_err(|panic| anyhow::Error::msg(failed(panic)));
+        let (name, made) = made??;
+        let of = self.component(kind, &name);
+        Ok((name, made, of))
     }
 
     /// Adds what the generated `Entry::serve` of a kind made. `abilities` is that kind's `ABILITIES`.
@@ -71,7 +83,7 @@ impl Components<'_> {
 /// The plugin's components of one kind, and what serves one of them.
 ///
 /// Only the method of [`Plugin`] that adds one names `serve`. So the library of a plugin that has none of
-/// a kind has nothing of what serves it: [`reply`] would otherwise bring that for all eight.
+/// a kind has nothing of what serves it: [`reply`] would otherwise bring that for every kind.
 pub(super) struct Kind<T> {
     pub(super) built: Vec<T>,
     serve: Option<Serve<T>>,
@@ -178,6 +190,7 @@ pub(super) fn reply(
         credentials,
         sources,
         backends,
+        adapters,
     } = built;
     let features = &cx.terms().features;
     let on = Kinds { plugin, features };
@@ -200,6 +213,7 @@ pub(super) fn reply(
     let backends = on.usable(&features::CACHE_BACKEND, backends, |it| {
         it.name().to_owned()
     })?;
+    let adapters = on.usable(&features::HOST, adapters, |it| host::name(&**it))?;
     let mut to = Components {
         plugin,
         workspace_root,
@@ -216,6 +230,7 @@ pub(super) fn reply(
     presenters.serve(&mut to)?;
     sources.serve(&mut to)?;
     backends.serve(&mut to)?;
+    adapters.serve(&mut to)?;
     let reply = pb::CreateReply {
         agreed: Some(cx.line().agreed().to_vec()),
         components: to.served,

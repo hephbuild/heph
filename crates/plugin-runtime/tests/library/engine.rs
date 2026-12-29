@@ -180,6 +180,7 @@ pub(super) fn built_in(
             credentials,
             sources,
             cache_backends,
+            hosts: _,
             off,
             connection,
             hold,

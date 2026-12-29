@@ -615,6 +615,7 @@ fn partial_row() {
             on: vec!["driver".to_owned()],
             off,
             not_implemented: vec![],
+            host: None,
         };
         PluginInfo {
             connections: vec![("core.native".to_owned(), connection)],

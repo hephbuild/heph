@@ -163,7 +163,7 @@ impl From<&FeatureOff> for FeatureOffRow {
             name: f.name.clone(),
             side: f.side.word(),
             reason: f.reason.code(),
-            upgrade: f.upgrade(),
+            upgrade: f.upgrade(None),
             differs_at: f.differs_at(),
             effect: f.effect,
         }
@@ -205,6 +205,6 @@ pub fn off_text(c: &PluginConnection, plugin: &str) -> Vec<String> {
     let width = names.iter().map(|n| n.chars().count()).max().unwrap_or(0);
     let lines = c.off.iter().zip(&names);
     lines
-        .map(|(f, name)| format!("{name:<width$}  {}", f.said(plugin)))
+        .map(|(f, name)| format!("{name:<width$}  {}", f.said(plugin, None)))
         .collect()
 }

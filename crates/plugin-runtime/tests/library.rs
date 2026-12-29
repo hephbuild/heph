@@ -29,6 +29,8 @@ mod functions;
 mod hello;
 #[path = "library/hooks.rs"]
 mod hooks;
+#[path = "library/hosted.rs"]
+mod hosted;
 #[path = "library/kept.rs"]
 mod kept;
 #[path = "library/laid_out.rs"]

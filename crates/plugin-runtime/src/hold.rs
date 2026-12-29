@@ -2,7 +2,7 @@
 
 use crate::processes::TrackedGroups;
 use hproc::process_supervisor::tracker;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 /// The processes of one plugin, as heph's end of its connection has them.
 #[derive(Debug, Default)]
@@ -42,13 +42,47 @@ impl Processes {
 #[derive(Debug, Clone, Default)]
 pub struct ProcessHold {
     _last: Arc<Last>,
+    /// Of a guest: its host's, which may run it. It comes after the guest's own, so that these end
+    /// first.
+    _host: Option<Arc<ProcessHold>>,
 }
 
 impl ProcessHold {
-    pub(crate) fn on(processes: Arc<Processes>) -> Self {
+    /// `host` is there from the start, so that every clone keeps the host's processes too.
+    pub(crate) fn on(processes: Arc<Processes>, host: Option<Self>) -> Self {
         Self {
             _last: Arc::new(Last(processes)),
+            _host: host.map(Arc::new),
         }
+    }
+
+    /// For what lives as long as heph uses the plugin and must not keep its processes.
+    pub(crate) fn downgrade(&self) -> WeakHold {
+        WeakHold {
+            last: Arc::downgrade(&self._last),
+            host: self._host.as_ref().map(Arc::downgrade),
+        }
+    }
+}
+
+/// A [`ProcessHold`] that keeps no processes, neither the plugin's nor its host's.
+#[derive(Debug)]
+pub(crate) struct WeakHold {
+    last: Weak<Last>,
+    host: Option<Weak<ProcessHold>>,
+}
+
+impl WeakHold {
+    /// `None` once the processes have ended.
+    pub(crate) fn upgrade(&self) -> Option<ProcessHold> {
+        let host = self.host.as_ref().map(Weak::upgrade);
+        Some(ProcessHold {
+            _last: self.last.upgrade()?,
+            _host: match host {
+                Some(host) => Some(host?),
+                None => None,
+            },
+        })
     }
 }
 

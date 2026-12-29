@@ -266,6 +266,10 @@ impl PluginHost for FakeHost {
         "level 1".to_owned()
     }
 
+    fn revision(&self) -> hplugin_runtime::host::Revision {
+        hplugin_runtime::host::Revision::NeverMatters
+    }
+
     fn instantiate(&self, init: &PluginInit, source: HostedSource) -> anyhow::Result<PluginParts> {
         self.order.lock().expect("order").push(self.name.clone());
         let out = (self.returns)(&source);

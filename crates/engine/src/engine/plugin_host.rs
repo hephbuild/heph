@@ -27,7 +27,7 @@ use super::plugin_load::{NotLoaded, UnknownHost};
 use super::plugin_manifest::{Manifest, ManifestBase, Platform, ResolvedSource, Selected};
 
 pub use hplugin_runtime::host::{
-    HostDef, HostedEntry, HostedSource, PluginAssets, PluginHost, RequiresShapeError, TreeHold,
+    HostDef, HostedEntry, HostedSource, PluginAssets, PluginHost, RequiresError, Revision, TreeHold,
 };
 pub use hplugin_runtime::parts::ComponentKind;
 
@@ -134,26 +134,6 @@ pub fn manifest_source(manifest: &Manifest) -> String {
     )
 }
 
-/// The kinds `parts` holds, in kind order.
-pub fn returned_kinds(parts: &PluginParts) -> BTreeSet<ComponentKind> {
-    [
-        (ComponentKind::Providers, parts.provider.is_some()),
-        (ComponentKind::Drivers, !parts.drivers.is_empty()),
-        (ComponentKind::Functions, !parts.functions.is_empty()),
-        (ComponentKind::Hooks, !parts.hooks.is_empty()),
-        (ComponentKind::Runners, !parts.runners.is_empty()),
-        (ComponentKind::Presenters, !parts.presenters.is_empty()),
-        (ComponentKind::Sources, !parts.sources.is_empty()),
-        (
-            ComponentKind::CacheBackends,
-            !parts.cache_backends.is_empty(),
-        ),
-    ]
-    .into_iter()
-    .filter_map(|(kind, has)| has.then_some(kind))
-    .collect()
-}
-
 /// Concatenates `from` into `into`: kinds are disjoint across a plugin's
 /// hosts, so at most one host returns the provider. Credential declarations
 /// concatenate too; the registry refuses a name declared twice.
@@ -241,7 +221,7 @@ impl Engine {
                 continue;
             };
             if let Err(err) = host.check_requires(&m.name, &group.host.requires) {
-                if let Some(shape) = err.downcast_ref::<RequiresShapeError>() {
+                if let Some(RequiresError::Misshapen(shape)) = err.downcast_ref() {
                     anyhow::bail!("plugin {:?} (manifest {}): {shape}", m.name, m.src);
                 }
                 if let Some(Unmet(no)) = err.downcast_ref() {
@@ -453,7 +433,7 @@ fn instantiate_hosts(
                 m.src
             );
         }
-        let returned = returned_kinds(&parts);
+        let returned = parts.kinds();
         let left_out: BTreeSet<ComponentKind> =
             parts.left_out.iter().map(|(kind, _)| *kind).collect();
         // Beside a component that is left out, a declaration is not alone.

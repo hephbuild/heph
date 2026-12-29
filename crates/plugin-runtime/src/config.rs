@@ -1,6 +1,8 @@
 //! What heph gives a plugin when it starts it.
 
 use crate::assets::HostAssets;
+use crate::host::HostedSource;
+use crate::parts::PluginInit;
 use anyhow::{Context as _, ensure};
 use hplugin::config::Options;
 use hplugin::function::{FunctionSlot, NAME_RULE, is_valid_name_segment};
@@ -37,7 +39,7 @@ pub struct Load {
 }
 
 /// `.heph`, wherever in the workspace, and what is named after it.
-const SKIP_DIR_PREFIXES: &[&str] = &[".heph"];
+pub(crate) const SKIP_DIR_PREFIXES: &[&str] = &[".heph"];
 
 impl std::fmt::Debug for Load {
     /// Without the options' values, which may be secret.
@@ -59,6 +61,33 @@ impl std::fmt::Debug for Load {
 }
 
 impl Load {
+    /// The plugin that `init` is for, of which nothing is known from a manifest.
+    pub fn of(init: &PluginInit, options: Options, switches: Switches) -> Self {
+        Self {
+            switches,
+            name: init.name.clone(),
+            version: None,
+            manifest: None,
+            options,
+            workspace_root: init.root.clone(),
+            home: init.home.to_path_buf(),
+            skip_dirs: init.skip_dirs.clone(),
+            skip_globs: init.skip_globs.clone(),
+            functions: Arc::clone(&init.functions),
+            assets: None,
+        }
+    }
+
+    /// The same, with what the manifest of `source` says of it.
+    pub fn hosted(init: &PluginInit, source: &HostedSource, switches: Switches) -> Self {
+        Self {
+            version: Some(source.version.clone()),
+            manifest: Some(source.manifest.clone()),
+            assets: Some(Arc::clone(&source.assets)),
+            ..Self::of(init, source.options.clone(), switches)
+        }
+    }
+
     /// Makes the plugin's own directory too.
     pub(crate) fn to_pb(
         &self,
@@ -79,11 +108,8 @@ impl Load {
             // It is in heph's hello.
             switches: _,
         } = self;
-        // It is part of a path below.
-        ensure!(is_valid_name_segment(name), "its name is not {NAME_RULE}");
-        let state = home.join("plugin-state").join(name);
-        let state_dir = utf8(&state, "the plugin's directory")?;
-        let made = std::fs::create_dir_all(&state);
+        let state_dir = utf8(&state_dir(home, name)?, "the plugin's directory")?;
+        let made = std::fs::create_dir_all(&state_dir);
         made.with_context(|| format!("making the plugin's directory {state_dir}"))?;
         let skip_dirs = skip_dirs.iter();
         let skip_dirs = skip_dirs.map(|dir| utf8(dir, "a directory left out of walks"));
@@ -99,6 +125,13 @@ impl Load {
             ..Default::default()
         })
     }
+}
+
+/// The directory of the plugin `name` in heph's `home`. Whoever gives it to the plugin makes it.
+pub(crate) fn state_dir(home: &Path, name: &str) -> anyhow::Result<PathBuf> {
+    // It is part of the path.
+    ensure!(is_valid_name_segment(name), "its name is not {NAME_RULE}");
+    Ok(home.join("plugin-state").join(name))
 }
 
 fn utf8(path: &Path, what: &str) -> anyhow::Result<String> {

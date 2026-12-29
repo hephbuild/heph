@@ -9,7 +9,7 @@ use heph::commands::bootstrap;
 use heph::commands::inspect::functions as inspect_functions;
 use heph::commands::tool::plugin::{add, check, list, pack};
 use heph::engine::config_yaml;
-use heph::engine::plugin_host::{ComponentKind, HostDef, HostedSource, PluginHost};
+use heph::engine::plugin_host::{ComponentKind, HostDef, HostedSource, PluginHost, Revision};
 use heph::engine::plugin_manifest::{Encoding, Platform};
 use heph::engine::plugin_pack::{self, DirEncoding, PackOptions};
 use heph::engine::{
@@ -157,6 +157,9 @@ impl PluginHost for DriverHost {
     }
     fn requires_summary(&self) -> String {
         "anything".to_owned()
+    }
+    fn revision(&self) -> Revision {
+        Revision::NeverMatters
     }
     fn instantiate(&self, _: &PluginInit, _: HostedSource) -> anyhow::Result<PluginParts> {
         Ok(PluginParts {

@@ -77,10 +77,8 @@ impl RemoteDriver {
             Ok(def)
         });
         def.with_context(|| {
-            let (plugin, name) = (&self.caller.plugin, &self.name);
-            format!(
-                "plugin `{plugin}`: driver `{name}` answered `{op}` with what heph does not take"
-            )
+            let (who, name) = (self.caller.who(), &self.name);
+            format!("{who}: driver `{name}` answered `{op}` with what heph does not take")
         })
     }
 }

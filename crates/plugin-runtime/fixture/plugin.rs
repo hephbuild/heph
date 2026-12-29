@@ -12,6 +12,7 @@ mod declares;
 mod defines;
 mod driver;
 mod enters;
+mod hosts;
 mod makes;
 mod presenter;
 mod run;
@@ -126,39 +127,46 @@ fn build(cx: CreateCx) -> anyhow::Result<Plugin> {
         "provides_twice" => Ok(Plugin::new()
             .provider(targets(&cx)?)
             .provider(named(&cx, "")?)),
-        _ => {
-            let functions = cx.functions.clone();
-            let function = |name: &str, what| PluginFnDef {
-                name: name.to_owned(),
-                signature: FnSignature {
-                    positional: Vec::new(),
-                    named: Vec::new(),
-                    variadic: Some(Param::required("rest", ParamType::String)),
-                    returns: ParamType::String,
-                },
-                doc: String::new(),
-                func: Arc::new(Function(what, functions.clone())),
-            };
-            Ok(Plugin::new()
-                .provider(targets(&cx)?)
-                .function(function("relays", What::Relays))
-                .function(function("fails", What::Fails))
-                .function(function("panics", What::Panics))
-                .function(function("waits", What::Waits))
-                .function(function("gives_up", What::GivesUp))
-                .function(PluginFnDef {
-                    name: "echoes".to_owned(),
-                    signature: FnSignature {
-                        positional: vec![Param::required("number", ParamType::Int)],
-                        named: Vec::new(),
-                        variadic: None,
-                        returns: ParamType::Int,
-                    },
-                    doc: String::new(),
-                    func: Arc::new(Function(What::Echoes, functions.clone())),
-                }))
-        }
+        "hosts" => Ok(with_functions(&cx)?.adapter(Arc::new(hosts::Here))),
+        _ => with_functions(&cx),
     }
+}
+
+fn with_functions(cx: &CreateCx) -> anyhow::Result<Plugin> {
+    let plugin = Plugin::new().provider(targets(cx)?);
+    let functions = functions(&cx.functions).into_iter();
+    Ok(functions.fold(plugin, Plugin::function))
+}
+
+fn functions(functions: &Arc<dyn FunctionCaller>) -> Vec<PluginFnDef> {
+    let function = |name: &str, what| PluginFnDef {
+        name: name.to_owned(),
+        signature: FnSignature {
+            positional: Vec::new(),
+            named: Vec::new(),
+            variadic: Some(Param::required("rest", ParamType::String)),
+            returns: ParamType::String,
+        },
+        doc: String::new(),
+        func: Arc::new(Function(what, functions.clone())),
+    };
+    let echoes = PluginFnDef {
+        signature: FnSignature {
+            positional: vec![Param::required("number", ParamType::Int)],
+            named: Vec::new(),
+            variadic: None,
+            returns: ParamType::Int,
+        },
+        ..function("echoes", What::Echoes)
+    };
+    vec![
+        function("relays", What::Relays),
+        function("fails", What::Fails),
+        function("panics", What::Panics),
+        function("waits", What::Waits),
+        function("gives_up", What::GivesUp),
+        echoes,
+    ]
 }
 
 /// What a function does.
@@ -273,7 +281,7 @@ fn named(cx: &CreateCx, name: &'static str) -> anyhow::Result<Arc<Targets>> {
             .and_then(|file| Some(file.as_str()?.to_owned())),
         lasts: Mutex::default(),
         kept: Mutex::default(),
-        assets: cx.assets.clone(),
+        assets: Some(cx.assets.clone()),
     }))
 }
 
@@ -445,10 +453,26 @@ struct Targets {
     lasts: Mutex<Vec<Last>>,
     /// What the call that was told to keep it had to ask heph with.
     kept: Mutex<Option<Arc<dyn ProviderExecutor>>>,
-    assets: Assets,
+    /// A guest has none.
+    assets: Option<Assets>,
 }
 
 impl Targets {
+    fn of_a_guest() -> Self {
+        Self {
+            name: "targets",
+            built_from: String::new(),
+            runs: None,
+            lasts: Mutex::default(),
+            kept: Mutex::default(),
+            assets: None,
+        }
+    }
+
+    fn assets(&self) -> anyhow::Result<&Assets> {
+        self.assets.as_ref().context("a guest reads no assets")
+    }
+
     /// By the target's name.
     async fn found(
         &self,
@@ -723,12 +747,12 @@ impl Targets {
                 std::future::pending().await
             }
             "asset" => {
-                let read = self.assets.asset_cancellable(arg("of")?, token).await;
+                let read = self.assets()?.asset_cancellable(arg("of")?, token).await;
                 Ok(Some(shown(&read?)?))
             }
             // Asks until heph drops the call.
             "asset_let_go" => {
-                let read = self.assets.asset(arg("of")?).await;
+                let read = self.assets()?.asset(arg("of")?).await;
                 Ok(Some(shown(&read?)?))
             }
             "plugin_file" => Ok(Some(plugin_sdk::plugin_file("tool")?.to_string())),

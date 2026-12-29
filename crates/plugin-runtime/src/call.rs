@@ -8,7 +8,7 @@ use hcore::hasync::Cancellable;
 use hcore::hmemoizer::find;
 use hmodel::htaddr::Addr;
 use hplugin::diagnostic::Stage;
-use hplugin::error::{UpstreamFailed, is_cancelled};
+use hplugin::error::{CycleError, ProcessFailed, UpstreamFailed, is_cancelled};
 use plugin_abi::agree::{Lacking, OffReason, PluginId};
 use plugin_abi::chain::chain_frames;
 use plugin_abi::convert::addr::addr_from_pb;
@@ -21,9 +21,10 @@ use plugin_abi::session::{Cx, Open, Pending, Session};
 use std::any::Any;
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::task::JoinHandle;
 
@@ -40,6 +41,43 @@ pub(crate) fn wait_for<F: Future>(future: F) -> F::Output {
     match Handle::try_current().map(|on| on.runtime_flavor()) {
         Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(wait),
         _ => wait(),
+    }
+}
+
+/// How long a plugin takes to start before heph says that it waits.
+pub(crate) const STILL_STARTING: Duration = Duration::from_secs(10);
+
+/// The start of a plugin. heph waits for it without a limit, and before there is a request that a user
+/// could stop.
+pub(crate) struct Starting {
+    pub(crate) plugin: String,
+    /// The host of a guest, as its manifest names it.
+    pub(crate) host: Option<String>,
+    /// Says in heph's log that it is slow after this.
+    pub(crate) after: Duration,
+    /// Has the timer.
+    pub(crate) on: Handle,
+}
+
+impl Starting {
+    /// [`wait_for`] one step of it.
+    pub(crate) fn wait_for<F: Future>(&self, step: F) -> F::Output {
+        let slow = {
+            let _on = self.on.enter();
+            tokio::time::sleep(self.after)
+        };
+        wait_for(async {
+            let (mut step, slow) = (pin!(step), pin!(slow));
+            if let Either::Left((done, _)) = select(&mut step, slow).await {
+                return done;
+            }
+            let plugin = &self.plugin;
+            match &self.host {
+                Some(host) => tracing::info!("still starting plugin {plugin:?} on host {host:?}"),
+                None => tracing::info!("still starting plugin {plugin:?}"),
+            }
+            step.await
+        })
     }
 }
 
@@ -149,7 +187,11 @@ impl Caller {
         };
         let why = failed_call(why, stage, &self.plugin, about);
         let Some((addr, lacking)) = about.zip(lacking(&why)) else {
-            return why;
+            return match stopped {
+                // Whatever the plugin says to that, it has not failed.
+                true => why,
+                false => self.named(why),
+            };
         };
         let lacking = self.said_of_switch(lacking);
         let refused = self.id.target_lacks(&addr.to_string(), lacking);
@@ -162,6 +204,33 @@ impl Caller {
         match rest {
             None => refused.into(),
             Some(rest) => rest.context(refused),
+        }
+    }
+
+    /// How a message names the plugin: with its host if it is a guest.
+    pub(crate) fn who(&self) -> String {
+        let guest = self.id.as_guest();
+        guest.unwrap_or_else(|| format!("plugin `{}`", self.plugin))
+    }
+
+    /// `why` after the name of the guest that it is a failure of, and its host. Nothing is said of any
+    /// other plugin, nor of what is no fault of the guest's: another target's failure, a cycle, and the
+    /// end of a process, which is mostly the user's own command. Nor of a stop, which is never here.
+    ///
+    /// heph adds no advice, whichever kind of component was called. The guest works, and has answered
+    /// with an error: that is a build's ordinary failure, about what the user has written, and only the
+    /// guest's words can say what to do about it. The failures that heph words itself, of a start or a
+    /// broken guest, end with advice ([`PluginId::failed`]).
+    fn named(&self, why: anyhow::Error) -> anyhow::Error {
+        let Some(guest) = self.id.as_guest() else {
+            return why;
+        };
+        let elsewhere = find::<UpstreamFailed>(&why).is_some()
+            || find::<CycleError>(&why).is_some()
+            || find::<ProcessFailed>(&why).is_some();
+        match elsewhere {
+            true => why,
+            false => why.context(guest),
         }
     }
 
@@ -341,8 +410,73 @@ pub(crate) fn at_once<T>(body: impl FnOnce() -> T) -> anyhow::Result<T> {
 }
 
 fn panicked(panic: &(dyn Any + Send)) -> anyhow::Error {
-    let text = panic.downcast_ref::<&'static str>().copied();
-    let text = text.or_else(|| panic.downcast_ref::<String>().map(String::as_str));
-    let text = text.unwrap_or("<non-string panic payload>");
+    let text = hcore::panics::panic_text(panic);
     anyhow::anyhow!("heph panicked while it worked for a plugin: {text}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::channel::oneshot::{Receiver, Sender, channel};
+    use std::sync::Mutex;
+    use tracing::field::{Field, Visit};
+    use tracing_subscriber::layer::{Context, Layer, SubscriberExt as _};
+
+    /// Hands on the first line that says that something is still starting.
+    struct First(Mutex<Option<Sender<String>>>);
+
+    struct Message(String);
+
+    impl Visit for Message {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.0 = format!("{value:?}");
+            }
+        }
+    }
+
+    impl<S: tracing::Subscriber> Layer<S> for First {
+        fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+            let mut message = Message(String::new());
+            event.record(&mut message);
+            if message.0.starts_with("still starting") {
+                let first = self.0.lock().expect("the line").take();
+                let told = first.map(|first| first.send(message.0));
+                assert_eq!(told, Some(Ok(())), "once, while the step waits");
+            }
+        }
+    }
+
+    /// The first step ends only with the line that says that it is slow. One that has ended says nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_slow_start_is_named() {
+        for (host, line) in [
+            (None, "still starting plugin \"fmt\""),
+            (
+                Some("wasm.module"),
+                "still starting plugin \"fmt\" on host \"wasm.module\"",
+            ),
+        ] {
+            let starting = Starting {
+                plugin: "fmt".to_owned(),
+                host: host.map(ToOwned::to_owned),
+                after: Duration::ZERO,
+                on: Handle::current(),
+            };
+            let logged = |step: fn(&Starting, Receiver<String>) -> Option<String>| {
+                let (first, waits) = channel();
+                let first = First(Mutex::new(Some(first)));
+                let subscriber = tracing_subscriber::registry().with(first);
+                let on = tracing::Dispatch::new(subscriber);
+                hcore::blocking::with_default(&on, || step(&starting, waits))
+            };
+            let slow = logged(|it, line| it.wait_for(line).ok());
+            assert_eq!(slow.as_deref(), Some(line));
+            let done = logged(|it, mut line| {
+                it.wait_for(std::future::ready(()));
+                line.try_recv().expect("nobody has ended it")
+            });
+            assert_eq!(done, None);
+        }
+    }
 }

@@ -23,6 +23,7 @@ mod driver;
 mod drops;
 mod function;
 mod hook;
+mod host;
 mod logs;
 mod presenter;
 mod processes;
@@ -42,6 +43,7 @@ use crate::seam_panic;
 use anyhow::Context as _;
 use hdriver_support::driver_managed::ManagedDriver;
 use hexecrunner::registry::ExecRunner;
+use host_api::Adapter;
 use hplugin::cache_backend::CacheBackendFactory;
 use hplugin::credential::source::CredentialSource;
 use hplugin::credential::{CredentialPresenter, PluginCredentialDecl};
@@ -74,6 +76,7 @@ pub struct Plugin {
     credentials: PluginCredentialDecl,
     sources: Kind<Arc<dyn CredentialSource>>,
     backends: Kind<Arc<dyn CacheBackendFactory>>,
+    adapters: Kind<Arc<dyn Adapter>>,
 }
 
 impl Plugin {
@@ -141,6 +144,17 @@ impl Plugin {
         self.backends.add(backend, backend::serve);
         self
     }
+
+    /// A host, on which other plugins run. It has the name that its own [`info`](Adapter::info) says,
+    /// and a plugin can have several.
+    ///
+    /// A log line or a process of `start`, or of a call to a guest's component, is the guest's. A
+    /// thread or a task that the host starts itself works for the host.
+    #[must_use]
+    pub fn adapter(mut self, adapter: Arc<dyn Adapter>) -> Self {
+        self.adapters.add(adapter, host::serve);
+        self
+    }
 }
 
 impl std::fmt::Debug for Plugin {
@@ -159,7 +173,10 @@ pub(crate) fn plugin_name() -> Option<String> {
     connection.name.get().map(|name| (**name).to_owned())
 }
 
+/// What builds a library's own plugin.
 type Build = fn(CreateCx) -> anyhow::Result<Plugin>;
+/// What builds a guest's: it has the guest's files.
+type Starts = Arc<dyn Fn(CreateCx) -> anyhow::Result<Plugin> + Send + Sync>;
 type Says = fn(&mut Hello);
 
 /// A plugin as its library exports it.
@@ -247,14 +264,18 @@ pub trait Exported: 'static {
 pub struct Library<E>(PhantomData<E>);
 
 fn hello<E: Exported>() -> Hello {
-    let needs: Vec<&Feature> = E::DEF.needs.iter().map(|need| need.0).collect();
+    let mut hello = hello_of(E::SOFTWARE, E::DEF.needs);
+    (E::DEF.says)(&mut hello);
+    hello
+}
+
+fn hello_of(software: &str, needs: &[Need]) -> Hello {
+    let needs: Vec<&Feature> = needs.iter().map(|need| need.0).collect();
     #[expect(
         clippy::expect_used,
         reason = "the ledger is compiled in, and a test reads it; `heph` has no feature of a plugin's"
     )]
-    let mut hello = plugin_hello(E::SOFTWARE, &needs).expect("the hello of this build");
-    (E::DEF.says)(&mut hello);
-    hello
+    plugin_hello(software, &needs).expect("the hello of this build")
 }
 
 impl<E: Exported> link::Plugin for Library<E> {
@@ -264,7 +285,7 @@ impl<E: Exported> link::Plugin for Library<E> {
             ..PluginId::default()
         };
         let root = Arc::new(Root {
-            def: E::DEF,
+            of: Of::Library(E::DEF.build),
             opened: OnceLock::new(),
         });
         let route = move |arrived: session::Arrived<'_>| plugin::route(&root, arrived);
@@ -281,11 +302,30 @@ impl<E: Exported> link::Plugin for Library<E> {
     }
 }
 
-/// The plugin's root object, for one connection.
+/// The plugin's root object: for one connection, or for one guest of a host of the library's.
 struct Root {
-    def: PluginDef,
-    /// From `create` on. heph drops the root when it closes the connection.
+    of: Of,
+    /// From `create` on. heph drops the root when it closes the connection, or ends the guest.
     opened: OnceLock<Opened>,
+}
+
+/// Which plugin a [`Root`] is.
+#[derive(Clone)]
+enum Of {
+    /// The library's own.
+    Library(Build),
+    /// A guest. What is there once for the whole library is not its to change: which log lines are
+    /// sent, and who has the processes that no call says anything of.
+    Guest(Starts),
+}
+
+impl Root {
+    fn guest(starts: Starts) -> Self {
+        Self {
+            of: Of::Guest(starts),
+            opened: OnceLock::new(),
+        }
+    }
 }
 
 impl plugin::Plugin for Root {
@@ -295,18 +335,24 @@ impl plugin::Plugin for Root {
         cx: Cx,
     ) -> anyhow::Result<(pb::CreateReply, Refs)> {
         // First, so that heph hears why it fails, if it does. heph sends one `create` only.
-        let opened = self.opened.get_or_init(|| Opened::new(&cx));
+        let opened = self.opened.get_or_init(|| match self.of {
+            Of::Library(_) => Opened::new(&cx),
+            Of::Guest(_) => Opened::guest(&cx),
+        });
         let connection = opened.0.clone();
-        logs::install();
-        processes::install();
-        processes::share(&connection);
-        runs::install();
         let config = request.config.into_option();
         let config = config.context("CreateRequest.config")?;
-        if let Some(filter) = config.log_filter.as_option() {
-            logs::set_filter(filter)?;
+        // Its host has done all of this for a guest.
+        if let Of::Library(_) = self.of {
+            logs::install();
+            processes::install();
+            processes::share(&connection);
+            runs::install();
+            if let Some(filter) = config.log_filter.as_option() {
+                logs::set_filter(filter)?;
+            }
         }
-        let build = self.def.build;
+        let of = self.of.clone();
         let functions = Arc::new(function::Functions(connection.clone()));
         let heph = Has::new(cx.terms().features.clone());
         let create = CreateCx::from_pb(config, functions, Assets(connection.clone()), heph)?;
@@ -314,7 +360,10 @@ impl plugin::Plugin for Root {
         connection.name.get_or_init(|| name.clone());
         let to = connection.clone();
         let reply = move || {
-            let built = seam_panic::catch(|| build(create));
+            let built = seam_panic::catch(|| match of {
+                Of::Library(build) => build(create),
+                Of::Guest(starts) => starts(create),
+            });
             let built =
                 built.map_err(|panic| anyhow::anyhow!("panicked during create: {panic}"))?;
             // Here too: the author's code says what the components are, and drops those that heph
@@ -325,6 +374,9 @@ impl plugin::Plugin for Root {
     }
 
     fn set_log_filter(&self, request: pb::SetLogFilterRequest, _: Cx) {
+        if let Of::Guest(_) = self.of {
+            return;
+        }
         if let Err(why) = logs::set_filter(&request.filter) {
             tracing::warn!(error = %format!("{why:#}"), "heph's new log filter is not used");
         }

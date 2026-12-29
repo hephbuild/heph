@@ -5,6 +5,7 @@ pub(crate) mod backend;
 pub(crate) mod driver;
 pub(crate) mod function;
 pub(crate) mod hook;
+pub mod host;
 pub(crate) mod presenter;
 pub mod provider;
 pub(crate) mod runner;

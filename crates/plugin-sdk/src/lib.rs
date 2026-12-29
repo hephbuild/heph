@@ -14,6 +14,7 @@
 //! | presents credentials | [`CredentialPresenter`](credential::CredentialPresenter) | [`Plugin::presenter`] |
 //! | is a remote cache | [`CacheBackendFactory`](cache_backend::CacheBackendFactory) | [`Plugin::cache_backend`] |
 //! | hears of a build | [`Hook`](hook::Hook) | [`Plugin::hook`] |
+//! | runs other plugins | [`Adapter`](host::Adapter) | [`Plugin::adapter`] |
 //!
 //! For now only a plugin in heph's own tree can have a hook: the SDK doesn't
 //! name the events yet, because a new field in one would break an author's code.
@@ -36,6 +37,14 @@ pub mod cache_backend {
     pub use hplugin::cache_backend::{
         BackendContext, BackendDecl, BackendFailure, CacheBackend, CacheBackendFactory,
         FailureKind, HostRewrite, HttpsHost, OpenRequest, Opened,
+    };
+}
+
+/// Hosts, on which other plugins run.
+pub mod host {
+    pub use host_api::{
+        Adapter, AdapterInfo, ComponentKind, Components, Guest, GuestAsset, GuestCode, GuestFiles,
+        NoSuchFile, RequiresError, Revision,
     };
 }
 

@@ -8,7 +8,7 @@ use std::path::Path;
 use anyhow::Context as _;
 use hplugin_abi::agree::Switches;
 
-use super::{ComponentKind, HostedSource, PluginHost, RequiresShapeError};
+use super::{ComponentKind, HostedSource, PluginHost, RequiresError};
 use crate::engine::engine::{PluginInit, PluginParts};
 
 mod protocol_load;
@@ -35,7 +35,7 @@ impl PluginHost for NativeHost {
         // that manifest first: the message says so. The form before this one,
         // a version string, is refused where a manifest is parsed.
         let shape = || {
-            RequiresShapeError(format!(
+            RequiresError::Misshapen(format!(
                 "host.requires for {} must be an object like {{\"protocol\": [1, 1], \"needs\": \
                  []}}, with the lowest and the highest protocol number and the names of features, \
                  got {}. A manifest made for a newer heph may use a form this heph does not know; \
@@ -56,7 +56,7 @@ impl PluginHost for NativeHost {
     }
 
     fn requires_summary(&self) -> String {
-        "requires a range of protocol numbers".to_owned()
+        protocol_load::speaks(&self.switches)
     }
 
     fn instantiate(&self, init: &PluginInit, source: HostedSource) -> anyhow::Result<PluginParts> {
@@ -111,10 +111,8 @@ impl crate::engine::Engine {
         }
         let init = self.plugin_init_payload(&name);
         let (requires, parts) = protocol_load::probe(&init, library, options)?;
-        let kinds: Vec<&'static str> = super::returned_kinds(&parts)
-            .into_iter()
-            .map(ComponentKind::key)
-            .collect();
+        let kinds = parts.kinds().into_iter().map(ComponentKind::key);
+        let kinds: Vec<&'static str> = kinds.collect();
         // A manifest needs at least one entry, and a credential declaration
         // is no entries kind: it rides with a component.
         if kinds.is_empty() {
@@ -157,8 +155,9 @@ mod tests {
         ] {
             let err = check(value).unwrap_err();
             let shape = err
-                .downcast_ref::<RequiresShapeError>()
+                .downcast_ref::<RequiresError>()
                 .expect("a typed shape error");
+            assert!(matches!(shape, RequiresError::Misshapen(_)));
             assert_eq!(
                 shape.to_string(),
                 format!(

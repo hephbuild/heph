@@ -20,6 +20,7 @@ mod hold;
 pub mod host;
 mod kinds;
 pub mod load;
+mod loaded_parts;
 pub mod logs;
 pub mod parts;
 pub mod processes;

@@ -103,12 +103,14 @@ pub struct PluginParts {
     /// Remote cache backends, each serving the URI schemes it declares.
     pub cache_backends: Vec<Arc<dyn hplugin::cache_backend::CacheBackendFactory>>,
     /// Hosts that run manifest plugins' entries, each reachable as
-    /// `<plugin>.<local>`. Only a builtin may return them: a plugin loaded
-    /// from a manifest that does is refused.
+    /// `<plugin>.<local>`. All hosts of one plugin come from one host of its
+    /// own, so that there is one chain of hosts below each.
     pub hosts: Vec<HostDef>,
     /// What has to live for as long as the engine may use the plugin, opaque
     /// to it. Dropped once the engine has ended, after its runners' shutdowns:
-    /// a native library's ends the processes the library started.
+    /// a native library's ends the processes the library started. They are
+    /// dropped in no order, so what a guest needs its host for, to end itself,
+    /// is in the guest's own.
     pub holds: Vec<Arc<dyn std::any::Any + Send + Sync>>,
     /// The kinds of which this heph and the plugin cannot share components,
     /// each once, and why: whoever names such a component is told.

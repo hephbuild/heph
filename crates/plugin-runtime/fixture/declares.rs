@@ -88,6 +88,7 @@ fn opts_into_nothing() -> Plugin {
         .presenter(it.clone())
         .source(it.clone())
         .cache_backend(it)
+        .adapter(Arc::new(super::hosts::Here))
 }
 
 /// Logs the plugin's name as it says its own, once another one of its kind is there too: then both

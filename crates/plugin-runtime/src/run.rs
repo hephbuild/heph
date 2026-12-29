@@ -170,8 +170,8 @@ pub(crate) async fn run(
     let unknown_event = ours.unknown_event.get().is_some();
     // Nothing but the plugin can be at fault for it.
     let refused = || {
-        let plugin = &caller.plugin;
-        format!("plugin `{plugin}`: driver `{name}` answered `run` with what heph does not take")
+        let who = caller.who();
+        format!("{who}: driver `{name}` answered `run` with what heph does not take")
     };
     let features = caller.open.line().features();
     let ended = answer.and_then(|reply| run_reply_from_pb(reply, features).with_context(refused));

@@ -1,6 +1,6 @@
 use crate::load;
 use anyhow::Context as _;
-use hengine::engine::plugin_host::{linked_parts, returned_kinds};
+use hengine::engine::plugin_host::linked_parts;
 use plugin_runtime::load::{linked, linked_required};
 use plugin_sdk::{Exported, Library};
 use serde_json::{Map, Value, json};
@@ -28,7 +28,7 @@ pub fn release_manifest<E: Exported>(
         load.options.insert((*name).into(), (*value).into());
     }
     let parts = linked_parts("it", linked::<Library<E>>(&load, runtime)?)?;
-    let kinds = returned_kinds(&parts).into_iter();
+    let kinds = parts.kinds().into_iter();
     let entries: Map<_, _> = kinds.map(|k| (k.key().to_owned(), "lib".into())).collect();
     let requires = linked_required::<Library<E>>()?.to_json();
     let is = json!({"entries": entries, "requires": requires});
