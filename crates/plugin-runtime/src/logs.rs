@@ -357,7 +357,8 @@ impl LiveRedactions {
 
 /// `secret` as a log line may hold it between quotes, where that is not
 /// `secret` itself: as Rust's `Debug` writes it, which is how a plugin's SDK
-/// renders a text or debug field, and as JSON does, when that differs.
+/// renders a text or debug field, and as JSON does, when that differs. And as a URL holds it, which
+/// an HTTP client's error quotes.
 fn escaped_forms(secret: &str) -> Vec<String> {
     let unquoted = |quoted: String| -> Option<String> {
         let inner = quoted.strip_prefix('"')?.strip_suffix('"')?;
@@ -370,7 +371,25 @@ fn escaped_forms(secret: &str) -> Vec<String> {
     {
         forms.push(json);
     }
+    forms.extend(percent_encoded(secret));
     forms
+}
+
+/// `secret` as a part of a URL, with everything encoded that is not always plain there (RFC 3986,
+/// 2.3). `None` if that is nothing.
+fn percent_encoded(secret: &str) -> Option<String> {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"-._~".contains(&b);
+    if secret.bytes().all(plain) {
+        return None;
+    }
+    let mut encoded = String::with_capacity(secret.len() * 3);
+    for b in secret.bytes() {
+        match plain(b) {
+            true => encoded.push(char::from(b)),
+            false => encoded.push_str(&format!("%{b:02X}")),
+        }
+    }
+    Some(encoded)
 }
 
 fn live_redactions() -> &'static RwLock<LiveRedactions> {
@@ -390,10 +409,10 @@ fn live_redactions() -> &'static RwLock<LiveRedactions> {
 /// ([`rotate_log_redaction`]).
 ///
 /// Best-effort, as the run log's tee is: each event is scrubbed whole, so a
-/// secret a plugin splits across two events, or transforms (base64, a
-/// URL-encoding), passes through. Two transforms do not: a value is also
-/// scrubbed as Rust's `Debug` escapes it, which is how the SDK renders a
-/// field, and as JSON does. Escaped twice (the `Debug` of a JSON text holding
+/// secret a plugin splits across two events, or transforms (base64), passes
+/// through. Three transforms do not: a value is also scrubbed as Rust's
+/// `Debug` escapes it, which is how the SDK renders a field, as JSON does,
+/// and percent-encoded, as a URL holds it. Escaped twice (the `Debug` of a JSON text holding
 /// it), it passes through. So does a line forwarded before the value was added, such as a
 /// source plugin logging the material it is about to return.
 pub fn add_log_redaction<'a>(key: &str, values: impl IntoIterator<Item = &'a str>) {
@@ -468,7 +487,10 @@ pub fn log_redaction_holds(value: &str) -> bool {
             .contains(value)
 }
 
-fn live_needles() -> Option<Arc<Needles>> {
+/// The scrubber over the live redaction set ([`add_log_redaction`]), `None` when it is empty. Its
+/// values are those that heph knows as secrets, whoever has them, so the engine blanks what it says
+/// of a failure with it too. It is another one after each change of the set.
+pub fn live_needles() -> Option<Arc<Needles>> {
     live_redactions()
         .read()
         .unwrap_or_else(PoisonError::into_inner)
@@ -1015,6 +1037,16 @@ mod tests {
                 "{secret:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_secret_in_a_url_is_scrubbed() {
+        super::add_log_redaction("plugtest-url", ["ab+cd/ef==ü-url"]);
+        let needles = super::live_needles();
+        let url = "https://h/?t=ab%2Bcd%2Fef%3D%3D%C3%BC-url&x=1";
+        let shown = super::scrub(needles.as_ref(), url);
+        assert_eq!(shown, "https://h/?t=[redacted]&x=1");
+        assert_eq!(super::percent_encoded("A-z_0.9~"), None);
     }
 
     /// The escaped forms leave with their secret, evicted or rotated out,

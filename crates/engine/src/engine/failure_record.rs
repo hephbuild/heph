@@ -90,6 +90,15 @@ impl Scrub {
         self.extend(other.values.iter().cloned());
     }
 
+    /// Also scrub what `live`, the process's own table of secrets
+    /// ([`live_needles`](hplugin_runtime::logs::live_needles)), scrubs. In one
+    /// scrubber with the rest, so a value that begins like a longer one of
+    /// the other set leaves no half of it behind.
+    pub(crate) fn extend_live(&mut self, live: Option<&Needles>) {
+        let values = live.into_iter().flat_map(Needles::values);
+        self.extend(values.map(|v| String::from_utf8_lossy(v).into_owned()));
+    }
+
     /// The values scrubbed.
     pub(crate) fn values(&self) -> impl Iterator<Item = &str> {
         self.values.iter().map(String::as_str)

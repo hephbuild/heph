@@ -65,6 +65,7 @@ mod driver_dep_address;
 mod endpoints;
 mod engine_core;
 mod engine_sanity;
+mod event_secrets;
 mod execrunner;
 mod execrunner_declared;
 mod failure_events;

@@ -3232,15 +3232,18 @@ A source command that fails has its **stderr recorded**: the failure keeps its
 last 20 lines (at most 4 KiB, saying how many earlier lines are not shown), and
 that tail reaches everything the failure does — the message, `run --json`,
 `diagnostic.json` and the session's events. It is scrubbed as above, but a
-command that prints a secret it was not handed by heph (its own vendor token,
-say) has it recorded. Its stdout is the credential and is never recorded.
+command that prints a secret heph never held (its own vendor token, say) has it
+recorded. Its stdout is the credential and is never recorded.
 
-One residual is accepted (E11): when a credential's source is a **target** (a
-producer), the credentials that target itself declares (`credentials = [...]`
-on the producer) are scrubbed from the producer's own records and log, not from
-the consumer's. A consumer whose failure or log quotes the producer's
-credentials shows them unscrubbed. The producer's material, what the credential
-presents, is scrubbed as usual; only the producer's own identity is not.
+**What a failure or an event says is scrubbed of every secret heph knows**, not
+only of the failing target's: the material of every target of the request, and
+the process's live set (below), which has a remote cache's too. A target can
+quote what another one wrote down, a provider what it read by itself, and a
+cache's login command the token that has lapsed. It is done before the text is
+cut or put on one line. One residual is accepted (E11): a **log** is scrubbed of
+its own target's credentials only. When a credential's source is a target (a
+producer), a consumer whose log prints the credentials that the producer itself
+declares shows them unscrubbed.
 
 **A plugin's log lines are scrubbed too.** A cdylib plugin's `tracing` reaches
 the host through its log sink, and a presenter, a source or a driver in one
@@ -3272,7 +3275,8 @@ It is best-effort by construction, and that is stated rather than hidden:
   a byte stream cannot remove `"1"` without corrupting every number a build
   prints.
 - A secret the target *transformed* — base64, URL-encoded, split across lines —
-  passes through.
+  passes through. The live set, and so a plugin's log line, a failure and an
+  event, also has a value as `Debug`, JSON and a URL escape it.
 - Only material **fields** are scrubbed, not the contents of a presented *file*.
   A path is not a secret and redacting it would mangle ordinary output. So a
   target that `cat`s its own kubeconfig does put that token in `log.txt`; the

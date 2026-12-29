@@ -3313,20 +3313,16 @@ async fn primed<T>(
 }
 
 /// `e`'s record against `culprit`, entered through `entry` and reached by
-/// `path`, met at `addr`: compacted, with its suggestions and its
-/// declaration's location, as every box and `--json` read it.
+/// `path`: compacted, with its suggestions and its declaration's location, as
+/// every box and `--json` read it.
 fn culprit_record(
     rs: &RequestState,
-    addr: &Addr,
     e: &anyhow::Error,
     culprit: &Culprit,
     entry: &Addr,
     path: &[Addr],
 ) -> hcore::failure::FailureRecord {
-    let scrub = match culprit.target() {
-        Some(c) => rs.scrub_for(&[addr, entry, c]),
-        None => rs.scrub_for(&[addr, entry]),
-    };
+    let scrub = rs.data.known_scrub();
     let mut record = crate::engine::failure_record::compact(e, culprit, entry, &scrub);
     if let Culprit::Target(c) = culprit {
         record = crate::engine::not_found::suggest(rs, record, c, e, &scrub);
@@ -3376,7 +3372,7 @@ pub async fn failure_record_of(
     prime_not_found(engine, rs, addr, e).await;
     let (culprit, entry) = blame(addr, e);
     let path = rs.culprit_path(&entry);
-    culprit_record(rs, addr, e, &culprit, &entry, &path)
+    culprit_record(rs, e, &culprit, &entry, &path)
 }
 
 /// [`failure_record_of`] for a failure a walk met at no target: scanning a
@@ -3408,13 +3404,13 @@ pub(crate) fn gap_record(
     if let Some(addr) = at {
         let (culprit, entry) = blame(addr, e);
         let own = culprit.target() == Some(addr);
-        return (culprit_record(rs, addr, e, &culprit, &entry, &[]), own);
+        return (culprit_record(rs, e, &culprit, &entry, &[]), own);
     }
     let (culprit, entry) = named_culprit(e);
     match (&culprit, entry) {
-        (Some(c), Some(entry)) => (culprit_record(rs, entry, e, c, entry, &[]), false),
+        (Some(c), Some(entry)) => (culprit_record(rs, e, c, entry, &[]), false),
         _ => {
-            let scrub = rs.scrub_for(&[]);
+            let scrub = rs.data.known_scrub();
             let record =
                 crate::engine::failure_record::compact_as(e, culprit.as_ref(), None, &scrub);
             (record, culprit.is_none())
@@ -3498,7 +3494,7 @@ fn record_culprit_ref(
     // Compacted once, here, for the claim's winner only: the one choke point
     // where a failure is scrubbed and bounded (D7b, I7).
     let record = unclaimed.then(|| {
-        let mut record = culprit_record(rs, addr, e, &culprit, &entry, &path);
+        let mut record = culprit_record(rs, e, &culprit, &entry, &path);
         if let Some(fetch) = &fetch
             && let Some(engine) = rs.data.engine.upgrade()
         {

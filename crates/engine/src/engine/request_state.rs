@@ -862,10 +862,26 @@ struct Scrubs {
     /// Which of `by_addr`'s values are which refreshed credential's
     /// ([`RequestState::rotate_scrub`]); empty until a refresh.
     history: FxHashMap<Addr, hdriver_support::redact::MaterialHistory>,
-    /// Every value of `by_addr` together, with its scrubber: built by the
-    /// first failure event after a change, dropped by the next change
-    /// (FQ-15).
-    all: Option<Arc<crate::engine::failure_record::Scrub>>,
+    /// [`RequestStateData::known_scrub`]'s: built by the first failure after
+    /// a change, dropped by the next change of `by_addr` (FQ-15).
+    all: Option<KnownScrub>,
+}
+
+/// Every value of [`Scrubs::by_addr`] together and those of `live`, with
+/// their scrubber.
+#[derive(Clone)]
+struct KnownScrub {
+    /// The process's table as it was when this was built: another one once it
+    /// has changed.
+    live: Option<Arc<hdriver_support::redact::Needles>>,
+    scrub: Arc<crate::engine::failure_record::Scrub>,
+}
+
+impl KnownScrub {
+    /// Whether it still has what `live` has.
+    fn has(&self, live: Option<&Arc<hdriver_support::redact::Needles>>) -> bool {
+        self.live.as_ref().map(Arc::as_ptr) == live.map(Arc::as_ptr)
+    }
 }
 
 /// A culprit met under a remote cache credential's fetch: its failure, and
@@ -3445,25 +3461,41 @@ impl RequestState {
 }
 
 impl RequestStateData {
-    /// `text`, an event's `error`, scrubbed of every value any target of
-    /// this request was handed to scrub, and within the record's message
-    /// cap (I7). Every value, not only the failing target's: the text of a
-    /// skipped or stopped end is another target's chain. Events reach
-    /// `events.ndjson`, the session store and hook plugins, so none carries
-    /// a text this has not seen. Called on the failure path only.
+    /// Every secret heph knows: what any target of this request was handed to
+    /// scrub, and the credential material this process holds
+    /// ([`live_needles`](hplugin_runtime::logs::live_needles)), a remote
+    /// cache's included, which no target is handed. What a failure says goes
+    /// through it before anything cuts or escapes the text: a target can
+    /// quote a secret that another one wrote down, and a provider one that it
+    /// read by itself.
+    ///
+    /// Called on the failure path only, and built once until a secret comes
+    /// or goes.
+    pub(crate) fn known_scrub(&self) -> Arc<crate::engine::failure_record::Scrub> {
+        let live = hplugin_runtime::logs::live_needles();
+        let scrubs = &mut *self.scrubs.lock();
+        if let Some(known) = scrubs.all.as_ref().filter(|k| k.has(live.as_ref())) {
+            return Arc::clone(&known.scrub);
+        }
+        let mut all = crate::engine::failure_record::Scrub::default();
+        for s in scrubs.by_addr.values() {
+            all.extend_from(s);
+        }
+        all.extend_live(live.as_deref());
+        let scrub = Arc::new(all);
+        scrubs.all = Some(KnownScrub {
+            live,
+            scrub: Arc::clone(&scrub),
+        });
+        scrub
+    }
+
+    /// `text`, an event's `error`, scrubbed of every secret heph knows
+    /// ([`Self::known_scrub`]), and within the record's message cap (I7).
+    /// Events reach `events.ndjson`, the session store and hook plugins, so
+    /// none carries a text this has not seen.
     pub(crate) fn scrub_event_text(&self, text: &str) -> String {
-        let all = {
-            let scrubs = &mut *self.scrubs.lock();
-            let by_addr = &scrubs.by_addr;
-            Arc::clone(scrubs.all.get_or_insert_with(|| {
-                let mut all = crate::engine::failure_record::Scrub::default();
-                for s in by_addr.values() {
-                    all.extend_from(s);
-                }
-                Arc::new(all)
-            }))
-        };
-        crate::engine::failure_record::scrub_line(text, &all)
+        crate::engine::failure_record::scrub_line(text, &self.known_scrub())
     }
 
     /// Fan a fully-built event out to every registered hook and the event
@@ -4004,7 +4036,9 @@ mod tests {
         let built = rs.data.scrubs.lock().all.clone().expect("built");
         assert_eq!(rs.data.scrub_event_text(text), "[redacted] secret-of-b");
         let again = rs.data.scrubs.lock().all.clone().expect("kept");
-        assert!(Arc::ptr_eq(&built, &again), "built once");
+        // Another test of this process may have added a secret of its own.
+        let same = Arc::ptr_eq(&built.scrub, &again.scrub);
+        assert!(same || !built.has(again.live.as_ref()), "built once");
         rs.add_scrub(&addr("b"), ["secret-of-b".to_owned()]);
         assert_eq!(rs.data.scrub_event_text(text), "[redacted] [redacted]");
         Ok(())
