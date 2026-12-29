@@ -588,7 +588,7 @@ pub(crate) fn auth_warning(
 ) -> String {
     let (reason, condensed) = match refusal_reason(e) {
         Some(reason) => (reason, true),
-        None => one_line(&chain_without_marker(e)),
+        None => scrubbed_line(&chain_without_marker(e)),
     };
     let mut msg = format!(
         "remote cache {cache:?}: authentication failed ({reason}); \
@@ -612,6 +612,26 @@ pub(crate) fn auth_warning(
         }
     }
     msg
+}
+
+/// The one-line warning for the first failure of a cache at `op` that is not
+/// an auth failure.
+///
+/// `chain_message` is the cause chain with each cause once, no backtrace
+/// (`{e:?}` would dump the full `Caused by:` ladder plus a process backtrace);
+/// `scrubbed_line` keeps a response body it carries from taking over the
+/// warning. The whole chain goes to debug.
+fn unavailable_warning(op: &str, e: &anyhow::Error) -> String {
+    let (detail, cut) = scrubbed_line(&hcore::hmemoizer::chain_message(e));
+    let more = if cut {
+        " (HEPH_LOG=debug shows the full error)"
+    } else {
+        ""
+    };
+    format!(
+        "remote cache unavailable, skipping it for {op}: {detail}{more}. Further errors for \
+         this cache are suppressed."
+    )
 }
 
 /// How to sign a plugin cache's requests: name a credential yielding one of
@@ -760,6 +780,13 @@ const UNSIGNED_PLUGIN_HINT: &str = " The cache has no `credential:`, so its requ
 /// reason parser does not recognize (a proxy's HTML page) can be kilobytes.
 const WARNING_DETAIL_MAX_CHARS: usize = 300;
 
+/// [`one_line`] of a text scrubbed of the secrets this process holds, before
+/// the cut can halve one: a store, a backend or a login command may quote the
+/// credential it refuses. For where no request is at hand to say what it knows.
+pub(crate) fn scrubbed_line(text: &str) -> (String, bool) {
+    one_line(&crate::engine::failure_record::scrub_live(text))
+}
+
 /// `text` on one line, cut to [`WARNING_DETAIL_MAX_CHARS`] with a trailing `…`;
 /// and whether anything was cut.
 pub(crate) fn one_line(text: &str) -> (String, bool) {
@@ -793,7 +820,7 @@ fn refusal_reason(e: &anyhow::Error) -> Option<String> {
     let last = e.chain().last()?.to_string();
     let reason = json_reason(&last).or_else(|| xml_reason(&last))?;
     // Collapse the body's line breaks and indentation: the warning is one line.
-    Some(one_line(&reason).0)
+    Some(scrubbed_line(&reason).0)
 }
 
 fn json_reason(text: &str) -> Option<String> {
@@ -1097,21 +1124,7 @@ impl ConfiguredCache {
             return;
         }
         if !self.health.warned.swap(true, Ordering::Relaxed) {
-            // `chain_message` is the cause chain with each cause once, no
-            // backtrace (`{e:?}` would dump the full `Caused by:` ladder plus a
-            // process backtrace); `one_line` keeps a response body it carries
-            // from taking over the warning. The whole chain goes to debug.
-            let (detail, cut) = one_line(&hcore::hmemoizer::chain_message(e));
-            let more = if cut {
-                " (HEPH_LOG=debug shows the full error)"
-            } else {
-                ""
-            };
-            warn!(
-                cache = %self.def.name,
-                op,
-                "remote cache unavailable, skipping it for {op}: {detail}{more}. Further errors for this cache are suppressed.",
-            );
+            warn!(cache = %self.def.name, op, "{}", unavailable_warning(op, e));
             debug!(
                 cache = %self.def.name,
                 op,
@@ -4282,6 +4295,30 @@ mod tests {
             "<Message>only</Message>",
         ] {
             assert_eq!(reason(innermost), None, "{innermost:?}");
+        }
+    }
+
+    /// A store or a backend quotes the credential it refused, in its error or in the body of its
+    /// answer. The last one is where the text is cut, at 300 characters.
+    #[test]
+    fn no_warning_of_a_cache_quotes_its_secret() {
+        const SECRET: &str = "refused-cache-secret";
+        hplugin_runtime::logs::add_log_redaction("cache-warnings", [SECRET]);
+        let auth = |text: String| {
+            let e = BackendFailure::auth(anyhow::Error::msg(text));
+            auth_warning("main", &e, None, &Unsigned::No)
+        };
+        let cut = format!("{} {SECRET}", "x".repeat(285));
+        for warning in [
+            auth(format!("no access with {SECRET}")),
+            auth(format!(r#"{{"error":"no access with {SECRET}"}}"#)),
+            auth(format!("<Code>no access with {SECRET}</Code>")),
+            auth(cut.clone()),
+            unavailable_warning("read", &anyhow::Error::msg(format!("bad {SECRET}"))),
+            unavailable_warning("read", &anyhow::Error::msg(cut)),
+        ] {
+            assert!(!warning.contains("refused-cache"), "{warning}");
+            assert!(warning.contains("[redacted]"), "{warning}");
         }
     }
 

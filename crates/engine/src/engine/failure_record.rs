@@ -141,6 +141,15 @@ fn scrub_text<'s>(needles: Option<&Arc<Needles>>, s: &'s str) -> Cow<'s, str> {
     Cow::Owned(redact_str(needles, s))
 }
 
+/// `s` scrubbed of the credential material this process holds
+/// ([`live_needles`](hplugin_runtime::logs::live_needles)), where there is no
+/// request, whose own values
+/// [`known_scrub`](crate::engine::request_state::RequestStateData::known_scrub)
+/// has too.
+pub(crate) fn scrub_live(s: &str) -> Cow<'_, str> {
+    scrub_text(hplugin_runtime::logs::live_needles().as_ref(), s)
+}
+
 /// What a `warn` or louder log line on a target's failure path prints for
 /// `e` (P21): its chain scrubbed of `scrub`, then on one line (control
 /// escaped) and within the record's message cap — the order [`compact`]
