@@ -774,6 +774,12 @@ pub(crate) fn scrubbed_line(text: &str) -> (String, bool) {
     one_line(&crate::engine::failure_record::scrub_live(text))
 }
 
+/// `e`'s whole cause chain, for a line at debug. `HEPH_LOG` shows that to a person, and writes it to
+/// a log that they may send on, so it is scrubbed as [`scrubbed_line`].
+fn scrubbed_chain(e: &anyhow::Error) -> String {
+    crate::engine::failure_record::scrub_live(&hcore::hmemoizer::chain_message(e)).into_owned()
+}
+
 /// `text` on one line, cut to [`WARNING_DETAIL_MAX_CHARS`] with a trailing `…`;
 /// and whether anything was cut.
 pub(crate) fn one_line(text: &str) -> (String, bool) {
@@ -1104,7 +1110,7 @@ impl ConfiguredCache {
                 debug!(
                     cache = %self.def.name,
                     op,
-                    error = %hcore::hmemoizer::chain_message(e),
+                    error = %scrubbed_chain(e),
                     "remote cache authentication failure",
                 );
             }
@@ -1115,7 +1121,7 @@ impl ConfiguredCache {
             debug!(
                 cache = %self.def.name,
                 op,
-                error = %hcore::hmemoizer::chain_message(e),
+                error = %scrubbed_chain(e),
                 "remote cache unavailable",
             );
         }
@@ -1886,7 +1892,10 @@ impl RemoteCacheSet {
             let latency = match probed {
                 Ok(d) => d,
                 Err(e) => {
-                    warn!(cache = %c.def.name, error = ?e, "remote cache latency probe failed");
+                    let cache = &c.def.name;
+                    let (error, _) = scrubbed_line(&hcore::hmemoizer::chain_message(&e));
+                    warn!(%cache, error, "remote cache latency probe failed");
+                    debug!(%cache, error = %scrubbed_chain(&e), "remote cache latency probe failed");
                     None
                 }
             };
@@ -2844,7 +2853,9 @@ impl Engine {
         match self.upload_to_remote_inner(addr, hashin).await {
             Ok(stored) => stored,
             Err(e) => {
-                warn!(error = ?e, %addr, "remote cache upload failed");
+                let (error, _) = scrubbed_line(&hcore::hmemoizer::chain_message(&e));
+                warn!(error, %addr, "remote cache upload failed");
+                debug!(error = %scrubbed_chain(&e), %addr, "remote cache upload failed");
                 false
             }
         }
@@ -4286,6 +4297,78 @@ mod tests {
         ] {
             assert!(!warning.contains("refused-cache"), "{warning}");
             assert!(warning.contains("[redacted]"), "{warning}");
+        }
+    }
+
+    /// The lines themselves, as the log has them: at debug too, which `HEPH_LOG` shows to a person.
+    #[tokio::test]
+    async fn no_log_line_of_a_cache_quotes_its_secret() {
+        const SECRET: &str = "logged-cache-secret";
+        struct QuotingBackend;
+        #[async_trait]
+        impl stub::StreamStub for QuotingBackend {
+            async fn open_read(
+                &self,
+                _key: &str,
+            ) -> anyhow::Result<Option<Pin<Box<dyn AsyncRead + Send>>>> {
+                anyhow::bail!("no read with {SECRET}")
+            }
+            async fn open_write(
+                &self,
+                _key: &str,
+            ) -> anyhow::Result<Pin<Box<dyn AsyncWrite + Send>>> {
+                anyhow::bail!("no write with {SECRET}")
+            }
+            async fn exists(&self, _key: &str) -> anyhow::Result<bool> {
+                anyhow::bail!("no look with {SECRET}")
+            }
+            async fn list_names(&self, _prefix: &str) -> anyhow::Result<Vec<String>> {
+                anyhow::bail!("no list with {SECRET}")
+            }
+        }
+
+        hplugin_host::logs::add_log_redaction("cache-log-lines", [SECRET]);
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
+        // The upload fails before it has a cache, and says the path that it could not make.
+        let home = dir.path().join(SECRET);
+        let engine = engine_with_set(&home, set_with(Arc::new(QuotingBackend), home.clone()));
+        engine
+            .cache_locally(&never(), &addr(), "h", Vec::new(), false)
+            .await
+            .expect("cache_locally");
+        let cache = engine.home.join("cache");
+        std::fs::create_dir_all(&cache).expect("a directory");
+        std::fs::write(cache.join("remote-tmp"), "a file").expect("block the temps");
+
+        let debug = tracing_subscriber::filter::LevelFilter::DEBUG;
+        let lines = async {
+            let caches = &engine.remote_caches;
+            caches.measure_latency().await;
+            engine.upload_to_remote(&addr(), "h").await;
+            let cache = caches.caches.first().expect("one cache");
+            let refused = || anyhow::anyhow!("no access with {SECRET}");
+            cache.note_err("read", &refused());
+            cache.note_err("read", &BackendFailure::auth(refused()));
+        };
+        let ((), log) = crate::engine::result::tests::capture_logs(debug, lines).await;
+
+        let leaks: Vec<_> = log.lines().filter(|l| l.contains(SECRET)).collect();
+        assert!(leaks.is_empty(), "{leaks:#?}");
+        for (level, said) in [
+            ("WARN", "remote cache latency probe failed"),
+            ("DEBUG", "remote cache latency probe failed"),
+            ("WARN", "remote cache upload failed"),
+            ("DEBUG", "remote cache upload failed"),
+            ("WARN", "remote cache unavailable"),
+            ("DEBUG", "remote cache unavailable"),
+            ("WARN", "authentication failed"),
+            ("DEBUG", "remote cache authentication failure"),
+        ] {
+            let line = log
+                .lines()
+                .find(|l| l.contains(level) && l.contains(said))
+                .unwrap_or_else(|| panic!("no {level} line says {said:?}: {log}"));
+            assert!(line.contains("[redacted]"), "{line}");
         }
     }
 
