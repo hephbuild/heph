@@ -1852,9 +1852,9 @@ dependencies = [
  "plugin-go",
  "plugin-k8s",
  "plugin-oci",
- "plugin-test-fixture",
  "plugin-sdk",
  "plugin-store",
+ "plugin-test-fixture",
  "plugin-testkit",
  "proc",
  "serde_json",
@@ -1980,8 +1980,8 @@ dependencies = [
  "plugin-abi",
  "plugin-buildfile",
  "plugin-exec",
- "plugin-runtime",
  "plugin-query",
+ "plugin-runtime",
  "plugin-sdk",
  "plugin-store",
  "proc",
@@ -2789,10 +2789,10 @@ dependencies = [
  "plugin-archive",
  "plugin-buildfile",
  "plugin-exec",
- "plugin-runtime",
  "plugin-http",
  "plugin-nix",
  "plugin-query",
+ "plugin-runtime",
  "plugin-sdk",
  "pprof",
  "proc",
@@ -5297,8 +5297,8 @@ dependencies = [
  "once_cell",
  "plugin",
  "plugin-buildfile",
- "plugin-runtime",
  "plugin-query",
+ "plugin-runtime",
  "proc",
  "rustc-hash",
  "serde",
@@ -5366,6 +5366,13 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "plugin-example"
+version = "0.1.0"
+dependencies = [
+ "plugin-sdk",
 ]
 
 [[package]]
@@ -5528,49 +5535,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "plugin-runtime"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "base64 0.22.1",
- "buffa",
- "builtins",
- "config",
- "core",
- "driver-bridge",
- "driver-support",
- "engine",
- "execrunner",
- "futures",
- "hex",
- "libc",
- "libloading",
- "log",
- "model",
- "plugin",
- "plugin-abi",
- "plugin-buildfile",
- "plugin-exec",
- "plugin-runtime",
- "plugin-link-native",
- "plugin-sdk",
- "plugin-store",
- "proc",
- "sandboxfuse",
- "semver",
- "serde",
- "serde_json",
- "serde_yaml",
- "tempfile",
- "tokio",
- "tracing",
- "tracing-core",
- "tracing-subscriber",
- "walk",
-]
-
-[[package]]
 name = "plugin-http"
 version = "0.1.0"
 dependencies = [
@@ -5710,6 +5674,98 @@ dependencies = [
 ]
 
 [[package]]
+name = "plugin-runtime"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.22.1",
+ "buffa",
+ "builtins",
+ "config",
+ "core",
+ "driver-bridge",
+ "driver-support",
+ "engine",
+ "execrunner",
+ "futures",
+ "hex",
+ "libc",
+ "libloading",
+ "log",
+ "model",
+ "plugin",
+ "plugin-abi",
+ "plugin-buildfile",
+ "plugin-exec",
+ "plugin-link-native",
+ "plugin-runtime",
+ "plugin-sdk",
+ "plugin-store",
+ "proc",
+ "sandboxfuse",
+ "semver",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-core",
+ "tracing-subscriber",
+ "walk",
+]
+
+[[package]]
+name = "plugin-sdk"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "buffa",
+ "core",
+ "driver-support",
+ "execrunner",
+ "futures",
+ "hex",
+ "libc",
+ "log",
+ "model",
+ "pin-project-lite",
+ "plugin",
+ "plugin-abi",
+ "proc",
+ "serde_json",
+ "sha2 0.11.1",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-core",
+ "tracing-log",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "plugin-store"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "archive",
+ "core",
+ "fetch",
+ "flate2",
+ "hex",
+ "lock",
+ "plugin",
+ "rustix",
+ "sha2 0.11.1",
+ "tar",
+ "tracing",
+ "zip",
+ "zstd",
+]
+
+[[package]]
 name = "plugin-test-fixture"
 version = "0.1.0"
 dependencies = [
@@ -5751,66 +5807,10 @@ dependencies = [
  "plugin-abi",
  "plugin-devenv",
  "plugin-oci",
- "plugin-test-fixture",
  "plugin-sdk",
+ "plugin-test-fixture",
  "serde_json",
  "serde_yaml",
-]
-
-[[package]]
-name = "plugin-sdk"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "buffa",
- "core",
- "driver-support",
- "execrunner",
- "futures",
- "hex",
- "libc",
- "log",
- "model",
- "pin-project-lite",
- "plugin",
- "plugin-abi",
- "proc",
- "serde_json",
- "sha2 0.11.1",
- "tempfile",
- "tokio",
- "tracing",
- "tracing-core",
- "tracing-log",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "plugin-example"
-version = "0.1.0"
-dependencies = [
- "plugin-sdk",
-]
-
-[[package]]
-name = "plugin-store"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "archive",
- "core",
- "fetch",
- "flate2",
- "hex",
- "lock",
- "plugin",
- "rustix",
- "sha2 0.11.1",
- "tar",
- "tracing",
- "zip",
- "zstd",
 ]
 
 [[package]]
@@ -5822,9 +5822,9 @@ dependencies = [
  "core",
  "engine",
  "plugin",
+ "plugin-example",
  "plugin-runtime",
  "plugin-sdk",
- "plugin-example",
  "serde_json",
  "tempfile",
  "tokio",

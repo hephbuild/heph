@@ -909,25 +909,19 @@ fn listener_workspace(
         .with_managed_driver(Box::new(
             heph::pluginexec::Driver::new_bash().with_host_path(),
         ))
-        .with_plugin(PLUGIN, move |_| {
-            let mut parts = heph::engine::PluginParts::default()
-                .with_presenters(vec![Arc::new(Listening), Arc::new(Calling)]);
-            // As the host holds a cdylib's runner: exported through the SDK
-            // and wrapped by the host, so its answer crosses the seam.
-            parts
-                .runners
-                .push(Arc::new(hplugin_stabby::runner::PluginRunner::new(
-                    "switched".to_string(),
-                    hplugin_sdk::stabby::make_dyn_runner(Arc::new(Switched(Arc::clone(&on)))),
-                )));
-            Ok(parts)
+        .with_plugin(PLUGIN, move |init| {
+            // As heph holds a library's runner, so its answer crosses the seam.
+            // The presenters are heph's own calls.
+            let parts = plugin_testkit::parts(PLUGIN, &init.root, &init.home, |_| {
+                Ok(plugin_testkit::Plugin::new().runner(Arc::new(Switched(on))))
+            })?;
+            Ok(parts.with_presenters(vec![Arc::new(Listening), Arc::new(Calling)]))
         })
         // The runner is what the oci cdylib hands the host; in process it
         // joins the plugin's parts.
-        .with_plugin("oci", move |init| {
+        .with_plugin("oci", move |_| {
             let mut parts = heph::engine::PluginParts::default().with_managed_driver(Box::new(
-                hplugin_oci::pluginoci::runner::Driver::new(init.home.to_path_buf())
-                    .with_docker_bin(docker.clone()),
+                hplugin_oci::pluginoci::runner::Driver::new().with_docker_bin(docker.clone()),
             ));
             parts.runners.push(Arc::new(
                 hplugin_oci::pluginoci::exec_runner::OciRunner::new(),

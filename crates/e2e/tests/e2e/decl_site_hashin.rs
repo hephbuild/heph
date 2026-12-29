@@ -10,7 +10,7 @@
 //! go, oci, devenv and gh plugins in-process, with the parts their cdylibs
 //! export. A cdylib driver is not run here: it never receives the source,
 //! which the host leaves out of its `ParseRequest`
-//! (`a_driver_parse_request_carries_no_spec_source` in `plugin-stabby`).
+//! (`a_driver_gets_the_references_split_and_no_source` in `plugin-abi`).
 
 use futures::TryStreamExt as _;
 use heph::commands::bootstrap;
@@ -144,11 +144,10 @@ fn engine(root: &std::path::Path) -> Arc<Engine> {
             .fold(parts, PluginParts::with_managed_driver))
     })
     .expect("go plugin");
-    let oci_home = home.clone();
-    e.register_plugin("oci", move |init| {
+    e.register_plugin("oci", |init| {
         let parts = PluginParts::default()
             .with_provider(Box::new(pluginoci::platform::Provider::new(&init.name)));
-        Ok(pluginoci::managed_drivers(Ok(oci_home.clone()))
+        Ok(pluginoci::managed_drivers()
             .into_iter()
             .fold(parts, PluginParts::with_managed_driver))
     })

@@ -7,8 +7,8 @@
 //! Scope rule: a test belongs here only if an in-process test structurally
 //! cannot cover it. Today that means three seams:
 //!
-//! - **the loader** — `dlopen` of a real cdylib, ABI negotiation across the
-//!   stabby seam, manifest/checksum resolution. An in-process test constructs
+//! - **the loader** — `dlopen` of a real cdylib, the handshake with it over
+//!   the plugin protocol, manifest/checksum resolution. An in-process test constructs
 //!   the plugin directly and never crosses the seam.
 //! - **the terminal** — the interactive TUI only engages when stderr is a tty,
 //!   and it takes over the alternate screen. Needs a real PTY.
@@ -250,11 +250,11 @@ pub fn describe(out: &Output) -> String {
     )
 }
 
-/// What `heph tool probe-native` reports of a library: the `core.native`
-/// ABI it requires and the component kinds its `create` returns.
+/// What `heph tool probe-native` reports of a library: the `requires` of its
+/// manifest's `core.native`, and the component kinds its `create` returns.
 #[derive(Debug, Clone)]
 pub struct NativeProbe {
-    pub abi: String,
+    pub requires: serde_json::Value,
     pub kinds: Vec<String>,
 }
 
@@ -283,11 +283,10 @@ pub fn probe_native(lib: &Path, options: Option<&str>) -> Result<NativeProbe> {
     );
     let v: serde_json::Value =
         serde_json::from_slice(&out.stdout).context("parse the probe's JSON")?;
-    let abi = v
-        .get("abi")
-        .and_then(serde_json::Value::as_str)
-        .context("the probe reports no abi")?
-        .to_owned();
+    let requires = v
+        .get("requires")
+        .context("the probe does not report what the library requires")?
+        .clone();
     let kinds = v
         .get("kinds")
         .and_then(serde_json::Value::as_array)
@@ -299,13 +298,7 @@ pub fn probe_native(lib: &Path, options: Option<&str>) -> Result<NativeProbe> {
                 .context("a kind is not a string")
         })
         .collect::<Result<_>>()?;
-    Ok(NativeProbe { abi, kinds })
-}
-
-/// This heph's plugin ABI, learned from the binary: the probe of a library
-/// built with it (this crate links no workspace crate).
-pub fn host_abi() -> Result<String> {
-    Ok(probe_native(&Dist::locate().test_plugin("entrypoint"), None)?.abi)
+    Ok(NativeProbe { requires, kinds })
 }
 
 /// Write a `manifest: 1` plugin manifest (`*-plugin.json`) on the
@@ -327,7 +320,7 @@ pub fn write_manifest(path: &Path, name: &str, lib: &Path, checksum: Option<&str
     let options = go.then_some(r#"{"gotool":"host"}"#);
     let probe = probe_native(lib, options)?;
     let kinds: Vec<&str> = probe.kinds.iter().map(String::as_str).collect();
-    write_manifest_declaring(path, name, lib, checksum, &probe.abi, &kinds)
+    write_manifest_declaring(path, name, lib, checksum, &probe.requires, &kinds)
 }
 
 /// [`write_manifest`] with `requires` and the `entries` kinds given rather
@@ -338,7 +331,7 @@ pub fn write_manifest_declaring(
     name: &str,
     lib: &Path,
     checksum: Option<&str>,
-    requires: &str,
+    requires: &serde_json::Value,
     kinds: &[&str],
 ) -> Result<()> {
     let file = place_beside(path, lib)?;

@@ -161,6 +161,26 @@ async fn selections_of_one_group_trading_members_move_the_key() -> anyhow::Resul
     Ok(())
 }
 
+/// Every place that names a target is an input of its own. The target is built
+/// once for all of them, and each reads its file.
+#[tokio::test]
+async fn a_target_of_three_places_is_built_once() -> anyhow::Result<()> {
+    let count = tempfile::tempdir()?;
+    let count = count.path().join("builds");
+    let text = format!(
+        "target(name = \"l\", driver = \"bash\", out = \"l.txt\", \
+         run = \"printf l > $OUT; echo built >> '{}'\")\n\
+         target(name = \"use\", driver = \"exec\", out = \"o.out\", deps = [\":l\"], \
+         env = {{\"V\": \"${{src://p:l}}\"}}, \
+         run = [\"sh\", \"-c\", \"cat $V $0 $SRC > o.out\", \"${{src://p:l}}\"])\n",
+        count.display()
+    );
+    let built = build(&workspace("p", &text), "//p:use").await?;
+    assert_eq!(built.out, "lll");
+    assert_eq!(std::fs::read_to_string(count)?, "built\n");
+    Ok(())
+}
+
 #[tokio::test]
 async fn renaming_a_dep_keeps_the_key() -> anyhow::Result<()> {
     let text = |name: &str| {
@@ -222,6 +242,42 @@ async fn renaming_a_transitive_or_its_declarer_keeps_the_key() -> anyhow::Result
     assert_stays(&text("t", "a"), &text("renamed_t", "renamed"), "lt").await
 }
 
+/// The run is shown nothing of a `hash_deps` group, so its name is in no key,
+/// nor is its being in `read_only_deps`.
+#[tokio::test]
+async fn renaming_a_hash_only_group_keeps_the_key() -> anyhow::Result<()> {
+    let own = |group: &str, more: &str| {
+        [
+            leaf("a", "l"),
+            using(
+                &format!("hash_deps = {{\"{group}\": [\":a\"]}}{more}"),
+                "printf o > $OUT",
+            ),
+        ]
+        .concat()
+    };
+    assert_stays(&own("one", ""), &own("two", ""), "o").await?;
+    let read_only = ", read_only_deps = [\"one\"]";
+    assert_stays(&own("one", ""), &own("one", read_only), "o").await
+}
+
+/// Two hash-only inputs of one id and one target. What is under the names
+/// still moves the key.
+#[tokio::test]
+async fn two_hash_only_groups_may_name_one_target() -> anyhow::Result<()> {
+    let text = |text: &str| {
+        [
+            leaf("a", text),
+            using(
+                "hash_deps = {\"one\": [\":a\"], \"two\": [\":a\"]}",
+                "printf o > $OUT",
+            ),
+        ]
+        .concat()
+    };
+    assert_moves(&text("l"), &text("m"), ["o", "o"]).await
+}
+
 /// The basenames of `$SRC`, then of the lines of `$LIST_SRC`.
 const NAMES: &str = "for f in $SRC; do printf '%s ' ${f##*/}; done > $OUT; printf '| ' >> $OUT; \
      while read -r f; do printf '%s ' ${f##*/}; done < $LIST_SRC >> $OUT";
@@ -268,6 +324,21 @@ async fn own_and_transitive_deps_of_one_name_are_told_apart() -> anyhow::Result<
     };
     let same = "1.txt 2.txt 3.txt 4.txt | 1.txt 2.txt 3.txt 4.txt ";
     assert_moves(&text("1", "3"), &text("3", "1"), [same, same]).await
+}
+
+/// A dep that declares the same outputs and support files in another order gives
+/// the same files, so its consumers keep their key.
+#[tokio::test]
+async fn reordering_the_outputs_a_dep_declares_keeps_the_key() -> anyhow::Result<()> {
+    let text = |out: &str, support: &str| {
+        format!(
+            "target(name = \"dep\", driver = \"bash\", out = [{out}], support_files = [{support}], \
+             run = \"printf 1 > s1; printf 2 > s2; printf 3 > h1; printf 4 > h2\")\n{}",
+            using("deps = [\":dep\"]", "cat $SRC > $OUT")
+        )
+    };
+    let before = text("\"s2\", \"s1\"", "\"h2\", \"h1\"");
+    assert_stays(&before, &text("\"s1\", \"s2\"", "\"h1\", \"h2\""), "12").await
 }
 
 /// `$SRC` lists the files of a name by path: across a dep's two outputs, a

@@ -20,6 +20,7 @@ use heph::pluginstatictarget;
 use hplugin::credential::{CredentialPresenter, PluginCredentialDecl};
 use hplugin::function::PluginFnDef;
 use htestkit::WorkspaceBuilder;
+use plugin_testkit::Plugin;
 use std::sync::Arc;
 
 pub use htestkit::{artifact_bytes, artifact_paths, artifact_string, root};
@@ -98,44 +99,44 @@ pub const PRESENTER_PLUGINS: [PresenterPlugin; 6] = [
     ),
 ];
 
-/// A [`PresenterPlugin`]'s parts. Its functions go through the stable ABI and
-/// back, as the plugin's cdylib hands them to the host, so a call crosses the
-/// seam a real workspace's does.
+/// A [`PresenterPlugin`]'s parts, all of them over the plugin interface that
+/// its library's cross, so a call does what a real workspace's does.
 fn presenter_plugin_parts(
+    init: &heph::engine::PluginInit,
     (name, presenters, functions, credential_decl): PresenterPlugin,
 ) -> Result<PluginParts> {
-    let (named, handle) = hplugin_sdk::stabby::make_plugin_functions(name, functions(name))?;
-    let functions =
-        hplugin_stabby::load_stable::decode_functions(name, named.into_iter().collect(), handle)
-            .with_context(|| format!("the {name} plugin's functions across the ABI"))?;
-    let parts = PluginParts::default()
-        .with_presenters(presenters())
-        .with_credential_decl(credential_decl())
-        .with_functions(functions);
-    // The source kinds (`aws.sso_account`, `gh.app_token`), across the seam as
-    // each plugin's cdylib hands them over, and what `heph.gh.release_asset`
-    // declares.
-    let (sources, parts) = match name {
-        hplugin_aws::PLUGIN => (hplugin_aws::sources(name), parts),
+    // The source kinds (`aws.sso_account`, `gh.app_token`), and what
+    // `heph.gh.release_asset` declares.
+    let (sources, drivers) = match name {
+        hplugin_aws::PLUGIN => (hplugin_aws::sources(name), Vec::new()),
         "gh" => (
             hplugin_gh::credential::sources(),
-            parts.with_managed_driver(Box::new(hplugin_gh::asset_url::Driver)),
+            hplugin_gh::managed_drivers(),
         ),
-        _ => return Ok(parts),
+        _ => (Vec::new(), Vec::new()),
     };
-    Ok(parts.with_sources(
-        sources
+    plugin_testkit::parts(name, &init.root, &init.home, move |_| {
+        let plugin = Plugin::new().credentials(credential_decl());
+        let plugin = drivers
             .into_iter()
-            .map(|s| {
-                let local = s.name().to_owned();
-                Arc::new(hplugin_stabby::credential::PluginSource::new(
-                    name,
-                    local,
-                    hplugin_sdk::stabby::make_dyn_source(s),
-                )) as Arc<dyn hplugin::credential::source::CredentialSource>
-            })
-            .collect(),
-    ))
+            .fold(plugin, |plugin, driver| plugin.driver(driver.into()));
+        let plugin = functions(name).into_iter().fold(plugin, Plugin::function);
+        let plugin = presenters().into_iter().fold(plugin, Plugin::presenter);
+        Ok(sources.into_iter().fold(plugin, Plugin::source))
+    })
+    .with_context(|| format!("load the {name} plugin"))
+}
+
+/// The parts of a plugin that has these functions and nothing else, over the
+/// plugin interface that a library's cross: every call and what it declares is
+/// encoded and decoded.
+pub fn function_parts(
+    init: &heph::engine::PluginInit,
+    functions: Vec<PluginFnDef>,
+) -> Result<PluginParts> {
+    plugin_testkit::parts(&init.name, &init.root, &init.home, |_| {
+        Ok(functions.into_iter().fold(Plugin::new(), Plugin::function))
+    })
 }
 
 /// A fresh engine rooted at `root` — buildfile provider, bash driver — wired
@@ -336,9 +337,19 @@ pub struct Extras {
     /// The engine's sign-in fixture as plugin `fake` (component
     /// `fake.account`), steered through this control.
     pub sign_in: Option<Arc<heph::engine::sign_in_fixture::Control>>,
-    /// Serve that fixture across the plugin seam (the stable-ABI handle a
-    /// cdylib hands the host), not in process.
-    pub sign_in_through_seam: bool,
+    /// How heph has that fixture.
+    pub sign_in_link: Link,
+}
+
+/// What is between heph and a plugin's component.
+#[derive(Debug, Default, Clone, Copy)]
+pub enum Link {
+    /// Nothing: heph calls it.
+    #[default]
+    InProcess,
+    /// The plugin interface that a library's components cross, to a plugin that
+    /// is linked in.
+    Protocol,
 }
 
 impl Extras {
@@ -485,7 +496,7 @@ impl Workspace {
             parallelism,
             pinning_runner,
             sign_in,
-            sign_in_through_seam,
+            sign_in_link,
         } = extras;
         let p = p.or(parallelism);
         let builder = WorkspaceBuilder::new()
@@ -500,13 +511,13 @@ impl Workspace {
         let builder = PRESENTER_PLUGINS.into_iter().fold(builder, |b, plugin| {
             let name = plugin.0;
             b.with_plugin(name, move |init| {
-                let mut parts = presenter_plugin_parts(plugin)?;
-                // The runner is what the oci cdylib hands the host
-                // through `NamedRunner`; in process it joins the
-                // plugin's presenters, one plugin named `oci`.
+                let mut parts = presenter_plugin_parts(init, plugin)?;
+                // The runner and its driver, which the oci library has beside
+                // the presenters: one plugin named `oci`. heph calls them in
+                // process.
                 if oci_runner && name == "oci" {
                     parts = parts.with_managed_driver(Box::new(
-                        hplugin_oci::pluginoci::runner::Driver::new(init.home.to_path_buf()),
+                        hplugin_oci::pluginoci::runner::Driver::new(),
                     ));
                     parts.runners.push(Arc::new(
                         hplugin_oci::pluginoci::exec_runner::OciRunner::new(),
@@ -525,19 +536,15 @@ impl Workspace {
             builder
         };
         let builder = if let Some(control) = sign_in {
-            builder.with_plugin("fake", move |_| {
+            builder.with_plugin("fake", move |init| {
                 let source = heph::engine::sign_in_fixture::source(control);
-                let source: Arc<dyn hplugin::credential::source::CredentialSource> =
-                    if sign_in_through_seam {
-                        Arc::new(hplugin_stabby::credential::PluginSource::new(
-                            "fake",
-                            "account".to_owned(),
-                            hplugin_sdk::stabby::make_dyn_source(source),
-                        ))
-                    } else {
-                        source
-                    };
-                Ok(PluginParts::default().with_sources(vec![source]))
+                match sign_in_link {
+                    Link::InProcess => Ok(PluginParts::default().with_sources(vec![source])),
+                    Link::Protocol => {
+                        let make = |_| Ok(Plugin::new().source(source));
+                        plugin_testkit::parts("fake", &init.root, &init.home, make)
+                    }
+                }
             })
         } else {
             builder
@@ -656,7 +663,7 @@ impl Workspace {
         for plugin in PRESENTER_PLUGINS {
             let name = plugin.0;
             engine
-                .register_plugin(name, |_| presenter_plugin_parts(plugin))
+                .register_plugin(name, |init| presenter_plugin_parts(init, plugin))
                 .with_context(|| format!("reopen: register the {name} plugin"))?;
         }
         let engine = Arc::new(engine);

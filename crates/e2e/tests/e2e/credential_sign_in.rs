@@ -7,7 +7,7 @@
     reason = "restriction/style lints scoped to production code; tests are exempt"
 )]
 
-use crate::common::{Extras, Workspace};
+use crate::common::{Extras, Link, Workspace};
 use heph::engine::credential::{
     AcquireFailed, Acquired, AuthRequiredError, Chain, SignInRecheckRaced, SourceLogin,
     parse_for_fetch,
@@ -363,9 +363,9 @@ async fn generation_change_mid_run_does_not_split_keys() -> anyhow::Result<()> {
 
 /// I-S1, I-S5: a build's acquire cannot prompt. A choice no login made is
 /// "sign in", and only a login answers it (here with no terminal: the typed
-/// refusal naming the variable). The refusal of `choose` across the plugin
-/// seam itself is `choose_unavailable_outside_login_ends_the_call_typed`
-/// in plugin-stabby.
+/// refusal naming the variable). The refusal of `choose` over the plugin
+/// interface itself is `the_terminal_and_a_choice_are_refused_outside_a_login`
+/// in plugin-runtime.
 #[tokio::test]
 async fn choose_unavailable_outside_login() -> anyhow::Result<()> {
     let control = Arc::new(Control::default());
@@ -1738,15 +1738,14 @@ async fn generic_component_key_folds_the_generation() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// D-S1: the same login served across the plugin seam (ids 4–12 against
-/// the engine's own context): the decl, the prompt, the state calls and the
-/// report all cross.
+/// The same login served over the plugin interface: the decl, the
+/// prompt, the state calls and the report all cross.
 #[tokio::test]
-async fn login_drives_component_source_through_the_seam() -> anyhow::Result<()> {
+async fn login_drives_component_source_over_the_protocol() -> anyhow::Result<()> {
     let control = Arc::new(Control::default());
     let ws = Workspace::with_extras(Extras {
         sign_in: Some(Arc::clone(&control)),
-        sign_in_through_seam: true,
+        sign_in_link: Link::Protocol,
         ..Default::default()
     });
     ws.write_build_file(

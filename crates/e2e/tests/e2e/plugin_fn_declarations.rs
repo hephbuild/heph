@@ -3,30 +3,30 @@
     reason = "restriction/style lints scoped to production code; tests are exempt"
 )]
 
-//! A plugin function that *declares* a target, reached the way a cdylib
-//! plugin's function is reached: exported with `make_plugin_functions` and
-//! loaded with `decode_functions`, so every call crosses the real stable-ABI
-//! function handle and the declaration is encoded and decoded by the
-//! `CallFunction` codec. The plugins here have functions and nothing else — no
-//! provider — which is the shape functions-belong-to-plugins exists for.
+//! A plugin function that *declares* a target, reached the way a library's
+//! function is reached: over the plugin interface, so every call and its
+//! declaration are encoded and decoded. The plugins here have functions and
+//! nothing else — no provider — which is the shape functions-belong-to-plugins
+//! exists for.
 //!
 //! The unit tests either side of this prove their own half — `plugin-sdk` that a
 //! declaration survives the seam into an `FnOutcome`, `plugin-buildfile` that an
 //! `FnOutcome`'s declarations become package targets. This is the joint: a
-//! declaration made behind the ABI becomes a target the engine resolves and
-//! builds, which is the sentence the feature ships.
+//! declaration made behind the plugin interface becomes a target the engine
+//! resolves and builds, which is the sentence the feature ships.
 //!
-//! Not `bin-e2e`: the declarations ride inside the protobuf payload over the
-//! function handle, so `dlopen` has nothing new to reject and a separate
-//! process would buy nothing (see `.claude/testing.md`).
+//! Not `bin-e2e`: the declarations ride inside the protobuf payload of the
+//! call, so `dlopen` has nothing new to reject and a separate process would
+//! buy nothing (see `.claude/testing.md`).
 
+use crate::common::function_parts;
 use hcore::htvalue::Value;
 use hcore::htvalue::signature::{FnSignature, Param, ParamType};
-use heph::engine::PluginParts;
 use hplugin::function::{
     DeclaredState, DeclaredTarget, FnArgs, FnCallContext, FnOutcome, FunctionCaller, PluginFn,
     PluginFnDef,
 };
+use plugin_testkit::{Load, Plugin};
 use std::sync::Arc;
 
 /// `heph.codegen.rule(name = …)`: declares a `bash` target that writes the
@@ -66,7 +66,7 @@ impl PluginFn for RuleFn {
 }
 
 /// `heph.wrapper.rule(name = …)`: calls `heph.codegen.rule` through the
-/// registry handle its plugin was created with, and relays what it declared.
+/// functions its plugin was created with, and relays what it declared.
 struct WrapperFn {
     functions: Arc<dyn FunctionCaller>,
 }
@@ -95,13 +95,6 @@ pub fn rule_def(func: Arc<dyn PluginFn>) -> PluginFnDef {
     }
 }
 
-/// `defs` as a cdylib exports them and the host loads them: every call encodes
-/// a `CallFunctionRequest` and decodes a `CallFunctionResponse`.
-pub fn behind_the_abi(plugin: &str, defs: Vec<PluginFnDef>) -> anyhow::Result<Vec<PluginFnDef>> {
-    let (named, handle) = hplugin_sdk::stabby::make_plugin_functions(plugin, defs)?;
-    hplugin_stabby::load_stable::decode_functions(plugin, named.into_iter().collect(), handle)
-}
-
 pub fn workspace(builder: htestkit::WorkspaceBuilder) -> anyhow::Result<htestkit::Workspace> {
     builder
         .with_provider(|init| {
@@ -117,11 +110,10 @@ pub fn workspace(builder: htestkit::WorkspaceBuilder) -> anyhow::Result<htestkit
 
 #[tokio::test]
 async fn a_declaration_from_behind_the_plugin_abi_becomes_a_package_target() -> anyhow::Result<()> {
-    // A function-only plugin: no provider, one function, behind the ABI.
+    // A function-only plugin: no provider, one function, behind the interface.
     let ws = workspace(
-        htestkit::WorkspaceBuilder::new()?.with_plugin("codegen", |_| {
-            Ok(PluginParts::default()
-                .with_functions(behind_the_abi("codegen", vec![rule_def(Arc::new(RuleFn))])?))
+        htestkit::WorkspaceBuilder::new()?.with_plugin("codegen", |init| {
+            function_parts(init, vec![rule_def(Arc::new(RuleFn))])
         }),
     )?;
 
@@ -142,30 +134,25 @@ async fn a_declaration_from_behind_the_plugin_abi_becomes_a_package_target() -> 
 }
 
 /// I5 end to end: function-only plugin `wrapper` calls function-only plugin
-/// `codegen` through the registry its create entry was handed — by
-/// `(plugin, fn)`, back over the seam — and `codegen`'s declared target lands
-/// in the calling package because `wrapper` absorbs it.
+/// `codegen` through the functions it was created with — by `(plugin, fn)`,
+/// back over the interface — and `codegen`'s declared target lands in the
+/// calling package because `wrapper` absorbs it.
 #[tokio::test]
 async fn declarations_absorbed_across_a_plugin_hop() -> anyhow::Result<()> {
     let ws = workspace(
         htestkit::WorkspaceBuilder::new()?
-            .with_plugin("codegen", |_| {
-                Ok(PluginParts::default()
-                    .with_functions(behind_the_abi("codegen", vec![rule_def(Arc::new(RuleFn))])?))
+            .with_plugin("codegen", |init| {
+                function_parts(init, vec![rule_def(Arc::new(RuleFn))])
             })
             .with_plugin("wrapper", |init| {
-                // What a cdylib's create entry receives: this engine's registry,
-                // as an ABI handle, resolved through the engine's slot.
-                let functions = hplugin_sdk::stabby::guest_functions(
-                    hplugin_stabby::host::HostFunctionRegistry::wrap(
-                        Arc::clone(&init.functions),
-                        init.runtime.clone(),
-                    ),
-                );
-                Ok(PluginParts::default().with_functions(behind_the_abi(
-                    "wrapper",
-                    vec![rule_def(Arc::new(WrapperFn { functions }))],
-                )?))
+                let load = Load {
+                    functions: Arc::clone(&init.functions),
+                    ..plugin_testkit::load("wrapper", &init.root, &init.home)
+                };
+                plugin_testkit::parts_with(load, |cx| {
+                    let functions = cx.functions;
+                    Ok(Plugin::new().function(rule_def(Arc::new(WrapperFn { functions }))))
+                })
             }),
     )?;
 
@@ -216,11 +203,8 @@ impl PluginFn for HeavyFn {
 
 fn heavy_workspace(resources: Value) -> anyhow::Result<htestkit::Workspace> {
     let ws = workspace(
-        htestkit::WorkspaceBuilder::new()?.with_plugin("heavy", move |_| {
-            Ok(PluginParts::default().with_functions(behind_the_abi(
-                "heavy",
-                vec![rule_def(Arc::new(HeavyFn { resources }))],
-            )?))
+        htestkit::WorkspaceBuilder::new()?.with_plugin("heavy", move |init| {
+            function_parts(init, vec![rule_def(Arc::new(HeavyFn { resources }))])
         }),
     )?;
     ws.write_build_file("p", r#"heavy = heph.heavy.rule(name = "heavy")"#);

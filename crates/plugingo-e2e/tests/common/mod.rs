@@ -425,6 +425,15 @@ pub fn make_workspace_hermetic(dir: TempDir) -> anyhow::Result<Workspace> {
     make_workspace_ordered(dir, false, true, &[], HERMETIC_GO)
 }
 
+/// [`make_workspace_hermetic`], with the go plugin behind the plugin interface.
+pub fn make_workspace_hermetic_over(dir: TempDir) -> anyhow::Result<Workspace> {
+    let tools = Tools {
+        seam: plugin_testkit::over,
+        ..Tools::RELEASE_GOVET
+    };
+    make_workspace_ordered_runner(dir, false, true, &[], HERMETIC_GO, None, tools)
+}
+
 /// [`make_workspace_hermetic`], linting with the tree's heph-govet (see
 /// [`make_workspace_tree_govet`]). As expensive as the hermetic workspace:
 /// only for a lint test that must prove the pinned SDK's path.
@@ -563,9 +572,6 @@ fn build_tree_govet() -> anyhow::Result<String> {
     Ok(bin.to_string_lossy().into_owned())
 }
 
-/// Like [`make_workspace`] but with `fs.skip` entries, mirroring a config file's
-/// `fs: { skip: [...] }`. Used to reproduce a codegen target whose generated Go
-/// package lives under a skipped subtree (e.g. a generated `gen/**` tree).
 /// Host toolchain (`gotool = "host"`), with every Go tool defaulting to the
 /// exec runner at `runner`. See [`make_workspace_ordered_runner`].
 pub fn make_workspace_host_under_runner(dir: TempDir, runner: &str) -> anyhow::Result<Workspace> {
@@ -597,8 +603,20 @@ pub fn make_workspace_tree_govet_under_runner(
     )
 }
 
+/// Like [`make_workspace`] but with `fs.skip` entries, mirroring a config file's
+/// `fs: { skip: [...] }`.
 pub fn make_workspace_fs_skip(dir: TempDir, skip: &[&str]) -> anyhow::Result<Workspace> {
     make_workspace_ordered(dir, false, true, skip, HOST_GO)
+}
+
+/// [`make_workspace_fs_skip`], linting with the tree's heph-govet (see
+/// [`make_workspace_tree_govet`]).
+pub fn make_workspace_fs_skip_tree_govet(dir: TempDir, skip: &[&str]) -> anyhow::Result<Workspace> {
+    let tools = Tools {
+        shared_std: true,
+        ..Tools::TREE_GOVET
+    };
+    make_workspace_ordered_runner(dir, false, true, skip, HOST_GO, None, tools)
 }
 
 /// Same as [`make_workspace`] but registers the **go provider before** the
@@ -699,9 +717,10 @@ impl Tools {
 }
 
 /// What stands between heph and the go plugin: from what the plugin is made of
-/// to what the engine registers. Only `tests/seams.rs` has one that is not
-/// [`linked`], and it keeps those itself, so that no other test binary links a
-/// plugin interface.
+/// to what the engine registers. [`linked`], or `plugin_testkit::over`, as a
+/// loaded library has it. `HEPH_GO_OVER=1` puts every workspace of this crate
+/// over the latter: a test that is red with it and green without it shows a
+/// value that the plugin interface refuses or changes.
 pub type Seam = fn(&heph::engine::PluginInit, PluginParts) -> anyhow::Result<PluginParts>;
 
 /// The plugin as it is, with no interface in between.
@@ -786,6 +805,10 @@ fn workspace_builder(
         shared_std,
         seam,
     } = tools;
+    let seam: Seam = match std::env::var_os("HEPH_GO_OVER") {
+        Some(_) => plugin_testkit::over,
+        None => seam,
+    };
     let dlv_bin = dlv.then(dlv_bin_path).transpose()?;
     let dlv = dlv.then(|| HOST_DLV.to_string());
     // Built here, not by a target: the sandbox has no HOME, so no GOCACHE, and a
@@ -817,6 +840,11 @@ fn workspace_builder(
     // `go.<local>` exactly as the cdylib's are.
     let r = runner.clone();
     let go_plugin = move |init: &heph::engine::PluginInit| -> anyhow::Result<PluginParts> {
+        // What heph sends a loaded plugin.
+        let mut walks = plugingo::WalkIgnore::default();
+        walks.dirs = init.skip_dirs.clone();
+        walks.dir_prefixes = vec![".heph".to_owned()];
+        walks.globs = init.skip_globs.clone();
         let provider = plugingo::Provider::with_config(
             init.root.to_path_buf(),
             plugingo::Config {
@@ -831,7 +859,8 @@ fn workspace_builder(
                 runner: provider_runner,
                 dlv,
                 ..Default::default()
-            },
+            }
+            .with_skip(&walks, &[])?,
             init.runtime.clone(),
         )
         .context("plugingo provider")?;
@@ -932,10 +961,10 @@ fn workspace_builder(
     Ok(
         b.with_managed_driver(Box::new(pluginexec::Driver::new_bash().with_host_path()))
             .with_managed_driver(Box::new(pluginexec::Driver::new_exec().with_host_path()))
-            .with_plugin("devenv", |init| {
-                Ok(PluginParts::default().with_managed_driver(Box::new(
-                    hplugin_devenv::plugindevenv::Driver::new(&init.home),
-                )))
+            .with_plugin("devenv", move |init| {
+                let driver = hplugin_devenv::plugindevenv::Driver::new(&init.home);
+                let parts = PluginParts::default().with_managed_driver(Box::new(driver));
+                seam(init, parts)
             })
             .with_managed_driver(Box::new(pluginhttp::Driver)),
     )

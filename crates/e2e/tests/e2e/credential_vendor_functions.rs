@@ -4,8 +4,8 @@
 //! the real one (`aws`, `gcloud`) and refuses any argv but the one the
 //! function documents, so a run that succeeds ran exactly that command.
 //!
-//! The harness registers the functions through the stable ABI and back
-//! (`common::PRESENTER_PLUGINS`), as a cdylib hands them to the host.
+//! The harness registers the functions over the plugin interface that a
+//! library's cross (`common::PRESENTER_PLUGINS`).
 #![expect(
     clippy::panic_in_result_fn,
     reason = "restriction/style lints scoped to production code; tests are exempt"

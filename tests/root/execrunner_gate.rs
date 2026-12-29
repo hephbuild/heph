@@ -62,6 +62,14 @@ pub(crate) fn workspace_members(manifest: &str) -> Vec<String> {
     members
 }
 
+/// `files`, which a gate is about to scan: a gate that finds no source of the
+/// engine finds no offender either, and passes.
+pub(crate) fn with_the_engine(files: Vec<PathBuf>) -> Vec<PathBuf> {
+    let engine = repo_root().join("crates/engine/src/engine/mod.rs");
+    assert!(files.contains(&engine), "scans {} files only", files.len());
+    files
+}
+
 /// Every `.rs` file under `dir`, recursively.
 pub(crate) fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {

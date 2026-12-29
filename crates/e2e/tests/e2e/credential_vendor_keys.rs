@@ -2,9 +2,9 @@
 //! D8, D21), moved out of the engine's unit tests so the generic engine does
 //! not depend on the vendor plugins (G11). The keys are the engine's own
 //! (`source_config_key`, then `resolution_key`), for `//auth:cred` in the
-//! workspace `/ws` with no parent credentials, and the tables below are the
-//! rows the engine pinned, byte for byte: a moved key is a forced re-acquire
-//! (and maybe a re-login) for every user on upgrade.
+//! workspace `/ws` with no parent credentials. The tables below were recorded
+//! when the credential store's `KEY_FORMAT` became 2: a moved key is a forced
+//! re-acquire (and maybe a re-login) for every user on upgrade.
 //!
 //! The plumbing below may follow the code; the tables may not.
 #![expect(
@@ -690,8 +690,7 @@ fn gh_app_token_resolution_key() {
     check(vec![("gh_app_token", declared)], GOLDEN_GH_APP_TOKEN);
 }
 
-// Captured when `heph.gh.app_token` was added.
-const GOLDEN_GH_APP_TOKEN: &[(&str, &str)] = &[("gh_app_token", "bd69e407f4bdf1d7")];
+const GOLDEN_GH_APP_TOKEN: &[(&str, &str)] = &[("gh_app_token", "a5f5ef2db4dffec2")];
 
 /// `heph.aws.sso_account(...)`'s source keys as the component dict an
 /// author could write by hand, its config keys in any order (the config is
@@ -752,75 +751,37 @@ fn sso_account_resolution_key() {
     );
 }
 
-// Captured when `heph.aws.sso_account` was added (cred/8).
 const GOLDEN_SSO_ACCOUNT: &[(&str, &str)] = &[
-    ("aws_sso_account", "188a6954e83b8b5b"),
-    ("aws_sso_account_by_hand", "188a6954e83b8b5b"),
-    ("aws_sso_account_no_role", "63e5e98bc84aaaa1"),
+    ("aws_sso_account", "60d142631d9718c8"),
+    ("aws_sso_account_by_hand", "60d142631d9718c8"),
+    ("aws_sso_account_no_role", "bdc5f69a008f3233"),
 ];
 
+// The source these present, `heph.gcp.access_token`, is in each key with the
+// flags and the `pass_env` it declares.
 const GOLDEN_VENDOR_PRESENTATIONS: &[(&str, &str)] = &[
-    // Moved once, when `adc = True` became the default (it was
-    // 383780d271338e6a, now `adc = False`'s): a credential that presented
-    // `token_env()` is acquired again on its next run.
-    //
-    // All five moved once more when `heph.gcp.access_token` (the source
-    // these present) gained `--min-expiry=15m`: 73bb1ce483ffbb57 and
-    // 383780d271338e6a before. Every credential over that source is
-    // acquired again on its next run, which costs a gcloud call. Unreleased,
-    // so nobody re-acquires anything they had.
-    //
-    // All six moved once more when `heph.gcp.access_token` gained its
-    // default `pass_env` (the CLOUDSDK_* variables selecting gcloud's
-    // configuration), which is part of the declaration: a4364d6e0d4a33e2,
-    // 2c376af1dd5b8b60 and abeafbaf59364f76 before. Again unreleased.
-    //
-    // All six moved once more when that default gained
-    // `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE`, the file
-    // `google-github-actions/auth` writes: 5779105594536ac9,
-    // f48be85c0a6c0d40 and 278bb4b79fef5dcc before. Again unreleased.
-    ("gcp_token_env", "53132269df4f7804"),
-    ("gcp_token_env_adc_on", "53132269df4f7804"),
-    ("gcp_token_env_adc_by_hand", "53132269df4f7804"),
-    // Captured when `heph.gcp.token_env` was added (stage 4, U6), as its
-    // default: the opt-out is byte for byte the presentation it was.
-    ("gcp_token_env_adc_off", "a5be64d75de43a33"),
-    ("gcp_token_env_adc_off_by_hand", "a5be64d75de43a33"),
-    // Captured when the `config_helper = False` opt-out was added, presenting
-    // what was then `token_env()`'s default and is now `adc = False`.
-    ("gcp_token_env_print_access_token", "6c83362f4321d003"),
+    // `adc = True` is the default.
+    ("gcp_token_env", "a5c2e6570e99139c"),
+    ("gcp_token_env_adc_on", "a5c2e6570e99139c"),
+    ("gcp_token_env_adc_by_hand", "a5c2e6570e99139c"),
+    ("gcp_token_env_adc_off", "71a610c9fa7a8312"),
+    ("gcp_token_env_adc_off_by_hand", "71a610c9fa7a8312"),
+    // `config_helper = False`.
+    ("gcp_token_env_print_access_token", "a58326bde5646861"),
 ];
 
-// Captured at 432ef87b4, before the presenter seam: the vendor row of the
-// engine's `GOLDEN_SOURCES`.
-const GOLDEN_SOURCES: &[(&str, &str)] = &[
-    // Moved once in stage 4 (D7, D21, Q7): `oidc("gh.actions")` is now
-    // `heph.gh.actions_id_token`'s `http` source, so its declaration (and so
-    // its key) is the request itself. Was 6f2347c38ce69880. The material is
-    // minted from the job's environment and never stored (D22), so the move
-    // costs nothing beyond the mint every run does anyway.
-    //
-    // Moved again by refresh-ahead R-D11: the source now declares
-    // `expires = {"jwt_exp": "value"}`, which is part of the declaration and
-    // so of the key. Was e9e00ce01d424d15. Never stored (D22), so again
-    // nobody re-acquires anything they had.
-    ("oidc_github_actions", "bf4e48fc4f76803f"),
-];
+// The vendor row of the engine's `GOLDEN_SOURCES`. Its material is minted from
+// the job's environment and never stored.
+const GOLDEN_SOURCES: &[(&str, &str)] = &[("oidc_github_actions", "512ec27340763a5f")];
 
-// Captured at 432ef87b4, before the presenter seam: the vendor rows of the
-// engine's `GOLDEN_PRESETS`. The presets that present through a helper moved
-// once, on purpose, when a helper started naming its presenter component
-// instead of a dialect (G1): `aws_process`, `aws_process_profile`, `github`,
-// `docker`, `git`.
+// The vendor rows of the engine's `GOLDEN_PRESETS`.
 const GOLDEN_PRESETS: &[(&str, &str)] = &[
-    ("aws_process", "8ac381c2e2b60abb"),
-    ("aws_process_profile", "4729cb7cf79493d5"),
-    ("aws_web_identity", "124dff42b3fee873"),
-    ("gcp", "c813711f2b2d7d12"),
-    ("github", "ca541aedc018f6d4"),
-    ("docker", "2b5d7cd738bd5958"),
-    ("git", "c2ac6cd2a87ba66a"),
-    // `heph.auth.azure_workload` until cred/5: moved to `heph.azure.workload`
-    // with the key it had.
-    ("azure_workload", "3a2adb4a93104190"),
+    ("aws_process", "d3976fb929a9d974"),
+    ("aws_process_profile", "191c6b7799f83241"),
+    ("aws_web_identity", "ac629f7b0be51a51"),
+    ("gcp", "0bfedc00dafc7e08"),
+    ("github", "d050edfaa44617bd"),
+    ("docker", "81111ae75229946f"),
+    ("git", "972ba32f57a9ce6c"),
+    ("azure_workload", "153be47116abece1"),
 ];

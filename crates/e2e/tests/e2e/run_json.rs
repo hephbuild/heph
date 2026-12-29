@@ -28,7 +28,7 @@ target(name = "blk", driver = "bash", run = "echo b > $OUT", out = "blk.txt", de
 "#;
 
 /// The default fields: every `free` one but `outputs`.
-const DEFAULT_KEYS: [&str; 29] = [
+const DEFAULT_KEYS: [&str; 30] = [
     "addr",
     "boundary",
     "cache",
@@ -50,6 +50,7 @@ const DEFAULT_KEYS: [&str; 29] = [
     "more",
     "outcome",
     "path",
+    "plugin_feature_absent",
     "remote",
     "root",
     "root_file",

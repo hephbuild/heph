@@ -7,7 +7,8 @@
 //! no heph loads, a kind one that provides nothing. So this runs the
 //! generator, with `heph tool probe-native` stubbed, and parses its output the
 //! way `register_plugins` does. It also runs the generator's own Go tests,
-//! which no other CI job runs.
+//! which no other CI job runs. A real library goes the whole way in
+//! `crates/plugin-runtime/tests/library/packs.rs`.
 //!
 //! Needs `go` on `PATH` (the devenv shell provides it, locally and in CI).
 
@@ -15,6 +16,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use hengine::engine::plugin_host::NativeProbe;
 use hengine::engine::plugin_manifest::{
     EntryKind, ManifestOrigin, Platform, VariantSource, parse_manifest_bytes,
 };
@@ -31,21 +33,76 @@ fn go(args: &[&str]) -> std::process::Output {
         .expect("running go (the devenv shell provides it)")
 }
 
-/// A stand-in for `heph` that answers `tool probe-native` the way a real
-/// library would.
-fn fake_heph(dir: &Path, abi: &str, kinds: &str) -> PathBuf {
+/// A stand-in for `heph` that answers `tool probe-native` the way the real one
+/// does for a library that requires `requires`.
+fn fake_heph(dir: &Path, requires: serde_json::Value) -> PathBuf {
     let bin = dir.join("heph");
-    std::fs::write(
-        &bin,
-        format!("#!/bin/sh\necho '{{\"abi\":\"{abi}\",\"kinds\":{kinds}}}'\n"),
-    )
-    .expect("write fake heph");
+    let probe = NativeProbe {
+        requires,
+        kinds: vec!["providers", "drivers", "functions"],
+    };
+    let probe = serde_json::to_string(&probe).expect("JSON");
+    std::fs::write(&bin, format!("#!/bin/sh\necho '{probe}'\n")).expect("write fake heph");
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
     bin
 }
 
+/// The JSON that `tools/pluginmanifest` and `heph-bench` read, by its bytes: a
+/// release's tool may be of another commit than the heph it runs.
+#[test]
+fn what_probe_native_prints() {
+    let probe = NativeProbe {
+        requires: serde_json::json!({"protocol": [1, 1]}),
+        kinds: vec!["drivers"],
+    };
+    assert_eq!(
+        serde_json::to_string(&probe).expect("JSON"),
+        r#"{"requires":{"protocol":[1,1]},"kinds":["drivers"]}"#
+    );
+}
+
+/// `scripts/install-release-plugins.py` refuses a release that heph would, before
+/// it installs anything: in the form with `artifacts`, and with a version string.
+#[test]
+fn a_release_from_before_the_protocol_is_not_installed() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let script = root.join("scripts/install-release-plugins.py");
+    let released = "crates/engine/src/engine/plugin_load/manifest/testdata";
+    let released = root.join(released).join("released_before_protocol.json");
+    let released = std::fs::read_to_string(released).expect("a released manifest");
+    let string = r#"{"manifest": 1, "host": {"name": "core.native", "requires": "0.28.0"}}"#;
+    let reads = "import runpy, sys\n\
+                 script = runpy.run_path(sys.argv[1])\n\
+                 script['local_downloads']('go.json', sys.argv[2], 'https://x/go.json', ('', ''))";
+    for manifest in [released.as_str(), string] {
+        let mut python = Command::new("python3");
+        python.args(["-I", "-c", reads]).arg(&script).arg(manifest);
+        let ran = python.output().expect("running python3");
+        assert_eq!(ran.status.code(), Some(1));
+        assert_eq!(
+            String::from_utf8_lossy(&ran.stderr),
+            "error: go.json was built before heph's plugin protocol, and heph refuses it now: \
+             upgrade heph, or give a newer release with --version\n"
+        );
+    }
+}
+
 #[test]
 fn pluginmanifest_contract() {
+    let requires = serde_json::json!({"protocol": [1, 14], "needs": ["runtime_read"]});
+    writes_what_heph_reads(&requires);
+
+    // The generator's own tests, which no other CI job runs.
+    let test = go(&["test", "./..."]);
+    assert!(
+        test.status.success(),
+        "go test in tools/pluginmanifest failed:\n{}{}",
+        String::from_utf8_lossy(&test.stdout),
+        String::from_utf8_lossy(&test.stderr)
+    );
+}
+
+fn writes_what_heph_reads(requires: &serde_json::Value) {
     let tmp = tempfile::tempdir().expect("tempdir");
     let dist = tmp.path().join("dist");
     std::fs::create_dir(&dist).expect("mkdir dist");
@@ -73,11 +130,7 @@ fn pluginmanifest_contract() {
         }
     }
 
-    let heph = fake_heph(
-        tmp.path(),
-        "9.8.7",
-        r#"["providers","drivers","functions"]"#,
-    );
+    let heph = fake_heph(tmp.path(), requires.clone());
     let out = dist.join("heph-x-plugin.json");
     let run = go(&[
         "run",
@@ -114,8 +167,8 @@ fn pluginmanifest_contract() {
 
     let host = manifest.host.as_ref().expect("a default host");
     assert_eq!(host.name, "core.native");
-    // `requires` is the ABI the library reports, verbatim.
-    assert_eq!(host.requires, serde_json::json!("9.8.7"));
+    // `requires` is what the probe reports, verbatim.
+    assert_eq!(host.requires, *requires);
     let kinds: Vec<EntryKind> = manifest.entries.iter().map(|e| e.kind).collect();
     assert_eq!(
         kinds,
@@ -154,14 +207,5 @@ fn pluginmanifest_contract() {
     assert!(
         hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()),
         "sidecar: {sidecar:?}"
-    );
-
-    // The generator's own tests, which no other CI job runs.
-    let test = go(&["test", "./..."]);
-    assert!(
-        test.status.success(),
-        "go test in tools/pluginmanifest failed:\n{}{}",
-        String::from_utf8_lossy(&test.stdout),
-        String::from_utf8_lossy(&test.stderr)
     );
 }

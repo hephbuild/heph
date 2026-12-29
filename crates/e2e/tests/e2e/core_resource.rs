@@ -63,8 +63,7 @@ fn write_build(root: &Path, pkg: &str, content: &str) {
     std::fs::write(dir.join("BUILD"), content).expect("write BUILD");
 }
 
-/// `config[key]` as a whole number (the BUILD bridge hands an int over 32 bits
-/// across as a float).
+/// `config[key]` as a whole number (the host's CPUs are a float).
 fn whole(config: &std::collections::HashMap<String, Value>, key: &str) -> u64 {
     match config.get(key) {
         Some(Value::Int(i)) => u64::try_from(*i).expect("non-negative"),

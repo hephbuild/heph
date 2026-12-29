@@ -296,6 +296,44 @@ target(
     Ok(())
 }
 
+/// A session's relative `cwd` is taken from the workspace root, and one that
+/// leaves the workspace is refused, naming the runner. The launch here only says
+/// where it ran: the agent it is asked to start would need the heph binary.
+#[tokio::test]
+async fn a_session_launch_runs_in_a_relative_cwd_of_the_workspace() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let mut build = String::new();
+    for (name, cwd) in [("inside", "xr/sub"), ("outside", "xr/../..")] {
+        let launch = r#"["/bin/sh", "-c", "echo > ran-here; exit 1"]"#;
+        let json = format!(
+            r#"{{"version": 1, "fingerprint": "fp", "runner": "session",
+ "config": {{"launch": {launch}, "cwd": "{cwd}"}}}}"#
+        );
+        build.push_str(&runner_target(name, &json));
+        build.push_str(&format!(
+            r#"
+target(name = "{name}-user", driver = "bash", run = "true", runner = "//xr:{name}")
+"#
+        ));
+    }
+    ws.write_build_file("xr", &build);
+    let sub = ws.dir.path().join("xr/sub");
+    std::fs::create_dir(&sub)?;
+
+    let failed = async |target| match ws.run(target).await {
+        Ok(_) => panic!("{target}: no agent ever starts"),
+        Err(e) => format!("{e:#}"),
+    };
+    let err = failed("//xr:inside-user").await;
+    assert!(err.contains("exited before it started listening"), "{err}");
+    assert!(sub.join("ran-here").exists(), "{err}");
+
+    let err = failed("//xr:outside-user").await;
+    assert!(err.contains(r#""xr/../.." leaves the workspace"#), "{err}");
+    assert!(err.contains("//xr:outside"), "{err}");
+    Ok(())
+}
+
 /// A runner target that produces something other than a single `runner.json`
 /// must say so by address, not be guessed past.
 #[tokio::test]

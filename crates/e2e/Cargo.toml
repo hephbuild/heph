@@ -23,21 +23,14 @@ hplugin-k8s = { package = "plugin-k8s", path = "../plugin-k8s" }
 # fake GitHub API `heph.gh.app_token` is run against.
 hplugin-gh = { package = "plugin-gh", path = "../plugin-gh", features = ["test-support"] }
 serde_yaml = "0.9"
-# `make_dyn_provider` + `StableRemoteProvider`: a provider reached the way a
-# cdylib is, so a declaring function is exercised across the real ABI codec.
-hplugin-sdk = { package = "plugin-sdk", path = "../plugin-sdk", features = [
-    "stabby",
-] }
-hplugin-stabby = { package = "plugin-stabby", path = "../plugin-stabby" }
+# What a plugin's author calls: `foreground`, `plugin_file_in`, `Assets`.
+hplugin-sdk = { package = "plugin-sdk", path = "../plugin-sdk" }
+# A plugin that a test writes, over the plugin interface.
+plugin-testkit = { path = "../plugin-testkit" }
 # The fixture plugin, whose def says what `recorded_hashes` wants keyed.
 plugin-test-fixture = { path = "../plugin-test-fixture" }
-# The `CreateConfig` bytes a host hands `heph_plugin_create`, so a seam-served
-# driver learns the host's capabilities exactly as a cdylib does.
-hplugin-abi = { package = "plugin-abi", path = "../plugin-abi", features = [
-    "convert",
-] }
-buffa = { workspace = true }
-hplugin = { package = "plugin", path = "../plugin" }
+hplugin-abi = { package = "plugin-abi", path = "../plugin-abi" }
+hplugin = { package = "plugin", path = "../plugin", features = ["in-tree"] }
 # `ExecRunner`: `common::Extras::pinning_runner`, a runner that says nothing
 # about the presented credential files, and a runner a test exports across
 # the plugin seam, in `credential_presenter`.

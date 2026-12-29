@@ -1108,6 +1108,33 @@ async fn key_records(ws: &Workspace, addr: &str) -> anyhow::Result<Vec<serde_jso
     Ok(inputs)
 }
 
+/// `--inputs` also says what the key holds of the target itself, so an edit of
+/// an output shows as one.
+#[tokio::test]
+async fn inspect_hashin_shows_the_targets_own_parts() -> anyhow::Result<()> {
+    let ws = abc_workspace(
+        r#"
+target(name = "k", driver = "bash", out = {"bin": "k.txt"}, support_files = "s.txt",
+       env = {"C": "${resource:cpu}"}, run = "echo $C > $OUT_BIN; echo > s.txt")
+"#,
+    );
+    let engine = ws.reopen()?;
+    let report = Arc::clone(&engine)
+        .key_report(engine.new_state(), &parse_addr("//p:k")?)
+        .await?;
+    assert_eq!(report.driver, "bash");
+    assert!(!report.def_hash.is_empty());
+    assert_eq!(
+        serde_json::json!([report.references, report.outputs, report.support_files]),
+        serde_json::json!([
+            [{"kind": "resource", "text": "${resource:cpu}"}],
+            [{"group": "bin", "paths": [{"kind": "file", "path": "p/k.txt", "collect": true}]}],
+            [{"kind": "file", "path": "p/s.txt", "collect": true}],
+        ])
+    );
+    Ok(())
+}
+
 /// D8: `--inputs` lists, per hashed input, where it came from (`via` the
 /// outermost selection: `G{lib: [:H]}`, `H[:a, :b|y]` puts `:a` via
 /// `//p:G|lib`), its selection, each entry keyed with its reason and each
@@ -1149,7 +1176,13 @@ target(name = "k", driver = "bash", out = "k.txt", deps = {"lib": [":G|lib"], "o
             "via": via,
             // `G`'s members take the id of the consumer's own dep on it.
             "origin_id": if via.is_null() { "dep|own" } else { "dep|lib" },
+            "staged": true,
+            "staging": "copied",
+            "unpack_root": null,
+            "role": "dep",
+            "annotations": {},
             "selection": selection,
+            "selected_group": (selection != "all").then_some(selection),
             "filters": [],
             "filters_ignored_by_content": false,
             "keyed_on": "output",
