@@ -121,10 +121,11 @@ the options say:
 - **Two files on one path**, or one under the path of another (`etc` and
   `etc/x`), are refused. One file reached twice, through two members of a
   `group`, is one file.
-- **Two new paths that differ only by case** or Unicode normalization
+- **Two paths that differ only by case** or Unicode normalization
   (`README` and `readme`, `Lib/x` and `lib/y`) are one path on macOS and two on
-  Linux, so they are refused on both. A dep that already has such a pair can
-  still be relocated.
+  Linux, so they are refused on both, as in every target's output. It makes no
+  difference whether the dep already has the pair; `include`, `exclude` or
+  `rename` can take it apart.
 - **A dep that gives its files no content hash** is refused: the new paths
   would be in no consumer's key.
 

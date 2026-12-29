@@ -205,6 +205,12 @@ other. It is the default because the alternative failure is corruption.
 One head per **scope** — a lineage, normally a branch. `scratch.scope` supports
 `${git:branch}`, so a developer gets branch scoping without configuring anything.
 
+`<scope>` here and in the remote keys is the scope as one path component
+(`sanitize_scope`): each character but ASCII letters, digits and `. - _` is `_`,
+and so is each dot of the scopes `.` and `..`. A name over 255 bytes is cut and ends
+in a hash of the whole scope. A change to any other name would leave the scratch
+directories and snapshots of its branch behind.
+
 A cold scope seeds from the first warm entry in `scratch.restoreScopes` (a
 recursive copy, symlinks recreated), so switching branches costs a copy rather
 than a rebuild. Writes stay in the new scope: the base's head is left exactly as

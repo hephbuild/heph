@@ -391,6 +391,15 @@ the def hash, following the convention `hash_deps` already set — so two runner
 targets emitting identical `runner.json` describe the same environment and
 correctly share cache entries.
 
+That input is the only thing that ties a runner to a key, so the engine checks
+it at every spawn: a run gets a runner only when its target's def has it as a
+hashed input with the origin `Runner`, and only the `runner.json` its key was
+made from. A driver that asks for any other runner is refused, builtin or in a
+plugin, by an error that names the target, the driver, the runner asked for and
+the runners the target declares. The run is found by its own id
+(`RunRequest::run_id`), not the request's. Not caught: a driver that starts a
+command by itself, outside `hexecrunner`.
+
 ## devenv
 
 ```python
@@ -637,6 +646,11 @@ at process exit whether or not any destructor runs, so it covers a panic, a
 inherited, for the same reason in reverse — an agent that co-owned heph's own
 descriptors would outlive it and hang anything reading heph's output to EOF.
 
+A runner a plugin exports is shut down on a thread of its own when the engine
+ends, beside every other plugin's. heph waits 10 seconds for all of them
+together, then warns with the names of those that have not returned and goes on
+without them.
+
 Whichever way the agent goes — that EOF, or the `SIGTERM` heph's tidy shutdown
 sends its group — it first `SIGKILL`s the process group of every target still in
 flight. Each target runs in a session of its own, so nothing aimed at the
@@ -677,6 +691,23 @@ A plugin built against an SDK older than that symbol does not export it. Its
 targets then fail with "no runner host is installed in this component" rather
 than running locally — the same refusal to silently spawn in the wrong
 environment that applies everywhere else here.
+
+A plugin can also *be* a runner (`ExecRunner`). Over the new plugin interface
+(the `plugin-protocol` feature), its author has three things to know:
+
+- `RunnerCtx.visible_dirs` names the directories that the target must see, and
+  write to, under the same paths; its sandbox is in one of them. A runner whose
+  environment has files of its own, a container for one, mounts them all and
+  keeps one environment per set. They are paths of this machine: keep them out
+  of the `fingerprint`. The list is empty where heph does not say, as over
+  today's interface.
+- Start an environment that several targets share in a task of its own
+  (`tokio::spawn`), and only wait for it in `prepare`. heph can cancel or drop
+  the `prepare` that came first, which ends that call at its next await, and
+  the other targets still want the environment.
+- Start its process through `hproc`, and end it in `shutdown`, which has 10
+  seconds. heph kills what is left after that, but it knows only of processes
+  that `hproc` started. Any other one outlives the build.
 
 ## Diagnosability
 

@@ -260,9 +260,9 @@ reference text, so the mapping never moves a key.
 
 - **Any deferrable field takes one**: `env`, `runtime_env`, a `run` line, a
   `template` var, an `oci` push `dest`. A dependency's transitive `env` takes
-  none: `transitive = {"env": {"MAKEFLAGS": "-j${resource:cpu}"}}` is the
-  dependent's link error (``transitive `env.MAKEFLAGS` ``), like a `${read:}`
-  or `${src:}` there. Outside `env`
+  none: `transitive = {"env": {"MAKEFLAGS": "-j${resource:cpu}"}}` is refused
+  on the target that declares it, like a `${read:}` or `${src:}` there. Put it
+  in the dependent's own `env`. Outside `env`
   the number can end up in an output, and then that output is per-machine
   (a `template` rendering `${resource:cpu}` writes a different file on an
   8-core and a 16-core host, with the same cache key). That is the author's
