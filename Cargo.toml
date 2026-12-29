@@ -269,6 +269,8 @@ url = "2.5.8"
 # crate's build.rs (the final binary link).
 default = ["fuse-sandbox"]
 fuse-sandbox = ["hsandboxfuse/fuse-sandbox"]
+# Loads plugins over the new interface, to try it by hand. No CI pass has it.
+plugin-protocol = ["hengine/plugin-protocol"]
 
 # macOS-only: enumerating the task's threads for `SIGQUIT` dumps goes through
 # Mach (`task_threads`), and libc has deprecated its re-exports in favour of this

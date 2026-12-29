@@ -673,6 +673,11 @@ fn describe_record(input: &Input, keyed_on: DependentsKey, meta: &[ArtifactMeta]
     }
 }
 
+// Two attributes: clippy knows a test module by a plain `cfg(test)`.
+#[cfg(test)]
+#[cfg(feature = "plugin-protocol")]
+mod protocol_key;
+
 #[cfg(test)]
 mod tests {
     use super::*;
