@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tracing::{error, warn};
 
-pub use hplugin_host::parts::{PluginDriver, PluginInit, PluginParts};
+pub use hplugin_runtime::parts::{PluginDriver, PluginInit, PluginParts};
 
 /// True if `entry` contains wax glob metacharacters — used to split `fs.skip`
 /// into literal directories vs glob patterns.

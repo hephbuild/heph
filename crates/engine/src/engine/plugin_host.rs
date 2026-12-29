@@ -24,10 +24,10 @@ use super::engine::{Engine, PluginInit, PluginParts};
 use super::plugin_load::{EntryFailed, EntrySource};
 use super::plugin_manifest::{Manifest, ManifestBase, Platform, ResolvedSource, Selected};
 
-pub use hplugin_host::host::{
+pub use hplugin_runtime::host::{
     HostDef, HostedEntry, HostedSource, PluginAssets, PluginHost, RequiresShapeError, TreeHold,
 };
-pub use hplugin_host::parts::ComponentKind;
+pub use hplugin_runtime::parts::ComponentKind;
 
 /// The engine's own host: `dlopen`s a plugin's library. `core` is a reserved
 /// plugin name, so no plugin can register a host under this name.
@@ -376,7 +376,7 @@ fn instantiate_hosts(
     m: &Manifest,
     tree: &Arc<PluginAssets>,
     options: &Options,
-    assets: Arc<dyn hplugin_host::assets::HostAssets>,
+    assets: Arc<dyn hplugin_runtime::assets::HostAssets>,
 ) -> anyhow::Result<PluginParts> {
     let mut merged = PluginParts::default();
     for group in m.hosts() {

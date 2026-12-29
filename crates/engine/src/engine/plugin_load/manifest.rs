@@ -33,7 +33,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::Read;
 
-pub use hplugin_host::parts::ComponentKind as EntryKind;
+pub use hplugin_runtime::parts::ComponentKind as EntryKind;
 pub use path::{AssetKind, PathKindError, PluginPath, PluginPathError, is_asset_name};
 use serde::Deserialize;
 use serde::de::{DeserializeOwned, Deserializer, Error as _};

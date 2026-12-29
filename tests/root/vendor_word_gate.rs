@@ -65,7 +65,7 @@ const GENERIC: &[&str] = &[
     "crates/plugin-sdk",
     "crates/plugin-abi",
     "crates/plugin-stabby",
-    "crates/plugin-host",
+    "crates/plugin-runtime",
     "crates/config",
     "crates/builtins",
     "crates/fetch",

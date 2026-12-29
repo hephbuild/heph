@@ -19,7 +19,7 @@ hwalk = { package = "walk", path = "../walk" }
 hproc = { package = "proc", path = "../proc" }
 hplugin = { package = "plugin", path = "../plugin" }
 # The host this plugin provides, and what it reads a plugin's files from.
-hplugin-host = { package = "plugin-host", path = "../plugin-host" }
+hplugin-runtime = { package = "plugin-runtime", path = "../plugin-runtime" }
 hbuiltins = { package = "builtins", path = "../builtins" }
 hplugin_query = { package = "plugin-query", path = "../plugin-query" }
 hxstarlark_fmt = { package = "xstarlark-fmt", path = "../xstarlark-fmt" }

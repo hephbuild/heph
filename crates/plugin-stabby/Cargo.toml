@@ -45,14 +45,14 @@ tracing = { version = "0.1", optional = true }
 # documented API for it, which tracing only re-exports as hidden.
 tracing-core = { version = "0.1", optional = true }
 # What the host answers a plugin's assets with.
-hplugin-host = { package = "plugin-host", path = "../plugin-host", optional = true }
+hplugin-runtime = { package = "plugin-runtime", path = "../plugin-runtime", optional = true }
 
 [features]
 # host: adapters from the engine's ProviderExecutor onto the stable ABI, plus
 # the libloading-based cdylib loader. The shared ABI contract (`abi`) is always
 # compiled (needs only stabby and the model's `Addr`) so the guest SDK can
 # depend on it feature-free.
-host = ["dep:hplugin", "dep:hcore", "dep:hdriver-support", "dep:hproc", "dep:hexecrunner", "dep:plugin-abi", "dep:semver", "dep:async-trait", "dep:serde", "dep:serde_json", "dep:tokio", "dep:tracing", "dep:tracing-core", "dep:hplugin-host"]
+host = ["dep:hplugin", "dep:hcore", "dep:hdriver-support", "dep:hproc", "dep:hexecrunner", "dep:plugin-abi", "dep:semver", "dep:async-trait", "dep:serde", "dep:serde_json", "dep:tokio", "dep:tracing", "dep:tracing-core", "dep:hplugin-runtime"]
 
 [dev-dependencies]
 futures = "0.3.34"

@@ -1,7 +1,7 @@
 //! A plugin host belongs to the plugin that provides it, never to the binary.
 //!
 //! A host is one of a plugin's parts (`PluginParts::with_host`), and all it
-//! takes to write one is in `crates/plugin-host`. A `PluginHost` implemented in
+//! takes to write one is in `crates/plugin-runtime`. A `PluginHost` implemented in
 //! the root crate is a plugin that only the binary can assemble: it would work,
 //! and no other plugin could do the same.
 //!

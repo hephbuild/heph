@@ -31,7 +31,7 @@ pub use provider::{
     build_file_patterns_from_options, build_files_in_dir, default_build_file_patterns,
 };
 
-use hplugin_host::parts::{PluginInit, PluginParts};
+use hplugin_runtime::parts::{PluginInit, PluginParts};
 use std::sync::Arc;
 
 /// The buildfile plugin, whole, from its `options:`, decoded once: the

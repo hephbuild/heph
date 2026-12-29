@@ -28,8 +28,8 @@ Where the code lives:
 | Loading: checks, start-up fetch, hosts, registration | `crates/engine/src/engine/plugin_load.rs`, `plugin_host.rs` |
 | The plugin store | `crates/plugin-store` |
 | `//@heph/plugin` asset targets and `ctx.asset` | `crates/engine/src/engine/plugin_files.rs` (+ `plugin_files/`) |
-| What a host is (`PluginHost`) and reads a plugin's files from (`PluginAssets`) | `crates/plugin-host/src/host.rs` |
-| What a plugin contributes (`PluginParts`, its hosts included) and is given (`PluginInit`) | `crates/plugin-host/src/parts.rs` |
+| What a host is (`PluginHost`) and reads a plugin's files from (`PluginAssets`) | `crates/plugin-runtime/src/host.rs` |
+| What a plugin contributes (`PluginParts`, its hosts included) and is given (`PluginInit`) | `crates/plugin-runtime/src/parts.rs` |
 | The `buildfile.starlark` host, one of the `buildfile` plugin's parts (`plugin_parts`) | `crates/plugin-buildfile/src/pluginbuildfile/scripted.rs` (+ `scripted/`) |
 | `pack` | `crates/engine/src/engine/plugin_load/pack.rs` |
 | The CLI | `src/commands/tool/plugin/` |

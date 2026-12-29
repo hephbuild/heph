@@ -18,7 +18,7 @@ use std::sync::{Arc, Weak};
 use anyhow::Context as _;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use hplugin_host::assets::{HostAssetFile, HostAssetTree, HostAssets};
+use hplugin_runtime::assets::{HostAssetFile, HostAssetTree, HostAssets};
 use hplugin_store::{FILE_TOKEN, FileSource, HeldAsset, HttpSource, NodeKind, Source, check_tree};
 
 use super::{LoadedPlugin, PluginFiles};

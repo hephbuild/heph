@@ -5,8 +5,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use hplugin_host::host::{HostedSource, PluginAssets, PluginHost};
-use hplugin_host::parts::{ComponentKind, PluginInit, PluginParts};
+use hplugin_runtime::host::{HostedSource, PluginAssets, PluginHost};
+use hplugin_runtime::parts::{ComponentKind, PluginInit, PluginParts};
 
 use super::{FileError, PluginFiles, ScriptedPlugin};
 
@@ -59,7 +59,7 @@ impl PluginFiles for PluginAssets {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hplugin_host::host::TreeHold;
+    use hplugin_runtime::host::TreeHold;
     use std::collections::BTreeMap;
 
     /// A `load()` into an asset that is not in the start-up tree is refused

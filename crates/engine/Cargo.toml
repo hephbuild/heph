@@ -33,7 +33,7 @@ hplugin-query = { package = "plugin-query", path = "../plugin-query" }
 hplugin-stabby = { package = "plugin-stabby", path = "../plugin-stabby", features = ["host"] }
 # What a host and a plugin's parts are, and the traits a plugin's assets are
 # read through.
-hplugin-host = { package = "plugin-host", path = "../plugin-host" }
+hplugin-runtime = { package = "plugin-runtime", path = "../plugin-runtime" }
 hplugin-abi = { package = "plugin-abi", path = "../plugin-abi", features = ["convert"] }
 # The content-addressed store manifest plugins' assets are fetched into and
 # held from (`plugin_host::TreeHold`).

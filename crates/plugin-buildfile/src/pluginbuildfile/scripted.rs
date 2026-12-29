@@ -14,7 +14,7 @@ use hplugin::function::{
     FnArgs, FnCallContext, FnOutcome, FunctionRegistry, PluginFn, PluginFnDef, RegisteredFn,
 };
 use hplugin::load_error::PluginFileError;
-pub use hplugin_host::host::FileError;
+pub use hplugin_runtime::host::FileError;
 use starlark::codemap::FileSpan;
 use starlark::syntax::AstModule;
 use starlark::syntax::ast::{

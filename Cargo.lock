@@ -1946,8 +1946,8 @@ dependencies = [
  "plugin-abi",
  "plugin-buildfile",
  "plugin-exec",
- "plugin-host",
  "plugin-query",
+ "plugin-runtime",
  "plugin-stabby",
  "plugin-store",
  "proc",
@@ -5250,8 +5250,8 @@ dependencies = [
  "once_cell",
  "plugin",
  "plugin-buildfile",
- "plugin-host",
  "plugin-query",
+ "plugin-runtime",
  "proc",
  "rustc-hash",
  "serde",
@@ -5468,24 +5468,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "plugin-host"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "config",
- "driver-support",
- "execrunner",
- "futures",
- "model",
- "plugin",
- "plugin-store",
- "serde_json",
- "tempfile",
- "tokio",
- "walk",
-]
-
-[[package]]
 name = "plugin-http"
 version = "0.1.0"
 dependencies = [
@@ -5606,6 +5588,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "plugin-runtime"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "config",
+ "driver-support",
+ "execrunner",
+ "futures",
+ "model",
+ "plugin",
+ "plugin-store",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "walk",
+]
+
+[[package]]
 name = "plugin-sdk"
 version = "0.1.0"
 dependencies = [
@@ -5652,7 +5652,7 @@ dependencies = [
  "model",
  "plugin",
  "plugin-abi",
- "plugin-host",
+ "plugin-runtime",
  "proc",
  "semver",
  "serde",

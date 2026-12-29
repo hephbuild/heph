@@ -26,7 +26,7 @@ members = [
     "crates/plugin",
     "crates/plugin-abi",
     "crates/plugin-stabby",
-    "crates/plugin-host",
+    "crates/plugin-runtime",
     "crates/plugin-sdk",
     "crates/plugin-go-cdylib",
     "crates/builtins",

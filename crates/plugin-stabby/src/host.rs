@@ -15,7 +15,7 @@ use hmodel::htaddr::Addr;
 use hmodel::htpkg::PkgBuf;
 use hplugin::function::{FnArgs, FnCallContext, FunctionSlot};
 use hplugin::provider::ProviderExecutor;
-use hplugin_host::assets::{HostAssetTree, HostAssets};
+use hplugin_runtime::assets::{HostAssetTree, HostAssets};
 use plugin_abi::pb::frame::Body;
 use plugin_abi::states_prefix::{self, StatesPrefix};
 use plugin_abi::{convert, error_body, pb};
