@@ -64,6 +64,34 @@ fn a_one_way_op_allocates_nothing() {
     assert_eq!(count, 0);
 }
 
+/// heph looks at each event of each hook for texts that a secret can stand in. Nearly none has one, and
+/// that costs nothing.
+#[test]
+fn an_event_without_words_has_no_text_to_blank() {
+    use hcore::events::{BuildEvent, BuildEventKind as Kind};
+    use plugin_abi::convert1::event::{event_to_pb, texts_mut};
+    let addr = || "//a:b".to_owned();
+    let ends = |error| Kind::ExecuteEnd {
+        addr: addr(),
+        error,
+    };
+    for kind in [
+        Kind::ResultStart { addr: addr() },
+        ends(None),
+        ends(Some("words that do not cross".to_owned())),
+        Kind::LocalCacheHit { addr: addr() },
+    ] {
+        let event = BuildEvent {
+            at_unix_ms: 1,
+            kind,
+            fetch: None,
+        };
+        let mut sent = event_to_pb(&event).expect("it is sent");
+        let (count, texts) = allocations(|| texts_mut(&mut sent).len());
+        assert_eq!((count, texts), (0, 0), "{event:?}");
+    }
+}
+
 /// Where a `call` may not be sent, a one-way op may. It cannot use the buffer that the request of the
 /// call still lies in.
 #[test]

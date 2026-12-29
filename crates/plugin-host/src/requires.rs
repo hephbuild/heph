@@ -1,8 +1,8 @@
 //! Whether this heph has what the manifest of a native plugin asks for, before its library is there.
 
+use crate::errors::HephProtocol;
 use plugin_abi::agree::{NoConnection, Offer, Switches};
 use plugin_abi::link::Link;
-use plugin_abi::protocol::PluginProtocol;
 use plugin_abi::protocol::{Requires, features, heph_hello};
 use plugin_abi::session::Protocol as _;
 
@@ -25,7 +25,7 @@ pub fn check(requires: &Requires, switches: &Switches) -> anyhow::Result<()> {
         full: &full,
         features: features::ALL,
         switches,
-        over: PluginProtocol::over(Link::C { layer: 1 }),
+        over: HephProtocol::over(Link::C { layer: 1 }),
     };
     Ok(requires.check(&offer).map_err(Unmet)?)
 }

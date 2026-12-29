@@ -1,6 +1,7 @@
 //! A run with no credentials pays nothing for refresh ahead (R-I14):
 //! `CredentialTeardown::none` and an arm with no qualifying file allocate
-//! nothing. Nor does the walk for references over a spec that has none.
+//! nothing. Nor does the walk for references over a spec that has none, nor
+//! the search of an event's error for secrets while heph knows none.
 //!
 //! Its own test binary because it counts allocations through a global
 //! allocator, which would otherwise wrap every test of the engine's lib.
@@ -137,6 +138,42 @@ fn the_case_check_of_a_glob_allocates_nothing_per_file() {
     });
     let every = allocs(|at| format!("Src/D{}/File{at}.java", at / 100));
     assert!(few < 20 && every < 40, "{few} and {every}");
+}
+
+/// The error of an event is neither copied nor searched for secrets where heph
+/// knows none: it costs what its escape and its cap alone do. The one test
+/// here that gives heph a secret.
+#[test]
+fn an_event_without_a_secret_to_blank_costs_no_copy() {
+    let dir = hcore::fsutil::tempdir().expect("engine dir");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let _enter = rt.enter();
+    let engine = Arc::new(
+        engine::engine::Engine::new(engine::engine::Config::for_tests(dir.path())).expect("engine"),
+    );
+    let rs = engine.new_state();
+    let text = "the tool said secret-of-an-event ".repeat(20);
+    let blank = || std::hint::black_box(rs.data.scrub_event_text_for_tests(&text));
+    let cap = hcore::diagnostic::MESSAGE_CAP;
+    let shown = || {
+        drop(std::hint::black_box(hcore::diagnostic::bound_text(
+            &text, cap, &mut false,
+        )))
+    };
+    // The first event of a request finds out that there is no secret.
+    assert_eq!(blank(), text);
+    let without = allocs_during(shown);
+    assert_eq!(allocs_during(|| drop(blank())), without);
+
+    hplugin_host::logs::add_log_redaction("event-cost", ["secret-of-an-event"]);
+    assert_eq!(blank(), "the tool said [redacted] ".repeat(20));
+    assert!(
+        allocs_during(|| drop(blank())) > without,
+        "a search is not seen in the count"
+    );
 }
 
 /// The walk for references runs for every target of every build. Over a spec

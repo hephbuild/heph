@@ -3442,6 +3442,14 @@ impl RequestStateData {
         crate::engine::failure_record::scrub_line(text, &self.known_scrub())
     }
 
+    /// [`Self::scrub_event_text`], for `tests/teardown_alloc.rs`: the one test
+    /// that counts allocations needs its own binary and global allocator.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn scrub_event_text_for_tests(&self, text: &str) -> String {
+        self.scrub_event_text(text)
+    }
+
     /// Fan a fully-built event out to every registered hook and the event
     /// channel (both best-effort). The single delivery path for a `BuildEvent`,
     /// shared by [`RequestState::emit`] and [`emit_scope`](crate::engine::event::emit_scope)'s
