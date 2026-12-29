@@ -548,7 +548,7 @@ and `heph-govet`:
 
 ```yaml
 plugins:
-  - path: ~/.heph/plugins/go/heph-go-plugin.json
+  - path: ~/.heph/plugins/go/plugin-go.json
     options:
       gotool: "1.26.4"
       runner: "//tools/devenv:runner"

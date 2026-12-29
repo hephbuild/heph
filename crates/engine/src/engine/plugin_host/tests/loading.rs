@@ -591,11 +591,11 @@ fn a_guest_without_its_host_says_why() {
             unknown("wasm.module") + &add("wasm"),
         ),
         (
-            with_url("x", "wasm.module", "https://h.example/v1/wasm-plugin.json"),
+            with_url("x", "wasm.module", "https://h.example/v1/plugin-wasm.json"),
             vec![],
             unknown("wasm.module")
                 + &add("wasm")
-                + ": heph tool plugin add https://h.example/v1/wasm-plugin.json",
+                + ": heph tool plugin add https://h.example/v1/plugin-wasm.json",
         ),
         // One that a shell would take apart, and one with a secret.
         (

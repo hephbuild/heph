@@ -1,5 +1,5 @@
 # Every provider/driver is a `plugin`. A `builtin:` selects a compiled-in plugin
-# by name; `path:`/`url:` points at a `*-plugin.json` plugin manifest
+# by name; `path:`/`url:` points at a `plugin-*.json` plugin manifest
 # (`manifest: 1`). Each one below has the `core.native` host: its `lib` asset is
 # a cdylib, loaded in-process behind the stable ABI — native speed, no IPC. A
 # `url:` entry also pins the manifest's `checksum:`. Each entry's `options:` map
@@ -21,7 +21,7 @@ plugins:
   # it installs the manifests published alongside that release, with the
   # library this host selects beside each, so host and plugins come from one
   # build. Mixing the two fails the ABI check at load.
-  - path: ~/.heph/plugins/go/heph-go-plugin.json
+  - path: ~/.heph/plugins/go/plugin-go.json
     options:
       # Required. A pinned version → hermetic SDK download (reads nothing from
       # the host); or "host" → use the host `go` from PATH.
@@ -53,13 +53,13 @@ plugins:
   # The devenv runner describes a build environment. A target enters it with
   # `runner = "//execrunner:devenv_wrap"`, or a whole workspace does it once
   # with `runner:` in the exec/bash driver options above.
-  - path: ~/.heph/plugins/devenv/heph-devenv-plugin.json
+  - path: ~/.heph/plugins/devenv/plugin-devenv.json
     options:
       # Which `devenv` to resolve against. Defaults to `devenv` on PATH.
       bin: "devenv"
   # The oci plugin: `docker_build` / `oci_load` / `oci_pull` / `oci_push`, plus
   # the `oci_runner` that runs targets inside a built image.
-  - path: ~/.heph/plugins/oci/heph-oci-plugin.json
+  - path: ~/.heph/plugins/oci/plugin-oci.json
 #fuse:
 #  enabled: true
 # Remote (shared) caches. Each entry is keyed by a name and has a `uri` plus

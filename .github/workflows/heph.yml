@@ -71,11 +71,11 @@ concurrency:
 #
 # A release has every plugin with a `plugin.json` in `crates/plugin-<p>-cdylib`
 # or `plugins/<p>`: `manifests` packs each and publishes its manifest as
-# `heph-<p>-plugin.json`. To add a plugin, add its folder; one with a library
+# `plugin-<p>.json`. To add a plugin, add its folder; one with a library
 # of its own is also a line in CDYLIB_PLUGINS.
 #
 # CDYLIB_PLUGINS is every plugin library that `build` compiles: crate
-# `plugin-<p>-cdylib`, workflow artifact `heph-<p>-plugin_<os>_<arch>.{so,dylib}`.
+# `plugin-<p>-cdylib`, workflow artifact `plugin-<p>_<os>_<arch>.{so,dylib}`.
 #   go      the Go rules
 #   gh      GitHub release assets
 #   oci     docker_build / oci_pull / oci_push / oci_load
@@ -744,11 +744,11 @@ jobs:
           if [ "${{ matrix.os }}" = "darwin" ]; then ext=dylib; else ext=so; fi
           # The uploaded library of plugin $1 (one of $CDYLIB_PLUGINS), and the
           # one cargo builds.
-          plugin_name() { echo "heph-$1-plugin_${{ matrix.os }}_${{ matrix.arch }}.$ext"; }
+          plugin_name() { echo "plugin-$1_${{ matrix.os }}_${{ matrix.arch }}.$ext"; }
           plugin_lib() { echo "$OUT/libplugin_$1_cdylib.$ext"; }
           # A test fixture for `bin_e2e` (an entrypoint driver behind a real
           # dlopen), NEVER a release asset. Named `test-*`, not `heph-*`, so
-          # `upload_artifacts`' `heph*` download pattern (everything it
+          # `upload_artifacts`' `heph*` and `plugins_*` download patterns (everything it
           # publishes) and perf.yml's never match it; only `bin_e2e` downloads it.
           TEST_ENTRYPOINT_NAME="test-entrypoint-plugin_${{ matrix.os }}_${{ matrix.arch }}.$ext"
           # heph-bench: the perf-regression harness (`perfbench` job). Publishing
@@ -990,9 +990,9 @@ jobs:
           - name: Upload plugin libraries
             uses: actions/upload-artifact@v7
             with:
-              name: heph-plugins_${{ matrix.os }}_${{ matrix.arch }}
+              name: plugins_${{ matrix.os }}_${{ matrix.arch }}
               if-no-files-found: error
-              path: heph-*-plugin_${{ matrix.os }}_${{ matrix.arch }}.*
+              path: plugin-*_${{ matrix.os }}_${{ matrix.arch }}.*
 
           # bin_e2e's fixture; `test-*`, so the Pre-release never sees it.
           - name: Upload entrypoint test plugin artifact
@@ -1109,7 +1109,7 @@ jobs:
       - name: Download plugin libraries
         uses: actions/download-artifact@v8
         with:
-          pattern: "heph-plugins_*"
+          pattern: "plugins_*"
           path: libs
           merge-multiple: true
 
@@ -1120,7 +1120,7 @@ jobs:
           path: dist
 
       # Every plugin with a `plugin.json`, all into `dist/plugins`: the name of
-      # each file starts with the plugin's. A library goes beside the manifest
+      # each file starts with `plugin-<p>`. A library goes beside the manifest
       # that names it; a missing one fails its plugin. Each plugin has its own
       # log, because four are packed at once.
       - name: Pack the plugins
@@ -1132,8 +1132,8 @@ jobs:
           set -euo pipefail
           chmod +x "$RUNNER_TEMP/heph_linux_amd64"
           for lib in libs/*; do
-            p="${lib#libs/heph-}"
-            mv "$lib" "crates/plugin-${p%%-plugin_*}-cdylib/"
+            p="${lib#libs/}"
+            mv "$lib" "crates/${p%_*_*}-cdylib/"
           done
 
           export LOGS="$RUNNER_TEMP/pack-logs"
@@ -1152,13 +1152,9 @@ jobs:
           cat "$LOGS"/*
           if [ -n "$failed" ]; then exit 1; fi
 
-          # The name that `install-release-plugins` looks for.
-          for m in dist/plugins/*-plugin.json; do
-            released="dist/plugins/heph-${m##*/}"
-            mv "$m" "$released"
-            mv "$m.sha256" "$released.sha256"
-            echo "::group::$released"
-            cat "$released"
+          for m in dist/plugins/plugin-*.json; do
+            echo "::group::$m"
+            cat "$m"
             echo "::endgroup::"
           done
 
@@ -2104,12 +2100,12 @@ jobs:
       # the `e2e` script stages as `dist/heph`), the debug-flavour
       # `heph_debug_<os>_<arch>` (downloaded too since it matches the glob, but
       # unused — the `e2e` script only picks up the exact std name), and the
-      # `heph-*-plugin_<os>_<arch>.{so,dylib}` cdylibs. `heph-govet` carries no os/arch
+      # `plugin-*_<os>_<arch>.{so,dylib}` cdylibs. `heph-govet` carries no os/arch
       # suffix, so the pattern leaves it out.
       - name: Download artifacts under test
         uses: actions/download-artifact@v8
         with:
-          pattern: heph*_${{ matrix.os }}_${{ matrix.arch }}*
+          pattern: "{heph*,plugins}_${{ matrix.os }}_${{ matrix.arch }}*"
           path: dist
           merge-multiple: true
 

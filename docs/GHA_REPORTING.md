@@ -840,7 +840,7 @@ option (its server is a `server_url` argument of each call, `docs/GH_RELEASES.md
 
 ```yaml
 plugins:
-  - url: https://…/heph-gh-plugin.json
+  - url: https://…/plugin-gh.json
     checksum: sha256:…
     options:
       hook:

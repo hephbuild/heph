@@ -3,12 +3,12 @@
 //! together (D21, D44).
 //!
 //! - Each `local` variant becomes one file named
-//!   `<plugin>-<asset>[_<os>_<arch>].<ext>`: a directory as `tar+zstd` (or
+//!   `plugin-<plugin>-<asset>[_<os>_<arch>].<ext>`: a directory as `tar+zstd` (or
 //!   `tar`), held to every tree rule, a file as `zstd` with `executable` from
 //!   its mode.
-//! - The published manifest is `<plugin>-plugin.json`, with relative urls
+//! - The published manifest is `plugin-<plugin>.json`, with relative urls
 //!   (absolute ones under `--base-url`), encodings and checksums filled in,
-//!   at `manifest: 1`; its own checksum goes to `<plugin>-plugin.json.sha256`.
+//!   at `manifest: 1`; its own checksum goes to `plugin-<plugin>.json.sha256`.
 //! - A variant at an absolute `https` url is copied into it as written and not
 //!   fetched: it is another project's file, which its checksum pins.
 //! - `host` and `entries` are copied as written, so an entry keeps its form.
@@ -113,7 +113,7 @@ pub struct Packed {
 
 /// The development manifest `pack` and `check` read for `path`: the file
 /// itself, or in a directory the one file named `plugin.json` or
-/// `*-plugin.json`.
+/// `plugin-*.json`.
 pub fn find_manifest(path: &Path) -> anyhow::Result<PathBuf> {
     let meta = std::fs::metadata(path).with_context(|| format!("reading {}", path.display()))?;
     if !meta.is_dir() {
@@ -124,7 +124,8 @@ pub fn find_manifest(path: &Path) -> anyhow::Result<PathBuf> {
         let entry = entry.with_context(|| format!("listing {}", path.display()))?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        let is_manifest = name == "plugin.json" || name.ends_with("-plugin.json");
+        let is_manifest =
+            name == "plugin.json" || (name.starts_with("plugin-") && name.ends_with(".json"));
         if is_manifest && entry.file_type().is_ok_and(|t| t.is_file()) {
             found.push(name.to_owned());
         }
@@ -133,7 +134,7 @@ pub fn find_manifest(path: &Path) -> anyhow::Result<PathBuf> {
     match found.as_slice() {
         [one] => Ok(path.join(one)),
         [] => anyhow::bail!(
-            "{} holds no plugin manifest (plugin.json or <name>-plugin.json); pass the manifest \
+            "{} holds no plugin manifest (plugin.json or plugin-<name>.json); pass the manifest \
              file",
             path.display()
         ),
@@ -176,7 +177,7 @@ fn compression(bytes: u64) -> archive::Zstd {
     }
 }
 
-/// `<plugin>-<asset>[_<os>_<arch>].<ext>`.
+/// `plugin-<plugin>-<asset>[_<os>_<arch>].<ext>`.
 pub fn asset_file_name(
     plugin: &str,
     asset: &str,
@@ -193,14 +194,14 @@ pub fn asset_file_name(
         Encoding::Zip => "zip",
     };
     match platform {
-        Some(p) => format!("{plugin}-{asset}_{}_{}.{ext}", p.os, p.arch),
-        None => format!("{plugin}-{asset}.{ext}"),
+        Some(p) => format!("plugin-{plugin}-{asset}_{}_{}.{ext}", p.os, p.arch),
+        None => format!("plugin-{plugin}-{asset}.{ext}"),
     }
 }
 
-/// `<plugin>-plugin.json`.
+/// `plugin-<plugin>.json`.
 pub fn manifest_file_name(plugin: &str) -> String {
-    format!("{plugin}-plugin.json")
+    format!("plugin-{plugin}.json")
 }
 
 fn prefix(m: &Manifest) -> String {

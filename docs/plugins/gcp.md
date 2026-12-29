@@ -9,18 +9,18 @@ presentation shapes, is in [docs/CREDENTIALS.md](../CREDENTIALS.md).
 
 ## Setup
 
-The plugin ships as its own cdylib, `heph-gcp-plugin`. A workspace that calls
+The plugin ships as its own cdylib, `plugin-gcp`. A workspace that calls
 `heph.gcp.*`, or presents through a `helper` naming `"gcp"`, adds its manifest
 to `plugins:` in `.hephconfig`:
 
 ```yaml
 plugins:
-  - url: https://github.com/hephbuild/heph-artifacts-v1/releases/download/<version>/heph-gcp-plugin.json
+  - url: https://github.com/hephbuild/heph-artifacts-v1/releases/download/<version>/plugin-gcp.json
     checksum: sha256:…   # pins the manifest; the manifest pins the cdylib
 ```
 
 It is not built into heph. `<version>` is a heph release, and the
-`checksum` is the content of the `heph-gcp-plugin.json.sha256` asset that
+`checksum` is the content of the `plugin-gcp.json.sha256` asset that
 release publishes beside the manifest. A local build is named with `path:` to
 its manifest instead of `url:`.
 

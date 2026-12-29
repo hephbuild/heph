@@ -39,7 +39,7 @@ async fn native_requires_checked_before_download() {
             "checksum": format!("sha256:{}", "0".repeat(64)),
         }]},
     });
-    let path = ws.join("future-plugin.json");
+    let path = ws.join("plugin-future.json");
     std::fs::write(&path, manifest.to_string()).expect("write manifest");
 
     let mut engine = Engine::new(Config::for_tests(ws.clone())).expect("engine");

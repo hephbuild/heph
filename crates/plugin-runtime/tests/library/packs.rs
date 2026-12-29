@@ -306,7 +306,7 @@ async fn what_a_crate_declares_is_released_and_loaded() {
         VariantSource::Local { path } => panic!("{path} is local"),
     });
     let urls: Vec<_> = urls.collect();
-    let released = platforms.map(|(os, arch)| format!("it-lib_{os}_{arch}.zst"));
+    let released = platforms.map(|(os, arch)| format!("plugin-it-lib_{os}_{arch}.zst"));
     assert_eq!(urls, released);
     assert_eq!(read.host.expect("a host").requires, own());
 

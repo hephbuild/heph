@@ -540,8 +540,8 @@ async fn plugin_pack_roundtrip() {
     for _ in 0..2 {
         let packed = plugin_pack::pack(&manifest, &pack_opts(out.clone(), DirEncoding::Tar, None))
             .expect("pack --encoding tar");
-        assert_eq!(packed.manifest, out.join("node-plugin.json"));
-        let paths = tar_paths(&std::fs::read(out.join("node-src.tar")).expect("read tar"));
+        assert_eq!(packed.manifest, out.join("plugin-node.json"));
+        let paths = tar_paths(&std::fs::read(out.join("plugin-node-src.tar")).expect("read tar"));
         assert!(paths.iter().any(|p| p == "src/functions.star"), "{paths:?}");
         assert!(
             paths
@@ -562,9 +562,9 @@ async fn plugin_pack_roundtrip() {
     assert_eq!(
         names(&out),
         [
-            "node-plugin.json",
-            "node-plugin.json.sha256",
-            "node-src.tar.zst"
+            "plugin-node-src.tar.zst",
+            "plugin-node.json",
+            "plugin-node.json.sha256",
         ]
     );
     let published = read_json(&packed.manifest);
@@ -572,12 +572,12 @@ async fn plugin_pack_roundtrip() {
     assert_eq!(published["host"], dev["host"]);
     let vs = variants(&published);
     assert_eq!(vs.len(), 1);
-    assert_eq!(vs[0]["url"], json!("node-src.tar.zst"));
+    assert_eq!(vs[0]["url"], json!("plugin-node-src.tar.zst"));
     assert_eq!(vs[0]["encoding"], json!("tar+zstd"));
     assert_eq!(
         vs[0]["checksum"],
         json!(sum(
-            &std::fs::read(out.join("node-src.tar.zst")).expect("read")
+            &std::fs::read(out.join("plugin-node-src.tar.zst")).expect("read")
         ))
     );
     assert_eq!(
@@ -588,16 +588,16 @@ async fn plugin_pack_roundtrip() {
     let srv = serve_dir(&out);
     pin_url(
         &ws,
-        &srv.url("/node-plugin.json"),
-        &out.join("node-plugin.json.sha256"),
+        &srv.url("/plugin-node.json"),
+        &out.join("plugin-node.json.sha256"),
     );
     let e = ws.engine();
     assert_eq!(functions_of(&e), local, "the same functions");
-    assert_eq!(srv.hits("/node-plugin.json"), 1);
-    assert_eq!(srv.hits("/node-src.tar.zst"), 1);
+    assert_eq!(srv.hits("/plugin-node.json"), 1);
+    assert_eq!(srv.hits("/plugin-node-src.tar.zst"), 1);
 }
 
-/// Per-platform variants are named `<plugin>-<asset>_<os>_<arch>.<ext>`,
+/// Per-platform variants are named `plugin-<plugin>-<asset>_<os>_<arch>.<ext>`,
 /// urls are relative to the manifest, `--base-url` makes them absolute, and
 /// the packed directory loads through `path:` (D44).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -629,12 +629,12 @@ async fn pack_writes_relative_urls() {
     assert_eq!(
         names(&out),
         [
-            "node-data_darwin_arm64.zst",
-            "node-data_linux_amd64.zst",
-            "node-data_linux_arm64.zst",
-            "node-plugin.json",
-            "node-plugin.json.sha256",
-            "node-src.tar.zst",
+            "plugin-node-data_darwin_arm64.zst",
+            "plugin-node-data_linux_amd64.zst",
+            "plugin-node-data_linux_arm64.zst",
+            "plugin-node-src.tar.zst",
+            "plugin-node.json",
+            "plugin-node.json.sha256",
         ]
     );
     let published = read_json(&packed.manifest);
@@ -645,10 +645,10 @@ async fn pack_writes_relative_urls() {
     assert_eq!(
         urls,
         [
-            "node-data_darwin_arm64.zst",
-            "node-data_linux_amd64.zst",
-            "node-data_linux_arm64.zst",
-            "node-src.tar.zst",
+            "plugin-node-data_darwin_arm64.zst",
+            "plugin-node-data_linux_amd64.zst",
+            "plugin-node-data_linux_arm64.zst",
+            "plugin-node-src.tar.zst",
         ]
     );
     assert_eq!(published["assets"]["data"][0]["os"], json!("darwin"));
@@ -683,18 +683,18 @@ async fn pack_writes_relative_urls() {
         let published = read_json(&packed.manifest);
         assert_eq!(
             published["assets"]["src"][0]["url"],
-            json!("https://dl.example/v1/node-src.tar.zst")
+            json!("https://dl.example/v1/plugin-node-src.tar.zst")
         );
         assert_eq!(
             published["assets"]["data"][1]["url"],
-            json!("https://dl.example/v1/node-data_linux_amd64.zst")
+            json!("https://dl.example/v1/plugin-node-data_linux_amd64.zst")
         );
     }
 }
 
 /// Two outputs with one file name are refused, naming both assets, and
 /// nothing is written; the extension follows the encoding; the manifest is
-/// `<plugin>-plugin.json` with `sha256:<hex>` in its `.sha256` sidecar.
+/// `plugin-<plugin>.json` with `sha256:<hex>` in its `.sha256` sidecar.
 #[test]
 fn pack_output_name_collision() {
     let ws = Ws::new(&[("node/b.txt", "b"), ("node/b2.txt", "b2")]);
@@ -714,7 +714,7 @@ fn pack_output_name_collision() {
     .expect_err("a collision");
     assert_eq!(
         format!("{err:#}"),
-        "pack: assets b and b_linux_amd64 both write node-b_linux_amd64.zst; rename one"
+        "pack: assets b and b_linux_amd64 both write plugin-node-b_linux_amd64.zst; rename one"
     );
     assert!(!out.exists(), "nothing written");
 
@@ -723,18 +723,22 @@ fn pack_output_name_collision() {
         arch: "amd64".to_owned(),
     };
     for (encoding, platform, name) in [
-        (Encoding::Zstd, None, "p-a.zst"),
-        (Encoding::TarZstd, None, "p-a.tar.zst"),
-        (Encoding::Tar, None, "p-a.tar"),
-        (Encoding::Zstd, Some(&linux), "p-a_linux_amd64.zst"),
-        (Encoding::TarZstd, Some(&linux), "p-a_linux_amd64.tar.zst"),
+        (Encoding::Zstd, None, "plugin-p-a.zst"),
+        (Encoding::TarZstd, None, "plugin-p-a.tar.zst"),
+        (Encoding::Tar, None, "plugin-p-a.tar"),
+        (Encoding::Zstd, Some(&linux), "plugin-p-a_linux_amd64.zst"),
+        (
+            Encoding::TarZstd,
+            Some(&linux),
+            "plugin-p-a_linux_amd64.tar.zst",
+        ),
     ] {
         assert_eq!(
             plugin_pack::asset_file_name("p", "a", platform, encoding),
             name
         );
     }
-    assert_eq!(plugin_pack::manifest_file_name("p"), "p-plugin.json");
+    assert_eq!(plugin_pack::manifest_file_name("p"), "plugin-p.json");
 
     ws.write_manifest(&dev_manifest("src", "src/functions.star", &json!({})));
     let packed = plugin_pack::pack(
@@ -742,9 +746,9 @@ fn pack_output_name_collision() {
         &pack_opts(out.clone(), DirEncoding::TarZstd, None),
     )
     .expect("pack");
-    let bytes = std::fs::read(out.join("node-plugin.json")).expect("read manifest");
+    let bytes = std::fs::read(out.join("plugin-node.json")).expect("read manifest");
     assert_eq!(
-        std::fs::read_to_string(out.join("node-plugin.json.sha256")).expect("read sidecar"),
+        std::fs::read_to_string(out.join("plugin-node.json.sha256")).expect("read sidecar"),
         format!("{}\n", sum(&bytes))
     );
     assert_eq!(packed.checksum, sum(&bytes));
@@ -756,24 +760,24 @@ fn pack_output_name_collision() {
     assert_eq!(
         text,
         [
-            shown("node-src.tar.zst"),
-            shown("node-plugin.json"),
-            shown("node-plugin.json.sha256"),
+            shown("plugin-node-src.tar.zst"),
+            shown("plugin-node.json"),
+            shown("plugin-node.json.sha256"),
             "upload these together with the manifest".to_owned(),
         ]
     );
     let report = serde_json::to_value(pack::PackReport::new(&packed)).expect("report");
     assert_eq!(report["checksum"], json!(sum(&bytes)));
-    assert_eq!(report["manifest"], json!(shown("node-plugin.json")));
+    assert_eq!(report["manifest"], json!(shown("plugin-node.json")));
     assert_eq!(
         report["files"],
         json!([
-            {"path": shown("node-src.tar.zst"), "kind": "asset", "asset": "src",
+            {"path": shown("plugin-node-src.tar.zst"), "kind": "asset", "asset": "src",
              "platform": null, "encoding": "tar+zstd",
-             "checksum": sum(&std::fs::read(out.join("node-src.tar.zst")).expect("read"))},
-            {"path": shown("node-plugin.json"), "kind": "manifest", "asset": null,
+             "checksum": sum(&std::fs::read(out.join("plugin-node-src.tar.zst")).expect("read"))},
+            {"path": shown("plugin-node.json"), "kind": "manifest", "asset": null,
              "platform": null, "encoding": null, "checksum": sum(&bytes)},
-            {"path": shown("node-plugin.json.sha256"), "kind": "checksum", "asset": null,
+            {"path": shown("plugin-node.json.sha256"), "kind": "checksum", "asset": null,
              "platform": null, "encoding": null, "checksum": null},
         ])
     );
@@ -834,7 +838,7 @@ async fn plugin_pack_native_lib() {
     let lib_variant = &published["assets"]["lib"][0];
     assert_eq!(lib_variant["encoding"], json!("zstd"));
     assert_eq!(lib_variant["executable"], json!(true));
-    assert_eq!(lib_variant["url"], json!("native-lib.zst"));
+    assert_eq!(lib_variant["url"], json!("plugin-native-lib.zst"));
 
     // A file of mode 0644 publishes without `executable`.
     std::fs::set_permissions(&lib_path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
@@ -854,7 +858,7 @@ async fn plugin_pack_native_lib() {
         ".hephconfig",
         &format!(
             "plugins:\n  - url: {}\n    checksum: {}\ntelemetry:\n  enabled: false\n",
-            srv.url("/native-plugin.json"),
+            srv.url("/plugin-native.json"),
             packed.checksum
         ),
     );
@@ -863,7 +867,7 @@ async fn plugin_pack_native_lib() {
         .err()
         .expect("not a real library: the load fails");
     let msg = format!("{err:#}");
-    assert_eq!(srv.hits("/native-lib.zst"), 1, "fetched: {msg}");
+    assert_eq!(srv.hits("/plugin-native-lib.zst"), 1, "fetched: {msg}");
     let held = files_holding(&ws.store(), &lib);
     assert_eq!(held.len(), 1, "the decoded library in the store: {held:?}");
     assert_eq!(held[0].1, 0o555, "executable in the store");
@@ -894,17 +898,17 @@ async fn plugin_pack_local_extra_asset() {
     assert_eq!(
         names(&out),
         [
-            "node-plugin.json",
-            "node-plugin.json.sha256",
-            "node-src.tar.zst",
-            "node-tools.zst"
+            "plugin-node-src.tar.zst",
+            "plugin-node-tools.zst",
+            "plugin-node.json",
+            "plugin-node.json.sha256",
         ]
     );
     let published = read_json(&packed.manifest);
     assert_eq!(variants(&published).len(), 2);
     assert_eq!(
         published["assets"]["tools"][0]["url"],
-        json!("node-tools.zst")
+        json!("plugin-node-tools.zst")
     );
     assert_eq!(published["assets"]["tools"][0]["encoding"], json!("zstd"));
     assert_eq!(published["assets"]["src"][0]["encoding"], json!("tar+zstd"));
@@ -912,11 +916,11 @@ async fn plugin_pack_local_extra_asset() {
     let srv = serve_dir(&out);
     pin_url(
         &ws,
-        &srv.url("/node-plugin.json"),
-        &out.join("node-plugin.json.sha256"),
+        &srv.url("/plugin-node.json"),
+        &out.join("plugin-node.json.sha256"),
     );
     let e = ws.engine();
-    assert_eq!(srv.hits("/node-tools.zst"), 0, "tools is lazy");
+    assert_eq!(srv.hits("/plugin-node-tools.zst"), 0, "tools is lazy");
     assert_eq!(
         run(&e, "//@heph/plugin/node:file@path=tools")
             .await
@@ -1040,11 +1044,11 @@ async fn plugin_check_lists_platforms() {
     };
     let published = manifest(data_variants("linux", "arm64", "identity"));
     srv.set(
-        "/node-plugin.json",
+        "/plugin-node.json",
         vec![Resp::Body(published.to_string().into_bytes())],
     );
     let load = PluginLoad::new(&ws.store(), Platform::host());
-    let checked = check::check(&srv.url("/node-plugin.json"), &load, None)
+    let checked = check::check(&srv.url("/plugin-node.json"), &load, None)
         .await
         .expect("checks");
     assert!(checked.failure.is_none(), "{:?}", checked.failure);
@@ -1120,7 +1124,7 @@ async fn plugin_add_writes_pin() {
         "host": {"name": "buildfile.starlark", "requires": 1},
         "entries": {"functions": "src/functions.star", "widgets": "src/w.star"},
         "assets": {
-            "src": [{"url": "node-src.tar", "encoding": "tar", "checksum": sum(&src)}],
+            "src": [{"url": "plugin-node-src.tar", "encoding": "tar", "checksum": sum(&src)}],
             "data": [{"url": "node-data", "checksum": sum(&data)}],
         },
     })
@@ -1132,22 +1136,22 @@ async fn plugin_add_writes_pin() {
     let mut unknown_host = refused.clone();
     unknown_host["host"] = json!({"name": "nope.host", "requires": 1});
     let srv = server::serve(vec![
-        ("/v1/node-plugin.json", vec![Resp::Body(published.clone())]),
-        ("/v1/node-src.tar", vec![Resp::Body(src.clone())]),
+        ("/v1/plugin-node.json", vec![Resp::Body(published.clone())]),
+        ("/v1/plugin-node-src.tar", vec![Resp::Body(src.clone())]),
         ("/v1/node-data", vec![Resp::Body(data.clone())]),
         (
-            "/v1/other-plugin.json",
+            "/v1/plugin-other.json",
             vec![Resp::Body(refused.to_string().into_bytes())],
         ),
         (
-            "/v1/nope-plugin.json",
+            "/v1/plugin-nope.json",
             vec![Resp::Body(unknown_host.to_string().into_bytes())],
         ),
     ]);
-    let url = srv.url("/v1/node-plugin.json");
+    let url = srv.url("/v1/plugin-node.json");
 
     let added = add::add(&ws.engine(), &ws.root, &url).await.expect("adds");
-    assert_eq!(srv.hits("/v1/node-src.tar"), 0, "no asset fetched");
+    assert_eq!(srv.hits("/v1/plugin-node-src.tar"), 0, "no asset fetched");
     assert_eq!(srv.hits("/v1/node-data"), 0, "no asset fetched");
     let file = config_yaml::load_from_root(&ws.root).expect("config parses");
     let pin = file.plugins.last().expect("an entry");
@@ -1201,9 +1205,9 @@ async fn plugin_add_writes_pin() {
 
     // A manifest this heph refuses: nothing written.
     for (path, want) in [
-        ("/v1/other-plugin.json", "99"),
+        ("/v1/plugin-other.json", "99"),
         (
-            "/v1/nope-plugin.json",
+            "/v1/plugin-nope.json",
             "\"nope.host\", which is not registered",
         ),
     ] {
@@ -1293,13 +1297,13 @@ async fn inspect_functions_json() {
         "entries": {"functions": "src/functions.star"},
         "assets": {"src": [{"url": srv.url("/src.tar"), "encoding": "tar", "checksum": sum(&src)}]},
     });
-    let sidecar = a.dir.path().join("node-plugin.json.sha256");
+    let sidecar = a.dir.path().join("plugin-node.json.sha256");
     std::fs::write(&sidecar, sum(published.to_string().as_bytes())).expect("write sidecar");
     srv.set(
-        "/node-plugin.json",
+        "/plugin-node.json",
         vec![Resp::Body(published.to_string().into_bytes())],
     );
-    pin_url(&a, &srv.url("/node-plugin.json"), &sidecar);
+    pin_url(&a, &srv.url("/plugin-node.json"), &sidecar);
     let served = function_rows(&a);
     let flip = |mut d: Value| {
         for r in d.as_array_mut().expect("rows") {

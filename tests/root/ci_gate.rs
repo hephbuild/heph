@@ -417,9 +417,9 @@ fn the_pull_request_trigger_is_unfiltered() {
 /// A test-only cdylib (`crates/plugin-entrypoint-test-cdylib`) is built and
 /// uploaded by `build` for `bin_e2e`, and must never become a release asset.
 /// The exclusion is by name: it is uploaded as `test-*`, and everything that
-/// publishes or measures artifacts downloads `heph*`. A fixture renamed
-/// `heph-*`, or a download pattern widened past `heph`, would ship it silently
-/// in every Pre-release.
+/// publishes or measures artifacts downloads `heph*` or `plugins_*`. A fixture
+/// renamed, or a download pattern widened past those, would ship it silently in
+/// every Pre-release.
 #[test]
 fn test_fixtures_are_never_published() {
     let workflow = workflow();
@@ -456,11 +456,13 @@ fn test_fixtures_are_never_published() {
             let Some(pattern) = line.strip_prefix("pattern:") else {
                 continue;
             };
+            let pattern = pattern.trim().trim_matches('"');
             assert!(
-                pattern.trim().trim_matches('"').starts_with("heph"),
-                "{job} downloads `{}`, which is not limited to `heph*` and so \
-                 can pick up the test-only cdylib",
-                pattern.trim()
+                ["heph", "plugins_", "{heph*,plugins}_"]
+                    .iter()
+                    .any(|start| pattern.starts_with(start)),
+                "{job} downloads `{pattern}`, which is not limited to `heph*` and \
+                 `plugins_*` and so can pick up the test-only cdylib"
             );
         }
     }
@@ -1642,7 +1644,7 @@ fn cdylib_plugins_match_the_libraries_manifests() {
                 let darwin = platform.starts_with("darwin/");
                 let ext = if darwin { "dylib" } else { "so" };
                 let library = platform.replace('/', "_");
-                format!("{platform} heph-{name}-plugin_{library}.{ext}")
+                format!("{platform} plugin-{name}_{library}.{ext}")
             })
             .collect();
         let variants = manifest["assets"]["lib"].as_array();
@@ -1750,24 +1752,19 @@ fn every_plugin_library_reaches_the_manifests_job() {
             .filter(|w| field(w, name).starts_with(value))
             .collect()
     };
-    let up = of_job(
-        "build",
-        "actions/upload-artifact",
-        "name",
-        "heph-plugins_${{",
-    );
+    let up = of_job("build", "actions/upload-artifact", "name", "plugins_${{");
     let [up] = up.as_slice() else {
         panic!("one step of `build` uploads the plugin libraries: {up:?}");
     };
     assert_eq!(
         field(up, "path"),
-        "heph-*-plugin_${{ matrix.os }}_${{ matrix.arch }}.*"
+        "plugin-*_${{ matrix.os }}_${{ matrix.arch }}.*"
     );
     let down = of_job(
         "manifests",
         "actions/download-artifact",
         "pattern",
-        "heph-plugins_*",
+        "plugins_*",
     );
     let [down] = down.as_slice() else {
         panic!("one step of `manifests` downloads the plugin libraries: {down:?}");
@@ -1816,7 +1813,7 @@ p=${4##*/}; p=${p#plugin-}; p=${p%-cdylib}
 echo "packing $p"
 if [ "$p" = "$FAILS" ]; then echo "$p is broken" >&2; exit 1; fi
 mkdir -p "$6" && ls "$4" > "$6/$p-dir"
-echo "manifest of $p" > "$6/$p-plugin.json" && echo sum > "$6/$p-plugin.json.sha256"
+echo "manifest of $p" > "$6/plugin-$p.json" && echo sum > "$6/plugin-$p.json.sha256"
 "#,
     )
     .expect("the stand-in for heph");
@@ -1851,8 +1848,8 @@ fn every_plugin_is_packed_for_the_release() {
         let name = plugin.name;
         expected.extend([
             format!("{name}-dir"),
-            format!("heph-{name}-plugin.json"),
-            format!("heph-{name}-plugin.json.sha256"),
+            format!("plugin-{name}.json"),
+            format!("plugin-{name}.json.sha256"),
         ]);
         assert!(log.contains(&format!("manifest of {name}\n")), "{log}");
         let beside = std::fs::read_to_string(packed.join(format!("{name}-dir")));

@@ -98,7 +98,7 @@ impl Fixture {
         for p in plugins {
             let dylib = dist.plugin(p);
             assert!(dylib.is_file(), "missing {}", dylib.display());
-            let manifest = self.ws.root().join(format!("heph-{p}-plugin.json"));
+            let manifest = self.ws.root().join(format!("plugin-{p}.json"));
             let sum = sha256_file(&dylib).expect("hash cdylib");
             write_manifest(&manifest, p, &dylib, Some(&sum)).expect("write manifest");
             writeln!(cfg, "  - path: {}", manifest.display()).expect("write to a String");

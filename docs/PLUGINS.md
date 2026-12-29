@@ -62,7 +62,7 @@ file inside it.
   "entries": { "functions": "src/functions.star" },
   "assets": {
     "src": [
-      { "url": "node-src.tar.zst", "encoding": "tar+zstd", "checksum": "sha256:e3b0…" }
+      { "url": "plugin-node-src.tar.zst", "encoding": "tar+zstd", "checksum": "sha256:e3b0…" }
     ]
   }
 }
@@ -83,14 +83,14 @@ one zip per platform from its upstream release.
   "assets": {
     "lib": [
       { "os": "darwin", "arch": "arm64", "encoding": "zstd", "checksum": "sha256:41aa…",
-        "url": "go-lib_darwin_arm64.zst" },
+        "url": "plugin-go-lib_darwin_arm64.zst" },
       { "os": "linux", "arch": "amd64", "encoding": "zstd", "checksum": "sha256:c07e…",
-        "url": "go-lib_linux_amd64.zst" },
+        "url": "plugin-go-lib_linux_amd64.zst" },
       { "os": "linux", "arch": "arm64", "encoding": "zstd", "checksum": "sha256:5b19…",
-        "url": "go-lib_linux_arm64.zst" }
+        "url": "plugin-go-lib_linux_arm64.zst" }
     ],
     "templates": [
-      { "encoding": "tar+zstd", "checksum": "sha256:a7f2…", "url": "go-templates.tar.zst" }
+      { "encoding": "tar+zstd", "checksum": "sha256:a7f2…", "url": "plugin-go-templates.tar.zst" }
     ],
     "protoc": [
       { "os": "darwin", "arch": "arm64", "encoding": "zip", "checksum": "sha256:b0a9…",
@@ -164,9 +164,9 @@ To use `greet`, install both, in any order:
 ```yaml
 plugins:
   - builtin: buildfile
-  - url: https://h/greet-plugin.json
+  - url: https://h/plugin-greet.json
     checksum: sha256:41d7…
-  - url: https://h/text-plugin.json
+  - url: https://h/plugin-text.json
     checksum: sha256:9be0…
 ```
 
@@ -192,7 +192,7 @@ From there on `greet` is a plugin like any other: a BUILD file calls
   "name": "greet",
   "version": "0.3.0",
   "description": "Greetings for BUILD files",
-  "host": { "name": "text.lines", "requires": 1, "url": "https://h/text-plugin.json" },
+  "host": { "name": "text.lines", "requires": 1, "url": "https://h/plugin-text.json" },
   "entries": { "functions": "words" },
   "assets": { "words": [ { "checksum": "sha256:c21b…", "url": "greet-words.txt" } ] }
 }
@@ -239,11 +239,11 @@ Starlark functions that declare targets on it:
   },
   "assets": {
     "lib": [
-      { "os": "darwin", "arch": "arm64", "encoding": "zstd", "checksum": "sha256:9d4c…", "url": "proto-lib_darwin_arm64.zst" },
-      { "os": "linux", "arch": "amd64", "encoding": "zstd", "checksum": "sha256:1f6a…", "url": "proto-lib_linux_amd64.zst" },
-      { "os": "linux", "arch": "arm64", "encoding": "zstd", "checksum": "sha256:e85b…", "url": "proto-lib_linux_arm64.zst" }
+      { "os": "darwin", "arch": "arm64", "encoding": "zstd", "checksum": "sha256:9d4c…", "url": "plugin-proto-lib_darwin_arm64.zst" },
+      { "os": "linux", "arch": "amd64", "encoding": "zstd", "checksum": "sha256:1f6a…", "url": "plugin-proto-lib_linux_amd64.zst" },
+      { "os": "linux", "arch": "arm64", "encoding": "zstd", "checksum": "sha256:e85b…", "url": "plugin-proto-lib_linux_arm64.zst" }
     ],
-    "star": [ { "encoding": "tar+zstd", "checksum": "sha256:3ac7…", "url": "proto-star.tar.zst" } ]
+    "star": [ { "encoding": "tar+zstd", "checksum": "sha256:3ac7…", "url": "plugin-proto-star.tar.zst" } ]
   }
 }
 ```
@@ -347,7 +347,7 @@ plugin "x" (manifest <src>): entries.functions names asset "srcs", which the man
 A `url` with a scheme is absolute: `https` or `http`. `pack` and `check` warn
 on `http`.
 
-A `url` without one is **relative to the manifest**: `node-src.tar.zst` is the
+A `url` without one is **relative to the manifest**: `plugin-node-src.tar.zst` is the
 file beside it, and `../v0.3.0/x` reaches another directory. This is what
 lets a release directory be mirrored unchanged: moving it changes only the
 `url:` in `.hephconfig`, never its checksum.
@@ -371,7 +371,7 @@ lets a release directory be mirrored unchanged: moving it changes only the
   (the store is keyed by the checksum). Live editing is what `local` is for.
 - **Hashes.** No url, as written or resolved, reaches a hash, a store key, a
   store path or an output.
-- **Messages** show a url as resolved, `asset src (https://…/node-src.tar.zst)`,
+- **Messages** show a url as resolved, `asset src (https://…/plugin-node-src.tar.zst)`,
   and every url in a message or in `--json` without its userinfo, query and
   fragment. A url that is refused is not shown.
 
@@ -380,7 +380,7 @@ lets a release directory be mirrored unchanged: moving it changes only the
 ```yaml
 plugins:
   - builtin: buildfile        # provides the buildfile.starlark host
-  - url: https://github.com/acme/heph-node/releases/download/v0.3.1/node-plugin.json
+  - url: https://github.com/acme/heph-node/releases/download/v0.3.1/plugin-node.json
     checksum: sha256:0c4f…
     options: { package_manager: npm }
   # while developing the node plugin, instead of the url: entry above:
@@ -405,7 +405,7 @@ loaded once that one is.
 
 **Nobody writes a checksum by hand.** `heph tool plugin add <manifest-url>`
 writes the `url:` entry with its checksum, and `pack` writes the checksum
-beside the manifest it publishes, as `<plugin>-plugin.json.sha256`
+beside the manifest it publishes, as `plugin-<plugin>.json.sha256`
 (`sha256:<hex>`, the `.hephconfig` spelling).
 
 ### Which source do I use
@@ -1055,7 +1055,7 @@ plugin.
 
 [`plugins/jq`](../plugins/jq/README.md) is a small one to start from: one
 function, and another project's binary as a `url` asset. Every heph release
-publishes it, as `heph-jq-plugin.json`.
+publishes it, as `plugin-jq.json`.
 
 The author's checkout:
 
@@ -1303,7 +1303,7 @@ on disk.
 ### `pack`
 
 `heph tool plugin pack <dir>` reads the development manifest in `<dir>` (the
-one file named `plugin.json` or `*-plugin.json`; a manifest file can be named
+one file named `plugin.json` or `plugin-*.json`; a manifest file can be named
 directly) and publishes every `local` asset under its own name:
 
 - a directory as `tar+zstd` (or plain `tar`, on request), with every tree
@@ -1320,10 +1320,10 @@ manifest):
 
 | File | What |
 | --- | --- |
-| `<plugin>-<asset>.<ext>` | A platform-less asset |
-| `<plugin>-<asset>_<os>_<arch>.<ext>` | One platform's variant |
-| `<plugin>-plugin.json` | The published manifest: all-`url`, relative urls, encodings and checksums filled in, `manifest: 1`. `entries` are copied as written, but for a native host's `requires` (below) |
-| `<plugin>-plugin.json.sha256` | The manifest's checksum, `sha256:<hex>`, the value `.hephconfig` pins |
+| `plugin-<plugin>-<asset>.<ext>` | A platform-less asset |
+| `plugin-<plugin>-<asset>_<os>_<arch>.<ext>` | One platform's variant |
+| `plugin-<plugin>.json` | The published manifest: all-`url`, relative urls, encodings and checksums filled in, `manifest: 1`. `entries` are copied as written, but for a native host's `requires` (below) |
+| `plugin-<plugin>.json.sha256` | The manifest's checksum, `sha256:<hex>`, the value `.hephconfig` pins |
 
 A native plugin's development manifest can leave out the `requires` of
 `core.native`: `pack` opens this platform's library, which runs code of it, and
@@ -1346,7 +1346,7 @@ manifest from a `url:` always has it. `heph tool probe-native <library>` prints
 it.
 
 The extension follows the encoding: `zstd` → `.zst`, `tar+zstd` →
-`.tar.zst`, `tar` → `.tar`. The `<plugin>-` prefix lets one GitHub release hold
+`.tar.zst`, `tar` → `.tar`. The `plugin-<plugin>-` prefix lets one GitHub release hold
 several plugins. `pack` prints every file it wrote and "upload these together
 with the manifest".
 
@@ -1358,7 +1358,7 @@ with the manifest".
   open.
 - `pack` refuses a key it does not know, in `entries` or anywhere else, an asset whose variants mix files and directories, any `os`,
   `arch` or `encoding` outside the known lists, and two outputs with one file
-  name: `pack: assets b and b_linux_amd64 both write p-b_linux_amd64.zst; rename one`.
+  name: `pack: assets b and b_linux_amd64 both write plugin-p-b_linux_amd64.zst; rename one`.
 - It checks the published manifest by parsing it back before writing
   anything, so it never writes a manifest the loader would refuse.
 - To publish a copy of a third-party file instead, name it with `local`.
@@ -1386,11 +1386,11 @@ the components that the plugin creates; `tests/root/ci_gate.rs` fails for a
 released plugin without that test.
 
 One GitHub release has them all. A library is there as `pack` names it,
-`go-lib_linux_amd64.zst`, and a manifest is `heph-go-plugin.json`, with its
-checksum in `heph-go-plugin.json.sha256`.
+`plugin-go-lib_linux_amd64.zst`, and a manifest is `plugin-go.json`, with its
+checksum in `plugin-go.json.sha256`.
 
 Two ways to install them under `~/.heph/plugins/<name>/`, for a `path:` entry on
-`heph-<name>-plugin.json` there:
+`plugin-<name>.json` there:
 
 - `install-<name>-plugin`, in the devenv shell, builds the library from your
   checkout and puts the crate's `plugin.json` beside it.
@@ -1438,9 +1438,13 @@ plugin "go" 0.9.0 (manifest <src>) was built before heph's plugin protocol. Repl
 ```
 
 Run that command once per plugin, with the url of the new release's
-`<plugin>-plugin.json`. It changes the entry's url and checksum in each file
+`plugin-<plugin>.json`. It changes the entry's url and checksum in each file
 the message names and nothing else, so `options:` stay. The order does not
 matter: `add` works while other plugins are still refused.
+
+Replacing the version in the old url is not enough: heph's own plugins were
+published as `heph-<plugin>-plugin.json` and are now `plugin-<plugin>.json`. A
+`path:` below `~/.heph/plugins` changes in the same way.
 
 - `heph tool plugin list` works too, and shows which plugins are left.
 - A profile (`ci.hephconfig`) with an entry of its own for the plugin has to

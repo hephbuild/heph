@@ -554,14 +554,14 @@ fn plugin_load_failure_exits_1() {
     let dist = Dist::locate();
     let ws = near_miss_ws();
     ws.config(&format!(
-        "{}  - path: ./nope-plugin.json\n",
+        "{}  - path: ./plugin-nope.json\n",
         common::BASE_CONFIG
     ))
     .expect("config");
     let out = ws.run(&dist, &["run", "//pkg:abc"]).expect("run");
     assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("nope-plugin.json"),
+        String::from_utf8_lossy(&out.stderr).contains("plugin-nope.json"),
         "{}",
         describe(&out)
     );

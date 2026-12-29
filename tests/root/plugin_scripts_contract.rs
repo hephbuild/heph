@@ -31,34 +31,41 @@ fn what_probe_native_prints() {
 }
 
 /// `scripts/install-release-plugins.py` refuses a release that heph would, before
-/// it installs anything: in the form with `artifacts`, and with a version string.
+/// it installs anything. It knows one by the names of its manifests.
 #[test]
 fn a_release_from_before_the_protocol_is_not_installed() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let released = "crates/engine/src/engine/plugin_load/manifest/testdata";
-    let released = root.join(released).join("released_before_protocol.json");
-    let released = std::fs::read_to_string(released).expect("a released manifest");
-    let string = r#"{"manifest": 1, "host": {"name": "core.native", "requires": "0.28.0"}}"#;
-    let reads = "script['local_downloads']('go.json', sys.argv[2], 'https://x/go.json', ('', ''))";
-    for manifest in [released.as_str(), string] {
-        let ran = with_the_installer(reads, &[manifest]);
-        assert_eq!(ran.status.code(), Some(1));
-        assert_eq!(
-            String::from_utf8_lossy(&ran.stderr),
-            "error: go.json was built before heph's plugin protocol, and heph refuses it now: \
-             upgrade heph, or give a newer release with --version\n"
-        );
-    }
+    let installs = r#"
+main = script["main"]
+files = ["heph_linux_amd64", "heph-go-plugin.json", "heph-go-plugin.json.sha256"]
+main.__globals__["release_assets"] = lambda _: dict.fromkeys(files, "https://h.invalid/")
+sys.argv[1:] = ["--version", "v1", "--dest", sys.argv[2]]
+main()
+"#;
+    let dest = tempfile::tempdir().expect("tempdir");
+    let ran = with_the_installer(installs, &[dest.path().to_str().expect("UTF-8")]);
+    assert_eq!(ran.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&ran.stderr),
+        "error: the plugins of release v1 were built before heph's plugin protocol, and heph \
+         refuses them now: upgrade heph, or give a newer release with --version\n"
+    );
 }
 
-/// A release that `pack` made names its files otherwise than one from before. Each is installed over
-/// the other, whose download goes, and what the user has there stays.
+/// A release from before `pack` named its files otherwise. They go when a new one is installed, as
+/// do those of the release before it, and what the user has there stays.
 #[test]
 fn a_release_replaces_the_one_before() {
     let dest = tempfile::tempdir().expect("tempdir");
     let plugin = dest.path().join("x");
     std::fs::create_dir(&plugin).expect("mkdir");
-    std::fs::write(plugin.join("xy-lib.zst"), "").expect("write a file of the user's");
+    for file in [
+        "heph-x-plugin.json",
+        "heph-x-plugin.json.sha256",
+        "heph-x-plugin_linux_arm64.so.zst",
+        "plugin-xy-lib.zst",
+    ] {
+        std::fs::write(plugin.join(file), "").expect("write a file of before");
+    }
     let installs = r#"
 import hashlib, json
 sha = lambda data: "sha256:" + hashlib.sha256(data).hexdigest()
@@ -66,18 +73,14 @@ lib = sys.argv[3]
 variant = {"os": "linux", "arch": "arm64", "url": lib, "encoding": "zstd", "checksum": sha(b"lib")}
 manifest = json.dumps({"manifest": 1, "assets": {"lib": [variant]}}).encode()
 at = "https://h.invalid/"
-name = "heph-x-plugin.json"
+name = "plugin-x.json"
 files = {at + name: manifest, at + name + ".sha256": sha(manifest).encode(), at + lib: b"lib"}
 install = script["install_one"]
 install.__globals__["fetch"] = lambda url, **_: files[url]
 assets = {name: at + name, name + ".sha256": at + name + ".sha256"}
 install("x", assets, sys.argv[2], False, ("linux", "arm64"))
 "#;
-    for lib in [
-        "heph-x-plugin_linux_arm64.so.zst",
-        "x-lib_linux_arm64.zst",
-        "heph-x-plugin_linux_arm64.so.zst",
-    ] {
+    for lib in ["plugin-x-lib_linux_arm64.zst", "plugin-x-code.zst"] {
         let ran = with_the_installer(installs, &[dest.path().to_str().expect("UTF-8"), lib]);
         assert!(ran.status.success(), "{lib}: {ran:?}");
         let files = std::fs::read_dir(&plugin).expect("read the plugin's directory");
@@ -90,10 +93,10 @@ install("x", assets, sys.argv[2], False, ("linux", "arm64"))
         let mut names: Vec<_> = names.collect();
         names.sort();
         let mut wanted = vec![
-            "heph-x-plugin.json",
-            "heph-x-plugin.json.sha256",
+            "plugin-x.json",
+            "plugin-x.json.sha256",
             lib,
-            "xy-lib.zst",
+            "plugin-xy-lib.zst",
         ];
         wanted.sort_unstable();
         assert_eq!(names, wanted);

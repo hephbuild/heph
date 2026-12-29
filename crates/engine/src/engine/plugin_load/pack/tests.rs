@@ -53,6 +53,27 @@ fn pack_publishes_the_version_it_is_given() {
     assert_eq!(std::fs::read(&manifest).expect("read"), before);
 }
 
+/// A folder's manifest is `plugin.json`, or one named as `pack` names it.
+#[test]
+fn a_folder_is_searched_for_its_one_manifest() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let write = |name: &str| std::fs::write(dir.path().join(name), "{}").expect("write");
+    for other in ["x-plugin.json", "plugin-x.json.sha256", "plugins.json"] {
+        write(other);
+    }
+    let err = find_manifest(dir.path()).expect_err("none is a manifest");
+    assert!(err.to_string().contains("plugin-<name>.json"), "{err}");
+    write("plugin-x.json");
+    let found = find_manifest(dir.path()).expect("the one");
+    assert_eq!(found, dir.path().join("plugin-x.json"));
+    write("plugin.json");
+    let err = find_manifest(dir.path()).expect_err("two");
+    assert!(
+        err.to_string().contains("(plugin-x.json, plugin.json)"),
+        "{err}"
+    );
+}
+
 /// A release with one platform missing would be a plugin that this platform
 /// cannot load.
 #[test]
@@ -95,7 +116,7 @@ fn heph_decodes_the_window_that_pack_compresses_with() {
     let (_dir, root) = dev(r#"{"src": [{"local": "src"}], "tool": [{"local": "tool"}]}"#);
     std::fs::write(root.join("tool"), &tool).expect("write");
     pack(&root.join("plugin.json"), &opts(&root)).expect("packs");
-    let packed = std::fs::read(root.join("dist/p-tool.zst")).expect("read");
+    let packed = std::fs::read(root.join("dist/plugin-p-tool.zst")).expect("read");
     assert!(
         packed.len() < block.len() * 3 / 2,
         "the second block is not matched: {}",
@@ -177,7 +198,7 @@ fn pack_publishes_dot_without_manifest_or_output() {
     std::fs::create_dir_all(root.join("dist")).expect("mkdir");
     std::fs::write(root.join("dist/stale"), "x").expect("write");
     let packed = pack(&root.join("plugin.json"), &opts(&root)).expect("packs");
-    assert_eq!(packed.manifest, root.join("dist/p-plugin.json"));
+    assert_eq!(packed.manifest, root.join("dist/plugin-p.json"));
     let names: Vec<String> = packed
         .files
         .iter()
@@ -191,19 +212,23 @@ fn pack_publishes_dot_without_manifest_or_output() {
         .collect();
     assert_eq!(
         names,
-        ["p-src.tar.zst", "p-plugin.json", "p-plugin.json.sha256"]
+        [
+            "plugin-p-src.tar.zst",
+            "plugin-p.json",
+            "plugin-p.json.sha256"
+        ]
     );
     let text = std::fs::read_to_string(&packed.manifest).expect("read");
     let doc: Value = serde_json::from_str(&text).expect("json");
     assert_eq!(doc["entries"]["functions"], "src/src/functions.star");
-    assert_eq!(doc["assets"]["src"][0]["url"], "p-src.tar.zst");
+    assert_eq!(doc["assets"]["src"][0]["url"], "plugin-p-src.tar.zst");
     assert_eq!(doc["assets"]["src"][0]["encoding"], "tar+zstd");
     assert_eq!(
-        std::fs::read_to_string(root.join("dist/p-plugin.json.sha256")).expect("read"),
+        std::fs::read_to_string(root.join("dist/plugin-p.json.sha256")).expect("read"),
         format!("{}\n", sha256_bytes(text.as_bytes()))
     );
 
-    let tar = zstd::decode_all(File::open(root.join("dist/p-src.tar.zst")).expect("open"))
+    let tar = zstd::decode_all(File::open(root.join("dist/plugin-p-src.tar.zst")).expect("open"))
         .expect("unzstd");
     let mut entries: Vec<String> = tar::Archive::new(tar.as_slice())
         .entries()
@@ -529,9 +554,12 @@ fn pack_keeps_absolute_urls() {
     let text = std::fs::read_to_string(&packed.manifest).expect("read");
     let doc: Value = serde_json::from_str(&text).expect("json");
     let at_url: Value = serde_json::from_str(&at_url).expect("json");
-    assert_eq!(doc["assets"]["src"][0]["url"], "p-src.tar.zst");
+    assert_eq!(doc["assets"]["src"][0]["url"], "plugin-p-src.tar.zst");
     assert_eq!(doc["assets"]["tool"], serde_json::json!([at_url]));
-    assert_eq!(doc["assets"]["both"][0]["url"], "p-both_darwin_arm64.zst");
+    assert_eq!(
+        doc["assets"]["both"][0]["url"],
+        "plugin-p-both_darwin_arm64.zst"
+    );
     assert_eq!(doc["assets"]["both"][1], at_url);
     // Nothing is written for a url.
     assert_eq!(packed.files.len(), 4, "{:?}", packed.files);
@@ -601,6 +629,6 @@ fn pack_refuses_output_collision() {
         .to_string();
     assert_eq!(
         err,
-        "pack: assets b and b_linux_amd64 both write p-b_linux_amd64.zst; rename one"
+        "pack: assets b and b_linux_amd64 both write plugin-p-b_linux_amd64.zst; rename one"
     );
 }

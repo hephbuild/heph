@@ -131,7 +131,7 @@ let
 
   # Every plugin heph ships as its own cdylib, by name `p`: crate
   # `plugin-<p>-cdylib`, library `libplugin_<p>_cdylib.<ext>`, staged as
-  # `heph-<p>-plugin.<ext>`, released as the crate's `plugin.json` says. Each
+  # `plugin-<p>.<ext>`, released as the crate's `plugin.json` says. Each
   # gets an `install-<p>-plugin` script (`installPlugin` below), and `e2e`
   # stages every one of them. The release
   # build keeps its own copy of this list (`CDYLIB_PLUGINS` in
@@ -164,7 +164,7 @@ let
     map (p: {
       crate = "plugin-${p}-cdylib";
       lib = "libplugin_${p}_cdylib";
-      staged = "heph-${p}-plugin";
+      staged = "plugin-${p}";
     }) plugins
     ++ [{
       crate = "plugin-entrypoint-test-cdylib";
@@ -181,12 +181,12 @@ let
   # `install-<p>-plugin`: build plugin `p`'s cdylib and install it, with a
   # manifest, into the user-global ~/.heph dir, so an installed `heph3` can load
   # it from any workspace via
-  # `plugins: - path: ~/.heph/plugins/go/heph-go-plugin.json`.
+  # `plugins: - path: ~/.heph/plugins/go/plugin-go.json`.
   # Always a release build — it's a runtime artifact. The manifest is the
   # crate's own `plugin.json`, whose `local` variant for this machine names the
   # library: a `local` asset is only accepted from a `path:` entry. What an
-  # older install left goes last, when no manifest names it: a library without
-  # a platform in its name, and the checksum of its manifest.
+  # older install left goes last: its files, which were named `heph-<p>-plugin*`,
+  # and the checksum of a released manifest.
   installPlugin = p: ''
     set -e
     cargo build --release -p plugin-${p}-cdylib
@@ -198,20 +198,23 @@ let
     esac
     if [ "$(uname -s)" = "Darwin" ]; then
       lib="$target/release/libplugin_${p}_cdylib.dylib"
-      name="heph-${p}-plugin_darwin_$arch.dylib"
+      name="plugin-${p}_darwin_$arch.dylib"
       bash "$DEVENV_ROOT/scripts/macos-portable.sh" "$lib"
     else
       lib="$target/release/libplugin_${p}_cdylib.so"
-      name="heph-${p}-plugin_linux_$arch.so"
+      name="plugin-${p}_linux_$arch.so"
     fi
     dest="$HOME/.heph/plugins/${p}"
-    manifest="heph-${p}-plugin.json"
+    manifest="plugin-${p}.json"
     mkdir -p "$dest"
     cp "$lib" "$dest/$name.new"
     mv -f "$dest/$name.new" "$dest/$name"
     cp "$root/crates/plugin-${p}-cdylib/plugin.json" "$dest/$manifest.new"
     mv -f "$dest/$manifest.new" "$dest/$manifest"
-    rm -f "$dest/heph-${p}-plugin.so" "$dest/heph-${p}-plugin.dylib" "$dest/$manifest.sha256"
+    if [ -e "$dest/heph-${p}-plugin.json" ]; then
+      echo "note: heph-${p}-plugin.json is now $manifest; change the path: in your .hephconfig"
+    fi
+    rm -f "$dest/heph-${p}-plugin"* "$dest/$manifest.sha256"
     echo "installed ${p} plugin -> $dest"
   '';
   installPluginScripts = lib.listToAttrs (map (p:
@@ -585,7 +588,7 @@ in
   # Set up the example workspace end to end: regenerate the large go repo and
   # install the go plugin (cdylib + manifest) into ~/.heph/plugins/go via
   # `install-go-plugin`. example/.hephconfig2 loads it in-process behind the
-  # stable ABI via `path: ~/.heph/plugins/go/heph-go-plugin.json` (native speed —
+  # stable ABI via `path: ~/.heph/plugins/go/plugin-go.json` (native speed —
   # see ai-docs/PERFORMANCE.md).
   scripts.gen-example.exec = ''
     gen

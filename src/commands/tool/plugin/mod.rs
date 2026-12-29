@@ -38,14 +38,14 @@ pub enum PluginCommands {
     /// Publish a development manifest's local assets beside a url manifest
     ///
     /// Reads the development manifest in `<dir>` (its one `plugin.json` or
-    /// `<name>-plugin.json`, or the file given) and writes, into `--out`
+    /// `plugin-<name>.json`, or the file given) and writes, into `--out`
     /// (default `dist` beside the manifest), every `local` asset under its
-    /// own name, `<plugin>-<asset>[_<os>_<arch>].<ext>`: a directory as
+    /// own name, `plugin-<plugin>-<asset>[_<os>_<arch>].<ext>`: a directory as
     /// `tar+zstd` (`--encoding tar` for uncompressed), held to every tree
     /// rule, a file as `zstd` with `executable` from its mode. Then the
-    /// published manifest, `<plugin>-plugin.json`, all-`url` with relative
+    /// published manifest, `plugin-<plugin>.json`, all-`url` with relative
     /// urls (absolute under `--base-url`), and its checksum in
-    /// `<plugin>-plugin.json.sha256`. Nothing is written unless every check
+    /// `plugin-<plugin>.json.sha256`. Nothing is written unless every check
     /// passes; a key this heph does not know, which a load ignores, fails
     /// here. Upload the files together with the manifest.
     ///
@@ -65,7 +65,7 @@ pub enum PluginCommands {
     /// that entry gets the new url and checksum instead, and keeps its
     /// `options:`, in `.hephconfig` and in the file of each profile in use.
     ///
-    /// Example: `heph tool plugin add https://example.com/v1/node-plugin.json`
+    /// Example: `heph tool plugin add https://example.com/v1/plugin-node.json`
     Add(add::Args),
     /// Check a plugin's manifest, then load it and evaluate every module
     ///

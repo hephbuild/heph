@@ -72,7 +72,7 @@ const ALLOWED: [(&str, &str, &str); 10] = [
     ),
     (
         "crates/plugin-go/src/plugingo/delve.rs",
-        "~/.heph/plugins/go/heph-go-plugin.json",
+        "~/.heph/plugins/go/plugin-go.json",
         "an example of the user's own configuration, in a message: nothing reads the path. The \
          message is in a target's key",
     ),

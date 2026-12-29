@@ -4,7 +4,7 @@
 //!
 //! Only prebuilt artifacts are used, located the same way
 //! `crates/bin-e2e/tests/common/mod.rs`'s `Dist` does: a normalized
-//! directory (`heph`, `heph-<name>-plugin.<ext>`), never rebuilt here.
+//! directory (`heph`, `plugin-<name>.<ext>`), never rebuilt here.
 //!
 //! Unlike Tier A, the thing under test here (the real `heph` binary) is
 //! already a prebuilt artifact on both sides, and the code driving it
@@ -58,7 +58,7 @@ impl Dist {
     }
 
     fn plugin(&self, name: &str) -> PathBuf {
-        self.root.join(format!("heph-{name}-plugin.{DYLIB_EXT}"))
+        self.root.join(format!("plugin-{name}.{DYLIB_EXT}"))
     }
 }
 
@@ -94,7 +94,7 @@ struct NativeProbe {
 /// `requires` and `entries` come from the dist's own `heph` probing the
 /// library, so each side of a comparison describes its own library.
 fn write_go_manifest(dist: &Dist) -> Result<PathBuf> {
-    let file = format!("heph-go-plugin.{DYLIB_EXT}");
+    let file = format!("plugin-go.{DYLIB_EXT}");
     let dylib = dist.plugin("go");
     if !dylib.is_file() {
         bail!(
@@ -141,7 +141,7 @@ fn write_go_manifest(dist: &Dist) -> Result<PathBuf> {
         "entries": entries,
         "assets": {"lib": [{"os": host_os(), "arch": host_arch(), "local": file}]},
     });
-    let manifest_path = dist.root.join("heph-go-plugin.json");
+    let manifest_path = dist.root.join("plugin-go.json");
     std::fs::write(&manifest_path, serde_json::to_vec_pretty(&doc)?)
         .with_context(|| format!("write {}", manifest_path.display()))?;
     Ok(manifest_path)
@@ -548,7 +548,7 @@ mod tests {
             std::fs::create_dir(&root).expect("create dist dir");
             // The manifest is already written, so no heph is spawned to
             // probe a library.
-            let go_manifest = std::sync::OnceLock::from(root.join("heph-go-plugin.json"));
+            let go_manifest = std::sync::OnceLock::from(root.join("plugin-go.json"));
             Dist { root, go_manifest }
         });
         let [candidate, baseline] = &dists;
@@ -648,7 +648,7 @@ mod tests {
         let path = dir.path().join(".hephconfig");
         std::fs::write(
             &path,
-            super::go_config_yaml(&dir.path().join("heph-go-plugin.json"), ".heph-bench-x"),
+            super::go_config_yaml(&dir.path().join("plugin-go.json"), ".heph-bench-x"),
         )
         .expect("write config");
         let file = config_yaml::load(&path).expect("parse generated config");

@@ -14,17 +14,17 @@
       {
         "os": "darwin",
         "arch": "arm64",
-        "local": "heph-wasm-plugin_darwin_arm64.dylib"
+        "local": "plugin-wasm_darwin_arm64.dylib"
       },
       {
         "os": "linux",
         "arch": "amd64",
-        "local": "heph-wasm-plugin_linux_amd64.so"
+        "local": "plugin-wasm_linux_amd64.so"
       },
       {
         "os": "linux",
         "arch": "arm64",
-        "local": "heph-wasm-plugin_linux_arm64.so"
+        "local": "plugin-wasm_linux_arm64.so"
       }
     ]
   }

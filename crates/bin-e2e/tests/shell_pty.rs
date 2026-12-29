@@ -1113,7 +1113,7 @@ fn oci_workspace(dist: &Dist, image: &str, extra: &str) -> common::Workspace {
     let dylib = dist.plugin("oci");
     assert!(dylib.is_file(), "missing {}", dylib.display());
     let ws = common::Workspace::new().expect("workspace");
-    let manifest = ws.root().join("heph-oci-plugin.json");
+    let manifest = ws.root().join("plugin-oci.json");
     let sum = common::sha256_file(&dylib).expect("hash oci cdylib");
     common::write_manifest(&manifest, "oci", &dylib, Some(&sum)).expect("write manifest");
     ws.config(&format!(

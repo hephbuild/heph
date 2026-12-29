@@ -9,19 +9,19 @@ that presentation to authenticate. The credential model is in
 
 ## Setup
 
-The plugin ships as the `heph-oci-plugin` cdylib, which carries `oci.docker`
+The plugin ships as the `plugin-oci` cdylib, which carries `oci.docker`
 beside its drivers. A workspace that uses its drivers, calls
 `heph.oci.docker`, or presents through a `helper` naming `"oci.docker"`, adds
 its manifest to `plugins:` in `.hephconfig`:
 
 ```yaml
 plugins:
-  - url: https://github.com/hephbuild/heph-artifacts-v1/releases/download/<version>/heph-oci-plugin.json
+  - url: https://github.com/hephbuild/heph-artifacts-v1/releases/download/<version>/plugin-oci.json
     checksum: sha256:…   # pins the manifest; the manifest pins the cdylib
 ```
 
 It is not built into heph. `<version>` is a heph release, and the
-`checksum` is the content of the `heph-oci-plugin.json.sha256` asset that
+`checksum` is the content of the `plugin-oci.json.sha256` asset that
 release publishes beside the manifest. A local build is named with `path:` to
 its manifest instead of `url:`.
 

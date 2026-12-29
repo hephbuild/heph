@@ -120,7 +120,7 @@ Set it to a target whose single output is the dlv executable, built however you 
 (a Go `tool` module, Nix, a devenv runner, ...), e.g. in .hephconfig:
 
   plugins:
-    - path: ~/.heph/plugins/go/heph-go-plugin.json
+    - path: ~/.heph/plugins/go/plugin-go.json
       options:
         dlv: \"//tools:dlv\"";
 

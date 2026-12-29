@@ -25,7 +25,7 @@ fn library() -> PathBuf {
 }
 
 /// The address that a manifest can give for its host's plugin, with secrets.
-const URL: &str = "https://me:hunter2@h/files-plugin.json?token=hunter2";
+const URL: &str = "https://me:hunter2@h/plugin-files.json?token=hunter2";
 
 /// A workspace beside whose `files` and `every` a test chooses what is in `plugins:`.
 struct Hosted(Ws);
@@ -119,8 +119,8 @@ impl Hosted {
         let fields = manifest.as_object_mut().expect("a manifest");
         fields.insert("assets".to_owned(), assets);
         let body = Resp::Body(manifest.to_string().into_bytes());
-        let served = server::serve(vec![("/every-plugin.json", vec![body])]);
-        let url = served.url("/every-plugin.json");
+        let served = server::serve(vec![("/plugin-every.json", vec![body])]);
+        let url = served.url("/plugin-every.json");
         // The other plugins of the workspace, as the command loads them.
         let engine = self.0.engine_with(Engine::leave_out_refused_plugins);
         let added = add::add(&engine.expect("an engine"), &self.0.root, &url).await;
@@ -229,7 +229,7 @@ async fn a_guest_and_its_host_are_shown() {
     ws.configure(false, true);
     let (served, added) = ws.added(&ws.guest()).await;
     let added = added.expect("adds");
-    let url = served.url("/every-plugin.json");
+    let url = served.url("/plugin-every.json");
     let want = [
         "plugin every 0.3.0".to_owned(),
         "  Says it".to_owned(),
@@ -327,7 +327,7 @@ async fn a_guest_without_a_host_is_told_apart() {
             "with an address",
             gone,
             advises,
-            format!("{at}: {missing}: heph tool plugin add https://h/files-plugin.json"),
+            format!("{at}: {missing}: heph tool plugin add https://h/plugin-files.json"),
         ),
         (
             "with what is no address",
@@ -370,7 +370,7 @@ async fn a_guest_without_a_host_is_told_apart() {
         let (served, added) = ws.added(&manifest).await;
         let refused = format!("{:#}", added.expect_err(what));
         assert_eq!(ws.config(), before, "{what}: nothing is written");
-        let url = served.url("/every-plugin.json");
+        let url = served.url("/plugin-every.json");
         let refused = refused.replace(&url, "<every>");
         // Nothing is written, so there is no order to speak of: the other one first.
         let first = match why.split_once(" to .hephconfig, before or after this one") {
@@ -640,8 +640,8 @@ async fn add_names_every_plugin_below() {
     manifest["entries"] = json!({"hosts": "code"});
     manifest["assets"] = json!({"code": [{"url": "code", "checksum": sum(b"one")}]});
     let body = Resp::Body(manifest.to_string().into_bytes());
-    let served = server::serve(vec![("/every-plugin.json", vec![body])]);
-    let url = served.url("/every-plugin.json");
+    let served = server::serve(vec![("/plugin-every.json", vec![body])]);
+    let url = served.url("/plugin-every.json");
     let added = add::add(&engine.expect("an engine"), &ws.0.root, &url).await;
     let text = add::render_text(&added.expect("adds"));
     let provides = "  provides  hosts, which other plugins can run on".to_owned();

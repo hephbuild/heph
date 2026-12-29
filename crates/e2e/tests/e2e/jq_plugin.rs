@@ -192,7 +192,10 @@ async fn the_checked_in_plugin_checks_and_packs() {
     .expect("packs");
     assert_eq!(packed.warnings, Vec::<String>::new());
     let published = json_at(&packed.manifest);
-    assert_eq!(published["assets"]["src"][0]["url"], "jq-src.tar.zst");
+    assert_eq!(
+        published["assets"]["src"][0]["url"],
+        "plugin-jq-src.tar.zst"
+    );
     let jq = &published["assets"]["jq"];
     assert_eq!(
         jq,

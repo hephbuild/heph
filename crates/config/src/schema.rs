@@ -113,11 +113,11 @@ impl JsonSchema for PluginSpec {
                 },
                 "path": {
                     "type": "string",
-                    "description": "A local `*-plugin.json` manifest, relative to the workspace root."
+                    "description": "A local `plugin-*.json` manifest, relative to the workspace root."
                 },
                 "url": {
                     "type": "string",
-                    "description": "A remote `*-plugin.json` manifest."
+                    "description": "A remote `plugin-*.json` manifest."
                 },
                 "checksum": {
                     "type": "string",
@@ -689,7 +689,7 @@ mod tests {
         "scratch:\n  scope: ${git:branch}\n  restoreScopes: [master]\n  seedOnFork: false\n",
         "plugins: []\n",
         "plugins:\n  - builtin: buildfile\n    options:\n      patterns: [BUILD]\n  - builtin: go\n",
-        "plugins:\n  - path: tools/heph-go-plugin.json\n  - url: https://x/p.json\n    \
+        "plugins:\n  - path: tools/plugin-go.json\n  - url: https://x/p.json\n    \
          checksum: sha256:9f86d0\n    options: {a: 1}\n",
         "plugins:\n  - builtin: exec\n    options: {}\n  - builtin: bash\n    options: ~\n",
         "plugins:\n  - path: p.json\n    remote_cache_writes: true\n",

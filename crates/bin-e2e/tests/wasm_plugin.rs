@@ -19,7 +19,7 @@ fn guest(dir: &Path, module: &str) -> Result<String> {
     let file = dir.join("greeter.wasm");
     let binary = wat::parse_str(module).context("compile the module")?;
     std::fs::write(&file, binary).context("write the module")?;
-    let manifest = dir.join("greeter-plugin.json");
+    let manifest = dir.join("plugin-greeter.json");
     let sum = sha256_file(&file)?;
     write_manifest_json(
         &manifest,
@@ -106,7 +106,7 @@ fn the_released_guest_answers() {
 
     let host = dist.plugin_entry(ws.root(), "wasm").expect("the host");
     ws.config(&format!(
-        "{BASE_CONFIG}  - path: {to}/hello_wasm-plugin.json\n{host}"
+        "{BASE_CONFIG}  - path: {to}/plugin-hello_wasm.json\n{host}"
     ))
     .expect("write the config");
     let build = r#"target(

@@ -11,7 +11,7 @@ use crate::engine::plugin_pack::{self, DirEncoding, PackOptions, Packed, PackedR
 #[derive(clap::Args, Clone)]
 pub struct Args {
     /// The plugin's directory, holding one `plugin.json` or
-    /// `<name>-plugin.json`, or the development manifest itself
+    /// `plugin-<name>.json`, or the development manifest itself
     pub dir: PathBuf,
     /// Where the published files go; default `dist` beside the manifest
     #[arg(long)]

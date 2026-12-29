@@ -72,7 +72,7 @@ fn check(manifest: &[u8], path: &Path, creates: &BTreeSet<EntryKind>) -> anyhow:
         ("linux", "arm64", "so"),
     ];
     let wanted = wanted.map(|(os, arch, ext)| {
-        let path = format!("heph-{plugin}-plugin_{os}_{arch}.{ext}");
+        let path = format!("plugin-{plugin}_{os}_{arch}.{ext}");
         (Some(Platform::new(os, arch)), VariantSource::Local { path })
     });
     let wanted: Vec<_> = wanted.iter().map(|(p, s)| (p.clone(), s)).collect();
@@ -101,7 +101,7 @@ mod tests {
             (r#""functions""#, r#""drivers""#, "are drivers, presenters,"),
             (r#""functions""#, r#""functoins""#, "functoins"),
             (r#""arch": "amd64""#, r#""arch": "riscv64""#, "libraries"),
-            ("heph-k8s-plugin_linux_amd64", "k8s", "its libraries are"),
+            ("plugin-k8s_linux_amd64", "k8s", "its libraries are"),
         ] {
             let bad = good.replacen(from, to, 1);
             assert_ne!(bad, good, "{from}");

@@ -230,14 +230,14 @@ jobs:
               --repo hephbuild/heph-artifacts-v1 --dir baseline-dist-raw --pattern "$1"
           }
           # The go plugin's library as `heph tool plugin pack` publishes it, or
-          # the plain one of an older release.
+          # the plain one of an older release, under the name it had there.
           fetch_go_plugin() {
-            packed="go-lib_${{ matrix.os }}_${{ matrix.arch }}.zst"
+            packed="plugin-go-lib_${{ matrix.os }}_${{ matrix.arch }}.zst"
             plain="heph-go-plugin_${{ matrix.os }}_${{ matrix.arch }}.$ext"
             if fetch "$packed"; then
-              zstd -dq --long=27 "baseline-dist-raw/$packed" -o "baseline-dist/heph-go-plugin.$ext"
+              zstd -dq --long=27 "baseline-dist-raw/$packed" -o "baseline-dist/plugin-go.$ext"
             else
-              fetch "$plain" && cp "baseline-dist-raw/$plain" "baseline-dist/heph-go-plugin.$ext"
+              fetch "$plain" && cp "baseline-dist-raw/$plain" "baseline-dist/plugin-go.$ext"
             fi
           }
           if fetch "heph_${{ matrix.os }}_${{ matrix.arch }}" && fetch_go_plugin; then
@@ -260,7 +260,7 @@ jobs:
       - name: Download candidate (N) artifacts
         uses: actions/download-artifact@v8
         with:
-          pattern: heph*_${{ matrix.os }}_${{ matrix.arch }}*
+          pattern: "{heph*,plugins}_${{ matrix.os }}_${{ matrix.arch }}*"
           path: candidate-dist-raw
           merge-multiple: true
 
@@ -270,7 +270,7 @@ jobs:
           mkdir -p candidate-dist
           cp "candidate-dist-raw/heph_${{ matrix.os }}_${{ matrix.arch }}" candidate-dist/heph
           cp "candidate-dist-raw/heph-bench_${{ matrix.os }}_${{ matrix.arch }}" candidate-dist/heph-bench
-          cp "candidate-dist-raw/heph-go-plugin_${{ matrix.os }}_${{ matrix.arch }}.$ext" "candidate-dist/heph-go-plugin.$ext"
+          cp "candidate-dist-raw/plugin-go_${{ matrix.os }}_${{ matrix.arch }}.$ext" "candidate-dist/plugin-go.$ext"
           chmod +x candidate-dist/heph candidate-dist/heph-bench
 
       # `--gorepogen-dir`: the binary was built on another runner, whose

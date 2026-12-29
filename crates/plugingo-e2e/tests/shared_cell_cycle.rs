@@ -237,11 +237,11 @@ fn workspace(
                     "path": dylib,
                 }],
             });
-            std::fs::write(root.join("go-plugin.json"), manifest.to_string())
+            std::fs::write(root.join("plugin-go.json"), manifest.to_string())
                 .context("write the manifest")?;
             b.with_engine(move |e| {
                 let spec = serde_json::from_value(serde_json::json!({
-                    "path": "go-plugin.json",
+                    "path": "plugin-go.json",
                     "options": {"gotool": HOST_GO, "govet": govet_addr()},
                 }))
                 .expect("plugin spec");

@@ -13,18 +13,18 @@ generic sources and the presentation shapes, is in
 
 ## Setup
 
-The plugin ships as its own cdylib, `heph-aws-plugin`. A workspace that calls
+The plugin ships as its own cdylib, `plugin-aws`. A workspace that calls
 `heph.aws.*`, or presents through a `helper` naming `"aws"`, adds its manifest
 to `plugins:` in `.hephconfig`:
 
 ```yaml
 plugins:
-  - url: https://github.com/hephbuild/heph-artifacts-v1/releases/download/<version>/heph-aws-plugin.json
+  - url: https://github.com/hephbuild/heph-artifacts-v1/releases/download/<version>/plugin-aws.json
     checksum: sha256:…   # pins the manifest; the manifest pins the cdylib
 ```
 
 It is not built into heph. `<version>` is a heph release, and the
-`checksum` is the content of the `heph-aws-plugin.json.sha256` asset that
+`checksum` is the content of the `plugin-aws.json.sha256` asset that
 release publishes beside the manifest. A local build is named with `path:` to
 its manifest instead of `url:`.
 

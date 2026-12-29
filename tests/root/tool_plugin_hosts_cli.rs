@@ -55,7 +55,7 @@ impl Ws {
         );
         let guest = json!({
             "manifest": 1, "name": "greet", "version": "0.3.0",
-            "host": {"name": "text.lines", "requires": 1, "url": "https://h/text-plugin.json"},
+            "host": {"name": "text.lines", "requires": 1, "url": "https://h/plugin-text.json"},
             "entries": {"functions": "words"},
             "assets": {"words": [{"local": "greet.txt"}]},
         });
@@ -171,7 +171,7 @@ fn a_guest_needs_its_hosts_plugin() {
     let ws = Ws::new();
     let missing = "needs host \"text.lines\", which is not registered";
     let add = "Add the plugin \"text\" to .hephconfig, before or after this one: heph tool plugin add \
-               https://h/text-plugin.json";
+               https://h/plugin-text.json";
     for (host, args, code, stdout, stderr) in [
         (
             false,

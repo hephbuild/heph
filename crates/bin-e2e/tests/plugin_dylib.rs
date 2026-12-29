@@ -51,7 +51,7 @@ fn shipped_go_cdylib_loads_and_answers_across_the_abi() {
     let dylib = dist.plugin("go");
     assert!(dylib.is_file(), "missing {}", dylib.display());
 
-    let manifest = ws.root().join("heph-go-plugin.json");
+    let manifest = ws.root().join("plugin-go.json");
     let sum = sha256_file(&dylib).expect("hash go cdylib");
     write_manifest(&manifest, "go", &dylib, Some(&sum)).expect("write manifest");
 
@@ -98,7 +98,7 @@ fn a_cdylib_driver_runs_its_target_through_the_hosts_runner() {
     let dylib = dist.plugin("go");
     assert!(dylib.is_file(), "missing {}", dylib.display());
 
-    let manifest = ws.root().join("heph-go-plugin.json");
+    let manifest = ws.root().join("plugin-go.json");
     let sum = sha256_file(&dylib).expect("hash go cdylib");
     write_manifest(&manifest, "go", &dylib, Some(&sum)).expect("write manifest");
 
@@ -197,7 +197,7 @@ fn a_cdylib_driver_starts_a_cold_session_runner() {
     let dylib = dist.plugin("go");
     assert!(dylib.is_file(), "missing {}", dylib.display());
 
-    let manifest = ws.root().join("heph-go-plugin.json");
+    let manifest = ws.root().join("plugin-go.json");
     let sum = sha256_file(&dylib).expect("hash go cdylib");
     write_manifest(&manifest, "go", &dylib, Some(&sum)).expect("write manifest");
 
@@ -294,7 +294,7 @@ fn gotool_target_launcher_builds() {
     let dylib = dist.plugin("go");
     assert!(dylib.is_file(), "missing {}", dylib.display());
 
-    let manifest = ws.root().join("heph-go-plugin.json");
+    let manifest = ws.root().join("plugin-go.json");
     let sum = sha256_file(&dylib).expect("hash go cdylib");
     write_manifest(&manifest, "go", &dylib, Some(&sum)).expect("write manifest");
     ws.config(&format!(
@@ -485,7 +485,7 @@ fn configure_gh(ws: &Workspace, dist: &Dist, options: &str) {
     let dylib = dist.plugin("gh");
     assert!(dylib.is_file(), "missing {}", dylib.display());
 
-    let manifest = ws.root().join("heph-gh-plugin.json");
+    let manifest = ws.root().join("plugin-gh.json");
     let sum = sha256_file(&dylib).expect("hash gh cdylib");
     write_manifest(&manifest, "gh", &dylib, Some(&sum)).expect("write manifest");
 
@@ -1037,7 +1037,7 @@ fn shipped_go_cdylib_list_calls_back_states_under_across_the_seam() {
     let dylib = dist.plugin("go");
     assert!(dylib.is_file(), "missing {}", dylib.display());
 
-    let manifest = ws.root().join("heph-go-plugin.json");
+    let manifest = ws.root().join("plugin-go.json");
     let sum = sha256_file(&dylib).expect("hash go cdylib");
     write_manifest(&manifest, "go", &dylib, Some(&sum)).expect("write manifest");
 
@@ -1145,7 +1145,7 @@ fn shipped_go_cdylib_listed_facts_decide_without_get() {
     let dylib = dist.plugin("go");
     assert!(dylib.is_file(), "missing {}", dylib.display());
 
-    let manifest = ws.root().join("heph-go-plugin.json");
+    let manifest = ws.root().join("plugin-go.json");
     let sum = sha256_file(&dylib).expect("hash go cdylib");
     write_manifest(&manifest, "go", &dylib, Some(&sum)).expect("write manifest");
     ws.config(&format!(
@@ -1238,7 +1238,7 @@ fn plugin_construction_failure_fails_the_load_exit_1() {
     let dylib = dist.plugin("go");
     assert!(dylib.is_file(), "missing {}", dylib.display());
 
-    let manifest = ws.root().join("heph-go-plugin.json");
+    let manifest = ws.root().join("plugin-go.json");
     let sum = sha256_file(&dylib).expect("hash go cdylib");
     write_manifest(&manifest, "go", &dylib, Some(&sum)).expect("write manifest");
 
@@ -1313,7 +1313,7 @@ fn manifest_checksum_mismatch_is_rejected() {
     let ws = Workspace::new().expect("workspace");
     let dylib = dist.plugin("go");
 
-    let manifest = ws.root().join("heph-go-plugin.json");
+    let manifest = ws.root().join("plugin-go.json");
     let wrong = format!("sha256:{}", "0".repeat(64));
     write_manifest(&manifest, "go", &dylib, Some(&wrong)).expect("write manifest");
 
@@ -1358,7 +1358,7 @@ fn shipped_oci_cdylib_parses_across_the_abi_without_aborting() {
     let dylib = dist.plugin("oci");
     assert!(dylib.is_file(), "missing {}", dylib.display());
 
-    let manifest = ws.root().join("heph-oci-plugin.json");
+    let manifest = ws.root().join("plugin-oci.json");
     let sum = sha256_file(&dylib).expect("hash oci cdylib");
     write_manifest(&manifest, "oci", &dylib, Some(&sum)).expect("write manifest");
     ws.config(&format!("{BASE_CONFIG}  - path: {}\n", manifest.display()))
@@ -1425,7 +1425,7 @@ fn shipped_devenv_cdylib_loads_and_registers_its_driver() {
     let dylib = dist.plugin("devenv");
     assert!(dylib.is_file(), "missing {}", dylib.display());
 
-    let manifest = ws.root().join("heph-devenv-plugin.json");
+    let manifest = ws.root().join("plugin-devenv.json");
     let sum = sha256_file(&dylib).expect("hash devenv cdylib");
     write_manifest(&manifest, "devenv", &dylib, Some(&sum)).expect("write manifest");
     ws.config(&format!("{BASE_CONFIG}  - path: {}\n", manifest.display()))
@@ -1507,7 +1507,7 @@ fn a_shipped_cdylib_is_packed_and_loaded() {
         ("linux", "amd64", "so"),
         ("linux", "arm64", "so"),
     ] {
-        let to = format!("k8s/heph-k8s-plugin_{o}_{a}.{ext}");
+        let to = format!("k8s/plugin-k8s_{o}_{a}.{ext}");
         if (o, a) == (os, arch) {
             std::fs::copy(dist.plugin("k8s"), ws.root().join(to)).expect("copy the library");
         } else {
@@ -1520,10 +1520,7 @@ fn a_shipped_cdylib_is_packed_and_loaded() {
     let out = ws.run(&dist, &pack).expect("run");
     assert!(out.status.success(), "{}", describe(&out));
 
-    // Under the name that a release has it by. Its urls are relative to it.
-    let released = ws.root().join("released");
-    let manifest = released.join("heph-k8s-plugin.json");
-    std::fs::rename(released.join("k8s-plugin.json"), &manifest).expect("rename the manifest");
+    let manifest = ws.root().join("released/plugin-k8s.json");
     ws.config(&format!("{BASE_CONFIG}  - path: {}\n", manifest.display()))
         .expect("write config");
     for (args, says) in [
@@ -1542,7 +1539,7 @@ fn a_shipped_cdylib_is_packed_and_loaded() {
 fn load_as(ws: &Workspace, dist: &Dist, plugin: &str, name: &str, options: &str) {
     let dylib = dist.plugin(plugin);
     assert!(dylib.is_file(), "missing {}", dylib.display());
-    let manifest = ws.root().join(format!("heph-{plugin}-plugin.json"));
+    let manifest = ws.root().join(format!("plugin-{plugin}.json"));
     let sum = sha256_file(&dylib).expect("hash cdylib");
     write_manifest(&manifest, name, &dylib, Some(&sum)).expect("write manifest");
     let options = if options.is_empty() {
@@ -1599,7 +1596,7 @@ fn cdylib_namespace_is_its_manifest_name() {
         describe(&out)
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
-    let manifest = ws.root().join("heph-go-plugin.json");
+    let manifest = ws.root().join("plugin-go.json");
     for want in [
         "invalid plugin name \"my-go\"",
         "[a-z_][a-z0-9_]*",
@@ -1722,7 +1719,7 @@ fn compile_plugin(
 ) -> std::path::PathBuf {
     let dylib = ws
         .root()
-        .join(format!("heph-{name}-plugin.{}", common::DYLIB_EXT));
+        .join(format!("plugin-{name}.{}", common::DYLIB_EXT));
     let cc = std::process::Command::new(std::env::var("CC").unwrap_or_else(|_| "cc".into()))
         .args(["-shared", "-fPIC"])
         .args(flags)
@@ -1748,7 +1745,7 @@ fn refused(
     let src = ws.root().join(format!("{name}.c"));
     std::fs::write(&src, source).expect("write fixture source");
     let dylib = compile_plugin(ws, name, &src, &[]);
-    let manifest = ws.root().join(format!("heph-{name}-plugin.json"));
+    let manifest = ws.root().join(format!("plugin-{name}.json"));
     let requires = serde_json::json!({"protocol": [1, 1]});
     common::write_manifest_declaring(&manifest, name, &dylib, None, &requires, &["drivers"])
         .expect("write manifest");
@@ -1802,9 +1799,9 @@ fn a_plugin_built_before_the_protocol_is_refused() {
         &probed,
         &[
             "exit status: 1",
-            "plugin \"heph_old_plugin\" (",
+            "plugin \"plugin_old\" (",
             ") was built before heph's plugin protocol. Install a newer release of \
-             \"heph_old_plugin\", or rebuild it.",
+             \"plugin_old\", or rebuild it.",
         ],
     );
 }
@@ -1844,7 +1841,7 @@ fn a_plugin_that_says_cancelled_exits_1() {
         ],
     );
 
-    let manifest = ws.root().join("heph-cancels-plugin.json");
+    let manifest = ws.root().join("plugin-cancels.json");
     let requires = serde_json::json!({"protocol": [1, 1]});
     common::write_manifest_declaring(
         &manifest,
@@ -2027,7 +2024,7 @@ fn native_plugin_from_store() {
         panic!("the gh cdylib must return at least two kinds: {kinds:?}");
     };
     let ws = Workspace::new().expect("workspace");
-    let manifest = ws.root().join("heph-gh-plugin.json");
+    let manifest = ws.root().join("plugin-gh.json");
     let sum = sha256_file(&lib).expect("hash gh cdylib");
     common::write_manifest_declaring(&manifest, "gh", &lib, Some(&sum), &probe.requires, listed)
         .expect("write manifest");

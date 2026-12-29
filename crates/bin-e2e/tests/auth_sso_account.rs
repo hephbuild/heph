@@ -51,7 +51,7 @@ fn workspace(dist: &Dist, extra: &str) -> Workspace {
     let ws = Workspace::new().expect("workspace");
     let dylib = dist.plugin("aws");
     assert!(dylib.is_file(), "missing {}", dylib.display());
-    let manifest = ws.root().join("heph-aws-plugin.json");
+    let manifest = ws.root().join("plugin-aws.json");
     let sum = sha256_file(&dylib).expect("hash the cdylib");
     write_manifest(&manifest, "aws", &dylib, Some(&sum)).expect("write the manifest");
     ws.config(&format!("{BASE_CONFIG}  - path: {}\n", manifest.display()))

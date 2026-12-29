@@ -22,7 +22,7 @@ use crate::tui::session::SessionSlot;
 
 #[derive(clap::Args, Clone)]
 pub struct Args {
-    /// The published manifest's url, `<plugin>-plugin.json`
+    /// The published manifest's url, `plugin-<plugin>.json`
     #[arg(value_name = "MANIFEST_URL")]
     pub url: String,
 }
@@ -597,7 +597,7 @@ async fn execute_async(
 mod tests {
     use super::*;
 
-    const URL: &str = "https://h/node-plugin.json";
+    const URL: &str = "https://h/plugin-node.json";
     const SUM: &str = "sha256:ab";
 
     #[test]
@@ -607,7 +607,7 @@ mod tests {
             insert_pin(text, URL, SUM).as_deref(),
             Some(
                 "telemetry:\n  enabled: false\nplugins:\n  - builtin: buildfile\n  \
-                 - url: https://h/node-plugin.json\n    checksum: sha256:ab\n"
+                 - url: https://h/plugin-node.json\n    checksum: sha256:ab\n"
             )
         );
     }
@@ -620,7 +620,7 @@ mod tests {
             insert_pin(text, URL, SUM).as_deref(),
             Some(
                 "plugins: # mine\n  - builtin: buildfile\n    options: {}\n  \
-                 - url: https://h/node-plugin.json\n    checksum: sha256:ab\n\n# next\n\
+                 - url: https://h/plugin-node.json\n    checksum: sha256:ab\n\n# next\n\
                  telemetry:\n  enabled: false\n"
             )
         );
@@ -632,7 +632,7 @@ mod tests {
         assert_eq!(
             insert_pin(text, URL, SUM).as_deref(),
             Some(
-                "plugins:\n- builtin: buildfile\n- url: https://h/node-plugin.json\n  \
+                "plugins:\n- builtin: buildfile\n- url: https://h/plugin-node.json\n  \
                  checksum: sha256:ab\nhomeDir: .h\n"
             )
         );
@@ -643,13 +643,13 @@ mod tests {
         assert_eq!(
             insert_pin("homeDir: .h", URL, SUM).as_deref(),
             Some(
-                "homeDir: .h\nplugins:\n  - url: https://h/node-plugin.json\n    checksum: sha256:ab\n"
+                "homeDir: .h\nplugins:\n  - url: https://h/plugin-node.json\n    checksum: sha256:ab\n"
             )
         );
         assert_eq!(
             insert_pin("plugins:\nhomeDir: .h\n", URL, SUM).as_deref(),
             Some(
-                "plugins:\n  - url: https://h/node-plugin.json\n    checksum: sha256:ab\nhomeDir: .h\n"
+                "plugins:\n  - url: https://h/plugin-node.json\n    checksum: sha256:ab\nhomeDir: .h\n"
             )
         );
     }
@@ -669,17 +669,17 @@ mod tests {
         let err = pin(&config, URL, SUM).expect_err("refused");
         let msg = format!("{err:#}");
         assert!(
-            msg.contains("  - url: https://h/node-plugin.json\n    checksum: sha256:ab"),
+            msg.contains("  - url: https://h/plugin-node.json\n    checksum: sha256:ab"),
             "{msg}"
         );
         assert_eq!(std::fs::read_to_string(&config).expect("read"), text);
     }
 
     /// It has a password and a token.
-    const SECRET_URL: &str = "https://me:hunter2@h/node-plugin.json?token=s3cret";
+    const SECRET_URL: &str = "https://me:hunter2@h/plugin-node.json?token=s3cret";
 
     fn asks_for_the_url(msg: &str) {
-        let entry = "  - url: <the url you gave> # of https://h/node-plugin.json\n    \
+        let entry = "  - url: <the url you gave> # of https://h/plugin-node.json\n    \
                      checksum: sha256:ab";
         assert!(msg.contains(entry), "{msg}");
         for secret in ["me:", "hunter2", "token", "s3cret"] {
@@ -696,7 +696,7 @@ mod tests {
         asks_for_the_url(&format!("{err:#}"));
     }
 
-    const OLD: &str = "https://h/v1/node-plugin.json";
+    const OLD: &str = "https://h/v1/plugin-node.json";
     const OLD_SUM: &str = "sha256:00";
 
     fn replaced(text: &str) -> anyhow::Result<Option<String>> {
@@ -790,7 +790,7 @@ mod tests {
         for text in [
             // The value is written in another way, or elsewhere too.
             format!(
-                "plugins:\n  - url: \"https:\\/\\/h/v1/node-plugin.json\"\n    checksum: {OLD_SUM}\n"
+                "plugins:\n  - url: \"https:\\/\\/h/v1/plugin-node.json\"\n    checksum: {OLD_SUM}\n"
             ),
             format!("plugins:\n{}    options:\n      from: {OLD}\n", entry(OLD)),
             format!("plugins:\n{}{}", entry(OLD), entry("https://h/mirror.json")),

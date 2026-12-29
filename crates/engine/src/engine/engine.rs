@@ -166,18 +166,13 @@ pub(super) fn resolve_component_name(
 /// Names no plugin may take that are not `heph.<name>` namespaces of a BUILD
 /// file, so they stay out of [`RESERVED_PLUGIN_NAMES`] (which the LSP offers
 /// as completions and the function-ref check skips), each with its reason:
-/// `plugin` is a plugin module's own handle, `heph.plugin`; `heph` keeps a
-/// packed plugin's files apart from heph's own `heph-<name>-plugin…`
-/// release files.
+/// `plugin` is a plugin module's own handle, `heph.plugin`; `heph` is heph.
 const RESERVED_OTHER_PLUGIN_NAMES: &[(&str, &str)] = &[
     (
         "plugin",
         "it is `heph.plugin`, a plugin module's handle on its own plugin",
     ),
-    (
-        "heph",
-        "a packed plugin's files would collide with heph's own `heph-<name>-plugin` release files",
-    ),
+    ("heph", "it is heph's own name"),
 ];
 
 /// Checks a plugin name against the naming rule and the reserved set.
@@ -2301,14 +2296,14 @@ mod tests {
             let err = e
                 .insert_plugin(
                     Claimant::loaded("fs"),
-                    "cdylib plugin /p/libfs.so (manifest /p/heph-fs-plugin.json)".to_string(),
+                    "cdylib plugin /p/libfs.so (manifest /p/plugin-fs.json)".to_string(),
                     PluginParts::default().with_driver(Box::new(NamedDriver(""))),
                 )
                 .expect_err("cdylib fs");
             let msg = format!("{err:#}");
             assert!(msg.contains("by builtin plugin \"fs\""), "{msg}");
             assert!(
-                msg.contains("by cdylib plugin /p/libfs.so (manifest /p/heph-fs-plugin.json)"),
+                msg.contains("by cdylib plugin /p/libfs.so (manifest /p/plugin-fs.json)"),
                 "{msg}"
             );
 

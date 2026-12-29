@@ -497,7 +497,7 @@ run starts, never by `:test`, a listing or a query:
 
 ```yaml
 plugins:
-  - path: ~/.heph/plugins/go/heph-go-plugin.json
+  - path: ~/.heph/plugins/go/plugin-go.json
     options:
       gotool: "1.26.4"
       dlv: "//tools:dlv"

@@ -8,7 +8,7 @@ release, and is downloaded when a target first runs it.
 ## Install
 
 ```
-heph tool plugin add https://github.com/hephbuild/heph-artifacts-v1/releases/download/<version>/heph-jq-plugin.json
+heph tool plugin add https://github.com/hephbuild/heph-artifacts-v1/releases/download/<version>/plugin-jq.json
 ```
 
 `<version>` is a heph release: every release publishes the plugin.

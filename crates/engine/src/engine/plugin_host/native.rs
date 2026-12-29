@@ -107,7 +107,7 @@ impl crate::engine::Engine {
         options: crate::engine::config_yaml::Options,
     ) -> anyhow::Result<NativeProbe> {
         // No manifest names it yet, and a plugin's name has no `-`, as a
-        // release's `heph-go-plugin_linux_amd64.so` does.
+        // release's `plugin-go_linux_amd64.so` does.
         let stem = library.file_stem().unwrap_or_default().to_string_lossy();
         let mut name = stem.to_ascii_lowercase();
         name = name.replace(|c: char| !matches!(c, 'a'..='z' | '0'..='9'), "_");
