@@ -81,15 +81,20 @@ pub(super) fn candidates(spec: &Spec) -> Option<Vec<PathBuf>> {
 
 /// Start `spec` as the first of its [`candidates`] that can be, or by a `fork`
 /// when the child is to get a descriptor `posix_spawn` refuses.
-pub(super) fn start(mut spec: Spec, candidates: &[PathBuf]) -> io::Result<Started> {
+pub(super) fn start(spec: Spec, candidates: &[PathBuf]) -> io::Result<Started> {
+    start_below(OPEN_MAX, spec, candidates)
+}
+
+/// [`start`], where `posix_spawn` is given only descriptors below `max`.
+fn start_below(max: c_int, mut spec: Spec, candidates: &[PathBuf]) -> io::Result<Started> {
     let stdin = open(&mut spec.stdin, 0)?;
     let stdout = open(&mut spec.stdout, 1)?;
     let stderr = open(&mut spec.stderr, 2)?;
     // Only now are the numbers known.
     let refused = [&spec.stdin, &spec.stdout, &spec.stderr]
         .iter()
-        .any(|stdio| matches!(stdio, StdioSpec::Fd(fd) if fd.as_raw_fd() >= OPEN_MAX))
-        || descriptors::inherited().iter().any(|&fd| fd >= OPEN_MAX);
+        .any(|stdio| matches!(stdio, StdioSpec::Fd(fd) if fd.as_raw_fd() >= max))
+        || descriptors::inherited().iter().any(|&fd| fd >= max);
     let pid = if refused {
         super::build_command(spec)?.0.spawn()?.id() as libc::pid_t
     } else {
@@ -303,7 +308,7 @@ mod tests {
     )]
     fn both_ways(case: &str, spec: impl Fn() -> Spec) -> Result<(String, c_int), Option<c_int>> {
         let paths = candidates(&spec()).expect("a case that takes no fork");
-        let ours = start(spec(), &paths).map(|child| seen(child, "input"));
+        let ours = start_below(high(), spec(), &paths).map(|child| seen(child, "input"));
         let ours = ours.map_err(|e| (e.kind(), e.raw_os_error()));
         let std = super::super::build_command(spec()).and_then(|(mut cmd, _)| cmd.spawn());
         let std = std.map(|child| seen(child.into(), "input"));
@@ -433,21 +438,60 @@ mod tests {
         assert_eq!(both_ways("a nul byte", nul), Err(None));
     }
 
-    /// A clone of `file` numbered as in a heph that holds very many descriptors.
-    /// Raises this process's soft limit for it, which no other test depends on,
-    /// and leaves it raised.
+    /// The number from which on these tests take a descriptor to be refused:
+    /// [`OPEN_MAX`], or a low one where a process can have none that high (CI's
+    /// macOS machines), so that the choice of the `fork` is tested there too.
+    fn high() -> c_int {
+        let mut most: c_int = 0;
+        let mut size = std::mem::size_of_val(&most);
+        // SAFETY: the name is NUL-terminated, and `most` is `size` bytes long.
+        let rc = unsafe {
+            libc::sysctlbyname(
+                c"kern.maxfilesperproc".as_ptr(),
+                (&raw mut most).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!(rc, 0, "{}", io::Error::last_os_error());
+        let possible = most > OPEN_MAX && nofile().rlim_max > OPEN_MAX as libc::rlim_t;
+        if possible { OPEN_MAX } else { 1_000 }
+    }
+
+    fn nofile() -> libc::rlimit {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `limit` is valid for the call.
+        let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+        assert_eq!(rc, 0, "{}", io::Error::last_os_error());
+        limit
+    }
+
+    /// A clone of `file` with a number from [`high`] on, as in a heph that holds
+    /// very many descriptors. Raises this process's soft limit where that needs
+    /// it, which no other test depends on, and leaves it raised.
     fn numbered_high(file: &std::fs::File, command: c_int) -> OwnedFd {
-        #[expect(clippy::multiple_unsafe_ops_per_block, reason = "one descriptor")]
-        // SAFETY: `limit` is valid for both calls, and the clone is nobody
-        // else's, so it is this function's to give away.
-        unsafe {
-            let mut limit: libc::rlimit = std::mem::zeroed();
-            assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
-            limit.rlim_cur = limit.rlim_cur.max(10_500);
-            let raised = libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+        let high = high();
+        let mut limit = nofile();
+        // Room for the clones that other threads make meanwhile.
+        let enough = limit
+            .rlim_max
+            .min(libc::rlim_t::from(high.unsigned_abs()) + 200);
+        if limit.rlim_cur < enough {
+            limit.rlim_cur = enough;
+            // SAFETY: `limit` is valid for the call.
+            let raised = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
             assert_eq!(raised, 0, "{}", io::Error::last_os_error());
-            let fd = libc::fcntl(file.as_raw_fd(), command, 10_240);
-            assert!(fd >= 10_240, "{}", io::Error::last_os_error());
+        }
+        #[expect(clippy::multiple_unsafe_ops_per_block, reason = "one descriptor")]
+        // SAFETY: the clone is nobody else's, so it is this function's to give
+        // away.
+        unsafe {
+            let fd = libc::fcntl(file.as_raw_fd(), command, high);
+            assert!(fd >= high, "{}", io::Error::last_os_error());
             OwnedFd::from_raw_fd(fd)
         }
     }
