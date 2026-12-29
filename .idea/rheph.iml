@@ -2,7 +2,6 @@
 <module type="EMPTY_MODULE" version="4">
   <component name="NewModuleRootManager">
     <content url="file://$MODULE_DIR$">
-      <sourceFolder url="file://$MODULE_DIR$/gen/proto/src" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/gen/src" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/src" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/e2e/tests" isTestSource="true" />
@@ -35,7 +34,6 @@
       <sourceFolder url="file://$MODULE_DIR$/crates/plugin-abi/src" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/crates/plugin-go-cdylib/src" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/crates/plugin-sdk/src" isTestSource="false" />
-      <sourceFolder url="file://$MODULE_DIR$/crates/plugin-stabby/src" isTestSource="false" />
       <excludeFolder url="file://$MODULE_DIR$/.devenv" />
       <excludeFolder url="file://$MODULE_DIR$/target" />
       <excludeFolder url="file://$MODULE_DIR$/.claude/worktrees" />

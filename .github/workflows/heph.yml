@@ -39,10 +39,6 @@ on:
   # from a master-targeting PR: it does nothing there. In practice the
   # dominant case is `gh stack submit`, which pushes and rewrites PR bodies
   # seconds apart — same concurrency group, so those collapse into one run.
-  #
-  # The ABI guard diffs against `github.base_ref` rather than a hardcoded
-  # master, so it keeps working on a stacked PR and reports the ABI delta for
-  # that layer alone.
   pull_request:
     types: [opened, synchronize, reopened, labeled, unlabeled, edited]
 
@@ -170,6 +166,7 @@ jobs:
       run: ${{ steps.decide.outputs.run }}
       reason: ${{ steps.decide.outputs.reason }}
       c_layer: ${{ steps.c_layer.outputs.c_layer }}
+      protocol: ${{ steps.protocol.outputs.changed }}
       macos_runner_build: ${{ steps.macos.outputs.build }}
       macos_runner_test: ${{ steps.macos.outputs.test }}
     steps:
@@ -283,9 +280,10 @@ jobs:
           pick build BUILD
           pick test TEST
 
-      # Whether `c_layer_run` has to run: only `c_layer=false` skips it. So these
-      # two steps may fail or hang without harm, and must not take the gate with
-      # them: a gate that fails or times out skips every required check.
+      # Whether `c_layer_run` and `protocol_frozen_run` have to run: only a `false`
+      # skips one. So these three steps may fail or hang without harm, and must
+      # not take the gate with them: a gate that fails or times out skips every
+      # required check.
       - name: Fetch the commits, without their files
         if: steps.decide.outputs.run == 'true'
         continue-on-error: true
@@ -294,7 +292,9 @@ jobs:
         with:
           fetch-depth: 0
           filter: blob:none
-          sparse-checkout: tools/c-layer
+          sparse-checkout: |
+            tools/c-layer
+            scripts
           persist-credentials: false
 
       - name: Did the C layer change
@@ -306,6 +306,14 @@ jobs:
           # Not the PR's own base, which would hide the layers of a stack below it.
           BASE: ${{ github.event_name == 'pull_request' && 'origin/master' || github.event.before }}
         run: tools/c-layer/changed.sh "$BASE" >> "$GITHUB_OUTPUT"
+
+      # Compares with `origin/master` whatever the PR's base, as above.
+      - name: Did the plugin protocol change
+        id: protocol
+        if: github.event_name == 'pull_request' && steps.decide.outputs.run == 'true'
+        continue-on-error: true
+        timeout-minutes: 1
+        run: scripts/protocol-frozen.sh --changed >> "$GITHUB_OUTPUT"
 
   gen:
     name: Codegen
@@ -1165,8 +1173,8 @@ jobs:
           path: dist
 
       # This runner's heph (linux/amd64), outside dist/ so it is never taken
-      # for a release asset here. The manifests read each plugin's ABI and
-      # component kinds from the built library through it.
+      # for a release asset here. The manifests read what each plugin requires
+      # and its component kinds from the built library through it.
       - name: Download heph (linux/amd64)
         uses: actions/download-artifact@v8
         with:
@@ -1178,7 +1186,7 @@ jobs:
 
       # One `manifest: 1` per plugin in $CDYLIB_PLUGINS, via
       # tools/pluginmanifest: a `core.native`
-      # host whose `requires` is the ABI the library exports, `entries` from the
+      # host whose `requires` is what the library says, `entries` from the
       # kinds its `create` returns (`heph tool probe-native` on this runner's
       # library), and one `lib` variant per platform. Each variant's url is
       # relative: the libraries are published beside the manifest, in the same
@@ -1277,24 +1285,72 @@ jobs:
               ;;
           esac
 
-  abi:
-    name: ABI guard
-    # PR-only: it diffs the branch against the PR base. Pure git + bash, so it
-    # skips the devenv toolchain and runs in seconds — but it still reports on
-    # a layer nobody can merge yet, so it rides the same gate as everything
-    # else rather than being a lone check on a skipped stacked PR.
+  # Fails a PR that changes what is merged of the plugin protocol:
+  # `scripts/protocol-frozen.sh`, which says what that is. PRs only, since master
+  # cannot differ from itself, and only those that touch it or where the gate
+  # could not tell. Only `protocol_frozen` may depend on it, as on `c_layer_run`.
+  protocol_frozen_run:
+    name: Protocol frozen checks
     needs: gate
-    if: github.event_name == 'pull_request' && needs.gate.outputs.run == 'true'
+    if: github.event_name == 'pull_request' && needs.gate.outputs.run == 'true' && needs.gate.outputs.protocol != 'false'
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 30
+    # This job has no remote store.
+    env:
+      KACHE_DISABLED: 1
     steps:
       - name: Checkout
         uses: actions/checkout@v7
         with:
-          # Full history so merge-base with the PR base resolves.
+          # All of it: the merge base with master says what is merged, and the
+          # script refuses a shallow clone.
           fetch-depth: 0
-      - name: Check plugin ABI version
-        run: scripts/abi-check.sh "origin/${{ github.base_ref }}"
+          persist-credentials: false
+
+      - name: Setup Nix + devenv
+        uses: ./.github/actions/setup-nix
+
+      # Cargo does not load the workspace without what it writes.
+      - name: Gen
+        shell: devenv shell bash -- -e {0}
+        run: gen
+
+      # Never with `github.base_ref`: the top of a stack answers for every layer.
+      - name: Compare with master
+        shell: devenv shell bash -- -e {0}
+        run: scripts/protocol-frozen.sh
+
+      - name: Tests of the comparison
+        shell: devenv shell bash -- -e {0}
+        run: scripts/protocol-frozen.test.sh
+
+  # The required check, for the reason `c_layer` is one. Red also when the gate
+  # failed or the run was cancelled, since branch protection takes a skipped
+  # check for a passed one. Skipped only on a layer that the gate does not build,
+  # where `stack-status.yml` posts the top's result.
+  protocol_frozen:
+    name: Protocol frozen
+    needs: [gate, protocol_frozen_run]
+    if: always() && github.event_name == 'pull_request' && needs.gate.outputs.run != 'false'
+    permissions: {}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Report
+        env:
+          RESULT: ${{ needs.protocol_frozen_run.result }}
+          CHANGED: ${{ needs.gate.outputs.protocol }}
+        run: |
+          case "$RESULT/$CHANGED" in
+            success/*) echo "What is merged of the plugin protocol is as it was." ;;
+            skipped/false) echo "Skipped: this PR changes nothing of the plugin protocol." ;;
+            *)
+              echo "::error title=Plugin protocol::'Protocol frozen checks' concluded '$RESULT', and the gate's answer to whether the protocol changed is '$CHANGED'."
+              exit 1
+              ;;
+          esac
 
   # The gate check-builds every workspace member's libs *and* test targets,
   # three times (default features, --all-features, --no-default-features),

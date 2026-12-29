@@ -31,7 +31,8 @@ devenv.local.yaml
 # Worktrees
 .claude/worktrees/
 
-gen
+# What `gen` once wrote, in checkouts that still have it
+/gen/
 example/go/large
 
 ai-docs
