@@ -1,4 +1,5 @@
-//! What the driver of `fixture/defines.rs` is asked, over any link.
+//! What the driver of `fixture/defines.rs` is asked, over any link: also by the tests of
+//! `plugin-link-pipe`.
 
 use hcore::hasync::StdCancellationToken;
 use hcore::htvalue::Value;

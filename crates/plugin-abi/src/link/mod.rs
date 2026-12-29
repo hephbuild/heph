@@ -1,6 +1,7 @@
 //! The two sides of a plugin connection, without `unsafe` and without a word
 //! about what carries it. The native link (`plugin-link-native`, over
-//! [`capi`](crate::capi)) gives the layer above exactly this.
+//! [`capi`](crate::capi)) and the pipe link (`plugin-link-pipe`) both give the
+//! layer above exactly this.
 //!
 //! What crosses is bytes, op numbers and object references. Their meaning is
 //! the protocol's, one layer up.
@@ -504,8 +505,7 @@ impl std::fmt::Debug for Remote {
 pub enum Link {
     /// The native link, over the C layer of this number.
     C { layer: u32 },
-    /// Frames over a pipe. Nothing but messages crosses. heph has no such link
-    /// yet: tests agree over it, for what a link may lack.
+    /// Frames over a pipe. Nothing but messages crosses.
     Pipe,
 }
 

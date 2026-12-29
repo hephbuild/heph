@@ -16,6 +16,7 @@ crates/plugin-abi/tests/number1*
 crates/plugin-abi/tests/session*
 crates/plugin-abi/tests/toy*
 crates/plugin-link-native
+crates/plugin-link-pipe
 devenv.lock
 proto/protocol
 tools/c-layer

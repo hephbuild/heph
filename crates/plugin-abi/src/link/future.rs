@@ -1,9 +1,8 @@
 //! Futures, from both ends: [`ReplyFuture`] is what a caller polls,
 //! [`ServedFuture`](super::wire::ServedFuture) what a link polls for its peer.
 
-use super::wire::RawReply;
+use super::wire::{RawFuture, RawReply};
 use super::{Conn, Failure, Message, Outcome, Refusal, Scope, Status, Use, guarded};
-use crate::capi::ForeignFuture;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -24,7 +23,7 @@ enum Reply {
     // `raw` is dropped before `used`: the peer's future ends before the use of
     // its port does.
     Running {
-        raw: ForeignFuture,
+        raw: RawFuture,
         used: Use,
     },
     /// It never reached the other side.
@@ -33,7 +32,7 @@ enum Reply {
 }
 
 impl ReplyFuture {
-    pub(super) fn running(raw: ForeignFuture, used: Use) -> Self {
+    pub(super) fn running(raw: RawFuture, used: Use) -> Self {
         Self {
             state: Reply::Running { raw, used },
         }

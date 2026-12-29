@@ -199,11 +199,11 @@ pass_miri() {
 
 pass_rust_tsan() {
   local red=0
-  local filter="(package(plugin-abi) & ($plugin_abi_tests)) + package(plugin-link-native)"
+  local filter="(package(plugin-abi) & ($plugin_abi_tests)) + package(plugin-link-native) + package(plugin-link-pipe)"
   catches 'ThreadSanitizer: data race' in_tsan \
     --manifest-path "$here/planted/rust/Cargo.toml" \
     -E 'test(=tests::writes_from_two_threads)' || red=1
-  in_tsan --profile ci -p plugin-abi -p plugin-link-native \
+  in_tsan --profile ci -p plugin-abi -p plugin-link-native -p plugin-link-pipe \
     -E "${HEPH_C_LAYER_TESTS:-$filter}" || red=1
   return $red
 }

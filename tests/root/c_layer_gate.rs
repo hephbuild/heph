@@ -72,7 +72,7 @@ fn the_list_names_what_the_checkers_compile() {
         .filter(|w| w[0] == "-p")
         .map(|w| format!("crates/{}", w[1]))
         .collect();
-    assert!(compiled.contains(&"crates/plugin-link-native".to_string()));
+    assert!(compiled.contains(&"crates/plugin-link-pipe".to_string()));
     compiled.extend(["tools/c-layer", "Cargo.toml", "Cargo.lock"].map(String::from));
     compiled.extend(stamp::SOURCES.map(String::from));
 
