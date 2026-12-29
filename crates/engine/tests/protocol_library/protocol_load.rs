@@ -18,7 +18,7 @@ use engine::engine::{
 use every::{DRIVERS, It, Makes};
 use futures::TryStreamExt as _;
 use hcore::hartifactcontent::WalkEntryKind;
-use hcore::hmemoizer::MultiError;
+use hcore::hmemoizer::{MultiError, downcast_chain_ref};
 use hmodel::htaddr::parse_addr;
 use hmodel::htmatcher::Matcher;
 use hmodel::htpkg::PkgBuf;
@@ -194,10 +194,12 @@ async fn protocol_every_plugin_that_does_not_load_says_why() {
         .map(|(plugin, reason, says)| (plugin.expect("a manifest"), (reason, says)))
         .unzip();
     let failed = engine(root.path()).register_plugins(&plugins);
-    let failed = failed.expect_err("none loads").downcast::<MultiError>();
-    let failed = failed.expect("all of them").0;
+    let failed = failed.expect_err("none loads");
+    let failed = &downcast_chain_ref::<MultiError>(&failed)
+        .expect("all of them")
+        .0;
     let said = failed.iter().map(|why| {
-        let refused = why.downcast_ref::<Refused>();
+        let refused = downcast_chain_ref::<Refused>(why);
         (refused.map(|why| why.reason.code()), format!("{why:#}"))
     });
     assert_eq!(said.collect::<Vec<_>>(), says);

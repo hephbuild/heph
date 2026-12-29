@@ -7,6 +7,7 @@ use hplugin::function::{
     DeclaredState, DeclaredTarget, FnArgs, FnCallContext, FnOutcome, FunctionRegistry,
     FunctionSlot, PluginFn, PluginFnDef,
 };
+use std::sync::{OnceLock, Weak};
 
 /// heph's functions, of the plugin `x`.
 enum Hephs {
@@ -17,6 +18,8 @@ enum Hephs {
     /// Never answers.
     Never(Never),
     Says(&'static str),
+    /// Has the plugin's `relays` call it again, without end.
+    Circles(Arc<OnceLock<Weak<FunctionRegistry>>>),
 }
 
 #[async_trait::async_trait]
@@ -37,6 +40,10 @@ impl PluginFn for Hephs {
             Self::Begun(begun) => begun.send(ctx.root.to_owned())?,
             Self::Never(never) => return never.answers().await,
             Self::Says(says) => return Ok(Value::String((*says).to_owned()).into()),
+            Self::Circles(all) => {
+                let all = all.get().and_then(Weak::upgrade).expect("the functions");
+                return call(&all, "relays", &["x", "begun"]).await;
+            }
         }
         Ok(outcome)
     }
@@ -111,6 +118,19 @@ async fn what_a_called_function_declares_is_passed_on() {
     outcome
         .into_value_only()
         .expect_err("it declared something");
+}
+
+/// A plugin's function and another's that call each other without end are an
+/// error that names one, though each call is a task of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn endless_calls_end_in_an_error() {
+    let cell = Arc::new(OnceLock::new());
+    let all = every_function_and(Hephs::Circles(cell.clone()));
+    cell.set(Arc::downgrade(&all)).expect("set once");
+    let why = call(&all, "relays", &["x", "begun"]).await;
+    let why = format!("{:#}", why.expect_err("refused"));
+    let said = "heph.x.begun: plugin functions call each other without end";
+    assert!(why.contains(said), "{why}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

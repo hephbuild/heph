@@ -7,6 +7,7 @@ use anyhow::Context as _;
 use hcore::htvalue::signature::FnSignature;
 use hplugin::diagnostic::Stage;
 use hplugin::function::{FnArgs, FnCallContext, FnOutcome, FunctionSlot, PluginFn, PluginFnDef};
+use hplugin::function_calls::call_between;
 use plugin_abi::convert1::addr::package_from_pb;
 use plugin_abi::convert1::function::{
     Call, CallOther, call_other_from_pb, call_to_pb, function_decl_from_pb, outcome_from_pb,
@@ -92,7 +93,7 @@ impl Functions {
             // Without the registry from here on: it would outlive its engine.
             let func = func()
                 .with_context(|| format!("calling `heph.{plugin}.{function}` from a plugin"))?;
-            let outcome = func.call(&ctx, call.args).await;
+            let outcome = call_between(&plugin, &function, &*func, &ctx, call.args).await;
             outcome.and_then(outcome_of_other_to_pb).with_context(|| {
                 format!("host function `{plugin}.{function}` called from a plugin")
             })
