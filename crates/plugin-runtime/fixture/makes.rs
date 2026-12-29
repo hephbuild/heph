@@ -122,10 +122,11 @@ fn files(at: &str, name: &str) -> impl Iterator<Item = String> {
 }
 
 /// How a run fails that is named so, once it has written its report and its log.
-fn failure(name: &str) -> Option<anyhow::Error> {
+fn failure(name: &str, says: &str) -> Option<anyhow::Error> {
     let exited = || ProcessFailed::new("exit status: 3", Some(Exit::Code(3)));
     Some(match name {
         "exits" => exited().into(),
+        "quotes" => anyhow::Error::msg(says.to_owned()),
         // With another program's exit, and not the target's.
         "asks_another" => with_run_exit(exited().into(), None),
         // Two wait for heph to want them to stop. Nobody asks the third.
@@ -275,10 +276,8 @@ impl ManagedDriver for Makes {
         let own = serde_json::to_value(def.raw_def)?;
         let own = |name: &str| own.get(name)?.as_str().map(str::to_owned);
         let name = &def.addr.name;
-        write(
-            Path::new(&own("file").context("no file")?),
-            &format!("{name} "),
-        );
+        let file = own("file").context("no file")?;
+        write(Path::new(&file), &format!("{name} "));
         if self.clocked {
             on_the_clock(name, &request.request.clock).await;
         }
@@ -297,7 +296,7 @@ impl ManagedDriver for Makes {
             let code = own("says").context("no code")?.parse()?;
             return Err(ProcessFailed::new("it found some", Some(Exit::Code(code))).into());
         }
-        if let Some(why) = failure(name) {
+        if let Some(why) = failure(name, &own("says").unwrap_or_default()) {
             std::fs::create_dir_all(&request.sandbox_pkg_dir)?;
             std::fs::write(request.sandbox_pkg_dir.join("report"), "a report")?;
             let stdout = request.request.stdout.context("no stdout")?;
@@ -311,7 +310,11 @@ impl ManagedDriver for Makes {
         let runner = own("runner").unwrap_or_default();
         // Those ask for one that no input names, also where the target has none.
         if !runner.is_empty() || name.starts_with("undeclared") {
-            text = environment(&request.request, &runner, &text, token).await?;
+            let ran = environment(&request.request, &runner, &text, token).await;
+            if let ("hears", Err(why)) = (&**name, &ran) {
+                write(Path::new(&file), &format!("{why:#}"));
+            }
+            text = ran?;
         }
         for input in &request.inputs {
             for entry in input.input.artifact.content.walk()? {

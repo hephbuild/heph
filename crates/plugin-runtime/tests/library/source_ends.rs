@@ -321,6 +321,33 @@ async fn a_sources_secrets_are_in_no_error_no_log_and_no_debug_output() {
     log_hides();
 }
 
+/// The other way round: a source is told why heph has no answer, which can be another plugin's words. It
+/// goes on and says what it heard, in every op and for each question.
+#[tokio::test]
+async fn a_source_does_not_hear_a_secret_in_why_heph_has_no_answer() {
+    // Not that of the other tests, which are of a source that has it.
+    const OF_ANOTHER: &str = "sources-secret-0123456789";
+    logs::add_log_redaction("sources", [OF_ANOTHER]);
+    let quotes = Answers::Quotes("no access to /etc/x with sources-secret-0123456789!");
+    let (source, heph) = (source_of("signs_in"), Heph::new(quotes));
+    let mut leaks = Vec::new();
+    for (op, _) in OPS.into_iter().filter(|(_, during)| during.is_some()) {
+        for question in questions_of(op) {
+            // `acquire` says it in why it needs a login: a credential hides it.
+            let told = json!({"asks": [question], "ignores": true, "needs_login": "tool"});
+            let heard = asked(&*source, &heph, op, &told).await.expect(op);
+            assert_eq!(heph.was_asked().len(), 1, "{op} {question}");
+            if heard.contains(OF_ANOTHER) {
+                leaks.push(format!("{op} {question}"));
+                continue;
+            }
+            let rest = "no access to /etc/x with [redacted]!";
+            assert!(heard.contains(rest), "{op} {question}: {heard}");
+        }
+    }
+    assert!(leaks.is_empty(), "{} hear it: {leaks:?}", leaks.len());
+}
+
 /// Every question in every op, on heph's only thread and the plugin's only free one: first one after
 /// the other, then all of them at once.
 #[tokio::test]
