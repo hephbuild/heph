@@ -20,7 +20,10 @@
 //! a misspelled optional key (`encodng`) counts as left out. A key it does
 //! know is refused when it is missing or its value is wrong. In `entries`,
 //! where an unknown key is a component kind of a later heph,
-//! [`Manifest::skipped_entries`] names what was ignored.
+//! [`Manifest::skipped_entries`] names what was ignored, and
+//! [`Manifest::skipped_keys`] does everywhere else. Only `heph tool plugin
+//! pack`, which the plugin's author runs, refuses them
+//! ([`Manifest::check_known_keys`]).
 //!
 //! A url, as written or resolved, reaches no hash: nothing here is keyed by
 //! one, and a parsed [`Manifest`] holds no base, so resolving against another
@@ -421,6 +424,9 @@ pub struct Manifest {
     pub entries: Vec<Entry>,
     /// The `entries` keys this heph does not know and skipped, sorted.
     pub skipped_entries: Vec<String>,
+    /// Where each other key is that this heph does not know and ignored
+    /// (`assets.src[0].path`), as read.
+    pub skipped_keys: Vec<String>,
     pub assets: BTreeMap<String, Asset>,
 }
 
@@ -513,7 +519,8 @@ pub fn parse_manifest_bytes(
     src: &str,
     origin: ManifestOrigin,
 ) -> Result<Manifest, ManifestError> {
-    let raw = read_manifest(bytes).map_err(|detail| ManifestError {
+    let mut skipped_keys = Vec::new();
+    let raw = read_manifest(bytes, &mut skipped_keys).map_err(|detail| ManifestError {
         message: format!("plugin manifest {src}: {detail}"),
     })?;
     let mut manifest = Manifest {
@@ -523,24 +530,31 @@ pub fn parse_manifest_bytes(
         host: raw.host,
         entries: Vec::new(),
         skipped_entries: Vec::new(),
+        skipped_keys: Vec::new(),
         assets: raw.assets,
     };
     check_assets(&manifest.assets, origin).map_err(|e| manifest.err(e))?;
-    let (entries, skipped) = check_entries(raw.entries, manifest.host.as_ref(), &manifest.assets)
-        .map_err(|e| manifest.err(e))?;
+    let (entries, skipped) = check_entries(
+        raw.entries,
+        manifest.host.as_ref(),
+        &manifest.assets,
+        &mut skipped_keys,
+    )
+    .map_err(|e| manifest.err(e))?;
     manifest.entries = entries;
     manifest.skipped_entries = skipped;
+    manifest.skipped_keys = skipped_keys;
     Ok(manifest)
 }
 
-fn read_manifest(bytes: &[u8]) -> Result<RawManifest, String> {
+fn read_manifest(bytes: &[u8], skipped_keys: &mut Vec<String>) -> Result<RawManifest, String> {
     if bytes.len() > MAX_MANIFEST_BYTES {
         return Err(format!(
             "over 1 MiB; a manifest holds at most {} bytes",
             thousands(MAX_MANIFEST_BYTES)
         ));
     }
-    match read_json::<Format>(bytes)?.manifest {
+    match read_json::<Format>(bytes, &mut Vec::new())?.manifest {
         Some(FORMAT_VERSION) => {}
         None => {
             return Err(
@@ -555,17 +569,59 @@ fn read_manifest(bytes: &[u8]) -> Result<RawManifest, String> {
             ));
         }
     }
-    let raw: RawManifest = read_json(bytes)?;
+    let raw: RawManifest = read_json(bytes, skipped_keys)?;
     crate::engine::engine::validate_plugin_name(&raw.name).map_err(|e| format!("{e:#}"))?;
     Ok(raw)
 }
 
-/// Reads one JSON document; an error says where in it (`assets.lib[0].os`).
-fn read_json<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
+/// Reads one JSON document, as [`read_value`] does.
+fn read_json<T: DeserializeOwned>(
+    bytes: &[u8],
+    skipped_keys: &mut Vec<String>,
+) -> Result<T, String> {
     let mut json = serde_json::Deserializer::from_slice(bytes);
-    let value = serde_path_to_error::deserialize(&mut json).map_err(|e| e.to_string())?;
+    let value = read_value(&mut json, "", skipped_keys)?;
     json.end().map_err(|e| e.to_string())?;
     Ok(value)
+}
+
+/// Reads a `T`. An error says where in it (`assets.lib[0].os`), and
+/// `skipped_keys` gains the path, below `at`, of each key that `T` does not
+/// have.
+fn read_value<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    from: D,
+    at: &str,
+    skipped_keys: &mut Vec<String>,
+) -> Result<T, String> {
+    let mut skip = |path: serde_ignored::Path<'_>| {
+        let mut key = at.to_owned();
+        push_path(&path, &mut key);
+        skipped_keys.push(key);
+    };
+    serde_path_to_error::deserialize(serde_ignored::Deserializer::new(from, &mut skip))
+        .map_err(|e| e.to_string())
+}
+
+/// Appends `path` to `out` in the form that `serde_path_to_error` has.
+fn push_path(path: &serde_ignored::Path<'_>, out: &mut String) {
+    use serde_ignored::Path;
+    match path {
+        Path::Root => {}
+        Path::Seq { parent, index } => {
+            push_path(parent, out);
+            out.push_str(&format!("[{index}]"));
+        }
+        Path::Map { parent, key } => {
+            push_path(parent, out);
+            if !out.is_empty() {
+                out.push('.');
+            }
+            out.push_str(key);
+        }
+        Path::Some { parent }
+        | Path::NewtypeStruct { parent }
+        | Path::NewtypeVariant { parent } => push_path(parent, out),
+    }
 }
 
 /// The assets' count and names, and what a `local` one may be.
@@ -630,6 +686,7 @@ fn check_entries(
     raw: BTreeMap<String, Json>,
     default: Option<&HostRef>,
     assets: &BTreeMap<String, Asset>,
+    skipped_keys: &mut Vec<String>,
 ) -> Result<(Vec<Entry>, Vec<String>), String> {
     if raw.is_empty() {
         return Err("entries is empty; a plugin provides at least one kind".to_owned());
@@ -652,8 +709,9 @@ fn check_entries(
             })?;
             (host, path)
         } else {
-            let own: OwnHostEntry = serde_path_to_error::deserialize(value)
-                .map_err(|e| format!("entries.{kind}: {e}"))?;
+            let at = format!("entries.{kind}");
+            let own: OwnHostEntry =
+                read_value(value, &at, skipped_keys).map_err(|e| format!("{at}: {e}"))?;
             if default.is_some_and(|default| default.name == own.host.name) {
                 return Err(format!(
                     "entries.{kind} names host {}, the manifest's default; write it as the plain \
@@ -841,18 +899,26 @@ impl Manifest {
         })
     }
 
-    /// What `heph tool plugin pack` alone adds: every `entries` key is a kind
-    /// this heph knows. A loader skips an unknown one, so a misspelled kind
-    /// would otherwise ship a plugin that is silently missing a component.
-    pub fn check_entry_kinds(&self) -> Result<(), ManifestError> {
-        let Some(key) = self.skipped_entries.first() else {
-            return Ok(());
-        };
-        Err(self.err(format!(
-            "entries key {} is not known to this heph; use one of {}, or a heph that knows it",
-            quoted(key),
-            EntryKind::ALL.map(EntryKind::key).join(", ")
-        )))
+    /// What `heph tool plugin pack` alone adds: this heph knows every
+    /// `entries` kind and every other key. A loader ignores an unknown one, so
+    /// a misspelled one would otherwise ship a plugin that is silently missing
+    /// a component or a setting.
+    pub fn check_known_keys(&self) -> Result<(), ManifestError> {
+        if let Some(key) = self.skipped_entries.first() {
+            return Err(self.err(format!(
+                "entries key {} is not known to this heph; use one of {}, or a heph that knows it",
+                quoted(key),
+                EntryKind::ALL.map(EntryKind::key).join(", ")
+            )));
+        }
+        if let Some(key) = self.skipped_keys.first() {
+            return Err(self.err(format!(
+                "key {} is not known to this heph, which ignores it at load; correct or remove \
+                 it, or use a heph that knows it",
+                quoted(key)
+            )));
+        }
+        Ok(())
     }
 
     /// What `heph tool plugin pack` and `check` add to the parse: every

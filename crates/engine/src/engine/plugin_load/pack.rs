@@ -12,6 +12,8 @@
 //! - A variant at an absolute `https` url is copied into it as written and not
 //!   fetched: it is another project's file, which its checksum pins.
 //! - `host` and `entries` are copied as written, so an entry keeps its form.
+//! - A key this heph does not know is refused, at any level: a loader ignores
+//!   it, so here is where its author hears of a misspelled one.
 //! - Everything is checked before the first file is written: the parse, the
 //!   publisher's lists ([`Manifest::check_publishable`]), the tree rules, the
 //!   output names, and the published manifest itself, parsed back.
@@ -186,7 +188,7 @@ pub fn pack(manifest_path: &Path, opts: &PackOptions) -> anyhow::Result<Packed> 
     let bytes =
         std::fs::read(manifest_path).with_context(|| format!("reading plugin manifest {src}"))?;
     let m = manifest::parse_manifest_bytes(&bytes, &src, ManifestOrigin::Path)?;
-    m.check_entry_kinds()?;
+    m.check_known_keys()?;
     m.check_publishable(None)?;
     let raw: Map<String, Value> =
         serde_json::from_slice(&bytes).with_context(|| format!("reading plugin manifest {src}"))?;

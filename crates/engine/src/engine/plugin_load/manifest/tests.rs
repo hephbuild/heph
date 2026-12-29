@@ -96,19 +96,25 @@ fn manifest_version_read_first() {
     }
 }
 
-/// A key this heph does not know changes nothing, at any level.
+/// A key this heph does not know changes nothing, at any level, and is named
+/// by where it is.
 #[test]
 fn unknown_keys_are_ignored() {
     let own = json!({"host": {"name": "a.b", "requires": 1}, "path": "src/f.star"});
     let plain = with(base(), "/entries/drivers", own);
-    let parsed = parse(&plain).unwrap();
-    for at in [
-        "/dependencies",
-        "/host/config",
-        "/assets/src/0/path",
-        "/entries/drivers/args",
-        "/entries/drivers/host/config",
+    let mut parsed = parse(&plain).unwrap();
+    assert!(parsed.skipped_keys.is_empty());
+    for (at, key) in [
+        ("/dependencies", "dependencies"),
+        ("/host/config", "host.config"),
+        ("/assets/src/0/path", "assets.src[0].path"),
+        ("/entries/drivers/args", "entries.drivers.args"),
+        (
+            "/entries/drivers/host/config",
+            "entries.drivers.host.config",
+        ),
     ] {
+        parsed.skipped_keys = vec![key.to_owned()];
         for value in [json!(null), json!("a"), json!({"b": [1]})] {
             let read = parse(&with(plain.clone(), at, value.clone()));
             assert_eq!(read.as_ref(), Ok(&parsed), "{at}: {value}");

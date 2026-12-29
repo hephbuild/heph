@@ -45,7 +45,8 @@ pub enum PluginCommands {
     /// published manifest, `<plugin>-plugin.json`, all-`url` with relative
     /// urls (absolute under `--base-url`), and its checksum in
     /// `<plugin>-plugin.json.sha256`. Nothing is written unless every check
-    /// passes. Upload the files together with the manifest.
+    /// passes; a key this heph does not know, which a load ignores, fails
+    /// here. Upload the files together with the manifest.
     ///
     /// Example: `heph tool plugin pack plugins/node --json`
     Pack(pack::Args),
@@ -64,7 +65,7 @@ pub enum PluginCommands {
     /// Check a plugin's manifest, then load it and evaluate every module
     ///
     /// Runs everything `pack` checks (the known `os`, `arch` and `encoding`
-    /// lists included) on a plugin directory, its manifest or a published
+    /// lists included), but refuses no unknown key, on a plugin directory, its manifest or a published
     /// manifest's url, and lists the platforms each asset covers. Then loads
     /// the plugin into an empty workspace, fetching a `url` manifest's
     /// start-up assets and no other, and evaluates every module of a

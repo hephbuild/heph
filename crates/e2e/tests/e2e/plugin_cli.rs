@@ -461,6 +461,55 @@ fn functions_of(e: &Engine) -> Value {
     row(&listing(e).0, "node")["functions"].clone()
 }
 
+/// A key heph does not know, at any level: a plugin loads as if it were not
+/// there, and `pack` refuses it by its path and writes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unknown_key_loads_and_is_not_packed() {
+    let tool = json!([{"url": "https://h/tool", "checksum": format!("sha256:{}", "0".repeat(64))}]);
+    let plain = dev_manifest("src", "src/functions.star", &json!({ "tool": tool }));
+    let mut own = plain.clone();
+    let host = own.as_object_mut().expect("manifest").remove("host");
+    own["entries"]["functions"] = json!({"host": host, "path": "src/functions.star"});
+    for (manifest, parent, key, path) in [
+        (&plain, "", "dependencies", "dependencies"),
+        (&plain, "/host", "config", "host.config"),
+        (&plain, "/assets/src/0", "encodng", "assets.src[0].encodng"),
+        (&plain, "/assets/tool/0", "path", "assets.tool[0].path"),
+        (&own, "/entries/functions", "args", "entries.functions.args"),
+        (
+            &own,
+            "/entries/functions/host",
+            "config",
+            "entries.functions.host.config",
+        ),
+    ] {
+        let ws = Ws::new(&[("node/src/functions.star", FUNCTIONS)]);
+        let mut m = manifest.clone();
+        m.pointer_mut(parent).expect(path)[key] = json!({"a": [1]});
+        ws.write_manifest(&m);
+        assert_eq!(
+            functions_of(&ws.engine()),
+            json!(["heph.node.app", "heph.node.use"]),
+            "{path}"
+        );
+
+        let node = ws.root.join("node");
+        let out = node.join("dist");
+        let opts = pack_opts(out.clone(), DirEncoding::TarZstd, None);
+        let err = plugin_pack::pack(&node.join("plugin.json"), &opts)
+            .expect_err(path)
+            .to_string();
+        assert!(
+            err.ends_with(&format!(
+                "key \"{path}\" is not known to this heph, which ignores it at load; correct or \
+                 remove it, or use a heph that knows it"
+            )),
+            "{err}"
+        );
+        assert!(!out.exists(), "{path}: nothing written");
+    }
+}
+
 /// `pack` of a `local` Starlark plugin whose `src` is `.`: `src` published
 /// under its own name (`tar+zstd`, or `tar` under `--encoding tar`) without
 /// the manifest or `pack`'s own output, `entries` unchanged, all-`url`; the

@@ -1,7 +1,8 @@
 //! `heph tool plugin check <dir|manifest|url>`: everything `pack` checks
-//! (except that a kind of component this heph does not know is listed as
-//! skipped, not refused, as a load skips it), the platforms each asset covers, then the plugin loaded into a
-//! throwaway engine and every module of a Starlark plugin evaluated.
+//! (except that a key this heph does not know is not refused, as a load
+//! ignores it; a kind of component is listed as skipped), the platforms each
+//! asset covers, then the plugin loaded into a throwaway engine and every
+//! module of a Starlark plugin evaluated.
 
 use std::io::Write as _;
 use std::sync::Arc;

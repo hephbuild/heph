@@ -100,7 +100,7 @@ one zip per platform from its upstream release.
 
 | Field | Meaning | Rule |
 | --- | --- | --- |
-| `manifest` | Format version | Must be `1`. Read before anything else, so a version error is never hidden behind an unknown-field error. |
+| `manifest` | Format version | Must be `1`. Read before anything else, so a manifest of a later format is reported as that, not by what this heph cannot read in it. |
 | `name` | The plugin's `heph.<name>` namespace | `[a-z_][a-z0-9_]*`, unique across every plugin. `core`, `plugin` and `heph` are reserved, as is every builtin's name. |
 | `version` | The plugin's own version | Shown in messages and `heph tool plugin list`. Never hashed. |
 | `host` | The plugin's default host, `{ "name", "requires" }` | Runs every entry written as a plain path. Required when an entry is a plain path; refused when no entry uses it (unless an entry is skipped, which may be the one). |
@@ -113,12 +113,18 @@ works on this one. A plugin with no kind this heph knows loads and provides
 nothing. `heph tool plugin list`, `check` and `add` name what is skipped, and
 `pack` refuses it, so a misspelled kind is not published.
 
-Otherwise the parse is strict: an unknown field at any level, or a manifest
-over 1 MiB, is refused. Of a key given twice in `assets` or `entries`, the last
+Any other key this heph does not know is ignored too, at every level and
+whatever its value, so a misspelled optional key counts as left out. Loading
+says nothing of it. `pack` refuses it by its path, and publishes nothing:
+`key "assets.src[0].encodng" is not known to this heph, which ignores it at
+load; correct or remove it, or use a heph that knows it`.
+
+A key heph knows is refused when it is missing or its value is wrong, and so is
+a manifest over 1 MiB. Of a key given twice in `assets` or `entries`, the last
 one counts. A manifest wrong in two ways reports the first failed check in this
-order: format version, strict parse, the plugin's name, assets, entries, then
-(at load) hosts, kinds, `requires`, and the selected variant's platform,
-encoding and url.
+order: format version, each known key's form, the plugin's name, assets,
+entries, then (at load) hosts, kinds, `requires`, and the selected variant's
+platform, encoding and url.
 
 ### Hosts
 
@@ -683,7 +689,7 @@ Current limits:
 | `heph tool plugin list` | Every registered plugin: its version, or `(builtin)`; where its `manifest` is; its `code`, the assets `entries` names, which are the plugin itself; a `runs on` line per host it runs on with its `requires`, each component under the name a BUILD file uses (and `(on <host>)` when the plugin runs on several), a host it provides for other plugins included (`host`, as `buildfile` provides `buildfile.starlark`), each `entries` key this heph skips, and each other `asset`. Of its code and of an asset it shows the file (its name alone when beside the manifest), the platform it is for, and whether it is downloaded. A `local` plugin shows `local (live)`. Never fetches. |
 | `heph tool plugin pack <dir>` | Publishes a development manifest (see below). |
 | `heph tool plugin add <manifest-url>` | Fetches the manifest, never an asset; checks it against this heph (each host and its `requires`, the entries, a variant of every start-up asset for this platform); prints its name, version, each host with what runs on it and each `entries` key this heph skips; says that installing a plugin trusts its author with code execution; and writes the `url:` entry with the manifest's checksum into `.hephconfig`. A manifest it refuses writes nothing. |
-| `heph tool plugin check <dir\|manifest\|url>` | Everything `pack` checks, except that an `entries` key this heph does not know is listed as skipped, not refused; and lists the platforms each asset covers. It fetches the start-up assets of a url manifest and nothing else (a `local` plugin needs no fetch), then evaluates every module of a Starlark plugin and reports the first error with its `@<name>/<relpath>:<line>`. |
+| `heph tool plugin check <dir\|manifest\|url>` | Everything `pack` checks, except that a key this heph does not know is not refused: one in `entries` is listed as skipped, any other is ignored, as at load; and lists the platforms each asset covers. It fetches the start-up assets of a url manifest and nothing else (a `local` plugin needs no fetch), then evaluates every module of a Starlark plugin and reports the first error with its `@<name>/<relpath>:<line>`. |
 | `heph tool resolve-plugins` | Loads every configured plugin, fetching its start-up assets; `--force` re-fetches them. |
 | `heph tool gc` | Among the rest, removes unused store entries (see [The plugin store](#the-plugin-store)). |
 
@@ -700,7 +706,7 @@ once added.
 
 `check` takes a plugin directory, its manifest, or a published manifest's
 url (fetched, at most 1 MiB). A manifest that does not parse, or that `pack`
-would refuse, is an error. Otherwise it loads the plugin into an empty
+would refuse for more than an unknown key, is an error. Otherwise it loads the plugin into an empty
 workspace and evaluates every module; text output lists each asset as
 `asset <name> start-up|lazy <platforms>` and ends with `loads, and every
 module evaluates`. `--json` prints one record `{name, version, manifest,
@@ -759,7 +765,7 @@ with the manifest".
   as written, and not fetched. That is how a plugin uses another project's
   released file (protoc) without publishing a copy. `pack` refuses a relative
   or plain `http` url.
-- `pack` refuses an `entries` key it does not know, an asset whose variants mix files and directories, any `os`,
+- `pack` refuses a key it does not know, in `entries` or anywhere else, an asset whose variants mix files and directories, any `os`,
   `arch` or `encoding` outside the known lists, and two outputs with one file
   name: `pack: assets b and b_linux_amd64 both write p-b_linux_amd64.zst; rename one`.
 - It checks the published manifest by parsing it back before writing

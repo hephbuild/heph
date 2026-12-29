@@ -98,6 +98,8 @@ rustc-hash = "2"
 # `geteuid` for the credential helper socket's peer check.
 rustix = { version = "1.1", features = ["fs", "process"] }
 serde = { version = "1", features = ["derive"] }
+# The keys of a plugin manifest that heph does not know, by their path.
+serde_ignored = "0.1"
 serde_json = "1.0"
 serde_path_to_error = "0.1"
 # Cache blobs at rest and on the remote (see `engine::cache_codec`). The same
